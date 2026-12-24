@@ -146,6 +146,7 @@ impl AppFolderGrantBroker {
                 crate::session::unix_epoch_ms(),
             )
             .map_err(folder_control_error)?;
+        self.store.signal_app_request();
         Ok(json!({
             "operationId": summary.operation_id,
             "state": "pending",
@@ -182,6 +183,7 @@ impl AppFolderGrantBroker {
                 crate::session::unix_epoch_ms(),
             )
             .map_err(folder_control_error)?;
+        self.store.signal_app_request();
         Ok(json!({}))
     }
 
@@ -200,21 +202,29 @@ impl AppFolderGrantBroker {
     }
 
     fn folder_read(&self, params: Value) -> Result<Value, RemoteError> {
-        let request: FolderPathParams =
+        let request: FolderReadParams =
             serde_json::from_value(params).map_err(|_| error("INVALID_ARGUMENT", false))?;
         self.require_user_folder_capability()?;
         let pinned = self
             .folder_grants
             .open_verified_folder(&self.owner, &self.installation_id, &request.grant_id, false)
             .map_err(folder_grant_error)?;
-        let bytes = pinned
-            .read_file(&request.path, MAX_FOLDER_READ_BYTES)
-            .map_err(folder_grant_error)?;
+        let (bytes, size) = match request.length {
+            // A part of a file, also of one too large to be read whole: `size` is the file's.
+            Some(length) if length <= MAX_FOLDER_READ_BYTES => pinned
+                .read_range(&request.path, request.offset, length)
+                .map_err(folder_grant_error)?,
+            None if request.offset == 0 => {
+                let bytes = pinned
+                    .read_file(&request.path, MAX_FOLDER_READ_BYTES)
+                    .map_err(folder_grant_error)?;
+                let size = bytes.len() as u64;
+                (bytes, size)
+            }
+            _ => return Err(error("INVALID_ARGUMENT", false)),
+        };
         let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
-        Ok(json!({
-            "bytesBase64": encoded,
-            "size": bytes.len(),
-        }))
+        Ok(json!({ "bytesBase64": encoded, "size": size }))
     }
 
     fn folder_write(&self, params: Value) -> Result<Value, RemoteError> {
@@ -301,6 +311,17 @@ struct FolderListParams {
 struct FolderPathParams {
     grant_id: String,
     path: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct FolderReadParams {
+    grant_id: String,
+    path: String,
+    #[serde(default)]
+    offset: u64,
+    #[serde(default)]
+    length: Option<u64>,
 }
 
 #[derive(Deserialize)]

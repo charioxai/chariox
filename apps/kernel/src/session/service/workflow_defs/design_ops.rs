@@ -95,6 +95,7 @@ impl SessionService {
                         workflow_id: workflow_id.clone(),
                     }
                 })?;
+                let previous_revision = workflow.revision();
                 if let Some(alias) = alias {
                     workflow.set_alias(alias);
                 }
@@ -110,7 +111,15 @@ impl SessionService {
                 if let Some(value) = patch.run_output_schema_ref {
                     workflow.set_run_output_schema_ref(value);
                 }
-                Ok(workflow.clone())
+                let updated = workflow.clone();
+                if updated.revision() != previous_revision {
+                    session.retarget_matching_workflow_runtime_instances_revision(
+                        &workflow_id,
+                        previous_revision,
+                        updated.revision(),
+                    );
+                }
+                Ok(updated)
             }
             crate::local::WorkflowDesignOp::WorkflowArchive {
                 workflow_id,

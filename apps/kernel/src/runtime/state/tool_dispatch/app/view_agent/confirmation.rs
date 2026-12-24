@@ -1,18 +1,17 @@
-//! A `person_confirmed` App action. The App's backend previews the exact input as plain
-//! rows; the kernel frames that preview with the verified App and publisher and asks the
-//! person on one card. Only the person's Confirm lets the action run: no grant or session
-//! approval stands in for it, and no agent may answer the card.
-//! A standing permission the owner gave for this repository, account and action class, or a
-//! live `/sudo` task of the calling agent, replaces the card (the caller never raises it);
-//! never an agent's or the App's word.
+//! The one card for an agent's call the person has to be asked about. The kernel frames it with
+//! the verified App and publisher, the group's name and what its facts mean; the App's backend
+//! previews the exact input as plain rows, where it can. Only the person's answer lets the
+//! action run: no agent may answer the card.
 
+use super::gate::Call;
 use super::*;
 use crate::local::AppConfirmationFrame;
 use crate::runtime::client_app_view_confirm::{
-    build_confirmation_interaction, format_confirmation_input, resolve_confirmation_outcome,
-    validate_confirmation_preview_for_installation, ConfirmationAnswer, DesktopConfirmationError,
-    CANCEL_CHOICE_ID, CONFIRMATION_TIMEOUT_SEC, CONFIRM_CHOICE_ID,
+    build_confirmation_interaction, format_confirmation_input,
+    validate_confirmation_preview_for_installation, ALWAYS_CHOICE_ID, CONFIRMATION_TIMEOUT_SEC,
+    CONFIRM_CHOICE_ID,
 };
+use chariox_app_package::v2::AgentActionGroup;
 
 /// The rows a backend answered, within what a card shows: an object with only `rows`, at most
 /// twelve of `{label, value}` plain text with nothing else in them.
@@ -25,78 +24,75 @@ pub(super) fn checked_preview(
 }
 
 impl KernelRuntimeState {
-    /// Returns `Ok` only after the person confirmed this invocation.
-    pub(super) async fn confirm_view_action(
+    /// Returns `Ok` only after the person said yes to this call, with `true` when they said it
+    /// for later calls about the same thing too.
+    pub(super) async fn ask_person(
         &self,
         run_id: &str,
         agent: &crate::agent::AgentInstance,
         context: &ViewContext,
-        action: &UiActionDeclaration,
-        input: &Value,
-    ) -> Result<(), ViewError> {
+        group: &AgentActionGroup,
+        name: &str,
+        call: &Call,
+    ) -> Result<bool, ViewError> {
         let current_turn = || {
             self.authorize_room_provider_epoch(Some(agent.id()), Some(run_id))
                 .map_err(|_| {
                     failure(
                         "confirmation_expired",
-                        "The confirmation belongs to a turn that has ended",
+                        "The question belongs to a turn that has ended",
                     )
                 })
         };
         current_turn()?;
         context.authority.check()?;
         let mut frame = self
-            .app_confirmation_frame(&context.binding, &action.name)
+            .app_confirmation_frame(&context.binding, group, name)
             .await
             .map_err(|error| failure("confirmation_unavailable", error.to_string()))?;
-        let registrations = self.view_call(context, BackendCall::Registrations).await?;
-        declared_actions::check_registered(&context.declared, &registrations, &action.name)
-            .map_err(action_error)?;
-        let prepared = self
-            .view_call(
-                context,
-                BackendCall::PrepareConfirmation(&action.name, input.clone()),
-            )
-            .await?;
-        let vault = self.app_control().client_view_vault();
-        let validated = validate_confirmation_preview_for_installation(
-            &prepared,
-            vault,
-            &context.binding.owner,
-            &context.binding.installation,
-        );
-        frame.preview = Some(validated.map_err(|error| failure(error.code(), error.to_string()))?);
-        self.ask_person_to_confirm(run_id, agent, context, frame, input)
+        if context.facts.preview_of(name).is_some() {
+            self.check_registered(context, name).await?;
+            let prepared = self
+                .view_call(
+                    context,
+                    BackendCall::PrepareConfirmation(name, call.input.clone()),
+                )
+                .await?;
+            let rows = validate_confirmation_preview_for_installation(
+                &prepared,
+                self.app_control().client_view_vault(),
+                &context.binding.owner,
+                &context.binding.installation,
+            );
+            frame.preview = Some(rows.map_err(|error| failure(error.code(), error.to_string()))?);
+        }
+        let always = self
+            .wait_for_answer(run_id, agent, context, group, frame, call)
             .await?;
         current_turn()?;
         self.ensure_context_current(context).await?;
         context.authority.check()?;
-        Ok(())
+        Ok(always)
     }
 
-    pub(super) async fn ask_person_to_confirm(
+    pub(super) async fn wait_for_answer(
         &self,
         run_id: &str,
         agent: &crate::agent::AgentInstance,
         context: &ViewContext,
+        group: &AgentActionGroup,
         frame: AppConfirmationFrame,
-        input: &Value,
-    ) -> Result<(), ViewError> {
+        call: &Call,
+    ) -> Result<bool, ViewError> {
         let unavailable =
             |error: DaemonError| failure("confirmation_unavailable", error.to_string());
-        if frame.preview.is_none() {
-            return Err(failure(
-                "confirmation_unavailable",
-                "This action needs a confirmation preview from the App's backend.",
-            ));
-        }
         let session_id = agent.session_id();
         let id = format!("app-confirm-{:032x}", rand::random::<u128>());
         let action_name = frame.action_name.clone();
         // Store the exact kernel-held confirmed input JSON for paginated read-only
         // inspection via `InspectAppConfirmationInput` while this card is live: the guard goes
         // with the card, so it outlives a dropped call and leaves when the card closes.
-        let full_input = serde_json::to_string_pretty(input).unwrap_or_default();
+        let full_input = serde_json::to_string_pretty(&call.input).unwrap_or_default();
         let input_guard = self.app_control().confirmation_inputs().insert(
             id.clone(),
             context.binding.owner.clone(),
@@ -106,7 +102,7 @@ impl KernelRuntimeState {
         // The exact input is formatted here once: the card's frame carries it to every client,
         // and `build_confirmation_interaction` formats the card's title, message, and choices.
         let frame = AppConfirmationFrame {
-            input: format_confirmation_input(input, None, None),
+            input: format_confirmation_input(&call.input, None, None),
             ..frame
         };
         let interaction =
@@ -121,7 +117,7 @@ impl KernelRuntimeState {
             .map(str::trim)
             .filter(|title| !title.is_empty())
             .map(str::to_owned)
-            .unwrap_or_else(|| format!("Confirm {action_name}"));
+            .unwrap_or_else(|| group.name.clone());
         let receiver = self
             .create_runtime_interaction(
                 crate::runtime::state::InteractionSurface::named("app_view_confirmation"),
@@ -130,13 +126,14 @@ impl KernelRuntimeState {
             )
             .await
             .map_err(unavailable)?;
-        // Row 1216: the card outlives the call and the turn. A Confirm that arrives after them
+        // Row 1216: the card outlives the call and the turn. A yes that arrives after them
         // runs exactly this input then, after the same checks, and the agent reads the outcome.
         let late = LateConfirmation {
             agent_id: agent.id().to_owned(),
             context: context.clone(),
-            action_name: action_name.clone(),
-            input: input.clone(),
+            group: group.clone(),
+            action_name,
+            call: call.clone(),
         };
         let mut card = self
             .card_call(
@@ -181,49 +178,40 @@ impl KernelRuntimeState {
             card.deliver(outcome);
             return Err(failure(
                 "confirmation_expired",
-                "The confirmation belongs to a turn that has ended; its outcome is in your inbox",
+                "The question belongs to a turn that has ended; its outcome is in your inbox",
             ));
         }
         drop(card);
-        let answer = match resolution {
-            Ok(answer) => match answer.explicit_choice() {
-                Some(choice) => ConfirmationAnswer::Choice(choice.to_owned()),
-                None => ConfirmationAnswer::TimedOut,
-            },
-            Err(_) => ConfirmationAnswer::TimedOut,
-        };
-        resolve_confirmation_outcome(context.binding.generation, context.binding.generation, answer)
-            .map_err(|error| match error {
-                DesktopConfirmationError::Declined => failure(
-                    error.code(),
-                    format!(
-                        "The person did not confirm {action_name}. Nothing ran. Do not retry it unless they ask."
-                    ),
-                ),
-                DesktopConfirmationError::Expired | DesktopConfirmationError::Canceled => failure(
-                    error.code(),
-                    format!("The person did not confirm {action_name} in time. Nothing ran."),
-                ),
-                other => failure(other.code(), other.to_string()),
-            })
+        match resolution
+            .ok()
+            .as_ref()
+            .and_then(|answer| answer.explicit_choice())
+        {
+            Some(CONFIRM_CHOICE_ID) => Ok(false),
+            Some(ALWAYS_CHOICE_ID) => Ok(true),
+            Some(_) => Err(gate::refused(&group.name)),
+            None => Err(gate::unanswered(&group.name, CONFIRMATION_TIMEOUT_SEC / 60)),
+        }
     }
 }
 
-/// What a Confirm that arrives after its call runs: exactly the input the card showed.
+/// What a yes that arrives after its call runs: exactly the input the card showed.
 #[derive(Clone)]
 struct LateConfirmation {
     agent_id: String,
     context: ViewContext,
+    group: AgentActionGroup,
     action_name: String,
-    input: Value,
+    call: Call,
 }
 
 /// The inbox payload holds at most this much of an action's answer.
 const LATE_RESULT_LIMIT: usize = 4_096;
 
 impl KernelRuntimeState {
-    /// Runs a confirmed action whose call is gone, after the checks the call would have made
-    /// (the agent still exists, its grant, the App's binding and generation are current), and
+    /// Runs an allowed action whose call is gone, after the checks the call would have made (the
+    /// agent still exists, its grant, the App's binding and generation are current, the person
+    /// did not turn it off since), and
     /// says what happened in the Room and in the agent's inbox. A refused run starts nothing.
     async fn run_late_confirmation(
         &self,
@@ -233,19 +221,22 @@ impl KernelRuntimeState {
         let LateConfirmation {
             agent_id,
             context,
+            group,
             action_name,
-            input,
+            call,
         } = late;
         let session = context.session.clone();
-        let confirmed = matches!(&resolution, Ok(answer) if answer.explicit_choice() == Some(CONFIRM_CHOICE_ID));
+        let choice = resolution
+            .as_ref()
+            .ok()
+            .and_then(|answer| answer.explicit_choice());
+        let confirmed = matches!(choice, Some(CONFIRM_CHOICE_ID | ALWAYS_CHOICE_ID));
         let (status, message, result) = if !confirmed {
-            let message = match &resolution {
-                Ok(answer) if answer.explicit_choice() == Some(CANCEL_CHOICE_ID) => format!(
-                    "The person did not confirm {action_name}. Nothing ran. Do not retry it unless they ask."
-                ),
-                _ => format!("The person did not confirm {action_name} in time. Nothing ran."),
+            let answer = match choice {
+                Some(_) => gate::refused(&group.name),
+                None => gate::unanswered(&group.name, CONFIRMATION_TIMEOUT_SEC / 60),
             };
-            ("not_confirmed", message, None)
+            ("not_confirmed", answer.message, None)
         } else if self
             .owned
             .agent_store
@@ -255,7 +246,8 @@ impl KernelRuntimeState {
             (
                 "refused",
                 format!(
-                    "The person confirmed {action_name}, but its agent is gone, so nothing ran."
+                    "The person said yes to {}, but its agent is gone, so nothing ran.",
+                    group.name
                 ),
                 None,
             )
@@ -264,17 +256,29 @@ impl KernelRuntimeState {
                 approved: true,
                 ..context
             };
-            match self.run_in_view(&approved, &action_name, input).await {
+            let run = async {
+                // First the release: rules read with an old one's groups would be carried back.
+                self.ensure_context_current(&approved).await?;
+                if self.agent_rules(&approved).await?.switch(&group) == AgentSwitch::Off {
+                    return Err(gate::turned_off(&group));
+                }
+                if choice == Some(ALWAYS_CHOICE_ID) {
+                    self.except_agent(&approved.binding, &group, &agent_id, &call)
+                        .await?;
+                }
+                self.run_in_view(&approved, &action_name, call.input).await
+            };
+            match run.await {
                 Ok(answer) => (
                     "ran",
-                    format!("The person confirmed {action_name} after your call ended; the kernel ran it with the confirmed input."),
+                    format!("The person said yes to {} after your call ended; {action_name} ran with the input of the card.", group.name),
                     Some(answer),
                 ),
                 Err(error) => (
                     "refused",
                     format!(
-                        "The person confirmed {action_name} after your call ended, but it did not run ({}): {}",
-                        error.code, error.message
+                        "The person said yes to {} after your call ended, but it did not run ({}): {}",
+                        group.name, error.code, error.message
                     ),
                     None,
                 ),

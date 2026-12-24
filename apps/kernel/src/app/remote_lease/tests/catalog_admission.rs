@@ -114,7 +114,7 @@ fn changed_catalog_does_not_queue_a_prompt_on_the_busy_old_provider() {
     assert!(matches!(
         result,
         Err(DaemonError::LocalTransport {
-            operation: "remote runtime tool catalog reload",
+            operation: crate::transport::relay_peer::LEASED_TURN_STILL_RUNNING_OPERATION,
             ..
         })
     ));

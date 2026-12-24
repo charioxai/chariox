@@ -17,7 +17,7 @@ use crate::dictation::streaming::{
 use crate::error::DaemonError;
 use crate::test_temp_dir::TestTempDir;
 use crate::voice::catalog::VoiceSpec;
-use crate::voice::engine::{PiperEngine, SynthesizedAudio, TtsEngine};
+use crate::voice::engine::{SynthesizedAudio, TtsEngine};
 
 fn sine_pcm16(sample_rate_hz: u32, freq_hz: f32, duration_ms: usize, amplitude: i16) -> Vec<u8> {
     let total_samples = (sample_rate_hz as usize * duration_ms) / 1000;
@@ -778,7 +778,7 @@ async fn live_call_agent_loop_piper_whisper_roundtrip_and_barge_in() {
     let voice_dir = cache_root.join("voice");
     let dictation_dir = cache_root.join("dictation");
     let voice = VoiceSpec::default_en();
-    let piper = Arc::new(PiperEngine);
+    let piper = Arc::new(crate::calls::PersistentPiperEngine::new());
     let transcriber = Arc::new(LocalCallTranscriber::for_phone_call(
         crate::dictation::DictationService::new(dictation_dir.clone()),
         "owner",

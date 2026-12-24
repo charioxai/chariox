@@ -102,4 +102,63 @@ impl RemoteLeaseRuntime<'_> {
             started_next: None,
         }))
     }
+
+    /// The start this message waited for failed, and the home ends it with the run's failure. It
+    /// leaves the queue here, or it would run in front of the person's next message.
+    ///
+    /// `relaunch_error` is why no replacement of `run` starts. The run keeps it as its failure, or
+    /// the home would wait for the outcome of a turn that nothing runs any more.
+    pub(crate) fn drop_prompt_queued_for_failed_start(
+        &mut self,
+        run: &crate::provider::RuntimeProviderRun,
+        relaunch_error: Option<&DaemonError>,
+    ) -> Result<(), DaemonError> {
+        let Some(agent_id) = run.agent_instance_id() else {
+            return Ok(());
+        };
+        let Some(leased_agent_id) = self
+            .app
+            .leased_agents
+            .values()
+            .find(|leased| {
+                leased.backing_session_id == run.session_id() && leased.backing_agent_id == agent_id
+            })
+            .map(|leased| leased.id.clone())
+        else {
+            return Ok(());
+        };
+        // Before the queue is read: a prompt that enters it only now looks for this failure itself.
+        if let Some(error) = relaunch_error.filter(|_| run.terminal_diagnostic().is_none()) {
+            let failed = self.app.providers.record_terminal_diagnostic(
+                run.id(),
+                crate::provider::provider_launch_failure_diagnostic(run.id(), error, None),
+            )?;
+            self.app.update_provider_run_projection(failed);
+        }
+        let session = self.app.sessions.get_session(run.session_id())?;
+        let (_, queued) = self.app.prompt_state_owner.state_parts(&session, agent_id);
+        // A receipt keeps the run the prompt was admitted for, also when a relaunch replaced that
+        // run. With no live run left, nothing starts such a prompt any more either.
+        let no_live_run = self
+            .app
+            .providers
+            .get_run_for_agent(run.session_id(), agent_id)
+            .is_none();
+        for prompt in &queued {
+            let waited_for_run = self
+                .app
+                .worker_prompt_receipts
+                .accepted_run(&leased_agent_id, prompt.id())
+                .is_some_and(|admitted| no_live_run || admitted == run.id());
+            if waited_for_run {
+                self.app
+                    .prompt_state_owner
+                    .remove_queued_prompt(&session, agent_id, prompt.id());
+                self.app.leased_workflow_turns.remove(prompt.id());
+            }
+        }
+        self.app
+            .mirror_prompt_owner_agent_state(run.session_id(), agent_id)?;
+        Ok(())
+    }
 }

@@ -45,17 +45,18 @@ impl KernelRuntimeOwnedState {
         session: &str,
         run: &str,
     ) -> Result<bool, DaemonError> {
-        self.durable_state_store
+        let expired = self
+            .durable_state_store
             .with_workflow_runtime_transition_lock(|| {
                 let Some(intent) = self.workflow_entry_intent(session, run)? else {
-                    return Ok(false);
+                    return Ok(None);
                 };
                 if intent.submitted
                     || !intent
                         .queued_prompt
                         .notification_expired_at(crate::session::unix_epoch_ms())
                 {
-                    return Ok(false);
+                    return Ok(None);
                 }
                 let mut sessions = self.session_store.write();
                 let before = sessions.get_session(session)?;
@@ -64,7 +65,7 @@ impl KernelRuntimeOwnedState {
                     .status()
                     .is_terminal()
                 {
-                    return Ok(true);
+                    return Ok(Some(None));
                 }
                 sessions.cancel_workflow_run(session, run)?;
                 let after = sessions.get_session(session)?;
@@ -75,18 +76,39 @@ impl KernelRuntimeOwnedState {
                     sessions.restore_session(before);
                     return Err(error);
                 }
-                drop(sessions);
-                self.release_workflow_node_workspace_claim(session, run, &intent.node_id);
-                self.record_notice(
-                    session,
-                    None,
-                    self.attachment_store.list_session_attachment_ids(session),
-                    format!(
-                        "Notification for workflow run `{run}` expired before entry submission."
-                    ),
-                );
-                Ok(true)
-            })
+                Ok(Some(Some((after, intent.node_id))))
+            })?;
+        let Some(committed) = expired else {
+            return Ok(false);
+        };
+        // Run prompt-queue cleanup and projection mirroring after releasing
+        // workflow_runtime_transition_lock to preserve lock ordering with
+        // managed_activity_mutation_lock.
+        if let Some((after, node_id)) = committed {
+            let removed = self
+                .prompt_state_owner
+                .remove_queued_prompts_by_workflow_run(&after, run);
+            if !removed.is_empty() {
+                self.release_unsent_agent_events(session, &removed);
+                let mut agent_ids = removed
+                    .iter()
+                    .map(|prompt| prompt.target_agent_id().to_string())
+                    .collect::<Vec<_>>();
+                agent_ids.sort();
+                agent_ids.dedup();
+                for agent_id in agent_ids {
+                    let _ = self.mirror_prompt_owner_agent_state(session, &agent_id);
+                }
+            }
+            self.release_workflow_node_workspace_claim(session, run, &node_id);
+            self.record_notice(
+                session,
+                None,
+                self.attachment_store.list_session_attachment_ids(session),
+                format!("Notification for workflow run `{run}` expired before entry submission."),
+            );
+        }
+        Ok(true)
     }
 
     /// Workspace release retries use the identical claimed entry path. None
@@ -170,12 +192,25 @@ impl KernelRuntimeOwnedState {
         let Some(intent) = self.workflow_pending_entry(session)? else {
             return Ok(None);
         };
+        // Asked before the deadline: an entry that ended here and expired since
+        // still has its end to save.
+        let ended = self
+            .session_store
+            .read()
+            .resolve_workflow_run_ref(session, &intent.run_id)?
+            .status()
+            .is_terminal();
+        if ended {
+            // The run ended here, but the store refused that save. Save it now.
+            self.persist_workflow_runtime_session(session, "workflow_entry_ended")?;
+            return Ok(None);
+        }
         if self.workflow_expire_pending_entry(session, &intent.run_id)? {
             return Ok(None);
         }
         let sessions = self.session_store.read();
         let run = sessions.resolve_workflow_run_ref(session, &intent.run_id)?;
-        if run.status() == WorkflowRunStatus::Paused {
+        if run.status() == WorkflowRunStatus::Paused || run.status().is_terminal() {
             return Ok(None);
         }
         let node = run
@@ -183,8 +218,7 @@ impl KernelRuntimeOwnedState {
             .iter()
             .find(|node| node.id() == intent.node_id)
             .ok_or_else(entry_conflict)?;
-        if run.status().is_terminal()
-            || node.id() != intent.node_id
+        if node.id() != intent.node_id
             || node.agent_id() != intent.agent_id
             || run.queue_item_id() != Some(intent.queued_prompt.id())
             || run.workflow_id() != intent.queued_prompt.workflow_id()
@@ -257,13 +291,30 @@ impl KernelRuntimeOwnedState {
         Ok(admitted)
     }
 
+    /// A save of an entry's end or wait failed. The kernel stops saving only when
+    /// that save may have been kept all the same. A refused one kept nothing: the
+    /// entry stays as it was stored, and the next pass over the Room saves it again.
+    pub(super) fn workflow_entry_not_saved(&self, session: &str, run: &str, error: &DaemonError) {
+        if crate::durable_state::durable_write_outcome_unknown(error) {
+            let _ = self.durable_state_store.fence_writer();
+            return;
+        }
+        crate::logging::warn_with_fields(
+            "daemon.workflow_queue",
+            "a workflow run's end or wait was not saved; the next pass saves it again",
+            serde_json::json!({"session_id": session, "workflow_run_id": run, "error": error.to_string()}),
+        );
+    }
+
     /// Before admission the exact Ready intent remains retryable. Once the
     /// prompt-state event commits, existing prompt recovery owns it; a later
-    /// scheduling failure requires a fenced restart, never a second entry.
+    /// scheduling failure requires a fenced restart, never a second entry. Not so
+    /// when the Room ended meanwhile: the store settled the run with the Room, so
+    /// the outcome is known and nothing is left to recover.
     pub(super) fn workflow_preserve_entry_after_failure(&self, session: &str, run: &str) -> bool {
         match self.workflow_entry_intent(session, run) {
             Ok(Some(intent)) => {
-                if intent.submitted {
+                if intent.submitted && !self.workflow_run_ended_with_its_room(session, run) {
                     let _ = self.durable_state_store.fence_writer();
                 } else {
                     self.release_workflow_node_workspace_claim(session, run, &intent.node_id);
@@ -272,10 +323,20 @@ impl KernelRuntimeOwnedState {
             }
             Ok(None) => false,
             Err(_) => {
-                let _ = self.durable_state_store.fence_writer();
+                if !self.workflow_run_ended_with_its_room(session, run) {
+                    let _ = self.durable_state_store.fence_writer();
+                }
                 true
             }
         }
+    }
+
+    /// The store decides, not memory: the end is stored before the Room leaves
+    /// memory. A store that cannot answer leaves the outcome unknown.
+    fn workflow_run_ended_with_its_room(&self, session: &str, run: &str) -> bool {
+        self.durable_state_store
+            .run_ended_with_its_room(&self.config_projection.snapshot().daemon_id, session, run)
+            .unwrap_or(false)
     }
 }
 fn entry_conflict() -> DaemonError {

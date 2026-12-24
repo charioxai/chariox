@@ -44,7 +44,7 @@ Keep the existing shape and add two fixes.
 
 | Path | Codex | Claude | OpenCode |
 |---|---|---|---|
-| New managed Machine (managed-context export at creation) | copies `auth.json` | copies the refreshable login (`.credentials.json`, or the profile-scoped macOS Keychain item); rejects non-refreshable credentials | copies `data/opencode/auth.json` + portable config |
+| New managed Machine (managed-context export at creation) | copies `auth.json` | copies the refreshable login (`.credentials.json`, or the profile-scoped macOS Keychain item); rejects non-refreshable credentials | copies `data/opencode/credentials.json` + portable config |
 | Trusted home-worker / home-managed slice (`ensure_remote_provider_account`) | installs a copy once, then the target owns it | refresh credentials never cross; the vaulted **setup-token** is delivered at launch | installs a copy once |
 | Local kernel | the profile's own login | own login, or the vaulted setup-token when enrolled (injected for every launch mode) | own login |
 

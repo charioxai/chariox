@@ -8,8 +8,9 @@ import { act } from "react"
 import { createRoot } from "react-dom/client"
 import { renderToStaticMarkup } from "react-dom/server"
 import { createDataStore, type KernelId, type Navigator, type OutlineKernel } from "@chariox/terminal-domain"
-import { appInstallationsResource } from "@chariox/terminal-domain/dist/data/app-dev-mode-resource.js"
+import { appInstallationsResource, builtinAppsMissingResource } from "@chariox/terminal-domain/dist/data/app-dev-mode-resource.js"
 import { DataProvider } from "./data/data-context.js"
+import type { RoomBrowserHost } from "@chariox/ui-web-platform/room-browser-host"
 import { AppsSettings } from "./settings-apps.js"
 
 test("row 1163: reopening Settings > Apps renders remembered installations on the first frame before effects run", async t => {
@@ -28,6 +29,17 @@ test("row 1163: reopening Settings > Apps renders remembered installations on th
   const store = createDataStore({ principal: "user-1", persistence: null })
   store.put(appInstallationsResource, kernelId, undefined, [
     {
+      installationId: "inst-ui",
+      appId: "com.chariox.todo-demo",
+      name: "Todo Board",
+      hasView: true,
+      hasActiveRelease: true,
+      dataKept: true,
+      admissionPaused: false,
+      version: "1.2.0+b.f17483bc6392",
+      agentGroups: [],
+    },
+    {
       installationId: "inst-bg",
       appId: "com.chariox.github-events",
       name: "GitHub Events",
@@ -36,23 +48,14 @@ test("row 1163: reopening Settings > Apps renders remembered installations on th
       dataKept: true,
       admissionPaused: false,
       version: "1.0.0",
-    },
-    {
-      installationId: "inst-ui",
-      appId: "com.chariox.todo-demo",
-      name: "Todo Board",
-      hasView: true,
-      hasActiveRelease: true,
-      dataKept: true,
-      admissionPaused: false,
-      version: "1.2.0",
+      agentGroups: [],
     },
   ])
 
   let watchCalls = 0
   const navigator = {
-    watchKernelResource: () => {
-      watchCalls++
+    watchKernelResource: (_kernel: KernelId, resource: { readonly name: string }) => {
+      if (resource.name === appInstallationsResource.name) watchCalls++
       return () => {}
     },
     // An older kernel: it refuses the App agent-permission list (row 1473) as unknown.
@@ -75,6 +78,9 @@ test("row 1163: reopening Settings > Apps renders remembered installations on th
   assert.match(firstFrameHtml, /Todo Board/)
   assert.match(firstFrameHtml, /aria-label="Open Todo Board"/)
   assert.doesNotMatch(firstFrameHtml, /aria-label="Open GitHub Events"/)
+
+  assert.ok(firstFrameHtml.indexOf("GitHub Events") < firstFrameHtml.indexOf("Todo Board"), "Apps stand by name, whatever order the kernel lists them in")
+  assert.match(firstFrameHtml, />v1\.2\.0</, "a person reads the version without the build's name")
 
   // 2) Mounted component still retains the feed subscription and reacts to subsequent store updates.
   const container = document.createElement("div")
@@ -104,8 +110,149 @@ test("row 1163: reopening Settings > Apps renders remembered installations on th
         dataKept: true,
         admissionPaused: true,
         version: "1.0.0",
+        agentGroups: [],
       },
     ])
   })
   assert.equal(container.querySelector("[data-settings-installed-app='inst-bg']")?.getAttribute("data-app-state"), "Background · Paused")
+})
+
+test("Row 1637: Settings > Apps shows Browser as Stopped when signed-in sites reports the browser is stopped, and Running once it started", { timeout: 30_000 }, async t => {
+  const kernelId = "k-1637" as KernelId
+  const kernel: OutlineKernel = {
+    id: kernelId,
+    name: "studio",
+    shared: false,
+    connectivity: { state: "connected", protocol: 1042 },
+    availability: { listed: true, machineUp: true },
+    roomList: { state: "ready" },
+    projects: [],
+    heartbeatAt: Date.now(),
+    lastSeenAt: Date.now(),
+  } as unknown as OutlineKernel
+  const store = createDataStore({ principal: "user-1", persistence: null })
+  store.put(appInstallationsResource, kernelId, undefined, [])
+
+  let browserReply: unknown = { KernelBrowser: { result: { state: "stopped", sites: [] } } }
+  let opened = 0
+  const host = {
+    open: () => (opened++, {
+      client: Promise.resolve({
+        send: async () => browserReply,
+      }),
+      close: async () => {},
+    }),
+  } as unknown as Parameters<typeof AppsSettings>[0]["host"]
+  const navigator = {
+    watchKernelResource: () => () => {},
+    requestKernel: async (_kernel: KernelId, request: object) => {
+      if ("KernelBrowser" in request) return browserReply
+      throw Error("unknown variant")
+    },
+  } as unknown as Navigator
+
+  const container = document.createElement("div")
+  document.body.append(container)
+  const root = createRoot(container)
+  t.after(async () => { await act(async () => root.unmount()); container.remove() })
+  // The sites arrive from the machine: wait for the hint they bring, however long that takes.
+  const shown = async (hint: string) => {
+    while (!t.signal.aborted && !container.querySelector(hint)) await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) })
+  }
+
+  await act(async () => {
+    root.render(
+      <DataProvider store={store}>
+        <SelectedMachineContext.Provider value={{ kernel, select: () => undefined }}>
+          <AppsSettings kernels={[kernel]} host={host} navigator={navigator} openApp={() => {}} />
+        </SelectedMachineContext.Provider>
+      </DataProvider>,
+    )
+  })
+  await shown("[data-signed-in-sites-stopped]")
+  assert.equal(
+    container.querySelector("[data-settings-app='browser'] [data-settings-app-state]")?.textContent,
+    "Stopped",
+    "Browser state label must say Stopped (not Running) when browser is stopped",
+  )
+
+  // The person starts the Browser beside this page, which stays open.
+  browserReply = { KernelBrowser: { result: { state: "ready", sites: [] } } }
+  await shown("[data-signed-in-sites-empty]")
+  assert.equal(
+    container.querySelector("[data-settings-app='browser'] [data-settings-app-state]")?.textContent,
+    "Running",
+    "Browser state label says Running when browser is ready",
+  )
+  assert.equal(opened, 1, "asking again uses the connection that is open anyway")
+})
+
+test("row 1769: the Browser row says Stopped, with the line to start it, only while the machine says so", async t => {
+  const kernel = {
+    id: "k-1769" as KernelId, name: "studio", shared: false, connectivity: { state: "connected", protocol: 1063 },
+    availability: { listed: true, machineUp: true }, roomList: { state: "ready" }, projects: [],
+  } as unknown as OutlineKernel
+  const store = createDataStore({ principal: "user-1", persistence: null })
+  let running = false
+  const host = {
+    open: () => ({
+      client: Promise.resolve({ send: async () => ({ KernelBrowser: { result: { state: running ? "ready" : "stopped", sites: [] } } }) }),
+      close: async () => {},
+    }),
+  } as unknown as RoomBrowserHost
+  const show = async () => {
+    const container = document.createElement("div")
+    document.body.append(container)
+    const root = createRoot(container)
+    t.after(async () => { await act(async () => root.unmount()); container.remove() })
+    await act(async () => {
+      root.render(
+        <DataProvider store={store}>
+          <SelectedMachineContext.Provider value={{ kernel, select: () => undefined }}>
+            <AppsSettings kernels={[kernel]} host={host} openApp={() => {}} />
+          </SelectedMachineContext.Provider>
+        </DataProvider>,
+      )
+    })
+    return [container.querySelector("[data-settings-app='browser'] [data-settings-app-state]")?.textContent, container.querySelector("[data-signed-in-sites-stopped]") !== null]
+  }
+  assert.deepEqual(await show(), ["Stopped", true])
+  running = true
+  assert.deepEqual(await show(), ["Running", false])
+})
+
+test("row 1867: the Apps page says which built-in Apps the machine could not add, why, and what to do", async t => {
+  const kernelId = "k-1867" as KernelId
+  const kernel = { id: kernelId, name: "studio", shared: false, connectivity: { state: "connected", protocol: 1086 }, availability: { listed: true, machineUp: true }, roomList: { state: "ready" }, projects: [] } as unknown as OutlineKernel
+  const store = createDataStore({ principal: "user-1", persistence: null })
+  const notice = "Calendar and Mail could not be added: this machine has no Node.js that Chariox can use. Install Node.js 22 or newer with this machine's package manager, then restart Chariox."
+  // Both views read the one answer the machine gives.
+  let answer: Record<string, unknown> = { installations: [], builtin_apps_missing: notice }
+  const navigator = {
+    watchKernelResource: (id: KernelId, resource: typeof builtinAppsMissingResource) => {
+      const value = resource.sanitize(answer)
+      if (value !== undefined) store.put(resource, id, undefined, value)
+      return () => {}
+    },
+    requestKernel: async () => { throw Error("unknown variant") },
+  } as unknown as Navigator
+  const show = async () => {
+    const host = document.createElement("div")
+    document.body.append(host)
+    const root = createRoot(host)
+    await act(async () => root.render(
+      <DataProvider store={store}>
+        <SelectedMachineContext.Provider value={{ kernel, select: () => undefined }}>
+          <AppsSettings kernels={[kernel]} host={undefined} navigator={navigator} openApp={() => {}} />
+        </SelectedMachineContext.Provider>
+      </DataProvider>,
+    ))
+    const text = host.querySelector("[data-settings-installed-apps] [data-builtin-apps-missing]")?.textContent ?? null
+    await act(async () => root.unmount())
+    host.remove()
+    return text
+  }
+  assert.equal(await show(), notice)
+  answer = { installations: [], builtin_apps_missing: null }
+  assert.equal(await show(), null, "nothing is said once the Apps are there")
 })

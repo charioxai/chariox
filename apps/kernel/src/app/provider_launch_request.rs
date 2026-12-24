@@ -249,6 +249,16 @@ impl DaemonApp {
             for (name, value) in provider_credential_env.iter() {
                 launch_environment.insert(name, zeroize::Zeroizing::new(value.to_string()));
             }
+            // Of the launch's own values a visitor's agent keeps only its sign-in.
+            if let Some(agent) = agent.as_ref().filter(|agent| agent.answers_visitor()) {
+                launch_environment = crate::provider::visitor_place::sign_in(
+                    &self.provider_account_profiles,
+                    &account_owner_user_id,
+                    &profile.profile_id,
+                    agent,
+                    provider_credential_env,
+                )?;
+            }
             let selection = request
                 .resolved_provider_account
                 .as_ref()
@@ -391,6 +401,13 @@ impl DaemonApp {
             mcp_servers,
         )?);
         request = apply_metaagent_launch_policy(request, agent.as_ref());
+        if agent.as_ref().is_some_and(|agent| agent.answers_visitor()) {
+            let workspace = chosen_workspace(
+                session.worktree_id(),
+                agent.as_ref().and_then(|agent| agent.worktree_id()),
+            );
+            return crate::provider::visitor_place::enter(request, agent.as_ref(), &workspace);
+        }
         crate::project_environment::attach_project_provider_environment(
             &self.config,
             &self.sessions,

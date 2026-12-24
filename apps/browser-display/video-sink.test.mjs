@@ -16,7 +16,7 @@ test('MP-08/MP-10 native repairs cover only their pixels and retire on the next 
   await sink.commit({image:{n:2,close(){},clone(){return {n:2,close(){}}}},decodedAt:0,writtenAt:1},{key:false});assert.equal(canvas.style.opacity,'0');assert.equal(sink.overlayActive,false);
   sink.snapshot(canvas.getContext('2d'));assert.deepEqual(drawn,['clear','clear',2]);
   await sink.commit({image:{n:3,close(){},clone(){return {n:3,close(){}}}},decodedAt:0,writtenAt:1},{key:true});assert.equal(canvas.style.opacity,'0');assert.equal(sink.overlayActive,false);
-  sink.close({preserveFrame:true});assert.deepEqual(drawn,['clear','clear',2,'clear',3,'flattened']);assert.equal(canvas.style.opacity,'');
+  sink.close({preserveFrame:true});assert.deepEqual(drawn,['clear','clear',2,3,'flattened']);assert.equal(canvas.style.opacity,'');
  }finally{globalThis.OffscreenCanvas=prior;}
 });
 test('MP-08/MP-10 hiding between decode and rAF leaves output retirement to the presenter',async()=>{
@@ -131,6 +131,35 @@ test('MP-08/MP-10/MP-11 direct video pixels use the visible low-latency canvas',
  const sink=new VideoSink(canvas,()=>{},{direct:true});
  try{sink.setup({});await sink.commit({image:{clone:()=>({close(){}})}},{width:8,height:8});assert(visible);assert.deepEqual(draws,[{name:'visible',desynchronized:true}]);}
  finally{sink.close()}
+});
+test('interactive Tab display transfers sibling canvas control to worker OffscreenCanvas and skips main-thread drawImage',async()=>{
+ const transferred=[];let mainDraws=0,clears=0;
+ const make=name=>{let context;const node={width:8,height:8,style:{},dataset:{},setAttribute(){},remove(){}};
+  if(name==='visible')node.transferControlToOffscreen=()=>({marker:'offscreen'});
+  node.getContext=()=>{if(name==='visible')mainDraws++;return context??=({clearRect(){clears++},drawImage(){mainDraws++}});};
+  return node;};
+ const rafs=[];
+ const document={defaultView:{getComputedStyle:()=>({position:'relative',objectFit:'fill'}),requestAnimationFrame:cb=>{rafs.push(cb);return rafs.length;}},createElement:()=>make('visible')};
+ const canvas=make('overlay');canvas.ownerDocument=document;canvas.parentElement={style:{},insertBefore(){}};
+ const sink=new VideoSink(canvas,()=>{},{direct:true,offscreen:true});
+ try{
+  const decoder={setCanvas(c,opts){transferred.push({c,opts});}};
+  sink.setup(decoder);
+  assert.deepEqual(transferred,[{c:{marker:'offscreen'},opts:{alpha:false}}]);
+  assert.equal(canvas.dataset.displaySink,'worker-canvas');
+  const outcome=await sink.commit({image:null,decodedAt:10,committedAt:12},{width:8,height:8,sequence:1});
+  assert.equal(outcome.drawn,true);assert.equal(outcome.committedAt,12);
+  assert.equal(mainDraws,0,'worker OffscreenCanvas must avoid main-thread 2D drawImage');
+  assert.equal(clears,1,'first worker-committed frame retires an empty overlay immediately without waiting two rAFs');
+  assert.equal(rafs.length,0,'fresh empty overlay must not schedule 2-rAF hold');
+  // Reconnect with a preserved frozen frame still holds the overlay across two rAFs.
+  canvas.dataset.displayFrozen='1';sink.awaitingFirst=true;sink.retiredRevision=undefined;
+  await sink.commit({image:null,decodedAt:20,committedAt:22},{width:8,height:8,sequence:2});
+  assert.equal(clears,1,'frozen reconnect overlay stays visible until two rAFs elapse');
+  assert.equal(rafs.length,1);
+  rafs.shift()();assert.equal(clears,1);assert.equal(rafs.length,1);
+  rafs.shift()();assert.equal(clears,2);assert.equal(canvas.dataset.displayFrozen,undefined);
+ }finally{sink.close()}
 });
 
 // vidlat r39: two decoded page frames inside one compositor frame must not overwrite each other.
@@ -394,4 +423,76 @@ test('sibling video sink mirrors canvas visibility, display:none, and z-index ac
    assert.equal(computedCalls,before);
   }finally{sink.close()}
  }finally{globalThis.MutationObserver=priorMutation}
+});
+test('retireOverlay clears the overlay canvas once per overlay revision instead of every video frame',async()=>{
+ let clears=0;
+ const make=()=>{let context;const node={width:8,height:8,isConnected:true,style:{},dataset:{},setAttribute(){},remove(){}};
+  node.getContext=()=>context??=({clearRect(){clears++},drawImage(){}});return node;};
+ const document={hidden:false,defaultView:{getComputedStyle:()=>({position:'relative',objectFit:'fill'})},createElement:()=>make()};
+ const canvas=make();canvas.ownerDocument=document;canvas.parentElement={style:{},insertBefore(){}};
+ const sink=new VideoSink(canvas,()=>{},{direct:true});
+ const frame=()=>({image:{close(){},clone(){return {close(){}}}},decodedAt:1});
+ try{
+  sink.setup({});
+  await sink.commit(frame(),{width:8,height:8});
+  sink.firstPresented();
+  const afterFirst=clears;
+  assert.equal(afterFirst,1);
+  await sink.commit(frame(),{width:8,height:8});
+  await sink.commit(frame(),{width:8,height:8});
+  assert.equal(clears,afterFirst,'steady video frames must not clearRect the already-retired overlay canvas');
+  sink.overlay({width:8,height:8});
+  const afterOverlay=clears;
+  await sink.commit(frame(),{width:8,height:8});
+  assert.equal(clears,afterOverlay+1,'a new overlay revision clears once on the next video frame');
+ }finally{sink.close()}
+});
+test('a picture drawn by the worker stays on the screen when the display closes, and shows in snapshots',async()=>{
+ const drawn=[],prior=globalThis.OffscreenCanvas;let clears=0;
+ const context=()=>({drawImage(image){drawn.push(image.name)},clearRect(){clears++}});
+ globalThis.OffscreenCanvas=class{constructor(width,height){this.width=width;this.height=height;this.name='copy';this.context=context();}getContext(){return this.context;}};
+ const make=name=>{const own=context();return {name,width:8,height:8,style:{},dataset:{},setAttribute(){},remove(){this.removed=true},getContext(){return own;},transferControlToOffscreen:()=>({})};};
+ let video;
+ const document={defaultView:{getComputedStyle:()=>({position:'relative',objectFit:'fill'})},createElement:()=>video=make('worker picture')};
+ const open=()=>{const canvas=make('overlay');canvas.style.opacity='';canvas.ownerDocument=document;canvas.parentElement={style:{},insertBefore(){}};const sink=new VideoSink(canvas,()=>{},{direct:true,offscreen:true});sink.setup({setCanvas(){}});return {canvas,sink};};
+ try{
+  const empty=open();
+  assert.equal(empty.sink.snapshot(context()),false,'nothing to show before the first picture');
+  empty.sink.close({preserveFrame:true});
+  assert.deepEqual(drawn,[]);assert.equal(empty.canvas.dataset.displayFrozen,undefined);
+  const {canvas,sink}=open();
+  await sink.commit({image:null,decodedAt:10,committedAt:12},{width:8,height:8,sequence:1});
+  assert.equal(canvas.style.opacity,'0');
+  assert.equal(sink.snapshot(context()),true);assert.deepEqual(drawn.splice(0),['worker picture']);
+  const before=clears;
+  sink.close({preserveFrame:true});
+  assert.deepEqual(drawn,['worker picture','copy'],'the picture is copied onto the canvas that stays');
+  assert.equal(clears,before);assert.equal(canvas.dataset.displayFrozen,'1');assert.equal(video.removed,true);
+  assert.equal(canvas.style.opacity,'','the canvas that stays is visible');
+ }finally{globalThis.OffscreenCanvas=prior;}
+});
+test('row 1448 the front canvas lies over the page copy only after a press and leaves once the video is on the screen',async t=>{
+ t.mock.timers.enable({apis:['setTimeout']});
+ const nodes=[],shown=[],rafs=[];let observe;const prior=globalThis.MutationObserver;globalThis.MutationObserver=class{constructor(f){observe=f}observe(){}disconnect(){}};
+ const make=()=>{const node={width:8,height:8,style:{},dataset:{},hidden:false,removed:false,setAttribute(){},remove(){node.removed=true},getContext:()=>({clearRect(){}}),transferControlToOffscreen:()=>node};nodes.push(node);return node;};
+ const document={defaultView:{getComputedStyle:node=>({position:'absolute',objectFit:'fill',display:node.hidden?'none':'block'}),requestAnimationFrame:f=>rafs.push(f)},createElement:make};
+ // As in a browser: a hidden canvas measures 0x0 and is not displayed, while its style already holds its place.
+ const canvas=make();Object.assign(canvas,{hidden:true,offsetLeft:0,offsetTop:0,offsetWidth:0,offsetHeight:0,style:{left:'3px',top:'4px',width:'8px',height:'9px'}});canvas.ownerDocument=document;canvas.parentElement={style:{},insertBefore(){}};
+ const sink=new VideoSink(canvas,()=>{},{direct:true,offscreen:true});
+ try{
+  sink.setup({setCanvas(){},setFront(){},showFront:on=>shown.push(on)});const front=nodes[2];
+  assert.equal(front.hidden,true);assert.equal(front.style.pointerEvents,'none');
+  sink.armFront();sink.armFront();assert.equal(front.hidden,false);assert.deepEqual(shown,[true]);
+  assert.deepEqual([front.style.left,front.style.top,front.style.width,front.style.height,front.style.display],['3px','4px','8px','9px',''],'it can be seen while the video canvas is hidden');
+  assert.equal(front.style.zIndex,'1','above the page copy, whose frame has layer 1');
+  t.mock.timers.tick(1200);assert.equal(front.hidden,true,'a press that changes nothing');assert.deepEqual(shown,[true,false]);
+  sink.armFront();canvas.hidden=false;observe();assert.equal(front.hidden,false,'the video canvas is not on the screen yet');assert.equal(front.style.zIndex,'1','the page copy is still there: under it, the old page would be seen again');
+  rafs.shift()();rafs.shift()();assert.deepEqual([front.hidden,front.style.zIndex,shown.length],[false,'1',3],'the page copy goes in this frame, the front canvas not yet');
+  rafs.shift()();rafs.shift()();assert.equal(front.hidden,true);assert.equal(rafs.length,0);assert.deepEqual(shown,[true,false,true,false]);
+  sink.armFront();assert.equal(front.hidden,true,'video is showing already');
+  canvas.hidden=true;observe();sink.armFront();canvas.hidden=false;observe();assert.equal(front.hidden,false);
+  canvas.hidden=true;observe();assert.equal(front.hidden,true,'the page copy is back before the front canvas had left: it does not stay over the page');
+  sink.armFront();for(let i=0;i<5;i++)rafs.splice(0).forEach(f=>f());assert.equal(front.hidden,false,'a late frame of the visit before does not take the next one away');
+  sink.close();assert.equal(front.removed,true);
+ }finally{sink.close();globalThis.MutationObserver=prior;}
 });

@@ -8,8 +8,8 @@ import { loadLocalKernelPresences } from "./local-kernel-presence.js"
 
 type RunningKernel = { readonly kernelId: string; readonly home: string; readonly host: string; readonly port: number }
 
-/** Kernels of this OS user with a fresh heartbeat in the default home and, unless CHARIOX_HOME picks one, in the homes Setup creates. */
-function runningKernels(configRoot: string): RunningKernel[] {
+/** The default home and, unless CHARIOX_HOME picks one, the homes Setup creates. */
+export function kernelHomes(configRoot = kernelSocketConfigRoot()): string[] {
   const homes = [configRoot]
   if (!process.env.CHARIOX_HOME) {
     const installs = join(homedir(), ".chariox/dev/machines")
@@ -17,7 +17,12 @@ function runningKernels(configRoot: string): RunningKernel[] {
       for (const entry of readdirSync(installs, { withFileTypes: true }).filter(e => e.isDirectory() && /^[a-z][a-z0-9-]{0,47}$/.test(e.name)).slice(0, 128)) homes.push(join(installs, entry.name))
     } catch { /* no Setup installs */ }
   }
-  return homes.flatMap(home => loadLocalKernelPresences(join(home, "kernels/active")).map(presence => ({ kernelId: presence.kernelId, home, host: presence.host, port: presence.port })))
+  return homes
+}
+
+/** Kernels of this OS user with a fresh heartbeat in one of those homes. */
+export function runningKernels(configRoot = kernelSocketConfigRoot()): RunningKernel[] {
+  return kernelHomes(configRoot).flatMap(home => loadLocalKernelPresences(join(home, "kernels/active")).map(presence => ({ kernelId: presence.kernelId, home, host: presence.host, port: presence.port })))
 }
 
 /** The kernel that is running now, found by its heartbeat; retained registry identities say nothing about liveness. */

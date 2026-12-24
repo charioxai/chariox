@@ -33,8 +33,14 @@ export function isCarrierPortableRequest(pending: PendingKernelRequest): boolean
   return isRecoverableControlRequest(pending) || (pending.lane === "control"
     && Boolean(pending.commandId)
     && pending.request !== undefined
-    && kernelBrowserStreamReads.has((pending.request as KernelBrowserRequest)?.KernelBrowser?.command?.op ?? ""))
+    && (
+      carrierPortableControlKinds.has(pending.requestKind)
+      || kernelBrowserStreamReads.has((pending.request as KernelBrowserRequest)?.KernelBrowser?.command?.op ?? "")
+    ))
 }
+
+// Idempotent UI surface replies/state pushes that stay valid across a carrier switch to the same kernel.
+const carrierPortableControlKinds = new Set(["AnswerUiAction", "UpdateUiState"])
 
 const kernelBrowserStreamReads = new Set(["mirror_next", "display_next", "display_ack", "state_wait"])
 

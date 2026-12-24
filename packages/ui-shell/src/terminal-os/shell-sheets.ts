@@ -3,16 +3,17 @@
 import { terminalOsStylesAfterWorkflows, terminalOsStylesBeforeWorkflows } from "./styles.js"
 
 // Rules that load with their code: the agent presence layer's (ui-actions/agent-presence-styles.ts), the Workflows window's
-// (workflows/workflow-workbench-styles.ts) and the agents panel's own (agents-panel/agents-panel-more-styles.ts). Each shell keeps a
+// (workflows/workflow-workbench-styles.ts), the agents panel's own (agents-panel/agents-panel-more-styles.ts) and the Browser's
+// (kernel-browser/browser-styles.ts; first, because they stood in the page's sheet, before every rule of the shell). Each shell keeps a
 // slot for them where they stood when all were one sheet, so the cascade is the same: the agent presence layer's and the Workflows
 // window's between the workflow rules other windows share and the shell's own rules, the agents panel's after the shell's own.
-type LateSheet = "agent-presence" | "project-flyout" | "workflow" | "overviews" | "carry" | "settings" | "tab-arrangement" | "interaction-cards" | "agents-panel"
-const slots: Record<LateSheet, Set<HTMLStyleElement>> = { "agent-presence": new Set(), "project-flyout": new Set(), workflow: new Set(), overviews: new Set(), carry: new Set(), settings: new Set(), "tab-arrangement": new Set(), "interaction-cards": new Set(), "agents-panel": new Set() }
-const installed: Record<LateSheet, string> = { "agent-presence": "", "project-flyout": "", workflow: "", overviews: "", carry: "", settings: "", "tab-arrangement": "", "interaction-cards": "", "agents-panel": "" }
+type LateSheet = "browser" | "agent-presence" | "project-flyout" | "workflow" | "overviews" | "carry" | "settings" | "tab-arrangement" | "interaction-cards" | "agents-panel"
+const slots: Record<LateSheet, Set<HTMLStyleElement>> = { browser: new Set(), "agent-presence": new Set(), "project-flyout": new Set(), workflow: new Set(), overviews: new Set(), carry: new Set(), settings: new Set(), "tab-arrangement": new Set(), "interaction-cards": new Set(), "agents-panel": new Set() }
+const installed: Record<LateSheet, string> = { browser: "", "agent-presence": "", "project-flyout": "", workflow: "", overviews: "", carry: "", settings: "", "tab-arrangement": "", "interaction-cards": "", "agents-panel": "" }
 
 /** Puts the shell's sheets into the document's head; the returned function takes them out. */
 export function mountShellSheets(document: Document): () => void {
-  const parts: readonly ({ readonly styles: string } | { readonly late: LateSheet })[] = [{ styles: terminalOsStylesBeforeWorkflows }, { late: "agent-presence" }, { late: "project-flyout" }, { late: "workflow" }, { late: "overviews" }, { late: "carry" }, { styles: terminalOsStylesAfterWorkflows }, { late: "settings" }, { late: "tab-arrangement" }, { late: "interaction-cards" }, { late: "agents-panel" }]
+  const parts: readonly ({ readonly styles: string } | { readonly late: LateSheet })[] = [{ late: "browser" }, { styles: terminalOsStylesBeforeWorkflows }, { late: "agent-presence" }, { late: "project-flyout" }, { late: "workflow" }, { late: "overviews" }, { late: "carry" }, { styles: terminalOsStylesAfterWorkflows }, { late: "settings" }, { late: "tab-arrangement" }, { late: "interaction-cards" }, { late: "agents-panel" }]
   const sheets = parts.map(part => {
     const sheet = document.createElement("style")
     if ("late" in part) { sheet.textContent = installed[part.late]; slots[part.late].add(sheet) }
@@ -34,6 +35,7 @@ function install(late: LateSheet, styles: string): void {
   for (const slot of slots[late]) slot.textContent = styles
 }
 
+export const installBrowserStyles = (styles: string): void => install("browser", styles)
 export const installAgentPresenceStyles = (styles: string): void => install("agent-presence", styles)
 export const installProjectFlyoutStyles = (styles: string): void => install("project-flyout", styles)
 export const installWorkflowWorkbenchStyles = (styles: string): void => install("workflow", styles)

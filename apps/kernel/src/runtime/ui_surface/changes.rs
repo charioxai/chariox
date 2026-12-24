@@ -108,13 +108,13 @@ impl UiSurfaces {
         // Subscribed before the first look, so a change between the look and the wait still wakes it.
         let mut changed = {
             let registry = self.lock();
-            let (_, surface) = registry.surface(surface_id).ok_or_else(gone)?;
+            let surface = registry.surface_any(surface_id).ok_or_else(gone)?;
             surface.changed.subscribe()
         };
         loop {
             {
                 let registry = self.lock();
-                let (_, surface) = registry.surface(surface_id).ok_or_else(gone)?;
+                let surface = registry.surface_any(surface_id).ok_or_else(gone)?;
                 let changes = surface.changes.since(since, surface.revision);
                 if changes.as_ref().is_none_or(|changes| !changes.is_empty())
                     || tokio::time::Instant::now() >= until

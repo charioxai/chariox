@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 use std::collections::VecDeque;
 use std::future::Future;
 use std::io::{Read, Write};
@@ -389,6 +391,8 @@ struct KernelTransportRuntime {
     event_log: EventLog<KernelEvent>,
     command_result_cache: CommandResultCache,
     transport_health: TransportHealthStore,
+    /// Row 1770: "send now" presses reach the agent's line in the order they came in.
+    send_order: crate::transport::relay_client::BrowserInputOrder,
 }
 
 impl Default for KernelTransportRuntime {
@@ -403,6 +407,7 @@ impl KernelTransportRuntime {
             event_log: EventLog::new(RECENT_EVENT_LIMIT),
             command_result_cache: CommandResultCache::default(),
             transport_health,
+            send_order: Default::default(),
         }
     }
 
@@ -430,6 +435,7 @@ impl KernelTransportRuntime {
                 message: error.to_string(),
             })?,
             transport_health,
+            send_order: Default::default(),
         })
     }
 }
@@ -858,6 +864,7 @@ where
                 _ = pump_router.wait_for_pty_output_change_after(pty_output_sequence) => pass_requested = true,
                 _ = pump_router.wait_for_started_app_refreshes() => pass_requested = true,
                 _ = pump_state.wait_for_app_event_wake() => pass_requested = true,
+                _ = pump_state.wait_for_app_request() => pump_state.show_app_requests(),
                 _ = pump_state.wait_for_provider_output_ready_after(output_ready_sequence) => pass_requested = true,
                 // The pass sweeps grants when it starts. While one runs, a holder that
                 // exited after that sweep would resolve this wake on every iteration;
@@ -2234,11 +2241,21 @@ async fn handle_incoming_payload(connection: IncomingConnection<'_>, payload: &[
             let outgoing_tx = outgoing_tx.clone();
             let close_tx = close_tx.clone();
             let close_requested = Arc::clone(close_requested);
+            let turn = crate::transport::relay_client::send_now_key(&request)
+                .map(|key| runtime.send_order.reserve_payload(key));
             tokio::spawn(async move {
                 let _permit = permit;
                 let session_id = command.session_id.clone();
                 let attachment_id = command.attachment_id.clone();
-                let response = router.dispatch(command, request).await;
+                let turn = match turn {
+                    Some(turn) => turn.enter(false).await,
+                    None => None,
+                };
+                let response = crate::transport::relay_client::serve_holding(
+                    turn,
+                    Box::pin(router.dispatch(command, request)),
+                )
+                .await;
                 let outgoing = match response {
                     Ok(response) => {
                         let mut response = serde_json::to_value(response).unwrap_or(Value::Null);
@@ -2529,6 +2546,7 @@ async fn handle_incoming_payload(connection: IncomingConnection<'_>, payload: &[
                             close_requested,
                             &session_id,
                             &attachment_id,
+                            connection_class,
                         )
                         .await;
                         Some(gap)

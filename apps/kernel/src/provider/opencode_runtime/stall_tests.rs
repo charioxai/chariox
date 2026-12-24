@@ -83,7 +83,7 @@ impl Drop for HangingHttpServer {
 }
 
 #[test]
-fn stalled_session_status_reports_retryable_provider_crashed_outcome() {
+fn stalled_session_status_reports_a_retryable_unresponsive_provider() {
     let server = HangingHttpServer::start();
     let (_tx, rx) = mpsc::channel();
     let mut state = OpenCodeRuntimeState::new(
@@ -100,15 +100,15 @@ fn stalled_session_status_reports_retryable_provider_crashed_outcome() {
         server
             .requests()
             .iter()
-            .any(|line| line.starts_with("GET /session/status ")),
-        "expected GET /session/status request, got: {:?}",
+            .any(|line| line.starts_with("GET /api/session/active ")),
+        "expected GET /api/session/active request, got: {:?}",
         server.requests()
     );
     let outcome = TurnOutcome::classify("opencode", &error.to_string());
     assert_eq!(
         (outcome.kind, outcome.retryable),
-        (TurnOutcomeKind::ProviderCrashed, true),
-        "stalled OpenCode server must classify as retryable provider_crashed, got {outcome:?} for `{error}`"
+        (TurnOutcomeKind::StreamEnded, true),
+        "stalled OpenCode server must classify as a retryable unresponsive provider, got {outcome:?} for `{error}`"
     );
 }
 
@@ -128,7 +128,7 @@ fn idle_stalled_server_before_prompt_write_requests_fresh_run_redispatch() {
     let envelope = PromptEnvelope::new("follow-up turn", "", Vec::new(), PromptManifest::default());
     let started = Instant::now();
     let error = submit_opencode_prompt(&test_run(), &mut state, &envelope)
-        .expect_err("stalled PATCH /session should fail");
+        .expect_err("stalled PATCH /api/session should fail");
     assert!(
         started.elapsed() < Duration::from_secs(5),
         "idle stalled dispatch must fail in bounded time, took {:?}",
@@ -151,7 +151,7 @@ fn fresh_run_stalled_before_first_prompt_does_not_loop_redispatch() {
     );
     let envelope = PromptEnvelope::new("first turn", "", Vec::new(), PromptManifest::default());
     let error = submit_opencode_prompt(&test_run(), &mut state, &envelope)
-        .expect_err("stalled PATCH /session should fail");
+        .expect_err("stalled PATCH /api/session should fail");
     assert!(
         !matches!(error, DaemonError::IdleProviderProcessExited { .. }),
         "a brand-new run that has never submitted a prompt must fail cleanly instead of looping redispatch"
@@ -159,8 +159,8 @@ fn fresh_run_stalled_before_first_prompt_does_not_loop_redispatch() {
     let outcome = TurnOutcome::classify("opencode", &error.to_string());
     assert_eq!(
         (outcome.kind, outcome.retryable),
-        (TurnOutcomeKind::ProviderCrashed, true),
-        "stalled first-prompt dispatch must classify as retryable provider_crashed, got {outcome:?} for `{error}`"
+        (TurnOutcomeKind::StreamEnded, true),
+        "stalled first-prompt dispatch must classify as a retryable unresponsive provider, got {outcome:?} for `{error}`"
     );
 }
 

@@ -41,6 +41,10 @@ const ASSETS: &[(&str, &[u8])] = &[
         include_bytes!("../../slice-linux-docker/docker/kernel-browser-codec-protection.py"),
     ),
     (
+        "kernel-browser-film-below.mjs",
+        include_bytes!("../../slice-linux-docker/docker/kernel-browser-film-below.mjs"),
+    ),
+    (
         "kernel-browser-native-worker.mjs",
         include_bytes!("../../slice-linux-docker/docker/kernel-browser-native-worker.mjs"),
     ),
@@ -327,6 +331,10 @@ const ASSETS: &[(&str, &[u8])] = &[
     (
         "kernel-browser-font-subset.wasm",
         include_bytes!("../../slice-linux-docker/docker/kernel-browser-font-subset.wasm"),
+    ),
+    (
+        "kernel-browser-mirror2-child-lists.mjs",
+        include_bytes!("../../slice-linux-docker/docker/kernel-browser-mirror2-child-lists.mjs"),
     ),
     (
         "kernel-browser-mirror2-regions.mjs",
@@ -655,6 +663,10 @@ const ASSETS: &[(&str, &[u8])] = &[
     (
         "kernel-browser-audio.mjs",
         include_bytes!("../../slice-linux-docker/docker/kernel-browser-audio.mjs"),
+    ),
+    (
+        "kernel-browser-app-sound.mjs",
+        include_bytes!("../../slice-linux-docker/docker/kernel-browser-app-sound.mjs"),
     ),
     (
         "kernel-browser-screenshot.mjs",

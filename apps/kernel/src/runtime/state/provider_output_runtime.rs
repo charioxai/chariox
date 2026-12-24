@@ -353,6 +353,18 @@ impl KernelRuntimeState {
             Vec::new()
         } else {
             let agent_id = provider_run.agent_instance_id().map(str::to_string);
+            // A program that only writes to its terminal: the words of a phone call stay out of the Room (row 1967).
+            if !uses_transient_native_terminal {
+                let session = owned.session_store.get_session(session_id)?;
+                if agent_id.as_deref().is_some_and(|agent_id| {
+                    let prompt = owned
+                        .prompt_state_owner
+                        .active_prompt_for_agent(&session, agent_id);
+                    self.turn_holds_call_words(session_id, agent_id, prompt.as_ref())
+                }) {
+                    chunks.clear();
+                }
+            }
             let prompt_metadata =
                 owned.active_prompt_transcript_metadata_for_agent(session_id, agent_id.as_deref());
             let terminal_outputs = chunks

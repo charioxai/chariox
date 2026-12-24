@@ -390,7 +390,7 @@ fn spawn(
             fixture_release: Some(release),
         });
     }
-    // Old persisted releases are not executable; reinstall a contract-2 App.
+    // Old persisted releases are not executable; reinstall a contract-3 App.
     Err(LifecycleError::Preparation)
 }
 

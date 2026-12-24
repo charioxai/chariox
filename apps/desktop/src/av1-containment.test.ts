@@ -280,7 +280,7 @@ async function createSigner() {
       appId: "com.chariox.av1-probe",
       version: "1.0.0",
       publisher: { id: "chariox", keyId: "k1" },
-      appContractVersion: 2,
+      appContractVersion: 3,
       resourcePolicy: "default",
       world: "chariox:app/app@1.0.0",
       requiredFeatures: ["wasm-component"],

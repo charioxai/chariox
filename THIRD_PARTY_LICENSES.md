@@ -884,7 +884,7 @@ Native code and artwork
 =======================
 
 Bun, the runtime inside chariox and chariox-setup 1.4.2 · MIT, with LGPL-2.0 JavaScriptCore · https://github.com/oven-sh/bun/tree/bun-v1.4.2 [484]
-FFmpeg (libavcodec59, libavutil57, libswresample4), Debian's build in the Linux desktop image 7:5.1.8-0+deb12u1 · GPL-2.0-or-later · https://tracker.debian.org/pkg/ffmpeg [485]
+FFmpeg (libavcodec59, libavdevice59, libavfilter8, libavformat59, libavutil57, libpostproc56, libswresample4, libswscale6), Debian's build in the Linux desktop image 7:5.1.8-0+deb12u1 · GPL-2.0-or-later · https://tracker.debian.org/pkg/ffmpeg [485]
 FFmpeg libraries, in pixelflux 8.1, tag n8.1, commit 9047fa1b084f76b1b4d065af2d743df1b40dfb56 · LGPL-2.1-or-later · https://ffmpeg.org [486]
 LobeHub icons, the Antigravity mark 1.106.0 · MIT · https://github.com/lobehub/lobe-icons [487]
 OpenH264 (libopenh264-7), Debian's build in the Linux desktop image 2.3.1+dfsg-3+deb12u2 · BSD-2-Clause · https://tracker.debian.org/pkg/openh264 [485]
@@ -892,7 +892,7 @@ OpenH264, downloaded from Cisco on first use 2.6.0 · BSD-2-Clause, with Cisco's
 Rust standard library of the pinned toolchain · MIT OR Apache-2.0 · https://github.com/rust-lang/rust [489]
 Selkies, in the Linux desktop image commit 3f87241fcd6abc44e205b22f6596e78ef4946670 · MPL-2.0 · https://github.com/selkies-project/selkies [490]
 libwebp of the build system · BSD-3-Clause · https://github.com/webmproject/libwebp [491]
-libyuv of the build system · BSD-3-Clause · https://chromium.googlesource.com/libyuv/libyuv [492]
+libyuv 1883, commit af6ac8265bbd07bcf977526458b60305c4304288 · BSD-3-Clause · https://chromium.googlesource.com/libyuv/libyuv [492]
 pcmflux, in the Linux desktop image 2.1.0, commit a8fac8d8ea89117a1c2480bdbefbb3b8b717d956 · MPL-2.0 · https://github.com/selkies-project/pcmflux [490]
 pixelflux, in the Linux desktop image 2.1.0, commit 6974a8c16a14dc0040d5ed937d633a6ceb4c926d · MPL-2.0 · https://github.com/selkies-project/pixelflux [490]
 x264 (libx264-164), Debian's build in the Linux desktop image 2:0.164.3095+gitbaee400-3 · GPL-2.0-or-later · https://tracker.debian.org/pkg/x264 [485]
@@ -34296,7 +34296,9 @@ built by Debian from Debian's sources:
 - libx264-164, version 2:0.164.3095+gitbaee400-3
 - libx265-199, version 3.5-2+b1
 - libopenh264-7, version 2.3.1+dfsg-3+deb12u2 (not the file Cisco provides)
-- libavcodec59, version 7:5.1.8-0+deb12u1, with libavutil57 and libswresample4
+- libavcodec59, version 7:5.1.8-0+deb12u1, with libavutil57 and libswresample4;
+  with PyAV also libavdevice59, libavfilter8, libavformat59, libpostproc56 and
+  libswscale6
 
 Debian's copyright files for them follow. The common licence texts they refer to
 are in /usr/share/common-licenses in the image. Every other Debian package in
@@ -51446,7 +51448,7 @@ JavaScript packages
 
 Look under /usr/local/lib/node_modules and /opt/chariox-toolchain/node_modules,
 including nested node_modules directories. The provider commands are claude
-(@anthropic-ai/claude-code), codex (@openai/codex) and opencode (opencode-ai).
+(@anthropic-ai/claude-code), codex (@openai/codex) and opencode (@opencode/cli).
 Claude Code has separate terms at https://code.claude.com/docs/en/legal-and-compliance.
 The Linux x64 package installed as @openai/codex-linux-x64 declares its name
 as @openai/codex. It includes ripgrep, Bubblewrap, Zsh and voice components
@@ -51475,6 +51477,11 @@ including GStreamer, GLib and Opus.
 @npmcli/run-script 9.1.0 · ISC
 @openai/codex 0.159.3 · Apache-2.0 (no separate licence file found)
 @openai/codex 0.159.3-linux-x64 · Apache-2.0 (no separate licence file found)
+@opencode/cli 2.6.7 · MIT
+@opencode/cli-linux-x64 2.6.7 · see @opencode/cli (no separate licence file found)
+@opencode/cli-linux-x64-baseline 2.6.7 · see @opencode/cli (no separate licence file found)
+@opencode/cli-linux-x64-baseline-musl 2.6.7 · see @opencode/cli (no separate licence file found)
+@opencode/cli-linux-x64-musl 2.6.7 · see @opencode/cli (no separate licence file found)
 @pkgjs/parseargs 0.11.0 · MIT
 @reflink/reflink 0.1.19 · MIT (no separate licence file found)
 @reflink/reflink-darwin-arm64 0.1.19 · MIT (no separate licence file found)
@@ -51593,11 +51600,6 @@ npm-pick-manifest 10.0.0 · ISC
 npm-profile 11.0.1 · ISC
 npm-registry-fetch 18.0.2 · ISC
 npm-user-validate 3.0.0 · BSD-2-Clause
-opencode-ai 1.19.0 · MIT
-opencode-linux-x64 1.19.0 · see opencode-ai (no separate licence file found)
-opencode-linux-x64-baseline 1.19.0 · see opencode-ai (no separate licence file found)
-opencode-linux-x64-baseline-musl 1.19.0 · see opencode-ai (no separate licence file found)
-opencode-linux-x64-musl 1.19.0 · see opencode-ai (no separate licence file found)
 p-map 7.0.4 · MIT
 package-json-from-dist 1.0.1 · BlueOak-1.0.0
 pacote 19.0.2 · ISC
@@ -51805,6 +51807,7 @@ libasound2 1.2.8-1+b1
 libasound2-data 1.2.8-1
 libasound2-plugins 1.2.7.1-1
 libaspell15 0.60.8-4+b1
+libass9 1:0.17.1-1
 libasyncns0 0.8-6+b3
 libatk-adaptor 2.46.0-5
 libatk-bridge2.0-0 2.46.0-5
@@ -51817,12 +51820,18 @@ libaudit1 1:3.0.9-1
 libavahi-client3 0.8-10+deb12u1
 libavahi-common-data 0.8-10+deb12u1
 libavahi-common3 0.8-10+deb12u1
+libavc1394-0 0.5.4-5
 libavcodec59 7:5.1.8-0+deb12u1
+libavdevice59 7:5.1.8-0+deb12u1
+libavfilter8 7:5.1.8-0+deb12u1
+libavformat59 7:5.1.8-0+deb12u1
 libavutil57 7:5.1.8-0+deb12u1
 libbinutils 2.40-2
 libblas3 3.11.0-2
 libblkid1 2.38.1-5+deb12u3
+libbluray2 1:1.3.4-1
 libbrotli1 1.0.9-2+b6
+libbs2b0 3.1.0+dfsg-7
 libbsd0 0.11.7-2
 libbz2-1.0 1.0.8-5+b1
 libc-ares2 1.18.1-3
@@ -51830,12 +51839,18 @@ libc-bin 2.36-9+deb12u14
 libc-dev-bin 2.36-9+deb12u14
 libc6 2.36-9+deb12u14
 libc6-dev 2.36-9+deb12u14
+libcaca0 0.99.beta20-3
 libcairo-gobject2 1.16.0-7
 libcairo2 1.16.0-7
 libcap-ng0 0.8.3-1+b3
 libcap2 1:2.66-4+deb12u3+b1
 libcap2-bin 1:2.66-4+deb12u3+b1
 libcc1-0 12.2.0-14+deb12u1
+libcdio-cdda2 10.2+2.0.1-1
+libcdio-paranoia2 10.2+2.0.1-1
+libcdio19 2.1.0-4
+libchromaprint1 1.5.1-2+b1
+libcjson1 1.7.15-1+deb12u4
 libcodec2-1.0 1.0.5-1
 libcolord2 1.4.6-2.2
 libcom-err2 1.47.0-2+b2
@@ -51852,9 +51867,11 @@ libdav1d6 1.0.0-2+deb12u1
 libdb5.3 5.3.28+dfsg2-1
 libdbus-1-3 1.14.10-1~deb12u1
 libdbus-1-dev 1.14.10-1~deb12u1
+libdc1394-25 2.2.6-4
 libdconf1 0.40.0-4
 libde265-0 1.0.11-1+deb12u2
 libdebconfclient0 0.270
+libdecor-0-0 0.1.1-2
 libdeflate0 1.14-1
 libdevmapper1.02.1 2:1.02.185-2
 libdouble-conversion3 3.2.1-1
@@ -51881,6 +51898,7 @@ libfdisk1 2.38.1-5+deb12u3
 libffi8 3.4.4-1
 libfftw3-single3 3.3.10-1
 libflac12 1.4.2+ds-2
+libflite1 2.2-5
 libfontconfig1 2.14.1-4
 libfontenc1 1:1.1.4-1
 libfreetype6 2.12.1+dfsg-5+deb12u4
@@ -51903,6 +51921,7 @@ libglib2.0-0 2.74.6-2+deb12u9
 libglvnd0 1.6.0-1
 libglx-mesa0 22.3.6-1+deb12u1
 libglx0 1.6.0-1
+libgme0 0.6.3-6
 libgmp10 2:6.2.1+dfsg1-1.1
 libgnutls30 3.7.9-2+deb12u7
 libgomp1 12.2.0-14+deb12u1
@@ -51933,6 +51952,7 @@ libicu72 72.1-3+deb12u1
 libid3tag0 0.15.1b-14
 libidn12 1.41-1
 libidn2-0 2.3.3-1+b1
+libiec61883-0 1.2.0-6+b1
 libijs-0.35 0.35-15
 libimagequant0 2.17.0-1
 libimlib2 1.10.0-4+deb12u1
@@ -51957,6 +51977,7 @@ liblcms2-2 2.14-2+deb12u1
 libldap-2.5-0 2.5.13+dfsg-5
 liblept5 1.82.0-3+b3
 liblerc4 4.0.0+ds-2
+liblilv-0-0 0.24.14-1
 libllvm15 1:15.0.6-4+b1
 liblocale-gettext-perl 1.07-5
 liblsan0 12.2.0-14+deb12u1
@@ -51964,6 +51985,7 @@ libltdl7 2.4.7-7~deb12u1
 liblz4-1 1.9.4-1
 liblzma5 5.4.1-1+deb12u1
 liblzo2-2 2.10-2
+libmbedcrypto7 2.28.3-1
 libmd0 1.0.4-2
 libmfx1 22.5.4-1
 libminizip1 1.1-8+deb12u1
@@ -51973,10 +51995,12 @@ libmp3lame0 3.100-6
 libmpc3 1.3.1-1
 libmpfr6 4.2.0-1
 libmpg123-0 1.31.2-1+deb12u1
+libmysofa1 1.3.1~dfsg0-1
 libncursesw6 6.4-4
 libnettle8 3.8.1-2
 libnghttp2-14 1.52.0-1+deb12u2
 libnode108 18.20.4+dfsg-1~deb12u1
+libnorm1 1.5.9+dfsg-2
 libnsl-dev 1.3.0-2
 libnsl2 1.3.0-2
 libnspr4 2:4.35-1
@@ -51986,8 +52010,11 @@ libobrender32v5 3.6.1-10
 libobt2v5 3.6.1-10
 libogg0 1.3.5-3
 libonig5 6.9.8-1
+libopenal-data 1:1.19.1-2
+libopenal1 1:1.19.1-2
 libopenh264-7 2.3.1+dfsg-3+deb12u2
 libopenjp2-7 2.5.0-2+deb12u2
+libopenmpt0 0.6.9-1
 libopus0 1.3.1-3
 liborc-0.4-0 1:0.4.33-2
 libp11-kit0 0.24.1-2
@@ -52004,9 +52031,13 @@ libpaper1 1.1.29
 libpciaccess0 0.17-2
 libpcre2-8-0 10.42-1
 libperl5.36 5.36.0-7+deb12u3
+libpgm-5.3-0 5.3.128~dfsg-2
 libpixman-1-0 0.42.2-1
 libpkgconf3 1.8.1-1
+libplacebo208 4.208.0-3
 libpng16-16 1.6.39-2+deb12u5
+libpocketsphinx3 0.8+5prealpha+1-15
+libpostproc56 7:5.1.8-0+deb12u1
 libproc2-0 2:4.0.2-3
 libprotobuf32 3.21.12-3
 libprotoc32 3.21.12-3
@@ -52017,14 +52048,19 @@ libpython3-stdlib 3.11.2-1+b1
 libpython3.11-minimal 3.11.2-6+deb12u7
 libpython3.11-stdlib 3.11.2-6+deb12u7
 libquadmath0 12.2.0-14+deb12u1
+librabbitmq4 0.11.0-1+deb12u1
 libraqm0 0.7.0-4.1
 librav1e0 0.5.1-6
+libraw1394-11 2.1.2-2
 libreadline8 8.2-1.3
+librist4 0.2.7+dfsg-1
 librsvg2-2 2.54.7+dfsg-1~deb12u1
 librtmp1 2.4+20151223.gitfa8646d.1-2+b2
+librubberband2 3.1.2+dfsg0-1
 libsamplerate0 0.2.2-3
 libsasl2-2 2.1.28+dfsg-10
 libsasl2-modules-db 2.1.28+dfsg-10
+libsdl2-2.0-0 2.26.5+dfsg-1
 libseccomp-dev 2.5.4-1+deb12u1
 libseccomp2 2.5.4-1+deb12u1
 libselinux1 3.4-1+b6
@@ -52033,17 +52069,26 @@ libsemanage2 3.4-1+b5
 libsensors-config 1:3.6.0-7.1
 libsensors5 1:3.6.0-7.1
 libsepol2 3.4-2.1
+libserd-0-0 0.30.16-1
 libshine3 3.1.1-2
+libslang2 2.3.3-3
 libsm6 2:1.2.3-1
 libsmartcols1 2.38.1-5+deb12u3
 libsnappy1v5 1.1.9-3
 libsndfile1 1.2.0-1+deb12u1
+libsndio7.0 1.9.0-0.3+b2
+libsodium23 1.0.18-1+deb12u1
+libsord-0-0 0.16.14+git221008-1
 libsoxr0 0.1.3-4
 libspectre1 0.2.12-1
 libspeex1 1.2.1-2
 libspeexdsp1 1.2.1-1
+libsphinxbase3 0.8+5prealpha+1-16
 libsqlite3-0 3.40.1-2+deb12u2
+libsratom-0-0 0.6.14-1
+libsrt1.5-gnutls 1.5.1-1+deb12u1
 libss2 1.47.0-2+b2
+libssh-gcrypt-4 0.10.6-0+deb12u2
 libssh2-1 1.10.0-3+b1
 libssl-dev 3.0.20-1~deb12u1
 libssl3 3.0.20-1~deb12u1
@@ -52052,6 +52097,7 @@ libstdc++-12-dev 12.2.0-14+deb12u1
 libstdc++6 12.2.0-14+deb12u1
 libsvtav1enc1 1.4.1+dfsg-1
 libswresample4 7:5.1.8-0+deb12u1
+libswscale6 7:5.1.8-0+deb12u1
 libsystemd-shared 252.39-1~deb12u2
 libsystemd0 252.39-1~deb12u2
 libtasn1-6 4.19.0-2+deb12u1
@@ -52072,8 +52118,10 @@ libtsan2 12.2.0-14+deb12u1
 libtwolame0 0.4.0-2
 libubsan1 12.2.0-14+deb12u1
 libudev1 252.39-1~deb12u2
+libudfread0 1.1.2-1
 libunistring2 1.0-2
 libunwind8 1.6.2-3
+libusb-1.0-0 2:1.0.26-1
 libutempter0 1.2.1-3
 libuuid1 2.38.1-5+deb12u3
 libuv1 1.44.2-1+deb12u1
@@ -52081,13 +52129,16 @@ libva-drm2 2.17.0-1
 libva-x11-2 2.17.0-1
 libva2 2.17.0-1
 libvdpau1 1.5-2
+libvidstab1.1 1.1.0-2+b1
 libvncclient1 0.9.14+dfsg-1+deb12u1
 libvncserver1 0.9.14+dfsg-1+deb12u1
 libvorbis0a 1.3.7-1
 libvorbisenc2 1.3.7-1
+libvorbisfile3 1.3.7-1
 libvpx7 1.12.0-1+deb12u5
 libvte-2.91-0 0.70.6-2~deb12u1
 libvte-2.91-common 0.70.6-2~deb12u1
+libvulkan1 1.3.239.0-1
 libwayland-client0 1.21.0-1
 libwayland-cursor0 1.21.0-1
 libwayland-egl1 1.21.0-1
@@ -52153,6 +52204,8 @@ libxxf86vm1 1:1.1.4-1+b2
 libxxhash0 0.8.1-1
 libyaml-0-2 0.2.5-1
 libz3-4 4.8.12-3.1
+libzimg2 3.0.4+ds1-1
+libzmq5 4.3.4-6
 libzstd1 1.5.4+dfsg2-5
 libzvbi-common 0.2.41-1+deb12u1
 libzvbi0 0.2.41-1+deb12u1
@@ -52194,6 +52247,7 @@ protobuf-compiler 3.21.12-3
 pulseaudio 16.1+dfsg1-2+b1
 pulseaudio-utils 16.1+dfsg1-2+b1
 python3 3.11.2-1+b1
+python3-av 10.0.0-1+b1
 python3-cairo 1.20.1-5+b1
 python3-certifi 2022.9.24-1
 python3-cffi-backend 1.15.1-5+b1

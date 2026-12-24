@@ -788,6 +788,15 @@ fn a12_interval_change_cannot_schedule_a_paused_goal() {
     let t = f.task();
     assert!(t.goal.as_ref().unwrap().paused);
     assert_eq!(
+        t.reason,
+        "Paused. Work already running continues until you resume."
+    );
+    assert!(
+        !t.reason.to_ascii_lowercase().contains("obligation")
+            && !t.reason.to_ascii_lowercase().contains("supervised"),
+        "paused goal reason must use plain user-facing wording"
+    );
+    assert_eq!(
         t.goal.as_ref().unwrap().next_check_in_ms,
         None,
         "owner interval edits must not schedule checks on a paused goal"

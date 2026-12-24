@@ -35,16 +35,46 @@ impl KernelRuntimeState {
         ),
         DaemonError,
     > {
-        let (session, invite) = self.owned.session_store.write().create_session_invite(
-            session_id,
-            invite_id,
-            created_by_user_id,
-            expires_at_ms,
-            max_uses,
-            collaboration_level,
-        )?;
-        let session = self.owned.session_snapshot(session.id())?;
-        Ok((session, invite))
+        self.change_room(session_id, "invite_created", |sessions| {
+            sessions.create_session_invite(
+                session_id,
+                invite_id,
+                created_by_user_id,
+                expires_at_ms,
+                max_uses,
+                collaboration_level,
+            )
+        })
+    }
+
+    /// Changes a Room and stores it before anyone sees the change, or changes nothing: a restart
+    /// must neither forget what a person was told is done nor bring back what they took away.
+    fn change_room<T>(
+        &self,
+        session_id: &str,
+        reason: &'static str,
+        change: impl FnOnce(
+            &mut crate::session::SessionService,
+        ) -> Result<(crate::session::RuntimeSession, T), DaemonError>,
+    ) -> Result<(crate::session::RuntimeSession, T), DaemonError> {
+        let changed = {
+            let mut sessions = self.owned.session_store.write();
+            let before = sessions.get_session(session_id)?;
+            let (session, changed) = change(&mut sessions)?;
+            if let Err(error) = self.owned.durable_state_store.append_event(
+                "session.updated",
+                Some(session_id.to_owned()),
+                serde_json::json!({
+                    "session": session.durable_runtime_snapshot(),
+                    "reason": reason,
+                }),
+            ) {
+                sessions.restore_session(before);
+                return Err(error);
+            }
+            changed
+        };
+        Ok((self.owned.session_snapshot(session_id)?, changed))
     }
 
     pub(crate) fn join_session_invite(
@@ -60,13 +90,9 @@ impl KernelRuntimeState {
         ),
         DaemonError,
     > {
-        let (session, member) = self
-            .owned
-            .session_store
-            .write()
-            .join_session_invite(session_id, invite_id, user_id, now_ms)?;
-        let session = self.owned.session_snapshot(session.id())?;
-        Ok((session, member))
+        self.change_room(session_id, "invite_joined", |sessions| {
+            sessions.join_session_invite(session_id, invite_id, user_id, now_ms)
+        })
     }
 
     pub(crate) fn revoke_session_invite(
@@ -80,13 +106,9 @@ impl KernelRuntimeState {
         ),
         DaemonError,
     > {
-        let (session, invite) = self
-            .owned
-            .session_store
-            .write()
-            .revoke_session_invite(session_id, invite_ref)?;
-        let session = self.owned.session_snapshot(session.id())?;
-        Ok((session, invite))
+        self.change_room(session_id, "invite_revoked", |sessions| {
+            sessions.revoke_session_invite(session_id, invite_ref)
+        })
     }
 
     pub(crate) fn create_workspace_link(
@@ -101,13 +123,9 @@ impl KernelRuntimeState {
         ),
         DaemonError,
     > {
-        let (session, link) = self.owned.session_store.write().create_workspace_link(
-            session_id,
-            name,
-            created_by_user_id,
-        )?;
-        let session = self.owned.session_snapshot(session.id())?;
-        Ok((session, link))
+        self.change_room(session_id, "workspace_link_created", |sessions| {
+            sessions.create_workspace_link(session_id, name, created_by_user_id)
+        })
     }
 
     pub(crate) fn list_workspace_links(
@@ -132,12 +150,11 @@ impl KernelRuntimeState {
             .session_store
             .get_session(session_id)?
             .workspace_live_sync_mode();
-        let session = self
-            .owned
-            .session_store
-            .write()
-            .set_workspace_live_sync_mode(session_id, mode)?;
-        let session = self.owned.session_snapshot(session.id())?;
+        let (session, ()) =
+            self.change_room(session_id, "workspace_live_sync_mode_changed", |sessions| {
+                let session = sessions.set_workspace_live_sync_mode(session_id, mode)?;
+                Ok((session, ()))
+            })?;
         self.record_workspace_live_sync_mode_changed_event(
             &session,
             previous_mode,
@@ -258,18 +275,21 @@ impl KernelRuntimeState {
         ),
         DaemonError,
     > {
-        let result = self.owned.session_store.write().attach_workspace_link(
-            session_id,
-            link_ref,
-            user_id,
-            machine_id,
-            kernel_id,
-            repo_root,
-            branch,
-            repo_fingerprint,
-        )?;
-        let session = self.owned.session_snapshot(result.0.id())?;
-        Ok((session, result.1, result.2))
+        let (session, (link, attachment)) =
+            self.change_room(session_id, "workspace_link_attached", |sessions| {
+                let (session, link, attachment) = sessions.attach_workspace_link(
+                    session_id,
+                    link_ref,
+                    user_id,
+                    machine_id,
+                    kernel_id,
+                    repo_root,
+                    branch,
+                    repo_fingerprint,
+                )?;
+                Ok((session, (link, attachment)))
+            })?;
+        Ok((session, link, attachment))
     }
 
     pub(crate) fn record_workspace_live_sync_enrollment_notice(
@@ -319,13 +339,13 @@ impl KernelRuntimeState {
         ),
         DaemonError,
     > {
-        let result = self
-            .owned
-            .session_store
-            .write()
-            .detach_workspace_link(session_id, link_ref, user_id, repo_root)?;
-        let session = self.owned.session_snapshot(result.0.id())?;
-        Ok((session, result.1, result.2))
+        let (session, (link, detached)) =
+            self.change_room(session_id, "workspace_link_detached", |sessions| {
+                let (session, link, detached) =
+                    sessions.detach_workspace_link(session_id, link_ref, user_id, repo_root)?;
+                Ok((session, (link, detached)))
+            })?;
+        Ok((session, link, detached))
     }
 
     pub(crate) fn workspace_live_sync_target_results(

@@ -3,7 +3,7 @@
 //! (MP-08/MP-10/MP-11: publish the exact descriptor-pinned bytes that were
 //! hashed) and the person asset store (`crate::person_assets`) keep their files here.
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
@@ -137,6 +137,7 @@ fn copy_and_hash(
             "artifact source must be a regular file within the size limit",
         ));
     }
+    let start_pos = input.stream_position()?;
     let (digest, copied) = copy_bounded_and_hash(input, output, before.len())?;
     let after = input.metadata()?;
     if copied != before.len()
@@ -151,6 +152,14 @@ fn copy_and_hash(
         if (before.ctime(), before.ctime_nsec()) != (after.ctime(), after.ctime_nsec()) {
             return Err(invalid("artifact source changed during capture"));
         }
+    }
+    // On Linux before 6.13, coarse filesystem ticks mean a same-size rewrite within a few
+    // milliseconds can leave size, mtime, and ctime unchanged while mixing old and new bytes.
+    // Re-hashing the opened inode catches any in-place overwrite that overlapped the copy.
+    input.seek(SeekFrom::Start(start_pos))?;
+    let (verified_digest, verified_size) = copy_bounded_and_hash(input, &mut io::sink(), copied)?;
+    if verified_size != copied || verified_digest != digest {
+        return Err(invalid("artifact source changed during capture"));
     }
     Ok((digest, copied))
 }
@@ -285,6 +294,43 @@ mod tests {
         let after = opened.metadata().unwrap();
         assert_eq!(before.len(), after.len());
         assert_eq!(before.modified().unwrap(), after.modified().unwrap());
+    }
+
+    // Row 1531 (#422): on Linux < 6.13, a same-size rewrite in the same coarse filesystem tick
+    // keeps size, mtime, and ctime identical while producing a mixed copy unless re-hashed.
+    #[test]
+    fn same_tick_same_size_source_rewrite_is_rejected() {
+        struct RewriteOnce {
+            source: PathBuf,
+            rewritten: bool,
+        }
+        impl Write for RewriteOnce {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                if !self.rewritten {
+                    self.rewritten = true;
+                    let mut file = OpenOptions::new().write(true).open(&self.source)?;
+                    file.write_all(&vec![2; 128 * 1024])?;
+                }
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let root = TestRoot::new();
+        let source = root.0.join("source");
+        fs::write(&source, vec![1; 128 * 1024]).unwrap();
+        let mut opened = open_regular(&source).unwrap();
+        let mut output = RewriteOnce {
+            source,
+            rewritten: false,
+        };
+        let err = copy_and_hash(&mut opened, &mut output, u64::MAX)
+            .expect_err("same-tick same-size rewrite during capture must be rejected");
+        assert!(
+            err.to_string().contains("changed during capture"),
+            "unexpected error: {err}"
+        );
     }
 
     #[test]

@@ -4,6 +4,7 @@
 // controls, and a passkey prompt that no request card answers. The kernel owns each one, so
 // every client of the Room (and the TUI) sees the same stripe. Requests themselves are cards
 // in the transcript (interaction-cards).
+import { CardButton } from "../design-system/CardButton.js"
 import { memo, useState } from "react"
 import { reportUiError } from "./ui-error.js"
 import type { RoomInteraction, RoomSudoWindow } from "@chariox/terminal-domain"
@@ -62,8 +63,8 @@ const SudoStripe = memo(function SudoStripe({ window, actions }: { readonly wind
       <span className="work-kind">Sudo</span>
       <span className="work-copy" data-tooltip={text} data-tooltip-overflow="span"><span>{text}</span></span>
       <span className="work-actions">
-        <ActionControl action="room.sudo"><button type="button" className="work-icon-action work-choice" data-sudo-extend disabled={busy !== null} onClick={() => { void control("extend") }}>{busy === "extend" ? "Extending…" : "Extend"}</button></ActionControl>
-        <ActionControl action="room.sudo"><button type="button" className="work-icon-action work-choice work-delete" data-sudo-revoke disabled={busy !== null} onClick={() => { void control("revoke") }}>{busy === "revoke" ? "Revoking…" : "Revoke"}</button></ActionControl>
+        <ActionControl action="room.sudo"><CardButton data-sudo-extend disabled={busy !== null} onClick={() => { void control("extend") }}>{busy === "extend" ? "Extending…" : "Extend"}</CardButton></ActionControl>
+        <ActionControl action="room.sudo"><CardButton className="work-delete" data-sudo-revoke disabled={busy !== null} onClick={() => { void control("revoke") }}>{busy === "revoke" ? "Revoking…" : "Revoke"}</CardButton></ActionControl>
       </span>
     </article>
   )

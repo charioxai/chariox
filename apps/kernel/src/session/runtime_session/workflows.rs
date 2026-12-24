@@ -401,6 +401,34 @@ impl RuntimeSession {
             .count()
     }
 
+    pub fn active_workflow_runtime_instance_count(
+        &self,
+        workflow_id: &str,
+        endpoint_id: &str,
+    ) -> usize {
+        self.workflow_runtime_instances
+            .iter()
+            .filter(|instance| {
+                instance.workflow_id() == workflow_id
+                    && instance.endpoint_id() == endpoint_id
+                    && instance.status() != WorkflowEndpointRuntimeInstanceStatus::Stale
+            })
+            .count()
+    }
+
+    pub fn has_active_primary_workflow_runtime_instance(
+        &self,
+        workflow_id: &str,
+        endpoint_id: &str,
+    ) -> bool {
+        self.workflow_runtime_instances.iter().any(|instance| {
+            instance.workflow_id() == workflow_id
+                && instance.endpoint_id() == endpoint_id
+                && instance.primary()
+                && instance.status() != WorkflowEndpointRuntimeInstanceStatus::Stale
+        })
+    }
+
     pub fn next_workflow_runtime_instance_ordinal(
         &self,
         workflow_id: &str,
@@ -465,6 +493,25 @@ impl RuntimeSession {
             .filter(|instance| instance.workflow_id() == workflow_id)
         {
             instance.retarget_workflow_revision(workflow_revision);
+        }
+    }
+
+    pub(crate) fn retarget_matching_workflow_runtime_instances_revision(
+        &mut self,
+        workflow_id: &str,
+        from_revision: u64,
+        to_revision: u64,
+    ) {
+        for instance in self
+            .workflow_runtime_instances
+            .iter_mut()
+            .filter(|instance| {
+                instance.workflow_id() == workflow_id
+                    && instance.workflow_revision() == from_revision
+                    && instance.status() != WorkflowEndpointRuntimeInstanceStatus::Stale
+            })
+        {
+            instance.retarget_workflow_revision(to_revision);
         }
     }
 
@@ -773,11 +820,29 @@ impl RuntimeSession {
             })
             .map(|workflow_run| workflow_run.id().to_string())
             .collect::<BTreeSet<_>>();
+        let runnable_workflow_run_ids = self
+            .workflow_runs
+            .iter()
+            .filter(|workflow_run| {
+                matches!(
+                    workflow_run.status(),
+                    WorkflowRunStatus::Created
+                        | WorkflowRunStatus::Running
+                        | WorkflowRunStatus::Waiting
+                )
+            })
+            .map(|workflow_run| workflow_run.id().to_string())
+            .collect::<BTreeSet<_>>();
         reconciliation.removed_terminal_workflow_prompt_count =
             self.prompt_runtime.remove_active_prompts_by_workflow_runs(
                 &terminal_workflow_run_ids,
                 self.focused_agent_id.as_deref(),
-            );
+            ) + self
+                .prompt_runtime
+                .remove_non_runnable_queued_workflow_prompts(
+                    &runnable_workflow_run_ids,
+                    self.focused_agent_id.as_deref(),
+                );
         reconciliation.recoverable_prompt_count = self
             .prompt_runtime
             .prompt_states()

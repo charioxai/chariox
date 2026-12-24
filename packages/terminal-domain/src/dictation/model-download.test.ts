@@ -14,8 +14,8 @@ test("the first use asks, downloads only after agreeing and follows the progress
   let status: DictationStatus["model"] = { state: "notDownloaded" }
   const calls: string[] = []
   const dictation: Pick<KernelDictation, "status" | "downloadModel" | "transcribe" | "close"> = {
-    async status() { calls.push("status"); return { configured: true, keyState: "notRequired", service: "local", vaultKey: null, modelId: "m", languages: ["en"], autoDetect: false, languagesChosen: false, modelSizeBytes: 100, model: status } },
-    async downloadModel() { calls.push("download"); status = { state: "downloading", receivedBytes: 0, totalBytes: 100 }; return { configured: true, keyState: "notRequired", service: "local", vaultKey: null, modelId: "m", languages: ["en"], autoDetect: false, languagesChosen: false, modelSizeBytes: 100, model: status } },
+    async status() { calls.push("status"); return { configured: true, keyState: "notRequired", service: "local", vaultKey: null, modelId: "m", languages: ["en"], autoDetect: false, languagesChosen: false, modelSizeBytes: 100, better: null, model: status } },
+    async downloadModel() { calls.push("download"); status = { state: "downloading", receivedBytes: 0, totalBytes: 100 }; return { configured: true, keyState: "notRequired", service: "local", vaultKey: null, modelId: "m", languages: ["en"], autoDetect: false, languagesChosen: false, modelSizeBytes: 100, better: null, model: status } },
     async transcribe() { return "" },
     async close() {},
   }
@@ -38,7 +38,7 @@ test("the first use asks, downloads only after agreeing and follows the progress
 
 test("a failed download is shown with its reason, and stopping ends the polling", async () => {
   const dictation: Pick<KernelDictation, "status" | "downloadModel" | "transcribe" | "close"> = {
-    async status() { return { configured: true, keyState: "notRequired", service: "local", vaultKey: null, modelId: "m", languages: ["en"], autoDetect: false, languagesChosen: false, modelSizeBytes: 100, model: { state: "failed", reason: "offline" } } },
+    async status() { return { configured: true, keyState: "notRequired", service: "local", vaultKey: null, modelId: "m", languages: ["en"], autoDetect: false, languagesChosen: false, modelSizeBytes: 100, better: null, model: { state: "failed", reason: "offline" } } },
     async downloadModel() { throw new Error("unused") },
     async transcribe() { return "" },
     async close() {},

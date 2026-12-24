@@ -144,9 +144,12 @@ pub(super) async fn complete_worker_turn(worker: &CommandRouter, leased_agent_id
     }
 }
 
+/// The Room's local default agent, switched to the dev stub so waking it in a
+/// placement test never launches a real provider installed on the host.
 async fn local_agent(fixture: &LiveWorker, room: &str, leased: &str) -> String {
     let app = fixture.home.app.lock().await;
-    app.agents()
+    let agent = app
+        .agents()
         .list_agents()
         .into_iter()
         .find(|agent| {
@@ -154,7 +157,11 @@ async fn local_agent(fixture: &LiveWorker, room: &str, leased: &str) -> String {
         })
         .expect("the room's local default agent")
         .id()
-        .to_string()
+        .to_string();
+    app.agents()
+        .update_agent_profile(&agent, Some("dev-stub".into()), None, None)
+        .unwrap();
+    agent
 }
 
 async fn binding(fixture: &LiveWorker, agent: &str) -> crate::agent::RemoteAgentBinding {
@@ -221,7 +228,7 @@ async fn leased_delegate_completion_wakes_the_home_delegator(worker_completes: b
     let _tools = with_room_tools();
     let mut fixture = LiveWorker::start().await;
     let room = fixture.rooms[0].clone();
-    let (child, attachment) = spawn_leased(&mut fixture, &room, "terminal-echo-a").await;
+    let (child, attachment) = spawn_leased(&mut fixture, &room, "native-tui-idle").await;
     let parent = local_agent(&fixture, &room, &child).await;
     let store = store(&fixture).await;
     delegator_waiting_on(&store, &room, &parent, &child);
@@ -419,10 +426,31 @@ fn mp10_a10_leased_requested_reply_carries_worker_answer() {
 }
 
 async fn leased_requested_reply_carries_worker_answer() {
+    let excerpt = leased_requested_reply("MP-10 A10 requested reply answer").await;
+    assert!(
+        excerpt.ends_with("MP-10 A10 requested reply answer"),
+        "{excerpt}"
+    );
+}
+
+/// Row 2044: a final answer that answers a request begins with its beginning, too.
+#[test]
+fn row2044_a_long_final_answer_to_a_request_says_what_is_missing() {
+    run_test(|| async {
+        let answer = format!("The number is 4711. {}", "word ".repeat(2_000));
+        let excerpt = leased_requested_reply(&answer).await;
+        let (shown, line) = excerpt.rsplit_once("\n\n[").unwrap();
+        assert!(shown.contains("The number is 4711. word"), "{shown}");
+        assert!(line.contains(" more characters. Read the whole answer with"));
+    });
+}
+
+/// The excerpt the asker gets when a leased agent ends the requested turn with `answer`.
+async fn leased_requested_reply(answer: &str) -> String {
     let _tools = with_room_tools();
     let mut fixture = LiveWorker::start().await;
     let room = fixture.rooms[0].clone();
-    let (child, _) = spawn_leased(&mut fixture, &room, "terminal-echo-a").await;
+    let (child, _) = spawn_leased(&mut fixture, &room, SILENT_MODEL).await;
     let parent = local_agent(&fixture, &room, &child).await;
     let store = store(&fixture).await;
     let task = delegator_waiting_on(&store, &room, &parent, "unused-source");
@@ -457,7 +485,7 @@ async fn leased_requested_reply_carries_worker_answer() {
     fixture
         .home
         .runtime_state
-        .record_leased_answer_for_test(&room, &child, "MP-10 A10 requested reply answer")
+        .record_leased_answer_for_test(&room, &child, answer)
         .unwrap();
     let remote = binding(&fixture, &child).await;
     complete_worker_turn(&fixture.worker, &remote.leased_agent_id).await;
@@ -482,13 +510,10 @@ async fn leased_requested_reply_carries_worker_answer() {
     fixture.stop().await;
     assert_eq!(replies.len(), 1);
     assert_eq!(replies[0].kind, "source_completed");
-    let excerpt = replies[0].payload["public_answer"]["excerpt"]
+    replies[0].payload["public_answer"]["excerpt"]
         .as_str()
-        .unwrap_or_default();
-    assert!(
-        excerpt.ends_with("MP-10 A10 requested reply answer"),
-        "{excerpt}"
-    );
+        .unwrap_or_default()
+        .to_owned()
 }
 
 #[test]
@@ -714,10 +739,19 @@ async fn inline_parent_brief_steered_into_a_busy_leased_turn_counts_as_read() {
     );
 }
 
+/// A stand-in that prints nothing. A terminal program's turn ends 50 ms after its last output, so a
+/// turn that has to stay open needs one that stays silent.
+const SILENT_MODEL: &str = "native-tui-idle";
+
 /// Starts a leased turn that stays running; returns its room, agent and home prompt.
 async fn start_busy_leased_turn(fixture: &mut LiveWorker) -> (String, String, String) {
     let room = fixture.rooms[0].clone();
-    let (leased, attachment) = spawn_leased(fixture, &room, "terminal-echo-a").await;
+    // Row 1593: use the silent idle stub instead of `terminal-echo-a`. An echoing
+    // non-structured stub triggers the worker's 50 ms quiet-output auto-completion
+    // (`settle_quiet_leased_prompt_if_needed`), which can clear
+    // `active_worker_provider_run_id` before this helper polls it while leaving the
+    // stub shell process `Running`.
+    let (leased, attachment) = spawn_leased(fixture, &room, SILENT_MODEL).await;
     run_turn(fixture, &room, &attachment, &leased, "MP-10 A10 busy turn").await;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
     while binding(fixture, &leased)
@@ -741,6 +775,45 @@ async fn start_busy_leased_turn(fixture: &mut LiveWorker) -> (String, String, St
             .to_string()
     };
     (room, leased, running)
+}
+
+#[test]
+fn row_1593_busy_leased_turn_stays_active_past_quiet_output_window() {
+    run_test(busy_leased_turn_stays_active_past_quiet_output_window);
+}
+
+async fn busy_leased_turn_stays_active_past_quiet_output_window() {
+    let _tools = with_room_tools();
+    let mut fixture = LiveWorker::start().await;
+    let (room, leased, running) = start_busy_leased_turn(&mut fixture).await;
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    let worker_run_id = binding(&fixture, &leased)
+        .await
+        .active_worker_provider_run_id;
+    let active_prompt = {
+        let app = fixture.home.app.lock().await;
+        let session = app.sessions().get_session(&room).unwrap();
+        app.prompt_state_owner()
+            .active_prompt_for_agent(&session, &leased)
+            .map(|prompt| prompt.id().to_string())
+    };
+    fixture
+        .worker
+        .app
+        .lock()
+        .await
+        .teardown_provider_processes(Some("managed-dev-stub"), true)
+        .unwrap();
+    fixture.stop().await;
+    assert!(
+        worker_run_id.is_some(),
+        "busy leased turn must keep its active worker run id past the quiet-output window"
+    );
+    assert_eq!(
+        active_prompt.as_deref(),
+        Some(running.as_str()),
+        "busy leased turn must stay active until steered or completed"
+    );
 }
 
 fn urgent_message(
@@ -1195,6 +1268,115 @@ async fn wake_reaches_a_leased_agent_after_its_worker_restarts() {
             &current.leased_agent_id,
             &receipt.worker_provider_run_id
         ))
+    );
+}
+
+#[test]
+fn an_urgent_message_the_worker_lost_inside_its_delivery_ends_with_the_restart() {
+    run_test(|| urgent_message_the_worker_lost_inside_its_delivery_ends(false));
+}
+
+/// The agent already has another lease when the home asks: nobody can answer for the old one.
+/// Base: the message stayed uncertain for ever and held every later one.
+#[test]
+fn an_urgent_message_whose_lease_is_gone_ends_too() {
+    run_test(|| urgent_message_the_worker_lost_inside_its_delivery_ends(true));
+}
+
+/// The worker restarts while it hands an agent's urgent message to the running turn: nobody
+/// knows whether the turn had it. It ends as undelivered, is not sent again, and the next
+/// message goes on. Base: the home asked the worker for ever and held every later message.
+async fn urgent_message_the_worker_lost_inside_its_delivery_ends(lease_replaced: bool) {
+    let _tools = with_room_tools();
+    let mut fixture = LiveWorker::start().await;
+    let worker = start_agent_worker(&fixture, agent_worker_state(&fixture)).await;
+    let room = fixture.rooms[0].clone();
+    let attachment = owner_attachment(&fixture, &room).await;
+    let leased = spawn_on_agent_worker(&mut fixture, &room).await;
+    run_turn(&fixture, &room, &attachment, &leased, "MP-10 A10 busy turn").await;
+    let running = {
+        let app = fixture.home.app.lock().await;
+        let session = app.sessions().get_session(&room).unwrap();
+        app.prompt_state_owner()
+            .active_prompt_for_agent(&session, &leased)
+            .expect("the busy leased turn")
+            .id()
+            .to_string()
+    };
+    worker.run_for(&fixture, &leased, &running).await;
+    let store = store(&fixture).await;
+    let lost = urgent_message(&store, &room, &leased, "a10-urgent-interrupted");
+    let steer = format!("agent-event-{leased}-{}", lost.sequence);
+    let remote = binding(&fixture, &leased).await;
+    // The worker stored that it began and got no further before it stopped.
+    assert!(
+        crate::app::RemoteLeaseRuntime::new(&mut *worker.router.app.lock().await)
+            .reserve_leased_prompt_steer(
+                &remote.leased_agent_id,
+                &steer,
+                &running,
+                remote.active_worker_provider_run_id.as_deref().unwrap(),
+            )
+            .unwrap()
+    );
+    worker
+        .router
+        .app
+        .lock()
+        .await
+        .relay_client_state()
+        .write()
+        .await
+        .test_lose_next_leased_steer_response();
+    let _ = fixture
+        .home
+        .runtime_state
+        .deliver_agent_inbox_for_test(&room, &leased)
+        .await;
+    let held = store
+        .agent_event_for_prompt(&room, &leased, &steer)
+        .unwrap()
+        .map(|event| event.state);
+    let worker = if lease_replaced {
+        let mut replacement = remote.clone();
+        replacement.leased_agent_id = "leased-agent-after-a-new-lease".into();
+        replacement.active_worker_provider_run_id = None;
+        fixture
+            .home
+            .app
+            .lock()
+            .await
+            .agents()
+            .bind_remote_execution(&leased, replacement)
+            .unwrap();
+        worker
+    } else {
+        worker.restart(&fixture).await
+    };
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(45);
+    let ended = loop {
+        let event = store
+            .agent_inbox(&room, &leased, 0)
+            .unwrap()
+            .into_iter()
+            .find(|event| event.sequence == lost.sequence);
+        if event
+            .as_ref()
+            .is_none_or(|event| !matches!(event.state.as_str(), "uncertain" | "submitting"))
+            || tokio::time::Instant::now() > deadline
+        {
+            break event.map(|event| event.state);
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    worker.stop().await;
+    fixture.stop().await;
+    assert_eq!(held.as_deref(), Some("uncertain"));
+    assert_ne!(ended.as_deref(), Some("uncertain"), "held for ever");
+    assert_ne!(ended.as_deref(), Some("pending"), "it is not sent again");
+    assert!(
+        !ended.as_deref().is_some_and(is_delivered),
+        "nobody can say that it arrived: {ended:?}"
     );
 }
 

@@ -1,5 +1,5 @@
 {
-  "local": 1051,
+  "local": 1100,
   "requests": [
     { "SetMachineName": { "name": "Studio Mac" } },
     { "SetMachineName": { "name": null } }
@@ -8,7 +8,7 @@
     {
       "MachineNameSet": {
         "status": {
-          "local_daemon_protocol_version": 1099,
+          "local_daemon_protocol_version": 1100,
           "capabilities": [],
           "configured": true,
           "connected": true,

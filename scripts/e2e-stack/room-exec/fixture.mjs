@@ -73,6 +73,7 @@ export class Fixture {
     this.ownsHome = true
     await mkdir(this.evidence, { recursive: true })
     this.ports.relay = await port()
+    this.testIssuer.useRelay(`ws://127.0.0.1:${this.ports.relay}`)
     await this.launch('relay', this.relayBinary, {
       PATH: process.env.PATH, HOME: this.home, CHARIOX_HOME: path.join(this.home, 'relay'),
       CHARIOX_RELAY_HOST: '127.0.0.1', CHARIOX_RELAY_PORT: String(this.ports.relay),

@@ -1923,7 +1923,7 @@ fn manifest_cannot_declare_its_own_tier() {
         let mut value = serde_json::json!({
             "schema": "chariox.app.v2", "appId": "com.example.forged", "version": "1.0.0",
             "publisher": {"id": "com.chariox", "keyId": "builtin-1", "name": "Chariox"},
-            "appContractVersion": 2, "resourcePolicy": "chariox.app.resources.v1",
+            "appContractVersion": 3, "resourcePolicy": "chariox.app.resources.v1",
             "requiredFeatures": ["wasm-component"], "runtime": {"engine": "wasm", "component": "runtime/app.wasm"},
             "build": {"language": "fixture", "toolchain": "fixture", "sdkVersion": "1.0.0"},
             "ui": {"entry": "ui/index.html"}, "capabilities": {}

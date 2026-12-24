@@ -206,12 +206,18 @@ const STORE_CSS = `
   display: grid;
   place-items: center;
   background: var(--surface-selected);
+  color: var(--ink);
   flex: none;
 }
 .store-card-icon img {
   width: 100%;
   height: 100%;
   object-fit: cover;
+  display: block;
+}
+.store-card-icon .app-icon-monochrome {
+  width: 68%;
+  height: 68%;
   display: block;
 }
 .store-card-monogram {
@@ -302,11 +308,19 @@ const STORE_CSS = `
   height: calc(var(--px) * 64);
   border-radius: calc(var(--density-radius) + var(--density-pad-block));
   overflow: hidden;
+  display: grid;
+  place-items: center;
+  color: var(--ink);
   flex: none;
 }
 .store-detail-icon img {
   width: 100%;
   height: 100%;
+  display: block;
+}
+.store-detail-icon .app-icon-monochrome {
+  width: 70%;
+  height: 70%;
   display: block;
 }
 .store-detail-heading {
@@ -364,6 +378,36 @@ const STORE_CSS = `
   gap: var(--density-gap);
   justify-items: center;
 }
+/* The button, the ring and Open take turns in one place of one size: as wide as its widest label, as high as the ring. */
+.store-action {
+  display: grid;
+  align-items: center;
+  justify-items: end;
+  min-width: 0;
+  min-height: calc(var(--px) * 36);
+}
+.store-action > *,
+.store-action::before {
+  grid-area: 1 / 1;
+}
+.store-action::before {
+  content: attr(data-widest);
+  height: 0;
+  max-width: 100%;
+  overflow: hidden;
+  visibility: hidden;
+  padding-inline: calc(var(--px) * 14);
+  font-weight: 500;
+  white-space: nowrap;
+}
+.store-window[data-compact="true"] .store-action {
+  min-height: var(--touch-target);
+}
+/* On a phone the App's action has its own row, whatever it holds. */
+.store-window[data-compact="true"] .store-detail-top > .store-action {
+  flex: 1 0 100%;
+  justify-items: start;
+}
 .store-install-progress {
   display: inline-flex;
   align-items: center;
@@ -395,6 +439,9 @@ const STORE_CSS = `
   stroke: var(--accent);
   stroke-width: calc(var(--px) * 3);
   stroke-linecap: round;
+}
+.store-progress-ring:not([data-indeterminate]) .store-progress-fill {
+  transition: stroke-dashoffset calc(var(--ms) * 400) linear;
 }
 @keyframes store-progress-spin {
   from { transform: rotate(-90deg); }

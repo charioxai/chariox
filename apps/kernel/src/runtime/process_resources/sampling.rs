@@ -26,6 +26,8 @@ pub(super) fn sample_cached_pids_for_test(
 
 #[cfg(target_os = "linux")]
 mod proc_table;
+#[cfg(all(test, target_os = "linux"))]
+pub(super) use proc_table::table_reads;
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 pub struct ProcessSample {
@@ -93,6 +95,18 @@ impl Owned {
             .iter()
             .filter(|owned| same_process(owned.identity.pid, &owned.identity))
             .map(|owned| owned.identity.pid)
+    }
+
+    /// Whether the owned process `pid` still runs. A kernel short of descriptors
+    /// for a moment says nothing of it: it is taken to run.
+    pub fn runs(&self, pid: u32) -> bool {
+        self.processes
+            .iter()
+            .find(|owned| owned.identity.pid == pid)
+            .is_some_and(|owned| match inspect(pid) {
+                Ok((current, _)) => same_birth(&current, &owned.identity),
+                Err(error) => shortage(&error).is_some(),
+            })
     }
 
     /// Drops `pid` so a damaged handover can never target the kernel itself.
@@ -783,15 +797,32 @@ impl ProcessTree {
         commands
     }
 
+    /// The processes of each command the harness itself started, by its top process: a shell
+    /// with all its jobs is one here, also where each job is a command of its own.
+    pub fn whole_commands(&self, samples: &[ProcessSample]) -> BTreeMap<u32, Vec<u32>> {
+        let mut commands = BTreeMap::<u32, Vec<u32>>::new();
+        for sample in samples {
+            let top = self.top_through(sample.pid, true);
+            if !self.harness.contains(&top) {
+                commands.entry(top).or_default().push(sample.pid);
+            }
+        }
+        commands
+    }
+
     /// The command a process belongs to.
     fn top(&self, pid: u32) -> u32 {
+        self.top_through(pid, false)
+    }
+
+    fn top_through(&self, pid: u32, launchers: bool) -> u32 {
         let mut top = pid;
         for _ in 0..self.parents.len() {
             match self.parents.get(&top) {
                 Some(parent)
                     if !self.harness.contains(&top)
                         && !self.harness.contains(parent)
-                        && !self.launchers.contains_key(parent)
+                        && (launchers || !self.launchers.contains_key(parent))
                         && self.owned.contains_key(parent) =>
                 {
                     top = *parent

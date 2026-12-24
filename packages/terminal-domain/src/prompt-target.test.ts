@@ -11,15 +11,19 @@ const kernelB = "kernel-b" as KernelId
 const roomA: RoomRef = { kernelId: kernelA, sessionId: "s1" }
 const roomB: RoomRef = { kernelId: kernelB, sessionId: "s1" }
 const empty: RoomRef = { kernelId: kernelA, sessionId: "empty" }
+const allHidden: RoomRef = { kernelId: kernelA, sessionId: "all-hidden" }
+const oneHidden: RoomRef = { kernelId: kernelA, sessionId: "one-hidden" }
 const offline: RoomRef = { kernelId: kernelB, sessionId: "offline" }
 const loading: RoomRef = { kernelId: kernelA, sessionId: "loading" }
 const deletedRoom: RoomRef = { kernelId: kernelA, sessionId: "deleted-room" }
 const agent = (room: RoomRef, agentId: string): AgentRef => ({ ...room, agentId })
 
-const agentsByRoom = new Map<string, readonly string[] | "loading" | "gone">([
+const agentsByRoom = new Map<string, readonly string[] | "hidden" | "one hidden" | "loading" | "gone">([
   [`${kernelA}/s1`, ["mara", "scout"]],
   [`${kernelB}/s1`, ["rex"]],
   [`${kernelA}/empty`, []],
+  [`${kernelA}/all-hidden`, "hidden"],
+  [`${kernelA}/one-hidden`, "one hidden"],
   [`${kernelA}/loading`, "loading"],
   [`${kernelA}/deleted-room`, "gone"],
 ])
@@ -84,6 +88,16 @@ const vectors: readonly { readonly name: string; readonly context: PromptContext
     target: { kind: "none", reason: "This Room has no agent yet. Add one to start." },
   },
   {
+    name: "a Room whose agents are all hidden says so, not that it has none",
+    context: { ...none, window: { kind: "room", room: allHidden, activeAgentId: null } },
+    target: { kind: "none", reason: "Agents hidden. Unhide one to write to it." },
+  },
+  {
+    name: "a Room whose only agent is hidden says it in the singular",
+    context: { ...none, window: { kind: "room", room: oneHidden, activeAgentId: null } },
+    target: { kind: "none", reason: "Agent hidden. Unhide it to write to it." },
+  },
+  {
     name: "a Room whose kernel is not reachable has no target",
     context: { ...none, window: { kind: "room", room: offline, activeAgentId: "ghost" } },
     target: { kind: "none", reason: "This Room is not loaded. Its machine may be offline." },
@@ -135,6 +149,7 @@ test("an empty Desk opens the New Room flow when the remembered agent is gone", 
 
 test("an empty Desk opens the New Room flow when the remembered Room was deleted or archived", () => {
   assert.deepEqual(resolvePromptTarget({ ...none, remembered: agent(deletedRoom, "scout") }, roomAgents), { kind: "newRoom", kernelId: null })
+  assert.deepEqual(resolvePromptTarget({ ...none, remembered: agent(allHidden, "scout") }, roomAgents), { kind: "newRoom", kernelId: null })
 })
 
 test("an empty Desk with a remembered agent waits for its Room instead of showing New Room", () => {

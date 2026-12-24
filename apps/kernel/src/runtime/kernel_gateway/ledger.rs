@@ -212,7 +212,7 @@ fn has_location_points(response: &Value) -> bool {
             .is_some_and(|points| !points.is_empty())
 }
 
-fn completed_without_details(response: &Value) -> Value {
+pub(crate) fn completed_without_details(response: &Value) -> Value {
     let (response_kind, payload) = response
         .as_object()
         .and_then(|tagged| tagged.iter().next())
@@ -326,11 +326,17 @@ pub(crate) fn is_repeatable(request: &crate::local::LocalDaemonRequest) -> bool 
                 | RoomTerminalOperation::Wait { .. }
         );
     }
+    if let crate::local::LocalDaemonRequest::NativeProviderServer(request) = request {
+        return request.operation.is_repeatable();
+    }
     // Listing the device areas and reading the state of one of them changes nothing.
     if let crate::local::LocalDaemonRequest::Device(request) = request {
         return request.command.is_read();
     }
     if let crate::local::LocalDaemonRequest::Messages(request) = request {
+        return request.command.is_read();
+    }
+    if let crate::local::LocalDaemonRequest::PersonContacts(request) = request {
         return request.command.is_read();
     }
     if let crate::local::LocalDaemonRequest::RunCommand(request) = request {
@@ -376,6 +382,16 @@ pub(crate) fn is_repeatable(request: &crate::local::LocalDaemonRequest) -> bool 
     .any(|prefix| variant.starts_with(prefix))
 }
 
+/// Reads of the phone's calls. Their answers hold what was said on a call, so no receipt or reply cache keeps
+/// one: each is answered anew, and refused once the phone is locked (row 1936). They stay audited.
+pub(crate) fn reads_calls(request: &crate::local::LocalDaemonRequest) -> bool {
+    use crate::local::{CallCommand, LocalDaemonRequest};
+    matches!(request, LocalDaemonRequest::Call(call) if matches!(
+        call.command,
+        CallCommand::Status | CallCommand::History { .. } | CallCommand::Read { .. }
+    ))
+}
+
 /// Whether the target records a gateway request in its durable audit: every request
 /// that changes state, and content reads of the machine's files. Status, list and
 /// state polls are not recorded.
@@ -415,6 +431,7 @@ pub(crate) fn deadline_for(request: &crate::local::LocalDaemonRequest) -> std::t
                 crate::local::RunCommandOperation::ExecRead { wait_ms, .. } => wait_ms,
                 _ => 0,
             },
+            LocalDaemonRequest::NativeProviderServer(request) => request.operation.wait_ms(),
             _ => 0,
         },
     };
@@ -489,6 +506,40 @@ mod tests {
             session_ref: "s".into(),
             workspace_id: None,
         })
+    }
+
+    #[test]
+    fn reading_the_persons_contacts_leaves_no_receipt_and_every_change_does() {
+        let contacts = |command: serde_json::Value| -> LocalDaemonRequest {
+            serde_json::from_value(json!({"PersonContacts": {"command": command}})).unwrap()
+        };
+        let details = json!({"name": "Anna Example", "favorite": false, "is_me": false});
+        for read in [
+            json!({"action": "list", "query": "Anna"}),
+            json!({"action": "get", "id": "one"}),
+            json!({"action": "by_number", "number": "+99 100 20001"}),
+            json!({"action": "maybe_one"}),
+            json!({"action": "preview_import", "path": "/home/person/contacts.vcf"}),
+            json!({"action": "export_vcard"}),
+            json!({"action": "book_status"}),
+        ] {
+            let request = contacts(read);
+            assert!(is_repeatable(&request) && !is_audited(&request));
+        }
+        for change in [
+            json!({"action": "create", "contact": details}),
+            json!({"action": "update", "id": "one", "now": details}),
+            json!({"action": "delete", "id": "one"}),
+            json!({"action": "answer_maybe_one", "one": "one", "other": "two", "same": true}),
+            json!({"action": "import_vcard", "path": "/home/person/contacts.vcf"}),
+            json!({"action": "undo_import", "batch_id": "imp-1"}),
+            json!({"action": "take_book_over"}),
+            json!({"action": "put_book_back"}),
+            json!({"action": "answer_book_gone", "deleted": false}),
+        ] {
+            let request = contacts(change);
+            assert!(!is_repeatable(&request) && is_audited(&request));
+        }
     }
 
     #[test]
@@ -1004,6 +1055,44 @@ mod tests {
         })));
     }
 
+    /// Reads of the conversation never enter the ledger or the answer cache, which reach the disk.
+    #[test]
+    fn what_opencodes_window_reads_is_repeated_and_what_it_changes_is_not() {
+        use crate::local::NativeServerOperation as Op;
+        let ask = |operation| {
+            LocalDaemonRequest::NativeProviderServer(crate::local::NativeProviderServerRequest {
+                session_id: "s".into(),
+                agent_id: "a".into(),
+                operation,
+            })
+        };
+        let request = |method: &str| Op::Request {
+            method: method.into(),
+            path: "/api/session/ses_1".into(),
+            body: None,
+        };
+        let read = Op::ReadEvents {
+            stream_id: "e".into(),
+            after: 0,
+            wait_ms: 4_000,
+        };
+        assert_eq!(
+            deadline_for(&ask(read.clone())),
+            super::super::REQUEST_DEADLINE + std::time::Duration::from_secs(4)
+        );
+        let close = Op::CloseEvents {
+            stream_id: "e".into(),
+        };
+        for repeats in [request("GET"), Op::OpenEvents, read, close] {
+            let ask = ask(repeats);
+            assert!(is_repeatable(&ask));
+            assert!(!crate::runtime_transport::command_cache::request_is_cacheable(&ask));
+        }
+        for changes in [request("POST"), request("DELETE")] {
+            assert!(!is_repeatable(&ask(changes)));
+        }
+    }
+
     #[test]
     fn only_reads_skip_the_ledger() {
         assert!(is_repeatable(&LocalDaemonRequest::ListSessions(
@@ -1170,9 +1259,6 @@ mod tests {
             serde_json::json!({"op": "sound", "action": "status"}),
             serde_json::json!({"op": "display", "action": "status"}),
             serde_json::json!({"op": "power", "action": "status"}),
-            serde_json::json!({"op": "contacts", "action": "list"}),
-            serde_json::json!({"op": "contacts", "action": "list", "query": "Ana", "limit": 5}),
-            serde_json::json!({"op": "contacts", "action": "get", "id": "pas-id-1"}),
         ] {
             let read = device(read);
             assert!(is_repeatable(&read), "{read:?}");
@@ -1197,19 +1283,34 @@ mod tests {
             serde_json::json!({"op": "sound", "action": "set_muted", "target": "input", "muted": true}),
             serde_json::json!({"op": "sound", "action": "set_default", "target": "output", "id": 46}),
             serde_json::json!({"op": "display", "action": "set_brightness", "percent": 40}),
-            serde_json::json!({
-                "op": "contacts", "action": "create", "name": "Ana", "phones": [], "emails": []
-            }),
-            serde_json::json!({
-                "op": "contacts", "action": "update", "id": "pas-id-1", "name": "Ana",
-                "phones": [], "emails": []
-            }),
-            serde_json::json!({"op": "contacts", "action": "delete", "id": "pas-id-1"}),
         ] {
             let change = device(change);
             assert!(!is_repeatable(&change), "{change:?}");
             assert!(is_audited(&change), "{change:?}");
         }
+    }
+
+    #[test]
+    fn row_1936_what_was_said_on_a_call_is_never_kept_for_a_replay() {
+        let call = |command: serde_json::Value| -> LocalDaemonRequest {
+            serde_json::from_value(serde_json::json!({"Call": {"command": command}})).unwrap()
+        };
+        for read in [
+            serde_json::json!({"op": "status"}),
+            serde_json::json!({"op": "history", "limit": 5}),
+            serde_json::json!({"op": "read", "call_id": "call-1"}),
+        ] {
+            let read = call(read);
+            assert!(reads_calls(&read), "{read:?}");
+            assert!(is_audited(&read), "{read:?}");
+            assert!(
+                !crate::runtime_transport::command_cache::request_is_cacheable(&read),
+                "{read:?}"
+            );
+        }
+        let change = call(serde_json::json!({"op": "hangup", "call_id": "call-1"}));
+        assert!(!reads_calls(&change));
+        assert!(crate::runtime_transport::command_cache::request_is_cacheable(&change));
     }
 
     // A join or a pairing answers when the network or the device has, which the usual 30 s
@@ -1246,6 +1347,27 @@ mod tests {
             super::super::REQUEST_DEADLINE + crate::local::BLUETOOTH_LINK_WAIT
         );
         assert_eq!(deadline_for(&switch), super::super::REQUEST_DEADLINE);
+    }
+
+    // The person's yes on a camera card must still reach the agent that asked from another machine.
+    #[test]
+    fn a_camera_call_waits_for_the_persons_card_within_the_agents_tool_limit() {
+        let camera = |command: serde_json::Value| -> Duration {
+            let mut command = command;
+            command["op"] = "camera".into();
+            deadline_for(
+                &serde_json::from_value(serde_json::json!({"Device": {"command": command}}))
+                    .unwrap(),
+            )
+        };
+        let card = super::super::REQUEST_DEADLINE + crate::local::CAMERA_CARD_WAIT;
+        let photo = camera(serde_json::json!({"action": "capture_photo"}));
+        assert_eq!(photo, card + crate::local::CAMERA_CAPTURE_WAIT);
+        assert!(photo < Duration::from_secs(300));
+        let delete = camera(serde_json::json!({"action": "delete_media", "path": "a.jpg"}));
+        assert_eq!(delete, card);
+        let list = camera(serde_json::json!({"action": "list"}));
+        assert_eq!(list, super::super::REQUEST_DEADLINE);
     }
 
     #[test]

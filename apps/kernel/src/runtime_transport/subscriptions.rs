@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 use std::future::Future;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
@@ -55,6 +57,7 @@ pub(super) async fn run_subscription_loop(
         .await;
         return;
     }
+    let for_agent = subscription.connection_class.is_agent();
     let (mut passkey_prompts, mut component_updates) =
         local_owner_feeds(subscription.connection_class, &router);
     let mut previous_catalog_revision = None;
@@ -191,6 +194,7 @@ pub(super) async fn run_subscription_loop(
                     })
                     .unwrap_or_default();
                 for event in projection_events {
+                    let event = if for_agent { event.for_agent() } else { event };
                     if !emit_kernel_event(
                         &runtime,
                         &outgoing_tx,
@@ -927,6 +931,10 @@ fn compact_replay_events(events: Vec<LoggedEvent<KernelEvent>>) -> Vec<LoggedEve
         .collect()
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "The connection's parts, the attachment and who is connected"
+)]
 pub(super) async fn emit_replay_gap_snapshot(
     router: &Arc<CommandRouter>,
     runtime: &Arc<KernelTransportRuntime>,
@@ -935,6 +943,7 @@ pub(super) async fn emit_replay_gap_snapshot(
     close_requested: &Arc<AtomicBool>,
     session_id: &str,
     attachment_id: &str,
+    connection_class: crate::local::KernelConnectionClass,
 ) {
     let event_stream_id = subscription_event_stream_id(session_id, attachment_id);
     let snapshot = router.session_snapshot_projection_for_attachment(
@@ -944,21 +953,26 @@ pub(super) async fn emit_replay_gap_snapshot(
     );
     match snapshot {
         Ok(projection) => {
+            let event = KernelEvent::SessionSnapshot {
+                room_workflows: projection.room_workflows,
+                session: Box::new(projection.session.without_room_workflow_details()),
+                provider_run: Box::new(
+                    projection
+                        .provider_run
+                        .map(crate::provider::PublicProviderRun::from),
+                ),
+                agent_activity: Box::new(projection.agent_activity),
+                agent_activity_revision: projection.metadata.last_event_id,
+            };
             let _ = emit_kernel_event(
                 runtime,
                 outgoing_tx,
                 close_tx,
                 close_requested,
-                KernelEvent::SessionSnapshot {
-                    room_workflows: projection.room_workflows,
-                    session: Box::new(projection.session.without_room_workflow_details()),
-                    provider_run: Box::new(
-                        projection
-                            .provider_run
-                            .map(crate::provider::PublicProviderRun::from),
-                    ),
-                    agent_activity: Box::new(projection.agent_activity),
-                    agent_activity_revision: projection.metadata.last_event_id,
+                if connection_class.is_agent() {
+                    event.for_agent()
+                } else {
+                    event
                 },
                 Some(&event_stream_id),
                 Some(session_id),
@@ -993,7 +1007,9 @@ async fn run_room_list_subscription_loop(
     let mut previous_catalog_revision = None;
     let mut room_list_event_projection = RoomListEventProjection::default();
     let mut previous_relay_status: Option<RelayStatus> = None;
+    let mut previous_config_change_sequence: Option<u64> = None;
     let mut previous_remote_machines: Option<RemoteMachineInventory> = None;
+    let mut previous_remote_machines_change_sequence: Option<u64> = None;
     // This client follows the machine list: the relay connector keeps it fresh meanwhile.
     let _remote_machines_watch = router.watch_remote_machines();
     let mut previous_provider_catalog = None;
@@ -1049,6 +1065,8 @@ async fn run_room_list_subscription_loop(
         }
         let room_list_change_sequence = router.room_list_change_sequence();
         let session_projection_change_sequence = router.session_projection_change_sequence();
+        let config_change_sequence = router.config_change_sequence();
+        let remote_machines_change_sequence = router.remote_machines_change_sequence();
         let room_list_refresh_due =
             interval_due(tick, &mut last_room_list_refresh, ROOM_LIST_INTERVAL_TICKS);
         if inventory_dirty || room_list_refresh_due {
@@ -1124,7 +1142,9 @@ async fn run_room_list_subscription_loop(
             next_heartbeat_at =
                 advance_subscription_deadline(next_heartbeat_at, heartbeat_interval);
         }
-        if Instant::now() >= next_relay_status_at {
+        let config_changed = previous_config_change_sequence != Some(config_change_sequence);
+        if config_changed || Instant::now() >= next_relay_status_at {
+            previous_config_change_sequence = Some(config_change_sequence);
             let status = router.transport_relay_status_snapshot().await;
             if previous_relay_status.as_ref() != Some(&status) {
                 previous_relay_status = Some(status.clone());
@@ -1143,14 +1163,21 @@ async fn run_room_list_subscription_loop(
                     break;
                 }
             }
-            next_relay_status_at =
-                advance_subscription_deadline(next_relay_status_at, heartbeat_interval);
+            if Instant::now() >= next_relay_status_at {
+                next_relay_status_at =
+                    advance_subscription_deadline(next_relay_status_at, heartbeat_interval);
+            }
         }
-        if interval_due(
-            tick,
-            &mut last_remote_machine_discovery,
-            RELAY_DISCOVERY_INTERVAL_TICKS,
-        ) {
+        let remote_machines_changed =
+            previous_remote_machines_change_sequence != Some(remote_machines_change_sequence);
+        if remote_machines_changed
+            || interval_due(
+                tick,
+                &mut last_remote_machine_discovery,
+                RELAY_DISCOVERY_INTERVAL_TICKS,
+            )
+        {
+            previous_remote_machines_change_sequence = Some(remote_machines_change_sequence);
             let inventory = router.transport_remote_machines_snapshot();
             if previous_remote_machines.as_ref() != Some(&inventory) {
                 previous_remote_machines = Some(inventory.clone());
@@ -1230,8 +1257,10 @@ async fn run_room_list_subscription_loop(
                             session_projection_change_sequence,
                         ),
                     ) => true,
-                    // Popups are sent at once, without the inventory coalescing.
+                    // Popups and machine-name / inventory updates are pushed at once.
                     _ = router.wait_for_client_catalog_change_after(client_catalog_sequence) => false,
+                    _ = router.wait_for_config_change_after(config_change_sequence) => false,
+                    _ = router.wait_for_remote_machines_change_after(remote_machines_change_sequence) => false,
                     _ = passkey_prompts.changed(&router) => false,
                     _ = component_updates.changed() => false,
                 }
@@ -1276,4 +1305,106 @@ async fn room_list_wait_wakes_for_either_projection_source() {
     )
     .await
     .expect("session activity projection changes should wake room-list inventory");
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn row1625_machine_rename_pushes_relay_status_and_remote_machines_without_heartbeat_wait() {
+    crate::test_support::isolated_env_test!();
+    let machine_name_dir = crate::test_temp_dir::TestTempDir::new("row1625-machine-name");
+    std::env::set_var(
+        crate::config::machine_name::TEST_FILE_ENV,
+        machine_name_dir.path().join("machine-name"),
+    );
+    let mut config = crate::config::DaemonConfig::for_tests();
+    config.machine_name_for_tests = None;
+    let app = Arc::new(tokio::sync::Mutex::new(
+        crate::app::DaemonApp::bootstrap(config).unwrap(),
+    ));
+    let router = Arc::new(CommandRouter::with_interactive_capacity(
+        Arc::clone(&app),
+        4,
+    ));
+    let runtime = Arc::new(KernelTransportRuntime::default());
+    let (priority_tx, _priority_rx) = mpsc::channel(64);
+    let (event_tx, mut outgoing_rx) = mpsc::channel(64);
+    let outgoing_tx = KernelOutgoingSender::new(priority_tx, event_tx);
+    let (close_tx, _close_rx) = mpsc::unbounded_channel();
+    let close_requested = Arc::new(AtomicBool::new(false));
+    let loop_task = tokio::spawn(run_room_list_subscription_loop(
+        // Long heartbeat proves the push comes from change notification, not polling.
+        Duration::from_secs(60),
+        Arc::clone(&router),
+        Arc::clone(&runtime),
+        outgoing_tx,
+        close_tx,
+        close_requested,
+        crate::local::KernelConnectionClass::Terminal,
+    ));
+
+    // Wait for initial RelayStatusChanged before triggering the rename.
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while let Some(frame) = outgoing_rx.recv().await {
+            if let KernelOutgoingFrame::Event { event, .. } = frame {
+                if matches!(*event, KernelEvent::RelayStatusChanged { .. }) {
+                    break;
+                }
+            }
+        }
+    })
+    .await
+    .expect("initial RelayStatusChanged should arrive");
+
+    // Rename the machine directly via runtime_state (same path as SetMachineName).
+    router
+        .runtime_state()
+        .set_machine_name(Some("Studio Desk".to_string()))
+        .await
+        .unwrap();
+
+    let renamed = tokio::time::timeout(Duration::from_secs(2), async {
+        while let Some(frame) = outgoing_rx.recv().await {
+            if let KernelOutgoingFrame::Event { event, .. } = frame {
+                if let KernelEvent::RelayStatusChanged { status } = *event {
+                    if status.machine_alias.as_deref() == Some("Studio Desk") {
+                        return status;
+                    }
+                }
+            }
+        }
+        panic!("subscription closed before RelayStatusChanged arrived");
+    })
+    .await
+    .expect(
+        "machine rename must push RelayStatusChanged immediately without waiting for heartbeat",
+    );
+    assert_eq!(renamed.machine_alias.as_deref(), Some("Studio Desk"));
+    assert!(renamed.machine_name_chosen);
+
+    // Rename a second time in a row; the second name must also push immediately.
+    router
+        .runtime_state()
+        .set_machine_name(Some("Studio Desk 2".to_string()))
+        .await
+        .unwrap();
+    let renamed_twice = tokio::time::timeout(Duration::from_secs(2), async {
+        while let Some(frame) = outgoing_rx.recv().await {
+            if let KernelOutgoingFrame::Event { event, .. } = frame {
+                if let KernelEvent::RelayStatusChanged { status } = *event {
+                    if status.machine_alias.as_deref() == Some("Studio Desk 2") {
+                        return status;
+                    }
+                }
+            }
+        }
+        panic!("subscription closed before second RelayStatusChanged arrived");
+    })
+    .await
+    .expect("second consecutive rename must also push RelayStatusChanged immediately");
+    assert_eq!(
+        renamed_twice.machine_alias.as_deref(),
+        Some("Studio Desk 2")
+    );
+
+    loop_task.abort();
 }

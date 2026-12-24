@@ -8,7 +8,7 @@ import { base64, canonical, digest, encodeView, signingBytes, unbase64, verifyVi
 import { renderAppDocument } from '../document.mjs';
 import { packView } from '../pack.mjs';
 
-const manifest = { schema: 'chariox.app.v2', appContractVersion: 2, publisher: { id: 'com.example', keyId: 'test' }, ui: { entry: 'ui/index.html' } };
+const manifest = { schema: 'chariox.app.v2', appContractVersion: 3, publisher: { id: 'com.example', keyId: 'test' }, ui: { entry: 'ui/index.html' } };
 const source = { schema: 'chariox.app-view-source.v1', rootId: 'root', script: 'globalThis.executed = true;', style: '' };
 const keyPair = await crypto.subtle.generateKey('Ed25519', true, ['sign', 'verify']);
 
@@ -37,7 +37,7 @@ test('only the authenticated publisher, signing subject and exact signed entry a
     ['inventory', p => { const i = JSON.parse(p.bundle.inventory); i.files[0].digest = 'sha256:' + '0'.repeat(64); p.bundle.inventory = canonical(i); }],
     ['missing entry', p => { p.bundle.files = []; }],
     ['extra entry', p => { p.bundle.files.push(p.bundle.files[0]); }],
-    ['duplicate control key', p => { p.bundle.manifest = p.bundle.manifest.replace('"appContractVersion":2', '"appContractVersion":1,"appContractVersion":2'); }],
+    ['duplicate control key', p => { p.bundle.manifest = p.bundle.manifest.replace('"appContractVersion":3', '"appContractVersion":1,"appContractVersion":2'); }],
   ];
   for (const [name, corrupt] of cases) {
     const p = structuredClone(packed); corrupt(p);

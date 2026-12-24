@@ -164,6 +164,9 @@ extern "C" {
     pub(super) fn cx_capture_damage(c: *mut c_void) -> i32;
     pub(super) fn cx_capture_read(c: *mut c_void, out: *mut u8, bounds: *mut i32) -> i32;
     pub(super) fn cx_capture_read_fast(c: *mut c_void, out: *mut u8, bounds: *mut i32) -> i32;
+    pub(super) fn cx_capture_film_attach(c: *mut c_void, fd: i32, pool: *mut u8) -> i32;
+    pub(super) fn cx_capture_film_detach(c: *mut c_void);
+    pub(super) fn cx_capture_read_film(c: *mut c_void, out: *mut u8, last: *const u8) -> i32;
     pub(super) fn cx_codec_row_y(height: i32, count: i32, index: i32) -> i32;
     pub(super) fn cx_codec_open(
         width: i32,
@@ -193,6 +196,8 @@ extern "C" {
     pub(super) fn cx_codec_unprotected(c: *mut c_void, unprotected: i32);
     #[cfg(test)]
     pub(super) fn cx_codec_guard_decodes(c: *mut c_void) -> u64;
+    #[cfg(test)]
+    pub(super) fn cx_codec_recon_luma(c: *mut c_void, x: i32, y: i32) -> i32;
     pub(super) fn cx_codec_rate(c: *mut c_void, bitrate: i32) -> i32;
     pub(super) fn cx_codec_cpu(c: *mut c_void, out: *mut f64);
     pub(super) fn cx_codec_close(c: *mut c_void);

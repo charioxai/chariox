@@ -37,13 +37,32 @@ pub(crate) struct OpenCodeRuntimeBinding {
     pub resume_state: ProviderResumeState,
 }
 
+#[cfg(test)]
 pub(crate) fn initialize_opencode_runtime(
     run: &RuntimeProviderRun,
 ) -> Result<OpenCodeRuntimeBinding, DaemonError> {
+    initialize_opencode_runtime_with_cancel(run, || false)
+}
+
+pub(crate) fn initialize_opencode_runtime_with_cancel(
+    run: &RuntimeProviderRun,
+    mut should_stop: impl FnMut() -> bool,
+) -> Result<OpenCodeRuntimeBinding, DaemonError> {
+    if let (Some(base_url), Some(password)) = (
+        run.structured_endpoint(),
+        run.pty_env()
+            .get(super::opencode::server_access::PASSWORD_ENV),
+    ) {
+        super::opencode::server_access::remember_password(base_url, password);
+    }
     #[cfg(unix)]
     if let Some(handover) = crate::hot_reload::take_opencode(run.id()) {
         let base_url = handover.base_url().to_string();
         let session_id = handover.session_id().to_string();
+        // The server keeps the password it was started with, not the one planned for this launch.
+        for (_, password) in handover.credentials().iter() {
+            super::opencode::server_access::remember_password(&base_url, password);
+        }
         let client = OpenCodeClient::new(run.id(), &base_url)?;
         let event_subscription = client.subscribe_events_with_retry(
             OPENCODE_EVENT_SUBSCRIBE_TIMEOUT,
@@ -76,7 +95,15 @@ pub(crate) fn initialize_opencode_runtime(
             "base_url": base_url.clone(),
         }),
     );
-    client.wait_until_healthy(Duration::from_secs(30))?;
+    client.wait_until_healthy_until(Duration::from_secs(30), &mut should_stop)?;
+    if should_stop() {
+        return Err(DaemonError::ProviderProtocol {
+            provider_run_id: run.id().to_string(),
+            operation: "opencode_startup_stopped",
+            message: "opencode run stopped while starting".to_string(),
+        });
+    }
+    crate::provider::endpoint_holder::refuse_other_program(run, &base_url)?;
     crate::logging::info_with_fields(
         "daemon.provider.opencode",
         "opencode became healthy",
@@ -85,6 +112,13 @@ pub(crate) fn initialize_opencode_runtime(
             "base_url": base_url.clone(),
         }),
     );
+    if crate::provider::opencode_install_pending(run) {
+        client.wait_for_install(
+            || crate::provider::opencode_install_pending(run),
+            || crate::provider::opencode_install_running(run),
+        )?;
+    }
+    refuse_tools_without_their_package(run, &client)?;
     ensure_configured_mcp_servers_connected(run, &client)?;
 
     let selection = resolve_initial_selection(run, &client)?;
@@ -212,6 +246,20 @@ fn ensure_configured_mcp_servers_connected(
     Ok(())
 }
 
+/// The run's own rules, then what the person allowed for this conversation: the last match counts.
+pub(super) fn session_rules(
+    run: &RuntimeProviderRun,
+    allowed: &[serde_json::Value],
+) -> serde_json::Value {
+    let mut rules = opencode_session_permission_rules(run);
+    if !run.read_only_discovery() {
+        if let Some(rules) = rules.as_array_mut() {
+            rules.extend_from_slice(allowed);
+        }
+    }
+    rules
+}
+
 fn opencode_session_permission_rules(run: &RuntimeProviderRun) -> serde_json::Value {
     if run.read_only_discovery() {
         return opencode_read_only_permission_rules();
@@ -290,14 +338,6 @@ fn opencode_workspace_live_sync_permission_rules(
 
 fn opencode_workspace_live_sync_native_writes_allowed(run: &RuntimeProviderRun) -> bool {
     run.tracks_workspace_live_sync() || workspace_write_fence_active(run)
-}
-
-fn opencode_prompt_should_disable_native_writes(_run: &RuntimeProviderRun) -> bool {
-    false
-}
-
-fn opencode_prompt_should_allow_native_bash(run: &RuntimeProviderRun) -> bool {
-    run.requires_workspace_live_sync() || workspace_write_fence_active(run)
 }
 
 fn opencode_permission_rules(
@@ -530,9 +570,10 @@ pub(super) fn submit_opencode_prompt(
     }
     // A resumed native session can still carry an earlier permission policy.
     // Sync it before execution while preserving the session and transcript.
-    if let Err(error) = OpenCodeClient::new(run.id(), state.base_url())?
-        .update_session_permissions(state.session_id(), opencode_session_permission_rules(run))
-    {
+    if let Err(error) = OpenCodeClient::new(run.id(), state.base_url())?.update_session_permissions(
+        state.session_id(),
+        session_rules(run, &state.session_allowed),
+    ) {
         if can_redispatch_idle_managed_opencode_run(run, state, envelope, &error) {
             return Err(DaemonError::IdleProviderProcessExited {
                 provider_run_id: run.id().to_string(),
@@ -540,12 +581,7 @@ pub(super) fn submit_opencode_prompt(
         }
         return Err(error);
     }
-    submit_opencode_prompt_with_policy(
-        run,
-        state,
-        envelope,
-        ProviderUtilityExecutionPolicy::ExistingRun,
-    )
+    send_opencode_prompt(run, state, envelope)
 }
 
 fn can_redispatch_idle_managed_opencode_run(
@@ -561,11 +597,10 @@ fn can_redispatch_idle_managed_opencode_run(
         && super::is_opencode_idle_prewrite_transport_error(error)
 }
 
-fn submit_opencode_prompt_with_policy(
+fn send_opencode_prompt(
     run: &RuntimeProviderRun,
     state: &mut OpenCodeRuntimeState,
     envelope: &crate::prompt_assembly::PromptEnvelope,
-    policy: ProviderUtilityExecutionPolicy,
 ) -> Result<(), DaemonError> {
     let client = match &state.prompt_client {
         Some(client) => client.clone(),
@@ -590,8 +625,6 @@ fn submit_opencode_prompt_with_policy(
         (!super::is_structured_fixture(run.adapter_key(), run.model())).then(|| run.model()),
         run.variant(),
         run.execution_mode(),
-        policy.is_read_only_discovery() || opencode_prompt_should_disable_native_writes(run),
-        !policy.is_read_only_discovery() && opencode_prompt_should_allow_native_bash(run),
         envelope.steering,
     )?;
     if envelope.steering {
@@ -623,7 +656,10 @@ pub(crate) fn run_opencode_utility_prompt(
         })?
         .to_string();
     let client = OpenCodeClient::new(run.id(), &base_url)?;
-    client.wait_until_healthy(Duration::from_secs(30))?;
+    client.wait_until_healthy_until(Duration::from_secs(30), || {
+        stop.is_some_and(crate::provider::UtilityStop::is_stopped)
+    })?;
+    crate::provider::endpoint_holder::refuse_other_program(run, &base_url)?;
     let allow_native_writes = opencode_workspace_live_sync_native_writes_allowed(run);
     let session_permission = if policy.is_metadata_only() {
         Some(serde_json::json!([{ "permission": "*", "pattern": "*", "action": "deny" }]))
@@ -653,7 +689,7 @@ pub(crate) fn run_opencode_utility_prompt(
         Vec::new(),
         crate::prompt_assembly::PromptManifest::default(),
     );
-    if let Err(error) = submit_opencode_prompt_with_policy(run, &mut state, &envelope, policy) {
+    if let Err(error) = send_opencode_prompt(run, &mut state, &envelope) {
         state.stop();
         return Err(error);
     }
@@ -802,6 +838,22 @@ fn resolve_initial_selection(
     Ok(OpenCodeRunSelection { model, variant })
 }
 
+/// With such a tool OpenCode answers no message. A start that ends here tries the install again.
+fn refuse_tools_without_their_package(
+    run: &RuntimeProviderRun,
+    client: &OpenCodeClient,
+) -> Result<(), DaemonError> {
+    if crate::provider::opencode_tools_name_their_missing_package(run)
+        && client.tools_fail_to_load()
+    {
+        return Err(DaemonError::LocalTransport {
+            operation: "start OpenCode",
+            message: "OpenCode could not install the package that your own OpenCode tools need. Check this machine's internet connection, then send the message again.".into(),
+        });
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
@@ -813,10 +865,11 @@ mod tests {
 
     use serde_json::json;
 
+    use crate::provider::opencode_client::wire_fixture;
+
     use super::{
-        next_opencode_message_id, opencode_permission_rules,
-        opencode_prompt_should_allow_native_bash, opencode_prompt_should_disable_native_writes,
-        opencode_read_only_permission_rules, opencode_workspace_live_sync_native_writes_allowed,
+        next_opencode_message_id, opencode_permission_rules, opencode_read_only_permission_rules,
+        opencode_workspace_live_sync_native_writes_allowed,
         opencode_workspace_live_sync_permission_rules, resolve_sync_selection,
         submit_opencode_prompt, OpenCodeConfiguredDefaults, OpenCodeMessage, OpenCodeRuntimeState,
     };
@@ -824,6 +877,66 @@ mod tests {
         AgentEndpointMode, LaunchProviderRequest, OpenCodeEventSubscription, ProviderLaunchResult,
         RuntimeProviderRun,
     };
+
+    /// Offline, a tool that imports only a type works in OpenCode, one that needs the package
+    /// does not: OpenCode answers its tool list with 200 or 500.
+    #[test]
+    fn only_a_tool_opencode_cannot_load_ends_the_start() {
+        let root = crate::test_support::TestTempDir::new("opencode-tool-without-package");
+        let tools = root.path().join("opencode/tools");
+        std::fs::create_dir_all(&tools).unwrap();
+        std::fs::write(
+            tools.join("own.ts"),
+            r#"import type { ToolDefinition } from "@opencode-ai/plugin""#,
+        )
+        .unwrap();
+        let run = RuntimeProviderRun::new(
+            "run",
+            &LaunchProviderRequest::new("s", "opencode", "opencode", "default", "m"),
+            ProviderLaunchResult {
+                endpoint_mode: AgentEndpointMode::Managed,
+                process_label: "opencode".into(),
+                pty_target: None,
+                pty_program: None,
+                pty_args: Vec::new(),
+                pty_env: BTreeMap::from([(
+                    "XDG_CONFIG_HOME".into(),
+                    root.path().display().to_string(),
+                )]),
+                pty_env_remove: Vec::new(),
+                working_directory: None,
+                structured_endpoint: None,
+            },
+        );
+        let refused = |status: &'static str| {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let server = thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut request = [0; 1024];
+                let size = stream.read(&mut request).unwrap();
+                write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n[]"
+                )
+                .unwrap();
+                String::from_utf8_lossy(&request[..size]).into_owned()
+            });
+            let client = super::OpenCodeClient::new("run", &url).unwrap();
+            let result = super::refuse_tools_without_their_package(&run, &client);
+            assert!(server
+                .join()
+                .unwrap()
+                .starts_with("GET /experimental/tool/ids "));
+            result.map_err(|error| error.to_string())
+        };
+        assert_eq!(refused("200 OK"), Ok(()));
+        let sentence = refused("500 Internal Server Error").unwrap_err();
+        assert!(
+            sentence.contains("could not install the package"),
+            "{sentence}"
+        );
+    }
 
     fn message(provider_id: &str, model_id: &str, variant: &str) -> OpenCodeMessage {
         serde_json::from_value(json!({
@@ -1130,7 +1243,6 @@ mod tests {
         );
 
         assert!(opencode_workspace_live_sync_native_writes_allowed(&run));
-        assert!(!opencode_prompt_should_disable_native_writes(&run));
     }
 
     #[test]
@@ -1142,7 +1254,6 @@ mod tests {
         );
 
         assert!(opencode_workspace_live_sync_native_writes_allowed(&run));
-        assert!(!opencode_prompt_should_disable_native_writes(&run));
     }
 
     #[test]
@@ -1154,8 +1265,6 @@ mod tests {
         );
 
         assert!(!opencode_workspace_live_sync_native_writes_allowed(&run));
-        assert!(!opencode_prompt_should_disable_native_writes(&run));
-        assert!(opencode_prompt_should_allow_native_bash(&run));
     }
 
     #[test]
@@ -1269,6 +1378,7 @@ mod tests {
                     code: 204,
                     body: "",
                 },
+                "{}",
                 DEEPSEEK_HISTORY,
             );
             let selection = super::sync_opencode_run_selection_for_session(
@@ -1292,6 +1402,7 @@ mod tests {
                     code: 204,
                     body: "",
                 },
+                "{}",
                 DEEPSEEK_HISTORY,
             );
             let selection = super::sync_opencode_run_selection_for_session(
@@ -1346,21 +1457,10 @@ mod tests {
                 }
                 let text = String::from_utf8_lossy(&request);
                 let path = text.lines().next().unwrap().to_string();
-                let response = if path.contains("/prompt_async ") {
-                    ""
-                } else if path.starts_with("POST /session ") {
-                    r#"{"id":"session-new"}"#
-                } else if path.contains("/session/status ") {
-                    "{}"
-                } else if path.contains("/abort ") {
-                    "true"
-                } else if path.contains("/message?limit=100 ") {
-                    "[]"
-                } else {
-                    "{}"
-                };
+                let response = wire_fixture::answer(&path, &json!({}), &json!([]))
+                    .unwrap_or_else(|| "{}".to_string());
                 write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}", response.len()).unwrap();
-                let done = path.contains("/prompt_async ");
+                let done = path.contains("/prompt ");
                 paths.push(path);
                 if done {
                     return paths;
@@ -1396,11 +1496,13 @@ mod tests {
             "session-original",
             "user cancellation must preserve the conversation"
         );
-        assert!(!paths.iter().any(|path| path.starts_with("POST /session ")));
+        assert!(!paths
+            .iter()
+            .any(|path| path.starts_with("POST /api/session ")));
         assert!(paths
             .last()
             .unwrap()
-            .contains("/session/session-original/prompt_async "));
+            .contains("/api/session/session-original/prompt "));
     }
 
     #[test]
@@ -1445,40 +1547,41 @@ mod tests {
                         }
                     }
                 };
-                if path.starts_with("GET /event ") {
+                if path.starts_with("GET /api/event ") {
                     write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n: ready\n\n").unwrap();
                     subscriptions.push(stream);
                     continue;
                 }
-                let response = if path.starts_with("GET /global/health ") {
-                    json!({"healthy":true})
-                } else if path.starts_with("POST /session ") {
-                    json!({"id":"session-1"})
-                } else if path.contains("/prompt_async ") {
-                    user = serde_json::from_str::<serde_json::Value>(&body).unwrap()["messageID"]
-                        .as_str()
-                        .unwrap()
-                        .into();
-                    json!({})
-                } else if path.starts_with("GET /session/status ") {
-                    json!({"session-1":{"type":"idle"}})
-                } else if path.contains("/message?limit=100 ") {
-                    if user.is_empty() {
-                        json!([])
-                    } else {
-                        serde_json::to_value([("progress", "Creating the repository."), ("final", "PUBLISHED https://github.com/me/project")]
-                            .map(|(id, text)| json!({
-                                "info":{"id":id,"sessionID":"session-1","role":"assistant","parentID":user,"finish":"stop","time":{"completed":1}},
-                                "parts":[{"id":format!("text-{id}"),"sessionID":"session-1","messageID":id,"type":"text","text":text}]
-                            }))).unwrap()
-                    }
+                let messages = if user.is_empty() {
+                    json!([])
                 } else {
-                    panic!("unexpected request {path}")
+                    serde_json::to_value([("progress", "Creating the repository."), ("final", "PUBLISHED https://github.com/me/project")]
+                        .map(|(id, text)| json!({
+                            "info":{"id":id,"sessionID":"session-1","role":"assistant","parentID":user,"finish":"stop","time":{"completed":1}},
+                            "parts":[{"type":"text","text":text}]
+                        }))).unwrap()
                 };
-                let body = if path.contains("/prompt_async ") {
-                    String::new()
+                let body = if let Some(read) = wire_fixture::answer(&path, &json!({}), &messages) {
+                    read
+                } else if path.starts_with("GET /api/info ") {
+                    r#"{"version":"2.6.7","pid":1}"#.to_string()
+                } else if path.starts_with("POST /api/session ") {
+                    r#"{"data":{"id":"session-1"}}"#.to_string()
                 } else {
-                    response.to_string()
+                    if path.contains("/prompt ") {
+                        user = serde_json::from_str::<serde_json::Value>(&body).unwrap()["id"]
+                            .as_str()
+                            .unwrap()
+                            .into();
+                    } else {
+                        // What is set before the prompt.
+                        assert!(
+                            path.contains("/api/session/session-1")
+                                || path.contains("/instructions/"),
+                            "unexpected request {path}"
+                        );
+                    }
+                    String::new()
                 };
                 write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
             }
@@ -1512,7 +1615,8 @@ mod tests {
             .expect("test listener should expose a local address")
             .port();
         let handle = thread::spawn(move || {
-            for request_index in 0..3 {
+            let mut paths = Vec::new();
+            loop {
                 let (mut stream, _) = listener.accept().expect("client should connect");
                 stream
                     .set_read_timeout(Some(Duration::from_secs(1)))
@@ -1536,19 +1640,17 @@ mod tests {
                     }
                 }
                 let request_text = String::from_utf8_lossy(&request).into_owned();
-                if request_index == 0 {
-                    assert!(request_text.starts_with("PATCH /session/opencode-session-1 "));
-                    stream
-                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
-                        .expect("server should acknowledge session permission update");
-                    continue;
+                let path = request_text.lines().next().unwrap().to_string();
+                if paths.is_empty() {
+                    assert!(path.starts_with("PATCH /api/session/opencode-session-1 "));
                 }
-                if request_index == 1 {
-                    let response =
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n[]";
-                    stream
-                        .write_all(response.as_bytes())
-                        .expect("server should write message baseline");
+                let done = path.contains("/prompt ");
+                let answer =
+                    wire_fixture::answer(&path, &json!({}), &json!([])).unwrap_or_default();
+                paths.push(path);
+                if !done {
+                    write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}", answer.len())
+                        .expect("server should answer what stands before the prompt");
                     continue;
                 }
                 let (_, body) = request_text
@@ -1562,7 +1664,6 @@ mod tests {
                     .expect("server should write response");
                 return body;
             }
-            unreachable!("prompt server must receive a prompt request")
         });
         (format!("http://127.0.0.1:{port}"), handle)
     }

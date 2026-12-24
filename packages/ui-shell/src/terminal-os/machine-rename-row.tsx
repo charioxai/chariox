@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // The last row of the machine menu: "Edit name of <machine>". Chosen, the row becomes the Room menu's name field in place (the menu keeps its size):
 // Enter saves, Esc cancels only the field, and a refused name leaves the field open so the person can fix it.
+import { TextField } from "../design-system/TextField.js"
 import { memo, useEffect, useRef, useState } from "react"
 import { Icon } from "./icon.js"
 
@@ -34,6 +35,6 @@ export const MachineRenameRow = memo(function MachineRenameRow({ name, save, lab
       if (!next || busy) return
       setBusy(true)
       void save(next).then(saved => { setBusy(false); if (saved) setEditing(false) })
-    }}><input className="ui-input ui-input-compact" name="name" defaultValue={name} aria-label="Machine name" maxLength={80} autoFocus disabled={busy} /></form> : null}
+    }}><TextField compact name="name" defaultValue={name} aria-label="Machine name" maxLength={80} autoFocus disabled={busy} /></form> : null}
   </div>
 })

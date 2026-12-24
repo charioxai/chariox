@@ -22,6 +22,7 @@ fn mp08_mp10_mp11_leased_app_uses_home_grant_and_actor() {
         let mut app = DaemonApp::bootstrap(config).unwrap();
         let store = app.durable_state_store();
         let catalog = crate::durable_state::app_state::fixture_tool_catalog(&store);
+        crate::durable_state::app_state::fixture_stage_tool_release(&store);
         let session = app
             .sessions_mut()
             .create_session(
@@ -157,6 +158,47 @@ fn mp08_mp10_mp11_leased_app_uses_home_grant_and_actor() {
     let mut widened = tool.clone();
     widened.version_hash = Some("forged-version".into());
     assert!(call(context.clone(), widened).is_err());
+
+    // Row 1769: the home's switches hold there too, also for a list from before the change.
+    assert_eq!(
+        tool.timeout_sec, None,
+        "a card may wait minutes for the person"
+    );
+    store
+        .app_agent_rule_command(
+            "alice",
+            "installed",
+            crate::durable_state::app_agent_rules::AgentRuleCommand::SetSwitch {
+                group: "everything".into(),
+                value: crate::durable_state::app_agent_rules::AgentSwitch::Off,
+            },
+        )
+        .unwrap();
+    let off = call(context.clone(), tool.clone()).unwrap_err().to_string();
+    assert!(
+        off.contains("TURNED_OFF: Turned off by the person: Everything this App does."),
+        "{off}"
+    );
+    let after = runtime
+        .block_on(app_state.lock())
+        .remote_extension_manifest_for_agent(&agent)
+        .unwrap();
+    assert!(!after.tools.iter().any(|t| t.tool_name == tool.tool_name));
+    let said = |manifest: &crate::extension::RemoteExtensionManifest| {
+        manifest
+            .tools
+            .iter()
+            .find(|t| t.tool_name == "chariox.app_view_catalog")
+            .unwrap()
+            .clone()
+    };
+    assert!(said(&after)
+        .description
+        .contains("Everything this App does."));
+    let mut listed = said(&manifest);
+    listed.version_hash = Some("forged-version".into());
+    assert!(call(context.clone(), said(&manifest)).unwrap().ok);
+    assert!(call(context.clone(), listed).is_err());
     // Remove the binding without an unrelated relay sync in this source fixture.
     runtime
         .block_on(app_state.lock())

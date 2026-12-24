@@ -1,7 +1,7 @@
 import { spawnOwned, signalOwnedProcessGroup } from "../apps/kernel/slice-linux-docker/owned-process-signals.mjs"
 import assert from "node:assert/strict"
 import { createHash } from "node:crypto"
-import { chmod, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises"
+import { chmod, mkdir, mkdtemp, readFile, rename, rm, stat, writeFile } from "node:fs/promises"
 import { existsSync, readdirSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -50,6 +50,8 @@ async function harness() {
   await mkdir(join(root, "etc/at-spi2"), { recursive: true })
   await writeFile(join(root, "etc/at-spi2/accessibility.conf"), "<busconfig/>")
   for (const name of DESKTOP) await script(join(root, "usr/bin", name), "#!/bin/sh\n")
+  await mkdir(join(root, "usr/sbin"), { recursive: true })
+  await script(join(root, "usr/sbin/pivot_root"), "#!/bin/sh\n")
   await script(join(root, "usr/bin/apt-get"), `#!/bin/sh
 echo "$*" >> "$HARNESS_STATE/native-apt"
 [ "\${HARNESS_NATIVE_APT_FAIL:-0}" = 0 ] || exit 42
@@ -384,4 +386,39 @@ z.close()`, armArchive])
   } finally {
     await rm(h.base, { recursive: true, force: true })
   }
+})
+
+// Row 2295: Chariox Setup uses only the Browser's part of this installer.
+test("install-browser brings only the Browser, --check sees it without root, and only Setup's own copy is taken back", { skip: !linux }, async () => {
+  const h = await harness()
+  try {
+    const check = () => h.run(["install-browser", "--check"], { HARNESS_UID: "1001" })
+    const files = ["usr/lib/chariox/browser/chariox-browser-unshare", "usr/lib/chariox/browser/chromium/1.2.3/chrome-linux64/chrome", "etc/apparmor.d/chariox-app-bwrap"]
+    assert.equal(check().status, 1)
+    assert.ok(!existsSync(p(h, "usr/lib/chariox")), "a look changes nothing")
+    assert.notEqual(h.run(["install-browser"], { HARNESS_UID: "1001" }).status, 0)
+    await rename(join(h.base, "chrome-linux64.zip"), join(h.base, "away.zip"))
+    const offline = h.run(["install-browser"])
+    assert.equal(offline.status, 1)
+    assert.match(offline.out, /Chrome could not be loaded from /)
+    assert.doesNotMatch(offline.out, /Errno/)
+    assert.doesNotMatch(offline.out, /Traceback|File "/)
+    await rename(join(h.base, "away.zip"), join(h.base, "chrome-linux64.zip"))
+    const done = h.run(["install-browser"])
+    assert.equal(done.status, 0, done.out)
+    for (const file of files) assert.ok(existsSync(p(h, file)), file)
+    assert.equal(await h.log("systemctl") + await h.log("loginctl"), "", "nothing but the Browser")
+    assert.equal(check().status, 0, check().out)
+    assert.match(h.run(["install-browser"]).out, /unchanged/)
+    await rm(p(h, files[2]))
+    assert.equal(check().status, 1, "without its permission the Browser cannot start")
+    assert.equal(h.run(["install-browser"]).status, 0)
+    assert.equal(h.run(["uninstall-browser"]).status, 0)
+    assert.ok(!existsSync(p(h, "usr/lib/chariox")), "no empty folder stays")
+    assert.ok(!existsSync(p(h, files[2])))
+    assert.equal(h.install(["alice"]).status, 0)
+    assert.equal(h.run(["install-browser"]).status, 0)
+    assert.equal(h.run(["uninstall-browser"]).status, 0)
+    for (const file of files) assert.ok(existsSync(p(h, file)), "the administrator's own installation stays")
+  } finally { await rm(h.base, { recursive: true, force: true }) }
 })

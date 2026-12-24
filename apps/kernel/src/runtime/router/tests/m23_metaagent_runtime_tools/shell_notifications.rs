@@ -486,7 +486,6 @@ impl Phone {
                 "thread-1",
                 &format!("sms-{preview}"),
                 "Mom",
-                preview,
             )
             .await
             .unwrap();

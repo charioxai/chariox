@@ -239,7 +239,7 @@ async fn owner_view_of_failed_submit(
             provider
                 .requests()
                 .iter()
-                .any(|line| line.contains("/prompt_async ")),
+                .any(|line| line.contains("/prompt ")),
             "the prompt never reached the provider: {:?}",
             provider.requests()
         );

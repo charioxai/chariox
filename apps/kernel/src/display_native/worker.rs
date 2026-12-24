@@ -83,7 +83,16 @@ impl Config {
             return false;
         }
         match &self.window_region {
-            None => [(1280, 800), (2560, 1600), (1920, 1080)].contains(&(self.width, self.height)),
+            None => {
+                if self.desktop {
+                    (2..=2560).contains(&self.width)
+                        && (2..=2816).contains(&self.height)
+                        && self.width % 2 == 0
+                        && self.height % 2 == 0
+                } else {
+                    [(1280, 800), (2560, 1600), (1920, 1080)].contains(&(self.width, self.height))
+                }
+            }
             Some(window) => {
                 let content_ok = match window.content_rect {
                     None => true,
@@ -322,6 +331,45 @@ mod region_tests {
             );
         }
     }
+
+    #[test]
+    fn row1517_desktop_mode_admits_even_sizes_up_to_2560x2816_and_rejects_odd_or_oversized() {
+        for (width, height) in [
+            (1280, 800),
+            (1920, 1080),
+            (2560, 1600),
+            (2560, 2646),
+            (2560, 2816),
+        ] {
+            let desktop =
+                json!({"pid":42,"width":width,"height":height,"pool":"/owned/pool","desktop":true});
+            assert!(
+                serde_json::from_value::<Config>(desktop).unwrap().valid(),
+                "desktop {width}x{height} should be admitted"
+            );
+        }
+        for (width, height) in [
+            (2560, 2647),
+            (2561, 2646),
+            (2562, 2646),
+            (2560, 2818),
+            (0, 800),
+        ] {
+            let bad =
+                json!({"pid":42,"width":width,"height":height,"pool":"/owned/pool","desktop":true});
+            assert!(
+                !serde_json::from_value::<Config>(bad).unwrap().valid(),
+                "desktop {width}x{height} must be rejected"
+            );
+        }
+        let non_desktop = json!({"pid":42,"width":2560,"height":2646,"pool":"/owned/pool"});
+        assert!(
+            !serde_json::from_value::<Config>(non_desktop)
+                .unwrap()
+                .valid(),
+            "non-desktop whole-window capture keeps its fixed three-size allowlist"
+        );
+    }
 }
 #[derive(Deserialize)]
 #[serde(untagged, deny_unknown_fields)]
@@ -394,6 +442,16 @@ enum Command {
     },
     Plans {
         plans: bool,
+    },
+    /// Row 1363: the film below the page of this phone's own screen.
+    Film {
+        film: super::direct::FilmRequest,
+    },
+    FilmAllow {
+        film_allow: super::direct::FilmPermission,
+    },
+    FilmHide {
+        film_hide: WindowsQuery,
     },
 }
 #[derive(Clone, Copy, Deserialize)]
@@ -501,6 +559,9 @@ impl Auto {
             self.state = None;
             self.speculated = false;
         }
+    }
+    pub(super) fn retired(&self) -> u64 {
+        self.retired
     }
     /// The current, unexpired record generation.
     pub(super) fn current(&self, now: f64) -> Option<u64> {
@@ -615,7 +676,7 @@ pub(super) fn emit(header: Value, payload: &[u8]) -> Result<(), String> {
         &mut std::io::stdout().lock(),
         header,
         payload,
-        2560 * 1600 * 4,
+        2560 * 2816 * 4,
     )
 }
 pub(super) fn reply(id: u64, value: Value) -> Result<(), String> {
@@ -755,6 +816,8 @@ pub(super) fn run() -> Result<(), String> {
     let mut slots = (0..RASTER_SLOTS)
         .map(|i| Slot::create(&config.pool, i, (w * h * 4) as usize))
         .collect::<Result<Vec<_>, _>>()?;
+    // The startup readback uses slot 0; motion adds up to two more at once.
+    Slot::warm(&slots[1..3]);
     let mut control = Vec::new();
     let mut serial = 0u64;
     let mut rejected = [0u64; 5];
@@ -770,6 +833,7 @@ pub(super) fn run() -> Result<(), String> {
     let mut admitted = 0u64;
     let exact = ExactWorker::new();
     let mut dirty = true;
+    let mut film_written = false;
     let mut refresh = true;
     let mut last = Instant::now() - Duration::from_secs(1);
     let mut wake = None;
@@ -828,7 +892,14 @@ pub(super) fn run() -> Result<(), String> {
         };
         // The codec's last row: the reference of its next delta.
         let mut last: Option<(String, u64)> = None;
+        let mut force_key_encoder: Option<String> = None;
         while let Ok((mut q, lease, queued, route)) = codec_rx.recv() {
+            if locked_direct(&codec_direct).take_stalled()
+                || force_key_encoder.as_deref() == Some(q.encoder.as_str())
+            {
+                q.reset = json!(true);
+                force_key_encoder = None;
+            }
             if matches!(route, Route::Lease(_))
                 && locked_direct(&codec_direct)
                     .needs_key(last.as_ref().filter(|(e, _)| *e == q.encoder).map(|l| l.1))
@@ -861,6 +932,7 @@ pub(super) fn run() -> Result<(), String> {
                             let mut direct = locked_direct(&codec_direct);
                             if !direct.send(generation, &value, epoch()) {
                                 direct.discard(&value);
+                                force_key_encoder = Some(q.encoder.clone());
                             }
                             Ok(())
                         }
@@ -899,12 +971,51 @@ pub(super) fn run() -> Result<(), String> {
         if resume(&direct)? {
             (dirty, refresh, wake) = (true, true, Some(epoch()));
         }
-        let due = !held && !paused && readback_due(dirty, wake.is_some(), last.elapsed());
+        // Row 1363: a film below the page takes the readbacks a parked display no longer needs.
+        let (film, film_news) = {
+            let mut d = locked_direct(&direct);
+            let film = d.film_state(epoch());
+            (film, d.film_news.take())
+        };
+        if let Some(shown) = film_news {
+            emit(json!({"film":shown,"length":1}), &[0])?;
+        }
+        dirty |= film.wants_picture;
+        let film_only = paused && film.showing;
+        let held = held || film_only && !film.ready;
+        let paused_now = paused && !film.showing;
+        let due = !held && !paused_now && readback_due(dirty, wake.is_some(), last.elapsed());
+        if film_written && locked_direct(&direct).film_fd() < 0 {
+            film_written = false;
+            unsafe { ffi::cx_capture_film_detach(capture.0) };
+        }
+        if due && film_only {
+            // The Browser's screen writes the picture where the phone's screen shows it: one copy, none of them here.
+            let changed = locked_direct(&direct).film_read(
+                epoch,
+                |memory, pool| {
+                    film_written =
+                        unsafe { ffi::cx_capture_film_attach(capture.0, memory, pool) } == 1;
+                    film_written
+                },
+                |out, before| unsafe { ffi::cx_capture_read_film(capture.0, out, before) },
+            );
+            if let Some(changed) = changed {
+                if changed < 0 {
+                    return Err("MP-11: native window retired".into());
+                }
+                last = Instant::now();
+                // The end of the pause reads everything back again.
+                (dirty, refresh, wake) = (false, false, None);
+                continue;
+            }
+        }
         if due {
             if let Some(slot) = slots.iter_mut().find(|s| s.available()) {
                 let at = epoch();
                 last = Instant::now();
-                let fast_leased = !refresh && locked_direct(&direct).leased(at).is_some();
+                let fast_leased =
+                    !refresh && (film_only || locked_direct(&direct).leased(at).is_some());
                 let changed = if fast_leased {
                     unsafe {
                         ffi::cx_capture_read_fast(capture.0, slot.pixels, bounds.as_mut_ptr())
@@ -916,6 +1027,16 @@ pub(super) fn run() -> Result<(), String> {
                     return Err("MP-11: native window retired".into());
                 }
                 dirty = false;
+                if film.showing && (changed > 0 || film.wants_picture) {
+                    let picture = unsafe { std::slice::from_raw_parts(slot.pixels, slot.length) };
+                    locked_direct(&direct).film_show(picture, epoch());
+                }
+                if film_only {
+                    // The end of the pause reads everything back again.
+                    refresh = false;
+                    wake = None;
+                    continue;
+                }
                 if changed > 0 || refresh {
                     if changed == 0 {
                         bounds = [0, 0, w, h];
@@ -1042,9 +1163,12 @@ pub(super) fn run() -> Result<(), String> {
                 wake = None;
             }
         }
-        let [retire_fd, link_fd] = locked_direct(&direct).fds();
+        let ([retire_fd, link_fd], film_fd) = {
+            let d = locked_direct(&direct);
+            (d.fds(), d.film_fd())
+        };
         let timeout = poll_timeout(
-            dirty && !paused,
+            dirty && !paused_now,
             slots.iter().any(|s| s.available()),
             held,
             link_fd >= 0,
@@ -1071,8 +1195,13 @@ pub(super) fn run() -> Result<(), String> {
                 events: libc::POLLIN,
                 revents: 0,
             },
+            libc::pollfd {
+                fd: film_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            },
         ];
-        if unsafe { libc::poll(fds.as_mut_ptr(), 4, timeout) } < 0 {
+        if unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout) } < 0 {
             if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
                 continue;
             }
@@ -1167,6 +1296,18 @@ pub(super) fn run() -> Result<(), String> {
                         (dirty, refresh, wake) = (true, true, Some(epoch()));
                     }
                 }
+                Command::Film { film } => {
+                    let id = film.id;
+                    let answer = locked_direct(&direct).film_request(film, (w, h));
+                    reply(id, answer)?;
+                }
+                Command::FilmAllow { film_allow } => {
+                    locked_direct(&direct).film_allow(film_allow, epoch())
+                }
+                Command::FilmHide { film_hide } => {
+                    locked_direct(&direct).film_hide();
+                    reply(film_hide.id, json!({ "film": false }))?;
+                }
                 Command::Plans { plans } => unsafe {
                     ffi::cx_capture_plans(capture.0, plans as i32)
                 },
@@ -1220,6 +1361,7 @@ pub(super) fn run() -> Result<(), String> {
                             } else {
                                 d.end();
                             }
+                            d.film_hide();
                         }
                         unsafe { ffi::cx_capture_set_crop(capture.0, crop.left, crop.top) == 0 }
                     } else {

@@ -7,10 +7,13 @@ import importlib.util
 import json
 import logging
 import os
+import socket
 import pathlib
 import sys
 import tempfile
+import types
 import unittest
+import unittest.mock
 
 SCRIPT = pathlib.Path(__file__).resolve().parents[1] / "bundle" / "network" / "chariox-link-watch"
 loader = importlib.machinery.SourceFileLoader("chariox_link_watch", str(SCRIPT))
@@ -22,6 +25,18 @@ Obs = mod.Observation
 
 GOOD = Obs("full", "wlan0", "Home", True, "full", "Mobile data", True, False)
 HUNG = Obs("limited", "wlan0", "Home", True, "limited", "Mobile data", True, False)
+
+WIFI = "/org/freedesktop/NetworkManager/Devices/3"
+AP = "/org/freedesktop/NetworkManager/AccessPoint/"
+WEAK, BETTER = "02:00:00:00:00:05", "02:00:00:00:00:02"
+
+
+def active_line(path, device=WIFI):
+    return f"{device}: org.freedesktop.DBus.Properties.PropertiesChanged ('org.freedesktop.NetworkManager.Device.Wireless', {{'ActiveAccessPoint': <objectpath '{path}'>}}, @as [])"
+
+
+def state_line(new, old, reason, device=WIFI):
+    return f"{device}: org.freedesktop.NetworkManager.Device.StateChanged (uint32 {new}, uint32 {old}, uint32 {reason})"
 
 
 class FakeSystem:
@@ -35,6 +50,49 @@ class FakeSystem:
         self.clock = 1000.0
         self.slept = 0.0
         self.fixed = False
+        self.near = []
+        self.told = []  # what the Wi-Fi program was told to leave out, None = nothing
+        self.obeys = True
+        self.step_open = False
+        self.on_purpose = False  # the phone or its Wi-Fi driver leaves the access point itself
+        self.self_disconnect = False
+        self.self_disconnect_bssid = None
+        self.last_sd = (None, None)
+        self.active_conn = None
+        self.dev_autoconnect = True
+        self.radios = (True, True)
+        self.in_call = False
+        self.screen = True
+
+    def left_on_purpose(self):
+        said, self.on_purpose = self.on_purpose, False
+        return said
+
+    def last_self_disconnect(self):
+        return self.last_sd
+
+    def recent_self_disconnect(self):
+        said, bssid = self.self_disconnect, self.self_disconnect_bssid
+        self.self_disconnect = False
+        return said, bssid
+
+    def active_wifi_connection(self, device):
+        return self.active_conn
+
+    def wifi_device_autoconnect(self, device):
+        return self.dev_autoconnect
+
+    def wifi_radios(self):
+        return self.radios
+
+    def call_active_now(self):
+        return self.in_call
+
+    def screen_on(self):
+        return self.screen
+
+    def finish_step(self, last=False):
+        pass
 
     def observe(self):
         if self.fixed:
@@ -48,6 +106,16 @@ class FakeSystem:
         if name in self.fixes:
             self.fixed = True
         return True, ""
+
+    def access_points(self):
+        return list(self.near)
+
+    def wifi_device_path(self, device):
+        return WIFI
+
+    def leave_out(self, device, bssid):
+        self.told.append(bssid)
+        return self.obeys
 
     def sleep(self, seconds):
         self.clock += seconds
@@ -528,6 +596,603 @@ class LinkWatchTest(unittest.TestCase):
                 self.assertIn("internet reachable again", "\n".join(logs))
 
 
+class AccessPointGuardTest(unittest.TestCase):
+    """An access point that keeps dropping the phone is left out for a while (row 1920)."""
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        mod.HEALTH_FILE = os.path.join(self.dir.name, "link-health.json")
+        self.system = FakeSystem([GOOD])
+        self.near(WEAK)
+        self.watcher = mod.Watcher(self.system)
+        self.guard = self.watcher.guard
+        self.logs = []
+        handler = logging.Handler()
+        handler.emit = lambda record: self.logs.append(record.getMessage())
+        root = logging.getLogger()
+        old = root.level
+        root.addHandler(handler)
+        root.setLevel(logging.INFO)
+        self.addCleanup(lambda: (root.removeHandler(handler), root.setLevel(old)))
+        self.watcher.tick()
+        self.assertEqual(self.system.told, [None], "what an earlier run left behind is undone at the start")
+        self.system.told.clear()
+
+    def near(self, in_use, others=True):
+        self.system.near = [mod.AccessPoint(AP + "5", "Home", WEAK, in_use == WEAK)]
+        if others:
+            self.system.near.append(mod.AccessPoint(AP + "2", "Home", BETTER, in_use == BETTER))
+
+    def see(self, observation):
+        self.system.observations = [observation]
+        self.watcher.tick()
+
+    def lose(self, times=1, path=AP + "5", gap=40):
+        woke = False
+        for _ in range(times):
+            self.guard.event(active_line(path))
+            saved, self.system.near = self.system.near, [mod.AccessPoint(a.path, a.ssid, a.bssid) for a in self.system.near]
+            woke = self.guard.event(active_line("/"))
+            self.system.near = saved
+            self.system.clock += gap
+        return woke
+
+    def move_to_the_better_one(self):
+        self.guard.event(active_line(AP + "2"))
+        self.near(BETTER)
+
+    def leave_out(self):
+        self.see(GOOD)
+        self.system.told.clear()
+        self.near(WEAK)
+        self.assertTrue(self.lose(3))
+        self.assertEqual(self.system.told, [WEAK])
+        self.move_to_the_better_one()
+        self.see(GOOD)
+        self.assertEqual(self.guard.left_out, WEAK)
+        self.system.told.clear()
+
+    def assert_allowed(self, why):
+        self.assertIsNone(self.guard.left_out)
+        self.assertEqual(self.system.told[:1], [None])
+        self.assertIn(why, [line for line in self.logs if "access point" in line][-1])
+
+    def test_three_losses_leave_it_out_for_half_an_hour_and_say_so_once_without_names(self):
+        self.assertFalse(self.lose(2))
+        self.assertEqual(self.system.told, [])
+        self.assertTrue(self.lose())
+        self.assertEqual(self.system.told, [WEAK])
+        told = [line for line in self.logs if "access point" in line]
+        self.assertEqual(told, ["link-watch: access point left out for 30 min after 3 lost connections in 80 s; another one of the network is used"])
+        self.move_to_the_better_one()
+        self.system.told.clear()
+        self.system.clock = self.guard.until - 2
+        self.see(GOOD)
+        self.assertEqual(self.system.told, [])
+        self.system.clock += 2
+        self.see(GOOD)
+        self.assert_allowed("the time is over")
+        for name in ("Home", WEAK, BETTER):
+            self.assertNotIn(name, "\n".join(self.logs))
+
+    def test_losses_far_apart_do_not_add_up(self):
+        self.lose(6, gap=mod.LOSS_WINDOW_SECS / 2)
+        self.assertEqual(self.system.told, [])
+
+    def test_the_only_access_point_is_never_left_out(self):
+        self.near(WEAK, others=False)
+        self.lose(10)
+        self.system.near.append(mod.AccessPoint(AP + "9", "Neighbour", "02:00:00:00:00:09"))
+        self.lose(10)
+        self.assertEqual(self.system.told, [])
+
+    def test_a_move_from_one_access_point_to_another_is_not_a_loss(self):
+        for _ in range(10):
+            self.guard.event(active_line(AP + "5"))
+            self.guard.event(active_line(AP + "2"))
+        self.assertEqual(self.guard.losses, {})
+
+    def test_ending_the_connection_by_hand_is_not_a_loss(self):
+        for _ in range(10):
+            self.guard.event(state_line(100, 90, 0))
+            self.guard.event(active_line(AP + "5"))
+            self.guard.event(state_line(110, 100, 39))
+            self.guard.event(active_line("/"))
+        self.assertEqual(self.guard.losses, {})
+
+    def lose_on_purpose(self, times):
+        for _ in range(times):
+            self.guard.event(active_line(AP + "5"))
+            self.system.on_purpose = True
+            self.near(None)
+            self.guard.event(active_line("/"))
+            self.system.clock += 40
+
+    def test_leaving_on_purpose_is_not_a_loss(self):
+        self.lose_on_purpose(10)
+        self.assertEqual((self.system.told, self.guard.losses), ([], {}))
+        self.assertIn("not a lost connection", self.logs[-1])
+        for name in ("Home", WEAK, BETTER):
+            self.assertNotIn(name, "\n".join(self.logs))
+
+    def test_real_losses_count_between_leaves_on_purpose(self):
+        for _ in range(2):
+            self.lose()
+            self.lose_on_purpose(1)
+        self.assertEqual(self.system.told, [])
+        self.lose()
+        self.assertEqual(self.system.told, [WEAK])
+
+    def test_a_leave_on_purpose_before_this_connection_does_not_hide_a_loss(self):
+        self.system.on_purpose = True  # it went straight to another one, so no loss was seen then
+        self.lose(3)
+        self.assertEqual(self.system.told, [WEAK])
+
+    def test_signals_of_other_devices_do_not_count(self):
+        self.leave_out()
+        self.guard.event(state_line(30, 100, 39, "/org/freedesktop/NetworkManager/Devices/7"))
+        self.assertEqual(self.guard.left_out, WEAK)
+
+    def test_it_is_allowed_again_when_the_other_one_is_gone(self):
+        self.leave_out()
+        self.assertTrue(self.guard.event(active_line("/")), "a loss during the time is looked at now")
+        self.near(None)
+        self.see(GOOD)
+        self.assertEqual(self.guard.left_out, WEAK, "a short gap changes nothing")
+        self.assertEqual(self.watcher.next_wait_secs(GOOD), mod.POLL_SECS)
+        self.system.clock += mod.ALONE_SECS
+        self.see(HUNG)
+        self.assert_allowed("no other one can be used")
+        self.assertEqual(self.system.steps, [], "before any repair step")
+
+    def test_a_repair_that_starts_sooner_can_use_it_again(self):
+        self.leave_out()
+        self.guard.event(active_line("/"))
+        self.near(None)
+        at_step = []
+        step = self.system.step
+        self.system.step = lambda name, seen: (at_step.append((name, self.guard.left_out)), step(name, seen))[1]
+        self.system.fixes = {"reconnect"}
+        for _ in range(mod.DEGRADED_POLLS):
+            self.see(HUNG)
+            self.system.clock += 1
+        self.assertEqual([left_out for name, left_out in at_step if name == "reconnect"], [None])
+        self.assertIn("link-watch: access point allowed again (no other one can be used)", self.logs)
+
+    def test_it_is_allowed_again_at_once_when_no_other_one_is_in_the_list(self):
+        self.leave_out()
+        self.near(None, others=False)
+        self.see(GOOD)
+        self.assert_allowed("no other one can be used")
+
+    def test_a_short_gap_on_the_other_one_changes_nothing(self):
+        self.leave_out()
+        self.near(None)
+        self.see(GOOD)
+        self.near(BETTER)
+        self.system.clock += 4
+        self.see(GOOD)
+        self.system.clock += 60
+        self.near(None)
+        self.see(GOOD)
+        self.assertEqual(self.guard.left_out, WEAK)
+
+    def test_changing_the_wifi_by_hand_wins(self):
+        self.leave_out()
+        self.guard.event(state_line(110, 100, 60))
+        self.assert_allowed("changed, switched off or restarted")
+        self.leave_out()
+        self.see(Obs("full", "wlan0", "Cafe", True, "full", "Mobile data", True, False))
+        self.assert_allowed("changed, switched off or restarted")
+
+    def test_airplane_mode_and_a_switched_off_wifi_end_it(self):
+        self.leave_out()
+        self.guard.event(state_line(20, 100, 2))
+        self.assert_allowed("changed, switched off or restarted")
+        self.leave_out()
+        self.see(Obs("none", "wlan0", None, False, None, "Mobile data", True, False, wifi_radio_on=False, wwan_radio_on=False))
+        self.assert_allowed("changed, switched off or restarted")
+
+    def test_when_the_wifi_program_does_not_answer_the_order_is_given_again(self):
+        self.leave_out()
+        self.system.obeys = False
+        self.guard.event(state_line(20, 100, 10))
+        self.assertIsNone(self.guard.left_out)
+        self.see(GOOD)
+        self.system.obeys = True
+        self.see(GOOD)
+        self.assertEqual(self.system.told, [None, None, None])
+        self.see(GOOD)
+        self.assertEqual(len(self.system.told), 3, "confirmed once is enough")
+
+    def test_a_failed_order_leaves_nothing_out(self):
+        self.system.obeys = False
+        self.assertTrue(self.lose(3), "it may have been obeyed all the same (no answer in time), so look again now")
+        self.assertIsNone(self.guard.left_out)
+        self.assertIn("could not be left out", self.logs[-1])
+        self.system.obeys = True
+        self.see(GOOD)
+        self.assertEqual(self.system.told, [WEAK, None], "and undo it")
+
+    def test_the_access_point_in_use_again_is_not_taken_away(self):
+        for _ in range(4):
+            self.guard.event(active_line(AP + "5"))
+            self.guard.event(active_line("/"))
+        self.assertEqual(self.system.told, [], "the list says the phone is already back on it")
+
+    def test_the_5_ghz_nudge_does_not_go_to_the_one_left_out(self):
+        self.leave_out()
+        slow = Obs("full", "wlan0", "Home", True, "full", wifi_freq_mhz=2412, wifi_signal=50, preferred_5ghz_bssid=WEAK.lower())
+        for _ in range(4):
+            self.see(slow)
+        self.assertEqual(self.system.steps, [])
+
+    def test_ending_the_service_allows_everything_again(self):
+        self.leave_out()
+        self.guard.close()
+        self.assert_allowed("the link watch ends")
+
+    def test_ending_the_service_asks_again_when_the_wifi_program_does_not_answer(self):
+        self.leave_out()
+        answers = iter([False, False, True])
+        self.system.leave_out = lambda _device, bssid: self.system.told.append(bssid) or next(answers)
+        self.guard.close()
+        self.assertEqual(self.system.told, [None, None, None])
+        self.assertTrue(self.guard.clean)
+
+    def test_the_log_says_when_a_later_try_worked(self):
+        self.leave_out()
+        self.system.obeys = False
+        self.guard.before_repair()
+        lines = lambda: [line for line in self.logs if "allowed again" in line]
+        self.assertEqual(lines()[-1], "link-watch: access point could not be allowed again yet, will be tried again (no other one can be used)")
+        before = len(lines())
+        self.see(GOOD)
+        self.assertEqual(len(lines()), before)
+        self.system.obeys = True
+        self.see(GOOD)
+        self.see(GOOD)
+        self.assertEqual(lines()[before:], ["link-watch: access point allowed again (no other one can be used)"])
+
+    def test_a_stop_in_the_middle_of_allowing_is_finished(self):
+        self.leave_out()
+        obey = self.system.leave_out
+
+        def stopped(_device, _bssid):
+            raise SystemExit(0)
+
+        self.system.leave_out = stopped
+        with self.assertRaises(SystemExit):
+            self.guard.before_repair()
+        self.system.leave_out = obey
+        self.guard.close()
+        self.assertEqual(self.system.told, [None])
+        self.assertTrue(self.guard.clean)
+
+    def test_the_service_stop_reaches_only_the_watch_itself(self):
+        unit = pathlib.Path(__file__).parents[1] / "bundle/network/chariox-link-watch.service"
+        self.assertIn("\nKillMode=mixed\n", unit.read_text())
+
+    def test_the_time_is_kept_and_the_next_look_comes_in_time(self):
+        self.leave_out()
+        self.system.clock = self.guard.until - 10
+        self.assertEqual(self.watcher.next_wait_secs(GOOD), 10)
+        self.system.clock = self.guard.until - 1000
+        self.assertEqual(self.watcher.next_wait_secs(GOOD), mod.WIFI_IDLE_SECS)
+
+
+class KernelLogTest(unittest.TestCase):
+    """The lines are the ones of the phone's kernel; a socket stands in for /dev/kmsg, one record per read."""
+
+    def setUp(self):
+        ours, self.kernel = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        ours.setblocking(False)
+        self.addCleanup(self.kernel.close)
+        self.addCleanup(ours.close)
+        self.system = mod.NmSystem()
+        self.system.kernel_log.fd = ours.fileno()
+
+    def says(self, *lines):
+        for number, line in enumerate(lines):
+            self.kernel.send(f"6,{number},5140900,-;{line}\n SUBSYSTEM=net\n".encode())
+        return self.system.left_on_purpose()
+
+    def test_a_channel_change_and_a_wider_access_point_are_on_purpose(self):
+        self.assertTrue(self.says("wlan0: driver doesn't support chan-switch with channel contexts", "wlan0: deauthenticated"))
+        self.assertFalse(self.says(), "asked once")
+        self.assertTrue(self.says("ath10k_snoc 18800000.wifi: vdev 0 runs 20 MHz, the AP has 80 MHz now: connecting again"))
+
+    def test_a_move_of_the_phone_itself_is_on_purpose(self):
+        move = "wlan0: disconnect from AP 02:00:00:00:00:02 for new auth to 02:00:00:00:00:05"
+        self.assertTrue(self.says(move, "wlan0: authenticated", "wlan0: associated"))
+        self.assertFalse(self.says(move, "wlan0: associated", "wlan0: Connection to AP 02:00:00:00:00:05 lost"), "a loss after it counts")
+        self.assertTrue(self.says(
+            "ath10k_snoc 18800000.wifi: vdev 0 runs 20 MHz, the AP has 80 MHz now: connecting again",
+            "wlan0: Connection to AP 02:00:00:00:00:05 lost",
+        ), "mac80211 says lost here too")
+
+    def test_other_ends_are_not(self):
+        self.assertFalse(self.says(
+            "wlan0: Connection to AP 02:00:00:00:00:05 lost",
+            "wlan0: AP 02:00:00:00:00:05 appears to change mode (expected VHT, found HT), disconnect",
+            "wlan0: deauthenticated from 02:00:00:00:00:05 (Reason: 7=CLASS3_FRAME_FROM_NONASSOC_STA)",
+            "ath10k_snoc 18800000.wifi: bandwidth changed, vdev kept",
+        ))
+
+    def test_records_that_were_overwritten_are_passed_over(self):
+        read = [BrokenPipeError(), b"6,9,1,-;wlan0: driver doesn't support chan-switch with channel contexts\n", BlockingIOError()]
+        with unittest.mock.patch.object(mod.os, "read", side_effect=read):
+            self.assertTrue(self.system.left_on_purpose())
+
+    def test_without_a_kernel_log_every_loss_counts(self):
+        self.system.kernel_log = mod.KernelLog("/nonexistent/kmsg")
+        self.assertFalse(self.system.left_on_purpose())
+
+
+class WifiBackOnTest(unittest.TestCase):
+    """Row 1988: a watch that ends between "radio off" and "radio on" must not leave Wi-Fi off. nmcli and modprobe are stand-ins."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = pathlib.Path(tmp.name)
+        (self.dir / "bin").mkdir()
+        (self.dir / "state").mkdir()
+        (self.dir / "wifi").write_text("enabled")
+        (self.dir / "wwan").write_text("enabled")
+        (self.dir / "driver").write_text("loaded")
+        self.script("nmcli", """case "$*" in
+*"-f WIFI,WWAN radio") [ ! -e $D/mute ] || exit 1; echo "$(cat $D/wifi):$(cat $D/wwan)" ;;
+"radio wifi off") echo disabled > $D/wifi; echo off >> $D/log ;;
+"radio wifi on") [ ! -e $D/refuse ] || { echo refused >&2; exit 1; }; echo enabled > $D/wifi; echo on >> $D/log ;;
+esac""")
+        self.script("modprobe", """if [ "$1" = -r ]; then echo gone > $D/driver; elif [ -e $D/noload ]; then echo "no driver" >&2; exit 1; else echo loaded > $D/driver; fi""")
+        for target, name, value in (
+            (os.environ, "PATH", f"{self.dir}/bin:{os.environ['PATH']}"),
+            (mod, "HEALTH_FILE", str(self.dir / "run/link-health.json")),
+            (mod, "STEP_FILE", str(self.dir / "state/wifi-off.json")),
+            (mod, "BOOT_ID_FILE", str(self.dir / "boot")),
+        ):
+            patch = unittest.mock.patch.dict(target, {name: value}) if target is os.environ else unittest.mock.patch.object(target, name, value, create=True)
+            patch.start()
+            self.addCleanup(patch.stop)
+        (self.dir / "boot").write_text("boot-1")
+        self.pause = lambda: None
+        self.now = 5000.0
+        clock = unittest.mock.patch.object(mod, "time", types.SimpleNamespace(sleep=lambda _secs: self.pause(), monotonic=lambda: self.now))
+        clock.start()
+        self.addCleanup(clock.stop)
+
+    def script(self, name, body):
+        path = self.dir / "bin" / name
+        path.write_text(f"#!/bin/sh\nD={self.dir}\n{body}\n")
+        path.chmod(0o755)
+
+    def says(self, name):
+        return (self.dir / name).read_text().strip()
+
+    def put(self, **radios):
+        for name, value in radios.items():
+            (self.dir / name).write_text(value)
+
+    def run_watch(self, during=None, end=SystemExit(0), hung=True, ticks=1):
+        """One run of the service; `during` happens while the watch has Wi-Fi off, then the run ends with `end`."""
+        test = self
+
+        class Phone(mod.NmSystem):
+            def observe(self):
+                on = test.says("wifi") == "enabled"
+                return HUNG if hung and on else Obs("full", "wlan0", "Home", on, "full" if on else None, "Mobile data", True, True)
+
+            def leave_out(self, device, bssid):
+                return True
+
+            def wifi_device_path(self, device):
+                return WIFI
+
+            def access_points(self):
+                return []
+
+        def pause():
+            if during is not None and test.says("wifi") == "disabled":
+                during()
+                raise end
+
+        self.pause = pause
+        monitor = unittest.mock.Mock()
+        monitor.wait.side_effect = [None] * (ticks - 1) + [SystemExit(0)]
+        with unittest.mock.patch.object(mod.signal, "signal"), unittest.mock.patch.object(mod, "DEGRADED_POLLS", 1), \
+                unittest.mock.patch.object(mod, "LADDER", self.ladder), self.assertLogs(level=logging.INFO) as logs:
+            try:
+                mod.main([], Phone, lambda: monitor)
+            except (SystemExit, KeyboardInterrupt):
+                pass
+        self.waits = [call.args[0] for call in monitor.wait.call_args_list]
+        return "\n".join(line.split(":", 2)[-1] for line in logs.output)
+
+    ladder = ("radio",)
+
+    def crash(self, during=lambda: None):
+        """A killed service runs no clean-up at all."""
+        with unittest.mock.patch.object(mod.NmSystem, "finish_step", lambda self, last=False: None):
+            self.run_watch(during)
+        self.assertEqual(self.says("wifi"), "disabled")
+
+    def test_a_stop_in_the_middle_of_a_step_switches_wifi_on_again(self):
+        for step in ("radio", "driver"):
+            with self.subTest(step):
+                self.ladder = (step,)
+                logs = self.run_watch(lambda: None)
+                self.assertEqual((self.says("wifi"), self.says("driver")), ("enabled", "loaded"))
+                self.assertIn(f"Wi-Fi is switched on again (step={step} was interrupted)", logs)
+                self.assertFalse(os.path.exists(mod.STEP_FILE))
+
+    def test_the_next_start_after_a_crash_switches_it_on_again(self):
+        for step in ("radio", "driver"):
+            with self.subTest(step):
+                self.ladder = (step,)
+                self.crash()
+                self.now += 11
+                logs = self.run_watch(hung=False)
+                self.assertEqual((self.says("wifi"), self.says("driver")), ("enabled", "loaded"))
+                self.assertIn("switched on again", logs)
+                self.assertFalse(os.path.exists(mod.STEP_FILE))
+
+    def test_also_after_a_restart_of_the_phone_that_kept_it_off(self):
+        self.crash()
+        self.put(boot="boot-2")
+        self.now = 20.0
+        self.run_watch(hung=False)
+        self.assertEqual(self.says("wifi"), "enabled")
+
+    def test_a_wifi_a_person_switched_off_stays_off(self):
+        self.put(wifi="disabled")
+        self.run_watch(hung=False, ticks=3)
+        self.assertEqual(self.says("wifi"), "disabled")
+        self.assertFalse((self.dir / "log").exists(), "no radio order at all")
+
+    def test_switched_off_by_a_person_while_the_repair_runs(self):
+        # The watch still believes in the hung Wi-Fi it saw before.
+        for step in ("radio", "driver"):
+            self.put(wifi="disabled")
+            ok, why = mod.NmSystem().step(step, HUNG)
+            self.assertEqual((ok, why, self.says("wifi")), (False, mod.WIFI_IS_OFF, "disabled"))
+            self.assertFalse(os.path.exists(mod.STEP_FILE))
+
+    def test_airplane_mode_switched_on_in_the_pause_of_a_finished_step(self):
+        self.pause = lambda: self.put(wwan="disabled")
+        for step in ("radio", "driver"):
+            self.put(wifi="enabled", wwan="enabled")
+            self.assertEqual(mod.NmSystem().step(step, HUNG), (False, mod.AIRPLANE_MODE))
+            self.assertEqual((self.says("wifi"), self.says("driver")), ("disabled", "loaded"))
+
+    def test_the_driver_step_still_runs_when_the_radio_step_could_not_switch_it_on(self):
+        (self.dir / "refuse").touch()
+        system = mod.NmSystem()
+        self.assertEqual(system.step("radio", HUNG), (False, "refused"))
+        (self.dir / "refuse").unlink()
+        self.assertEqual(system.step("driver", HUNG), (True, ""))
+        self.assertEqual((self.says("wifi"), system.step_open), ("enabled", False))
+
+    def test_airplane_mode_that_cannot_be_read_is_not_overruled(self):
+        self.pause = lambda: (self.put(wwan="disabled"), (self.dir / "mute").touch())
+        system = mod.NmSystem()
+        self.assertFalse(system.step("radio", HUNG)[0])
+        self.assertEqual((self.says("wifi"), system.step_open), ("disabled", True))
+        (self.dir / "mute").unlink()
+        system.finish_step()
+        self.assertEqual((self.says("wifi"), system.step_open), ("disabled", False))
+
+    def test_airplane_mode_during_the_driver_step_still_counts_as_a_reload(self):
+        self.pause = lambda: self.put(wwan="disabled")
+        system = mod.NmSystem()
+        system.observe, system.leave_out = lambda: HUNG, lambda _device, _bssid: True
+        watcher = mod.Watcher(system)
+        with unittest.mock.patch.object(mod, "DEGRADED_POLLS", 1), unittest.mock.patch.object(mod, "LADDER", ("driver",)):
+            watcher.tick()
+        self.assertEqual((self.says("wifi"), self.says("driver")), ("disabled", "loaded"))
+        self.assertEqual(watcher.last_driver_reload, self.now, "not again within half an hour")
+
+    def test_a_stop_before_the_note_is_written(self):
+        for step in ("radio", "driver"):
+            self.ladder = (step,)
+            with unittest.mock.patch.object(mod.NmSystem, "_keep_note", side_effect=SystemExit(0)), \
+                    unittest.mock.patch.object(mod.AccessPointGuard, "close") as close:
+                self.run_watch()
+            close.assert_called_once()
+            self.assertEqual(self.says("wifi"), "enabled")
+
+    def test_a_ladder_ends_when_a_person_has_switched_wifi_off(self):
+        system = FakeSystem([HUNG])
+        system.step = lambda name, _seen: (system.steps.append(name), (True, "") if name == "reconnect" else (False, mod.WIFI_IS_OFF))[1]
+        watcher = mod.Watcher(system)
+        for _ in range(2):
+            watcher.tick()
+        self.assertEqual(system.steps, ["mobile_up", "reconnect", "radio"])
+        self.assertIsNone(watcher.last_driver_reload, "the driver was not reloaded")
+
+    def test_a_person_who_switched_it_on_and_off_long_after_a_crash_wins(self):
+        self.ladder = ("driver",)
+        self.crash()
+        self.now += 3600
+        logs = self.run_watch(hung=False, ticks=2)
+        self.assertEqual(self.says("driver"), "loaded", "or switching Wi-Fi on by hand would find no Wi-Fi")
+        self.assertEqual(self.says("wifi"), "disabled")
+        self.assertIn("left as it is", logs)
+        self.assertFalse(os.path.exists(mod.STEP_FILE))
+
+    def test_airplane_mode_switched_on_in_the_middle_of_a_step_wins(self):
+        plane = lambda: self.put(wwan="disabled")
+        for name, end in (("stop", lambda: self.run_watch(plane)), ("crash", lambda: self.crash(plane))):
+            with self.subTest(name):
+                self.put(wifi="enabled", wwan="enabled")
+                end()
+                self.assertEqual(self.says("wifi"), "disabled")
+                self.run_watch(hung=False, ticks=3)
+                self.assertEqual(self.says("wifi"), "disabled", "also at the next start")
+
+    def test_and_wifi_comes_back_when_airplane_mode_ends(self):
+        # The kernel noted Wi-Fi as "off before airplane mode", so nobody else switches it on.
+        self.run_watch(lambda: self.put(wwan="disabled"))
+        self.now += 3600
+        self.run_watch(hung=False)
+        self.assertEqual((self.says("wifi"), self.waits), ("disabled", [mod.IDLE_WAIT_SECS]), "no quick looks in airplane mode")
+        self.put(wwan="enabled")
+        system = mod.NmSystem()
+        system.finish_step()
+        self.assertEqual((self.says("wifi"), system.step_open), ("disabled", True), "the kernel checks its own switches first")
+        self.now += mod.POLL_SECS
+        system.finish_step()
+        self.assertEqual((self.says("wifi"), system.step_open), ("enabled", False))
+        self.assertFalse(os.path.exists(mod.STEP_FILE))
+
+    def test_wifi_used_in_airplane_mode_is_switched_on_again(self):
+        self.put(wwan="disabled")
+        self.run_watch(lambda: None)
+        self.assertEqual(self.says("wifi"), "enabled")
+
+    def test_wifi_is_switched_on_even_when_the_driver_does_not_load(self):
+        (self.dir / "noload").touch()
+        ok, why = mod.NmSystem().step("driver", HUNG)
+        self.assertEqual((ok, why, self.says("wifi")), (False, "no driver", "enabled"))
+
+    def test_a_refused_order_is_given_again_soon(self):
+        (self.dir / "refuse").touch()
+        system = mod.NmSystem()
+        self.assertEqual(system.step("radio", HUNG), (False, "refused"))
+        watcher = mod.Watcher(system)
+        system.observe = lambda: Obs("full", "wlan0", None, False, None, "Mobile data", True, True)
+        seen = watcher.tick()
+        self.assertLessEqual(watcher.next_wait_secs(seen), mod.POLL_SECS)
+        (self.dir / "refuse").unlink()
+        watcher.tick()
+        self.assertEqual(self.says("wifi"), "enabled")
+        self.assertEqual(watcher.next_wait_secs(seen), mod.IDLE_WAIT_SECS)
+
+    def test_a_normal_step_leaves_nothing_behind(self):
+        for step in ("radio", "driver"):
+            self.assertEqual(mod.NmSystem().step(step, HUNG), (True, ""))
+            self.assertEqual((self.says("wifi"), self.says("driver")), ("enabled", "loaded"))
+            self.assertFalse(os.path.exists(mod.STEP_FILE))
+
+    def test_a_note_that_cannot_be_written_or_read_does_not_stop_the_repair(self):
+        (self.dir / "state").rmdir()
+        (self.dir / "state").write_text("not a folder")
+        self.assertEqual(mod.NmSystem().step("radio", HUNG), (True, ""))
+        (self.dir / "state").unlink()
+        (self.dir / "state").mkdir()
+        for text in ("", "[]", "{}", '{"step": 1}'):
+            pathlib.Path(mod.STEP_FILE).write_text(text)
+            self.put(wifi="disabled")
+            self.run_watch(hung=False)
+            self.assertEqual(self.says("wifi"), "disabled")
+
+    def test_the_unit_keeps_the_note_over_a_restart(self):
+        unit = pathlib.Path(__file__).parents[1] / "bundle/network/chariox-link-watch.service"
+        self.assertIn("\nStateDirectory=chariox-link-watch\n", unit.read_text())
+
+
 class ParseTest(unittest.TestCase):
     def test_connectivity_words(self):
         for text, word in [("full\n", "full"), ("4 (full)", "full"), ("limited", "limited"), ("", "unknown"), ("none", "none")]:
@@ -861,6 +1526,50 @@ esac
         ok, detail = mod.NmSystem().step("prefer_5ghz", obs)
         self.assertFalse(ok)
         self.assertEqual(detail, "FAIL")
+
+    def test_the_wifi_program_is_told_through_a_socket_it_can_reach(self):
+        with tempfile.TemporaryDirectory() as run:
+            saved, mod.HEALTH_FILE = mod.HEALTH_FILE, os.path.join(run, "link-health.json")
+            self.addCleanup(setattr, mod, "HEALTH_FILE", saved)
+            log = os.path.join(run, "log")
+            self._fake_bins({"wpa_cli": f'printf "[%s]" "$@" >> {log}; echo >> {log}; echo OK'})
+            self.assertTrue(mod.NmSystem().leave_out("wlan0", WEAK))
+            self.assertTrue(mod.NmSystem().leave_out("wlan0", None))
+            self.assertEqual(pathlib.Path(log).read_text().splitlines(), [
+                f"[-s][{run}][-i][wlan0][set][disallow_aps][bssid {WEAK}]",
+                f"[-s][{run}][-i][wlan0][set][disallow_aps][]",
+            ])
+            self._fake_bins({"wpa_cli": "echo FAIL"})
+            self.assertFalse(mod.NmSystem().leave_out("wlan0", WEAK))
+
+    def test_no_address_and_no_network_name_in_the_log_when_a_command_hangs_or_fails(self):
+        seen = Obs("full", "wlan0", "Home", True, "full", preferred_5ghz_bssid=WEAK.lower())
+        self._fake_bins({"wpa_cli": "exec sleep 5", "nmcli": "exec sleep 5"})
+        for error in (None, PermissionError(13, "no")):
+            system = mod.NmSystem()
+            with unittest.mock.patch.object(mod, "PROBE_TIMEOUT_SECS", 0.05), unittest.mock.patch.object(mod, "COMMAND_TIMEOUT_SECS", 0.05), \
+                    unittest.mock.patch.object(mod.NmSystem._run, "__kwdefaults__", {"check": False, "timeout": 0.05}), \
+                    unittest.mock.patch.object(mod.subprocess, "run", side_effect=error, wraps=None if error else mod.subprocess.run), \
+                    self.assertLogs(level=logging.INFO) as logs:
+                system.leave_out("wlan0", WEAK)
+                for name in ("prefer_5ghz", "reconnect"):
+                    logging.info("%s", system.step(name, seen))
+            text = "\n".join(logs.output)
+            self.assertNotIn(WEAK.lower(), text.lower())
+            self.assertNotIn("Home", text)
+            self.assertIn("wpa_cli", text)
+            self.assertIn("connection up id", text)
+
+    def test_the_access_point_list_is_parsed(self):
+        text = (
+            "*:Ko\\:ti:02\\:00\\:00\\:00\\:00\\:05:/org/freedesktop/NetworkManager/AccessPoint/5\n"
+            " ::02\\:00\\:00\\:00\\:00\\:0a:/org/freedesktop/NetworkManager/AccessPoint/6\n"
+            "broken\n"
+        )
+        self.assertEqual(mod.parse_access_points(text), [
+            mod.AccessPoint(AP + "5", "Ko:ti", WEAK, True),
+            mod.AccessPoint(AP + "6", "", "02:00:00:00:00:0A", False),
+        ])
 
     def test_captive_portal_with_icmp_blocked_is_preserved(self):
         self._fake_bins({
@@ -1231,6 +1940,477 @@ exit 0
         lines = log_file.read_text().splitlines()
         self.assertIn("mmcli -m any -e", lines)
         self.assertGreaterEqual(lines.count("nmcli --wait 0 connection up id Mobile data"), 3)
+
+
+class SavedWifiRetryTest(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        mod.HEALTH_FILE = os.path.join(self.dir.name, "run", "link-health.json")
+        self.saved_home = mod.SavedWifi("Home", True, False, 1798100000)
+        self.ap5 = mod.AccessPoint(AP + "5", "Home", WEAK, False)
+        self.ap24 = mod.AccessPoint(AP + "2", "Home", BETTER, False)
+
+    def health(self):
+        return json.loads(pathlib.Path(mod.HEALTH_FILE).read_text())
+
+    def _obs(self, *, associated=False, conn=None, connecting=False, online=True, radio_on=True, wwan_on=True,
+             call_active=False, dev_auto=True, profiles=None):
+        return Obs(
+            "full" if online else "none",
+            "wlan0",
+            conn,
+            associated,
+            "full" if associated else None,
+            "Mobile data",
+            True,
+            online and not associated,
+            call_active=call_active,
+            wifi_connecting=connecting,
+            wifi_radio_on=radio_on,
+            wwan_radio_on=wwan_on,
+            wifi_device_autoconnect=dev_auto,
+            wifi_profiles=tuple(profiles if profiles is not None else [self.saved_home]),
+        )
+
+    def _trigger_no_secrets(self, watcher, system, *, old_state=mod.DEVICE_ACTIVATED, self_disc=True, bssid=WEAK):
+        system.self_disconnect = self_disc
+        system.self_disconnect_bssid = bssid
+        watcher.on_event(state_line(mod.DEVICE_NEED_AUTH, old_state, mod.REASON_SUPPLICANT_DISCONNECT))
+        woke = watcher.on_event(state_line(mod.DEVICE_FAILED, mod.DEVICE_NEED_AUTH, mod.REASON_NO_SECRETS))
+        self.assertTrue(woke)
+
+    def test_kernel_self_disconnect_excludes_bad_ap_and_retries_soon_even_on_call_with_mobile_online(self):
+        connected = self._obs(associated=True, conn="Home", call_active=True)
+        disc = self._obs(associated=False, conn=None, online=True, call_active=True)
+        system = FakeSystem([connected, disc, disc, connected])
+        system.near = [self.ap5, self.ap24]
+        watcher = mod.Watcher(system)
+        with self.assertLogs(level=logging.INFO) as logs:
+            watcher.tick()
+            self._trigger_no_secrets(watcher, system, self_disc=True, bssid=WEAK)
+            watcher.tick()
+            self.assertEqual(watcher.guard.left_out, WEAK)
+            self.assertIn(WEAK, system.told)
+            self.assertLessEqual(watcher.next_wait_secs(disc), 5.0)
+            system.clock += mod.SAVED_WIFI_RETRY_SECS[0]
+            watcher.tick()
+            self.assertEqual(system.steps, ["wifi_up"])
+            self.assertEqual(watcher.guard.left_out, WEAK)
+            watcher.tick()
+        self.assertFalse(watcher.retry.active)
+        self.assertEqual(watcher.guard.left_out, WEAK)
+        self.assertIsNone(watcher.guard.holding_for_retry)
+        text = "\n".join(logs.output)
+        self.assertNotIn("Home", text)
+        self.assertNotIn(WEAK.lower(), text.lower())
+        self.assertFalse(self.health()["wifi_auth_ask"])
+
+    def test_single_ap_is_never_excluded_but_still_retried_with_growing_pauses(self):
+        connected = self._obs(associated=True, conn="Home")
+        disc = self._obs(associated=False, conn=None)
+        system = FakeSystem([connected] + [disc] * 20)
+        system.near = [self.ap5]
+        watcher = mod.Watcher(system)
+        with self.assertLogs(level=logging.INFO):
+            watcher.tick()
+            self._trigger_no_secrets(watcher, system, self_disc=True, bssid=WEAK)
+            watcher.tick()
+            self.assertIsNone(watcher.guard.left_out)
+            self.assertEqual(system.told, [None])
+            waits = []
+            for _ in range(4):
+                w = watcher.next_wait_secs(disc)
+                waits.append(w)
+                system.clock += w
+                watcher.tick()
+        self.assertEqual(system.steps, ["wifi_up"] * 4)
+        self.assertEqual(waits, list(mod.SAVED_WIFI_RETRY_SECS[:4]))
+        self.assertTrue(watcher.retry.active)
+
+    def test_exclusion_ends_when_time_is_over_or_other_half_is_gone(self):
+        connected = self._obs(associated=True, conn="Home")
+        disc = self._obs(associated=False, conn=None)
+        system = FakeSystem([connected, disc, disc])
+        system.near = [self.ap5, self.ap24]
+        watcher = mod.Watcher(system)
+        with self.assertLogs(level=logging.INFO):
+            watcher.tick()
+            self._trigger_no_secrets(watcher, system, self_disc=True, bssid=WEAK)
+            watcher.tick()
+            self.assertEqual(watcher.guard.left_out, WEAK)
+            system.near = [self.ap5]
+            watcher.tick()
+            self.assertIsNone(watcher.guard.left_out)
+            self.assertIsNone(system.told[-1])
+
+        system2 = FakeSystem([connected, disc, disc])
+        system2.near = [self.ap5, self.ap24]
+        watcher2 = mod.Watcher(system2)
+        with self.assertLogs(level=logging.INFO):
+            watcher2.tick()
+            self._trigger_no_secrets(watcher2, system2, self_disc=True, bssid=WEAK)
+            watcher2.tick()
+            self.assertEqual(watcher2.guard.left_out, WEAK)
+            system2.clock += mod.LEAVE_OUT_SECS + 1
+            watcher2.tick()
+            self.assertIsNone(watcher2.guard.left_out)
+
+    def test_never_worked_wrong_key_is_not_retried_so_person_is_asked(self):
+        never_used = mod.SavedWifi("Cafe", True, False, 0)
+        disc = self._obs(associated=False, conn=None, profiles=[never_used])
+        system = FakeSystem([disc] * 5)
+        system.active_conn = "Cafe"
+        watcher = mod.Watcher(system)
+        with self.assertLogs(level=logging.INFO):
+            watcher.tick()
+            self._trigger_no_secrets(watcher, system, old_state=mod.DEVICE_CONFIG, self_disc=False, bssid=WEAK)
+            watcher.tick()
+            system.clock += 30
+            watcher.tick()
+        self.assertFalse(watcher.retry.active)
+        self.assertEqual(system.steps, [])
+
+    def test_changed_router_key_asks_after_three_non_self_failures_and_keeps_quiet_retries(self):
+        connected = self._obs(associated=True, conn="Home")
+        disc = self._obs(associated=False, conn=None)
+        system = FakeSystem([connected] + [disc] * 10)
+        watcher = mod.Watcher(system)
+        with self.assertLogs(level=logging.INFO):
+            watcher.tick()
+            self._trigger_no_secrets(watcher, system, self_disc=False, bssid=WEAK)
+            watcher.tick()
+            self.assertFalse(watcher.retry.ask_user)
+            self.assertFalse(self.health()["wifi_auth_ask"])
+            self._trigger_no_secrets(watcher, system, old_state=mod.DEVICE_CONFIG, self_disc=False, bssid=WEAK)
+            watcher.tick()
+            self.assertFalse(watcher.retry.ask_user)
+            self._trigger_no_secrets(watcher, system, old_state=mod.DEVICE_CONFIG, self_disc=False, bssid=WEAK)
+            watcher.tick()
+            self.assertTrue(watcher.retry.ask_user)
+            self.assertTrue(self.health()["wifi_auth_ask"])
+            self.assertGreaterEqual(watcher.next_wait_secs(disc), mod.SAVED_WIFI_QUIET_RETRY_SECS[0])
+            system.clock += mod.SAVED_WIFI_QUIET_RETRY_SECS[0]
+            watcher.tick()
+            self.assertEqual(system.steps, ["wifi_up"])
+
+    def test_ap_added_screen_on_and_call_end_restart_retries_immediately(self):
+        connected = self._obs(associated=True, conn="Home", call_active=True)
+        disc_call = self._obs(associated=False, conn=None, call_active=True)
+        disc_done = self._obs(associated=False, conn=None, call_active=False)
+
+        system = FakeSystem([connected, disc_call, disc_done])
+        watcher = mod.Watcher(system)
+        with self.assertLogs(level=logging.INFO):
+            watcher.tick()
+            self._trigger_no_secrets(watcher, system, self_disc=True, bssid=WEAK)
+            watcher.tick()
+            watcher.retry.attempt = 5
+            watcher.retry.next_try_at = system.clock + 120.0
+            watcher.tick()
+        self.assertEqual(system.steps, ["wifi_up"])
+
+        system2 = FakeSystem([connected, disc_done, disc_done])
+        system2.screen = False
+        watcher2 = mod.Watcher(system2)
+        with self.assertLogs(level=logging.INFO):
+            watcher2.tick()
+            self._trigger_no_secrets(watcher2, system2, self_disc=True, bssid=WEAK)
+            watcher2.tick()
+            watcher2.retry.attempt = 5
+            watcher2.retry.next_try_at = system2.clock + 120.0
+            self.assertFalse(watcher2.retry.screen_woke())
+            system2.screen = True
+            self.assertTrue(watcher2.retry.screen_woke())
+            watcher2.tick()
+        self.assertEqual(system2.steps, ["wifi_up"])
+
+        system3 = FakeSystem([connected, disc_done, disc_done])
+        system3.near = [self.ap5]
+        watcher3 = mod.Watcher(system3)
+        with self.assertLogs(level=logging.INFO):
+            watcher3.tick()
+            self._trigger_no_secrets(watcher3, system3, self_disc=True, bssid=WEAK)
+            watcher3.tick()
+            watcher3.retry.attempt = 5
+            watcher3.retry.next_try_at = system3.clock + 120.0
+            system3.near = [self.ap5, self.ap24]
+            woke = watcher3.on_event(
+                f"{WIFI}: org.freedesktop.NetworkManager.Device.Wireless.AccessPointAdded (objectpath '{AP}2',)"
+            )
+            self.assertTrue(woke)
+            watcher3.tick()
+        self.assertEqual(system3.steps, ["wifi_up"])
+
+    def test_user_choices_always_win_and_hold_across_watcher_restart(self):
+        connected = self._obs(associated=True, conn="Home")
+        disc = self._obs(associated=False, conn=None)
+
+        s = FakeSystem([connected, disc, disc])
+        s.near = [self.ap5, self.ap24]
+        w = mod.Watcher(s)
+        with self.assertLogs(level=logging.INFO):
+            w.tick()
+            self._trigger_no_secrets(w, s, self_disc=True, bssid=WEAK)
+            w.tick()
+            self.assertTrue(w.retry.active)
+            w.on_event(state_line(mod.DEVICE_DISCONNECTED, mod.DEVICE_ACTIVATED, mod.REASON_USER_REQUESTED))
+            s.clock += 10
+            w.tick()
+        self.assertFalse(w.retry.active)
+        self.assertIsNone(w.guard.left_out)
+        self.assertEqual(s.steps, [])
+
+        s = FakeSystem([connected, disc, self._obs(associated=False, conn=None, dev_auto=False)])
+        w = mod.Watcher(s)
+        with self.assertLogs(level=logging.INFO):
+            w.tick()
+            self._trigger_no_secrets(w, s, self_disc=True, bssid=WEAK)
+            w.tick()
+            s.clock += 10
+            w.tick()
+        self.assertFalse(w.retry.active)
+        self.assertEqual(s.steps, [])
+
+        s = FakeSystem([connected, disc, self._obs(associated=False, conn=None, radio_on=False, wwan_on=True)])
+        w = mod.Watcher(s)
+        with self.assertLogs(level=logging.INFO):
+            w.tick()
+            self._trigger_no_secrets(w, s, self_disc=True, bssid=WEAK)
+            w.tick()
+            s.clock += 10
+            w.tick()
+        self.assertFalse(w.retry.active)
+        self.assertEqual(s.steps, [])
+
+        s = FakeSystem([connected, disc, self._obs(associated=False, conn=None, radio_on=False, wwan_on=False)])
+        w = mod.Watcher(s)
+        with self.assertLogs(level=logging.INFO):
+            w.tick()
+            self._trigger_no_secrets(w, s, self_disc=True, bssid=WEAK)
+            w.tick()
+            s.clock += 10
+            w.tick()
+        self.assertFalse(w.retry.active)
+        self.assertEqual(s.steps, [])
+
+        no_auto = mod.SavedWifi("Home", False, False, 1798100000)
+        s = FakeSystem([connected, self._obs(associated=False, conn=None, profiles=[no_auto])])
+        w = mod.Watcher(s)
+        with self.assertLogs(level=logging.INFO):
+            w.tick()
+            self._trigger_no_secrets(w, s, self_disc=True, bssid=WEAK)
+            w.tick()
+            s.clock += 10
+            w.tick()
+        self.assertFalse(w.retry.active)
+        self.assertEqual(s.steps, [])
+
+        s = FakeSystem([connected, disc, self._obs(associated=False, conn="Work", connecting=True)])
+        w = mod.Watcher(s)
+        with self.assertLogs(level=logging.INFO):
+            w.tick()
+            self._trigger_no_secrets(w, s, self_disc=True, bssid=WEAK)
+            w.tick()
+            s.clock += 10
+            w.tick()
+        self.assertFalse(w.retry.active)
+        self.assertEqual(s.steps, [])
+
+        s_reboot = FakeSystem([disc, disc, disc])
+        w_reboot = mod.Watcher(s_reboot)
+        with self.assertLogs(level=logging.INFO):
+            logging.info("start")
+            for _ in range(3):
+                w_reboot.tick()
+                s_reboot.clock += 10
+        self.assertEqual(s_reboot.steps, [])
+        self.assertFalse(w_reboot.retry.active)
+
+    def test_kernel_log_recognises_corrupt_beacon_mode_change_and_bssid(self):
+        ours, kernel = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        ours.setblocking(False)
+        self.addCleanup(kernel.close)
+        self.addCleanup(ours.close)
+        system = mod.NmSystem()
+        system.kernel_log.fd = ours.fileno()
+        for num, line in enumerate((
+            f"wlan0: associating to AP {WEAK.lower()} with corrupt beacon",
+            "wlan0: VHT information is missing, disabling VHT",
+            "wlan0: AP appears to change mode (expected VHT, found HT), disconnect",
+        )):
+            kernel.send(f"6,{num},1000,-;{line}\n".encode())
+        self_disc, bssid = system.recent_self_disconnect()
+        self.assertTrue(self_disc)
+        self.assertEqual(bssid, WEAK)
+
+    def test_kernel_log_vht_missing_alone_is_not_a_self_disconnect(self):
+        ours, kernel = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        ours.setblocking(False)
+        self.addCleanup(kernel.close)
+        self.addCleanup(ours.close)
+        system = mod.NmSystem()
+        system.kernel_log.fd = ours.fileno()
+        for num, line in enumerate((
+            f"wlan0: associating to AP {WEAK.lower()} with corrupt beacon",
+            "wlan0: VHT information is missing, disabling VHT",
+        )):
+            kernel.send(f"6,{num},1000,-;{line}\n".encode())
+        self_disc, bssid = system.recent_self_disconnect()
+        self.assertFalse(self_disc)
+        self.assertEqual(bssid, WEAK)
+
+    def test_screen_on_reads_backlight_and_kiosk_state_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bl = pathlib.Path(tmp) / "panel0"
+            bl.mkdir()
+            (bl / "bl_power").write_text("4\n")
+            (bl / "actual_brightness").write_text("0\n")
+            old_bl, old_sf = mod.BACKLIGHT_DIR, mod.SCREEN_STATE_FILE
+            mod.BACKLIGHT_DIR, mod.SCREEN_STATE_FILE = tmp, ""
+            self.addCleanup(setattr, mod, "BACKLIGHT_DIR", old_bl)
+            self.addCleanup(setattr, mod, "SCREEN_STATE_FILE", old_sf)
+            nm = mod.NmSystem()
+            self.assertFalse(nm.screen_on())
+            (bl / "bl_power").write_text("0\n")
+            (bl / "actual_brightness").write_text("120\n")
+            self.assertTrue(nm.screen_on())
+
+    def test_stale_last_connected_conn_never_steals_no_secrets_from_another_network(self):
+        connected = self._obs(associated=True, conn="Home")
+        never_used_cafe = mod.SavedWifi("Cafe", True, False, 0)
+        disc = self._obs(associated=False, conn=None, profiles=[self.saved_home, never_used_cafe])
+        system = FakeSystem([connected, disc, disc, disc])
+        system.near = [self.ap5, self.ap24]
+        watcher = mod.Watcher(system)
+        with self.assertLogs(level=logging.INFO):
+            watcher.tick()
+            # User was on Home, now tries joining Cafe (wrong key) while still/just disconnected.
+            system.active_conn = "Cafe"
+            self._trigger_no_secrets(watcher, system, old_state=mod.DEVICE_CONFIG, self_disc=False, bssid=WEAK)
+            watcher.tick()
+            system.clock += 10
+            watcher.tick()
+        self.assertFalse(watcher.retry.active)
+        self.assertEqual(system.steps, [])
+
+        # Even if active_wifi_connection already cleared to None on a non-activated attempt, never fall back to stale Home.
+        system2 = FakeSystem([connected, disc, disc, disc])
+        watcher2 = mod.Watcher(system2)
+        watcher2.tick()
+        watcher2.tick()
+        system2.active_conn = None
+        watcher2.on_event(state_line(mod.DEVICE_NEED_AUTH, mod.DEVICE_CONFIG, mod.REASON_SUPPLICANT_DISCONNECT))
+        watcher2.on_event(state_line(mod.DEVICE_FAILED, mod.DEVICE_NEED_AUTH, mod.REASON_NO_SECRETS))
+        watcher2.tick()
+        system2.clock += 10
+        watcher2.tick()
+        self.assertFalse(watcher2.retry.active)
+        self.assertEqual(system2.steps, [])
+
+    def test_recent_self_disconnect_is_consumed_so_later_wrong_key_is_not_misclassified(self):
+        ours, kernel = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        ours.setblocking(False)
+        self.addCleanup(kernel.close)
+        self.addCleanup(ours.close)
+        clock = [1000.0]
+        system = mod.NmSystem()
+        system.now = lambda: clock[0]
+        system.kernel_log.fd = ours.fileno()
+        for num, line in enumerate((
+            f"wlan0: associating to AP {WEAK.lower()} with corrupt beacon",
+            "wlan0: AP appears to change mode (expected VHT, found HT), disconnect",
+        )):
+            kernel.send(f"6,{num},1000,-;{line}\n".encode())
+        first_disc, first_bssid = system.recent_self_disconnect()
+        self.assertTrue(first_disc)
+        self.assertEqual(first_bssid, WEAK)
+        clock[0] += 2.0
+        second_disc, _ = system.recent_self_disconnect()
+        self.assertFalse(second_disc)
+
+    def test_link_health_publishes_self_disconnect_and_scoped_auth_ask(self):
+        ours, kernel = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        ours.setblocking(False)
+        self.addCleanup(kernel.close)
+        self.addCleanup(ours.close)
+        nm = mod.NmSystem()
+        nm.kernel_log.fd = ours.fileno()
+        for num, line in enumerate((
+            f"wlan0: associating to AP {WEAK.lower()} with corrupt beacon",
+            "wlan0: AP appears to change mode (expected VHT, found HT), disconnect",
+        )):
+            kernel.send(f"6,{num},1000,-;{line}\n".encode())
+        sd_at_ms, sd_bssid = nm.last_self_disconnect()
+        self.assertIsInstance(sd_at_ms, int)
+        self.assertGreater(sd_at_ms, 0)
+        self.assertEqual(sd_bssid, WEAK)
+
+        connected = self._obs(associated=True, conn="Home")
+        disc = self._obs(associated=False, conn=None)
+        system = FakeSystem([connected] + [disc] * 8)
+        watcher = mod.Watcher(system)
+        with self.assertLogs(level=logging.INFO):
+            watcher.tick()
+            system.last_sd = (1798100001234, WEAK)
+            watcher.on_event(state_line(mod.DEVICE_NEED_AUTH, mod.DEVICE_ACTIVATED, mod.REASON_SUPPLICANT_DISCONNECT))
+            health = self.health()
+            self.assertEqual(health.get("wifi_self_disconnect_at_ms"), 1798100001234)
+            self.assertEqual(health.get("wifi_self_disconnect_bssid"), WEAK)
+            self.assertIsNone(health.get("wifi_auth_ask_connection"))
+            for old_s in (mod.DEVICE_ACTIVATED, mod.DEVICE_CONFIG, mod.DEVICE_CONFIG):
+                self._trigger_no_secrets(watcher, system, old_state=old_s, self_disc=False, bssid=WEAK)
+                watcher.tick()
+            health = self.health()
+            self.assertTrue(health["wifi_auth_ask"])
+            self.assertEqual(health.get("wifi_auth_ask_connection"), "Home")
+
+    def test_offline_call_end_restarts_retries_and_first_gsm_profile_wins(self):
+        seen = mod.parse_observation(
+            "none",
+            "wlan0:wifi:disconnected:\n",
+            None,
+            "Primary SIM:gsm:yes:no\nBackup SIM:gsm:no:no\nHome:802-11-wireless:yes:no:1798100000\n",
+        )
+        self.assertEqual(seen.mobile_profile, "Primary SIM")
+        self.assertTrue(seen.mobile_data_on)
+
+        connected = self._obs(associated=True, conn="Home", online=True, call_active=False)
+        disc_offline = self._obs(associated=False, conn=None, online=False, call_active=False)
+        system = FakeSystem([connected, disc_offline, disc_offline])
+        system.in_call = True
+        watcher = mod.Watcher(system)
+        with self.assertLogs(level=logging.INFO):
+            watcher.tick()
+            self._trigger_no_secrets(watcher, system, self_disc=True, bssid=WEAK)
+            watcher.tick()
+            watcher.retry.attempt = 5
+            watcher.retry.next_try_at = system.clock + 120.0
+            system.in_call = False
+            watcher.tick()
+        self.assertIn("wifi_up", system.steps)
+
+    def test_connecting_conn_captured_at_prepare_survives_fast_need_auth_to_disconnected_teardown(self):
+        connected = self._obs(associated=True, conn="Home")
+        disc = self._obs(associated=False, conn=None)
+        system = FakeSystem([connected, disc, disc, disc])
+        watcher = mod.Watcher(system)
+        with self.assertLogs(level=logging.INFO):
+            watcher.tick()
+            # Re-activation after disconnect: NM enters PREPARE with Home active, then fails NEED_AUTH -> FAILED -> DISCONNECTED
+            # within milliseconds so active_wifi_connection is already None by the time NEED_AUTH is queried.
+            watcher.on_event(state_line(mod.DEVICE_DISCONNECTED, mod.DEVICE_DEACTIVATING, 0))
+            system.active_conn = "Home"
+            watcher.on_event(state_line(mod.DEVICE_PREPARE, mod.DEVICE_DISCONNECTED, 0))
+            system.active_conn = None
+            watcher.on_event(state_line(mod.DEVICE_NEED_AUTH, mod.DEVICE_CONFIG, mod.REASON_SUPPLICANT_DISCONNECT))
+            watcher.on_event(state_line(mod.DEVICE_FAILED, mod.DEVICE_NEED_AUTH, mod.REASON_NO_SECRETS))
+            watcher.tick()
+            system.clock += mod.SAVED_WIFI_RETRY_SECS[0]
+            watcher.tick()
+        self.assertTrue(watcher.retry.active)
+        self.assertEqual(watcher.retry.connection, "Home")
+        self.assertEqual(system.steps, ["wifi_up"])
 
 
 if __name__ == "__main__":

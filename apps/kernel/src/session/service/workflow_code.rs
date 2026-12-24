@@ -303,6 +303,25 @@ impl SessionService {
                     .to_string(),
             });
         }
+        let previous_revision = current.revision();
+        let preserves_runtime_instances = current
+            .nodes()
+            .iter()
+            .map(|node| (node.id(), node.agent_id()))
+            .collect::<BTreeMap<_, _>>()
+            == nodes
+                .iter()
+                .map(|node| (node.id(), node.agent_id()))
+                .collect::<BTreeMap<_, _>>()
+            && current
+                .endpoints()
+                .iter()
+                .map(|ep| (ep.id(), (ep.entry_node_id(), ep.entry_node_ids())))
+                .collect::<BTreeMap<_, _>>()
+                == endpoints
+                    .iter()
+                    .map(|ep| (ep.id(), (ep.entry_node_id(), ep.entry_node_ids())))
+                    .collect::<BTreeMap<_, _>>();
         let default_max_concurrent = self.workflow_default_max_concurrent;
         let session =
             self.store
@@ -419,20 +438,29 @@ impl SessionService {
                 session.add_workflow_schedule(schedule);
             }
         }
-        let workflow =
-            session
-                .workflow_mut(&workflow_id)
-                .ok_or_else(|| DaemonError::WorkflowNotFound {
+        let updated_revision = {
+            let workflow = session.workflow_mut(&workflow_id).ok_or_else(|| {
+                DaemonError::WorkflowNotFound {
                     session_id: session_id.to_string(),
                     workflow_id: workflow_id.clone(),
-                })?;
-        workflow.bind_code_source(
-            source.artifact_name,
-            source.language,
-            source.source_sha256,
-            source.origin,
-            report.clone(),
-        );
+                }
+            })?;
+            workflow.bind_code_source(
+                source.artifact_name,
+                source.language,
+                source.source_sha256,
+                source.origin,
+                report.clone(),
+            );
+            workflow.revision()
+        };
+        if preserves_runtime_instances {
+            session.retarget_matching_workflow_runtime_instances_revision(
+                &workflow_id,
+                previous_revision,
+                updated_revision,
+            );
+        }
         Ok(report)
     }
 

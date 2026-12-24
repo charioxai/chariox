@@ -405,12 +405,42 @@ pub(crate) fn fixture_inbox_installation(
     package
 }
 
+/// The same App as `fixture_inbox_installation`, installed by `owner` under its own id.
+#[cfg(test)]
+pub(crate) fn fixture_named_installation(
+    store: &DurableKernelStateStore,
+    owner: &str,
+    installation_id: &str,
+) {
+    tests::trust_publisher(store, owner);
+    tests::install_package(store, owner, installation_id, tests::inbox_package());
+}
+
 /// `fixture_inbox_installation` with its release staged, so the incoming event's declared
 /// options can be read.
 #[cfg(test)]
 pub(crate) fn fixture_staged_inbox_installation(store: &DurableKernelStateStore, owner: &str) {
     let (bytes, publisher) = fixture_inbox_installation(store, owner);
     stage_fixture_release(store, &bytes, publisher);
+}
+
+/// An active `installed` App of `owner` that may open mail connections, with extra capabilities;
+/// `built_in`: signed by a publisher this kernel pinned itself.
+#[cfg(test)]
+pub(crate) fn fixture_mail_client_installation(
+    store: &DurableKernelStateStore,
+    owner: &str,
+    extra_capabilities: serde_json::Value,
+    built_in: bool,
+) {
+    let package = tests::mail_client_package(extra_capabilities);
+    let authority = if built_in {
+        crate::durable_state::app_publishers::BUILTIN_PIN_AUTHORITY
+    } else {
+        "kernel-fixture"
+    };
+    tests::catalog_for_owner_as(store, owner, package.clone(), authority);
+    stage_fixture_release(store, &package.0, package.1);
 }
 
 /// P1.20: a deployment's own active installation of `package`, as a
@@ -498,6 +528,13 @@ pub(crate) fn fixture_tool_package() -> (Vec<u8>, chariox_app_package::TrustedPu
     tests::tool_package()
 }
 
+/// Keeps the tool fixture's signed release, which an App's rules and calls are read from.
+#[cfg(test)]
+pub(crate) fn fixture_stage_tool_release(store: &DurableKernelStateStore) {
+    let (bytes, publisher) = tests::tool_package();
+    stage_fixture_release(store, &bytes, publisher);
+}
+
 /// Stages the tool fixture's release again as an update of `installation`
 /// (at generation 1) and approves it, without starting it.
 #[cfg(test)]
@@ -549,7 +586,7 @@ fn stage_fixture_release(
     bytes: &[u8],
     publisher: chariox_app_package::TrustedPublisher,
 ) {
-    let package = chariox_app_package::verify(
+    let package = chariox_app_package::verify_app(
         bytes,
         &chariox_app_package::VerificationPolicy::new(
             crate::local::LOCAL_DAEMON_PROTOCOL_VERSION,

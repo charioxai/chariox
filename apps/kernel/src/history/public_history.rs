@@ -227,6 +227,57 @@ impl OperationalHistoryStore {
         Ok(())
     }
 
+    /// Hands the searchable history of `rooms` from `old` to `new`. It lives in its own
+    /// file, so it follows the owner after the kernel's records did; an interrupted
+    /// pass leaves its rows under `old` for the next start.
+    pub(crate) fn enroll_public_history_owner(
+        &self,
+        old: &str,
+        new: &str,
+        rooms: &std::collections::BTreeSet<String>,
+    ) -> Result<(), DaemonError> {
+        let _projection = self.lock_public_history()?;
+        self.flush_public_history_appends_locked()?;
+        let mut connection = self.connection.lock().map_err(|_| invalid_search())?;
+        let tx = connection
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(public_error)?;
+        let found = {
+            let mut rooms = tx
+                .prepare("SELECT DISTINCT session_id FROM public_history WHERE owner_user_id=?1")
+                .map_err(public_error)?;
+            let found = rooms
+                .query_map([old], |row| row.get::<_, String>(0))
+                .map_err(public_error)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(public_error)?;
+            found
+        };
+        let moving: Vec<_> = found.iter().filter(|room| rooms.contains(*room)).collect();
+        if moving.is_empty() {
+            return Ok(());
+        }
+        for room in moving {
+            tx.execute(
+                "UPDATE public_history SET owner_user_id=?1,
+                    document_json=json_set(document_json,'$.owner_user_id',?1)
+                 WHERE owner_user_id=?2 AND session_id=?3",
+                params![new, old, room],
+            )
+            .map_err(public_error)?;
+            tx.execute(
+                "INSERT INTO public_history_revision(session_id,revision) VALUES(?1,1)
+                 ON CONFLICT(session_id) DO UPDATE SET revision=revision+1",
+                [room],
+            )
+            .map_err(public_error)?;
+        }
+        tx.commit().map_err(public_error)?;
+        drop(connection);
+        self.rows_rewritten();
+        Ok(())
+    }
+
     // Caller holds the public projection lock through the observation mutation.
     // This also fences in-flight appends before changing secret provenance.
     pub(crate) fn invalidate_public_history_locked(

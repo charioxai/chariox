@@ -305,6 +305,16 @@ pub(super) const OWNER_RESUME_PROMPT_PREFIX: &str = "task-resume-";
 pub(crate) fn is_owner_resume_prompt_id(prompt_id: &str) -> bool {
     prompt_id.starts_with(OWNER_RESUME_PROMPT_PREFIX)
 }
+/// The ids of `task`'s kernel follow-up turns: what those with a number start with (the goal's own
+/// next step, the owner's Resume), and the one of the kernel's single correction. The person sees
+/// their work under the prompt that began the task.
+pub(crate) fn follow_up_prompt_ids(task: &str) -> ([String; 2], String) {
+    (
+        [GOAL_CONTINUE_PROMPT_PREFIX, OWNER_RESUME_PROMPT_PREFIX]
+            .map(|prefix| format!("{prefix}{task}-")),
+        format!("{CORRECTION_PROMPT_PREFIX}{task}"),
+    )
+}
 const CATALOG_CONTINUATION_PROMPT_PREFIX: &str = "task-catalog:";
 /// The turn that resumes a request after a tool-catalog reload replays the
 /// person's own text; the person already sees it as the loader turn's prompt.

@@ -63,7 +63,7 @@ export function spawnLogged(executable, args, options) {
   const stderr = createWriteStream(options.stderr, { flags: "a" })
   const child = spawnOwned(executable, args, {
     cwd: options.cwd,
-    env: process.env,
+    env: options.env ?? process.env,
     detached: true,
     stdio: ["ignore", "pipe", "pipe"],
   })
@@ -270,13 +270,33 @@ export class JsonRpcClient {
   }
 }
 
+const openCodePassword = randomBytes(24).toString("base64url")
+
+export function openCodeEnvironment() {
+  return { ...process.env, OPENCODE_PASSWORD: openCodePassword, OPENCODE_DISABLE_AUTOUPDATE: "true" }
+}
+
+export async function openCodeRequest(baseUrl, method, route, body) {
+  const response = await fetch(new URL(route, baseUrl), {
+    method,
+    headers: {
+      authorization: `Basic ${Buffer.from(`opencode:${openCodePassword}`).toString("base64")}`,
+      ...(body === undefined ? {} : { "content-type": "application/json" }),
+    },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  })
+  const text = await response.text()
+  if (!response.ok) throw new Error(`OpenCode ${method} ${route} answered ${response.status}: ${text.slice(0, 500)}`)
+  return text ? JSON.parse(text) : null
+}
+
 export async function waitForOpenCode(baseUrl, child) {
   const deadline = Date.now() + 15_000
   while (Date.now() < deadline) {
     if (child.exitCode != null) throw new Error(`opencode serve exited before becoming ready: ${child.exitCode}`)
     try {
-      const response = await fetch(new URL("/global/health", baseUrl))
-      if (response.ok) return
+      await openCodeRequest(baseUrl, "GET", "/api/info")
+      return
     } catch {
       // keep polling
     }
@@ -285,42 +305,66 @@ export async function waitForOpenCode(baseUrl, child) {
   throw new Error(`timed out waiting for ${baseUrl}`)
 }
 
+/** A conversation that may read but not change anything. */
+export async function createOpenCodeSession(baseUrl, directory, model) {
+  const deny = (action) => ({ action, resource: "*", effect: "deny" })
+  const created = await openCodeRequest(baseUrl, "POST", "/api/session", {
+    location: { directory },
+    ...(model ? { model } : {}),
+    permissions: ["shell", "edit", "subagent"].map(deny),
+  })
+  const sessionId = created?.data?.id
+  if (!sessionId) throw new Error(`OpenCode session create returned no id: ${JSON.stringify(created)}`)
+  return sessionId
+}
+
+export async function openCodeIsWorking(baseUrl, sessionId) {
+  const active = await openCodeRequest(baseUrl, "GET", "/api/session/active")
+  return Boolean(active?.data?.[sessionId])
+}
+
 export async function waitForOpenCodeIdle(baseUrl, sessionId, timeoutMs) {
   const deadline = Date.now() + timeoutMs
   while (Date.now() < deadline) {
-    const statusMap = await fetchJson(new URL("/session/status", baseUrl)).catch(() => ({}))
-    const status = statusMap?.[sessionId]?.type ?? "idle"
-    if (status === "idle") return
+    if (!await openCodeIsWorking(baseUrl, sessionId)) return
     await sleep(250)
   }
   throw new Error(`timed out waiting for OpenCode session ${sessionId} to become idle`)
 }
 
+/** The conversation's messages, oldest first. */
+export async function openCodeMessages(baseUrl, sessionId) {
+  const page = await openCodeRequest(baseUrl, "GET", `/api/session/${sessionId}/message?limit=100&order=desc`)
+  return (page?.data ?? []).reverse()
+}
+
+export function openCodeMessageText(message) {
+  return (message.content ?? []).filter((part) => part.type === "text").map((part) => part.text ?? "").join("")
+}
+
+export function submitOpenCodePrompt(baseUrl, sessionId, id, text, delivery = "queue") {
+  return openCodeRequest(baseUrl, "POST", `/api/session/${sessionId}/prompt`, { id, text, delivery })
+}
+
 export async function opencodeTurn(baseUrl, sessionId, options, probe, token, suffix) {
   const messageId = nextOpenCodeMessageId()
-  const body = {
-    messageID: messageId,
-    system: hiddenInstruction(token),
-    parts: [{ type: "text", text: visiblePromptForTurn(probe, suffix.toUpperCase()) }],
-    agent: "build",
-    tools: {
-      bash: false,
-      edit: false,
-      write: false,
-      apply_patch: false,
-      multiedit: false,
-      task: false,
-    },
+  await openCodeRequest(baseUrl, "PUT", `/api/experimental/session/${sessionId}/instructions/entries/chariox`, {
+    value: hiddenInstruction(token),
+  })
+  await submitOpenCodePrompt(baseUrl, sessionId, messageId, visiblePromptForTurn(probe, suffix.toUpperCase()))
+  const deadline = Date.now() + options.timeoutMs
+  let messages = []
+  while (Date.now() < deadline) {
+    messages = await openCodeMessages(baseUrl, sessionId)
+    const own = messages.findIndex((message) => message.id === messageId)
+    const output = own < 0 ? "" : messages.slice(own + 1)
+      .filter((message) => message.type === "assistant").map(openCodeMessageText).join("").trim()
+    if (output && !await openCodeIsWorking(baseUrl, sessionId)) {
+      return { expectedToken: token, output, matched: output.includes(token), completed: true }
+    }
+    await sleep(500)
   }
-  const model = providerModel(options, "opencode")
-  const parsedModel = parseOpenCodeModel(model)
-  if (parsedModel) body.model = parsedModel
-  await fetchJson(new URL(`/session/${sessionId}/prompt_async`, baseUrl), {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify(body),
-  }, [200, 204])
-  return await waitForOpenCodeMessage(baseUrl, sessionId, messageId, token, options.timeoutMs)
+  return { expectedToken: token, output: JSON.stringify(messages).slice(-2000), matched: false, completed: false }
 }
 
 let opencodeMessageSequence = 0
@@ -337,51 +381,9 @@ export function nextOpenCodeMessageId() {
 
 export function parseOpenCodeModel(model) {
   if (!model || model === "default") return null
-  const [providerID, modelID] = model.split("/", 2)
-  if (!providerID || !modelID) return null
-  return { providerID, modelID }
-}
-
-export async function waitForOpenCodeMessage(baseUrl, sessionId, userMessageId, expectedToken, timeoutMs) {
-  const deadline = Date.now() + timeoutMs
-  let lastMessages = []
-  while (Date.now() < deadline) {
-    lastMessages = await fetchJson(new URL(`/session/${sessionId}/message`, baseUrl)).catch(() => [])
-    const messages = Array.isArray(lastMessages) ? lastMessages : []
-    const assistantMessages = messages.filter((message) =>
-      message?.info?.role === "assistant" && message?.info?.parentID === userMessageId
-    )
-    for (const message of assistantMessages) {
-      const output = (message.parts ?? []).map((part) => part.text ?? part.state?.output ?? "").join("")
-      const completed = Boolean(message.info?.time?.completed || message.info?.finish)
-      if (completed && output.trim()) {
-        return {
-          expectedToken,
-          output: output.trim(),
-          matched: output.includes(expectedToken),
-          completed,
-          finish: message.info?.finish ?? null,
-        }
-      }
-    }
-    await sleep(500)
-  }
-  return {
-    expectedToken,
-    output: JSON.stringify(lastMessages).slice(-2000),
-    matched: false,
-    completed: false,
-  }
-}
-
-export async function fetchJson(url, init, okStatuses = [200]) {
-  const response = await fetch(url, init)
-  if (!okStatuses.includes(response.status)) {
-    const text = await response.text().catch(() => "")
-    throw new Error(`${init?.method ?? "GET"} ${url} failed with ${response.status}: ${text.slice(0, 1000)}`)
-  }
-  if (response.status === 204) return null
-  return await response.json()
+  const [providerID, id] = model.split("/", 2)
+  if (!providerID || !id) return null
+  return { providerID, id }
 }
 
 export function summarizeProbe(input) {

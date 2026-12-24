@@ -192,6 +192,13 @@ impl KernelRuntimeState {
             (Vec::new(), None)
         };
 
+        let builtin_apps_missing = matches!(kind, "all" | "app")
+            .then(|| {
+                self.app_control()
+                    .builtin_apps_missing(agent.owner_user_id())
+            })
+            .flatten();
+
         Ok(crate::transport::runtime_tools::RuntimeToolResult {
             ok: true,
             payload: serde_json::json!({
@@ -201,7 +208,8 @@ impl KernelRuntimeState {
                     "scripts": scripts,
                     "connectors": connectors,
                     "apps": apps,
-                    "apps_next_cursor": apps_next_cursor
+                    "apps_next_cursor": apps_next_cursor,
+                    "builtin_apps_missing": builtin_apps_missing
                 }
             }),
         })

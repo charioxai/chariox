@@ -1,10 +1,9 @@
 //! OpenCode session endpoint operations and snapshots.
 
-use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::Value;
 
 use crate::error::DaemonError;
 
@@ -17,11 +16,6 @@ pub(super) const RECENT_MESSAGE_LIMIT: usize = 100;
 pub struct OpenCodeSessionSnapshot {
     pub status: OpenCodeSessionStatus,
     pub messages: Vec<OpenCodeMessage>,
-}
-
-#[derive(Debug, Deserialize)]
-struct OpenCodeSessionCreated {
-    id: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -88,13 +82,7 @@ fn deserialize_status_message<'de, D: serde::Deserializer<'de>>(
 
 impl OpenCodeClient {
     pub fn create_session(&self, permission: Option<Value>) -> Result<String, DaemonError> {
-        let mut body = json!({});
-        if let Some(permission) = permission {
-            body["permission"] = permission;
-        }
-        let created: OpenCodeSessionCreated =
-            self.send_json_request("POST", "/session", Some(&body))?;
-        Ok(created.id)
+        self.v2_create_session(permission.as_ref())
     }
 
     pub fn create_session_with_retry(
@@ -119,12 +107,7 @@ impl OpenCodeClient {
     }
 
     pub fn abort_session(&self, session_id: &str) -> Result<(), DaemonError> {
-        self.send_json_request::<serde_json::Value>(
-            "POST",
-            &format!("/session/{session_id}/abort"),
-            Some(&json!({})),
-        )?;
-        Ok(())
+        self.v2_abort_session(session_id)
     }
 
     pub fn update_session_permissions(
@@ -132,12 +115,7 @@ impl OpenCodeClient {
         session_id: &str,
         permission: Value,
     ) -> Result<(), DaemonError> {
-        let _: Value = self.send_json_request(
-            "PATCH",
-            &format!("/session/{session_id}"),
-            Some(&json!({ "permission": permission })),
-        )?;
-        Ok(())
+        self.v2_update_permissions(session_id, &permission)
     }
 
     pub fn reply_permission(
@@ -146,12 +124,7 @@ impl OpenCodeClient {
         permission_id: &str,
         response: &str,
     ) -> Result<(), DaemonError> {
-        let _: bool = self.send_json_request(
-            "POST",
-            &format!("/session/{session_id}/permissions/{permission_id}"),
-            Some(&json!({ "response": response })),
-        )?;
-        Ok(())
+        self.v2_reply_permission(session_id, permission_id, response)
     }
 
     pub fn snapshot(&self, session_id: &str) -> Result<OpenCodeSessionSnapshot, DaemonError> {
@@ -162,19 +135,10 @@ impl OpenCodeClient {
     }
 
     pub fn session_status(&self, session_id: &str) -> Result<OpenCodeSessionStatus, DaemonError> {
-        let mut status_map: BTreeMap<String, OpenCodeSessionStatus> =
-            self.send_json_request("GET", "/session/status", None)?;
-        // OpenCode removes idle sessions from SessionStatus.list(), so omission means idle.
-        Ok(status_map
-            .remove(session_id)
-            .unwrap_or_else(|| "idle".into()))
+        self.v2_session_status(session_id)
     }
 
     pub fn recent_messages(&self, session_id: &str) -> Result<Vec<OpenCodeMessage>, DaemonError> {
-        self.send_json_request(
-            "GET",
-            &format!("/session/{session_id}/message?limit={RECENT_MESSAGE_LIMIT}"),
-            None,
-        )
+        self.v2_recent_messages(session_id)
     }
 }

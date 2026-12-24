@@ -2,6 +2,9 @@
 use super::*;
 use crate::local::{DictationCommand, DictationResult};
 
+/// How often a large download looks at the network: about 10 MB on a fast mobile connection.
+const LOOK_AT_THE_NETWORK: std::time::Duration = std::time::Duration::from_secs(2);
+
 impl KernelRuntimeState {
     pub(crate) async fn dictation_request(
         &self,
@@ -20,6 +23,25 @@ impl KernelRuntimeState {
                     self.device_services()
                         .is_device_screen_thumbprint(thumbprint)
                 });
+        if let DictationCommand::DownloadBetterModel { mobile_data: false } = &command {
+            if self.device_services().over_mobile_data().await != Some(false) {
+                return Err(DaemonError::RelayTransport {
+                    operation: "dictation",
+                    code: "dictation_mobile_data".into(),
+                    message: "This phone is not on Wi-Fi. Connect to Wi-Fi, or allow the download over mobile data."
+                        .into(),
+                    retryable: true,
+                });
+            }
+        }
+        let watched = match &command {
+            DictationCommand::DownloadBetterModel { mobile_data }
+                if !self.owned.dictation.better_model_is_downloading() =>
+            {
+                Some(*mobile_data)
+            }
+            _ => None,
+        };
         let check_muted = match &command {
             DictationCommand::AppendAudio { offset: 0, .. } => from_this_device,
             DictationCommand::TranscribePartial { upload_id, .. }
@@ -99,7 +121,8 @@ impl KernelRuntimeState {
             .snapshot()
             .user_config
             .credential_vault;
-        self.owned
+        let done = self
+            .owned
             .dictation
             .handle_with_resolution(
                 owner,
@@ -109,7 +132,30 @@ impl KernelRuntimeState {
                 auto_selected,
                 from_device_screen,
             )
-            .await
+            .await;
+        if let (Some(mobile_data), Ok(_)) = (watched, &done) {
+            let state = self.clone();
+            tokio::spawn(async move { state.watch_better_download(mobile_data).await });
+        }
+        done
+    }
+
+    /// Ends the download when the phone leaves Wi-Fi, if the person did not agree to mobile data, and when a call needs
+    /// the line. What was fetched stays.
+    async fn watch_better_download(&self, mobile_data: bool) {
+        while self.owned.dictation.better_model_is_downloading() {
+            if self.owned.calls.call_open() {
+                self.owned.dictation.stop_better_download(
+                    "The download stopped for a call. Start it again to go on.",
+                );
+            } else if !mobile_data && self.device_services().over_mobile_data().await == Some(true)
+            {
+                self.owned.dictation.stop_better_download(
+                    "The download stopped because the phone left Wi-Fi. Start it again to go on.",
+                );
+            }
+            tokio::time::sleep(LOOK_AT_THE_NETWORK).await;
+        }
     }
 }
 
@@ -329,7 +375,7 @@ mod tests {
         let _ = crate::secret::lock_chariox_encrypted_vault(&path);
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
     #[test]
     fn dictation_refuses_muted_default_source_and_recovers_after_device_unmute() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -556,5 +602,38 @@ esac
                 ..
             }
         ));
+    }
+
+    /// Row 1974: a machine that does not say how it reaches the internet does not spend the person's mobile data.
+    #[test]
+    fn the_better_model_is_not_fetched_unless_the_phone_is_on_wifi_or_the_person_agrees() {
+        let harness = crate::local::test_support::LocalRouterTestHarness::with_config(
+            crate::config::DaemonConfig::for_tests(),
+        );
+        let state = harness.runtime_state();
+        let ask = |mobile_data| {
+            let command = DictationCommand::DownloadBetterModel { mobile_data };
+            let request = LocalDaemonRequest::Dictation(DictationRequest {
+                command: command.clone(),
+            });
+            let caller = crate::runtime::command::KernelCommand::from_local_request(
+                "dictation-better-model",
+                None,
+                None,
+                &request,
+            );
+            harness.block_on_test_task(async {
+                match state
+                    .dictation_request(&caller, "kernel-owner", command, false)
+                    .await
+                {
+                    Err(DaemonError::RelayTransport { code, .. }) => code,
+                    other => panic!("{other:?}"),
+                }
+            })
+        };
+        assert_eq!(ask(false), "dictation_mobile_data");
+        // Past the question about the network: this computer has one model.
+        assert_eq!(ask(true), "dictation_no_better_model");
     }
 }

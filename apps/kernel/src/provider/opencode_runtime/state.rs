@@ -63,11 +63,13 @@ pub(crate) struct OpenCodeRuntimeState {
     pub(super) session_errors_require_prompt_match: bool,
     unmatched_session_error: Option<String>,
     unmatched_session_error_idle_since: Option<Instant>,
-    pub(super) running_tools: super::stuck_tool::RunningTools,
     pub(super) active_prompt_message_usage: BTreeMap<String, crate::provider::ModelTurnUsage>,
     pub(super) active_prompt_usage_dirty: bool,
     adopted_turn: bool,
     adopted_reconcile_pending: bool,
+    /// What the person allowed for this conversation, in the kernel's rule form. OpenCode 2
+    /// would keep its own "always" for the whole project and beyond this conversation.
+    pub(in crate::provider) session_allowed: Vec<serde_json::Value>,
 }
 
 impl OpenCodeRuntimeState {
@@ -76,7 +78,6 @@ impl OpenCodeRuntimeState {
         session_id: String,
         event_subscription: OpenCodeEventSubscription,
     ) -> Self {
-        let port = super::stuck_tool::server_port(&base_url).unwrap_or(0);
         Self {
             base_url,
             prompt_client: None,
@@ -104,11 +105,11 @@ impl OpenCodeRuntimeState {
             unmatched_session_error: None,
             unmatched_session_error_idle_since: None,
             native_approval_origin: None,
-            running_tools: super::stuck_tool::RunningTools::new(port),
             active_prompt_message_usage: BTreeMap::new(),
             active_prompt_usage_dirty: false,
             adopted_turn: false,
             adopted_reconcile_pending: false,
+            session_allowed: Vec::new(),
         }
     }
 
@@ -118,13 +119,6 @@ impl OpenCodeRuntimeState {
         signal: crate::provider::output_ready::ProviderOutputReadySignal,
     ) {
         self.event_subscription.output_notifier.bind(run_id, signal);
-    }
-
-    /// Follows a tool part: a command OpenCode shows as running is watched
-    /// until its part says otherwise.
-    pub(super) fn note_tool_part(&mut self, part: &crate::provider::opencode_client::OpenCodePart) {
-        self.running_tools
-            .note(part, Instant::now(), crate::session::unix_epoch_ms());
     }
 
     pub(in crate::provider) fn base_url(&self) -> &str {
@@ -248,6 +242,8 @@ impl OpenCodeRuntimeState {
     }
 
     pub(in crate::provider) fn settle_aborted_turn(&mut self, messages: &[OpenCodeMessage]) {
+        self.adopted_turn = false;
+        self.adopted_reconcile_pending = false;
         self.pending_event = None;
         self.session_errors_require_prompt_match = true;
         self.live_text_from_start = false;
@@ -268,7 +264,6 @@ impl OpenCodeRuntimeState {
         self.active_prompt_submitted_at = None;
         self.unmatched_session_error = None;
         self.unmatched_session_error_idle_since = None;
-        self.running_tools.clear();
         self.active_prompt_message_usage.clear();
         self.active_prompt_usage_dirty = false;
         self.last_status = Some("idle".into());

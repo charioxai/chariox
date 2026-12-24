@@ -1106,6 +1106,9 @@ impl KernelRuntimeOwnedState {
             .ok_or_else(|| DaemonError::NoActivePrompt {
                 session_id: session_id.to_string(),
             })?;
+        self.store_begun_cancellation(session_id, target_agent_id, &active_prompt)?;
+        // Only a stop that counts names who asked for it: after one that was taken back, the next
+        // one is the first again.
         self.note_turn_cancel_with_initiator(
             session_id,
             target_agent_id,
@@ -1113,7 +1116,6 @@ impl KernelRuntimeOwnedState {
             initiator,
             true,
         );
-        self.mirror_prompt_owner_agent_state(session_id, target_agent_id)?;
         self.note_prompt_settlement_requested(provider_run.id());
         let recipients = self.other_attachment_ids(session_id, attachment_id);
         self.record_notice(
@@ -1155,11 +1157,38 @@ impl KernelRuntimeState {
         prompt_id: &str,
         initiator: crate::durable_state::agent_lifecycle::CancelInitiator,
     ) -> Result<crate::app::KernelPromptCancellation, DaemonError> {
+        let cancellation = self.end_local_turn_without_provider(
+            session_id,
+            target_agent_id,
+            prompt_id,
+            initiator,
+        )?;
+        let response = cancellation.cancellation.clone();
+        self.start_queue_head_after_cancellation(session_id, target_agent_id, cancellation)
+            .await;
+        Ok(crate::app::KernelPromptCancellation {
+            cancellation: response,
+            session: self.owned.session_snapshot(session_id)?,
+            dispatch: None,
+        })
+    }
+
+    /// Ends the exact turn as cancelled; the caller moves the queue on.
+    pub(super) fn end_local_turn_without_provider(
+        &self,
+        session_id: &str,
+        target_agent_id: &str,
+        prompt_id: &str,
+        initiator: crate::durable_state::agent_lifecycle::CancelInitiator,
+    ) -> Result<OwnedPromptCancellation, DaemonError> {
         let owned = &self.owned;
         // A pending launch or an ended run has no provider to abort.
         // Fence the exact turn before settling it; an old dispatch
         // must not write it or a delayed Stop reach its successor.
         let session = owned.session_store.get_session(session_id)?;
+        let before = owned
+            .prompt_state_owner
+            .active_prompt_for_agent(&session, target_agent_id);
         let prompt = owned
             .prompt_state_owner
             .begin_cancelling_prompt_if_matches(&session, target_agent_id, Some(prompt_id))
@@ -1168,7 +1197,11 @@ impl KernelRuntimeState {
             })?;
         // The Stop is written before its task is cancelled: a restart in between finds the turn
         // Cancelling by its person and finishes the stop, not a settled task to hand off.
-        owned.mirror_prompt_owner_agent_state(session_id, target_agent_id)?;
+        owned.store_begun_cancellation(
+            session_id,
+            target_agent_id,
+            before.as_ref().unwrap_or(&prompt),
+        )?;
         use crate::durable_state::agent_lifecycle::Outcome;
         let mut provider_run_id = prompt
             .durable_delivery_provider_run_id()
@@ -1207,7 +1240,6 @@ impl KernelRuntimeState {
             prompt_id,
             provider_run_id.as_deref(),
         )?;
-        let response = cancellation.cancellation.clone();
         // A workflow cancel stops its prompts here while it holds every run lane in the
         // Room; the task's owned work takes them again, so it is finished outside.
         if let Some(settlement) = settlement {
@@ -1216,12 +1248,6 @@ impl KernelRuntimeState {
                 ..Default::default()
             });
         }
-        self.start_queue_head_after_cancellation(session_id, target_agent_id, cancellation)
-            .await;
-        Ok(crate::app::KernelPromptCancellation {
-            cancellation: response,
-            session: owned.session_snapshot(session_id)?,
-            dispatch: None,
-        })
+        Ok(cancellation)
     }
 }

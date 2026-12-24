@@ -1,3 +1,4 @@
+pub(crate) mod action_facts;
 pub(crate) mod aegs_network_policy;
 pub(crate) mod agent_account_admission;
 pub mod agent_actor;
@@ -7,6 +8,7 @@ pub mod agent_prompt_service;
 mod agent_tree_projection;
 pub(crate) mod agent_utility_executor;
 #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
+pub(crate) mod app_agent_decision;
 pub(crate) mod app_agents_broker;
 mod app_approved_operations;
 #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
@@ -15,11 +17,13 @@ pub(crate) mod app_backend_broker;
 pub(crate) mod app_call_errors;
 #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
 mod app_connection_broker;
+#[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
+pub(crate) mod app_contacts_broker;
 pub(crate) mod app_control;
 #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
 mod app_dev_push;
-#[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
 pub(crate) mod app_device_camera_broker;
+pub(crate) mod app_device_sound_broker;
 pub(crate) mod app_event_pump;
 #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
 mod app_event_routing_broker;
@@ -56,6 +60,7 @@ pub(crate) mod app_schedules_broker;
 pub(crate) mod app_snapshot_broker;
 #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
 pub(crate) mod app_snapshot_restore;
+pub(crate) mod app_sound;
 pub(crate) mod app_state_broker;
 pub(crate) mod app_tcp;
 #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
@@ -156,6 +161,9 @@ pub(crate) mod pane_feed_stripes;
 pub(crate) mod path_in_use;
 pub(crate) mod perf_timing;
 pub(crate) mod person_inbox;
+mod phone_let_in;
+#[cfg(any(target_os = "linux", test))]
+pub(crate) mod proc_file;
 pub mod process_health;
 pub(crate) mod process_resources;
 pub mod projection;
@@ -236,6 +244,7 @@ mod client_app_views;
 pub(crate) mod room_dispatch_registration;
 mod user_app_views;
 
+pub(crate) mod account_join;
 pub(crate) mod own_machine_enrollment;
 
 pub mod request_metrics;

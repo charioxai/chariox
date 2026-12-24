@@ -94,6 +94,11 @@ impl Install {
     /// owned by the kernel user.
     pub(super) fn update_path(&self, version: &str) -> UpdatePath {
         match &self.ownership {
+            Ownership::Npm { package } if self.root.ends_with(OPENCODE_1_PACKAGE) => {
+                UpdatePath::Person(Some(format!(
+                    "npm uninstall -g {OPENCODE_1_PACKAGE} && npm install -g {package}@{version}"
+                )))
+            }
             Ownership::Npm { package } => match npm_global_prefix(&self.root, package) {
                 Some(prefix) if owned_by_kernel_user(&prefix.join("lib/node_modules")) => {
                     UpdatePath::Kernel(Installer::Npm { prefix, package })
@@ -187,10 +192,25 @@ fn npm_package(component: ComponentId) -> Option<NpmPackage> {
             platform_prefix: "codex-",
         }),
         ComponentId::Opencode => Some(NpmPackage {
-            official: "opencode-ai",
-            platform_prefix: "opencode-",
+            official: "@opencode/cli",
+            platform_prefix: "cli-",
         }),
         ComponentId::Chariox | ComponentId::Antigravity => None,
+    }
+}
+
+/// OpenCode 1 on npm. OpenCode 2 is another package with the same command, so npm installs it only
+/// once this one is gone.
+const OPENCODE_1_PACKAGE: &str = "opencode-ai";
+
+/// The command that brings the OpenCode of `executable` to version 2.
+pub(super) fn opencode_2_command(executable: &Path) -> String {
+    let install = install_of(ComponentId::Opencode, executable);
+    match (&install.ownership, install.update_path("latest")) {
+        (Ownership::HomebrewFormula { name }, _) => format!("brew upgrade {name}"),
+        (Ownership::HomebrewCask { name }, _) => format!("brew upgrade --cask {name}"),
+        (_, UpdatePath::Person(Some(command))) => command,
+        _ => "curl -fsSL https://opencode.ai/install | bash".into(),
     }
 }
 
@@ -303,10 +323,15 @@ fn homebrew_install(component: ComponentId, executable: &Path) -> Option<Install
 
 fn npm_install(component: ComponentId, executable: &Path) -> Option<Install> {
     let package = npm_package(component)?;
-    let root = executable
-        .ancestors()
-        .skip(1)
-        .find_map(|directory| official_package_root(directory, &package))?;
+    let version_1 = (component == ComponentId::Opencode).then_some(NpmPackage {
+        official: OPENCODE_1_PACKAGE,
+        platform_prefix: "opencode-",
+    });
+    let root = executable.ancestors().skip(1).find_map(|directory| {
+        std::iter::once(&package)
+            .chain(&version_1)
+            .find_map(|package| official_package_root(directory, package))
+    })?;
     let installed_version = read_package_json(&root).and_then(|manifest| manifest.version);
     Some(Install {
         component,

@@ -149,42 +149,6 @@ pub(super) fn render_tool_transcript_update(
     })
 }
 
-/// The row of a tool OpenCode never finished: a command whose process ended,
-/// or any tool the abort of its session ended.
-pub(super) fn render_stopped_tool_update(
-    part_id: &str,
-    tool: &str,
-    input: serde_json::Value,
-) -> String {
-    let input = (!is_empty_json_value(&input)).then_some(input);
-    let error = if tool == "bash" {
-        super::stuck_tool::STOPPED_COMMAND
-    } else {
-        super::stuck_tool::STOPPED_TOOL
-    };
-    serde_json::to_string(&ToolTranscriptUpdate {
-        id: part_id.to_string(),
-        tool: tool.to_string(),
-        status: "error".to_string(),
-        // This synthetic row receives no provider timestamps. Leave them absent.
-        started_at_ms: None,
-        finished_at_ms: None,
-        title: None,
-        description: None,
-        text: None,
-        input,
-        output: None,
-        error: Some(error.to_string()),
-        raw: None,
-        placement: None,
-        authority: None,
-        execution_location: None,
-        images: Vec::new(),
-        images_omitted: None,
-    })
-    .expect("a tool row serializes")
-}
-
 pub(super) fn render_session_error_transcript_update(message: &str) -> String {
     let message = non_empty(message).unwrap_or("OpenCode could not finish this request.");
     format!("**OpenCode error**\n\n{message}")
@@ -325,19 +289,6 @@ mod tests {
             assert_eq!(update.finished_at_ms, None);
             assert_eq!(update.status, "running");
         }
-    }
-
-    #[test]
-    fn a_synthetic_stopped_row_does_not_invent_provider_timestamps() {
-        let input = serde_json::json!({"command": "sleep 30"});
-        let rendered = super::render_stopped_tool_update("stopped-tool", "bash", input.clone());
-        let update: serde_json::Value = serde_json::from_str(&rendered).unwrap();
-        assert_eq!(update["id"], "stopped-tool");
-        assert_eq!(update["status"], "error");
-        assert_eq!(update["input"], input);
-        assert_eq!(update["error"], super::super::stuck_tool::STOPPED_COMMAND);
-        assert!(update.get("started_at_ms").is_none());
-        assert!(update.get("finished_at_ms").is_none());
     }
 
     #[test]

@@ -182,6 +182,16 @@ pub(super) async fn listing(router: &Arc<CommandRouter>, token: &str) -> Option<
         .ok()
 }
 
+pub(super) async fn listing_with_granted(
+    router: &Arc<CommandRouter>,
+    token: &str,
+) -> Option<(Listing, BTreeSet<String>)> {
+    let (router, token) = (Arc::clone(router), token.to_owned());
+    tokio::task::spawn_blocking(move || router.runtime_catalog_listing_with_granted(&token))
+        .await
+        .ok()
+}
+
 fn notification() -> Value {
     serde_json::json!({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"})
 }

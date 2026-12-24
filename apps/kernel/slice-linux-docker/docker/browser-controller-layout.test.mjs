@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { BrowserCdpClient } from "./browser-controller-cdp.mjs";
+import { BrowserCdpClient, CdpConnection, setMetrics } from "./browser-controller-cdp.mjs";
 
 const canonical = { css_width: 1280, css_height: 800, device_scale_factor: 2, desktop_pixel_width: 2560, desktop_pixel_height: 1600 };
 
@@ -61,4 +61,29 @@ test("a restore that arrives while a layout override is in flight still ends on 
   const last = c.sent.at(-1).params;
   assert.deepEqual([last.width, last.height], [1280, 800], "the Tab ends canonical, as the layout owner left");
   assert.equal(c.viewportByTarget.get("t1")?.key, JSON.stringify(c.layoutMetrics("t1", canonical)));
+});
+
+test("row 1742: a size set while Chrome takes a still is set once more after it, and only the newest one", async () => {
+  const sent = [], socket = { readyState: 1, listeners: {}, addEventListener(type, fn) { this.listeners[type] = fn; }, close() {}, send(text) {
+    const message = JSON.parse(text); sent.push(message);
+    if (message.method !== "Page.captureScreenshot") queueMicrotask(() => answer(message.id));
+  } };
+  const answer = id => socket.listeners.message({ data: JSON.stringify({ id, result: {} }) }), settle = () => new Promise(resolve => setImmediate(resolve));
+  const connection = new CdpConnection(socket, 1000), widths = () => sent.filter(m => m.method === "Emulation.setDeviceMetricsOverride").map(m => m.params.width);
+  const size = (width, session = "s") => setMetrics(connection, session, () => connection.send("Emulation.setDeviceMetricsOverride", { width }, session));
+  const still = session => { const shot = connection.send("Page.captureScreenshot", {}, session).catch(() => {}); return { id: sent.at(-1).id, shot }; };
+  await size(1066); assert.deepEqual(widths(), [1066], "no still, no second time");
+  const one = still("s");
+  await size(528); await settle(); assert.deepEqual(widths(), [1066, 528], "set at once, not held back");
+  answer(one.id); await one.shot; await settle(); assert.deepEqual(widths(), [1066, 528, 528]);
+  // A newer size during the same still is the only one that comes again; another page's still is no reason.
+  const two = still("s"), other = still("t"); await size(400); await size(300); answer(two.id); await settle(); await settle();
+  assert.deepEqual(widths().slice(3), [400, 300, 300]);
+  await size(200); answer(other.id); await settle(); assert.deepEqual(widths().slice(6), [200]);
+  // A still that Chrome never answers does not stop the repeat after the next one, and a new document ends it.
+  still("s"); const four = still("s"); await size(100); answer(four.id); await settle(); await settle();
+  assert.deepEqual(widths().slice(7), [100, 100]);
+  socket.listeners.message({ data: JSON.stringify({ method: "Page.frameNavigated", sessionId: "s", params: { frame: { id: "f" } } }) }); await settle(); await settle();
+  assert.equal(connection.stillsRunning("s"), null); assert.equal(connection.metricsTurns.size, 0); assert.equal(widths().at(-1), 100);
+  await connection.close();
 });

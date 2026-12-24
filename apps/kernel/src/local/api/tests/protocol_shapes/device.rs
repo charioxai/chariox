@@ -1,5 +1,7 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Protocol 1040: device services, a phone's Wi-Fi, Bluetooth, mobile, sound, brightness and
-//! battery controls and its address book, the `device` notification source of the machine's
+//! battery controls, the `device` notification source of the machine's
 //! own events, and the kernel resources `device_areas` and `device_area` a settings panel watches.
 use super::*;
 
@@ -11,7 +13,7 @@ fn device_1040_snapshot() {
     let bytes = include_bytes!("device-1040.json");
     assert_eq!(
         format!("{:x}", Sha256::digest(bytes)),
-        "9354807f69af53a080cc2a0a1966d7c6acf95eea61232aee04615a5737b4dff1"
+        "dfd42ab1743c8e9024e24a824ce59cdf3096d6481e08602a084860cb1aa6e724"
     );
     let snapshot: serde_json::Value = serde_json::from_slice(bytes).unwrap();
     for key in [
@@ -41,17 +43,12 @@ fn device_1040_snapshot() {
         "sound_status_request",
         "sound_set_volume_request",
         "sound_set_muted_request",
+        "sound_set_ringer_volume_request",
+        "sound_set_ringer_muted_request",
         "sound_set_default_request",
         "display_status_request",
         "display_set_brightness_request",
         "power_status_request",
-        "contacts_list_request",
-        "contacts_list_query_request",
-        "contacts_get_request",
-        "contacts_create_request",
-        "contacts_create_number_only_request",
-        "contacts_update_request",
-        "contacts_delete_request",
         "device_resources_watch_request",
     ] {
         let request: crate::local::LocalDaemonRequest =
@@ -75,6 +72,7 @@ fn device_1040_snapshot() {
         "mobile_state_carrier_locked",
         "mobile_state_no_sim",
         "sound_state",
+        "sound_state_with_ringer",
         "sound_state_no_devices",
         "display_state",
         "power_state",
@@ -83,11 +81,6 @@ fn device_1040_snapshot() {
         "power_state_not_charging",
         "power_state_critical",
         "power_state_shutdown_imminent",
-        "contacts_list",
-        "contacts_list_empty",
-        "contacts_contact",
-        "contacts_contact_number_only",
-        "contacts_deleted",
         "device_notification_sources",
     ] {
         let response: LocalDaemonResponse = serde_json::from_value(snapshot[key].clone()).unwrap();
@@ -98,12 +91,11 @@ fn device_1040_snapshot() {
         );
     }
     // What a watched device resource is answered and pushed with. A snapshot's data is the
-    // reply of the request it stands for; the address book's is a mark and no contact.
+    // reply of the request it stands for.
     for (key, reply) in [
         ("device_areas_changed_event", Some("areas")),
         ("device_area_changed_event", Some("power_state")),
         ("device_area_unchanged_event", None),
-        ("device_contacts_changed_event", None),
     ] {
         let event: crate::transport::kernel_protocol::KernelEvent =
             serde_json::from_value(snapshot[key].clone()).unwrap();
@@ -115,10 +107,6 @@ fn device_1040_snapshot() {
             );
         }
     }
-    assert_eq!(
-        snapshot["device_contacts_changed_event"]["body"]["snapshot"]["data"],
-        serde_json::json!({"mark": "1796926877495-3"})
-    );
 }
 
 #[test]
@@ -215,6 +203,30 @@ fn device_1042_lock_screen_cards_origin_label_snapshot() {
 }
 
 #[test]
+fn device_1073_lock_screen_sound_snapshot() {
+    const {
+        assert!(LOCAL_DAEMON_PROTOCOL_VERSION >= 1073);
+    };
+    let bytes = include_bytes!("device-lock-1073.json");
+    assert_eq!(
+        format!("{:x}", Sha256::digest(bytes)),
+        "d38aa35248c7d9c1f86aafd1dd450eed8575eee96649abd319fa127e088d2752"
+    );
+    let snapshot: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+    let response: LocalDaemonResponse =
+        serde_json::from_value(snapshot["lock_state_locked_with_sound"].clone()).unwrap();
+    assert_eq!(
+        serde_json::to_value(response).unwrap(),
+        snapshot["lock_state_locked_with_sound"]
+    );
+    for name in ["pause_request", "resume_request"] {
+        let request: crate::local::LocalDaemonRequest =
+            serde_json::from_value(snapshot[name].clone()).unwrap();
+        assert_eq!(serde_json::to_value(request).unwrap(), snapshot[name]);
+    }
+}
+
+#[test]
 fn device_1040_sim_puk_snapshot() {
     const {
         assert!(LOCAL_DAEMON_PROTOCOL_VERSION >= 1040);
@@ -234,72 +246,8 @@ fn device_1040_sim_puk_snapshot() {
 }
 
 #[test]
-fn device_1041_contacts_snapshot() {
-    const {
-        assert!(LOCAL_DAEMON_PROTOCOL_VERSION >= 1041);
-    };
-    let bytes = include_bytes!("device-contacts-1041.json");
-    assert_eq!(
-        format!("{:x}", Sha256::digest(bytes)),
-        "90c6a03ce882f9728880674b950218eed08e9096213a3c6d07405780f2bf3149"
-    );
-    let snapshot: serde_json::Value = serde_json::from_slice(bytes).unwrap();
-    for key in [
-        "contacts_list_paginated_request",
-        "contacts_create_favorite_me_request",
-        "contacts_update_favorite_me_request",
-        "contacts_preview_import_text_request",
-        "contacts_preview_import_path_request",
-        "contacts_import_vcard_text_request",
-        "contacts_import_vcard_path_request",
-        "contacts_undo_import_request",
-        "contacts_export_vcard_all_request",
-        "contacts_export_vcard_ids_request",
-    ] {
-        let request: crate::local::LocalDaemonRequest =
-            serde_json::from_value(snapshot[key].clone()).unwrap();
-        assert_eq!(
-            serde_json::to_value(request).unwrap(),
-            snapshot[key],
-            "{key}"
-        );
-    }
-    for key in [
-        "contacts_list_paginated",
-        "contacts_contact_extended",
-        "contacts_import_preview",
-        "contacts_imported",
-        "contacts_import_undone",
-        "contacts_exported",
-    ] {
-        let response: LocalDaemonResponse = serde_json::from_value(snapshot[key].clone()).unwrap();
-        assert_eq!(
-            serde_json::to_value(response).unwrap(),
-            snapshot[key],
-            "{key}"
-        );
-    }
-}
-
-#[test]
 fn device_rejects_unknown_operations_and_fields() {
     for invalid in [
-        serde_json::json!({"Device": {"command": {"op": "contacts"}}}),
-        serde_json::json!({"Device": {"command": {"op": "contacts", "action": "status"}}}),
-        serde_json::json!({"Device": {"command": {"op": "contacts", "action": "list", "limit": -1}}}),
-        serde_json::json!({"Device": {"command": {"op": "contacts", "action": "list", "name": "Ana"}}}),
-        serde_json::json!({"Device": {"command": {"op": "contacts", "action": "get"}}}),
-        serde_json::json!({"Device": {"command": {"op": "contacts", "action": "create", "name": "Ana"}}}),
-        serde_json::json!({"Device": {"command": {"op": "contacts", "action": "create", "name": "Ana", "phones": ["+34 612 345 678"], "emails": []}}}),
-        serde_json::json!({"Device": {"command": {"op": "contacts", "action": "create", "name": "Ana", "phones": [{"number": "+34 612 345 678", "label": "fax"}], "emails": []}}}),
-        serde_json::json!({"Device": {"command": {"op": "contacts", "action": "create", "name": "Ana", "phones": [], "emails": [{"address": "ana@example.org", "label": "mobile"}]}}}),
-        serde_json::json!({"Device": {"command": {"op": "contacts", "action": "create", "name": "Ana", "phones": [], "emails": [], "photo": "ana.jpg"}}}),
-        serde_json::json!({"Device": {"command": {"op": "contacts", "action": "update", "name": "Ana", "phones": [], "emails": []}}}),
-        serde_json::json!({"Device": {"command": {"op": "contacts", "action": "list", "offset": -1}}}),
-        serde_json::json!({"Device": {"command": {"op": "contacts", "action": "preview_import", "extra": true}}}),
-        serde_json::json!({"Device": {"command": {"op": "contacts", "action": "import_vcard", "extra": true}}}),
-        serde_json::json!({"Device": {"command": {"op": "contacts", "action": "undo_import"}}}),
-        serde_json::json!({"Device": {"command": {"op": "contacts", "action": "export_vcard", "extra": true}}}),
         serde_json::json!({"Device": {"command": {"op": "sound"}}}),
         serde_json::json!({"Device": {"command": {"op": "sound", "action": "set_volume", "percent": 40}}}),
         serde_json::json!({"Device": {"command": {"op": "sound", "action": "set_volume", "target": "speaker", "percent": 40}}}),
@@ -342,7 +290,7 @@ fn device_camera_1041_round_trip() {
         serde_json::json!({"Device": {"command": {"op": "camera", "action": "set_settings", "lens": "front", "flash": "off", "timer_seconds": 3, "zoom_tenths": 15, "mode": "photo"}}}),
         serde_json::json!({"Device": {"command": {"op": "camera", "action": "capture_photo", "lens": "back"}}}),
         serde_json::json!({"Device": {"command": {"op": "camera", "action": "capture_video", "duration_seconds": 3}}}),
-        serde_json::json!({"Device": {"command": {"op": "camera", "action": "set_policy", "allow_agents": "ask"}}}),
+        serde_json::json!({"Device": {"command": {"op": "camera", "action": "undo_delete", "path": "/home/me/Pictures/Camera/IMG_1.jpg"}}}),
     ] {
         let req: crate::local::LocalDaemonRequest = serde_json::from_value(valid.clone()).unwrap();
         assert_eq!(serde_json::to_value(req).unwrap(), valid);
@@ -350,7 +298,8 @@ fn device_camera_1041_round_trip() {
     for invalid in [
         serde_json::json!({"Device": {"command": {"op": "camera"}}}),
         serde_json::json!({"Device": {"command": {"op": "camera", "action": "set_settings", "lens": "side"}}}),
-        serde_json::json!({"Device": {"command": {"op": "camera", "action": "set_policy"}}}),
+        serde_json::json!({"Device": {"command": {"op": "camera", "action": "set_policy", "allow_agents": "ask"}}}),
+        serde_json::json!({"Device": {"command": {"op": "camera", "action": "undo_delete"}}}),
         serde_json::json!({"Device": {"command": {"op": "camera", "action": "status", "extra": true}}}),
     ] {
         assert!(
@@ -398,6 +347,37 @@ fn power_state_not_charging_reason_roundtrip() {
 }
 
 #[test]
+fn battery_saving_1068_round_trips_and_is_absent_from_an_older_kernel() {
+    const { assert!(LOCAL_DAEMON_PROTOCOL_VERSION >= 1068) };
+    let request = serde_json::json!({"Device": {"command": {
+        "op": "power", "action": "set_battery_saving", "enabled": true
+    }}});
+    let parsed: crate::local::LocalDaemonRequest = serde_json::from_value(request.clone()).unwrap();
+    assert_eq!(serde_json::to_value(parsed).unwrap(), request);
+    for invalid in [
+        serde_json::json!({"op": "power", "action": "set_battery_saving"}),
+        serde_json::json!({"op": "power", "action": "set_battery_saving", "enabled": true, "until": 80}),
+    ] {
+        assert!(serde_json::from_value::<crate::local::DeviceCommand>(invalid).is_err());
+    }
+    let mut state = serde_json::json!({
+        "battery_percent": 20, "state": "discharging", "on_external_power": false, "warning": "low"
+    });
+    let older: crate::local::PowerState = serde_json::from_value(state.clone()).unwrap();
+    assert_eq!(older.battery_saving, None);
+    assert_eq!(serde_json::to_value(older).unwrap(), state);
+    state["battery_saving"] = true.into();
+    let newer: crate::local::PowerState = serde_json::from_value(state.clone()).unwrap();
+    assert_eq!(serde_json::to_value(newer).unwrap(), state);
+    let action = serde_json::json!({
+        "kind": "turn_on_battery_saving", "kernel_id": "phone", "label": "Turn on", "dismiss_label": "Not now"
+    });
+    let parsed: crate::local::PersonInboxNoticeAction =
+        serde_json::from_value(action.clone()).unwrap();
+    assert_eq!(serde_json::to_value(parsed).unwrap(), action);
+}
+
+#[test]
 fn location_1047_commands_round_trip_and_reject_individual_grants() {
     const { assert!(LOCAL_DAEMON_PROTOCOL_VERSION >= 1047) };
     for action in [
@@ -421,4 +401,58 @@ fn location_1047_commands_round_trip_and_reject_individual_grants() {
         serde_json::json!({"op":"location","action":"set_agents","allowed":true,"agent_id":"one"})
     )
     .is_err());
+}
+
+#[test]
+fn phone_sign_ins_1084_round_trip() {
+    const { assert!(LOCAL_DAEMON_PROTOCOL_VERSION >= 1084) };
+    for action in [
+        serde_json::json!({"action":"status"}),
+        serde_json::json!({"action":"show_code","code":"KTRW-4H7M"}),
+        serde_json::json!({"action":"approve","code":"KTRW-4H7M","pin":"2580"}),
+        serde_json::json!({"action":"refuse","code":"KTRW-4H7M"}),
+        serde_json::json!({"action":"allow","pin":"2580"}),
+        serde_json::json!({"action":"disallow"}),
+        serde_json::json!({"action":"sign_out","id":"s1"}),
+    ] {
+        let mut command = action;
+        command["op"] = "sign_ins".into();
+        let wire = serde_json::json!({"Device":{"command":command}});
+        let request: crate::local::LocalDaemonRequest =
+            serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(serde_json::to_value(request).unwrap(), wire);
+    }
+    let device = serde_json::json!({
+        "id": "s1", "device": "Firefox on Windows", "place": "Ghent, Belgium", "phone_name": "Sam's phone",
+        "signed_in_at": "2026-12-23T19:21:00.000Z", "expires_at": "2027-01-22T19:21:00.000Z"
+    });
+    let waiting = serde_json::json!({
+        "code": "KTRW-4H7M", "device": "Firefox on Windows", "requested_at": "2026-12-23T19:20:00.000Z",
+        "expires_at": "2026-12-23T19:30:00.000Z", "signed_in_for_days": 30, "approved": false
+    });
+    for sign_ins in [
+        serde_json::json!({"kind":"state","permission":"waiting","pin_configured":true,"devices":[device]}),
+        serde_json::json!({"kind":"waiting","waiting":waiting}),
+        serde_json::json!({"kind":"approved","device":"Firefox on Windows"}),
+        serde_json::json!({"kind":"refused","device":"Firefox on Windows"}),
+        serde_json::json!({"kind":"done"}),
+    ] {
+        let wire = serde_json::json!({"Device":{"result":{"op":"sign_ins","sign_ins":sign_ins}}});
+        let response: LocalDaemonResponse = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(serde_json::to_value(response).unwrap(), wire);
+    }
+    let sign_out = serde_json::json!({"SetInboxCardState":{"card_ids":["phone-sign-in:signed_in:4000:s1"],"change":{"sign_out":{}}}});
+    let request: crate::local::LocalDaemonRequest =
+        serde_json::from_value(sign_out.clone()).unwrap();
+    assert_eq!(serde_json::to_value(request).unwrap(), sign_out);
+    for invalid in [
+        serde_json::json!({"op":"sign_ins","action":"approve","code":"KTRW-4H7M"}),
+        serde_json::json!({"op":"sign_ins","action":"allow"}),
+        serde_json::json!({"op":"sign_ins","action":"status","extra":true}),
+    ] {
+        assert!(
+            serde_json::from_value::<crate::local::DeviceCommand>(invalid.clone()).is_err(),
+            "{invalid}"
+        );
+    }
 }

@@ -308,3 +308,28 @@ test("statusOf preserves local_supported and kernelVoiceFor closes when navigato
   await closeHooks[0]!()
   assert.equal(closed(), true, "closing navigator closes KernelVoice links")
 })
+
+test("a recording of one's own voice goes up in parts and is recorded by its id; the machine's reasons stay apart", async () => {
+  let refusal: string | null = null
+  const { link, commands, requests } = voiceLink((command, request) => {
+    if ("Dictation" in request) return { Dictation: { result: { event: "audio_appended" } } }
+    if (command.op === "record_owner_voice" && refusal) throw new Error(`refused (code=${refusal})`)
+    return statusReply({ state: "ready" }, { owner_voice: { recorded_at_ms: command.op === "record_owner_voice" ? 7 : null } })
+  })
+  const calls = voiceCalls((request, options) => link.send(request, options))
+  assert.deepEqual((await calls.status()).ownerVoice, { recordedAtMs: null })
+  assert.deepEqual((await calls.recordOwnerVoice(new Uint8Array(300 * 1024))).ownerVoice, { recordedAtMs: 7 })
+  const parts = requests.flatMap(request => "Dictation" in request ? [(request.Dictation as { command: { upload_id: string; offset: number } }).command] : [])
+  assert.deepEqual(parts.map(part => part.offset), [0, 256 * 1024])
+  assert.deepEqual(commands.at(-1), { op: "record_owner_voice", upload_id: parts[0]!.upload_id })
+  assert.deepEqual((await calls.deleteOwnerVoice()).ownerVoice, { recordedAtMs: null })
+  for (const [code, failure] of [["owner_voice_too_short", "ownVoiceTooShort"], ["owner_voice_unclear", "ownVoiceUnclear"], ["owner_voice_not_saved", "ownVoiceFailed"]]) {
+    refusal = code!
+    await assert.rejects(calls.recordOwnerVoice(new Uint8Array(2)), (error: unknown) => error instanceof VoiceServiceError && error.failure === failure)
+  }
+})
+
+test("a machine that cannot check a voice says so by leaving it out", async () => {
+  const { link } = voiceLink(() => statusReply({ state: "ready" }))
+  assert.equal((await voiceCalls(request => link.send(request)).status()).ownerVoice, null)
+})

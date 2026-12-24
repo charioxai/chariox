@@ -334,6 +334,81 @@ impl AgentRuntime {
                 agent_id,
             });
         }
+        if request.expected_prompt_id.is_none() {
+            if let Some(starting_run_id) = self
+                .store
+                .starting_run_id_without_active_prompt(&request.session_id, &agent_id)
+            {
+                let local_request =
+                    crate::local::LocalDaemonRequest::CancelActivePrompt(request.clone());
+                let mut prompt_commands = self
+                    .store
+                    .prompt_command_service(self.provider_runtime_lanes.clone());
+                if let Some(grant_id) = command.external_grant_id() {
+                    self.store
+                        .state
+                        .authorize_external_request(&grant_id, &local_request)?;
+                    let sudo_binding = self
+                        .store
+                        .state
+                        .with_kernel_command_authority(command, &local_request)
+                        .sudo_binding();
+                    prompt_commands = prompt_commands.with_external_authority(
+                        grant_id,
+                        local_request,
+                        sudo_binding,
+                    );
+                }
+                if let Some(response) =
+                    prompt_commands.changed_stop_scope(&request, &agent_id, &caller_user_id)?
+                {
+                    return Ok(response);
+                }
+                // The prompt being started already has its task (Room agent tools): it is cancelled
+                // first, and the start ends with it.
+                let cancelled_task = prompt_commands
+                    .cancel_parked_agent_task(&request, &agent_id)
+                    .await?;
+                if self
+                    .store
+                    .starting_run_id_without_active_prompt(&request.session_id, &agent_id)
+                    .as_deref()
+                    == Some(starting_run_id.as_str())
+                    && self
+                        .store
+                        .end_starting_provider_run_for_stop(
+                            &request.session_id,
+                            &agent_id,
+                            &request.attachment_id,
+                            &starting_run_id,
+                        )
+                        .await?
+                {
+                    let session = self.store.session_snapshot(&request.session_id).await?;
+                    publish_session_runtime_projection(
+                        &self.session_projection,
+                        &self.agent_runtime_projection,
+                        &session,
+                    );
+                    return Ok(
+                        cancelled_task.unwrap_or(LocalDaemonResponse::NothingToStop {
+                            session_id: request.session_id,
+                            agent_id,
+                        }),
+                    );
+                }
+                // The start went through meanwhile: a turn it made active still needs its Stop.
+                if let Some(response) = cancelled_task {
+                    if !self
+                        .store
+                        .state
+                        .agent_has_active_prompt(&request.session_id, &agent_id)?
+                    {
+                        return Ok(response);
+                    }
+                }
+            }
+        }
         self.dispatch_to_agent(
             agent_id.clone(),
             CommandTrace::from_command(command),
@@ -658,6 +733,32 @@ impl AgentRuntimeStore {
     ) -> Result<crate::agent::AgentInstance, DaemonError> {
         self.state
             .ensure_agent_prompt_access(agent_id, caller_user_id, operation)
+            .await
+    }
+
+    fn starting_run_id_without_active_prompt(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+    ) -> Option<String> {
+        self.state
+            .starting_run_id_without_active_prompt(session_id, agent_id)
+    }
+
+    async fn end_starting_provider_run_for_stop(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        attachment_id: &str,
+        expected_run_id: &str,
+    ) -> Result<bool, DaemonError> {
+        self.state
+            .end_starting_provider_run_for_stop(
+                session_id,
+                agent_id,
+                attachment_id,
+                expected_run_id,
+            )
             .await
     }
 

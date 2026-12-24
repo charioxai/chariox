@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // The viewer of the Files window: opens one file of a machine and shows it as what it is. The kernel reads and detects; this
 // only draws, and says the kernel's own words when a file cannot be opened.
+import { ActionButton } from "../../../design-system/ActionButton.js"
 import { memo, useCallback, useContext, useEffect, useLayoutEffect, useRef, useState } from "react"
 import { detectFormat, filePathRefusal, filesFileResource, type FileFormat, type FileInfo, type KernelFiles, type OpenedFile, type TextPage } from "@chariox/terminal-domain/files"
 
@@ -55,7 +56,7 @@ const FileCard = memo(function FileCard({ info, name, type, download, onState }:
   useReportState(onState, "ready")
   return <PlaceholderView className="files-viewer-card" icon="paperclip" title={name} line="">
     <dl><div><dt>Size</dt><dd>{byteLabel(info.size)}</dd></div><div><dt>Type</dt><dd>{type}</dd></div><div><dt>Modified</dt><dd>{dateLabel(info.modifiedMs)}</dd></div></dl>
-    <ActionControl action="files.entry"><button type="button" className="button-inverted" data-files-viewer-download disabled={!download} onClick={() => download?.({ path: info.path, name, size: info.size })}>Download</button></ActionControl>
+    <ActionControl action="files.entry"><ActionButton kind="inverted" data-files-viewer-download disabled={!download} onClick={() => download?.({ path: info.path, name, size: info.size })}>Download</ActionButton></ActionControl>
   </PlaceholderView>
 })
 
@@ -226,14 +227,13 @@ const OpenedFileView = memo(function OpenedFileView({ files, path, detect, line,
     {isVcardFile && openContacts && !failed ? (
       <div className="files-vcard-bar" data-files-vcard-bar>
         <span>vCard contacts file</span>
-        <button
-          type="button"
-          className="button-inverted"
+        <ActionButton
+          kind="inverted"
           data-action="files-import-vcf"
           onClick={() => openContacts(files.kernelId, visiblePath)}
         >
           Import into Contacts
-        </button>
+        </ActionButton>
       </div>
     ) : null}
     {failed?.bodyFormat ? <p className="files-viewer-error" role="alert">{failed.words}</p>

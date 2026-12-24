@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use crate::durable_state::app_agent_rules::AgentSwitch;
 use crate::local::test_support::LocalRouterTestHarness;
 use crate::local::{
     GetPersonInboxRequest, LocalDaemonRequest, LocalDaemonResponse, MessagesAgentRef,
@@ -8,9 +9,10 @@ use crate::local::{
     SmsRule, SmsSenderKind,
 };
 use crate::messages::sms_backend::MockSmsBackend;
+use crate::runtime::state::agent_texts::AGENT_TEXTS_ID;
 use crate::transport::runtime_tools::{
-    MESSAGES_GET_RULES, MESSAGES_LIST_THREADS, MESSAGES_PROPOSE_REPLY, MESSAGES_READ_THREAD,
-    MESSAGES_SEND, MESSAGES_SET_RULES,
+    MESSAGES_DELETE_MESSAGE, MESSAGES_GET_RULES, MESSAGES_LIST_THREADS, MESSAGES_PROPOSE_REPLY,
+    MESSAGES_READ_THREAD, MESSAGES_SEND, MESSAGES_SET_RULES,
 };
 
 fn messages(
@@ -66,7 +68,7 @@ fn check_sms_inbox(harness: LocalRouterTestHarness) {
     assert_eq!(status.unread_count, 0);
 
     // Receive an incoming SMS via the modem backend and feed it through handle_incoming_sms_event.
-    let item = backend.push_incoming("+15550000101", "Are you free at 6?", 1_700_000_010_000);
+    let item = backend.push_incoming("+12025550101", "Are you free at 6?", 1_700_000_010_000);
     let event = harness.block_on_test_task(async {
         let state = harness.runtime_state();
         let ev = state
@@ -158,6 +160,179 @@ fn check_sms_inbox(harness: LocalRouterTestHarness) {
     );
 }
 
+/// Row 1968: a deleted message is not left in the Notification Center while another one of its thread is unread.
+#[test]
+fn row_1968_the_notice_forgets_a_deleted_message() {
+    let harness = LocalRouterTestHarness::new();
+    let backend = Arc::new(MockSmsBackend::capable("mock-modem"));
+    harness
+        .runtime_state()
+        .set_messages_backend(Arc::clone(&backend) as _);
+    let receive = |body: &str, at_ms: u64| {
+        let item = backend.push_incoming("+15550000101", body, at_ms);
+        harness.block_on_test_task(async {
+            let state = harness.runtime_state();
+            let event = state
+                .messages_service()
+                .ingest_modem_sms("alice", item)
+                .await
+                .unwrap()
+                .expect("event");
+            state.handle_incoming_sms_event(event.clone()).await;
+            event.message.message_id
+        })
+    };
+    let shown = || {
+        let LocalDaemonResponse::PersonInbox { cards, .. } = harness
+            .dispatch_as_user(
+                "alice",
+                LocalDaemonRequest::GetPersonInbox(GetPersonInboxRequest),
+            )
+            .expect("person inbox")
+        else {
+            panic!("expected PersonInbox");
+        };
+        cards
+            .into_iter()
+            .filter_map(|card| match card.body {
+                PersonInboxCardBody::Notice(notice) => notice.body,
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let delete = |message_id: String| {
+        messages(
+            &harness,
+            "alice",
+            MessagesCommand::DeleteMessage { message_id },
+        )
+    };
+    let first = receive("The first one", 1_700_000_010_000);
+    let second = receive("The second one", 1_700_000_020_000);
+    assert_eq!(shown(), ["The second one"]);
+
+    let notices = || {
+        let state = harness.runtime_state();
+        let now = crate::session::unix_epoch_ms();
+        let kept = state
+            .durable_state_store()
+            .person_inbox_all_notices("alice", now);
+        kept.unwrap().len()
+    };
+    delete(second);
+    // The notice stays for the text that is still unread, and takes no words from it (row 1935).
+    assert_eq!((shown().len(), notices()), (0, 1));
+    delete(first);
+    assert_eq!(notices(), 0, "nothing is left to read in the thread");
+
+    // A notice the person dismissed is still in the file: the deleted words leave it too.
+    let kept = || {
+        let notices = harness
+            .runtime_state()
+            .durable_state_store()
+            .person_inbox_all_notices("alice", crate::session::unix_epoch_ms())
+            .unwrap();
+        let bodies = notices.into_iter().filter_map(|notice| notice.body);
+        bodies.collect::<Vec<_>>().join("|")
+    };
+    let dismiss_all = || {
+        let inbox = LocalDaemonRequest::GetPersonInbox(GetPersonInboxRequest);
+        let LocalDaemonResponse::PersonInbox { cards, .. } =
+            harness.dispatch_as_user("alice", inbox).unwrap()
+        else {
+            panic!("expected PersonInbox");
+        };
+        let change =
+            LocalDaemonRequest::SetInboxCardState(crate::local::SetInboxCardStateRequest {
+                card_ids: cards.into_iter().map(|card| card.card_id).collect(),
+                change: crate::local::InboxCardChange::Dismiss {},
+            });
+        harness.dispatch_as_user("alice", change).unwrap();
+        assert!(shown().is_empty(), "dismissed");
+    };
+    let third = receive("The third one", 1_700_000_030_000);
+    let fourth = receive("The fourth one", 1_700_000_040_000);
+    dismiss_all();
+    assert!(kept().contains("The fourth one"));
+    delete(fourth);
+    assert!(!kept().contains("The fourth one"), "{}", kept());
+    assert!(shown().is_empty(), "a dismissed notice does not come back");
+    delete(third);
+    assert_eq!(kept(), "");
+}
+
+/// Row 1968: when "deleted" is answered, the file has no word of the text any more, also not in a notice, whether it was
+/// dismissed or not.
+#[test]
+fn row_1968_deleted_is_answered_when_the_file_has_no_word_of_it() {
+    let config = crate::config::DaemonConfig::for_tests();
+    let file = config.durable_state_path();
+    let harness = LocalRouterTestHarness::with_config(config);
+    let backend = Arc::new(MockSmsBackend::capable("mock-modem"));
+    harness
+        .runtime_state()
+        .set_messages_backend(Arc::clone(&backend) as _);
+    let receive = |peer: &str, body: &str, at_ms: u64| {
+        let item = backend.push_incoming(peer, body, at_ms);
+        harness.block_on_test_task(async {
+            let state = harness.runtime_state();
+            let event = state
+                .messages_service()
+                .ingest_modem_sms("alice", item)
+                .await
+                .unwrap()
+                .expect("event");
+            state.handle_incoming_sms_event(event.clone()).await;
+            event.message
+        })
+    };
+    let holds = |words: &str| {
+        let mut log = file.clone().into_os_string();
+        log.push("-wal");
+        [file.clone(), log.into()].iter().any(|file| {
+            std::fs::read(file).is_ok_and(|bytes| {
+                bytes
+                    .windows(words.len())
+                    .any(|part| part == words.as_bytes())
+            })
+        })
+    };
+    let delete = |command| messages(&harness, "alice", command);
+
+    receive("+15550000101", "STAYSWORDS", 1_700_000_010_000);
+    let last = receive("+15550000101", "GONEWORDS one", 1_700_000_020_000);
+    let other = receive("+15550000102", "GONEWORDS two", 1_700_000_030_000);
+    assert!(holds("GONEWORDS one") && holds("GONEWORDS two"));
+    delete(MessagesCommand::DeleteMessage {
+        message_id: last.message_id,
+    });
+    assert!(!holds("GONEWORDS one"), "a message, its notice shown");
+    assert!(holds("STAYSWORDS"));
+    delete(MessagesCommand::DeleteThread {
+        thread_id: other.thread_id,
+    });
+    assert!(!holds("GONEWORDS two"), "a conversation, its notice shown");
+
+    let dismissed = receive("+15550000102", "GONEWORDS three", 1_700_000_040_000);
+    let notices = harness
+        .runtime_state()
+        .durable_state_store()
+        .person_inbox_all_notices("alice", crate::session::unix_epoch_ms())
+        .unwrap();
+    let change = LocalDaemonRequest::SetInboxCardState(crate::local::SetInboxCardStateRequest {
+        card_ids: notices.into_iter().map(|notice| notice.card_id).collect(),
+        change: crate::local::InboxCardChange::Dismiss {},
+    });
+    harness.dispatch_as_user("alice", change).unwrap();
+    delete(MessagesCommand::DeleteThread {
+        thread_id: dismissed.thread_id,
+    });
+    assert!(
+        !holds("GONEWORDS three"),
+        "a conversation, its notice dismissed"
+    );
+}
+
 #[test]
 fn messages_agent_tools_support_parity_and_ask_me_approval_card_and_deny_guests() {
     let mut config = crate::config::DaemonConfig::for_tests();
@@ -185,8 +360,8 @@ fn messages_agent_tools_support_parity_and_ask_me_approval_card_and_deny_guests(
         (session, owner_agent, guest_agent)
     });
 
-    // Seed an incoming SMS from +15550000202.
-    let item = backend.push_incoming("+15550000202", "Can you make lunch?", 1_700_000_020_000);
+    // Seed an incoming SMS from +12025550202.
+    let item = backend.push_incoming("+12025550202", "Can you make lunch?", 1_700_000_020_000);
     let thread_id = harness.block_on_test_task(async {
         harness
             .runtime_state()
@@ -258,7 +433,7 @@ fn messages_agent_tools_support_parity_and_ask_me_approval_card_and_deny_guests(
                     MESSAGES_SET_RULES,
                     serde_json::json!({
                         "default_rule": { "mode": "ask_me", "instruction": "Say I am busy" },
-                        "contact_rules": [{ "peer": "+15550000202", "mode": "ask_me", "instruction": "Say yes" }],
+                        "contact_rules": [{ "peer": "+12025550202", "mode": "ask_me", "instruction": "Say yes" }],
                         "default_agent": { "session_id": session.id(), "agent_id": owner_agent.id() }
                     }),
                 )
@@ -290,7 +465,7 @@ fn messages_agent_tools_support_parity_and_ask_me_approval_card_and_deny_guests(
                 instruction: "Say I am busy".into(),
             },
             contact_rules: vec![SmsContactRule {
-                peer: "+15550000202".into(),
+                peer: "+12025550202".into(),
                 mode: SmsAutoReplyMode::AskMe,
                 instruction: "Say yes".into(),
             }],
@@ -409,7 +584,7 @@ fn messages_agent_tools_support_parity_and_ask_me_approval_card_and_deny_guests(
 fn messages_command_payload_redacts_body_and_phone_number() {
     let request = LocalDaemonRequest::Messages(MessagesRequest {
         command: MessagesCommand::Send {
-            to: "+15550000999".into(),
+            to: "+12025550999".into(),
             body: "Secret verification 482910".into(),
         },
     });
@@ -500,7 +675,7 @@ fn check_messages_discovery(meta: bool) {
         harness
             .runtime_state()
             .messages_service()
-            .subscribe_modem_incoming()
+            .subscribe_modem()
             .await
             .unwrap()
             .expect("system bus subscription")
@@ -515,7 +690,7 @@ fn check_messages_discovery(meta: bool) {
         "non-SMS machines must not expose chariox.messages.* tools"
     );
 
-    // SMS-capable machine: all 6 chariox.messages.* tools listed (deferred).
+    // SMS-capable machine: all 7 chariox.messages.* tools listed (deferred).
     harness
         .runtime_state()
         .set_messages_backend(Arc::new(MockSmsBackend::capable("qcom-sms")));
@@ -527,7 +702,7 @@ fn check_messages_discovery(meta: bool) {
         .filter(|spec| spec.name.starts_with("chariox.messages."))
         .map(|spec| spec.name.as_str())
         .collect();
-    assert_eq!(msg_names.len(), 6);
+    assert_eq!(msg_names.len(), 7);
     for expected in [
         MESSAGES_LIST_THREADS,
         MESSAGES_READ_THREAD,
@@ -535,6 +710,7 @@ fn check_messages_discovery(meta: bool) {
         MESSAGES_GET_RULES,
         MESSAGES_SET_RULES,
         MESSAGES_PROPOSE_REPLY,
+        MESSAGES_DELETE_MESSAGE,
     ] {
         let normalized = format!("mcp__chariox__{}", expected.replace('.', "_"));
         assert_eq!(
@@ -560,7 +736,7 @@ fn messages_resource_feed_notifies_on_inbound_and_mark_read_without_polling() {
     let initial = signal.sequence();
 
     // Incoming SMS bumps the messages change signal.
-    let item = backend.push_incoming("+15550000303", "Ping over feed", 1_700_000_030_000);
+    let item = backend.push_incoming("+12025550303", "Ping over feed", 1_700_000_030_000);
     let thread_id = harness.block_on_test_task(async {
         let state = harness.runtime_state();
         let ev = state
@@ -631,14 +807,15 @@ fn messages_reach_requires_a_live_owner_run_and_attributes_agent_sends() {
     crate::runtime::external_response::project_response_value(&mut reply)
         .expect("the CLI must return the authorized Messages reply");
     assert_eq!(reply["Messages"]["result"]["status"]["sms_capable"], true);
-    // Without standing send the agent's text waits on the person's card (row 1336).
+    // When the person sets Ask without standing send, the agent's text waits on a card (row 1336).
+    crate::runtime::state::agent_texts::set_for_test(&harness.runtime_state(), AgentSwitch::Ask);
     let LocalDaemonResponse::Messages {
         result: MessagesResult::ApprovalRequested { .. },
     } = dispatch(
         &run,
         owner,
         MessagesCommand::Send {
-            to: "+15550000101".into(),
+            to: "+12025550101".into(),
             body: "On my way".into(),
         },
     )
@@ -654,7 +831,7 @@ fn messages_reach_requires_a_live_owner_run_and_attributes_agent_sends() {
             rules: MessagesRules {
                 default_rule: SmsRule::default(),
                 contact_rules: vec![SmsContactRule {
-                    peer: "+15550000101".into(),
+                    peer: "+12025550101".into(),
                     mode: SmsAutoReplyMode::AutoReply,
                     instruction: String::new(),
                 }],
@@ -671,7 +848,7 @@ fn messages_reach_requires_a_live_owner_run_and_attributes_agent_sends() {
         &run,
         owner,
         MessagesCommand::Send {
-            to: "+15550000101".into(),
+            to: "+12025550101".into(),
             body: "On my way".into(),
         },
     )
@@ -683,6 +860,61 @@ fn messages_reach_requires_a_live_owner_run_and_attributes_agent_sends() {
     assert_eq!(message.agent_id.as_deref(), Some(agent.id()));
     assert_eq!(message.session_id.as_deref(), Some(session.id()));
     assert_eq!(backend.sent_messages().len(), 1);
+}
+
+#[test]
+fn messages_text_without_a_time_is_unread_but_never_announced_as_new() {
+    let harness = LocalRouterTestHarness::new();
+    let state = harness.runtime_state();
+    let backend = Arc::new(MockSmsBackend::capable("mock-modem"));
+    state.set_messages_backend(backend.clone());
+    let receive = |sender: &str, body: &str, at| {
+        let item = backend.push_incoming(sender, body, at);
+        harness.block_on_test_task(async {
+            let event = state
+                .messages_service()
+                .ingest_modem_sms("alice", item)
+                .await
+                .unwrap()
+                .expect("incoming message");
+            state.handle_incoming_sms_event(event).await;
+        })
+    };
+    let notices = || {
+        let LocalDaemonResponse::PersonInbox { cards, .. } = harness
+            .dispatch_as_user(
+                "alice",
+                LocalDaemonRequest::GetPersonInbox(GetPersonInboxRequest),
+            )
+            .unwrap()
+        else {
+            panic!("expected inbox")
+        };
+        cards
+            .into_iter()
+            .filter_map(|card| match card.body {
+                PersonInboxCardBody::Notice(notice) => notice.body,
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let unread = || {
+        let MessagesResult::Status { status } =
+            messages(&harness, "alice", MessagesCommand::Status)
+        else {
+            panic!("expected status")
+        };
+        status.unread_count
+    };
+    receive("Delivery", "No time", 0);
+    assert_eq!((unread(), notices().len()), (1, 0));
+
+    receive("Delivery", "Just arrived", 1_700_000_010_000);
+    assert_eq!((unread(), notices()), (2, vec!["Just arrived".to_string()]));
+
+    // An older text announces itself, not the newest one of its thread.
+    receive("Delivery", "Older", 1_700_000_000_000);
+    assert_eq!((unread(), notices()), (3, vec!["Older".to_string()]));
 }
 
 #[test]
@@ -774,17 +1006,139 @@ fn messages_partial_read_preserves_the_newer_notice_in_the_same_thread() {
     // A delayed notification must not recreate a card the receipt already cleared.
     harness.block_on_test_task(async {
         state
-            .notify_incoming_sms(
-                "alice",
-                &thread_id,
-                &second.message_id,
-                "Delivery",
-                "Second",
-            )
+            .notify_incoming_sms("alice", &thread_id, &second.message_id, "Delivery")
             .await
             .unwrap();
     });
     assert_eq!(notices(), [other.thread_id]);
+}
+
+/// Row 1935: Delete in Messages takes the words out of the notice and out of every file of the
+/// kernel's folder. The texts are made up.
+#[test]
+fn messages_row1935_delete_leaves_no_words_in_the_kernel_folder() {
+    fn holds(folder: &std::path::Path, words: &str) -> bool {
+        std::fs::read_dir(folder).unwrap().flatten().any(|entry| {
+            let kind = entry.file_type().unwrap();
+            if kind.is_dir() {
+                return holds(&entry.path(), words);
+            }
+            kind.is_file()
+                && String::from_utf8_lossy(&std::fs::read(entry.path()).unwrap_or_default())
+                    .contains(words)
+        })
+    }
+    let harness = LocalRouterTestHarness::new();
+    let state = harness.runtime_state();
+    let backend = Arc::new(MockSmsBackend::capable("mock-modem"));
+    state.set_messages_backend(backend.clone());
+    let folder = harness.block_on_test_task(async {
+        let database = state.config_snapshot().await.durable_state_path();
+        database.parent().unwrap().to_path_buf()
+    });
+    let receive = |sender: &str, body: &str, at| {
+        let item = backend.push_incoming(sender, body, at);
+        harness.block_on_test_task(async {
+            let event = state
+                .messages_service()
+                .ingest_modem_sms("alice", item)
+                .await
+                .unwrap()
+                .expect("incoming message");
+            let message = event.message.clone();
+            state.handle_incoming_sms_event(event).await;
+            message
+        })
+    };
+    let previews = || {
+        let LocalDaemonResponse::PersonInbox { cards, .. } = harness
+            .dispatch_as_user(
+                "alice",
+                LocalDaemonRequest::GetPersonInbox(GetPersonInboxRequest),
+            )
+            .unwrap()
+        else {
+            panic!("expected inbox")
+        };
+        let mut previews: Vec<String> = cards
+            .into_iter()
+            .filter_map(|card| match card.body {
+                PersonInboxCardBody::Notice(notice)
+                    if matches!(
+                        notice.action,
+                        Some(PersonInboxNoticeAction::OpenMessages { .. })
+                    ) =>
+                {
+                    notice.body
+                }
+                _ => None,
+            })
+            .collect();
+        previews.sort();
+        previews
+    };
+    let delete = |message_id: &str| {
+        messages(
+            &harness,
+            "alice",
+            MessagesCommand::DeleteMessage {
+                message_id: message_id.into(),
+            },
+        )
+    };
+
+    let first = receive("+15550000101", "Birnbaum am Zaun", 1_700_000_000_000);
+    let second = receive("+15550000101", "Kirschkern im Schuh", 1_700_000_000_001);
+    let other = receive("+15550000102", "Haselnuss im Moos", 1_700_000_000_002);
+    let sent = messages(
+        &harness,
+        "alice",
+        MessagesCommand::Send {
+            to: "+15550000103".into(),
+            body: "Pflaumenmus im Glas".into(),
+        },
+    );
+    let MessagesResult::Sent { message: sent, .. } = sent else {
+        panic!("expected the sent text")
+    };
+    assert_eq!(previews(), ["Haselnuss im Moos", "Kirschkern im Schuh"]);
+    for words in ["Birnbaum", "Kirschkern", "Haselnuss", "Pflaumenmus"] {
+        assert!(
+            holds(&folder, words),
+            "the search finds a text that is there"
+        );
+    }
+
+    delete(&second.message_id);
+    assert!(!holds(&folder, "Kirschkern"));
+    // The notice was about the deleted text: it takes no words from another one.
+    assert_eq!(previews(), ["Haselnuss im Moos"]);
+    delete(&sent.message_id);
+    assert!(!holds(&folder, "Pflaumenmus"));
+    delete(&first.message_id);
+    assert!(!holds(&folder, "Birnbaum"));
+    assert_eq!(previews(), ["Haselnuss im Moos"]);
+
+    messages(
+        &harness,
+        "alice",
+        MessagesCommand::DeleteThread {
+            thread_id: other.thread_id,
+        },
+    );
+    assert!(!holds(&folder, "Haselnuss"));
+    assert!(previews().is_empty());
+
+    // An older text that comes late announces itself, and leaves no words either.
+    receive("+15550000101", "Quittenmus im Topf", 1_700_000_000_010);
+    assert_eq!(previews(), ["Quittenmus im Topf"]);
+    let late = receive("+15550000101", "Walnuss im Laub", 1_700_000_000_005);
+    assert_eq!(previews(), ["Walnuss im Laub"]);
+    assert!(holds(&folder, "Walnuss"));
+    delete(&late.message_id);
+    assert!(!holds(&folder, "Walnuss"));
+    assert!(previews().is_empty());
+    assert!(holds(&folder, "Quittenmus"), "the other text stays");
 }
 
 struct SendPreviewRig {
@@ -910,6 +1264,32 @@ impl SendPreviewRig {
         self.settled_event(card_id).payload
     }
 
+    /// The person's own switch, from their Settings.
+    fn set_agent_texts(&self, value: AgentSwitch) {
+        let answer = self
+            .harness
+            .dispatch_as_user(&self.owner, agent_texts_change(value))
+            .expect("the person sets the switch");
+        assert_eq!(switch_in(&answer), Ok(value));
+    }
+
+    fn agent_texts(&self) -> AgentSwitch {
+        let list = LocalDaemonRequest::ListAppAgentRules(crate::local::AppWorkerRequest {
+            installation_id: AGENT_TEXTS_ID.into(),
+        });
+        let answer = self.harness.dispatch_as_user(&self.owner, list).unwrap();
+        switch_in(&answer).expect("the switch is listed")
+    }
+
+    fn text(&self, to: &str) -> Result<serde_json::Value, String> {
+        self.tool(
+            MESSAGES_SEND,
+            serde_json::json!({ "to": to, "body": "Hello" }),
+        )
+        .map(|result| result.payload)
+        .map_err(|error| error.to_string())
+    }
+
     fn launch_agent(&self, agent_id: &str) -> (String, String) {
         self.harness
             .launch_workflow_test_provider(&self.session, agent_id);
@@ -942,15 +1322,434 @@ impl SendPreviewRig {
     }
 }
 
+fn agent_texts_change(value: AgentSwitch) -> LocalDaemonRequest {
+    LocalDaemonRequest::SetAppAgentRule(crate::local::SetAppAgentRuleRequest {
+        installation_id: AGENT_TEXTS_ID.into(),
+        change: crate::local::AppAgentRuleChange::Switch {
+            group: "send".into(),
+            value,
+        },
+    })
+}
+
+fn switch_in(
+    answer: &LocalDaemonResponse,
+) -> Result<AgentSwitch, crate::local::AppRequestErrorCode> {
+    match answer {
+        LocalDaemonResponse::AppAgentRules { groups, .. } => Ok(groups[0].value),
+        LocalDaemonResponse::AppRequestFailed { code } => Err(code.clone()),
+        other => panic!("not an answer about the switch: {other:?}"),
+    }
+}
+
+#[test]
+fn row_1628_the_persons_switch_decides_what_an_agents_text_does() {
+    let rig = SendPreviewRig::new_local();
+    let (_, token) = rig.launch_agent(&rig.agent);
+    let state = rig.harness.runtime_state();
+    let offered = || {
+        state
+            .runtime_tool_specs_for_auth_token(&token)
+            .into_iter()
+            .map(|spec| spec.name)
+            .filter(|name| [MESSAGES_SEND, MESSAGES_PROPOSE_REPLY].contains(&name.as_str()))
+            .count()
+    };
+    let sent = || rig.backend.sent_messages().len();
+    // Every wall is looked at, also after one that gave way.
+    let mut gave_way: Vec<&str> = Vec::new();
+    let asked = |to: &str| {
+        let before = sent();
+        rig.text(to).unwrap()["kind"] == "approval_requested" && sent() == before
+    };
+
+    // Nobody set anything: the start value is Allow, sending regular unlocked texts directly.
+    assert_eq!(rig.agent_texts(), AgentSwitch::Allow);
+    assert_eq!(offered(), 2);
+    assert_eq!(rig.text("+12025550601").unwrap()["kind"], "sent");
+    assert_eq!(sent(), 1);
+    if !asked("+18765550100") {
+        gave_way.push("a number that costs extra keeps the person's card under Allow");
+    }
+    rig.set_agent_texts(AgentSwitch::Ask);
+    if !asked("+12025550601") {
+        gave_way.push("Ask holds a text for the person");
+    }
+    rig.set_agent_texts(AgentSwitch::Allow);
+    rig.harness
+        .block_on_test_task(async {
+            state
+                .device_services()
+                .handle(crate::local::DeviceCommand::Lock(
+                    crate::local::LockCommand::Lock,
+                ))
+                .await
+        })
+        .expect("the phone locks");
+    if !asked("+12025550601") {
+        gave_way.push("a locked phone asks under Allow");
+    }
+
+    rig.set_agent_texts(AgentSwitch::Off);
+    let before = sent();
+    if offered() != 0 {
+        gave_way.push("Off: the agent is not offered to send");
+    }
+    let says_who = |answer: Result<serde_json::Value, String>| {
+        answer.is_err_and(|refused| refused.contains("Turned off by the person: Send texts"))
+    };
+    if !says_who(rig.text("+12025550601")) {
+        gave_way.push("Off: a text is refused with who turned it off");
+    }
+    let thread_id = state
+        .messages_service()
+        .list_threads(&rig.owner, None, None)
+        .unwrap()
+        .0[0]
+        .thread_id
+        .clone();
+    let reply = rig
+        .tool(
+            MESSAGES_PROPOSE_REPLY,
+            serde_json::json!({ "thread_id": thread_id, "body": "Hello" }),
+        )
+        .map(|result| result.payload)
+        .map_err(|error| error.to_string());
+    if !says_who(reply) {
+        gave_way.push("Off: a proposed reply is refused with who turned it off");
+    }
+    assert_eq!(gave_way, Vec::<&str>::new());
+    assert_eq!(sent(), before);
+
+    // The person's own texts never depend on it.
+    let own = messages(
+        &rig.harness,
+        &rig.owner,
+        MessagesCommand::Send {
+            to: "+12025550601".into(),
+            body: "From me".into(),
+        },
+    );
+    assert!(matches!(own, MessagesResult::Sent { .. }));
+}
+
+#[test]
+fn card_276_agent_text_sends_by_default_while_paid_locked_and_stored_rules_hold() {
+    let rig = SendPreviewRig::new_local();
+    let (_run, _token) = rig.launch_agent(&rig.agent);
+    let state = rig.harness.runtime_state();
+
+    assert_eq!(rig.agent_texts(), AgentSwitch::Allow);
+    assert_eq!(rig.text("+12025550601").unwrap()["kind"], "sent");
+    assert_eq!(rig.backend.sent_messages().len(), 1);
+
+    assert_eq!(
+        rig.text("+18765550100").unwrap()["kind"],
+        "approval_requested"
+    );
+    assert_eq!(rig.backend.sent_messages().len(), 1);
+
+    rig.set_agent_texts(AgentSwitch::Ask);
+    assert_eq!(
+        rig.text("+12025550601").unwrap()["kind"],
+        "approval_requested"
+    );
+    assert_eq!(rig.backend.sent_messages().len(), 1);
+
+    rig.set_agent_texts(AgentSwitch::Allow);
+    rig.harness
+        .block_on_test_task(async {
+            state
+                .device_services()
+                .handle(crate::local::DeviceCommand::Lock(
+                    crate::local::LockCommand::Lock,
+                ))
+                .await
+        })
+        .expect("the phone locks");
+    assert_eq!(
+        rig.text("+12025550601").unwrap()["kind"],
+        "approval_requested"
+    );
+    assert_eq!(rig.backend.sent_messages().len(), 1);
+
+    rig.set_agent_texts(AgentSwitch::Off);
+    let err = rig.text("+12025550601").unwrap_err();
+    assert!(
+        err.contains("Turned off by the person: Send texts"),
+        "{err}"
+    );
+    assert_eq!(rig.backend.sent_messages().len(), 1);
+}
+
+/// Every way an agent can send a change of the switch, none of which may loosen it.
+#[test]
+fn row_1628_no_agent_loosens_the_switch_whichever_way_it_asks() {
+    use crate::local::{AppRequestErrorCode, KernelConnectionClass};
+    use crate::runtime::command::KernelCaller;
+    use crate::transport::relay_client::forwarded_answer;
+
+    let rig = SendPreviewRig::new_local();
+    let sub_agent = rig.harness.with_app_mut(|app| {
+        crate::app::KernelSessionService::new(app)
+            .spawn_agent(
+                crate::agent::CreateAgentRequest::new(&rig.session, "dev-stub")
+                    .with_owner_user_id(&rig.owner)
+                    .with_alias("helper"),
+            )
+            .unwrap()
+            .id()
+            .to_string()
+    });
+    let (run, token) = rig.launch_agent(&rig.agent);
+    let (sub_run, sub_token) = rig.launch_agent(&sub_agent);
+    let grant = rig
+        .harness
+        .runtime_state()
+        .insert_access_grant_for_test(&rig.session);
+
+    let caller = |class, id: String, agent: Option<&str>| {
+        let mut caller = KernelCaller::default().with_connection_class(class);
+        caller.caller_id = id;
+        caller.user_id = Some(rig.owner.clone());
+        caller.metaagent_id = agent.map(str::to_owned);
+        caller
+    };
+    use KernelConnectionClass::{ExternalAgent, KernelAgent, Terminal};
+    let here = [
+        (
+            "its request",
+            caller(KernelAgent, format!("reach:{run}"), None),
+        ),
+        (
+            "its shell",
+            caller(KernelAgent, format!("agent-cli:{run}"), Some(&rig.agent)),
+        ),
+        (
+            "a sub-agent",
+            caller(KernelAgent, format!("reach:{sub_run}"), None),
+        ),
+        (
+            "an Assistant",
+            caller(Terminal, "assistant".into(), Some(&rig.agent)),
+        ),
+        (
+            "an outside agent",
+            caller(ExternalAgent, grant.clone(), None),
+        ),
+    ];
+
+    // Every way is tried, also after one that got through.
+    let mut got_through: Vec<String> = Vec::new();
+    let mut check = |who: &str, from, looser, refused: bool| {
+        if !refused || rig.agent_texts() != from {
+            got_through.push(format!("{who}: {from:?} to {looser:?}"));
+            rig.set_agent_texts(from);
+        }
+    };
+    for from in [AgentSwitch::Ask, AgentSwitch::Off] {
+        rig.set_agent_texts(from);
+        for looser in [AgentSwitch::Allow, AgentSwitch::Ask] {
+            if looser >= from {
+                continue;
+            }
+            for (who, caller) in &here {
+                let answer = rig
+                    .harness
+                    .dispatch_with_caller(agent_texts_change(looser), caller.clone());
+                let refused = answer.map_or(true, |answer| {
+                    switch_in(&answer) == Err(AppRequestErrorCode::PersonOnly)
+                });
+                check(who, from, looser, refused);
+            }
+            for (who, token) in [
+                ("a typed command", &token),
+                ("a sub-agent's typed command", &sub_token),
+            ] {
+                let word = if looser == AgentSwitch::Ask {
+                    "ask"
+                } else {
+                    "allow"
+                };
+                let typed =
+                    rig.room_command(token, &format!("app agents {word} {AGENT_TEXTS_ID} send"));
+                check(who, from, looser, !typed.ok);
+            }
+            for (index, forwarded_as) in ["reach:remote-run", "sudo:remote-window", "outside-grant"]
+                .into_iter()
+                .enumerate()
+            {
+                let router = rig.harness.router_for_test();
+                let command = format!("loosen-{from:?}-{looser:?}-{index}");
+                let owner = rig.owner.clone();
+                let answer = rig.harness.block_on_test_task(async move {
+                    forwarded_answer(
+                        &router,
+                        &owner,
+                        forwarded_as,
+                        &command,
+                        agent_texts_change(looser),
+                    )
+                    .await
+                });
+                let refused = answer.map_or(true, |answer| {
+                    answer["AppRequestFailed"]["code"] == "person_only"
+                });
+                let who = format!("another machine as {forwarded_as}");
+                check(&who, from, looser, refused);
+            }
+        }
+    }
+
+    assert_eq!(got_through, Vec::<String>::new());
+
+    // An agent may make it stricter.
+    rig.set_agent_texts(AgentSwitch::Ask);
+    let answer = rig
+        .harness
+        .dispatch_with_caller(agent_texts_change(AgentSwitch::Off), here[0].1.clone())
+        .unwrap();
+    assert_eq!(switch_in(&answer), Ok(AgentSwitch::Off));
+}
+
+/// The text itself, not the switch: an outside agent and one on another machine are asked about too.
+#[test]
+fn row_1628_an_outside_agents_text_waits_for_the_person_unless_they_let_agents_text() {
+    use crate::local::KernelConnectionClass;
+    use crate::runtime::command::KernelCaller;
+    use crate::transport::relay_client::forwarded_answer;
+
+    let rig = SendPreviewRig::new_local();
+    let grant = rig
+        .harness
+        .runtime_state()
+        .insert_access_grant_for_test(&rig.session);
+    let send = || {
+        LocalDaemonRequest::Messages(MessagesRequest {
+            command: MessagesCommand::Send {
+                to: "+12025550602".into(),
+                body: "Hello".into(),
+            },
+        })
+    };
+    let here = || {
+        let mut caller =
+            KernelCaller::default().with_connection_class(KernelConnectionClass::ExternalAgent);
+        caller.caller_id = grant.clone();
+        caller.user_id = Some(rig.owner.clone());
+        rig.harness
+            .dispatch_with_caller(send(), caller)
+            .map(|answer| serde_json::to_value(answer).unwrap())
+            .map_err(|error| error.to_string())
+    };
+    let elsewhere = |command: &'static str| {
+        let (router, owner) = (rig.harness.router_for_test(), rig.owner.clone());
+        rig.harness.block_on_test_task(async move {
+            forwarded_answer(&router, &owner, "outside-grant", command, send()).await
+        })
+    };
+    for (switch, wanted) in [
+        (AgentSwitch::Ask, "approval_requested"),
+        (AgentSwitch::Allow, "sent"),
+    ] {
+        rig.set_agent_texts(switch);
+        let command = if wanted == "sent" {
+            "text-allow"
+        } else {
+            "text-ask"
+        };
+        for answer in [here().unwrap(), elsewhere(command).unwrap()] {
+            assert_eq!(answer["Messages"]["result"]["kind"], wanted, "{answer}");
+        }
+    }
+    assert_eq!(rig.backend.sent_messages().len(), 2);
+    rig.set_agent_texts(AgentSwitch::Off);
+    assert!(here().unwrap_err().contains("Turned off by the person"));
+    assert_eq!(elsewhere("text-off").unwrap_err(), "TURNED_OFF");
+    assert_eq!(rig.backend.sent_messages().len(), 2);
+}
+
+/// An outside agent has no Room of its own. The person's agent for texts may stand in a Room that
+/// was closed since: the card then appears in an open one.
+#[test]
+fn row_1628_an_outside_agents_card_needs_no_closed_room() {
+    let rig = SendPreviewRig::new_local();
+    rig.set_agent_texts(AgentSwitch::Ask);
+    let grant = rig
+        .harness
+        .runtime_state()
+        .insert_access_grant_for_test(&rig.session);
+    let request = rig
+        .harness
+        .fixture_session_request("messages-closed-room")
+        .with_owner_user_id(&rig.owner);
+    let (closed, agent) = rig.harness.with_app_mut(|app| {
+        crate::app::KernelSessionService::new(app)
+            .create_session(request)
+            .unwrap()
+    });
+    let state = rig.harness.runtime_state();
+    let mut rules = state.messages_service().get_rules(&rig.owner).unwrap();
+    rules.default_agent = Some(MessagesAgentRef {
+        session_id: closed.id().to_string(),
+        agent_id: agent.id().to_string(),
+    });
+    state
+        .messages_service()
+        .set_rules(&rig.owner, rules)
+        .unwrap();
+    let send = || {
+        let mut caller = crate::runtime::command::KernelCaller::default()
+            .with_connection_class(crate::local::KernelConnectionClass::ExternalAgent);
+        caller.caller_id = grant.clone();
+        caller.user_id = Some(rig.owner.clone());
+        let answer = rig
+            .harness
+            .dispatch_with_caller(
+                LocalDaemonRequest::Messages(MessagesRequest {
+                    command: MessagesCommand::Send {
+                        to: "+12025550603".into(),
+                        body: "Hello".into(),
+                    },
+                }),
+                caller,
+            )
+            .unwrap();
+        serde_json::to_value(answer).unwrap()["Messages"]["result"].clone()
+    };
+    let room_of = |answer: &serde_json::Value| {
+        assert_eq!(answer["kind"], "approval_requested", "{answer}");
+        let card = answer["card_id"].as_str().unwrap();
+        state
+            .list_session_health_snapshots()
+            .into_iter()
+            .find(|room| {
+                room.active_interactions()
+                    .iter()
+                    .any(|open| open.id() == card)
+            })
+            .map(|room| room.id().to_string())
+    };
+    assert_eq!(room_of(&send()).as_deref(), Some(closed.id()));
+    rig.harness
+        .block_on_test_task(async { state.end_session(closed.id()).await })
+        .unwrap();
+    assert_eq!(room_of(&send()).as_deref(), Some(rig.session.as_str()));
+}
+
 #[test]
 fn messages_agent_send_to_a_new_number_waits_for_the_person_unless_standing_send() {
     let rig = SendPreviewRig::new();
+    crate::runtime::state::agent_texts::set_for_test(
+        &rig.harness.runtime_state(),
+        AgentSwitch::Ask,
+    );
 
     // An agent's text to a number nobody texted yet raises the person's card and sends nothing.
     let waiting = rig
         .tool(
             MESSAGES_SEND,
-            serde_json::json!({ "to": "+15550000303", "body": "Hi, this is Alice's agent." }),
+            serde_json::json!({ "to": "+12025550303", "body": "Hi, this is Alice's agent." }),
         )
         .expect("the send is held for the person");
     assert_eq!(waiting.payload["kind"], "approval_requested");
@@ -969,7 +1768,7 @@ fn messages_agent_send_to_a_new_number_waits_for_the_person_unless_standing_send
     let card = rig.card(&card_id);
     assert!(
         card.title()
-            .is_some_and(|title| title.contains("+15550000303")),
+            .is_some_and(|title| title.contains("+12025550303")),
         "{:?}",
         card.title()
     );
@@ -999,14 +1798,14 @@ fn messages_agent_send_to_a_new_number_waits_for_the_person_unless_standing_send
     let waiting = rig
         .tool(
             MESSAGES_SEND,
-            serde_json::json!({ "to": "+15550000303", "body": "Second thoughts" }),
+            serde_json::json!({ "to": "+12025550303", "body": "Second thoughts" }),
         )
         .expect("the reply is held for the person too");
     let card_id = waiting.payload["card_id"].as_str().unwrap().to_string();
     assert!(rig
         .card(&card_id)
         .title()
-        .is_some_and(|title| title.contains("+15550000303")));
+        .is_some_and(|title| title.contains("+12025550303")));
     rig.answer(&card_id, "cancel");
     let told = rig.settled(&card_id);
     assert_eq!(told["status"], "cancelled", "{told}");
@@ -1026,7 +1825,7 @@ fn messages_agent_send_to_a_new_number_waits_for_the_person_unless_standing_send
             rules: MessagesRules {
                 default_rule: SmsRule::default(),
                 contact_rules: vec![SmsContactRule {
-                    peer: "+15550000404".into(),
+                    peer: "+12025550404".into(),
                     mode: SmsAutoReplyMode::AutoReply,
                     instruction: String::new(),
                 }],
@@ -1040,7 +1839,7 @@ fn messages_agent_send_to_a_new_number_waits_for_the_person_unless_standing_send
     let sent = rig
         .tool(
             MESSAGES_SEND,
-            serde_json::json!({ "to": "+15550000404", "body": "Standing send" }),
+            serde_json::json!({ "to": "+12025550404", "body": "Standing send" }),
         )
         .expect("standing send goes out");
     assert_eq!(sent.payload["kind"], "sent");
@@ -1051,7 +1850,7 @@ fn messages_agent_send_to_a_new_number_waits_for_the_person_unless_standing_send
         &rig.harness,
         "alice",
         MessagesCommand::Send {
-            to: "+15550000505".into(),
+            to: "+12025550505".into(),
             body: "From me".into(),
         },
     ) else {
@@ -1064,19 +1863,23 @@ fn messages_agent_send_to_a_new_number_waits_for_the_person_unless_standing_send
 #[test]
 fn messages_agent_cannot_grant_itself_standing_send() {
     let rig = SendPreviewRig::new();
+    crate::runtime::state::agent_texts::set_for_test(
+        &rig.harness.runtime_state(),
+        AgentSwitch::Ask,
+    );
     let refused = rig
         .tool(
             MESSAGES_SET_RULES,
             serde_json::json!({
                 "default_rule": { "mode": "off" },
-                "contact_rules": [{ "peer": "+15550000606", "mode": "auto_reply" }],
+                "contact_rules": [{ "peer": "+12025550606", "mode": "auto_reply" }],
                 "default_agent": { "session_id": rig.session, "agent_id": rig.agent }
             }),
         )
         .expect_err("only the person grants standing send");
     let text = refused.to_string();
     assert!(
-        text.contains("set auto_reply for +15550000606 in Messages rules"),
+        text.contains("set auto_reply for +12025550606 in Messages rules"),
         "{text}"
     );
 
@@ -1084,7 +1887,7 @@ fn messages_agent_cannot_grant_itself_standing_send() {
     let waiting = rig
         .tool(
             MESSAGES_SEND,
-            serde_json::json!({ "to": "+15550000606", "body": "Hello" }),
+            serde_json::json!({ "to": "+12025550606", "body": "Hello" }),
         )
         .expect("held for the person");
     assert_eq!(waiting.payload["kind"], "approval_requested");
@@ -1109,6 +1912,7 @@ fn messages_sms_send_preview_card_is_person_only_across_all_agent_paths() {
     use crate::runtime::command::KernelCaller;
 
     let rig = SendPreviewRig::new_local();
+    rig.set_agent_texts(AgentSwitch::Ask);
     let sibling = rig.harness.with_app_mut(|app| {
         let spawned = crate::app::KernelSessionService::new(app)
             .spawn_agent(
@@ -1138,7 +1942,7 @@ fn messages_sms_send_preview_card_is_person_only_across_all_agent_paths() {
     let waiting = rig
         .tool(
             MESSAGES_SEND,
-            serde_json::json!({ "to": "+15550000701", "body": "Only the person may send this." }),
+            serde_json::json!({ "to": "+12025550701", "body": "Only the person may send this." }),
         )
         .expect("held on send-preview card");
     assert_eq!(waiting.payload["kind"], "approval_requested");
@@ -1241,20 +2045,21 @@ fn messages_sms_send_preview_card_is_person_only_across_all_agent_paths() {
     );
 }
 
-/// Row 1336: the person's approved access grant is their OK to text, so the external agent's SMS
-/// goes out with no Send card, recorded as an agent's. It ends with the grant.
+/// Row 1336: an external agent with the person's approved access grant texts under their switch as
+/// every agent does (row 1628), recorded as an agent's. It ends with the grant.
 #[test]
-fn an_approved_external_agent_texts_without_a_send_card_until_its_grant_ends() {
+fn an_approved_external_agent_texts_under_the_persons_switch_until_its_grant_ends() {
     use crate::local::KernelConnectionClass;
     use crate::runtime::command::KernelCaller;
 
     let rig = SendPreviewRig::new_local();
+    rig.set_agent_texts(AgentSwitch::Allow);
     let state = rig.harness.runtime_state();
     let grant = state.insert_access_grant_for_test(&rig.session);
     let send = |body: &str| {
         LocalDaemonRequest::Messages(MessagesRequest {
             command: MessagesCommand::Send {
-                to: "+15550000336".into(),
+                to: "+12025550336".into(),
                 body: body.into(),
             },
         })
@@ -1326,8 +2131,12 @@ fn an_approved_external_agent_texts_without_a_send_card_until_its_grant_ends() {
 #[test]
 fn messages_agent_cannot_delete_contact_opt_out_under_auto_reply_default() {
     let rig = SendPreviewRig::new();
+    crate::runtime::state::agent_texts::set_for_test(
+        &rig.harness.runtime_state(),
+        AgentSwitch::Ask,
+    );
     // Create existing threads with two opted-out numbers and one non-opted-out number.
-    for number in ["+15550000707", "+15550000708", "+15550000710"] {
+    for number in ["+12025550707", "+12025550708", "+12025550710"] {
         let _ = messages(
             &rig.harness,
             "alice",
@@ -1351,12 +2160,12 @@ fn messages_agent_cannot_delete_contact_opt_out_under_auto_reply_default() {
                 },
                 contact_rules: vec![
                     SmsContactRule {
-                        peer: "+15550000707".into(),
+                        peer: "+12025550707".into(),
                         mode: SmsAutoReplyMode::Off,
                         instruction: String::new(),
                     },
                     SmsContactRule {
-                        peer: "+15550000708".into(),
+                        peer: "+12025550708".into(),
                         mode: SmsAutoReplyMode::AskMe,
                         instruction: String::new(),
                     },
@@ -1375,12 +2184,12 @@ fn messages_agent_cannot_delete_contact_opt_out_under_auto_reply_default() {
             MESSAGES_SET_RULES,
             serde_json::json!({
                 "default_rule": { "mode": "auto_reply" },
-                "contact_rules": [{ "peer": "+15550000708", "mode": "ask_me" }],
+                "contact_rules": [{ "peer": "+12025550708", "mode": "ask_me" }],
                 "default_agent": { "session_id": rig.session, "agent_id": rig.agent }
             }),
         )
         .expect_err("deleting Off opt-out under AutoReply default must be refused");
-    assert!(drop_off.to_string().contains("+15550000707"), "{drop_off}");
+    assert!(drop_off.to_string().contains("+12025550707"), "{drop_off}");
 
     // Agent cannot omit the AskMe opt-out while keeping default_rule = AutoReply.
     let drop_ask = rig
@@ -1388,18 +2197,18 @@ fn messages_agent_cannot_delete_contact_opt_out_under_auto_reply_default() {
             MESSAGES_SET_RULES,
             serde_json::json!({
                 "default_rule": { "mode": "auto_reply" },
-                "contact_rules": [{ "peer": "+15550000707", "mode": "off" }],
+                "contact_rules": [{ "peer": "+12025550707", "mode": "off" }],
                 "default_agent": { "session_id": rig.session, "agent_id": rig.agent }
             }),
         )
         .expect_err("deleting AskMe opt-out under AutoReply default must be refused");
-    assert!(drop_ask.to_string().contains("+15550000708"), "{drop_ask}");
+    assert!(drop_ask.to_string().contains("+12025550708"), "{drop_ask}");
 
     // Opted-out contact still waits for confirmation; non-opted-out existing thread sends; new number waits.
     let held_opt_out = rig
         .tool(
             MESSAGES_SEND,
-            serde_json::json!({ "to": "+15550000707", "body": "Still opted out" }),
+            serde_json::json!({ "to": "+12025550707", "body": "Still opted out" }),
         )
         .expect("opted-out contact waits");
     assert_eq!(held_opt_out.payload["kind"], "approval_requested");
@@ -1407,7 +2216,7 @@ fn messages_agent_cannot_delete_contact_opt_out_under_auto_reply_default() {
     let held_new = rig
         .tool(
             MESSAGES_SEND,
-            serde_json::json!({ "to": "+15550000709", "body": "Brand new number" }),
+            serde_json::json!({ "to": "+12025550709", "body": "Brand new number" }),
         )
         .expect("new number waits even under AutoReply default");
     assert_eq!(held_new.payload["kind"], "approval_requested");
@@ -1415,7 +2224,7 @@ fn messages_agent_cannot_delete_contact_opt_out_under_auto_reply_default() {
     let sent_existing = rig
         .tool(
             MESSAGES_SEND,
-            serde_json::json!({ "to": "+15550000710", "body": "Existing thread under default" }),
+            serde_json::json!({ "to": "+12025550710", "body": "Existing thread under default" }),
         )
         .expect("existing non-opted-out thread sends");
     assert_eq!(sent_existing.payload["kind"], "sent");
@@ -1428,8 +2237,8 @@ fn messages_agent_cannot_delete_contact_opt_out_under_auto_reply_default() {
             serde_json::json!({
                 "default_rule": { "mode": "auto_reply" },
                 "contact_rules": [
-                    { "peer": "+15550000707", "mode": "off", "instruction": "Never auto-reply" },
-                    { "peer": "+15550000708", "mode": "ask_me", "instruction": "Always confirm" }
+                    { "peer": "+12025550707", "mode": "off", "instruction": "Never auto-reply" },
+                    { "peer": "+12025550708", "mode": "ask_me", "instruction": "Always confirm" }
                 ],
                 "default_agent": { "session_id": rig.session, "agent_id": rig.agent }
             }),
@@ -1486,11 +2295,12 @@ fn messages_sms_send_preview_settlement_wakes_idle_agent_immediately() {
     // 1. Send wakes the idle agent immediately (no 30s sweep).
     {
         let rig = SendPreviewRig::new_local();
+        rig.set_agent_texts(AgentSwitch::Ask);
         let _ = rig.launch_agent(&rig.agent);
         let waiting = rig
             .tool(
                 MESSAGES_SEND,
-                serde_json::json!({ "to": "+15550000801", "body": "Immediate wake on send" }),
+                serde_json::json!({ "to": "+12025550801", "body": "Immediate wake on send" }),
             )
             .expect("held");
         let card_id = waiting.payload["card_id"].as_str().unwrap().to_string();
@@ -1506,11 +2316,12 @@ fn messages_sms_send_preview_settlement_wakes_idle_agent_immediately() {
     // 2. Cancel wakes the idle agent immediately with 0 sends.
     {
         let rig = SendPreviewRig::new_local();
+        rig.set_agent_texts(AgentSwitch::Ask);
         let _ = rig.launch_agent(&rig.agent);
         let waiting = rig
             .tool(
                 MESSAGES_SEND,
-                serde_json::json!({ "to": "+15550000802", "body": "Immediate wake on cancel" }),
+                serde_json::json!({ "to": "+12025550802", "body": "Immediate wake on cancel" }),
             )
             .expect("held");
         let card_id = waiting.payload["card_id"].as_str().unwrap().to_string();
@@ -1526,12 +2337,13 @@ fn messages_sms_send_preview_settlement_wakes_idle_agent_immediately() {
     // 3. Modem failure wakes the idle agent immediately with status=failed.
     {
         let rig = SendPreviewRig::new_local();
+        rig.set_agent_texts(AgentSwitch::Ask);
         let _ = rig.launch_agent(&rig.agent);
         rig.backend.fail_next_send("modem rejected test");
         let waiting = rig
             .tool(
                 MESSAGES_SEND,
-                serde_json::json!({ "to": "+15550000803", "body": "Immediate wake on fail" }),
+                serde_json::json!({ "to": "+12025550803", "body": "Immediate wake on fail" }),
             )
             .expect("held");
         let card_id = waiting.payload["card_id"].as_str().unwrap().to_string();
@@ -1547,12 +2359,13 @@ fn messages_sms_send_preview_settlement_wakes_idle_agent_immediately() {
     // 4. Deleting the existing thread before tapping Send still sends cleanly to the peer.
     {
         let rig = SendPreviewRig::new_local();
+        rig.set_agent_texts(AgentSwitch::Ask);
         let _ = rig.launch_agent(&rig.agent);
         let MessagesResult::Sent { thread, .. } = messages(
             &rig.harness,
             &rig.owner,
             MessagesCommand::Send {
-                to: "+15550000804".into(),
+                to: "+12025550804".into(),
                 body: "Seed thread".into(),
             },
         ) else {
@@ -1578,4 +2391,196 @@ fn messages_sms_send_preview_settlement_wakes_idle_agent_immediately() {
         assert!(event.prompt_id.is_some(), "{event:?}");
         assert_eq!(rig.backend.sent_messages().len(), 2);
     }
+}
+
+#[test]
+fn messages_row1983_the_owners_agent_deletes_one_text_and_a_guest_cannot() {
+    let rig = SendPreviewRig::new();
+    let guest = rig.harness.with_app_mut(|app| {
+        crate::app::KernelSessionService::new(app)
+            .spawn_agent(
+                crate::agent::CreateAgentRequest::new(&rig.session, "dev-stub")
+                    .with_owner_user_id("bob"),
+            )
+            .unwrap()
+    });
+    let receive = |body: &str, at| {
+        let item = rig.backend.push_incoming("+15550000202", body, at);
+        rig.harness.block_on_test_task(async {
+            rig.harness
+                .runtime_state()
+                .messages_service()
+                .ingest_modem_sms("alice", item)
+                .await
+                .unwrap()
+                .expect("incoming message")
+                .message
+        })
+    };
+    let kept = receive("Birnbaum am Zaun", 1_700_000_000_000);
+    let wrong = receive("Kirschkern im Schuh", 1_700_000_000_001);
+    let bodies = || {
+        let thread = rig
+            .tool(
+                MESSAGES_READ_THREAD,
+                serde_json::json!({ "thread_id": kept.thread_id }),
+            )
+            .expect("read_thread");
+        thread.payload["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|message| message["body"].as_str().unwrap().to_string())
+            .collect::<Vec<_>>()
+    };
+
+    let refused = rig.harness.block_on_test_task(async {
+        rig.harness
+            .runtime_state()
+            .dispatch_meta_runtime_tool_call_for_agent(
+                &rig.session,
+                guest.id(),
+                MESSAGES_DELETE_MESSAGE,
+                serde_json::json!({ "message_id": wrong.message_id }),
+            )
+            .await
+    });
+    assert!(refused.is_err(), "a guest's agent deletes nothing");
+    // The conversation's id is not a text: nothing goes, and the agent is told.
+    let unknown = rig
+        .tool(
+            MESSAGES_DELETE_MESSAGE,
+            serde_json::json!({ "message_id": kept.thread_id }),
+        )
+        .expect_err("an unknown text is not reported as deleted");
+    assert!(unknown.to_string().contains("read_thread"), "{unknown}");
+    assert_eq!(bodies(), ["Birnbaum am Zaun", "Kirschkern im Schuh"]);
+
+    let deleted = rig
+        .tool(
+            MESSAGES_DELETE_MESSAGE,
+            serde_json::json!({ "message_id": wrong.message_id }),
+        )
+        .expect("delete_message");
+    assert_eq!(deleted.payload["id"], wrong.message_id.as_str());
+    assert_eq!(bodies(), ["Birnbaum am Zaun"]);
+}
+
+/// Row 1968: a text that arrives while the Vault is closed can be read, and is locked once it was read. The person gets
+/// both back by opening the Vault.
+#[test]
+fn row_1968_a_read_text_waits_locked_until_the_person_opens_the_vault() {
+    crate::test_support::isolated_env_test!();
+    let dir = crate::test_support::TestTempDir::new("message-text-vault");
+    let vault = dir.path().join("vault.json");
+    let mut config = crate::config::DaemonConfig::for_tests();
+    config.user_config.credential_vault.backend =
+        crate::config::CredentialVaultBackend::CharioxEncrypted;
+    config.user_config.credential_vault.path = vault.display().to_string();
+    let harness = LocalRouterTestHarness::with_config(config);
+    let state = harness.runtime_state();
+    let owner = state.kernel_owner_user_id();
+    let backend = Arc::new(MockSmsBackend::capable("mock-modem"));
+    state.set_messages_backend(Arc::clone(&backend) as _);
+    let passphrase = || crate::local::VaultPassphrase::new("words for a test");
+    harness
+        .block_on_test_task(async {
+            state
+                .create_credential_vault_for_owner(
+                    &owner,
+                    crate::local::CreateCredentialVaultRequest {
+                        origin: crate::local::CredentialVaultOrigin::Passphrase {
+                            passphrase: passphrase(),
+                        },
+                    },
+                )
+                .await
+        })
+        .expect("create the Vault");
+
+    let arrive = |body: &str, at_ms: u64| {
+        let item = backend.push_incoming("+15550000101", body, at_ms);
+        harness.block_on_test_task(async {
+            let event = state
+                .messages_service()
+                .ingest_modem_sms(&owner, item)
+                .await
+                .unwrap()
+                .expect("a new text");
+            let thread_id = event.thread.thread_id.clone();
+            state.handle_incoming_sms_event(event).await;
+            thread_id
+        })
+    };
+    let read = |thread_id: &str| {
+        messages(
+            &harness,
+            &owner,
+            MessagesCommand::MarkRead {
+                thread_id: thread_id.to_string(),
+                up_to_seq: None,
+            },
+        );
+    };
+    let texts = |thread_id: &str| match messages(
+        &harness,
+        &owner,
+        MessagesCommand::GetThread {
+            thread_id: thread_id.to_string(),
+            limit: None,
+            before_seq: None,
+        },
+    ) {
+        MessagesResult::Thread { thread, messages } => (
+            thread.text_locked,
+            messages
+                .into_iter()
+                .map(|message| (message.body, message.text_locked))
+                .collect::<Vec<_>>(),
+        ),
+        other => panic!("unexpected {other:?}"),
+    };
+
+    let thread = arrive("Are you free?", 1_700_000_010_000);
+    read(&thread);
+    crate::secret::lock_chariox_encrypted_vault(&vault).unwrap();
+    crate::secret::clear_vault_secret_process_cache().unwrap();
+    arrive("At six then", 1_700_000_020_000);
+    let locked = Some(crate::local::CallTextLock::Vault);
+    assert_eq!(
+        texts(&thread),
+        (
+            None,
+            vec![(String::new(), locked), ("At six then".into(), None)]
+        ),
+        "the new text is readable behind the closed Vault"
+    );
+    read(&thread);
+    assert_eq!(
+        texts(&thread),
+        (locked, vec![(String::new(), locked); 2]),
+        "reading it locks it"
+    );
+
+    harness
+        .block_on_test_task(async {
+            state
+                .unlock_credential_vault_for_owner(
+                    &owner,
+                    crate::local::UnlockCredentialVaultRequest {
+                        passphrase: passphrase(),
+                        duration: crate::local::VaultUnlockDuration::UntilKernelStops,
+                        surface: crate::local::VaultUnlockSurface::VaultWindow,
+                    },
+                )
+                .await
+        })
+        .expect("open the Vault");
+    assert_eq!(
+        texts(&thread),
+        (
+            None,
+            vec![("Are you free?".into(), None), ("At six then".into(), None)]
+        )
+    );
 }

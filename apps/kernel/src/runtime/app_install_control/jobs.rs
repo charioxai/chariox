@@ -4,6 +4,7 @@ use crate::runtime::{
     app_lifecycle::LifecycleError, app_package_preparation::PreparationError,
     client_app_view_handoff::ClientAppViewHandoffCoordinator,
 };
+use chariox_app_runtime::worker_process::node::NodeUnavailable;
 pub(super) type Result = std::result::Result<Outcome, Error>;
 #[allow(
     clippy::large_enum_variant,
@@ -76,9 +77,13 @@ fn preparation(error: PreparationError) -> Error {
         PreparationError::LegacyNodePackage => {
             Error::Failed("app_install_node_package_requires_rebuild")
         }
-        PreparationError::NodeRuntimeUnavailable => {
-            Error::Failed("app_install_node_runtime_unavailable")
-        }
+        PreparationError::NodeRuntimeUnavailable(reason) => Error::Failed(match reason {
+            NodeUnavailable::Worker => "app_wasm_runtime",
+            NodeUnavailable::Configured => "app_install_node_configured_unusable",
+            NodeUnavailable::NotFound => "app_install_node_runtime_unavailable",
+        }),
+        PreparationError::AgentsRightReserved => Error::Failed("app_install_agents_right_reserved"),
+        PreparationError::CharioxKeyUnknown => Error::Failed("app_install_chariox_key_unknown"),
         PreparationError::InvalidRequest => Error::Failed("app_install_invalid_request"),
         PreparationError::UploadConflict => Error::Failed("app_install_upload_aborted"),
         PreparationError::UploadDigestMismatch => {

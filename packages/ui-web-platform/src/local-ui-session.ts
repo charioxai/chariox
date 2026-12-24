@@ -4,11 +4,13 @@
 // Loaded dynamically ONLY when the page is served from the kernel's loopback UI origin
 // (`http://127.0.0.1:<port>` with `local_ui=1` or `#local_ui_ticket=` / `?local_ui_ticket=`).
 // This device needs no Cloud HTTP request, relay connection or Cloud lease; the machines of an account it is linked to open through the relay.
-import type {
-  Identity,
-  KernelId,
-  RelayAccess,
-  RelayGrant,
+import {
+  linkFinished,
+  RelayAccessEndedError,
+  type Identity,
+  type KernelId,
+  type RelayAccess,
+  type RelayGrant,
 } from "@chariox/terminal-domain"
 import { cloudRelayStatusRequest } from "@chariox/kernel-client/ipc-relay-control-requests"
 import type { CloudRelayProfile } from "@chariox/kernel-client/kernel-types"
@@ -36,6 +38,8 @@ const LOCAL_UI_SESSION_PATH = "/v1/local-ui/session"
 const LOCAL_UI_WS_NONCE_PATH = "/v1/local-ui/ws-nonce"
 const LOCAL_UI_CALL_SCREEN_PATH = "/v1/local-ui/call-screen"
 const HANDSHAKE_TIMEOUT_MS = 5_000
+/** How long the page waits before it asks again when the kernel's answer to its sign-in did not arrive; together well within a ticket's 30 s. */
+const SIGN_IN_RETRY_MS: readonly number[] = [250, 1_000, 3_000]
 
 export interface LocalUiBootstrap {
   readonly kernelId: KernelId
@@ -44,6 +48,10 @@ export interface LocalUiBootstrap {
   readonly wsUrl: string
   readonly wsNonce?: string
   readonly cloudOrigin: string | null
+  /** The Inbox cards of the calls that ring now, only in the page's first answer; read where they are shown. */
+  readonly ringingCalls?: unknown
+  /** The lock of this device's screen when the page started; absent while it is not locked, and also only in the first answer. */
+  readonly screenLock?: unknown
 }
 
 type LocalHandshakeFrame =
@@ -117,35 +125,58 @@ function parseLocalUiBootstrap(raw: unknown): LocalUiBootstrap {
     wsUrl,
     ...(wsNonce ? { wsNonce } : {}),
     cloudOrigin,
+    ...(record.ringing_calls === undefined ? {} : { ringingCalls: record.ringing_calls }),
+    ...(record.screen_lock === undefined ? {} : { screenLock: record.screen_lock }),
   }
 }
 
 /**
  * Redeems a single-use launch ticket (`POST /v1/local-ui/session`) to establish the
  * `HttpOnly; SameSite=Strict` cookie, or restores an existing cookie session on reload
- * (`GET /v1/local-ui/session`).
+ * (`GET /v1/local-ui/session`). An answer the network lost is asked for again: the kernel keeps
+ * the ticket until its session is used. When every try is lost, the ticket goes back into the
+ * hash, so that Reload can still sign in while the ticket lasts.
  */
 export async function bootstrapLocalUiSession(
   location: LocalUiLocationLike,
   history?: LocalUiHistoryLike | null,
   fetchImpl: typeof fetch = globalThis.fetch.bind(globalThis),
+  retryMs: readonly number[] = SIGN_IN_RETRY_MS,
 ): Promise<LocalUiBootstrap> {
   const ticket = extractAndStripLocalUiTicket(location, history)
+  for (let tries = 0; ; tries += 1) {
+    const answer = await askForSession(location.origin, ticket, fetchImpl).catch((error: unknown) => ({ lost: error }))
+    if (!("lost" in answer)) {
+      if (answer.body === null) throw new Error(`local UI session bootstrap failed (${answer.status})`)
+      return parseLocalUiBootstrap(answer.body)
+    }
+    const wait = retryMs[tries]
+    if (wait === undefined) {
+      if (ticket) {
+        const hash = new URLSearchParams(location.hash.replace(/^#/, ""))
+        hash.set("local_ui_ticket", ticket)
+        history?.replaceState(null, "", `${location.pathname}${location.search}#${hash}`)
+      }
+      throw answer.lost
+    }
+    await new Promise(resolve => setTimeout(resolve, wait))
+  }
+}
+
+/** One sign-in request, its answer read to the end; it rejects when the network loses either. */
+async function askForSession(origin: string, ticket: string | null, fetchImpl: typeof fetch): Promise<{ readonly status: number; readonly body: unknown }> {
   const response = ticket
-    ? await fetchImpl(`${location.origin}${LOCAL_UI_SESSION_PATH}`, {
+    ? await fetchImpl(`${origin}${LOCAL_UI_SESSION_PATH}`, {
         method: "POST",
         credentials: "same-origin",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ ticket }),
       })
-    : await fetchImpl(`${location.origin}${LOCAL_UI_SESSION_PATH}`, {
+    : await fetchImpl(`${origin}${LOCAL_UI_SESSION_PATH}`, {
         method: "GET",
         credentials: "same-origin",
       })
-  if (!response.ok) {
-    throw new Error(`local UI session bootstrap failed (${response.status})`)
-  }
-  return parseLocalUiBootstrap(await response.json())
+  return { status: response.status, body: response.ok ? await response.json() as unknown : null }
 }
 
 export async function mintLocalUiWsNonce(
@@ -157,6 +188,12 @@ export async function mintLocalUiWsNonce(
     credentials: "same-origin",
   })
   if (!response.ok) {
+    if (response.status === 401 || response.status === 403) {
+      const detail = await response.text().catch(() => "")
+      if (!detail.includes("origin is not the local ui origin")) {
+        throw new RelayAccessEndedError("Chariox was restarted. Open it again to go on.")
+      }
+    }
     throw new Error(`local UI websocket nonce request failed (${response.status})`)
   }
   const parsed = parseLocalUiBootstrap(await response.json())
@@ -325,7 +362,7 @@ export async function connectLocalUi(document: Document, openLink: typeof openBr
 
   const farFutureIso = new Date(Date.now() + 365 * 86_400_000).toISOString()
   const relayAccess: RelayAccess<RelayGrant> = {
-    issuer: "kernel",
+    issuer: "local",
     grant: async () => ({
       relayUrl: session.wsUrl,
       relayToken: "local-ui",
@@ -335,13 +372,17 @@ export async function connectLocalUi(document: Document, openLink: typeof openBr
     localLease: async () => ({ relayToken: "local-ui" }),
   }
 
-  /** The account this device is signed in to, asked over a connection of its own: the page opens its others for a person. */
+  /**
+   * The page's first link to its own kernel. It names the account while the shell still loads, and the first part of the page that
+   * asks for this kernel then works on over it: a second connection would open only after the shell and keep an incoming call from the screen that long.
+   */
+  let firstLink: ReturnType<typeof openOwnLink> | null = null
+  let firstLinkTaken = false
+  /** The account this device is signed in to. */
   const signedInAccount = async () => {
-    const link = openOwnLink()
-    try {
-      const answer = await link.send<{ readonly CloudRelayStatus?: { readonly profile?: CloudRelayProfile | null } }>(cloudRelayStatusRequest())
-      return answer.CloudRelayStatus?.profile?.user_id ?? null
-    } finally { void link.close() }
+    firstLink ??= openOwnLink()
+    const answer = await firstLink.send<{ readonly CloudRelayStatus?: { readonly profile?: CloudRelayProfile | null } }>(cloudRelayStatusRequest())
+    return answer.CloudRelayStatus?.profile?.user_id ?? null
   }
   let principal: string | null = null
   let person: Promise<string> | null = null
@@ -374,6 +415,9 @@ export async function connectLocalUi(document: Document, openLink: typeof openBr
     publicKeyThumbprint,
     // Loopback 127.0.0.1 stays reachable even when Wi-Fi/cellular is off (navigator.onLine === false).
     network: { online: () => true, onChange: () => () => {} },
+    // Loopback check is local; cap retry pause at 2s so a restarted Chariox is detected promptly.
+    reconnectDelayMs: 1_000,
+    reconnectCeilingMs: 2_000,
     createClient: (bootstrap) => new BrowserKernelClient(bootstrap, {
       relayKeypair: getKeypair,
       openSocket: openLocalSocket,
@@ -381,9 +425,19 @@ export async function connectLocalUi(document: Document, openLink: typeof openBr
     }),
   })
 
-  const openKernelLink = (kernelId: KernelId) => kernelId === session.kernelId ? machines.useOwnLink(openOwnLink()) : links.open(kernelId)
+  const openKernelLink = (kernelId: KernelId) => {
+    if (kernelId !== session.kernelId) return links.open(kernelId)
+    if (firstLinkTaken) return machines.useOwnLink(openOwnLink())
+    firstLinkTaken = true
+    // A first connection that failed while the shell loaded never comes back by itself.
+    if (firstLink && linkFinished(firstLink.status())) {
+      void firstLink.close().catch(() => {})
+      firstLink = null
+    }
+    return machines.useOwnLink(firstLink ??= openOwnLink())
+  }
 
   const callScreenDrawn = (card: string, agoMs: number) => { void reportCallScreenDrawn(win.location.origin, card, agoMs) }
 
-  return { identity, directory: machines.directory, openKernelLink, display, linkCarriers, callScreenDrawn, accountOrigin: session.cloudOrigin, localKernelId: session.kernelId }
+  return { identity, directory: machines.directory, openKernelLink, display, linkCarriers, callScreenDrawn, ringingCalls: session.ringingCalls, screenLock: session.screenLock, accountOrigin: session.cloudOrigin, localKernelId: session.kernelId }
 }

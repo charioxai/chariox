@@ -20,6 +20,16 @@ pub(super) fn tool_title(snapshot: &Map<String, Value>, running: bool) -> String
     if raw_name == super::WAIT_TOOL {
         return wait_title(snapshot);
     }
+    if raw_name == crate::runtime::state::CALL_TEXT_ROW {
+        if input.and_then(|input| input.get("kept")) == Some(&Value::from("recents")) {
+            return "The text of this call is in Recents".into();
+        }
+        let with = input
+            .and_then(|input| input.get("with"))
+            .and_then(Value::as_str)
+            .map_or_else(|| "a person".into(), short);
+        return format!("Read the call with {with}");
+    }
     let name = compact_tool_name(raw_name);
     let field = |keys: &[&str]| {
         keys.iter().find_map(|key| {
@@ -422,6 +432,29 @@ mod tests {
         assert_eq!(tool(timed_out, false), "Timed out after 30 min 0 s");
         let woken = serde_json::json!({"tool":"chariox.wait","started_at_ms":0,"finished_at_ms":5_000,"woken_by":{"kind":"source_completed"}});
         assert_eq!(tool(woken, false), "Waited 5 s · woken by source completed");
+    }
+
+    #[test]
+    fn row_1802_a_read_call_names_the_other_person() {
+        let row = |input| serde_json::json!({"tool":"chariox.call.text","status":"completed","input":input});
+        assert_eq!(
+            tool(
+                row(serde_json::json!({"with":"Mia Berg","call_started_at_ms":5})),
+                false
+            ),
+            "Read the call with Mia Berg"
+        );
+        assert_eq!(
+            tool(row(serde_json::json!({})), false),
+            "Read the call with a person"
+        );
+        assert_eq!(
+            tool(
+                row(serde_json::json!({"with":"Mia Berg","kept":"recents"})),
+                false
+            ),
+            "The text of this call is in Recents"
+        );
     }
 
     #[test]

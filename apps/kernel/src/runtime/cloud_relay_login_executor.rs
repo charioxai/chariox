@@ -56,7 +56,7 @@ const TRANSIENT_POLL_RETRY_SECONDS: u64 = 5;
 /// response body read failed before a complete reply arrived (a timeout, a reset connection). Every
 /// other failure — a non-transient 4xx answer or a reply the kernel cannot decode — would repeat
 /// until the code expires, so the client must see it.
-fn poll_failure_may_pass(error: &DaemonError) -> bool {
+pub(crate) fn poll_failure_may_pass(error: &DaemonError) -> bool {
     match error {
         DaemonError::LocalTransport {
             operation: "cloud relay request",
@@ -169,9 +169,7 @@ pub(crate) async fn execute_logout_cloud_relay_request(
     runtime_state
         .configure_relay_with_cloud_profile(None, None, None, true)
         .await?;
-    runtime_state
-        .purge_kernel_browser_profiles("This kernel was unlinked from Cloud.")
-        .await?;
+    runtime_state.stop_kernel_browser_for_sign_out().await?;
     Ok(LocalDaemonResponse::CloudRelayLoggedOut)
 }
 

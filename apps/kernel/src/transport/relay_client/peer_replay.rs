@@ -23,7 +23,7 @@ pub(super) const PEER_REPLAY_TTL: Duration = Duration::from_secs(300);
 /// The code of a request that was refused before it ran because no record was free for it.
 pub(crate) const PEER_REPLAY_FULL_CODE: &str = "peer_dedup_capacity_exhausted";
 /// The code of a repeated request that ran before and whose answer is no longer kept.
-pub(super) const PEER_ANSWER_DROPPED_CODE: &str = "peer_answer_no_longer_kept";
+pub(crate) const PEER_ANSWER_DROPPED_CODE: &str = "peer_answer_no_longer_kept";
 
 /// A record without its answer takes about 200 bytes: at most about 25 MiB for one sender.
 const MAX_RECORDS: usize = 131_072;
@@ -65,7 +65,7 @@ impl PeerReplayKey {
 
 /// Requests that change nothing, so a repeated one may simply run again. Every other kind keeps
 /// its record: add one here only after reading its handler.
-fn may_run_again(request: &RelayPeerRequest) -> bool {
+pub(super) fn may_run_again(request: &RelayPeerRequest) -> bool {
     match request {
         // The worker keeps a drained projection until the home acknowledges its sequence, and
         // hands out the same one again until then.

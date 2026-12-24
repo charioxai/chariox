@@ -111,3 +111,13 @@ test("MP-08 MP-10 MP-11 rejected chunks and assembled frames release transfer sl
   assert.equal(assembledBin.receiving(), false)
   for (let id = 2; id <= 5; id++) assert.equal(assembledBin.receive(chunk(id, 0, 17000, "x"), receipt), null)
 })
+
+test('MP-10: validated chunk progress suppresses recovery only while the transfer advances', async () => {
+  const receiver = new RelayFrameReceiver()
+  receiver.receive(JSON.stringify({kind:'transport_chunk',transfer_id:1,offset:0,total_bytes:700_000,payload:'x'}), () => {})
+  assert.equal(receiver.receiving(), true)
+  await new Promise(resolve => setTimeout(resolve, 1100))
+  assert.equal(receiver.receiving(), false, 'a stalled response cannot keep recovery paused')
+  assert.throws(() => receiver.receive(JSON.stringify({kind:'transport_chunk',transfer_id:1,offset:0,total_bytes:700_000,payload:'x'}), () => {}))
+  assert.equal(receiver.receiving(), false, 'invalid bytes cannot refresh progress')
+})

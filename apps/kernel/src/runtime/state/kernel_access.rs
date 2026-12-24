@@ -976,9 +976,22 @@ impl KernelRuntimeState {
             return Err(Refusal::AgentUnavailable.error());
         }
         let holder = match holder_pid {
-            Some(pid) => process::holder(peer, pid).map_err(|_| Refusal::HolderOutside.error())?,
-            None => crate::runtime::kernel_access::requester::default_holder(peer)
-                .map_err(|_| Refusal::HolderUnavailable.error())?,
+            Some(pid) => process::holder(peer, pid).map_err(|error| match error {
+                process::HolderLookupError::NotAncestor => Refusal::HolderOutside.error(),
+                process::HolderLookupError::Unconfirmed => Refusal::Unconfirmed.error(),
+            })?,
+            None => {
+                crate::runtime::kernel_access::requester::default_holder(peer).map_err(|error| {
+                    match error {
+                    crate::runtime::kernel_access::requester::DefaultHolderError::Unavailable => {
+                        Refusal::HolderUnavailable.error()
+                    }
+                    crate::runtime::kernel_access::requester::DefaultHolderError::Unconfirmed => {
+                        Refusal::Unconfirmed.error()
+                    }
+                }
+                })?
+            }
         };
         Ok((holder, None))
     }
@@ -1845,8 +1858,10 @@ mod delegate;
 pub(crate) mod job_cover;
 #[cfg(test)]
 mod owner_authority_tests;
-mod policy;
-pub(crate) use policy::{is_agent_messages_write, is_sms_send};
+pub(super) mod policy;
+pub(crate) use policy::{
+    is_agent_messages_write, is_decided_by_agent_switches, is_sms_send, restricted_request,
+};
 pub(crate) mod reach;
 #[cfg(test)]
 pub(in crate::runtime) mod test_support;

@@ -4,15 +4,15 @@
 use super::support::*;
 use crate::skill::{storage::SkillCatalogStorage, v2::*};
 
-struct StaleLeaseFixture {
-    home: Arc<Mutex<DaemonApp>>,
+pub(super) struct StaleLeaseFixture {
+    pub(super) home: Arc<Mutex<DaemonApp>>,
     worker: Arc<Mutex<DaemonApp>>,
-    router: crate::runtime::router::CommandRouter,
-    session_id: String,
+    pub(super) router: crate::runtime::router::CommandRouter,
+    pub(super) session_id: String,
     project_id: String,
-    attachment_id: String,
-    agent_id: String,
-    stale_leased_agent_id: String,
+    pub(super) attachment_id: String,
+    pub(super) agent_id: String,
+    pub(super) stale_leased_agent_id: String,
     skill: SkillRecord,
     revision: u64,
     stop_relay: oneshot::Sender<()>,
@@ -24,6 +24,11 @@ struct StaleLeaseFixture {
 
 impl StaleLeaseFixture {
     async fn new() -> Self {
+        Self::leased(true).await
+    }
+
+    /// A genuine lease on the worker, which then restarts and forgets it, or keeps it.
+    pub(super) async fn leased(worker_forgets: bool) -> Self {
         let worktree = crate::test_support::TestWorktree::new("skills-stale-lease");
         // Only the managed stub is part of this fixture. Ignore host provider installations.
         for key in [
@@ -130,12 +135,13 @@ impl StaleLeaseFixture {
                 },
             )
             .unwrap();
-        // A genuine lease, then the worker restarts and forgets it.
         let bound = home
             .refresh_remote_agent_binding_to_worker_kernel(agent.id(), &presence)
             .unwrap();
         let stale_leased_agent_id = bound.remote_execution().unwrap().leased_agent_id.clone();
-        RemoteLeaseRuntime::new(&mut *worker.lock().await).forget_live_leases_for_test();
+        if worker_forgets {
+            RemoteLeaseRuntime::new(&mut *worker.lock().await).forget_live_leases_for_test();
+        }
         let session_id = session.id().to_string();
         let project_id = session.project_id().to_string();
         let home = Arc::new(Mutex::new(home));
@@ -162,8 +168,55 @@ impl StaleLeaseFixture {
         }
     }
 
+    /// The turn the restarted worker lost: still running at home, bound to its run there.
+    async fn bind_lost_turn(&self) {
+        let mut home = self.home.lock().await;
+        let prompt = crate::session::PromptQueueItem::new(
+            "lost-turn",
+            &self.attachment_id,
+            &self.agent_id,
+            "work the worker lost",
+            crate::session::PromptStatus::Running,
+        );
+        home.prompt_owner_sync_external_active_prompt(
+            &self.session_id,
+            &self.agent_id,
+            Some(prompt),
+        )
+        .unwrap();
+        home.agents()
+            .set_remote_execution_active_worker_provider_run_id(
+                &self.agent_id,
+                Some("lost-run".into()),
+            )
+            .unwrap();
+    }
+
+    /// Puts a message straight into the queue. SubmitPrompt would also start the check that ends
+    /// the lost turn, and the two would race.
+    async fn queue_behind_lost_turn(&self) {
+        let prompt = crate::session::PromptQueueItem::new(
+            "the queue gives it an id of its own",
+            &self.attachment_id,
+            &self.agent_id,
+            "one more thing",
+            crate::session::PromptStatus::Queued,
+        );
+        self.home
+            .lock()
+            .await
+            .prompt_owner_submit_prepared_prompt(&self.session_id, prompt, true)
+            .unwrap();
+    }
+
     async fn skills(&self, request: SkillsV2Request) -> Result<LocalDaemonResponse, DaemonError> {
-        let request = LocalDaemonRequest::SkillsV2(request);
+        self.request(LocalDaemonRequest::SkillsV2(request)).await
+    }
+
+    async fn request(
+        &self,
+        request: LocalDaemonRequest,
+    ) -> Result<LocalDaemonResponse, DaemonError> {
         let source = crate::runtime::command::KernelCommandSource::LocalCli;
         let caller = crate::runtime::command::KernelCaller::for_source(&source)
             .with_connection_class(crate::local::KernelConnectionClass::Terminal);
@@ -178,7 +231,32 @@ impl StaleLeaseFixture {
         self.router.dispatch(command, request).await
     }
 
-    async fn leased_agent_id(&self) -> String {
+    async fn queued_prompt_ids(&self) -> Vec<String> {
+        let home = self.home.lock().await;
+        let session = home
+            .session_state_store()
+            .get_session(&self.session_id)
+            .unwrap();
+        let (_, queued) = home
+            .prompt_state_owner()
+            .state_parts(&session, &self.agent_id);
+        queued
+            .iter()
+            .map(|prompt| prompt.id().to_string())
+            .collect()
+    }
+
+    async fn remove_agent(&self) -> Result<LocalDaemonResponse, DaemonError> {
+        self.request(LocalDaemonRequest::DestroyAgent(
+            crate::local::DestroyAgentRequest {
+                session_id: self.session_id.clone(),
+                agent_id: self.agent_id.clone(),
+            },
+        ))
+        .await
+    }
+
+    pub(super) async fn leased_agent_id(&self) -> String {
         self.home
             .lock()
             .await
@@ -191,7 +269,7 @@ impl StaleLeaseFixture {
             .clone()
     }
 
-    async fn finish(self) {
+    pub(super) async fn finish(self) {
         let _ = self.stop_worker.send(true);
         self.worker_task.await.unwrap();
         self.worker
@@ -276,5 +354,143 @@ fn skill_submit_recovers_a_lease_the_restarted_worker_forgot() {
         );
         assert!(accepted, "the skill turn must reach the recreated lease");
         assert_ne!(rebound, stale, "the stale lease must be replaced");
+    });
+}
+
+/// Row 1829: a turn's ending looks for the lease the turn ran on. Opening Skills or changing the
+/// model right after a worker restart renewed it first, and the turn showed running for good.
+#[test]
+fn nothing_but_its_own_ending_replaces_the_lease_of_a_lost_turn() {
+    crate::test_support::isolated_env_test!();
+    run_async_with_large_test_stack("skills-stale-lease-lost-turn", || async {
+        let fixture = StaleLeaseFixture::new().await;
+        fixture.bind_lost_turn().await;
+        let skills = fixture
+            .skills(SkillsV2Request::Catalog {
+                project_id: Some(fixture.project_id.clone()),
+                agent_id: Some(fixture.agent_id.clone()),
+            })
+            .await;
+        let after_skills = fixture.leased_agent_id().await;
+        let settings = fixture
+            .request(LocalDaemonRequest::UpdateAgentProfile(
+                crate::local::UpdateAgentProfileRequest {
+                    session_id: fixture.session_id.clone(),
+                    agent_id: fixture.agent_id.clone(),
+                    provider: None,
+                    account_profile: None,
+                    model: Some("streaming".into()),
+                    effort: None,
+                    clear_effort: false,
+                    service_tier: None,
+                    clear_service_tier: false,
+                    reason: None,
+                },
+            ))
+            .await;
+        let after_settings = fixture.leased_agent_id().await;
+        let stale = fixture.stale_leased_agent_id.clone();
+        fixture.finish().await;
+        assert!(
+            matches!(skills, Err(DaemonError::LostTurnEnding)),
+            "Skills must wait for the lost turn's ending: {skills:?}"
+        );
+        assert_eq!(after_skills, stale, "Skills replaced the lost turn's lease");
+        assert!(
+            matches!(settings, Err(DaemonError::LostTurnEnding)),
+            "settings must wait for the lost turn's ending: {settings:?}"
+        );
+        assert_eq!(
+            after_settings, stale,
+            "settings replaced the lost turn's lease"
+        );
+    });
+}
+
+/// Row 1829: "Send now" on a message that waits behind the lost turn. A test of its own: a refused
+/// Skills or settings request may already have started the lost turn's ending, and the waiting
+/// message then starts as the next turn.
+#[test]
+fn a_waiting_message_sent_now_keeps_its_place_and_the_lease_of_a_lost_turn() {
+    crate::test_support::isolated_env_test!();
+    run_async_with_large_test_stack("stale-lease-lost-turn-steer", || async {
+        let fixture = StaleLeaseFixture::new().await;
+        fixture.bind_lost_turn().await;
+        // "Send now" on a waiting message asks the worker, which does not know the lease any more.
+        fixture.queue_behind_lost_turn().await;
+        let queued = fixture.queued_prompt_ids().await;
+        assert_eq!(queued.len(), 1, "the message must wait: {queued:?}");
+        let steered = fixture
+            .request(LocalDaemonRequest::SteerQueuedPrompt(
+                crate::local::SteerQueuedPromptRequest {
+                    session_id: fixture.session_id.clone(),
+                    attachment_id: fixture.attachment_id.clone(),
+                    target_agent_id: fixture.agent_id.clone(),
+                    prompt_id: queued[0].clone(),
+                },
+            ))
+            .await;
+        let still_queued = fixture.queued_prompt_ids().await;
+        let after_steer = fixture.leased_agent_id().await;
+        let stale = fixture.stale_leased_agent_id.clone();
+        fixture.finish().await;
+        assert!(
+            matches!(steered, Err(DaemonError::LostTurnEnding)),
+            "a waiting message must wait for the lost turn's ending: {steered:?}"
+        );
+        assert_eq!(still_queued, queued, "the message keeps its place");
+        assert_eq!(
+            after_steer, stale,
+            "steering replaced the lost turn's lease"
+        );
+    });
+}
+
+/// Row 1829: while the lost turn still shows running, the person can stop it or remove the agent.
+#[test]
+fn an_agent_with_a_lost_turn_can_be_stopped_and_then_removed() {
+    crate::test_support::isolated_env_test!();
+    run_async_with_large_test_stack("stale-lease-lost-turn-stop", || async {
+        let fixture = StaleLeaseFixture::new().await;
+        fixture.bind_lost_turn().await;
+        let stopped = fixture
+            .request(LocalDaemonRequest::CancelActivePrompt(
+                crate::local::CancelActivePromptRequest {
+                    session_id: fixture.session_id.clone(),
+                    attachment_id: fixture.attachment_id.clone(),
+                    target_agent_id: Some(fixture.agent_id.clone()),
+                    expected_prompt_id: Some("lost-turn".into()),
+                    expected_stop_ends: None,
+                },
+            ))
+            .await;
+        let over = {
+            let home = fixture.home.lock().await;
+            let session = home
+                .session_state_store()
+                .get_session(&fixture.session_id)
+                .unwrap();
+            home.prompt_state_owner()
+                .active_prompt_for_agent(&session, &fixture.agent_id)
+                .is_none()
+        };
+        let removed = fixture.remove_agent().await;
+        fixture.finish().await;
+        assert!(stopped.is_ok(), "Stop must end the lost turn: {stopped:?}");
+        assert!(over, "the stopped turn is over at home");
+        assert!(removed.is_ok(), "{removed:?}");
+    });
+}
+
+/// A test of its own: a second worker of the same name would come with another key.
+#[test]
+fn an_agent_with_a_lost_turn_can_be_removed_without_stop() {
+    crate::test_support::isolated_env_test!();
+    run_async_with_large_test_stack("stale-lease-lost-turn-remove", || async {
+        let fixture = StaleLeaseFixture::new().await;
+        fixture.bind_lost_turn().await;
+        let removed = fixture.remove_agent().await;
+        fixture.finish().await;
+        assert!(removed.is_ok(), "{removed:?}");
     });
 }

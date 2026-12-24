@@ -155,35 +155,112 @@ impl KernelRuntimeState {
         self.machine_name().unwrap_or_else(|| "this machine".into())
     }
 
-    pub(crate) fn list_assistants(&self) -> Vec<AssistantView> {
-        self.assistant_rooms()
-            .iter()
-            .filter(|room| {
-                room.agents()
-                    .first()
-                    .is_some_and(|agent| !agent.hidden() && !agent.archived())
-            })
-            .filter_map(|room| self.assistant_view(room))
-            .collect()
+    fn is_visible_assistant_room(room: &RuntimeSession) -> bool {
+        room.agents()
+            .first()
+            .is_some_and(|agent| !agent.hidden() && !agent.archived())
     }
 
-    /// This machine's default assistant, if it has one (resolved across all assistant rooms,
-    /// including hidden ones, so hiding the default never clobbers its default status).
-    pub(crate) fn default_assistant(&self) -> Option<AssistantView> {
-        self.assistant_rooms()
+    /// This machine's assistants as `person` sees them. Each person has a default of their own, so
+    /// another person's default is listed without the mark. When `person` has visible assistants
+    /// here but none is marked default (e.g. their stored default is hidden or was deleted), their
+    /// first visible one stands in as default (`default_since_ms: Some(0)` so an explicit default
+    /// on another machine still wins) without clobbering a hidden default's stored flag.
+    pub(crate) fn list_assistants(&self, person: &str) -> Vec<AssistantView> {
+        let mut views = Vec::new();
+        let mut first_own = None;
+        let mut has_visible_default = false;
+        for room in self
+            .assistant_rooms()
+            .iter()
+            .filter(|room| Self::is_visible_assistant_room(room))
+        {
+            let Some(mut view) = self.assistant_view(room) else {
+                continue;
+            };
+            let own = self.acts_for_room_owner(room, person);
+            if own {
+                if first_own.is_none() {
+                    first_own = Some(views.len());
+                }
+                if view.is_default {
+                    has_visible_default = true;
+                }
+            } else {
+                view.is_default = false;
+                view.default_since_ms = None;
+            }
+            views.push(view);
+        }
+        if !has_visible_default {
+            if let Some(index) = first_own {
+                views[index].is_default = true;
+                views[index].default_since_ms = Some(0);
+            }
+        }
+        views
+    }
+
+    /// The Rooms of the assistants `person` can prompt: the rule every Room has for its owner.
+    fn own_assistant_rooms(&self, person: &str) -> Vec<RuntimeSession> {
+        let mut rooms = self.assistant_rooms();
+        rooms.retain(|room| self.acts_for_room_owner(room, person));
+        rooms
+    }
+
+    /// The default assistant of `person` here, if they have one (resolved across all their
+    /// assistant rooms, including hidden ones, so hiding the default never clobbers its default
+    /// status).
+    pub(crate) fn default_assistant(&self, person: &str) -> Option<AssistantView> {
+        self.own_assistant_rooms(person)
             .iter()
             .filter_map(|room| self.assistant_view(room))
             .find(|assistant| assistant.is_default)
     }
 
-    /// Makes `assistant_id` this machine's default and clears the others here.
+    /// The default of `person` for a home prompt: their visible default first; else their first
+    /// visible assistant (promoted to stored default if none is stored, or used in place while a
+    /// stored default is hidden); else a hidden stored default if no visible assistant exists;
+    /// else `None` when they need a new one.
+    pub(crate) async fn default_or_first_assistant(
+        &self,
+        person: &str,
+    ) -> Result<Option<AssistantView>, DaemonError> {
+        let own = self.own_assistant_rooms(person);
+        let visible: Vec<_> = own
+            .iter()
+            .filter(|room| Self::is_visible_assistant_room(room))
+            .filter_map(|room| self.assistant_view(room))
+            .collect();
+        if let Some(assistant) = visible.iter().find(|assistant| assistant.is_default) {
+            return Ok(Some(assistant.clone()));
+        }
+        if let Some(mut first) = visible.into_iter().next() {
+            if self.default_assistant(person).is_none() {
+                self.set_default_assistant(person, &first.assistant_id)
+                    .await?;
+                return Ok(self.default_assistant(person));
+            }
+            first.is_default = true;
+            first.default_since_ms = Some(0);
+            return Ok(Some(first));
+        }
+        Ok(self.default_assistant(person))
+    }
+
+    /// Makes `assistant_id` the default of `person` and clears their others here. It has to be one
+    /// they can prompt; the defaults of other people stay.
     pub(crate) async fn set_default_assistant(
         &self,
+        person: &str,
         assistant_id: &str,
     ) -> Result<AssistantsResult, DaemonError> {
-        self.assistant_room(assistant_id)?;
+        let room = self.assistant_room(assistant_id)?;
+        if !self.acts_for_room_owner(&room, person) {
+            return Err(refused("a default assistant is one of your own"));
+        }
         let now = crate::session::unix_epoch_ms();
-        for room in self.assistant_rooms() {
+        for room in self.own_assistant_rooms(person) {
             let target = room
                 .assistant()
                 .is_some_and(|a| a.assistant_id == assistant_id);

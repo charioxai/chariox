@@ -36,19 +36,40 @@ mod pairing;
 mod panel;
 #[path = "phone_number.rs"]
 mod phone_number;
+#[path = "spoken_turns.rs"]
+mod spoken_turns;
 pub(crate) use pairing::{
     PairingAnswer, PairingAsk, PairingAsker, PairingQuestion, PAIRING_ANSWER_WAIT,
 };
 pub(crate) use panel::{Followed, PanelWatch};
 
+/// This machine is not asked how warm it is.
+pub(crate) fn hottest_celsius() -> Option<f64> {
+    None
+}
+
 pub(crate) fn same_phone_number(one: &str, other: &str) -> bool {
     phone_number::same_number(one, other)
+}
+
+/// No ModemManager here: nobody ever meets its silence.
+pub(crate) fn modem_silence() -> DaemonError {
+    DaemonError::MachineRequest {
+        code: "device_unsupported".to_owned(),
+        message: NEEDS_LINUX.to_owned(),
+    }
+}
+
+pub(crate) fn modem_was_silent(_error: &DaemonError) -> bool {
+    false
 }
 
 pub struct DeviceServices {
     connectivity_guard: connectivity_guard::ConnectivityGuard,
     lock: lock::LockController,
     panels: panel::Panels,
+    #[cfg(test)]
+    battery_question: tokio::sync::watch::Sender<Option<BatteryQuestion>>,
 }
 
 impl DeviceServices {
@@ -67,7 +88,28 @@ impl DeviceServices {
             connectivity_guard: connectivity_guard::ConnectivityGuard::new(),
             lock: lock::LockController::new(environment.lock_state_path),
             panels: panel::Panels::new(),
+            #[cfg(test)]
+            battery_question: tokio::sync::watch::Sender::new(None),
         }
+    }
+
+    pub(crate) async fn over_mobile_data(&self) -> Option<bool> {
+        None
+    }
+
+    pub(crate) fn has_own_screen(&self) -> bool {
+        false
+    }
+
+    pub(crate) fn is_pin_configured(&self) -> bool {
+        self.lock.is_pin_configured()
+    }
+
+    pub(crate) async fn confirm_pin(
+        &self,
+        pin: crate::local::DevicePin,
+    ) -> Result<(), DaemonError> {
+        self.lock.confirm_pin(pin).await
     }
 
     pub(crate) async fn mobile_data_cut(&self) -> bool {
@@ -112,12 +154,24 @@ impl DeviceServices {
         Ok(())
     }
 
+    pub(crate) fn spoken_turns(&self) -> &spoken_turns::SpokenTurns {
+        self.lock.spoken_turns()
+    }
+
     pub(crate) fn is_locked(&self) -> bool {
         self.lock.is_locked()
     }
 
+    pub(crate) fn locked_message(&self) -> &'static str {
+        self.lock.locked_message()
+    }
+
     pub(crate) fn locked_since_ms(&self) -> Option<u64> {
         self.lock.locked_since_ms()
+    }
+
+    pub(crate) fn lock_snapshot(&self) -> crate::local::LockState {
+        self.lock.snapshot()
     }
 
     pub(crate) fn subscribe_lock_changes(&self) -> tokio::sync::watch::Receiver<bool> {
@@ -141,6 +195,26 @@ impl DeviceServices {
         None
     }
 
+    pub(crate) fn note_battery_low(&self, _low: bool) {}
+
+    /// There is no lock screen to talk to, and no reading of the battery or the heat.
+    pub(crate) fn speech_rest(&self, on_call: bool) -> crate::speech_rest::Rest {
+        crate::speech_rest::Machine {
+            talks_while_locked: false,
+            in_use: on_call,
+            memory_short: crate::speech_rest::memory_is_short(),
+            battery_low: false,
+            hottest_celsius: None,
+        }
+        .rest()
+    }
+
+    pub(crate) fn talk(&self) -> Option<crate::local::LockTalk> {
+        None
+    }
+
+    pub(crate) fn show_talk(&self, _talk: Option<crate::local::LockTalk>) {}
+
     /// Only the device-event task runs it, which runs off Linux only in tests.
     #[cfg(test)]
     pub(crate) async fn watch_lock_state(&self) {}
@@ -154,8 +228,27 @@ impl DeviceServices {
         self.panels.follow(followed, |_tell| async {})
     }
 
-    pub(crate) fn contacts_mark(&self) -> String {
-        self.panels.mark(Followed::Area(DeviceArea::Contacts))
+    pub(crate) fn address_book_comes_with_a_session(&self) -> bool {
+        false
+    }
+
+    pub(crate) async fn address_book_cards(
+        &self,
+    ) -> Result<Vec<crate::person_contacts::CardNow>, DaemonError> {
+        Err(no_address_book())
+    }
+
+    pub(crate) async fn address_book_steps(
+        &self,
+        steps: Vec<crate::person_contacts::BookStep>,
+        _agreed: impl FnMut(crate::durable_state::person_contacts::ContactChange) -> Result<(), DaemonError>
+            + Send,
+    ) -> Result<usize, DaemonError> {
+        if steps.is_empty() {
+            Ok(0)
+        } else {
+            Err(no_address_book())
+        }
     }
 
     pub(crate) async fn handle_asking<F>(
@@ -176,12 +269,6 @@ impl DeviceServices {
         _agent: Option<String>,
     ) -> Result<DeviceResult, DaemonError> {
         self.handle(DeviceCommand::Location(command)).await
-    }
-
-    pub(crate) fn camera_policy(&self) -> crate::local::CameraPolicy {
-        crate::local::CameraPolicy {
-            allow_agents: crate::local::CameraAgentPolicy::Allow,
-        }
     }
 
     pub(crate) fn stop_camera_preview(&self) {}
@@ -253,8 +340,8 @@ impl DeviceServices {
             | DeviceCommand::Sound(_)
             | DeviceCommand::Display(_)
             | DeviceCommand::Power(_)
-            | DeviceCommand::Contacts(_)
             | DeviceCommand::Location(_)
+            | DeviceCommand::SignIns(_)
             | DeviceCommand::Camera(_) => Err(DaemonError::MachineRequest {
                 code: "device_unsupported".to_owned(),
                 message: NEEDS_LINUX.to_owned(),
@@ -271,15 +358,24 @@ impl DeviceServices {
 }
 
 // The services that report device events run on Linux: off it there is nothing to follow, and
-// only the tests of the shared device-event handling build these.
+// only the tests of the shared device-event handling build these, and not every kind.
 #[cfg(test)]
+#[allow(dead_code)]
 #[path = "event_kinds.rs"]
 mod event_kinds;
 #[cfg(test)]
-pub(crate) use event_kinds::{DeviceCondition, DeviceEvent, DeviceSignal};
+pub(crate) use event_kinds::{BatteryQuestion, DeviceCondition, DeviceEvent, DeviceSignal};
 
 #[cfg(test)]
 impl DeviceServices {
+    pub(crate) fn battery_question(&self) -> tokio::sync::watch::Receiver<Option<BatteryQuestion>> {
+        self.battery_question.subscribe()
+    }
+
+    pub(crate) fn ask_battery_saving(&self, percent: Option<u8>) {
+        self.battery_question.send_replace(Some(percent.into()));
+    }
+
     pub(crate) async fn watch_events(&self, _signals: tokio::sync::mpsc::Sender<DeviceSignal>) {}
 
     pub(crate) async fn watch_telephony_health(
@@ -413,5 +509,13 @@ mod tests {
             DaemonError::MachineRequest { code, message }
                 if code == "device_unsupported" && message == "Device services need Linux."
         ));
+    }
+}
+
+fn no_address_book() -> DaemonError {
+    DaemonError::MachineRequest {
+        code: "contacts_absent".into(),
+        message: "This machine has no address book of a phone's. Contacts work here without one."
+            .into(),
     }
 }

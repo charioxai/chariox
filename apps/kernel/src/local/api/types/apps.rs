@@ -239,14 +239,10 @@ pub struct AppInstallationSummary {
     /// Filled by `ListAppInstallations` and `GetAppInstallation`; empty without an active release.
     #[serde(default)]
     pub events: Vec<AppEventSummary>,
-    /// How many standing permissions the owner has given this installation's actions
-    /// (`ListAppStanding` lists them). Filled with `events`; absent when none.
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub standing_permissions: u32,
-}
-
-fn is_zero(count: &u32) -> bool {
-    *count == 0
+    /// What agents can do with this App, as its active release declares it, and the switch each
+    /// group stands at. Filled with `events`; absent when it declares none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub agent_groups: Vec<AppAgentGroup>,
 }
 
 fn default_has_view() -> bool {
@@ -309,6 +305,8 @@ pub enum AppRequestErrorCode {
     /// The publisher id belongs to the kernel (`local_dev`, the Apps pushed
     /// from a developer Room); it cannot be enrolled as a publisher.
     ReservedPublisher,
+    /// Only the person can do this; an agent asked.
+    PersonOnly,
 }
 
 /// Protocol 345: owner-scoped App worker control. The kernel derives the
@@ -532,41 +530,25 @@ pub struct InspectAppConfirmationInputRequest {
     pub limit: Option<u32>,
 }
 
-/// Optional owner-approved `GrantAppAccount` handoff run once an interactive
-/// OAuth flow finishes storing tokens in Chariox Vault.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct AppOAuthBindOnComplete {
-    pub account: String,
-    pub credential: String,
-    pub allow: chariox_app_package::RouteSafety,
-}
-
-/// Starts a generic kernel-owned RFC 8252 loopback OAuth 2.0 PKCE (`S256`) flow
-/// for an App installation and stores the exchanged refresh/access tokens
-/// directly into Chariox Vault under `vault_credential_id`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// Starts one of the sign-ins the App's signed package offers (`capabilities.signIn`): a
+/// kernel-owned RFC 8252 loopback OAuth 2.0 PKCE (`S256`) flow whose tokens go into Chariox
+/// Vault. The provider, the rights and the servers come from the package alone, and the kernel
+/// names the Vault entry, so every caller brings the same short input. An `app_binding_permission`
+/// card then asks to connect the account and names those servers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StartAppOAuthRequest {
     pub installation_id: String,
-    pub provider_id: String,
-    pub vault_credential_id: String,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub scopes: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub tcp_endpoints: Vec<AppAccountEndpoint>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub login_hint: Option<String>,
-    /// When set, the kernel opens `authorization_url` in its browser and raises a
-    /// live Cancel-only `popup_browser_region` card in this session (`""` = kernel
-    /// Notification Center), closing both the card and temporary tab on settlement.
+    /// The id of the sign-in in the App's package, for example `google`.
+    pub sign_in: String,
+    /// The App's name for the account, for example `work`.
+    pub account: String,
+    /// The address to sign in as.
+    pub email: String,
+    /// The Room whose people see the sign-in cards (`""` = Notification Center). Absent: the
+    /// owner's most recent Room.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub present_in_session_id: Option<String>,
-    /// When set alongside `present_in_session_id`, completion raises an
-    /// `app_binding_permission` card (`Allow` / `Deny`) to bind the new Vault
-    /// credential via `GrantAppAccount` (`auth_kind: oauth2`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub bind_on_complete: Option<AppOAuthBindOnComplete>,
 }
 
 /// Polls the sanitized status of an interactive kernel-owned OAuth 2.0 PKCE flow.
@@ -624,28 +606,25 @@ pub struct AppOAuthFlowSummary {
     pub bound_account: Option<AppAccountSummary>,
 }
 
-/// Lets one action class run without its card in one repository, for an account the owner
-/// bound. Only the owner makes it, here; an App or an agent has no way to. `class` is one of
-/// the closed set (`merge`, `close`, `delete_branch`, `review`): there is none for a force
-/// push, for deleting a default branch or for any grant. `expires_at_ms` absent: until
-/// revoked.
+/// Row 1769 (local 1063): one change of what agents may do with an App. An agent may only make
+/// it stricter; `person_only` answers anything else from one.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct GrantAppStandingRequest {
+pub struct SetAppAgentRuleRequest {
     pub installation_id: String,
-    pub account: String,
-    /// `owner/name`.
-    pub repo: String,
-    pub class: chariox_app_package::v2::StandingClass,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub expires_at_ms: Option<u64>,
+    pub change: AppAgentRuleChange,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct RevokeAppStandingRequest {
-    pub installation_id: String,
-    pub standing_id: String,
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum AppAgentRuleChange {
+    /// The switch of one group, for every agent.
+    Switch {
+        group: String,
+        value: crate::durable_state::app_agent_rules::AgentSwitch,
+    },
+    /// Ends one `Always for this agent`; the agent's next call asks again.
+    EndException { exception_id: String },
 }
 
 /// Row 1473 (local 1042): ends what the person kept on an App's first-use card for one agent
@@ -655,6 +634,28 @@ pub struct RevokeAppStandingRequest {
 pub struct RevokeAppAgentPermissionRequest {
     pub installation_id: String,
     pub agent_id: String,
+}
+
+/// Issue 467 (local 1054): the person decides about an App messaging one of their agents while they
+/// choose that agent for the App, before the App has anything to send. The answer is kept like one
+/// on the first-use card, and messages already waiting on that card follow it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetAppAgentPermissionRequest {
+    pub installation_id: String,
+    pub agent_id: String,
+    pub decision: AppAgentPromptDecision,
+    /// Set for an agent on another of the person's machines.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine: Option<AppAgentMachine>,
+}
+
+/// Where an agent on another machine is, and the name the person chose it by.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AppAgentMachine {
+    pub machine_id: String,
+    pub agent_label: String,
 }
 
 /// What the person decided once about an App messaging one of their agents.
@@ -674,17 +675,31 @@ pub struct AppAgentPermissionSummary {
     pub decided_at_ms: u64,
 }
 
-/// A standing permission the owner gave. `uses` and `last_used_ms` say how often the card was
-/// skipped under it.
+/// One group of actions of an App: what its signed release says about them, and what the
+/// person set. `start` is the switch it has until the person sets one.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AppStandingSummary {
-    pub standing_id: String,
-    pub account: String,
-    pub repo: String,
-    pub class: chariox_app_package::v2::StandingClass,
+pub struct AppAgentGroup {
+    pub id: String,
+    pub name: String,
+    pub does: chariox_app_package::v2::ActionDoes,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub labels: Vec<chariox_app_package::v2::ActionLabel>,
+    pub start: crate::durable_state::app_agent_rules::AgentSwitch,
+    pub value: crate::durable_state::app_agent_rules::AgentSwitch,
+}
+
+/// One `Always for this agent`, given on a card. `scope` names what it is limited to (an
+/// account, a repository); `null` is a call that named none. `agent_name` is empty when the
+/// agent is gone.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppAgentException {
+    pub exception_id: String,
+    pub group: String,
+    pub agent_id: String,
+    pub agent_name: String,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub scope: std::collections::BTreeMap<String, Option<String>>,
     pub created_at_ms: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub expires_at_ms: Option<u64>,
     pub uses: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_used_ms: Option<u64>,

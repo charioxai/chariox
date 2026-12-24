@@ -10,6 +10,20 @@ import { classifyMailAuthError } from './oauth-setup.mjs';
 // IDLE loops, and post-insert mail_received emissions do not inherit an earlier
 // caller's aborted or expired AsyncLocalStorage call scope.
 const runDetached = AsyncLocalStorage.snapshot();
+const MAX_ROUNDS = 50;
+
+/**
+ * Syncs every folder of an account. One round stops after its time budget; the folders left over follow in further
+ * rounds, which nobody waits for. Answers the first round.
+ */
+export async function syncWhole(sync, accountId) {
+  const first = await sync.syncAccount(accountId);
+  void runDetached(async () => {
+    let round = first;
+    for (let rounds = 1; round?.deferredFolders > 0 && rounds < MAX_ROUNDS; rounds += 1) round = await sync.syncAccount(accountId);
+  }).catch(() => {}); // The account says what went wrong, and the next sync goes on.
+  return first;
+}
 
 const SPECIAL_USE_MAP = {
   '\\Inbox': 'inbox',
@@ -57,7 +71,7 @@ export class MailSyncEngine {
     const results = [];
     for (const acc of accounts) {
       try {
-        results.push(await this.syncAccount(acc.id));
+        results.push(await syncWhole(this, acc.id));
       } catch (err) {
         results.push({ accountId: acc.id, ok: false, error: err?.message ?? String(err) });
       }
@@ -113,6 +127,37 @@ export class MailSyncEngine {
     }
     state.pending = null;
     runDetached(() => this.#startSyncRun(accountId, next.onlyFolder, state)).then(next.resolve, next.reject);
+  }
+
+  /**
+   * The mail as the server has it: where Mail last saw it, then wherever a mail with its Message-ID is now.
+   * A connection of its own, so a long download holds nothing else up.
+   */
+  async *messageSources(message) {
+    const account = this.db.getAccount(message.accountId);
+    const client = this.createImapClient(account, { expectedBindingId: account.vaultBindingId || null, disableAutoIdle: true });
+    client.on?.('error', () => {});
+    try {
+      await client.connect();
+      const folders = this.db.listFolders(account.id);
+      const known = folders.filter((folder) => folder.path === message.folder);
+      for (const folder of [...known, ...folders.filter((other) => !known.includes(other))]) {
+        const lock = await client.getMailboxLock(folder.path);
+        try {
+          const sameNumbers = Number(client.mailbox?.uidValidity ?? 0) === folder.uidValidity;
+          const uids = known.includes(folder) && message.uid > 0 && sameNumbers ? [message.uid] : [];
+          if (message.messageId) uids.push(...(await client.search({ header: { 'message-id': message.messageId } }, { uid: true }) || []));
+          for (const uid of new Set(uids)) {
+            const found = await client.fetchOne(String(uid), { source: true }, { uid: true });
+            if (found?.source) yield found.source;
+          }
+        } finally {
+          lock.release();
+        }
+      }
+    } finally {
+      await Promise.resolve(client.logout()).catch(() => client.close());
+    }
   }
 
   #evictSyncClient(accountId, { logout = false } = {}) {
@@ -227,6 +272,8 @@ export class MailSyncEngine {
     try {
       if (!reused) {
         await client.connect();
+        // The person who just added this account waits for this, not for all of its mail.
+        if (this.db.listFolders(accountId).every((folder) => !folder.uidValidity)) this.onChange('account_connected', { accountId });
       }
 
       // 1. Replay offline pending ops first so local state converges cleanly, reusing the

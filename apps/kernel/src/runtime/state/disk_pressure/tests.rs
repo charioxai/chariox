@@ -705,3 +705,39 @@ fn disk_maintenance_idle_check_interval_is_at_least_30_seconds() {
         "idle disk maintenance must not spawn_blocking every 5 s (got {CHECK_EVERY:?})"
     );
 }
+
+/// Row 1935: the running kernel writes the state file anew once after texts were deleted under an
+/// older version, and never on a machine where nothing of them is left.
+#[tokio::test]
+async fn row1935_the_running_kernel_removes_what_deleted_texts_left_in_the_state_file() {
+    crate::test_support::isolated_env_test!();
+    let state = crate::test_support::allocation::runtime_with_rooms(1);
+    let path = state.config_snapshot().await.durable_state_path();
+    let words_there =
+        || String::from_utf8_lossy(&std::fs::read(&path).unwrap()).contains("Zaunkoenig am Morgen");
+    let mut pace = Pace::default();
+    state.remove_left_words(&mut pace).await;
+    assert!(pace.left_words_gone);
+
+    let connection = rusqlite::Connection::open(&path).unwrap();
+    connection
+        .execute_batch(&format!(
+            "PRAGMA secure_delete=OFF;
+             CREATE TABLE left_over (words TEXT);
+             INSERT INTO left_over VALUES ('{}');
+             DROP TABLE left_over;
+             UPDATE sms_words_removed SET file_rewritten = 0;
+             PRAGMA wal_checkpoint(TRUNCATE);",
+            "Zaunkoenig am Morgen ".repeat(600)
+        ))
+        .unwrap();
+    drop(connection);
+    assert!(words_there());
+
+    let mut pace = Pace::default();
+    for _ in 0..=REWRITES_THAT_GIVE_WAY {
+        state.remove_left_words(&mut pace).await;
+    }
+    assert!(pace.left_words_gone, "{:?}", pace.left_words_failed);
+    assert!(!words_there());
+}

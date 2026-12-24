@@ -175,6 +175,9 @@ pub mod sms {
     pub const DELETE: &str = "delete";
     /// Event on a subscribed connection: one received message ([`Message`]).
     pub const EVENT_RECEIVED: &str = "received";
+    /// Event: the modem came, went or got ready (no data: the kernel asks `status` and
+    /// `list_received` again).
+    pub const EVENT_MODEM: &str = "modem";
 
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     pub struct Status {
@@ -189,6 +192,7 @@ pub mod sms {
         pub handle: String,
         pub number: String,
         pub text: String,
+        /// 0 when the modem does not know when the text came.
         pub timestamp_ms: u64,
         pub received: bool,
     }

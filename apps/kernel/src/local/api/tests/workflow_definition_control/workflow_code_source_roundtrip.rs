@@ -90,53 +90,19 @@ workflow.endpoint(worker, {{ handle: "entry", alias: "entry" }})
             ))
             .expect("activity fixture prompt should enqueue while disabled");
         if current_queue_enabled {
-            // Enable the non-empty queue without dispatching the queued prompt
-            // (UpdateWorkflowPromptQueue now starts eligible queued invocations).
-            let enable_artifact_name = format!("rebuild-activity-{label}-enable");
-            harness
-                .dispatch(LocalDaemonRequest::CreateWorkflowCodeArtifact(
-                    crate::local::CreateWorkflowCodeArtifactRequest {
-                        session_id: session.id().to_string(),
-                        name: enable_artifact_name.clone(),
-                        language: crate::workflow_code::WorkflowCodeLanguage::JavaScript,
-                        node_path: node_path.display().to_string(),
-                        source: make_source(true),
-                    },
-                ))
-                .expect("activity fixture enable artifact should create");
-            let enable_revision = harness.with_app(|app| {
-                app.sessions()
-                    .resolve_workflow_ref(session.id(), &report.workflow_id)
-                    .expect("activity fixture workflow should resolve")
-                    .revision()
+            // Set in the store: enabling a queue by a request starts what waits in it.
+            harness.with_app_mut(|app| {
+                app.sessions_mut()
+                    .update_workflow_prompt_queue(
+                        session.id(),
+                        &report.workflow_id,
+                        &report.queue_ids["pending"],
+                        None,
+                        None,
+                        Some(true),
+                    )
+                    .expect("activity fixture queue should enable");
             });
-            harness
-                .dispatch(LocalDaemonRequest::BindWorkflowCodeSource(
-                    crate::local::BindWorkflowCodeSourceRequest {
-                        session_id: session.id().to_string(),
-                        workflow_ref: report.workflow_id.clone(),
-                        artifact_name: enable_artifact_name,
-                        origin: crate::session::WorkflowCodeSourceOrigin::Authored,
-                        expected_workflow_revision: Some(enable_revision),
-                    },
-                ))
-                .expect("activity fixture enable source should bind");
-            let rebuild_revision = harness.with_app(|app| {
-                app.sessions()
-                    .resolve_workflow_ref(session.id(), &report.workflow_id)
-                    .expect("activity fixture workflow should resolve")
-                    .revision()
-            });
-            harness
-                .dispatch(LocalDaemonRequest::RebuildWorkflowCodeSource(
-                    crate::local::RebuildWorkflowCodeSourceRequest {
-                        session_id: session.id().to_string(),
-                        workflow_ref: report.workflow_id.clone(),
-                        expected_workflow_revision: rebuild_revision,
-                        confirm: true,
-                    },
-                ))
-                .expect("activity fixture queue should enable via rebuild without dispatch");
         }
         let artifact_name = format!("rebuild-activity-{label}");
         harness
@@ -230,7 +196,10 @@ fn source_rebuild_enables_nonempty_queue_under_activity_boundary() {
         .workflow_prompt_queue(&fixture.workflow_id, &fixture.queue_id)
         .expect("rebuilt queue should remain")
         .enabled());
-    assert_eq!(session.workflow_queued_prompts().len(), 1);
+    assert!(
+        session.workflow_queued_prompts().is_empty(),
+        "enabling the queue starts the message that waited in it"
+    );
     let (_, after) = fixture
         .harness
         .runtime_state()
@@ -374,7 +343,7 @@ fn failed_source_rebuild_persistence_rolls_back_and_retries() {
         .workflow_prompt_queue(&fixture.workflow_id, &fixture.queue_id)
         .expect("retried queue should remain")
         .enabled());
-    assert_eq!(retried.workflow_queued_prompts().len(), 1);
+    assert!(retried.workflow_queued_prompts().is_empty());
 }
 
 #[test]

@@ -11,7 +11,9 @@
 //! A launcher that starts a browser never puts a secret on its command line
 //! (`/proc/<pid>/cmdline` is world-readable): it arms one single-use 30 s launch with the owner
 //! secret instead, and the page's first cookie-less `GET /v1/local-ui/session` from a loopback
-//! socket owned by the kernel's own OS user claims it (Linux).
+//! socket owned by the kernel's own OS user claims it (Linux). A launch, like a boot ticket, is
+//! used up once its session comes back with a request; until then a page whose answer was lost may
+//! ask again.
 
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
@@ -49,6 +51,8 @@ const MAX_TICKETS: usize = 16;
 const MAX_SESSIONS: usize = 16;
 const MAX_WS_NONCES: usize = 32;
 const MAX_JSON_BODY_BYTES: usize = 4096;
+/// The longest a page's first answer waits for the card of a call that has just begun to ring.
+const CARDS_RAISED_WAIT: Duration = Duration::from_millis(500);
 const STATIC_ASSET_PREFIXES: [&str; 6] = [
     "/assets/", "/kernel/", "/react/", "/styles/", "/vendor/", "/ui/",
 ];
@@ -76,15 +80,37 @@ struct RedeemTicketRequest {
     ticket: String,
 }
 
+/// One sign-in the kernel offers: the armed browser launch, or a boot ticket.
+struct ArmedLaunch {
+    expires_at_ms: u64,
+    /// The session this launch opened while no request has carried it yet: its answer may be lost.
+    unconfirmed_session: Option<String>,
+}
+
+impl ArmedLaunch {
+    fn until(expires_at_ms: u64) -> Self {
+        Self {
+            expires_at_ms,
+            unconfirmed_session: None,
+        }
+    }
+
+    fn opened(&self, cookie: &str) -> bool {
+        self.unconfirmed_session.as_deref() == Some(cookie)
+    }
+}
+
 pub(super) struct LocalUiState {
     phone_timing: bool,
     ui_root: PathBuf,
     port: u16,
     endpoint_epoch: String,
     owner_secret: String,
-    tickets: Mutex<BTreeMap<String, u64>>,
-    /// Expiry of the one armed browser launch (single-use, replaced by a newer launch).
-    launch: Mutex<Option<u64>>,
+    /// Boot tickets, each with one live session. Locked after `launch` and before `sessions`.
+    tickets: Mutex<BTreeMap<String, ArmedLaunch>>,
+    /// The one armed browser launch (one live session, replaced by a newer launch).
+    /// Locked before `sessions` wherever both are needed.
+    launch: Mutex<Option<ArmedLaunch>>,
     sessions: Mutex<BTreeMap<String, u64>>,
     ws_nonces: Mutex<BTreeMap<String, (String, u64)>>,
 }
@@ -149,8 +175,58 @@ impl LocalUiState {
 
     pub(super) fn validate_session_cookie(&self, req: &Request<Incoming>) -> Option<String> {
         let cookie = extract_local_ui_cookie(req)?;
-        let sessions = self.sessions.lock().expect("local ui sessions poisoned");
-        sessions.contains_key(&cookie).then_some(cookie)
+        self.accept_session(&cookie).then_some(cookie)
+    }
+
+    /// Whether the session is live. Its first request proves that the page has it: the launch or
+    /// ticket that opened it is used up.
+    fn accept_session(&self, cookie: &str) -> bool {
+        let mut launch = self.launch.lock().expect("local ui launch poisoned");
+        let mut tickets = self.tickets.lock().expect("local ui tickets poisoned");
+        let live = self
+            .sessions
+            .lock()
+            .expect("local ui sessions poisoned")
+            .contains_key(cookie);
+        if live {
+            if launch.as_ref().is_some_and(|armed| armed.opened(cookie)) {
+                *launch = None;
+            }
+            tickets.retain(|_, ticket| !ticket.opened(cookie));
+        }
+        live
+    }
+
+    /// A sign-in before the offer's session was used takes that session's place, so that one offer
+    /// never has two live sessions. The offer's time runs on unchanged.
+    fn open_offered_session(&self, offer: &mut ArmedLaunch, now_ms: u64) -> String {
+        if let Some(unanswered) = offer.unconfirmed_session.take() {
+            self.sessions
+                .lock()
+                .expect("local ui sessions poisoned")
+                .remove(&unanswered);
+        }
+        let session_cookie = self.open_session(now_ms);
+        offer.unconfirmed_session = Some(session_cookie.clone());
+        session_cookie
+    }
+
+    fn open_session(&self, now_ms: u64) -> String {
+        let session_cookie = random_token();
+        let mut sessions = self.sessions.lock().expect("local ui sessions poisoned");
+        while sessions.len() >= MAX_SESSIONS {
+            if let Some(oldest) = sessions
+                .iter()
+                .min_by_key(|(_, created)| *created)
+                .map(|(k, _)| k.clone())
+            {
+                sessions.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        sessions.insert(session_cookie.clone(), now_ms);
+        session_cookie
     }
 
     /// Single-use redemption of a Mode A WebSocket nonce bound to the authenticated session cookie.
@@ -181,38 +257,13 @@ impl LocalUiState {
         if !session_live {
             return Err("local ui session is no longer active");
         }
-        let owner_user_id = direct.router.local_owner_user_id();
-        let config = direct.router.relay_config_snapshot();
-        let realm_id = config
-            .cloud_relay
-            .as_ref()
-            .map(|profile| profile.realm_id.clone())
-            .unwrap_or_else(|| "local-ui".to_owned());
-        let account_id = config
-            .cloud_relay
-            .as_ref()
-            .map(|profile| profile.account_id.clone())
-            .unwrap_or_else(|| owner_user_id.clone());
-        let user_id = config
-            .cloud_relay
-            .as_ref()
-            .map(|profile| profile.user_id.clone())
-            .unwrap_or_else(|| owner_user_id.clone());
-        let identity = RelayCallerIdentity {
-            subject: format!("local-ui:{thumbprint}"),
-            subject_kind: RelaySubjectKind::Client,
-            realm_id: realm_id.clone(),
-            user_id: Some(user_id.clone()),
-            token_id: None,
-            public_key_thumbprint: Some(thumbprint.to_owned()),
-            expires_at_ms: u64::MAX,
-        };
+        let (identity, account_id) = page_identity(direct, thumbprint);
         let authority = LocalBrowserAuthority {
-            realm_id,
+            realm_id: identity.realm_id.clone(),
             account_id,
-            user_id,
+            user_id: identity.user_id.clone().unwrap_or_default(),
             origin: self.origin(),
-            relay_public_key: config.relay_public_key,
+            relay_public_key: direct.router.relay_config_snapshot().relay_public_key,
         };
         Ok(LocalBrowserGrant {
             lease_id: format!("local-ui-{}", random_token()),
@@ -223,6 +274,52 @@ impl LocalUiState {
             expires_at_ms: u64::MAX,
             local_ui: true,
         })
+    }
+}
+
+/// Who a session's page is, on its connection and before it has one; with the account it belongs to.
+fn page_identity(direct: &LocalBrowserDirect, thumbprint: &str) -> (RelayCallerIdentity, String) {
+    let owner_user_id = direct.router.local_owner_user_id();
+    let (realm_id, account_id, user_id) = match direct.router.relay_config_snapshot().cloud_relay {
+        Some(profile) => (profile.realm_id, profile.account_id, profile.user_id),
+        None => ("local-ui".to_owned(), owner_user_id.clone(), owner_user_id),
+    };
+    let identity = RelayCallerIdentity {
+        subject: format!("local-ui:{thumbprint}"),
+        subject_kind: RelaySubjectKind::Client,
+        realm_id,
+        user_id: Some(user_id),
+        token_id: None,
+        public_key_thumbprint: Some(thumbprint.to_owned()),
+        expires_at_ms: u64::MAX,
+    };
+    (identity, account_id)
+}
+
+fn starting_page_caller(direct: &LocalBrowserDirect) -> crate::runtime::command::KernelCaller {
+    let (identity, _) = page_identity(direct, "starting-page");
+    crate::runtime::command::KernelCaller::from_relay_identity(identity)
+}
+
+/// The Inbox cards of the calls that ring now, as a locked screen gets them: a page that starts
+/// during a call shows it before its connection is there. A failed read must not stop the page:
+/// the Inbox on its connection brings the same cards.
+fn ringing_calls(
+    direct: &LocalBrowserDirect,
+    caller: &crate::runtime::command::KernelCaller,
+) -> serde_json::Value {
+    match crate::runtime::person_inbox::locked_incoming_call_inbox_response(
+        &direct.router.runtime_state(),
+        caller,
+    ) {
+        Ok(crate::local::LocalDaemonResponse::PersonInbox { cards, .. }) => {
+            serde_json::json!(cards)
+        }
+        Ok(_) => serde_json::json!([]),
+        Err(error) => {
+            tracing::warn!(%error, "calls for a starting page could not be read");
+            serde_json::json!([])
+        }
     }
 }
 
@@ -301,7 +398,9 @@ pub(super) async fn handle_http(
         (&Method::POST, LOCAL_UI_TICKET_PATH) => handle_mint_ticket(direct, state, &req),
         (&Method::POST, LOCAL_UI_LAUNCH_PATH) => handle_arm_launch(direct, state, &req),
         (&Method::POST, LOCAL_UI_SESSION_PATH) => handle_redeem_session(direct, state, req).await,
-        (&Method::GET, LOCAL_UI_SESSION_PATH) => handle_get_session(direct, state, peer, &req),
+        (&Method::GET, LOCAL_UI_SESSION_PATH) => {
+            handle_get_session(direct, state, peer, &req).await
+        }
         (&Method::POST, LOCAL_UI_WS_NONCE_PATH) => handle_mint_ws_nonce(direct, state, &req),
         (&Method::POST, LOCAL_UI_CALL_SCREEN_PATH) => {
             handle_call_screen_drawn(direct, state, req).await
@@ -417,11 +516,11 @@ fn handle_mint_ticket(
     let ticket = random_token();
     {
         let mut tickets = state.tickets.lock().expect("local ui tickets poisoned");
-        tickets.retain(|_, exp| *exp > now_ms);
+        tickets.retain(|_, ticket| ticket.expires_at_ms > now_ms);
         while tickets.len() >= MAX_TICKETS {
             if let Some(oldest) = tickets
                 .iter()
-                .min_by_key(|(_, exp)| *exp)
+                .min_by_key(|(_, ticket)| ticket.expires_at_ms)
                 .map(|(k, _)| k.clone())
             {
                 tickets.remove(&oldest);
@@ -429,7 +528,10 @@ fn handle_mint_ticket(
                 break;
             }
         }
-        tickets.insert(ticket.clone(), now_ms.saturating_add(TICKET_TTL_MS));
+        tickets.insert(
+            ticket.clone(),
+            ArmedLaunch::until(now_ms.saturating_add(TICKET_TTL_MS)),
+        );
     }
     let config = direct.router.relay_config_snapshot();
     json_response(
@@ -463,7 +565,7 @@ fn handle_arm_launch(
     }
     let now_ms = crate::session::unix_epoch_ms();
     *state.launch.lock().expect("local ui launch poisoned") =
-        Some(now_ms.saturating_add(TICKET_TTL_MS));
+        Some(ArmedLaunch::until(now_ms.saturating_add(TICKET_TTL_MS)));
     let config = direct.router.relay_config_snapshot();
     json_response(
         StatusCode::OK,
@@ -477,20 +579,42 @@ fn handle_arm_launch(
     )
 }
 
-/// Consumes the armed launch for a loopback peer socket owned by the kernel's own OS user.
+/// Opens the armed launch's session for a loopback peer socket owned by the kernel's own OS user.
 /// A peer of another user neither claims nor spends it.
-fn claim_launch(state: &LocalUiState, peer: std::net::SocketAddr, now_ms: u64) -> bool {
-    let mut launch = state.launch.lock().expect("local ui launch poisoned");
-    if launch.is_none_or(|exp| exp <= now_ms) {
-        *launch = None;
-        return false;
-    }
+fn claim_launch(state: &LocalUiState, peer: std::net::SocketAddr, now_ms: u64) -> Option<String> {
     let local = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, state.port));
-    if loopback_peer_uid(peer, local) != Some(kernel_uid()) {
-        return false;
+    claim_launch_as(state, now_ms, || {
+        loopback_peer_uid(peer, local) == Some(kernel_uid())
+    })
+}
+
+fn claim_launch_as(
+    state: &LocalUiState,
+    now_ms: u64,
+    own_user: impl FnOnce() -> bool,
+) -> Option<String> {
+    let mut launch = state.launch.lock().expect("local ui launch poisoned");
+    if launch
+        .as_ref()
+        .is_none_or(|armed| armed.expires_at_ms <= now_ms)
+    {
+        *launch = None;
+        return None;
     }
-    *launch = None;
-    true
+    if !own_user() {
+        return None;
+    }
+    let armed = launch.as_mut()?;
+    Some(state.open_offered_session(armed, now_ms))
+}
+
+/// Opens a boot ticket's session. The ticket is used up once that session comes back with a
+/// request; until then a page whose answer was lost may send it again.
+fn redeem_ticket(state: &LocalUiState, ticket: &str, now_ms: u64) -> Option<String> {
+    let mut tickets = state.tickets.lock().expect("local ui tickets poisoned");
+    tickets.retain(|_, ticket| ticket.expires_at_ms > now_ms);
+    let offer = tickets.get_mut(ticket)?;
+    Some(state.open_offered_session(offer, now_ms))
 }
 
 #[cfg(unix)]
@@ -588,53 +712,33 @@ async fn handle_redeem_session(
         Err(_) => return plain_response(StatusCode::BAD_REQUEST, "invalid ticket payload"),
     };
     let now_ms = crate::session::unix_epoch_ms();
-    let redeemed_exp = {
-        let mut tickets = state.tickets.lock().expect("local ui tickets poisoned");
-        tickets.retain(|_, exp| *exp > now_ms);
-        tickets.remove(&parsed.ticket)
-    };
-    if redeemed_exp.is_none_or(|exp| exp <= now_ms) {
+    let Some(session_cookie) = redeem_ticket(state, &parsed.ticket, now_ms) else {
         return plain_response(
             StatusCode::FORBIDDEN,
             "local ui boot ticket is invalid or expired",
         );
-    }
-    start_session(direct, state, now_ms)
+    };
+    answer_new_session(direct, state, &session_cookie, now_ms).await
 }
 
-/// Opens a cookie session and answers its bootstrap with a first websocket nonce.
-fn start_session(
+/// Answers a new cookie session with its bootstrap and a first websocket nonce.
+async fn answer_new_session(
     direct: &LocalBrowserDirect,
     state: &LocalUiState,
+    session_cookie: &str,
     now_ms: u64,
 ) -> Response<Full<Bytes>> {
-    let session_cookie = random_token();
-    {
-        let mut sessions = state.sessions.lock().expect("local ui sessions poisoned");
-        while sessions.len() >= MAX_SESSIONS {
-            if let Some(oldest) = sessions
-                .iter()
-                .min_by_key(|(_, created)| *created)
-                .map(|(k, _)| k.clone())
-            {
-                sessions.remove(&oldest);
-            } else {
-                break;
-            }
-        }
-        sessions.insert(session_cookie.clone(), now_ms);
-    }
-    let ws_nonce = mint_ws_nonce(state, &session_cookie, now_ms);
+    let ws_nonce = mint_ws_nonce(state, session_cookie, now_ms);
     let cookie_header =
         format!("{LOCAL_UI_COOKIE_NAME}={session_cookie}; HttpOnly; SameSite=Strict; Path=/");
     json_response(
         StatusCode::OK,
-        session_bootstrap_payload(direct, state, Some(&ws_nonce)),
+        first_answer(direct, state, Some(&ws_nonce)).await,
         Some(&cookie_header),
     )
 }
 
-fn handle_get_session(
+async fn handle_get_session(
     direct: &LocalBrowserDirect,
     state: &LocalUiState,
     peer: std::net::SocketAddr,
@@ -645,8 +749,8 @@ fn handle_get_session(
     }
     if state.validate_session_cookie(req).is_none() {
         let now_ms = crate::session::unix_epoch_ms();
-        if claim_launch(state, peer, now_ms) {
-            return start_session(direct, state, now_ms);
+        if let Some(session_cookie) = claim_launch(state, peer, now_ms) {
+            return answer_new_session(direct, state, &session_cookie, now_ms).await;
         }
         return plain_response(
             StatusCode::UNAUTHORIZED,
@@ -655,7 +759,7 @@ fn handle_get_session(
     }
     json_response(
         StatusCode::OK,
-        session_bootstrap_payload(direct, state, None),
+        first_answer(direct, state, None).await,
         None,
     )
 }
@@ -704,6 +808,35 @@ fn handle_mint_ws_nonce(
         session_bootstrap_payload(direct, state, Some(&ws_nonce)),
         None,
     )
+}
+
+/// What a page asks for before anything else. Only this answer names a ringing call and says
+/// whether the screen is locked: a page that asks for another nonce is about to hear both.
+async fn first_answer(
+    direct: &LocalBrowserDirect,
+    state: &LocalUiState,
+    ws_nonce: Option<&str>,
+) -> serde_json::Value {
+    // A call that rings but has no card yet would be missing here. Its card takes a moment, which
+    // is bounded so that nothing about calls can keep a page from starting.
+    let runtime = direct.router.runtime_state();
+    if tokio::time::timeout(CARDS_RAISED_WAIT, runtime.calls().cards_raised())
+        .await
+        .is_err()
+    {
+        tracing::warn!("a page starts without waiting any longer for the card of a ringing call");
+    }
+    let mut payload = session_bootstrap_payload(direct, state, ws_nonce);
+    let caller = starting_page_caller(direct);
+    payload["ringing_calls"] = ringing_calls(direct, &caller);
+    // A page of this server is always on this computer. A locked one starts with its lock screen, not
+    // with the desk; what waits behind the lock comes with the live state on its connection.
+    if direct.router.is_device_screen_locked(&caller, true) {
+        let mut lock = runtime.device_services().lock_snapshot();
+        lock.enforced_for_client = true;
+        payload["screen_lock"] = serde_json::json!(lock);
+    }
+    payload
 }
 
 fn session_bootstrap_payload(

@@ -109,7 +109,7 @@ pub(crate) fn for_pid(pid: u32) -> Option<crate::local::KernelRuntimeProcessIden
     #[cfg(target_os = "linux")]
     {
         let boot_id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
-        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let stat = crate::runtime::proc_file::text(format!("/proc/{pid}/stat")).ok()?;
         parse(pid, &boot_id, &stat)
     }
     #[cfg(not(target_os = "linux"))]
@@ -159,6 +159,13 @@ fn parse(
 mod tests {
     use super::*;
     use crate::test_support::TestTempDir;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn row1979_a_process_whose_name_is_no_text_has_an_identity() {
+        let odd = crate::runtime::proc_file::OddlyNamed::start(|_| {});
+        assert_eq!(for_pid(odd.pid()).unwrap().pid, odd.pid());
+    }
 
     const BOOT: &str = "b4a8b0e7-0f5b-4fd8-bcd9-ccc1e8b3c5ac";
     fn stat(pid: u32, ticks: &str, state: &str) -> String {

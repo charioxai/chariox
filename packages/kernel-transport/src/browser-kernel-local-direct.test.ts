@@ -1262,3 +1262,27 @@ test("retiring a lane during direct signalling prevents any late connection", as
   assert.equal(h.connectedKey, null)
   assert.equal(h.peers[0]?.closed, true)
 })
+
+test("row 1523 (#405): repeated speed demotions back off exponentially and reset on network change", () => {
+  let now = 1_000
+  const direct = new BrowserKernelLocalDirect({
+    bindingKeypair: async () => createRelayKeypair(),
+    nowMs: () => now,
+  })
+  direct.demoteForSpeed("daemon-1")
+  assert.equal(direct.retryDelayMs("daemon-1"), 15_000)
+  now += 15_000
+  direct.demoteForSpeed("daemon-1")
+  assert.equal(direct.retryDelayMs("daemon-1"), 30_000)
+  now += 30_000
+  direct.demoteForSpeed("daemon-1")
+  assert.equal(direct.retryDelayMs("daemon-1"), 60_000)
+  now += 60_000
+  direct.demoteForSpeed("daemon-1")
+  assert.equal(direct.retryDelayMs("daemon-1"), 120_000)
+  // Network change resets backoff back to 15s on next slow demotion.
+  direct.resetCooldowns("daemon-1")
+  assert.equal(direct.retryDelayMs("daemon-1"), 0)
+  direct.demoteForSpeed("daemon-1")
+  assert.equal(direct.retryDelayMs("daemon-1"), 15_000)
+})

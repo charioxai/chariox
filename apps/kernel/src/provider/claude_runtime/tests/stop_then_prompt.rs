@@ -5,6 +5,16 @@ use crate::provider::{AgentEndpointMode, LaunchProviderRequest, ProviderLaunchRe
 
 #[test]
 fn the_prompt_after_a_stop_is_not_settled_by_the_stopped_turn() {
+    stop_then_prompt(false);
+}
+
+/// The Stop met a turn that a hot reload handed over and that no prompt had continued yet.
+#[test]
+fn the_prompt_after_a_stop_does_not_continue_a_handed_over_turn() {
+    stop_then_prompt(true);
+}
+
+fn stop_then_prompt(handed_over: bool) {
     let worktree = crate::test_support::TestWorktree::new("claude-stop-then-prompt");
     let run = RuntimeProviderRun::new(
         "stop-then-prompt-run",
@@ -38,10 +48,19 @@ fn the_prompt_after_a_stop_is_not_settled_by_the_stopped_turn() {
     )
     .unwrap();
 
+    if handed_over {
+        binding.state.adopted_turn = Some(super::handover::AdoptedTurn {
+            turn_id: binding.state.active_turn_id.take(),
+            prompt_message: binding.state.active_prompt_message.take(),
+            start: binding.state.turn_watchdog.start_state(Instant::now(), 0),
+        });
+    }
+
     // The Stop: the turn is interrupted, the process restarted, and the kernel settles the stopped turn from the
     // output the interrupt drained.
     abort_claude_turn(&run, &mut binding.state).unwrap();
     drain_claude_events(&run, &mut binding.state).unwrap();
+    assert!(binding.state.adopted_turn.is_none());
 
     // The run stays idle (the kernel does not poll it) until the person's next prompt is written.
     submit_claude_prompt(&run, &mut binding.state, &prompt("open the terminal")).unwrap();

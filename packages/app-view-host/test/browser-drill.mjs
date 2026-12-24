@@ -31,7 +31,7 @@ const results = {
   attacks: [], references: [], limitations: [], started: new Date().toISOString(),
 };
 const key = await crypto.subtle.generateKey('Ed25519', true, ['sign', 'verify']);
-const manifest = { schema: 'chariox.app.v2', appContractVersion: 2, publisher: { id: 'com.example', keyId: 'test' }, ui: { entry: 'ui/index.html' } };
+const manifest = { schema: 'chariox.app.v2', appContractVersion: 3, publisher: { id: 'com.example', keyId: 'test' }, ui: { entry: 'ui/index.html' } };
 const pack = script => packView(manifest, { schema: 'chariox.app-view-source.v1', rootId: 'root', script, style: '' }, key);
 const launchOptions = { executablePath: process.env.CHARIOX_TEST_CHROME ?? '/opt/google/chrome/chrome', headless: true,
   ignoreDefaultArgs: ['--disable-background-networking'], args: ['--no-sandbox', '--disable-dev-shm-usage'] };

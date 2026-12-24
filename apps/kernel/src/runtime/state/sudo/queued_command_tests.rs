@@ -7,6 +7,7 @@ use crate::runtime::session_actor::{FocusedAgentProjection, SessionRuntime};
 
 fn spawn(session_id: &str, alias: &str, kernel_ref: Option<&str>) -> LocalDaemonRequest {
     LocalDaemonRequest::SpawnAgent(SpawnAgentRequest {
+        instructions: None,
         initial_task: None,
         peer_spawn: None,
         max_context_tokens: None,
@@ -154,6 +155,84 @@ async fn assert_queued_command(end_turn: bool, include_run: bool) {
     f.state
         .revoke_sudo(Some("local"), Some(&window.entry_id), "fixture_cleanup")
         .unwrap();
+}
+
+/// Row 1936: what an agent starts with elevated rights in a turn that a guest wrote in is the guest's, as what it
+/// starts with its usual rights. In the person's own turn it is not. A fork is refused with elevated rights.
+#[tokio::test]
+async fn row_1936_an_agent_started_elevated_in_a_guests_turn_is_the_guests() {
+    for guest in [false, true] {
+        let f = fixture_with_options(None, true);
+        let window = open(&f, None).await;
+        if guest {
+            f.state
+                .note_someone_writes(
+                    &window.session_id,
+                    &window.agent_id,
+                    Ok((crate::session::PromptWriter::Guest, None)),
+                )
+                .expect("the elevated turn runs");
+        }
+        let runtime = SessionRuntime::with_queue_limit_and_focus_projection(
+            f.state.clone(),
+            4,
+            FocusedAgentProjection::default(),
+            f.state.owned.session_projection.clone(),
+            f.state.owned.agent_runtime_projection.clone(),
+            f.app.lock().await.terminal_stream_store(),
+        );
+        let batch = serde_json::from_value(serde_json::json!({"SpawnAgents": {
+            "session_id": window.session_id,
+            "no_subscribe": true,
+            "agents": [{"alias": "in-a-batch", "provider": "dev-stub", "metaagent": false}],
+        }}));
+        let fork = LocalDaemonRequest::ForkAgent(crate::local::ForkAgentRequest {
+            session_id: window.session_id.clone(),
+            source_agent_ref: Some(window.agent_id.clone()),
+            alias: Some("a-fork".into()),
+        });
+        let refused = f.state.authorize_sudo_request(&window.entry_id, &fork);
+        let refused = refused.expect_err("a fork").to_string();
+        assert!(refused.contains("use room spawn"), "{refused}");
+        for (alias, request) in [
+            ("alone", spawn(&window.session_id, "alone", None)),
+            ("in-a-batch", batch.unwrap()),
+        ] {
+            f.state
+                .authorize_sudo_request(&window.entry_id, &request)
+                .unwrap();
+            // As the kernel builds a request of an elevated turn.
+            let mut command = KernelCommand::from_local_request(
+                format!("{}:{alias}", window.entry_id),
+                window.prompt_id.clone(),
+                Some(window.entry_id.clone()),
+                &request,
+            );
+            command.caller = KernelCaller::for_source(&KernelCommandSource::LocalIpc)
+                .with_connection_class(KernelConnectionClass::KernelAgent);
+            command.provider_run_id = window.provider_run_id.clone();
+            command.caller.caller_id = window.entry_id.clone();
+            command.caller.user_id = Some(window.owner_user_id.clone());
+            command.caller.metaagent_id = Some(window.agent_id.clone());
+            let done = tokio::time::timeout(
+                Duration::from_secs(20),
+                runtime.dispatch_session_command(command, request),
+            );
+            done.await.unwrap().unwrap_or_else(|error| {
+                panic!("guest {guest}, {alias}: {error}");
+            });
+            let agents = f.state.owned.agent_store.list_agents();
+            let started = agents.iter().find(|agent| agent.alias() == Some(alias));
+            assert_eq!(
+                started.expect(alias).works_for_a_guest(),
+                guest,
+                "guest {guest}, {alias}"
+            );
+        }
+        f.state
+            .revoke_sudo(Some("local"), Some(&window.entry_id), "fixture_cleanup")
+            .unwrap();
+    }
 }
 
 fn session_of(

@@ -43,89 +43,71 @@ pub(super) fn seed_opencode_sqlite(path: &Path) {
     connection
             .execute_batch(
                 r#"
-                create table session (
+                create table session_v2 (
                     id text primary key,
                     project_id text not null,
-                    parent_id text,
                     slug text not null,
                     directory text not null,
-                    title text not null,
+                    title text,
                     version text not null,
-                    share_url text,
-                    summary_additions integer,
-                    summary_deletions integer,
-                    summary_files integer,
-                    summary_diffs text,
-                    revert text,
-                    permission text,
                     time_created integer not null,
-                    time_updated integer not null,
-                    time_compacting integer,
-                    time_archived integer,
-                    workspace_id text
+                    time_updated integer not null
                 );
-                create table message (
+                create table session_message (
                     id text primary key,
                     session_id text not null,
+                    type text not null,
+                    seq integer not null,
                     time_created integer not null,
                     time_updated integer not null,
                     data text not null
                 );
-                create table part (
-                    id text primary key,
+                create table session_part (
                     message_id text not null,
                     session_id text not null,
+                    ordinal integer not null,
+                    type text not null,
+                    call_id text,
                     time_created integer not null,
                     time_updated integer not null,
-                    data text not null
+                    data text not null,
+                    primary key (message_id, ordinal)
                 );
-                insert into session (
-                    id, project_id, slug, directory, title, version,
-                    time_created, time_updated
-                ) values (
+                insert into session_v2 values (
                     'ses_sqlite_1', 'project_1', 'sqlite-imports',
-                    '/repo/sqlite', 'SQLite OpenCode import', '0.0.0',
+                    '/repo/sqlite', 'SQLite OpenCode import', '2.6.7',
                     1782113000000, 1782113050000
                 );
-                insert into message (
-                    id, session_id, time_created, time_updated, data
-                ) values (
-                    'msg_user', 'ses_sqlite_1', 1782113001000, 1782113001000,
-                    '{"role":"user"}'
+                insert into session_message values (
+                    'msg_switch', 'ses_sqlite_1', 'agent-switched', 1,
+                    1782113000500, 1782113000500, '{"agent":"build"}'
                 );
-                insert into part (
-                    id, message_id, session_id, time_created, time_updated, data
-                ) values (
-                    'prt_user_text', 'msg_user', 'ses_sqlite_1',
-                    1782113001001, 1782113001001,
-                    '{"type":"text","text":"Investigate SQLite-backed OpenCode imports."}'
+                insert into session_message values (
+                    'msg_user', 'ses_sqlite_1', 'user', 5, 1782113001000, 1782113001000,
+                    '{"text":"Investigate SQLite-backed OpenCode imports.","files":[],"agents":[]}'
                 );
-                insert into message (
-                    id, session_id, time_created, time_updated, data
-                ) values (
-                    'msg_assistant', 'ses_sqlite_1', 1782113002000, 1782113003000,
-                    '{"role":"assistant","modelID":"kimi-k2.6","tokens":{"input":10,"output":5},"time":{"completed":1782113003000},"finish":"stop"}'
+                insert into session_message values (
+                    'msg_assistant', 'ses_sqlite_1', 'assistant', 6, 1782113002000, 1782113003000,
+                    '{"model":{"id":"kimi-k2.6","providerID":"moonshot"},"content":[],"tokens":{"input":10,"output":5},"time":{"completed":1782113003000},"finish":"stop"}'
                 );
-                insert into part (
-                    id, message_id, session_id, time_created, time_updated, data
-                ) values (
-                    'prt_reasoning', 'msg_assistant', 'ses_sqlite_1',
+                insert into session_message values (
+                    'msg_idle', 'ses_sqlite_1', 'idle', 9, 1782113003001, 1782113003001,
+                    '{"outcome":"succeeded"}'
+                );
+                insert into session_part values (
+                    'msg_assistant', 'ses_sqlite_1', 0, 'reasoning', null,
                     1782113002001, 1782113002001,
                     '{"type":"reasoning","text":"Internal reasoning"}'
                 );
-                insert into part (
-                    id, message_id, session_id, time_created, time_updated, data
-                ) values (
-                    'prt_tool', 'msg_assistant', 'ses_sqlite_1',
+                insert into session_part values (
+                    'msg_assistant', 'ses_sqlite_1', 1, 'tool', 'call_1',
                     1782113002002, 1782113002002,
-                    '{"type":"tool","tool":"bash","state":{"status":"completed","input":{"command":"printf TOOL_STEP_01"},"output":"created"}}'
+                    '{"type":"tool","id":"call_1","name":"shell","state":{"status":"completed","input":{"command":"printf TOOL_STEP_01"},"content":[{"type":"text","text":"created"}]}}'
                 );
-                insert into part (
-                    id, message_id, session_id, time_created, time_updated, data
-                ) values (
-                    'prt_assistant_text', 'msg_assistant', 'ses_sqlite_1',
+                insert into session_part values (
+                    'msg_assistant', 'ses_sqlite_1', 2, 'text', null,
                     1782113003000, 1782113003000,
-                    '{"type":"text","text":"Use the session, message, and part tables."}'
+                    '{"type":"text","text":"Read the messages and their parts."}'
                 );
                 "#,
             )

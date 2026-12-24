@@ -90,7 +90,9 @@ pub struct AppCatalog {
     release: ReleaseMetadata,
     tools: BTreeMap<String, CompiledTool>,
     clipboard_write: bool,
+    leaves_the_machine: bool,
     ui_actions: Vec<chariox_app_package::v2::UiActionDeclaration>,
+    agent_actions: Vec<chariox_app_package::v2::AgentActionGroup>,
 }
 
 impl AppCatalog {
@@ -176,6 +178,8 @@ impl AppCatalog {
             release: candidate.release_metadata().clone(),
             tools,
             ui_actions: package.ui_actions(),
+            agent_actions: package.agent_actions(),
+            leaves_the_machine: package.manifest().capabilities.leaves_the_machine(),
             clipboard_write: package
                 .manifest()
                 .capabilities
@@ -214,6 +218,19 @@ impl AppCatalog {
         &self.ui_actions
     }
 
+    /// The name a person knows the App by.
+    pub fn app_name(&self) -> &str {
+        self.release
+            .display_name
+            .as_deref()
+            .unwrap_or(&self.release.app_id)
+    }
+
+    /// What the App says its actions do, in the developer's order.
+    pub fn agent_actions(&self) -> &[chariox_app_package::v2::AgentActionGroup] {
+        &self.agent_actions
+    }
+
     pub fn installation_id(&self) -> &str {
         &self.binding.token().installation_id
     }
@@ -231,6 +248,11 @@ impl AppCatalog {
     /// Signed declaration only; the kernel still requires human acceptance.
     pub fn allows_clipboard_write(&self) -> bool {
         self.clipboard_write
+    }
+
+    /// Whether the App signed a way to reach something outside this machine.
+    pub fn leaves_the_machine(&self) -> bool {
+        self.leaves_the_machine
     }
 
     /// Discovery data only. Call require_current before publication and then

@@ -14,8 +14,7 @@ async fn completion_race(cancelled: bool) {
         engine: wasm_engine,
         #[cfg(target_os = "macos")]
         code,
-        stop: Arc::new(AtomicBool::new(false)),
-        ticker: None,
+        clock: Clock::still(),
         gate: false,
     };
     let root = std::path::PathBuf::from(

@@ -1,6 +1,5 @@
 //! Row 305: OpenCode answers the free model's HTTP 429 `FreeUsageLimitError` with a
-//! `retry` session status that carries `action.reason = "free_tier_limit"` and a retry
-//! hours away, then stays silent (no session error, no idle). The turn must end as a
+//! retry hours away, then stays silent (no error of the conversation, no end). The turn must end as a
 //! usage limit, with a plain reason, and the OpenCode session must stop retrying.
 
 use std::io::{Read, Write};
@@ -9,18 +8,18 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 
 use crate::provider::opencode_client::{
-    OpenCodeEvent, OpenCodeEventSubscription, OpenCodeSessionStatus,
+    wire_fixture, OpenCodeEvent, OpenCodeEventSubscription, OpenCodeSessionStatus,
 };
 use crate::provider::{TurnOutcome, TurnOutcomeKind};
 
 use super::{drain_opencode_events, tests::test_run, OpenCodeRuntimeState};
 
-/// The retry status the real OpenCode 1.19.0 server reports for the free-model 429
-/// (recorded against a local 429 stand-in behind the real binary, 2026-11-22).
-const FREE_LIMIT_STATUS: &str = r#"{"type":"retry","attempt":1,"message":"Free usage exceeded, subscribe to Go","action":{"reason":"free_tier_limit","provider":"opencode","title":"Free limit reached","message":"Subscribe to OpenCode Go for reliable access to the best open-source models for $10/month.","label":"subscribe","link":"https://opencode.ai/go"},"next":1795392083138}"#;
+/// The retry of the free model's 429, in the kernel's form.
+const FREE_LIMIT_STATUS: &str = r#"{"type":"retry","attempt":1,"message":"Free usage exceeded, subscribe to Go","action":{"reason":"free_tier_limit"},"next":1795392083138}"#;
 
-/// Answers `/session/status` with the given body and records every request line.
+/// Answers with the given statuses and records every request line.
 fn serve_status(body: String) -> (String, Arc<Mutex<Vec<String>>>) {
+    let statuses: serde_json::Value = serde_json::from_str(&body).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = format!("http://{}", listener.local_addr().unwrap());
     let requests = Arc::new(Mutex::new(Vec::new()));
@@ -44,13 +43,8 @@ fn serve_status(body: String) -> (String, Arc<Mutex<Vec<String>>>) {
                 .next()
                 .unwrap_or_default()
                 .to_string();
-            let reply = if line.starts_with("GET /session/status ") {
-                body.clone()
-            } else if line.contains("/message") {
-                "[]".to_string()
-            } else {
-                "true".to_string()
-            };
+            let reply = wire_fixture::answer(&line, &statuses, &serde_json::json!([]))
+                .unwrap_or_else(|| "{}".to_string());
             seen.lock().unwrap().push(line);
             let _ = write!(
                 stream,
@@ -96,7 +90,7 @@ fn assert_free_limit_ended_the_turn(
             .lock()
             .unwrap()
             .iter()
-            .any(|line| line.starts_with("POST /session/session-1/abort ")),
+            .any(|line| line.starts_with("POST /api/session/session-1/interrupt ")),
         "the OpenCode session must stop retrying: {:?}",
         requests.lock().unwrap()
     );
@@ -156,5 +150,5 @@ fn an_ordinary_retry_status_still_keeps_the_turn_open() {
         .lock()
         .unwrap()
         .iter()
-        .any(|line| line.contains("/abort")));
+        .any(|line| line.contains("/interrupt")));
 }

@@ -732,6 +732,9 @@ mod tests {
             if let Some(pid) = *lock(&live.pid) {
                 break pid;
             }
+            // A script that could not start has no PID and never gets one.
+            let view = runs.get("op-stop").unwrap().unwrap();
+            assert!(view.ended_at_ms.is_none(), "{:?}", view.reason);
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         };
         assert!(crate::runtime::process_health::process_running(pid));

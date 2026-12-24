@@ -26,6 +26,7 @@ fn registration(
         kind,
         registrations: vec![declared("app.open"), declared("room.open")],
         state: json!({"focused_at_ms": focused_at_ms, "windows": []}),
+        resume_surface_id: None,
     }
 }
 
@@ -108,7 +109,7 @@ fn the_shell_catalogue_parses_with_unique_names() {
         .iter()
         .map(|action| action.name.as_str())
         .collect();
-    assert_eq!(catalogue().len(), 156);
+    assert_eq!(catalogue().len(), 164);
     assert_eq!(
         names.len(),
         catalogue().len(),
@@ -120,7 +121,7 @@ fn the_shell_catalogue_parses_with_unique_names() {
 /// nothing asks the person (a destructive act runs as the person's own does, with no card); nothing person-only is in it.
 #[test]
 fn the_shell_catalogue_is_the_full_first_pass_without_person_only_actions() {
-    use chariox_app_package::v2::{check_input, UiActionEffect};
+    use chariox_app_package::v2::check_input;
     let names: BTreeSet<&str> = catalogue()
         .iter()
         .map(|action| action.name.as_str())
@@ -153,56 +154,23 @@ fn the_shell_catalogue_is_the_full_first_pass_without_person_only_actions() {
         "browser.forward",
         "browser.reload",
         "browser.view",
-    ] {
-        assert!(names.contains(name), "{name} is in the catalogue");
-    }
-    let person_only = [
-        "prompt.",
-        "vault.unlock",
-        "vault.reveal",
-        "vault.copy",
-        "vault.fill",
-        "passkey.",
-        "payment.",
-        "card.",
-        "account.",
-        "sign_out",
-        "app_view.",
-        "interaction.answer",
-        "room.extensions",
-        "room.invite",
-        "room.sudo",
+        // Row #456: Cloud sign-in/out, Room deletion, and machine removal are open to agents.
+        "account.sign_in",
+        "account.cancel_sign_in",
+        "account.sign_out",
         "room.delete",
         "room.undo_delete",
-        "room.archive",
-        "room.restore",
-        "room.agent_delete",
-        "agent.undo_delete",
-        "agent.setting",
-        "agent.usage_limit",
-        "room.remote_jobs",
-        "skills.review",
-        "skills.manage",
-        "kernel.copy",
         "kernel.remove",
         "kernel.undo_remove",
-        "kernel.restart",
         "settings.kernel",
-        "settings.restart_browser",
-        "environment.proposal",
-        "environment.entry",
-        "machine.rent",
-        "machine.action",
-        "machine.process",
-        "notifications.start_machine",
-    ];
-    for action in catalogue() {
-        assert_eq!(
-            action.effect,
-            UiActionEffect::Write,
-            "{} runs with no card",
-            action.name
+    ] {
+        assert!(names.contains(name), "{name} is in the catalogue");
+        assert!(
+            !is_person_only_ui_action(name),
+            "{name} must not be person-only"
         );
+    }
+    for action in catalogue() {
         if let Err(error) = check_input(action, &json!({})) {
             assert_ne!(
                 error.code, "invalid_declaration",
@@ -211,9 +179,79 @@ fn the_shell_catalogue_is_the_full_first_pass_without_person_only_actions() {
             );
         }
         assert!(
-            !person_only.iter().any(|out| action.name.starts_with(out)),
+            !is_person_only_ui_action(&action.name),
             "{} stays the person's",
             action.name
+        );
+        // Not declared for agents: each needs its own decision before it enters the catalogue.
+        assert!(
+            ![
+                "card.",
+                "sign_out",
+                "interaction.answer",
+                "room.extensions",
+                "room.invite",
+                "room.sudo",
+                "room.archive",
+                "room.restore",
+                "room.agent_delete",
+                "agent.undo_delete",
+                "agent.setting",
+                "agent.usage_limit",
+                "room.remote_jobs",
+                "skills.review",
+                "skills.manage",
+                "kernel.copy",
+                "kernel.restart",
+                "settings.restart_browser",
+                "environment.proposal",
+                "environment.entry",
+                "machine.acquire",
+                "machine.action",
+                "machine.process",
+                "notifications.start_machine",
+            ]
+            .iter()
+            .any(|prefix| action.name.starts_with(prefix)),
+            "{} is not open to agents",
+            action.name
+        );
+    }
+    assert_eq!(
+        names
+            .iter()
+            .filter(|name| name.starts_with("account."))
+            .copied()
+            .collect::<Vec<_>>(),
+        [
+            "account.cancel_sign_in",
+            "account.sign_in",
+            "account.sign_out"
+        ],
+        "only Cloud sign-in and sign-out are open"
+    );
+    let job = catalogue()
+        .iter()
+        .find(|action| action.name == "room.job")
+        .expect("room.job is declared");
+    assert!(
+        check_input(
+            job,
+            &json!({"room": "r", "process_id": "p", "action": "run_remotely"})
+        )
+        .is_err(),
+        "a paid machine for a waiting command is the person's click"
+    );
+    for stays_person_only in [
+        "vault.unlock",
+        "vault.reveal",
+        "payment.approve",
+        "machine.acquire",
+        "passkey.approve",
+    ] {
+        assert!(
+            is_person_only_ui_action(stays_person_only),
+            "{stays_person_only} stays person-only"
         );
     }
     let room_open = declared("room.open");
@@ -231,7 +269,6 @@ fn the_shell_catalogue_is_the_full_first_pass_without_person_only_actions() {
 #[test]
 fn an_agent_can_open_an_installed_app_by_name_or_id() {
     let open = declared("app.open_installed");
-    assert_eq!(open.effect, chariox_app_package::v2::UiActionEffect::Write);
     assert_eq!(open.input_schema["required"], json!(["app"]));
     assert_eq!(open.input_schema["additionalProperties"], json!(false));
     let properties = open.input_schema["properties"].as_object().unwrap();
@@ -1075,11 +1112,6 @@ async fn row908_browser_chrome_actions_are_declared_registered_and_schema_checke
     for name in expected {
         let action = declared(name);
         assert_eq!(
-            action.effect,
-            chariox_app_package::v2::UiActionEffect::Write,
-            "{name} must be write"
-        );
-        assert_eq!(
             action.input_schema["additionalProperties"],
             json!(false),
             "{name} must reject unknown properties"
@@ -1157,4 +1189,296 @@ async fn row908_browser_chrome_actions_are_declared_registered_and_schema_checke
         .unwrap();
     let outcome = caller.await.unwrap().unwrap();
     assert_eq!(outcome, json!({"tab_id": "tab-1"}));
+}
+
+#[tokio::test]
+async fn switching_links_mid_call_keeps_the_surface_delivers_the_answer_and_runs_the_next_step_once(
+) {
+    let surfaces = UiSurfaces::with_detach_grace(Duration::from_secs(2));
+    let mut old_stream = open(&surfaces, "sub-1", "client-a");
+    let surface = surfaces
+        .register(
+            &ui_client("client-a"),
+            registration("sub-1", "Mac · Chrome", UiSurfaceKind::Desktop, 1),
+        )
+        .unwrap();
+
+    // First action starts on sub-1, second waits in the surface's queue (like room.open -> room.star).
+    let call_one = tokio::spawn({
+        let surfaces = surfaces.clone();
+        let surface = surface.clone();
+        async move {
+            surfaces
+                .call(
+                    &surface,
+                    agent(),
+                    "room.open",
+                    json!({"room": "alpha"}),
+                    CALL_DEADLINE,
+                    never(),
+                )
+                .await
+        }
+    });
+    let (call_one_id, call_one_action) = next_call(&mut old_stream).await;
+    assert_eq!(call_one_action, "room.open");
+
+    let call_two = tokio::spawn({
+        let surfaces = surfaces.clone();
+        let surface = surface.clone();
+        async move {
+            surfaces
+                .call(
+                    &surface,
+                    agent(),
+                    "app.open",
+                    json!({"app": "files"}),
+                    CALL_DEADLINE,
+                    never(),
+                )
+                .await
+        }
+    });
+
+    // Old link closes while room.open is running on the page.
+    drop(old_stream);
+
+    // Page finishes room.open and answers on the new control link before ui_surface finishes resuming.
+    surfaces
+        .answer(
+            &ui_client("client-a"),
+            answer_ok(&call_one_id, json!({"opened": true})),
+        )
+        .unwrap();
+    assert_eq!(
+        call_one.await.unwrap().unwrap(),
+        json!({"opened": true}),
+        "in-flight action gets its real answer instead of UI_CLIENT_GONE"
+    );
+
+    // Page opens sub-2 and resumes the same surface.
+    let mut new_stream = open(&surfaces, "sub-2", "client-a");
+    let mut resume_req = registration("sub-2", "Mac · Chrome", UiSurfaceKind::Desktop, 2);
+    resume_req.resume_surface_id = Some(surface.clone());
+    let resumed = surfaces
+        .register(&ui_client("client-a"), resume_req)
+        .unwrap();
+    assert_eq!(
+        resumed, surface,
+        "surface id is preserved across link switch"
+    );
+
+    // Second queued action is pushed once on the new link (never re-pushing room.open).
+    let (call_two_id, call_two_action) = next_call(&mut new_stream).await;
+    assert_eq!(call_two_action, "app.open");
+    assert_ne!(call_two_id, call_one_id);
+    surfaces
+        .answer(
+            &ui_client("client-a"),
+            answer_ok(&call_two_id, json!({"app": "files"})),
+        )
+        .unwrap();
+    assert_eq!(call_two.await.unwrap().unwrap(), json!({"app": "files"}));
+    assert!(new_stream.events.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn make_before_break_resume_transfers_surface_before_old_stream_drops() {
+    let surfaces = UiSurfaces::with_detach_grace(Duration::from_millis(50));
+    let mut old_stream = open(&surfaces, "sub-old", "client-a");
+    let surface = surfaces
+        .register(
+            &ui_client("client-a"),
+            registration("sub-old", "Mac · Chrome", UiSurfaceKind::Desktop, 1),
+        )
+        .unwrap();
+    let call = tokio::spawn({
+        let surfaces = surfaces.clone();
+        let surface = surface.clone();
+        async move {
+            surfaces
+                .call(
+                    &surface,
+                    agent(),
+                    "room.open",
+                    json!({"room": "beta"}),
+                    CALL_DEADLINE,
+                    never(),
+                )
+                .await
+        }
+    });
+    let (call_id, _) = next_call(&mut old_stream).await;
+
+    // New link subscribes and resumes BEFORE old_stream drops.
+    let _new_stream = open(&surfaces, "sub-new", "client-a");
+    let mut resume_req = registration("sub-new", "Mac · Chrome", UiSurfaceKind::Desktop, 2);
+    resume_req.resume_surface_id = Some(surface.clone());
+    assert_eq!(
+        surfaces
+            .register(&ui_client("client-a"), resume_req)
+            .unwrap(),
+        surface
+    );
+
+    // Dropping old_stream now must NOT detach or end the transferred surface.
+    drop(old_stream);
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    surfaces
+        .answer(
+            &ui_client("client-a"),
+            answer_ok(&call_id, json!({"ok": 1})),
+        )
+        .unwrap();
+    assert_eq!(call.await.unwrap().unwrap(), json!({"ok": 1}));
+}
+
+#[tokio::test]
+async fn detached_surface_expires_when_page_does_not_return_and_foreign_client_cannot_resume_it() {
+    let surfaces = UiSurfaces::with_detach_grace(Duration::from_millis(80));
+    let mut stream = open(&surfaces, "sub-1", "client-a");
+    let _foreign = open(&surfaces, "sub-b", "client-b");
+    let surface = surfaces
+        .register(
+            &ui_client("client-a"),
+            registration("sub-1", "Mac · Chrome", UiSurfaceKind::Desktop, 1),
+        )
+        .unwrap();
+    let call = tokio::spawn({
+        let surfaces = surfaces.clone();
+        let surface = surface.clone();
+        async move {
+            surfaces
+                .call(
+                    &surface,
+                    agent(),
+                    "room.open",
+                    json!({"room": "gamma"}),
+                    CALL_DEADLINE,
+                    never(),
+                )
+                .await
+        }
+    });
+    let _ = next_call(&mut stream).await;
+    drop(stream);
+
+    // Another client cannot resume client-a's detached surface.
+    let mut stolen = registration("sub-b", "Stolen", UiSurfaceKind::Desktop, 2);
+    stolen.resume_surface_id = Some(surface.clone());
+    assert_eq!(
+        surfaces
+            .register(&ui_client("client-b"), stolen)
+            .unwrap_err()
+            .code,
+        "ui_surface_not_yours"
+    );
+
+    // After detach grace expires without client-a returning, the call ends UI_CLIENT_GONE.
+    let ended = tokio::time::timeout(Duration::from_secs(2), call)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(ended.unwrap_err().code, "UI_CLIENT_GONE");
+    assert_eq!(clients(&surfaces, None), json!([]));
+}
+
+#[tokio::test]
+async fn resume_advances_revision_and_delivers_cancellations_from_while_detached() {
+    let surfaces = UiSurfaces::with_detach_grace(Duration::from_secs(5));
+    let mut old_stream = open(&surfaces, "sub-1", "client-a");
+    let surface = surfaces
+        .register(
+            &ui_client("client-a"),
+            registration("sub-1", "Mac · Chrome", UiSurfaceKind::Desktop, 1),
+        )
+        .unwrap();
+
+    // Advance state to revision 1 before the link drops.
+    let rev = surfaces
+        .update_state(
+            &ui_client("client-a"),
+            UpdateUiStateRequest {
+                surface_id: surface.clone(),
+                revision: 1,
+                state: json!({"view": "before"}),
+            },
+        )
+        .unwrap();
+    assert_eq!(rev, 1);
+
+    // Start an in-flight call with a cancellable stop signal.
+    let (stop_tx, mut stop_rx) = watch::channel(false);
+    let call = tokio::spawn({
+        let surfaces = surfaces.clone();
+        let surface = surface.clone();
+        async move {
+            surfaces
+                .call(
+                    &surface,
+                    agent(),
+                    "room.open",
+                    json!({"room": "alpha"}),
+                    CALL_DEADLINE,
+                    async move {
+                        let _ = stop_rx.changed().await;
+                    },
+                )
+                .await
+        }
+    });
+    let (call_id, _) = next_call(&mut old_stream).await;
+
+    // Link drops; while the surface is detached, the agent cancels the call.
+    drop(old_stream);
+    let _ = stop_tx.send(true);
+    let cancelled = tokio::time::timeout(Duration::from_secs(2), call)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(cancelled.unwrap_err().code, "CANCELLED");
+
+    // Page reconnects with a changed state snapshot and resumes the same surface.
+    let mut new_stream = open(&surfaces, "sub-2", "client-a");
+    let mut resume_req = registration("sub-2", "Mac · Chrome", UiSurfaceKind::Desktop, 3);
+    resume_req.resume_surface_id = Some(surface.clone());
+    resume_req.state = json!({"view": "resumed"});
+    let resumed = surfaces
+        .register(&ui_client("client-a"), resume_req)
+        .unwrap();
+    assert_eq!(resumed, surface);
+
+    // The cancellation that happened while detached is delivered immediately on the new stream.
+    let cancel_event = tokio::time::timeout(Duration::from_secs(2), new_stream.events.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    match cancel_event {
+        KernelEvent::UiActionCancelled {
+            surface_id,
+            call_id: cancelled_id,
+            code,
+        } => {
+            assert_eq!(surface_id, surface);
+            assert_eq!(cancelled_id, call_id);
+            assert_eq!(code, "CANCELLED");
+        }
+        other => panic!("expected UiActionCancelled, got {other:?}"),
+    }
+
+    // Kernel bumped revision to 2 on resume; the hub's next revision (3) is accepted (not dropped).
+    let next_rev = surfaces
+        .update_state(
+            &ui_client("client-a"),
+            UpdateUiStateRequest {
+                surface_id: surface.clone(),
+                revision: 3,
+                state: json!({"view": "after-resume"}),
+            },
+        )
+        .unwrap();
+    assert_eq!(next_rev, 3);
+    let snap = surfaces.state(&surface).unwrap();
+    assert_eq!(snap["revision"], json!(3));
+    assert_eq!(snap["state"], json!({"view": "after-resume"}));
 }

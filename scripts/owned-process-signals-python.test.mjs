@@ -7,7 +7,9 @@ import { fileURLToPath } from 'node:url'
 test('MP-11 Python invalid, foreign, reused and live owned-group regressions', () => {
   const root = fileURLToPath(new URL('../apps/kernel/slice-linux-docker/', import.meta.url))
   const output = execFileSync('python3', ['-B', '-c', `
-import sys,unittest,subprocess,signal
+import os,sys,time,unittest,subprocess,signal
+from pathlib import Path
+from unittest import mock
 sys.path.insert(0,sys.argv[1])
 from owned_process_signals import OwnedProcesses
 class GuardTests(unittest.TestCase):
@@ -70,6 +72,26 @@ class GuardTests(unittest.TestCase):
             if child.poll() is None:g.group(launch,signal.SIGKILL);child.wait(timeout=3)
             g.close()
         self.assertFalse(g.group(launch,signal.SIGKILL))
+    @unittest.skipUnless(sys.platform=='linux','reads /proc')
+    def test_row_1978_a_fresh_launch_reads_one_process_and_later_all(self):
+        lists=[];iterdir=Path.iterdir
+        def listed(path):lists.append(str(path));return iterdir(path)
+        with mock.patch.object(Path,'iterdir',listed):
+            child=subprocess.Popen(['/bin/sh','-c','setsid sleep 10 & wait'],start_new_session=True)
+            g=OwnedProcesses();launch=g.record(child.pid,fresh_launch=True)
+            try:
+                self.assertEqual(lists,[])
+                # The next reading finds what it started, also in a session of its own.
+                deadline=time.monotonic()+5
+                while True:
+                    left=[row['pid'] for row in g.refresh() if row['pid'] in g.owned and row['sid']!=child.pid]
+                    if left or time.monotonic()>deadline:break
+                self.assertEqual(len(left),1)
+                self.assertNotIn(os.getpid(),g.owned)
+                self.assertTrue(g.group(launch,signal.SIGKILL,pgid=left[0]))
+                self.assertIn('/proc',lists)
+            finally:
+                g.group(launch,signal.SIGKILL);child.wait(timeout=3)
 unittest.main(argv=['guard-tests'],verbosity=2)
 `, root], { encoding: 'utf8', timeout: 10_000, stdio: ['ignore', 'pipe', 'pipe'] })
   assert.equal(output, '')

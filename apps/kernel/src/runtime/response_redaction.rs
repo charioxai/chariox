@@ -1,58 +1,94 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 use crate::error::DaemonError;
 use crate::local::LocalDaemonResponse;
-use crate::runtime::projection::ProviderRunProjectionStore;
+use crate::runtime::projection::{DaemonConfigProjectionStore, ProviderRunProjectionStore};
 use crate::runtime::provider_process_control::provider_processes_visible_to_user_from_projection;
 use crate::runtime::session_projection_refresh::redact_agent_activity_for_session;
 use crate::session::RuntimeSession;
 
+/// Who reads an answer, beside the user it is for.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct AnswerReader<'a> {
+    /// An agent asked. It has its owner's sight, but the key in the address of an HTTP trigger
+    /// does not go into a model's context (row 2000); `chariox.vault.generate` stores the address
+    /// for it instead.
+    pub(crate) for_agent: bool,
+    /// Set for a caller that is the `local` member of a room older than the machine's enrollment
+    /// when it is the enrolled owner. An answer to a request that names no single room, a fork or
+    /// an archived project, finds the caller's identity in each of its rooms with it.
+    pub(crate) room_members: Option<&'a DaemonConfigProjectionStore>,
+}
+
 /// `caller_user_id` is the identity the room stores for the caller (what the caller may see);
 /// `authenticated_user_id` is who the caller authenticated as. They differ only for the enrolled
 /// owner in a room that predates enrollment, and each owns the resources stored under it.
-pub(crate) fn redact_response_for_user(
+///
+pub(crate) fn redact_response_for_caller(
     response: LocalDaemonResponse,
     caller_user_id: &str,
     authenticated_user_id: &str,
+    reader: AnswerReader<'_>,
     provider_run_projection: &ProviderRunProjectionStore,
     workflow_run_context: Option<&RuntimeSession>,
     workflow_history: Option<&crate::durable_state::DurableKernelStateStore>,
 ) -> Result<LocalDaemonResponse, DaemonError> {
-    let redact_session = |session: RuntimeSession| -> Result<RuntimeSession, DaemonError> {
+    // The session tells whose agent the trigger prompts; an agent that is gone has no owner here.
+    let redact_trigger = |mut trigger: crate::session::AgentTrigger, session: &RuntimeSession| {
+        if reader.for_agent
+            || !session.agents().iter().any(|agent| {
+                agent.id() == trigger.agent_id() && agent.owner_user_id() == caller_user_id
+            })
+        {
+            trigger.forget_address_key();
+        }
+        trigger
+    };
+    let redact_session_for = |session: RuntimeSession,
+                              user_id: &str|
+     -> Result<RuntimeSession, DaemonError> {
         let mut session = match workflow_history {
-            Some(history) => {
-                session.redacted_for_user_with_workflow_history(caller_user_id, history)?
-            }
-            None => session.redacted_for_user(caller_user_id),
+            Some(history) => session.redacted_for_user_with_workflow_history(user_id, history)?,
+            None => session.redacted_for_user(user_id),
         };
         // Full trace visibility does not authorize reading another user's provider run.
         // Attach must not direct the client to a run the provider API will refuse.
         if session.active_provider_run_id().is_some_and(|id| {
             provider_run_projection.get(id).map_or_else(
-                || session.owner_user_id() != caller_user_id,
-                |run| !run.owned_by(caller_user_id),
+                || session.owner_user_id() != user_id,
+                |run| !run.owned_by(user_id),
             )
         }) {
             session.set_active_provider_run(None);
         }
+        if reader.for_agent {
+            session.forget_address_keys();
+        }
         Ok(session)
     };
+    let redact_session = |session: RuntimeSession| redact_session_for(session, caller_user_id);
     Ok(match response {
         LocalDaemonResponse::AgentTriggerCreated { trigger, session } => {
             LocalDaemonResponse::AgentTriggerCreated {
-                trigger,
+                trigger: redact_trigger(trigger, &session),
                 session: redact_session(session)?,
             }
         }
         LocalDaemonResponse::AgentTriggerUpdated { trigger, session } => {
             LocalDaemonResponse::AgentTriggerUpdated {
-                trigger,
+                trigger: redact_trigger(trigger, &session),
                 session: redact_session(session)?,
             }
         }
         LocalDaemonResponse::AgentTriggerDeleted { trigger, session } => {
             LocalDaemonResponse::AgentTriggerDeleted {
-                trigger,
+                trigger: redact_trigger(trigger, &session),
                 session: redact_session(session)?,
             }
+        }
+        LocalDaemonResponse::AgentTriggerTranscript { mut page } if reader.for_agent => {
+            page.ingress_id.clear();
+            LocalDaemonResponse::AgentTriggerTranscript { page }
         }
         LocalDaemonResponse::TriggerDeliveryResent { session } => {
             LocalDaemonResponse::TriggerDeliveryResent {
@@ -640,8 +676,73 @@ pub(crate) fn redact_response_for_user(
                 session: redact_session(session)?,
             }
         }
-        other => other,
+        mut other => {
+            for session in sessions_without_an_arm(&mut other) {
+                let user_id = reader.room_members.map_or_else(
+                    || caller_user_id.to_owned(),
+                    |members| {
+                        members
+                            .room_member_user_id_in(session.owner_user_id(), authenticated_user_id)
+                    },
+                );
+                *session = redact_session_for(session.clone(), &user_id)?;
+            }
+            other
+        }
     })
+}
+
+/// The Rooms in the answers that need nothing but `redact_session`. Every answer that carries a
+/// Room stands here or has its own arm above; the test
+/// `every_answer_that_carries_a_room_is_redacted` reads the list of answers.
+fn sessions_without_an_arm(response: &mut LocalDaemonResponse) -> Vec<&mut RuntimeSession> {
+    match response {
+        LocalDaemonResponse::ProjectArchived { sessions, .. }
+        | LocalDaemonResponse::ProjectDeleted { sessions, .. }
+        | LocalDaemonResponse::ProjectRestored { sessions, .. }
+        | LocalDaemonResponse::KernelDeleted {
+            deleted_sessions: sessions,
+            ..
+        } => sessions.iter_mut().collect(),
+        LocalDaemonResponse::SessionRestored { session }
+        | LocalDaemonResponse::ExternalProviderSessionImported { session, .. }
+        | LocalDaemonResponse::ExternalProviderAgentImported { session, .. }
+        | LocalDaemonResponse::AgentForked { session, .. }
+        | LocalDaemonResponse::AgentHidden { session, .. }
+        | LocalDaemonResponse::AgentWorkflowCreated { session, .. }
+        | LocalDaemonResponse::WorkflowRegistryEntryLoaded { session, .. }
+        | LocalDaemonResponse::WorkflowRegistryEntryRun { session, .. }
+        | LocalDaemonResponse::WorkflowCodeSourceBound { session, .. }
+        | LocalDaemonResponse::WorkflowCodeSourceRebuilt { session, .. }
+        | LocalDaemonResponse::WorkflowCodeSourceUpdated { session, .. }
+        | LocalDaemonResponse::WorkflowWatchdogCreated { session, .. }
+        | LocalDaemonResponse::WorkflowWatchdogUpdated { session, .. }
+        | LocalDaemonResponse::WorkflowWatchdogRemoved { session, .. }
+        | LocalDaemonResponse::WorkflowScheduleCreated { session, .. }
+        | LocalDaemonResponse::WorkflowScheduleUpdated { session, .. }
+        | LocalDaemonResponse::WorkflowScheduleRemoved { session, .. } => vec![session],
+        _ => Vec::new(),
+    }
+}
+
+#[cfg(test)]
+fn redact_response_for_user(
+    response: LocalDaemonResponse,
+    caller_user_id: &str,
+    authenticated_user_id: &str,
+    provider_run_projection: &ProviderRunProjectionStore,
+    workflow_run_context: Option<&RuntimeSession>,
+    workflow_history: Option<&crate::durable_state::DurableKernelStateStore>,
+) -> Result<LocalDaemonResponse, DaemonError> {
+    redact_response_for_caller(
+        response,
+        caller_user_id,
+        authenticated_user_id,
+        AnswerReader::default(),
+        provider_run_projection,
+        workflow_run_context,
+        workflow_history,
+    )
 }
 
 #[cfg(test)]
@@ -997,6 +1098,199 @@ mod tests {
             };
             assert_no_private_trigger_state(&session);
         }
+    }
+
+    fn http_trigger(id: &str) -> crate::session::AgentTrigger {
+        crate::session::AgentTrigger::http(
+            id.into(),
+            "agent",
+            crate::session::DEFAULT_LOCAL_USER_ID,
+            std::num::NonZeroU16::new(32125).unwrap(),
+            crate::session::AgentHttpOptions::from_request(Default::default()).unwrap(),
+            crate::session::AgentTriggerBusyPolicy::Queue,
+            "prompt".into(),
+            1,
+        )
+    }
+
+    /// Row 2000: whoever has the address may prompt the agent through it.
+    #[test]
+    fn row2000_only_the_agents_owner_gets_the_key_of_an_address_and_no_agent_does() {
+        use crate::session::CollaborationLevel::{Full, Transparent};
+        let mut session = session_with_a_private_trigger_firing();
+        session.add_member("watches", None, Transparent);
+        session.add_member("works", None, Full);
+        let trigger = http_trigger("hook");
+        let key = trigger.address_key().unwrap().to_owned();
+        assert!(!key.is_empty());
+        session.add_agent_trigger(trigger.clone());
+        let answers = [
+            LocalDaemonResponse::AgentTriggerCreated {
+                trigger: trigger.clone(),
+                session: session.clone(),
+            },
+            LocalDaemonResponse::AgentTriggerUpdated {
+                trigger: trigger.clone(),
+                session: session.clone(),
+            },
+            LocalDaemonResponse::AgentTriggerDeleted {
+                trigger,
+                session: session.clone(),
+            },
+            LocalDaemonResponse::TriggerDeliveryResent {
+                session: session.clone(),
+            },
+            LocalDaemonResponse::AgentHidden {
+                agent: session.agents()[0].clone(),
+                session: session.clone(),
+            },
+            LocalDaemonResponse::AgentForked {
+                source_agent_id: "agent".into(),
+                agent: session.agents()[0].clone(),
+                provider_run:
+                    crate::provider::RuntimeProviderRun::from_control_capability_inference(
+                        "run",
+                        session.id().into(),
+                        Some("agent".into()),
+                        "codex".into(),
+                    )
+                    .into(),
+                session: session.clone(),
+            },
+            LocalDaemonResponse::WorkflowScheduleRemoved {
+                schedule: crate::session::WorkflowScheduleDefinition::new(
+                    "schedule",
+                    "workflow",
+                    "endpoint",
+                    60,
+                    "tick",
+                    crate::session::WorkflowScheduleOverlapPolicy::Skip,
+                    None,
+                ),
+                session: session.clone(),
+            },
+            LocalDaemonResponse::KernelDeleted {
+                kernel_id: "kernel".into(),
+                deleted_sessions: vec![session.clone()],
+            },
+        ];
+        let owner = crate::session::DEFAULT_LOCAL_USER_ID;
+        for (user, for_agent, gets_it) in [
+            (owner, false, true),
+            (owner, true, false),
+            ("watches", false, false),
+            ("works", false, false),
+        ] {
+            for answer in answers.clone() {
+                let seen = redact_response_for_caller(
+                    answer,
+                    user,
+                    user,
+                    AnswerReader {
+                        for_agent,
+                        room_members: None,
+                    },
+                    &ProviderRunProjectionStore::default(),
+                    None,
+                    None,
+                )
+                .expect("the answer should redact");
+                let seen = serde_json::to_string(&seen).unwrap();
+                assert!(seen.contains("\"hook\""), "{user} sees the trigger");
+                assert_eq!(seen.contains(&key), gets_it, "{user}, agent {for_agent}");
+            }
+        }
+    }
+
+    /// An answer with several rooms, or to a request that names none, has no one room to take the
+    /// caller's identity from. The enrolled owner owns what is stored as `local` in an older room.
+    #[test]
+    fn the_enrolled_owner_sees_their_own_agents_in_an_answer_with_an_older_room() {
+        let mut config = crate::config::DaemonConfig::for_tests();
+        config.cloud_relay = Some(crate::config::PersistedCloudRelayProfile {
+            user_id: "kernel-owner".into(),
+            realm_id: "test-realm".into(),
+            ..Default::default()
+        });
+        let members = DaemonConfigProjectionStore::new(config);
+        let mut older = session_with_a_private_trigger_firing();
+        let trigger = http_trigger("hook");
+        let key = trigger.address_key().unwrap().to_owned();
+        older.add_agent_trigger(trigger);
+        let seen = |user: &str, reader: AnswerReader<'_>| {
+            let LocalDaemonResponse::KernelDeleted {
+                deleted_sessions, ..
+            } = redact_response_for_caller(
+                LocalDaemonResponse::KernelDeleted {
+                    kernel_id: "kernel".into(),
+                    deleted_sessions: vec![older.clone()],
+                },
+                user,
+                user,
+                reader,
+                &ProviderRunProjectionStore::default(),
+                None,
+                None,
+            )
+            .unwrap()
+            else {
+                panic!("the same answer")
+            };
+            let room = &deleted_sessions[0];
+            (
+                room.agents()
+                    .iter()
+                    .any(|agent| agent.visible_in_freeform()),
+                serde_json::to_string(room).unwrap().contains(&key),
+            )
+        };
+        let room_members = Some(&members);
+        let reader = |for_agent, room_members| AnswerReader {
+            for_agent,
+            room_members,
+        };
+        assert_eq!(
+            seen("kernel-owner", reader(false, room_members)),
+            (true, true)
+        );
+        assert_eq!(
+            seen("kernel-owner", reader(true, room_members)),
+            (true, false)
+        );
+        assert_eq!(
+            seen("someone-else", reader(false, room_members)),
+            (false, false)
+        );
+        assert_eq!(seen("kernel-owner", reader(false, None)), (false, false));
+    }
+
+    /// Row 2000 (found in review): an answer nobody listed went out with the whole Room in it.
+    #[test]
+    fn every_answer_that_carries_a_room_is_redacted() {
+        let answers = include_str!("../local/api/types/response.rs");
+        let answers = answers
+            .split_once("pub enum LocalDaemonResponse {")
+            .unwrap()
+            .1;
+        let redaction = include_str!("response_redaction.rs");
+        let redaction = redaction.split_once("#[cfg(test)]").unwrap().0;
+        let (mut answer, mut with_a_room) = ("", 0);
+        for line in answers.lines().take_while(|line| *line != "}") {
+            // An answer's name stands four spaces deep, its fields deeper or behind it.
+            let named = line.strip_prefix("    ").unwrap_or_default();
+            if named.starts_with(|c: char| c.is_ascii_uppercase()) {
+                let end = named.find(|c: char| !c.is_ascii_alphanumeric());
+                answer = &named[..end.unwrap_or(named.len())];
+            }
+            if line.contains("RuntimeSession") {
+                with_a_room += 1;
+                assert!(
+                    redaction.contains(&format!("LocalDaemonResponse::{answer} {{")),
+                    "{answer} carries a Room: give it to `sessions_without_an_arm`"
+                );
+            }
+        }
+        assert!(with_a_room > 70, "the list of answers was read");
     }
 
     #[test]

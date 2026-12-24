@@ -307,14 +307,44 @@ impl KernelRuntimeState {
                 }
                 None
             } else {
-                Some(self.create_runtime_interaction(crate::runtime::state::InteractionSurface::named("provider_auth_recovery"), run.session_id(), RuntimeInteraction::new(
-                    &id, agent_id, RuntimeInteractionKind::Choice, RuntimeInteractionLevel::Warning,
-                    Some(format!("Sign in again on {machine}")),
-                    format!("{provider} on {machine}: {reason}. Other machines are not affected. The new sign-in stays on {machine}."),
-                    vec![choice("login", "Sign in", RuntimeInteractionChoiceStyle::Primary),
-                        choice("cancel", "Cancel", RuntimeInteractionChoiceStyle::Secondary)],
-                    None, Some(600), None,
-                )).await?)
+                let body = if run.adapter_key() == "claude" {
+                    verification_card_copy(
+                        "claude_setup_token_recovery_body",
+                        &[
+                            ("provider", &provider),
+                            ("machine", &machine),
+                            ("reason", reason),
+                        ],
+                    )
+                } else {
+                    format!("{provider} on {machine}: {reason}. Other machines are not affected. The new sign-in stays on {machine}.")
+                };
+                Some(
+                    self.create_runtime_interaction(
+                        crate::runtime::state::InteractionSurface::named("provider_auth_recovery"),
+                        run.session_id(),
+                        RuntimeInteraction::new(
+                            &id,
+                            agent_id,
+                            RuntimeInteractionKind::Choice,
+                            RuntimeInteractionLevel::Warning,
+                            Some(format!("Sign in again on {machine}")),
+                            body,
+                            vec![
+                                choice("login", "Sign in", RuntimeInteractionChoiceStyle::Primary),
+                                choice(
+                                    "cancel",
+                                    "Cancel",
+                                    RuntimeInteractionChoiceStyle::Secondary,
+                                ),
+                            ],
+                            None,
+                            Some(600),
+                            None,
+                        ),
+                    )
+                    .await?,
+                )
             };
             self.owned.clear_prompt_activity(run.id());
             let state = self.clone();
@@ -947,6 +977,7 @@ mod tests {
             "verification_body",
             "verification_retry_label",
             "verification_dismiss_label",
+            "claude_setup_token_recovery_body",
         ] {
             assert!(
                 crate::session::runtime_card_copy("provider_auth_recovery", key).is_some(),

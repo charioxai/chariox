@@ -22,7 +22,7 @@ import { createKernelPhoneClient } from "@chariox/terminal-domain/phone"
 import { loadDeviceLockKernel, saveDeviceLockKernel } from "@chariox/terminal-os-model"
 import { reportUiError } from "../ui-error.js"
 import { useDataStore } from "./data-context.js"
-import { useAction } from "./use-action.js"
+import { useAction, useKeyedAction } from "./use-action.js"
 import { useHolders, useOptionalResource, useResource } from "./use-resource.js"
 import { lockFeedParams } from "./use-lock-enforcement.js"
 
@@ -40,6 +40,9 @@ export interface DeviceLockController {
   readonly refresh: () => Promise<void>
   readonly lock: () => Promise<DeviceLockMutationResult>
   readonly unlock: (pin: string) => Promise<DeviceLockMutationResult>
+  /** Starts or stops listening on the locked screen. It never makes the PIN field wait. */
+  readonly talk: (on: boolean) => Promise<DeviceLockMutationResult>
+  readonly setTalkWhileLocked: (on: boolean) => Promise<DeviceLockMutationResult>
   readonly setPin: (params: { readonly currentPin?: string; readonly newPin: string }) => Promise<DeviceLockMutationResult>
   readonly clearPin: (currentPin: string) => Promise<DeviceLockMutationResult>
   readonly setAutoLock: (seconds: number | null) => Promise<DeviceLockMutationResult>
@@ -108,6 +111,7 @@ export function useDeviceLock(
   const view = useResource(deviceLockResource, kernelId, undefined)
   const [error, setError] = useState<string | null>(null)
   const latestResult = useRef<DeviceLockMutationResult>({ ok: false })
+  const latestTalk = useRef<DeviceLockMutationResult>({ ok: false })
 
   useEffect(() => {
     if (!active || !kernelId) return
@@ -128,6 +132,7 @@ export function useDeviceLock(
 
   const runMutation = useCallback(async (
     op: (api: NonNullable<typeof client>) => Promise<DeviceLockState>,
+    keep = true,
   ): Promise<DeviceLockMutationResult> => {
     if (!client || !kernelId) {
       const refusal: DeviceLockRefusal = { code: "kernel_unavailable", message: "Connect to this device before changing lock settings." }
@@ -136,7 +141,7 @@ export function useDeviceLock(
     try {
       const next = await op(client)
       setError(null)
-      store.put(deviceLockResource, kernelId, undefined, next)
+      if (keep) store.put(deviceLockResource, kernelId, undefined, next)
       return { ok: true, state: next }
     } catch (err) {
       const refusal = deviceLockRefusal(err)
@@ -154,6 +159,13 @@ export function useDeviceLock(
   const unlockAction = useAction("device.lock.unlock", async (pin: string) => {
     latestResult.current = await runMutation(api => api.unlock(pin))
   })
+  const talkAction = useAction("device.lock.talk", async (on: boolean) => {
+    // The feed brings "Listening" within milliseconds. This answer was taken before that: kept, it would hide that the phone records.
+    latestTalk.current = await runMutation(api => api.talk(on), false)
+  })
+  const talkWhileLockedAction = useAction("device.lock.talk_while_locked", async (on: boolean) => {
+    latestResult.current = await runMutation(api => api.setTalkWhileLocked(on))
+  })
   const setPinAction = useAction("device.lock.set_pin", async (params: { readonly currentPin?: string; readonly newPin: string }) => {
     latestResult.current = await runMutation(api => api.setPin(params))
   })
@@ -166,7 +178,7 @@ export function useDeviceLock(
 
   const state = view.state === "data" ? view.data : null
   const loading = Boolean(active && kernelId && state === null && error === null)
-  const busy = refreshAction.busy || lockAction.busy || unlockAction.busy || setPinAction.busy || clearPinAction.busy || autoLockAction.busy
+  const busy = refreshAction.busy || lockAction.busy || unlockAction.busy || setPinAction.busy || clearPinAction.busy || autoLockAction.busy || talkWhileLockedAction.busy
 
   return {
     state,
@@ -182,6 +194,16 @@ export function useDeviceLock(
     unlock: async pin => {
       latestResult.current = { ok: false }
       await unlockAction.run(pin)
+      return latestResult.current
+    },
+    talk: async on => {
+      latestTalk.current = { ok: false }
+      await talkAction.run(on)
+      return latestTalk.current
+    },
+    setTalkWhileLocked: async on => {
+      latestResult.current = { ok: false }
+      await talkWhileLockedAction.run(on)
       return latestResult.current
     },
     setPin: async params => {
@@ -205,6 +227,7 @@ export function useDeviceLock(
 export interface LockEmergencyCallController {
   readonly activeCall: CallSnapshot | null
   readonly placing: boolean
+  readonly hangingUp?: boolean
   readonly busy: boolean
   readonly error: string | null
   readonly muted: boolean
@@ -268,6 +291,10 @@ export function useLockEmergencyCall(
   }, [placedCall, liveOpenCall, seenOnFeed, feedData])
 
   const activeCall = liveOpenCall ?? placedCall
+  const activeCallId = activeCall?.call_id ?? null
+  const activeCallIdRef = useRef<string | null>(activeCallId)
+  activeCallIdRef.current = activeCallId
+  const [audioPendingCallIds, setAudioPendingCallIds] = useState<readonly string[]>([])
   const effectiveMuted = liveOpenCall ? liveOpenCall.muted : muted
   const effectiveSpeaker = liveOpenCall ? liveOpenCall.speaker : speaker
 
@@ -310,21 +337,33 @@ export function useLockEmergencyCall(
     }
   })
 
-  const audioAction = useAction("device.lock.emergency.audio", async (params: { readonly callId: string; readonly muted: boolean; readonly speaker: boolean }) => {
-    setError(null)
-    try {
-      const updated = await client.setAudioRoute(params.callId, params.muted, params.speaker)
-      setMuted(updated.detail.call.muted)
-      setSpeaker(updated.detail.call.speaker)
-    } catch (err) {
-      setError(deviceLockRefusal(err).message || "Could not update call audio.")
-    }
-  })
+  const audioAction = useKeyedAction(
+    "device.lock.emergency.audio",
+    (params: { readonly callId: string; readonly muted: boolean; readonly speaker: boolean }) => params.callId,
+    async (params: { readonly callId: string; readonly muted: boolean; readonly speaker: boolean }) => {
+      setAudioPendingCallIds(current => current.includes(params.callId) ? current : [...current, params.callId])
+      setError(null)
+      try {
+        const updated = await client.setAudioRoute(params.callId, params.muted, params.speaker)
+        if (activeCallIdRef.current !== params.callId) return
+        setMuted(updated.detail.call.muted)
+        setSpeaker(updated.detail.call.speaker)
+      } catch (err) {
+        if (activeCallIdRef.current !== params.callId) return
+        setError(deviceLockRefusal(err).message || "Could not update call audio.")
+      } finally {
+        setAudioPendingCallIds(current => current.filter(id => id !== params.callId))
+      }
+    },
+  )
+
+  const audioBusy = activeCallId !== null && audioPendingCallIds.includes(activeCallId)
 
   return {
     activeCall,
     placing: placeAction.busy,
-    busy: placeAction.busy || hangupAction.busy || audioAction.busy,
+    hangingUp: hangupAction.busy,
+    busy: placeAction.busy || hangupAction.busy || audioBusy,
     error,
     muted: effectiveMuted,
     speaker: effectiveSpeaker,

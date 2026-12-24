@@ -129,6 +129,9 @@ pub struct RuntimeProviderRun {
     settings_stale: bool,
     #[serde(skip)]
     metadata_only_discovery: bool,
+    /// Runtime-only: who stopped this run while it was still starting (row 1527).
+    #[serde(skip)]
+    start_stopped_by: Option<crate::durable_state::agent_lifecycle::CancelInitiator>,
     #[serde(skip)]
     utility_system_prompt_file: Option<PathBuf>,
     #[serde(skip)]
@@ -162,11 +165,17 @@ pub struct RuntimeProviderRun {
     // holder of the run.
     #[serde(skip)]
     process_started_at_ms: ProcessStart,
+    // Clones share it: the launch records the process, the handshake reads it.
+    #[serde(skip)]
+    launched_process: LaunchedProcess,
     last_activity_at_ms: u64,
     /// When the provider last wrote output; the run's start until it does.
     /// Kept in memory only: a restarted kernel counts a turn's quiet from its start.
     #[serde(skip)]
     last_output_at_ms: u64,
+    /// When the provider became ready for prompts; 0 until then. Kept in memory only.
+    #[serde(skip)]
+    ready_at_ms: u64,
 }
 
 impl std::fmt::Debug for RuntimeProviderRun {
@@ -269,10 +278,13 @@ impl RuntimeProviderRun {
                 .map(str::to_string),
             terminal_diagnostic: None,
             unwritten_prompt_to_redispatch: None,
+            start_stopped_by: None,
             started_at_ms: now,
             process_started_at_ms: ProcessStart::default(),
+            launched_process: LaunchedProcess::default(),
             last_activity_at_ms: now,
             last_output_at_ms: now,
+            ready_at_ms: 0,
         }
     }
 
@@ -348,10 +360,13 @@ impl RuntimeProviderRun {
             provider_session_id: None,
             terminal_diagnostic: None,
             unwritten_prompt_to_redispatch: None,
+            start_stopped_by: None,
             started_at_ms: now,
             process_started_at_ms: ProcessStart::default(),
+            launched_process: LaunchedProcess::default(),
             last_activity_at_ms: now,
             last_output_at_ms: now,
+            ready_at_ms: 0,
         }
     }
 
@@ -376,6 +391,12 @@ impl RuntimeProviderRun {
         }
         self.owner_user_id = owner.into();
         Ok(())
+    }
+
+    /// Row 1900: for a handed-over run, which has no resolved provider account yet.
+    #[cfg(unix)]
+    pub(crate) fn follow_joined_account(&mut self, owner: &str) {
+        self.owner_user_id = owner.into();
     }
 
     pub fn owner_user_id(&self) -> &str {
@@ -702,6 +723,12 @@ impl RuntimeProviderRun {
     }
 
     #[cfg(test)]
+    pub(crate) fn with_ready_at_ms_for_test(mut self, at_ms: u64) -> Self {
+        self.ready_at_ms = at_ms;
+        self
+    }
+
+    #[cfg(test)]
     pub(crate) fn with_last_output_at_ms_for_test(mut self, at_ms: u64) -> Self {
         self.last_output_at_ms = at_ms;
         self
@@ -977,6 +1004,20 @@ impl RuntimeProviderRun {
         self.unwritten_prompt_to_redispatch.as_deref()
     }
 
+    /// Who stopped the run before its start was through; `None` when it ended in any other way.
+    pub(crate) fn start_stopped_by(
+        &self,
+    ) -> Option<crate::durable_state::agent_lifecycle::CancelInitiator> {
+        self.start_stopped_by
+    }
+
+    pub(super) fn note_start_stopped(
+        &mut self,
+        by: Option<crate::durable_state::agent_lifecycle::CancelInitiator>,
+    ) {
+        self.start_stopped_by = by;
+    }
+
     pub(super) fn preserve_unwritten_prompt(&mut self, prompt_id: &str) {
         self.unwritten_prompt_to_redispatch = Some(prompt_id.to_owned());
     }
@@ -1133,6 +1174,10 @@ impl RuntimeProviderRun {
         self.process_started_at_ms.clone()
     }
 
+    pub(crate) fn launched_process(&self) -> &LaunchedProcess {
+        &self.launched_process
+    }
+
     pub fn last_activity_at_ms(&self) -> u64 {
         self.last_activity_at_ms
     }
@@ -1169,6 +1214,11 @@ impl RuntimeProviderRun {
 
     pub fn mark_running(&mut self) {
         self.state = ProviderRunState::Running;
+        self.ready_at_ms = unix_epoch_ms();
+    }
+
+    pub(crate) fn ready_at_ms(&self) -> u64 {
+        self.ready_at_ms
     }
 
     pub fn mark_parked(&mut self) {
@@ -1271,6 +1321,42 @@ impl PartialEq for ProcessStart {
 }
 
 impl Eq for ProcessStart {}
+
+/// The process the kernel started for the run; none for a server it did not start.
+#[derive(Clone, Default)]
+pub(crate) struct LaunchedProcess(crate::runtime::kernel_access::process::ProcessIdentitySlot);
+
+impl LaunchedProcess {
+    pub(crate) fn record(
+        &self,
+        identity: Option<crate::runtime::kernel_access::process::ProcessIdentity>,
+    ) {
+        *self.lock() = identity;
+    }
+
+    pub(crate) fn identity(
+        &self,
+    ) -> Option<crate::runtime::kernel_access::process::ProcessIdentity> {
+        self.lock().clone()
+    }
+
+    fn lock(
+        &self,
+    ) -> std::sync::MutexGuard<'_, Option<crate::runtime::kernel_access::process::ProcessIdentity>>
+    {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+impl PartialEq for LaunchedProcess {
+    fn eq(&self, other: &Self) -> bool {
+        self.identity() == other.identity()
+    }
+}
+
+impl Eq for LaunchedProcess {}
 
 pub(crate) fn projected_leased_provider_run_id(
     leased_agent_id: &str,

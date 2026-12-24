@@ -201,13 +201,15 @@ test("descriptor path mismatch and an in-copy deadline remove private reservatio
 test("upload staging is included in the slice image, recovery overlay and native source tree", async () => {
   const name = "browser-controller-upload-staging.mjs";
   const dockerfile = await readFile(new URL("./Dockerfile", import.meta.url), "utf8");
+  const copied = file => dockerfile.replace(/\\\n/g, " ").split("\n").some(step => /^COPY .* \/opt\/chariox-slice\/$/.test(step)
+    && step.split(/\s+/).includes(`apps/kernel/slice-linux-docker/docker/${file}`));
   const provisioner = await readFile(new URL("../provision-linux-docker-slice.sh", import.meta.url), "utf8");
   const roots = await readFile(new URL("../runtime-source-roots.txt", import.meta.url), "utf8");
-  assert.ok(dockerfile.includes(`docker/${name} /opt/chariox-slice/${name}`));
+  assert.ok(copied(name));
   assert.ok(provisioner.includes(`docker/${name}" "$SLICE_NAME:/opt/chariox-slice/${name}"`));
   assert.ok(roots.split("\n").includes("apps/kernel"));
   for (const helper of ["browser-lifecycle.py", "browser-upload-store.py"]) {
-    assert.ok(dockerfile.includes(`docker/${helper} /opt/chariox-slice/${helper}`));
+    assert.ok(copied(helper));
     assert.ok(provisioner.includes(`docker/${helper}" "$SLICE_NAME:/opt/chariox-slice/${helper}"`));
   }
 });

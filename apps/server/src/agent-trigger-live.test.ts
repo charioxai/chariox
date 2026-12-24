@@ -1,50 +1,30 @@
 import test from "node:test"
 import assert from "node:assert/strict"
-import type { TerminalTurnState } from "@chariox/transcript-view"
-import type { Conversation } from "./agent-trigger-client.js"
-import { applyOutputRecords, reconcileSnapshot, type LiveState } from "./agent-trigger-live.js"
-const empty = (): LiveState => ({ entries: new Map(), turns: new Map(), decoders: new Map() })
-const bytes = (text: string) => [...new TextEncoder().encode(text)]
-const openTurn: TerminalTurnState = { id: "turn-1", agentId: "agent", startedAtMs: 1, lastEntryAtMs: 1, kernelObservedActive: true, historyObserved: true, kernelPromptId: "active-1", expanded: false }
-function snapshot(turnState: Partial<TerminalTurnState>, steered = true): Conversation {
-  return { alias: "agent", online: true, busy: false, enabled: true, nextCursor: null, unconfirmed: [],
-    turns: [{ ...openTurn, ...turnState }],
-    entries: !steered ? [] : [{ key: "2", role: "user", agentId: "agent", turnId: "turn-1", createdAtMs: 2, text: "steer me", promptId: "active-1" }] }
-}
-test("MP-08/MP-09: a steering echo joins the running turn and the next snapshot replaces it", () => {
+import type { VisitorPage, VisitorTurn } from "@chariox/agent-trigger-gateway/types"
+import { visitorConversation } from "./agent-trigger-client.js"
+import { orderedEntries, reconcileSnapshot, type LiveState } from "./agent-trigger-live.js"
+
+const turn = (position: number, changes: Partial<VisitorTurn> = {}): VisitorTurn => ({ position, prompt_id: `p${position}`, input: { prompt: `Question ${position}` }, sent_at_ms: position * 100, state: "done", finished_at_ms: position * 100 + 50,
+  answers: [{ text: `Answer ${position}`, at_ms: position * 100 + 40 }], answered_elsewhere: false, not_confirmed: false, images: [], new_conversation: false, ...changes })
+const page = (turns: VisitorTurn[], next_before: number | null = null) => visitorConversation({ ingress_id: "desk", agent_id: "agent", agent_alias: "Desk", enabled: true, online: true, takes_visitors: true, turns, next_before } satisfies VisitorPage)
+const empty = (): LiveState => ({ entries: new Map(), turns: new Map() })
+const texts = (state: LiveState) => orderedEntries(state).map(entry => entry.text)
+
+test("row 1855: a running answer grows in place, and a late answer stays below the request it answers", () => {
   const state = empty()
-  reconcileSnapshot(state, snapshot({}, false))
-  applyOutputRecords(state, [{ kind: "prompt_echo", agent_id: "agent", prompt_id: "steer-1", merge_key: "steering-prompt:steer-1", timestamp_ms: 2, bytes: bytes("steer me\n") }])
-  assert.deepEqual([...state.turns.keys()], ["turn-1"], "no synthetic turn for the steering prompt")
-  assert.deepEqual([...state.entries.values()].map(entry => [entry.turnId, entry.text]), [["turn-1", "steer me\n"]])
-  reconcileSnapshot(state, snapshot({ kernelSettled: true, kernelObservedActive: false, completedAtMs: 5, kernelSettlementStatus: "completed" }))
-  assert.deepEqual([...state.turns.values()].map(turn => [turn.id, turn.kernelSettled]), [["turn-1", true]])
-  assert.deepEqual([...state.entries.values()].map(entry => entry.text), ["steer me"], "the steering message appears once")
-  assert.equal(state.decoders.size, 0)
+  reconcileSnapshot(state, page([turn(9, { state: "working", finished_at_ms: null, answers: [{ text: "One mo", at_ms: 910 }] })]))
+  state.turns.get("p9")!.expanded = true
+  reconcileSnapshot(state, page([turn(9, { answers: [{ text: "One moment.", at_ms: 910 }] }), turn(10)]))
+  assert.deepEqual(texts(state), ["Question 9", "One moment.", "Question 10", "Answer 10"])
+  assert.equal(state.turns.get("p9")!.expanded, true, "what the visitor opened stays open")
+  reconcileSnapshot(state, page([turn(9, { finished_at_ms: 2_000, answers: [{ text: "One moment.", at_ms: 910 }, { text: "The late answer.", at_ms: 1_990 }] }), turn(10)]))
+  assert.deepEqual(texts(state), ["Question 9", "One moment.", "The late answer.", "Question 10", "Answer 10"])
 })
-test("MP-08/MP-09: provider output for an unknown prompt still opens a live turn that history later replaces", () => {
+
+test("row 1855: earlier requests stay when the newest ones are read again", () => {
   const state = empty()
-  applyOutputRecords(state, [{ kind: "provider_output", agent_id: "agent", prompt_id: "active-1", merge_key: "m1", timestamp_ms: 3, bytes: bytes("hel") },
-    { kind: "provider_output", agent_id: "agent", prompt_id: "active-1", merge_key: "m1", timestamp_ms: 3, bytes: bytes("lo") }])
-  assert.deepEqual([...state.entries.values()].map(entry => entry.text), ["hello"])
-  assert.deepEqual([...state.turns.keys()], ["live:active-1"])
-  reconcileSnapshot(state, snapshot({}))
-  assert.deepEqual([...state.turns.keys()], ["turn-1"])
-  assert.deepEqual([...state.entries.values()].map(entry => entry.text), ["steer me"])
-})
-test("MP-08/MP-09: a status record without a prompt opens no turn, so a steering echo still joins the running one", () => {
-  const state = empty()
-  applyOutputRecords(state, [{ kind: "provider_status", agent_id: "agent", timestamp_ms: 9, bytes: bytes("external:codex") }])
-  assert.equal(state.turns.size, 0)
-  reconcileSnapshot(state, snapshot({}, false))
-  applyOutputRecords(state, [{ kind: "provider_status", agent_id: "agent", timestamp_ms: 9, bytes: bytes("external:codex") },
-    { kind: "prompt_echo", agent_id: "agent", prompt_id: "steer-1", merge_key: "steering-prompt:steer-1", timestamp_ms: 10, bytes: bytes("steer me\n") }])
-  assert.deepEqual([...state.turns.keys()], ["turn-1"])
-  assert.deepEqual([...state.entries.values()].map(entry => entry.turnId), ["turn-1"])
-})
-test("MP-08/MP-09: a steered trigger prompt keeps the origin the kernel labelled it with", () => {
-  const state = empty()
-  reconcileSnapshot(state, snapshot({}, false))
-  applyOutputRecords(state, [{ kind: "prompt_echo", agent_id: "agent", prompt_id: "steer-1", prompt_origin: "http", merge_key: "steering-prompt:steer-1", timestamp_ms: 2, bytes: bytes("steer me\n") }])
-  assert.deepEqual([...state.entries.values()].map(entry => entry.promptOrigin), ["http"])
+  reconcileSnapshot(state, page([turn(30)], 30))
+  reconcileSnapshot(state, page([turn(2)]))
+  reconcileSnapshot(state, page([turn(30, { answers: [{ text: "Changed", at_ms: 3_040 }] })], 30))
+  assert.deepEqual(texts(state), ["Question 2", "Answer 2", "Question 30", "Changed"])
 })

@@ -29,7 +29,7 @@ mod receipts;
 mod scope;
 mod window;
 pub(crate) use limit_grant::{LimitGrant, RequestedRaise};
-pub(crate) use policy::{is_sudo_control, is_sudo_prompt, sudo_request_forbidden};
+pub(crate) use policy::{is_sudo_control, is_sudo_prompt, sudo_arguments, sudo_request_forbidden};
 pub(crate) use window::sudo_window_minutes;
 #[cfg(test)]
 pub(crate) use window::SUDO_WINDOW_LENGTH_FOR_TEST;
@@ -45,7 +45,7 @@ mod card_action_tests;
 mod card_parity_tests;
 #[cfg(test)]
 mod catalog_tests;
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux", not(chariox_device_unsupported)))]
 mod connectivity_guard_tests;
 #[cfg(test)]
 mod environment_secret_tests;
@@ -97,7 +97,7 @@ mod vault_generate_binding_tests;
 mod vault_owner_kind_tests;
 #[cfg(test)]
 mod vault_tests;
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, target_os = "linux", not(chariox_device_unsupported)))]
 mod wifi_tests;
 #[cfg(test)]
 mod window_tests;

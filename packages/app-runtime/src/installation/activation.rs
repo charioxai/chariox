@@ -166,8 +166,24 @@ impl AuthoritySet {
                 atoms.insert("tcp-start-tls".into());
             }
         }
+        for sign_in in &capabilities.sign_in {
+            let name = format!("{} {} {}", sign_in.id, sign_in.provider, sign_in.credential);
+            for scope in &sign_in.scopes {
+                atoms.insert(format!("sign-in-right:{name} {scope}"));
+            }
+            for endpoint in &sign_in.endpoints {
+                let tls = if endpoint.starttls { " starttls" } else { "" };
+                atoms.insert(format!(
+                    "sign-in-server:{name} {}:{}{tls}",
+                    endpoint.host, endpoint.port
+                ));
+            }
+        }
         for capability in &capabilities.voice {
             atoms.insert(format!("voice:{}", word(capability)));
+        }
+        if let Some(contacts) = &capabilities.contacts {
+            atoms.insert(format!("contacts:{}", word(contacts)));
         }
         for action in actions {
             for route in &action.effect_routes {
@@ -190,6 +206,21 @@ impl AuthoritySet {
             }
         }
         Self(atoms)
+    }
+
+    /// An update that adds a label to a group (its actions now spend, reach people) asks the
+    /// person again, also when another group of the App already had that label.
+    pub fn with_agent_actions(
+        mut self,
+        groups: &[chariox_app_package::v2::AgentActionGroup],
+    ) -> Self {
+        self.0.extend(groups.iter().flat_map(|group| {
+            group
+                .labels
+                .iter()
+                .map(|label| format!("agent-actions:{}:{}", group.id, label.word()))
+        }));
+        self
     }
 
     pub fn atoms(&self) -> impl Iterator<Item = &str> {
@@ -259,6 +290,30 @@ pub fn commit_gate(
 }
 
 #[cfg(test)]
+mod contacts_authority_tests {
+    use super::*;
+    use chariox_app_package::{Capabilities, ContactsAccess};
+
+    #[test]
+    fn an_update_that_wants_to_read_contacts_asks_the_owner() {
+        let before = AuthoritySet::of(&Capabilities::default(), &[]);
+        let after = AuthoritySet::of(
+            &Capabilities {
+                contacts: Some(ContactsAccess::Read),
+                ..Capabilities::default()
+            },
+            &[],
+        );
+        assert_eq!(
+            approval_requirement(Some(&before), &after),
+            ApprovalRequirement::Prompt {
+                added: vec!["contacts:read".into()],
+            }
+        );
+    }
+}
+
+#[cfg(test)]
 mod harness_authority_tests {
     use super::*;
     use chariox_app_package::{Capabilities, ExternalFileAccess, HarnessAccess, HarnessScope};
@@ -309,6 +364,35 @@ mod harness_authority_tests {
             approval_requirement(Some(&base_auth), &widened_scope_auth),
             ApprovalRequirement::Prompt {
                 added: vec!["harnesses-scope:approved_folders".into()],
+            }
+        );
+    }
+
+    #[test]
+    fn another_server_or_right_of_a_sign_in_requires_owner_approval() {
+        let of = |scopes: &[&str], hosts: &[&str]| {
+            let endpoints: Vec<_> = hosts
+                .iter()
+                .map(|host| serde_json::json!({"host": host, "port": 993}))
+                .collect();
+            let capabilities: Capabilities = serde_json::from_value(serde_json::json!({
+                "signIn": [{"id": "google", "provider": "google", "credential": "mail-account",
+                    "scopes": scopes, "endpoints": endpoints}]
+            }))
+            .unwrap();
+            AuthoritySet::of(&capabilities, &[])
+        };
+        let approved = of(&["mail"], &["imap.gmail.com"]);
+        assert_eq!(
+            approval_requirement(
+                Some(&approved),
+                &of(&["mail", "calendar"], &["imap.gmail.com", "smtp.gmail.com"])
+            ),
+            ApprovalRequirement::Prompt {
+                added: vec![
+                    "sign-in-right:google google mail-account calendar".into(),
+                    "sign-in-server:google google mail-account smtp.gmail.com:993".into(),
+                ],
             }
         );
     }

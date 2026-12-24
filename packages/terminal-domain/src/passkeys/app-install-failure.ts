@@ -6,6 +6,9 @@ export function appInstallFailureReason(code: string | null): string {
   if (code?.startsWith("app_update_migration_failed_")) code = "app_update_migration_failed"
   switch (code) {
     case "app_install_node_runtime_unavailable":
+      return "This machine has no Node.js that Chariox can use. Install Node.js 22 or newer with this machine's package manager, then try again."
+    case "app_install_node_configured_unusable":
+      return "Chariox is set to use a Node.js that is gone from this machine or not accepted. Install Node.js 22 or newer with this machine's package manager, then reinstall Chariox."
     case "app_wasm_runtime":
       return "The App runtime on this machine isn't installed correctly. Reinstall Chariox."
     case "app_wasm_containment":
@@ -21,6 +24,10 @@ export function appInstallFailureReason(code: string | null): string {
     case "app_install_package_import_not_allowed":
     case "app_install_package_incompatible_resource_policy":
       return "This App needs features this machine doesn't allow. Ask the publisher for a compatible version."
+    case "app_install_agents_right_reserved":
+      return "Only Apps from Chariox can send messages to your agents. Ask the publisher for a version without this."
+    case "app_install_chariox_key_unknown":
+      return "This copy of the App doesn't carry Chariox's current signature. Update Chariox, then install the App again from the Store."
     case "app_install_package_invalid_signature":
     case "app_install_package_invalid_developer_key":
       return "Chariox couldn't verify the App's signature. Ask the publisher for a signed copy."

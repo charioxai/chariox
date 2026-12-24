@@ -1,0 +1,13 @@
+{
+  "schema": "chariox.display-codecs-libyuv.v1",
+  "version": "1883",
+  "revision": "af6ac8265bbd07bcf977526458b60305c4304288",
+  "license": "BSD-3-Clause",
+  "url": "https://archive.ubuntu.com/ubuntu/pool/universe/liby/libyuv/libyuv_0.0~git202401110.af6ac82.orig.tar.gz",
+  "fallback_urls": [
+    "https://mirrors.edge.kernel.org/ubuntu/pool/universe/liby/libyuv/libyuv_0.0~git202401110.af6ac82.orig.tar.gz",
+    "https://launchpad.net/ubuntu/+archive/primary/+sourcefiles/libyuv/0.0~git202401110.af6ac82-1/libyuv_0.0~git202401110.af6ac82.orig.tar.gz"
+  ],
+  "sha256": "113a5048fa68a3cfd0f3449349961f4280404e4d9817f93e83f31a154205f5f4",
+  "notes": "Pinned libyuv revision af6ac82 (version 1883) built as a static archive for Linux native-display so ubuntu-22.04 builds do not link libyuv 0.0~git20220104.b91df1a's AVX instructions inside ScaleRowUp2_Linear_SSSE3."
+}

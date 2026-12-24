@@ -64,6 +64,7 @@ fn room_with_claude_account(
 
 fn spawn_request(session_id: &str, profile_id: &str, model: &str) -> LocalDaemonRequest {
     LocalDaemonRequest::SpawnAgent(SpawnAgentRequest {
+        instructions: None,
         initial_task: None,
         peer_spawn: None,
         max_context_tokens: None,
@@ -246,6 +247,7 @@ fn a_batch_spawn_takes_the_same_name_forms() {
                 unreachable!()
             };
             SpawnAgentsRequestItem {
+                instructions: None,
                 alias: Some(format!("batch-{index}")),
                 provider: spawn.provider,
                 account_profile: spawn.account_profile,

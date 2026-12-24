@@ -183,6 +183,22 @@ impl<'a> ReplayState<'a> {
         // Populate historical Room lookup before the live-only restore drops
         // ended checkpoint records. Replay ordering is part of the migration.
         durable_state.backfill_retired_sessions(self.daemon_id, snapshot.as_ref())?;
+        // Before anything takes up stored work: an older kernel may have ended a Room
+        // and left its waiting run. A failure here must not keep the kernel from
+        // starting; an ended Room's runs are not taken up either way.
+        match durable_state.settle_ended_rooms(self.daemon_id) {
+            Ok(0) => {}
+            Ok(rooms) => crate::logging::info_with_fields(
+                "durable_state.restore",
+                "stopped the workflow runs left over in ended Rooms",
+                serde_json::json!({ "rooms": rooms }),
+            ),
+            Err(error) => crate::logging::warn_with_fields(
+                "durable_state.restore",
+                "the workflow runs left over in ended Rooms could not be stopped",
+                serde_json::json!({ "error": error.to_string() }),
+            ),
+        }
         let replay_after_sequence = match snapshot {
             Some(snapshot) => {
                 if self

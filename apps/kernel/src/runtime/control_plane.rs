@@ -16,6 +16,24 @@ pub(crate) fn cloud_request_body(
     serde_json::json!({"accountId": account_id, "kernelCredential": credential, "request": request})
 }
 
+/// The order's named logins as the account check and the later transfer select them.
+fn login_selection(
+    logins: &[crate::local::MachineLogin],
+) -> crate::local::ProviderAccountTransferSelection {
+    if logins.is_empty() {
+        return crate::local::ProviderAccountTransferSelection::None;
+    }
+    crate::local::ProviderAccountTransferSelection::Selected {
+        accounts: logins
+            .iter()
+            .map(|login| crate::local::ProviderAccountTransferProfile {
+                provider: login.provider.clone(),
+                account_profile: login.account_profile.clone(),
+            })
+            .collect(),
+    }
+}
+
 /// Decoded Cloud `/control-plane` response plus internal agent `request_id` correlation fields
 /// stripped before the response crosses the local daemon protocol (`LocalDaemonResponse`).
 pub(crate) struct CloudControlPlaneReply {
@@ -399,6 +417,7 @@ pub(crate) async fn execute(
             request_id,
             class_id,
             region,
+            logins,
             ..
         } = request
         {
@@ -438,7 +457,7 @@ pub(crate) async fn execute(
                     state.provider_account_profile_registry(),
                     command,
                     &crate::local::PreflightProviderAccountPortabilityRequest {
-                        provider_accounts: crate::local::ProviderAccountTransferSelection::All,
+                        provider_accounts: login_selection(logins),
                         kernel_context:
                             crate::managed_context::package::ManagedContextKernelSelection::Empty,
                         launch_id: Some(attempt_launch_id.clone()),
@@ -789,6 +808,7 @@ mod tests {
             class_id: None,
             region: None,
             timeout_s: None,
+            logins: Vec::new(),
         };
         let error = execute(&config, &state, &command, router.kernel_gateway(), &acquire)
             .await
@@ -815,6 +835,7 @@ mod tests {
             class_id: None,
             region: None,
             timeout_s: Some(300),
+            logins: Vec::new(),
         };
         let fixture: serde_json::Value = serde_json::from_str(include_str!(
             "../../tests/cloud-contract/agent-acquire-request.json"

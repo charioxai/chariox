@@ -12,6 +12,18 @@ pub(super) const GOAL_CONTINUATION_MAX_RETRIES: u32 = 3;
 /// Row 1477: maximum automatic retries when a provider stops responding (`StreamEnded`) on an
 /// ordinary non-goal turn before emitting a `"stopped, send again"` failure notice.
 pub(super) const UNRESPONSIVE_TURN_MAX_RETRIES: u32 = 2;
+/// Row 1601: maximum automatic continuations when a provider process dies mid-turn
+/// (`ProviderCrashed`) on an ordinary non-goal turn before surfacing the failure notice.
+pub(super) const PROVIDER_CRASHED_TURN_MAX_RETRIES: u32 = 1;
+
+/// How an automatic recovery turn should be phrased for the restarted provider.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum UnresponsiveRetryMode {
+    /// Re-submit the original request text (e.g. silent `StreamEnded` retry).
+    ResendRequest,
+    /// Continue after a mid-turn provider crash without re-sending already executed steps.
+    ContinueCrashedTurn,
+}
 
 /// Whether `prompt_id` belongs to an active, unpaused `/goal` work turn (initial or continuation,
 /// excluding completion checks) that should retry with backoff on retryable provider errors.
@@ -27,6 +39,29 @@ pub(super) fn is_goal_continuation_turn(task: &AgentTaskExecution, prompt_id: &s
         return false;
     }
     task.goal.as_ref().is_some_and(|goal| !goal.paused)
+}
+
+fn is_terminal_attachment(attachment: &crate::attachment::RuntimeAttachment) -> bool {
+    matches!(
+        attachment.capability_level(),
+        crate::attachment::ClientCapabilityLevel::FullTerminal
+            | crate::attachment::ClientCapabilityLevel::InteractiveStructured
+    )
+}
+
+/// `attach_for_caller` gives every caller that is no terminal this level.
+fn is_agent_attachment(attachment: &crate::attachment::RuntimeAttachment) -> bool {
+    attachment.capability_level() == crate::attachment::ClientCapabilityLevel::AutomationOnly
+}
+
+/// A control arrives only as the request of the owner's terminal or of an agent that acts for the
+/// owner; the router checks that before it gets here.
+pub(super) fn may_control_goals(
+    attachment: &crate::attachment::RuntimeAttachment,
+    owner: &str,
+) -> bool {
+    attachment.owner_user_id() == owner
+        && (is_terminal_attachment(attachment) || is_agent_attachment(attachment))
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -110,6 +145,39 @@ pub(super) fn goal_resume_has_unsettled_turn(
     })
 }
 
+/// Row 1649: the first messages of goals that are admitted but not yet active or queued, by prompt
+/// id. The agent of such a goal is still starting, so its turn shows nowhere else.
+#[derive(Clone, Default)]
+pub(super) struct GoalFirstMessages(Arc<std::sync::Mutex<std::collections::HashSet<String>>>);
+
+impl GoalFirstMessages {
+    fn ids(&self) -> std::sync::MutexGuard<'_, std::collections::HashSet<String>> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Marks the message as on its way until the returned value is dropped.
+    pub(super) fn send(&self, prompt_id: &str) -> GoalFirstMessage {
+        self.ids().insert(prompt_id.to_string());
+        GoalFirstMessage {
+            messages: self.clone(),
+            prompt_id: prompt_id.to_string(),
+        }
+    }
+}
+
+pub(super) struct GoalFirstMessage {
+    messages: GoalFirstMessages,
+    prompt_id: String,
+}
+
+impl Drop for GoalFirstMessage {
+    fn drop(&mut self) {
+        self.messages.ids().remove(&self.prompt_id);
+    }
+}
+
 /// What the end of a completion check's service bound did to its task.
 pub(super) enum CheckExpiry {
     Retried,
@@ -144,12 +212,16 @@ impl KernelRuntimeOwnedState {
         Ok(())
     }
 
+    /// `agent_user`: whom the agent acts for that sent this request itself. An agent's attachment
+    /// is always an automated one, and so are those that deliver schedules, App prompts and
+    /// messages; their words may come from outside, so without a sending agent they start no goal.
     pub(super) fn validate_goal_request(
         &self,
         session_id: &str,
         agent_id: &str,
         attachment_id: &str,
         prompt_id: &str,
+        agent_user: Option<&str>,
     ) -> Result<(), DaemonError> {
         if !self.config_projection.snapshot().room_agent_tools {
             return Err(ledger::error(
@@ -159,12 +231,12 @@ impl KernelRuntimeOwnedState {
         let attachment = self.ensure_attachment_in_session(session_id, attachment_id)?;
         let session = self.session_store.get_session(session_id)?;
         let agent = self.agent_store.get_agent(agent_id)?;
+        let agent_of_owner = agent_user.is_some_and(|user| {
+            self.room_member_user_id_in(session.owner_user_id(), user) == session.owner_user_id()
+        });
         if attachment.owner_user_id() != session.owner_user_id()
-            || !matches!(
-                attachment.capability_level(),
-                crate::attachment::ClientCapabilityLevel::FullTerminal
-                    | crate::attachment::ClientCapabilityLevel::InteractiveStructured
-            )
+            || !(is_terminal_attachment(&attachment)
+                || (agent_of_owner && is_agent_attachment(&attachment)))
             || agent.session_id() != session.id()
             || agent.is_metaagent()
         {
@@ -199,6 +271,7 @@ impl KernelRuntimeOwnedState {
     pub(super) fn validate_goal_prompt(
         &self,
         prepared: &crate::app::KernelPreparedPromptSubmission,
+        agent_user: Option<&str>,
     ) -> Result<(), DaemonError> {
         if parse_goal_prompt(prepared.prompt.prompt())?.is_none() {
             return Ok(());
@@ -208,6 +281,7 @@ impl KernelRuntimeOwnedState {
             prepared.prompt.target_agent_id(),
             prepared.prompt.source_attachment_id(),
             prepared.prompt.id(),
+            agent_user,
         )
     }
 
@@ -218,11 +292,12 @@ impl KernelRuntimeOwnedState {
         &self,
         prepared: &mut crate::app::KernelPreparedPromptSubmission,
         waits_in_queue: bool,
+        agent_user: Option<&str>,
     ) -> Result<(), DaemonError> {
         let Some(goal) = parse_goal_prompt(prepared.prompt.prompt())? else {
             return Ok(());
         };
-        self.validate_goal_prompt(prepared)?;
+        self.validate_goal_prompt(prepared, agent_user)?;
         if waits_in_queue {
             prepared.prompt = prepared
                 .prompt
@@ -330,6 +405,24 @@ impl KernelRuntimeOwnedState {
         Ok(())
     }
 
+    /// Row 1649: a Resume before the goal's first message arrived would send the work twice. Ask
+    /// this before looking for an active turn: the message turns active before it leaves this set.
+    pub(super) fn ensure_goal_first_message_arrived(
+        &self,
+        task: &AgentTaskExecution,
+    ) -> Result<(), DaemonError> {
+        if task.goal.as_ref().is_some_and(|goal| {
+            self.goal_first_messages
+                .ids()
+                .contains(&goal.original_prompt_id)
+        }) {
+            return Err(ledger::error(
+                "the agent is still starting. Wait until it has started, then press Resume again",
+            ));
+        }
+        Ok(())
+    }
+
     pub(super) fn clear_goal_continuation_retries(&self, task_id: &str) {
         self.goal_continuation_retries
             .lock()
@@ -344,7 +437,11 @@ impl KernelRuntimeOwnedState {
             .remove(agent_id);
     }
 
-    pub(super) fn next_unresponsive_turn_retry(&self, agent_id: &str) -> Option<(u32, u64)> {
+    pub(super) fn next_unresponsive_turn_retry(
+        &self,
+        agent_id: &str,
+        max_retries: u32,
+    ) -> Option<(u32, u64)> {
         let mut retries = self
             .unresponsive_turn_retries
             .lock()
@@ -354,7 +451,7 @@ impl KernelRuntimeOwnedState {
             .copied()
             .unwrap_or(0)
             .saturating_add(1);
-        if next > UNRESPONSIVE_TURN_MAX_RETRIES {
+        if next > max_retries {
             retries.remove(agent_id);
             return None;
         }
@@ -483,6 +580,7 @@ impl KernelRuntimeState {
         agent_id: String,
         original_prompt: crate::session::PromptQueueItem,
         delay_ms: u64,
+        mode: UnresponsiveRetryMode,
     ) {
         let state = self.clone();
         tokio::spawn(async move {
@@ -501,19 +599,25 @@ impl KernelRuntimeState {
                 state.owned.clear_unresponsive_turn_retries(&agent_id);
                 return;
             };
-            if session.status() == crate::session::SessionStatus::Ended
-                || state
-                    .owned
-                    .prompt_state_owner
-                    .active_prompt_for_agent(&session, &agent_id)
-                    .is_some()
-            {
+            if session.status() == crate::session::SessionStatus::Ended {
+                state.owned.clear_unresponsive_turn_retries(&agent_id);
                 return;
             }
-            if let Err(error) = state
-                .retry_stalled_prompt(&agent, &original_prompt, None)
-                .await
-            {
+            // Another message may have started a turn meanwhile. The failure notice was held back
+            // for this retry, so it still goes out and waits in the queue behind that turn.
+            let retry_result = match mode {
+                UnresponsiveRetryMode::ResendRequest => {
+                    state
+                        .retry_stalled_prompt(&agent, &original_prompt, None)
+                        .await
+                }
+                UnresponsiveRetryMode::ContinueCrashedTurn => {
+                    state
+                        .continue_crashed_prompt(&agent, &original_prompt)
+                        .await
+                }
+            };
+            if let Err(error) = retry_result {
                 state.owned.clear_unresponsive_turn_retries(&agent_id);
                 crate::logging::warn_with_fields(
                     "daemon.provider",
@@ -755,7 +859,7 @@ impl KernelRuntimeState {
                     || Some(p.id()) == task.pending_prompt_id.as_deref()
                     || Some(p.id()) == check
             }) {
-                self.owned.cancel_queued_prompt(
+                self.owned.cancel_queued_prompt_of_any_window(
                     &task.room_id,
                     &task.agent_id,
                     prompt.source_attachment_id(),
@@ -771,16 +875,22 @@ impl KernelRuntimeState {
         else {
             return Ok(());
         };
-        if let Some(cancellation) = self
-            .cancel_remote_agent_prompt_if_remote(
+        // The turn is named: the window that sent it may be gone, and its successor is not meant.
+        let remote = match self
+            .cancel_remote_agent_prompt_if_matches(
                 &task.room_id,
                 &task.agent_id,
                 prompt.source_attachment_id(),
-                None,
+                Some(prompt.id()),
                 None,
             )
-            .await?
+            .await
         {
+            // It ended by itself meanwhile.
+            Err(DaemonError::NoActivePrompt { .. }) => return Ok(()),
+            remote => remote?,
+        };
+        if let Some(cancellation) = remote {
             if let Some(dispatch) = cancellation.dispatch {
                 self.spawn_prompt_abort(dispatch, self.provider_runtime_lanes.clone());
             }
@@ -952,7 +1062,7 @@ impl KernelRuntimeState {
         let session = self.owned.session_store.get_session(&task.room_id)?;
         if let Some(queue) = session.queued_prompts_for_agent(&task.agent_id) {
             for prompt in queue.iter().filter(|p| p.id() == check) {
-                self.owned.cancel_queued_prompt(
+                self.owned.cancel_queued_prompt_of_any_window(
                     &task.room_id,
                     &task.agent_id,
                     prompt.source_attachment_id(),
@@ -1045,14 +1155,7 @@ impl KernelRuntimeState {
         let attachment = self
             .owned
             .ensure_attachment_in_session(session.id(), &request.attachment_id)?;
-        if session.owner_user_id() != owner
-            || attachment.owner_user_id() != owner
-            || !matches!(
-                attachment.capability_level(),
-                crate::attachment::ClientCapabilityLevel::FullTerminal
-                    | crate::attachment::ClientCapabilityLevel::InteractiveStructured
-            )
-        {
+        if session.owner_user_id() != owner || !may_control_goals(&attachment, owner) {
             return Err(ledger::error("only the room owner controls a goal"));
         }
         let rest = rest.strip_prefix(action).unwrap_or_default().trim();
@@ -1119,6 +1222,7 @@ impl KernelRuntimeState {
                 "answer the pending native approval before resuming this goal",
             ));
         }
+        self.owned.ensure_goal_first_message_arrived(task)?;
         if goal_resume_has_unsettled_turn(
             task,
             self.owned
@@ -1181,14 +1285,7 @@ impl KernelRuntimeState {
         let attachment = self
             .owned
             .ensure_attachment_in_session(session.id(), &request.attachment_id)?;
-        if session.owner_user_id() != owner
-            || attachment.owner_user_id() != owner
-            || !matches!(
-                attachment.capability_level(),
-                crate::attachment::ClientCapabilityLevel::FullTerminal
-                    | crate::attachment::ClientCapabilityLevel::InteractiveStructured
-            )
-        {
+        if session.owner_user_id() != owner || !may_control_goals(&attachment, owner) {
             return Err(ledger::error("only the room owner controls a goal"));
         }
         let task = self

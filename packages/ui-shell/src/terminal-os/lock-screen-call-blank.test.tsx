@@ -1,0 +1,136 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+import "./test-dom.js"
+import assert from "node:assert/strict"
+import test from "node:test"
+import { act } from "react"
+import { createRoot } from "react-dom/client"
+import { createDataStore, type KernelEntry, type KernelRequest } from "@chariox/terminal-domain"
+import { DataProvider } from "./data/data-context.js"
+import DeviceLockScreen from "./lock-screen.js"
+import { FakeKernel, id, mount } from "./shell-test-support.js"
+
+const dialogs = document.defaultView!.HTMLDialogElement.prototype
+dialogs.showModal = function () { this.open = true }
+dialogs.close = function () { this.open = false }
+
+const settle = (ms = 40) => act(async () => { await new Promise(resolve => setTimeout(resolve, ms)) })
+
+const lockedStatus = {
+  op: "lock",
+  lock: {
+    pin_configured: true,
+    locked: true,
+    chariox_locked: true,
+    shell_locked: false,
+    screen_blanked: false,
+    auto_lock_secs: 300,
+    failed_attempts: 0,
+    enforced_for_client: true,
+    do_not_disturb: false,
+  },
+}
+
+const incomingCallInteraction = (callId = "c-lock-1") => ({
+  id: `call-ring-${callId}`,
+  card_type: "incoming_call",
+  surface: "card",
+  kind: "choice",
+  level: "info",
+  call: { number: "+491705550101", contact_name: "Anna", machine_id: "oneplus", machine_name: "mobian" },
+  title: "Anna",
+  message: "Incoming call",
+  requested_at_ms: Date.UTC(2026, 11, 22, 19, 0),
+  choices: [
+    { id: "answer", label: "Answer", style: "primary" },
+    { id: "agent_answers", label: "Agent answers", style: "secondary" },
+    { id: "decline", label: "Decline", style: "danger" },
+  ],
+})
+
+test("row 1554: lock screen under an incoming call does not blank the status bar after 6 seconds, and resumes blanking after the call ends", async t => {
+  const phoneKernel = new FakeKernel(id("phone-1"))
+  const entries: KernelEntry[] = [
+    { kernelId: id("phone-1"), displayName: "Personal phone", machineId: "oneplus", machineName: "oneplus-6", issuer: "cloud", presence: "online" },
+  ]
+  phoneKernel.kernelAccessInteractions = [incomingCallInteraction("c-strip-1")]
+  const send = phoneKernel.send.bind(phoneKernel)
+  phoneKernel.send = (async (request: KernelRequest) => {
+    if ("Device" in request) {
+      const cmd = (request.Device as { command?: { op?: string; action?: string } }).command
+      if (cmd?.op === "lock" && cmd.action === "status") {
+        return { Device: { result: lockedStatus } } as never
+      }
+    }
+    return send(request)
+  }) as typeof phoneKernel.send
+
+  const shell = await mount(t, {
+    kernels: [phoneKernel],
+    entries,
+    compact: true,
+    localKernelId: id("phone-1"),
+    url: "https://app.test/terminal?kiosk=1&top_inset=40&machine=phone-1",
+  })
+  await act(async () => { phoneKernel.setStatus({ state: "ready", protocol: 1041 }) })
+  await settle(60)
+
+  const host = shell.doc.querySelector<HTMLElement>(".terminal-os")!
+  assert.ok(shell.doc.querySelector("[data-device-lock-screen]"), "lock screen is mounted underneath")
+  assert.ok(shell.doc.querySelector("[data-incoming-call-fullscreen='call-ring-c-strip-1']"), "incoming call screen is over lock")
+
+  // Wait past LOCK_IDLE_BLANK_MS (6000 ms) so the lock screen's idle timer would have fired.
+  await settle(6_200)
+  assert.equal(host.getAttribute("data-lock-blanked"), null, "lock screen must not blank host while a call is over it")
+  const statusBar = shell.doc.querySelector<HTMLElement>(".phone-status-bar")
+  if (statusBar) {
+    assert.notEqual(statusBar.getAttribute("data-screen-blanked"), "true", "status bar must not turn into a black strip over the call")
+  }
+})
+
+test("row 1554: DeviceLockScreen clears blanking immediately when callActive turns true and resumes blanking when callActive turns false", async t => {
+  const container = document.createElement("div")
+  container.className = "terminal-os"
+  document.body.appendChild(container)
+  const root = createRoot(container)
+  t.after(async () => { await act(async () => root.unmount()); container.remove() })
+
+  const nav = {
+    requestKernel: async () => ({ Device: { result: lockedStatus } }),
+    watchKernelResource: () => () => {},
+    watchKernelFeed: () => () => {},
+  } as never
+  const store = createDataStore(nav)
+
+  const renderLock = (callActive: boolean) => act(async () => {
+    root.render(
+      <DataProvider store={store}>
+        <DeviceLockScreen
+          navigator={nav}
+          kernelId={id("phone-1")}
+          machineName="Personal phone"
+          initialState={lockedStatus.lock}
+          idleBlankMs={40}
+          callActive={callActive}
+        />
+      </DataProvider>,
+    )
+  })
+
+  // 1. Without a call, lock screen blanks after idleBlankMs.
+  await renderLock(false)
+  await settle(80)
+  assert.equal(container.getAttribute("data-lock-blanked"), "true", "idle lock screen blanks normally with no call")
+
+  // 2. When an incoming call arrives (callActive=true), blanking clears immediately and stays clear past idleBlankMs.
+  await renderLock(true)
+  assert.equal(container.getAttribute("data-lock-blanked"), null, "incoming call immediately unblanks the lock screen")
+  await settle(80)
+  assert.equal(container.getAttribute("data-lock-blanked"), null, "lock screen stays unblanked while call is active")
+
+  // 3. When the call ends (callActive=false), idle blanking resumes cleanly.
+  await renderLock(false)
+  assert.equal(container.getAttribute("data-lock-blanked"), null, "fresh idle window after call ends")
+  await settle(80)
+  assert.equal(container.getAttribute("data-lock-blanked"), "true", "idle blanking resumes after call ends")
+})

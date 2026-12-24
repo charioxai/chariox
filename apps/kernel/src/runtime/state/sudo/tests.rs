@@ -826,10 +826,6 @@ async fn sudo_cannot_pair_invite_or_read_or_replace_relay_identity() {
         serde_json::json!({"CreateSessionInvite":{"session_id":"fixture"}}),
         serde_json::json!({"JoinSessionInvite":{"invite_token":"fixture","user_id":"fixture"}}),
         serde_json::json!({"ConfigureRelay":{"relay_url":"wss://fixture.invalid","relay_token":"fixture"}}),
-        serde_json::json!({"StartCloudRelayLogin":{"api_url":"https://fixture.invalid"}}),
-        serde_json::json!({"PollCloudRelayLogin":{"api_url":"https://fixture.invalid","device_code":"fixture"}}),
-        serde_json::json!({"LogoutCloudRelay":{}}),
-        serde_json::json!({"ConnectCloudRelay":null}),
     ] {
         let request: LocalDaemonRequest = serde_json::from_value(value.clone()).unwrap();
         assert!(
@@ -849,6 +845,262 @@ async fn sudo_cannot_pair_invite_or_read_or_replace_relay_identity() {
             .await
             .is_err());
     }
+    // Row #456: Cloud device sign-in/out are allowed under the single person-only rule; approval
+    // happens separately in the person's browser session.
+    for value in [
+        serde_json::json!({"StartCloudRelayLogin":{"api_url":"https://fixture.invalid"}}),
+        serde_json::json!({"PollCloudRelayLogin":{"api_url":"https://fixture.invalid","device_code":"fixture"}}),
+        serde_json::json!({"LogoutCloudRelay":{}}),
+        serde_json::json!({"ConnectCloudRelay":null}),
+    ] {
+        let request: LocalDaemonRequest = serde_json::from_value(value.clone()).unwrap();
+        assert!(
+            f.state
+                .authorize_sudo_request(&turn.entry_id, &request)
+                .is_ok(),
+            "row #456: sudo must admit {value}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn row_456_an_external_agent_never_changes_the_cloud_identity() {
+    use crate::runtime::kernel_access::Refusal;
+    let f = fixture();
+    let external = f.state.insert_access_grant_for_test(&f.request.session_id);
+    let reach = f.state.reach_caller_for_run(f.run.id()).unwrap();
+    let from = |grant_id: &str| crate::local::OnBehalfOf {
+        origin_kernel: "origin-kernel".into(),
+        origin_name: None,
+        grant_id: grant_id.into(),
+        harness: "fixture".into(),
+        assistant: false,
+        person_asked: false,
+    };
+    for value in [
+        serde_json::json!({"StartCloudRelayLogin":{"api_url":"https://fixture.invalid"}}),
+        serde_json::json!({"PollCloudRelayLogin":{"api_url":"https://fixture.invalid","device_code":"fixture"}}),
+        serde_json::json!({"LogoutCloudRelay":{}}),
+        serde_json::json!({"ConnectCloudRelay":null}),
+    ] {
+        let request: LocalDaemonRequest = serde_json::from_value(value.clone()).unwrap();
+        for (path, verdict) in [
+            (
+                "local socket",
+                f.state.authorize_external_request(&external, &request),
+            ),
+            (
+                "gateway origin",
+                f.state.authorize_gateway_request(&external, &request),
+            ),
+            (
+                "gateway target",
+                f.state
+                    .authorize_on_behalf_of_request(&from(&external), &request),
+            ),
+        ] {
+            let error = verdict.expect_err("an external agent must be refused");
+            assert_eq!(Refusal::of(&error), Refusal::HumanOnly, "{path}: {value}");
+        }
+        for (path, verdict) in [
+            (
+                "local socket",
+                f.state.authorize_external_request(&reach.id, &request),
+            ),
+            (
+                "gateway origin",
+                f.state.authorize_gateway_request(&reach.id, &request),
+            ),
+            (
+                "gateway target",
+                f.state
+                    .authorize_on_behalf_of_request(&from(&reach.id), &request),
+            ),
+        ] {
+            assert!(
+                verdict.is_ok(),
+                "{path}: the owner's agent is refused {value}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn row_456_owners_agent_signs_in_out_deletes_room_and_unlinks_kernel_via_tool_and_cli() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let origin = format!("http://{addr}");
+    let body = serde_json::json!({
+        "deviceCode": "dev-456",
+        "userCode": "ABCD-4567",
+        "verificationUrl": format!("{origin}/activate?user_code=ABCD-4567"),
+        "expiresAt": "2099-01-01T00:00:00Z",
+        "intervalSeconds": 5,
+    })
+    .to_string();
+    let server = tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        for _ in 0..2 {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf).await;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(response.as_bytes()).await;
+        }
+    });
+
+    let f = fixture();
+    let reach = f.state.reach_caller_for_run(f.run.id()).unwrap();
+
+    // 1. Agent tool (chariox_kernel_request): StartCloudRelayLogin + LogoutCloudRelay + DeleteSession.
+    let started = f
+        .router
+        .dispatch_authenticated_runtime_tool_call(
+            "sudo-fixture-bearer",
+            "chariox_kernel_request",
+            serde_json::json!({"request": {"StartCloudRelayLogin": {"api_url": origin}}}),
+        )
+        .await
+        .expect("agent tool StartCloudRelayLogin must succeed");
+    assert_eq!(
+        started.payload["CloudRelayLoginStarted"]["login"]["user_code"],
+        "ABCD-4567"
+    );
+
+    let logged_out = f
+        .router
+        .dispatch_authenticated_runtime_tool_call(
+            "sudo-fixture-bearer",
+            "chariox_kernel_request",
+            serde_json::json!({"request": {"LogoutCloudRelay": {}}}),
+        )
+        .await
+        .expect("agent tool LogoutCloudRelay must succeed");
+    assert_eq!(logged_out.payload, serde_json::json!("CloudRelayLoggedOut"));
+
+    let room_workspace = crate::test_support::TestTempDir::new("row-456-room");
+    let workspace_path = room_workspace.path().to_string_lossy().to_string();
+    let created = f
+        .router
+        .dispatch_authenticated_runtime_tool_call(
+            "sudo-fixture-bearer",
+            "chariox_kernel_request",
+            serde_json::json!({"request": {"CreateSession": {
+                "workspace_id": workspace_path,
+                "worktree_id": workspace_path,
+                "alias": "doomed-tool"
+            }}}),
+        )
+        .await
+        .expect("create second room for tool delete");
+    let doomed_tool = created.payload["SessionCreated"]["session"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let deleted = f
+        .router
+        .dispatch_authenticated_runtime_tool_call(
+            "sudo-fixture-bearer",
+            "chariox_kernel_request",
+            serde_json::json!({"request": {"DeleteSession": {"session_ref": doomed_tool}}}),
+        )
+        .await
+        .expect("agent tool DeleteSession must succeed");
+    assert_eq!(
+        deleted.payload["SessionDeleted"]["session"]["id"],
+        doomed_tool
+    );
+
+    // 2. CLI reach path (authorize_reach_request + act_as_owner_agent -> router.dispatch):
+    let cli_dispatch = |request: LocalDaemonRequest| {
+        let state = f.state.clone();
+        let router = f.router.clone();
+        let reach = reach.clone();
+        async move {
+            state.authorize_reach_request(&reach.id, &request)?;
+            let mut command = crate::runtime::command::KernelCommand::from_local_request(
+                format!("cli-456:{}", rand::random::<u64>()),
+                None,
+                None,
+                &request,
+            );
+            state.act_as_owner_agent(&reach, &mut command, &request);
+            router.dispatch(command, request).await
+        }
+    };
+
+    let cli_started = cli_dispatch(LocalDaemonRequest::StartCloudRelayLogin(
+        crate::local::StartCloudRelayLoginRequest {
+            api_url: origin.clone(),
+            client_id: None,
+            client_alias: None,
+            machine_id: None,
+        },
+    ))
+    .await
+    .expect("CLI reach StartCloudRelayLogin must succeed");
+    assert!(matches!(
+        cli_started,
+        LocalDaemonResponse::CloudRelayLoginStarted { ref login } if login.user_code == "ABCD-4567"
+    ));
+
+    let cli_out = cli_dispatch(LocalDaemonRequest::LogoutCloudRelay(
+        crate::local::LogoutCloudRelayRequest {
+            revoke_client: false,
+            revoke_machine: false,
+        },
+    ))
+    .await
+    .expect("CLI reach LogoutCloudRelay must succeed");
+    assert!(matches!(cli_out, LocalDaemonResponse::CloudRelayLoggedOut));
+
+    let created_cli = cli_dispatch(LocalDaemonRequest::CreateSession(
+        crate::session::CreateSessionRequest::new(workspace_path.as_str(), workspace_path.as_str()),
+    ))
+    .await
+    .expect("create room for CLI delete");
+    let doomed_cli = match created_cli {
+        LocalDaemonResponse::SessionCreated { session, .. } => session.id().to_owned(),
+        other => panic!("expected SessionCreated, got {other:?}"),
+    };
+    let cli_deleted = cli_dispatch(LocalDaemonRequest::DeleteSession(
+        crate::local::DeleteSessionRequest {
+            session_ref: doomed_cli.clone(),
+            workspace_id: None,
+        },
+    ))
+    .await
+    .expect("CLI reach DeleteSession must succeed");
+    assert!(matches!(
+        cli_deleted,
+        LocalDaemonResponse::SessionDeleted { ref session } if session.id() == doomed_cli
+    ));
+
+    // Kernel unlink authorization via CLI reach passes authorize_reach_request and account_kernel_actor.
+    let unlink =
+        LocalDaemonRequest::CloudAccountKernels(crate::local::AccountKernelsRequest::Unlink {
+            target_id: "target-456".into(),
+        });
+    f.state.authorize_reach_request(&reach.id, &unlink).unwrap();
+    let mut unlink_cmd = crate::runtime::command::KernelCommand::from_local_request(
+        "cli-unlink",
+        None,
+        None,
+        &unlink,
+    );
+    f.state.act_as_owner_agent(&reach, &mut unlink_cmd, &unlink);
+    assert_eq!(
+        f.state.account_kernel_actor(&unlink_cmd),
+        Some(reach.agent_id.clone())
+    );
+
+    server.abort();
 }
 
 #[tokio::test]
@@ -1269,6 +1521,61 @@ async fn sudo_cached_mcp_catalog_and_owner_authority() {
         )
         .await
         .is_ok_and(|result| result.ok));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sudo_waiting_for_its_provider_leaves_the_app_to_other_agents() {
+    let f = fixture();
+    let agent_id = f.request.target_agent_id.clone().unwrap();
+    f.app
+        .lock()
+        .await
+        .end_agent_provider_run(&f.request.session_id, &agent_id)
+        .unwrap();
+    let hold = crate::provider::ProviderInitializationHold::install(
+        &agent_id,
+        std::time::Duration::from_secs(5),
+    );
+    let (state, request) = (f.state.clone(), f.request.clone());
+    let task = tokio::spawn(async move {
+        state
+            .submit_sudo_prompt(request, "local", "sudo-terminal")
+            .await
+    });
+    let prompt = popup(&f.state).await;
+    f.state
+        .answer_terminal_runtime_interaction(
+            &prompt.session_id,
+            &prompt.interaction_id,
+            "approve",
+            None,
+            Some("local"),
+            Some(&ApprovalPasskey::new(PASSKEY)),
+            None,
+            Some(KernelConnectionClass::Terminal),
+        )
+        .await
+        .unwrap();
+
+    assert!(
+        f.state
+            .another_agent_starts_during(&hold, &f.request.session_id)
+            .await
+    );
+    assert!(matches!(
+        task.await.unwrap().unwrap(),
+        LocalDaemonResponse::PromptSubmitted {
+            outcome: PromptSubmissionOutcome::Started { .. },
+            ..
+        }
+    ));
+    f.state
+        .revoke_sudo(
+            Some("local"),
+            Some(&prompt.interaction_id),
+            "fixture_cleanup",
+        )
+        .unwrap();
 }
 
 #[tokio::test]
@@ -1722,6 +2029,7 @@ fn remote_origin() -> OnBehalfOf {
         grant_id: "access-1".into(),
         harness: "codex".into(),
         assistant: false,
+        person_asked: false,
     }
 }
 
@@ -2160,6 +2468,80 @@ async fn sudo_bound_turn_refuses_queued_steering_from_terminals_and_external_gra
             f.state.sudo_for_auth_token("sudo-fixture-bearer").unwrap(),
             turn
         );
+    }
+}
+
+/// Row 2157: `prompt <agent>` answers "steered" at once. A sudo turn takes no instruction: it waits
+/// for the next turn, and the history does not show it in the turn that never got it.
+#[tokio::test]
+async fn row2157_an_agents_instruction_that_a_sudo_turn_refuses_is_the_next_turn() {
+    let f = fixture();
+    let turn = running(&f);
+    let owned = &f.state.owned;
+    let session = owned.session_store.get_session(&turn.session_id).unwrap();
+    let instruct = |state: &KernelRuntimeState, id: &str, text: &str| {
+        let prompt = PromptQueueItem::new(
+            id,
+            &f.request.attachment_id,
+            &turn.agent_id,
+            text,
+            PromptStatus::Queued,
+        );
+        let dispatches = owned
+            .steer_active_metaagent_prompt(&turn.session_id, &prompt)
+            .unwrap()
+            .expect("the turn runs");
+        state.spawn_workflow_prompt_dispatches(dispatches);
+    };
+    let queued = || {
+        let (active, queued) = owned
+            .prompt_state_owner
+            .state_parts(&session, &turn.agent_id);
+        assert_eq!(active.unwrap().id(), "sudo-exact-turn");
+        // By its text: without agent tools the queue gives a waiting prompt an id of its own.
+        queued
+            .iter()
+            .map(|prompt| prompt.prompt().to_owned())
+            .collect::<Vec<_>>()
+    };
+    let history = || {
+        owned
+            .operational_history_store
+            .load_session_history_entries(&turn.session_id, None)
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.text)
+            .collect::<Vec<_>>()
+    };
+    // An outside program whose right is gone by now gives no instruction, and the Room hears it.
+    let request = LocalDaemonRequest::ListSessions(crate::local::ListSessionsRequest);
+    let outside = f
+        .state
+        .with_external_command_authority(Some(("withdrawn-access", &request)));
+    instruct(&outside, "withdrawn-instruction", "WITHDRAWN_INSTRUCTION");
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while !history()
+            .iter()
+            .any(|text| text.contains("was not delivered"))
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the Room hears that nothing was delivered");
+    assert!(queued().is_empty());
+
+    instruct(&f.state, "refused-instruction", "REFUSED_INSTRUCTION");
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while queued() != ["REFUSED_INSTRUCTION"] {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the refused instruction waits for the next turn");
+    let told = history();
+    for text in ["WITHDRAWN_INSTRUCTION", "REFUSED_INSTRUCTION"] {
+        assert!(!told.iter().any(|entry| entry.contains(text)), "{told:?}");
     }
 }
 

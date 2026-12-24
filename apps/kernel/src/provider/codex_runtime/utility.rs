@@ -119,6 +119,7 @@ pub(crate) fn run_codex_utility_prompt_with_admission(
     )?;
     drop(guard);
     if let Some(turn_id) = codex_turn_id_from_start_response(&response) {
+        state.last_completed_turn = None;
         state.active_turn_id = Some(turn_id);
     }
     // The person's approvals of this turn belong to the run, like the kernel's own questions:

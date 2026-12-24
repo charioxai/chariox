@@ -4,7 +4,7 @@
  * Covers MAIL.md §6 (< 768px single-pane navigation stack: drawer -> list -> reader -> composer,
  * >= 44px touch targets) and MAIL_PARITY.md M4 rows:
  *   LST-09 (configurable swipe left/right), LST-10 (pull-to-refresh), LST-11 (responsive phone stack),
- *   LST-13 (compose FAB), CMP-07 / OFF-01 / OFF-02 (offline compose & queue indicator),
+ *   LST-13 (compose FAB),
  *   NTF-01..NTF-05 (Notification Center quick actions + quiet hours).
  *
  * Zero external dependencies; all state machines are pure and testable in Node without a DOM,
@@ -475,78 +475,6 @@ export function createPullToRefreshController({
 }
 
 /**
- * Computes the phone offline banner & compose queue indicator state (CMP-07, OFF-01, OFF-02).
- */
-export function computeOfflineIndicator({
-  offline = false,
-  outboxPending = [],
-  pendingOpsCount = 0,
-} = {}) {
-  const rows = Array.isArray(outboxPending) ? outboxPending : [];
-  const queuedCount = rows.filter((r) => r.status === 'queued' || r.status === 'sending').length;
-  const reviewCount = rows.filter((r) =>
-    ['paused_rebind', 'partial_failure', 'uncertain', 'failed'].includes(r.status),
-  ).length;
-  const opsCount = Math.max(0, Number(pendingOpsCount) || 0);
-
-  if (offline) {
-    const parts = [];
-    if (queuedCount > 0) parts.push(`${queuedCount} queued to send`);
-    if (opsCount > 0) parts.push(`${opsCount} action${opsCount === 1 ? '' : 's'} pending`);
-    const detail = parts.length > 0 ? ` (${parts.join(', ')})` : '';
-    return {
-      visible: true,
-      tone: 'warn',
-      status: 'offline',
-      queuedCount,
-      pendingOpsCount: opsCount,
-      reviewCount,
-      badgeText: queuedCount > 0 ? `Offline · ${queuedCount} queued` : 'Offline',
-      bannerText: `Offline — cached mail available${detail}. Messages send automatically on reconnect.`,
-    };
-  }
-
-  if (reviewCount > 0) {
-    return {
-      visible: true,
-      tone: 'danger',
-      status: 'attention',
-      queuedCount,
-      pendingOpsCount: opsCount,
-      reviewCount,
-      badgeText: `${reviewCount} Outbox issue${reviewCount === 1 ? '' : 's'}`,
-      bannerText: `${reviewCount} Outbox message${reviewCount === 1 ? '' : 's'} need review before delivery.`,
-    };
-  }
-
-  if (queuedCount > 0 || opsCount > 0) {
-    return {
-      visible: true,
-      tone: 'info',
-      status: 'syncing_queue',
-      queuedCount,
-      pendingOpsCount: opsCount,
-      reviewCount: 0,
-      badgeText: queuedCount > 0 ? `Sending ${queuedCount}` : `Syncing ${opsCount}`,
-      bannerText: queuedCount > 0
-        ? `Sending ${queuedCount} queued message${queuedCount === 1 ? '' : 's'}…`
-        : `Syncing ${opsCount} queued action${opsCount === 1 ? '' : 's'}…`,
-    };
-  }
-
-  return {
-    visible: false,
-    tone: 'ok',
-    status: 'synced',
-    queuedCount: 0,
-    pendingOpsCount: 0,
-    reviewCount: 0,
-    badgeText: '',
-    bannerText: '',
-  };
-}
-
-/**
  * Notification Center quick-action handler (NTF-02 / M4-PHONE).
  * Supports: `archive`, `mark_read`, `reply` (deep-linking to composer with `replyToMessageId`),
  * and `delete`.
@@ -598,7 +526,7 @@ export function createNotificationQuickActionHandler({
         throw new Error('callBackend function is required for notification actions');
       }
       const res = await callBackend('mail_archive', { messageIds: [messageId] });
-      onToast?.('Archived from notification', { undoToken: res?.undoToken ?? null });
+      onToast?.('Archived', { undoToken: res?.undoToken ?? null });
       return { action: 'archive', messageId, undoToken: res?.undoToken ?? null, result: res };
     }
 
@@ -611,7 +539,7 @@ export function createNotificationQuickActionHandler({
         throw new Error('callBackend function is required for notification actions');
       }
       const res = await callBackend('mail_flag', { messageIds: [messageId], read: true });
-      onToast?.('Marked read', { undoToken: res?.undoToken ?? null });
+      onToast?.('Marked as read', { undoToken: res?.undoToken ?? null });
       return { action: 'mark_read', messageId, undoToken: res?.undoToken ?? null, result: res };
     }
 
@@ -634,7 +562,7 @@ export function createNotificationQuickActionHandler({
 
 /**
  * Top-level Phone Controller bundling nav stack, swipe gestures, pull-to-refresh,
- * compose FAB, offline indicator, and Notification Center quick actions.
+ * compose FAB, and Notification Center quick actions.
  */
 export function createPhoneController({
   viewportWidth = typeof window !== 'undefined' ? window.innerWidth : 390,
@@ -695,7 +623,7 @@ export function createPhoneController({
     return nav.push(normalized, params);
   }
 
-  function bindDom({ shellEl, fabEl, listScrollEl, pullIndicatorEl, offlineBannerEl } = {}) {
+  function bindDom({ shellEl, fabEl, listScrollEl, pullIndicatorEl } = {}) {
     const cleanups = [];
 
     const syncShellDom = (snap) => {
@@ -772,7 +700,7 @@ export function createPhoneController({
         if (swipingRow) {
           resetSwipeRow();
           void swipe.onEnd().catch((err) => {
-            onToast?.(`Swipe action failed: ${err?.message || 'unknown error'}`);
+            onToast?.(`That did not work. ${err?.message || ''}`.trim());
           });
         }
         if (pullIndicatorEl && ptrReady) {
@@ -795,7 +723,7 @@ export function createPhoneController({
               pullIndicatorEl.style.setProperty('--ptr-pull', '0px');
               pullIndicatorEl.textContent = 'Pull to refresh';
             }
-            onToast?.(`Refresh failed: ${err?.message || 'unknown error'}`);
+            onToast?.(`The mail could not be fetched. ${err?.message || ''}`.trim());
           });
       };
 
@@ -829,18 +757,7 @@ export function createPhoneController({
       cleanups.push(() => window.removeEventListener('resize', onResize));
     }
 
-    function updateOfflineBanner(statusArgs) {
-      const ind = computeOfflineIndicator(statusArgs);
-      if (offlineBannerEl) {
-        offlineBannerEl.classList.toggle('hidden', !ind.visible);
-        offlineBannerEl.dataset.tone = ind.tone;
-        offlineBannerEl.textContent = ind.bannerText;
-      }
-      return ind;
-    }
-
     return {
-      updateOfflineBanner,
       destroy() {
         for (const fn of cleanups) fn();
       },
@@ -853,7 +770,6 @@ export function createPhoneController({
     swipe,
     pullToRefresh,
     handleNotificationAction,
-    computeOfflineIndicator,
     bindDom,
   };
 }

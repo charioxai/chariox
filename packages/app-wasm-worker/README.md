@@ -61,7 +61,9 @@ resources. An uncooperative guest gets a bounded grace period, then the shared
 instance is replaced. Normal completion closes resources without resolving the
 guest cancellation future. Linear memory is capped across all core memories;
 refused growth traps with `APP_MEMORY_LIMIT`. Epoch interruption bounds a CPU
-slice. Task-group hooks identify the culprit even after a trap unwinds.
+slice. The epoch clock ticks only while App code can run, whether or not a call
+is open, so an idle worker sleeps. Task-group hooks identify the culprit even
+after a trap unwinds.
 
 An instance loss reports the culprit's stop reason and
 `APP_INSTANCE_RESTARTED` for affected calls. Only a tool in the verified

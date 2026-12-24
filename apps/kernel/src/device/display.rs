@@ -2,7 +2,7 @@
 //! shell sets it, so it needs no special permission. logind changes a backlight only for the
 //! session in the foreground of a seat, and the kernel runs outside that session, so it names
 //! the foreground session of its own user.
-use super::{log_warn, refusal_name, timed_out, uncached, vanished, Tell};
+use super::{log_warn, refusal_name, refusals, timed_out, uncached, vanished, Tell};
 use crate::error::DaemonError;
 use crate::local::{DisplayCommand, DisplayState};
 use std::future::Future;
@@ -38,22 +38,10 @@ trait Session {
 /// the notification is taken as it comes, and no file is read on a timer. Ends at once on a
 /// machine without a backlight.
 pub(super) async fn follow(backlight_dir: &Path, tell: &Tell) {
-    use notify::{EventKind, RecursiveMode, Watcher as _};
     let Some(panel) = Panel::find(backlight_dir) else {
         return;
     };
-    let said = tell.clone();
-    let watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
-        // Reading a file is no change; a watch that lost events may have missed one.
-        if !matches!(event, Ok(event) if matches!(event.kind, EventKind::Access(_))) {
-            said.changed();
-        }
-    });
-    let watching = watcher.and_then(|mut watcher| {
-        watcher.watch(&panel.dir, RecursiveMode::NonRecursive)?;
-        Ok(watcher)
-    });
-    match watching {
+    match watch_files(&panel.dir, tell) {
         Ok(_watcher) => {
             // A change made while the watch was being set up reached nobody: said once, so
             // whoever watches reads what is so now.
@@ -66,6 +54,20 @@ pub(super) async fn follow(backlight_dir: &Path, tell: &Tell) {
             serde_json::json!({"panel": panel.name, "error": error.to_string()}),
         ),
     }
+}
+
+/// Says each change of the files at `path`, a directory or one file, while the watcher is kept.
+pub(super) fn watch_files(path: &Path, tell: &Tell) -> notify::Result<notify::RecommendedWatcher> {
+    use notify::{EventKind, RecursiveMode, Watcher as _};
+    let said = tell.clone();
+    let mut watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+        // Reading a file is no change; a watch that lost events may have missed one.
+        if !matches!(event, Ok(event) if matches!(event.kind, EventKind::Access(_))) {
+            said.changed();
+        }
+    })?;
+    watcher.watch(path, RecursiveMode::NonRecursive)?;
+    Ok(watcher)
 }
 
 /// The backlight of the machine's own screen: a directory of `/sys/class/backlight`.
@@ -302,23 +304,11 @@ impl Refusal {
     /// The refusal in plain words.
     fn says(self) -> DaemonError {
         match self {
-            Self::TimedOut => failure(
-                "display_unavailable",
-                "logind did not answer in time. Try again.",
-            ),
+            Self::TimedOut => failure("display_unavailable", &refusals::SCREEN.timed_out()),
             Self::NoSession => no_session(),
-            Self::PermissionDenied => failure(
-                "device_permission_denied",
-                "This machine does not let Chariox change the screen brightness. Run the kernel as the user who is signed in on the screen.",
-            ),
-            Self::Refused => failure(
-                "display_refused",
-                "logind refused that; its reason is in the kernel's log. Try again.",
-            ),
-            Self::Unavailable => failure(
-                "display_unavailable",
-                "logind does not answer. Check that it runs on this machine, then try again.",
-            ),
+            Self::PermissionDenied => refusals::SCREEN.not_allowed("change the screen brightness"),
+            Self::Refused => failure("display_refused", &refusals::SCREEN.refused()),
+            Self::Unavailable => failure("display_unavailable", &refusals::SCREEN.unanswered()),
         }
     }
 }

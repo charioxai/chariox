@@ -26,6 +26,7 @@ export const filesStyles = `
 .terminal-os .files-path { display: flex; flex: 0 0 auto; align-items: center; padding: var(--density-pad-block) calc(var(--density-gap) * 1.5); border-bottom: var(--rule); overflow-x: auto; white-space: nowrap; color: var(--muted); scrollbar-width: none; }
 .terminal-os .files-path > * { flex: 0 0 auto; display: inline-flex; align-items: center; }
 .terminal-os .files-path-segment { flex: 0 0 auto; min-width: calc(var(--px) * 24); min-height: calc(var(--px) * 24); padding: calc(var(--density-pad-block) / 2) var(--density-pad-block); border: 0; border-radius: var(--density-radius); background: transparent; color: inherit; font: inherit; cursor: var(--cursor-pointer); }
+.terminal-os .files-path[data-files-path-place] > * { visibility: hidden; }
 .terminal-os .files-path-segment:hover, .terminal-os .files-path-segment[aria-current] { color: var(--ink); }
 .terminal-os .files-path-segment:hover { background: var(--surface-hover); }
 .terminal-os .files-path > .files-path-field { flex: 1 1 auto; }
@@ -34,6 +35,7 @@ export const filesStyles = `
 .terminal-os .workspace-files { display: flex; flex-direction: column; }
 .terminal-os .workspace-files > .files-window { flex: 1; height: auto; }
 .terminal-os .files-notice, .terminal-os .files-refusal { white-space: pre-line; margin: 0; padding: var(--density-gap) calc(var(--density-gap) * 1.5); color: var(--danger); line-height: 1.5; overflow-wrap: anywhere; }
+.terminal-os .files-empty { grid-column: 1 / -1; margin: calc(var(--px) * 48) calc(var(--density-gap) * 1.5) 0; color: var(--muted); text-align: center; }
 .terminal-os .files-notice { border-top: var(--rule); }
 .terminal-os .files-trashed { color: var(--ink); display: flex; gap: calc(var(--density-gap) * 1.5); align-items: baseline; }
 .terminal-os .files-undo { all: unset; cursor: var(--cursor-pointer); color: var(--accent); }
@@ -132,12 +134,14 @@ export const filesStyles = `
 .terminal-os .files-sync-field { display: grid; gap: var(--density-pad-block); color: var(--muted); }
 .terminal-os .files-sync-field :is(input, select) { width: 100%; box-sizing: border-box; min-height: var(--density-row); padding: var(--density-pad-block) var(--density-pad-inline); border-radius: var(--density-radius); border: var(--rule); background: var(--panel); color: var(--ink); font: inherit; }
 @container files-window (max-width: 440px) {
-  .terminal-os .files-toolbar { padding: var(--density-pad-block) var(--density-pad-inline); gap: calc(var(--density-pad-block) / 2); }
+  .terminal-os .files-toolbar { flex-wrap: wrap; overflow-x: visible; padding: var(--density-pad-block) var(--density-pad-inline); gap: calc(var(--density-pad-block) / 2); }
   .terminal-os .files-toolbar > .files-kernel-picker { flex: 0 0 auto; min-width: calc(var(--density-gap) * 8); }
   .terminal-os .files-toolbar-spacer { display: none; }
+  .terminal-os .files-switch + .files-switch { margin-left: 0; }
   .terminal-os .files-switch .window-tab { padding: 0 var(--density-pad-block); }
   .terminal-os .files-column { flex: 0 0 min(calc(var(--room-panel-w) + var(--density-gap) * 6), 85%); }
-  .terminal-os .files-column.files-preview { flex: 1 0 100%; }
+  .terminal-os .files-columns > .files-column:last-child:not(.files-preview) { flex: 1 0 100%; max-width: 100%; }
+  .terminal-os .files-column.files-preview { flex: 1 0 100%; max-width: 100%; }
 }
 @media (max-width: 768px) {
   .terminal-os .files-split { flex-direction: column; }
@@ -177,15 +181,29 @@ export const phoneFilesStyles = `
   .terminal-os .phone-file-row { display: flex; border-bottom: var(--rule); content-visibility: auto; contain-intrinsic-size: auto var(--touch-target); contain: layout style; }
   .terminal-os .phone-file-row button { display: flex; align-items: center; gap: var(--density-gap); min-height: var(--touch-target); min-width: var(--touch-target); padding: var(--density-radius); background: transparent; color: var(--ink); border: 0; }
   .terminal-os .phone-file-row button:first-child { flex: 1; min-width: 0; text-align: start; overflow-wrap: anywhere; }
-  .terminal-os .shell > .phone-bar-host[data-has-window-menu="true"] ~ .desktop .files-window[data-cached-window=files] .files-toolbar [data-phone-service-menu] { display: none; }
+  .terminal-os [data-files-finder-mode=icons] .phone-file-row { position: relative; border-bottom: 0; contain-intrinsic-size: auto calc(var(--touch-target) * 2.5); }
+  .terminal-os [data-files-finder-mode=icons] .phone-file-row button:first-child { flex-direction: column; justify-content: flex-start; padding-block-start: calc(var(--density-gap) * 1.5); text-align: center; }
+  .terminal-os [data-files-finder-mode=icons] .phone-file-row button:last-child { position: absolute; inset-block-start: 0; inset-inline-end: 0; }
+  .terminal-os [data-files-finder-mode=icons] .phone-file-row .files-glyph { flex-basis: calc(var(--px) * 40); width: calc(var(--px) * 40); height: calc(var(--px) * 40); }
+  .terminal-os [data-files-finder-mode=icons] .phone-file-row .files-glyph-file { width: auto; min-width: calc(var(--px) * 40); border-radius: var(--density-radius); white-space: nowrap; }
+  .terminal-os [data-files-finder-mode=icons] .phone-file-row .files-glyph + span { display: -webkit-box; width: 100%; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
+  .terminal-os [data-files-finder-mode=icons] .phone-file-row small { display: none; }
+  .terminal-os .shell > .phone-bar-host ~ .desktop .files-window[data-cached-window=files] .files-toolbar [data-phone-service-menu] { display: none; }
   .terminal-os .phone-files-navigation .files-switch button { min-height: var(--touch-target); }
   .terminal-os .phone-files-navigation .files-switch { margin-block: var(--density-gap); }
+  .terminal-os .phone-files-navigation .files-switch + .files-switch { margin-left: 0; }
+  .terminal-os .phone-files-navigation nav[aria-label="Folders"] .nav-row-primary { min-height: var(--touch-target); }
+  .terminal-os .phone-files-navigation nav[aria-label="Folders"] .nav-row-primary > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .terminal-os .phone-file-row [aria-pressed=true] { background: var(--surface-selected); }
   .terminal-os .files-window .files-viewer-pane { padding-bottom: var(--phone-prompt-reserve,4rem); box-sizing: border-box; }
+  .terminal-os .phone-files-preview-bar { display: flex; align-items: center; gap: var(--density-gap); flex: 0 0 auto; min-width: 0; padding-inline: var(--density-pad-block) var(--density-pad-inline); border-bottom: var(--rule); }
+  .terminal-os .phone-files-preview-back { display: inline-flex; align-items: center; gap: var(--density-pad-block); flex: 0 0 auto; min-height: var(--touch-target); padding: 0 var(--density-pad-block); background: transparent; color: var(--ink); border: 0; font: inherit; font-weight: 500; }
+  .terminal-os .phone-files-preview-back .icon { width: var(--nav-icon-size); height: var(--nav-icon-size); flex: none; }
+  .terminal-os .phone-files-preview-name { flex: 1 1 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; color: var(--ink); }
   .terminal-os .files-toolbar, .terminal-os .files-path { overflow-x: auto; flex-wrap: nowrap; flex-shrink: 0; }
   .terminal-os .files-toolbar { padding-inline: var(--density-pad-inline) 0; scroll-padding-inline-end: calc(var(--density-gap) * 2); }
   .terminal-os .files-toolbar::after { content: ""; flex: 0 0 calc(var(--density-gap) * 2); }
   .terminal-os .files-toolbar :is(button, .button-secondary, .workflow-settings-button, .button-inverted, .files-sync-pill), .terminal-os .files-path button { min-width: var(--touch-target); min-height: var(--touch-target); height: auto; }
-  .terminal-os .files-panel[data-files-sheet="content"] { position: fixed; top: auto !important; left: 0 !important; right: 0; bottom: 0; width: 100% !important; max-width: none; height: auto; max-height: 75dvh !important; margin: 0; padding-bottom: var(--density-gap); border-bottom: 0; border-radius: calc(var(--density-gap) * 2) calc(var(--density-gap) * 2) 0 0; }
+  .terminal-os .shell .files-panel[data-files-sheet="content"], .terminal-os .shell .files-panel[data-files-sheet="content"][data-phone-sheet] { position: fixed; inset: auto calc(var(--px) * -1) 0 !important; width: calc(100% + var(--px) * 2) !important; max-width: none; height: auto; max-height: 75dvh !important; margin: 0; padding-top: 0; padding-bottom: max(var(--density-gap), env(safe-area-inset-bottom)); border: var(--rule); border-bottom-color: transparent !important; border-radius: calc(var(--density-gap) * 2) calc(var(--density-gap) * 2) 0 0; }
 }
 `

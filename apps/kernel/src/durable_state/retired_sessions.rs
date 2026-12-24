@@ -57,6 +57,20 @@ pub(super) fn apply_event(
           AND json_extract(?1,'$.reason')=?2",
         params![payload, PROJECT_ARCHIVE_END_REASON],
     )?;
+    if kind == "session.ended" {
+        let ended: Option<(String, String)> = transaction
+            .query_row(
+                "SELECT owner_id, session_id FROM retired_sessions
+                WHERE owner_id=json_extract(?1,'$.session.host_daemon_id')
+                  AND session_id=json_extract(?1,'$.session.id')",
+                [payload],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        if let Some((owner, session)) = ended {
+            super::ended_room_runs::settle_in(transaction, &owner, &session)?;
+        }
+    }
     Ok(())
 }
 

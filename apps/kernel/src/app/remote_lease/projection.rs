@@ -135,7 +135,6 @@ impl<'a> RemoteLeaseRuntime<'a> {
             })?;
         // A relaunch after a provider sign-in retains the home turn on a successor run; the home
         // still names the ended one, so answer for the run that now carries the turn.
-        let requested_provider_run_id = provider_run_id;
         let provider_run_id = self.successor_provider_run_id(&leased_agent, provider_run_id);
         let provider_run_id = provider_run_id.as_str();
         let active_home_prompt_id = leased_agent.active_home_prompt_id.clone();
@@ -147,6 +146,7 @@ impl<'a> RemoteLeaseRuntime<'a> {
                 .and_then(|completion| completion.home_prompt_id.clone())
         });
         let home_prompt_started_at_ms = leased_agent.active_home_prompt_started_at_ms;
+        let home_prompt_promoted_at_ms = leased_agent.active_home_prompt_promoted_at_ms;
         let mut pumped_output_records = Vec::new();
         let mut settled_quiet = false;
         if pump_output {
@@ -183,12 +183,15 @@ impl<'a> RemoteLeaseRuntime<'a> {
                     if record.receipt.worker_provider_run_id.as_deref() == Some(provider_run_id) {
                         return true;
                     }
-                    // Admission retains the original run even when a successor
-                    // completes the same home turn and backing prompt.
+                    // Admission retains the original run even when a successor completes the same
+                    // home turn and backing prompt. Which of them the home asked about does not
+                    // matter: it names the original until it has seen the successor.
+                    let Some(admitted_run_id) = record.receipt.worker_provider_run_id.as_deref()
+                    else {
+                        return false;
+                    };
                     if record.receipt.phase
                         != crate::durable_state::worker_prompt_receipts::WorkerPromptReceiptPhase::Accepted
-                        || record.receipt.worker_provider_run_id.as_deref()
-                            != Some(requested_provider_run_id)
                     {
                         return false;
                     }
@@ -199,7 +202,7 @@ impl<'a> RemoteLeaseRuntime<'a> {
                                     == Some(leased_agent.backing_agent_id.as_str())
                         })
                     };
-                    owns_run(requested_provider_run_id)
+                    owns_run(admitted_run_id)
                         .is_some_and(|run| run.state() == crate::provider::ProviderRunState::Ended)
                         && owns_run(provider_run_id).is_some()
                 })
@@ -241,8 +244,10 @@ impl<'a> RemoteLeaseRuntime<'a> {
             .filter(|record| {
                 record.message_id.starts_with(
                     crate::transport::relay_peer::LEASED_NOTIFICATION_COMPLETION_PREFIX,
-                ) || home_prompt_started_at_ms
+                ) || (home_prompt_started_at_ms
                     .is_none_or(|started_at_ms| record.completed_at_ms >= started_at_ms)
+                    && home_prompt_promoted_at_ms
+                        .is_none_or(|promoted_at_ms| record.completed_at_ms > promoted_at_ms))
             })
             .map(|record| {
                 let is_notification = record.message_id.starts_with(
@@ -486,6 +491,14 @@ impl<'a> RemoteLeaseRuntime<'a> {
                 &leased_agent.backing_attachment_id,
             )
             .into_iter()
+            // The leased agents of one Room share a backing session, so each one's attachment
+            // gets the notices of all of them.
+            .filter(|record| {
+                record
+                    .agent_id
+                    .as_deref()
+                    .is_none_or(|agent_id| agent_id == leased_agent.backing_agent_id)
+            })
             .filter(|record| {
                 record
                     .provider_run_id
@@ -630,6 +643,16 @@ impl<'a> RemoteLeaseRuntime<'a> {
             .as_ref()
             .and_then(|run| run.terminal_diagnostic())
             .is_some_and(|diagnostic| !diagnostic.trim().is_empty());
+        // A message whose program never started has no settled turn to take the failure from.
+        let failure_without_turn = provider_run
+            .as_ref()
+            .filter(|_| provider_run_failed && home_prompt_id.is_some() && !settlement_recorded)
+            .and_then(|run| {
+                run.terminal_diagnostic().map(|diagnostic| {
+                    crate::provider::TurnOutcome::classify(run.adapter_key(), diagnostic)
+                })
+            })
+            .filter(crate::provider::TurnOutcome::is_error);
         let provider_run_has_projected_output = current_batch_has_provider_output
             || latest_output_history_completion_key.is_some()
             || history_cursor.output_prompt_key.as_deref()
@@ -838,7 +861,7 @@ impl<'a> RemoteLeaseRuntime<'a> {
                 completions.push(RelayProjectedCompletion {
                     model_usage: Vec::new(),
                     background_notifications: Vec::new(),
-                    failure: failure.clone(),
+                    failure: failure.clone().or(failure_without_turn),
                     message_id,
                     completed_at_ms,
                     home_prompt_id: home_prompt_id.clone(),
@@ -895,6 +918,7 @@ impl<'a> RemoteLeaseRuntime<'a> {
                 if agent.active_home_prompt_id.as_deref() == home_prompt_id.as_deref() {
                     agent.active_home_prompt_id = None;
                     agent.active_home_prompt_started_at_ms = None;
+                    agent.active_home_prompt_promoted_at_ms = None;
                     agent.applied_home_steer_ids.clear();
                 }
             }
@@ -1440,12 +1464,15 @@ impl<'a> RemoteLeaseRuntime<'a> {
                     // Only the home commits a provider switch or managed profile update; a
                     // lagging event of the previous worker run must not revert it.
                     if agent.provider() == projected_run.provider() {
+                        let merged_resume = projected_run
+                            .resume_state()
+                            .with_preserved_remembered_sessions(agent.provider_resume_state());
                         if projected_run.client_interface().is_chariox() {
                             if !projected_run.resume_state().is_empty() {
-                                let _ = self.app.agents.set_agent_provider_resume_state(
-                                    agent_id,
-                                    projected_run.resume_state().clone(),
-                                );
+                                let _ = self
+                                    .app
+                                    .agents
+                                    .set_agent_provider_resume_state(agent_id, merged_resume);
                             }
                         } else {
                             let _ = self.app.agents.set_agent_runtime_profile(
@@ -1456,7 +1483,7 @@ impl<'a> RemoteLeaseRuntime<'a> {
                                     .variant()
                                     .map(str::to_string)
                                     .or_else(|| agent.effort().map(str::to_string)),
-                                projected_run.resume_state().clone(),
+                                merged_resume,
                             );
                         }
                     }
@@ -1585,6 +1612,21 @@ impl<'a> RemoteLeaseRuntime<'a> {
                 .ok()
                 .map(|profile| profile.profile_id)
                 .or(raw_profile);
+            for flushed in self
+                .app
+                .operational_history_store()
+                .flush_pending_model_usage()
+            {
+                crate::runtime::usage_alerts::evaluate_turn_usage_alerts_from_app(
+                    self.app,
+                    &flushed.session_id,
+                    &flushed.agent_id,
+                    &flushed.provider,
+                    flushed.account_profile.as_deref(),
+                    &flushed.owner_user_id,
+                    flushed.recorded_at_ms,
+                );
+            }
             for completion in &matching_completions {
                 if completion.home_prompt_id.as_deref() == Some(prompt.id()) {
                     if let Err(error) = self
@@ -1601,7 +1643,29 @@ impl<'a> RemoteLeaseRuntime<'a> {
                             &completion.model_usage,
                         )
                     {
-                        tracing::warn!(session_id, agent_id, %error, "could not record leased model usage");
+                        self.app
+                            .operational_history_store()
+                            .queue_failed_model_usage(
+                                crate::history::model_usage::PendingModelUsageWrite {
+                                    session_id: session_id.to_string(),
+                                    agent_id: agent_id.to_string(),
+                                    prompt_id: prompt.id().to_string(),
+                                    run_id: projected_provider_run_id.clone(),
+                                    provider: adapter.to_string(),
+                                    account_provider: adapter.to_string(),
+                                    claude_session_id: None,
+                                    account_profile: account_profile.clone(),
+                                    owner_user_id: owner_user_id.clone(),
+                                    recorded_at_ms: completion.completed_at_ms,
+                                    usage: completion.model_usage.clone(),
+                                },
+                            );
+                        tracing::warn!(
+                            session_id,
+                            agent_id,
+                            %error,
+                            "could not record leased model usage; queued for retry"
+                        );
                     } else {
                         crate::runtime::usage_alerts::evaluate_turn_usage_alerts_from_app(
                             self.app,
@@ -2922,6 +2986,150 @@ mod explicit_completion_tests {
         );
     }
 
+    /// The provider was started again during a turn, for example for a new model, and the home saw
+    /// that before the turn ended. From then on it asks about the newer run and must still get
+    /// the ending, also when the provider is started once more before it asks again.
+    #[test]
+    fn a_home_that_followed_to_the_successor_run_gets_the_ending_of_the_turn() {
+        for started_once_more in [false, true] {
+            the_ending_reaches_a_home_that_names_a_successor(started_once_more);
+        }
+    }
+
+    fn the_ending_reaches_a_home_that_names_a_successor(started_once_more: bool) {
+        let mut config = DaemonConfig::for_tests();
+        config.accept_remote_leases = true;
+        let mut app = crate::app::DaemonApp::bootstrap(config).unwrap();
+        let lease = RemoteLeaseRuntime::new(&mut app)
+            .create_execution_lease(
+                "home-kernel",
+                "session-1",
+                "agent-home-1",
+                false,
+                "user-home",
+            )
+            .unwrap();
+        let leased = RemoteLeaseRuntime::new(&mut app)
+            .create_leased_agent(
+                &lease.id,
+                "managed-dev-stub",
+                "default",
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        let (admitted, outcome) = RemoteLeaseRuntime::new(&mut app)
+            .submit_leased_prompt(&leased.id, "go on after a new model", Vec::new())
+            .unwrap();
+        assert!(matches!(outcome, PromptSubmissionOutcome::Started { .. }));
+        correlate_home_prompt(&mut app, &leased, &admitted, "home-prompt");
+        // Ends the run that carries the turn and starts the next one, as a new model does.
+        let start_again = |app: &mut crate::app::DaemonApp, from: &str, to: &str| {
+            let mut ended = app.providers.get_run(from).unwrap();
+            ended.mark_ended();
+            app.providers_mut().insert_run_for_test(ended);
+            let mut run = provider_run(
+                to,
+                &leased.backing_session_id,
+                &leased.backing_agent_id,
+                "managed-dev-stub",
+                "managed-dev-stub",
+                ProviderClientInterface::Chariox,
+            );
+            run.mark_running();
+            app.providers_mut().insert_run_for_test(run);
+        };
+        start_again(&mut app, &admitted, "successor-run");
+        let drain = |app: &mut crate::app::DaemonApp, run: &str| {
+            let (_, event) = RemoteLeaseRuntime::new(app)
+                .drain_leased_runtime_projection(&leased.id, run, false)
+                .unwrap()
+                .expect("the drain should answer");
+            let RelayPeerEvent::LeasedRuntimeProjection {
+                provider_run_id,
+                completions,
+                ..
+            } = event;
+            (provider_run_id, completions)
+        };
+        let (answered, completions) = drain(&mut app, &admitted);
+        assert_eq!(
+            answered, "successor-run",
+            "the home learns of the newer run"
+        );
+        assert!(
+            completions.is_empty(),
+            "the turn still runs: {completions:?}"
+        );
+
+        let last = if started_once_more {
+            start_again(&mut app, "successor-run", "third-run");
+            "third-run"
+        } else {
+            "successor-run"
+        };
+        let settled = app
+            .complete_active_prompt(
+                &leased.backing_session_id,
+                &leased.backing_agent_id,
+                Some(last),
+            )
+            .unwrap();
+        // The worker also observed the workspace when the turn began, on the admitted run.
+        let began = crate::git_observer::GitTurnSnapshot {
+            session_id: leased.backing_session_id.clone(),
+            agent_id: leased.backing_agent_id.clone(),
+            provider: "managed-dev-stub".to_string(),
+            model: "managed-dev-stub".to_string(),
+            provider_run_id: admitted.clone(),
+            provider_session_id: None,
+            prompt_id: settled.completed.id().to_string(),
+            turn_id: settled.completed.id().to_string(),
+            source_attachment_id: None,
+            prompt_origin: None,
+            external_provider: None,
+            external_provider_session_id: None,
+            external_provider_turn_id: None,
+            started_at_ms: None,
+            machine_id: None,
+            prompt_summary: String::new(),
+            repo_root: "/tmp/repo".to_string(),
+            worktree_path: "/tmp/repo".to_string(),
+            branch: None,
+            head_sha: None,
+            upstream_ref: None,
+            ahead_count: None,
+            status_fingerprint: String::new(),
+            is_dirty: false,
+            workspace_live_sync_tracked: false,
+            workspace_live_sync_file_snapshots: Default::default(),
+        };
+        app.completed_git_turn_snapshot_store().record(
+            crate::git_observer::CompletedGitTurnSnapshot::new(
+                began.clone(),
+                began,
+                None,
+                crate::session::unix_epoch_ms(),
+            ),
+        );
+        let (answered, completions) = drain(&mut app, "successor-run");
+        assert_eq!(answered, last);
+        assert_eq!(completions.len(), 1, "{completions:?}");
+        assert_eq!(
+            completions[0].message_id,
+            format!("prompt-complete:{}", settled.completed.id())
+        );
+        assert_eq!(
+            completions[0].home_prompt_id.as_deref(),
+            Some("home-prompt")
+        );
+    }
+
     /// After a provider sign-in the worker relaunches the provider and keeps the home turn on a
     /// successor run; a drain that still names the ended run answers for the successor.
     #[test]
@@ -3002,6 +3210,60 @@ mod explicit_completion_tests {
             "provider-run-successor",
             "a successor that exited before the drain still answers for the home turn"
         );
+    }
+
+    /// Two agents of one Room work here. A notice about one of them, such as its new model, belongs
+    /// into its own transcript only; one that names no agent reaches both, as before.
+    #[test]
+    fn a_notice_about_one_leased_agent_reaches_only_that_agent() {
+        let mut config = DaemonConfig::for_tests();
+        config.accept_remote_leases = true;
+        let mut app = crate::app::DaemonApp::bootstrap(config).unwrap();
+        let [changed, other] = ["agent-home-1", "agent-home-2"].map(|home_agent| {
+            let lease = RemoteLeaseRuntime::new(&mut app)
+                .create_execution_lease("home-kernel", "session-1", home_agent, false, "user-home")
+                .unwrap();
+            RemoteLeaseRuntime::new(&mut app)
+                .create_leased_agent(
+                    &lease.id,
+                    "managed-dev-stub",
+                    "default",
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap()
+        });
+        assert_eq!(changed.backing_session_id, other.backing_session_id);
+        let session = changed.backing_session_id.clone();
+        let everyone = app.attachments.list_session_attachment_ids(&session);
+        for leased in [&changed, &other] {
+            assert!(everyone.contains(&leased.backing_attachment_id));
+        }
+        for (agent, text) in [
+            (Some(changed.backing_agent_id.as_str()), "Model changed."),
+            (None, "For the whole Room."),
+        ] {
+            app.record_notice_for_agent(&session, None, agent, everyone.clone(), text);
+        }
+        let notices = |app: &mut crate::app::DaemonApp,
+                       leased: &crate::execution_lease::LeasedAgent| {
+            let (_, event) = RemoteLeaseRuntime::new(app)
+                .drain_leased_runtime_projection(&leased.id, "no-run", false)
+                .unwrap()
+                .expect("the notices should be projected");
+            let RelayPeerEvent::LeasedRuntimeProjection { notices, .. } = event;
+            notices
+        };
+        assert_eq!(
+            notices(&mut app, &changed),
+            ["Model changed.", "For the whole Room."]
+        );
+        assert_eq!(notices(&mut app, &other), ["For the whole Room."]);
     }
 
     #[test]
@@ -4271,6 +4533,23 @@ mod explicit_completion_tests {
         ));
         assert!(leased_provider_requires_explicit_completion(
             "claude",
+            Some(&run),
+        ));
+    }
+
+    /// A program that thinks in silence is not finished: only its own report ends the turn.
+    #[test]
+    fn antigravity_leased_runs_require_explicit_completion() {
+        let run = provider_run(
+            "provider-run-antigravity",
+            "session-1",
+            "agent-1",
+            "antigravity",
+            "antigravity",
+            ProviderClientInterface::Chariox,
+        );
+        assert!(leased_provider_requires_explicit_completion(
+            "antigravity",
             Some(&run),
         ));
     }

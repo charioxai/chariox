@@ -80,11 +80,28 @@ export class NativeWorkerControl {
  retireState(encoder){
   if(this.auto&&encoder!==undefined&&this.auto.encoder!==encoder)return;
   this.retiredAt=performance.now();
-  if(!this.auto)return;
-  const generation=this.auto.generation;this.auto=null;this.lease=null;
+  // Row 1363: the film below the page goes with every retiring event; only an encoder's own end leaves it.
+  const film=this.film;
+  if(!this.auto&&!(film&&encoder===undefined))return;
+  const generation=Math.max(this.auto?.generation??0,film?.generation??0);this.auto=null;this.lease=null;
+  // An encoder's end leaves the film on the glass, if it is still allowed: hidden even for one picture, it leaves the
+  // page's open hole dark.
+  const stays=Boolean(film)&&encoder!==undefined&&film.current();
+  if(film&&!stays)this.film=null;
   const pipe=this.retires;
-  try{if(!pipe||pipe.destroyed)throw Error();pipe.write(`${generation}\n`);if(pipe.writableLength)throw Error();}
+  try{if(!pipe||pipe.destroyed)throw Error();pipe.write(`${generation}${stays?' encoder':''}\n`);if(pipe.writableLength)throw Error();}
   catch{this.fence();}
+  if(film&&!stays)film.end('retired');
+  else if(film&&this.film===film){film.generation=++this.generation;film.permit();}
+ }
+ // Row 1363: a film shares the worker's generations, so one line on the retire pipe ends whatever is on its way.
+ admitFilm(film){film.generation=++this.generation;this.film=film;}
+ closeFilm(film){
+  const {generation}=film;if(this.film===film)this.film=null;
+  if(this.closed)return;
+  // Off the glass before anything else is read back; then the worker lets the screen go.
+  if(generation){try{if(!this.retires||this.retires.destroyed)throw Error();this.retires.write(`${generation}\n`);if(this.retires.writableLength)throw Error();}catch{this.fence();return;}}
+  void this.request('film',{}).catch(()=>{});
  }
  // A retirement that cannot be delivered leaves nothing to trust: close and kill the worker.
  fence(){this.close();if(this.fenced)return;this.fenced=true;try{this.child.kill('SIGKILL');}catch(error){if(error?.code!=='ESRCH')throw error;}}
@@ -153,5 +170,5 @@ export class NativeWorkerControl {
  }
  delivered(encoder,revision){this.notify({delivered:encoder,revision});}
  commit(encoder,serial,admit=true){this.notify({commit:encoder,serial,...(admit?{}:{admit:false})});}
- close(){if(this.closed)return;this.closed=true;live.delete(this);if(this.flushScheduled!==null)clearImmediate(this.flushScheduled);this.flushScheduled=null;this.notifications=[];for(const p of this.pending.values())p.reject(Error('MP-11: native worker closed'));this.pending.clear();for(const entry of this.autos.values()){if(entry.done&&!entry.taken)discardPacket(entry.done.packet);entry.reject(Error('MP-11: native worker closed'));}this.autos.clear();this.auto=null;this.lease=null;}
+ close(){if(this.closed)return;this.closed=true;live.delete(this);if(this.flushScheduled!==null)clearImmediate(this.flushScheduled);this.flushScheduled=null;this.notifications=[];for(const p of this.pending.values())p.reject(Error('MP-11: native worker closed'));this.pending.clear();for(const entry of this.autos.values()){if(entry.done&&!entry.taken)discardPacket(entry.done.packet);entry.reject(Error('MP-11: native worker closed'));}this.autos.clear();this.auto=null;this.lease=null;this.film?.end('worker_ended');}
 }

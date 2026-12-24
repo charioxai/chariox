@@ -44,6 +44,9 @@ pub(super) fn canonical_legacy_meta_tool_name(tool_name: &str) -> Option<&'stati
         MESSAGES_PROPOSE_REPLY
         | "chariox_messages_propose_reply"
         | "mcp__chariox__chariox_messages_propose_reply" => Some(MESSAGES_PROPOSE_REPLY),
+        MESSAGES_DELETE_MESSAGE
+        | "chariox_messages_delete_message"
+        | "mcp__chariox__chariox_messages_delete_message" => Some(MESSAGES_DELETE_MESSAGE),
         META_HISTORY_SEARCH_TOOL
         | "chariox_meta_history_search"
         | "mcp__chariox__chariox_meta_history_search" => Some(META_HISTORY_SEARCH_TOOL),

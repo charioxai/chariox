@@ -1,14 +1,87 @@
 // MP-08/MP-10/MP-11: one worker, eight repair chains and a <=3 video queue.
+/** Row 1448: without a graphics card the browser turns a video picture into RGB only with the help of the page's main thread,
+ * and right after a click that is busy replacing the page copy. This does it in the worker alone. Rows like those of the
+ * picture before keep their pixels, and as pages are mostly flat, four pixels like the four before them are copied. */
+class OwnColours {
+ constructor(){this.next=null;this.last=null;this.pixels=null;this.known=false;}
+ accepts(frame,width,height){
+  const part=frame.visibleRect,colour=frame.colorSpace;
+  return frame.format==='I420'&&width%4===0&&height%2===0&&part?.width===width&&part.height===height&&!part.x&&!part.y&&colour?.fullRange===false&&colour.matrix==='smpte170m';
+ }
+ async convert(frame,width,height){
+  const luma=width*height,chroma=width/2;
+  if(this.pixels?.width!==width||this.pixels.height!==height){
+   const planes=()=>{const raw=new Uint8Array(luma*3/2);return {raw,fours:new Uint32Array(raw.buffer,0,luma/4),twos:new Uint16Array(raw.buffer)};};
+   this.next=planes();this.last=planes();this.known=false;
+   this.pixels=new ImageData(width,height);this.words=new Uint32Array(this.pixels.data.buffer);
+   // The browser's own whole-number arithmetic (libyuv, BT.601), so that a picture drawn here and one drawn by it are the same.
+   const table=by=>Int32Array.from({length:256},(_,i)=>(i-128)*by);
+   this.y=Int32Array.from({length:256},(_,i)=>(i*257*18997>>>16)-1160);this.rv=table(102);this.gu=table(-25);this.gv=table(-52);this.bu=table(128);
+   this.clamp=Uint8Array.from({length:1024},(_,i)=>Math.max(0,Math.min(255,i-384)));
+  }
+  const {next,last,known,words,y,rv,gu,gv,bu,clamp}=this,{raw,fours,twos}=next;
+  await frame.copyTo(raw,{layout:[{offset:0,stride:width},{offset:luma,stride:chroma},{offset:luma*5/4,stride:chroma}]});
+  const same=(now,before,from,to)=>{while(from<to&&now[from]===before[from])from++;return from===to;};
+  let colours=false;
+  for(let row=0;row<height;row++){
+   let at=row*width,u=luma+(row>>1)*chroma,v=u+luma/4,four=0,us=-1,vs=0;
+   if(row%2===0)colours=known&&same(twos,last.twos,u>>1,u+chroma>>1)&&same(twos,last.twos,v>>1,v+chroma>>1);
+   if(colours&&same(fours,last.fours,at>>2,at+width>>2))continue;
+   for(const end=at+width;at<end;at+=4,u+=2,v+=2){
+    const nextFour=fours[at>>2],nextUs=twos[u>>1],nextVs=twos[v>>1];
+    if(nextFour===four&&nextUs===us&&nextVs===vs){words[at]=words[at-4];words[at+1]=words[at-3];words[at+2]=words[at-2];words[at+3]=words[at-1];continue;}
+    four=nextFour;us=nextUs;vs=nextVs;
+    for(let pair=0;pair<2;pair++){
+     const red=rv[raw[v+pair]],green=gu[raw[u+pair]]+gv[raw[v+pair]],blue=bu[raw[u+pair]];
+     for(let i=at+pair*2,to=i+2;i<to;i++){const light=y[raw[i]];words[i]=0xff000000|clamp[(light+blue>>6)+384]<<16|clamp[(light+green>>6)+384]<<8|clamp[(light+red>>6)+384];}
+    }
+   }
+  }
+  this.next=last;this.last=next;this.known=true;
+  return this.pixels;
+ }
+}
 const inWorker=typeof WorkerGlobalScope!=='undefined'&&globalThis instanceof WorkerGlobalScope;
 if(inWorker){
- const channels=new Map();let writer=null,writing=Promise.resolve(),lastTimestamp=0,lastSinkFrame=null,lastWriteAt=-Infinity;
+ const channels=new Map();let writer=null,offscreen=null,offscreenCtx=null,writing=Promise.resolve(),lastTimestamp=0,lastSinkFrame=null,lastWriteAt=-Infinity;
  const recentWrites=[];
+ // Row 1448: the front canvas lies over the page copy for a moment after a click, empty. The first picture the kernel sends
+ // for its own switch to video goes there straight from here; the page takes over with the sink canvas a little later.
+ let front=null,frontOn=false,frontShown=false,own=null,drawing=Promise.resolve();
+ const toFront=(reveal,width,height)=>{
+  if(!frontOn||!front||!(frontShown||reveal))return;
+  frontShown=true;
+  if(front.canvas.width!==width)front.canvas.width=width;
+  if(front.canvas.height!==height)front.canvas.height=height;
+  front.drawImage(offscreen,0,0);
+ };
  const now=()=>globalThis.performance?performance.timeOrigin+performance.now():Date.now();
  const mono=()=>globalThis.performance?performance.now():Date.now();
  const retire=channel=>{const state=channels.get(channel);channels.delete(channel);if(state?.decoder?.state!=='closed')state?.decoder?.close();return state;};
  const fail=channel=>{const state=retire(channel);for(const job of state?.pending?.values()??[])self.postMessage({id:job.id,error:'MD-DISPLAY: worker decode failed'});};
  self.onmessage=({data})=>{
-  if(data.op==='sink'){lastSinkFrame?.close();lastSinkFrame=null;lastWriteAt=-Infinity;recentWrites.length=0;writer=data.writable.getWriter();return;}
+  if(data.op==='sink'){lastSinkFrame?.close();lastSinkFrame=null;lastWriteAt=-Infinity;recentWrites.length=0;offscreen=null;offscreenCtx=null;writer=data.writable.getWriter();return;}
+  if(data.op==='canvas'){lastSinkFrame?.close();lastSinkFrame=null;writer=null;offscreen=data.canvas??null;offscreenCtx=offscreen?offscreen.getContext('2d',data.options??{alpha:false}):null;return;}
+  if(data.op==='front'){
+   if(data.canvas){
+    front=data.canvas.getContext('2d');
+    // With a graphics card drawImage is the fast way and waits for nobody.
+    try{const gl=new OffscreenCanvas(1,1).getContext('webgl',{failIfMajorPerformanceCaveat:true});own=gl?null:new OwnColours();gl?.getExtension('WEBGL_lose_context')?.loseContext();}catch{own=null;}
+   }
+   frontOn=data.on===true;frontShown=false;
+   if(front&&!data.canvas){
+    // Its full size now, while the click is still on its way: a canvas that grows with its first picture reaches the screen a frame later.
+    const {canvas}=front,full=frontOn&&lastSinkFrame&&offscreen?offscreen:{width:1,height:1};
+    if(canvas.width!==full.width)canvas.width=full.width;
+    if(canvas.height!==full.height)canvas.height=full.height;
+    front.clearRect(0,0,canvas.width,canvas.height);
+    // The first run is the slow one: it goes over the picture that is already there, before the new one arrives.
+    const shown=frontOn&&own&&lastSinkFrame;
+    if(shown)drawing=drawing.then(async()=>{if(shown===lastSinkFrame&&own.accepts(shown,full.width,full.height))await own.convert(shown,full.width,full.height);}).catch(()=>{});
+   }
+   if(!frontOn&&own)drawing=drawing.then(()=>{if(!frontOn)own=new OwnColours();});
+   return;
+  }
   if(data.op==='last'){const f=lastSinkFrame?lastSinkFrame.clone():null;if(f)self.postMessage({id:data.id,frame:f},[f]);else self.postMessage({id:data.id,frame:null});return;}
   if(data.op==='write'){const f=data.frame;if(writer&&f){const ts=Math.max(Math.round(mono()*1000),lastTimestamp+1);lastTimestamp=ts;let out=f;try{if(typeof VideoFrame!=='undefined'){out=new VideoFrame(f,{timestamp:ts});f.close();}}catch{out=f;}writing=writing.then(async()=>{try{await writer.ready;await writer.write(out);}catch{}finally{out.close();}});}else f?.close();return;}
   const {id,codec,key,sequence,width,height,bytes}=data,channel=data.channel??0;
@@ -34,6 +107,23 @@ if(inWorker){
       if(channels.get(channel)!==current){frame.close();return;}
       let image=frame,writtenAt;
       try{
+       if(job.sink&&offscreenCtx&&!writer){
+        if(offscreen.width!==job.width)offscreen.width=job.width;
+        if(offscreen.height!==job.height)offscreen.height=job.height;
+        const context=offscreenCtx;let rgb=null;
+        if(frontOn&&own?.accepts(frame,job.width,job.height)){
+         rgb=await own.convert(frame,job.width,job.height).catch(()=>null);
+         if(channels.get(channel)!==current||offscreenCtx!==context){frame.close();return;}
+        }
+        if(rgb)context.putImageData(rgb,0,0);else context.drawImage(frame,0,0,job.width,job.height);
+        toFront(job.reveal,job.width,job.height);
+        const committedAt=now();
+        lastSinkFrame?.close();lastSinkFrame=frame.clone();
+        frame.close();
+        current.pending.delete(timestamp);
+        self.postMessage({id:job.id,frame:null,decodedAt,committedAt,timestamp});
+        return;
+       }
        if(job.sink&&writer){
         if(job.noReturn){
          // Prevent TCP-coalesced frames during sustained 60fps motion from overwriting each other
@@ -63,9 +153,12 @@ if(inWorker){
       finally{if(job.noReturn||image!==frame)frame.close();}
      };
      // Track writes remain source-ordered even when writable backpressure waits.
-     if(job.sink&&writer){writing=writing.then(deliver,deliver);}else void deliver();
+     if(job.sink&&writer){writing=writing.then(deliver,deliver);}
+     // A picture that is still being turned into RGB is not overtaken by the next one.
+     else if(job.sink&&own)drawing=drawing.then(deliver,deliver);else void deliver();
     },error:()=>{if(channels.get(channel)===current){if(current.pending.size===0)self.postMessage({id:null,error:'MD-DISPLAY: worker decode failed'});fail(channel);}}});
-    state.decoder.configure({codec,codedWidth:width,codedHeight:height,optimizeForLatency:true,...(codec.startsWith('avc1.')?{colorSpace:{primaries:'bt709',transfer:'bt709',matrix:'smpte170m',fullRange:false}}:{})});
+    const colorSpace=codec.startsWith('avc1.')?{primaries:'bt709',transfer:'bt709',matrix:'smpte170m',fullRange:false}:codec==='vp8'?{primaries:'bt709',transfer:'bt709',matrix:'bt709',fullRange:false}:undefined;
+    state.decoder.configure({codec,codedWidth:width,codedHeight:height,optimizeForLatency:true,...(colorSpace?{colorSpace}:{})});
    }
    // MP-08/MP-10/MP-11: sparse damage/repairs make sequence a dependency
    // cursor, never a60Hz media clock. Native live tracks must see the actual
@@ -80,10 +173,13 @@ export class WorkerVideoDecoder {
  constructor(WorkerClass=globalThis.Worker){
   this.jobs=new Map();this.channels=new Map();this.next=0;this.closed=false;
   this.worker=new WorkerClass(new URL('./decoder-worker.mjs',import.meta.url),{type:'module',name:'MD-DISPLAY decoder'});
-  this.worker.onmessage=({data})=>{const p=this.jobs.get(data.id);if(!p){data.frame?.close();return}clearTimeout(p.timer);this.jobs.delete(data.id);if(p.channel>=0)this.channels.set(p.channel,(this.channels.get(p.channel)??1)-1);if(data.error)p.reject(Error(data.error));else p.resolve(p.sink?{image:data.frame??null,decodedAt:data.decodedAt,writtenAt:data.writtenAt,timestamp:data.timestamp}:data.frame)};
+  this.worker.onmessage=({data})=>{const p=this.jobs.get(data.id);if(!p){data.frame?.close();return}clearTimeout(p.timer);this.jobs.delete(data.id);if(p.channel>=0)this.channels.set(p.channel,(this.channels.get(p.channel)??1)-1);if(data.error)p.reject(Error(data.error));else p.resolve(p.sink?{image:data.frame??null,decodedAt:data.decodedAt,writtenAt:data.writtenAt,committedAt:data.committedAt,timestamp:data.timestamp}:data.frame)};
   this.worker.onerror=()=>this.close();
  }
  setSink(writable){this.worker.postMessage({op:'sink',writable},[writable]);}
+ setCanvas(canvas,options){this.worker.postMessage({op:'canvas',canvas,options},canvas?[canvas]:[]);}
+ setFront(canvas){this.worker.postMessage({op:'front',canvas,on:false},[canvas]);}
+ showFront(on){if(!this.closed)this.worker.postMessage({op:'front',on});}
  writeSink(frame){if(!this.closed)this.worker.postMessage({op:'write',frame},[frame]);else frame?.close?.();}
  lastSinkFrame(){
   if(this.closed)return Promise.resolve(null);
@@ -98,7 +194,7 @@ export class WorkerVideoDecoder {
   return new Promise((resolve,reject)=>{
    const id=++this.next,timer=setTimeout(()=>{this.jobs.delete(id);this.channels.set(channel,(this.channels.get(channel)??1)-1);reject(Error('MD-DISPLAY: worker decode timeout'));this.close()},5000);
    this.jobs.set(id,{channel,sink,resolve,reject,timer});this.channels.set(channel,(this.channels.get(channel)??0)+1);
-   try{this.worker.postMessage({id,channel,codec:frame.codec,key:frame.key,sequence:frame.sequence,width:frame.width,height:frame.height,cssWidth:frame.css_width,cssHeight:frame.css_height,sink,noReturn,bytes},[bytes.buffer])}catch(error){clearTimeout(timer);this.jobs.delete(id);this.channels.set(channel,(this.channels.get(channel)??1)-1);reject(error);this.close()}
+   try{this.worker.postMessage({id,channel,codec:frame.codec,key:frame.key,sequence:frame.sequence,width:frame.width,height:frame.height,cssWidth:frame.css_width,cssHeight:frame.css_height,...(frame.reveal===true?{reveal:true}:{}),sink,noReturn,bytes},[bytes.buffer])}catch(error){clearTimeout(timer);this.jobs.delete(id);this.channels.set(channel,(this.channels.get(channel)??1)-1);reject(error);this.close()}
   });
  }
  reset(channel){
@@ -107,3 +203,4 @@ export class WorkerVideoDecoder {
  }
  close(){if(this.closed)return;this.closed=true;for(const p of this.jobs.values()){clearTimeout(p.timer);p.reject(Error('MD-DISPLAY: decoder worker closed'))}this.jobs.clear();this.channels.clear();this.worker.terminate()}
 }
+export{OwnColours};

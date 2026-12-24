@@ -529,7 +529,7 @@ fn node_v2_upload_is_refused_when_node_runtime_is_unavailable() {
         "appId": "com.example.node.unavailable",
         "version": "1.0.0",
         "publisher": { "id": "com.example", "keyId": "developer-1", "name": "Developer" },
-        "appContractVersion": 2,
+        "appContractVersion": 3,
         "resourcePolicy": "chariox.app.resources.v1",
         "brokerContract": "1.0.0",
         "requiredFeatures": ["node-v8"],
@@ -555,5 +555,118 @@ fn node_v2_upload_is_refused_when_node_runtime_is_unavailable() {
         Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap(),
         PreparationSource::Publisher,
     ));
-    assert_eq!(result.err(), Some(PreparationError::NodeRuntimeUnavailable));
+    assert_eq!(
+        result.err(),
+        Some(PreparationError::NodeRuntimeUnavailable(
+            NodeUnavailable::Worker
+        ))
+    );
+}
+
+/// A portable App signed by the test's publisher key, declaring these agent rights.
+fn agents_archive(app_id: &str, agents: &[&str]) -> Vec<u8> {
+    super::test_package::archive_signed(
+        27,
+        app_id,
+        "1.0.0",
+        json!({ "id": "com.example", "keyId": "developer-1", "name": "Developer" }),
+        json!({ "agents": agents }),
+    )
+}
+
+#[test]
+fn only_apps_signed_by_a_chariox_key_may_declare_agent_rights() {
+    let _env = crate::env_lock::lock();
+    let root = Scratch::new();
+    let pins = root.0.join("pins");
+    fs::create_dir(&pins).unwrap();
+    // SAFETY: serialized and restored by env_lock.
+    unsafe { std::env::set_var("CHARIOX_BUILTIN_APPS_DIR", &pins) };
+    let store = root.store();
+    // The owner trusts this publisher. That lets its Apps in, and gives them no agents.
+    enroll(&store, "alice");
+    let (uploads, service) = service(&store);
+    let prepare = |handle: &str| {
+        runtime()
+            .block_on(service.prepare_portable(
+                "alice".into(),
+                handle.into(),
+                Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap(),
+                PreparationSource::Publisher,
+            ))
+            .map(|_| ())
+    };
+    let rights = |bytes: &[u8]| {
+        let policy = VerificationPolicy::new(
+            crate::local::LOCAL_DAEMON_PROTOCOL_VERSION,
+            vec![publisher()],
+        );
+        crate::runtime::builtin_apps::agent_rights(&verify(bytes, &policy).unwrap())
+    };
+    let asking = agents_archive("com.example.asking", &["read", "activate"]);
+    let plain = agents_archive("com.example.plain", &[]);
+    // One upload each: the rule is asked at every preparation, not only at the first.
+    let asking_upload = upload(&uploads, "alice", &asking, true);
+    let plain_upload = upload(&uploads, "alice", &plain, true);
+
+    assert_eq!(
+        prepare(&asking_upload),
+        Err(PreparationError::AgentsRightReserved)
+    );
+    assert_eq!(prepare(&plain_upload), Ok(()));
+    // An App installed before this rule keeps running, without the right.
+    assert_eq!(rights(&asking), vec![]);
+
+    // The same key shipped with this release as a Chariox key.
+    fs::write(
+        pins.join("com.example.publisher.json"),
+        json!({
+            "publisher_id": "com.example",
+            "key_id": "developer-1",
+            "public_key_base64": STANDARD.encode(publisher().public_key.as_bytes()),
+        })
+        .to_string(),
+    )
+    .unwrap();
+    assert_eq!(prepare(&asking_upload), Ok(()));
+    assert_eq!(
+        rights(&asking),
+        vec![
+            chariox_app_package::AssetAccess::Read,
+            chariox_app_package::AssetAccess::Activate
+        ]
+    );
+    assert_eq!(rights(&plain), vec![]);
+
+    // This release's Chariox key is another one: the publisher's older copy may not have the
+    // agents, and says so as an old copy. An App of it that asks for no agents still installs.
+    fs::write(
+        pins.join("com.example.publisher.json"),
+        json!({
+            "publisher_id": "com.example",
+            "key_id": "developer-2",
+            "public_key_base64": STANDARD.encode(
+                SigningKey::from_bytes(&[28; 32])
+                    .verifying_key()
+                    .as_bytes(),
+            ),
+        })
+        .to_string(),
+    )
+    .unwrap();
+    assert_eq!(
+        prepare(&asking_upload),
+        Err(PreparationError::CharioxKeyUnknown)
+    );
+    assert_eq!(prepare(&plain_upload), Ok(()));
+
+    // The same old copy on a machine whose owner never trusted that key.
+    let handle = upload(&uploads, "bob", &plain, true);
+    let unknown = runtime().block_on(service.prepare_portable(
+        "bob".into(),
+        handle,
+        Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap(),
+        PreparationSource::Publisher,
+    ));
+    assert_eq!(unknown.err(), Some(PreparationError::CharioxKeyUnknown));
 }

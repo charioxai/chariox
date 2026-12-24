@@ -42,6 +42,9 @@ use crate::runtime::command::KernelCommand;
 use crate::runtime::state::KernelRuntimeState;
 use crate::transport::runtime_tools::{RuntimeToolResult, RuntimeToolSpec};
 
+pub(crate) mod progress;
+use progress::StoreInstallRun;
+
 const STORE_CATALOG_SCHEMA: &str = "chariox.store.catalog.v1";
 const MAX_CATALOG_BYTES: usize = 4 * 1024 * 1024;
 const CATALOG_CACHE_TTL: Duration = Duration::from_secs(30);
@@ -56,6 +59,7 @@ const STORE_PACKAGE_DOWNLOAD: PackageDownloadLimits = PackageDownloadLimits {
     min_bytes_per_sec: 64 * 1024,
 };
 const STORE_NOT_CONFIGURED_MESSAGE: &str = "No Store is set up on this machine.";
+const CATALOG_NOT_FOUND_MESSAGE: &str = "Store catalog returned HTTP 404";
 
 #[derive(Debug, Clone, Deserialize)]
 struct SignedCatalogPublisher {
@@ -313,6 +317,7 @@ fn download_package(
     package_bytes: u64,
     max_bytes: usize,
     limits: PackageDownloadLimits,
+    on_received: &dyn Fn(u64),
 ) -> Result<Vec<u8>, DaemonError> {
     download_package_with(
         crate::outbound_dial::agent_builder(),
@@ -321,13 +326,14 @@ fn download_package(
         package_bytes,
         max_bytes,
         limits,
+        on_received,
     )
 }
 
 /// What the download worker reports while it reads.
 enum DownloadEvent {
-    /// The response head or more body bytes arrived.
-    Progress,
+    /// The response head arrived, or more of the body: the body bytes read so far.
+    Progress(u64),
     Done(Result<Vec<u8>, DaemonError>),
 }
 
@@ -344,6 +350,7 @@ fn download_package_with(
     package_bytes: u64,
     max_bytes: usize,
     limits: PackageDownloadLimits,
+    on_received: &dyn Fn(u64),
 ) -> Result<Vec<u8>, DaemonError> {
     download_package_run(
         builder,
@@ -352,6 +359,7 @@ fn download_package_with(
         package_bytes,
         max_bytes,
         limits,
+        on_received,
     )
     .0
 }
@@ -363,6 +371,7 @@ fn download_package_run(
     package_bytes: u64,
     max_bytes: usize,
     limits: PackageDownloadLimits,
+    on_received: &dyn Fn(u64),
 ) -> (
     Result<Vec<u8>, DaemonError>,
     Option<std::thread::JoinHandle<()>>,
@@ -418,7 +427,10 @@ fn download_package_run(
             .saturating_sub(quiet_since.elapsed())
             .min(cap.saturating_sub(started.elapsed()));
         match received.recv_timeout(wait) {
-            Ok(DownloadEvent::Progress) => last_progress = Some(Instant::now()),
+            Ok(DownloadEvent::Progress(received)) => {
+                last_progress = Some(Instant::now());
+                on_received(received);
+            }
             Ok(DownloadEvent::Done(result)) => break result,
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) if started.elapsed() >= cap => {
                 break Err(store_error(
@@ -481,7 +493,7 @@ fn fetch_package_body(
             ));
         }
     };
-    let _ = events.send(DownloadEvent::Progress);
+    let _ = events.send(DownloadEvent::Progress(0));
     if let Some(len) = response
         .header("content-length")
         .and_then(|value| value.parse::<u64>().ok())
@@ -519,7 +531,10 @@ fn fetch_package_body(
             ));
         }
         // The caller may already have given up; a closed channel ends the read early.
-        if events.send(DownloadEvent::Progress).is_err() {
+        if events
+            .send(DownloadEvent::Progress(out.len() as u64))
+            .is_err()
+        {
             return Err(store_error(
                 "store_unavailable",
                 "the Store App package download was abandoned",
@@ -554,6 +569,14 @@ fn resolve_store(config: &UserStoreConfig) -> Result<Option<StoreRegistry>, Daem
             trusted,
         }));
     };
+    Ok(Some(registry_with_owner_pin(url, trusted, config)))
+}
+
+fn registry_with_owner_pin(
+    url: String,
+    mut trusted: Vec<TrustedPublisher>,
+    config: &UserStoreConfig,
+) -> StoreRegistry {
     if let Some(pin) = config.configured_publisher_pin() {
         if !trusted
             .iter()
@@ -562,7 +585,45 @@ fn resolve_store(config: &UserStoreConfig) -> Result<Option<StoreRegistry>, Daem
             trusted.push(pin);
         }
     }
-    Ok(Some(StoreRegistry { url, trusted }))
+    StoreRegistry { url, trusted }
+}
+
+struct LinkedCloudStore {
+    registry: StoreRegistry,
+    /// The Cloud named no address; its `/store` is assumed and may not exist.
+    assumed: bool,
+}
+
+/// The Store of the Cloud this kernel is linked to, unless the owner set an address or it is the
+/// public Store, which `resolve_store` handles with its own trust rule.
+fn linked_cloud_store(config: &DaemonConfig) -> Result<Option<LinkedCloudStore>, DaemonError> {
+    let store_config = &config.user_config.store;
+    if store_config.configured_url()?.is_some() {
+        return Ok(None);
+    }
+    let Some(profile) = crate::runtime::cloud_relay_control::active_cloud_profile(config)
+        .filter(|profile| !profile.kernel_unlinked && !profile.kernel_removal_pending)
+    else {
+        return Ok(None);
+    };
+    let parse = |raw: &str| crate::config::store::parse_cloud_store_url(raw).ok();
+    let named = config.cloud_store_url.as_deref().and_then(parse);
+    let assumed = named.is_none();
+    let Some(url) = named.or_else(|| {
+        parse(&format!(
+            "{}/store",
+            profile.api_url.trim().trim_end_matches('/')
+        ))
+    }) else {
+        return Ok(None);
+    };
+    if url == UserStoreConfig::public_url()? {
+        return Ok(None);
+    }
+    Ok(Some(LinkedCloudStore {
+        registry: registry_with_owner_pin(url, chariox_publisher_keys(), store_config),
+        assumed,
+    }))
 }
 
 /// Auto-enrolls a trusted Chariox/Store publisher pin for `owner` ONLY when not yet enrolled.
@@ -720,6 +781,80 @@ fn cached_key_is_trusted(entry: &CachedCatalog, trusted: &[TrustedPublisher]) ->
     })
 }
 
+fn store_auth_required_error(store_url: &str) -> DaemonError {
+    store_error(
+        "store_auth_required",
+        format!("Store address {store_url} asks for a sign-in; this machine cannot read it"),
+    )
+}
+
+fn redirect_location_asks_for_sign_in(location: &str) -> bool {
+    let lower = location.to_ascii_lowercase();
+    [
+        "cloudflareaccess.com",
+        "/cdn-cgi/access",
+        "/login",
+        "/signin",
+        "/sign-in",
+        "/auth/",
+        "/oauth",
+        "/sso",
+        "/authorize",
+        "auth0.com",
+        "okta.com",
+        "accounts.google.com",
+        "login.microsoftonline.com",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
+}
+
+fn html_body_asks_for_sign_in(content_type: Option<&str>, body: &[u8]) -> bool {
+    let preview_len = body.len().min(4096);
+    let preview = String::from_utf8_lossy(&body[..preview_len]).to_ascii_lowercase();
+    let looks_html = content_type.is_some_and(|ct| ct.to_ascii_lowercase().contains("text/html"))
+        || preview.trim_start().starts_with("<!doctype html")
+        || preview.trim_start().starts_with("<html");
+    if !looks_html {
+        return false;
+    }
+    [
+        "sign in",
+        "signin",
+        "log in",
+        "login",
+        "cloudflare access",
+        "cdn-cgi/access",
+        "authenticate",
+        "type=\"password\"",
+        "type='password'",
+    ]
+    .iter()
+    .any(|marker| preview.contains(marker))
+}
+
+fn classify_store_http_response(
+    status: u16,
+    location: Option<&str>,
+    www_authenticate: Option<&str>,
+    store_url: &str,
+    label: &str,
+) -> Option<DaemonError> {
+    if matches!(status, 401 | 403 | 407) || www_authenticate.is_some() {
+        return Some(store_auth_required_error(store_url));
+    }
+    if (300..=399).contains(&status) && status != 304 {
+        if location.is_some_and(redirect_location_asks_for_sign_in) {
+            return Some(store_auth_required_error(store_url));
+        }
+        return Some(store_error(
+            "store_unavailable",
+            format!("{label} returned HTTP {status}"),
+        ));
+    }
+    None
+}
+
 async fn fetch_verified_catalog(
     registry: StoreRegistry,
 ) -> Result<(String, SignedCatalogV1, TrustedPublisher), DaemonError> {
@@ -767,7 +902,19 @@ async fn fetch_verified_catalog(
         let cat_res = match req.call() {
             Ok(res) => res,
             Err(ureq::Error::Status(304, _)) => return Ok(FetchOutcome::NotModified),
-            Err(ureq::Error::Status(code, _)) => {
+            Err(ureq::Error::Status(404, _)) => {
+                return Err(store_error("store_unavailable", CATALOG_NOT_FOUND_MESSAGE));
+            }
+            Err(ureq::Error::Status(code, res)) => {
+                if let Some(auth_err) = classify_store_http_response(
+                    code,
+                    res.header("location"),
+                    res.header("www-authenticate"),
+                    &fetch_url,
+                    "Store catalog",
+                ) {
+                    return Err(auth_err);
+                }
                 return Err(store_error(
                     "store_unavailable",
                     format!("Store catalog returned HTTP {code}"),
@@ -783,13 +930,35 @@ async fn fetch_verified_catalog(
         if cat_res.status() == 304 {
             return Ok(FetchOutcome::NotModified);
         }
+        if let Some(status_err) = classify_store_http_response(
+            cat_res.status(),
+            cat_res.header("location"),
+            cat_res.header("www-authenticate"),
+            &fetch_url,
+            "Store catalog",
+        ) {
+            return Err(status_err);
+        }
+        let cat_content_type = cat_res.header("content-type").map(str::to_owned);
         let etag = cat_res.header("etag").map(str::to_owned);
         let catalog_bytes = read_bounded_bytes(cat_res, MAX_CATALOG_BYTES, "Store catalog")?;
+        if html_body_asks_for_sign_in(cat_content_type.as_deref(), &catalog_bytes) {
+            return Err(store_auth_required_error(&fetch_url));
+        }
 
         let sig_endpoint = format!("{fetch_url}/v1/catalog.sig");
         let sig_res = match agent.get(&sig_endpoint).call() {
             Ok(res) => res,
-            Err(ureq::Error::Status(code, _)) => {
+            Err(ureq::Error::Status(code, res)) => {
+                if let Some(auth_err) = classify_store_http_response(
+                    code,
+                    res.header("location"),
+                    res.header("www-authenticate"),
+                    &fetch_url,
+                    "Store catalog signature",
+                ) {
+                    return Err(auth_err);
+                }
                 return Err(store_error(
                     "store_signature_missing",
                     format!("Store catalog signature returned HTTP {code}"),
@@ -802,7 +971,20 @@ async fn fetch_verified_catalog(
                 ));
             }
         };
+        if let Some(status_err) = classify_store_http_response(
+            sig_res.status(),
+            sig_res.header("location"),
+            sig_res.header("www-authenticate"),
+            &fetch_url,
+            "Store catalog signature",
+        ) {
+            return Err(status_err);
+        }
+        let sig_content_type = sig_res.header("content-type").map(str::to_owned);
         let sig_bytes = read_bounded_bytes(sig_res, 1024, "Store catalog signature")?;
+        if html_body_asks_for_sign_in(sig_content_type.as_deref(), &sig_bytes) {
+            return Err(store_auth_required_error(&fetch_url));
+        }
         let sig_text = String::from_utf8(sig_bytes)
             .map_err(|_| store_error("store_signature_invalid", "Store signature is not UTF-8"))?;
         Ok(FetchOutcome::Fresh {
@@ -1070,18 +1252,46 @@ pub(crate) async fn execute(
             format!("Store request unauthorized: {code:?}"),
         )
     })?;
-    let store_config = &config.user_config.store;
-    let Some(registry) = resolve_store(store_config)? else {
+    if matches!(request, StoreRequest::Progress) {
+        let store = runtime.durable_state_store().clone();
+        let installs = runtime.app_control().store_installs().clone();
+        let installs = tokio::task::spawn_blocking(move || installs.read(&store, &owner))
+            .await
+            .map_err(|_| store_error("storage_unavailable", "install progress read failed"))?;
         return Ok(LocalDaemonResponse::Store {
-            result: StoreResponse::NotConfigured {
-                message: STORE_NOT_CONFIGURED_MESSAGE.into(),
-            },
+            result: StoreResponse::Progress { installs },
         });
+    }
+    let store_config = &config.user_config.store;
+    let mut linked_catalog = None;
+    if let Some(LinkedCloudStore { registry, assumed }) = linked_cloud_store(config)? {
+        linked_catalog = match fetch_verified_catalog(registry).await {
+            // This Cloud has no Store of its own.
+            Err(DaemonError::LocalTransport { message, .. })
+                if assumed && message == CATALOG_NOT_FOUND_MESSAGE =>
+            {
+                None
+            }
+            fetched => Some(fetched?),
+        };
+    }
+    let (store_url, catalog, verified_key) = match linked_catalog {
+        Some(fetched) => fetched,
+        None => {
+            let Some(registry) = resolve_store(store_config)? else {
+                return Ok(LocalDaemonResponse::Store {
+                    result: StoreResponse::NotConfigured {
+                        message: STORE_NOT_CONFIGURED_MESSAGE.into(),
+                    },
+                });
+            };
+            fetch_verified_catalog(registry).await?
+        }
     };
-    let (store_url, catalog, verified_key) = fetch_verified_catalog(registry).await?;
     let installed = load_installed_map(runtime, &owner).await?;
 
     match request {
+        StoreRequest::Progress => unreachable!("answered before the catalog is read"),
         StoreRequest::List { query, category } => {
             let query_lc = query
                 .as_deref()
@@ -1245,173 +1455,227 @@ pub(crate) async fn execute(
                 }
             }
 
-            let pkg_endpoint = resolve_package_url(&store_url, &entry.package_url)?;
-            let max_bytes = usize::try_from(MAX_UPLOAD_ARCHIVE_BYTES).unwrap_or(64 * 1024 * 1024);
-            let package_bytes = entry.package_bytes;
-            let archive_bytes =
-                tokio::task::spawn_blocking(move || -> Result<Vec<u8>, DaemonError> {
-                    download_package(
-                        &pkg_endpoint,
-                        package_bytes,
-                        max_bytes,
-                        STORE_PACKAGE_DOWNLOAD,
-                    )
-                })
-                .await
-                .map_err(|_| {
-                    store_error("store_unavailable", "Store package download task failed")
-                })??;
-            let actual_sha = format!("sha256:{:x}", Sha256::digest(&archive_bytes));
-            if actual_sha != entry.package_sha256 {
-                return Err(store_error(
-                    "store_digest_mismatch",
-                    format!(
-                        "downloaded package digest {actual_sha} does not match signed catalog digest {}",
-                        entry.package_sha256
-                    ),
-                ));
-            }
-
-            // Ensure the verified Store publisher key is enrolled for this owner unless explicitly revoked.
-            let enroll_store = runtime.durable_state_store().clone();
-            let enroll_owner = owner.clone();
-            let enroll_key = verified_key.clone();
-            tokio::task::spawn_blocking(move || {
-                ensure_trusted_publisher_enrolled(&enroll_store, &enroll_owner, &enroll_key)
+            // The install outlives this request: closing the page that asked for it (a reload) drops the
+            // request, never the running install.
+            let install = StoreInstall {
+                owner: owner.clone(),
+                package_url: resolve_package_url(&store_url, &entry.package_url)?,
+                package_sha256: entry.package_sha256.clone(),
+                package_bytes: entry.package_bytes,
+                verified_key,
+                existing: installed.get(app_id).cloned(),
+                request_id: request_id.clone(),
+                target_session,
+            };
+            let run = runtime.app_control().store_installs().begin(
+                &owner,
+                app_id,
+                &entry.version,
+                request_id,
+            );
+            let runtime = runtime.clone();
+            tokio::spawn(async move {
+                let result = install.run(&runtime, &run).await;
+                match &result {
+                    Ok(_) => run.handed_over(),
+                    Err(DaemonError::LocalTransport { operation, .. }) => run.failed(operation),
+                    Err(_) => run.failed("store_install_failed"),
+                }
+                result
             })
             .await
-            .map_err(|_| store_error("storage_unavailable", "publisher trust check failed"))?
-            .map_err(|err| match err {
-                AppPublisherError::Trust(PublisherTrustError::Revoked) => store_error(
-                    "publisher_revoked",
-                    "This publisher was revoked on this machine; re-enroll it in Settings before installing.",
+            .map_err(|_| store_error("store_install_failed", "the App install task failed"))?
+        }
+    }
+}
+
+/// One Store install after its catalog checks: download, verify, hand over to the App install service.
+struct StoreInstall {
+    owner: String,
+    package_url: String,
+    package_sha256: String,
+    package_bytes: u64,
+    verified_key: TrustedPublisher,
+    existing: Option<InstalledAppInfo>,
+    request_id: String,
+    target_session: String,
+}
+
+impl StoreInstall {
+    async fn run(
+        self,
+        runtime: &KernelRuntimeState,
+        run: &StoreInstallRun,
+    ) -> Result<LocalDaemonResponse, DaemonError> {
+        let Self {
+            owner,
+            package_url,
+            package_sha256,
+            package_bytes,
+            verified_key,
+            existing,
+            request_id,
+            target_session,
+        } = self;
+        let max_bytes = usize::try_from(MAX_UPLOAD_ARCHIVE_BYTES).unwrap_or(64 * 1024 * 1024);
+        let on_received = run.meter(package_bytes);
+        let archive_bytes = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, DaemonError> {
+            download_package(
+                &package_url,
+                package_bytes,
+                max_bytes,
+                STORE_PACKAGE_DOWNLOAD,
+                &on_received,
+            )
+        })
+        .await
+        .map_err(|_| store_error("store_unavailable", "Store package download task failed"))??;
+        run.checking();
+        let actual_sha = format!("sha256:{:x}", Sha256::digest(&archive_bytes));
+        if actual_sha != package_sha256 {
+            return Err(store_error(
+                "store_digest_mismatch",
+                format!(
+                    "downloaded package digest {actual_sha} does not match signed catalog digest {}",
+                    package_sha256
                 ),
-                other => store_error(
-                    "storage_unavailable",
-                    format!("publisher trust enrollment failed: {other:?}"),
-                ),
-            })?;
-
-            // Feed the verified archive bytes through the single existing chunked upload -> install pipeline.
-            // Derive upload request_id deterministically from (request_id, actual_sha) so even concurrent
-            // identical retries reuse the same upload handle instead of allocating redundant uploads.
-            let upload_req_id = store_upload_request_id(request_id, &actual_sha);
-            let begin_upload =
-                LocalDaemonRequest::BeginAppPackageUpload(BeginAppPackageUploadRequest {
-                    request_id: upload_req_id,
-                    expected_size: archive_bytes.len() as u64,
-                    sha256: actual_sha.clone(),
-                });
-            let mut upload_cmd =
-                KernelCommand::from_local_request("store-upload", None, None, &begin_upload);
-            upload_cmd.caller.user_id = Some(owner.clone());
-            let LocalDaemonResponse::AppPackageUploadStatus { upload } = runtime
-                .app_control()
-                .execute(&upload_cmd, &begin_upload)
-                .await
-                .ok_or_else(|| {
-                    store_error("storage_unavailable", "App upload service unavailable")
-                })?
-            else {
-                return Err(store_error(
-                    "store_upload_failed",
-                    "failed to initialize App package upload",
-                ));
-            };
-
-            if upload.phase == AppPackageUploadPhase::Receiving {
-                const CHUNK_SIZE: usize = 512 * 1024;
-                let mut offset = upload.accepted_bytes;
-                let start = usize::try_from(offset).unwrap_or(archive_bytes.len());
-                if start < archive_bytes.len() {
-                    for chunk in archive_bytes[start..].chunks(CHUNK_SIZE) {
-                        let chunk_sha = format!("sha256:{:x}", Sha256::digest(chunk));
-                        let put_req = LocalDaemonRequest::PutAppPackageUploadChunk(
-                            PutAppPackageUploadChunkRequest {
-                                handle: upload.handle.clone(),
-                                offset,
-                                data_base64: base64::engine::general_purpose::STANDARD
-                                    .encode(chunk),
-                                chunk_sha256: chunk_sha,
-                            },
-                        );
-                        let mut put_cmd = KernelCommand::from_local_request(
-                            "store-upload-chunk",
-                            None,
-                            None,
-                            &put_req,
-                        );
-                        put_cmd.caller.user_id = Some(owner.clone());
-                        match runtime.app_control().execute(&put_cmd, &put_req).await {
-                            Some(LocalDaemonResponse::AppPackageUploadStatus { .. }) => {}
-                            _ => {
-                                return Err(store_error(
-                                    "store_upload_failed",
-                                    "failed while uploading App package chunk",
-                                ));
-                            }
-                        }
-                        offset += chunk.len() as u64;
-                    }
-                }
-            }
-
-            let install_req = if let Some(existing) = installed.get(app_id) {
-                LocalDaemonRequest::BeginAppUpdate(BeginAppUpdateRequest {
-                    request_id: request_id.clone(),
-                    session_id: target_session,
-                    installation_id: existing.installation_id.clone(),
-                    expected_generation: existing.generation.to_string(),
-                    upload_handle: upload.handle,
-                    expected_package_digest: actual_sha,
-                    source: AcquisitionSource::Library,
-                })
-            } else {
-                LocalDaemonRequest::BeginAppInstall(BeginAppInstallRequest {
-                    request_id: request_id.clone(),
-                    session_id: target_session,
-                    upload_handle: upload.handle,
-                    expected_package_digest: actual_sha,
-                    source: AcquisitionSource::Library,
-                })
-            };
-            let mut install_cmd =
-                KernelCommand::from_local_request("store-install", None, None, &install_req);
-            install_cmd.caller.user_id = Some(owner);
-
-            #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
-            let response = runtime
-                .app_control()
-                .installs()
-                .execute(runtime, &install_cmd, &install_req)
-                .await
-                .ok_or_else(|| {
-                    store_error("storage_unavailable", "App install service unavailable")
-                })?;
-
-            #[cfg(not(any(target_os = "macos", all(target_os = "linux", target_env = "gnu"))))]
-            let response = return Err(store_error(
-                "unsupported_platform",
-                "App installs are not supported on this platform",
             ));
+        }
 
-            match response {
-                LocalDaemonResponse::AppInstallOperationStatus { operation } => {
-                    Ok(LocalDaemonResponse::Store {
-                        result: StoreResponse::InstallStarted {
-                            operation: Box::new(operation),
+        // Ensure the verified Store publisher key is enrolled for this owner unless explicitly revoked.
+        let enroll_store = runtime.durable_state_store().clone();
+        let enroll_owner = owner.clone();
+        let enroll_key = verified_key.clone();
+        tokio::task::spawn_blocking(move || {
+            ensure_trusted_publisher_enrolled(&enroll_store, &enroll_owner, &enroll_key)
+        })
+        .await
+        .map_err(|_| store_error("storage_unavailable", "publisher trust check failed"))?
+        .map_err(|err| match err {
+            AppPublisherError::Trust(PublisherTrustError::Revoked) => store_error(
+                "publisher_revoked",
+                "This publisher was revoked on this machine; re-enroll it in Settings before installing.",
+            ),
+            other => store_error(
+                "storage_unavailable",
+                format!("publisher trust enrollment failed: {other:?}"),
+            ),
+        })?;
+
+        // Feed the verified archive bytes through the single existing chunked upload -> install pipeline.
+        // Derive upload request_id deterministically from (request_id, actual_sha) so even concurrent
+        // identical retries reuse the same upload handle instead of allocating redundant uploads.
+        let upload_req_id = store_upload_request_id(&request_id, &actual_sha);
+        let begin_upload =
+            LocalDaemonRequest::BeginAppPackageUpload(BeginAppPackageUploadRequest {
+                request_id: upload_req_id,
+                expected_size: archive_bytes.len() as u64,
+                sha256: actual_sha.clone(),
+            });
+        let mut upload_cmd =
+            KernelCommand::from_local_request("store-upload", None, None, &begin_upload);
+        upload_cmd.caller.user_id = Some(owner.clone());
+        let LocalDaemonResponse::AppPackageUploadStatus { upload } = runtime
+            .app_control()
+            .execute(&upload_cmd, &begin_upload)
+            .await
+            .ok_or_else(|| store_error("storage_unavailable", "App upload service unavailable"))?
+        else {
+            return Err(store_error(
+                "store_upload_failed",
+                "failed to initialize App package upload",
+            ));
+        };
+
+        if upload.phase == AppPackageUploadPhase::Receiving {
+            const CHUNK_SIZE: usize = 512 * 1024;
+            let mut offset = upload.accepted_bytes;
+            let start = usize::try_from(offset).unwrap_or(archive_bytes.len());
+            if start < archive_bytes.len() {
+                for chunk in archive_bytes[start..].chunks(CHUNK_SIZE) {
+                    let chunk_sha = format!("sha256:{:x}", Sha256::digest(chunk));
+                    let put_req = LocalDaemonRequest::PutAppPackageUploadChunk(
+                        PutAppPackageUploadChunkRequest {
+                            handle: upload.handle.clone(),
+                            offset,
+                            data_base64: base64::engine::general_purpose::STANDARD.encode(chunk),
+                            chunk_sha256: chunk_sha,
                         },
-                    })
+                    );
+                    let mut put_cmd = KernelCommand::from_local_request(
+                        "store-upload-chunk",
+                        None,
+                        None,
+                        &put_req,
+                    );
+                    put_cmd.caller.user_id = Some(owner.clone());
+                    match runtime.app_control().execute(&put_cmd, &put_req).await {
+                        Some(LocalDaemonResponse::AppPackageUploadStatus { .. }) => {}
+                        _ => {
+                            return Err(store_error(
+                                "store_upload_failed",
+                                "failed while uploading App package chunk",
+                            ));
+                        }
+                    }
+                    offset += chunk.len() as u64;
                 }
-                LocalDaemonResponse::AppRequestFailed { code } => Err(store_error(
-                    "store_install_failed",
-                    format!("App install rejected ({code:?})"),
-                )),
-                _ => Err(store_error(
-                    "store_install_failed",
-                    "unexpected response from App install controller",
-                )),
             }
+        }
+
+        let install_req = if let Some(existing) = existing {
+            LocalDaemonRequest::BeginAppUpdate(BeginAppUpdateRequest {
+                request_id: request_id.clone(),
+                session_id: target_session,
+                installation_id: existing.installation_id.clone(),
+                expected_generation: existing.generation.to_string(),
+                upload_handle: upload.handle,
+                expected_package_digest: actual_sha,
+                source: AcquisitionSource::Library,
+            })
+        } else {
+            LocalDaemonRequest::BeginAppInstall(BeginAppInstallRequest {
+                request_id: request_id.clone(),
+                session_id: target_session,
+                upload_handle: upload.handle,
+                expected_package_digest: actual_sha,
+                source: AcquisitionSource::Library,
+            })
+        };
+        let mut install_cmd =
+            KernelCommand::from_local_request("store-install", None, None, &install_req);
+        install_cmd.caller.user_id = Some(owner);
+
+        #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
+        let response = runtime
+            .app_control()
+            .installs()
+            .execute(runtime, &install_cmd, &install_req)
+            .await
+            .ok_or_else(|| store_error("storage_unavailable", "App install service unavailable"))?;
+
+        #[cfg(not(any(target_os = "macos", all(target_os = "linux", target_env = "gnu"))))]
+        let response = return Err(store_error(
+            "unsupported_platform",
+            "App installs are not supported on this platform",
+        ));
+
+        match response {
+            LocalDaemonResponse::AppInstallOperationStatus { operation } => {
+                Ok(LocalDaemonResponse::Store {
+                    result: StoreResponse::InstallStarted {
+                        operation: Box::new(operation),
+                    },
+                })
+            }
+            LocalDaemonResponse::AppRequestFailed { code } => Err(store_error(
+                "store_install_failed",
+                format!("App install rejected ({code:?})"),
+            )),
+            _ => Err(store_error(
+                "store_install_failed",
+                "unexpected response from App install controller",
+            )),
         }
     }
 }
@@ -1585,9 +1849,56 @@ pub(crate) async fn dispatch_store_tool(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use ed25519_dalek::{Signer, SigningKey};
+
+    pub(super) fn runtime_for(config: &DaemonConfig) -> KernelRuntimeState {
+        let app = crate::app::DaemonApp::bootstrap(config.clone()).unwrap();
+        let cfg_store = app.config_projection_store();
+        let sessions = app.session_state_store();
+        let agents = app.agents().clone();
+        let attachments = app.attachments().clone();
+        let providers = app.providers().clone();
+        let tracking = app.provider_process_tracking_store();
+        let slices = app.slices();
+        let projection = app.session_state_projection_store();
+        let runs = app.provider_run_projection_store();
+        let history = app.operational_history_store();
+        let durable = app.durable_state_store();
+        let prompts = app.prompt_state_owner();
+        let turns = app.active_turn_store();
+        let activity = app.prompt_activity_store();
+        let claims = app.prompt_workspace_claim_store();
+        let outputs = app.structured_output_record_store();
+        let terminal = app.terminal_stream_store();
+        let workflow = app.workflow_design_event_store();
+        let meta = app.metaagent_event_store();
+        let workspace = app.workspace_coordinator();
+        KernelRuntimeState::new_with_owned_state(
+            std::sync::Arc::new(tokio::sync::Mutex::new(app)),
+            cfg_store,
+            sessions,
+            agents,
+            attachments,
+            providers,
+            tracking,
+            slices,
+            projection,
+            runs,
+            history,
+            durable,
+            prompts,
+            turns,
+            activity,
+            claims,
+            outputs,
+            terminal,
+            workflow,
+            meta,
+            workspace,
+        )
+    }
 
     /// Serves one package of `len` bytes over loopback HTTP at `bytes_per_sec`, the way a slow phone
     /// link delivers it. With `stall_after`, it stops sending after that many bytes and holds the
@@ -1643,7 +1954,7 @@ mod tests {
         let len = 13_252_608;
         let url = serve_paced(len, 6_000_000 / 8, None, len);
         let started = Instant::now();
-        let bytes = download_package(&url, len as u64, 64 << 20, STORE_PACKAGE_DOWNLOAD)
+        let bytes = download_package(&url, len as u64, 64 << 20, STORE_PACKAGE_DOWNLOAD, &|_| {})
             .expect("a steadily moving 13 MB download completes");
         assert_eq!(bytes.len(), len);
         assert!(
@@ -1662,7 +1973,7 @@ mod tests {
         let len = 1_000_000;
         let url = serve_paced(len, 10_000_000, Some(200_000), len);
         let started = Instant::now();
-        let error = download_package(&url, len as u64, 64 << 20, limits).unwrap_err();
+        let error = download_package(&url, len as u64, 64 << 20, limits, &|_| {}).unwrap_err();
         assert!(
             matches!(
                 error,
@@ -1691,7 +2002,7 @@ mod tests {
         let len = 1_000_000;
         // 250 kB/s moves steadily but would need 4 s; the cap for 1 MB at 1 MB/s is 1 s + 1 s.
         let url = serve_paced(len, 250_000, None, len);
-        let error = download_package(&url, len as u64, 64 << 20, limits).unwrap_err();
+        let error = download_package(&url, len as u64, 64 << 20, limits, &|_| {}).unwrap_err();
         assert!(
             matches!(
                 error,
@@ -1741,6 +2052,7 @@ mod tests {
             1000,
             64 << 20,
             limits,
+            &|_| {},
         )
         .unwrap_err();
         assert!(
@@ -1842,6 +2154,7 @@ mod tests {
             64 * 1024,
             64 << 20,
             limits,
+            &|_| {},
         );
         let error = result.unwrap_err();
         assert!(
@@ -1915,6 +2228,7 @@ mod tests {
             64 * 1024,
             64 << 20,
             limits,
+            &|_| {},
         );
         let error = result.unwrap_err();
         assert!(
@@ -1959,7 +2273,8 @@ mod tests {
     #[test]
     fn a_package_larger_than_its_signed_size_is_refused() {
         let url = serve_paced(300_000, 50_000_000, None, 300_000);
-        let error = download_package(&url, 200_000, 64 << 20, STORE_PACKAGE_DOWNLOAD).unwrap_err();
+        let error =
+            download_package(&url, 200_000, 64 << 20, STORE_PACKAGE_DOWNLOAD, &|_| {}).unwrap_err();
         assert!(
             error.to_string().contains("larger than its signed size"),
             "{error}"
@@ -1969,6 +2284,7 @@ mod tests {
             70 << 20,
             64 << 20,
             STORE_PACKAGE_DOWNLOAD,
+            &|_| {},
         )
         .unwrap_err();
         assert!(
@@ -1997,7 +2313,7 @@ mod tests {
         let len = 96 * 1024;
         let url = serve_paced(len, 48 * 1024, None, len);
         let started = Instant::now();
-        let bytes = download_package(&url, len as u64, 64 << 20, limits)
+        let bytes = download_package(&url, len as u64, 64 << 20, limits, &|_| {})
             .expect("steadily streaming package must succeed past first_byte timeout");
         assert_eq!(bytes.len(), len);
         assert!(started.elapsed() > limits.first_byte);
@@ -2019,6 +2335,7 @@ mod tests {
             1024,
             64 << 20,
             limits,
+            &|_| {},
         )
         .unwrap_err();
         assert!(
@@ -2292,50 +2609,7 @@ mod tests {
 
         assert_eq!(config.user_config.store.configured_url().unwrap(), None);
 
-        let app = crate::app::DaemonApp::bootstrap(config.clone()).unwrap();
-        let cfg_store = app.config_projection_store();
-        let sessions = app.session_state_store();
-        let agents = app.agents().clone();
-        let attachments = app.attachments().clone();
-        let providers = app.providers().clone();
-        let tracking = app.provider_process_tracking_store();
-        let slices = app.slices();
-        let projection = app.session_state_projection_store();
-        let runs = app.provider_run_projection_store();
-        let history = app.operational_history_store();
-        let durable = app.durable_state_store();
-        let prompts = app.prompt_state_owner();
-        let turns = app.active_turn_store();
-        let activity = app.prompt_activity_store();
-        let claims = app.prompt_workspace_claim_store();
-        let outputs = app.structured_output_record_store();
-        let terminal = app.terminal_stream_store();
-        let workflow = app.workflow_design_event_store();
-        let meta = app.metaagent_event_store();
-        let workspace = app.workspace_coordinator();
-        let runtime = KernelRuntimeState::new_with_owned_state(
-            std::sync::Arc::new(tokio::sync::Mutex::new(app)),
-            cfg_store,
-            sessions,
-            agents,
-            attachments,
-            providers,
-            tracking,
-            slices,
-            projection,
-            runs,
-            history,
-            durable,
-            prompts,
-            turns,
-            activity,
-            claims,
-            outputs,
-            terminal,
-            workflow,
-            meta,
-            workspace,
-        );
+        let runtime = runtime_for(&config);
         let req = LocalDaemonRequest::Store(StoreRequest::List {
             query: None,
             category: None,
@@ -2522,6 +2796,638 @@ mod tests {
                 Some(val) => unsafe { std::env::set_var(key, val) },
                 None => unsafe { std::env::remove_var(key) },
             }
+        }
+    }
+
+    #[test]
+    fn row_1541_store_address_asking_for_sign_in_reports_store_auth_required() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+
+        let _env_guard = crate::env_lock::lock();
+        let saved = std::env::var("CHARIOX_STORE_URL").ok();
+        unsafe { std::env::remove_var("CHARIOX_STORE_URL") };
+        *catalog_cache()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+
+        let html_body = "<!DOCTYPE html><html><head><title>Sign in</title></head><body>Cloudflare Access</body></html>";
+        let html_response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html_body}",
+            html_body.len()
+        );
+        let cases: Vec<(&str, String)> = vec![
+            (
+                "cloudflare_access_302",
+                "HTTP/1.1 302 Found\r\nLocation: https://team.cloudflareaccess.com/cdn-cgi/access/login/store.example.test?kid=abc\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned(),
+            ),
+            (
+                "http_401",
+                "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned(),
+            ),
+            ("html_sign_in_page", html_response),
+        ];
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            for (label, response) in cases {
+                let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+                let addr = listener.local_addr().unwrap();
+                let server_thread = std::thread::spawn(move || {
+                    if let Ok((mut stream, _)) = listener.accept() {
+                        let mut reader = BufReader::new(stream.try_clone().unwrap());
+                        loop {
+                            let mut line = String::new();
+                            if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                                break;
+                            }
+                        }
+                        let _ = stream.write_all(response.as_bytes());
+                    }
+                });
+                let store_url = format!("http://{addr}");
+                let store_cfg = UserStoreConfig {
+                    url: Some(store_url.clone()),
+                    publisher_id: None,
+                    key_id: None,
+                    public_key_base64: None,
+                };
+                let err = fetch_verified_catalog(resolve_store(&store_cfg).unwrap().unwrap())
+                    .await
+                    .expect_err("sign-in gated Store must fail");
+                let _ = server_thread.join();
+                assert!(
+                    matches!(
+                        err,
+                        DaemonError::LocalTransport {
+                            operation: "store_auth_required",
+                            ref message,
+                        } if message.contains(&store_url) && message.contains("asks for a sign-in")
+                    ),
+                    "{label}: expected store_auth_required naming {store_url}, got: {err:?}"
+                );
+            }
+        });
+
+        *catalog_cache()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        match saved {
+            Some(val) => unsafe { std::env::set_var("CHARIOX_STORE_URL", val) },
+            None => unsafe { std::env::remove_var("CHARIOX_STORE_URL") },
+        }
+    }
+
+    #[tokio::test]
+    async fn row_1471_cloud_linked_kernel_uses_cloud_store_without_hand_configured_store_url() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+
+        let _guard = crate::env_lock::lock();
+        let previous = std::env::var_os("CHARIOX_STORE_URL");
+        // SAFETY: serialized by crate::env_lock::lock() across tests.
+        unsafe { std::env::remove_var("CHARIOX_STORE_URL") };
+        *catalog_cache()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+
+        let signing = SigningKey::from_bytes(&[23u8; 32]);
+        let pub_b64 =
+            base64::engine::general_purpose::STANDARD.encode(signing.verifying_key().to_bytes());
+        let now_ms = crate::session::unix_epoch_ms();
+        let payload = serde_json::json!({
+            "schema": STORE_CATALOG_SCHEMA,
+            "generated_at_ms": now_ms,
+            "expires_at_ms": now_ms + 3_600_000,
+            "publisher": { "id": "com.chariox.test", "name": "Chariox Test", "key_id": "cloud-key-1" },
+            "apps": [{
+                "app_id": "com.chariox.todo",
+                "display_name": "Todo",
+                "summary": "Tasks",
+                "description": "Task manager",
+                "category": "Productivity",
+                "version": "2.0.0",
+                "publisher": { "id": "com.chariox.test", "name": "Chariox Test", "key_id": "cloud-key-1" },
+                "min_kernel_protocol": 1,
+                "required_features": [],
+                "runtime_engine": "node",
+                "package_url": "/v1/packages/com.chariox.todo/2.0.0/0000000000000000000000000000000000000000000000000000000000000000.chariox-app",
+                "package_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+                "package_bytes": 1024
+            }]
+        });
+        let catalog_bytes = serde_json::to_vec(&payload).unwrap();
+        let sig_text = base64::engine::general_purpose::STANDARD
+            .encode(signing.sign(&catalog_bytes).to_bytes());
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener
+            .set_nonblocking(false)
+            .expect("blocking listener for test");
+        let serve_catalog = catalog_bytes.clone();
+        let serve_sig = sig_text.clone();
+        let server = std::thread::spawn(move || {
+            for _ in 0..4 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut request_line = String::new();
+                if reader.read_line(&mut request_line).is_err() {
+                    break;
+                }
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).is_err() || line.trim().is_empty() {
+                        break;
+                    }
+                }
+                if request_line.starts_with("GET /store/v1/catalog.json ") {
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        serve_catalog.len()
+                    );
+                    let _ = stream.write_all(header.as_bytes());
+                    let _ = stream.write_all(&serve_catalog);
+                } else if request_line.starts_with("GET /store/v1/catalog.sig ") {
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        serve_sig.len()
+                    );
+                    let _ = stream.write_all(header.as_bytes());
+                    let _ = stream.write_all(serve_sig.as_bytes());
+                    break;
+                } else {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                }
+            }
+        });
+
+        let mut config = DaemonConfig::for_tests();
+        config.user_config.store = UserStoreConfig {
+            url: None,
+            publisher_id: Some("com.chariox.test".into()),
+            key_id: Some("cloud-key-1".into()),
+            public_key_base64: Some(pub_b64),
+        };
+        config.relay_url = Some("wss://relay.example.test".into());
+        config.relay_token = Some("synthetic-cloud-relay-token".into());
+        config.cloud_relay = Some(crate::config::PersistedCloudRelayProfile {
+            api_url: format!("http://{addr}"),
+            email: "alice@example.test".into(),
+            account_id: "acct-1".into(),
+            user_id: "alice".into(),
+            account_slug: "alice".into(),
+            realm_id: "realm-1".into(),
+            relay_url: "wss://relay.example.test".into(),
+            issuer_id: "issuer-1".into(),
+            ..crate::config::PersistedCloudRelayProfile::default()
+        });
+
+        let app = crate::app::DaemonApp::bootstrap(config.clone()).unwrap();
+        let cfg_store = app.config_projection_store();
+        let sessions = app.session_state_store();
+        let agents = app.agents().clone();
+        let attachments = app.attachments().clone();
+        let providers = app.providers().clone();
+        let tracking = app.provider_process_tracking_store();
+        let slices = app.slices();
+        let projection = app.session_state_projection_store();
+        let runs = app.provider_run_projection_store();
+        let history = app.operational_history_store();
+        let durable = app.durable_state_store();
+        let prompts = app.prompt_state_owner();
+        let turns = app.active_turn_store();
+        let activity = app.prompt_activity_store();
+        let claims = app.prompt_workspace_claim_store();
+        let outputs = app.structured_output_record_store();
+        let terminal = app.terminal_stream_store();
+        let workflow = app.workflow_design_event_store();
+        let meta = app.metaagent_event_store();
+        let workspace = app.workspace_coordinator();
+        let runtime = KernelRuntimeState::new_with_owned_state(
+            std::sync::Arc::new(tokio::sync::Mutex::new(app)),
+            cfg_store,
+            sessions,
+            agents,
+            attachments,
+            providers,
+            tracking,
+            slices,
+            projection,
+            runs,
+            history,
+            durable,
+            prompts,
+            turns,
+            activity,
+            claims,
+            outputs,
+            terminal,
+            workflow,
+            meta,
+            workspace,
+        );
+        let req = LocalDaemonRequest::Store(StoreRequest::List {
+            query: None,
+            category: None,
+        });
+        let mut cmd = KernelCommand::from_local_request("store-cloud-linked", None, None, &req);
+        cmd.caller.user_id = Some("alice".into());
+
+        let result = execute(
+            &config,
+            &runtime,
+            &cmd,
+            match &req {
+                LocalDaemonRequest::Store(inner) => inner,
+                _ => unreachable!(),
+            },
+        )
+        .await;
+
+        *catalog_cache()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        match previous {
+            Some(val) => unsafe { std::env::set_var("CHARIOX_STORE_URL", val) },
+            None => unsafe { std::env::remove_var("CHARIOX_STORE_URL") },
+        }
+
+        match result.expect("Cloud-linked kernel must list apps from its linked Cloud Store") {
+            LocalDaemonResponse::Store {
+                result:
+                    StoreResponse::Listed {
+                        store_url, apps, ..
+                    },
+            } => {
+                assert_eq!(store_url, format!("http://{addr}/store"));
+                assert_eq!(apps.len(), 1);
+                assert_eq!(apps[0].app_id, "com.chariox.todo");
+            }
+            other => {
+                panic!("expected StoreResponse::Listed from linked Cloud Store, got {other:?}")
+            }
+        }
+        let _ = server.join();
+    }
+
+    fn build_store_test_runtime(config: &DaemonConfig) -> KernelRuntimeState {
+        let app = crate::app::DaemonApp::bootstrap(config.clone()).unwrap();
+        let cfg_store = app.config_projection_store();
+        let sessions = app.session_state_store();
+        let agents = app.agents().clone();
+        let attachments = app.attachments().clone();
+        let providers = app.providers().clone();
+        let tracking = app.provider_process_tracking_store();
+        let slices = app.slices();
+        let projection = app.session_state_projection_store();
+        let runs = app.provider_run_projection_store();
+        let history = app.operational_history_store();
+        let durable = app.durable_state_store();
+        let prompts = app.prompt_state_owner();
+        let turns = app.active_turn_store();
+        let activity = app.prompt_activity_store();
+        let claims = app.prompt_workspace_claim_store();
+        let outputs = app.structured_output_record_store();
+        let terminal = app.terminal_stream_store();
+        let workflow = app.workflow_design_event_store();
+        let meta = app.metaagent_event_store();
+        let workspace = app.workspace_coordinator();
+        KernelRuntimeState::new_with_owned_state(
+            std::sync::Arc::new(tokio::sync::Mutex::new(app)),
+            cfg_store,
+            sessions,
+            agents,
+            attachments,
+            providers,
+            tracking,
+            slices,
+            projection,
+            runs,
+            history,
+            durable,
+            prompts,
+            turns,
+            activity,
+            claims,
+            outputs,
+            terminal,
+            workflow,
+            meta,
+            workspace,
+        )
+    }
+
+    fn spawn_signed_store_server(
+        path_prefix: &'static str,
+        app_id: &str,
+        signing: &SigningKey,
+    ) -> (String, std::thread::JoinHandle<()>) {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+
+        let now_ms = crate::session::unix_epoch_ms();
+        let payload = serde_json::json!({
+            "schema": STORE_CATALOG_SCHEMA,
+            "generated_at_ms": now_ms,
+            "expires_at_ms": now_ms + 3_600_000,
+            "publisher": { "id": "com.chariox.test", "name": "Chariox Test", "key_id": "cloud-key-1" },
+            "apps": [{
+                "app_id": app_id,
+                "display_name": app_id,
+                "summary": "Test app",
+                "description": "Test app",
+                "category": "Productivity",
+                "version": "1.0.0",
+                "publisher": { "id": "com.chariox.test", "name": "Chariox Test", "key_id": "cloud-key-1" },
+                "min_kernel_protocol": 1,
+                "required_features": [],
+                "runtime_engine": "node",
+                "package_url": format!("/v1/packages/{app_id}/1.0.0/0000000000000000000000000000000000000000000000000000000000000000.chariox-app"),
+                "package_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+                "package_bytes": 1024
+            }]
+        });
+        let catalog_bytes = serde_json::to_vec(&payload).unwrap();
+        let sig_text = base64::engine::general_purpose::STANDARD
+            .encode(signing.sign(&catalog_bytes).to_bytes());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            let cat_prefix = format!("GET {path_prefix}/v1/catalog.json ");
+            let sig_prefix = format!("GET {path_prefix}/v1/catalog.sig ");
+            for _ in 0..4 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut request_line = String::new();
+                if reader.read_line(&mut request_line).is_err() {
+                    break;
+                }
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).is_err() || line.trim().is_empty() {
+                        break;
+                    }
+                }
+                if request_line.starts_with(&cat_prefix) {
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        catalog_bytes.len()
+                    );
+                    let _ = stream.write_all(header.as_bytes());
+                    let _ = stream.write_all(&catalog_bytes);
+                } else if request_line.starts_with(&sig_prefix) {
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        sig_text.len()
+                    );
+                    let _ = stream.write_all(header.as_bytes());
+                    let _ = stream.write_all(sig_text.as_bytes());
+                    break;
+                } else {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                }
+            }
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    #[tokio::test]
+    async fn row_1471_explicit_store_url_overrides_linked_cloud_and_advertised_store_url() {
+        let _guard = crate::env_lock::lock();
+        let previous = std::env::var_os("CHARIOX_STORE_URL");
+        // SAFETY: serialized by crate::env_lock::lock() across tests.
+        unsafe { std::env::remove_var("CHARIOX_STORE_URL") };
+        *catalog_cache()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+
+        let signing = SigningKey::from_bytes(&[29u8; 32]);
+        let pub_b64 =
+            base64::engine::general_purpose::STANDARD.encode(signing.verifying_key().to_bytes());
+        let (advertised_url, advertised_srv) =
+            spawn_signed_store_server("", "com.chariox.advertised", &signing);
+        let (override_url, override_srv) =
+            spawn_signed_store_server("", "com.chariox.override", &signing);
+
+        let mut config = DaemonConfig::for_tests();
+        config.user_config.store = UserStoreConfig {
+            url: None,
+            publisher_id: Some("com.chariox.test".into()),
+            key_id: Some("cloud-key-1".into()),
+            public_key_base64: Some(pub_b64),
+        };
+        config.relay_url = Some("wss://relay.example.test".into());
+        config.relay_token = Some("synthetic-cloud-relay-token".into());
+        config.cloud_relay = Some(crate::config::PersistedCloudRelayProfile {
+            api_url: "https://unused-cloud.example.invalid".into(),
+            email: "alice@example.test".into(),
+            account_id: "acct-1".into(),
+            user_id: "alice".into(),
+            account_slug: "alice".into(),
+            realm_id: "realm-1".into(),
+            relay_url: "wss://relay.example.test".into(),
+            issuer_id: "issuer-1".into(),
+            ..crate::config::PersistedCloudRelayProfile::default()
+        });
+        config.cloud_store_url = Some(advertised_url.clone());
+
+        let runtime = build_store_test_runtime(&config);
+        let req = LocalDaemonRequest::Store(StoreRequest::List {
+            query: None,
+            category: None,
+        });
+        let mut cmd = KernelCommand::from_local_request("store-advertised", None, None, &req);
+        cmd.caller.user_id = Some("alice".into());
+        let inner = match &req {
+            LocalDaemonRequest::Store(inner) => inner,
+            _ => unreachable!(),
+        };
+
+        // 1. Cloud-advertised Store URL wins over `{api_url}/store` derivation.
+        match execute(&config, &runtime, &cmd, inner).await.unwrap() {
+            LocalDaemonResponse::Store {
+                result:
+                    StoreResponse::Listed {
+                        store_url, apps, ..
+                    },
+            } => {
+                assert_eq!(store_url, advertised_url);
+                assert_eq!(apps[0].app_id, "com.chariox.advertised");
+            }
+            other => panic!("expected Listed from advertised Store URL, got {other:?}"),
+        }
+
+        // 2. Explicit `[store] url` overrides both Cloud-advertised and Cloud-derived URLs.
+        config.user_config.store.url = Some(override_url.clone());
+        match execute(&config, &runtime, &cmd, inner).await.unwrap() {
+            LocalDaemonResponse::Store {
+                result:
+                    StoreResponse::Listed {
+                        store_url, apps, ..
+                    },
+            } => {
+                assert_eq!(store_url, override_url);
+                assert_eq!(apps[0].app_id, "com.chariox.override");
+            }
+            other => panic!("expected Listed from explicit [store] url override, got {other:?}"),
+        }
+
+        *catalog_cache()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        match previous {
+            Some(val) => unsafe { std::env::set_var("CHARIOX_STORE_URL", val) },
+            None => unsafe { std::env::remove_var("CHARIOX_STORE_URL") },
+        }
+        let _ = advertised_srv.join();
+        let _ = override_srv.join();
+    }
+
+    #[tokio::test]
+    async fn row_1471_cloud_derived_404_returns_not_configured_while_explicit_404_errors() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+
+        let _guard = crate::env_lock::lock();
+        let previous = std::env::var_os("CHARIOX_STORE_URL");
+        // SAFETY: serialized by crate::env_lock::lock() across tests.
+        unsafe { std::env::remove_var("CHARIOX_STORE_URL") };
+        *catalog_cache()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                while reader.read_line(&mut line).is_ok() {
+                    if line.trim().is_empty() {
+                        break;
+                    }
+                    line.clear();
+                }
+                let _ = stream.write_all(
+                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+            }
+        });
+
+        let mut config = DaemonConfig::for_tests();
+        config.relay_url = Some("wss://relay.example.test".into());
+        config.relay_token = Some("synthetic-cloud-relay-token".into());
+        config.cloud_relay = Some(crate::config::PersistedCloudRelayProfile {
+            api_url: format!("http://{addr}"),
+            email: "alice@example.test".into(),
+            account_id: "acct-1".into(),
+            user_id: "alice".into(),
+            account_slug: "alice".into(),
+            realm_id: "realm-1".into(),
+            relay_url: "wss://relay.example.test".into(),
+            issuer_id: "issuer-1".into(),
+            ..crate::config::PersistedCloudRelayProfile::default()
+        });
+        let runtime = build_store_test_runtime(&config);
+        let req = LocalDaemonRequest::Store(StoreRequest::List {
+            query: None,
+            category: None,
+        });
+        let mut cmd = KernelCommand::from_local_request("store-cloud-404", None, None, &req);
+        cmd.caller.user_id = Some("alice".into());
+        let inner = match &req {
+            LocalDaemonRequest::Store(inner) => inner,
+            _ => unreachable!(),
+        };
+
+        // A Cloud without a Store answers 404: the public Store is next, which this build without
+        // release pins does not have.
+        match execute(&config, &runtime, &cmd, inner).await.unwrap() {
+            LocalDaemonResponse::Store {
+                result: StoreResponse::NotConfigured { message },
+            } => assert_eq!(message, STORE_NOT_CONFIGURED_MESSAGE),
+            other => panic!("expected NotConfigured for Cloud without Store, got {other:?}"),
+        }
+
+        // Explicit `[store] url` answering 404 must still return an error.
+        config.user_config.store.url = Some(format!("http://{addr}/store"));
+        let err = execute(&config, &runtime, &cmd, inner)
+            .await
+            .expect_err("explicit broken [store] url must fail with store_unavailable");
+        assert!(err.to_string().contains("HTTP 404"), "unexpected: {err}");
+
+        match previous {
+            Some(val) => unsafe { std::env::set_var("CHARIOX_STORE_URL", val) },
+            None => unsafe { std::env::remove_var("CHARIOX_STORE_URL") },
+        }
+        let _ = server.join();
+    }
+
+    #[test]
+    fn row_1471_unlinked_and_private_relay_kernels_resolve_no_cloud_store() {
+        let _guard = crate::env_lock::lock();
+        let previous = std::env::var_os("CHARIOX_STORE_URL");
+        // SAFETY: serialized by crate::env_lock::lock() across tests.
+        unsafe { std::env::remove_var("CHARIOX_STORE_URL") };
+
+        // Unlinked profile must not resolve Cloud Store.
+        let mut unlinked = DaemonConfig::for_tests();
+        unlinked.cloud_relay = Some(crate::config::PersistedCloudRelayProfile {
+            api_url: "https://cloud.example.test".into(),
+            relay_url: "wss://relay.example.test".into(),
+            kernel_unlinked: true,
+            ..Default::default()
+        });
+        unlinked.cloud_store_url = Some("https://store.example.test".into());
+        assert!(linked_cloud_store(&unlinked).unwrap().is_none());
+
+        // Private relay override suppresses Cloud profile and Cloud Store.
+        let mut private = DaemonConfig::for_tests();
+        private.relay_url = Some("wss://private-relay.example.test".into());
+        private.relay_token = Some("synthetic-private-token".into());
+        private.cloud_relay = Some(crate::config::PersistedCloudRelayProfile {
+            api_url: "https://cloud.example.test".into(),
+            relay_url: "wss://cloud-relay.example.test".into(),
+            ..Default::default()
+        });
+        private.cloud_store_url = Some("https://store.example.test".into());
+        assert!(linked_cloud_store(&private).unwrap().is_none());
+
+        // Active Cloud profile without cloud_store_url derives `{api_url}/store`.
+        let mut linked = DaemonConfig::for_tests();
+        linked.relay_url = Some("wss://cloud-relay.example.test".into());
+        linked.relay_token = Some("synthetic-cloud-token".into());
+        linked.cloud_relay = Some(crate::config::PersistedCloudRelayProfile {
+            api_url: "https://cloud.example.test/".into(),
+            relay_url: "wss://cloud-relay.example.test".into(),
+            ..Default::default()
+        });
+        let store = linked_cloud_store(&linked).unwrap().unwrap();
+        assert_eq!(store.registry.url, "https://cloud.example.test/store");
+        assert!(store.assumed);
+
+        // The public Store keeps its own trust rule, also when the linked Cloud names it.
+        linked.cloud_store_url = Some(UserStoreConfig::public_url().unwrap());
+        assert!(linked_cloud_store(&linked).unwrap().is_none());
+
+        match previous {
+            Some(val) => unsafe { std::env::set_var("CHARIOX_STORE_URL", val) },
+            None => unsafe { std::env::remove_var("CHARIOX_STORE_URL") },
         }
     }
 }

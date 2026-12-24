@@ -196,6 +196,15 @@ pub(crate) fn request_session_scope(
         LocalDaemonRequest::ResendTriggerDelivery(request) => Some(
             SessionMembershipScope::SessionId(request.session_id.clone()),
         ),
+        LocalDaemonRequest::ReadAgentVisitorAccess(request) => Some(
+            SessionMembershipScope::SessionId(request.session_id.clone()),
+        ),
+        LocalDaemonRequest::OpenAgentTriggerVisitor(request) => Some(
+            SessionMembershipScope::SessionId(request.session_id.clone()),
+        ),
+        LocalDaemonRequest::ReadAgentTriggerPicture(request) => Some(
+            SessionMembershipScope::SessionId(request.session_id.clone()),
+        ),
         LocalDaemonRequest::ReadAgentTriggerTranscript(request) => Some(
             SessionMembershipScope::SessionId(request.session_id.clone()),
         ),
@@ -271,6 +280,9 @@ pub(crate) fn request_session_scope(
             request.session_id.clone(),
         )),
         LocalDaemonRequest::RequestNativeProviderTurnInteraction(request) => Some(
+            SessionMembershipScope::SessionId(request.session_id.clone()),
+        ),
+        LocalDaemonRequest::NativeProviderServer(request) => Some(
             SessionMembershipScope::SessionId(request.session_id.clone()),
         ),
         LocalDaemonRequest::GetAgentUsageSnapshot(request) => Some(
@@ -791,6 +803,7 @@ pub(crate) fn request_session_scope(
         | LocalDaemonRequest::CoverKernelAccessJob(_)
         | LocalDaemonRequest::ListKernelAccessGrants(_)
         | LocalDaemonRequest::RestartKernel(_)
+        | LocalDaemonRequest::AccountJoin(_)
         | LocalDaemonRequest::ListOwnerInteractions(_)
         | LocalDaemonRequest::RevokeKernelAccessGrant(_)
         | LocalDaemonRequest::SubscribeEvents(_)
@@ -858,11 +871,11 @@ pub(crate) fn request_session_scope(
         | LocalDaemonRequest::GetAppOAuthStatus(_)
         | LocalDaemonRequest::CancelAppOAuth(_)
         | LocalDaemonRequest::InspectAppConfirmationInput(_)
-        | LocalDaemonRequest::GrantAppStanding(_)
-        | LocalDaemonRequest::RevokeAppStanding(_)
-        | LocalDaemonRequest::ListAppStanding(_)
+        | LocalDaemonRequest::ListAppAgentRules(_)
+        | LocalDaemonRequest::SetAppAgentRule(_)
         | LocalDaemonRequest::ListAppAgentPermissions(_)
         | LocalDaemonRequest::RevokeAppAgentPermission(_)
+        | LocalDaemonRequest::SetAppAgentPermission(_)
         | LocalDaemonRequest::GrantAppFile(_)
         | LocalDaemonRequest::SaveAppFileExport(_)
         | LocalDaemonRequest::CreateSession(_)
@@ -953,6 +966,8 @@ pub(crate) fn request_session_scope(
         | LocalDaemonRequest::CloudRelayStatus(_)
         | LocalDaemonRequest::StartCloudRelayLogin(_)
         | LocalDaemonRequest::PollCloudRelayLogin(_)
+        | LocalDaemonRequest::ApproveCloudRelayLogin(_)
+        | LocalDaemonRequest::ListCloudRelayLoginApprovals(_)
         | LocalDaemonRequest::LogoutCloudRelay(_)
         | LocalDaemonRequest::ConnectCloudRelay(_)
         | LocalDaemonRequest::IssueCloudRelayClientToken(_)
@@ -1002,6 +1017,7 @@ pub(crate) fn request_session_scope(
         | LocalDaemonRequest::OwnerView(_)
         | LocalDaemonRequest::GetPersonInbox(_)
         | LocalDaemonRequest::ListInboxCards(_)
+        | LocalDaemonRequest::PersonContacts(_)
         | LocalDaemonRequest::SyncPersonDoc(_)
         | LocalDaemonRequest::ReadPersonAsset(_)
         | LocalDaemonRequest::WritePersonAsset(_)

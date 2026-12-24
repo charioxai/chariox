@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
@@ -11,13 +13,22 @@ const matrixEntry = platform => workflow.match(new RegExp(`- platform: ${platfor
 test('the Linux release kernel is built with native-display and pinned LGPL FFmpeg libraries', () => {
   assert.match(matrixEntry('linux-x64'), /kernel_features: --features chariox-kernel\/native-display\n/);
   assert.match(workflow, /cargo build --release --locked \$\{\{ matrix\.kernel_features \}\} -p chariox-kernel /);
-  const install = workflow.match(/- name: Install native display build dependencies\n\s+if: startsWith\(matrix\.platform, 'linux-'\)\n\s+run: \|\n\s+sudo apt-get update\n\s+sudo apt-get install -y (.+)\n/);
+  const install = workflow.match(/- name: Install native display build dependencies\n\s+run: \|\n\s+sudo apt-get update\n\s+sudo apt-get install -y (.+)\n/);
   assert.ok(install, 'the Linux build job installs the native display build libraries');
   const ciPackages = ci.match(/run: sudo apt-get install -y xvfb (libx11-dev .+)\n/)?.[1];
   assert.equal(install[1], ciPackages, 'release and CI compile native-display against the same libraries');
   assert.doesNotMatch(install[1], /libavcodec-dev|libavutil-dev/, 'release and CI must not build against host distro FFmpeg headers');
+  assert.doesNotMatch(install[1], /\blibyuv-dev\b/, 'release and CI must not build against host distro libyuv');
   assert.match(workflow, /build-ffmpeg\.sh --output/);
   assert.match(ci, /build-ffmpeg\.sh --output/);
+  assert.match(workflow, /build-libyuv\.sh --output "\$RUNNER_TEMP\/display-codecs"/);
+  assert.match(workflow, /CHARIOX_NATIVE_DISPLAY_LIB=\$RUNNER_TEMP\/display-codecs\/lib/);
+  assert.match(ci, /build-libyuv\.sh --output "\$RUNNER_TEMP\/display-codecs"/);
+  assert.match(ci, /CHARIOX_NATIVE_DISPLAY_LIB=\$RUNNER_TEMP\/display-codecs\/lib/);
+  assert.doesNotMatch(ci, /CHARIOX_NATIVE_DISPLAY_LIB:\s*\/usr\/lib\/x86_64-linux-gnu\b/, 'CI steps must keep the pinned libyuv path ahead of system libs');
+  const codecTest = readFileSync(new URL('./native-codec-runtime.test.mjs', import.meta.url), 'utf8');
+  assert.match(codecTest, /CHARIOX_NATIVE_DISPLAY_LIB/, 'native-codec-runtime.test.mjs passes -L paths for pinned libyuv');
+  assert.ok(codecTest.indexOf('...libraryFlags') > 0 && codecTest.indexOf('...libraryFlags') < codecTest.indexOf("'-lyuv'"), '-L flags precede -lyuv');
   assert.match(workflow, /unsigned\/lib\/chariox\/display-codecs/);
   assert.match(workflow, /libva\.so\.2/);
   assert.match(workflow, /libva-drm\.so\.2/);
@@ -54,15 +65,19 @@ test('the Linux release kernel is built with native-display and pinned LGPL FFmp
 test('the linux-arm64 release kernel is built with native-display and ships the display codecs', async () => {
   assert.match(matrixEntry('linux-arm64'), /kernel_features: --features chariox-kernel\/native-display\n/);
   assert.match(matrixEntry('linux-arm64'), /glibc_floor: "2\.39"\n/);
-  assert.match(workflow, /- name: Build pinned LGPL FFmpeg display codec libraries\n\s+if: startsWith\(matrix\.platform, 'linux-'\)\n\s+run: \|\n\s+CHARIOX_GLIBC_FLOOR=\$\{\{ matrix\.glibc_floor \}\} bash /);
-  assert.match(workflow, /if \[\[ "\$\{\{ matrix\.platform \}\}" == linux-\* \]\]; then\n\s+mkdir -p unsigned\/lib\/chariox\/display-codecs/);
+  assert.match(workflow, /- name: Build pinned LGPL FFmpeg display codec libraries\n\s+run: \|\n\s+CHARIOX_GLIBC_FLOOR=\$\{\{ matrix\.glibc_floor \}\} bash /);
+  assert.match(workflow, /mkdir -p unsigned\/bin unsigned\/lib\/chariox\/display-codecs/);
   const { PLATFORMS } = await import('./release-bundle.mjs');
   assert.deepEqual(PLATFORMS['linux-arm64'].lib, PLATFORMS['linux-x64'].lib);
   assert.ok(PLATFORMS['linux-arm64'].lib.includes('chariox/display-codecs/libavcodec.so.61'));
 });
 
-test('macOS release kernels stay featureless', () => {
-  assert.doesNotMatch(matrixEntry('darwin-arm64'), /kernel_features/);
+test('macOS release kernels are built on the Mac and stay featureless', () => {
+  assert.equal(matrixEntry('darwin-arm64'), '', 'GitHub build matrix builds Linux only; macOS builds on the Mac');
+  const macBuilder = readFileSync(new URL('./build-macos-release.mjs', import.meta.url), 'utf8');
+  const cargoArgs = macBuilder.match(/const cargoArgs = \[[\s\S]*?\];/)?.[0] ?? '';
+  assert.ok(cargoArgs.includes("'chariox-kernel'"), 'build-macos-release.mjs compiles chariox-kernel');
+  assert.doesNotMatch(cargoArgs, /native-display|--features/);
 });
 
 // MP-08/MP-10: exercise the actual ELF on a base image with no display stack.
@@ -87,15 +102,26 @@ test('the release build refuses a worker that does not report its identity', () 
   assert.match(workflow, /unsigned\/bin\/chariox-app-node-worker identity --node "\$\(which node\)"/);
 });
 
-// Both workers print their identity as camelCase JSON (serde camelCase), which the kernel parses;
-// every worker check must grep that field name, not a snake_case spelling the worker never prints.
+// Each worker check must grep the exact field name its identity struct prints:
+// AotRuntimeIdentity (WASM worker) uses serde camelCase ("workerBuild"), while
+// NodeRuntimeIdentity (Node worker) uses snake_case ("worker_build").
 test('both worker identity checks look for the field the worker prints', () => {
-  for (const worker of ['chariox-app-wasm-worker', 'chariox-app-node-worker']) {
+  const nodeConfig = readFileSync(
+    new URL('../packages/app-runtime/src/worker_process/node_config.rs', import.meta.url),
+    'utf8',
+  );
+  const nodeIdentityBlock = nodeConfig.match(/#\[derive[\s\S]*?pub struct NodeRuntimeIdentity \{[\s\S]*?\}/)?.[0] ?? '';
+  assert.doesNotMatch(nodeIdentityBlock, /rename_all\s*=\s*"camelCase"/);
+  assert.match(nodeIdentityBlock, /pub worker_build: String/);
+
+  for (const [worker, field] of [
+    ['chariox-app-wasm-worker', 'workerBuild'],
+    ['chariox-app-node-worker', 'worker_build'],
+  ]) {
     const checks = workflow.split('\n').filter((line) => line.includes(worker) && line.includes(' identity') && line.includes('| grep'));
     assert.equal(checks.length, 2, `${worker}: one check after the build and one after macOS signing`);
-    for (const line of checks) assert.match(line, /grep -q "\\"workerBuild\\""/, line);
+    for (const line of checks) assert.match(line, new RegExp(`grep -q "\\\\"${field}\\\\""`), line);
   }
-  assert.doesNotMatch(workflow, /worker_build/);
 });
 
 test('the macOS release job starts the signed workers under the hardened runtime', () => {

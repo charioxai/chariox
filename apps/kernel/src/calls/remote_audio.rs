@@ -490,18 +490,11 @@ impl super::CallService {
         call_id: &str,
         actor: crate::local::CallActor,
     ) -> Result<crate::local::CallSnapshot, DaemonError> {
-        let tracked = self.begin_action(call_id, |call| match call.state {
-            crate::local::CallState::RingingIn => Ok(()),
-            _ => Err(refuse(
-                "call_not_ringing",
-                "This call is no longer ringing.",
-                false,
-            )),
-        })?;
+        let mut tracked = self.begin_answer(call_id)?;
         let (_accepted, bridge_handle) = match self
-            .answer_call(
-                &tracked.modem_id,
-                &tracked.modem_call_id,
+            .answer_ringing(
+                call_id,
+                &mut tracked,
                 super::bridge::CallAudioUse::KernelVoice,
             )
             .await

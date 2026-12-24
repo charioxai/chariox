@@ -5,7 +5,7 @@ export const DICTATION_MAX_DURATION_SECONDS = 120
 export const DICTATION_MAX_AUDIO_BYTES = DICTATION_MAX_DURATION_SECONDS * 16_000 * 2
 
 export type DictationFailure =
-  | "denied" | "microphoneUnavailable" | "micMuted" | "noKernel" | "kernelUnreachable" | "kernelOutdated" | "modelNeeded"
+  | "denied" | "microphoneUnavailable" | "micMuted" | "mobileData" | "noKernel" | "kernelUnreachable" | "kernelOutdated" | "modelNeeded"
   | "noKey" | "roomNeeded" | "vaultLocked" | "badKey" | "quota" | "network" | "serviceChanged"
   | "noSpeech" | "tooLong" | "transcriptionFailed" | "aborted" | "stopped"
 
@@ -67,6 +67,7 @@ const messages: Record<DictationNotice, string> = {
   denied: "The microphone is blocked. Allow the microphone for this site in your browser or system settings, then try again.",
   microphoneUnavailable: "The microphone is unavailable. Connect a microphone and check your browser or system microphone settings, then try again.",
   micMuted: "Microphone is muted",
+  mobileData: "Not on Wi-Fi",
   noKernel: "Dictation runs on your machine. Select a Room, or choose a machine in the Prompt bar, then try again.",
   kernelUnreachable: "Dictation could not reach your machine. Check that it is online and try again.",
   kernelOutdated: "This machine is too old for dictation. Update it, then try again.",

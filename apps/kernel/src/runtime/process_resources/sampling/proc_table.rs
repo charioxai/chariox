@@ -46,6 +46,8 @@ impl Table {
                 listed.insert(pid, entry.ino());
             }
         }
+        #[cfg(test)]
+        let first = self.known.is_empty();
         let mut known = HashMap::with_capacity(listed.len());
         let mut rows = Vec::with_capacity(listed.len());
         for (&pid, &inode) in &listed {
@@ -59,6 +61,10 @@ impl Table {
                     entry
                 }
                 _ => {
+                    #[cfg(test)]
+                    if !first {
+                        table_reads::count(pid);
+                    }
                     let Some((row, start)) = clock.read(pid)? else {
                         continue;
                     };
@@ -80,6 +86,32 @@ impl Table {
             ));
         }
         Ok(rows)
+    }
+}
+
+/// How often a table that already held processes read the stat file of one a
+/// test watches. The shared sampler keeps such a table; a single look does not.
+#[cfg(test)]
+pub(in crate::runtime::process_resources) mod table_reads {
+    static WATCHED: std::sync::Mutex<std::collections::BTreeMap<u32, u64>> =
+        std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+    pub(super) fn count(pid: u32) {
+        let mut watched = WATCHED.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(reads) = watched.get_mut(&pid) {
+            *reads += 1;
+        }
+    }
+
+    pub(in crate::runtime::process_resources) fn watch(pid: u32) {
+        let mut watched = WATCHED.lock().unwrap_or_else(|e| e.into_inner());
+        watched.insert(pid, 0);
+    }
+
+    /// The reads since [`watch`]; ends the watch.
+    pub(in crate::runtime::process_resources) fn take(pid: u32) -> u64 {
+        let mut watched = WATCHED.lock().unwrap_or_else(|e| e.into_inner());
+        watched.remove(&pid).unwrap_or_default()
     }
 }
 

@@ -53,6 +53,17 @@ impl KernelRuntimeState {
         state
     }
 
+    /// Why the outside program that gave this command may give none any more: its right was
+    /// withdrawn since. The kernel does not finish such a command on its own account.
+    pub(super) fn outside_right_withdrawn(&self) -> Option<DaemonError> {
+        let authority = self
+            .external_command_authority
+            .as_ref()
+            .filter(|authority| !authority.grant_id.starts_with("sudo:"))?;
+        self.authorize_external_request(&authority.grant_id, &authority.request)
+            .err()
+    }
+
     pub(crate) fn with_external_command_authority(
         &self,
         authority: Option<(&str, &LocalDaemonRequest)>,

@@ -183,7 +183,7 @@ impl NativeSkillInventory {
                                 SkillState::Auto
                             }
                         },
-                        // Pinned OpenCode 1.19.0 only uses name/description;
+                        // OpenCode only uses name/description;
                         // it ignores Claude invocation-control frontmatter.
                         "opencode" => SkillState::Auto,
                         _ => metadata.default_state,

@@ -1085,6 +1085,8 @@ export type WorkflowNodeRun = {
 
 export type WorkflowFailureEvent = {
   kind: string
+  /** Why the kernel itself stopped the run; absent for every other stop. */
+  cause?: "room_ended"
   source_node_run_id: string
   edge_ids: string[]
   message: string

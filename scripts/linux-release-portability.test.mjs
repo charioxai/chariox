@@ -10,6 +10,7 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 import { createMinimalLinuxElfFixture } from './lib/linux-elf-fixture.mjs';
+import { writeSliceImageFixture } from './lib/slice-image-fixture.mjs';
 
 const repository = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const commit = 'b'.repeat(40);
@@ -175,6 +176,9 @@ test('Row 1452: release-bundle assemble rejects a Linux ELF exceeding the GLIBC 
   await put(join(sliceBuildContext, 'apps/kernel/slice-linux-docker/docker/Dockerfile'), 'FROM scratch\nCOPY deploy/runtime-release/provider-versions.env /pins/\n');
   await put(join(sliceBuildContext, 'deploy/runtime-release/provider-versions.env'), '# pins\n');
 
+  const sliceImage = await writeSliceImageFixture(join(root, 'slice-image'), sliceBuildContext, process.arch === 'arm64' ? 'arm64' : 'amd64');
+  const releaseBase = 'https://releases.example.test/download';
+
   await assert.rejects(
     assemble({
       platform: arch,
@@ -182,6 +186,8 @@ test('Row 1452: release-bundle assemble rejects a Linux ELF exceeding the GLIBC 
       sourceCommit: commit,
       executables,
       sliceBuildContext,
+      sliceImage,
+      releaseBase,
       sourceRoot: source,
       glibcFloor: '2.0',
       output: join(root, 'out-fail'),
@@ -196,6 +202,8 @@ test('Row 1452: release-bundle assemble rejects a Linux ELF exceeding the GLIBC 
     sourceCommit: commit,
     executables,
     sliceBuildContext,
+    sliceImage,
+    releaseBase,
     sourceRoot: source,
     glibcFloor: '99.0',
     output: join(root, 'out-ok'),
@@ -211,6 +219,8 @@ test('Row 1452: release-bundle assemble rejects a Linux ELF exceeding the GLIBC 
       sourceCommit: commit,
       executables,
       sliceBuildContext,
+      sliceImage,
+      releaseBase,
       sourceRoot: source,
       glibcFloor: '99.0',
       output: join(root, 'out-non-elf'),

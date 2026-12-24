@@ -12,6 +12,7 @@ import {
   resolveBuiltBinarySync,
   terminateMatchingProcesses,
 } from "./lib/drill-runtime-helpers.mjs"
+import { runOpenCodeMessage } from "./lib/native-tui-opencode-client.mjs"
 
 import { LocalIpcClient } from "../dist/ipc.js"
 import {
@@ -261,7 +262,7 @@ async function loadAgentHistoryEntries(client, sessionId, agentId) {
   const entries = []
   const agent = outline.agents?.find((entry) => entry.agent_id === agentId)
   for (const turn of agent?.turns ?? []) {
-    for (const row of turn.entries ?? []) {
+    for (const row of [...(turn.entries ?? []), ...(turn.summary ? [turn.summary] : [])]) {
       if (row?.entry) entries.push(row.entry)
     }
     for (const blob of turn.blobs ?? []) {
@@ -365,43 +366,6 @@ async function waitForAgentIdle(socketPath, alias, timeoutMs = 120_000) {
     await sleep(250)
   }
   throw new Error(`timed out waiting for ${alias} to become idle; last=${JSON.stringify(last)}`)
-}
-
-async function runNativeOpenCodePrompt(proxyUrl, providerSessionId, worktree, prompt) {
-  const executable = process.env.CHARIOX_OPENCODE_BIN?.trim() || "opencode"
-  await new Promise((resolve, reject) => {
-    const child = spawn(executable, [
-      "run",
-      "--attach",
-      proxyUrl,
-      "--session",
-      providerSessionId,
-      "--dir",
-      worktree,
-      prompt,
-    ], {
-      cwd: worktree,
-      env: process.env,
-      stdio: ["ignore", "pipe", "pipe"],
-    })
-    let stdout = ""
-    let stderr = ""
-    const timer = setTimeout(() => {
-      child.kill("SIGTERM")
-      reject(new Error(`opencode native permission prompt timed out\n${stdout}\n${stderr}`))
-    }, 240_000)
-    child.stdout?.on("data", (chunk) => { stdout += chunk.toString("utf8") })
-    child.stderr?.on("data", (chunk) => { stderr += chunk.toString("utf8") })
-    child.once("error", (error) => {
-      clearTimeout(timer)
-      reject(error)
-    })
-    child.once("exit", (code, signal) => {
-      clearTimeout(timer)
-      if (code === 0) resolve()
-      else reject(new Error(`opencode run --attach exited with ${signal ?? code}\n${stdout}\n${stderr}`))
-    })
-  })
 }
 
 function permissionPrompt(provider, markerText, filePath, content) {
@@ -579,7 +543,7 @@ async function runProvider(provider, options) {
 
     if (provider === "opencode") {
       const nativePrompt = permissionPrompt(provider, markers.nativePrompt, files.nativePrompt, `native-${provider}`)
-      const nativeRun = runNativeOpenCodePrompt(proxyUrl, providerSessionId, worktree, nativePrompt)
+      const nativeRun = runOpenCodeMessage({ proxyUrl, providerSessionId, worktree, prompt: nativePrompt })
       const nativeInteraction = await answerPermissionFromCli(automationSocket, alias)
       await nativeRun
       await waitForHistoryMarker(client, sessionId, attachment.id, agent.id, markers.nativePrompt, logs.historyDir)

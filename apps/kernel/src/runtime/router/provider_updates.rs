@@ -92,6 +92,13 @@ impl CommandRouter {
 
     fn start_records_watcher(&self) -> Option<RecordsWatcher> {
         let kernel = self.serving_kernel().ok()?;
+        if let Err(error) = kernel.remove_records_in_slice_home() {
+            crate::logging::warn_with_fields(
+                "daemon.provider_updates",
+                "older provider update records stay in the slice's home; it cannot be backed up",
+                serde_json::json!({ "error": error.to_string() }),
+            );
+        }
         let dir = kernel.records_dir();
         let mut builder = std::fs::DirBuilder::new();
         builder.recursive(true);
@@ -306,11 +313,14 @@ impl CommandRouter {
                 code: "component_updates_need_home".into(),
                 message: "this kernel has no absolute HOME, where the kernels of this machine share provider updates; restart it with HOME set".into(),
             })?;
-        Ok(ServingKernel::new(
-            &home,
-            &config.host_machine_id,
-            &config.daemon_id,
-        ))
+        let kernel = ServingKernel::new(&home, &config.host_machine_id, &config.daemon_id);
+        let slice_private_root = std::env::var_os("CHARIOX_SLICE_PRIVATE_ROOT")
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute());
+        Ok(match slice_private_root {
+            Some(private_root) => kernel.in_slice(&private_root),
+            None => kernel,
+        })
     }
 
     pub(crate) fn follow_component_updates(&self) -> watch::Receiver<Vec<ComponentUpdateEntry>> {

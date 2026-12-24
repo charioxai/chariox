@@ -14,7 +14,7 @@ use super::OpenCodeRuntimeState;
 
 pub(super) fn handle_permission_request(
     run: &RuntimeProviderRun,
-    state: &OpenCodeRuntimeState,
+    state: &mut OpenCodeRuntimeState,
     provider_run_id: &str,
     native_interaction_bridge: Option<Arc<dyn ProviderNativeInteractionBridge>>,
     request: &OpenCodePermissionRequest,
@@ -46,6 +46,21 @@ pub(super) fn handle_permission_request(
         }),
     );
     let client = OpenCodeClient::new(provider_run_id, state.base_url())?;
+    if response == "always" {
+        // The rules come first: the answer lets the turn go on to its next question.
+        state
+            .session_allowed
+            .extend(request.session_patterns.iter().map(|pattern| {
+                serde_json::json!({
+                    "permission": request.permission, "pattern": pattern, "action": "allow",
+                })
+            }));
+        client.update_session_permissions(
+            state.session_id(),
+            crate::provider::opencode_binding::session_rules(run, &state.session_allowed),
+        )?;
+        return client.reply_permission(state.session_id(), &request.id, "once");
+    }
     client.reply_permission(state.session_id(), &request.id, response)
 }
 
@@ -441,7 +456,10 @@ mod tests {
         AgentEndpointMode, LaunchProviderRequest, ProviderLaunchResult, RuntimeProviderRun,
     };
 
-    struct AnsweringBridge(std::sync::Mutex<Vec<crate::session::RuntimeInteraction>>);
+    struct AnsweringBridge(
+        std::sync::Mutex<Vec<crate::session::RuntimeInteraction>>,
+        &'static str,
+    );
 
     impl crate::provider::ProviderNativeInteractionBridge for AnsweringBridge {
         fn request_blocking(
@@ -453,7 +471,7 @@ mod tests {
             self.0.lock().unwrap().push(interaction);
             Ok(crate::provider::ProviderNativeInteractionResolution {
                 status: "answered".into(),
-                choice_id: Some("allow_once".into()),
+                choice_id: Some(self.1.into()),
                 reply: Some("allow".into()),
                 withdrawn: false,
             })
@@ -490,17 +508,18 @@ mod tests {
                         let size = stream.read(&mut buffer).unwrap();
                         assert!(size > 0, "the provider sent a partial request: {text}");
                         text.push_str(std::str::from_utf8(&buffer[..size]).unwrap());
-                        if text.starts_with("POST /session/opencode-session-1/permissions/") {
-                            if text.contains("\"response\"") {
+                        if text.starts_with("POST /api/session/opencode-session-1/permission/") {
+                            if text.contains("\"decision\"") {
                                 *captured.lock().unwrap() = text.clone();
-                                break "true";
+                                break "{}".to_string();
                             }
                         } else if text.contains("\r\n\r\n") {
-                            break if text.starts_with("GET /session/status ") {
-                                "{\"opencode-session-1\":{\"type\":\"busy\"}}"
-                            } else {
-                                "[]"
-                            };
+                            break crate::provider::opencode_client::wire_fixture::answer(
+                                &text,
+                                &serde_json::json!({"opencode-session-1": {"type": "busy"}}),
+                                &serde_json::json!([]),
+                            )
+                            .unwrap_or_else(|| "{}".to_string());
                         }
                     };
                     write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.len()).unwrap();
@@ -541,9 +560,9 @@ mod tests {
 
     #[test]
     fn a_setup_turn_asks_the_person_and_runs_the_command_they_allow() {
-        let bridge = std::sync::Arc::new(AnsweringBridge(Default::default()));
+        let bridge = std::sync::Arc::new(AnsweringBridge(Default::default(), "allow_once"));
         let reply = permission_reply_of_a_setup_turn(Some(bridge.clone()));
-        assert!(reply.contains("\"response\":\"once\""), "{reply}");
+        assert!(reply.contains("\"decision\":\"once\""), "{reply}");
         let asked = bridge.0.lock().unwrap();
         assert_eq!(asked.len(), 1);
         assert!(asked[0]
@@ -559,10 +578,73 @@ mod tests {
         );
     }
 
+    /// OpenCode 2 keeps its own "always" for every later conversation of the project; the person
+    /// allowed it for this one.
+    #[test]
+    fn allowing_for_the_session_stays_in_the_session() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let mut requests = Vec::new();
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut text = String::new();
+                while !text.ends_with('}') {
+                    let mut buffer = [0; 4096];
+                    let size = stream.read(&mut buffer).unwrap();
+                    assert!(size > 0, "a partial request: {text}");
+                    text.push_str(std::str::from_utf8(&buffer[..size]).unwrap());
+                }
+                requests.push(text);
+                write!(
+                    stream,
+                    "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n"
+                )
+                .unwrap();
+            }
+            requests
+        });
+        let run =
+            run("/tmp/chariox-workspace", false).projected_for_home_agent("session-1", "agent-1");
+        let bridge = std::sync::Arc::new(AnsweringBridge(Default::default(), "allow_session"));
+        let (_events, receiver) = std::sync::mpsc::channel();
+        let mut state = super::super::OpenCodeRuntimeState::new(
+            endpoint,
+            "opencode-session-1".into(),
+            crate::provider::opencode_client::OpenCodeEventSubscription::for_tests(receiver),
+        );
+        state.note_prompt_submitted("user-setup".into());
+        state.native_approval_origin = Some(crate::provider::setup_turn_origin(&*bridge, &run));
+        state
+            .message_parent_ids
+            .insert("assistant-message".into(), Some("user-setup".into()));
+        let mut asked = request("bash", Some("cat note.txt"), None, &["cat note.txt"]);
+        asked.session_patterns = vec!["cat *".into()];
+        super::handle_permission_request(&run, &mut state, "run-1", Some(bridge), &asked).unwrap();
+        let requests = server.join().unwrap();
+        assert!(
+            requests[0].starts_with("PATCH /api/session/opencode-session-1 "),
+            "the rule stands before the turn goes on: {}",
+            requests[0]
+        );
+        assert!(
+            requests[0].ends_with(r#"{"action":"shell","effect":"allow","resource":"cat *"}]}"#),
+            "the last rule counts: {}",
+            requests[0]
+        );
+        assert!(
+            requests[1].ends_with(r#"{"decision":"once"}"#),
+            "{}",
+            requests[1]
+        );
+        assert_eq!(state.session_allowed.len(), 1);
+    }
+
     #[test]
     fn a_setup_turn_without_the_bridge_still_rejects() {
         let reply = permission_reply_of_a_setup_turn(None);
-        assert!(reply.contains("\"response\":\"reject\""), "{reply}");
+        assert!(reply.contains("\"decision\":\"reject\""), "{reply}");
     }
 
     fn request(
@@ -580,6 +662,7 @@ mod tests {
             command: command.map(str::to_string),
             cwd: cwd.map(str::to_string),
             reason: None,
+            session_patterns: Vec::new(),
             patterns: patterns.iter().map(|value| value.to_string()).collect(),
         }
     }

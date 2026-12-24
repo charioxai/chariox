@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 // MP-07 / MP-08 / MP-11: actual generic executable, no Node/Bun on target PATH.
 import assert from "node:assert/strict"
 import test from "node:test"
@@ -25,6 +27,8 @@ test("MP-07 generic unsigned Setup verifies and installs with system Python and 
   for (const provider of ["claude", "codex", "opencode"]) {
     await writeFile(join(tools, provider), "#!/bin/sh\necho 100.0.0\n", { mode: 0o755 })
   }
+  // With a Node.js the kernel accepts, Setup downloads none (it could not: there is no tar here); installer.test.mjs covers the download.
+  await writeFile(join(tools, "node"), "#!/bin/sh\necho v22.0.0\n", { mode: 0o755 })
   const env = { HOME: home, PATH: tools }
   assert.equal((await execute(binary, ["--version"], { env })).stdout, `Chariox Setup ${f.version}\n`)
   assert.equal((await execute(binary, ["build-toolchain", "status"], { env })).stdout, "Build toolchain: missing\n")
@@ -44,7 +48,7 @@ test("MP-07 generic unsigned Setup verifies and installs with system Python and 
   assert.equal((await execute(binary, ["build-toolchain", "remove"], { env })).stdout, "Build toolchain: removed\n")
   assert.equal((await execute(binary, ["build-toolchain", "status"], { env })).stdout, "Build toolchain: missing\n")
   const result = await execute(binary, ["--install-only", "--release-base", `http://127.0.0.1:${server.address().port}`, "--api-url", "http://127.0.0.1:1"], { env, timeout: 30_000 })
-  assert.match(result.stdout, /Chariox installed/)
+  assert.match(result.stdout, /Chariox is installed on /)
   assert.equal(await readFile(join(home, ".local/share/chariox/machines/local/current/bin/chariox-kernel"), "utf8"), await readFile(join(f.bundle, "bin/chariox-kernel"), "utf8"))
-  assert.equal((await execute(binary, ["--uninstall"], { env, timeout: 30_000 })).stdout.includes("Chariox removed"), true)
+  assert.equal((await execute(binary, ["--uninstall"], { env, timeout: 30_000 })).stdout.includes("Chariox is removed from "), true)
 })

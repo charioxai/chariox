@@ -22,11 +22,11 @@ export const COMMANDS: readonly CommandSpec[] = [
   { name: "agent settings", flags: [KERNEL, SESSION, SOCKET], args: ["AGENT"], summary: "read an agent's current settings and pending profile", brief: "Read an agent's settings" },
   {
     name: "agent settings set",
-    flags: [KERNEL, SESSION, SOCKET, { name: "--command-id", value: "ID" }, { name: "--provider", value: "PROVIDER" }, { name: "--account-profile", value: "PROFILE" }, { name: "--model", value: "MODEL" }, { name: "--effort", value: "EFFORT" }, { name: "--clear-effort" }, { name: "--reason", value: "TEXT" }, { name: "--at-turn-end" }],
+    flags: [KERNEL, SESSION, SOCKET, { name: "--command-id", value: "ID" }, { name: "--provider", value: "PROVIDER" }, { name: "--account-profile", value: "PROFILE" }, { name: "--model", value: "MODEL" }, { name: "--effort", value: "EFFORT" }, { name: "--clear-effort" }, { name: "--instructions", value: "TEXT" }, { name: "--clear-instructions" }, { name: "--reason", value: "TEXT" }, { name: "--at-turn-end" }],
     args: ["AGENT"],
-    summary: "change a running or idle agent's model, effort, provider or account profile; pass --reason to record why and --at-turn-end to wait for the current turn to finish",
+    summary: "change a running or idle agent's model, effort, provider or account profile, or its lasting instructions (their own command: --instructions TEXT or --clear-instructions); pass --reason to record why and --at-turn-end to wait for the current turn to finish",
     brief: "Change a running agent's model, effort or account profile",
-    note: "Applies now, at_step_boundary (mid-turn on the same provider family), or at_turn_end (with --at-turn-end or across provider families). Switching model or account re-reads the conversation with a cold prompt cache at full cost; prefer --at-turn-end when a running turn can finish first. Owner and granted external agents can change any agent in the owner's Rooms; inside a Room an agent changes itself, agents below it, or a same-owner peer within its own authority (for an agent above you, ask that agent, an agent above it or the owner).",
+    note: "Instructions apply from the agent's next message and stay after a restart, a compaction and a change of provider; 8192 bytes at most. The other settings apply now, at_step_boundary (mid-turn on the same provider family), or at_turn_end (with --at-turn-end or across provider families). Switching model or account re-reads the conversation with a cold prompt cache at full cost; prefer --at-turn-end when a running turn can finish first. Owner and granted external agents can change any agent in the owner's Rooms; inside a Room an agent changes itself, agents below it, or a same-owner peer within its own authority (for an agent above you, ask that agent, an agent above it or the owner).",
   },
   { name: "agent delete", brief: "Delete an agent and its sub-agents", flags: [KERNEL, SESSION, { name: "--finished" }, { name: "--dry-run" }, SOCKET], args: ["AGENT"], summary: "delete an agent of the owner's Room, as the owner's own Delete does: the agent and every agent below it, running or not. Prints the list of what goes (running ones marked) and the result; --finished deletes only finished agents under an atomic cross-Room fence and keeps active descendants and their ancestors with reasons; --dry-run previews without deleting" },
   { name: "agent deadline", brief: "Change or clear an agent deadline", flags: [KERNEL, SESSION, SOCKET], args: ["AGENT", "DURATION|none"], summary: "extend, shorten or clear an agent deadline; duration starts now (90s, 30m, 2h, 1d)" },
@@ -121,9 +121,9 @@ export const COMMANDS: readonly CommandSpec[] = [
   { name: "machine options", brief: "List the machines you can acquire", flags: [{ name: "--query", value: "WORDS" }, { name: "--region", value: "REGION" }, { name: "--arch", value: "ARCH" }, { name: "--min-vcpu", value: "N" }, { name: "--min-ram-gb", value: "N" }, { name: "--max-rate", value: "AMOUNT" }, KERNEL, TIMEOUT, SOCKET], summary: "the machines you can acquire now: class, region, size, rate per minute, architecture and whether each is in stock; one row per class and region. To search a long list, each filter narrows it: --query (words in the class, region, architecture or note), --region, --arch (e.g. x86_64 or arm64), --min-vcpu, --min-ram-gb, --max-rate (per minute, in the account's currency)" },
   {
     name: "machine acquire", brief: "Acquire a machine",
-    flags: [{ name: "--region", value: "auto|REGION" }, { name: "--request-id", value: "ID" }, KERNEL, TIMEOUT, SOCKET],
+    flags: [{ name: "--region", value: "auto|REGION" }, { name: "--request-id", value: "ID" }, { name: "--logins", value: "PROVIDER/ACCOUNT,..." }, KERNEL, TIMEOUT, SOCKET],
     args: ["CLASS"],
-    summary: "acquire a machine of CLASS (and REGION when the class is offered in several); prints the allocation with its state. Reuse --request-id to retry after a lost answer or a refusal: it returns the machine the first try got and never acquires twice; use a new one only when the answer says the old one was closed. When the person asked to approve agent acquisitions, their card is raised and this waits for the answer",
+    summary: "acquire a machine of CLASS (and REGION when the class is offered in several); prints the allocation with its state. Reuse --request-id to retry after a lost answer or a refusal: it returns the machine the first try got and never acquires twice; use a new one only when the answer says the old one was closed. When the person asked to approve agent acquisitions, their card is raised and this waits for the answer. No login is copied to the machine unless --logins names it; the card and the answer say which",
     note: "Charges continue until the machine is deleted: run machine release when finished.",
   },
   {
@@ -269,7 +269,7 @@ export function topLevelHelpText(): string {
   }
   return [
     "Usage: chariox <command> [arguments]",
-    "Run chariox without a command to open the terminal client.",
+    "Run chariox without a command for the address of the web app.",
     "Run chariox guide for agent command details and examples.",
     "General", ...general,
     ...Array.from(groups, ([title, rows]) => ["", title, ...rows]).flat(),
@@ -342,6 +342,7 @@ function hasBriefGuideEntry(spec: CommandSpec): boolean {
     || spec.name === "goal"
     || spec.name.startsWith("agent wait ")
     || spec.name.startsWith("agent sub-agents ")
+    || spec.name.startsWith("skills ")
 }
 
 export function usageOf(command: string): string {

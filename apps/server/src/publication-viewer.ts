@@ -636,7 +636,7 @@ function renderTrace(trace) {
   title.textContent = label;
   const timestamp = document.createElement('time');
   const time = Number(trace.timestamp_ms);
-  timestamp.textContent = Number.isFinite(time) ? new Date(time).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '';
+  timestamp.textContent = Number.isFinite(time) ? new Date(time).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }) : '';
   meta.append(title, timestamp);
   item.append(meta);
   renderTraceContent(item, trace);

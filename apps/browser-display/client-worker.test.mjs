@@ -49,3 +49,19 @@ test('V5-A decoder worker configures BT.709/SMPTE170M limited-range colorSpace f
   assert.deepEqual(configs[0].colorSpace,{primaries:'bt709',transfer:'bt709',matrix:'smpte170m',fullRange:false});
  }finally{for(const [key,value] of Object.entries(prior))if(value===undefined)delete globalThis[key];else globalThis[key]=value}
 });
+
+test('row 1610: decoder worker configures BT.709 limited-range colorSpace for VP8',async()=>{
+ const prior={WorkerGlobalScope:globalThis.WorkerGlobalScope,self:globalThis.self,VideoDecoder:globalThis.VideoDecoder,EncodedVideoChunk:globalThis.EncodedVideoChunk};
+ const configs=[],posted=[];
+ globalThis.WorkerGlobalScope=class{static [Symbol.hasInstance](value){return value===globalThis}};
+ globalThis.self={postMessage:data=>posted.push(data)};
+ globalThis.EncodedVideoChunk=class{constructor(value){Object.assign(this,value)}};
+ globalThis.VideoDecoder=class{constructor(c){this.c=c;this.state='configured'}configure(cfg){configs.push(cfg)}close(){this.state='closed'}decode(chunk){queueMicrotask(()=>this.c.output({timestamp:chunk.timestamp,close(){}}))}};
+ try{
+  await import('./decoder-worker.mjs?row1610-vp8-colorspace');
+  globalThis.self.onmessage({data:{id:1,channel:8,codec:'vp8',key:true,sequence:1,width:1272,height:708,bytes:new Uint8Array([1])}});
+  await new Promise(resolve=>setTimeout(resolve,0));
+  assert.equal(posted.length,1);assert(!posted[0].error);
+  assert.deepEqual(configs[0].colorSpace,{primaries:'bt709',transfer:'bt709',matrix:'bt709',fullRange:false});
+ }finally{for(const [key,value] of Object.entries(prior))if(value===undefined)delete globalThis[key];else globalThis[key]=value}
+});

@@ -24,6 +24,34 @@ impl KernelRuntimeOwnedState {
             Ok(None)
         )
     }
+
+    /// A run that becomes ready looks into its agent's queue once. The record says what it saw
+    /// there, so a prompt queued just afterwards can be told from one that was waiting.
+    pub(super) fn log_ready_run_queue_look(
+        &self,
+        run: &crate::provider::RuntimeProviderRun,
+        agent_id: &str,
+    ) {
+        let Ok(session) = self.session_store.get_session(run.session_id()) else {
+            return;
+        };
+        crate::logging::info_with_fields(
+            "daemon.provider",
+            "ready provider run looks into its agent's queue",
+            serde_json::json!({
+                "session_id": run.session_id(),
+                "agent_id": agent_id,
+                "provider_run_id": run.id(),
+                "queued_prompts": self
+                    .prompt_state_owner
+                    .queued_prompt_count_for_agent(&session, agent_id),
+                "turn_active": self
+                    .prompt_state_owner
+                    .active_prompt_for_agent(&session, agent_id)
+                    .is_some(),
+            }),
+        );
+    }
 }
 
 impl KernelRuntimeState {
@@ -136,12 +164,15 @@ impl KernelRuntimeState {
             let mut waiting_for_launch = false;
             let mut activated_head = false;
             let mut vault_refused_head = None;
+            let mut stopped_head = None;
             let result: Result<Option<crate::session::PromptQueueItem>, DaemonError> = async {
                 loop {
                     let mut queue_cancels =
                         super::vault_unlock_requests::subscribe_queued_prompt_cancellations(
                             session_id, agent_id,
                         );
+                    self.owned
+                        .prune_non_runnable_queued_workflow_prompts(session_id, agent_id)?;
                     let session = self.owned.session_store.get_session(session_id)?;
                     let Some(queued) = self
                         .owned
@@ -192,9 +223,23 @@ impl KernelRuntimeState {
                         }) => {
                             continue;
                         }
+                        Err(DaemonError::WorkflowRunNotFound { .. })
+                            if self.owned.prune_non_runnable_queued_workflow_prompts(
+                                session_id, agent_id,
+                            )? > 0 =>
+                        {
+                            continue;
+                        }
                         Err(error) => return Err(error),
                     };
-                    let mut provider_run_id = self.finish_prompt_provider_start(started).await?;
+                    let mut provider_run_id =
+                        match self.finish_prompt_provider_start(started).await? {
+                            PromptProviderStart::Live(provider_run_id) => provider_run_id,
+                            PromptProviderStart::Stopped(by) => {
+                                stopped_head = Some((queued.id().to_string(), by));
+                                return Ok(None);
+                            }
+                        };
                     if fresh_context {
                         provider_run_id = self
                             .with_app_side_effect(|app| {
@@ -241,8 +286,11 @@ impl KernelRuntimeState {
                     // Worker workflow context is indexed by the original queued id,
                     // before activation assigned the prompt its fresh mirror id.
                     self.with_app_side_effect(|app| {
-                        crate::app::RemoteLeaseRuntime::new(app)
-                            .activate_leased_workflow_prompt(queued.id(), &provider_run_id);
+                        crate::app::RemoteLeaseRuntime::new(app).activate_leased_workflow_prompt(
+                            queued.id(),
+                            queued.created_at_ms(),
+                            &provider_run_id,
+                        );
                     })
                     .await;
                     let started = self.owned.prompt_state_owner.active_prompt_for_agent(
@@ -268,6 +316,26 @@ impl KernelRuntimeState {
             // Drop first: later readiness owns the normal path; an already-ready
             // run is retried here under a fresh claim, closing both sides of the race.
             drop(promotion);
+            // A Stop during the start ends this prompt's turn; the prompts behind it still run.
+            if let Some((queue_id, stopped_by)) = stopped_head {
+                match self.settle_queued_prompt_of_stopped_start(
+                    session_id, agent_id, &queue_id, stopped_by,
+                ) {
+                    Ok(true) => continue,
+                    Ok(false) => return None,
+                    Err(error) => {
+                        self.owned.record_notice(
+                            session_id,
+                            None,
+                            self.owned
+                                .attachment_store
+                                .list_session_attachment_ids(session_id),
+                            format!("The stopped prompt could not be ended: {error}"),
+                        );
+                        return None;
+                    }
+                }
+            }
             // Cancellation can settle the activated turn while dispatch awaits and
             // lose its wake against this claim. Hand its idle successor off now.
             if activated_head

@@ -108,6 +108,45 @@ fn registered_external_provider_profile_roots_for(
         .unwrap_or_default()
 }
 
+/// What `provider` itself recorded of one of its sessions, read where `account_profile` keeps it,
+/// or in the provider's usual place for an agent without a registered account.
+pub(crate) async fn read_provider_session_turns(
+    runtime_state: &KernelRuntimeState,
+    owner_user_id: &str,
+    provider: &str,
+    account_profile: Option<&str>,
+    provider_session_id: &str,
+) -> Result<Vec<crate::provider::ObservedExternalProviderTurn>, DaemonError> {
+    let roots = account_profile
+        .map(|profile| {
+            registered_external_provider_profile_roots_for(
+                runtime_state,
+                owner_user_id,
+                provider,
+                profile,
+            )
+        })
+        .unwrap_or_default();
+    let provider = provider.to_string();
+    let provider_session_id = provider_session_id.to_string();
+    crate::shutdown::spawn_blocking("provider session record", move || {
+        if roots.is_empty() {
+            crate::app::read_external_provider_observed_turns(&provider, &provider_session_id)
+        } else {
+            crate::app::read_external_provider_observed_turns_for_profile(
+                &provider,
+                &provider_session_id,
+                &roots,
+            )
+        }
+    })
+    .await
+    .map_err(|error| DaemonError::LocalTransport {
+        operation: "read provider session record",
+        message: error.to_string(),
+    })
+}
+
 /// Where a provider keeps its sessions under a profile's environment.
 fn profile_roots(
     provider: &str,

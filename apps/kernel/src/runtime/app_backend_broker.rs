@@ -166,7 +166,7 @@ fn build(
                 .wasm()
                 .and_then(|manifest| manifest.display_name.clone())
                 .unwrap_or_else(|| package.manifest().app_id.to_owned()),
-            package.manifest().capabilities.agents.clone(),
+            super::builtin_apps::agent_rights(package),
             routing_host.clone(),
         ),
         workspace: super::app_workspace_broker::AppWorkspaceBroker::new(
@@ -181,6 +181,18 @@ fn build(
         device_camera: super::app_device_camera_broker::AppDeviceCameraBroker::new(
             package.manifest().capabilities.device_camera
                 && package.signer().publisher_id == "com.chariox",
+            routing_host.clone(),
+        ),
+        device_sound: super::app_device_sound_broker::AppDeviceSoundBroker::new(
+            package.manifest().capabilities.device_sound
+                && super::builtin_apps::signed_by_chariox(package.signer()),
+            owner.clone(),
+            catalog.installation_id().to_owned(),
+            routing_host.clone(),
+        ),
+        contacts: super::app_contacts_broker::AppContactsBroker::new(
+            package.manifest().capabilities.contacts,
+            owner.clone(),
             routing_host.clone(),
         ),
         state: AppStorageBroker::new(
@@ -297,6 +309,8 @@ struct BackendBroker {
     agents: super::app_agents_broker::AppAgentsBroker,
     workspace: super::app_workspace_broker::AppWorkspaceBroker,
     device_camera: super::app_device_camera_broker::AppDeviceCameraBroker,
+    device_sound: super::app_device_sound_broker::AppDeviceSoundBroker,
+    contacts: super::app_contacts_broker::AppContactsBroker,
     publish_store: DurableKernelStateStore,
     publish_owner: String,
     publish_installation: String,
@@ -375,9 +389,10 @@ impl Broker for BackendBroker {
                         message: "Open Mail and try again.".into(),
                         retryable: Some(true),
                     })?;
-                    authorize_calendar_setup(
+                    authorize_confirmed_setup(
                         &request.callers,
                         host.state.app_control().approved_operations(),
+                        "Confirm the CalDAV server in Mail.",
                     )?;
                     host.state
                         .mail_calendar_host(
@@ -391,6 +406,33 @@ impl Broker for BackendBroker {
                             message: error.message,
                             retryable: Some(false),
                         })
+                }
+                "tcp.start_sign_in" | "tcp.sign_in_result" => {
+                    let host = delegate.routing_host.get().ok_or_else(|| RemoteError {
+                        code: "CONNECTION_UNAVAILABLE".into(),
+                        message: "Open the App and try again.".into(),
+                        retryable: Some(true),
+                    })?;
+                    let (owner, installation) =
+                        (delegate.publish_owner, delegate.publish_installation);
+                    if request.method == "tcp.start_sign_in" {
+                        let by_agent = authorize_sign_in(
+                            &request.callers,
+                            host.state.app_control().approved_operations(),
+                        )?;
+                        host.state
+                            .start_sign_in_for_app(owner, installation, by_agent, request.params)
+                            .await
+                    } else {
+                        host.state
+                            .sign_in_result_for_app(&owner, &installation, request.params)
+                            .await
+                    }
+                    .map_err(|error| RemoteError {
+                        code: error.code,
+                        message: error.message,
+                        retryable: Some(false),
+                    })
                 }
                 name if name.starts_with("tcp.") || name.starts_with("dns.") => {
                     delegate.tcp.dispatch(request).await
@@ -414,7 +456,9 @@ impl Broker for BackendBroker {
                 name if name.starts_with("workspace.") => {
                     delegate.workspace.dispatch(request).await
                 }
+                name if name.starts_with("contacts.") => delegate.contacts.dispatch(request).await,
                 "device.camera" => delegate.device_camera.dispatch(request).await,
+                "device.sound" => delegate.device_sound.dispatch(request).await,
                 "host.pick_file"
                 | "host.pick_file_status"
                 | "host.pick_file_cancel"
@@ -672,16 +716,38 @@ pub(crate) fn fixture_http(
     Ok(Arc::new(broker))
 }
 
-fn authorize_calendar_setup(
+/// Sign-in opens the provider's own sign-in page for the person: the person or an agent may start
+/// it directly without a pre-sign-in confirmation card, while background work and invalid callers
+/// are refused.
+fn authorize_sign_in(
     callers: &[serde_json::Value],
     approved: &super::app_approved_operations::ApprovedOperations,
-) -> Result<(), RemoteError> {
+) -> Result<Option<String>, RemoteError> {
     use super::state::Acting;
     match Acting::of(callers, approved) {
-        Ok(Acting::Person | Acting::Approved(_)) => Ok(()),
+        Ok(Acting::Person) => Ok(None),
+        Ok(Acting::Approved(agent)) | Ok(Acting::Agent(agent)) => Ok(Some(agent)),
         _ => Err(RemoteError {
             code: "APPROVAL_REQUIRED".into(),
-            message: "Confirm the CalDAV server in Mail.".into(),
+            message: "Start sign-in from the person or an agent turn.".into(),
+            retryable: Some(false),
+        }),
+    }
+}
+
+/// A setup only the person starts, or an agent whose action the person confirmed (then its id).
+fn authorize_confirmed_setup(
+    callers: &[serde_json::Value],
+    approved: &super::app_approved_operations::ApprovedOperations,
+    refusal: &str,
+) -> Result<Option<String>, RemoteError> {
+    use super::state::Acting;
+    match Acting::of(callers, approved) {
+        Ok(Acting::Person) => Ok(None),
+        Ok(Acting::Approved(agent)) => Ok(Some(agent)),
+        _ => Err(RemoteError {
+            code: "APPROVAL_REQUIRED".into(),
+            message: refusal.into(),
             retryable: Some(false),
         }),
     }
@@ -692,14 +758,61 @@ fn calendar_setup_accepts_only_live_approved_operations_or_the_person() {
     let approved = super::app_approved_operations::ApprovedOperations::default();
     let person = serde_json::json!({"kind":"human","id":"owner"});
     let agent = serde_json::json!({"kind":"agent","id":"assistant","operation_id":"setup"});
-    authorize_calendar_setup(std::slice::from_ref(&person), &approved).unwrap();
+    let authorize =
+        |callers: &[serde_json::Value]| authorize_confirmed_setup(callers, &approved, "no");
+    assert_eq!(authorize(std::slice::from_ref(&person)).unwrap(), None);
     let guard = approved.approve("setup");
-    authorize_calendar_setup(std::slice::from_ref(&agent), &approved).unwrap();
+    assert_eq!(
+        authorize(std::slice::from_ref(&agent)).unwrap().as_deref(),
+        Some("assistant")
+    );
     drop(guard);
     assert_eq!(
-        authorize_calendar_setup(&[person, agent], &approved)
-            .unwrap_err()
-            .code,
+        authorize(&[person, agent]).unwrap_err().code,
         "APPROVAL_REQUIRED"
     );
+}
+
+#[test]
+fn card_276_sign_in_accepts_unconfirmed_agent_and_person_and_refuses_background() {
+    let approved = super::app_approved_operations::ApprovedOperations::default();
+    let person = serde_json::json!({"kind":"human","id":"owner"});
+    let agent = serde_json::json!({"kind":"agent","id":"assistant","operation_id":"sign-in"});
+    let other_agent = serde_json::json!({"kind":"agent","id":"other","operation_id":"sign-in-2"});
+    let background = serde_json::json!({"kind":"background","id":"cron"});
+    let missing_id = serde_json::json!({"kind":"agent","id":""});
+    assert_eq!(
+        authorize_sign_in(std::slice::from_ref(&person), &approved).unwrap(),
+        None
+    );
+    assert_eq!(
+        authorize_sign_in(std::slice::from_ref(&agent), &approved)
+            .unwrap()
+            .as_deref(),
+        Some("assistant")
+    );
+    assert_eq!(
+        authorize_sign_in(&[person, agent.clone()], &approved)
+            .unwrap()
+            .as_deref(),
+        Some("assistant")
+    );
+    let _guard = approved.approve("sign-in");
+    assert_eq!(
+        authorize_sign_in(std::slice::from_ref(&agent), &approved)
+            .unwrap()
+            .as_deref(),
+        Some("assistant")
+    );
+    for refused in [
+        &[][..],
+        std::slice::from_ref(&background),
+        std::slice::from_ref(&missing_id),
+        &[agent, other_agent][..],
+    ] {
+        assert_eq!(
+            authorize_sign_in(refused, &approved).unwrap_err().code,
+            "APPROVAL_REQUIRED"
+        );
+    }
 }

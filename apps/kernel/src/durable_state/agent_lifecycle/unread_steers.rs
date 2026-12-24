@@ -87,7 +87,7 @@ pub(super) fn revert_late_receipt(
     Ok(())
 }
 
-fn shown(tx: &Transaction<'_>, sequence: u64) -> Result<bool, DaemonError> {
+pub(super) fn shown(tx: &Transaction<'_>, sequence: u64) -> Result<bool, DaemonError> {
     tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM agent_inbox_shown WHERE sequence=?1)",
         [sql_integer(sequence)?],

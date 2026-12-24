@@ -81,7 +81,8 @@ impl KernelRuntimeState {
         // on the pending-end worker, which this pass never waits for.
         crate::runtime::process_resources::nudge_pending_ends();
         progress.stage("schedule runtime services", MAINTENANCE_STALL_THRESHOLD);
-        self.owned.announce_durable_writer_condition();
+        self.announce_durable_writer_condition();
+        self.observe_saving_stopped();
         self.refresh_user_domain_grants();
         self.schedule_room_browser_health();
         self.app_control().schedule_maintenance();
@@ -372,6 +373,12 @@ impl KernelRuntimeState {
             .await;
     }
 
+    pub(crate) fn saving_stopped_card(
+        &self,
+    ) -> &crate::runtime::person_inbox::saving_stopped::SavingStoppedCard {
+        &self.owned.saving_stopped_card
+    }
+
     /// A notice arrived, a read, snooze or mute changed what an Inbox shows, or a subscription
     /// changed.
     pub(crate) fn record_person_inbox_change(&self) {
@@ -416,6 +423,24 @@ impl KernelRuntimeState {
             .runtime_projection_changes
             .wait_for_change_after(sequence)
             .await;
+    }
+
+    /// Resolves when an App asked the person for something, or an answer lets its next request show.
+    pub(crate) async fn wait_for_app_request(&self) {
+        self.owned.durable_state_store.wait_for_app_request().await;
+    }
+
+    /// A card of an App was answered or closed. Its place is free before the pass for the next
+    /// one in line is called: a person has only a few of these cards at a time.
+    pub(super) fn end_app_card(&self, operation_id: &str) {
+        self.app_control().end_validation_prompt(operation_id);
+        self.owned.durable_state_store.signal_app_request();
+    }
+
+    /// Shows what an App just asked, without a whole maintenance pass.
+    pub(crate) fn show_app_requests(&self) {
+        #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
+        self.request_app_validation_pump();
     }
 
     /// Resolves when something wakes the App event pump, so its pass runs at the

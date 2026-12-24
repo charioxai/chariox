@@ -9,6 +9,11 @@ struct Activity {
     last: Instant,
     pending: usize,
 }
+/// The pointer over the page with no button held, or leaving it. It presses nothing, so an agent
+/// need not wait for it; the browser host leaves it out of a person's activity too.
+pub(super) fn hovers(input: &serde_json::Value) -> bool {
+    input["kind"] == "mirror" && matches!(input["action"]["kind"].as_str(), Some("move" | "leave"))
+}
 #[derive(Default)]
 pub(super) struct PersonInputs(Mutex<BTreeMap<Key, Activity>>);
 pub(super) struct Input<'a> {

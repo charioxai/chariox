@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Agent triggers fire prompts into an agent's own conversation.
 //! `/wait-in` and `/wait-every` are schedule triggers.
 use serde::{Deserialize, Serialize};
@@ -58,17 +60,48 @@ pub enum AgentTriggerNotificationSource {
     },
 }
 
+/// What the owner lets the agents of an HTTP trigger's visitors do beyond reading the shared
+/// folder. Everything is off until the owner turns it on, and only what this kernel keeps to is
+/// named here: the page offers exactly these.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VisitorAccess {
+    /// Change the files of the shared folder.
+    #[serde(default)]
+    pub change_files: bool,
+}
+
+impl VisitorAccess {
+    /// Changes what `changes` names; with an unknown name nothing changes.
+    pub(crate) fn with(
+        mut self,
+        changes: &std::collections::BTreeMap<String, bool>,
+    ) -> Result<Self, String> {
+        for (name, allowed) in changes {
+            match name.as_str() {
+                "change_files" => self.change_files = *allowed,
+                _ => return Err(format!("this machine cannot let visitors use `{name}`")),
+            }
+        }
+        Ok(self)
+    }
+
+    /// Whether something `other` allows is not allowed here.
+    pub(crate) fn allows_less_than(self, other: Self) -> bool {
+        other.change_files && !self.change_files
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum AgentTriggerSource {
     Http {
         ingress_id: String,
         port: std::num::NonZeroU16,
+        /// Protocol 1091; a trigger stored before it allows nothing.
+        #[serde(default)]
+        visitor_access: VisitorAccess,
         #[serde(flatten)]
         options: super::AgentHttpOptions,
-        /// The latest firings this trigger delivered: a sync response reads only their replies.
-        #[serde(default, skip_serializing_if = "std::collections::VecDeque::is_empty")]
-        recent_firings: std::collections::VecDeque<String>,
     },
     Schedule {
         trigger: WorkflowScheduleTrigger,
@@ -291,14 +324,14 @@ impl AgentTrigger {
         now_ms: u64,
     ) -> Self {
         Self {
-            id: id.clone(),
+            id,
             agent_id: agent_id.into(),
             created_by_user_id: Some(owner.into()),
             source: AgentTriggerSource::Http {
-                ingress_id: id,
+                ingress_id: new_address_key(),
                 port,
+                visitor_access: VisitorAccess::default(),
                 options,
-                recent_firings: std::collections::VecDeque::new(),
             },
             busy_policy: policy,
             prompt,
@@ -374,6 +407,79 @@ impl AgentTrigger {
         true
     }
 
+    /// Whether the address still has the trigger's own id as its key, as kernels made it before
+    /// row 2000. The id is no secret: it is a time and a number, and stands in command lines.
+    pub(crate) fn address_is_guessable(&self) -> bool {
+        matches!(&self.source, AgentTriggerSource::Http { ingress_id, .. } if *ingress_id == self.id)
+    }
+
+    /// The key in the address of an HTTP trigger; no other trigger has an address.
+    pub(crate) fn address_key(&self) -> Option<&str> {
+        match &self.source {
+            AgentTriggerSource::Http { ingress_id, .. } => Some(ingress_id),
+            _ => None,
+        }
+    }
+
+    /// The full address of an HTTP trigger, as its owner copies it.
+    pub(crate) fn address(&self) -> Option<String> {
+        match &self.source {
+            AgentTriggerSource::Http {
+                ingress_id, port, ..
+            } => Some(format!("http://127.0.0.1:{port}/{ingress_id}/")),
+            _ => None,
+        }
+    }
+
+    /// Gives the address a new key: the old address answers nobody afterwards, and the trigger
+    /// says so until a request comes in through the new one. False without an address.
+    pub(crate) fn renew_address_key(&mut self) -> bool {
+        let AgentTriggerSource::Http { ingress_id, .. } = &mut self.source else {
+            return false;
+        };
+        *ingress_id = new_address_key();
+        self.last_error = Some(ADDRESS_IS_NEW.into());
+        true
+    }
+
+    /// Leaves the key out, for whoever gets the trigger without being its agent's owner: without
+    /// a key there is no address to copy.
+    pub(crate) fn forget_address_key(&mut self) {
+        if let AgentTriggerSource::Http { ingress_id, .. } = &mut self.source {
+            ingress_id.clear();
+        }
+    }
+
+    /// The gateway did not start. That the address is new stays said beside it: the owner may
+    /// not have read it yet.
+    pub(crate) fn mark_gateway_failed(&mut self, now_ms: u64, error: String) {
+        let error = match self.last_error.as_deref() {
+            Some(said) if said.starts_with(ADDRESS_IS_NEW) => format!("{ADDRESS_IS_NEW} {error}"),
+            _ => error,
+        };
+        self.mark_failed(now_ms, error);
+    }
+
+    /// The gateway runs again: of a new address only that it is new stays said. True when
+    /// something changed.
+    pub(crate) fn mark_gateway_started(&mut self) -> bool {
+        let failed = self.last_error.as_deref().is_some_and(|said| {
+            said.len() > ADDRESS_IS_NEW.len() && said.starts_with(ADDRESS_IS_NEW)
+        });
+        if failed {
+            self.last_error = Some(ADDRESS_IS_NEW.into());
+        }
+        failed
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_guessable_address(mut self) -> Self {
+        if let AgentTriggerSource::Http { ingress_id, .. } = &mut self.source {
+            ingress_id.clone_from(&self.id);
+        }
+        self
+    }
+
     pub fn id(&self) -> &str {
         &self.id
     }
@@ -408,8 +514,8 @@ impl AgentTrigger {
         }
     }
 
-    pub(crate) fn enroll_local_owner(&mut self, owner: &str) {
-        if self.created_by_user_id.as_deref() == Some(super::DEFAULT_LOCAL_USER_ID) {
+    pub(crate) fn change_owner(&mut self, old: &str, owner: &str) {
+        if self.created_by_user_id.as_deref() == Some(old) {
             self.created_by_user_id = Some(owner.into());
         }
     }
@@ -601,19 +707,25 @@ impl AgentTrigger {
         }
     }
 
-    /// Remembers an HTTP firing so its caller can read the reply; older ones are forgotten.
-    pub(crate) fn note_http_firing(&mut self, prompt_id: &str) {
-        if let AgentTriggerSource::Http { recent_firings, .. } = &mut self.source {
-            if recent_firings.len() == HTTP_FIRINGS_KEPT {
-                recent_firings.pop_front();
-            }
-            recent_firings.push_back(prompt_id.to_string());
+    /// What visitors' agents may use; none for a trigger no visitor can reach.
+    pub fn visitor_access(&self) -> Option<VisitorAccess> {
+        match &self.source {
+            AgentTriggerSource::Http { visitor_access, .. } => Some(*visitor_access),
+            _ => None,
         }
     }
 
-    pub(crate) fn fired_over_http(&self, prompt_id: &str) -> bool {
-        matches!(&self.source, AgentTriggerSource::Http { recent_firings, .. }
-            if recent_firings.iter().any(|known| known == prompt_id))
+    pub(crate) fn change_visitor_access(
+        &mut self,
+        changes: &std::collections::BTreeMap<String, bool>,
+    ) -> Result<(), String> {
+        match &mut self.source {
+            AgentTriggerSource::Http { visitor_access, .. } => {
+                *visitor_access = visitor_access.with(changes)?;
+                Ok(())
+            }
+            _ => Err("only an HTTP trigger has visitors".to_string()),
+        }
     }
 
     /// Records whether a notification trigger's source can reach this kernel; true when it changed.
@@ -659,8 +771,18 @@ impl AgentTrigger {
     }
 }
 
-/// HTTP firings whose replies a sync response can still read.
-const HTTP_FIRINGS_KEPT: usize = 64;
+pub(crate) const ADDRESS_IS_NEW: &str =
+    "This address is new. Copy it again: programs that still use the old one are refused.";
+
+/// The key in the address of an HTTP trigger: 256 random bits, safe in a URL. Whoever has the
+/// address may use it; the kernel hands it to the owner of the trigger's agent only.
+fn new_address_key() -> String {
+    use base64::Engine as _;
+    use rand::RngCore as _;
+    let mut random = [0_u8; 32];
+    rand::rngs::OsRng.fill_bytes(&mut random);
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(random)
+}
 
 /// A session's triggers, serialized as `agent_triggers`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -705,4 +827,6 @@ pub struct AgentTriggerDispatch {
     /// The notification occurrence this firing delivers; its prompt carries it so
     /// later occurrences of the same trigger can join that prompt while it waits.
     pub(crate) notification: Option<crate::session::QueuedNotification>,
+    /// Who sent an HTTP request; the firing is recorded as theirs before it is submitted.
+    pub(crate) sender: Option<crate::durable_state::trigger_visitors::VisitorSender>,
 }

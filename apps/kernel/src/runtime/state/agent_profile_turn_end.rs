@@ -47,7 +47,7 @@ impl KernelRuntimeState {
                     agent_id: request.agent.clone(),
                 })?;
             return Ok(crate::local::LocalDaemonResponse::AgentSettings {
-                agent: (&agent).into(),
+                agent: self.owned.agent_settings(&agent)?,
             });
         }
         let mut matches = self
@@ -85,7 +85,7 @@ impl KernelRuntimeState {
             });
         }
         Ok(crate::local::LocalDaemonResponse::AgentSettings {
-            agent: (&agent).into(),
+            agent: self.owned.agent_settings(&agent)?,
         })
     }
 
@@ -399,8 +399,10 @@ impl KernelRuntimeOwnedState {
                 let resume = current.provider_resume_state().after_profile_change(
                     current.provider(),
                     &source_account,
+                    current.model(),
                     &pending.provider,
                     &pending.account_profile,
+                    pending.model.as_deref(),
                 );
                 current.set_provider(pending.provider.clone());
                 current.set_account_profile(Some(pending.account_profile.clone()));

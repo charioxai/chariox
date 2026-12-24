@@ -55,7 +55,9 @@ fn refused(error: zbus::Error) -> DaemonError {
     );
     DaemonError::MachineRequest {
         code: "airplane_refused".into(),
-        message: "NetworkManager could not read or change the radios. Try again.".into(),
+        message:
+            "The network service of this machine could not read or change the radios. Try again."
+                .into(),
     }
 }
 

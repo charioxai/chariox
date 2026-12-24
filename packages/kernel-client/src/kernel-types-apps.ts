@@ -32,8 +32,8 @@ export type AppInstallationSummary = {
   app_id: string
   /** Outgoing events declared by the active verified release. */
   events?: { name: string; label: string }[]
-  /** How many standing permissions the owner gave this App's actions (absent when none). */
-  standing_permissions?: number
+  /** What agents can do with this App and where each group's switch stands (absent when it says nothing). */
+  agent_groups?: AppAgentGroup[]
   /** Opaque decimal generation, never convert to a JavaScript number. */
   generation: string
   active_release: AppReleaseSummary | null
@@ -58,7 +58,7 @@ export type AppUpdateSummary = {
   updated_at_ms: number
 }
 
-export type AppRequestErrorCode = "invalid_request" | "unauthorized" | "not_found" | "busy" | "limit_exceeded" | "conflict" | "digest_mismatch" | "storage_unavailable" | "receipt_expired" | "reserved_publisher"
+export type AppRequestErrorCode = "invalid_request" | "unauthorized" | "not_found" | "busy" | "limit_exceeded" | "conflict" | "digest_mismatch" | "storage_unavailable" | "receipt_expired" | "reserved_publisher" | "person_only"
 
 export type AppPackageUploadSummary = {
   handle: string
@@ -157,16 +157,38 @@ export interface AppAgentPermissionSummary {
   decided_at_ms: number
 }
 
-/** A standing permission the owner gave: the action class runs without its card in this repository. */
-export interface AppStandingSummary {
-  standing_id: string
-  account: string
-  repo: string
-  class: "merge" | "close" | "delete_branch" | "review" | "send_message"
+/** What the person lets agents do: run it, ask first, or not at all. */
+export type AppAgentSwitch = "allow" | "ask" | "off"
+
+/** What an App says about a group of its actions. */
+export type AppActionLabel = "private" | "reaches_people" | "spends" | "permanent" | "security"
+
+/** One group of an App's actions; `start` is the switch it has until the person sets one. */
+export interface AppAgentGroup {
+  id: string
+  name: string
+  does: "read" | "change"
+  labels?: AppActionLabel[]
+  start: AppAgentSwitch
+  value: AppAgentSwitch
+}
+
+/** One `Always for this agent`, limited to what `scope` names (null: a call that named none). */
+export interface AppAgentException {
+  exception_id: string
+  group: string
+  agent_id: string
+  agent_name: string
+  scope?: Record<string, string | null>
   created_at_ms: number
-  expires_at_ms?: number
   uses: number
   last_used_ms?: number
+}
+
+export interface AppAgentRules {
+  installation_id: string
+  groups: AppAgentGroup[]
+  exceptions: AppAgentException[]
 }
 
 /** A credentialed destination the App's release declares, with the most authority one of its routes needs. */
@@ -238,14 +260,15 @@ export type AppFrontendBundle = {
 /** Read-only catalog; runtime registrations never grant signed authority. */
 export type AppViewCatalog = {
   actions: AppViewAction[]
+  /** What the App says each group of actions does; the person's switches hold per group. */
+  groups: { id: string; name: string; does: "read" | "change"; labels?: AppActionLabel[]; actions: string[] }[]
   registrations: unknown[]
   state: { ok: true; value: unknown } | { ok: false; code: string; message: string }
   warnings: { code: string; message: string }[]
 }
 export type AppViewAction = {
   name: string; description: string; inputSchema: unknown; outputSchema?: unknown
-  effect: "read" | "write" | "approval" | "person_confirmed"; approvalReason?: string
-  /** `person_confirmed` only: the App's own view that previews the exact input on the person's card. */
+  /** The App's own view that previews the exact input on the person's card. */
   confirmationView?: string
 }
 /** target_id is the logical Room Tab ID, also accepted by InspectAppView. */

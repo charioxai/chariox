@@ -159,6 +159,13 @@ impl SessionService {
         self.store.get(session_id).is_some()
     }
 
+    /// Only a Room that is there and has not ended takes up queued workflow work.
+    pub(crate) fn takes_up_workflow_runs(&self, session_id: &str) -> bool {
+        self.store
+            .get(session_id)
+            .is_some_and(|session| session.status() != SessionStatus::Ended)
+    }
+
     pub(crate) fn durable_sessions(&self) -> Vec<RuntimeSession> {
         self.durable_session_refs()
             .map(RuntimeSession::durable_runtime_snapshot)
@@ -1191,8 +1198,17 @@ impl SessionService {
         Ok((session.clone(), link, detached))
     }
 
+    /// Counts on from the highest number of any stored link: a restart must not give one twice.
+    /// The other side of a link on another machine is found by this number and the link's name.
     fn next_workspace_link_id(&mut self) -> String {
-        self.next_workspace_link_number += 1;
+        let stored = self
+            .store
+            .iter()
+            .flat_map(RuntimeSession::workspace_links)
+            .filter_map(|link| link.link_id().strip_prefix("workspace-link-")?.parse().ok())
+            .max()
+            .unwrap_or(0);
+        self.next_workspace_link_number = self.next_workspace_link_number.max(stored) + 1;
         format!("workspace-link-{}", self.next_workspace_link_number)
     }
 

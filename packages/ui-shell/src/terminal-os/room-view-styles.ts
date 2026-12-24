@@ -113,7 +113,7 @@ background: transparent;
 color: var(--muted);
 font-weight: 500;
 cursor: var(--cursor-pointer);
-transition: color 120ms ease, border-color 120ms ease;
+transition: color var(--motion-120) ease, border-color var(--motion-120) ease;
 }
 .terminal-os .room-view-tabs .window-tab::before,
 .terminal-os .room-view-tabs .window-tab::after {

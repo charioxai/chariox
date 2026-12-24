@@ -28,6 +28,11 @@ pub const OPENAI_REALTIME_SAMPLE_RATE_HZ: u32 = 24_000;
 /// finished turns endpoint ~400-600 ms faster toward the <= 1.5 s reply target while still keeping
 /// `semantic_vad` protection against mid-sentence pauses without a blind `silence_duration_ms`).
 pub const OPENAI_REALTIME_VAD_EAGERNESS: &str = "high";
+/// How much silence ends the caller's turn at the service when its replies start early (row 1334). Far too short to
+/// answer on: the reply waits unheard until the call itself is certain ([`TurnEnd::Early`]).
+pub const OPENAI_REALTIME_EARLY_SILENCE_MS: u32 = 300;
+/// Marks our requests to drop an unheard reply: the service refusing one is not an error of the call.
+const DROP_REPLY_EVENT_ID: &str = "chariox-drop-reply";
 /// Reasoning effort for OpenAI Realtime GA (`minimal` = skip heavy internal chain-of-thought
 /// before streaming audio; the supervising Chariox Call Agent owns deep reasoning via tool calls).
 pub const OPENAI_REALTIME_REASONING_EFFORT: &str = "minimal";
@@ -98,6 +103,19 @@ pub(crate) fn format_supervisor_guidance(text: &str) -> String {
     )
 }
 
+/// When the service ends the caller's turn and starts its reply.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TurnEnd {
+    /// Once it is certain that the caller has finished; its replies are heard at once.
+    #[default]
+    Certain,
+    /// After a short silence. Each reply waits unheard until [`DuplexSessionManager::release_reply`], and is dropped
+    /// when the caller goes on.
+    ///
+    /// [`DuplexSessionManager::release_reply`]: super::DuplexSessionManager::release_reply
+    Early,
+}
+
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -107,10 +125,31 @@ pub struct DuplexToolCall {
     pub arguments_json: String,
 }
 
+/// What the service charges one reply for, in its tokens (all zero from a service that does not say).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+pub struct ReplyUsage {
+    pub input_text: u64,
+    pub input_audio: u64,
+    /// The part of the input that was cached, and is cheaper.
+    pub input_cached: u64,
+    pub output_text: u64,
+    pub output_audio: u64,
+}
+
+impl std::ops::AddAssign for ReplyUsage {
+    fn add_assign(&mut self, other: Self) {
+        self.input_text += other.input_text;
+        self.input_audio += other.input_audio;
+        self.input_cached += other.input_cached;
+        self.output_text += other.output_text;
+        self.output_audio += other.output_audio;
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DuplexEvent {
     ResponseStarted,
-    ResponseFinished,
+    ResponseFinished(ReplyUsage),
     AudioDelta {
         pcm: Vec<u8>,
         sample_rate_hz: u32,
@@ -130,6 +169,10 @@ pub enum DuplexEvent {
     /// The caller stopped speaking.
     SpeechStopped,
     ToolCall(DuplexToolCall),
+    /// An item of the reply now stands in the service's conversation.
+    ReplyItem {
+        item_id: String,
+    },
     RecoverableError {
         code: String,
         message: String,
@@ -155,6 +198,15 @@ pub trait DuplexFrontUplink: Send + Sync {
         output: &'a str,
     ) -> BoxFuture<'a, Result<(), DaemonError>>;
     fn cancel_response<'a>(&'a self) -> BoxFuture<'a, Result<(), DaemonError>>;
+    /// Takes an unheard reply back: stops it while it is still made (`running`) and removes its items from the
+    /// conversation. Only a front that serves [`TurnEnd::Early`] has something to take back.
+    fn drop_reply<'a>(
+        &'a self,
+        _running: bool,
+        _item_ids: &'a [String],
+    ) -> BoxFuture<'a, Result<(), DaemonError>> {
+        Box::pin(async { Ok(()) })
+    }
     fn close<'a>(&'a self) -> BoxFuture<'a, Result<(), DaemonError>>;
 }
 
@@ -190,6 +242,10 @@ impl DuplexUplink {
         self.inner.cancel_response().await
     }
 
+    pub async fn drop_reply(&self, running: bool, item_ids: &[String]) -> Result<(), DaemonError> {
+        self.inner.drop_reply(running, item_ids).await
+    }
+
     pub async fn close(&self) -> Result<(), DaemonError> {
         self.inner.close().await
     }
@@ -219,6 +275,11 @@ pub trait AgentToolInvoker: Send + Sync {
 pub enum DuplexMark {
     CallerSpeechStarted,
     CallerSpeechStopped,
+    /// The service is done with the words of what the caller said last, and there are none.
+    CallerWordless,
+    /// The service recognised a piece of the caller's words. Their whole line comes later: with Gemini only once the
+    /// answer to it starts.
+    CallerWords,
     ResponseStarted,
     ResponseFinished,
 }
@@ -235,6 +296,8 @@ pub enum DuplexAction {
         text: String,
     },
     StopPlayback,
+    /// A reply nobody heard is over: the caller went on before it was released ([`TurnEnd::Early`]).
+    ReplyDropped(ReplyUsage),
     Mark(DuplexMark),
     AgentToolCompleted {
         call_id: String,
@@ -292,7 +355,21 @@ pub struct OpenAiRealtimeCodec;
 impl OpenAiRealtimeCodec {
     /// Builds the GA `session.update` frame that registers `ask_chariox_agent` and
     /// configures 24 kHz PCM16 audio with server VAD barge-in and user transcription.
-    pub fn session_update_frame(voice: &str, instructions: &str) -> String {
+    pub fn session_update_frame(voice: &str, instructions: &str, turn_end: TurnEnd) -> String {
+        let turn_detection = match turn_end {
+            TurnEnd::Certain => json!({
+                "type": "semantic_vad",
+                "eagerness": OPENAI_REALTIME_VAD_EAGERNESS,
+                "create_response": true,
+                "interrupt_response": true,
+            }),
+            TurnEnd::Early => json!({
+                "type": "server_vad",
+                "silence_duration_ms": OPENAI_REALTIME_EARLY_SILENCE_MS,
+                "create_response": true,
+                "interrupt_response": true,
+            }),
+        };
         let pcm = json!({ "type": "audio/pcm", "rate": OPENAI_REALTIME_SAMPLE_RATE_HZ });
         json!({
             "type": "session.update",
@@ -306,12 +383,7 @@ impl OpenAiRealtimeCodec {
                         "format": pcm,
                         "noise_reduction": { "type": "near_field" },
                         "transcription": { "model": "gpt-4o-transcribe" },
-                        "turn_detection": {
-                            "type": "semantic_vad",
-                            "eagerness": OPENAI_REALTIME_VAD_EAGERNESS,
-                            "create_response": true,
-                            "interrupt_response": true,
-                        },
+                        "turn_detection": turn_detection,
                     },
                     "output": {
                         "format": pcm,
@@ -367,6 +439,24 @@ impl OpenAiRealtimeCodec {
         json!({ "type": "response.cancel" }).to_string()
     }
 
+    /// Stops a reply nobody heard and removes its items, so the voice never believes it said them.
+    pub fn drop_reply_frames(running: bool, item_ids: &[String]) -> Vec<String> {
+        let cancel =
+            running.then(|| json!({ "type": "response.cancel", "event_id": DROP_REPLY_EVENT_ID }));
+        let removals = item_ids.iter().map(|item_id| {
+            json!({
+                "type": "conversation.item.delete",
+                "event_id": DROP_REPLY_EVENT_ID,
+                "item_id": item_id,
+            })
+        });
+        cancel
+            .into_iter()
+            .chain(removals)
+            .map(|frame| frame.to_string())
+            .collect()
+    }
+
     /// Builds mid-call supervision guidance frames for OpenAI Realtime:
     /// optional `session.update` with refreshed instructions, a `system` guidance
     /// item in the active conversation, and optional `response.create` when `speak_now` is set.
@@ -414,7 +504,7 @@ impl OpenAiRealtimeCodec {
         let kind = value.get("type")?.as_str()?;
         match kind {
             "response.created" => Some(DuplexEvent::ResponseStarted),
-            "response.done" => Some(DuplexEvent::ResponseFinished),
+            "response.done" => Some(DuplexEvent::ResponseFinished(reply_usage(&value))),
             "response.output_audio.delta" => {
                 let encoded = value.get("delta")?.as_str()?;
                 let pcm = base64::engine::general_purpose::STANDARD
@@ -439,8 +529,18 @@ impl OpenAiRealtimeCodec {
                     text: value.get("transcript")?.as_str()?.to_owned(),
                 })
             }
+            // Said, but not understood: nothing more comes for it.
+            "conversation.item.input_audio_transcription.failed" => {
+                Some(DuplexEvent::TranscriptFinal {
+                    role: "user".into(),
+                    text: String::new(),
+                })
+            }
             "input_audio_buffer.speech_started" => Some(DuplexEvent::BargeIn),
             "input_audio_buffer.speech_stopped" => Some(DuplexEvent::SpeechStopped),
+            "response.output_item.added" => Some(DuplexEvent::ReplyItem {
+                item_id: value.get("item")?.get("id")?.as_str()?.to_owned(),
+            }),
             "response.function_call_arguments.done" => {
                 Some(DuplexEvent::ToolCall(DuplexToolCall {
                     call_id: value.get("call_id")?.as_str()?.to_owned(),
@@ -460,10 +560,16 @@ impl OpenAiRealtimeCodec {
                     .map(str::trim)
                     .filter(|msg| !msg.is_empty())
                     .unwrap_or("Live voice reported an error.");
-                if matches!(
-                    code,
-                    "response_cancel_not_active" | "conversation_already_has_active_response"
-                ) {
+                let dropping = error_obj
+                    .and_then(|err| err.get("event_id"))
+                    .and_then(Value::as_str)
+                    == Some(DROP_REPLY_EVENT_ID);
+                if dropping
+                    || matches!(
+                        code,
+                        "response_cancel_not_active" | "conversation_already_has_active_response"
+                    )
+                {
                     Some(DuplexEvent::RecoverableError {
                         code: code.to_owned(),
                         message: message.to_owned(),
@@ -480,6 +586,21 @@ impl OpenAiRealtimeCodec {
             }
             _ => None,
         }
+    }
+}
+
+fn reply_usage(done: &Value) -> ReplyUsage {
+    let tokens = |details: &str, kind: &str| {
+        done["response"]["usage"][details][kind]
+            .as_u64()
+            .unwrap_or(0)
+    };
+    ReplyUsage {
+        input_text: tokens("input_token_details", "text_tokens"),
+        input_audio: tokens("input_token_details", "audio_tokens"),
+        input_cached: tokens("input_token_details", "cached_tokens"),
+        output_text: tokens("output_token_details", "text_tokens"),
+        output_audio: tokens("output_token_details", "audio_tokens"),
     }
 }
 
@@ -579,6 +700,21 @@ impl DuplexFrontUplink for OpenAiRealtimeUplink {
         })
     }
 
+    fn drop_reply<'a>(
+        &'a self,
+        running: bool,
+        item_ids: &'a [String],
+    ) -> BoxFuture<'a, Result<(), DaemonError>> {
+        let frames = OpenAiRealtimeCodec::drop_reply_frames(running, item_ids);
+        Box::pin(async move {
+            self.enqueue(
+                WriterCommand::TextBatch(frames),
+                "Could not interrupt live voice.",
+            )
+            .await
+        })
+    }
+
     fn close<'a>(&'a self) -> BoxFuture<'a, Result<(), DaemonError>> {
         Box::pin(async move {
             let _ = self.writer_tx.send(WriterCommand::Close).await;
@@ -630,7 +766,14 @@ impl OpenAiRealtimeTransport {
         voice: &str,
         instructions: &str,
     ) -> Result<Self, DaemonError> {
-        Self::connect_to_url(OPENAI_REALTIME_URL, api_key, voice, instructions).await
+        Self::connect_to_url(
+            OPENAI_REALTIME_URL,
+            api_key,
+            voice,
+            instructions,
+            TurnEnd::Certain,
+        )
+        .await
     }
 
     #[cfg(test)]
@@ -640,7 +783,7 @@ impl OpenAiRealtimeTransport {
         voice: &str,
         instructions: &str,
     ) -> Result<Self, DaemonError> {
-        Self::connect_to_url(url, api_key, voice, instructions).await
+        Self::connect_to_url(url, api_key, voice, instructions, TurnEnd::Certain).await
     }
 
     pub(crate) async fn connect_to_url(
@@ -648,6 +791,7 @@ impl OpenAiRealtimeTransport {
         api_key: &str,
         voice: &str,
         instructions: &str,
+        turn_end: TurnEnd,
     ) -> Result<Self, DaemonError> {
         validate_realtime_url(url)?;
         let key = api_key.trim();
@@ -677,7 +821,7 @@ impl OpenAiRealtimeTransport {
             .await
             .map_err(|error| map_connect_error(&error))?;
         ws.send(Message::Text(
-            OpenAiRealtimeCodec::session_update_frame(voice, instructions).into(),
+            OpenAiRealtimeCodec::session_update_frame(voice, instructions, turn_end).into(),
         ))
         .await
         .map_err(|_| {

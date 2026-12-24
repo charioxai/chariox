@@ -34,6 +34,9 @@ use chariox_relay::protocol::ClientTarget;
 
 mod agent_auth;
 mod agent_result;
+pub(crate) mod locked_turn;
+#[cfg(all(test, target_os = "linux", not(chariox_device_unsupported)))]
+mod locked_turn_hold_tests;
 pub(crate) mod service_parity_tools;
 mod workspace_live_sync;
 use workspace_live_sync::*;
@@ -62,9 +65,12 @@ pub(crate) use agent_settings_change::{SettingsContext, SettingsOrigin};
 pub(crate) use agent_settings_swap_runtime::HeldSettingsSwap;
 use context_handoff::PendingAgentContextHandoff;
 pub(crate) use context_handoff::PendingAgentContextHandoffStore;
+pub(crate) mod agent_texts;
 #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
 mod app_account_runtime;
 pub(crate) mod app_agent_prompt_card;
+pub(crate) mod app_agent_remote_prompt;
+pub(crate) mod app_agent_rules_runtime;
 mod app_automation_owned_state;
 mod app_connection_runtime;
 #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
@@ -73,7 +79,7 @@ mod app_dev_runtime;
 mod app_event_delivery_owned_state;
 #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
 mod app_event_routing_runtime;
-mod app_standing_runtime;
+mod app_sound_runtime;
 pub(crate) mod appearance_tools;
 #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
 pub(crate) use app_event_routing_runtime::{
@@ -109,6 +115,7 @@ mod app_foreground_runtime;
 #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
 mod app_host_runtime;
 mod app_oauth_presentation;
+mod app_request_card;
 #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
 mod app_validation_pump_runtime;
 #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
@@ -123,7 +130,9 @@ pub(in crate::runtime) mod kernel_access;
 pub(crate) use kernel_access::force_open_access_decision_error_for_test;
 pub(crate) use kernel_access::reach;
 pub(crate) use kernel_access::AccessSubmission;
-pub(crate) use kernel_access::{is_agent_messages_write, is_sms_send};
+pub(crate) use kernel_access::{
+    is_agent_messages_write, is_decided_by_agent_switches, is_sms_send,
+};
 mod outside_events;
 use outside_events::InteractionPhase;
 pub(crate) use outside_events::{is_outside_event_request, source_not_available, OutsideWaitGuard};
@@ -139,10 +148,11 @@ mod card_call;
 mod job_kernel_access;
 mod jobs;
 mod kernel_enrollment;
+pub(crate) use kernel_enrollment::is_kernel_enrollment_decision;
 mod leased_agent_file_serve;
 pub(crate) mod machine_acquisition;
 mod owner_wait;
-pub(crate) use machine_acquisition::{AcquisitionHold, Approval};
+pub(crate) use machine_acquisition::{is_machine_acquisition_decision, AcquisitionHold, Approval};
 mod folder_sync_runtime;
 mod machine_files_runtime;
 pub(crate) use file_watch_runtime::{FileWatchPermit, RemoteFileWatch};
@@ -164,6 +174,8 @@ mod visual;
 mod visual_preview;
 pub(crate) mod voice_slices_tools;
 pub(crate) use agent_process_watch::{WatchedHandover, WatchedProcessTransfer};
+pub(crate) use call_read::CALL_TEXT_ROW;
+pub(crate) use call_room::room_keeps;
 pub(crate) use card_action_state::APPROVE_CHOICE_ID;
 #[cfg(test)]
 pub(crate) use critical_approval_passkey::critical_approval_audit_payload;
@@ -176,17 +188,21 @@ pub(crate) use sudo::SUDO_WINDOW_LENGTH_FOR_TEST;
 pub(crate) use sudo::{
     is_sudo_control, is_sudo_prompt, sudo_request_forbidden, sudo_window_minutes,
 };
-pub(crate) use sudo::{LimitGrant, RequestedRaise};
+pub(crate) use sudo::{sudo_arguments, LimitGrant, RequestedRaise};
 mod passkey_prompts;
 pub(crate) use passkey_prompts::INTERACTION_CLOSED;
 #[cfg(test)]
 pub(crate) use passkey_prompts::PASSKEY_ALREADY_ANSWERED;
+mod address_book;
+mod contact_sync;
 mod legacy_room_owner;
 mod metadata_utility_scratch;
 mod native_catalog_refresh;
 mod owner_context_review;
 mod owner_view;
+mod person_contacts;
 mod person_doc;
+mod phone_sign_ins;
 mod project_environment;
 mod project_environment_check;
 mod project_environment_draft;
@@ -225,6 +241,7 @@ pub(crate) use managed_kernel_quiescence_state::{
 mod agent_grants;
 mod browser_h264_runtime;
 mod claude_permission_rules;
+mod native_provider_server;
 mod provider_launch_defaults_owned_state;
 mod provider_relaunch_runtime;
 mod provider_reload_pending_runtime;
@@ -260,6 +277,59 @@ pub(crate) use runtime_tool_call_activity::RuntimeToolCallActivity;
 /// When Cloud's kernel directory was read, and the kernels it listed as unlinked.
 type UnlinkedKernels = (u64, BTreeSet<String>);
 
+#[cfg(test)]
+pub(super) struct InboxDeliveryTracker {
+    in_flight: std::sync::atomic::AtomicUsize,
+    done: tokio::sync::watch::Sender<u64>,
+}
+
+#[cfg(test)]
+pub(super) struct InboxDeliveryGuard {
+    tracker: Arc<InboxDeliveryTracker>,
+}
+
+#[cfg(test)]
+impl Drop for InboxDeliveryGuard {
+    fn drop(&mut self) {
+        self.tracker
+            .in_flight
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        self.tracker.done.send_modify(|seq| *seq += 1);
+    }
+}
+
+#[cfg(test)]
+impl InboxDeliveryTracker {
+    fn new() -> Self {
+        let (done, _) = tokio::sync::watch::channel(0u64);
+        Self {
+            in_flight: std::sync::atomic::AtomicUsize::new(0),
+            done,
+        }
+    }
+
+    pub(super) fn track(self: &Arc<Self>) -> InboxDeliveryGuard {
+        self.in_flight
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        InboxDeliveryGuard {
+            tracker: Arc::clone(self),
+        }
+    }
+
+    async fn wait_until_idle(&self) {
+        let mut rx = self.done.subscribe();
+        loop {
+            let _ = *rx.borrow_and_update();
+            if self.in_flight.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+                return;
+            }
+            if rx.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct KernelRuntimeState {
     external_command_authority: Option<ExternalCommandAuthority>,
@@ -285,6 +355,8 @@ pub(crate) struct KernelRuntimeState {
     disk_volume_probe: Option<DiskVolumeProbe>,
     #[cfg(test)]
     queue_promotion_exit_probe: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
+    #[cfg(test)]
+    in_flight_inbox_deliveries: Arc<InboxDeliveryTracker>,
     app: Arc<Mutex<DaemonApp>>,
     provider_runtime_lanes: ProviderRunOperationLanes,
     provider_history_appends: provider_history_runtime::ProviderHistoryAppends,
@@ -316,6 +388,9 @@ pub(crate) struct KernelRuntimeState {
     peer_file_watches: Arc<file_watch_runtime::PeerFileWatches>,
     /// One pass at a time deletes the peers whose creator ended.
     created_peer_release: Arc<tokio::sync::Mutex<()>>,
+    /// The mark of the phone sign-in notices this machine read last.
+    pub(in crate::runtime) phone_sign_in_notices_read:
+        crate::runtime::person_inbox::phone_sign_in::NoticesRead,
     /// When Cloud's kernel directory was last read, and the kernels it listed as unlinked.
     unlinked_kernels: Arc<std::sync::Mutex<Option<UnlinkedKernels>>>,
     lifecycle_sweeps: lifecycle_sweep_flight::SweepFlight,
@@ -447,6 +522,9 @@ struct KernelRuntimeOwnedState {
     attached_provider_transcript_cursors: AttachedProviderTranscriptCursorStore,
     slice_store: crate::slice::SliceStore,
     kernel_browser_host: crate::runtime::kernel_browser_host::KernelBrowserHost,
+    /// Row 1363: waits for the lock while a film may lie on this device's screen.
+    film_lock_watch: Arc<std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>,
+    app_sounds: crate::runtime::app_sound::AppSounds,
     dictation: Arc<crate::dictation::DictationService>,
     device: Arc<crate::device::DeviceServices>,
     calls: Arc<crate::calls::CallService>,
@@ -464,6 +542,8 @@ struct KernelRuntimeOwnedState {
     browser_import_admission: crate::runtime::browser_import_admission::BrowserImportAdmission,
     human_control_task_waits: Arc<std::sync::Mutex<BTreeMap<String, u64>>>,
     uncertain_leased_tasks: UncertainLeasedTasks,
+    /// The prompt and sentence an agent's room last read about a message without confirmation.
+    unconfirmed_prompts_shown: Arc<std::sync::Mutex<BTreeMap<String, (String, &'static str)>>>,
     /// Running provider runs whose working directory the sweep has seen as a git worktree.
     git_workspaces_seen: Arc<std::sync::Mutex<BTreeSet<String>>>,
     /// Recently forgotten remote machine registrations kept in memory for undo-forget parity.
@@ -487,6 +567,8 @@ struct KernelRuntimeOwnedState {
         crate::runtime::computer_input_execution::ComputerInputExecutionStore,
     /// Row 1477: transient per-task retry counter for retryable provider errors on `/goal` continuation turns.
     goal_continuation_retries: Arc<std::sync::Mutex<std::collections::HashMap<String, u32>>>,
+    /// Row 1649: goals whose first message is still on its way to an agent that is starting.
+    goal_first_messages: agent_goal_runtime::GoalFirstMessages,
     /// Row 1477: base backoff in milliseconds for `/goal` continuation retries (2s -> 4s -> 8s; overridable in tests).
     goal_continuation_retry_base_ms: Arc<AtomicU64>,
     /// Row 1477: upper bound in milliseconds a turn may remain in `Settling` with no in-flight runtime tools before forced settlement.
@@ -553,6 +635,10 @@ struct KernelRuntimeOwnedState {
     skill_receipts: Arc<skills_receipt_outbox::SkillReceiptOutbox>,
     owner_view: Arc<owner_view::OwnerView>,
     person_inbox_changes: Arc<RuntimeChangeSignal>,
+    address_book: Arc<address_book::AddressBookLive>,
+    contact_sync: Arc<contact_sync::ContactSyncLive>,
+    person_contacts: Arc<person_contacts::PersonContactsLive>,
+    saving_stopped_card: Arc<crate::runtime::person_inbox::saving_stopped::SavingStoppedCard>,
     person_doc: Arc<person_doc::PersonDocLive>,
     workflow_design_events: WorkflowDesignEventStore,
     workspace_coordinator: crate::runtime::workspace_coordinator::WorkspaceCoordinator,
@@ -562,12 +648,14 @@ struct KernelRuntimeOwnedState {
         crate::runtime::workspace_identity_monitor::WorkspaceIdentityMonitor,
     pending_agent_context_handoffs: PendingAgentContextHandoffStore,
     pending_settings_notices: agent_settings_change::PendingSettingsNotices,
-    /// When the kernel last sent a usage-limit resume, to stagger the next one.
-    usage_limit_resumes: Arc<std::sync::Mutex<u64>>,
+    /// How fast the stopped agents of each account go on.
+    usage_limit_paces: Arc<std::sync::Mutex<usage_limit_pace::AccountPaces>>,
     /// Which accounts were blocked at the last look, to see one come back.
     usage_reset_watch: Arc<std::sync::Mutex<usage_reset_runtime::UsageResetWatch>>,
     /// The agents whose claimed resume this kernel is still sending.
     usage_limit_sends: Arc<std::sync::Mutex<BTreeSet<String>>>,
+    /// Told each time one of those sends ends.
+    usage_limit_send_ended: Arc<tokio::sync::Notify>,
     /// The agents whose last resume failed, so the pane says why once.
     usage_limit_resume_failures: Arc<std::sync::Mutex<BTreeSet<String>>>,
     pending_mcp_continuations: PendingMcpContinuationStore,
@@ -703,6 +791,7 @@ type RemoteWorkspaceLiveSyncInvocationResult = (
 mod agent_config_owned_state;
 mod agent_config_runtime_state;
 mod agent_hidden_runtime_state;
+mod agent_instructions_runtime_state;
 mod agent_lifecycle_owned_state;
 mod agent_model_choice;
 mod agent_model_resolution;
@@ -719,11 +808,15 @@ pub(crate) use agent_settings_change::{
     run_profile_is_stale_for_agent,
 };
 mod agent_settings_swap_runtime;
+#[cfg(test)]
+mod agent_trigger_address_tests;
 mod agent_trigger_gateway;
 mod agent_trigger_http;
 mod agent_trigger_notification;
 mod agent_trigger_notification_availability;
 mod agent_trigger_runtime_state;
+mod agent_trigger_visitor_agents;
+mod agent_trigger_visitors;
 mod agent_turn_actions_runtime_state;
 mod agent_utility_runtime_state;
 mod app_event_notifications;
@@ -738,6 +831,7 @@ mod owner_action_notifications;
 mod person_card_notifications;
 mod run_finished_notifications;
 mod usage_limit_interactions;
+mod usage_limit_pace;
 mod usage_limit_runtime;
 mod usage_limit_stop_transitions;
 mod usage_reset_runtime;
@@ -766,6 +860,7 @@ use decision_holder::DecisionHolder;
 pub(in crate::runtime) use pending_runtime_state::PendingInteractionResolution;
 use pending_runtime_state::*;
 pub(crate) use tool_dispatch::agent_wakes::WithdrawCardStatus;
+mod held_remote_steer;
 mod idle_provider_exit;
 mod local_prompt_dispatch_runtime;
 mod local_prompt_submission_owned_state;
@@ -813,7 +908,7 @@ pub(crate) mod provider_launch_owned_state;
 mod provider_launch_runtime;
 mod provider_usage_owned_state;
 mod vault_entry_copy;
-pub(crate) use provider_launch_runtime::ProviderLaunchStartOutcome;
+pub(crate) use provider_launch_runtime::{PromptProviderStart, ProviderLaunchStartOutcome};
 mod claude_setup_token_capture;
 mod provider_liveness_runtime;
 pub(in crate::runtime) use claude_setup_token_capture::{
@@ -866,6 +961,7 @@ mod remote_prompt_worker_submission_runtime;
 mod remote_provider_failure_runtime;
 #[cfg(test)]
 mod remote_queue_advance_tests;
+mod remote_worker_format;
 mod restart_recovery_runtime;
 mod worker_lease_trust;
 pub(crate) use restart_recovery_runtime::is_internal_recovery_prompt_attachment;
@@ -881,6 +977,7 @@ pub(crate) use runtime_interaction_owned_state::{
     antigravity_native_permission_card, antigravity_native_question_card, InteractionSurface,
     LiveRoomInteraction,
 };
+mod account_join_state;
 mod browser_input_log;
 mod browser_region_card;
 mod disk_pressure;
@@ -926,6 +1023,7 @@ mod kernel_browser_command_error;
 mod kernel_browser_downloads;
 mod kernel_browser_exclusive;
 mod kernel_browser_favicons;
+mod kernel_browser_film;
 mod kernel_browser_find;
 mod kernel_browser_mirror;
 mod kernel_browser_password_save;
@@ -943,7 +1041,13 @@ mod owner_handoff_runtime;
 pub(crate) use owner_handoff_runtime::{is_handoff_interaction_id, HANDOFF_OBLIGATION_KIND};
 mod call_agent_failure;
 mod call_agent_stall;
+mod call_read;
+mod call_room;
+mod call_text_lock;
+mod call_texts;
+pub(crate) use call_texts::is_started_for_a_guest;
 mod call_tools;
+mod call_voice_notice;
 pub(crate) mod calls_runtime;
 mod declined_workspace_trust_runtime;
 // Device events come only from the Linux device services.
@@ -964,13 +1068,19 @@ mod leased_computer_runtime;
 #[cfg(test)]
 mod leased_computer_runtime_tests;
 #[cfg(test)]
+mod leased_failed_start_queue_tests;
+#[cfg(test)]
 mod leased_mid_turn_settings_tests;
 #[cfg(test)]
 mod leased_queue_ready_run_tests;
 #[cfg(test)]
 mod leased_worker_route_tests;
 mod notes_runtime;
+#[cfg(any(all(target_os = "linux", not(chariox_device_unsupported)), test))]
+mod press_to_talk;
 mod provider_turn_adoption;
+#[cfg(test)]
+mod saving_stopped_tests;
 mod skills_catalog_runtime;
 mod voice_runtime;
 pub(crate) use skills_catalog_runtime::control_capabilities;
@@ -1258,6 +1368,7 @@ impl KernelRuntimeState {
             .write()
             .bind_outside_events(durable_state_store.clone());
         room_terminals.bind_outside_events(durable_state_store.clone());
+        call_text_lock::connect(&durable_state_store, &config_projection);
         let workspace_live_sync_journal =
             match crate::git_observer::WorkspaceLiveSyncJournal::restore_from_durable_state(
                 &durable_state_store,
@@ -1430,6 +1541,8 @@ impl KernelRuntimeState {
             disk_volume_probe: None,
             #[cfg(test)]
             queue_promotion_exit_probe: None,
+            #[cfg(test)]
+            in_flight_inbox_deliveries: Arc::new(InboxDeliveryTracker::new()),
             app,
             provider_runtime_lanes,
             provider_history_appends: Default::default(),
@@ -1450,6 +1563,7 @@ impl KernelRuntimeState {
             app_agent_prompts: Default::default(),
             peer_file_watches: Default::default(),
             created_peer_release: Default::default(),
+            phone_sign_in_notices_read: Default::default(),
             unlinked_kernels: Default::default(),
             lifecycle_sweeps: Default::default(),
             slice_auth_inspections: Default::default(),
@@ -1483,11 +1597,9 @@ impl KernelRuntimeState {
                         config_projection.clone(),
                         Box::new({
                             let agents = agent_store.clone();
-                            move || agents.list_agents().into_iter().filter(|agent| !agent.archived())
-                                .filter_map(|agent| agent.usage_limit_stop().filter(|stop| matches!(stop.state,
-                                    crate::agent::UsageLimitStopState::Armed { .. } | crate::agent::UsageLimitStopState::Asking))
-                                    .map(|stop| (stop.provider.clone(), stop.account_profile.clone())))
-                                .collect()
+                            let profiles = provider_account_profiles.clone();
+                            let config = config_projection.clone();
+                            move || usage_limit_runtime::waited_for_accounts(&agents, &profiles, &config)
                         }),
                     ),
                 app_control,
@@ -1550,11 +1662,13 @@ impl KernelRuntimeState {
                 attached_provider_transcript_cursors,
                 slice_store,
                 kernel_browser_host,
+                film_lock_watch: Default::default(),
+                app_sounds: crate::runtime::app_sound::AppSounds::default(),
                 dictation,
                 // Conversations talk on the same live voice engine as calls.
                 voice_conversations: crate::voice::conversation::VoiceConversations::new(
                     Arc::clone(calls.live_voice_sessions()),
-                    device.subscribe_lock_changes(),
+                    Arc::clone(&device),
                 ),
                 device,
                 calls,
@@ -1585,6 +1699,7 @@ impl KernelRuntimeState {
                 environment_execution_gates: Default::default(),
                 human_control_task_waits: Default::default(),
                 uncertain_leased_tasks: Default::default(),
+                unconfirmed_prompts_shown: Default::default(),
                 git_workspaces_seen: Default::default(),
                 room_secret_observations,
                 room_display_leases: Default::default(),
@@ -1604,6 +1719,7 @@ impl KernelRuntimeState {
                 goal_continuation_retries: Arc::new(std::sync::Mutex::new(
                     std::collections::HashMap::new(),
                 )),
+                goal_first_messages: Default::default(),
                 goal_continuation_retry_base_ms: Arc::new(AtomicU64::new(
                     agent_goal_runtime::DEFAULT_GOAL_CONTINUATION_RETRY_BASE_MS,
                 )),
@@ -1666,6 +1782,10 @@ impl KernelRuntimeState {
                 skill_receipts: Arc::default(),
                 owner_view: Arc::new(owner_view::OwnerView::default()),
                 person_inbox_changes,
+                address_book: Arc::default(),
+                contact_sync: Arc::default(),
+                person_contacts: Arc::default(),
+                saving_stopped_card: Arc::default(),
                 person_doc: Arc::new(person_doc::PersonDocLive::new(
                     crate::person_assets::PersonAssetStore::new(config.person_asset_root()),
                 )),
@@ -1680,9 +1800,10 @@ impl KernelRuntimeState {
                     crate::runtime::workspace_identity_monitor::WorkspaceIdentityMonitor::default(),
                 pending_agent_context_handoffs,
                 pending_settings_notices: Default::default(),
-                usage_limit_resumes: Default::default(),
+                usage_limit_paces: Default::default(),
                 usage_reset_watch: Default::default(),
                 usage_limit_sends: Default::default(),
+                usage_limit_send_ended: Default::default(),
                 usage_limit_resume_failures: Default::default(),
                 pending_mcp_continuations: PendingMcpContinuationStore::shared(),
                 background_holds: Default::default(),
@@ -1921,6 +2042,10 @@ impl KernelRuntimeState {
 
     pub(in crate::runtime) fn provider_login_kernel_id(&self) -> String {
         self.owned.config_projection.snapshot().daemon_id
+    }
+
+    pub(in crate::runtime) fn config_projection_snapshot(&self) -> crate::config::DaemonConfig {
+        self.owned.config_projection.snapshot()
     }
 
     pub(in crate::runtime) fn current_cloud_enrollment(&self) -> Option<(String, String, String)> {

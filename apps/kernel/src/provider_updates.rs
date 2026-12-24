@@ -15,11 +15,16 @@ use sha2::{Digest, Sha256};
 use tokio::sync::{watch, Notify};
 
 use crate::error::DaemonError;
-use crate::local::{ComponentId, ComponentUpdateEntry, ComponentUpdateStatus};
+use crate::local::{ComponentId, ComponentUpdateEntry, ComponentUpdateStatus, InstallMethod};
 pub(crate) use chariox::ActivatedCharioxUpdate;
 use install::{Install, Installer, UpdatePath};
 use machine_records::{Applying, InstallRecord, MachineRecords, Records};
 pub(crate) use release::Registries;
+
+/// The command that brings the OpenCode of `executable` to version 2.
+pub(crate) fn opencode_2_command(executable: &Path) -> String {
+    install::opencode_2_command(executable)
+}
 
 /// The rows this kernel last reported, followed by its owner's feeds, and the wake-up of its
 /// release check.
@@ -120,8 +125,24 @@ impl ServingKernel {
         }
     }
 
+    /// Inside a protected slice the records belong into its private folder.
+    pub(crate) fn in_slice(mut self, private_root: &Path) -> Self {
+        self.records = MachineRecords::in_slice(private_root);
+        self
+    }
+
+    /// Removes the records a kernel before this one kept in the home of a protected slice. The
+    /// next check writes new ones; a release that was skipped is offered once more.
+    pub(crate) fn remove_records_in_slice_home(&self) -> Result<(), DaemonError> {
+        let in_home = MachineRecords::new(&self.home);
+        if self.records.dir() == in_home.dir() {
+            return Ok(());
+        }
+        in_home.remove()
+    }
+
     pub(crate) fn records_dir(&self) -> PathBuf {
-        self.home.join(machine_records::RECORDS_DIR)
+        self.records.dir()
     }
 
     pub(crate) fn records_file_name() -> &'static str {
@@ -161,7 +182,17 @@ impl ServingKernel {
         expected: &str,
     ) -> Result<(Outcome, Option<Update>), DaemonError> {
         let installs = self.installs();
-        let served = served(&installs, install_id)?;
+        let Some(served) = installs.iter().find(|served| served.id == install_id) else {
+            let (records, changed) = self
+                .records
+                .update(|records| self.serve(records, &installs))?;
+            if records.get(install_id).is_some_and(|record| {
+                record.applying.is_some() && record.serving_kernel_ids.contains(&self.kernel_id)
+            }) {
+                return Ok((self.outcome(&installs, &records, changed), None));
+            }
+            return Err(not_served(install_id));
+        };
         let mut update = None;
         let (records, changed) = self.records.update(|records| {
             self.serve(records, &installs);
@@ -397,6 +428,7 @@ impl ServingKernel {
             if record.installed_version != served.install.installed_version {
                 record.failure = None;
             }
+            record.install_method = Some(served.install.ownership.method());
             record
                 .installed_version
                 .clone_from(&served.install.installed_version);
@@ -430,7 +462,11 @@ impl ServingKernel {
             );
         }
         for (install_id, record) in records.iter_mut() {
-            if !installs.iter().any(|served| &served.id == install_id) {
+            // Row 1519: while an installer (e.g. npm) swaps the provider folder on disk,
+            // `launched_install` temporarily misses it. Keep this kernel attached while an
+            // active (non-expired) update is running so the provider stays listed as Applying.
+            if !installs.iter().any(|served| &served.id == install_id) && record.applying.is_none()
+            {
                 record.serving_kernel_ids.remove(&self.kernel_id);
             }
         }
@@ -438,17 +474,55 @@ impl ServingKernel {
     }
 
     fn outcome(&self, installs: &[Served], records: &Records, _changed: bool) -> Outcome {
-        let entries = installs
+        let mut entries: Vec<ComponentUpdateEntry> = installs
             .iter()
             .filter_map(|served| {
                 let record = records.get(&served.id)?;
                 Some(self.entry(served, record))
             })
             .collect();
+        for (install_id, record) in records {
+            if installs.iter().any(|served| &served.id == install_id)
+                || !record.serving_kernel_ids.contains(&self.kernel_id)
+            {
+                continue;
+            }
+            if let Some(applying) = record.applying.as_ref() {
+                entries.push(self.applying_entry(install_id, record, applying));
+            }
+        }
+        entries.sort_by_key(|entry| {
+            install::COMPONENTS
+                .iter()
+                .position(|component| *component == entry.component_id)
+                .unwrap_or(install::COMPONENTS.len())
+        });
         Outcome {
             entries,
             #[cfg(test)]
             changed: _changed,
+        }
+    }
+
+    fn applying_entry(
+        &self,
+        install_id: &str,
+        record: &InstallRecord,
+        applying: &Applying,
+    ) -> ComponentUpdateEntry {
+        ComponentUpdateEntry {
+            install_id: install_id.to_string(),
+            machine_id: self.machine_id.clone(),
+            component_id: record.component_id,
+            serving_kernel_ids: record.serving_kernel_ids.iter().cloned().collect(),
+            installed_version: record.installed_version.clone(),
+            available_version: Some(applying.version.clone()),
+            install_method: record.install_method.unwrap_or(InstallMethod::Unknown),
+            status: ComponentUpdateStatus::Applying,
+            manual_instruction: None,
+            failure: None,
+            last_checked_at_ms: record.last_checked_at_ms,
+            revision: record.revision,
         }
     }
 
@@ -499,16 +573,20 @@ impl ServingKernel {
     }
 }
 
+fn not_served(install_id: &str) -> DaemonError {
+    DaemonError::MachineRequest {
+        code: "component_install_not_served".into(),
+        message: format!(
+            "this kernel launches nothing from install `{install_id}`; list component updates again and use a listed install"
+        ),
+    }
+}
+
 fn served<'a>(installs: &'a [Served], install_id: &str) -> Result<&'a Served, DaemonError> {
     installs
         .iter()
         .find(|served| served.id == install_id)
-        .ok_or_else(|| DaemonError::MachineRequest {
-            code: "component_install_not_served".into(),
-            message: format!(
-                "this kernel launches nothing from install `{install_id}`; list component updates again and use a listed install"
-            ),
-        })
+        .ok_or_else(|| not_served(install_id))
 }
 
 /// The release offered to the person: newer than the installed one and not skipped. An install

@@ -9,6 +9,8 @@ export const appViewStyles = `
 .terminal-os .workspace-app-view .app-view-frame { position: relative; flex: 1; min-height: 0; width: 100%; height: 100%; background: transparent; }
 .terminal-os .workspace-app-view .app-view-frame > iframe { background: transparent; }
 .terminal-os .workspace-app-view .app-view-frame-staged { position: absolute; inset: 0; visibility: hidden; pointer-events: none; z-index: calc(var(--z-raised) * -1); }
+/* What the App asks has a strip of its own above the page: the page begins below it while the question stands there, so nothing of the App is covered. On the phone it is a sheet. */
+.terminal-os .workspace-app-view .app-view-requests { flex: 0 0 auto; box-sizing: border-box; max-height: 50%; overflow: auto; border-bottom: var(--rule); background: var(--paper); }
 .terminal-os .workspace-app-view .app-view-drop-overlay { position: absolute; inset: 0; z-index: var(--z-dropdown); display: grid; place-items: center; background: color-mix(in srgb, var(--panel) 84%, transparent); border: calc(var(--density-pad-block) / 2) dashed var(--accent); color: var(--ink); font-weight: 500; }
 .terminal-os .workspace-app-view[data-state=failed] .app-view-frame,
 .terminal-os .workspace-app-view[data-state=blocked] .app-view-frame { display: none; }
@@ -20,9 +22,10 @@ export const appViewStyles = `
 .terminal-os .workspace-app-view .app-view-progress.is-indeterminate .app-view-progress-bar { width: 40%; animation: app-view-progress-slide calc(var(--desk-slide-duration) * 5) ease-in-out infinite; }
 @keyframes app-view-progress-slide { 0% { transform: translateX(-100%); } 100% { transform: translateX(250%); } }
 @media (prefers-reduced-motion: reduce) { .terminal-os .workspace-app-view .app-view-progress.is-indeterminate .app-view-progress-bar { animation: none; width: 60%; margin-inline: auto; } }
-.terminal-os .workspace-app-view .app-view-placeholder-icon { position: relative; width: calc(var(--density-row) + var(--density-gap)); height: calc(var(--density-row) + var(--density-gap)); border: var(--rule); border-radius: calc(var(--density-radius) + var(--density-pad-block)); overflow: hidden; display: grid; place-items: center; background: color-mix(in srgb, var(--surface-selected) 45%, var(--panel)); }
-:root[data-theme="dark"] .terminal-os .workspace-app-view .app-view-placeholder-icon { background: color-mix(in srgb, var(--ink) 88%, var(--panel)); }
+.terminal-os .workspace-app-view .app-view-placeholder-icon { position: relative; width: calc(var(--density-row) + var(--density-gap)); height: calc(var(--density-row) + var(--density-gap)); border: var(--rule); border-radius: calc(var(--density-radius) + var(--density-pad-block)); overflow: hidden; display: grid; place-items: center; background: color-mix(in srgb, var(--surface-selected) 45%, var(--panel)); color: var(--ink); }
+:root[data-theme="dark"] .terminal-os .workspace-app-view .app-view-placeholder-icon:not(:has(> :is(.app-icon-monochrome, .app-icon-monochrome-raster))) { background: color-mix(in srgb, var(--ink) 88%, var(--panel)); }
 .terminal-os .workspace-app-view .app-view-placeholder-icon > img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.terminal-os .workspace-app-view .app-view-placeholder-icon > .app-icon-monochrome { width: 68%; height: 68%; color: var(--ink); display: block; }
 .terminal-os .app-view-footer { justify-content: space-between; gap: var(--density-gap); }
 .terminal-os .app-view-footer-items { display: flex; flex: 1; min-width: 0; align-items: center; gap: calc(var(--density-pad-block) * 1.5); overflow-x: auto; }
 .terminal-os .app-view-footer-chrome { display: flex; flex: 0 0 auto; align-items: center; gap: var(--density-pad-block); }
@@ -65,6 +68,7 @@ export const appViewStyles = `
   .terminal-os .app-view-agent-pane.placement-floating { max-width: calc(100% - var(--ap-gap) * 2); }
   .terminal-os .workspace-app-view .app-view-footer-btn { height: auto; min-height: var(--touch-target); min-width: var(--touch-target); justify-content: center; }
   .terminal-os .workspace-app-view .app-view-agent-prompt-input { height: auto; min-height: var(--touch-target); }
+  .terminal-os .workspace-app-view .app-view-requests .work-icon-action.work-choice { height: auto; min-height: var(--touch-target); }
   .terminal-os .app-view-footer { padding-block: var(--density-pad-block); }
 }
 .terminal-os .app-view-agent-controls { display: flex; align-items: center; justify-content: space-between; gap: var(--density-gap); min-height: var(--density-row); padding: var(--density-pad-block) var(--density-pad-inline); border-bottom: var(--rule); background: var(--chrome); }
@@ -77,7 +81,7 @@ export const appViewStyles = `
 .terminal-os .provider-menu.app-view-agent-menu .agent-option-choice { position: relative; width: 100%; justify-content: center; padding-inline: calc(var(--density-pad-inline) * 2.5); text-align: center; }
 .terminal-os .provider-menu.app-view-agent-menu .agent-option-choice.selected::after { position: absolute; right: var(--density-pad-inline); }
 @media (max-width: 700px) {
-  .terminal-os .shell .provider-menu.app-view-agent-menu[data-phone-sheet] { inset: auto 0 0 !important; height: auto !important; max-height: 60dvh !important; padding-top: var(--density-pad-block); padding-bottom: max(var(--density-gap), env(safe-area-inset-bottom)); }
+  .terminal-os .shell .provider-menu.app-view-agent-menu[data-phone-sheet] { inset: auto calc(var(--px) * -1) 0 !important; height: auto !important; max-height: 60dvh !important; padding-top: var(--density-pad-block); padding-bottom: max(var(--density-gap), env(safe-area-inset-bottom)); }
 }
 .terminal-os .app-view-agent-transcript { flex: 1; min-height: 0; overflow: auto; padding: var(--density-pad-inline); display: flex; flex-direction: column; gap: var(--density-gap); }
 .terminal-os .app-view-agent-turn { display: flex; flex-direction: column; gap: calc(var(--density-pad-block) / 2); padding: calc(var(--density-pad-block) * 1.5) var(--density-pad-inline); border: var(--rule); border-radius: calc(var(--density-pad-block) * 1.5); background: var(--paper); }

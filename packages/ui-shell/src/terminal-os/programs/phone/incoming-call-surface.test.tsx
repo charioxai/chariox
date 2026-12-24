@@ -2,15 +2,21 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import "../../test-dom.js"
 import assert from "node:assert/strict"
+import { existsSync } from "node:fs"
 import test from "node:test"
 import { act } from "react"
 import { createRoot } from "react-dom/client"
+
+import { stylesheet } from "../../../styles.js"
+import { terminalOsStyles } from "../../styles.js"
+import { phoneTypeStyles } from "../../phone-type-styles.js"
 
 import { float32ToPcm16LeBase64 } from "@chariox/terminal-domain/phone/call-audio-pcm"
 import { createDataStore, phoneStatusResource, type CallSnapshot, type FeedWatcher, type KernelEntry, type KernelRequest, type Navigator, type OutlineKernel, type PhoneStatus } from "@chariox/terminal-domain"
 import { remoteCallAudioMinimumProtocolVersion } from "@chariox/terminal-domain/phone"
 import { DataProvider } from "../../data/data-context.js"
 import { FakeKernel, id, mount } from "../../shell-test-support.js"
+import { appears } from "../../appears-test-support.js"
 import {
   IncomingCallSurface,
   incomingCallEntries,
@@ -42,7 +48,7 @@ const incomingCallInteraction = (callId = "c1", number: string | null = "+491705
   requested_at_ms: Date.UTC(2026, 11, 11, 14, 15),
   choices: [
     { id: "answer", label: "Answer", style: "primary" },
-    { id: "agent_answers", label: "Agent answers", style: "secondary" },
+    { id: "agent_answers", label: "Let agent answer", style: "secondary" },
     { id: "decline", label: "Decline", style: "danger" },
   ],
 })
@@ -78,6 +84,35 @@ test("row 1038 keypad formats numbers progressively as typed and uses the standa
   assert.equal(input.value, "+49 170 555010")
 })
 
+for (const offered of [true, false]) {
+  test(`row 1801 one Enter or Space on a phone that starts to ring declines nothing (${offered ? "agent can answer" : "agent cannot answer"})`, async t => {
+    const phoneKernel = new FakeKernel(id("phone-1"))
+    const entries: KernelEntry[] = [
+      { kernelId: id("phone-1"), displayName: "Personal phone", machineId: "oneplus", machineName: "oneplus-6", issuer: "cloud", presence: "online" },
+    ]
+    const card = incomingCallInteraction("c1", "+491705550101")
+    phoneKernel.kernelAccessInteractions = [offered ? card : {
+      ...card,
+      call: { ...card.call, agent_unavailable: { reason: "Choose a call agent in Phone settings.", remedy: "call_agent" } },
+      choices: card.choices.filter(choice => choice.id !== "agent_answers"),
+    }]
+    const shell = await mount(t, { kernels: [phoneKernel], entries, compact: true })
+    // A browser focuses the first control that works when a modal opens.
+    const dialogs = shell.doc.defaultView!.HTMLDialogElement.prototype
+    const showModal = dialogs.showModal
+    t.after(() => { dialogs.showModal = showModal })
+    dialogs.showModal = function () {
+      showModal.call(this)
+      this.querySelector<HTMLElement>("button:not(:disabled)")?.focus()
+    }
+    await act(async () => { phoneKernel.setStatus({ state: "ready", protocol: 1066 }) })
+    await settle()
+    const focused = shell.doc.activeElement as HTMLElement | null
+    assert.equal(focused?.dataset.choiceId ?? null, null, "no button has the first focus")
+    assert.equal(focused?.dataset.incomingCallFullscreen, "call-ring-c1", "the call itself has it")
+  })
+}
+
 test("row 1038 on the ringing phone itself an incoming_call renders full-screen with caller at top and Decline/Answer at bottom; answering closes it", async t => {
   const phoneKernel = new FakeKernel(id("phone-1"))
   const entries: KernelEntry[] = [
@@ -88,8 +123,10 @@ test("row 1038 on the ringing phone itself an incoming_call renders full-screen 
   await act(async () => { phoneKernel.setStatus({ state: "ready", protocol: 1037 }) })
   await settle()
 
-  const screen = shell.doc.querySelector<HTMLElement>("[data-incoming-call-fullscreen='call-ring-c1']")
-  assert.ok(screen, "ringing phone renders full-screen incoming call dialog over whatever is open")
+  const screen = await appears(
+    () => shell.doc.querySelector<HTMLElement>("[data-incoming-call-fullscreen='call-ring-c1']"),
+    "ringing phone renders full-screen incoming call dialog over whatever is open",
+  )
   assert.equal(screen.getAttribute("role"), "dialog")
   assert.ok(shell.doc.querySelector("[data-incoming-call-banner]") === null, "no secondary banner on the ringing phone itself")
   assert.equal(screen.querySelector("[data-incoming-call-kicker]")?.textContent, "Incoming call", "no machine name when ringing on this phone")
@@ -98,7 +135,7 @@ test("row 1038 on the ringing phone itself an incoming_call renders full-screen 
   assert.doesNotMatch(screen.textContent ?? "", /OnePlus 6/i, "never shows hardware model")
   assert.deepEqual(
     [...screen.querySelectorAll<HTMLButtonElement>("[data-incoming-call-actions] button")].map(button => [button.dataset.choiceId, button.textContent?.trim()]),
-    [["agent_answers", "Agent answers"], ["decline", "Decline"], ["answer", "Answer"]],
+    [["agent_answers", "Let agent answer"], ["decline", "Decline"], ["answer", "Answer"]],
   )
   const phoneAnswerBtn = screen.querySelector<HTMLButtonElement>("[data-choice-id='answer']")!
   assert.ok(phoneAnswerBtn.classList.contains("button-success") && phoneAnswerBtn.dataset.solid === "true", "phone Answer uses shared solid green .button-success")
@@ -215,12 +252,14 @@ for (const locked of [false, true]) {
       await act(async () => { await new Promise(resolve => setTimeout(resolve, 100)) })
     }
     await show(incomingCallInteraction("c1"))
+    await appears(() => reports.length > 0 ? reports : null, "the phone tells that the ringing screen is drawn")
     assert.equal(shell.doc.querySelector("[data-incoming-call-fullscreen]")?.getAttribute("data-over-lock") ?? null, locked ? "true" : null)
     assert.deepEqual(reports, ["call-ring-c1"])
     await show(incomingCallInteraction("c1", "+491705550101", "Anna"))
     assert.deepEqual(reports, ["call-ring-c1"], "the name is no new screen")
     await show()
     await show(incomingCallInteraction("c2"))
+    await appears(() => reports.length > 1 ? reports : null, "the phone tells that the next ringing screen is drawn")
     assert.deepEqual(reports, ["call-ring-c1", "call-ring-c2"])
   })
 }
@@ -240,28 +279,107 @@ test("row 1546 a page that only shows the banner of another machine's call tells
 })
 
 for (const [where, compact, surfaceName] of [["on the phone", true, "fullscreen"], ["on another device", false, "banner"]] as const) {
-  test(`row 1568 a call that cuts the phone's internet says ${where} why the agent cannot answer and offers only Answer and Decline`, async t => {
-    const why = "Incoming call. There’s no internet during this call, so your agent can’t answer"
+  test(`row 1801 & row 2241 a ringing call stays quiet ${where} until Let agent answer is pressed, sends nothing, and leads to Wi-Fi`, async t => {
+    const reason = "Your agent can’t answer: this call cuts the phone’s internet. On Wi-Fi it can."
+    const shortReason = "On Wi-Fi your agent can answer."
     const phoneKernel = new FakeKernel(id("phone-1"))
     const entries: KernelEntry[] = [
       { kernelId: id("phone-1"), displayName: "Personal phone", machineId: "oneplus", machineName: "oneplus-6", issuer: "cloud", presence: "online" },
     ]
     const card = incomingCallInteraction("c1", "+491705550101")
-    phoneKernel.kernelAccessInteractions = [{ ...card, message: why, choices: card.choices.filter(choice => choice.id !== "agent_answers") }]
+    phoneKernel.kernelAccessInteractions = [{
+      ...card,
+      call: { ...card.call, agent_unavailable: { reason, remedy: "wifi" } },
+      choices: card.choices.filter(choice => choice.id !== "agent_answers"),
+    }]
     const shell = await mount(t, { kernels: [phoneKernel], entries, compact })
-    await act(async () => { phoneKernel.setStatus({ state: "ready", protocol: 1037 }) })
+    await act(async () => { phoneKernel.setStatus({ state: "ready", protocol: 1066 }) })
     await settle()
-    const surface = shell.doc.querySelector<HTMLElement>(`[data-incoming-call-${surfaceName}='call-ring-c1']`)
-    assert.ok(surface)
-    assert.ok(surface.textContent?.includes(why))
-    assert.deepEqual([...surface.querySelectorAll<HTMLElement>("[data-choice-id]")].map(button => button.dataset.choiceId).sort(), ["answer", "decline"])
-    assert.ok(!surface.querySelector("input"), "nothing to tell an agent that cannot answer")
-    await shell.click(`[data-incoming-call-${surfaceName}='call-ring-c1'] [data-choice-id='answer']`)
+    const surface = () => shell.doc.querySelector<HTMLElement>(`[data-incoming-call-${surfaceName}='call-ring-c1']`)
+    assert.equal(surface()?.querySelector("[data-call-agent-why]"), null, "ringing screen stays quiet before press")
+    assert.equal(surface()!.querySelector<HTMLButtonElement>("[data-choice-id='agent_answers']")?.disabled, false, "the button stays enabled in its place")
+    assert.ok(!surface()!.querySelector("input"), "nothing to tell an agent that cannot answer")
+
+    // Pressing Let agent answer sends nothing to the call and reveals the one-line reason.
+    await shell.click(`[data-incoming-call-${surfaceName}='call-ring-c1'] [data-choice-id='agent_answers']`)
+    await settle()
+    assert.deepEqual(phoneKernel.requests.filter((request: KernelRequest) => "RespondToInteraction" in request), [], "pressing while unavailable must not send anything to the call")
+    const why = surface()?.querySelector<HTMLElement>("[data-call-agent-why]")
+    assert.equal(why?.textContent, shortReason)
+    assert.equal(why?.dataset.remedy, "wifi")
+
+    // The row opens Settings, and the call rings on as a banner that still answers.
+    await shell.click(`[data-incoming-call-${surfaceName}='call-ring-c1'] [data-call-agent-why]`)
+    await settle()
+    assert.ok(shell.doc.querySelector(".settings-view, [data-settings-section]"), "Settings opened")
+    assert.ok(!shell.doc.querySelector("[data-incoming-call-fullscreen]"), "the ringing screen does not cover Settings")
+    const banner = shell.doc.querySelector<HTMLElement>("[data-incoming-call-banner='call-ring-c1']")
+    assert.equal(banner?.querySelector("[data-call-agent-why]")?.textContent, shortReason)
+    await shell.click("[data-incoming-call-banner='call-ring-c1'] [data-choice-id='answer']")
     await settle()
     const responded = phoneKernel.requests.filter((request: KernelRequest) => "RespondToInteraction" in request).map(request => request.RespondToInteraction)
     assert.deepEqual(responded, [{ session_id: "kernel-access", interaction_id: "call-ring-c1", choice_id: "answer", custom_reply: null }])
   })
 }
+
+test("row 2241: locked ringing screen stays quiet until pressed, shows short reason itself, and works if Wi-Fi returns", async t => {
+  const host = document.createElement("div")
+  document.body.appendChild(host)
+  const root = createRoot(host)
+  t.after(async () => { await act(async () => { root.unmount() }); host.remove() })
+  const phoneId = id("phone-lock-2241")
+  const kernel = { id: phoneId, name: "Phone", shared: false, connectivity: { state: "connected", protocol: 1066 }, availability: { listed: true } } as unknown as OutlineKernel
+  const reason = "Your agent can’t answer: this call cuts the phone’s internet. On Wi-Fi it can."
+  const answered: string[] = []
+  const makeEntry = (unavailable: boolean) => ({
+    key: `${phoneId}:call-ring-lock1`,
+    kernel,
+    answerable: true,
+    reconnecting: false,
+    card: {
+      kind: "needs_you" as const,
+      roomId: "kernel-access",
+      interaction: {
+        id: "call-ring-lock1",
+        cardType: "incoming_call",
+        title: "+49 170 5550101",
+        message: "Incoming call",
+        createdAtMs: 1_000,
+        choices: unavailable
+          ? [{ id: "answer", label: "Answer", style: "primary" as const, requiresPasskey: false, unlock: null }, { id: "decline", label: "Decline", style: "danger" as const, requiresPasskey: false, unlock: null }]
+          : [{ id: "agent_answers", label: "Let agent answer", style: null, requiresPasskey: false, unlock: null }, { id: "answer", label: "Answer", style: "primary" as const, requiresPasskey: false, unlock: null }, { id: "decline", label: "Decline", style: "danger" as const, requiresPasskey: false, unlock: null }],
+        customChoice: null,
+        call: {
+          number: "+491705550101",
+          contactName: "Ada",
+          machineId: "oneplus",
+          machineName: "Phone",
+          ...(unavailable ? { agentUnavailable: { reason, remedy: "wifi" as const } } : {}),
+        },
+      },
+    },
+  })
+  await act(async () => {
+    root.render(<IncomingCallSurface entries={[makeEntry(true) as never]} device="phone" compact locked localKernelId={phoneId} pendingKeys={new Set()} onAnswer={(_e, choice) => { answered.push(choice) }} />)
+  })
+  const screen = () => host.querySelector<HTMLElement>("[data-incoming-call-fullscreen='call-ring-lock1']")!
+  assert.equal(screen().querySelector("[data-call-agent-why]"), null, "locked ringing screen starts quiet")
+  const btn = () => screen().querySelector<HTMLButtonElement>("[data-choice-id='agent_answers']")!
+  assert.equal(btn().disabled, false)
+  await act(async () => { btn().click() })
+  assert.deepEqual(answered, [] as string[], "pressing while unavailable on locked screen sends nothing")
+  const why = screen().querySelector("[data-call-agent-why]")
+  assert.equal(why?.textContent, "On Wi-Fi your agent can answer.")
+  assert.equal(why?.tagName, "P", "locked phone opens no settings page")
+
+  // Wi-Fi returns while ringing -> reason clears and pressing Let agent answer now answers.
+  await act(async () => {
+    root.render(<IncomingCallSurface entries={[makeEntry(false) as never]} device="phone" compact locked localKernelId={phoneId} pendingKeys={new Set()} onAnswer={(_e, choice: string) => { answered.push(choice) }} />)
+  })
+  assert.equal(screen().querySelector("[data-call-agent-why]"), null)
+  await act(async () => { btn().click() })
+  assert.deepEqual(answered, ["agent_answers"])
+})
 
 test("row 1038 on another device an incoming_call renders the Notification Centre banner with machine name (never model) and closes when declined", async t => {
   const phoneKernel = new FakeKernel(id("phone-1"))
@@ -284,7 +402,7 @@ test("row 1038 on another device an incoming_call renders the Notification Centr
   assert.doesNotMatch(card.textContent ?? "", /OnePlus|Personal phone|\+49/i)
   assert.deepEqual(
     [...card.querySelectorAll(".center-card-actions button")].map(button => button.textContent?.trim()),
-    ["Answer", "Decline", "Agent answers"],
+    ["Answer", "Decline", "Let agent answer"],
     "all three choices are visible on the banner",
   )
   assert.ok(card.querySelector("[data-choice-id='answer'].button-success"))
@@ -492,7 +610,12 @@ test("An agent call is a live panel with guidance and Hang up, with Take over on
   assert.doesNotMatch(phoneScreen.textContent ?? "", /Personal phone/)
   assert.deepEqual(
     [...phoneScreen.querySelectorAll<HTMLButtonElement>("[data-incoming-call-actions] button")].map(button => [button.dataset.choiceId, button.getAttribute("aria-label") ?? button.textContent?.trim()]),
-    [["hangup", "Hang up"], ["take_over", "Take over"]],
+    [["take_over", "Take over"], ["hangup", "Hang up"]],
+  )
+  assert.deepEqual(
+    [...phoneScreen.querySelectorAll<HTMLElement>("[data-action='phone-mute'], [data-action='phone-speaker'], .call-prompt-input, [data-choice-id]")].map(part => part.dataset.action ?? part.dataset.choiceId ?? "line"),
+    ["phone-mute", "phone-speaker", "line", "take_over", "phone-hangup"],
+    "the agent's part has the buttons in the order of the person's part (row 1802)",
   )
   assert.ok(phoneScreen.querySelector("[data-phone-call-prompt] [data-action='toggle-microphone']"), "phone agent-call screen includes prompt bar with mic")
   assert.ok(phoneScreen.querySelector(".contacts-avatar"))
@@ -616,8 +739,8 @@ const phoneCall = (call_id: string, phase: string, reason?: string) => ({
   handler: { kind: phase === "active" ? "person" : "none" }, started_at_ms: 1000,
 })
 
-function publishCalls(kernel: FakeKernel, calls: ReturnType<typeof phoneCall>[], lines: readonly unknown[] = []) {
-  const data = { event: "status", status: { modem: { state: "watching", modem_id: "0" }, open_calls: calls.map(call => ({ call, lines })) } }
+function publishCalls(kernel: FakeKernel, calls: ReturnType<typeof phoneCall>[], lines: readonly unknown[] = [], status: Record<string, unknown> = {}) {
+  const data = { event: "status", status: { modem: { state: "watching", modem_id: "0" }, ...status, open_calls: calls.map(call => ({ call, lines })) } }
   kernel.emit({ event: "kernel_resource_changed", resource: "calls", params: {}, revision: JSON.stringify(data), body: { snapshot: { data } } } as unknown as import("@chariox/terminal-domain").KernelEventRecord)
 }
 
@@ -626,17 +749,15 @@ test("Answer and hang up leave the interrupted Room mounted on the ringing phone
   const { kernel, doc } = shell
   await act(async () => kernel.setStatus({ state: "ready", protocol: 1038 }))
   await shell.openRoom()
-  const chat = doc.querySelector(".window-frame.focused .agent-pane")
-  assert.ok(chat)
+  const chat = await appears(() => doc.querySelector(".window-frame.focused .agent-pane"), "the Room is open")
   await act(async () => {
     kernel.kernelAccessInteractions = [incomingCallInteraction("live")]
     await kernel.pushResources()
   })
-  await settle()
+  await appears(() => doc.querySelector("[data-incoming-call-fullscreen] [data-choice-id=answer]"), "the call rings over the Room")
   await shell.click("[data-incoming-call-fullscreen] [data-choice-id=answer]")
   await act(async () => publishCalls(kernel, [phoneCall("live", "active")]))
-  await settle()
-  assert.ok(doc.querySelector("dialog[open] [data-phone-incall=live] [data-action=phone-hangup]"))
+  await appears(() => doc.querySelector("dialog[open] [data-phone-incall=live] [data-action=phone-hangup]"), "the answered call can be hung up")
   await act(async () => publishCalls(kernel, []))
   assert.ok(doc.querySelector("dialog[open]") === null)
   assert.ok(chat.isConnected && chat.closest(".window-frame.focused"))
@@ -850,7 +971,7 @@ test("row 1052 desktop incoming banner shows green Answer, agent-call banner sho
         requestedAtMs: baseMs,
         choices: [
           { id: "answer", label: "Answer", style: "primary" as const, description: undefined, unlock: null, requiresPasskey: false },
-          { id: "agent_answers", label: "Agent answers", style: "secondary" as const, description: undefined, unlock: null, requiresPasskey: false },
+          { id: "agent_answers", label: "Let agent answer", style: "secondary" as const, description: undefined, unlock: null, requiresPasskey: false },
           { id: "decline", label: "Decline", style: "danger" as const, description: undefined, unlock: null, requiresPasskey: false },
         ],
         customChoice: null,
@@ -1071,6 +1192,95 @@ test("Row 1268: deduplicates duplicate call_id entries so one call renders at mo
   await settle()
   const banners = doc.querySelectorAll("[data-person-call-banner='call-dup-1268']")
   assert.equal(banners.length, 1, `expected strictly 1 banner for duplicate call_id, found ${banners.length}`)
+})
+
+test("row 1801: the call banner on another device hands over with the optional line, and says why when it cannot", async t => {
+  const { kernel, doc, click } = await mount(t, { compact: false })
+  await act(async () => kernel.setStatus({ state: "ready", protocol: 1066 }))
+  const call = { ...phoneCall("call-1801", "active"), number: "+15550100199", contact_name: "Taylor", audio: { muted: false, speaker: false } }
+  const reason = "Your agent can’t take over: this call cuts the phone’s internet. On Wi-Fi it can."
+  const agent = { provider: "claude", model: "demo-model", account_id: null }
+  let state: unknown = "ready"
+  let refuse = false
+  const commands: unknown[] = []
+  const send = kernel.send.bind(kernel)
+  kernel.send = async <T,>(request: KernelRequest): Promise<T> => {
+    if (!("Call" in request)) return send<T>(request)
+    const { command } = request.Call as { command: { op: string } }
+    if (command.op === "status") {
+      return { Call: { result: { event: "status", status: { modem: { state: "watching", modem_id: "0" }, policy: { call_agent: agent }, call_agent: { ...agent, name: "Call agent", state }, open_calls: [{ call, lines: [] }] } } } } as T
+    }
+    if (command.op === "history") return { Call: { result: { event: "history", calls: [] } } } as T
+    if (refuse && command.op === "hand_to_agent") throw new Error("Your agent is already on another call.")
+    if (command.op !== "read") commands.push(command)
+    return { Call: { result: { event: "call", call, lines: [], next_seq: 0 } } } as T
+  }
+  const publish = () => publishCalls(kernel, [call], [], { policy: { call_agent: agent }, call_agent: { ...agent, name: "Call agent", state } })
+  await act(async () => publish())
+  await settle()
+  const banner = "[data-person-call-banner='call-1801']"
+  const line = doc.querySelector<HTMLInputElement>(`${banner} [data-hand-over-instruction]`)!
+  assert.ok(line)
+  const setValue = Object.getOwnPropertyDescriptor(line.ownerDocument.defaultView!.HTMLInputElement.prototype, "value")!.set!
+  await act(async () => {
+    setValue.call(line, "Take a message")
+    line.dispatchEvent(new line.ownerDocument.defaultView!.Event("input", { bubbles: true }))
+  })
+  refuse = true
+  await click(`${banner} [data-action='phone-hand-to-agent']`)
+  assert.equal(line.value, "Take a message", "a refusal keeps the words for the next press")
+  refuse = false
+  await click(`${banner} [data-action='phone-hand-to-agent']`)
+  assert.equal(doc.querySelector<HTMLInputElement>(`${banner} [data-hand-over-instruction]`)?.value ?? "", "")
+  assert.deepEqual(commands, [{ op: "hand_to_agent", call_id: "call-1801", instruction: "Take a message" }])
+
+  state = { unavailable: { reason, remedy: "wifi" } }
+  await act(async () => publish())
+  await click(`${banner} [data-action='expand-call-banner']`)
+  await settle()
+  assert.equal(doc.querySelector(`${banner} [data-call-agent-why]`), null, "expanded banner starts quiet when unavailable")
+  assert.equal(doc.querySelector<HTMLButtonElement>(`${banner} [data-action='phone-hand-to-agent']`)?.disabled, false)
+  await click(`${banner} [data-action='phone-hand-to-agent']`)
+  assert.equal(doc.querySelector(`${banner} [data-call-agent-why]`)?.textContent, "On Wi-Fi your agent can take over.")
+  assert.deepEqual(commands, [{ op: "hand_to_agent", call_id: "call-1801", instruction: "Take a message" }], "pressing while unavailable sends no second hand_to_agent")
+})
+
+test("row 2241: compact call banner formats audio-route failure from refreshed status after resyncStatus", async t => {
+  const { kernel, doc, click } = await mount(t, { compact: false })
+  await act(async () => kernel.setStatus({ state: "ready", protocol: 1040 }))
+  const call = { ...phoneCall("call-resync-2241", "active"), number: "+358405550101", contact_name: "Ada", audio: { muted: false, speaker: false } }
+  let refreshedAudio = { muted: false, speaker: true }
+  const send = kernel.send.bind(kernel)
+  kernel.send = async <T,>(request: KernelRequest): Promise<T> => {
+    if (!("Call" in request)) return send<T>(request)
+    const { command } = request.Call as { command: { op: string } }
+    if (command.op === "status") {
+      return { Call: { result: { event: "status", status: { modem: { state: "watching", modem_id: "0" }, open_calls: [{ call: { ...call, audio: refreshedAudio }, lines: [] }] } } } } as T
+    }
+    if (command.op === "history") return { Call: { result: { event: "history", calls: [] } } } as T
+    if (command.op === "set_audio_route") {
+      throw new Error("The phone could not confirm the microphone or speaker change. Try again.")
+    }
+    return { Call: { result: { event: "call", call, lines: [], next_seq: 0 } } } as T
+  }
+  await act(async () => publishCalls(kernel, [call]))
+  await settle()
+  const banner = "[data-person-call-banner='call-resync-2241']"
+  await click(`${banner} [data-action='phone-speaker']`)
+  await settle()
+  assert.equal(
+    doc.querySelector(`${banner} .person-call-banner-error`)?.textContent?.trim(),
+    "Speaker didn’t switch. Still on.",
+    "compact call banner uses refreshed speaker=true from resyncStatus rather than stale pre-click speaker=false",
+  )
+  refreshedAudio = { muted: true, speaker: true }
+  await click(`${banner} [data-action='phone-mute']`)
+  await settle()
+  assert.equal(
+    doc.querySelector(`${banner} .person-call-banner-error`)?.textContent?.trim(),
+    "Microphone didn’t switch. Still muted.",
+    "compact call banner uses refreshed muted=true from resyncStatus rather than stale pre-click muted=false",
+  )
 })
 
 test("Row 1268: desktop active phone call renders compact banner with origin phone and expands to PhoneInCall only on click", async t => {
@@ -1590,7 +1800,7 @@ test("row 1406 full-screen agent call on phone offers Speaker and Mute over set_
   assert.equal(speakerBtn.getAttribute("aria-pressed"), "true", "Speaker reflects confirmed speaker: true immediately")
   assert.equal(muteBtn.getAttribute("aria-pressed"), "false")
 
-  // 3. Clicking Mute preserves speaker: true and updates label to Muted.
+  // 3. Clicking Mute preserves speaker: true and the label says the agent is muted.
   const mutedAndSpeaker = { ...speakerOn, muted: true }
   nextReply = async () => ({ Call: { result: { event: "call", call: wireCall(mutedAndSpeaker), lines: [], next_seq: 0 } } })
   await act(async () => { muteBtn.click() })
@@ -1598,7 +1808,7 @@ test("row 1406 full-screen agent call on phone offers Speaker and Mute over set_
     Call: { command: { op: "set_audio_route", call_id: "call-agent-1406", muted: true, speaker: true } },
   })
   assert.equal(muteBtn.getAttribute("aria-pressed"), "true")
-  assert.equal(muteBtn.textContent?.trim(), "Muted")
+  assert.equal(muteBtn.textContent?.trim(), "Agent muted")
   assert.equal(speakerBtn.getAttribute("aria-pressed"), "true")
 
   // 4. Kernel refusal renders inline inside the modal CallScreen (no outer ActionNoticeProvider) and preserves confirmed state.
@@ -1618,7 +1828,21 @@ test("row 1406 full-screen agent call on phone offers Speaker and Mute over set_
   assert.ok(!screen.querySelector("[data-call-audio-error]"), "inline error clears after a successful audio change")
   assert.equal(speakerBtn.getAttribute("aria-pressed"), "false")
 
-  // Refusal also clears when switching to another call (e.g. auto-answer / message_taker).
+  // Refusal also clears when switching to another call (e.g. auto-answer / message_taker), and auto-clears after 5 s.
+  t.mock.timers.enable({ apis: ["setTimeout"] })
+  try {
+    nextReply = async () => { throw new Error("The phone could not confirm the microphone or speaker change.") }
+    await act(async () => { speakerBtn.click() })
+    assert.ok(screen.querySelector("[data-call-audio-error]"), "inline error shown right after refusal")
+    await act(async () => { t.mock.timers.tick(4_900) })
+    assert.ok(screen.querySelector("[data-call-audio-error]"), "inline error still visible just before 5 s")
+    await act(async () => { t.mock.timers.tick(100) })
+    assert.equal(screen.querySelector("[data-call-audio-error]"), null, "inline audio error gone after 5 s")
+  } finally {
+    t.mock.timers.reset()
+  }
+
+  // Trigger once more to verify call switch also clears it immediately.
   nextReply = async () => { throw new Error("The phone could not confirm the microphone or speaker change.") }
   await act(async () => { speakerBtn.click() })
   assert.ok(screen.querySelector("[data-call-audio-error]"), "inline error shown before call switch")
@@ -1641,7 +1865,7 @@ test("row 1406 full-screen agent call on phone offers Speaker and Mute over set_
   assert.equal(takerSpeaker.disabled, false)
   nextReply = async () => ({ Call: { result: { event: "call", call: wireCall({ ...takerCall, speaker: true }), lines: [], next_seq: 0 } } })
   await act(async () => { takerSpeaker.click() })
-  assert.deepEqual(sent[5], {
+  assert.deepEqual(sent.at(-1), {
     Call: { command: { op: "set_audio_route", call_id: "call-taker-1406", muted: false, speaker: true } },
   })
   assert.equal(takerSpeaker.getAttribute("aria-pressed"), "true")
@@ -1778,8 +2002,8 @@ test("Row 1248: IncomingCallSurface guidance dictation matches c#1664 r4 (no pho
     hostPhone.querySelector<HTMLButtonElement>("[data-phone-call-prompt] [data-action='toggle-microphone']")!.click()
   })
   await settle()
+  await appears(() => hostPhone.querySelector("[data-phone-call-prompt] [data-dictation-waveform='listening']"), "phone call prompt shows neutral waveform while listening")
   assert.ok(document.activeElement !== guidanceInput, "tapping call dictation mic on phone must blur input (no OSK popup)")
-  assert.ok(hostPhone.querySelector("[data-phone-call-prompt] [data-dictation-waveform='listening']"), "phone call prompt shows neutral waveform while listening")
   assert.ok(hostPhone.querySelector("[data-phone-call-prompt] [data-action='cancel-call-dictation']"), "phone call prompt shows X cancel button while listening")
   assert.equal(
     hostPhone.querySelector("[data-phone-call-prompt] [data-action='toggle-microphone']")?.getAttribute("data-dictation-phase"),
@@ -1791,7 +2015,7 @@ test("Row 1248: IncomingCallSurface guidance dictation matches c#1664 r4 (no pho
     onLevelCb?.(0.6)
     onPcmCb?.(new Uint8Array(16_000).fill(9))
   })
-  await settle()
+  await appears(() => guidanceInput.value === "Tell Anna" ? null : guidanceInput, "the live text follows what was typed")
   assert.equal(guidanceInput.value, "Tell Anna ask about Thursday")
 
   await act(async () => {
@@ -1807,6 +2031,7 @@ test("Row 1248: IncomingCallSurface guidance dictation matches c#1664 r4 (no pho
     hostPhone.querySelector<HTMLButtonElement>("[data-phone-call-prompt] [data-action='toggle-microphone']")!.click()
   })
   await settle()
+  await appears(() => hostPhone.querySelector("[data-phone-call-prompt] [data-dictation-waveform='listening']"), "the second dictation listens")
   await act(async () => {
     onPcmCb?.(new Uint8Array(16_000).fill(9))
   })
@@ -1814,6 +2039,7 @@ test("Row 1248: IncomingCallSurface guidance dictation matches c#1664 r4 (no pho
   await act(async () => {
     hostPhone.querySelector<HTMLButtonElement>("[data-phone-call-prompt] [data-action='send-call-guidance']")!.click()
   })
+  await appears(() => guided.length > 0 ? guided : null, "Send while dictating submits the guidance")
   await settle()
   assert.deepEqual(guided, ["Tell Anna ask about Thursday at four"], "Send while dictating flushes buffered trailing speech before submitting")
   assert.equal(listening, false)
@@ -1824,8 +2050,7 @@ test("Row 1248: IncomingCallSurface guidance dictation matches c#1664 r4 (no pho
     hostPhone.querySelector<HTMLButtonElement>("[data-phone-call-prompt] [data-action='toggle-microphone']")!.click()
   })
   await settle()
-  const problem = hostPhone.querySelector("[data-phone-call-prompt] [data-dictation-problem]")
-  assert.ok(problem, "call dictation error renders inside shared DictationBanner")
+  const problem = await appears(() => hostPhone.querySelector("[data-phone-call-prompt] [data-dictation-problem]"), "call dictation error renders inside shared DictationBanner")
   assert.match(problem.textContent ?? "", /microphone.*blocked/i)
   await act(async () => {
     hostPhone.querySelector<HTMLButtonElement>("[data-phone-call-prompt] [data-action='dismiss-dictation-error']")!.click()
@@ -2062,6 +2287,9 @@ test("full-screen phone agent call guidance prompt resets fixed positioning and 
     )
   })
 
+  const heading = host.querySelector(".incoming-call-screen-head")?.textContent ?? ""
+  assert.match(heading, /Your agent on call/, "row 1801: one word for the agent")
+  assert.doesNotMatch(heading, /Call agent/)
   const css = [...document.querySelectorAll("style")].map(el => el.textContent ?? "").join("\n")
   assert.match(
     css,
@@ -2446,7 +2674,7 @@ test("late Take over response never resurrects a call that already ended on the 
   assert.ok(!doc.querySelector("dialog.call-layer[aria-label='Phone call']"), "stale Take over reply does not resurrect an ended call")
 })
 
-test("row 1425: CompactPersonCallBanner offers Assistant takes over on active person calls when Call Agent is configured", async t => {
+test("row 1425: CompactPersonCallBanner offers Let agent take over on active person calls when Call Agent is configured", async t => {
   const { kernel, doc, click } = await mount(t, { compact: false })
   await act(async () => kernel.setStatus({ state: "ready", protocol: 1042 }))
   let call: ReturnType<typeof phoneCall> & {
@@ -2511,14 +2739,14 @@ test("row 1425: CompactPersonCallBanner offers Assistant takes over on active pe
   await settle()
 
   const btn = doc.querySelector<HTMLButtonElement>("[data-person-call-banner='call-person-1425'] [data-action='phone-hand-to-agent']")
-  assert.ok(btn, "compact person call banner shows Assistant takes over when Call Agent is configured")
-  assert.equal(btn.textContent, "Assistant takes over")
+  assert.ok(btn, "compact person call banner shows Let agent take over when Call Agent is configured")
+  assert.equal(btn.textContent, "Let agent take over")
 
   await click("[data-person-call-banner='call-person-1425'] [data-action='phone-hand-to-agent']")
   await settle()
   assert.ok(
     commands.some(cmd => cmd.op === "hand_to_agent" && cmd.call_id === "call-person-1425"),
-    "clicking Assistant takes over in CompactPersonCallBanner sends hand_to_agent to the kernel",
+    "clicking Let agent take over in CompactPersonCallBanner sends hand_to_agent to the kernel",
   )
 })
 
@@ -2576,16 +2804,48 @@ test("active Agent Call row-2 Take over and Hang up buttons lock to identical 68
     /:is\(\.phone-incall-primary,\s*\.incoming-call-screen-actions\):not\(\.phone-conversation-actions\)\s*>\s*button\s*\{[^}]*min-height:\s*calc\(56 \* var\(--px\)\);/,
     "conversationMaterial excludes .phone-conversation-actions from its 56px incoming-choice rule",
   )
-  // Take over must explicitly lock height + min-height to calc(68 * var(--px)), matching red Hang up.
+  // Take over / Let agent take over and red Hang up must lock 68px height + round shapes both inside .shell (unlocked) and directly inside .call-layer (locked).
   assert.match(
     css,
-    /\.terminal-os \.shell :is\(\.phone-incall,\s*\[data-agent-call-fullscreen\]\) \.phone-conversation-actions\s*>\s*button\.button-inverted\s*\{[^}]*height:\s*calc\(68 \* var\(--px\)\);[^}]*min-height:\s*calc\(68 \* var\(--px\)\);/,
-    "Take over sets explicit 68px height + min-height matching red Hang up at container-scoped specificity",
+    /\.terminal-os :is\(\.shell \.phone-incall, \.call-layer \.phone-incall, \.shell \[data-agent-call-fullscreen\], \.call-layer\[data-agent-call-fullscreen\]\) \.phone-conversation-actions\s*>\s*button\.button-inverted\s*\{[^}]*height:\s*calc\(68 \* var\(--px\)\);[^}]*min-height:\s*calc\(68 \* var\(--px\)\);/,
+    "Take over / Let agent take over sets explicit 68px height + min-height for both unlocked (.shell) and locked (.call-layer) call screens",
   )
   assert.match(
     css,
-    /\.terminal-os \.shell :is\(\.phone-incall,\s*\[data-agent-call-fullscreen\]\) \.phone-conversation-actions\s*>\s*button\.button-danger\[data-solid=true\]\s*\{[^}]*height:\s*calc\(68 \* var\(--px\)\);[^}]*min-height:\s*calc\(68 \* var\(--px\)\);/,
-    "Hang up sets matching 68px height + min-height at container-scoped specificity",
+    /\.terminal-os :is\(\.shell \.phone-incall, \.call-layer \.phone-incall, \.shell \[data-agent-call-fullscreen\], \.call-layer\[data-agent-call-fullscreen\]\) \.phone-conversation-actions\s*>\s*button\.button-danger\[data-solid=true\]\s*\{[^}]*height:\s*calc\(68 \* var\(--px\)\);[^}]*min-height:\s*calc\(68 \* var\(--px\)\);[^}]*border-radius:\s*50%;/,
+    "Hang up sets matching 68px round button for both unlocked (.shell) and locked (.call-layer) call screens",
+  )
+  assert.match(
+    css,
+    /\.terminal-os :is\(\.shell \.phone-incall, \.call-layer \.phone-incall, \.shell \[data-agent-call-fullscreen\], \.call-layer\[data-agent-call-fullscreen\]\) \.phone-incall-controls \.phone-control-btn\s*\{[^}]*border-radius:\s*50%;/,
+    "Mute, Keypad, and Speaker controls stay round on both unlocked (.shell) and locked (.call-layer) call screens",
+  )
+  // Ringing screen shares the call screen's var(--paper) ground and keeps all-round button corners on both open and locked phones.
+  const { materialSurfaces } = await import("../../material-surface-styles.js")
+  assert.doesNotMatch(
+    materialSurfaces,
+    /dialog\.call-layer\.incoming-call-screen\[open\][\s\S]*?background:\s*var\(--lens\)/,
+    "materialSurfaces does not override the ringing screen ground to var(--lens)",
+  )
+  assert.match(
+    css,
+    /\.terminal-os\[data-look\] :is\(\.shell dialog\.call-layer, dialog\.call-layer\)\[open\]\s*\{[^}]*background:\s*var\(--paper\);/,
+    "full-screen call and ringing layers share the var(--paper) ground token",
+  )
+  assert.match(
+    css,
+    /:is\(\.phone-incall-primary,\s*\.incoming-call-screen-actions\):not\(\.phone-conversation-actions\)\s*>\s*button\s*\{[^}]*border-radius:\s*calc\(var\(--density-radius\) \* 1\.5\);[^}]*corner-shape:\s*round;/,
+    "ringing action buttons stay evenly round on both open (.shell) and locked (.call-layer) phones across looks",
+  )
+  assert.doesNotMatch(
+    materialSurfaces,
+    /\.incoming-call-screen-badge/,
+    "materialSurfaces does not tint the ringing phone badge with var(--mist)",
+  )
+  assert.match(
+    css,
+    /\.terminal-os\[data-look\] :is\(\.shell \.call-layer, \.call-layer\) :is\(\.incoming-call-screen-badge, \.incoming-call-screen-actions > button\.button-secondary:not\(:hover, :focus, \[aria-pressed=true\]\)\)\s*\{[^}]*background:\s*var\(--card-glass\);/,
+    "ringing phone badge and secondary action button share the call screen's var(--card-glass) fill on both open and locked phones",
   )
 })
 
@@ -2707,7 +2967,7 @@ test("reconnecting call banners render a quiet Reconnecting badge and disable ca
   assert.equal(fullScreen.querySelector<HTMLInputElement>("[data-phone-call-prompt] input")?.disabled, true)
 })
 
-test("Row 1364: live agent call surfaces render CallAudit.voice_fallback banner with exact reason and Fix in Settings -> Voice action", async t => {
+test("Row 2241: live agent call surfaces stay quiet without CallAudit.voice_fallback banner", async t => {
   const host = document.createElement("div")
   document.body.append(host)
   const root = createRoot(host)
@@ -2757,31 +3017,12 @@ test("Row 1364: live agent call surfaces render CallAudit.voice_fallback banner 
     )
   })
 
-  // 1. Full-screen phone call shows "Using the phone voice", exact reason, and "Fix in Settings -> Voice".
+  // 1. Row 2241: running agent call screen stays quiet (no "Using Standard" box during the live call; stays in Recents).
   const fullscreen = host.querySelector(`[data-agent-call-fullscreen="${fallbackCall.call_id}"]`)!
   assert.ok(fullscreen, "full-screen phone call mounted")
-  const banner = fullscreen.querySelector("[data-call-voice-fallback]")!
-  assert.ok(banner, "full-screen call shows voice fallback banner")
-  assert.match(banner.textContent ?? "", /Using the phone voice/)
-  assert.equal(banner.querySelector("[data-call-voice-fallback-reason]")?.textContent, fallbackReason)
-  const fixBtn = banner.querySelector<HTMLButtonElement>('[data-action="fix-call-voice-settings"]')!
-  assert.ok(fixBtn, "Fix in Settings -> Voice button rendered")
-  assert.match(fixBtn.textContent ?? "", /Fix in Settings → Voice/)
+  assert.equal(fullscreen.querySelector("[data-call-voice-fallback]"), null, "full-screen agent call hides voice fallback banner")
 
-  // 2. Tapping "Fix in Settings -> Voice" on phone opens Voice Settings AND minimizes the modal call screen to the live banner so Settings is visible.
-  await act(async () => { fixBtn.click() })
-  assert.deepEqual(openedVoiceSettings, [phoneId], "Fix button routes to Settings -> Voice for the phone kernel")
-  assert.ok(!host.querySelector(`[data-agent-call-fullscreen="${fallbackCall.call_id}"]`), "full-screen modal yields so Settings -> Voice is visible")
-  const minimizedBanner = document.body.querySelector(`[data-agent-call-banner="${fallbackCall.call_id}"]`)!
-  assert.ok(minimizedBanner, "active call remains accessible in floating banner while fixing Settings -> Voice")
-  assert.equal(minimizedBanner.querySelector("[data-call-voice-fallback-reason]")?.textContent, fallbackReason)
-  const expandBtn = minimizedBanner.querySelector<HTMLButtonElement>('[data-action="expand-agent-call"]')!
-  assert.ok(expandBtn, "minimized local call offers Full screen button to return")
-  await act(async () => { expandBtn.click() })
-  assert.ok(host.querySelector(`[data-agent-call-fullscreen="${fallbackCall.call_id}"]`), "Full screen button restores full-screen call")
-
-  // 3. Desktop/remote floating agent call banner also renders the voice fallback banner + Fix button.
-  openedVoiceSettings.length = 0
+  // 2. Desktop/remote floating agent call banner also stays quiet (no voice fallback banner mid-call).
   await act(async () => {
     root.render(
       <IncomingCallSurface
@@ -2797,12 +3038,9 @@ test("Row 1364: live agent call surfaces render CallAudit.voice_fallback banner 
     )
   })
   const desktopBanner = document.body.querySelector(`[data-agent-call-banner="${fallbackCall.call_id}"]`)!
-  assert.ok(desktopBanner?.querySelector("[data-call-voice-fallback]"), "desktop call banner shows voice fallback notice")
-  const desktopFix = desktopBanner.querySelector<HTMLButtonElement>('[data-action="fix-call-voice-settings"]')!
-  await act(async () => { desktopFix.click() })
-  assert.deepEqual(openedVoiceSettings, [phoneId])
+  assert.equal(desktopBanner?.querySelector("[data-call-voice-fallback]"), null, "desktop call banner hides voice fallback banner")
 
-  // 4. Normal live-voice call without voice_fallback shows no fallback banner.
+  // 3. Normal live-voice call without voice_fallback shows no fallback banner.
   const normalCall: CallSnapshot = { ...fallbackCall, call_id: "call-live-ok", voice_mode: "duplex", voice_fallback: undefined }
   await act(async () => {
     root.render(
@@ -2821,7 +3059,7 @@ test("Row 1364: live agent call surfaces render CallAudit.voice_fallback banner 
   assert.ok(!host.querySelector("[data-call-voice-fallback]"), "no fallback banner when call uses live voice normally")
 })
 
-test("Row 1364: taking over a voice-fallback agent call and tapping Fix in Settings -> Voice releases the person-call modal into the docked call bar", async t => {
+test("Row 2241: taking over a voice-fallback agent call keeps the person-call screen quiet (no Using Standard box)", async t => {
   const host = document.createElement("div")
   document.body.append(host)
   const root = createRoot(host)
@@ -2936,22 +3174,872 @@ test("Row 1364: taking over a voice-fallback agent call and tapping Fix in Setti
 
   const modalDialog = host.querySelector<HTMLDialogElement>('dialog.call-layer[aria-label="Phone call"]')!
   assert.ok(modalDialog, "taken-over local person call renders inside CallScreen modal")
-  const fixBtn = modalDialog.querySelector<HTMLButtonElement>('[data-action="fix-call-voice-settings"]')!
-  assert.ok(fixBtn, "taken-over person call still shows Fix in Settings -> Voice")
-  assert.equal(modalDialog.querySelector("[data-call-voice-fallback-reason]")?.textContent, fallbackReason)
+  assert.equal(modalDialog.querySelector("[data-call-voice-fallback]"), null, "taken-over person call stays quiet with no Using Standard box")
+})
 
-  // 3. Clicking Fix opens Voice settings AND releases the CallScreen modal into the docked call bar with active controls.
-  await act(async () => { fixBtn.click() })
-  assert.deepEqual(openedVoiceSettings, [phoneId], "Fix button routes to Settings -> Voice")
-  assert.ok(!host.querySelector('dialog.call-layer[aria-label="Phone call"]'), "person-call modal closes so Settings -> Voice is interactive")
-  const dockedBar = document.body.querySelector(`[data-person-call-banner="${takenOverCall.call_id}"]`)!
-  assert.ok(dockedBar, "taken-over call stays alive in compact docked call bar with controls")
-  assert.ok(dockedBar.querySelector('[data-action="phone-mute"]'), "docked call bar retains Mute control")
-  assert.ok(dockedBar.querySelector('[data-action="phone-speaker"]'), "docked call bar retains Speaker control")
-  assert.ok(dockedBar.querySelector('[data-action="phone-hangup"]'), "docked call bar retains Hang up control")
+test("row 2241: Sent to call agent note disappears after 4 s and agent call audioError clears after 5 s", async t => {
+  const host = document.createElement("div")
+  document.body.appendChild(host)
+  const root = createRoot(host)
+  t.after(async () => { await act(async () => { root.unmount() }); host.remove() })
+  const phoneId = id("phone-timers-2241")
+  const kernel = { id: phoneId, name: "Phone", shared: false, connectivity: { state: "connected", protocol: 1066 }, availability: { listed: true } } as unknown as OutlineKernel
+  const activeCall: CallSnapshot = {
+    call_id: "call-agent-timer",
+    direction: "outbound",
+    number: "+15550199",
+    state: "active",
+    handler: { kind: "agent", instruction: "Ask about hours" },
+    voice_mode: "duplex",
+    started_at_ms: 1_000,
+    answered_at_ms: 2_000,
+    muted: false,
+    speaker: false,
+    missed: false,
+  }
+  const sent: string[] = []
+  t.mock.timers.enable({ apis: ["setTimeout"] })
+  try {
+    await act(async () => {
+      root.render(
+        <IncomingCallSurface
+          entries={[]}
+          agentCalls={[{ key: `${phoneId}:${activeCall.call_id}`, kernel, call: activeCall, agentName: "Call agent" }]}
+          device="phone"
+          compact
+          localKernelId={phoneId}
+          pendingKeys={new Set()}
+          onGuideAgentCall={async (_entry, text) => { sent.push(text) }}
+          onAnswer={() => {}}
+        />,
+      )
+    })
+    const input = host.querySelector<HTMLInputElement>("[data-phone-call-prompt] input")!
+    const setVal = Object.getOwnPropertyDescriptor(input.ownerDocument.defaultView!.HTMLInputElement.prototype, "value")!.set!
+    await act(async () => {
+      setVal.call(input, "Ask about Tuesday")
+      input.dispatchEvent(new input.ownerDocument.defaultView!.Event("input", { bubbles: true }))
+    })
+    await act(async () => { host.querySelector<HTMLButtonElement>("[data-action='send-call-guidance']")!.click() })
+    await act(async () => { await Promise.resolve(); await Promise.resolve() })
+    assert.deepEqual(sent, ["Ask about Tuesday"])
+    assert.equal(host.querySelector("[data-call-guidance-note]")?.textContent, "Sent to call agent.")
+    await act(async () => { t.mock.timers.tick(3_900) })
+    assert.equal(host.querySelector("[data-call-guidance-note]")?.textContent, "Sent to call agent.")
+    await act(async () => { t.mock.timers.tick(100) })
+    assert.equal(host.querySelector("[data-call-guidance-note]"), null, "Sent to call agent clears after 4 s")
+  } finally {
+    t.mock.timers.reset()
+  }
+})
 
-  // 4. Tapping the docked call bar restores the full-screen Phone call modal.
-  const expandHead = dockedBar.querySelector<HTMLButtonElement>('[data-action="expand-call-banner"]')!
-  await act(async () => { expandHead.click() })
-  assert.ok(host.querySelector('dialog.call-layer[aria-label="Phone call"]'), "tapping docked bar restores full-screen person call")
+test("Row 2259: small call bar and locked call screen Hang up works at once, once, when speaker, mute, handover, or status hangs", async t => {
+  type HangCase = "speaker" | "mute" | "handover" | "status"
+  for (const surface of ["small-bar", "locked-screen"] as const) {
+    for (const hangCase of ["speaker", "mute", "handover", "status"] as const satisfies readonly HangCase[]) {
+      const host = document.createElement("div")
+      document.body.append(host)
+      const root = createRoot(host)
+      t.after(async () => { await act(async () => { root.unmount() }); host.remove() })
+
+      const phoneId = id(`phone-2259-${surface}-${hangCase}`)
+      const kernel = {
+        id: phoneId,
+        name: "Phone",
+        shared: false,
+        connectivity: { state: "connected", protocol: 1066 },
+        availability: { listed: true },
+      } as unknown as OutlineKernel
+
+      const call: CallSnapshot = {
+        call_id: `call-2259-${surface}-${hangCase}`,
+        direction: "inbound",
+        number: "+15550101",
+        contact_name: "Ada Example",
+        state: "active",
+        handler: { kind: "person" },
+        audio_owner: { kind: "phone" },
+        voice_mode: "none",
+        muted: false,
+        speaker: false,
+        started_at_ms: 10_000,
+        answered_at_ms: 12_000,
+        missed: false,
+      }
+      const readyStatus: PhoneStatus = {
+        voice_capable: true,
+        call_agent: { provider: "openai", model: "gpt-4o", account_id: null, name: "Call agent", availability: { state: "ready" } },
+        open_calls: [call],
+        missed_count: 0,
+      }
+      const store = createDataStore({ principal: "person", persistence: null })
+      store.put(phoneStatusResource, phoneId, undefined, readyStatus)
+
+      let hangupCount = 0
+      let resolveSlow: ((value: unknown) => void) | null = null
+      let resolveHangup: ((value: unknown) => void) | null = null
+      let statusHung = false
+      const wireCall = (c: CallSnapshot) => ({
+        call_id: c.call_id,
+        direction: c.direction,
+        number: c.number,
+        contact_name: c.contact_name,
+        state: c.state,
+        handler: c.handler,
+        audio_owner: c.audio_owner,
+        audio: { muted: c.muted, speaker: c.speaker },
+        voice_mode: c.voice_mode,
+        started_at_ms: c.started_at_ms,
+        answered_at_ms: c.answered_at_ms,
+        ended_at_ms: c.ended_at_ms,
+        missed: c.missed,
+      })
+
+      const sendRequest = async (request: Record<string, unknown>) => {
+        if (!("Call" in request)) return {}
+        const cmd = (request.Call as { command: { op: string } }).command
+        if (cmd.op === "status") {
+          if (hangCase === "status") {
+            statusHung = true
+            return await new Promise(resolve => { resolveSlow = resolve })
+          }
+          return {
+            Call: {
+              result: {
+                event: "status",
+                status: {
+                  modem: { state: "watching", modem_id: "0" },
+                  call_agent: readyStatus.call_agent,
+                  open_calls: [{ call: wireCall(call), lines: [] }],
+                  missed_count: 0,
+                },
+              },
+            },
+          }
+        }
+        if (cmd.op === "history") return { Call: { result: { event: "history", calls: [] } } }
+        if (cmd.op === "read") return { Call: { result: { event: "call", call: wireCall(call), lines: [], next_seq: 0 } } }
+        if (cmd.op === "set_audio_route" && (hangCase === "speaker" || hangCase === "mute")) {
+          return await new Promise(resolve => { resolveSlow = resolve })
+        }
+        if (cmd.op === "hand_to_agent" && hangCase === "handover") {
+          return await new Promise(resolve => { resolveSlow = resolve })
+        }
+        if (cmd.op === "hangup") {
+          hangupCount++
+          return await new Promise(resolve => { resolveHangup = resolve })
+        }
+        return { Call: { result: { event: "call", call: wireCall(call), lines: [], next_seq: 0 } } }
+      }
+
+      const listeners = new Set<(event: unknown) => void>()
+      const nav = {
+        dictation: {} as Navigator["dictation"],
+        requestKernel: (async (_kernelId: unknown, request: KernelRequest) => sendRequest(request as Record<string, unknown>)) as unknown as Navigator["requestKernel"],
+        openViewLink: (() => ({
+          send: sendRequest,
+          subscribe: (_req: unknown, onEvent: (e: unknown) => void) => {
+            listeners.add(onEvent)
+            return () => { listeners.delete(onEvent) }
+          },
+          status: () => ({ state: "ready", protocol: 1066 }),
+          onStatus: (cb: (s: unknown) => void) => {
+            if (hangCase === "status") setTimeout(() => cb({ state: "ready", protocol: 1066 }), 0)
+            return () => {}
+          },
+          close: () => {},
+        })) as unknown as Navigator["openViewLink"],
+      }
+
+      await act(async () => {
+        root.render(
+          <DataProvider store={store}>
+            <IncomingCallSurface
+              entries={[]}
+              answered={[{ kernel, callId: call.call_id, call }]}
+              device={surface === "locked-screen" ? "phone" : "desktop"}
+              compact={surface === "locked-screen"}
+              locked={surface === "locked-screen"}
+              localKernelId={surface === "locked-screen" ? phoneId : null}
+              pendingKeys={new Set()}
+              navigator={nav}
+              onAnswer={() => {}}
+            />
+          </DataProvider>,
+        )
+      })
+      await settle()
+
+      const rootSel = surface === "locked-screen"
+        ? `[data-phone-incall="${call.call_id}"]`
+        : `[data-person-call-banner="${call.call_id}"]`
+      assert.ok(host.querySelector(rootSel), `${surface}/${hangCase}: call UI mounted`)
+
+      if (hangCase === "speaker") {
+        await act(async () => { host.querySelector<HTMLButtonElement>(`${rootSel} [data-action='phone-speaker']`)!.click() })
+        assert.equal(host.querySelector<HTMLButtonElement>(`${rootSel} [data-action='phone-speaker']`)?.getAttribute("aria-busy"), "true", `${surface}: speaker shows waiting`)
+      } else if (hangCase === "mute") {
+        await act(async () => { host.querySelector<HTMLButtonElement>(`${rootSel} [data-action='phone-mute']`)!.click() })
+        assert.equal(host.querySelector<HTMLButtonElement>(`${rootSel} [data-action='phone-mute']`)?.getAttribute("aria-busy"), "true", `${surface}: mute shows waiting`)
+      } else if (hangCase === "handover") {
+        await act(async () => { host.querySelector<HTMLButtonElement>(`${rootSel} [data-action='phone-hand-to-agent']`)!.click() })
+      } else if (hangCase === "status") {
+        assert.equal(statusHung, true, `${surface}: status request is hanging`)
+      }
+
+      const hangupBtn = host.querySelector<HTMLButtonElement>(`${rootSel} [data-action='phone-hangup']`)!
+      assert.equal(hangupBtn.disabled, false, `${surface}/${hangCase}: Hang up stays enabled while ${hangCase} hangs`)
+
+      await act(async () => { hangupBtn.click() })
+      assert.equal(hangupCount, 1, `${surface}/${hangCase}: Hang up goes to kernel at once`)
+      assert.equal(hangupBtn.disabled, true, `${surface}/${hangCase}: Hang up shows waiting while its own request runs`)
+      assert.equal(hangupBtn.getAttribute("aria-busy"), "true", `${surface}/${hangCase}: Hang up sets aria-busy while running`)
+
+      await act(async () => { hangupBtn.click() })
+      assert.equal(hangupCount, 1, `${surface}/${hangCase}: second Hang up press while running is ignored`)
+
+      const ended: CallSnapshot = { ...call, state: "ended", ended_at_ms: 52_000 }
+      await act(async () => {
+        resolveHangup!({ Call: { result: { event: "call", call: wireCall(ended), lines: [], next_seq: 0 } } })
+      })
+      await settle()
+      assert.equal(Boolean(host.querySelector(rootSel)), false, `${surface}/${hangCase}: screen clears ended call even while ${hangCase} hangs`)
+
+      if (resolveSlow && hangCase !== "status") {
+        await act(async () => {
+          resolveSlow!({ Call: { result: { event: "call", call: wireCall(call), lines: [], next_seq: 0 } } })
+        })
+        await settle()
+        assert.equal(Boolean(host.querySelector(rootSel)), false, `${surface}/${hangCase}: late slow reply does not resurrect ended call`)
+      }
+    }
+  }
+})
+
+test("Row 1811: active call over locked phone screen hides the DTMF keypad and closes it if the screen locks mid-call", async t => {
+  const host = document.createElement("div")
+  document.body.append(host)
+  const root = createRoot(host)
+  t.after(() => {
+    act(() => root.unmount())
+    host.remove()
+  })
+
+  const phoneId = id("phone-1811")
+  const phoneKernel = {
+    id: phoneId,
+    name: "mobian",
+    shared: false,
+    connectivity: { state: "connected", protocol: 1051 },
+    availability: { listed: true },
+  } as unknown as OutlineKernel
+  const activeCall: CallSnapshot = {
+    call_id: "call-locked-1811",
+    direction: "inbound",
+    state: "active",
+    number: "+491705550181",
+    contact_name: "Ada",
+    handler: { kind: "person" },
+    audio_owner: { kind: "phone" },
+    voice_mode: "cascade",
+    muted: false,
+    speaker: false,
+    missed: false,
+    started_at_ms: 1000,
+    answered_at_ms: 2000,
+  }
+  // A phone with a call agent offers it below the controls; over the lock the reason why not stands in the same place.
+  const callAgent = { provider: "openai", model: "demo-model", account_id: null, name: "Assistant", availability: { state: "ready" as const } }
+  const store = createDataStore({ principal: "person", persistence: null })
+  store.put(phoneStatusResource, phoneId, undefined, { voice_capable: true, open_calls: [activeCall], missed_count: 0, call_agent: callAgent })
+  const navigator = {
+    dictation: {} as Navigator["dictation"],
+    openViewLink: (() => ({
+      send: async (request: Record<string, unknown>) => {
+        if ("Call" in request) {
+          const op = (request.Call as { command: { op: string } }).command.op
+          if (op === "status") {
+            return { Call: { result: { event: "status", status: { voice_capable: true, open_calls: [{ call: activeCall, lines: [] }], missed_count: 0, call_agent: callAgent } } } }
+          }
+          if (op === "read") {
+            return { Call: { result: { event: "call", call: activeCall, lines: [], next_seq: 0 } } }
+          }
+          if (op === "history") {
+            return { Call: { result: { event: "history", calls: [] } } }
+          }
+        }
+        return {}
+      },
+      subscribe: () => () => {},
+      status: () => ({ state: "ready", protocol: 1051 }),
+      onStatus: () => () => {},
+      close: () => {},
+    })) as unknown as Navigator["openViewLink"],
+  }
+  const renderCall = async (locked: boolean) => {
+    await act(async () => {
+      root.render(
+        <DataProvider store={store}>
+          <IncomingCallSurface
+            entries={[]}
+            agentCalls={[]}
+            answered={[{ kernel: phoneKernel, callId: activeCall.call_id, call: activeCall }]}
+            device="phone"
+            compact
+            locked={locked}
+            localKernelId={phoneId}
+            pendingKeys={new Set()}
+            navigator={navigator}
+            onAnswer={() => {}}
+          />
+        </DataProvider>,
+      )
+    })
+    for (let i = 0; i < 15 && !host.querySelector('[data-phone-incall="call-locked-1811"]'); i++) await settle()
+  }
+
+  // 1. Locked screen: active call shows Mute, Speaker, and Hang up, but no Keypad button or DTMF pad.
+  await renderCall(true)
+  const lockedModal = host.querySelector<HTMLDialogElement>('dialog.call-layer[aria-label="Phone call"]')!
+  assert.ok(lockedModal, "active call renders full-screen over lock screen")
+  assert.equal(lockedModal.getAttribute("data-over-lock"), "true")
+  const lockedInCall = lockedModal.querySelector<HTMLElement>('[data-phone-incall="call-locked-1811"]')!
+  assert.equal(lockedInCall.getAttribute("data-locked"), "true")
+  assert.ok(lockedInCall.querySelector('[data-action="phone-mute"]'), "Mute stays available while locked")
+  assert.ok(lockedInCall.querySelector('[data-action="phone-speaker"]'), "Speaker stays available while locked")
+  assert.ok(lockedInCall.querySelector('[data-action="phone-hangup"]'), "Hang up stays available while locked")
+  assert.equal(lockedInCall.querySelector('[data-action="phone-keypad"]'), null, "DTMF keypad toggle must be hidden while locked")
+  assert.equal(lockedInCall.querySelector('[data-incall-keypad]'), null, "DTMF keypad must not render while locked")
+
+  const emptyPlace = lockedInCall.querySelector<HTMLElement>(".phone-hand-over")!
+  assert.equal(emptyPlace.childElementCount + emptyPlace.textContent!.length, 0, "the place of the line for the agent stands empty while locked")
+  assert.ok(lockedInCall.querySelector('[data-action="phone-hand-to-agent"]'), "the button for the agent stays while locked")
+
+  // 2. Unlocked screen: Keypad button appears and opens the DTMF keypad normally.
+  await renderCall(false)
+  const unlockedInCall = host.querySelector<HTMLElement>('[data-phone-incall="call-locked-1811"]')!
+  assert.equal(unlockedInCall.getAttribute("data-locked"), null)
+  const keypadBtn = unlockedInCall.querySelector<HTMLButtonElement>('[data-action="phone-keypad"]')!
+  assert.ok(keypadBtn, "Keypad button is available once unlocked")
+  await act(async () => { keypadBtn.click() })
+  assert.ok(unlockedInCall.querySelector('[data-incall-keypad]'), "DTMF keypad opens when unlocked")
+
+  // 3. Locking mid-call immediately closes and hides the open DTMF keypad, and unlocking later keeps it closed.
+  await renderCall(true)
+  assert.equal(host.querySelector('[data-action="phone-keypad"]'), null, "Keypad button disappears on lock")
+  assert.equal(host.querySelector('[data-incall-keypad]'), null, "Open DTMF keypad closes immediately on lock")
+
+  await renderCall(false)
+  assert.ok(host.querySelector('[data-action="phone-keypad"]'), "Keypad button returns on unlock")
+  assert.equal(host.querySelector('[data-incall-keypad]'), null, "DTMF keypad stays closed after re-unlocking")
+
+  // 4. Over-lock dialog.call-layer (rendered outside .shell while .shell is inert) keeps identical typography, circular control buttons, and 68px round Hang up.
+  const css = [...document.querySelectorAll("style")].map(el => el.textContent ?? "").join("\n")
+  assert.match(
+    css,
+    /\.terminal-os :is\([^)]*\.call-layer \.phone-incall[^)]*\) \.phone-incall-controls \.phone-control-btn\s*\{[^}]*border-radius:\s*50%;/,
+    "over-lock dialog.call-layer keeps circular Mute/Speaker buttons outside .shell",
+  )
+  assert.match(
+    css,
+    /\.terminal-os :is\([^)]*\.call-layer \.phone-incall[^)]*\) \.phone-conversation-actions\s*>\s*button\.button-danger\[data-solid=true\]\s*\{[^}]*?width:\s*calc\(68 \* var\(--px\)\);[^}]*height:\s*calc\(68 \* var\(--px\)\);[^}]*border-radius:\s*50%;/,
+    "over-lock dialog.call-layer keeps circular 68px red Hang up button outside .shell",
+  )
+
+  const chromePath = [process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE, process.env.CHROME_PATH, "/opt/google/chrome/chrome", "/usr/bin/google-chrome-stable", "/usr/bin/google-chrome", "/usr/bin/chromium"]
+    .find((candidate): candidate is string => Boolean(candidate && existsSync(candidate)))
+  if (!chromePath) {
+    if (process.env.REQUIRE_BROWSER_TESTS === "1" || process.env.CI === "true") {
+      assert.fail("Chrome/Chromium binary is required when REQUIRE_BROWSER_TESTS=1 or CI=true")
+    }
+    return
+  }
+
+  // Capture rendered markup for active call (unlocked vs locked) and ringing call (unlocked vs locked)
+  await renderCall(false)
+  const unlockedCallMarkup = host.innerHTML
+  await renderCall(true)
+  const lockedCallMarkup = host.innerHTML
+
+  const incomingEntry = {
+    key: "k-ring-1811",
+    kernel: phoneKernel,
+    card: {
+      cardId: "call-ring-1811",
+      roomId: "kernel-access",
+      snoozedUntilMs: null,
+      origin: { kind: "app" as const, label: "Phone", appId: "builtin:phone", appName: "Phone", agentId: null, agentName: null, roomTitle: null, itemTarget: null },
+      delivery: "banner_and_sound" as const,
+      kind: "needs_you" as const,
+      interaction: {
+        id: "call-ring-1811",
+        cardType: "incoming_call",
+        agentId: null,
+        shownInAgentId: null,
+        askerName: null,
+        kind: "choice" as const,
+        level: "info" as const,
+        title: "+44 770 0900050",
+        message: "Incoming call",
+        call: { number: "+447700900050", contactName: null, machineId: "oneplus", machineName: null },
+        requestedAtMs: 1,
+        choices: [
+          { id: "answer", label: "Answer", style: "primary" as const, description: undefined, unlock: null, requiresPasskey: false },
+          { id: "decline", label: "Decline", style: "danger" as const, description: undefined, unlock: null, requiresPasskey: false },
+        ],
+        customChoice: null,
+      },
+    },
+    roomTitle: null,
+    answerable: true,
+    reconnecting: false,
+    muted: false,
+  }
+  const renderRinging = async (locked: boolean) => {
+    await act(async () => {
+      root.render(
+        <DataProvider store={store}>
+          <IncomingCallSurface
+            entries={[incomingEntry]}
+            agentCalls={[]}
+            answered={[]}
+            device="phone"
+            compact={true}
+            locked={locked}
+            localKernelId={phoneId}
+            pendingKeys={new Set()}
+            navigator={navigator}
+            onAnswer={() => {}}
+          />
+        </DataProvider>,
+      )
+    })
+    await settle()
+  }
+  await renderRinging(false)
+  const unlockedRingMarkup = host.innerHTML
+  await renderRinging(true)
+  const lockedRingMarkup = host.innerHTML
+
+  const headStyles = [...document.head.querySelectorAll("style")].map(style => style.outerHTML).join("")
+  // Page and panel get two colours here, as in a person's look: a screen that takes the other one shows.
+  const wrapPage = (markup: string, insideShell: boolean) => `<!doctype html><html data-theme="light"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style>${stylesheet}\n${terminalOsStyles}\n${phoneTypeStyles}</style>${headStyles}</head><body style="margin:0"><div class="terminal-os" data-look="opal-light" data-density="comfortable" style="--paper: rgb(248, 247, 239); --panel: rgb(255, 249, 233)">${insideShell ? `<div class="shell variant-a">${markup}</div>` : `<div class="shell variant-a" data-shell-locked="true" inert></div>${markup}`}</div></body></html>`
+
+  const { chromium } = await import("playwright-core")
+  const browser = await chromium.launch({ headless: true, executablePath: chromePath, args: ["--no-sandbox", "--disable-dev-shm-usage"] })
+  try {
+    const measureActive = async (html: string) => {
+      const tab = await browser.newPage({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true })
+      await tab.setContent(html)
+      const out = await tab.evaluate(() => {
+        const dialog = document.querySelector<HTMLDialogElement>("dialog.call-layer")!
+        if (!dialog.open) dialog.setAttribute("open", "")
+        const metrics = (sel: string) => {
+          const el = document.querySelector<HTMLElement>(sel)!
+          const r = el.getBoundingClientRect()
+          const cs = getComputedStyle(el)
+          return {
+            left: Math.round(r.left),
+            top: Math.round(r.top),
+            width: Math.round(r.width),
+            height: Math.round(r.height),
+            fontSize: cs.fontSize,
+            lineHeight: cs.lineHeight,
+            fontWeight: cs.fontWeight,
+            borderRadius: cs.borderRadius,
+            bg: cs.backgroundColor,
+            color: cs.color,
+          }
+        }
+        return {
+          ground: getComputedStyle(dialog).backgroundColor,
+          avatar: metrics(".phone-incall > .contacts-avatar"),
+          caller: metrics("h2.incoming-call-screen-caller"),
+          status: metrics("[data-call-status-line]"),
+          mute: metrics('[data-action="phone-mute"]'),
+          muteLabel: metrics('[data-action="phone-mute"] > span'),
+          speaker: metrics('[data-action="phone-speaker"]'),
+          hangup: metrics('[data-action="phone-hangup"]'),
+        }
+      })
+      await tab.close()
+      return out
+    }
+    const unlockedMetrics = await measureActive(wrapPage(unlockedCallMarkup, true))
+    const lockedMetrics = await measureActive(wrapPage(lockedCallMarkup, false))
+    assert.deepEqual(lockedMetrics.caller, unlockedMetrics.caller, "caller number/name must keep exact computed size and position over lock")
+    assert.deepEqual(lockedMetrics.avatar, unlockedMetrics.avatar, "caller avatar must keep exact computed size and position over lock")
+    assert.deepEqual(lockedMetrics.status, unlockedMetrics.status, "call status line must keep exact computed size and position over lock")
+    assert.deepEqual(lockedMetrics.mute, unlockedMetrics.mute, "Mute button must keep exact round size and vertical position over lock")
+    assert.deepEqual(lockedMetrics.muteLabel, unlockedMetrics.muteLabel, "Mute label must keep exact font size over lock")
+    assert.deepEqual(lockedMetrics.speaker, unlockedMetrics.speaker, "Speaker button must keep exact round size and vertical position over lock")
+    assert.deepEqual(lockedMetrics.hangup, unlockedMetrics.hangup, "Hang up button must keep exact 68px round size, color, and position over lock")
+
+    const measureRinging = async (html: string) => {
+      const tab = await browser.newPage({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true })
+      await tab.setContent(html)
+      const out = await tab.evaluate(() => {
+        const dialog = document.querySelector<HTMLDialogElement>("dialog.call-layer")!
+        if (!dialog.open) dialog.setAttribute("open", "")
+        const metrics = (sel: string) => {
+          const el = document.querySelector<HTMLElement>(sel)!
+          const r = el.getBoundingClientRect()
+          const cs = getComputedStyle(el)
+          return {
+            height: Math.round(r.height),
+            fontSize: cs.fontSize,
+            lineHeight: cs.lineHeight,
+            borderRadius: cs.borderRadius,
+            bg: cs.backgroundColor,
+            color: cs.color,
+          }
+        }
+        return {
+          ground: getComputedStyle(dialog).backgroundColor,
+          caller: metrics("h2.incoming-call-screen-caller"),
+          kicker: metrics("[data-incoming-call-kicker]"),
+          badge: metrics(".incoming-call-screen-badge"),
+          decline: metrics('[data-choice-id="decline"]'),
+          answer: metrics('[data-choice-id="answer"]'),
+        }
+      })
+      await tab.close()
+      return out
+    }
+    const unlockedRing = await measureRinging(wrapPage(unlockedRingMarkup, true))
+    const lockedRing = await measureRinging(wrapPage(lockedRingMarkup, false))
+    assert.equal(unlockedRing.ground, "rgb(248, 247, 239)", "the ringing screen stands on the page's own ground")
+    assert.deepEqual(
+      [lockedRing.ground, unlockedMetrics.ground, lockedMetrics.ground],
+      [unlockedRing.ground, unlockedRing.ground, unlockedRing.ground],
+      "ringing and answered, locked and open share one ground: nothing changes colour at unlocking or answering",
+    )
+    assert.deepEqual(lockedRing.caller, unlockedRing.caller, "ringing caller heading must keep exact computed size over lock")
+    assert.deepEqual(lockedRing.kicker, unlockedRing.kicker, "ringing kicker must keep exact computed size over lock")
+    assert.deepEqual(lockedRing.badge, unlockedRing.badge, "ringing badge must keep exact styling over lock")
+    assert.deepEqual(lockedRing.decline, unlockedRing.decline, "ringing Decline button must keep exact height and colors over lock")
+    assert.deepEqual(lockedRing.answer, unlockedRing.answer, "ringing Answer button must keep exact height and colors over lock")
+  } finally {
+    await browser.close()
+  }
+})
+
+test("row 1553 failed Answer or Decline shows a plain-language alert on the phone call screen and clears on retry", async t => {
+  const phoneKernel = new FakeKernel(id("phone-1"))
+  const entries: KernelEntry[] = [
+    { kernelId: id("phone-1"), displayName: "Personal phone", machineId: "oneplus", machineName: "oneplus-6", issuer: "cloud", presence: "online" },
+  ]
+  phoneKernel.kernelAccessInteractions = [incomingCallInteraction("c-err-1", "+491705550101", "Anna")]
+  let failMessage: string | null = "The modem is busy"
+  const send = phoneKernel.send.bind(phoneKernel)
+  phoneKernel.send = (async (request: KernelRequest) => {
+    if ("RespondToInteraction" in request && failMessage) {
+      throw new Error(failMessage)
+    }
+    return send(request)
+  }) as typeof phoneKernel.send
+
+  const shell = await mount(t, { kernels: [phoneKernel], entries, compact: true })
+  await act(async () => { phoneKernel.setStatus({ state: "ready", protocol: 1037 }) })
+  await settle()
+
+  const screen = () => shell.doc.querySelector<HTMLElement>("[data-incoming-call-fullscreen='call-ring-c-err-1']")
+  assert.ok(screen())
+  assert.equal(screen()!.querySelector("[data-call-action-error]"), null)
+
+  // Failed Answer keeps the call screen open and shows the reason in plain words.
+  await shell.click("[data-incoming-call-fullscreen='call-ring-c-err-1'] [data-choice-id='answer']")
+  await settle()
+  assert.ok(screen(), "call screen comes back when Answer fails")
+  const answerAlert = screen()!.querySelector<HTMLElement>("[data-call-action-error]")
+  assert.ok(answerAlert, "failed Answer shows an error alert on the call screen")
+  assert.equal(answerAlert.getAttribute("role"), "alert")
+  assert.match(answerAlert.textContent ?? "", /Couldn’t answer the call.*modem is busy/i)
+  assert.doesNotMatch(answerAlert.textContent ?? "", /\bkernel\b/i)
+
+  // Failed Decline updates the alert on the call screen.
+  failMessage = "Call could not be declined"
+  await shell.click("[data-incoming-call-fullscreen='call-ring-c-err-1'] [data-choice-id='decline']")
+  await settle()
+  const declineAlert = screen()!.querySelector<HTMLElement>("[data-call-action-error]")
+  assert.ok(declineAlert, "failed Decline shows an error alert on the call screen")
+  assert.match(declineAlert.textContent ?? "", /Couldn’t decline the call.*Call could not be declined/i)
+
+  // Succeeding on retry closes the call screen cleanly.
+  failMessage = null
+  await shell.click("[data-incoming-call-fullscreen='call-ring-c-err-1'] [data-choice-id='answer']")
+  await settle()
+  assert.equal(screen(), null, "call screen closes once Answer succeeds")
+})
+
+test("row 2241: a failed Answer on the ringing screen goes by itself after 5 s and the call keeps ringing", async t => {
+  const phoneKernel = new FakeKernel(id("phone-1"))
+  const entries: KernelEntry[] = [
+    { kernelId: id("phone-1"), displayName: "Personal phone", machineId: "oneplus", machineName: "oneplus-6", issuer: "cloud", presence: "online" },
+  ]
+  phoneKernel.kernelAccessInteractions = [incomingCallInteraction("c-err-5s", "+491705550101", "Anna")]
+  const send = phoneKernel.send.bind(phoneKernel)
+  phoneKernel.send = (async (request: KernelRequest) => {
+    if ("RespondToInteraction" in request) throw new Error("The modem is busy")
+    return send(request)
+  }) as typeof phoneKernel.send
+  const shell = await mount(t, { kernels: [phoneKernel], entries, compact: true })
+  await act(async () => { phoneKernel.setStatus({ state: "ready", protocol: 1037 }) })
+  await settle()
+
+  const screen = () => shell.doc.querySelector<HTMLElement>("[data-incoming-call-fullscreen='call-ring-c-err-5s']")
+  const errorShown = () => Boolean(screen()?.querySelector("[data-call-action-error]"))
+  t.mock.timers.enable({ apis: ["setTimeout"] })
+  try {
+    await act(async () => { screen()!.querySelector<HTMLButtonElement>("[data-choice-id='answer']")!.click() })
+    assert.ok(errorShown(), "the failure shows on the call screen")
+    await act(async () => { t.mock.timers.tick(4_900) })
+    assert.ok(errorShown(), "it still shows just before 5 s")
+    await act(async () => { t.mock.timers.tick(100) })
+    assert.equal(errorShown(), false, "it is gone after 5 s")
+    assert.equal(screen()?.querySelector<HTMLButtonElement>("[data-choice-id='answer']")?.disabled, false, "the call still rings and can be answered")
+  } finally {
+    t.mock.timers.reset()
+  }
+})
+
+test("row 1553 failed Decline over the lock screen shows the error on the locked call screen", async t => {
+  const phoneKernel = new FakeKernel(id("phone-1"))
+  const entries: KernelEntry[] = [
+    { kernelId: id("phone-1"), displayName: "Personal phone", machineId: "oneplus", machineName: "oneplus-6", issuer: "cloud", presence: "online" },
+  ]
+  phoneKernel.kernelAccessInteractions = [incomingCallInteraction("c-lock-err", "+491705550101", "Anna")]
+  const send = phoneKernel.send.bind(phoneKernel)
+  phoneKernel.send = (async (request: KernelRequest) => {
+    if ("Device" in request) {
+      const cmd = (request.Device as { command?: { op?: string; action?: string } }).command
+      if (cmd?.op === "lock" && cmd.action === "status") {
+        return {
+          Device: {
+            result: {
+              op: "lock",
+              lock: {
+                pin_configured: true,
+                locked: true,
+                chariox_locked: true,
+                shell_locked: false,
+                screen_blanked: false,
+                auto_lock_secs: 300,
+                failed_attempts: 0,
+                enforced_for_client: true,
+                do_not_disturb: false,
+              },
+            },
+          },
+        } as never
+      }
+    }
+    if ("RespondToInteraction" in request) {
+      throw new Error("Permission refused")
+    }
+    return send(request)
+  }) as typeof phoneKernel.send
+
+  const shell = await mount(t, { kernels: [phoneKernel], entries, compact: true, localKernelId: id("phone-1") })
+  await act(async () => { phoneKernel.setStatus({ state: "ready", protocol: 1040 }) })
+  await settle()
+
+  const screen = () => shell.doc.querySelector<HTMLElement>("[data-incoming-call-fullscreen='call-ring-c-lock-err']")
+  assert.ok(screen())
+  assert.equal(screen()!.dataset.overLock, "true", "incoming call renders over the lock screen")
+  await shell.click("[data-incoming-call-fullscreen='call-ring-c-lock-err'] [data-choice-id='decline']")
+  await settle()
+  const alert = screen()?.querySelector<HTMLElement>("[data-call-action-error]")
+  assert.ok(alert, "failed Decline shows its alert directly on the locked call screen")
+  assert.match(alert.textContent ?? "", /Couldn’t decline the call.*Permission refused/i)
+})
+
+test("row 1553 failed Decline on another device's incoming call banner shows the alert even without a call agent", async t => {
+  const phoneKernel = new FakeKernel(id("phone-1"))
+  const entries: KernelEntry[] = [
+    { kernelId: id("phone-1"), displayName: "Personal phone", machineId: "oneplus", machineName: "oneplus-6", issuer: "cloud", presence: "online" },
+  ]
+  const baseCard = incomingCallInteraction("c-banner-err", "+491705550101", "Anna")
+  phoneKernel.kernelAccessInteractions = [{ ...baseCard, choices: baseCard.choices.filter(choice => choice.id !== "agent_answers") }]
+  const send = phoneKernel.send.bind(phoneKernel)
+  phoneKernel.send = (async (request: KernelRequest) => {
+    if ("RespondToInteraction" in request) throw new Error("Timed out")
+    return send(request)
+  }) as typeof phoneKernel.send
+
+  const desktop = await mount(t, { kernels: [phoneKernel], entries, compact: false })
+  await act(async () => { phoneKernel.setStatus({ state: "ready", protocol: 1037 }) })
+  await settle()
+
+  const banner = () => desktop.doc.querySelector<HTMLElement>("[data-incoming-call-banner='call-ring-c-banner-err']")
+  assert.ok(banner())
+  await desktop.click("[data-incoming-call-banner='call-ring-c-banner-err'] [data-choice-id='decline']")
+  await settle()
+  const alert = banner()?.querySelector<HTMLElement>("[data-call-action-error]")
+  assert.ok(alert, "failed Decline shows an alert on the incoming-call banner")
+  assert.match(alert.textContent ?? "", /Couldn’t decline the call.*didn’t answer in time/i)
+})
+
+test("row 1553 failed incoming-call guidance keeps the text and shows the error instead of claiming it was sent", async t => {
+  const phoneKernel = new FakeKernel(id("phone-1"))
+  const entries: KernelEntry[] = [
+    { kernelId: id("phone-1"), displayName: "Personal phone", machineId: "oneplus", machineName: "oneplus-6", issuer: "cloud", presence: "online" },
+  ]
+  phoneKernel.kernelAccessInteractions = [incomingCallInteraction("c-guide-err", "+491705550101", "Anna")]
+  const send = phoneKernel.send.bind(phoneKernel)
+  phoneKernel.send = (async (request: KernelRequest) => {
+    if ("RespondToInteraction" in request) throw new Error("No call agent set")
+    return send(request)
+  }) as typeof phoneKernel.send
+
+  const shell = await mount(t, { kernels: [phoneKernel], entries, compact: true })
+  await act(async () => { phoneKernel.setStatus({ state: "ready", protocol: 1037 }) })
+  await settle()
+
+  const screen = shell.doc.querySelector<HTMLElement>("[data-incoming-call-fullscreen='call-ring-c-guide-err']")!
+  const input = screen.querySelector<HTMLInputElement>("[data-phone-call-prompt] input")!
+  const setVal = Object.getOwnPropertyDescriptor(input.ownerDocument.defaultView!.HTMLInputElement.prototype, "value")!.set!
+  await act(async () => {
+    setVal.call(input, "take a message")
+    input.dispatchEvent(new input.ownerDocument.defaultView!.Event("input", { bubbles: true }))
+  })
+  await act(async () => {
+    screen.querySelector<HTMLButtonElement>("[data-action='send-call-guidance']")!.click()
+  })
+  await settle()
+  const afterScreen = shell.doc.querySelector<HTMLElement>("[data-incoming-call-fullscreen='call-ring-c-guide-err']")!
+  const note = afterScreen.querySelector<HTMLElement>("[data-call-guidance-note], [data-call-action-error]")
+  assert.ok(note, "failed guidance shows an error on the call screen")
+  assert.doesNotMatch(note.textContent ?? "", /Sent to call agent/i)
+  assert.match(note.textContent ?? "", /Couldn’t hand the call to your agent.*No call agent set/i)
+})
+
+test("row 1553 failed Decline on raw browser fetch error tells the person to try again instead of leaking Failed to fetch", async t => {
+  const phoneKernel = new FakeKernel(id("phone-1"))
+  const entries: KernelEntry[] = [
+    { kernelId: id("phone-1"), displayName: "Personal phone", machineId: "oneplus", machineName: "oneplus-6", issuer: "cloud", presence: "online" },
+  ]
+  phoneKernel.kernelAccessInteractions = [incomingCallInteraction("c-fetch-err", "+491705550101", "Anna")]
+  const send = phoneKernel.send.bind(phoneKernel)
+  phoneKernel.send = (async (request: KernelRequest) => {
+    if ("RespondToInteraction" in request) throw new TypeError("Failed to fetch")
+    return send(request)
+  }) as typeof phoneKernel.send
+
+  const shell = await mount(t, { kernels: [phoneKernel], entries, compact: true })
+  await act(async () => { phoneKernel.setStatus({ state: "ready", protocol: 1037 }) })
+  await settle()
+
+  const screen = () => shell.doc.querySelector<HTMLElement>("[data-incoming-call-fullscreen='call-ring-c-fetch-err']")
+  assert.ok(screen())
+  await shell.click("[data-incoming-call-fullscreen='call-ring-c-fetch-err'] [data-choice-id='decline']")
+  await settle()
+  const alert = screen()?.querySelector<HTMLElement>("[data-call-action-error]")
+  assert.ok(alert, "failed Decline shows an actionable alert on the call screen")
+  assert.equal(alert.textContent, "Couldn’t decline the call. Try again.")
+  assert.doesNotMatch(alert.textContent ?? "", /Failed to fetch/i)
+})
+
+test("row 2266: a call the agent has on the locked phone keeps its screen and working buttons until it ends", async t => {
+  const phone = new FakeKernel(id("phone-1"))
+  const laptop = new FakeKernel(id("laptop-1"))
+  const entries: KernelEntry[] = [
+    { kernelId: id("phone-1"), displayName: "Personal phone", machineId: "oneplus", machineName: "oneplus-6", issuer: "cloud", presence: "online" },
+    { kernelId: id("laptop-1"), displayName: "Laptop", machineId: "laptop", machineName: "laptop", issuer: "cloud", presence: "online" },
+  ]
+  const lockState = {
+    pin_configured: true, pin_length: 4, locked: true, chariox_locked: true, shell_locked: false,
+    screen_blanked: false, failed_attempts: 0, enforced_for_client: true,
+  }
+  const agentCall = (call_id: string, phase: string, more: Record<string, unknown> = {}) => ({
+    // As the kernel sends it to a locked screen: without what the agent was told.
+    ...phoneCall(call_id, phase), handler: { kind: "agent", instruction: "" }, muted: false, speaker: false, ...more,
+  }) as ReturnType<typeof phoneCall>
+  let open: ReturnType<typeof phoneCall>[] = []
+  const commands: Record<string, unknown>[] = []
+  const send = phone.send.bind(phone)
+  phone.send = async <T,>(request: KernelRequest): Promise<T> => {
+    if ("Device" in request) {
+      const command = (request.Device as { command?: { op?: string; action?: string } }).command
+      if (command?.op === "lock" && command.action === "status") return { Device: { result: { op: "lock", lock: lockState } } } as T
+    }
+    if ("Call" in request) {
+      const { command } = request.Call as { command: { op: string; muted?: boolean; speaker?: boolean } }
+      if (command.op === "status") return { Call: { result: { event: "status", status: { modem: { state: "watching", modem_id: "0" }, open_calls: open.map(call => ({ call, lines: [] })) } } } } as T
+      if (command.op === "history") return { Call: { result: { event: "history", calls: [] } } } as T
+      commands.push(command)
+      // What the kernel answers a locked screen that asks for the words of a call.
+      if (command.op === "read") throw new Error("This device is locked. Enter your PIN to unlock.")
+      const change = command.op === "take_over" ? { handler: { kind: "person" } }
+        : command.op === "set_audio_route" ? { muted: command.muted, speaker: command.speaker }
+        : command.op === "hangup" ? { state: { phase: "ended", reason: "local_hangup" } } : {}
+      const call = { ...open[0], ...change }
+      open = command.op === "hangup" ? [] : [call as ReturnType<typeof phoneCall>]
+      return { Call: { result: { event: "call", call, lines: [], next_seq: 0 } } } as T
+    }
+    return send<T>(request)
+  }
+  const shell = await mount(t, { kernels: [phone, laptop], entries, compact: true, localKernelId: id("phone-1") })
+  const { doc, click } = shell
+  for (const kernel of [phone, laptop]) {
+    await act(async () => kernel.setStatus({ state: "ready", protocol: 1041 }))
+    await kernel.pushResources()
+  }
+  const lockScreen = () => doc.querySelector("[data-device-lock-screen]")
+  for (let i = 0; i < 40 && !lockScreen(); i++) await settle()
+  assert.ok(lockScreen(), "the phone is locked")
+  const show = async (calls: ReturnType<typeof phoneCall>[]) => {
+    open = calls
+    await act(async () => publishCalls(phone, calls))
+    await settle()
+  }
+  const agentScreen = (callId: string) => doc.querySelector<HTMLElement>(`dialog[open][data-agent-call-fullscreen='${callId}']`)
+
+  await act(async () => publishCalls(laptop, [agentCall("call-elsewhere", "active")]))
+  await settle()
+  assert.ok(!doc.querySelector("[data-agent-call-fullscreen], .call-banner"), "another machine's call is not shown on the locked phone")
+
+  await show([agentCall("call-agent", "active")])
+  assert.ok(agentScreen("call-agent"), "the agent's call is drawn over the lock screen")
+  assert.equal(agentScreen("call-agent")!.dataset.overLock, "true")
+  assert.deepEqual(
+    [...agentScreen("call-agent")!.querySelectorAll("button")].map(button => button.dataset.action ?? button.dataset.choiceId).sort(),
+    ["phone-hangup", "phone-mute", "phone-speaker", "take_over"],
+    "the locked call has its four buttons and nothing that leads elsewhere",
+  )
+  assert.ok(!agentScreen("call-agent")!.querySelector("textarea, input, a"), "no guidance field on a locked phone")
+
+  // Longer than the lock screen waits before it goes dark.
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 6_500)) })
+  assert.ok(agentScreen("call-agent"), "the buttons stay without a touch")
+  assert.ok(!doc.querySelector("[data-screen-blanked], [data-lock-blanked]"), "the screen does not go dark during the call")
+
+  await click("[data-agent-call-fullscreen='call-agent'] [data-action='phone-mute']")
+  await show(open)
+  await click("[data-agent-call-fullscreen='call-agent'] [data-action='phone-speaker']")
+  await show(open)
+  assert.deepEqual(
+    commands.map(({ op, muted, speaker }) => ({ op, muted, speaker })),
+    [{ op: "set_audio_route", muted: true, speaker: false }, { op: "set_audio_route", muted: true, speaker: true }],
+    "Mute and Speaker reach the kernel, and the words of the call are not asked for",
+  )
+
+  await click("[data-agent-call-fullscreen='call-agent'] [data-choice-id='take_over']")
+  await settle()
+  assert.ok(!agentScreen("call-agent"))
+  assert.ok(doc.querySelector("dialog[open][aria-label='Phone call'] [data-phone-incall='call-agent']"), "the person's call follows at once")
+  assert.ok(!doc.querySelector("[data-screen-blanked], [data-lock-blanked]"))
+  await show([])
+  assert.ok(!doc.querySelector("dialog.call-layer[open]"))
+  assert.ok(lockScreen(), "after the call the phone is still locked")
+  assert.ok(!doc.querySelector("[data-screen-blanked]"), "and shows its lock screen")
+
+  await show([agentCall("call-placed", "dialing", { direction: "outgoing" })])
+  assert.ok(agentScreen("call-placed"), "a call the agent places itself has the same screen")
+  await click("[data-agent-call-fullscreen='call-placed'] [data-action='phone-hangup']")
+  await settle()
+  assert.equal(commands.at(-1)?.op, "hangup")
+  await show([])
+  assert.ok(!agentScreen("call-placed"))
+  assert.ok(lockScreen())
 })

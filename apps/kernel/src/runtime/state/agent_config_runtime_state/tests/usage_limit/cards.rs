@@ -296,3 +296,172 @@ async fn ask_me_with_a_spare_account_still_shows_no_card_at_the_stop_and_one_at_
     assert!(cards[0].ends_with("-back"), "{cards:?}");
     assert_eq!(card_titles(&team, 0), ["Usage is back"]);
 }
+
+async fn put_under(team: &Team, worker: &str, parent: &str) {
+    team.rt()
+        .set_agent_parent(
+            OWNER,
+            None,
+            crate::local::SetAgentParentRequest {
+                session_id: team.session_id.clone(),
+                agent_id: worker.into(),
+                parent_agent_id: Some(parent.into()),
+            },
+        )
+        .await
+        .unwrap();
+}
+
+// Row 777: a worker that reaches the limit with something still open has a blocked task, not a
+// finished one. Its parent hears of it when the turn ends, once, and not only when a later turn
+// of the worker replaces the task (seen live: after 12 minutes, or never).
+#[tokio::test]
+async fn row777_a_parent_hears_at_once_that_a_worker_with_open_work_reached_the_limit() {
+    for (resume, says, commands) in [
+        (
+            UsageLimitResume::Automatic,
+            "Nothing to do: it goes on by itself at ",
+            true,
+        ),
+        (
+            UsageLimitResume::Ask,
+            "Nothing to do: the person decides when usage is back.",
+            false,
+        ),
+    ] {
+        let mut config = config(resume);
+        config.room_agent_tools = true;
+        let team = team(config, 2).await;
+        let (parent, worker) = (
+            team.lanes[0].agent_id.clone(),
+            team.lanes[1].agent_id.clone(),
+        );
+        put_under(&team, &worker, &parent).await;
+        let task_id = owe_work(&team, 1);
+        let told = || {
+            team.rt()
+                .owned
+                .durable_state_store
+                .agent_inbox(&team.session_id, &parent, 0)
+                .unwrap()
+                .into_iter()
+                .filter(|event| event.source_id == worker)
+                .collect::<Vec<_>>()
+        };
+        assert!(told().is_empty());
+
+        team.hit_the_limit(1).await;
+        let events = told();
+        assert_eq!(events.len(), 1, "told when the turn ends: {events:?}");
+        assert_eq!(events[0].kind, "child_blocked");
+        assert_eq!(events[0].payload["child_task_id"], task_id.as_str());
+        assert_ne!(events[0].state, "expired", "the parent hears of it");
+        let unblock = events[0].payload["unblock"].as_str().unwrap();
+        assert!(unblock.starts_with(says), "{unblock}");
+        for command in ["resume_command", "cancel_command"] {
+            assert_eq!(
+                events[0].payload[command].is_string(),
+                commands,
+                "a command the kernel refuses to an agent is not offered: {events:?}"
+            );
+        }
+        assert!(
+            events[0].payload["reason"]
+                .as_str()
+                .is_some_and(|reason| reason.contains("limit")),
+            "{events:?}"
+        );
+
+        // The sweep finds the blocked task again and again; the stop keeps its own status.
+        let task = task_of(&team, &task_id);
+        for _ in 0..2 {
+            team.rt()
+                .ensure_task_owner_interaction(task.clone())
+                .await
+                .unwrap();
+        }
+        assert_eq!(told().len(), 1, "once: {:?}", told());
+        assert!(row_stop(&team, 1).is_some());
+
+        // The time it goes on at moves: the notice reads as it did, and the sweep has no error.
+        let mut stop = team.stop(1).unwrap();
+        stop.state = UsageLimitStopState::Armed {
+            at_ms: crate::session::unix_epoch_ms() + 3 * 86_400_000,
+        };
+        team.put_stop(1, stop.clone());
+        team.rt()
+            .ensure_task_owner_interaction(task.clone())
+            .await
+            .expect("a notice already told does not conflict with itself");
+        assert_eq!(told().len(), 1, "once: {:?}", told());
+        assert_eq!(told()[0].payload["unblock"], unblock);
+
+        // The provider refusing the resume again is the same stop: nothing new to tell.
+        stop.refused = 1;
+        team.put_stop(1, stop);
+        assert!(team.rt().owned.fresh_usage_stop(&task).is_none());
+    }
+}
+
+/// Row 777: parent and worker share the account that ran out, so the notice cannot start the idle
+/// parent. The worker's own turn settles to its end all the same, and the notice stays to deliver.
+#[tokio::test]
+async fn row777_a_parent_that_cannot_start_does_not_cut_short_the_workers_settlement() {
+    let mut config = config(UsageLimitResume::Automatic);
+    config.room_agent_tools = true;
+    let team = team_claude(config, 2).await;
+    let (parent, worker) = (
+        team.lanes[0].agent_id.clone(),
+        team.lanes[1].agent_id.clone(),
+    );
+    put_under(&team, &worker, &parent).await;
+    team.rt()
+        .settle_owned_provider_prompt(&team.session_id, &team.lanes[0].run_id, true, false, true)
+        .await
+        .unwrap();
+    assert!(!team.has_turn(0), "the parent is idle");
+    let task_id = owe_work(&team, 1);
+    let registry = &team.rt().owned.provider_account_profiles;
+    let account = registry
+        .create_managed(OWNER, "claude", "Shared")
+        .unwrap()
+        .profile_id;
+    registry.set_default(OWNER, "claude", &account).unwrap();
+    super::super::admission_substitute::exhaust_provider_account(
+        registry,
+        OWNER,
+        "claude",
+        &account,
+        crate::session::unix_epoch_ms() + 7_200_000,
+    )
+    .unwrap();
+
+    team.hit_the_limit(1).await;
+
+    let store = &team.rt().owned.durable_state_store;
+    let told: Vec<_> = store
+        .agent_inbox(&team.session_id, &parent, 0)
+        .unwrap()
+        .into_iter()
+        .filter(|event| event.source_id == worker)
+        .collect();
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert_eq!(told[0].kind, "child_blocked");
+    let refused = store
+        .agent_start_failure(told[0].sequence)
+        .unwrap()
+        .expect("the parent's start is refused");
+    assert!(
+        refused.error.contains("usage allowance is exhausted"),
+        "by the used-up account: {}",
+        refused.error
+    );
+    assert!(!team.has_turn(0));
+    assert_eq!(task_of(&team, &task_id).state, ExecutionState::Blocked);
+    assert!(!team.has_turn(1), "the worker's turn is over");
+    assert_eq!(
+        team.agent(1).failed_requests().len(),
+        1,
+        "its next turn is told to drop the failed request"
+    );
+}

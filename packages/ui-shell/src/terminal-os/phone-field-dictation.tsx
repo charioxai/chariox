@@ -15,6 +15,7 @@ import {
 import { DictationBanner } from "./dictation-banner.js"
 import { DictationInlineControls } from "./dictation-waveform.js"
 import { Icon } from "./icon.js"
+import { outOfReach } from "./out-of-reach.js"
 import { reportUiError } from "./ui-error.js"
 import { useDictation } from "./use-dictation.js"
 
@@ -34,7 +35,7 @@ export function isDictatableField(node: EventTarget | null): node is EditableFie
   const el = node as HTMLElement
   if (el.closest("[data-prompt-bar], [data-phone-field-dictation], .terminal-screen, [data-room-terminal-screen], .xterm")) return false
   if (el.classList?.contains("xterm-helper-textarea")) return false
-  if (el.hasAttribute("data-prompt-input") || el.hasAttribute("data-messages-reply-input") || el.hasAttribute("data-messages-compose-body") || el.hasAttribute("data-dictation-own") || el.hasAttribute("data-voice-key") || el.hasAttribute("data-dictation-key")) {
+  if (el.hasAttribute("data-prompt-input") || el.hasAttribute("data-messages-reply-input") || el.hasAttribute("data-messages-compose-body") || el.hasAttribute("data-dictation-own") || el.hasAttribute("data-voice-key") || el.hasAttribute("data-dictation-key") || el.hasAttribute("data-secret-key-input")) {
     return false
   }
   const tag = el.tagName
@@ -91,6 +92,7 @@ const fieldDictationStyles = `
   pointer-events: none;
 }
 .terminal-os .phone-field-dictation > * { pointer-events: auto; }
+.terminal-os .phone-field-dictation > .dictation-error { background: var(--panel); box-shadow: var(--window-shadow); }
 .terminal-os .phone-field-dictation-pill {
   align-self: flex-end;
   display: inline-flex;
@@ -271,7 +273,7 @@ export const PhoneFieldDictation = memo(function PhoneFieldDictation({
       raf = 0
       if (view.document.hidden) return
       // The prompt keeps its Send button and its microphone free: the pill lies above it. Under a sheet the prompt cannot be pressed.
-      const bar = view.document.querySelector<HTMLElement>(".prompt-bar"), prompt = bar && !bar.closest("[inert]") ? bar.getBoundingClientRect() : null
+      const bar = view.document.querySelector<HTMLElement>(".prompt-bar"), prompt = bar && !bar.closest(outOfReach) ? bar.getBoundingClientRect() : null
       const visibleBottom = viewport.offsetTop + viewport.height
       const free = prompt && prompt.height > 0 && prompt.top > viewport.offsetTop ? Math.min(visibleBottom, prompt.top) : visibleBottom
       // Nor does it lie on the field that is being written in: then it goes above that field.
@@ -279,7 +281,10 @@ export const PhoneFieldDictation = memo(function PhoneFieldDictation({
       const height = view.document.querySelector<HTMLElement>("[data-phone-field-dictation]")?.offsetHeight ?? 0
       const under = target && target.top < free && target.bottom > free - height && target.top - height > viewport.offsetTop
       const bottom = Math.round(under ? target.top : free)
-      setViewportBottom(bottom > 0 ? bottom : null)
+      // The keyboard may have moved the shell up (use-phone-keyboard.ts); the pill lies inside it and would move along.
+      const shell = view.document.querySelector<HTMLElement>(".shell"), place = shell?.parentElement?.getBoundingClientRect()
+      const moved = shell && place ? Math.round(place.top + shell.offsetTop - shell.getBoundingClientRect().top) : 0
+      setViewportBottom(bottom > 0 ? bottom + Math.max(0, moved) : null)
     }
     const schedule = () => {
       if (view.document.hidden) return

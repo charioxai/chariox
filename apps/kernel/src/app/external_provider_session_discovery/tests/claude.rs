@@ -108,6 +108,61 @@ fn preserves_claude_synthetic_api_errors_in_observed_history() {
     assert_eq!(turns[0].role, ObservedExternalProviderTurnRole::Assistant);
     assert_eq!(turns[0].text, "Login expired · Please run /login");
     assert!(turns[1].text.starts_with("claude message completed"));
+    assert!(turns[1].text.contains("authentication_failed"));
+}
+
+/// Row 1644: the error text Claude Code writes in place of an answer does not finish a turn.
+#[test]
+fn only_a_finished_claude_record_has_a_final_answer() {
+    let answer = "Both files are written.";
+    let login = "Login expired · Please run /login";
+    for (name, text, stop_reason, error, expected) in [
+        ("finished", answer, "end_turn", None, Some(answer)),
+        ("sequence", answer, "stop_sequence", None, Some(answer)),
+        ("cut-off", answer, "max_tokens", None, None),
+        (
+            "sign-in",
+            login,
+            "stop_sequence",
+            Some("authentication_failed"),
+            None,
+        ),
+        ("unnamed", "API Error: 500", "stop_sequence", Some(""), None),
+    ] {
+        let temp = temp_dir(&format!("claude-final-answer-{name}"));
+        let session_dir = temp.path().join("projects").join("-repo");
+        fs::create_dir_all(&session_dir).unwrap();
+        let user = serde_json::json!({
+            "type": "user", "uuid": "u-1", "sessionId": "session-1",
+            "timestamp": "2026-02-01T00:00:01.000Z",
+            "message": {"role": "user", "content": [{"type": "text", "text": "Write both files."}]},
+        });
+        let mut assistant = serde_json::json!({
+            "type": "assistant", "uuid": "a-1", "sessionId": "session-1",
+            "timestamp": "2026-02-01T00:00:02.000Z",
+            "message": {"id": "m-1", "role": "assistant", "stop_reason": stop_reason,
+                "content": [{"type": "text", "text": text}]},
+        });
+        if let Some(error) = error {
+            assistant["isApiErrorMessage"] = true.into();
+            assistant["message"]["model"] = "<synthetic>".into();
+            if !error.is_empty() {
+                assistant["error"] = error.into();
+            }
+        }
+        fs::write(
+            session_dir.join("session-1.jsonl"),
+            format!("{user}\n{assistant}\n"),
+        )
+        .unwrap();
+        let turns = read_claude_observed_turns(temp.path(), "session-1");
+        assert_eq!(
+            crate::provider::ExternalProviderObservationPolicy::for_provider("claude")
+                .final_answer_since(&turns, 0),
+            expected,
+            "{name}: {turns:?}"
+        );
+    }
 }
 
 #[test]

@@ -1,5 +1,5 @@
 diff --git a/index-0wbvecnk.js b/index-0wbvecnk.js
-index 0c926100cef4bfc551c0656416278cbc5a1213b3..bb6f690cc8b9bb4ee2f9fa844b1f60b05de38361 100644
+index 0c92610..6d88f53 100644
 --- a/index-0wbvecnk.js
 +++ b/index-0wbvecnk.js
 @@ -6794,6 +6794,7 @@ var env = new Proxy({}, {
@@ -117,7 +117,37 @@ index 0c926100cef4bfc551c0656416278cbc5a1213b3..bb6f690cc8b9bb4ee2f9fa844b1f60b0
      this._length = 0;
      this._byteSize = 0;
      this._lineInfo = undefined;
-@@ -14842,6 +14872,7 @@ class Renderable extends BaseRenderable {
+@@ -14719,7 +14749,7 @@ class Renderable extends BaseRenderable {
+     obj.parent = this;
+   }
+   add(obj, index) {
+-    if (!obj) {
++    if (!obj || this._isDestroyed || this._ctx?.isDestroyed) {
+       return -1;
+     }
+     const renderable = maybeMakeRenderable(this._ctx, obj);
+@@ -14761,6 +14791,9 @@ class Renderable extends BaseRenderable {
+     return insertedIndex;
+   }
+   insertBefore(obj, anchor) {
++    if (this._isDestroyed || this._ctx?.isDestroyed) {
++      return -1;
++    }
+     if (!anchor) {
+       return this.add(obj);
+     }
+@@ -14835,13 +14868,16 @@ class Renderable extends BaseRenderable {
+         if (obj._liveCount > 0) {
+           this.propagateLiveCount(-obj._liveCount);
+         }
+-        const childLayoutNode = obj.getLayoutNode();
+-        this.yogaNode.removeChild(childLayoutNode);
++        if (!this._yogaFreed) {
++          const childLayoutNode = obj.getLayoutNode();
++          this.yogaNode.removeChild(childLayoutNode);
++        }
+         this.requestRender();
+         obj.onRemove();
          obj.parent = null;
          this._ctx.unregisterLifecyclePass(obj);
          this.renderableMapById.delete(id);
@@ -125,7 +155,7 @@ index 0c926100cef4bfc551c0656416278cbc5a1213b3..bb6f690cc8b9bb4ee2f9fa844b1f60b0
          const index = this._childrenInLayoutOrder.findIndex((obj2) => obj2.id === id);
          if (index !== -1) {
            this._childrenInLayoutOrder.splice(index, 1);
-@@ -14963,6 +14994,9 @@ class Renderable extends BaseRenderable {
+@@ -14963,10 +14999,14 @@ class Renderable extends BaseRenderable {
      }
      this._childrenInLayoutOrder = [];
      this.renderableMapById.clear();
@@ -135,3 +165,8 @@ index 0c926100cef4bfc551c0656416278cbc5a1213b3..bb6f690cc8b9bb4ee2f9fa844b1f60b0
      Renderable.renderablesByNumber.delete(this.num);
      this.blur();
      this.removeAllListeners();
+     this.destroySelf();
++    this._yogaFreed = true;
+     try {
+       this.yogaNode.free();
+     } catch (e) {}

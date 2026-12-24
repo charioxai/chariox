@@ -301,6 +301,24 @@ impl KernelRuntimeOwnedState {
         }
     }
 
+    /// Who changed an agent's instructions, as its settings keep it.
+    pub(super) fn instructions_author(
+        &self,
+        origin: &SettingsOrigin,
+    ) -> crate::agent::AgentInstructionsAuthor {
+        use crate::agent::AgentInstructionsAuthor;
+        match origin {
+            SettingsOrigin::Agent(agent_id) => AgentInstructionsAuthor::Agent {
+                agent_id: agent_id.clone(),
+                name: self.settings_origin_name(origin),
+            },
+            SettingsOrigin::ExternalAgent => AgentInstructionsAuthor::ExternalAgent,
+            SettingsOrigin::Person | SettingsOrigin::StartupDefault => {
+                AgentInstructionsAuthor::Person
+            }
+        }
+    }
+
     /// Who asked, as the pane line names them.
     fn settings_origin_name(&self, origin: &SettingsOrigin) -> String {
         match origin {
@@ -377,6 +395,20 @@ impl KernelRuntimeOwnedState {
             " by {} when its background command ends.",
             self.settings_origin_name(by)
         ));
+        self.post_settings_line(session_id, agent_id, line);
+    }
+
+    /// The pane line of changed instructions, so the person sees a change an agent made.
+    pub(super) fn announce_instructions_change(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        removed: bool,
+        by: &SettingsOrigin,
+    ) {
+        let what = if removed { "removed" } else { "changed" };
+        let who = self.settings_origin_name(by);
+        let line = format!("instructions {what} by {who}.");
         self.post_settings_line(session_id, agent_id, line);
     }
 

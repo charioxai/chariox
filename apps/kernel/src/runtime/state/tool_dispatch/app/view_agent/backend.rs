@@ -10,9 +10,9 @@ use crate::runtime::state::app_view_runtime::ViewCaller;
 /// The backend lists the actions it registers, in the shape of the signed declarations.
 const ACTIONS_TOOL: &str = "view_actions";
 /// The backend answers with the view's current state.
-const STATE_TOOL: &str = "view_state";
+pub(super) const STATE_TOOL: &str = "view_state";
 /// The backend answers with the changes recorded after `since`, when it keeps a feed.
-const CHANGES_TOOL: &str = "view_changes";
+pub(super) const CHANGES_TOOL: &str = "view_changes";
 /// The backend answers which account a call that names none would run as: `{account}`, for the
 /// repository `{repo}` it is about.
 pub(super) const ACCOUNT_TOOL: &str = "view_account";
@@ -86,6 +86,25 @@ impl KernelRuntimeState {
         agent: &crate::agent::AgentInstance,
         installation: &str,
     ) -> Result<Option<ViewContext>, ViewError> {
+        Ok(self
+            .held_app(agent, installation)
+            .await?
+            .filter(|(_, catalog)| serves_view(catalog.app_catalog()))
+            .map(|(context, _)| context))
+    }
+
+    /// An App the agent holds and its active release, whether or not it serves a view.
+    pub(super) async fn held_app(
+        &self,
+        agent: &crate::agent::AgentInstance,
+        installation: &str,
+    ) -> Result<
+        Option<(
+            ViewContext,
+            std::sync::Arc<chariox_app_runtime::app_outbox::EventCatalog>,
+        )>,
+        ViewError,
+    > {
         if !agent.has_extension_grant(ExtensionKind::App, installation) {
             return Ok(None);
         }
@@ -96,9 +115,6 @@ impl KernelRuntimeState {
         else {
             return Ok(None);
         };
-        if !serves_view(catalog.app_catalog()) {
-            return Ok(None);
-        }
         let authority = AppViewAuthority::new(
             self.owned.agent_store.clone(),
             Some(agent),
@@ -111,7 +127,7 @@ impl KernelRuntimeState {
             .app_catalog()
             .tools()
             .any(|tool| tool.local_name == CHANGES_TOOL);
-        Ok(Some(ViewContext {
+        let context = ViewContext {
             agent_id: agent.id().to_owned(),
             session: agent.session_id().to_owned(),
             changes,
@@ -124,9 +140,11 @@ impl KernelRuntimeState {
                 logical_tab: None,
             },
             authority,
-            declared: catalog.app_catalog().ui_actions().to_vec(),
+            facts: AppFacts::of(catalog.app_catalog()),
+            registered: true,
             approved: false,
-        }))
+        };
+        Ok(Some((context, catalog)))
     }
 
     pub(super) async fn backend_view_call(
@@ -189,18 +207,13 @@ impl KernelRuntimeState {
                 run(action.to_owned(), input, context.approved).await
             }
             BackendCall::PrepareConfirmation(action, input) => {
-                let preview_tool = context
-                    .declared
-                    .iter()
-                    .find(|declared| declared.name == action)
-                    .and_then(|declared| declared.confirmation_view.clone())
-                    .ok_or_else(|| {
-                        failure(
-                            "confirmation_unavailable",
-                            "The signed action names no preview for the person to confirm",
-                        )
-                    })?;
-                run(preview_tool, input, false).await
+                let preview_tool = context.facts.preview_of(action).ok_or_else(|| {
+                    failure(
+                        "confirmation_unavailable",
+                        "The signed action names no preview for the person",
+                    )
+                })?;
+                run(preview_tool.to_owned(), input, false).await
             }
             BackendCall::Changes(since, wait_ms) => {
                 if !context.changes {

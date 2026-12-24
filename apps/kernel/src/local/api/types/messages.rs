@@ -112,6 +112,7 @@ pub struct SmsMessageRecord {
     pub direction: SmsDirection,
     pub state: SmsDeliveryState,
     pub body: String,
+    /// 0 when the modem does not know when the text came.
     pub timestamp_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub read_at_ms: Option<u64>,
@@ -124,6 +125,9 @@ pub struct SmsMessageRecord {
     pub error_code: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error_message: Option<String>,
+    /// Why `body` is empty: a text that was read or sent opens only with the person's Vault.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_locked: Option<super::CallTextLock>,
 }
 
 impl fmt::Debug for SmsMessageRecord {
@@ -153,8 +157,12 @@ pub struct SmsThreadSummary {
     pub contact_name: Option<String>,
     pub last_message_preview: String,
     pub last_message_direction: SmsDirection,
+    /// 0 when the modem knows no time for any text of the thread.
     pub last_message_at_ms: u64,
     pub unread_count: u32,
+    /// Why `last_message_preview` is empty.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_locked: Option<super::CallTextLock>,
 }
 
 impl fmt::Debug for SmsThreadSummary {

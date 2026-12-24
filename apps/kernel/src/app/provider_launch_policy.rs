@@ -47,7 +47,7 @@ pub(crate) fn sanitize_resume_state_for_launch(
     request: &LaunchProviderRequest,
     agent: &AgentInstance,
 ) -> ProviderResumeState {
-    let resume_state = agent.provider_resume_state().clone();
+    let resume_state = agent.provider_resume_state().for_launch();
     let requested_variant = request
         .variant
         .as_deref()

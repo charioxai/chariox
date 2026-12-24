@@ -18,15 +18,20 @@ import { DataProvider } from "@chariox/ui-shell/terminal-os/data/data-context"
 import DeviceLockScreen from "@chariox/ui-shell/terminal-os/lock-screen"
 const none = { state: "missing" }, holders = []
 const store = { view: () => none, holders: () => holders, subscribe: () => () => {} }
-const navigator = { watchKernelResource: () => () => {} }
-export function show(cardCount) {
+export const sent = []
+let refuses = false, held = null, root = null
+export const refuse = () => { refuses = true }
+export const hold = () => { let free; held = new Promise(done => { free = done }); return () => { free(); held = null } }
+const navigator = { watchKernelResource: () => () => {}, requestKernel: async (kernel, request) => { sent.push([kernel, request]); await held; if (refuses) throw new Error("away") } }
+export function show(cardCount, sound) {
   const cards = Array.from({ length: cardCount }, (_, index) => ({ card_id: "card-" + index, kind: "message", title: "Messages", created_at_ms: 1_700_000_000_000 }))
-  const initialState = { pin_configured: true, locked: true, chariox_locked: true, shell_locked: false, screen_blanked: false, failed_attempts: 0, enforced_for_client: true, cards }
-  createRoot(document.querySelector(".shell")).render(createElement(DataProvider, { store }, createElement(DeviceLockScreen, { navigator, kernelId: "phone", machineName: "Phone", initialState, idleBlankMs: 600_000 })))
+  const initialState = { pin_configured: true, locked: true, chariox_locked: true, shell_locked: false, screen_blanked: false, failed_attempts: 0, enforced_for_client: true, cards, ...(sound ? { sound } : {}) }
+  root ??= createRoot(document.querySelector(".shell"))
+  root.render(createElement(DataProvider, { store }, createElement(DeviceLockScreen, { navigator, kernelId: "phone", machineName: "Phone", initialState, idleBlankMs: 600_000 })))
 }
 `
 
-async function openLockScreen(t, cardCount) {
+async function openLockScreen(t, cardCount, sound) {
   if (!executablePath && !process.env.REQUIRE_BROWSER_TESTS) { t.skip("No local browser installed"); return null }
   assert.ok(executablePath)
   const browser = await chromium.launch({ executablePath, headless: true, args: ["--disable-dev-shm-usage"] })
@@ -36,7 +41,7 @@ async function openLockScreen(t, cardCount) {
   await page.goto(origin)
   const bundle = await build({ stdin: { contents: lockScreen, resolveDir: join(import.meta.dirname, "../../packages/ui-shell") }, bundle: true, write: false, format: "iife", globalName: "lock", platform: "browser", target: "es2022", define: { "import.meta.url": JSON.stringify(origin + "/client.js"), "process.env.NODE_ENV": '"production"' } })
   await page.addScriptTag({ content: bundle.outputFiles[0].text })
-  await page.evaluate(count => globalThis.lock.show(count), cardCount)
+  await page.evaluate(([count, sound]) => globalThis.lock.show(count, sound), [cardCount, sound])
   await page.locator("[data-lock-cover]").waitFor()
   const input = await page.context().newCDPSession(page)
   const touch = (type, x, y) => input.send("Input.dispatchTouchEvent", { type, touchPoints: type === "touchEnd" ? [] : [{ x, y }] })
@@ -94,4 +99,82 @@ test("a tap on a card opens that card, and a sideways or short swipe does nothin
   await card.tap()
   assert.equal(await lock.stage(), "pin")
   assert.equal(await lock.page.getByText("Enter your PIN to open").count(), 1)
+})
+
+test("row 1764: what plays is named and paused without a PIN, above the ways to unlock", async t => {
+  const silent = await openLockScreen(t, 1)
+  if (!silent) return
+  assert.equal(await silent.page.locator("[data-lock-sound]").count(), 0)
+  const title = "A title that is far too long for the narrow screen of any phone there is"
+  const lock = await openLockScreen(t, 3, { title, line: "The Tones", playing: true })
+  const { page } = lock, bar = page.locator("[data-lock-sound]"), press = bar.getByRole("button", { name: "Pause", exact: true })
+  assert.match(await bar.innerText(), /The Tones/)
+  const box = await bar.boundingBox(), button = await press.boundingBox()
+  assert.ok(box.x >= 0 && box.x + box.width <= 412 && button.x + button.width <= box.x + box.width, JSON.stringify({ box, button }))
+  assert.ok(button.width >= 44 && button.height >= 44, JSON.stringify(button))
+  const [cards, talk] = [await page.locator("[data-lock-notif-stack]").boundingBox(), await page.locator('[data-action="lock-screen-talk"]').boundingBox()]
+  assert.equal(Math.round(box.y - cards.y - cards.height), 9, "as far from the notifications as they are from each other")
+  assert.ok(box.y + box.height <= talk.y, "and above Talk")
+  await press.tap()
+  assert.deepEqual(await page.evaluate(() => globalThis.lock.sent), [["phone", { Device: { command: { op: "lock", action: "pause_sound" } } }]])
+  assert.equal(await lock.stage(), "cover", "no PIN asked")
+  await page.evaluate(() => globalThis.lock.refuse())
+  await press.tap()
+  await bar.getByText("Not paused: no answer").waitFor()
+  await lock.swipe(bar, 0, -200)
+  assert.equal(await lock.stage(), "pin", "a swipe that starts on it unlocks")
+})
+
+test("row 1764: a paused sound goes on with Play", async t => {
+  const lock = await openLockScreen(t, 0, { title: "One", playing: false })
+  if (!lock) return
+  await lock.page.getByRole("button", { name: "Play", exact: true }).tap()
+  assert.deepEqual(await lock.page.evaluate(() => globalThis.lock.sent), [["phone", { Device: { command: { op: "lock", action: "resume_sound" } } }]])
+})
+
+test("row 1764: only a refused press says so, and only while the same is shown", async t => {
+  const one = { title: "One", line: "The Tones", playing: true }
+  const lock = await openLockScreen(t, 0, one)
+  if (!lock) return
+  const { page } = lock, bar = page.locator("[data-lock-sound]"), refused = bar.getByText(/^Not (paused|started): no answer$/)
+  await page.evaluate(() => { globalThis.free = globalThis.lock.hold() })
+  await bar.getByRole("button", { name: "Pause", exact: true }).tap()
+  await page.evaluate(sound => globalThis.lock.show(0, sound), { ...one, playing: false })
+  await bar.getByRole("button", { name: "Play", exact: true }).tap()
+  await page.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done))))
+  assert.equal(await refused.count(), 0, "the first press is only on its way")
+  await page.evaluate(() => { globalThis.free(); globalThis.lock.refuse() })
+  await page.waitForTimeout(50)
+  await bar.getByRole("button", { name: "Play", exact: true }).tap()
+  await refused.waitFor()
+  await page.evaluate(sound => globalThis.lock.show(0, sound), { ...one, title: "Two" })
+  await bar.getByText("The Tones").waitFor()
+  assert.equal(await refused.count(), 0, "the next song has its artist again")
+  await page.evaluate(sound => globalThis.lock.show(0, sound), { ...one, playing: false })
+  await bar.getByRole("button", { name: "Play", exact: true }).waitFor()
+  assert.equal(await refused.count(), 0, "and what was refused once is not refused when it comes back")
+})
+
+test("the lock screen leaves the phone's status bar readable", async t => {
+  if (!executablePath && !process.env.REQUIRE_BROWSER_TESTS) { t.skip("No local browser installed"); return }
+  const browser = await chromium.launch({ executablePath, headless: true, args: ["--disable-dev-shm-usage"] })
+  t.after(() => browser.close())
+  const page = await (await browser.newContext({ viewport: { width: 412, height: 800 }, isMobile: true, hasTouch: true })).newPage()
+  const styles = await build({ stdin: { contents: `
+export { lockScreenStyles } from "@chariox/ui-shell/terminal-os/lock-screen-styles"
+export { phoneShellStyles } from "@chariox/ui-shell/terminal-os/phone-shell-styles"`, resolveDir: join(import.meta.dirname, "../../packages/ui-shell") }, bundle: true, write: false, format: "iife", globalName: "styles", platform: "browser", target: "es2022" })
+  await page.setContent(`<!doctype html><meta name="viewport" content="width=device-width">
+    <style>:root { --px: 1px; --density-gap: 8px; --z-toast: 10; --phone-status-height: 32px; --ink: #111; --paper: #fff; --panel: #fff; --chrome: #fff } body { margin: 0 }</style>
+    <div class="terminal-os" data-look="opal-light" data-phone-status-bar="true"><div class="phone-status-bar" data-locked="true" style="height: 32px"><span>Restart phone</span></div><div class="device-lock-screen" hidden></div></div>`)
+  await page.addScriptTag({ content: styles.outputFiles[0].text })
+  await page.evaluate(() => { for (const css of Object.values(globalThis.styles)) document.head.append(Object.assign(document.createElement("style"), { textContent: css })) })
+  const bar = () => page.screenshot({ clip: { x: 0, y: 0, width: 412, height: 32 } })
+  const lock = page.locator(".device-lock-screen")
+  await lock.evaluate(element => { element.style.display = "none" })
+  const alone = await bar()
+  for (const stage of ["cover", "pin", "emergency"]) {
+    await lock.evaluate((element, stage) => { element.hidden = false; element.style.display = ""; element.dataset.lockStage = stage }, stage)
+    assert.ok(alone.equals(await bar()), `nothing of the ${stage} page lies over the status bar`)
+    assert.equal(await lock.evaluate(element => element.getBoundingClientRect().bottom), 800, `the ${stage} page ends with the screen`)
+  }
 })

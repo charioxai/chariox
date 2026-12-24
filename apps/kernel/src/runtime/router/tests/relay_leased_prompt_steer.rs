@@ -304,6 +304,84 @@ async fn leased_provider_tool_list_exposes_workflow_tools_for_fresh_and_reused_d
 }
 
 #[tokio::test]
+async fn a_queued_leased_workflow_turn_stays_on_the_run_its_home_follows() {
+    let mut config = DaemonConfig::for_tests();
+    config.accept_remote_leases = true;
+    let mut app = DaemonApp::bootstrap(config).expect("daemon should boot");
+    let lease = crate::app::RemoteLeaseRuntime::new(&mut app)
+        .create_execution_lease(
+            "home-kernel",
+            "home-session",
+            "home-agent",
+            false,
+            "home-user",
+        )
+        .expect("execution lease should create");
+    let leased = crate::app::RemoteLeaseRuntime::new(&mut app)
+        .create_leased_agent(
+            &lease.id,
+            "managed-dev-stub",
+            "default",
+            Some("default".to_string()),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect("leased agent should create");
+    let mut submit = |step: &str| {
+        crate::app::RemoteLeaseRuntime::new(&mut app)
+            .submit_leased_prompt_with_workflow_context(
+                &leased.id,
+                step,
+                Vec::new(),
+                Some(crate::execution_lease::RemoteWorkflowTurnContext {
+                    home_kernel_id: "home-kernel".to_string(),
+                    home_session_id: "home-session".to_string(),
+                    home_agent_id: "home-agent".to_string(),
+                    workflow_run_id: format!("run-{step}"),
+                    workflow_node_run_id: format!("node-{step}"),
+                    delivery_token: format!("token-{step}"),
+                }),
+                Some(remote_git_context(&format!("home-prompt-{step}"))),
+                Vec::new(),
+                crate::extension::RemoteExtensionManifest::default(),
+            )
+            .expect("leased workflow step should submit")
+    };
+    let (followed_run, first) = submit("first");
+    assert!(matches!(first, PromptSubmissionOutcome::Started { .. }));
+    let (acknowledged_run, second) = submit("second");
+    assert!(matches!(second, PromptSubmissionOutcome::Queued { .. }));
+    assert_eq!(acknowledged_run, followed_run);
+
+    let (session_id, agent_id) = (&leased.backing_session_id, &leased.backing_agent_id);
+    app.prompt_owner_complete_active_prompt_only(session_id, agent_id)
+        .expect("first step should complete");
+    crate::app::KernelAgentService::new(&mut app)
+        .advance_next_queued_prompt(session_id, agent_id, None)
+        .expect("second step should start")
+        .expect("second step should leave the queue");
+
+    let serving_run = app
+        .providers()
+        .get_run_for_agent(session_id, agent_id)
+        .expect("the agent should keep a run");
+    assert_eq!(serving_run.id(), followed_run);
+    let context = crate::app::RemoteLeaseRuntime::new(&mut app)
+        .leased_workflow_turn_context_for_provider_run(&followed_run)
+        .expect("the followed run should carry the second step");
+    assert_eq!(context.workflow_node_run_id, "node-second");
+
+    // The step waited in the queue before it began; the home can still stop it.
+    crate::app::RemoteLeaseRuntime::new(&mut app)
+        .cancel_leased_prompt(&leased.id, "home-prompt-second", &followed_run)
+        .expect("the home should be able to stop the second step");
+}
+
+#[tokio::test]
 async fn leased_workflow_context_read_uses_the_same_home_route_as_acknowledgement() {
     crate::test_support::isolated_env_test!();
     let mut config = DaemonConfig::for_tests();

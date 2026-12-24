@@ -1,5 +1,3 @@
-#[cfg(test)]
-use crate::provider::RuntimeProviderRun;
 use std::path::PathBuf;
 
 use base64::Engine;
@@ -7,6 +5,7 @@ use base64::Engine;
 use crate::error::DaemonError;
 use crate::provider::{
     LaunchProviderRequest, ProviderClientInterface, ProviderResumeState, ProviderRunState,
+    RuntimeProviderRun,
 };
 use crate::transport::relay_peer::RequiredRemoteMcp;
 
@@ -214,6 +213,22 @@ impl<'a> RemoteLeaseRuntime<'a> {
                 &bytes,
             )?;
         Ok(byte_count)
+    }
+
+    /// The run this leased agent has now, if any.
+    pub(crate) fn leased_agent_run(
+        &self,
+        leased_agent_id: &str,
+    ) -> Result<Option<RuntimeProviderRun>, DaemonError> {
+        let leased_agent = self.app.leased_agents.get(leased_agent_id).ok_or_else(|| {
+            DaemonError::LeasedAgentNotFound {
+                leased_agent_id: leased_agent_id.to_string(),
+            }
+        })?;
+        Ok(self.app.providers.get_run_for_agent(
+            &leased_agent.backing_session_id,
+            &leased_agent.backing_agent_id,
+        ))
     }
 
     /// The worker-side Room and folder a leased agent runs in.

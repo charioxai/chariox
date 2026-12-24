@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 import assert from "node:assert/strict"
 import { cpSync, mkdtempSync, rmSync } from "node:fs"
 import { readFile } from "node:fs/promises"
@@ -61,6 +63,7 @@ test("publication Rust build consumes the workspace lock and every kernel path d
   assert.ok(kernelBuild >= 0, "the kernel must build with the committed Cargo.lock")
   for (const requiredCopy of [
     "COPY Cargo.toml Cargo.lock ./",
+    "COPY .cargo .cargo",
     "COPY patches/ureq patches/ureq",
     "COPY apps/relay apps/relay",
     "COPY packages/device-interface packages/device-interface",
@@ -142,13 +145,13 @@ test("publication image pins and verifies every official provider CLI", () => {
   assert.match(dockerfile, /ARG CHARIOX_OPENCODE_VERSION=\d+\.\d+\.\d+/)
   assert.match(dockerfile, /ARG CHARIOX_CLAUDE_VERSION=\d+\.\d+\.\d+/)
   assert.equal(toolchainPackage.dependencies["@openai/codex"], "0.159.3")
-  assert.equal(toolchainPackage.dependencies["opencode-ai"], "1.19.0")
+  assert.equal(toolchainPackage.dependencies["@opencode/cli"], "2.6.7")
   assert.equal(toolchainPackage.dependencies["@anthropic-ai/claude-code"], "2.1.296")
   assert.equal(toolchainPackage.dependencies.pnpm, "9.15.0")
   assert.match(dockerfile, /npm ci --omit=dev/)
   assert.match(dockerfile, /npm sbom --sbom-format cyclonedx/)
   assert.match(dockerfile, /test "\$\(codex --version\)" = "codex-cli \$\{CHARIOX_CODEX_VERSION\}"/)
-  assert.match(dockerfile, /test "\$\(opencode --version\)" = "\$\{CHARIOX_OPENCODE_VERSION\}"/)
+  assert.match(dockerfile, /test "\$\(opencode --version\)" = "opencode v\$\{CHARIOX_OPENCODE_VERSION\}"/)
   assert.match(dockerfile, /test "\$\(claude --version\)" = "\$\{CHARIOX_CLAUDE_VERSION\} \(Claude Code\)"/)
   assert.doesNotMatch(dockerfile, /RUN npm install|corepack prepare/)
 })

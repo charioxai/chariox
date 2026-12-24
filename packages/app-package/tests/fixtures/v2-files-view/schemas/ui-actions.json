@@ -7,8 +7,7 @@
         "type": "object",
         "properties": {},
         "additionalProperties": false
-      },
-      "effect": "read"
+      }
     },
     {
       "name": "write_item",
@@ -26,8 +25,7 @@
           "title"
         ],
         "additionalProperties": false
-      },
-      "effect": "write"
+      }
     },
     {
       "name": "update_item",
@@ -51,8 +49,7 @@
           "title"
         ],
         "additionalProperties": false
-      },
-      "effect": "write"
+      }
     },
     {
       "name": "delete_item",
@@ -70,8 +67,7 @@
           "id"
         ],
         "additionalProperties": false
-      },
-      "effect": "write"
+      }
     }
   ]
 }

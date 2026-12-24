@@ -8,14 +8,20 @@
  * - Autosave drafts + `chariox.view.beforeUpdate` flush serialization
  * - Outbox recovery drawer (`paused_rebind`, `partial_failure`, `uncertain`, `queued`, `failed`)
  */
+import { askWebAddress } from './action-modal.mjs';
 import { createCharioxMenu } from './menu.mjs';
+import { describeSending } from './outbox-words.mjs';
+import { fetchReceivedFile, listReceivedFiles } from './received-files.mjs';
 import {
   MAX_DRAFT_SNAPSHOT_BYTES,
   buildOutboxReconcileInput,
   composeBodyWithSignatureAndQuote,
   formatBytes,
   getOutboxActionsForRow,
+  isEmailAddress,
   normalizeSenderEmail,
+  quotable,
+  readAddresses,
   stageAttachmentChunks,
 } from './utils.mjs';
 
@@ -28,7 +34,24 @@ function createChipField(containerEl, inputEl, datalistId, onChange) {
     for (const addr of chips) {
       const span = document.createElement('span');
       span.className = 'addr-chip';
-      span.textContent = addr;
+      if (isEmailAddress(addr)) span.textContent = addr;
+      else {
+        // Pressed, it goes back into the field to be corrected.
+        const wrong = document.createElement('button');
+        wrong.type = 'button';
+        wrong.textContent = addr;
+        wrong.title = 'Not an email address. Press to correct it.';
+        wrong.setAttribute('aria-label', `Correct ${addr}, not an email address`);
+        wrong.addEventListener('click', () => {
+          chips = chips.filter((c) => c !== addr);
+          renderChips();
+          inputEl.value = addr;
+          inputEl.focus();
+          onChange();
+        });
+        span.classList.add('invalid');
+        span.append(wrong);
+      }
       const rm = document.createElement('button');
       rm.type = 'button';
       rm.textContent = '×';
@@ -46,8 +69,7 @@ function createChipField(containerEl, inputEl, datalistId, onChange) {
   function commitInput() {
     const raw = inputEl.value.trim();
     if (!raw) return;
-    const parts = raw.split(/[,;\s]+/).map((s) => s.trim()).filter(Boolean);
-    for (const p of parts) {
+    for (const p of readAddresses(raw)) {
       if (!chips.includes(p)) chips.push(p);
     }
     inputEl.value = '';
@@ -73,6 +95,9 @@ function createChipField(containerEl, inputEl, datalistId, onChange) {
       commitInput();
       return [...chips];
     },
+    /** Without the address the person is still typing. */
+    finished: () => [...chips],
+    isTyping: () => inputEl.value.trim() !== '',
     setValues(values = []) {
       chips = [...new Set(values.map((v) => String(v || '').trim()).filter(Boolean))];
       inputEl.value = '';
@@ -80,6 +105,9 @@ function createChipField(containerEl, inputEl, datalistId, onChange) {
     },
   };
 }
+
+const AUTOSAVE_PAUSE_MS = 1500;
+const AUTOSAVE_LATEST_MS = 6000;
 
 export function createComposerController({
   modalEl,
@@ -103,6 +131,8 @@ export function createComposerController({
   readReceiptEl,
   scheduleInputEl,
   autosaveStatusEl,
+  problemEl,
+  noticeEl,
   correspondentDatalistEl,
   saveDraftBtnEl,
   discardBtnEl,
@@ -125,14 +155,23 @@ export function createComposerController({
 }) {
   let isOpen = false;
   let dirty = false;
+  let edits = 0;
+  let opened = 0;
+  let typingSince = 0;
+  let saving = Promise.resolve();
   let autosaveTimer = null;
+  let fieldProblem = null;
   let activeDraftId = null;
   let activeDraftVersion = 0;
   let replyContext = { inReplyTo: null, references: [], replyToMessageId: null, replyAll: false };
   let isHtmlMode = false;
-  let stagedParts = []; // [{ stagedPartId, filename, contentType, disposition, sizeBytes }]
+  // [{ stagedPartId, filename, contentType, disposition, sizeBytes }]; a file of a received mail has `from`, and no
+  // `stagedPartId` until its content is here.
+  let stagedParts = [];
+  let listing = null;
   let availableIdentities = [];
   let selectedIdentity = null;
+  let wantedSender = {};
   const identityMenu = createCharioxMenu({
     triggerEl: identityBtnEl,
     menuEl: identityMenuEl,
@@ -142,19 +181,104 @@ export function createComposerController({
     },
   });
 
-  const toField = createChipField(toWrapEl, toInputEl, correspondentDatalistEl?.id, markDirty);
-  const ccField = createChipField(ccWrapEl, ccInputEl, correspondentDatalistEl?.id, markDirty);
-  const bccField = createChipField(bccWrapEl, bccInputEl, correspondentDatalistEl?.id, markDirty);
+  const toField = createChipField(toWrapEl, toInputEl, correspondentDatalistEl?.id, () => edited(toWrapEl));
+  const ccField = createChipField(ccWrapEl, ccInputEl, correspondentDatalistEl?.id, () => edited(ccWrapEl));
+  const bccField = createChipField(bccWrapEl, bccInputEl, correspondentDatalistEl?.id, () => edited(bccWrapEl));
+
+  /** What is going on, in a word or two beside the title. */
+  function showStatus(text) {
+    if (!autosaveStatusEl) return;
+    autosaveStatusEl.textContent = text;
+    autosaveStatusEl.title = text;
+  }
+
+  /** What went wrong: under the field it is about, or above the buttons. It stays until it is put right. */
+  function showProblem(text, fieldEl = null) {
+    clearFieldProblem();
+    if (problemEl) problemEl.textContent = fieldEl ? '' : text;
+    if (!text) return;
+    showStatus('');
+    if (!fieldEl) return;
+    const line = document.createElement('span');
+    line.className = 'field-error';
+    line.setAttribute('role', 'alert');
+    line.textContent = text;
+    fieldEl.after(line);
+    fieldProblem = { fieldEl, line };
+    fieldEl.parentElement?.scrollIntoView?.({ block: 'nearest' });
+  }
+
+  function clearFieldProblem() {
+    fieldProblem?.line.remove();
+    fieldProblem = null;
+  }
+
+  function edited(fieldEl) {
+    if (fieldProblem?.fieldEl === fieldEl) clearFieldProblem();
+    markDirty();
+  }
+
+  function setDirty(value) {
+    dirty = value;
+    callbacks.onUnsavedChanges?.(value);
+  }
+
+  // Addresses of received mail, and before them the people of the person's contacts that match what is typed.
+  let correspondents = [];
+  let suggestTimer = null;
+  let suggestedFor = 0;
+
+  function showSuggestions(people = []) {
+    if (!correspondentDatalistEl) return;
+    const named = new Map(people.map((person) => [person.address.toLowerCase(), person]));
+    const others = correspondents.filter((address) => !named.has(address.toLowerCase()));
+    correspondentDatalistEl.replaceChildren(
+      ...[...named.values(), ...others.map((address) => ({ address }))].slice(0, 100).map(({ name, address }) => {
+        const opt = document.createElement('option');
+        opt.value = address;
+        if (name) opt.label = name;
+        return opt;
+      }),
+    );
+  }
+
+  function suggestPeople(event) {
+    const query = event.target.value.trim();
+    const asked = ++suggestedFor;
+    clearTimeout(suggestTimer);
+    if (!query) {
+      showSuggestions();
+      return;
+    }
+    suggestTimer = setTimeout(async () => {
+      const found = await Promise.resolve(callBackend('mail_people', { query })).catch(() => null);
+      // An answer to what was typed before is late.
+      if (asked === suggestedFor) showSuggestions(found?.people);
+    }, 150);
+  }
+  for (const input of [toInputEl, ccInputEl, bccInputEl]) input?.addEventListener('input', suggestPeople);
 
   function markDirty() {
-    dirty = true;
-    if (autosaveStatusEl) autosaveStatusEl.textContent = 'Unsaved changes';
+    edits += 1;
+    if (!dirty || !autosaveTimer) typingSince = Date.now();
+    setDirty(true);
+    showStatus('Not saved yet');
     clearTimeout(autosaveTimer);
-    autosaveTimer = setTimeout(() => {
-      if (isOpen && dirty && toField.getValues().length > 0) {
-        void saveDraft({ silent: true });
-      }
-    }, 3000);
+    // After a pause, and every few seconds while the person goes on typing.
+    autosaveTimer = setTimeout(() => void saveUnsaved({ whileTyping: true }), Math.max(0, Math.min(AUTOSAVE_PAUSE_MS, typingSince + AUTOSAVE_LATEST_MS - Date.now())));
+  }
+
+  /** Saves what is typed and not saved yet. False when the machine did not take it. */
+  async function saveUnsaved({ whileTyping = false } = {}) {
+    clearTimeout(autosaveTimer);
+    autosaveTimer = null;
+    if (!isOpen || !dirty || !selectedIdentity) return true;
+    try {
+      await saveDraft({ silent: true, whileTyping });
+      return !filesMissing();
+    } catch {
+      return false;
+    }
   }
 
   subjectInputEl?.addEventListener('input', markDirty);
@@ -398,16 +522,37 @@ export function createComposerController({
     markDirty();
   });
 
+  /** Asking takes the selection out of the message, so it is put back before the link goes in. */
+  async function addLink() {
+    const selection = document.getSelection();
+    const range = selection?.rangeCount && htmlEditorEl?.contains(selection.anchorNode) ? selection.getRangeAt(0).cloneRange() : null;
+    const address = await askWebAddress({ title: 'Add link', confirmLabel: 'Add link' });
+    if (!address || !isOpen) return;
+    if (navigator.userActivation?.isActive) htmlEditorEl?.focus();
+    if (range) {
+      selection.removeAllRanges();
+      selection.addRange(range);
+    }
+    if (range && !range.collapsed) {
+      document.execCommand('createLink', false, address);
+    } else {
+      const link = document.createElement('a');
+      link.href = address;
+      link.textContent = address;
+      document.execCommand('insertHTML', false, link.outerHTML);
+    }
+    markDirty();
+  }
+
   formatBarEl?.addEventListener('click', (e) => {
     const btn = e.target.closest('button[data-cmd]');
     if (!btn) return;
     const cmd = btn.dataset.cmd;
     if (cmd === 'createLink') {
-      const url = window.prompt('Link URL (https://...)');
-      if (url && /^https?:\/\//i.test(url)) document.execCommand('createLink', false, url);
-    } else {
-      document.execCommand(cmd, false, null);
+      void addLink();
+      return;
     }
+    document.execCommand(cmd, false, null);
     if (navigator.userActivation?.isActive) htmlEditorEl?.focus();
     markDirty();
   });
@@ -419,6 +564,48 @@ export function createComposerController({
     if (modeToggleBtnEl) modeToggleBtnEl.textContent = isHtmlMode ? 'Plain text' : 'Rich text';
   }
 
+  /** The files of the mail this message passes on. */
+  function takeFilesOf(message) {
+    const parts = stagedParts;
+    const asked = listReceivedFiles(callBackend, message).then((files) => {
+      for (const file of files) {
+        const part = { filename: file.filename, contentType: file.contentType, disposition: 'attachment', sizeBytes: file.sizeBytes, from: { messageId: message.id, attachmentId: file.id } };
+        parts.push(part);
+        bring(part);
+      }
+      if (parts !== stagedParts) return;
+      listing = null;
+      renderAttachments();
+    });
+    listing = asked;
+    asked.catch(() => {});
+  }
+
+  function bring(part) {
+    part.failed = null;
+    part.arriving = fetchReceivedFile(callBackend, part.from.messageId, part.from.attachmentId)
+      .then(({ stagedPartId }) => { part.stagedPartId = stagedPartId; }, (err) => { part.failed = err?.message || 'It could not be loaded.'; })
+      .then(() => {
+        part.arriving = null;
+        if (!isOpen || !stagedParts.includes(part)) return;
+        renderAttachments();
+        if (activeDraftId || dirty) markDirty();
+      });
+  }
+
+  const filesMissing = () => Boolean(listing) || stagedParts.some((part) => !part.stagedPartId);
+
+  /** A message is sent or closed only with all its files, never quietly without one. */
+  async function filesArrived() {
+    const arriving = () => stagedParts.filter((part) => part.arriving);
+    if (listing || arriving().length) showStatus('Loading files…');
+    await listing;
+    listing = null;
+    while (arriving().length) await Promise.all(arriving().map((part) => part.arriving));
+    const missing = stagedParts.find((part) => part.failed);
+    if (missing) throw new Error(`${missing.filename} is not loaded. ${missing.failed} Try again or remove it.`);
+  }
+
   function renderAttachments() {
     if (!attachmentsEl) return;
     attachmentsEl.replaceChildren(
@@ -428,18 +615,30 @@ export function createComposerController({
         chip.textContent = `📎 ${part.filename} `;
         const sz = document.createElement('span');
         sz.className = 'att-size';
-        sz.textContent = formatBytes(part.sizeBytes);
+        sz.textContent = part.arriving ? 'Loading…' : part.failed ? 'Not loaded' : formatBytes(part.sizeBytes);
         const rm = document.createElement('button');
         rm.type = 'button';
         rm.className = 'btn-icon';
         rm.textContent = '×';
         rm.setAttribute('aria-label', `Remove ${part.filename}`);
         rm.addEventListener('click', () => {
-          stagedParts = stagedParts.filter((p) => p.stagedPartId !== part.stagedPartId);
+          stagedParts.splice(stagedParts.indexOf(part), 1);
           renderAttachments();
           markDirty();
         });
-        chip.append(sz, rm);
+        chip.append(sz);
+        if (part.failed) {
+          const again = document.createElement('button');
+          again.type = 'button';
+          again.className = 'btn-ghost';
+          again.textContent = 'Try again';
+          again.addEventListener('click', () => {
+            bring(part);
+            renderAttachments();
+          });
+          chip.append(again);
+        }
+        chip.append(rm);
         return chip;
       }),
     );
@@ -447,7 +646,7 @@ export function createComposerController({
 
   async function stageFiles(fileList) {
     for (const file of Array.from(fileList || [])) {
-      if (autosaveStatusEl) autosaveStatusEl.textContent = `Staging ${file.name}…`;
+      showStatus(`Adding ${file.name}…`);
       try {
         const buf = new Uint8Array(await file.arrayBuffer());
         const res = await stageAttachmentChunks(callBackend, buf, {
@@ -466,9 +665,9 @@ export function createComposerController({
           renderAttachments();
           markDirty();
         }
-        if (autosaveStatusEl) autosaveStatusEl.textContent = `Staged ${file.name}`;
+        showStatus(`Added ${file.name}`);
       } catch (err) {
-        if (autosaveStatusEl) autosaveStatusEl.textContent = err?.message || `Failed to stage ${file.name}`;
+        showProblem(err?.message || `${file.name} was not added.`);
       }
     }
   }
@@ -489,7 +688,9 @@ export function createComposerController({
     void stageFiles(e.dataTransfer?.files);
   });
 
-  function populateIdentities(state) {
+  /** `wanted`: the account and identity a message belongs to, and the addresses it was sent to. */
+  function populateIdentities(state, wanted) {
+    wantedSender = wanted;
     const accounts = state.accounts ?? [];
     availableIdentities = [];
     for (const acc of accounts) {
@@ -522,7 +723,7 @@ export function createComposerController({
     });
     identityMenuEl.replaceChildren(...choices);
     identityBtnEl.disabled = !choices.length;
-    selectIdentity(choices[0]);
+    chooseSender(wanted);
 
     // Update autocomplete correspondents from cached messages
     if (correspondentDatalistEl) {
@@ -535,14 +736,18 @@ export function createComposerController({
           if (addr) emails.add(addr);
         }
       }
-      correspondentDatalistEl.replaceChildren(
-        ...[...emails].sort().slice(0, 100).map((addr) => {
-          const opt = document.createElement('option');
-          opt.value = addr;
-          return opt;
-        }),
-      );
+      correspondents = [...emails].sort();
+      showSuggestions();
     }
+  }
+
+  function chooseSender({ accountId, identityId, addresses = [] }) {
+    const ofAccount = availableIdentities.filter((identity) => !accountId || identity.accountId === accountId);
+    const sender = ofAccount.find((identity) => identityId && identity.id === identityId)
+      ?? ofAccount.find((identity) => addresses.includes(normalizeSenderEmail(identity.email)))
+      ?? ofAccount[0]
+      ?? availableIdentities[0];
+    selectIdentity(identityMenuEl.children[availableIdentities.indexOf(sender)]);
   }
 
   function selectIdentity(item) {
@@ -555,7 +760,8 @@ export function createComposerController({
     }
   }
 
-  function buildDraftInput(preferences = {}, { omitDraftId = false } = {}) {
+  function buildDraftInput(preferences = {}, { omitDraftId = false, whileTyping = false } = {}) {
+    const addresses = (field) => (whileTyping ? field.finished() : field.getValues());
     const ident = selectedIdentity;
     if (!ident) throw new Error('Add an account before composing.');
     const textBody = isHtmlMode
@@ -569,9 +775,9 @@ export function createComposerController({
       identityId: ident.id,
       openCompose: false,
       ...(ident.replyTo ? { replyTo: ident.replyTo } : {}),
-      to: toField.getValues(),
-      cc: ccField.getValues(),
-      bcc: bccField.getValues(),
+      to: addresses(toField),
+      cc: addresses(ccField),
+      bcc: addresses(bccField),
       subject: subjectInputEl?.value || '',
       ...(replyContext.inReplyTo ? { inReplyTo: replyContext.inReplyTo } : {}),
       ...(replyContext.references?.length ? { references: replyContext.references } : {}),
@@ -584,7 +790,7 @@ export function createComposerController({
       ...(htmlBody !== undefined ? { htmlBody } : {}),
       ...(stagedParts.length > 0
         ? {
-            parts: stagedParts.map((p) => ({
+            parts: stagedParts.filter((p) => p.stagedPartId).map((p) => ({
               stagedPartId: p.stagedPartId,
               filename: p.filename,
               contentType: p.contentType,
@@ -597,24 +803,41 @@ export function createComposerController({
 
     const encodedBytes = new TextEncoder().encode(JSON.stringify(payload)).length;
     if (encodedBytes > MAX_DRAFT_SNAPSHOT_BYTES) {
-      throw new Error('Draft exceeds 192 KiB message budget. Attach large content as a file instead.');
+      throw new Error('The text is too long for one message. Attach it as a file instead.');
     }
     return payload;
   }
 
-  async function saveDraft({ silent = false, asCopy = false } = {}) {
+  // One save at a time: a second one waits for the first, or a new message would become two drafts.
+  function saveDraft(options) {
+    saving = saving.catch(() => {}).then(() => saveNow(options));
+    return saving;
+  }
+
+  async function saveNow({ silent = false, asCopy = false, whileTyping = false } = {}) {
+    clearTimeout(autosaveTimer);
+    autosaveTimer = null;
     try {
+      if (!silent) await filesArrived();
       const prefs = callbacks.getPreferences?.() ?? {};
-      const input = buildDraftInput(prefs, { omitDraftId: asCopy });
-      if (!silent && autosaveStatusEl) autosaveStatusEl.textContent = 'Saving draft…';
+      const input = buildDraftInput(prefs, { omitDraftId: asCopy, whileTyping });
+      const saved = edits;
+      const unfinished = whileTyping && [toField, ccField, bccField].some((field) => field.isTyping());
+      const openThen = opened;
+      if (!silent) showStatus('Saving draft…');
       const res = await callBackend('mail_draft', input);
+      if (openThen !== opened) return res;
       activeDraftId = res.draftId;
       activeDraftVersion = res.draftVersion;
-      dirty = false;
-      if (autosaveStatusEl) autosaveStatusEl.textContent = `Draft saved (v${res.draftVersion})`;
+      // What was typed while this ran is saved by the timer that typing started. An address not finished yet, or a file
+      // still on its way, is not in the draft: that is saved when the message closes.
+      if (saved === edits) setDirty(unfinished || filesMissing());
+      // A wrong address stays marked until it is corrected.
+      if (problemEl) problemEl.textContent = '';
+      showStatus('Draft saved');
       return res;
     } catch (err) {
-      if (!silent && autosaveStatusEl) autosaveStatusEl.textContent = err?.message || 'Draft save failed';
+      showProblem(silent ? `Not saved yet. ${err?.message || ''}`.trim() : err?.message || 'The draft was not saved.');
       throw err;
     }
   }
@@ -622,7 +845,13 @@ export function createComposerController({
   async function sendMail() {
     try {
       if (toField.getValues().length === 0) {
-        if (autosaveStatusEl) autosaveStatusEl.textContent = 'Add at least one recipient in To.';
+        showProblem('Add at least one recipient.', toWrapEl);
+        return;
+      }
+      const wrong = [toField, ccField, bccField].flatMap((field) => field.getValues()).find((address) => !isEmailAddress(address));
+      if (wrong) {
+        const field = [toField, ccField, bccField].find((one) => one.getValues().includes(wrong));
+        showProblem(`${wrong} is not an email address.`, field === toField ? toWrapEl : field === ccField ? ccWrapEl : bccWrapEl);
         return;
       }
       let sendAfterMs = null;
@@ -630,14 +859,13 @@ export function createComposerController({
       if (rawSchedule) {
         const parsed = Date.parse(rawSchedule);
         if (!Number.isFinite(parsed) || parsed <= Date.now()) {
-          if (autosaveStatusEl) autosaveStatusEl.textContent = 'Schedule send time must be in the future.';
+          showProblem('Choose a time in the future.', scheduleInputEl);
           return;
         }
         sendAfterMs = Math.floor(parsed);
       }
-      if (autosaveStatusEl) {
-        autosaveStatusEl.textContent = sendAfterMs ? 'Scheduling message…' : 'Preparing & sending…';
-      }
+      await filesArrived();
+      showStatus(sendAfterMs ? 'Scheduling…' : 'Sending…');
       const draft = await saveDraft({ silent: true });
       const sendPayload = sendAfterMs
         ? { ...draft.sendSnapshot, sendAfterMs }
@@ -646,7 +874,7 @@ export function createComposerController({
       close();
       callbacks.onSent?.(res);
     } catch (err) {
-      if (autosaveStatusEl) autosaveStatusEl.textContent = err?.message || 'Send failed';
+      showProblem(err?.message || 'The message was not sent.');
     }
   }
 
@@ -663,13 +891,21 @@ export function createComposerController({
   }
 
   function open(state, { mode = 'new', message = null, restoreDraft = null, title = null } = {}) {
-    populateIdentities(state);
+    const received = mode === 'new' && !restoreDraft ? null : message;
+    populateIdentities(state, {
+      accountId: received?.accountId ?? (state.unifiedInbox ? null : state.selectedAccountId),
+      addresses: [...(received?.to ?? []), ...(received?.cc ?? [])].map(normalizeSenderEmail),
+      ...restoreDraft,
+    });
     isOpen = true;
-    dirty = false;
+    opened += 1;
+    setDirty(false);
     const restorable = hasRestorableDraftContent(restoreDraft);
     activeDraftId = restorable ? (restoreDraft?.draftId || null) : null;
     activeDraftVersion = restorable ? (restoreDraft?.draftVersion || 0) : 0;
     stagedParts = restorable && restoreDraft?.stagedParts ? [...restoreDraft.stagedParts] : [];
+    listing = null;
+    for (const part of stagedParts) if (!part.stagedPartId && part.from) bring(part);
     isHtmlMode = Boolean(restorable && restoreDraft?.isHtmlMode);
     replyContext = {
       inReplyTo: restorable ? (restoreDraft?.inReplyTo || null) : null,
@@ -679,20 +915,6 @@ export function createComposerController({
     };
 
     if (restoreDraft) {
-      if (restoreDraft.identityId || restoreDraft.accountId) {
-        let matchedIndex = availableIdentities.findIndex(
-          (i) =>
-            (!restoreDraft.accountId || i.accountId === restoreDraft.accountId) &&
-            restoreDraft.identityId &&
-            i.id === restoreDraft.identityId,
-        );
-        if (matchedIndex < 0 && restoreDraft.accountId) {
-          matchedIndex = availableIdentities.findIndex((i) => i.accountId === restoreDraft.accountId);
-        }
-        if (matchedIndex >= 0 && identityMenuEl?.children?.[matchedIndex]) {
-          selectIdentity(identityMenuEl.children[matchedIndex]);
-        }
-      }
       if (titleEl) titleEl.textContent = title || 'Draft';
       toField.setValues(restoreDraft.to ?? []);
       ccField.setValues(restoreDraft.cc ?? []);
@@ -739,8 +961,9 @@ export function createComposerController({
         if (subjectInputEl) subjectInputEl.value = message.subject || '';
       }
 
+      if (mode === 'forward' || mode === 'edit_as_new') takeFilesOf(message);
       const body = mode === 'edit_as_new'
-        ? (message.textBody || '')
+        ? quotable(message.textBody || '')
         : composeBodyWithSignatureAndQuote({
             replyMode: mode === 'forward' ? 'forward' : 'reply',
             originalMessage: message,
@@ -766,13 +989,16 @@ export function createComposerController({
 
     if (readReceiptEl) readReceiptEl.checked = false;
     if (scheduleInputEl) scheduleInputEl.value = '';
-    if (autosaveStatusEl) autosaveStatusEl.textContent = '';
+    showProblem('');
+    showStatus('');
     resetDictationState();
     if (!restoreDraft && plainTextareaEl?.value?.startsWith('\n')) {
       nextPlainCaret = 0;
     }
     syncEditorMode();
     renderAttachments();
+    // While a message is open a notice has its own line above the buttons, so it covers no field.
+    if (noticeEl) problemEl?.before(noticeEl);
     modalEl?.classList.remove('hidden');
     // A handoff or host navigation can open Compose without a user gesture.
     if (navigator.userActivation?.isActive) toInputEl?.focus();
@@ -784,7 +1010,9 @@ export function createComposerController({
     if (dictationPending || dictationPhase !== 'idle') void Promise.resolve(dictation?.cancel?.()).catch(() => {});
     resetDictationState();
     isOpen = false;
-    dirty = false;
+    opened += 1;
+    setDirty(false);
+    if (noticeEl) document.body.append(noticeEl);
     modalEl?.classList.add('hidden');
     callbacks.onClosed?.();
   }
@@ -811,9 +1039,7 @@ export function createComposerController({
       try {
         await saveDraft({ silent: false, asCopy: saveAsCopy });
       } catch (err) {
-        if (autosaveStatusEl) {
-          autosaveStatusEl.textContent = `Could not save draft (${err?.message || 'error'}). Keep editing or Discard.`;
-        }
+        showProblem(['The draft was not saved.', err?.message?.replace(/[^.!?]$/, '$&.'), 'Keep writing, or discard it.'].filter(Boolean).join(' '));
         return false;
       }
     }
@@ -822,21 +1048,24 @@ export function createComposerController({
   }
 
   async function discardDraft() {
+    // Something the person wrote can be brought back; an answer they never touched is just closed.
+    const written = dirty || activeDraftId ? { ...snapshot(), draftId: null, draftVersion: 0 } : null;
+    clearTimeout(autosaveTimer);
+    autosaveTimer = null;
+    await saving.catch(() => {});
     const draftIdToDelete = activeDraftId;
     if (draftIdToDelete) {
       try {
         await callBackend('mail_undo', { undoToken: `draft:${draftIdToDelete}` });
       } catch (err) {
-        if (autosaveStatusEl) {
-          autosaveStatusEl.textContent = err?.message || 'Failed to delete saved draft';
-        }
+        showProblem(err?.message || 'The draft was not deleted.');
         return false;
       }
     }
     activeDraftId = null;
     activeDraftVersion = 0;
     close();
-    callbacks.onDraftDiscarded?.();
+    if (written) callbacks.onDraftDiscarded?.(written);
     return true;
   }
 
@@ -852,28 +1081,32 @@ export function createComposerController({
   // Handoff snapshot for `chariox.view.beforeUpdate`
   async function flushBeforeUpdate() {
     if (!isOpen) return null;
-    if (dirty && toField.getValues().length > 0) {
-      try {
-        await saveDraft({ silent: true });
-      } catch {
-        // Still hand off raw editor contents to host so zero typing is lost.
-      }
-    }
+    // Not saved is no loss here: the whole message is handed over.
+    await saveUnsaved();
     return {
       entityId: activeDraftId || 'compose-unsaved',
       baseRevision: String(activeDraftVersion || 0),
-      draft: JSON.stringify({
-        draftId: activeDraftId,
-        draftVersion: activeDraftVersion,
-        to: toField.getValues(),
-        cc: ccField.getValues(),
-        bcc: bccField.getValues(),
-        subject: subjectInputEl?.value || '',
-        isHtmlMode,
-        textBody: plainTextareaEl?.value || '',
-        htmlBody: htmlEditorEl?.innerHTML || '',
-        stagedParts,
-      }),
+      draft: JSON.stringify(snapshot()),
+    };
+  }
+
+  /** The open message as it is, for `open({ restoreDraft })`. */
+  function snapshot() {
+    return {
+      draftId: activeDraftId,
+      draftVersion: activeDraftVersion,
+      accountId: selectedIdentity?.accountId,
+      identityId: selectedIdentity?.id,
+      inReplyTo: replyContext.inReplyTo,
+      references: replyContext.references,
+      to: toField.getValues(),
+      cc: ccField.getValues(),
+      bcc: bccField.getValues(),
+      subject: subjectInputEl?.value || '',
+      isHtmlMode,
+      textBody: plainTextareaEl?.value || '',
+      htmlBody: htmlEditorEl?.innerHTML || '',
+      stagedParts: stagedParts.map(({ arriving: _arriving, failed: _failed, ...part }) => part),
     };
   }
 
@@ -883,7 +1116,7 @@ export function createComposerController({
     if (outboxRows.length === 0) {
       const empty = document.createElement('div');
       empty.className = 'list-empty';
-      empty.textContent = 'Outbox is empty — all messages delivered.';
+      empty.textContent = 'Nothing is waiting to be sent.';
       outboxListEl.replaceChildren(empty);
       return;
     }
@@ -900,56 +1133,29 @@ export function createComposerController({
         subj.textContent = row.subject || '(no subject)';
         const badge = document.createElement('span');
         badge.className = `outbox-status-badge ${row.status}`;
-        badge.textContent = String(row.status || '').replace(/_/g, ' ');
+        const { title, text } = describeSending(row);
+        badge.textContent = title;
         head.append(subj, badge);
 
         const meta = document.createElement('div');
-        meta.style.fontSize = 'var(--text-xs)';
-        meta.style.color = 'var(--muted)';
-        meta.textContent = `To: ${(row.to ?? []).join(', ') || '(none)'} · Account: ${row.accountId}`;
-
-        card.append(head, meta);
-
-        // Status explanation
+        meta.className = 'outbox-item-meta';
+        meta.textContent = `To ${(row.to ?? []).join(', ')} · From ${row.from}`;
         const note = document.createElement('div');
-        note.style.fontSize = 'var(--text-xs)';
-        if (row.status === 'paused_rebind') {
-          note.textContent = 'Paused because account credentials were updated. Confirm sending with the new account or discard.';
-        } else if (row.status === 'partial_failure') {
-          note.textContent = 'Some recipients were accepted while others failed. Retry failed recipients or discard.';
-        } else if (row.status === 'uncertain') {
-          note.textContent = 'Delivery was interrupted after handoff. Check your Sent folder before choosing Mark as sent or Send again.';
-        } else if (row.status === 'queued') {
-          note.textContent = 'Queued for delivery (will auto-send when online).';
-        } else if (row.status === 'failed') {
-          note.textContent = `Delivery failed${row.lastErrorCode ? ` (${row.lastErrorCode})` : ''}.`;
-        }
-        if (note.textContent) card.append(note);
+        note.className = 'outbox-item-note';
+        note.textContent = text;
+        card.append(head, meta, note);
 
-        // Per-recipient breakdown (partial_failure / uncertain / failed)
-        const accepted = row.acceptedRecipients ?? [];
-        const rejected = row.rejectedRecipients ?? [];
-        if (accepted.length > 0 || rejected.length > 0) {
-          const rcptWrap = document.createElement('div');
-          rcptWrap.className = 'recipient-status-list';
-          for (const addr of accepted) {
-            const p = document.createElement('span');
-            p.className = 'rcpt-pill accepted';
-            p.textContent = `✓ ${addr}`;
-            rcptWrap.append(p);
+        // Only a message that reached some of its recipients has more to tell than the line above.
+        if (row.status === 'partial_failure' || row.status === 'uncertain') {
+          const list = document.createElement('div');
+          list.className = 'recipient-status-list';
+          for (const [address, outcome] of Object.entries(row.recipientOutcomes ?? {})) {
+            const pill = document.createElement('span');
+            pill.className = `rcpt-pill ${outcome.status}`;
+            pill.textContent = `${outcome.status === 'accepted' ? '✓ ' : outcome.status === 'pending' ? '' : '✕ '}${address}`;
+            list.append(pill);
           }
-          for (const rej of rejected) {
-            const addr = typeof rej === 'string' ? rej : rej.address;
-            const kind = typeof rej === 'object' && rej.status === 'rejected_permanent'
-              ? 'rejected_permanent'
-              : 'rejected_retryable';
-            const code = typeof rej === 'object' && rej.smtpCode ? ` (${rej.smtpCode})` : '';
-            const p = document.createElement('span');
-            p.className = `rcpt-pill ${kind}`;
-            p.textContent = `✕ ${addr}${code}`;
-            rcptWrap.append(p);
-          }
-          card.append(rcptWrap);
+          card.append(list);
         }
 
         // Action buttons
@@ -970,8 +1176,17 @@ export function createComposerController({
             btn.addEventListener('click', async () => {
               const input = buildOutboxReconcileInput(row.id, act.id, row.status);
               if (!input) return;
-              await callBackend('mail_outbox_reconcile', input);
-              callbacks.onOutboxUpdated?.();
+              btn.disabled = true;
+              let done;
+              try {
+                done = await callBackend('mail_outbox_reconcile', input);
+              } catch (err) {
+                note.textContent = err?.message || 'That did not work.';
+                btn.disabled = false;
+                return;
+              }
+              if (act.id === 'edit' && done?.draftId) outboxModalEl?.classList.add('hidden');
+              callbacks.onOutboxUpdated?.(done, { edit: act.id === 'edit' });
             });
             btnRow.append(btn);
           }
@@ -1001,9 +1216,21 @@ export function createComposerController({
     getActiveDraftId: () => activeDraftId,
     requestClose,
     discardDraft,
+    /** Opens a discarded message again; it is saved again like something just typed. False when another one is open and cannot be saved. */
+    async bringBack(state, written) {
+      if (!(await requestClose())) return false;
+      open(state, { restoreDraft: written });
+      markDirty();
+      return true;
+    },
+    saveUnsaved,
     saveDraft,
     sendMail,
     isOpen: () => isOpen,
+    /** A message restored after an update of Mail is open before the accounts are known. */
+    accountsLoaded(state) {
+      if (isOpen && !selectedIdentity) populateIdentities(state, wantedSender);
+    },
     flushBeforeUpdate,
     openOutbox(outboxRows) {
       renderOutboxDrawer(outboxRows);

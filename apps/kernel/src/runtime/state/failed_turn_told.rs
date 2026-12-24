@@ -56,7 +56,7 @@ impl KernelRuntimeState {
         let parent = agent
             .parent_agent_id()
             .and_then(|parent| self.owned.agent_store.get_agent(parent).ok())
-            .filter(|parent| !parent.archived());
+            .filter(|parent| !parent.archived() && !agent.answers_visitor());
         if let Some(parent) = parent {
             if changed && task.state != ExecutionState::Blocked && !active_call_failed {
                 self.spawn_parent_failure_person_escalation(
@@ -74,7 +74,7 @@ impl KernelRuntimeState {
         let mut notified_agents: Vec<(String, String)> = Vec::new();
         let occurrence = format!("turn-failed-{}", prompt.id());
         let mut recipients = self.turn_starters(task, prompt.id())?;
-        if recipients.is_empty() {
+        if recipients.is_empty() && !agent.answers_visitor() {
             if let Some(coordinator) = self.recent_coordinator_for_agent(task, &agent)? {
                 recipients.push(coordinator);
             }

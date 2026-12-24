@@ -208,12 +208,7 @@ impl KernelRuntimeState {
             )));
         };
         let agent = self.owned.agent_store.get_agent(agent_id)?;
-        let config = self.owned.config_projection.snapshot();
-        if !self
-            .owned
-            .config_projection
-            .is_kernel_owner(&config.daemon_id, agent.owner_user_id())
-        {
+        if !self.is_owner_of_this_machine(agent.owner_user_id()) {
             return Ok(Err(refused(
                 NOT_OWNER,
                 "this machine holds only its owner's look; only the owner's agents may read or change it",

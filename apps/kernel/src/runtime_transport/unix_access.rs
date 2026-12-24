@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! OS admission and grant checks for the Unix websocket transport.
 use super::*;
 use crate::runtime::command::KernelCaller;
@@ -1246,7 +1248,8 @@ pub(super) async fn serve_gateway_subscription(
             if !send(KernelOutgoingFrame::Event {
                 event_id,
                 kernel: Some(kernel.clone()),
-                event: Box::new(event),
+                // The other kernel takes this gateway for a terminal of the owner.
+                event: Box::new(event.for_agent()),
             }) {
                 return;
             }
@@ -1790,6 +1793,7 @@ mod tests {
                 },
             ],
         );
+        inventory.pin_fresh_for_tests();
         (app, own_daemon_id)
     }
 
@@ -2129,6 +2133,7 @@ mod tests {
                 via: crate::local::GatewayKernelVia::SelfHosted,
                 protocol: Some(crate::local::LOCAL_DAEMON_PROTOCOL_VERSION),
                 update: crate::local::GatewayKernelUpdate::Current,
+                approved_by: None,
             },
             crate::local::GatewayKernel {
                 name: "paired-revoked".into(),
@@ -2142,6 +2147,7 @@ mod tests {
                 via: crate::local::GatewayKernelVia::SelfHosted,
                 protocol: Some(crate::local::LOCAL_DAEMON_PROTOCOL_VERSION),
                 update: crate::local::GatewayKernelUpdate::Current,
+                approved_by: None,
             },
         ]));
 

@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 use serde::{Deserialize, Deserializer, Serialize};
 
 use super::NotificationOptionValue;
@@ -116,6 +118,13 @@ pub struct UpdateAgentTriggerRequest {
     pub prompt: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enabled: Option<bool>,
+    /// Protocol 1087: a new key for the address of an HTTP trigger; the old address is refused.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub new_key: bool,
+    /// Protocol 1091: what the agents of an HTTP trigger's visitors may use, by name. Only the
+    /// names here change; an unknown one refuses the whole request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visitor_access: Option<std::collections::BTreeMap<String, bool>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -130,6 +139,9 @@ pub struct DeleteAgentTriggerRequest {
 pub struct ResendTriggerDeliveryRequest {
     pub session_id: String,
     pub prompt_id: String,
+    /// Protocol 1070: a visitor of a trigger's page; only a request they sent is sent again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visitor: Option<String>,
 }
 
 /// MP-08/MP-10/MP-11: external input is data; authority remains the local owner.
@@ -143,6 +155,9 @@ pub struct InvokeAgentTriggerRequest {
     /// The request body as it arrived, so a webhook signature can still be checked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub http: Option<AgentTriggerHttpBody>,
+    /// Protocol 1070: the value `OpenAgentTriggerVisitor` gave this browser. A program sends none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visitor: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -158,11 +173,16 @@ pub enum AgentTriggerInvocation {
     Accepted {
         prompt_id: String,
         outcome: crate::session::AgentTriggerOutcome,
+        /// The visitor whose request this is; it reads the answer.
+        visitor: String,
     },
     Offline,
     Disabled,
     Busy,
     PayloadTooLarge,
+    /// Protocol 1079: this agent cannot be kept apart from its owner's files, so it answers no
+    /// visitor. A program is never refused this way.
+    VisitorsRefused,
     /// The input does not match the trigger's input schema; nothing was delivered.
     InvalidInput {
         message: String,
@@ -184,6 +204,8 @@ pub struct ReadAgentTriggerReplyRequest {
     pub session_id: String,
     pub trigger_id: String,
     pub prompt_id: String,
+    /// Protocol 1070: whoever sent the request.
+    pub visitor: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -194,16 +216,105 @@ pub enum AgentTriggerReply {
     Completed {
         text: String,
     },
+    /// Protocol 1070: another conversation joined the turn; `text` is what was written before.
+    AnsweredElsewhere {
+        text: String,
+    },
     /// The turn ended without an answer: stopped or failed.
     Failed {
         message: String,
     },
 }
 
+/// Protocol 1079: whether an agent's address takes visitors, for its owner's trigger menu.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReadAgentVisitorAccessRequest {
+    pub session_id: String,
+    pub agent_id: String,
+}
+
+/// Protocol 1070: recognises a browser that comes back, or gives a new one its value. The value
+/// belongs to this trigger; one the kernel does not know is a new visitor.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OpenAgentTriggerVisitorRequest {
+    pub session_id: String,
+    pub trigger_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visitor: Option<String>,
+}
+
+/// Protocol 1070: a visitor's own requests and the answers to them, newest page first.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ReadAgentTriggerTranscriptRequest {
     pub session_id: String,
     pub trigger_id: String,
-    #[serde(default)]
-    pub cursor: Option<crate::local::SessionHistoryOutlineCursor>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visitor: Option<String>,
+    /// Requests before this `position`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before: Option<u64>,
+}
+
+/// Protocol 1070: a picture an answer names, by its place in that turn's `images`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReadAgentTriggerPictureRequest {
+    pub session_id: String,
+    pub trigger_id: String,
+    pub visitor: String,
+    pub prompt_id: String,
+    pub image: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AgentTriggerVisitorPage {
+    pub ingress_id: String,
+    /// For the page server: whose output may change this page. A visitor's own agent once they
+    /// have one, before that the trigger's.
+    pub agent_id: String,
+    pub agent_alias: String,
+    pub enabled: bool,
+    pub online: bool,
+    /// Protocol 1079: false when this agent answers no visitor.
+    pub takes_visitors: bool,
+    pub turns: Vec<AgentTriggerVisitorTurn>,
+    pub next_before: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AgentTriggerVisitorTurn {
+    pub position: u64,
+    pub prompt_id: String,
+    /// The request as the trigger's parser read it, without the owner's instruction.
+    pub input: serde_json::Value,
+    pub sent_at_ms: u64,
+    pub state: AgentTriggerVisitorTurnState,
+    pub finished_at_ms: Option<u64>,
+    pub answers: Vec<AgentTriggerVisitorAnswer>,
+    /// The answer, or the rest of it, belongs to another conversation.
+    pub answered_elsewhere: bool,
+    /// The provider did not confirm the request; the visitor may send it once more.
+    pub not_confirmed: bool,
+    /// Pictures the answers name by a path in the agent's workspace.
+    pub images: Vec<String>,
+    /// Protocol 1079: the agent that got this request knows nothing of the ones before it.
+    pub new_conversation: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentTriggerVisitorTurnState {
+    Waiting,
+    Working,
+    Done,
+    Stopped,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentTriggerVisitorAnswer {
+    pub text: String,
+    pub at_ms: u64,
 }

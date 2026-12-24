@@ -4,6 +4,7 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 import type { RoomTerminalSummary } from "@chariox/kernel-client/room-terminal-types"
+import { TerminalMachineLink } from "../terminal-os/room-terminal-machine-link.js"
 import { RoomTerminalSession, type RoomTerminalScreen } from "../terminal-os/room-terminal-session.js"
 import { BrowserKernelRequestError } from "@chariox/kernel-transport/browser-kernel-errors"
 
@@ -164,4 +165,29 @@ test("a size the kernel refused is dropped once a newer size has been sent: reco
     await new Promise(resolve => setTimeout(resolve, 80))
   } finally { session.stop() }
   assert.deepEqual(sizes, ["100x30", "120x40"], "only the latest size is the one the program is left at")
+})
+
+test("a terminal opened before the machine's link is there draws as soon as it is, without a pause and without running keys after it closed", async () => {
+  const link = new TerminalMachineLink(), written: string[] = [], sent: string[] = [], pauses: number[] = []
+  const live: RoomTerminalScreen = { reset() {}, ready() {}, async write(data) { written.push(Buffer.from(data).toString()) } }
+  const client = { send: async (request: unknown) => {
+    const { operation } = (request as { RoomTerminal: { operation: Op } }).RoomTerminal.operation
+    sent.push(operation)
+    if (operation === "input") return accepted as never
+    return { RoomTerminal: { result: { result: "output", output: { terminal: summary, data_base64: b64("$ "), next_offset: 2, gap: false } } } } as never
+  }, followRoomTerminal }
+  const open = () => new RoomTerminalSession({
+    client: () => link.ready(), target: { sessionId: "room" }, terminalId: "t1", screen: live, onSummary: () => {}, tabs,
+    retryDelayMs: async attempt => { pauses.push(attempt); await new Promise(resolve => setTimeout(resolve, 1)) },
+  })
+  const closed = open(), session = open()
+  closed.start(); closed.input(new TextEncoder().encode("x"))
+  session.start()
+  await new Promise(resolve => setTimeout(resolve, 20))
+  closed.stop()
+  link.current = client as never
+  try { await until(() => written.length > 0) } finally { session.stop() }
+  assert.deepEqual(written, ["$ "])
+  assert.deepEqual(pauses, [], "no try failed, so none was repeated after a pause")
+  assert.equal(sent.includes("input"), false, "a closed terminal sends nothing any more")
 })

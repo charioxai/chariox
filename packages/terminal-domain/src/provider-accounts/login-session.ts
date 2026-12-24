@@ -29,6 +29,10 @@ export class ProviderLoginSession {
   private stopped = false
   private sendingInput = false
   private submittedClaudeUrl: string | null = null
+  /** Which question the kernel asks now, and which one the submitted Claude code answered. */
+  private question: string | null = null
+  private submittedQuestion: string | null = null
+  private waitingForChallenge = false
   private checkingUrl: string | null = null
   private checkingMenu: string | null = null
   private timer: ReturnType<typeof setTimeout> | null = null
@@ -41,8 +45,9 @@ export class ProviderLoginSession {
   async sendInput(value: string): Promise<void> {
     const loginId = this.login.login_id
     const { phase, url, output, checking } = this.state.get()
-    if (!loginId || phase !== "running" || this.sendingInput || this.submittedClaudeUrl !== null || checking) return
+    if (!loginId || phase !== "running" || this.sendingInput || this.waitingForChallenge || checking) return
     this.sendingInput = true
+    const answered = this.question
     this.checkingUrl = url
     this.checkingMenu = this.login.provider === "opencode" ? providerLoginMenuText(output) || null : null
     this.state.update(state => ({ ...state, checking: true, message: null, error: null }))
@@ -54,6 +59,8 @@ export class ProviderLoginSession {
         // A poll may have received the next challenge while the write was in flight.
         if (this.login.provider === "claude" && url && state.url === url) {
           this.submittedClaudeUrl = url
+          this.submittedQuestion = answered
+          this.waitingForChallenge = true
           return { ...state, url: null, input: null, checking: true, message: null, error: null }
         }
         return { ...state, checking: true, message: null, error: null }
@@ -118,8 +125,12 @@ export class ProviderLoginSession {
         ? (this.login.login_kind.startsWith("terminal") ? providerLoginAuthorizationUrl(output) : this.login.verification_url ?? this.login.auth_url ?? null)
         : null
       const choice = running ? status.interaction?.custom_choice ?? null : null
-      const waitingForChallenge = running && this.submittedClaudeUrl !== null && (!url || url === this.submittedClaudeUrl)
-      if (!waitingForChallenge) this.submittedClaudeUrl = null
+      const linkUsed = running && this.submittedClaudeUrl !== null && (!url || url === this.submittedClaudeUrl)
+      if (!linkUsed) this.submittedClaudeUrl = null
+      this.question = choice?.id ?? null
+      // After the code the kernel may ask something else without a new link: the Vault passphrase that stores a setup token.
+      const waitingForChallenge = linkUsed && (this.question === null || this.question === this.submittedQuestion)
+      this.waitingForChallenge = waitingForChallenge
       const input = running && this.login.login_kind.startsWith("terminal") && !waitingForChallenge
         ? { label: choice?.label ?? null, placeholder: choice?.placeholder ?? null } : null
       const failedError = status.state === "failed" ? (status.message ?? "Sign-in did not finish. Try again.") : null
@@ -137,7 +148,7 @@ export class ProviderLoginSession {
           ...state,
           phase: status.state,
           output,
-          url: !running || waitingForChallenge ? null : url ?? state.url,
+          url: !running || linkUsed ? null : url ?? state.url,
           userCode: running ? state.userCode : null,
           input,
           checking: stillChecking,

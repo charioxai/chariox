@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Device services: a phone's system controls (Wi-Fi, Bluetooth, mobile data, sound, brightness,
-//! battery, contacts) on the standard Linux services the desktop shell uses, so Chariox and the
+//! battery) on the standard Linux services the desktop shell uses, so Chariox and the
 //! phone's own apps always see the same state. Clients and agents reach them through one kernel
 //! request (`LocalDaemonRequest::Device`).
 use crate::error::DaemonError;
@@ -18,14 +18,21 @@ use zbus::proxy::CacheProperties;
 use zbus::zvariant::{OwnedObjectPath, OwnedValue};
 use zbus::{fdo::DBusProxy, names::BusName, Connection};
 
+mod address_book;
+#[cfg(test)]
+mod address_book_tests;
 mod airplane;
 #[cfg(test)]
 mod airplane_tests;
+mod battery_saving;
 mod bluetooth;
 #[cfg(test)]
 pub(crate) mod bluetooth_tests;
 pub(crate) mod camera;
 mod camera_colour;
+mod camera_deleted;
+#[cfg(test)]
+mod camera_deleted_tests;
 mod camera_linux;
 mod camera_media;
 mod camera_mock;
@@ -33,11 +40,9 @@ mod camera_pack;
 #[cfg(test)]
 mod camera_tests;
 mod camera_thermal;
+pub(crate) use camera_thermal::hottest_celsius;
 mod camera_viewfinder;
 pub(crate) mod connectivity_guard;
-mod contacts;
-#[cfg(test)]
-mod contacts_tests;
 mod display;
 #[cfg(test)]
 mod display_tests;
@@ -52,6 +57,7 @@ mod lock_tests;
 mod mobile;
 #[cfg(test)]
 mod mobile_tests;
+mod modem_guard;
 mod network;
 #[cfg(test)]
 pub(crate) mod network_tests;
@@ -64,6 +70,7 @@ mod power;
 #[cfg(test)]
 mod power_tests;
 mod preferences;
+mod refusals;
 mod shell;
 #[cfg(test)]
 mod shell_tests;
@@ -71,6 +78,7 @@ mod signals;
 mod sound;
 #[cfg(test)]
 mod sound_tests;
+mod spoken_turns;
 mod telephony_health;
 #[cfg(test)]
 mod telephony_health_tests;
@@ -82,11 +90,16 @@ pub(crate) mod test_services;
 pub(crate) mod test_shell;
 #[cfg(test)]
 mod tests;
-mod vcard;
-#[cfg(test)]
-mod vcard_tests;
 
-pub(crate) use event_kinds::{DeviceCondition, DeviceEvent, DeviceSignal};
+pub(crate) fn modem_silence() -> DaemonError {
+    mobile::modem_silence()
+}
+
+pub(crate) fn modem_was_silent(error: &DaemonError) -> bool {
+    mobile::modem_was_silent(error)
+}
+
+pub(crate) use event_kinds::{BatteryQuestion, DeviceCondition, DeviceEvent, DeviceSignal};
 pub(crate) use pairing::{
     PairingAnswer, PairingAsk, PairingAsker, PairingQuestion, PAIRING_ANSWER_WAIT,
 };
@@ -105,8 +118,16 @@ pub struct DeviceEnvironment {
     pub settings_dir: PathBuf,
     pub system_bus: BusAddress,
     pub session_bus: BusAddress,
+    /// Where the session bus finds the programs it can start; they are there before a session is.
+    pub session_programs: Vec<PathBuf>,
     /// `/sys/class/backlight` on Linux.
     pub backlight_dir: PathBuf,
+    /// `/sys/class/drm` on Linux: the graphics cards' display outputs.
+    pub drm_dir: PathBuf,
+    /// `/sys/class/input` on Linux: which input devices have a power key.
+    pub input_class_dir: PathBuf,
+    /// `/dev/input` on Linux.
+    pub input_dir: PathBuf,
     /// `/sys/class/power_supply` on Linux.
     pub power_supply_dir: PathBuf,
     /// The kernel user's `XDG_RUNTIME_DIR`, where PipeWire's socket lives.
@@ -117,12 +138,17 @@ pub struct DeviceEnvironment {
     pub rfkill: PathBuf,
     /// `/sys/class/rfkill` on Linux: what each radio switch is set to.
     pub rfkill_dir: PathBuf,
+    /// `/sys/kernel/chariox_modem_guard/state` on the phone image: what became of a crashed modem.
+    pub modem_guard_state: PathBuf,
     /// Durable state file for Chariox's screen-lock PIN, lock state, and known screen identities.
     pub lock_state_path: PathBuf,
     /// The device packs of the machine (device service v1): which parts a pack serves, and its device values.
     pub devices: std::sync::Arc<crate::device_interface::DeviceRegistry>,
     /// Shared persisted call/ringer volume state file (`~/.config/chariox/call-volume.json`).
     pub ringer_volume_path: Option<PathBuf>,
+    /// Where the machine's own services read the battery mode. The device pack makes its
+    /// directory.
+    pub battery_mode_path: Option<PathBuf>,
     pub waits: DeviceWaits,
 }
 
@@ -186,15 +212,27 @@ impl DeviceEnvironment {
             settings_dir,
             system_bus: BusAddress::Default,
             session_bus: BusAddress::Default,
+            session_programs: [
+                "/usr/share",
+                "/usr/local/share",
+                "/run/current-system/sw/share",
+            ]
+            .map(|share| PathBuf::from(share).join("dbus-1/services"))
+            .into(),
             backlight_dir: PathBuf::from("/sys/class/backlight"),
+            drm_dir: PathBuf::from("/sys/class/drm"),
+            input_class_dir: PathBuf::from("/sys/class/input"),
+            input_dir: PathBuf::from("/dev/input"),
             power_supply_dir: PathBuf::from("/sys/class/power_supply"),
             runtime_dir: std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from),
             tool_path: std::env::var_os("PATH"),
             rfkill: PathBuf::from("/dev/rfkill"),
             rfkill_dir: PathBuf::from("/sys/class/rfkill"),
+            modem_guard_state: PathBuf::from("/sys/kernel/chariox_modem_guard/state"),
             lock_state_path: crate::config::default_state_dir().join("device-lock.json"),
             devices: crate::device_interface::DeviceRegistry::of_this_machine(),
             ringer_volume_path: default_ringer_volume_path(),
+            battery_mode_path: Some(PathBuf::from("/run/chariox-battery/mode")),
             waits: DeviceWaits::default(),
         }
     }
@@ -214,15 +252,21 @@ impl DeviceEnvironment {
             settings_dir: dir.join("device"),
             system_bus: absent("no-system-bus"),
             session_bus: absent("no-session-bus"),
+            session_programs: Vec::new(),
             backlight_dir: dir.join("no-backlight"),
+            drm_dir: dir.join("no-display-output"),
+            input_class_dir: dir.join("no-input-class"),
+            input_dir: dir.join("no-input"),
             power_supply_dir: dir.join("no-power-supply"),
             runtime_dir: None,
             tool_path: None,
             rfkill: dir.join("no-rfkill"),
             rfkill_dir: dir.join("no-rfkill-state"),
+            modem_guard_state: dir.join("no-modem-guard"),
             lock_state_path: dir.join("device-lock.json"),
             devices: Default::default(),
             ringer_volume_path: Some(dir.join("call-volume.json")),
+            battery_mode_path: None,
             waits: DeviceWaits::default(),
         }
     }
@@ -310,26 +354,22 @@ pub struct DeviceServices {
     environment: DeviceEnvironment,
     buses: Arc<BusPool>,
     bluetooth_scan: bluetooth::Scan,
-    contacts_undo: contacts::ImportUndoStore,
     connectivity_guard: connectivity_guard::ConnectivityGuard,
     connectivity_persist_lock: tokio::sync::Mutex<()>,
     lock: lock::LockController,
     camera: std::sync::Arc<camera::CameraController>,
     location: location::Controller,
     panels: Panels,
+    battery_low: std::sync::atomic::AtomicBool,
     radio_lock: tokio::sync::Mutex<()>,
     notification_lock: tokio::sync::Mutex<()>,
-    #[cfg(test)]
-    test_contacts: std::sync::Mutex<Option<TestContacts>>,
+    battery_saving: battery_saving::BatterySaving,
     #[cfg(test)]
     pub(crate) test_data_cut: std::sync::atomic::AtomicBool,
 }
 
-/// A test's address book: `None` while it does not answer yet; a dropped sender is one that failed.
-#[cfg(test)]
-type TestContacts = tokio::sync::watch::Receiver<Option<Vec<crate::local::ContactSummary>>>;
-
 /// How long a ringing call waits to learn whether it cut this machine's mobile data.
+const MOBILE_DATA_WAIT: Duration = Duration::from_secs(3);
 const DATA_CUT_WAIT: Duration = Duration::from_millis(150);
 
 /// The system service behind each bus-backed area: its bus name and the name a person knows.
@@ -338,10 +378,7 @@ const BLUETOOTH: (&str, &str) = ("org.bluez", "BlueZ");
 const MODEM: (&str, &str) = ("org.freedesktop.ModemManager1", "ModemManager");
 const POWER: (&str, &str) = ("org.freedesktop.UPower", "UPower");
 const LOGIND: &str = "org.freedesktop.login1";
-const ADDRESS_BOOK: (&str, &str) = (
-    "org.gnome.evolution.dataserver.AddressBook10",
-    "evolution-data-server",
-);
+const ADDRESS_BOOK: &str = "org.gnome.evolution.dataserver.AddressBook10";
 
 impl DeviceServices {
     pub fn new(environment: DeviceEnvironment) -> Self {
@@ -355,7 +392,6 @@ impl DeviceServices {
         ));
         Self {
             bluetooth_scan: bluetooth::Scan::lasting(environment.waits.bluetooth_scan),
-            contacts_undo: contacts::ImportUndoStore::new(),
             connectivity_guard: connectivity_guard::ConnectivityGuard::new(),
             connectivity_persist_lock: tokio::sync::Mutex::new(()),
             lock,
@@ -364,10 +400,10 @@ impl DeviceServices {
             buses: Arc::new(BusPool::default()),
             location: location::Controller::default(),
             panels: Panels::new(),
+            battery_low: Default::default(),
             radio_lock: tokio::sync::Mutex::new(()),
             notification_lock: tokio::sync::Mutex::new(()),
-            #[cfg(test)]
-            test_contacts: std::sync::Mutex::new(None),
+            battery_saving: Default::default(),
             #[cfg(test)]
             test_data_cut: Default::default(),
         }
@@ -382,7 +418,6 @@ impl DeviceServices {
         );
         Self {
             bluetooth_scan: bluetooth::Scan::lasting(environment.waits.bluetooth_scan),
-            contacts_undo: contacts::ImportUndoStore::new(),
             connectivity_guard: connectivity_guard::ConnectivityGuard::new(),
             connectivity_persist_lock: tokio::sync::Mutex::new(()),
             lock,
@@ -391,9 +426,10 @@ impl DeviceServices {
             buses: Arc::new(BusPool::default()),
             location: location::Controller::default(),
             panels: Panels::new(),
+            battery_low: Default::default(),
             radio_lock: tokio::sync::Mutex::new(()),
             notification_lock: tokio::sync::Mutex::new(()),
-            test_contacts: std::sync::Mutex::new(None),
+            battery_saving: Default::default(),
             #[cfg(test)]
             test_data_cut: Default::default(),
         }
@@ -412,7 +448,6 @@ impl DeviceServices {
         );
         Self {
             bluetooth_scan: bluetooth::Scan::lasting(environment.waits.bluetooth_scan),
-            contacts_undo: contacts::ImportUndoStore::new(),
             connectivity_guard: connectivity_guard::ConnectivityGuard::new(),
             connectivity_persist_lock: tokio::sync::Mutex::new(()),
             lock,
@@ -421,30 +456,13 @@ impl DeviceServices {
             buses: Arc::new(BusPool::default()),
             location: location::Controller::default(),
             panels: Panels::new(),
+            battery_low: Default::default(),
             radio_lock: tokio::sync::Mutex::new(()),
             notification_lock: tokio::sync::Mutex::new(()),
-            test_contacts: std::sync::Mutex::new(None),
+            battery_saving: Default::default(),
             #[cfg(test)]
             test_data_cut: Default::default(),
         }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_test_contacts(&self, list: Vec<crate::local::ContactSummary>) {
-        self.hold_test_contacts().send_replace(Some(list));
-    }
-
-    /// The address book answers once the returned sender gives it its contacts.
-    #[cfg(test)]
-    pub(crate) fn hold_test_contacts(
-        &self,
-    ) -> tokio::sync::watch::Sender<Option<Vec<crate::local::ContactSummary>>> {
-        let (sender, contacts) = tokio::sync::watch::channel(None);
-        *self
-            .test_contacts
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(contacts);
-        sender
     }
 
     #[cfg(test)]
@@ -674,10 +692,6 @@ impl DeviceServices {
         self.camera.warm_discovery_async();
     }
 
-    pub(crate) fn camera_policy(&self) -> crate::local::CameraPolicy {
-        self.camera.policy()
-    }
-
     pub(crate) fn stop_camera_preview(&self) {
         self.camera.stop_preview();
     }
@@ -733,12 +747,24 @@ impl DeviceServices {
         self.camera.wait_for_change(since_revision, timeout).await
     }
 
+    pub(crate) fn spoken_turns(&self) -> &spoken_turns::SpokenTurns {
+        self.lock.spoken_turns()
+    }
+
     pub(crate) fn is_locked(&self) -> bool {
         self.lock.is_locked()
     }
 
+    pub(crate) fn locked_message(&self) -> &'static str {
+        self.lock.locked_message()
+    }
+
     pub(crate) fn locked_since_ms(&self) -> Option<u64> {
         self.lock.locked_since_ms()
+    }
+
+    pub(crate) fn lock_snapshot(&self) -> crate::local::LockState {
+        self.lock.snapshot()
     }
 
     pub(crate) fn subscribe_lock_changes(&self) -> tokio::sync::watch::Receiver<bool> {
@@ -749,13 +775,107 @@ impl DeviceServices {
         self.lock.set_call_active(active);
     }
 
+    pub(crate) fn subscribe_talk_press(&self) -> tokio::sync::watch::Receiver<Option<u64>> {
+        self.lock.subscribe_talk_press()
+    }
+
+    pub(crate) fn talk(&self) -> Option<crate::local::LockTalk> {
+        self.lock.talk()
+    }
+
+    pub(crate) fn show_talk(&self, talk: Option<crate::local::LockTalk>) {
+        if self.lock.set_talk(talk) {
+            self.panels.tell_at_once(Followed::Area(DeviceArea::Lock));
+        }
+    }
+
+    /// The second press can be held long, which does not lock: what the phone hears shows on its lock screen only.
+    pub(crate) async fn lock_to_talk(&self) {
+        self.lock.lock_from_power_or_sleep().await;
+    }
+
+    pub(crate) fn talk_to(&self) -> Option<crate::local::LockTalkAgent> {
+        self.lock.talk_to()
+    }
+
+    pub(crate) fn talks_while_locked(&self) -> bool {
+        self.lock.talks_while_locked()
+    }
+
+    /// The machine warned that its battery is low, or that this is over.
+    pub(crate) fn note_battery_low(&self, low: bool) {
+        self.battery_low
+            .store(low, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Whether a model for speech may stay loaded. `on_call`: somebody talks in a call.
+    pub(crate) fn speech_rest(&self, on_call: bool) -> crate::speech_rest::Rest {
+        let talks_while_locked = self.talks_while_locked();
+        if !talks_while_locked {
+            return crate::speech_rest::Rest::Soon;
+        }
+        use crate::local::LockTalkState::*;
+        let talks_now = self.talk().is_some_and(|talk| {
+            matches!(
+                talk.state,
+                Listening | Understanding | Heard | Thinking | Answering
+            )
+        });
+        crate::speech_rest::Machine {
+            talks_while_locked,
+            in_use: on_call || talks_now,
+            memory_short: crate::speech_rest::memory_is_short(),
+            battery_low: self.battery_low.load(std::sync::atomic::Ordering::SeqCst),
+            hottest_celsius: camera_thermal::hottest_celsius(),
+        }
+        .rest()
+    }
+
+    pub(crate) fn is_pin_configured(&self) -> bool {
+        self.lock.is_pin_configured()
+    }
+
+    /// PipeWire's own recorder (`pw-record`) or player (`pw-play`) and where it finds this device's sound, or `None`
+    /// without one.
+    pub(crate) fn sound_tool(&self, name: &str) -> Option<(PathBuf, PathBuf)> {
+        let runtime_dir = self.environment.runtime_dir.clone()?;
+        let tools = self.environment.tool_path.as_deref()?;
+        let tool = std::env::split_paths(tools)
+            .map(|dir| dir.join(name))
+            .find(|file| file.is_file())?;
+        Some((tool, runtime_dir))
+    }
+
     #[cfg(test)]
     pub(crate) fn set_shell_lock_for_test(&self, locked: bool) {
         self.lock.set_shell_observation(Some(locked), None);
     }
 
+    /// Whether the person uses Chariox on this machine's own screen, as on a phone.
+    pub(crate) fn has_own_screen(&self) -> bool {
+        self.lock.has_own_screen()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_own_screen_for_test(&self) {
+        self.lock.set_own_screen_for_test();
+    }
+
+    /// Checks the PIN of the person at this device for something other than the lock itself.
+    pub(crate) async fn confirm_pin(
+        &self,
+        pin: crate::local::DevicePin,
+    ) -> Result<(), DaemonError> {
+        self.lock.confirm_pin(pin).await
+    }
+
     pub(crate) fn record_device_screen_thumbprint(&self, thumbprint: &str) {
         self.lock.record_screen_thumbprint(thumbprint);
+    }
+
+    /// The owner's runtime folder, where the screen program's socket lies.
+    pub(crate) fn runtime_dir(&self) -> Option<&std::path::Path> {
+        self.environment.runtime_dir.as_deref()
     }
 
     pub(crate) fn is_device_screen_thumbprint(&self, thumbprint: &str) -> bool {
@@ -869,10 +989,16 @@ impl DeviceServices {
         })
     }
 
-    /// A mark of the address book that moves whenever a contact may have changed. It stands
-    /// for the contacts in a feed, which carries none of them.
-    pub(crate) fn contacts_mark(&self) -> String {
-        self.panels.mark(Followed::Area(DeviceArea::Contacts))
+    /// Whether a large download would cost mobile data now. `None` where the machine does not say.
+    pub(crate) async fn over_mobile_data(&self) -> Option<bool> {
+        let asked = async {
+            let system = self.system(self.environment.waits.call).await.ok()?;
+            mobile::counts_bytes(&system).await
+        };
+        tokio::time::timeout(MOBILE_DATA_WAIT, asked)
+            .await
+            .ok()
+            .flatten()
     }
 
     /// Whether the network has taken away the mobile data this machine reaches the internet over. Asked while a call
@@ -951,44 +1077,15 @@ impl DeviceServices {
             }
             DeviceCommand::Power(command) => {
                 let system = self.system(waits.call).await?;
-                let power = power::Power::new(&system, &self.environment.power_supply_dir)
-                    .run(command)
+                let mut power = power::Power::new(&system, &self.environment.power_supply_dir)
+                    .status()
                     .await?;
-                Ok(DeviceResult::Power { power })
-            }
-            DeviceCommand::Contacts(command) => {
-                #[cfg(test)]
-                if let crate::local::ContactsCommand::List { .. } = &command {
-                    let book = self
-                        .test_contacts
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner())
-                        .clone();
-                    if let Some(mut book) = book {
-                        let contacts = book
-                            .wait_for(Option::is_some)
-                            .await
-                            .map_err(|_| DaemonError::LocalTransport {
-                                operation: "read test contacts",
-                                message: "the address book did not answer".into(),
-                            })?
-                            .clone()
-                            .unwrap_or_default();
-                        let total = contacts.len() as u32;
-                        return Ok(DeviceResult::Contacts {
-                            contacts: crate::local::ContactsResult::List {
-                                contacts,
-                                total,
-                                next_offset: None,
-                            },
-                        });
-                    }
+                if let crate::local::PowerCommand::SetBatterySaving { enabled } = command {
+                    self.set_battery_saving(enabled, power.battery_percent)
+                        .await?;
                 }
-                let session = self.request_bus(Bus::Session, waits.call).await?;
-                let contacts = contacts::Contacts::new(&session, Some(&self.contacts_undo))
-                    .run(command)
-                    .await?;
-                Ok(DeviceResult::Contacts { contacts })
+                power.battery_saving = Some(self.battery_saving_on().await);
+                Ok(DeviceResult::Power { power })
             }
             DeviceCommand::Lock(command) => {
                 let system = self.connect(Bus::System, waits.call).await.ok();
@@ -1011,6 +1108,7 @@ impl DeviceServices {
                 Ok(DeviceResult::Lock { lock })
             }
             DeviceCommand::Location(command) => self.location_for(command, None).await,
+            DeviceCommand::SignIns(_) => Err(sign_ins_elsewhere()),
             DeviceCommand::Camera(command) => {
                 let camera = self.handle_camera_for_actor(command, "ui").await?;
                 Ok(DeviceResult::Camera {
@@ -1056,6 +1154,9 @@ impl DeviceServices {
                 },
                 DeviceArea::Network => running(&system, NETWORK).await,
                 DeviceArea::Bluetooth => running(&system, BLUETOOTH).await,
+                DeviceArea::Modem if modem_guard::stopped(&self.environment.modem_guard_state) => {
+                    absent(modem_guard::STOPPED)
+                }
                 DeviceArea::Modem => running(&system, MODEM).await,
                 DeviceArea::Power => running(&system, POWER).await,
                 DeviceArea::Display => self.display(&system).await,
@@ -1065,7 +1166,6 @@ impl DeviceServices {
                     },
                     Err(missing) => absent(missing.reason()),
                 },
-                DeviceArea::Contacts => installed(&session, ADDRESS_BOOK).await,
                 DeviceArea::Lock => self.lock_availability(&system, &session).await,
                 DeviceArea::Camera => self.camera.availability().await,
                 DeviceArea::Location => location::availability(&system).await,
@@ -1173,7 +1273,8 @@ static AREA_SERVICES: [signals::Watched; 5] = [
 ];
 
 /// Says every change of what the panel of `followed` shows, from the source that costs the
-/// least for it: the service's own signals, PipeWire's monitor or the backlight's file.
+/// least for it: the service's own signals, PipeWire's monitor, the backlight's file or
+/// the modem guard's.
 async fn follow_source(
     environment: &DeviceEnvironment,
     buses: &BusPool,
@@ -1186,7 +1287,10 @@ async fn follow_source(
         signals::tell_changes(environment, buses, Bus::System, watched, tell)
     };
     match followed {
-        Followed::Areas => on_system(&AREA_SERVICES).await,
+        Followed::Areas => tokio::select! {
+            () = on_system(&AREA_SERVICES) => {}
+            () = modem_guard::follow(&environment.modem_guard_state, tell) => {}
+        },
         Followed::Area(DeviceArea::Notifications | DeviceArea::Location) => {}
         Followed::Area(DeviceArea::Airplane) => on_system(airplane::PANEL).await,
         Followed::Area(DeviceArea::Network) => on_system(network::PANEL).await,
@@ -1206,9 +1310,9 @@ async fn follow_source(
         Followed::Area(DeviceArea::Display) => {
             display::follow(&environment.backlight_dir, tell).await;
         }
-        Followed::Area(DeviceArea::Contacts) => {
+        Followed::AddressBook => {
             if let Ok(session) = buses.connect_watch(environment, Bus::Session).await {
-                contacts::follow(&session, tell).await;
+                address_book::follow(&session, tell).await;
             }
         }
         Followed::Area(DeviceArea::Lock) => {
@@ -1283,6 +1387,14 @@ async fn uncached<'a, T: From<zbus::Proxy<'a>>>(
 /// Whether a service's refusal is zbus giving up on a call after the connection's time limit.
 fn timed_out(error: &zbus::Error) -> bool {
     matches!(error, zbus::Error::InputOutput(error) if error.kind() == std::io::ErrorKind::TimedOut)
+}
+
+/// The person's sign-ins belong to the runtime, which has the account and knows who asks.
+fn sign_ins_elsewhere() -> DaemonError {
+    DaemonError::MachineRequest {
+        code: "sign_ins_refused".into(),
+        message: "Other devices are signed in on this phone's own screen only.".into(),
+    }
 }
 
 /// The D-Bus error name of a service's refusal.
@@ -1377,37 +1489,6 @@ fn could_not_ask(service: &str, error: &zbus::fdo::Error) -> DeviceAvailability 
     absent(format!(
         "D-Bus did not say whether {service} is there. Try again."
     ))
-}
-
-/// A session service started on demand counts once it is installed, running or not.
-async fn installed(
-    bus: &Result<DBusProxy<'static>, String>,
-    (name, service): (&str, &str),
-) -> DeviceAvailability {
-    let bus = match bus {
-        Ok(bus) => bus,
-        Err(reason) => return absent(reason.clone()),
-    };
-    match bus.name_has_owner(bus_name(name)).await {
-        Ok(true) => {
-            return DeviceAvailability::Available {
-                service: service.into(),
-            }
-        }
-        Ok(false) => {}
-        Err(error) => return could_not_ask(service, &error),
-    }
-    match bus.list_activatable_names().await {
-        Ok(names) if names.iter().any(|candidate| candidate.as_str() == name) => {
-            DeviceAvailability::Available {
-                service: service.into(),
-            }
-        }
-        Ok(_) => absent(format!(
-            "{service} is not installed for this kernel's user."
-        )),
-        Err(error) => could_not_ask(service, &error),
-    }
 }
 
 fn bus_name(name: &str) -> BusName<'_> {

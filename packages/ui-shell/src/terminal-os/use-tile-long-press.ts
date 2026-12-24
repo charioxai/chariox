@@ -52,6 +52,12 @@ export function useTileLongPress(onTrigger: (trigger: TileMenuTrigger) => void) 
       touchActive.current = false
       cancel()
     },
+    /** For a menu that opens as a sheet: without this the lifted finger still clicks, and the click closes the sheet it opened. */
+    onTouchEnd(event: React.TouchEvent<HTMLElement>) {
+      if (!held.current) return
+      held.current = false
+      if (event.cancelable) event.preventDefault()
+    },
     onPointerCancel() {
       touchActive.current = false
       cancel()

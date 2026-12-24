@@ -1,6 +1,15 @@
 //! A turn bound to a reply request settles it once when the turn ends.
 use super::*;
 
+const OUTCOME_OCCURRENCE: &str = "reply-terminal-";
+/// Bytes of a request's outcome as JSON: the reply its recipient sent, whole, and the kernel's ids.
+pub(super) const OUTCOME_LIMIT: usize = MESSAGE_LIMIT + 4_096;
+
+/// Whether `occurrence` is the outcome of a message that asked for a reply.
+pub(crate) fn is_reply_outcome(occurrence: &str) -> bool {
+    occurrence.starts_with(OUTCOME_OCCURRENCE)
+}
+
 /// A named reply is committed with the ordinary outgoing message. A sequence
 /// alone conveys no authority: both endpoints must match the original request.
 pub(super) fn settle_named_reply(
@@ -38,14 +47,13 @@ pub(super) fn settle_named_reply(
     {
         return Ok(());
     }
-    // Bound the public excerpt even when JSON escaping expands every character.
-    let excerpt: String = text.chars().take(1_000).collect();
+    // The sender chose its length: the reply arrives whole, as the message does.
     settle_request(
         tx,
         &request,
         crate::session::unix_epoch_ms(),
         true,
-        Some(serde_json::json!({"agent_id": reply.source_id, "excerpt": excerpt})),
+        Some(serde_json::json!({"agent_id": reply.source_id, "excerpt": text})),
     )
 }
 
@@ -467,11 +475,7 @@ fn message_to_asker(
         )
         .optional()
         .map_err(sql)?;
-    Ok(text.map(|text| {
-        // Bound the public excerpt even when JSON escaping expands every character.
-        let excerpt: String = text.trim().chars().take(1_000).collect();
-        serde_json::json!({"agent_id": request.agent_id, "excerpt": excerpt})
-    }))
+    Ok(text.map(|text| serde_json::json!({"agent_id": request.agent_id, "excerpt": text.trim()})))
 }
 
 // Removal is terminal even when the recipient never admitted a receiving task.
@@ -533,7 +537,7 @@ fn settle_request(
                 now,
                 room: event.room_id.clone(),
                 source,
-                occurrence: format!("reply-terminal-{}", event.sequence),
+                occurrence: format!("{OUTCOME_OCCURRENCE}{}", event.sequence),
                 success,
                 public_answer,
             },

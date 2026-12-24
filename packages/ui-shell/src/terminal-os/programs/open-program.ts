@@ -40,6 +40,8 @@ export interface ProgramLaunch {
   readonly dialNumber?: string
   readonly importPath?: string
   readonly phoneTab?: "keypad" | "recents" | "contacts"
+  /** The call whose page Recents opens. */
+  readonly phoneCallId?: string
   readonly assistantKey?: string
   readonly unlockVault?: boolean
 }
@@ -134,7 +136,7 @@ export function openProgram(state: ShellState, launch: ProgramLaunch): ShellStat
     return updateFocusedTab(opened, tab => ({
       ...tab,
       ...(launch.kernelId ? { kernel: launch.kernelId } : {}),
-      feature: { ...(tab.feature as object), id: "phone", phoneTab: launch.phoneTab, phoneTabNonce: (phoneTabRequest(tab)?.nonce ?? 0) + 1 },
+      feature: { ...(tab.feature as object), id: "phone", phoneTab: launch.phoneTab, phoneTabNonce: (phoneTabRequest(tab)?.nonce ?? 0) + 1, phoneCallId: launch.phoneCallId ?? null },
     }))
   }
   if (launch.programId === "assistants" && launch.assistantKey) {
@@ -223,11 +225,11 @@ export function phoneTab(tab: WindowTab): "keypad" | "recents" | "contacts" | nu
 }
 
 /** Monotonic navigation request for an explicit Phone tab launch (e.g. missed-call notification tap). */
-export function phoneTabRequest(tab: WindowTab): { tab: "keypad" | "recents" | "contacts"; nonce: number } | null {
+export function phoneTabRequest(tab: WindowTab): { tab: "keypad" | "recents" | "contacts"; nonce: number; callId?: string } | null {
   const next = phoneTab(tab)
   if (!next) return null
-  const nonce = (tab.feature as { phoneTabNonce?: unknown }).phoneTabNonce
-  return { tab: next, nonce: typeof nonce === "number" ? nonce : 0 }
+  const { phoneTabNonce: nonce, phoneCallId: callId } = tab.feature as { phoneTabNonce?: unknown; phoneCallId?: unknown }
+  return { tab: next, nonce: typeof nonce === "number" ? nonce : 0, ...typeof callId === "string" && callId ? { callId } : {} }
 }
 
 /** The assistant currently focused in the single Assistants window tab, if any. */

@@ -354,6 +354,45 @@ async fn accepted_queued_steer_receipt_reconciles_after_worker_restart_without_r
         },
     )
     .await
+    .expect("worker should answer for the refused prompt");
+    // The last turn still runs: the home sends this prompt again, so nothing fences it.
+    assert!(
+        matches!(
+            rejection,
+            RelayPeerResponse::LeasedPromptReceiptQueried { receipt: None }
+        ),
+        "a prompt that only waits for the last turn stays open: {rejection:?}"
+    );
+    {
+        let mut worker = app_worker.lock().await;
+        let mut runtime = RemoteLeaseRuntime::new(&mut worker);
+        runtime
+            .begin_leased_prompt_receipt(&leased_agent.id, rejected_prompt_id)
+            .expect("worker should open the prompt's receipt");
+        runtime
+            .update_leased_prompt_receipt(
+                &leased_agent.id,
+                rejected_prompt_id,
+                crate::durable_state::worker_prompt_receipts::WorkerPromptReceiptPhase::Rejected(
+                    crate::transport::relay_peer::LeasedPromptRejection::Other,
+                ),
+                None,
+            )
+            .expect("worker should refuse the prompt for good");
+    }
+    let rejection = send_peer_request_via_relay(
+        &app_home,
+        &state_home,
+        ClientTarget {
+            daemon_id: Some(worker_config.daemon_id.clone()),
+            daemon_alias: None,
+        },
+        RelayPeerRequest::GetLeasedPromptReceipt {
+            leased_agent_id: leased_agent.id.clone(),
+            home_prompt_id: rejected_prompt_id.to_string(),
+        },
+    )
+    .await
     .expect("worker should report definite non-admission");
     let rejection = match rejection {
         RelayPeerResponse::LeasedPromptReceiptQueried {

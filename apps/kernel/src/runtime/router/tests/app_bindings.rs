@@ -605,6 +605,7 @@ async fn a_persons_spawn_gets_the_foreground_app_and_a_meta_agents_spawn_does_no
         Some(first.clone())
     );
     let request = LocalDaemonRequest::SpawnAgent(crate::local::SpawnAgentRequest {
+        instructions: None,
         initial_task: None,
         peer_spawn: None,
         max_context_tokens: None,
@@ -770,6 +771,7 @@ async fn a_fork_copies_app_bindings_through_the_checked_audited_grant() {
                 alias: Some("fork".into()),
             },
             "alice".into(),
+            None,
         )
         .await
         .unwrap();
@@ -793,6 +795,55 @@ async fn a_fork_copies_app_bindings_through_the_checked_audited_grant() {
     assert!(!audit
         .iter()
         .any(|event| event.payload["grant"]["name"] == "gone"));
+}
+
+/// Decision 221: a fork of a guest's agent is the guest's too, and so is a fork that a guest's agent makes.
+#[tokio::test]
+async fn row_1936_a_fork_keeps_the_guest_mark() {
+    for (source_is_a_guests, forked_by, guest) in [
+        (false, None, false),
+        (false, Some(false), false),
+        (false, Some(true), true),
+        (true, None, true),
+    ] {
+        let fixture = Fixture::new();
+        let (app, router, session, first, _auth) =
+            fixture.router(crate::provider::AgentPermissionLevel::Required);
+        let state = &router.runtime_state;
+        if source_is_a_guests {
+            let app = app.lock().await;
+            let mut source = app.agents().get_agent(&first).unwrap();
+            source.set_works_for_a_guest(true);
+            app.agents_mut().restore_agent(source);
+        }
+        let caller = match forked_by {
+            Some(for_a_guest) => {
+                // Of the person whose kernel this is, which "alice" is not here.
+                let mut caller = crate::agent::CreateAgentRequest::new(&session, "dev-stub")
+                    .with_owner_user_id(crate::session::DEFAULT_LOCAL_USER_ID);
+                caller.works_for_a_guest = for_a_guest;
+                Some(state.spawn_agent(caller).await.unwrap())
+            }
+            None => None,
+        };
+        let (_, fork, _, _) = state
+            .fork_agent(
+                crate::local::ForkAgentRequest {
+                    session_id: session.clone(),
+                    source_agent_ref: Some(first.clone()),
+                    alias: Some("fork".into()),
+                },
+                "alice".into(),
+                caller.as_ref().map(|caller| caller.id()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            fork.works_for_a_guest(),
+            guest,
+            "source {source_is_a_guests}, forked by {forked_by:?}"
+        );
+    }
 }
 
 #[tokio::test]

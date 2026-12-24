@@ -1,3 +1,6 @@
+<!-- SPDX-FileCopyrightText: Chariox contributors -->
+<!-- SPDX-License-Identifier: AGPL-3.0-only -->
+
 # Chariox Setup (MP-07 / MP-08 / MP-11)
 
 An owner's agent (or the owner, with `/machine add`) gets a one-line command from
@@ -14,14 +17,32 @@ Before it creates, downloads or enables anything, Linux Setup checks that the us
 user manager. A user without one (for example an exec/su user on a host without lingering) gets one
 plain message saying so, with both fixes (log in through a session that has a user manager, or ask
 the host administrator to run `loginctl enable-linger <user>`), and Setup exits non-zero having
-changed nothing. For MP-07 / MP-08, Linux Setup checks logind lingering before enrollment/start,
-repair or upgrade so the user service survives logout. It enables lingering
-for the current user when host policy permits. Otherwise it stops with the exact
-administrator command before consuming an enrollment code; it never invokes sudo.
-Agents run inside Bubblewrap, so Linux Setup also checks that `bwrap` can make a
-mount namespace: run as root it installs the `bubblewrap` package with apt-get or
-dnf, otherwise it stops with the administrator command, before consuming an
-enrollment code.
+changed nothing.
+Next, still before any download and before an enrollment code is used, Linux Setup looks at
+everything only an administrator can provide: Bubblewrap (agents run inside it), permission for
+Bubblewrap to make its sandbox where the system blocks that (Ubuntu 24.04 and later), and
+lingering, so the user service survives logout. If something is missing, Setup says why in one
+sentence and does all of it behind one `sudo`, which asks for the password itself on the terminal,
+also when Setup came through a pipe. As root it does the same without `sudo`; if nothing is missing
+it uses no `sudo`. While the system installs its own updates, Setup waits up to 10 minutes. Without
+sudo rights, or without a terminal where sudo needs one, it stops and prints the exact commands for
+an administrator. The permission is one AppArmor profile, `/etc/apparmor.d/chariox-bwrap`, for the
+one `bwrap` program and only for user namespaces; it stays over a restart. Setup leaves a profile
+that already covers that program as it is, and never switches a protection of the system off.
+`--uninstall` takes its own profile out again after the last Chariox install of any user.
+The same step brings what the machine's Browser needs on Ubuntu 24.04, Debian 12 and later (x86_64);
+older ones lack a part that the kernel's keyboard helper imports. It is the pinned Chrome, owned by root, its system packages (`Xvfb`, `openbox`, Python parts, libraries), and an AppArmor
+permission for exactly that Chrome and its launcher. Setup carries the files of the root installer for
+that (`deploy/local-linux/install-root.sh install-browser`) and has no list of its own. About 310 MB are
+loaded on a new system; Setup says so before and shows how far it is. The Browser never stops the
+installation of Chariox: without rights, network or a supported system Setup says in one sentence what
+is missing and how to try again (`chariox-setup --browser`, by any administrator, once for the whole
+system). Linux arm64 gets no Browser yet: the lockfile pins only the x86_64 Chrome. The last uninstall
+takes Chrome and its permission out again if Setup brought them; the system packages stay.
+When the machine is ready, Setup says so with the machine's name and the address of the web app of
+the Cloud it signed in to, and opens that page if the person has a screen (not over SSH). One more
+line tells an agent how to start. What Setup prints carries no internal codes; no program reads it,
+the exit status is the result.
 A fresh Linux installation provisions Claude Code, Codex CLI (including its
 code-mode host, rg and bwrap), and OpenCode before starting the kernel. Setup
 uses an explicit provider executable selection first, then the first match in
@@ -34,6 +55,18 @@ from the official platform packages pinned in the toolchain lockfile. Setup
 does not sign in to providers or change their configuration or account files.
 The Codex package's bwrap is for Codex. The kernel still needs the host's
 Bubblewrap and namespace support for its own agent confinement.
+
+Apps and the browser controller run on Node.js 22 or newer, which many distributions do not ship. If the
+kernel would accept a Node.js that is already in the PATH of the person or in a system folder, the
+service uses that and Setup downloads nothing. Otherwise, on amd64 and arm64, Setup brings the
+official build pinned with its checksum in `node-linux.lock.json`, only for Chariox: the program and
+its licence go to `~/.local/share/chariox/node`, and only the PATH of the kernel's service names that
+folder, as its last entry. The person's PATH, shell files, `~/.local/bin` and any other Node.js stay
+as they are, and one installed later in a folder of that PATH goes first. Agents and other programs
+the service starts see that PATH too. `--repair`, `--upgrade` and a second run bring a missing or
+older file of an install back; `--uninstall` deletes it with the last Chariox install of the user. An
+install made without this keeps its service as it is; `--uninstall` and a new Setup give it Node.js.
+Setup for macOS brings no Node.js: there, Apps need one that the person installed.
 
 The Linux executable carries its JavaScript runtime (no Node/Bun install); its
 libc floor is the build target's. CI also packages unsigned amd64 and arm64 `.deb`
@@ -61,9 +94,12 @@ file, then enrolls/starts if needed. Edited/foreign files are refused.
 original public pin, captures current readiness, stops only this service,
 atomically switches its release pointer and requires readiness with the same
 identity. Failure restores the old pointer/marker/service. A pending upgrade
-journal rolls back before the next operation; a process killed while holding
-its exclusive install-directory lock needs operator verification/removal of
-that exact stale lock. Power-loss/filesystem durability and real reboot recovery
+journal rolls back before the next operation. The exclusive install-directory
+lock names its owner (process number, start time and boot); when that process no
+longer runs, the next Setup takes the lock over by itself, and one that really
+runs is never disturbed. An unmarked lock, as the kernel's own update makes it,
+is refused and is free after an hour. Ctrl-C or a lost connection during the
+approval ends Setup in order. Power-loss/filesystem durability and real reboot recovery
 are not established by source tests. `--uninstall` stops/disables only this
 service and removes its marked release root and CLI links; private kernel state
 and Cloud directory ownership are retained. Unlink/identity retirement remains
@@ -123,6 +159,20 @@ tree comes from an arm64 build). Use the Linux build instructions in
 [`release-bundle.yml`](../../.github/workflows/release-bundle.yml), including the
 Ubuntu 22.04 build for the supported glibc baseline.
 
+Every machine downloads the slice image of its release at the first Start of a slice, so each
+release has one archive per Docker architecture: `amd64` for `linux-x64`, `arm64` for
+`linux-arm64` and `darwin-arm64`. Build it on a Linux machine of that architecture, with
+Docker, from the slice sources of the release commit:
+
+```sh
+node scripts/release-bundle.mjs slice-context --source-commit "$(git rev-parse HEAD)" --output "$SLICE_CONTEXT"
+"$SLICE_CONTEXT/apps/kernel/slice-linux-docker/provision-linux-docker-slice.sh" build-source-image
+node scripts/slice-image-archive.mjs export --image chariox-slice-linux:0.1.0 --output "$SLICE_IMAGES/amd64"
+```
+
+`prepare` writes the archive's URL, size and SHA-256 into the signed bundle and refuses an
+image built from other sources; `assemble` puts the archive into the release directory.
+
 From the release checkout, prepare each platform's unsigned bundle with a version, the
 approved release public pin, the HTTPS release and control-plane origins, and the release's
 platforms. `--platforms` names every Linux platform of the release: the installer sends a
@@ -131,10 +181,11 @@ to compile Setup and emits the small signing documents separately.
 
 ```sh
 for PLATFORM in linux-x64 linux-arm64; do
+  case "$PLATFORM" in linux-x64) ARCHITECTURE=amd64 ;; *) ARCHITECTURE=arm64 ;; esac
   node scripts/prepare-linux-setup.mjs prepare --platforms linux-x64,linux-arm64 --platform "$PLATFORM" \
     --version "$VERSION" --public-key "$RELEASE_PUBLIC_HEX" --executables "$UNSIGNED_DIRECTORY/$PLATFORM" \
     --release-base "$RELEASE_BASE" --control-plane-url "$CONTROL_PLANE_URL" \
-    --builtin-apps-dir "$BUILTIN_APPS" --output "$OUTPUT/$PLATFORM"
+    --builtin-apps-dir "$BUILTIN_APPS" --slice-image "$SLICE_IMAGES/$ARCHITECTURE" --output "$OUTPUT/$PLATFORM"
 done
 ```
 
@@ -154,8 +205,10 @@ authorized publication process.
 
 ```sh
 for PLATFORM in linux-x64 linux-arm64; do
+  case "$PLATFORM" in linux-x64) ARCHITECTURE=amd64 ;; *) ARCHITECTURE=arm64 ;; esac
   node scripts/prepare-linux-setup.mjs assemble --platform "$PLATFORM" --version "$VERSION" \
-    --public-key "$RELEASE_PUBLIC_HEX" --output "$OUTPUT/$PLATFORM" --signed "signed-$PLATFORM" --assets "$RELEASE_DIRECTORY"
+    --public-key "$RELEASE_PUBLIC_HEX" --output "$OUTPUT/$PLATFORM" --signed "signed-$PLATFORM" \
+    --slice-image "$SLICE_IMAGES/$ARCHITECTURE" --assets "$RELEASE_DIRECTORY"
 done
 node scripts/prepare-linux-setup.mjs finish --version "$VERSION" --public-key "$RELEASE_PUBLIC_HEX" --assets "$RELEASE_DIRECTORY"
 ```

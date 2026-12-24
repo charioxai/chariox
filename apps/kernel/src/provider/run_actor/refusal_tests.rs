@@ -61,7 +61,7 @@ fn submit_to_opencode(reply: PromptReply) -> Result<(), DaemonError> {
 fn an_opencode_error_message_is_the_providers_refusal() {
     let error = submit_to_opencode(PromptReply::Status {
         code: 400,
-        body: r#"{"name":"UnknownError","data":{"message":"Selected model is at capacity. Please try a different model."}}"#,
+        body: r#"{"_tag":"InvalidRequestError","message":"Selected model is at capacity. Please try a different model."}"#,
     })
     .expect_err("the provider refused the prompt");
     assert!(
@@ -99,9 +99,14 @@ fn an_opencode_fault_without_provider_text_stays_a_protocol_fault() {
 
 #[test]
 fn opencode_steer_leaves_the_running_assistant_output_intact() {
-    for (code, body) in [(409, r#"{"error":"turn already active"}"#), (204, "")] {
+    // A turn that has ended meanwhile takes no more words.
+    for (statuses, sent) in [("{}", 0), (r#"{"session":{"type":"busy"}}"#, 1)] {
         let server = FakeOpenCodeServer::start_with_messages(
-            PromptReply::Status { code, body },
+            PromptReply::Status {
+                code: 200,
+                body: "",
+            },
+            statuses,
             r#"[{"info":{"id":"assistant-1","sessionID":"session","role":"assistant",
                         "parentID":"user-1"},"parts":[]}]"#,
         );
@@ -149,25 +154,25 @@ fn opencode_steer_leaves_the_running_assistant_output_intact() {
                 .chunks
                 .iter()
                 .any(|chunk| chunk.bytes == b"still streaming"),
-            "HTTP {code} hid the live assistant"
+            "{statuses} hid the live assistant"
         );
         assert!(
             output
                 .chunks
                 .iter()
                 .any(|chunk| chunk.bytes == b"still reasoning"),
-            "HTTP {code} hid the live reasoning"
+            "{statuses} hid the live reasoning"
         );
         assert!(!output.prompt_completed);
         assert_eq!(
             server
                 .requests()
                 .iter()
-                .filter(|request| request.contains("/prompt_async "))
+                .filter(|request| request.contains("/prompt "))
                 .count(),
-            1
+            sent
         );
-        if code == 409 {
+        if sent == 0 {
             assert!(matches!(result, Err(DaemonError::OpenCodeSteerConflict)));
         } else {
             assert!(result.is_ok());

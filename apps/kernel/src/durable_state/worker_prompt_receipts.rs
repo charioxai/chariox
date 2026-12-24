@@ -113,6 +113,22 @@ impl WorkerPromptReceiptStore {
             .get(&(leased_agent_id.to_string(), home_prompt_id.to_string()))
     }
 
+    /// The provider run the worker accepted its own prompt `backing_prompt_id` for.
+    pub(crate) fn accepted_run(
+        &self,
+        leased_agent_id: &str,
+        backing_prompt_id: &str,
+    ) -> Option<&str> {
+        self.records
+            .values()
+            .find(|record| {
+                record.leased_agent_id == leased_agent_id
+                    && record.backing_prompt_id.as_deref() == Some(backing_prompt_id)
+                    && record.receipt.phase == WorkerPromptReceiptPhase::Accepted
+            })
+            .and_then(|record| record.receipt.worker_provider_run_id.as_deref())
+    }
+
     /// The execution leases the retained receipts of a leased agent were admitted under.
     pub(crate) fn execution_lease_ids_for_leased_agent<'a>(
         &'a self,
@@ -375,8 +391,11 @@ fn validate_receipt_transition(
             next.receipt.phase,
             WorkerPromptReceiptPhase::Dispatching | WorkerPromptReceiptPhase::Rejected(_)
         ),
+        // Only an admission that had no provider run can wait again: nothing of it ran.
         WorkerPromptReceiptPhase::Dispatching => {
             next.receipt.phase != WorkerPromptReceiptPhase::WaitingForMemory
+                || (previous.receipt.worker_provider_run_id.is_none()
+                    && previous.backing_prompt_id.is_none())
         }
         // Accepted is final but for one case: a stop took the prompt out of the worker's queue
         // before it started, so no completion can follow.
@@ -465,6 +484,14 @@ mod tests {
         store
             .persist(receipt(WorkerPromptReceiptPhase::Dispatching))
             .expect("dispatching receipt should persist");
+        store
+            .persist(waiting.clone())
+            .expect("an admission without a run can wait again");
+        let mut bound = receipt(WorkerPromptReceiptPhase::Dispatching);
+        bound.receipt.worker_provider_run_id = Some("worker-run-1".to_string());
+        store
+            .persist(bound)
+            .expect("the run of the next admission should persist");
         assert!(store.persist(waiting).is_err());
         let mut accepted = receipt(WorkerPromptReceiptPhase::Accepted);
         accepted.receipt.worker_provider_run_id = Some("worker-run-1".to_string());

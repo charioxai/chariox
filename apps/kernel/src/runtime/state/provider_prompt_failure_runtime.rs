@@ -124,10 +124,6 @@ impl KernelRuntimeState {
                 );
             }
         }
-        if let Some(termination) = provider_termination.as_ref() {
-            // Settle tools before failure clears activity or promotes a queued turn.
-            owned.record_failed_provider_tools(session_id, provider_run_id, &agent_id, termination);
-        }
         let guarded_prompt_id = active_prompt.id().to_string();
         // A stop from Health is plain to the person; what the provider printed
         // while its tree was stopped stays in the kernel log.
@@ -145,7 +141,6 @@ impl KernelRuntimeState {
             );
         }
         let message = stopped_reason.as_deref().unwrap_or(message);
-        self.flush_provider_history(provider_run_id).await?;
         // The settled turn always says why it failed. A failure without
         // termination evidence, such as a rejected dispatch, is typed from its
         // text but never becomes evidence of how the provider run ended. Login
@@ -161,6 +156,15 @@ impl KernelRuntimeState {
                 crate::provider::TurnOutcome::classify(provider_run.adapter_key(), &message)
             });
         failure.reason = owned.scrub_room_provider_diagnostic(session_id, failure.reason);
+        if provider_termination.is_some() || failure.is_error() {
+            // Settle tools before sign-in recovery or failure clears activity, and before a
+            // queued turn is promoted. A failure needs no termination to end its tools.
+            let reason = provider_termination
+                .as_ref()
+                .map_or(&failure.reason, |termination| &termination.reason);
+            owned.record_failed_provider_tools(session_id, provider_run_id, &agent_id, reason);
+        }
+        self.flush_provider_history(provider_run_id).await?;
         if self
             .try_provider_auth_recovery(&provider_run, message, failure.clone(), expected_prompt_id)
             .await?
@@ -321,12 +325,16 @@ impl KernelRuntimeState {
             String,
             u64,
         )> = None;
-        let mut unresponsive_retry_to_spawn: Option<(
+        let mut stored_repeat_delay_ms = None;
+        let mut crash_retry_to_spawn: Option<(
             String,
             String,
             crate::session::PromptQueueItem,
             u64,
+            super::agent_goal_runtime::UnresponsiveRetryMode,
         )> = None;
+        let home_decides =
+            owned.home_decides_failed_turn(provider_run_id, &active_prompt, &failure);
         let mut settlement_guard = None;
         let task_settlement = if !failure.is_error() {
             // A stop the person made (from Health) ends the task as a Stop does.
@@ -347,6 +355,13 @@ impl KernelRuntimeState {
                     refresh_projection: false,
                 };
                 owned.admit_agent_task(&prepared)?;
+                // What goes on after this failure goes on for the guest who wrote in the turn.
+                owned.ensure_agent_task(
+                    session_id,
+                    &agent_id,
+                    &active_prompt,
+                    Some(provider_run_id),
+                )?;
                 let task = owned
                     .durable_state_store
                     .agent_turn_task(session_id, &agent_id, active_prompt.id())?
@@ -398,39 +413,99 @@ impl KernelRuntimeState {
                         return Ok(Some((retrying, false)));
                     }
                 }
-                // Row 1477: when a provider stops responding (`StreamEnded`) on a non-goal turn,
-                // retry the same request with backoff before recording a `"stopped, send again"`
-                // failure notice.
+                // Row 1477 / Row 1601: when a provider stops responding (`StreamEnded`) or
+                // crashes mid-turn (`ProviderCrashed`) on a non-goal turn, retry with backoff
+                // before surfacing a failure notice. A dead provider process continues once
+                // without re-sending already executed steps into a resumed conversation.
+                // A leased turn repeated here would run under a prompt the home does not know,
+                // also after the home was told that the turn is over.
                 if active_prompt.workflow_run_id().is_none()
+                    && !home_decides
                     && task.goal.is_none()
                     && failure.retryable
-                    && failure.kind == crate::provider::TurnOutcomeKind::StreamEnded
+                    && matches!(
+                        failure.kind,
+                        crate::provider::TurnOutcomeKind::StreamEnded
+                            | crate::provider::TurnOutcomeKind::ProviderCrashed
+                    )
+                    // A message behind an unanswered turn goes on instead, and the person reads
+                    // that this one stopped. A crashed turn continues behind that message.
+                    && (failure.kind == crate::provider::TurnOutcomeKind::ProviderCrashed
+                        || !owned.has_queued_prompt(session_id, &agent_id)?)
                 {
-                    if let Some((attempt, delay_ms)) = owned.next_unresponsive_turn_retry(&agent_id)
-                    {
-                        crate::logging::info_with_fields(
-                            "daemon.provider",
-                            "retrying unresponsive provider request with backoff before surfacing stopped notice",
-                            serde_json::json!({
-                                "session_id": session_id,
-                                "agent_id": agent_id,
-                                "prompt_id": active_prompt.id(),
-                                "attempt": attempt,
-                                "delay_ms": delay_ms,
+                    let (max_retries, crash_mode) = match failure.kind {
+                        crate::provider::TurnOutcomeKind::ProviderCrashed => (
+                            super::agent_goal_runtime::PROVIDER_CRASHED_TURN_MAX_RETRIES,
+                            // A request the provider never received is not in its conversation.
+                            Some(if active_prompt.delivery_pending() {
+                                super::agent_goal_runtime::UnresponsiveRetryMode::ResendRequest
+                            } else {
+                                super::agent_goal_runtime::UnresponsiveRetryMode::ContinueCrashedTurn
                             }),
-                        );
-                        crate::durable_state::agent_lifecycle::end_failed_turn(
-                            &owned.durable_state_store,
-                            &task,
-                            safe_message.clone(),
-                        )?;
-                        unresponsive_retry_to_spawn = Some((
-                            session_id.to_string(),
-                            agent_id.clone(),
-                            active_prompt.clone(),
-                            delay_ms,
-                        ));
-                        return Ok(None);
+                        ),
+                        _ => (
+                            super::agent_goal_runtime::UNRESPONSIVE_TURN_MAX_RETRIES,
+                            None,
+                        ),
+                    };
+                    if let Some((attempt, delay_ms)) =
+                        owned.next_unresponsive_turn_retry(&agent_id, max_retries)
+                    {
+                        let queued_again = if crash_mode.is_some() {
+                            Ok(())
+                        } else {
+                            self.store_repeat_of_unanswered_turn(
+                                session_id,
+                                &agent_id,
+                                &active_prompt,
+                            )
+                        };
+                        match queued_again {
+                            Ok(()) => {
+                                crate::logging::info_with_fields(
+                                    "daemon.provider",
+                                    "retrying unresponsive provider request with backoff before surfacing stopped notice",
+                                    serde_json::json!({
+                                        "session_id": session_id,
+                                        "agent_id": agent_id,
+                                        "prompt_id": active_prompt.id(),
+                                        "attempt": attempt,
+                                        "delay_ms": delay_ms,
+                                        "failure_kind": format!("{:?}", failure.kind),
+                                    }),
+                                );
+                                if crash_mode.is_none() {
+                                    stored_repeat_delay_ms = Some(delay_ms);
+                                }
+                                crate::durable_state::agent_lifecycle::end_failed_turn(
+                                    &owned.durable_state_store,
+                                    &task,
+                                    // Without "Send the request again.": the kernel is about to do that.
+                                    failure.reason.clone(),
+                                )?;
+                                if let Some(mode) = crash_mode {
+                                    crash_retry_to_spawn = Some((
+                                        session_id.to_string(),
+                                        agent_id.clone(),
+                                        active_prompt.clone(),
+                                        delay_ms,
+                                        mode,
+                                    ));
+                                }
+                                return Ok(None);
+                            }
+                            // Nothing repeats it, so it ends as stopped below and the person reads it.
+                            Err(error) => crate::logging::warn_with_fields(
+                                "daemon.provider",
+                                "an unanswered request could not be queued again and ends as stopped",
+                                serde_json::json!({
+                                    "session_id": session_id,
+                                    "agent_id": agent_id,
+                                    "prompt_id": active_prompt.id(),
+                                    "error": crate::secret_redaction::redact_secrets(&error.to_string()).into_owned(),
+                                }),
+                            ),
+                        }
                     }
                 }
                 owned.clear_goal_continuation_retries(&task.task_id);
@@ -459,7 +534,8 @@ impl KernelRuntimeState {
             None
         };
         let goal_retrying = goal_retry_to_spawn.is_some();
-        let unresponsive_retrying = unresponsive_retry_to_spawn.is_some();
+        let unresponsive_retrying =
+            stored_repeat_delay_ms.is_some() || crash_retry_to_spawn.is_some();
         let settled_to_waiting = task_settlement.as_ref().is_some_and(|(task, _)| {
             task.state == crate::durable_state::agent_lifecycle::ExecutionState::Waiting
         });
@@ -491,6 +567,10 @@ impl KernelRuntimeState {
                 .await;
             self.call_agent_turn_failed(session_id, &agent_id, &failure, &provider_run);
         }
+        if let Some((task, _)) = task_settlement.as_ref().filter(|_| home_decides) {
+            // Counts as told: the home tells it, or repeats the turn.
+            let _ = owned.task_settlement_changed(task);
+        }
         Box::pin(self.finish_failed_agent_task_settlement(
             task_settlement,
             &active_prompt,
@@ -502,14 +582,28 @@ impl KernelRuntimeState {
             self.publish_task_change(session_id);
             self.spawn_goal_continuation_retry(retrying, source_attachment_id, delay_ms);
         }
-        if let Some((retry_room, retry_agent, retry_prompt, delay_ms)) = unresponsive_retry_to_spawn
+        if let Some(delay_ms) = stored_repeat_delay_ms {
+            self.publish_task_change(session_id);
+            self.start_stored_repeat_after(session_id, &agent_id, delay_ms);
+        }
+        if let Some((retry_room, retry_agent, retry_prompt, delay_ms, retry_mode)) =
+            crash_retry_to_spawn
         {
             self.publish_task_change(session_id);
-            self.spawn_unresponsive_turn_retry(retry_room, retry_agent, retry_prompt, delay_ms);
+            self.spawn_unresponsive_turn_retry(
+                retry_room,
+                retry_agent,
+                retry_prompt,
+                delay_ms,
+                retry_mode,
+            );
         }
         // Recorded before any queued prompt or substitute is started, so the
         // agent's next turn carries the note (skip when an accepted yield settled cleanly or a retry is armed).
-        if failure.is_error() && !suppressed_failure {
+        if home_decides && !suppressed_failure {
+            // The home's repeat drops it again (`forget_repeated_request_durably`).
+            owned.remember_failed_request(session_id, &agent_id, &active_prompt, Some(&failure));
+        } else if failure.is_error() && !suppressed_failure {
             owned.record_failed_request(
                 session_id,
                 provider_run_id,
@@ -537,16 +631,20 @@ impl KernelRuntimeState {
             .prompt_state_owner
             .held_ended_turn(session_id, &agent_id)
             .is_some();
-        let queued_prompt_pending = !held_ended
-            && owned
+        // A stored repeat starts after its delay.
+        let queue_head = if held_ended || stored_repeat_delay_ms.is_some() {
+            None
+        } else {
+            owned
                 .prompt_state_owner
                 .peek_next_queued_prompt(&owned.session_store.get_session(session_id)?, &agent_id)
-                .is_some();
+        };
+        let queued_prompt_pending = queue_head.is_some();
         if !held_ended {
             self.retire_stale_local_run_after_turn_end(session_id, &agent_id)
                 .await;
         }
-        if queued_prompt_pending {
+        if let Some(queue_head) = queue_head {
             let session_for_retry = session_id.to_owned();
             let agent_for_retry = agent_id.clone();
             let started_next = match async {
@@ -556,7 +654,23 @@ impl KernelRuntimeState {
                         app.start_prompt_provider_run_for_agent(&session, &agent)
                     })
                     .await?;
-                self.finish_prompt_provider_start(started).await?;
+                if let PromptProviderStart::Stopped(stopped_by) =
+                    self.finish_prompt_provider_start(started).await?
+                {
+                    // The Stop ends this prompt; the ones behind it start by themselves.
+                    if self.settle_queued_prompt_of_stopped_start(
+                        &session_for_retry,
+                        &agent_for_retry,
+                        queue_head.id(),
+                        stopped_by,
+                    )? {
+                        self.spawn_idle_local_prompt_queue_promotion(
+                            &session_for_retry,
+                            &agent_for_retry,
+                        )?;
+                    }
+                    return Ok(None);
+                }
                 self.retry_process_retirement(move |app| {
                     app.advance_next_queued_prompt(&session_for_retry, &agent_for_retry)
                 })
@@ -1016,14 +1130,11 @@ impl KernelRuntimeState {
         };
         let diagnostic =
             format!("Structured provider output polling failed after repeated failures: {error}");
-        let adapter_key = self
-            .owned
-            .provider_store
-            .get_run(provider_run_id)?
-            .adapter_key()
-            .to_string();
-        let termination = if crate::provider::is_opencode_server_stall_error(&adapter_key, error) {
+        let run = self.owned.provider_store.get_run(provider_run_id)?;
+        let adapter_key = run.adapter_key().to_string();
+        let termination = if crate::provider::is_unresponsive_provider_error(error) {
             crate::provider::ProviderRunTermination::unresponsive_provider(
+                run.provider(),
                 &diagnostic,
                 crate::session::unix_epoch_ms(),
             )
@@ -1196,4 +1307,52 @@ pub(super) enum SubstituteRerun {
     Started,
     /// The failed attempt was recorded, but no substitute could start.
     Exhausted,
+}
+
+impl KernelRuntimeState {
+    /// Row 1960: puts a local turn whose provider stopped answering into the agent's stored queue
+    /// once more. It starts from there after its delay, so a restart in between does not lose it.
+    fn store_repeat_of_unanswered_turn(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        unanswered: &crate::session::PromptQueueItem,
+    ) -> Result<(), DaemonError> {
+        let owned = &self.owned;
+        let agent = owned.agent_store.get_agent(agent_id)?;
+        let repeat_id = format!("{}{}", crate::app::TURN_REPEAT_PREFIX, unanswered.id());
+        let mut repeat =
+            self.interrupted_request_again(&agent, unanswered, repeat_id.clone(), None)?;
+        repeat.force_queue = true;
+        owned.admit_agent_task(&repeat)?;
+        let stored = owned
+            .submit_local_prepared_prompt(&repeat)
+            .and_then(|queued| {
+                queued.ok_or_else(|| DaemonError::LocalTransport {
+                    operation: "repeat an unanswered request",
+                    message: "the agent works on another machine by now".into(),
+                })
+            });
+        if stored.is_err() {
+            // It may stand in the queue although writing it down failed. The person reads that the
+            // request stopped, so this copy must not run.
+            if let Ok(session) = owned.session_store.get_session(session_id) {
+                owned
+                    .prompt_state_owner
+                    .remove_queued_prompt(&session, agent_id, &repeat_id);
+            }
+            owned.withdraw_agent_task(&repeat_id)?;
+        }
+        stored.map(|_| ())
+    }
+}
+
+impl KernelRuntimeOwnedState {
+    fn has_queued_prompt(&self, session_id: &str, agent_id: &str) -> Result<bool, DaemonError> {
+        let session = self.session_store.get_session(session_id)?;
+        Ok(self
+            .prompt_state_owner
+            .peek_next_queued_prompt(&session, agent_id)
+            .is_some())
+    }
 }

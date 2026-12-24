@@ -1,6 +1,7 @@
 //! Mobile data and the SIM through the services the phone shell uses: ModemManager for the modem,
 //! its SIM and the network it is on, NetworkManager for the mobile data connection, so the shell's
 //! data switch and this one are the same switch.
+use super::refusals::{self, Spoken};
 use super::signals::{Place, Watched};
 use super::{log_warn, refusal_name, timed_out};
 use crate::error::DaemonError;
@@ -15,6 +16,7 @@ use zbus::Connection;
 const MODEM_MANAGER: &str = "/org/freedesktop/ModemManager1";
 const MODEM: &str = "org.freedesktop.ModemManager1.Modem";
 const MODEM_3GPP: &str = "org.freedesktop.ModemManager1.Modem.Modem3gpp";
+const MODEM_SILENCE: &str = "ModemManager did not answer in time. Try again.";
 const MODEM_MANAGER_ERROR: &str = "org.freedesktop.ModemManager1.Error.";
 const NETWORK_MANAGER: &str = "org.freedesktop.NetworkManager";
 const NETWORK_MANAGER_PATH: &str = "/org/freedesktop/NetworkManager";
@@ -403,7 +405,10 @@ pub(super) const PANEL: &[Watched] = &[
                     "UnlockRetries",
                 ],
             ),
-            (MODEM_3GPP, &["OperatorName", "RegistrationState"]),
+            (
+                MODEM_3GPP,
+                &["OperatorName", "PacketServiceState", "RegistrationState"],
+            ),
         ],
         levels: &[(MODEM, "SignalQuality")],
         signals: &[],
@@ -449,6 +454,24 @@ pub(super) enum DefaultData {
     SimNotReady,
     /// NetworkManager has not exposed the modem device yet; retry once it does.
     WaitingForNetworkDevice,
+}
+
+/// Whether this machine reaches the internet over mobile data, or over another connection that counts every byte, such as
+/// the hotspot of another phone. `None`: NetworkManager does not say.
+pub(super) async fn counts_bytes(bus: &Connection) -> Option<bool> {
+    let manager =
+        OwnedObjectPath::from(ObjectPath::from_static_str_unchecked(NETWORK_MANAGER_PATH));
+    let route = super::properties(bus, NETWORK_MANAGER, &manager, NETWORK_MANAGER)
+        .await
+        .ok()?;
+    let kind = route.get("PrimaryConnectionType")?;
+    let mobile = matches!(kind.downcast_ref::<&str>().ok()?, "gsm" | "cdma");
+    // NetworkManager's own words: 1 is yes, 3 is "probably".
+    let counted = route
+        .get("Metered")
+        .and_then(|metered| metered.downcast_ref::<u32>().ok())
+        .is_some_and(|metered| matches!(metered, 1 | 3));
+    Some(mobile || counted)
 }
 
 /// Whether mobile data is this machine's way to the internet and the network has taken it away, as many networks do
@@ -590,7 +613,7 @@ impl<'a> Mobile<'a> {
         let device = device.ok_or_else(|| {
             failure(
                 "mobile_data_unavailable",
-                "NetworkManager has not taken up this phone's modem yet. Try again in a moment."
+                "This phone's modem is not ready for mobile data yet. Try again in a moment."
                     .to_owned(),
             )
         })?;
@@ -941,13 +964,6 @@ fn puk_required() -> DaemonError {
     )
 }
 
-fn permission_denied() -> DaemonError {
-    failure(
-        "device_permission_denied",
-        "This machine does not let Chariox change mobile data or the SIM. Allow the kernel's user to manage ModemManager and NetworkManager (polkit).".to_owned(),
-    )
-}
-
 /// The name of a ModemManager refusal without its `org.freedesktop.ModemManager1.Error.` prefix.
 fn modem_error(error: &zbus::Error) -> Option<String> {
     Some(
@@ -957,14 +973,10 @@ fn modem_error(error: &zbus::Error) -> Option<String> {
     )
 }
 
-/// A service's refusal in plain words: a permission refusal says how to grant it, and what the
-/// service itself said goes to the log.
-fn service_refused(error: zbus::Error, service: &str, own_errors: &str) -> DaemonError {
+/// A service's refusal in plain words; what the service itself said goes to the log.
+fn service_refused(error: zbus::Error, service: Spoken, own_errors: &str) -> DaemonError {
     if timed_out(&error) {
-        return failure(
-            "mobile_unavailable",
-            format!("{service} did not answer in time. Try again."),
-        );
+        return failure("mobile_unavailable", service.timed_out());
     }
     match refusal_name(&error).as_deref() {
         Some(name)
@@ -972,37 +984,43 @@ fn service_refused(error: zbus::Error, service: &str, own_errors: &str) -> Daemo
                 || name == "org.freedesktop.ModemManager1.Error.Core.Unauthorized"
                 || (name.starts_with(NETWORK_MANAGER) && name.ends_with(".PermissionDenied")) =>
         {
-            permission_denied()
+            service.not_allowed("change mobile data or the SIM")
         }
         Some(name) if name.starts_with(own_errors) => {
             log_warn(
                 "the service refused a mobile request",
-                serde_json::json!({"service": service, "error": error.to_string()}),
+                serde_json::json!({"service": service.program(), "error": error.to_string()}),
             );
-            failure(
-                "mobile_refused",
-                format!("{service} refused that; its reason is in the kernel's log. Try again."),
-            )
+            failure("mobile_refused", service.refused())
         }
         _ => {
             log_warn(
                 "the service does not answer a mobile request",
-                serde_json::json!({"service": service, "error": error.to_string()}),
+                serde_json::json!({"service": service.program(), "error": error.to_string()}),
             );
-            failure(
-                "mobile_unavailable",
-                format!(
-                    "{service} does not answer. Check that it runs on this machine, then try again."
-                ),
-            )
+            failure("mobile_unavailable", service.unanswered())
         }
     }
 }
 
+/// ModemManager runs and leaves a question open.
+pub(super) fn modem_silence() -> DaemonError {
+    failure("mobile_unavailable", MODEM_SILENCE.to_owned())
+}
+
+pub(super) fn modem_was_silent(error: &DaemonError) -> bool {
+    matches!(error, DaemonError::MachineRequest { message, .. } if message == MODEM_SILENCE)
+}
+
 fn modem_refused(error: zbus::Error) -> DaemonError {
-    service_refused(error, "ModemManager", MODEM_MANAGER_ERROR)
+    if timed_out(&error)
+        || refusal_name(&error).as_deref() == Some("org.freedesktop.DBus.Error.NoReply")
+    {
+        return modem_silence();
+    }
+    service_refused(error, refusals::MODEM, MODEM_MANAGER_ERROR)
 }
 
 fn network_refused(error: zbus::Error) -> DaemonError {
-    service_refused(error, "NetworkManager", NETWORK_MANAGER)
+    service_refused(error, refusals::MOBILE_DATA, NETWORK_MANAGER)
 }

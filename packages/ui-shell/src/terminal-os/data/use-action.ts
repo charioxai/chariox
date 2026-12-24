@@ -9,22 +9,30 @@ const recordKey = <T, P>(kernel: KernelId | null, resource: Resource<T, P>, para
   JSON.stringify([kernel, resource.name, resource.params.encode(params)])
 
 const internalIdentifier = /`[^`]*[0-9a-f]{8,}[^`]*`|\b[0-9a-f]{12,}\b/i
+const browserFetchError = /^(?:typeerror:\s*)?(?:failed to fetch|load failed|networkerror(?:\s+when\s+attempting\s+to\s+fetch\s+resource)?|the network connection was lost|network request failed)\.?$/i
 
 export interface RollbackNoticeDetails {
   readonly machineName?: string | null | undefined
   readonly revertedTo?: string | null | undefined
+  /** The reason in plain words for an answer only this action knows; null leaves it to the general wording. */
+  readonly reason?: ((raw: string, machineName?: string | null) => string | null) | undefined
 }
 
-function machineReason(error: unknown, machineName?: string | null): string {
+/** Something the machine's own system misses (a file, a program, a container) says nothing about the thing the person acted on. */
+const systemMisses = /\bos error \d+|\bno such (?:file|container|image|network|volume|process|device|host)\b|\bcommand not found\b|\bnot found at \//i
+
+function machineReason(error: unknown, machineName?: string | null, reason?: RollbackNoticeDetails["reason"]): string {
   const raw = error instanceof Error ? error.message : typeof error === "string" ? error : ""
   const machine = machineName?.trim() || "the machine"
   if (isKernelAwayMessage(raw) || /\b(?:not connected|disconnected|offline|client closed|websocket)\b/i.test(raw)) {
     return `${machine} is offline.`
   }
+  const known = reason?.(raw, machineName)
+  if (known) return known
   if (/\b(?:timed out|timeout)\b/i.test(raw)) {
     return `${machine} didn’t answer in time.`
   }
-  if (/\b(?:was not found|not found|does not exist|no such|unknown (?:subscription|trigger|workflow|agent))\b/i.test(raw)) {
+  if (!systemMisses.test(raw) && /\b(?:was not found|not found|does not exist|no such|unknown (?:subscription|trigger|workflow|agent|slice))\b/i.test(raw)) {
     return "it no longer exists."
   }
   const plain = plainFailureText(error, "").replace(/\bkernel\b/gi, match => match[0] === "K" ? "Machine" : "machine").trim()
@@ -36,13 +44,19 @@ function machineReason(error: unknown, machineName?: string | null): string {
 
 /**
  * Plain-language rollback notice for a failed person action (UI Rule 1 / Row 670):
- * always explains WHY from the machine's answer, avoids dead-end "Try again" text,
- * never leaks internal IDs or "kernel", and names what the visible value reverted to when given.
+ * explains WHY from the machine's answer, replaces raw browser fetch errors with
+ * clear next-step guidance, never leaks internal IDs or "kernel", and names what
+ * the visible value reverted to when given.
  */
 export function formatRollbackReason(fallback: string, error: unknown, details?: RollbackNoticeDetails): string {
   const summary = fallback.replace(/[.:\s]+$/, "")
-  const why = machineReason(error, details?.machineName)
+  const raw = (error instanceof Error ? error.message : typeof error === "string" ? error : "").trim()
   const back = details?.revertedTo?.trim()
+  if (browserFetchError.test(raw)) {
+    const base = `${summary}. Try again.`
+    return back ? `${base} It’s back to ${back}.` : base
+  }
+  const why = machineReason(error, details?.machineName, details?.reason)
   const base = why.toLowerCase() === `${summary.toLowerCase()}.` ? `${summary}.` : `${summary}: ${why}`
   return back ? `${base} It’s back to ${back}.` : base
 }
@@ -99,6 +113,7 @@ export function useOptimisticResourceAction<T, P, A extends readonly unknown[]>(
     readonly send: (...args: A) => Promise<T | void>
     readonly failureMessage?: string | ((...args: A) => string)
     readonly failureDetails?: (previous: T | undefined, ...args: A) => RollbackNoticeDetails | undefined
+    readonly onFailure?: (message: string, ...args: A) => void
     readonly notify?: ActionFailureNotifier
   },
 ) {
@@ -136,6 +151,7 @@ export function useOptimisticMultiResourceAction<T, P, A extends readonly unknow
     readonly reflected?: (confirmed: T | undefined, ...args: A) => boolean
     readonly failureMessage?: string | ((...args: A) => string)
     readonly failureDetails?: (previous: T | undefined, ...args: A) => RollbackNoticeDetails | undefined
+    readonly onFailure?: (message: string, ...args: A) => void
     readonly notify?: ActionFailureNotifier
   },
 ) {
@@ -156,7 +172,9 @@ export function useOptimisticMultiResourceAction<T, P, A extends readonly unknow
       } catch (error) {
         reportUiError(name, error)
         const fallback = typeof options.failureMessage === "function" ? options.failureMessage(...args) : (options.failureMessage ?? "Couldn’t save that change")
-        ;(options.notify ?? shellNotify)?.(formatRollbackReason(fallback, error, options.failureDetails?.(previous, ...args)))
+        const message = formatRollbackReason(fallback, error, options.failureDetails?.(previous, ...args))
+        options.onFailure?.(message, ...args)
+        ;(options.notify ?? shellNotify)?.(message)
         return false
       }
     },

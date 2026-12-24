@@ -30,17 +30,22 @@ export const appearanceStyles = `
 .terminal-os .appearance-row > .kernel-choice-name { display: grid; gap: calc(var(--density-pad-block) / 2); flex: 1 1 0; min-width: 0; }
 .terminal-os .appearance-value { display: flex; flex: 0 0 calc(var(--room-panel-w) - var(--density-gap)); justify-content: flex-end; min-width: 0; }
 .terminal-os .appearance-trail { display: flex; flex: 0 0 calc(var(--density-gap) * 8); justify-content: flex-end; }
-.terminal-os .appearance-value > .workflow-settings-button, .terminal-os .appearance-value > input { width: 100%; justify-content: flex-start; overflow: hidden; white-space: nowrap; }
+.terminal-os .appearance-value > .workflow-settings-button, .terminal-os .appearance-value > input { width: 100%; max-width: 100%; box-sizing: border-box; justify-content: flex-start; overflow: hidden; white-space: nowrap; }
 .terminal-os .appearance-value > .workflow-settings-button > span, .terminal-os .appearance-value > .workflow-settings-button > small { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .terminal-os .appearance-value > .workflow-settings-button > .icon:last-child:not(:first-child) { margin-left: auto; color: var(--muted); }
 .terminal-os .appearance-value > .workflow-settings-button > small { color: var(--muted); }
 .terminal-os .appearance-page > .nav-row-primary > small { margin-left: auto; }
 .terminal-os .appearance-page > .nav-row-primary > small + .icon:last-child { margin-left: var(--density-pad-inline); }
 .terminal-os [data-import-menu] { width: var(--workflow-settings-width); }
-@container (max-width: 28rem) {
-  .terminal-os .appearance-row { flex-wrap: wrap; }
-  .terminal-os .appearance-value { flex: 1 1 auto; }
-  .terminal-os .appearance-trail { flex: 0 0 auto; }
+@container (max-width: 30em) {
+  .terminal-os .appearance-row { flex-wrap: wrap; align-items: center; row-gap: var(--density-pad-block); min-width: 0; max-width: 100%; box-sizing: border-box; }
+  .terminal-os .appearance-row:not(.appearance-row-compact):not(.customize-save-as) > .kernel-choice-name { flex: 1 0 100%; }
+  .terminal-os .appearance-row > .kernel-choice-name > span, .terminal-os .appearance-row > .kernel-choice-name > small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .terminal-os .appearance-row:not(.appearance-row-compact) > .appearance-value { flex: 1 1 0; min-width: 0; max-width: 100%; justify-content: flex-start; }
+  .terminal-os .appearance-row > .appearance-trail { flex: 0 0 auto; }
+  .terminal-os .appearance-row:not(.appearance-row-compact) > .appearance-trail:empty { display: none; }
+  .terminal-os .appearance-row.appearance-row-compact > .kernel-choice-name { flex: 1 1 10em; }
+  .terminal-os .appearance-row.appearance-row-compact > .appearance-value { display: none; }
 }
 .terminal-os .appearance-phone-scrim { display: none; }
 @media (max-width: 700px) {
@@ -62,7 +67,7 @@ export const appearanceStyles = `
   .terminal-os .appearance-page .workflow-settings-button, .terminal-os .appearance-page .appearance-value > input { min-height: var(--touch-target); height: var(--touch-target); box-sizing: border-box; }
   .terminal-os .appearance-page .appearance-trail > .workflow-settings-button { width: 4.5rem; justify-content: center; padding-inline: var(--density-gap); }
   .terminal-os .appearance-page .appearance-trail > .agents-tool { width: var(--touch-target); height: var(--touch-target); min-width: var(--touch-target); min-height: var(--touch-target); padding: 0; justify-content: center; }
-  .terminal-os .appearance-phone-scrim { display: block; position: fixed; inset: 0; z-index: calc(var(--z-toast) * 7 + var(--z-sidebar)); background: color-mix(in srgb, var(--ink) 42%, transparent); backdrop-filter: none; }
+  .terminal-os .appearance-phone-scrim { display: block; position: fixed; inset: 0; z-index: calc(var(--z-toast) * 7 + var(--z-sidebar)); background: var(--sheet-shade); backdrop-filter: none; }
   .terminal-os .shell > .provider-menu:is([data-import-menu], [data-colour-picker], [data-own-theme-menu]) { position: fixed; left: var(--density-gap) !important; right: var(--density-gap) !important; bottom: max(var(--density-gap), env(safe-area-inset-bottom)) !important; top: auto !important; width: auto !important; max-width: none !important; max-height: 72dvh !important; overflow: auto; z-index: calc(var(--z-toast) * 7 + var(--z-modal)); border-radius: calc(var(--density-radius) * 2); padding: var(--density-gap); box-sizing: border-box; }
   .terminal-os :is([data-import-menu], [data-own-theme-menu]) .agent-option-choice { min-height: var(--touch-target); padding-inline: var(--density-gap); }
   .terminal-os .appearance-page .theme-card-menu { width: var(--touch-target); height: var(--touch-target); }

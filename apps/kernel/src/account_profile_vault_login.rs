@@ -106,6 +106,7 @@ impl ProviderAccountProfileRegistry {
     }
 
     /// Whether the profile's login is a Vault credential, which only the Vault can carry.
+    /// Linked profiles inherit their credential from their linked source profile.
     pub(crate) fn login_is_vault_credential(
         &self,
         owner_user_id: &str,
@@ -113,10 +114,15 @@ impl ProviderAccountProfileRegistry {
         profile_id: &str,
     ) -> Result<bool, DaemonError> {
         let profile = self.get(owner_user_id, provider, profile_id)?;
-        crate::provider::provider_account_credential_uses_vault(
+        let source = self.credential_source_profile_id(
             owner_user_id,
             &profile.provider,
             &profile.profile_id,
+        )?;
+        crate::provider::provider_account_credential_uses_vault(
+            owner_user_id,
+            &profile.provider,
+            &source,
         )
     }
 
@@ -129,11 +135,16 @@ impl ProviderAccountProfileRegistry {
         seal: &VaultLoginSeal<'_>,
     ) -> Result<VaultLoginMaterialization, DaemonError> {
         let profile = self.get(owner_user_id, provider, profile_id)?;
+        let source = self.credential_source_profile_id(
+            owner_user_id,
+            &profile.provider,
+            &profile.profile_id,
+        )?;
         if profile.auth_state != ProviderAccountAuthState::Authenticated
             || !crate::provider::provider_account_credential_uses_vault(
                 owner_user_id,
                 &profile.provider,
-                &profile.profile_id,
+                &source,
             )?
         {
             return Err(registry_error(
@@ -145,7 +156,7 @@ impl ProviderAccountProfileRegistry {
             config,
             owner_user_id,
             &profile.provider,
-            &profile.profile_id,
+            &source,
         )?;
         let secret = selected
             .iter()
@@ -157,7 +168,12 @@ impl ProviderAccountProfileRegistry {
                     "the selected account has no Vault credential",
                 )
             })?;
-        provider_vault_login::seal(
+        let token_issued_at_ms = crate::provider::provider_account_credential_issued_at_ms(
+            owner_user_id,
+            &profile.provider,
+            &source,
+        )?;
+        provider_vault_login::seal_with_issued_at(
             seal.source_private_key,
             seal.target_public_key,
             &VaultLoginBinding {
@@ -177,6 +193,7 @@ impl ProviderAccountProfileRegistry {
                 is_default: profile.is_default,
             },
             &secret,
+            token_issued_at_ms,
         )
     }
 
@@ -276,13 +293,14 @@ impl ProviderAccountProfileRegistry {
         // A login that fails the official check is never written. An orphan value left by a
         // crash after this point has no registered profile, so nothing can select it, and a
         // retry replaces it.
-        if let Err(error) = crate::provider::store_provider_account_credential(
+        if let Err(error) = crate::provider::store_provider_account_credential_with_issued_at(
             config,
             owner_user_id,
             provider,
             profile_id,
             &secret,
             true,
+            login.token_issued_at_ms,
         ) {
             if self
                 .read_document()
@@ -349,6 +367,7 @@ impl ProviderAccountProfileRegistry {
                 }),
                 transferred_from: None,
                 local_credential_source: None,
+                signed_in_once: Some(true),
             });
             next.remember_claude_merges();
             self.persist_locked(&next)?;

@@ -337,7 +337,7 @@ fn read_proc_cpu() -> ProcCpuReading {
         .unwrap_or(100);
     let ticks_to_us = |ticks: u64| ticks.saturating_mul(1_000_000) / ticks_per_sec;
 
-    let process_cpu_us = std::fs::read_to_string("/proc/self/stat")
+    let process_cpu_us = crate::runtime::proc_file::text("/proc/self/stat")
         .ok()
         .and_then(|line| parse_proc_stat_line(&line).map(|(_, ticks)| ticks_to_us(ticks)))
         .unwrap_or(0);
@@ -356,7 +356,7 @@ fn read_proc_cpu() -> ProcCpuReading {
                 continue;
             };
             thread_count = thread_count.saturating_add(1);
-            let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
+            let Ok(stat) = crate::runtime::proc_file::text(entry.path().join("stat")) else {
                 continue;
             };
             let Some((comm, ticks)) = parse_proc_stat_line(&stat) else {

@@ -51,7 +51,8 @@ test('camera_open_view is declared for agents and the person with the same input
   assert.ok(tool && action, 'declared in tools.json and ui-actions.json');
   assert.deepEqual(action.inputSchema, tool.inputSchema);
   assert.deepEqual(tool.inputSchema.properties.view.enum, ['viewfinder', 'album']);
-  assert.equal(action.effect, 'write');
+  const group = JSON.parse(fs.readFileSync(path.join(cameraDir, 'app.json'), 'utf8')).agentActions.find((entry) => entry.actions.includes('camera_open_view'));
+  assert.equal(group.does, 'change');
   assert.equal(typeof runtime.tools.camera_open_view, 'function');
 });
 

@@ -194,6 +194,12 @@ function readDaemonId(response: unknown): string | null {
   return typeof id === "string" && id.trim().length > 0 ? id : null
 }
 
+/** Without its relay connection a kernel lists only its own accounts, so the list says nothing about other machines. */
+function waitsForRelayConnection(response: unknown): boolean {
+  const status = readOwnProperty(readOwnProperty(response, "RelayStatus"), "status")
+  return readOwnProperty(status, "configured") === true && readOwnProperty(status, "connected") === false
+}
+
 function findMatchingSelfOffer(
   response: unknown,
   provider: string,
@@ -358,8 +364,15 @@ export async function runAccountsCopyRequest(
       if (unavailablePeer) {
         throw new CommandFailure(unavailablePeer.code, unavailablePeer.message)
       }
+      const relayStatus = await send({ RelayStatus: null })
+      if (waitsForRelayConnection(relayStatus)) {
+        throw new CommandFailure(
+          "provider_account_copy_unavailable",
+          `This machine is not connected yet, so it cannot reach "${from}". Wait until it is connected, then retry.`,
+        )
+      }
       if ((replace || hasOperationId) && options.resolveSourceSelfOffer) {
-        const targetKernelId = readDaemonId(await send({ RelayStatus: null }))
+        const targetKernelId = readDaemonId(relayStatus)
         const selfOffer = await options.resolveSourceSelfOffer(from, normalizedProvider, accountProfile)
         if (!targetKernelId || !selfOffer || selfOffer.source_kernel_id === targetKernelId) {
           throw error

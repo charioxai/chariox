@@ -2,9 +2,9 @@
   "cases": [
     {
       "expected": {
-        "contentDigest": "sha256:e4140c29ac76d834f668f298d8e439f325a4a1676cc708d37e98e81d6cdd3c88",
-        "deliveredDigest": "sha256:4fa6eaac8822e7b50956808e94bf20cdb8007f2d7b5c2b327b1de63e58f9ffa5",
-        "publisherArchiveDigest": "sha256:4fa6eaac8822e7b50956808e94bf20cdb8007f2d7b5c2b327b1de63e58f9ffa5",
+        "contentDigest": "sha256:219f8d6f114ff054dd80a48822080d718114e512969bcb5b237854bdfe1f2ce1",
+        "deliveredDigest": "sha256:d2a9882874413eefef8e1f3575c637bbbcf2197448e78ee2d82c268ec5e14d5a",
+        "publisherArchiveDigest": "sha256:d2a9882874413eefef8e1f3575c637bbbcf2197448e78ee2d82c268ec5e14d5a",
         "reviewKeyIds": []
       },
       "input": {
@@ -16,9 +16,9 @@
     },
     {
       "expected": {
-        "contentDigest": "sha256:e4140c29ac76d834f668f298d8e439f325a4a1676cc708d37e98e81d6cdd3c88",
-        "deliveredDigest": "sha256:7bb868aab302a5ff0bcd6dbb3b0f98d9fff6bf286eebcd69f7a4ca9d37b45431",
-        "publisherArchiveDigest": "sha256:4fa6eaac8822e7b50956808e94bf20cdb8007f2d7b5c2b327b1de63e58f9ffa5",
+        "contentDigest": "sha256:219f8d6f114ff054dd80a48822080d718114e512969bcb5b237854bdfe1f2ce1",
+        "deliveredDigest": "sha256:91b078bc39ea0bfc87645a7bc8dd519e607d51d6f0f0af058d374d84ab80025a",
+        "publisherArchiveDigest": "sha256:d2a9882874413eefef8e1f3575c637bbbcf2197448e78ee2d82c268ec5e14d5a",
         "reviewKeyIds": [
           "reviewer-a"
         ]
@@ -34,9 +34,9 @@
     },
     {
       "expected": {
-        "contentDigest": "sha256:e4140c29ac76d834f668f298d8e439f325a4a1676cc708d37e98e81d6cdd3c88",
-        "deliveredDigest": "sha256:f7fa0351586425be8aa0015d5311ae642641255eea9bf3dd82fc2b8414b9f696",
-        "publisherArchiveDigest": "sha256:4fa6eaac8822e7b50956808e94bf20cdb8007f2d7b5c2b327b1de63e58f9ffa5",
+        "contentDigest": "sha256:219f8d6f114ff054dd80a48822080d718114e512969bcb5b237854bdfe1f2ce1",
+        "deliveredDigest": "sha256:73d377d044141f14f1def1ab60a96e43191e201dce0825c8c00dba3e62204f09",
+        "publisherArchiveDigest": "sha256:d2a9882874413eefef8e1f3575c637bbbcf2197448e78ee2d82c268ec5e14d5a",
         "reviewKeyIds": [
           "reviewer-a",
           "reviewer-b"
@@ -54,9 +54,9 @@
     },
     {
       "expected": {
-        "contentDigest": "sha256:e4140c29ac76d834f668f298d8e439f325a4a1676cc708d37e98e81d6cdd3c88",
-        "deliveredDigest": "sha256:f7fa0351586425be8aa0015d5311ae642641255eea9bf3dd82fc2b8414b9f696",
-        "publisherArchiveDigest": "sha256:4fa6eaac8822e7b50956808e94bf20cdb8007f2d7b5c2b327b1de63e58f9ffa5",
+        "contentDigest": "sha256:219f8d6f114ff054dd80a48822080d718114e512969bcb5b237854bdfe1f2ce1",
+        "deliveredDigest": "sha256:73d377d044141f14f1def1ab60a96e43191e201dce0825c8c00dba3e62204f09",
+        "publisherArchiveDigest": "sha256:d2a9882874413eefef8e1f3575c637bbbcf2197448e78ee2d82c268ec5e14d5a",
         "reviewKeyIds": [
           "reviewer-a",
           "reviewer-b"
@@ -74,9 +74,9 @@
     },
     {
       "expected": {
-        "contentDigest": "sha256:e4140c29ac76d834f668f298d8e439f325a4a1676cc708d37e98e81d6cdd3c88",
-        "deliveredDigest": "sha256:7bb868aab302a5ff0bcd6dbb3b0f98d9fff6bf286eebcd69f7a4ca9d37b45431",
-        "publisherArchiveDigest": "sha256:4fa6eaac8822e7b50956808e94bf20cdb8007f2d7b5c2b327b1de63e58f9ffa5",
+        "contentDigest": "sha256:219f8d6f114ff054dd80a48822080d718114e512969bcb5b237854bdfe1f2ce1",
+        "deliveredDigest": "sha256:91b078bc39ea0bfc87645a7bc8dd519e607d51d6f0f0af058d374d84ab80025a",
+        "publisherArchiveDigest": "sha256:d2a9882874413eefef8e1f3575c637bbbcf2197448e78ee2d82c268ec5e14d5a",
         "reviewKeyIds": [
           "reviewer-a"
         ]
@@ -92,9 +92,9 @@
     },
     {
       "expected": {
-        "contentDigest": "sha256:978a969848d1e60db0f78ff62a8b247ced9fafe070158ae44c204cecffd0cc15",
-        "deliveredDigest": "sha256:ed97385eb01e8889cd252b0401a7543c3b389d3d3350bc26f4124df2fcae7652",
-        "publisherArchiveDigest": "sha256:fdd47f2e5d0cc303117523293c78f1d0debb0913da9b3a92518f48d74017230f",
+        "contentDigest": "sha256:0a103f32d8a396dbe60be2500a2f884a0ad378f6b0dffb6dcabdb9851b65ad41",
+        "deliveredDigest": "sha256:96217defc5e1cb66dfd27c1f3603e2ce693a5c8a037c3dfea0b687ec615d1efb",
+        "publisherArchiveDigest": "sha256:0aa3301087e25a8e02af6ef015f00bc02ccb5ea5ad0b0e577f7189d1cc37f955",
         "reviewKeyIds": [
           "reviewer-a"
         ]
@@ -117,12 +117,48 @@
       "schemas/actions.json": "{\"actions\": [{\"name\": \"create_todo\", \"inputSchema\": {\"type\": \"object\", \"properties\": {\"id\": {\"type\": \"string\"}}, \"required\": [\"id\"], \"additionalProperties\": false}, \"criticalValidation\": {\"reason\": \"Confirm creation\", \"userVerification\": true}, \"effectRoutes\": [{\"origin\": \"https://api.example.com\", \"method\": \"POST\", \"path\": \"/todos\", \"connection\": \"todo_account\"}]}]}",
       "schemas/events.json": "{\"events\": [{\"name\": \"todo_due\", \"schemaVersion\": 1, \"direction\": \"outgoing\", \"payloadSchema\": {\"type\": \"object\", \"properties\": {\"id\": {\"type\": \"string\"}}, \"required\": [\"id\"], \"additionalProperties\": false}}]}",
       "schemas/tools.json": "{\"tools\": [{\"name\": \"create_todo\", \"inputSchema\": {\"type\": \"object\", \"properties\": {\"id\": {\"type\": \"string\"}}, \"required\": [\"id\"], \"additionalProperties\": false}, \"action\": \"create_todo\"}]}",
-      "schemas/ui-actions.json": "{\"uiActions\": [{\"name\": \"add_todo\", \"description\": \"Add a todo to the current list\", \"inputSchema\": {\"type\": \"object\", \"properties\": {\"id\": {\"type\": \"string\"}}, \"required\": [\"id\"], \"additionalProperties\": false}, \"effect\": \"write\"}, {\"name\": \"list_todos\", \"description\": \"Read the current list\", \"inputSchema\": {\"type\": \"object\", \"additionalProperties\": false}, \"effect\": \"read\"}, {\"name\": \"clear_list\", \"description\": \"Remove every todo\", \"inputSchema\": {\"type\": \"object\", \"additionalProperties\": false}, \"effect\": \"approval\", \"approvalReason\": \"Clear the whole list\"}]}",
+      "schemas/ui-actions.json": "{\"uiActions\": [{\"name\": \"add_todo\", \"description\": \"Add a todo to the current list\", \"inputSchema\": {\"type\": \"object\", \"properties\": {\"id\": {\"type\": \"string\"}}, \"required\": [\"id\"], \"additionalProperties\": false}}, {\"name\": \"list_todos\", \"description\": \"Read the current list\", \"inputSchema\": {\"type\": \"object\", \"additionalProperties\": false}}, {\"name\": \"clear_list\", \"description\": \"Remove every todo\", \"inputSchema\": {\"type\": \"object\", \"additionalProperties\": false}}]}",
       "ui/index.html": "<!doctype html><title>Todo</title>"
     },
     "manifest": {
       "actions": "schemas/actions.json",
-      "appContractVersion": 2,
+      "agentActions": [
+        {
+          "actions": [
+            "list_todos"
+          ],
+          "does": "read",
+          "id": "read",
+          "name": "See todos"
+        },
+        {
+          "actions": [
+            "add_todo",
+            "create_todo"
+          ],
+          "does": "change",
+          "id": "change",
+          "labels": [
+            "reaches_people"
+          ],
+          "name": "Add todos",
+          "per": [
+            "id"
+          ]
+        },
+        {
+          "actions": [
+            "clear_list"
+          ],
+          "does": "change",
+          "id": "delete",
+          "labels": [
+            "permanent"
+          ],
+          "name": "Delete todos"
+        }
+      ],
+      "appContractVersion": 3,
       "appId": "com.example.todo",
       "build": {
         "language": "wit-fixture",

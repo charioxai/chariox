@@ -320,7 +320,11 @@ mod tests {
     #[test]
     fn skills_v2_transfer_refuses_provider_account_files_before_installing() {
         let f = Fixture::new();
-        for path in ["auth.json", ".credentials.json", "opencode/AUTH.JSON"] {
+        for path in [
+            "auth.json",
+            ".credentials.json",
+            "opencode/CREDENTIALS.JSON",
+        ] {
             let mut package = f.package.clone();
             let mut file = package.files[0].clone();
             file.path = path.into();

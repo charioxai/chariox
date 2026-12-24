@@ -21,6 +21,7 @@ export const registryLockCalls = [
   { call: 'samples_for_key', form: 'path', defined: processResources, via: 'registry()' },
   { call: 'submit_line_for_key', form: 'path', defined: processResources, via: 'observation_for_key(' },
   { call: 'outside_ended_for_key', form: 'path', defined: processControl, via: 'registry()' },
+  { call: 'lists_process', form: 'path', defined: processControl, via: 'registry()' },
   { call: 'stop_for_key', form: 'path', defined: processControl, via: 'ask(' },
   { call: 'start_now_for_key', form: 'path', defined: processControl, via: 'ask(' },
   { call: 'end_owner', form: 'path', defined: processControl, via: 'registry()' },

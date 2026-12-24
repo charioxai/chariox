@@ -1,6 +1,6 @@
 use super::*;
 
-fn blocked_entry() -> (
+pub(super) fn blocked_entry() -> (
     KernelRuntimeState,
     String,
     String,

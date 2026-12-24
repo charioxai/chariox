@@ -30,6 +30,9 @@ pub struct SpawnAgentRequest {
     /// Where the provider compacts the conversation; omitted keeps the provider's default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_context_tokens: Option<u64>,
+    /// Lasting instructions of the new agent; see `UpdateAgentConfigRequest.instructions`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub execution_mode: Option<crate::provider::AgentExecutionMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -76,6 +79,9 @@ pub struct SpawnAgentsRequestItem {
     /// Where the provider compacts the conversation; omitted keeps the provider's default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_context_tokens: Option<u64>,
+    /// Lasting instructions of the new agent; see `UpdateAgentConfigRequest.instructions`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub execution_mode: Option<crate::provider::AgentExecutionMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -94,6 +100,7 @@ pub struct SpawnAgentsRequestItem {
 impl SpawnAgentsRequestItem {
     pub fn into_spawn_agent_request(self, session_id: String) -> SpawnAgentRequest {
         SpawnAgentRequest {
+            instructions: self.instructions,
             initial_task: None,
             peer_spawn: None,
             max_context_tokens: self.max_context_tokens,

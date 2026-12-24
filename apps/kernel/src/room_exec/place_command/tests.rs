@@ -33,6 +33,7 @@ fn kernel(name: &str, id: &str, status: GatewayKernelStatus, gateway_ready: bool
         via: GatewayKernelVia::Hosted,
         protocol: None,
         update: GatewayKernelUpdate::Current,
+        approved_by: None,
     }
 }
 

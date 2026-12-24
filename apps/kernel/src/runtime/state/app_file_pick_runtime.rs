@@ -4,6 +4,7 @@
 //! `SaveAppFileExport` (taking the offered copy), or declines; App code, an
 //! App view or an agent cannot answer. Protocol 394: the owner revokes
 //! requests and grants the App has not used (`RevokeAppFileGrants`).
+use super::app_request_card::AppRequestNames;
 use super::KernelRuntimeState;
 use crate::durable_state::app_active_release::ActiveReleaseError;
 use crate::durable_state::app_file_exports::{FileExport, FileExportCommand, FileExportReply};
@@ -79,7 +80,11 @@ impl KernelRuntimeState {
             self.app_control()
                 .show_validation_prompt(&pick.operation_id, &session);
             let remaining_sec = pick.expires_ms.saturating_sub(now_ms) / 1000;
-            let interaction = pick_interaction(&pick).with_timeout_sec(remaining_sec.clamp(1, 300));
+            let names = self
+                .app_request_names(&pick.owner, &pick.installation)
+                .await;
+            let interaction =
+                pick_interaction(&pick, &names).with_timeout_sec(remaining_sec.clamp(1, 300));
             let receiver = match self
                 .create_kernel_operation_interaction(
                     crate::runtime::state::InteractionSurface::named("app_file_pick"),
@@ -123,11 +128,16 @@ impl KernelRuntimeState {
             }
             let runtime = self.clone();
             tokio::spawn(async move {
-                let declined = receiver.await.is_ok_and(|resolution| {
-                    resolution.status == "answered"
-                        && resolution.choice_id.as_deref() == Some("decline")
-                });
-                if declined {
+                // Abandoned, not answered: a still pending request waits for the periodic pass.
+                let Ok(resolution) = receiver.await else {
+                    runtime
+                        .app_control()
+                        .end_validation_prompt(&pick.operation_id);
+                    return;
+                };
+                if resolution.status == "answered"
+                    && resolution.choice_id.as_deref() == Some("decline")
+                {
                     let store = runtime.owned.durable_state_store.clone();
                     let operation_id = pick.operation_id.clone();
                     let _ = tokio::task::spawn_blocking(move || {
@@ -138,11 +148,8 @@ impl KernelRuntimeState {
                     })
                     .await;
                 }
-                // Granted from a terminal, timed out or abandoned: a still
-                // pending pick is shown again on a later pass.
-                runtime
-                    .app_control()
-                    .end_validation_prompt(&pick.operation_id);
+                // Granted from a terminal or timed out: a still pending pick is shown again.
+                runtime.end_app_card(&pick.operation_id);
             });
         }
     }
@@ -189,8 +196,11 @@ impl KernelRuntimeState {
             self.app_control()
                 .show_validation_prompt(&export.operation_id, &session);
             let remaining_sec = export.expires_ms.saturating_sub(now_ms) / 1000;
+            let names = self
+                .app_request_names(&export.owner, &export.installation)
+                .await;
             let interaction =
-                export_interaction(&export).with_timeout_sec(remaining_sec.clamp(1, 300));
+                export_interaction(&export, &names).with_timeout_sec(remaining_sec.clamp(1, 300));
             let receiver = match self
                 .create_kernel_operation_interaction(
                     crate::runtime::state::InteractionSurface::named("app_file_export"),
@@ -209,11 +219,16 @@ impl KernelRuntimeState {
             };
             let runtime = self.clone();
             tokio::spawn(async move {
-                let declined = receiver.await.is_ok_and(|resolution| {
-                    resolution.status == "answered"
-                        && resolution.choice_id.as_deref() == Some("decline")
-                });
-                if declined {
+                // Abandoned, not answered: a still pending request waits for the periodic pass.
+                let Ok(resolution) = receiver.await else {
+                    runtime
+                        .app_control()
+                        .end_validation_prompt(&export.operation_id);
+                    return;
+                };
+                if resolution.status == "answered"
+                    && resolution.choice_id.as_deref() == Some("decline")
+                {
                     let store = runtime.owned.durable_state_store.clone();
                     let operation_id = export.operation_id.clone();
                     let _ = tokio::task::spawn_blocking(move || {
@@ -224,9 +239,7 @@ impl KernelRuntimeState {
                     })
                     .await;
                 }
-                runtime
-                    .app_control()
-                    .end_validation_prompt(&export.operation_id);
+                runtime.end_app_card(&export.operation_id);
             });
         }
     }
@@ -485,60 +498,128 @@ impl KernelRuntimeState {
     }
 }
 
-fn pick_interaction(pick: &FilePick) -> RuntimeInteraction {
-    let kinds = if pick.accept.is_empty() {
-        "any file".to_owned()
+fn pick_interaction(pick: &FilePick, names: &AppRequestNames) -> RuntimeInteraction {
+    let copy = |key: &str, values: &[(&str, &str)]| names.copy("app_file_pick", key, values);
+    let (title, ask) = if pick.multiple {
+        ("title_many", "message_many")
     } else {
-        pick.accept.join(", ")
+        ("title", "message")
     };
-    let count = if pick.multiple {
-        "one or more files"
-    } else {
-        "a file"
-    };
+    let mut message = vec![copy(ask, &[])];
+    if !pick.accept.is_empty() {
+        message.push(copy("kinds", &[("kinds", pick.accept.join(", ").as_str())]));
+    }
+    message.push(copy("privacy", &[]));
     RuntimeInteraction::for_kernel_operation(
         interaction_id(&pick.operation_id),
         format!("file_pick:{}", pick.operation_id),
-        "Share a file with an App",
-        format!(
-            "An App asks you to choose {count} to share with it.\n\nInstallation: {}\nAccepted: {kinds}\n\nOnly the contents of the files you choose are shared, as private copies; the App never sees where they are. Only {} (the App's owner) can answer. Choose files in this terminal, or decline. In a text terminal: /app file grant {} \"FILE\"",
-            pick.installation, pick.owner, pick.operation_id
-        ),
+        copy(title, &[]),
+        message.join("\n\n"),
         // Choosing needs the client's own file chooser (`GrantAppFile`), so a client's button opens
         // it; the kernel refuses this id as a reply.
         vec![
             RuntimeInteractionChoice::new(
                 "choose_files",
-                "Choose files",
+                copy("choose", &[]),
                 "choose_files",
                 Some(crate::session::RuntimeInteractionChoiceStyle::Primary),
             ),
-            RuntimeInteractionChoice::new("decline", "Decline", "deny", None),
+            RuntimeInteractionChoice::new("decline", copy("decline", &[]), "deny", None),
         ],
     )
     .with_installation_id(pick.installation.clone())
 }
 
-fn export_interaction(export: &FileExport) -> RuntimeInteraction {
+fn export_interaction(export: &FileExport, names: &AppRequestNames) -> RuntimeInteraction {
+    let copy = |key: &str, values: &[(&str, &str)]| names.copy("app_file_export", key, values);
     RuntimeInteraction::for_kernel_operation(
         export_interaction_id(&export.operation_id),
         format!("file_export:{}", export.operation_id),
-        "Save a file from an App",
-        format!(
-            "An App offers you a copy of one of its files.\n\nInstallation: {}\nFile: {} ({} bytes)\n\nSave it from this terminal to choose where it goes, or decline. Only {} (the App's owner) can answer. In a text terminal: /app file save {} \"PATH\"",
-            export.installation, export.name, export.size, export.owner, export.operation_id
+        copy("title", &[]),
+        copy(
+            "message",
+            &[
+                ("file", export.name.as_str()),
+                ("size", file_size(export.size).as_str()),
+            ],
         ),
         // Saving needs the client to choose where the file goes (`SaveAppFileExport`), so a client's
         // button does that; the kernel refuses this id as a reply.
         vec![
             RuntimeInteractionChoice::new(
                 "save_file",
-                "Save file",
+                copy("save", &[]),
                 "save_file",
                 Some(crate::session::RuntimeInteractionChoiceStyle::Primary),
             ),
-            RuntimeInteractionChoice::new("decline", "Decline", "deny", None),
+            RuntimeInteractionChoice::new("decline", copy("decline", &[]), "deny", None),
         ],
     )
     .with_installation_id(export.installation.clone())
+}
+
+fn file_size(bytes: u64) -> String {
+    match bytes {
+        1 => "1 byte".to_owned(),
+        0..=999 => format!("{bytes} bytes"),
+        1_000..=999_999 => format!("{} KB", bytes.div_ceil(1_000)),
+        _ => format!("{:.1} MB", bytes as f64 / 1_000_000.0),
+    }
+}
+
+#[cfg(test)]
+mod card_tests {
+    use super::*;
+    use crate::durable_state::app_file_grants::PickState;
+
+    #[test]
+    fn file_cards_say_who_asks_for_what_on_which_machine_without_ids_or_commands() {
+        let names = AppRequestNames {
+            app: "Docs".into(),
+            machine: "Desk".into(),
+        };
+        let mut pick = FilePick {
+            operation_id: "file-pick-op1".into(),
+            owner: "alice".into(),
+            installation: "app_0123".into(),
+            generation: 1,
+            accept: vec![".md".into(), ".txt".into()],
+            multiple: true,
+            state: PickState::Pending,
+            expires_ms: 1,
+            grants: vec![],
+        };
+        let card = pick_interaction(&pick, &names);
+        assert_eq!(card.title(), Some("Docs asks for files"));
+        assert_eq!(card.message(), "Choose one or more files to share with Docs on Desk.\n\nIt takes these kinds: .md, .txt.\n\nDocs gets a copy. It does not see where the file is stored.");
+        pick.accept.clear();
+        pick.multiple = false;
+        let card = pick_interaction(&pick, &names);
+        assert_eq!(card.title(), Some("Docs asks for a file"));
+        assert_eq!(card.message(), "Choose a file to share with Docs on Desk.\n\nDocs gets a copy. It does not see where the file is stored.");
+
+        let mut export = FileExport {
+            operation_id: "file-export-op2".into(),
+            owner: "alice".into(),
+            installation: "app_0123".into(),
+            generation: 1,
+            // The App chooses this name: what looks like a placeholder stays as it is.
+            name: "{machine} notes.md".into(),
+            size: 2_100,
+            state: "pending".into(),
+            expires_ms: 1,
+        };
+        let card = export_interaction(&export, &names);
+        assert_eq!(card.title(), Some("Docs offers you a file"));
+        assert_eq!(card.message(), "{machine} notes.md (3 KB) from Docs on Desk.\n\nSave file puts a copy on the device you are using.");
+        for (bytes, text) in [
+            (0, "0 bytes"),
+            (1, "1 byte"),
+            (999, "999 bytes"),
+            (2_500_000, "2.5 MB"),
+        ] {
+            export.size = bytes;
+            assert!(export_interaction(&export, &names).message().contains(text));
+        }
+    }
 }

@@ -402,6 +402,13 @@ impl DaemonApp {
                 .clone()
                 .run_person_asset_sweeper(shutdown_rx.clone()),
         );
+        let address_book_task = tokio::spawn(
+            runtime_state
+                .clone()
+                .run_address_book_exchange(shutdown_rx.clone()),
+        );
+        let contact_sync_task =
+            tokio::spawn(runtime_state.clone().run_contact_sync(shutdown_rx.clone()));
         let provider_discovery_router = Arc::clone(&router);
         let provider_discovery_shutdown = shutdown_rx.clone();
         let provider_discovery_task = tokio::spawn(async move {
@@ -497,6 +504,8 @@ impl DaemonApp {
         let _ = provider_usage_refresh_task.await;
         crate::shutdown::stage("person asset sweep");
         let _ = person_asset_sweeper_task.await;
+        let _ = address_book_task.await;
+        let _ = contact_sync_task.await;
         crate::shutdown::stage("provider account discovery");
         let _ = provider_discovery_task.await;
         crate::shutdown::stage("provider update checks");

@@ -23,10 +23,7 @@ pub(super) fn opencode_error_text(error: &Value, message: &str) -> String {
         (Some("APIError"), _) => "other",
         _ => return message.to_string(),
     };
-    match error.pointer("/data/isRetryable").and_then(Value::as_bool) {
-        Some(retryable) => format!("OpenCode error [{code}; retryable={retryable}]: {message}"),
-        None => crate::provider::provider_coded_failure_text("OpenCode", code, message),
-    }
+    crate::provider::provider_coded_failure_text("OpenCode", code, message)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]

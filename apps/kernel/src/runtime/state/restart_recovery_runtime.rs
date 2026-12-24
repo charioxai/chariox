@@ -98,6 +98,8 @@ pub(crate) struct DurableRestartRecoverySummary {
     pub(crate) failed_reconciliations: usize,
     pub(crate) unrecoverable_local_prompts_cancelled: usize,
     pub(crate) handed_off_local_prompts_ended: usize,
+    /// Turns that had ended before the restart; nothing was asked again.
+    pub(crate) finished_local_prompts_ended: usize,
     failed_local_prompts: Vec<DurableRestartRecoveryTarget>,
     unidentified_local_prompts: Vec<DurableRestartRecoveryTarget>,
     /// Turns that waited on a question when the kernel stopped; nothing can answer them now.
@@ -122,6 +124,7 @@ impl DurableRestartRecoverySummary {
             failed_reconciliations,
             unrecoverable_local_prompts_cancelled,
             handed_off_local_prompts_ended,
+            finished_local_prompts_ended,
             failed_local_prompts,
             unidentified_local_prompts,
             unanswerable_local_prompts,
@@ -140,6 +143,7 @@ impl DurableRestartRecoverySummary {
         self.failed_reconciliations += failed_reconciliations;
         self.unrecoverable_local_prompts_cancelled += unrecoverable_local_prompts_cancelled;
         self.handed_off_local_prompts_ended += handed_off_local_prompts_ended;
+        self.finished_local_prompts_ended += finished_local_prompts_ended;
         self.failed_local_prompts.extend(failed_local_prompts);
         self.unidentified_local_prompts
             .extend(unidentified_local_prompts);
@@ -162,6 +166,8 @@ pub(super) enum UncertainLocalRecoveryOutcome {
     ContinuationInFlight,
     Preserved,
     TranscriptPending,
+    /// The provider had finished the turn before the restart and its answer is in the history.
+    AlreadyFinished,
 }
 
 pub(super) enum CancelledLocalPromptRestartOutcome {
@@ -368,6 +374,7 @@ impl KernelRuntimeState {
                     "failed_reconciliations": summary.failed_reconciliations,
                     "unrecoverable_local_prompts_cancelled": summary.unrecoverable_local_prompts_cancelled,
                     "handed_off_local_prompts_ended": summary.handed_off_local_prompts_ended,
+                    "finished_local_prompts_ended": summary.finished_local_prompts_ended,
                 }),
             );
         }))
@@ -691,7 +698,7 @@ impl KernelRuntimeState {
                     .prompt_state_owner
                     .begin_cancelling_prompt_if_matches(&session, &agent_id, Some(&prompt_id))
                 else {
-                    return Ok(false);
+                    return Ok(None);
                 };
                 self.owned
                     .mirror_prompt_owner_agent_state(&session_id, &agent_id)?;
@@ -702,16 +709,16 @@ impl KernelRuntimeState {
                     PromptEnding::InterruptedByRestart(reason),
                 )
                 .await?;
-                Ok::<_, DaemonError>(true)
+                Ok::<_, DaemonError>(Some(prompt))
             }
             .await;
             match cancelled {
-                Ok(true) => {
+                Ok(Some(prompt)) => {
                     summary.unrecoverable_local_prompts_cancelled += 1;
                     if let Err(error) = self.owned.block_failed_prompt_task(
                         &session_id,
                         &agent_id,
-                        &prompt_id,
+                        &prompt,
                         None,
                         reason,
                     ) {
@@ -747,7 +754,7 @@ impl KernelRuntimeState {
                             .notice(),
                     );
                 }
-                Ok(false) => {}
+                Ok(None) => {}
                 Err(error) => {
                     log_restart_recovery_failure(&session_id, &agent_id, &prompt_id, &error)
                 }
@@ -758,7 +765,7 @@ impl KernelRuntimeState {
     /// When restart recovery ends an interrupted prompt whose inbox delivery was never confirmed
     /// accepted by its provider, fail `"message"` deliveries (waking local senders) and recover
     /// non-message wakes to `"pending"` so resumed tasks' obligations stay settleable after Resume.
-    async fn settle_interrupted_inbox_delivery_after_restart(
+    pub(super) async fn settle_interrupted_inbox_delivery_after_restart(
         &self,
         session_id: &str,
         agent_id: &str,
@@ -1206,6 +1213,11 @@ impl KernelRuntimeState {
                     summary.provider_continuations_in_flight += 1;
                 }
                 Ok(CancelledLocalPromptRestartOutcome::Recovered(
+                    UncertainLocalRecoveryOutcome::AlreadyFinished,
+                )) => {
+                    summary.finished_local_prompts_ended += 1;
+                }
+                Ok(CancelledLocalPromptRestartOutcome::Recovered(
                     UncertainLocalRecoveryOutcome::Preserved,
                 )) => {
                     summary.uncertain_local_prompts_preserved += 1;
@@ -1329,6 +1341,9 @@ impl KernelRuntimeState {
                 }
                 Ok(UncertainLocalRecoveryOutcome::ContinuationInFlight) => {
                     summary.provider_continuations_in_flight += 1;
+                }
+                Ok(UncertainLocalRecoveryOutcome::AlreadyFinished) => {
+                    summary.finished_local_prompts_ended += 1;
                 }
                 Ok(UncertainLocalRecoveryOutcome::Preserved) => {
                     summary.uncertain_local_prompts_preserved += 1;
@@ -1826,20 +1841,26 @@ impl KernelRuntimeState {
             .provider_runtime_lanes
             .acquire(started.provider_run_id())
             .await;
-        let binding =
-            tokio::task::spawn_blocking(started.handshake(self.owned.provider_store.spawn_gate()))
-                .await
-                .unwrap_or_else(|error| {
-                    Err(DaemonError::LocalTransport {
-                        operation: "initialize recovered provider runtime",
-                        message: error.to_string(),
-                    })
-                });
-        self.with_app_side_effect(|app| {
-            let provider_run_id = app.finish_prompt_provider_run(started, binding)?;
-            bind(app, provider_run_id, noted)
-        })
+        let run_id = started.provider_run_id().to_string();
+        let start_cancel = self.owned.provider_store.start_cancellation(&run_id);
+        let binding = tokio::task::spawn_blocking(
+            started.handshake(self.owned.provider_store.spawn_gate(), start_cancel),
+        )
         .await
+        .unwrap_or_else(|error| {
+            Err(DaemonError::LocalTransport {
+                operation: "initialize recovered provider runtime",
+                message: error.to_string(),
+            })
+        });
+        let result = self
+            .with_app_side_effect(|app| {
+                let provider_run_id = app.finish_prompt_provider_run(started, binding)?;
+                bind(app, provider_run_id, noted)
+            })
+            .await;
+        self.owned.provider_store.clear_start_cancellation(&run_id);
+        result
     }
 
     /// Reuses an already-live leased provider run for an active continuation when it is not
@@ -1977,11 +1998,7 @@ impl KernelRuntimeState {
             workflow_rendered_prompt.as_deref(),
             workflow_dispatch_prompt.as_deref(),
         );
-        let adapter_key = crate::provider::adapter_key_for_provider(agent.provider());
-        let keeps_native_session = agent
-            .provider_resume_state()
-            .provider_session_id(adapter_key)
-            .is_some();
+        let keeps_native_session = self.owned.resumes_latest_native_session(agent);
         let request_text = (!keeps_native_session).then(|| prompt.prompt().to_string());
         self.dispatch_prompt_continuation(
             session.id(),
@@ -2156,23 +2173,29 @@ impl KernelRuntimeState {
             // Accepted without a recovery operation is the only phase known to be safe for raw redispatch.
             return Ok(UncertainLocalRecoveryOutcome::TranscriptPending);
         };
-        if prompt.durable_delivery_provider_session_id() != Some(provider_session_id.as_str()) {
-            let Some(provider_run_id) = prompt.durable_delivery_provider_run_id() else {
-                // The newer provider session may be authoritative, but without the
-                // durable run identity we cannot safely rewrite the prompt's delivery
-                // record. Keep the recovery pending until transcript observation or
-                // durable state supplies enough identity to reconcile it.
-                return Ok(UncertainLocalRecoveryOutcome::TranscriptPending);
-            };
-            prompt = self.owned.mark_active_prompt_delivery(
-                session_id,
-                agent.id(),
-                prompt.id(),
-                delivery_phase,
-                Some(provider_run_id.to_string()),
-                Some(provider_session_id.clone()),
-            )?;
-        }
+        let request_text = request_to_repeat(
+            &prompt,
+            &provider_session_id,
+            matched.as_ref().map(|matched| {
+                (
+                    matched.provider_session_id.as_str(),
+                    matched.recovery_operation_observed,
+                )
+            }),
+        );
+        let moved_from_run = if prompt.durable_delivery_provider_session_id()
+            == Some(provider_session_id.as_str())
+        {
+            None
+        } else if let Some(provider_run_id) = prompt.durable_delivery_provider_run_id() {
+            Some(provider_run_id.to_string())
+        } else {
+            // The newer provider session may be authoritative, but without the
+            // durable run identity we cannot safely rewrite the prompt's delivery
+            // record. Keep the recovery pending until transcript observation or
+            // durable state supplies enough identity to reconcile it.
+            return Ok(UncertainLocalRecoveryOutcome::TranscriptPending);
+        };
         if let Some(operation_id) = existing_recovery_operation.as_deref() {
             let operation_observed = matched
                 .as_ref()
@@ -2186,6 +2209,17 @@ impl KernelRuntimeState {
                     crate::session::DurablePromptDeliveryPhase::Delivered,
                 )?;
             } else if self.dispatched_by_this_kernel_life(operation_id) {
+                // The turn goes on in the resumed session; its record names that session too.
+                if let Some(provider_run_id) = moved_from_run {
+                    self.owned.mark_active_prompt_delivery(
+                        session_id,
+                        agent.id(),
+                        prompt.id(),
+                        delivery_phase,
+                        Some(provider_run_id),
+                        Some(provider_session_id),
+                    )?;
+                }
                 return Ok(UncertainLocalRecoveryOutcome::ContinuationInFlight);
             }
         }
@@ -2197,6 +2231,52 @@ impl KernelRuntimeState {
         if substitute.is_none() {
             self.persist_recovered_provider_session(agent, adapter_key, &provider_session_id)?;
         }
+        if !command_interrupted
+            && delivery_phase == crate::session::DurablePromptDeliveryPhase::Delivered
+        {
+            let account_profile = substitute
+                .as_ref()
+                .map_or(agent.account_profile(), |substitute| {
+                    substitute.account_profile.as_deref()
+                });
+            let turns =
+                crate::runtime::external_provider_session_control::read_provider_session_turns(
+                    self,
+                    agent.owner_user_id(),
+                    adapter_key,
+                    account_profile,
+                    &provider_session_id,
+                )
+                .await?;
+            if let Some(run) = self.owned.run_that_finished_prompt(
+                session_id,
+                agent.id(),
+                &prompt,
+                adapter_key,
+                &turns,
+            )? {
+                // Only its end was lost. Asked to continue, the agent would do the work again.
+                self.complete_local_prompt_of_run(
+                    session_id,
+                    agent.id(),
+                    Some(&run),
+                    Some(prompt.id()),
+                )
+                .await?;
+                self.recover_queue_head_after_restart(session_id, agent.id())?;
+                return Ok(UncertainLocalRecoveryOutcome::AlreadyFinished);
+            }
+        }
+        if let Some(provider_run_id) = moved_from_run {
+            prompt = self.owned.mark_active_prompt_delivery(
+                session_id,
+                agent.id(),
+                prompt.id(),
+                delivery_phase,
+                Some(provider_run_id),
+                Some(provider_session_id.clone()),
+            )?;
+        }
         self.dispatch_prompt_continuation(
             session_id,
             agent.id(),
@@ -2204,15 +2284,11 @@ impl KernelRuntimeState {
             recovery_material.hidden_system_context,
             recovery_material.attachments,
             |operation_id| {
-                let mut continuation = provider_restart_continuation_prompt(operation_id);
-                if command_interrupted {
-                    continuation.push(' ');
-                    continuation.push_str(crate::app::FOREGROUND_COMMAND_RESTART_REASON);
-                    continuation.push_str(
-                        " Do not rerun it automatically. Report its interruption when you answer.",
-                    );
-                }
-                continuation
+                delivered_recovery_continuation_prompt(
+                    operation_id,
+                    command_interrupted,
+                    request_text.as_deref(),
+                )
             },
         )
         .await
@@ -2288,7 +2364,15 @@ impl KernelRuntimeState {
             prompt_id: prompt.id().to_string(),
             target_active_prompt_id: None,
             source_attachment_id: format!("{KERNEL_RECOVERY_ATTACHMENT_PREFIX}{operation_id}"),
-            prompt: continuation(&operation_id),
+            prompt: {
+                let text = continuation(&operation_id);
+                #[cfg(test)]
+                SENT_CONTINUATIONS
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push((prompt.id().to_string(), text.clone()));
+                text
+            },
             hidden_system_context,
             attachments,
             prompt_origin: crate::session::PromptOrigin::Chariox,
@@ -2377,6 +2461,57 @@ impl From<DaemonError> for Box<ContinuationFailure> {
             error,
             started_run_id: None,
         })
+    }
+}
+
+impl KernelRuntimeOwnedState {
+    /// The provider run that finished `prompt`'s turn: the provider's own record (`turns`, oldest
+    /// first) ends with an answer given since the prompt began, the history holds that answer in
+    /// full, and nothing the run started still works in the background.
+    fn run_that_finished_prompt(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        prompt: &crate::session::PromptQueueItem,
+        provider: &str,
+        turns: &[crate::provider::ObservedExternalProviderTurn],
+    ) -> Result<Option<String>, DaemonError> {
+        let Some(run) = prompt.durable_delivery_provider_run_id() else {
+            return Ok(None);
+        };
+        let entries = self
+            .operational_history_store
+            .load_session_history_entries(session_id, Some(agent_id))?;
+        let own_key = format!("prompt:{}", prompt.id());
+        let Some(began_at_ms) = entries
+            .iter()
+            .find(|entry| {
+                entry.kind == crate::history::SessionHistoryEntryKind::UserPrompt
+                    && entry.merge_key.as_deref() == Some(own_key.as_str())
+            })
+            .map(|entry| entry.timestamp_ms)
+        else {
+            return Ok(None);
+        };
+        let Some(answer) =
+            crate::provider::ExternalProviderObservationPolicy::for_provider(provider)
+                .final_answer_since(turns, began_at_ms)
+        else {
+            return Ok(None);
+        };
+        let without_spaces = |text: &str| text.split_whitespace().collect::<String>();
+        let shown = without_spaces(
+            &super::agent_task_projection::task_public_outputs(&entries, prompt.id(), Some(run))
+                .concat(),
+        );
+        let answer = without_spaces(answer);
+        if answer.is_empty()
+            || !shown.ends_with(&answer)
+            || self.run_has_running_background_calls(session_id, run)?
+        {
+            return Ok(None);
+        }
+        Ok(Some(run.to_string()))
     }
 }
 
@@ -2509,10 +2644,65 @@ fn recoverable_queued_workflow_prompt(
         })
 }
 
+/// The continuation texts the tests' turns were sent, by prompt id.
+#[cfg(test)]
+static SENT_CONTINUATIONS: std::sync::Mutex<Vec<(String, String)>> =
+    std::sync::Mutex::new(Vec::new());
+
 fn provider_restart_continuation_prompt(operation_id: &str) -> String {
     format!(
         "[Chariox recovery operation {operation_id}] Continue the active task from the current provider session state. Do not repeat completed tool calls or external side effects. If the task already completed, return its final response from the existing results."
     )
+}
+
+/// The request a delivered turn's continuation repeats when the resumed native session may not hold
+/// it. That session holds it when the turn was delivered to it, or when its transcript shows it.
+/// Repeated is safe, left out is not: the turn can go on in another session than the one it was
+/// delivered to (a switch away and back while it ran), the delivery may name no session, and an
+/// earlier recovery that already moved the delivery record may have failed before the provider got
+/// its text. `transcript` is the session whose transcript shows this turn, and whether it shows the
+/// earlier recovery. A workflow turn's session is always its own.
+fn request_to_repeat(
+    prompt: &crate::session::PromptQueueItem,
+    resumed_session_id: &str,
+    transcript: Option<(&str, bool)>,
+) -> Option<String> {
+    if prompt.workflow_run_id().is_some() {
+        return None;
+    }
+    let seen = transcript.filter(|(session_id, _)| *session_id == resumed_session_id);
+    let held = match prompt.durable_delivery_provider_session_id() {
+        Some(delivered) if delivered != resumed_session_id => false,
+        Some(_) if prompt.durable_recovery_operation_id().is_none() => true,
+        // The record may be the earlier recovery's: its text, with the request, counts once the
+        // provider took it.
+        Some(_) => {
+            prompt.durable_recovery_phase()
+                == Some(crate::session::DurablePromptDeliveryPhase::Delivered)
+                || seen.is_some_and(|(_, recovery_observed)| recovery_observed)
+        }
+        None => seen.is_some(),
+    };
+    (!held).then(|| prompt.prompt().to_string())
+}
+
+fn delivered_recovery_continuation_prompt(
+    operation_id: &str,
+    command_interrupted: bool,
+    request: Option<&str>,
+) -> String {
+    let mut continuation = provider_restart_continuation_prompt(operation_id);
+    if command_interrupted {
+        continuation.push(' ');
+        continuation.push_str(crate::app::FOREGROUND_COMMAND_RESTART_REASON);
+        continuation
+            .push_str(" Do not rerun it automatically. Report its interruption when you answer.");
+    }
+    if let Some(request) = request {
+        continuation.push_str("\n\nThe request you are working on:\n");
+        continuation.push_str(request);
+    }
+    continuation
 }
 
 fn accepted_recovery_continuation_prompt(operation_id: &str, request: Option<&str>) -> String {
@@ -2787,6 +2977,193 @@ mod tests {
             ),
             Some("observed-session".to_string())
         );
+    }
+
+    #[test]
+    fn a_delivered_turn_repeats_its_request_unless_its_session_holds_it() {
+        use crate::session::DurablePromptDeliveryPhase::{Delivered, Dispatching};
+        let delivered_to = |session: Option<&str>| {
+            let mut prompt = PromptQueueItem::new(
+                "p1",
+                "attachment",
+                "agent",
+                "fix the bug",
+                PromptStatus::Queued,
+            );
+            prompt.set_durable_delivery(Delivered, Some("run".into()), session.map(Into::into));
+            prompt
+        };
+        let request = Some("fix the bug".to_string());
+        // Delivered to the second account's session, resumed in the first account's.
+        let elsewhere = delivered_to(Some("second"));
+        assert_eq!(request_to_repeat(&elsewhere, "first", None), request);
+        // The session the turn was delivered to holds the request already.
+        let mut here = delivered_to(Some("first"));
+        assert_eq!(request_to_repeat(&here, "first", None), None);
+        // A record that names no session: only the transcript can show the request.
+        let unnamed = delivered_to(None);
+        assert_eq!(request_to_repeat(&unnamed, "first", None), request);
+        assert_eq!(
+            request_to_repeat(&unnamed, "first", Some(("second", false))),
+            request
+        );
+        assert_eq!(
+            request_to_repeat(&unnamed, "first", Some(("first", false))),
+            None
+        );
+        // An earlier recovery moved the record here; its text counts once the provider took it.
+        let operation = here.begin_durable_recovery_operation();
+        here.mark_durable_recovery_phase(&operation, Dispatching);
+        assert_eq!(request_to_repeat(&here, "first", None), request);
+        assert_eq!(
+            request_to_repeat(&here, "first", Some(("first", true))),
+            None
+        );
+        here.mark_durable_recovery_phase(&operation, Delivered);
+        assert_eq!(request_to_repeat(&here, "first", None), None);
+
+        let operation = "chariox-recovery:p1:1";
+        let carried = delivered_recovery_continuation_prompt(operation, true, request.as_deref());
+        assert!(carried.starts_with(&provider_restart_continuation_prompt(operation)));
+        assert!(carried.contains(crate::app::FOREGROUND_COMMAND_RESTART_REASON));
+        assert!(carried.ends_with("The request you are working on:\nfix the bug"));
+        assert_eq!(
+            delivered_recovery_continuation_prompt(operation, false, None),
+            provider_restart_continuation_prompt(operation)
+        );
+    }
+
+    /// A restart while an agent was back on its first account's session: the turn's delivery names
+    /// no session, the second account's, or, after a recovery that failed to start the provider,
+    /// already the resumed one. The provider gets the request each time.
+    #[tokio::test]
+    async fn a_restarted_turn_sends_its_request_to_a_session_that_never_had_it() {
+        crate::test_support::isolated_env_test!();
+        let _environment = crate::env_lock::lock();
+        let worktree = std::env::current_dir().expect("test workspace should resolve");
+        let worktree = worktree.to_string_lossy().into_owned();
+        for (case, delivered_to, failed_before) in [
+            ("first-turn", None, false),
+            ("second-account", Some("claude-second"), false),
+            ("failed-recovery", Some("claude-first"), true),
+            ("ordinary", Some("claude-first"), false),
+        ] {
+            let mut app =
+                crate::test_support::bootstrap_authenticated_app(DaemonConfig::for_tests())
+                    .expect("daemon should boot");
+            let (session, agent) = KernelSessionService::new(&mut app)
+                .create_session(CreateSessionRequest::new(
+                    worktree.as_str(),
+                    worktree.as_str(),
+                ))
+                .expect("session should create");
+            let attachment = KernelSessionService::new(&mut app)
+                .attach(AttachRequest::new(
+                    session.id(),
+                    format!("attachment-{case}"),
+                    ClientCapabilityLevel::FullTerminal,
+                ))
+                .expect("attachment should attach");
+            app.agents_mut()
+                .set_agent_runtime_profile_with_account_profile(
+                    agent.id(),
+                    "claude",
+                    Some("test-model".to_string()),
+                    None,
+                    Some("default".to_string()),
+                    crate::provider::ProviderResumeState::from_claude_session_id("claude-first"),
+                )
+                .expect("resume state should seed");
+            let prompt = PromptQueueItem::new(
+                format!("prompt-{case}"),
+                attachment.id(),
+                agent.id(),
+                format!("fix the bug of {case}"),
+                PromptStatus::Queued,
+            );
+            let crate::session::PromptSubmissionOutcome::Started { prompt } = app
+                .prompt_owner_submit_prepared_prompt(session.id(), prompt, false)
+                .expect("prompt should start")
+            else {
+                panic!("prompt should start immediately");
+            };
+            app.mark_active_prompt_delivery(
+                session.id(),
+                agent.id(),
+                prompt.id(),
+                crate::session::DurablePromptDeliveryPhase::Delivered,
+                Some(format!("run-before-{case}")),
+                delivered_to.map(str::to_string),
+            )
+            .expect("delivery should persist");
+            insert_running_test_provider_run(
+                &mut app,
+                "claude",
+                session.id(),
+                agent.id(),
+                &format!("run-after-{case}"),
+                "claude-first",
+            );
+            let router = crate::runtime::router::CommandRouter::with_interactive_capacity_from_app(
+                Arc::new(Mutex::new(app)),
+                crate::runtime::router::INTERACTIVE_COMMAND_QUEUE_LIMIT,
+            );
+            let runtime = router.runtime_state();
+            if failed_before {
+                // The operation stays Accepted when its provider did not start.
+                runtime
+                    .owned
+                    .begin_active_prompt_recovery(session.id(), agent.id(), prompt.id())
+                    .expect("recovery should begin");
+            }
+            let agent = runtime
+                .owned
+                .agent_store
+                .get_agent(agent.id())
+                .expect("agent should remain");
+            let current = runtime
+                .owned
+                .session_store
+                .get_session(session.id())
+                .expect("session should remain");
+            let prompt = runtime
+                .owned
+                .prompt_state_owner
+                .active_prompt_for_agent(&current, agent.id())
+                .expect("turn should remain active");
+            // Every case starts a kernel of its own, and each one calls its first turn the same.
+            SENT_CONTINUATIONS.lock().unwrap().clear();
+            let outcome = runtime
+                .reconcile_uncertain_local_prompt(
+                    session.id(),
+                    &agent,
+                    &prompt,
+                    crate::session::DurablePromptDeliveryPhase::Delivered,
+                )
+                .await
+                .expect("recovery should run");
+            assert!(
+                matches!(
+                    outcome,
+                    UncertainLocalRecoveryOutcome::ContinuationDispatched
+                ),
+                "{case}"
+            );
+            let sent = SENT_CONTINUATIONS
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(prompt_id, _)| prompt_id == prompt.id())
+                .map(|(_, text)| text.clone())
+                .collect::<Vec<_>>();
+            assert_eq!(sent.len(), 1, "{case}");
+            assert_eq!(
+                sent[0].contains(&format!("fix the bug of {case}")),
+                case != "ordinary",
+                "{case}: {}",
+                sent[0]
+            );
+        }
     }
 
     #[test]
@@ -7713,6 +8090,329 @@ mod tests {
         }
     }
 
+    /// What the old kernel left of a turn when it stopped.
+    #[derive(Clone, Copy, PartialEq)]
+    enum StoppedTurn {
+        /// The provider had ended it and the history holds the whole answer.
+        Finished,
+        /// The provider had ended it, but the history misses the end of the answer.
+        AnswerCutShort,
+        /// The answer is there and a command still ran in the background.
+        BackgroundCommandRuns,
+        /// The provider had not reported the end.
+        StillWorking,
+        /// Claude Code wrote that the sign-in expired in place of an answer.
+        SignInExpired,
+    }
+
+    const FINISHED_ANSWER: &str = "All three files are written.\n\nThe tests pass.";
+    const SIGN_IN_EXPIRED: &str = "Login expired · Please run /login";
+
+    /// The provider's own record of one turn, in the shape Claude Code and Codex write it.
+    fn write_provider_record(
+        provider: &str,
+        root: &std::path::Path,
+        provider_session_id: &str,
+        worktree: &str,
+        prompt: &str,
+        left: StoppedTurn,
+    ) {
+        let ended = left != StoppedTurn::StillWorking;
+        let now = chrono::Utc::now();
+        let at = |ms: i64| {
+            (now + chrono::Duration::milliseconds(ms))
+                .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+        };
+        let (folder, lines) = if provider == "claude" {
+            let stop_reason = if ended { "end_turn" } else { "tool_use" };
+            let mut answer = serde_json::json!({"type": "assistant", "uuid": "a-1",
+                "sessionId": provider_session_id, "cwd": worktree, "timestamp": at(2),
+                "message": {"role": "assistant", "stop_reason": stop_reason,
+                    "content": [{"type": "text", "text": FINISHED_ANSWER}]}});
+            if left == StoppedTurn::SignInExpired {
+                answer["isApiErrorMessage"] = true.into();
+                answer["error"] = "authentication_failed".into();
+                answer["message"]["model"] = "<synthetic>".into();
+                answer["message"]["stop_reason"] = "stop_sequence".into();
+                answer["message"]["content"][0]["text"] = SIGN_IN_EXPIRED.into();
+            }
+            (
+                root.join("projects/-work"),
+                vec![
+                    serde_json::json!({"type": "user", "uuid": "u-1", "sessionId": provider_session_id,
+                        "cwd": worktree, "timestamp": at(1),
+                        "message": {"role": "user", "content": [{"type": "text", "text": prompt}]}}),
+                    answer,
+                    serde_json::json!({"type": "last-prompt", "sessionId": provider_session_id,
+                        "timestamp": at(3)}),
+                ],
+            )
+        } else {
+            let mut lines = vec![
+                serde_json::json!({"type": "session_meta", "timestamp": at(0),
+                    "payload": {"id": provider_session_id, "cwd": worktree}}),
+                serde_json::json!({"type": "event_msg", "timestamp": at(1),
+                    "payload": {"type": "user_message", "message": prompt}}),
+                serde_json::json!({"type": "event_msg", "timestamp": at(2),
+                    "payload": {"type": "agent_message", "message": FINISHED_ANSWER}}),
+                serde_json::json!({"type": "event_msg", "timestamp": at(2),
+                    "payload": {"type": "item_completed", "turn_id": "turn-1"}}),
+                serde_json::json!({"type": "response_item", "timestamp": at(2),
+                    "payload": {"type": "message", "role": "assistant",
+                        "content": [{"type": "output_text", "text": FINISHED_ANSWER}]}}),
+                serde_json::json!({"type": "event_msg", "timestamp": at(3),
+                    "payload": {"type": "token_count", "info": {}}}),
+            ];
+            if ended {
+                lines.push(serde_json::json!({"type": "event_msg", "timestamp": at(4),
+                    "payload": {"type": "task_complete", "turn_id": "turn-1",
+                        "last_agent_message": FINISHED_ANSWER}}));
+            }
+            (root.join("sessions"), lines)
+        };
+        std::fs::create_dir_all(&folder).unwrap();
+        let text = lines
+            .iter()
+            .map(|line| format!("{line}\n"))
+            .collect::<String>();
+        std::fs::write(folder.join(format!("{provider_session_id}.jsonl")), text).unwrap();
+    }
+
+    /// The kernel stops after the provider answered but before the turn's end is stored. The next
+    /// kernel asks the agent to go on only when the turn had not finished.
+    async fn a_turn_stopped_at_its_end(provider: &str, left: StoppedTurn) {
+        let mut config = DaemonConfig::for_tests();
+        config.room_agent_tools = true;
+        let worktree = std::env::current_dir().expect("test workspace should resolve");
+        let worktree = worktree.to_string_lossy();
+        let request = "write the three files and test them";
+        let provider_session_id = format!("{provider}-session-1644");
+        let run_id = "provider-run-life-0";
+        let (session_id, agent_id, prompt_id) = {
+            let mut app = crate::test_support::bootstrap_authenticated_app(config.clone())
+                .expect("daemon should boot");
+            let (session, agent) = KernelSessionService::new(&mut app)
+                .create_session(CreateSessionRequest::new(
+                    worktree.as_ref(),
+                    worktree.as_ref(),
+                ))
+                .expect("session should create");
+            let attachment = KernelSessionService::new(&mut app)
+                .attach(AttachRequest::new(
+                    session.id(),
+                    "attachment-stopped-at-its-end",
+                    ClientCapabilityLevel::FullTerminal,
+                ))
+                .expect("attachment should attach");
+            // An account of its own: its sessions are not where the provider keeps them by default.
+            let registry = app.provider_account_profile_registry().clone();
+            let account = registry
+                .create_managed(agent.owner_user_id(), provider, "Work")
+                .expect("account should create");
+            let environment = registry
+                .resolve_environment(agent.owner_user_id(), provider, &account.profile_id)
+                .expect("account should resolve");
+            let root = &environment[if provider == "claude" {
+                "CLAUDE_CONFIG_DIR"
+            } else {
+                "CODEX_HOME"
+            }];
+            let resume_state = if provider == "claude" {
+                crate::provider::ProviderResumeState::from_claude_session_id(&provider_session_id)
+            } else {
+                crate::provider::ProviderResumeState::from_codex_thread_id(&provider_session_id)
+            };
+            let updated_agent = app
+                .agents_mut()
+                .set_agent_runtime_profile_with_account_profile(
+                    agent.id(),
+                    provider,
+                    Some("test-model".to_string()),
+                    None,
+                    Some(account.profile_id.clone()),
+                    resume_state,
+                )
+                .expect("resume state should seed");
+            app.durable_state_store()
+                .append_event(
+                    "agent.runtime_profile_updated",
+                    Some(updated_agent.id().to_string()),
+                    serde_json::json!({
+                        "agent": &updated_agent,
+                        "reason": "test_stopped_at_its_end",
+                    }),
+                )
+                .expect("resume state should persist");
+            let crate::session::PromptSubmissionOutcome::Started { prompt } = app
+                .prompt_owner_submit_prepared_prompt(
+                    session.id(),
+                    PromptQueueItem::new(
+                        "prompt-stopped-at-its-end",
+                        attachment.id(),
+                        agent.id(),
+                        request,
+                        PromptStatus::Queued,
+                    ),
+                    false,
+                )
+                .expect("prompt should start")
+            else {
+                panic!("prompt should start immediately")
+            };
+            app.mark_active_prompt_delivery(
+                session.id(),
+                agent.id(),
+                prompt.id(),
+                crate::session::DurablePromptDeliveryPhase::Delivered,
+                Some(run_id.to_string()),
+                Some(provider_session_id.clone()),
+            )
+            .expect("delivery should persist");
+
+            let mut boundary = crate::history::SessionHistoryEntry::user_prompt(
+                session.id(),
+                attachment.id(),
+                agent.id(),
+                request,
+            );
+            boundary.merge_key = Some(format!("prompt:{}", prompt.id()));
+            let mut rows = vec![boundary];
+            let shown = match left {
+                StoppedTurn::AnswerCutShort => "All three files are written.",
+                StoppedTurn::SignInExpired => SIGN_IN_EXPIRED,
+                _ => FINISHED_ANSWER,
+            };
+            let output = |kind, key: &str, text: String| {
+                crate::history::SessionHistoryEntry::provider_output(
+                    session.id(),
+                    run_id,
+                    Some(agent.id()),
+                    kind,
+                    Some(key.to_string()),
+                    text,
+                )
+            };
+            if left == StoppedTurn::BackgroundCommandRuns {
+                rows.push(output(
+                    crate::terminal::TerminalOutputKind::ProviderTool,
+                    "tool-1",
+                    serde_json::json!({"id": "tool-1", "tool": "bash", "status": "completed",
+                        "background": true, "finished_at_ms": null})
+                    .to_string(),
+                ));
+            }
+            rows.push(output(
+                crate::terminal::TerminalOutputKind::ProviderOutput,
+                "answer-1",
+                shown.to_string(),
+            ));
+            for row in &rows {
+                app.operational_history_store()
+                    .append_transcript(row, Default::default())
+                    .expect("history should append");
+            }
+            write_provider_record(
+                provider,
+                std::path::Path::new(root),
+                &provider_session_id,
+                &worktree,
+                request,
+                left,
+            );
+            (
+                session.id().to_string(),
+                agent.id().to_string(),
+                prompt.id().to_string(),
+            )
+        };
+
+        let (_router, runtime, summary) = restart_and_recover_once(
+            &config,
+            provider,
+            &session_id,
+            &agent_id,
+            &provider_session_id,
+            1,
+        )
+        .await;
+
+        assert_eq!(summary.failed_reconciliations, 0, "{summary:?}");
+        let session = runtime
+            .owned
+            .session_store
+            .get_session(&session_id)
+            .expect("session should restore");
+        let active = runtime
+            .owned
+            .prompt_state_owner
+            .active_prompt_for_agent(&session, &agent_id);
+        if left != StoppedTurn::Finished {
+            assert_eq!(
+                summary.provider_continuations_dispatched, 1,
+                "an unfinished turn goes on: {summary:?}"
+            );
+            assert!(active.is_some(), "the turn is still active");
+            return;
+        }
+        assert_eq!(
+            summary.provider_continuations_dispatched + summary.uncertain_original_redispatched,
+            0,
+            "the agent was asked for finished work again: {summary:?}"
+        );
+        assert!(active.is_none(), "the finished turn has ended: {active:?}");
+        let settled = runtime
+            .owned
+            .operational_history_store
+            .load_prompt_settlement_event(&session_id, &agent_id, &prompt_id)
+            .expect("the settlement should load")
+            .expect("the turn's end is in the history");
+        assert_eq!(
+            settled.metadata[crate::history::TURN_OUTCOME_METADATA_KEY]["kind"],
+            "completed"
+        );
+        let task = runtime
+            .owned
+            .durable_state_store
+            .agent_task(&prompt_id)
+            .expect("the task should load")
+            .expect("the turn has a task");
+        assert_ne!(task.state, ExecutionState::Working, "{task:?}");
+        assert_ne!(task.state, ExecutionState::Blocked, "{task:?}");
+        // A second look finds nothing left to do.
+        let again = runtime.recover_durable_runtime_after_restart().await;
+        assert_eq!(again.provider_continuations_dispatched, 0, "{again:?}");
+    }
+
+    #[tokio::test]
+    async fn a_claude_turn_that_finished_before_the_restart_is_not_asked_again() {
+        crate::test_support::isolated_env_test!();
+        let _environment = crate::env_lock::lock();
+        a_turn_stopped_at_its_end("claude", StoppedTurn::Finished).await;
+    }
+
+    #[tokio::test]
+    async fn a_codex_turn_that_finished_before_the_restart_is_not_asked_again() {
+        crate::test_support::isolated_env_test!();
+        let _environment = crate::env_lock::lock();
+        a_turn_stopped_at_its_end("codex", StoppedTurn::Finished).await;
+    }
+
+    #[tokio::test]
+    async fn a_turn_that_had_not_finished_before_the_restart_goes_on() {
+        crate::test_support::isolated_env_test!();
+        let _environment = crate::env_lock::lock();
+        for provider in ["claude", "codex"] {
+            for left in [
+                StoppedTurn::AnswerCutShort,
+                StoppedTurn::BackgroundCommandRuns,
+                StoppedTurn::StillWorking,
+            ] {
+                a_turn_stopped_at_its_end(provider, left).await;
+            }
+        }
+        a_turn_stopped_at_its_end("claude", StoppedTurn::SignInExpired).await;
+    }
+
     /// Row 361: after a cold restart every agent's turn resumes at once. No transcript names
     /// these Claude turns, so each waits out its whole transcript scan before its continuation:
     /// agents recovered one after another would start their continuations a scan apart.
@@ -8915,6 +9615,119 @@ mod tests {
             );
             tokio::time::sleep(std::time::Duration::from_millis(25)).await;
         }
+    }
+
+    /// Row 1766: a failed turn holds the queue until the person answers. Stop answers it like
+    /// Cancel on its card: the waiting message stays and goes on. Base: Stop threw it away.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stop_of_a_failed_turn_lets_the_waiting_message_go() {
+        use crate::durable_state::agent_lifecycle::{ExecutionState, Operation};
+
+        let worktree = crate::test_support::TestWorktree::new("row1766-stop-failed-turn");
+        let mut config = DaemonConfig::for_tests();
+        config.room_agent_tools = true;
+        let worktree_str = worktree.path().to_string_lossy().into_owned();
+        let mut app = DaemonApp::bootstrap(config).expect("daemon should boot");
+        let (session, _) = KernelSessionService::new(&mut app)
+            .create_session(CreateSessionRequest::new("workspace-r1766", &worktree_str))
+            .expect("session should create");
+        let agent = KernelSessionService::new(&mut app)
+            .spawn_agent(
+                CreateAgentRequest::new(session.id(), "dev-stub").with_worktree(&worktree_str),
+            )
+            .expect("agent should create");
+        let attachment = KernelSessionService::new(&mut app)
+            .attach(AttachRequest::new(
+                session.id(),
+                "attachment-r1766",
+                ClientCapabilityLevel::FullTerminal,
+            ))
+            .expect("attachment should attach");
+        let store = app.durable_state_store();
+        let begin = |prompt: &str| {
+            store
+                .agent_lifecycle(Operation::Begin {
+                    owner: session.owner_user_id().to_string(),
+                    room: session.id().to_string(),
+                    agent: agent.id().to_string(),
+                    prompt: prompt.to_string(),
+                    run: None,
+                    now: crate::session::unix_epoch_ms(),
+                })
+                .expect("task should begin");
+        };
+        let failed = "prompt-r1766-failed";
+        begin(failed);
+        store
+            .agent_lifecycle(Operation::BlockInterrupted {
+                task: failed.into(),
+                prompt: failed.into(),
+                reason: "could not start; waiting for the person".into(),
+            })
+            .expect("task should block");
+        let waiting = PromptQueueItem::new(
+            "pending-r1766",
+            attachment.id(),
+            agent.id(),
+            "message behind the failed turn",
+            PromptStatus::Queued,
+        )
+        .with_durable_operation("op-r1766", "fp-r1766");
+        let crate::session::PromptSubmissionOutcome::Queued { prompt: waiting } = app
+            .prompt_owner_submit_prepared_prompt(session.id(), waiting, true)
+            .expect("message should queue")
+        else {
+            panic!("message must wait");
+        };
+        begin(waiting.id());
+        let runtime = crate::runtime::router::CommandRouter::with_interactive_capacity(
+            Arc::new(Mutex::new(app)),
+            1,
+        )
+        .runtime_state();
+
+        let answer = runtime
+            .cancel_parked_agent_task(
+                &crate::local::CancelActivePromptRequest {
+                    session_id: session.id().to_string(),
+                    attachment_id: attachment.id().to_string(),
+                    target_agent_id: Some(agent.id().to_string()),
+                    expected_prompt_id: None,
+                    expected_stop_ends: None,
+                },
+                agent.id(),
+            )
+            .await
+            .expect("Stop should end the failed turn");
+        assert!(answer.is_some(), "Stop ended nothing");
+        let task = |prompt: &str| store.agent_task(prompt).unwrap().expect("task");
+        assert_eq!(task(failed).state, ExecutionState::Cancelled);
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
+        loop {
+            let session = runtime
+                .owned
+                .session_store
+                .get_session(session.id())
+                .expect("session should load");
+            let (_, queued) = runtime
+                .owned
+                .prompt_state_owner
+                .state_parts(&session, agent.id());
+            if queued.iter().all(|prompt| prompt.id() != waiting.id()) {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the waiting message never went on: {queued:?}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert_ne!(
+            task(waiting.id()).state,
+            ExecutionState::Cancelled,
+            "Stop threw the waiting message away"
+        );
     }
 
     /// Row 865: when the owner resumes a blocked task that is holding a queued successor after

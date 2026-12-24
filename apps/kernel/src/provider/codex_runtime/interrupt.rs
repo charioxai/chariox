@@ -19,6 +19,11 @@ pub fn abort_codex_turn(
     provider_run_id: &str,
     state: &mut CodexRuntimeState,
 ) -> Result<(), DaemonError> {
+    #[cfg(unix)]
+    if let Some(turn) = state.adopted_turn.take() {
+        // Stopped before its prompt continued it here: the app-server still runs it.
+        super::handover::continue_turn(state, turn);
+    }
     let thread_id = state.thread_id().to_string();
     let client = CodexClient::new(provider_run_id, state.endpoint())?;
     let Some(submitted_turn_id) = state.active_turn_id.clone() else {

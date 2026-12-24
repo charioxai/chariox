@@ -19,6 +19,10 @@ mod remote_provider_account_tests;
 #[path = "relay_peer_runtime_state/stopping_worker_tests.rs"]
 mod stopping_worker_tests;
 
+#[cfg(test)]
+#[path = "relay_peer_runtime_state/unheeded_stop_tests.rs"]
+mod unheeded_stop_tests;
+
 /// Lets a test replace the worker's program inside the admission of a leased prompt. The cut
 /// admission fails without another durable write, as in a process that is gone.
 #[cfg(test)]
@@ -60,14 +64,24 @@ pub(crate) mod admission_cut {
     }
 }
 
-/// Why an admission failed before the worker had a prompt of its own. A stopping kernel starts no
-/// provider: the prompt never reached one, and the provider's setup is not the reason.
+/// Why an admission failed once it had a provider run. A stopping kernel starts no provider: the
+/// prompt never reached one, and the provider's setup is not the reason.
 fn failed_admission(error: &DaemonError) -> LeasedPromptRejection {
     if crate::process_spawn::closed() {
         LeasedPromptRejection::NotReceived
     } else {
         LeasedPromptRejection::from_error(error)
     }
+}
+
+/// The last turn is still finishing: the home sends the same prompt again, which a
+/// rejection receipt would fence.
+fn leased_turn_still_running(error: &DaemonError) -> bool {
+    matches!(
+        error,
+        DaemonError::LocalTransport { operation, .. }
+            if *operation == crate::transport::relay_peer::LEASED_TURN_STILL_RUNNING_OPERATION
+    )
 }
 
 impl KernelRuntimeState {
@@ -91,6 +105,43 @@ impl KernelRuntimeState {
             )
         })
         .await
+    }
+
+    /// Ends an admission that failed before it had a provider run, and returns what the home is
+    /// told. A stopping kernel only makes the prompt wait: nothing of it ran, and the home sends
+    /// it again to the next program, in its place before the messages behind it.
+    async fn refuse_leased_prompt_before_its_run(
+        &self,
+        leased_agent_id: &str,
+        home_prompt_id: Option<&str>,
+        error: DaemonError,
+    ) -> Result<DaemonError, DaemonError> {
+        let Some(home_prompt_id) = home_prompt_id else {
+            return Ok(error);
+        };
+        let (phase, answer) = if crate::process_spawn::closed() {
+            let machine = self.machine_name();
+            (
+                WorkerPromptReceiptPhase::WaitingForMemory,
+                super::provider_turn_admission::provider_memory_wait_error(format!(
+                    "Waiting for {}",
+                    machine.as_deref().unwrap_or("the other machine")
+                )),
+            )
+        } else {
+            (
+                WorkerPromptReceiptPhase::Rejected(LeasedPromptRejection::from_error(&error)),
+                error,
+            )
+        };
+        self.update_relay_leased_prompt_admission_receipt(
+            leased_agent_id,
+            home_prompt_id,
+            phase,
+            None,
+        )
+        .await?;
+        Ok(answer)
     }
 
     /// The computer's name now, read without the app lock: a heartbeat must not wait behind work that holds it.
@@ -955,7 +1006,11 @@ impl KernelRuntimeState {
                     );
                     if let Some(home_prompt_id) = profile_home_prompt_id
                         .as_deref()
-                        .filter(|_| profile_receipt_is_new && !account_missing)
+                        .filter(|_| {
+                            profile_receipt_is_new
+                                && !account_missing
+                                && !leased_turn_still_running(&error)
+                        })
                     {
                         // A permanent profile refusal needs a durable receipt.
                         runtime
@@ -1010,16 +1065,15 @@ impl KernelRuntimeState {
         {
             Ok(prepared) => prepared,
             Err(error) => {
-                if let Some(home_prompt_id) = context_for_prepare.as_deref().filter(|_| new_receipt)
-                {
-                    self.update_relay_leased_prompt_admission_receipt(
+                let error = self
+                    .refuse_leased_prompt_before_its_run(
                         &leased_agent_id,
-                        home_prompt_id,
-                        WorkerPromptReceiptPhase::Rejected(failed_admission(&error)),
-                        None,
+                        context_for_prepare
+                            .as_deref()
+                            .filter(|_| new_receipt && !leased_turn_still_running(&error)),
+                        error,
                     )
                     .await?;
-                }
                 if matches!(
                     &error,
                     DaemonError::LocalTransport {
@@ -1047,16 +1101,13 @@ impl KernelRuntimeState {
             })
             .await
         {
-            if let Some(home_prompt_id) = home_prompt_id.as_deref().filter(|_| new_receipt) {
-                self.update_relay_leased_prompt_admission_receipt(
+            return Err(self
+                .refuse_leased_prompt_before_its_run(
                     &leased_agent_id,
-                    home_prompt_id,
-                    WorkerPromptReceiptPhase::Rejected(failed_admission(&error)),
-                    None,
+                    home_prompt_id.as_deref().filter(|_| new_receipt),
+                    error,
                 )
-                .await?;
-            }
-            return Err(error);
+                .await?);
         }
         // The worker owns the deadline: a request the home sent before it can arrive after it.
         self.ensure_leased_prompt_before_deadline(
@@ -1087,18 +1138,13 @@ impl KernelRuntimeState {
                 {
                     Ok(run) => run.id().to_string(),
                     Err(error) => {
-                        if let Some(home_prompt_id) =
-                            home_prompt_id.as_deref().filter(|_| new_receipt)
-                        {
-                            self.update_relay_leased_prompt_admission_receipt(
+                        return Err(self
+                            .refuse_leased_prompt_before_its_run(
                                 &leased_agent_id,
-                                home_prompt_id,
-                                WorkerPromptReceiptPhase::Rejected(failed_admission(&error)),
-                                None,
+                                home_prompt_id.as_deref().filter(|_| new_receipt),
+                                error,
                             )
-                            .await?;
-                        }
-                        return Err(error);
+                            .await?);
                     }
                 }
             }
@@ -1179,25 +1225,68 @@ impl KernelRuntimeState {
         #[cfg(test)]
         admission_cut::at(admission_cut::Point::TurnStarted).await?;
         if let crate::session::PromptSubmissionOutcome::Queued { prompt } = &outcome {
-            self.start_leased_queue_of_ready_run(&run, prompt.target_agent_id());
+            self.settle_leased_queue_of_started_run(&run, prompt).await;
         }
         Ok((run, outcome))
     }
 
-    /// The admission queues a prompt for a run it saw starting. A run that became ready before the
-    /// prompt was in the queue has looked there already and does not look again.
-    fn start_leased_queue_of_ready_run(&self, provider_run_id: &str, agent_id: &str) {
-        let started = match self.owned.provider_store.get_run(provider_run_id) {
-            Ok(run) if run.state() == crate::provider::ProviderRunState::Running => {
-                self.spawn_idle_local_prompt_queue_promotion(run.session_id(), agent_id)
-            }
-            // A starting run looks into the queue once it is ready.
-            Ok(_) => Ok(()),
+    /// The admission queues a prompt for a run it saw starting. A run that became ready or failed
+    /// before the prompt was in the queue has looked there already and does not look again.
+    async fn settle_leased_queue_of_started_run(
+        &self,
+        provider_run_id: &str,
+        prompt: &crate::session::PromptQueueItem,
+    ) {
+        let settled = match self.owned.provider_store.get_run(provider_run_id) {
+            Ok(run) => match run.state() {
+                crate::provider::ProviderRunState::Running => {
+                    crate::logging::info_with_fields(
+                        "daemon.provider",
+                        "leased prompt was queued for a run that is ready already",
+                        serde_json::json!({
+                            "session_id": run.session_id(),
+                            "agent_id": prompt.target_agent_id(),
+                            "provider_run_id": provider_run_id,
+                            "prompt_id": prompt.id(),
+                        }),
+                    );
+                    self.spawn_idle_local_prompt_queue_promotion(
+                        run.session_id(),
+                        prompt.target_agent_id(),
+                    )
+                }
+                crate::provider::ProviderRunState::Ended if run.terminal_diagnostic().is_some() => {
+                    self.drop_leased_prompt_of_failed_start(&run, None).await;
+                    Ok(())
+                }
+                // A starting run looks into the queue once it is ready.
+                _ => Ok(()),
+            },
             Err(error) => Err(error),
         };
         // The prompt is accepted: this cannot turn it into a refused one.
-        if let Err(error) = started {
+        if let Err(error) = settled {
             tracing::warn!(%error, provider_run_id, "could not look into a leased agent's queue again");
+        }
+    }
+
+    pub(super) async fn drop_leased_prompt_of_failed_start(
+        &self,
+        run: &crate::provider::RuntimeProviderRun,
+        relaunch_error: Option<&DaemonError>,
+    ) {
+        // A stopping worker fails every start; its next program still has the prompt.
+        if crate::process_spawn::closed() {
+            return;
+        }
+        let dropped = self
+            .with_app_side_effect(|app| {
+                RemoteLeaseRuntime::new(app)
+                    .drop_prompt_queued_for_failed_start(run, relaunch_error)
+            })
+            .await;
+        if let Err(error) = dropped {
+            tracing::warn!(%error, provider_run_id = run.id(), "could not drop the queued prompt of a failed start");
         }
     }
 
@@ -1468,14 +1557,24 @@ impl KernelRuntimeState {
     > {
         let leased_agent_id = leased_agent_id.to_string();
         let provider_run_id = provider_run_id.to_string();
-        self.with_app_side_effect(move |app| {
-            let mut runtime = RemoteLeaseRuntime::new(app);
-            if require_authorization {
-                runtime.consume_leased_agent_authorization(&leased_agent_id)?;
-            }
-            runtime.observe_leased_git_after(&leased_agent_id, &provider_run_id)
-        })
-        .await
+        let turn = self
+            .with_app_side_effect(move |app| {
+                let mut runtime = RemoteLeaseRuntime::new(app);
+                if require_authorization {
+                    runtime.consume_leased_agent_authorization(&leased_agent_id)?;
+                }
+                runtime.begin_leased_git_after(&leased_agent_id, &provider_run_id)
+            })
+            .await?;
+        let Some(turn) = turn else {
+            return Ok(Default::default());
+        };
+        tokio::task::spawn_blocking(move || turn.observe())
+            .await
+            .map_err(|error| DaemonError::LocalTransport {
+                operation: "observe leased git after a turn",
+                message: error.to_string(),
+            })
     }
 
     pub(crate) async fn cancel_relay_leased_prompt(
@@ -1488,17 +1587,29 @@ impl KernelRuntimeState {
         let app_leased_agent_id = leased_agent_id.clone();
         let home_prompt_id = home_prompt_id.to_string();
         let worker_provider_run_id = worker_provider_run_id.to_string();
-        let cancellation = self
+        let (cancellation, interrupted) = self
             .with_app_side_effect(move |app| {
                 let mut runtime = RemoteLeaseRuntime::new(app);
                 runtime.consume_leased_agent_authorization(&app_leased_agent_id)?;
-                runtime.cancel_leased_prompt(
+                let already_stopping = runtime.leased_turn_being_stopped(&app_leased_agent_id)?;
+                let cancellation = runtime.cancel_leased_prompt(
                     &app_leased_agent_id,
                     &home_prompt_id,
                     &worker_provider_run_id,
-                )
+                )?;
+                // The home repeats a stop until the turn is over: the first one starts the
+                // supervisor.
+                let interrupted = runtime
+                    .leased_turn_being_stopped(&app_leased_agent_id)?
+                    .filter(|_| already_stopping.is_none());
+                Ok::<_, DaemonError>((cancellation, interrupted))
             })
             .await?;
+        // As a local stop: a provider that ignores its interrupt, or never got it, does not hold
+        // the turn.
+        if let Some(interrupted) = interrupted {
+            self.spawn_prompt_abort(interrupted, self.provider_runtime_lanes.clone());
+        }
         self.cancel_remote_home_extension_invocations_for_leased_agent(&leased_agent_id)
             .await;
         Ok(cancellation)

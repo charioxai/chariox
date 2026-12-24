@@ -20,6 +20,9 @@ const LEAN_SUB_AGENT_INSTRUCTIONS: &str = "Chariox runtime tools: chariox.events
 const LEAN_ASSISTANT_INSTRUCTIONS: &str = "Chariox assistant tools: chariox.ui_invoke (call directly for app.open with \"messages\", \"phone\", \"browser\", \"files\", \"notifications\", \"contacts\", \"store\", or app.open_installed), chariox.list_extensions, chariox.request_extension, chariox.load_kernel_browser and chariox.tools.find are loaded. Load any other Chariox tool on demand with chariox.tools.find (by query or names), or invoke it in the same turn with call:{name,arguments}.";
 const LEAN_ASSISTANT_ON_DEMAND_INSTRUCTIONS: &str = "Chariox assistant tools are loaded on demand. Load any Chariox tool (for example chariox.ui_invoke, chariox.list_extensions, chariox.request_extension, chariox.load_kernel_browser, chariox.messages.list_threads) with chariox.tools.find (by query or names), or invoke it in the same turn with call:{name,arguments}.";
 
+/// Name, description and schema.
+type ListedTool = (String, String, Value);
+
 /// How one lean run lists its tools.
 #[derive(Debug, Clone)]
 pub(super) struct LeanListing {
@@ -142,25 +145,31 @@ impl LeanListing {
     }
 
     /// The tools this run lists now, from the full authorised catalog.
-    pub(super) fn view(&self, token: &str, tools: Vec<RuntimeToolSpec>) -> Vec<RuntimeToolSpec> {
+    pub(super) fn view_with_granted(
+        &self,
+        token: &str,
+        tools: Vec<RuntimeToolSpec>,
+        granted: &BTreeSet<String>,
+    ) -> Vec<RuntimeToolSpec> {
         let mut view: Vec<RuntimeToolSpec> = tools
             .into_iter()
-            .filter(|tool| self.lists(token, &tool.name))
+            .filter(|tool| self.lists(token, &tool.name) || granted.contains(&tool.name))
             .collect();
         view.push(find_spec());
         view
     }
 
-    /// The same view of a `(name, description, schema)` listing.
-    pub(super) fn view_listing(
+    /// The same view of a `(name, description, schema)` listing, including
+    /// tools of granted Apps, scripts and connectors.
+    pub(super) fn view_listing_with_granted(
         &self,
         token: &str,
-        listing: Option<Vec<(String, String, Value)>>,
-    ) -> Option<Vec<(String, String, Value)>> {
-        listing.map(|tools| {
+        listing: Option<(Vec<ListedTool>, BTreeSet<String>)>,
+    ) -> Option<Vec<ListedTool>> {
+        listing.map(|(tools, granted)| {
             tools
                 .into_iter()
-                .filter(|tool| self.lists(token, &tool.0))
+                .filter(|tool| self.lists(token, &tool.0) || granted.contains(&tool.0))
                 .collect()
         })
     }

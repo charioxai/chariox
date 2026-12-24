@@ -148,6 +148,7 @@ impl DaemonApp {
             || preserve_native_identity
             || self.config().room_agent_tools
             || crate::session::is_internal_prompt_echo_id(prompt.id())
+            || prompt.is_visitor_request()
         {
             prompt
         } else {

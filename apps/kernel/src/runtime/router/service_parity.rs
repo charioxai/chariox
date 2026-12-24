@@ -99,6 +99,7 @@ impl CommandRouter {
         let machine = machine.map(str::trim).filter(|m| !m.is_empty());
         match machine {
             Some(kernel) => {
+                self.hold_owner_agent_request(reach, &request).await?;
                 self.runtime_state
                     .authorize_gateway_request(&reach.id, &request)?;
                 let origin = reach.origin();

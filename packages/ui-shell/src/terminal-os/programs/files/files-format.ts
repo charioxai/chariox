@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
+import { dateAndClockTime } from "@chariox/terminal-domain"
 import type { detectFormat } from "@chariox/terminal-domain/files"
 
 /** The domain's format detection; the viewer takes it as a parameter so a test can give it its own. */
@@ -14,9 +15,7 @@ export function byteLabel(bytes: number): string {
   return `${unit === 0 || value >= 10 ? Math.round(value) : Math.round(value * 10) / 10} ${units[unit]}`
 }
 
-let formatter: Intl.DateTimeFormat | null = null
 export const dateLabel = (ms: number | null): string => {
   if (ms === null) return "—"
-  formatter ??= new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" })
-  return formatter.format(ms)
+  return dateAndClockTime(ms)
 }

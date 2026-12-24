@@ -64,6 +64,7 @@ fn kernel_gateway_protocol_568_shapes_and_hash() {
             via: GatewayKernelVia::Hosted,
             protocol: Some(1015),
             update: GatewayKernelUpdate::Current,
+            approved_by: None,
         }],
     };
     let frame: KernelIncomingFrame = serde_json::from_value(serde_json::json!({
@@ -89,6 +90,7 @@ fn kernel_gateway_protocol_568_shapes_and_hash() {
         grant_id: "grant-1".into(),
         harness: "claude".into(),
         assistant: false,
+        person_asked: false,
     };
     let heartbeat = LocalDaemonRequest::HeartbeatAttachments(HeartbeatAttachmentsRequest {
         attachments: vec![GatewayAttachmentRef {
@@ -268,7 +270,7 @@ fn outside_events_snapshot_and_hash() {
             "{:x}",
             Sha256::digest(serde_json::to_vec(&snapshot).unwrap())
         ),
-        "638ae61f417d5d92234f04f5f9a3bf1edeff5278509cc8318a1336cfb5e9762d"
+        "0c46067f4f0542e924abf9724da09fa434bade3519c6ab20001eaeaf8db14982"
     );
 }
 

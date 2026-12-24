@@ -277,13 +277,27 @@ impl DurableKernelStateStore {
         &self,
         command: FileGrantCommand,
     ) -> Result<FileGrantReply, &'static str> {
+        // Only what shows or ends a card. The pass that shows them expires old requests itself.
+        let shows_cards = matches!(
+            command,
+            FileGrantCommand::Create(_)
+                | FileGrantCommand::Grant { .. }
+                | FileGrantCommand::Decline { .. }
+                | FileGrantCommand::Cancel { .. }
+                | FileGrantCommand::Revoke { .. }
+        );
         let (response, receiver) = mpsc::channel();
         self.writer
             .enqueue(DurableWriterRequest::AppFileGrant(Box::new(
                 FileGrantRequest { command, response },
             )))
             .map_err(|_| "STORAGE_UNAVAILABLE")?;
-        crate::durable_state::await_writer_response(receiver).map_err(|_| "STORAGE_UNAVAILABLE")?
+        let reply = crate::durable_state::await_writer_response(receiver)
+            .map_err(|_| "STORAGE_UNAVAILABLE")?;
+        if shows_cards && reply.is_ok() {
+            self.signal_app_request();
+        }
+        reply
     }
 
     pub(crate) fn app_file_grant(

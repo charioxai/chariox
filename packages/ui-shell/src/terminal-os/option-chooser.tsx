@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
+import { MenuChoice } from "../design-system/MenuChoice.js"
 import { PhoneSheet } from "./phone-sheet.js"
 // The prototype's anchored choice list; it stays outside the pane's layout.
 import { memo, useRef, type ReactNode } from "react"
@@ -23,7 +24,7 @@ export const OptionChooser = memo(function OptionChooser({ anchor, label, choice
   return createPortal(<div ref={panel} data-carried-options={carried ? true : undefined} className="provider-menu agent-option-submenu" role="menu" tabIndex={-1} aria-label={label} onPointerEnter={onPointerEnter} onPointerLeave={onPointerLeave && (event => onPointerLeave(event.relatedTarget))}>
     <PhoneSheet back={onClose} opener={anchor} deferFocus={compact} />
     <div className="agent-option-choices">
-      {choices?.length === 0 ? <span>No options available</span> : choices === null ? <span role="status">Loading…</span> : choices.map(choice => <ActionControl key={choice.value} action="agent.setting"><button data-value={choice.value} type="button" role="menuitemradio" aria-checked={choice === current} data-tooltip={choice.unavailable ?? choice.label} data-tooltip-overflow="span" className={`agent-option-choice${choice === current ? " selected" : ""}`} disabled={busy || choice.unavailable !== undefined} onClick={() => { onChoose(choice.value); anchor.focus() }}>{choice.value === "yolo" && choice.label === "Full access" ? <Icon name="unlock" /> : null}<span>{renderLabel ? renderLabel(choice) : choice.label}</span></button></ActionControl>)}
+      {choices?.length === 0 ? <span>No options available</span> : choices === null ? <span role="status">Loading…</span> : choices.map(choice => <ActionControl key={choice.value} action="agent.setting"><MenuChoice data-value={choice.value} role="menuitemradio" aria-checked={choice === current} data-tooltip={choice.unavailable ?? choice.label} data-tooltip-overflow="span" className={`${choice === current ? " selected" : ""}`} disabled={busy || choice.unavailable !== undefined} onClick={() => { onChoose(choice.value); anchor.focus() }}>{choice.value === "yolo" && choice.label === "Full access" ? <Icon name="unlock" /> : null}<span>{renderLabel ? renderLabel(choice) : choice.label}</span></MenuChoice></ActionControl>)}
     </div>
   </div>, host)
 })

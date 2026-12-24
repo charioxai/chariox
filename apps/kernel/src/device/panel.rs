@@ -18,10 +18,12 @@ pub(crate) enum Followed {
     /// Which areas this machine has.
     Areas,
     Area(DeviceArea),
+    /// The phone's own address book.
+    AddressBook,
 }
 
 impl Followed {
-    const COUNT: usize = DeviceArea::ALL.len() + 1;
+    const COUNT: usize = DeviceArea::ALL.len() + 2;
 
     fn index(self) -> usize {
         match self {
@@ -32,6 +34,7 @@ impl Followed {
                     .position(|known| *known == area)
                     .expect("every area is listed")
             }
+            Self::AddressBook => 1 + DeviceArea::ALL.len(),
         }
     }
 }
@@ -72,6 +75,7 @@ struct Slot {
 
 pub(crate) struct Panels {
     /// When this kernel started: with a slot's count it marks a state no other run shares.
+    #[cfg(test)]
     started_at_ms: u64,
     slots: [Slot; Followed::COUNT],
 }
@@ -79,6 +83,7 @@ pub(crate) struct Panels {
 impl Panels {
     pub(crate) fn new() -> Self {
         Self {
+            #[cfg(test)]
             started_at_ms: crate::session::unix_epoch_ms(),
             slots: std::array::from_fn(|_| Slot {
                 changes: watch::channel(0).0,
@@ -146,8 +151,25 @@ impl Panels {
         }
     }
 
+    /// As `tell`, for what a person watches while they act, such as the level of their own voice: every change is
+    /// passed on when it is said. Whoever says them sets how often.
+    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+    pub(crate) fn tell_at_once(&self, followed: Followed) {
+        let slot = &self.slots[followed.index()];
+        let watched = slot
+            .following
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .strong_count()
+            > 0;
+        if watched {
+            slot.changes.send_modify(|count| *count += 1);
+        }
+    }
+
     /// A mark of `followed` that moves with every change said for it and is never the mark of
     /// another run of the kernel.
+    #[cfg(test)]
     pub(crate) fn mark(&self, followed: Followed) -> String {
         let count = *self.slots[followed.index()].changes.borrow();
         format!("{}-{count}", self.started_at_ms)

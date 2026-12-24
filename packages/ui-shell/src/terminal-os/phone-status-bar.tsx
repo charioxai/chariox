@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
+import { ActionButton } from "../design-system/ActionButton.js"
 import { memo, useEffect, useLayoutEffect, useRef, useState } from "react"
 import { IconMoon, IconPlane } from "@tabler/icons-react"
 import { runtimeCardCopy } from "@chariox/kernel-client/runtime-card-copy"
@@ -11,8 +12,10 @@ import { answerInboxCard } from "./data/use-inbox-answer.js"
 import type { InboxEntry } from "./data/use-person-inbox.js"
 import { QuickSettings } from "./phone-quick-settings.js"
 import type { QuickSettingsSection } from "./settings-window.js"
+import { BatterySavingLeaf } from "./battery-saving.js"
 import { PhoneBattery } from "./phone-battery.js"
 import { useEdgeSwipe } from "./use-edge-swipe.js"
+import { isPhoneKeyboardActive, isPhoneKeyboardVisible, subscribePhoneKeyboardActive, subscribePhoneKeyboardVisible } from "../kernel-browser/phone-keyboard-sink.js"
 import type { KernelId, Navigator } from "@chariox/terminal-domain"
 import { registeredMobile, usePhoneStatus } from "./data/use-phone-status.js"
 import { carrierDisplayName } from "./data/use-device-settings.js"
@@ -39,12 +42,19 @@ const SimLockedIcon = memo(function SimLockedIcon({ label }: { label: string }) 
   </svg>
 })
 
+/** Percent from which 2, 3 and 4 of the bars are drawn. NetworkManager has two scales: a scan gives -40 dBm = 100 and -100 dBm = 0,
+ * a joined network can also be measured by its driver, with -20 dBm = 100 and -90 dBm = 30. On both, these limits mean about
+ * -80, -74 and -67 dBm; even quarters would draw a very good link of -67 dBm as three bars and never a weak one. */
+const WIFI_BARS_FROM = [38, 45, 53]
+
 const Wifi = memo(function Wifi({ strength }: { strength: number }) {
-  const bars = Math.ceil(strength / 25)
-  return <svg role="img" aria-label={`Wi-Fi ${strength} percent`} width="16" height="14" viewBox="0 0 16 14">
+  // A joined network with 0 has no measured strength: NetworkManager names no access point for a while after a move.
+  const known = strength > 0
+  const bars = 1 + WIFI_BARS_FROM.filter(from => strength >= from).length
+  return <svg role="img" aria-label={known ? `Wi-Fi ${strength} percent, ${bars} of 4 bars` : "Wi-Fi connected"} width="16" height="14" viewBox="0 0 16 14">
     <circle cx="8" cy="12" r="1.5" fill="currentColor" />
     {["M5.5 9Q8 7 10.5 9", "M3 6.5Q8 2.8 13 6.5", "M.7 4Q8 -1.6 15.3 4"].map((d, i) =>
-      <path key={d} d={d} opacity={i + 1 < bars ? 1 : .25} />)}
+      <path key={d} d={d} opacity={!known ? .6 : i + 1 < bars ? 1 : .25} />)}
   </svg>
 })
 
@@ -70,10 +80,15 @@ export default memo(function PhoneStatusBar({ navigator, kernel, height, locked 
   const bar = useRef<HTMLDivElement>(null)
   const bottom = useRef<HTMLDivElement>(null)
   const wokeOnPointerRef = useRef(false)
+  const onDeskRef = useRef(onDesk)
+  onDeskRef.current = onDesk
+  const lockedRef = useRef(locked)
+  lockedRef.current = locked
   useEdgeSwipe(bar, "top", () => { if (!locked) setOpened(kernel) })
   useEdgeSwipe(bottom, "bottom", () => { if (!locked) onDesk() }, () => {
     if (locked) return null
     const host = bar.current?.parentElement
+    if (host?.dataset.phoneOverlay === "true") return null
     const shell = host?.querySelector<HTMLElement>(":scope > .shell[data-phone-window='true']") ?? null
     if (!shell) return null
     const activeDesktop = shell.querySelector<HTMLElement>(":scope > .desktop[data-desk-active='true']")
@@ -82,6 +97,7 @@ export default memo(function PhoneStatusBar({ navigator, kernel, height, locked 
       frame: activeDesktop?.querySelector<HTMLElement>(":scope > .window-layer > .window-frame:not([hidden])") ?? null,
       controls: shell.querySelector<HTMLElement>(".phone-controls"),
       dock: shell.querySelector<HTMLElement>(":scope > .dock"),
+      prompt: shell.querySelector<HTMLElement>(":scope > .prompt-bar:not([data-phone-typing='true'])"),
     }
   })
   useEffect(() => {
@@ -163,10 +179,21 @@ export default memo(function PhoneStatusBar({ navigator, kernel, height, locked 
       observer = null
       tracked = null
     }
+    const view = doc.defaultView
     const sync = () => {
       const active = doc.activeElement
       const focused = active && active.isConnected && "matches" in active && active.matches("input, textarea, [contenteditable='true']") ? active : null
-      if (focused) {
+      // Hide the home bar only while an on-screen keyboard is actually open, never on field focus alone:
+      // when the in-app keyboard owns input follow its visibility; otherwise follow visualViewport shrink
+      // so any focused field (Terminal, Contacts search, inputs) keeps the home bar when the keyboard is closed (row 2249).
+      const fieldWithoutOsKeyboard = Boolean(
+        focused
+        && !isPhoneKeyboardActive()
+        && view?.visualViewport
+        && view.innerHeight - view.visualViewport.height <= 80,
+      )
+      const hideEdge = Boolean(focused) && (!isPhoneKeyboardActive() || isPhoneKeyboardVisible()) && !fieldWithoutOsKeyboard
+      if (hideEdge && focused) {
         if (edge.dataset.fieldFocused !== "true") edge.dataset.fieldFocused = "true"
         if (focused !== tracked) {
           stopTracking()
@@ -187,11 +214,20 @@ export default memo(function PhoneStatusBar({ navigator, kernel, height, locked 
         if (edge.dataset.fieldFocused !== undefined) delete edge.dataset.fieldFocused
       }
     }
+    const onPhoneHome = () => { if (!lockedRef.current) onDeskRef.current() }
     sync()
+    const stopActive = subscribePhoneKeyboardActive(sync)
+    const stopVisible = subscribePhoneKeyboardVisible(sync)
+    view?.visualViewport?.addEventListener("resize", sync)
+    doc.addEventListener("chariox:phone-home", onPhoneHome)
     doc.addEventListener("focusin", sync, true)
     doc.addEventListener("focusout", sync, true)
     return () => {
       stopTracking()
+      stopActive()
+      stopVisible()
+      view?.visualViewport?.removeEventListener("resize", sync)
+      doc.removeEventListener("chariox:phone-home", onPhoneHome)
       doc.removeEventListener("focusin", sync, true)
       doc.removeEventListener("focusout", sync, true)
       delete edge.dataset.fieldFocused
@@ -322,7 +358,8 @@ export default memo(function PhoneStatusBar({ navigator, kernel, height, locked 
             <span className="camera-in-use-dot" aria-hidden="true" />
           </span>
         ) : null}
-        {power && <span role="img" aria-label={`Battery ${power.battery_percent} percent${charging ? ", charging" : ""}`}>
+        {power && <span role="img" aria-label={`Battery ${power.battery_percent} percent${charging ? ", charging" : ""}${power.battery_saving ? ", battery saving on" : ""}`}>
+          {power.battery_saving ? <BatterySavingLeaf /> : null}
           <PhoneBattery power={power} />
           {power.battery_percent}%
         </span>}
@@ -342,6 +379,7 @@ export default memo(function PhoneStatusBar({ navigator, kernel, height, locked 
       </div>
       </>)}
     </div>
+    {status.modemStopped && !statusBlanked && <div className="phone-sim-notice" role="alert" data-modem-stopped>{status.modemStopped}</div>}
     {kernel && !locked && lockedSim && !showSimPrompt && (
       <button type="button" className="phone-sim-notice" data-action="sim-unlock-notice" onClick={() => setDismissedSimState(null)}>
         SIM locked · <strong>Unlock</strong>
@@ -357,7 +395,7 @@ export default memo(function PhoneStatusBar({ navigator, kernel, height, locked 
         renderCard={({ onRead, pending }) => (
           <div key={vault.key} className="phone-vault-request" role="status">
             <span>{runtimeCardCopy.vault_unlock.phone_locked}</span>
-            <button type="button" className="button-inverted" data-action="phone-unlock-vault" disabled={pending} onClick={onRead}>{runtimeCardCopy.vault_unlock.phone_unlock}</button>
+            <ActionButton kind="inverted" data-action="phone-unlock-vault" disabled={pending} onClick={onRead}>{runtimeCardCopy.vault_unlock.phone_unlock}</ActionButton>
           </div>
         )} />
     ) : null}

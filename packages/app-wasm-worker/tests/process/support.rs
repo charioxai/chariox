@@ -298,6 +298,23 @@ impl Worker {
             }
         }
     }
+    /// Times the worker's threads went to sleep, which is once per wake.
+    #[cfg(target_os = "linux")]
+    pub(super) fn sleeps(&self) -> u64 {
+        fs::read_dir(format!("/proc/{}/task", self.child.id()))
+            .unwrap()
+            .map(|task| {
+                fs::read_to_string(task.unwrap().path().join("status"))
+                    .unwrap()
+                    .lines()
+                    .find_map(|line| line.strip_prefix("voluntary_ctxt_switches:"))
+                    .unwrap()
+                    .trim()
+                    .parse::<u64>()
+                    .unwrap()
+            })
+            .sum()
+    }
     pub(super) async fn echo(&mut self, id: &str) {
         self.call(id, "echo", 2000).await;
         let Outcome::Success(success) = self.response(id).await else {

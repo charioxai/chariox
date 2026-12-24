@@ -66,6 +66,48 @@ async fn inbox(router: &CommandRouter) -> Vec<PersonInboxCard> {
     }
 }
 
+/// After the update from v0.1.0 the Notification Center opens with what was in it.
+#[tokio::test]
+async fn row_1802_the_inbox_of_v0_1_0_opens_after_the_update() {
+    let config = DaemonConfig::for_tests();
+    let session = room(DEFAULT_LOCAL_USER_ID);
+    let path = config.durable_state_path();
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let released = rusqlite::Connection::open(&path).unwrap();
+    // The table as v0.1.0 leaves it.
+    released
+        .execute_batch(
+            "CREATE TABLE person_inbox_notices (
+                card_id TEXT PRIMARY KEY, owner_user_id TEXT NOT NULL, session_id TEXT NOT NULL,
+                agent_id TEXT NOT NULL, title TEXT NOT NULL, body TEXT, link TEXT,
+                priority TEXT NOT NULL, created_at_ms INTEGER NOT NULL, read INTEGER NOT NULL,
+                folded INTEGER NOT NULL, dismissed INTEGER NOT NULL DEFAULT 0, seen_at_ms INTEGER
+            );",
+        )
+        .unwrap();
+    released
+        .execute(
+            "INSERT INTO person_inbox_notices VALUES
+             ('notice_1', ?1, ?2, 'agent-1', 'Call with Mia', 'She comes on Friday', NULL, 'normal', ?3, 0, 0, 0, NULL)",
+            rusqlite::params![
+                DEFAULT_LOCAL_USER_ID,
+                session.id(),
+                crate::session::unix_epoch_ms() as i64
+            ],
+        )
+        .unwrap();
+    drop(released);
+
+    let app = DaemonApp::bootstrap(config).unwrap();
+    let id = session.id().to_owned();
+    app.sessions_mut().restore_session(session);
+    let router = CommandRouter::with_interactive_capacity(Arc::new(Mutex::new(app)), 1);
+    let cards = inbox(&router).await;
+    assert_eq!(card_ids(&cards), [(id.as_str(), "notice_1")]);
+    let shown = serde_json::to_string(&cards).unwrap();
+    assert!(shown.contains("She comes on Friday"), "{shown}");
+}
+
 fn card_ids(cards: &[PersonInboxCard]) -> Vec<(&str, &str)> {
     cards
         .iter()
@@ -945,6 +987,188 @@ async fn dismissed_machine_notice_stays_closed_and_stale_sign_in_notices_auto_cl
         inbox(&router).await.is_empty(),
         "reconciling the same unchanged auth error must not resurrect a dismissed sign-in notice"
     );
+
+    // Once the account works again the dismissal is over: the next failure is news.
+    let observe = |state| {
+        registry
+            .update_observation(
+                DEFAULT_LOCAL_USER_ID,
+                "codex",
+                &expired.profile_id,
+                state,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+    };
+    observe(ProviderAccountAuthState::Authenticated);
+    assert!(inbox(&router).await.is_empty());
+    let expired_again = observe(ProviderAccountAuthState::Expired);
+    router
+        .runtime_state
+        .notify_provider_account_sign_in(&expired_again)
+        .await
+        .unwrap();
+    assert_eq!(inbox(&router).await.len(), 1, "a new failure is shown");
+}
+
+#[test]
+fn person_inbox_warns_before_claude_setup_token_year_ends_and_clears_on_renewal() {
+    use crate::local::{InboxCardChange, SetInboxCardStateRequest};
+
+    crate::test_support::isolated_env_test!();
+    let _guard = crate::env_lock::lock();
+    let root = std::env::temp_dir().join(format!(
+        "chariox-inbox-claude-expiry-{}",
+        rand::random::<u64>()
+    ));
+    std::fs::create_dir_all(&root).unwrap();
+    std::env::set_var("CHARIOX_HOME", &root);
+    std::env::set_var("CHARIOX_ALLOW_VOLATILE_PROCESS_MEMORY_VAULT", "1");
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let mut config = DaemonConfig::for_tests();
+        config.user_config.credential_vault.backend =
+            crate::config::CredentialVaultBackend::ProcessMemory;
+        let app = DaemonApp::bootstrap(config.clone()).unwrap();
+        let router = CommandRouter::with_interactive_capacity(Arc::new(Mutex::new(app)), 1);
+        let profiles = router.runtime_state.provider_account_profile_registry();
+        let profile = profiles
+            .create_managed(DEFAULT_LOCAL_USER_ID, "claude", "Work")
+            .unwrap();
+        let authenticated = profiles
+            .update_observation(
+                DEFAULT_LOCAL_USER_ID,
+                "claude",
+                &profile.profile_id,
+                crate::account_profile::ProviderAccountAuthState::Authenticated,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        // Issue token 350 days ago (15 days left before the 1-year mark).
+        let now_ms = crate::session::unix_epoch_ms();
+        let issued_at = now_ms.saturating_sub(350 * 24 * 60 * 60 * 1_000);
+        crate::provider::store_provider_account_credential_with_issued_at(
+            &config,
+            DEFAULT_LOCAL_USER_ID,
+            "claude",
+            &profile.profile_id,
+            "sk-ant-oat01-TESTONLY-inbox-expiry",
+            true,
+            Some(issued_at),
+        )
+        .unwrap();
+
+        let end_date = chrono::DateTime::from_timestamp_millis(
+            i64::try_from(issued_at + 365 * 24 * 60 * 60 * 1_000).unwrap(),
+        )
+        .unwrap()
+        .format("%-d %B %Y")
+        .to_string();
+
+        let cards = inbox(&router).await;
+        assert_eq!(
+            cards.len(),
+            1,
+            "expiring Claude setup token must raise one Inbox warning"
+        );
+        let crate::local::PersonInboxCardBody::Notice(notice) = &cards[0].body else {
+            panic!("expected Notice card");
+        };
+        assert!(
+            notice.title.contains("Renew Claude setup token"),
+            "title={}",
+            notice.title
+        );
+        assert!(
+            notice
+                .body
+                .as_deref()
+                .is_some_and(|text| text.contains(&format!("expires on {end_date}."))),
+            "body={:?}",
+            notice.body
+        );
+        assert!(matches!(
+            &notice.action,
+            Some(crate::local::PersonInboxNoticeAction::ProviderSignIn { provider, account_profile, .. })
+            if provider == "claude" && account_profile == &profile.profile_id
+        ));
+
+        // A reminder that was seen and dismissed stays closed for the rest of the year; the end of
+        // the year is news.
+        for (id, change) in [
+            ("see-token-reminder", InboxCardChange::Seen {}),
+            ("dismiss-token-reminder", InboxCardChange::Dismiss {}),
+        ] {
+            let request = LocalDaemonRequest::SetInboxCardState(SetInboxCardStateRequest {
+                card_ids: vec![cards[0].card_id.clone()],
+                change,
+            });
+            let cmd = KernelCommand::from_local_request(id, None, None, &request);
+            router.dispatch(cmd, request).await.unwrap();
+        }
+        for day in [1, 2, 3, 8, 14] {
+            crate::runtime::person_inbox::reconcile_claude_setup_token_expiry_notices(
+                &router.runtime_state,
+                &config,
+                DEFAULT_LOCAL_USER_ID,
+                now_ms + day * 24 * 60 * 60 * 1_000,
+            );
+            assert!(
+                inbox(&router).await.is_empty(),
+                "a dismissed reminder must stay closed on day {day}"
+            );
+        }
+        crate::provider::store_provider_account_credential_with_issued_at(
+            &config,
+            DEFAULT_LOCAL_USER_ID,
+            "claude",
+            &profile.profile_id,
+            "sk-ant-oat01-TESTONLY-inbox-expiry",
+            true,
+            Some(now_ms - 366 * 24 * 60 * 60 * 1_000),
+        )
+        .unwrap();
+        let cards = inbox(&router).await;
+        assert_eq!(cards.len(), 1, "the token's end raises its own card");
+        let crate::local::PersonInboxCardBody::Notice(notice) = &cards[0].body else {
+            panic!("expected Notice card");
+        };
+        assert!(notice.title.contains("Claude setup token expired"));
+
+        // Renewing the setup token resets the clock and clears the warning.
+        crate::provider::store_provider_account_credential(
+            &config,
+            DEFAULT_LOCAL_USER_ID,
+            "claude",
+            &profile.profile_id,
+            "sk-ant-oat01-TESTONLY-inbox-renewed",
+            true,
+        )
+        .unwrap();
+        router
+            .runtime_state
+            .reconcile_provider_account_sign_in_notice(&authenticated)
+            .await
+            .unwrap();
+        assert!(
+            inbox(&router).await.is_empty(),
+            "renewing the Claude setup token must clear the expiry warning"
+        );
+    });
+
+    std::env::remove_var("CHARIOX_HOME");
+    std::env::remove_var("CHARIOX_ALLOW_VOLATILE_PROCESS_MEMORY_VAULT");
+    let _ = std::fs::remove_dir_all(root);
 }
 
 #[tokio::test]
@@ -1042,6 +1266,7 @@ async fn person_inbox_projects_origins_delivery_app_rules_and_missed_call_cleara
             system_prompt_version: None,
         },
         agent_unavailable: None,
+        text_locked: None,
     };
     router.runtime_state.publish_calls(vec![missed]).await;
 
@@ -1070,13 +1295,7 @@ async fn person_inbox_projects_origins_delivery_app_rules_and_missed_call_cleara
         .unwrap();
     router
         .runtime_state
-        .notify_incoming_sms(
-            DEFAULT_LOCAL_USER_ID,
-            "thread-1",
-            "sms-msg-1",
-            "Sam",
-            "On my way",
-        )
+        .notify_incoming_sms(DEFAULT_LOCAL_USER_ID, "thread-1", "sms-msg-1", "Sam")
         .await
         .unwrap();
 

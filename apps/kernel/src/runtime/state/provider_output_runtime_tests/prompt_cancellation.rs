@@ -1410,13 +1410,18 @@ async fn assert_claude_stream_json_cancellation_settles(
     )
     .with_agent_id(agent.id());
     let script = r#"import os,sys,time,signal
+def write_pid(path,pid):
+ tmp=path+'.tmp'
+ with open(tmp,'w') as f:
+  f.write(str(pid))
+ os.replace(tmp,path)
 if not os.path.exists(sys.argv[1]):
- open(sys.argv[3],'w').write(str(os.getpid()))
+ write_pid(sys.argv[3],os.getpid())
  pid=os.fork()
  if pid==0:
   os.setsid()
   signal.signal(signal.SIGINT,signal.SIG_IGN)
-  open(sys.argv[1],'w').write(str(os.getpid()))
+  write_pid(sys.argv[1],os.getpid())
   while os.path.exists(sys.argv[2]): time.sleep(.01)
   os._exit(0)
 for line in sys.stdin: pass
@@ -1674,7 +1679,10 @@ for line in sys.stdin: pass
                                 .is_some_and(|end| !matches!(bytes.get(end + 2), Some(b'Z' | b'X')))
                         })
                 };
-                if !live(root_pid) && !live(tool_pid) {
+                let abort_context_captured = busy_process.as_ref().is_none_or(|process| {
+                    process.prompt_abort_context().as_deref() == Some(cancelled_prompt_id.as_str())
+                });
+                if !live(root_pid) && !live(tool_pid) && abort_context_captured {
                     break;
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;

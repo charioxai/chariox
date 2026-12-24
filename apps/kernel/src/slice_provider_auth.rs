@@ -67,12 +67,10 @@ pub fn read_home_provider_auth(home_dir: &Path) -> Vec<SliceProviderAuthSummary>
     }
     if let Ok(text) = std::fs::read_to_string(
         home_dir
-            .join(".local")
-            .join("share")
-            .join("opencode")
-            .join("auth.json"),
+            .join(".local/share")
+            .join(crate::provider::OPENCODE_SIGN_INS_FILE),
     ) {
-        summaries.extend(parse_opencode_auth_json(&text));
+        summaries.extend(parse_opencode_sign_ins(&text));
     }
     if let Ok(text) = std::fs::read_to_string(home_dir.join(".claude.json")) {
         if let Some(summary) = parse_claude_settings_json(&text) {
@@ -158,23 +156,23 @@ pub fn parse_codex_auth_json(text: &str) -> Option<SliceProviderAuthSummary> {
     })
 }
 
-pub fn parse_opencode_auth_json(text: &str) -> Vec<SliceProviderAuthSummary> {
-    let value: Value = match serde_json::from_str(text) {
-        Ok(value) => value,
-        Err(_) => return Vec::new(),
-    };
-    let Some(object) = value.as_object() else {
+fn parse_opencode_sign_ins(text: &str) -> Vec<SliceProviderAuthSummary> {
+    let Ok(sign_ins) = serde_json::from_str::<Vec<Value>>(text) else {
         return Vec::new();
     };
-    object
+    sign_ins
         .iter()
-        .filter_map(|(provider, config)| {
+        .filter(|sign_in| sign_in["active"] != false)
+        .filter_map(|sign_in| {
+            let provider = sign_in["integrationID"].as_str()?;
+            let config = &sign_in["value"];
             let auth_type = config
                 .get("type")
                 .and_then(Value::as_str)
                 .map(str::to_string);
             let account_id = config
-                .get("accountId")
+                .pointer("/metadata/accountID")
+                .or_else(|| config.get("accountId"))
                 .or_else(|| config.get("account_id"))
                 .and_then(Value::as_str)
                 .map(str::to_string);
@@ -191,7 +189,7 @@ pub fn parse_opencode_auth_json(text: &str) -> Vec<SliceProviderAuthSummary> {
                 organization_id: None,
                 organization_name: None,
                 subscription_type: None,
-                source: "home_opencode_auth_json".to_string(),
+                source: "home_opencode_sign_ins".to_string(),
             })
         })
         .collect()
@@ -438,15 +436,15 @@ mod tests {
 
     #[test]
     fn opencode_parser_extracts_multiple_provider_accounts() {
-        let summaries = parse_opencode_auth_json(
-            r#"{"openai":{"type":"oauth","accountId":"acct-1","accessToken":"secret-token"},"opencode":{"type":"api","apiKey":"secret-key"}}"#,
+        let summaries = parse_opencode_sign_ins(
+            r#"[{"id":"cred_openai","integrationID":"openai","value":{"type":"oauth","accountId":"acct-1","accessToken":"secret-token"}},{"id":"cred_opencode","integrationID":"opencode","value":{"type":"key","apiKey":"secret-key"}}]"#,
         );
 
         assert_eq!(summaries.len(), 2);
         assert_eq!(summaries[0].provider, "opencode:openai");
         assert_eq!(summaries[0].account_id.as_deref(), Some("acct-1"));
         assert_eq!(summaries[1].provider, "opencode:opencode");
-        assert_eq!(summaries[1].auth_type.as_deref(), Some("api"));
+        assert_eq!(summaries[1].auth_type.as_deref(), Some("key"));
         let serialized = serde_json::to_string(&summaries).unwrap();
         assert!(!serialized.contains("secret-token"));
         assert!(!serialized.contains("secret-key"));

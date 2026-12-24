@@ -2,11 +2,10 @@
 //! OpenCode Go (`opencode-go`) and paid OpenCode Zen (`opencode`), while
 //! `opencode auth login` only stores one provider entry per invocation. After
 //! a Console sign-in finishes cleanly, enroll the companion Console service
-//! through the official `opencode auth login` CLI whenever the account has both.
+//! through the official `opencode auth import` CLI whenever the account has both.
 use crate::local::provider_requests::{
-    enroll_opencode_companion_key, opencode_console_key_accepted_by_zen,
-    opencode_console_key_fingerprints, opencode_console_key_has_go_subscription,
-    opencode_provider_api_key,
+    opencode_console_key_accepted_by_zen, opencode_console_key_fingerprints,
+    opencode_console_key_has_go_subscription, opencode_provider_api_key,
 };
 use crate::runtime::state::{
     KernelRuntimeState, ProviderAuthProcessOperation, ProviderLoginProcessRecord,
@@ -35,6 +34,14 @@ pub(super) async fn sync_companion_service(
     else {
         return;
     };
+    let signed_in = environment.clone();
+    let refreshed =
+        tokio::task::spawn_blocking(move || crate::provider::refresh_opencode_sign_ins(&signed_in))
+            .await;
+    if !matches!(refreshed, Ok(Ok(()))) {
+        // The account check that follows reads the sign-ins again and shows the reason.
+        return;
+    }
     let Some(target) = select_companion_target(
         &environment,
         record.login_method.as_deref(),
@@ -70,7 +77,7 @@ pub(super) async fn sync_companion_service(
         }
     };
     let enroll_result = tokio::task::spawn_blocking(move || {
-        enroll_opencode_companion_key(&environment, companion_provider, key)
+        crate::provider::add_opencode_key(&environment, companion_provider, &key)
     })
     .await
     .map_err(|error| {

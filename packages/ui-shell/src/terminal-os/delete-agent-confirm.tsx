@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Confirmation before deleting an agent whose own work or subtree has running agents.
 // Idle agents with no running descendants keep the direct delete-with-Undo flow.
+import { ActionButton } from "../design-system/ActionButton.js"
 import { memo, useLayoutEffect, useMemo, useRef, useSyncExternalStore } from "react"
 import {
   agentsOfRoom,
@@ -240,8 +241,8 @@ export const DeleteAgentConfirm = memo(function DeleteAgentConfirm({ agentName, 
           </ul>
         ) : null}
         <div className="dialog-actions">
-          <button type="button" className="button-secondary" data-autofocus data-action="cancel-delete-agent" onClick={onCancel}>Cancel</button>
-          <button type="button" className="button-danger" data-solid="true" data-action="confirm-delete-agent" onClick={onConfirm}>Delete</button>
+          <ActionButton kind="secondary" data-autofocus data-action="cancel-delete-agent" onClick={onCancel}>Cancel</ActionButton>
+          <ActionButton kind="danger" data-solid="true" data-action="confirm-delete-agent" onClick={onConfirm}>Delete</ActionButton>
         </div>
       </div>
     </Overlay>

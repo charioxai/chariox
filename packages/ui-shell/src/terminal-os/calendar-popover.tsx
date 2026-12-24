@@ -1,7 +1,10 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
+import { NavRowButton } from "../design-system/NavRowButton.js"
+import { ToolbarButton } from "../design-system/ToolbarButton.js"
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
 import { createPortal } from "react-dom"
+import { clockTime } from "@chariox/terminal-domain"
 import { Icon } from "./icon.js"
 import { useChoiceMenu } from "./use-choice-menu.js"
 import { useCompact } from "./use-compact.js"
@@ -27,7 +30,6 @@ const wholeDate = (date: Date) => Date.UTC(date.getFullYear(), date.getMonth(), 
 const shortDateFormat = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric" })
 const monthYearFormat = new Intl.DateTimeFormat(undefined, { month: "long", year: "numeric" })
 const fullDateFormat = new Intl.DateTimeFormat(undefined, { dateStyle: "full" })
-const shortTimeFormat = new Intl.DateTimeFormat(undefined, { hour: "2-digit", minute: "2-digit" })
 const shortDate = (date: Date) => shortDateFormat.format(date)
 const WEEKDAYS = ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"] as const
 
@@ -56,7 +58,7 @@ const Agenda = memo(function Agenda({ events, date }: { events: readonly Calenda
   }, [events, date])
   function row(event: typeof selected[number]) {
     const start = new Date(event.start)
-    const time = event.allDay ? "All day" : shortTimeFormat.format(start)
+    const time = event.allDay ? "All day" : clockTime(start)
     return <div key={event.id} className="agent-option-row">
       <span>{event.start < dayStart ? "Ongoing" : event.start >= tomorrow ? shortDate(start) + " · " + time : time}</span>
       <div className="room-footer-value">{event.title}</div>
@@ -123,11 +125,11 @@ export const CalendarPopover = memo(function CalendarPopover({ now, loadEvents, 
         <header className="nav-row-primary">
           <strong aria-live="polite">{monthTitle}</strong>
           <div className="inner-panel-head-actions">
-            <button type="button" className="bar-button" aria-label="Previous month" onClick={() => changeMonth(-1)}>
+            <ToolbarButton className="bar-button" label="Previous month" onClick={() => changeMonth(-1)}>
               <span style={{ display: "flex", rotate: "180deg" }}><Icon name="chevron" /></span>
-            </button>
-            <button type="button" className="bar-button" aria-label="Next month" onClick={() => changeMonth(1)}><Icon name="chevron" /></button>
-            <button type="button" className="bar-button" aria-label="Close calendar" onClick={onDismiss}><Icon name="close" /></button>
+            </ToolbarButton>
+            <ToolbarButton className="bar-button" label="Next month" onClick={() => changeMonth(1)}><Icon name="chevron" /></ToolbarButton>
+            <ToolbarButton className="bar-button" label="Close calendar" onClick={onDismiss}><Icon name="close" /></ToolbarButton>
           </div>
         </header>
         <div style={{ display: "grid", gridTemplateColumns: "repeat(7, minmax(0, 1fr))", textAlign: "center" }}>
@@ -146,18 +148,18 @@ export const CalendarPopover = memo(function CalendarPopover({ now, loadEvents, 
           <div className="nav-row-primary">
             <strong>{isToday ? "Today" : shortDate(date)}</strong>
             {!isToday && <div className="inner-panel-head-actions">
-              <button type="button" className="nav-row nav-row-compact" onClick={() => setPicked(null)}>Today</button>
+              <NavRowButton className="nav-row-compact" onClick={() => setPicked(null)}>Today</NavRowButton>
             </div>}
           </div>
           {result?.start !== startMs ? <div className="agent-option-row">Loading events…</div>
             : result.events ? <Agenda events={result.events} date={date} />
             : <div className="nav-row-primary">Events unavailable
-              <button type="button" className="nav-row nav-row-compact" onClick={() => setRetry(value => value + 1)}>Try again</button>
+              <NavRowButton className="nav-row-compact" onClick={() => setRetry(value => value + 1)}>Try again</NavRowButton>
             </div>}
         </div>
-        <button type="button" className="nav-row nav-row-primary" onClick={() => { onDismiss(); openCalendar() }}>
+        <NavRowButton className="nav-row-primary" onClick={() => { onDismiss(); openCalendar() }}>
           <Icon name="popout" />Open Calendar
-        </button>
+        </NavRowButton>
       </section>, host)}
   </>
 })

@@ -18,6 +18,14 @@ fn available(service: &str) -> DeviceAvailability {
     }
 }
 
+/// The screen knows a stopped modem by the kernel's own words.
+#[test]
+fn the_screen_knows_the_reason_of_a_stopped_modem() {
+    let shell =
+        include_str!("../../../../packages/ui-shell/src/terminal-os/data/use-phone-status.ts");
+    assert!(shell.contains(super::modem_guard::STOPPED));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn areas_report_the_services_this_phone_runs() {
     let temp = TestTempDir::new("device-areas-phone");
@@ -28,9 +36,6 @@ async fn areas_report_the_services_this_phone_runs() {
     let _modem = system.serve("org.freedesktop.ModemManager1").await;
     let _power = system.serve("org.freedesktop.UPower").await;
     let _logind = system.serve("org.freedesktop.login1").await;
-    let _contacts = session
-        .serve("org.gnome.evolution.dataserver.AddressBook10")
-        .await;
     let backlight = temp.path().join("backlight");
     std::fs::create_dir_all(backlight.join("ae94000.dsi.0")).unwrap();
     let runtime = temp.path().join("runtime");
@@ -73,7 +78,6 @@ async fn areas_report_the_services_this_phone_runs() {
                 available("logind backlight ae94000.dsi.0")
             ),
             (DeviceArea::Power, available("UPower")),
-            (DeviceArea::Contacts, available("evolution-data-server")),
             (DeviceArea::Lock, available("Chariox lock (logind)")),
             (DeviceArea::Airplane, available("NetworkManager and BlueZ")),
             (DeviceArea::Notifications, available("Chariox")),
@@ -132,10 +136,6 @@ async fn a_server_without_phone_services_says_what_is_missing() {
             (DeviceArea::Display, "This machine has no screen backlight."),
             (DeviceArea::Power, "UPower is not running on this machine."),
             (
-                DeviceArea::Contacts,
-                "evolution-data-server is not installed for this kernel's user."
-            ),
-            (
                 DeviceArea::Lock,
                 "This machine has no screen lock or backlight."
             ),
@@ -169,7 +169,6 @@ async fn a_machine_without_a_bus_names_the_missing_bus() {
         let expected = match area {
             DeviceArea::Sound => "PipeWire is not running for this kernel's user.",
             DeviceArea::Display => "This machine has no screen backlight.",
-            DeviceArea::Contacts => "This machine has no D-Bus session bus.",
             DeviceArea::Camera => "No camera detected on this machine.",
             _ => "This machine has no D-Bus system bus.",
         };

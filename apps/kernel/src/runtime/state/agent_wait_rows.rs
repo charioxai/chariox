@@ -7,6 +7,17 @@ use crate::history::SessionHistoryEntry;
 use crate::terminal::{TerminalOutputAppend, TerminalOutputKind};
 
 const WAIT_TOOL: &str = "chariox.wait";
+const WAIT_ROW_KEY_PREFIX: &str = "wait:";
+
+/// Whether `entry` is the kernel's row of a wait. It runs as long as the wait does, but it is no
+/// command of the provider, and it is filed in the turn that is active when it is written: the
+/// agent's next one, if that has started by then.
+pub(super) fn is_wait_row(entry: &SessionHistoryEntry) -> bool {
+    entry
+        .merge_key
+        .as_deref()
+        .is_some_and(|key| key.starts_with(WAIT_ROW_KEY_PREFIX))
+}
 
 /// Writing a row and closing it are one decision about the wait at a time: a wake that lands while
 /// the row is being written finds the row, or the writer finds the wake.
@@ -19,7 +30,7 @@ fn wait_rows_guard() -> std::sync::MutexGuard<'static, ()> {
 }
 
 fn wait_merge_key(task_id: &str, started_at_ms: u64) -> String {
-    format!("wait:{task_id}:{started_at_ms}")
+    format!("{WAIT_ROW_KEY_PREFIX}{task_id}:{started_at_ms}")
 }
 
 impl KernelRuntimeOwnedState {
@@ -190,7 +201,7 @@ impl KernelRuntimeOwnedState {
     pub(super) fn record_wait_cancelled(&self, task: &AgentTaskExecution) {
         self.close_wait_row(
             task,
-            &format!("wait:{}:", task.task_id),
+            &format!("{WAIT_ROW_KEY_PREFIX}{}:", task.task_id),
             "cancelled",
             &task.task_id,
         );

@@ -21,7 +21,7 @@ type RoomBrowserProps = ComponentProps<typeof import("../room-browser.js")["defa
 const RoomBrowserSlot = memo(function RoomBrowserSlot(props: RoomBrowserProps) {
   const state = useDeferredChunk(roomBrowserChunk)
   if (state === "loading") return <LoadingMark />
-  if (state === "failed") return <div className="workflow-settings"><ChunkLoadFailed message="This view did not load." /></div>
+  if (state === "failed") return <div className="workflow-settings" data-chunk-failed><ChunkLoadFailed message="This view did not load." /></div>
   const RoomBrowser = state.default
   return <RoomBrowser {...props} />
 })

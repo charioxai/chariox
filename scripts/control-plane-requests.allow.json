@@ -12,6 +12,14 @@
     "why": "generic seam: sign-in and relay connection to the owner's connected service (a self-hosted control plane serves the same calls)"
   },
   {
+    "name": "LocalDaemonRequest::ApproveCloudRelayLogin",
+    "why": "generic seam: sign-in and relay connection to the owner's connected service (a self-hosted control plane serves the same calls)"
+  },
+  {
+    "name": "LocalDaemonRequest::ListCloudRelayLoginApprovals",
+    "why": "generic seam: sign-in and relay connection to the owner's connected service (a self-hosted control plane serves the same calls)"
+  },
+  {
     "name": "LocalDaemonRequest::LogoutCloudRelay",
     "why": "generic seam: sign-in and relay connection to the owner's connected service (a self-hosted control plane serves the same calls)"
   },

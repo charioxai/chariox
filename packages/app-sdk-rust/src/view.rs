@@ -182,7 +182,7 @@ mod tests {
     use super::*;
     use futures::executor::block_on;
 
-    const DOCUMENT: &str = r#"{"uiActions":[{"name":"add","effect":"write"}]}"#;
+    const DOCUMENT: &str = r#"{"uiActions":[{"name":"add","description":"Add one"}]}"#;
 
     #[test]
     fn the_declaration_is_the_registration_the_kernel_reads_back() {

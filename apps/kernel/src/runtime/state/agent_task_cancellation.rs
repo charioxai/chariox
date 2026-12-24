@@ -10,6 +10,13 @@ thread_local! {
     /// Runs once on the delegate cascade thread after reading the child task, before cancelling it.
     pub(super) static AFTER_DELEGATE_CASCADE_TASK_READ: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = Default::default();
 }
+/// A queued prompt the kernel wrote itself to go on with work that already ran (a reload's
+/// continuation, a resume, a goal's next step). An agent's or a person's message is none.
+fn continues_started_work(prompt: &str) -> bool {
+    crate::session::is_internal_prompt_echo_id(prompt)
+        && !crate::session::is_agent_inbox_prompt_id(prompt)
+}
+
 impl KernelRuntimeOwnedState {
     /// Commits `cancellation`, which ends a task of `room`'s `agent`, under the prompt-owner
     /// lock queued activation decides in: the task's queued turn either started first, and is
@@ -149,21 +156,119 @@ impl KernelRuntimeOwnedState {
                             "starting" | "running" | "cancelling" | "scheduled"
                         )
                 })
-            || self
-                .prompt_state_owner
-                .active_prompt_for_agent(&session, &task.agent_id)
-                .is_some_and(|p| {
-                    p.id() == current.prompt_id
-                        || current.pending_prompt_id.as_deref() == Some(p.id())
-                })
+            || self.agent_task_has_prompt(&session, &current))
+    }
+
+    /// Whether a turn of `task` runs or waits in its agent's queue.
+    fn agent_task_has_prompt(
+        &self,
+        session: &crate::session::RuntimeSession,
+        task: &AgentTaskExecution,
+    ) -> bool {
+        let of_task = |prompt: &crate::session::PromptQueueItem| {
+            prompt.id() == task.prompt_id || task.pending_prompt_id.as_deref() == Some(prompt.id())
+        };
+        self.prompt_state_owner
+            .active_prompt_for_agent(session, &task.agent_id)
+            .is_some_and(|prompt| of_task(&prompt))
             || session
                 .queued_prompts_for_agent(&task.agent_id)
-                .is_some_and(|q| {
-                    q.iter().any(|p| {
-                        p.id() == current.prompt_id
-                            || current.pending_prompt_id.as_deref() == Some(p.id())
-                    })
-                }))
+                .is_some_and(|queue| queue.iter().any(of_task))
+    }
+
+    /// What a finished turn left running, by the names its agent gave it, for the parent to read.
+    pub(super) fn work_left_running(
+        &self,
+        task: &AgentTaskExecution,
+    ) -> Result<Vec<String>, DaemonError> {
+        if !self.finished_task_left_work(task)? {
+            return Ok(Vec::new());
+        }
+        self.names_of_running_work(task, &task.task_id, |_| true)
+    }
+
+    /// The names of the work `holder`, a task of `task`'s agent, still has running, where `of`
+    /// takes the obligation's id.
+    fn names_of_running_work(
+        &self,
+        task: &AgentTaskExecution,
+        holder: &str,
+        of: impl Fn(&str) -> bool,
+    ) -> Result<Vec<String>, DaemonError> {
+        const NAMED: usize = 8;
+        let wakes = self
+            .durable_state_store
+            .agent_wakes(Some(&task.room_id), Some(&task.agent_id))?;
+        Ok(self
+            .durable_state_store
+            .agent_task(holder)?
+            .into_iter()
+            .flat_map(|current| current.obligations)
+            .filter(|o| o.status == "open" && !o.is_person_card() && of(&o.id))
+            .take(NAMED)
+            .map(|o| {
+                wakes
+                    .iter()
+                    .find(|wake| wake.id == o.id && !wake.label.is_empty())
+                    .map_or(o.kind, |wake| wake.label.chars().take(200).collect())
+            })
+            .collect())
+    }
+
+    /// Adds to what the parent reads of the finished `task` the work that goes on after it: what its
+    /// turn left running, or what a newer task of its agent took over and still waits for (row
+    /// 1892), and the earlier tasks whose taken-over work has ended by now.
+    pub(super) fn tell_work_going_on(
+        &self,
+        task: &AgentTaskExecution,
+        told: &mut serde_json::Value,
+    ) -> Result<(), DaemonError> {
+        let store = &self.durable_state_store;
+        let mut still_running = self.work_left_running(task)?;
+        if let Some(takeover) = store.agent_wait_takeover(&task.task_id)? {
+            still_running = self.names_of_running_work(task, &takeover.task_id, |id| {
+                takeover.obligation_ids.iter().any(|taken| taken == id)
+            })?;
+            told["continues_in_task"] = takeover.task_id.as_str().into();
+            told["note"] = format!(
+                "Replaced by a newer wait of the same agent; nothing was interrupted and there is nothing to do. The work named in background_work_still_running still runs. Task {} waits for it now. Once that work has ended, a later finish notice of this agent names this task in ends_earlier_tasks.",
+                takeover.task_id
+            )
+            .into();
+        }
+        if !still_running.is_empty() {
+            told["background_work_still_running"] = still_running.into();
+        }
+        let earlier = store.agent_tasks_ended_in(task)?;
+        if !earlier.is_empty() {
+            told["ends_earlier_tasks"] = earlier.into();
+        }
+        Ok(())
+    }
+
+    /// Row 777: whether `task` is done and only work its turn may leave running is still open (a
+    /// watched process, a command left in the background, a job). Its parent hears of the finish
+    /// now; the task's sources stay unsettled until that work ends, so Stop still reaches it.
+    pub(super) fn finished_task_left_work(
+        &self,
+        task: &AgentTaskExecution,
+    ) -> Result<bool, DaemonError> {
+        let Some(current) = self
+            .durable_state_store
+            .agent_task(&task.task_id)?
+            .filter(|current| current.state == ExecutionState::Done)
+        else {
+            return Ok(false);
+        };
+        let mut open = current
+            .obligations
+            .iter()
+            .filter(|o| o.status == "open" && !o.is_person_card())
+            .peekable();
+        Ok(open.peek().is_some()
+            && open.all(|o| o.outlives_turn())
+            && !self
+                .agent_task_has_prompt(&self.session_store.get_session(&task.room_id)?, &current))
     }
 }
 impl KernelRuntimeState {
@@ -280,6 +385,19 @@ impl KernelRuntimeState {
         else {
             return Ok(None);
         };
+        // The stopped work may have held the queue (a failed turn waits for the person): what waits
+        // behind it goes on, as after Cancel on its card.
+        if let Err(error) = self.resume_idle_agent_trigger_queue(session.id(), agent) {
+            crate::logging::warn_with_fields(
+                "daemon.agent_lifecycle",
+                "waiting messages could not go on after Stop",
+                serde_json::json!({
+                    "session_id": session.id(),
+                    "agent_id": agent,
+                    "error": crate::secret_redaction::redact_secrets(&error.to_string()),
+                }),
+            );
+        }
         self.agent_cancellation_response(session.id(), &last)
             .map(Some)
     }
@@ -337,8 +455,16 @@ impl KernelRuntimeState {
             .owned
             .durable_state_store
             .agent_tasks(Some(session.id()), Some(agent))?;
+        // A message that still waits for its first turn is no parked work: Stop leaves it in the
+        // queue, as the Stop of a running turn does. Only its sender's removal takes it out.
+        let (_, waiting) = self.owned.prompt_state_owner.state_parts(&session, agent);
         let parked: Vec<_> = tasks
             .into_iter()
+            .filter(|task| {
+                !waiting.iter().any(|prompt| {
+                    prompt.id() == task.prompt_id && !continues_started_work(prompt.id())
+                })
+            })
             .filter(|task| {
                 turn.is_none_or(|turn| {
                     task.prompt_id != turn && task.pending_prompt_id.as_deref() != Some(turn)

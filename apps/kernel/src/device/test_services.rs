@@ -3,8 +3,9 @@
 //! changes with the real signals.
 use super::test_bus::PrivateBus;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use zbus::zvariant::{ObjectPath, OwnedObjectPath, OwnedValue, Value};
 use zbus::Connection;
 
@@ -13,10 +14,12 @@ pub(crate) const UPOWER_DEVICE: &str = "org.freedesktop.UPower.Device";
 pub(crate) const DISPLAY_DEVICE: &str = "/org/freedesktop/UPower/devices/DisplayDevice";
 pub(crate) const NETWORK_MANAGER: &str = "org.freedesktop.NetworkManager";
 pub(crate) const NETWORK_MANAGER_PATH: &str = "/org/freedesktop/NetworkManager";
+const NETWORK_SETTINGS_PATH: &str = "/org/freedesktop/NetworkManager/Settings";
 pub(crate) const MODEM_MANAGER: &str = "org.freedesktop.ModemManager1";
 pub(crate) const MODEM_MANAGER_PATH: &str = "/org/freedesktop/ModemManager1";
 pub(crate) const MODEM_PATH: &str = "/org/freedesktop/ModemManager1/Modem/0";
 pub(crate) const MODEM_INTERFACE: &str = "org.freedesktop.ModemManager1.Modem";
+pub(crate) const MESSAGING_INTERFACE: &str = "org.freedesktop.ModemManager1.Modem.Messaging";
 pub(crate) const MODEM_3GPP_INTERFACE: &str = "org.freedesktop.ModemManager1.Modem.Modem3gpp";
 pub(crate) const BLUEZ: &str = "org.bluez";
 pub(crate) const ADAPTER_PATH: &str = "/org/bluez/hci0";
@@ -211,6 +214,45 @@ impl NetworkManager {
     }
 }
 
+/// NetworkManager as on a phone whose modem it has not taken up: mobile data is on, and it has
+/// neither a device nor a saved connection.
+pub(crate) async fn network_without_modem(bus: &PrivateBus) -> Connection {
+    let service = bus.connect().await;
+    let server = service.object_server();
+    server
+        .at(NETWORK_MANAGER_PATH, NetworkWithoutModem)
+        .await
+        .unwrap();
+    server
+        .at(NETWORK_SETTINGS_PATH, NoSavedConnections)
+        .await
+        .unwrap();
+    service.request_name(NETWORK_MANAGER).await.unwrap();
+    service
+}
+
+struct NetworkWithoutModem;
+
+#[zbus::interface(name = "org.freedesktop.NetworkManager")]
+impl NetworkWithoutModem {
+    #[zbus(property)]
+    fn wwan_enabled(&self) -> bool {
+        true
+    }
+    fn get_devices(&self) -> Vec<OwnedObjectPath> {
+        Vec::new()
+    }
+}
+
+struct NoSavedConnections;
+
+#[zbus::interface(name = "org.freedesktop.NetworkManager.Settings")]
+impl NoSavedConnections {
+    fn list_connections(&self) -> Vec<OwnedObjectPath> {
+        Vec::new()
+    }
+}
+
 pub(crate) type Managed = HashMap<OwnedObjectPath, HashMap<String, HashMap<String, OwnedValue>>>;
 
 /// A service that lists its objects in one answer, as ModemManager and BlueZ do, counting how
@@ -219,6 +261,10 @@ pub(crate) type Managed = HashMap<OwnedObjectPath, HashMap<String, HashMap<Strin
 pub(crate) struct ObjectsWorld {
     objects: Arc<Mutex<Managed>>,
     pub(crate) reads: Arc<AtomicU32>,
+    /// Busy: a question gets no answer.
+    pub(crate) silent: Arc<AtomicBool>,
+    /// Stuck: a question stays open until this ends.
+    pub(crate) stuck: Arc<AtomicBool>,
 }
 
 impl ObjectsWorld {
@@ -272,10 +318,16 @@ pub(crate) struct ObjectManager(ObjectsWorld);
 
 #[zbus::interface(name = "org.freedesktop.DBus.ObjectManager")]
 impl ObjectManager {
-    fn get_managed_objects(&self) -> Managed {
+    async fn get_managed_objects(&self) -> zbus::fdo::Result<Managed> {
         self.0.reads.fetch_add(1, Ordering::SeqCst);
+        while self.0.stuck.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        if self.0.silent.load(Ordering::SeqCst) {
+            return Err(zbus::fdo::Error::NoReply("busy starting".into()));
+        }
         let objects = self.0.objects.lock().unwrap();
-        objects
+        Ok(objects
             .iter()
             .map(|(path, interfaces)| {
                 let interfaces = interfaces
@@ -290,7 +342,7 @@ impl ObjectManager {
                     .collect();
                 (path.clone(), interfaces)
             })
-            .collect()
+            .collect())
     }
 }
 
@@ -311,6 +363,159 @@ pub(crate) fn modem(world: &ObjectsWorld, unlock_required: u32, registration: Op
             MODEM_3GPP_INTERFACE,
             vec![("RegistrationState", owned(registration))],
         );
+    }
+}
+
+/// ModemManager lists the modem's `interface` from now on and says so.
+pub(crate) async fn modem_gains(world: &ObjectsWorld, service: &Connection, interface: &str) {
+    world
+        .objects
+        .lock()
+        .unwrap()
+        .entry(OwnedObjectPath::from(
+            ObjectPath::from_static_str_unchecked(MODEM_PATH),
+        ))
+        .or_default()
+        .entry(interface.to_owned())
+        .or_default();
+    let added: HashMap<&str, HashMap<&str, Value<'_>>> =
+        HashMap::from([(interface, HashMap::new())]);
+    let modem = ObjectPath::from_static_str_unchecked(MODEM_PATH);
+    service
+        .emit_signal(
+            None::<&str>,
+            MODEM_MANAGER_PATH,
+            "org.freedesktop.DBus.ObjectManager",
+            "InterfacesAdded",
+            &(modem, added),
+        )
+        .await
+        .unwrap();
+}
+
+/// The modem leaves with all its interfaces, and ModemManager says so.
+pub(crate) async fn modem_leaves(world: &ObjectsWorld, service: &Connection) {
+    world.remove(MODEM_PATH);
+    let modem = ObjectPath::from_static_str_unchecked(MODEM_PATH);
+    service
+        .emit_signal(
+            None::<&str>,
+            MODEM_MANAGER_PATH,
+            "org.freedesktop.DBus.ObjectManager",
+            "InterfacesRemoved",
+            &(modem, vec![MODEM_INTERFACE, MESSAGING_INTERFACE]),
+        )
+        .await
+        .unwrap();
+}
+
+/// The modem's texts: like ModemManager, it refuses to list them until the modem is enabled.
+#[derive(Clone, Default)]
+pub(crate) struct ModemTexts {
+    enabled: Arc<AtomicBool>,
+    /// A modem that crashed before it deleted a text still has it.
+    pub(crate) keeps: Arc<AtomicBool>,
+    texts: Arc<Mutex<Vec<OwnedObjectPath>>>,
+}
+
+impl ModemTexts {
+    pub(crate) async fn serve(&self, service: &Connection) {
+        let objects = service.object_server();
+        objects.at(MODEM_PATH, self.clone()).await.unwrap();
+    }
+
+    pub(crate) async fn enable(&self, service: &Connection) {
+        self.enabled.store(true, Ordering::SeqCst);
+        // From disabled (3) to enabled (6), at nobody's request.
+        service
+            .emit_signal(
+                None::<&str>,
+                MODEM_PATH,
+                MODEM_INTERFACE,
+                "StateChanged",
+                &(3i32, 6i32, 0u32),
+            )
+            .await
+            .unwrap();
+    }
+
+    /// The modem has one text more under `path`, sent at `minute`. Nobody is told.
+    pub(crate) async fn stores(
+        &self,
+        service: &Connection,
+        path: &'static str,
+        text: &'static str,
+        minute: u8,
+    ) {
+        let object = ReceivedText { text, minute };
+        service.object_server().at(path, object).await.unwrap();
+        let path = ObjectPath::from_static_str_unchecked(path);
+        self.texts.lock().unwrap().push(path.into());
+    }
+
+    /// The network delivers a text now.
+    pub(crate) async fn receives(
+        &self,
+        service: &Connection,
+        path: &'static str,
+        text: &'static str,
+        minute: u8,
+    ) {
+        self.stores(service, path, text, minute).await;
+        let path = ObjectPath::from_static_str_unchecked(path);
+        service
+            .emit_signal(
+                None::<&str>,
+                MODEM_PATH,
+                MESSAGING_INTERFACE,
+                "Added",
+                &(path, true),
+            )
+            .await
+            .unwrap();
+    }
+}
+
+#[zbus::interface(name = "org.freedesktop.ModemManager1.Modem.Messaging")]
+impl ModemTexts {
+    fn list(&self) -> zbus::fdo::Result<Vec<OwnedObjectPath>> {
+        if !self.enabled.load(Ordering::SeqCst) {
+            return Err(zbus::fdo::Error::Failed("not enabled yet".into()));
+        }
+        Ok(self.texts.lock().unwrap().clone())
+    }
+
+    fn delete(&self, path: ObjectPath<'_>) {
+        if !self.keeps.load(Ordering::SeqCst) {
+            let mut texts = self.texts.lock().unwrap();
+            texts.retain(|known| known.as_str() != path.as_str());
+        }
+    }
+}
+
+struct ReceivedText {
+    text: &'static str,
+    minute: u8,
+}
+
+#[zbus::interface(name = "org.freedesktop.ModemManager1.Sms")]
+impl ReceivedText {
+    #[zbus(property)]
+    fn state(&self) -> u32 {
+        3
+    }
+    #[zbus(property)]
+    fn number(&self) -> &str {
+        "Carrier"
+    }
+    #[zbus(property)]
+    fn text(&self) -> &str {
+        self.text
+    }
+    /// ModemManager writes an offset of whole hours without its minutes.
+    #[zbus(property)]
+    fn timestamp(&self) -> String {
+        format!("2026-12-23T12:{:02}:00+01", self.minute)
     }
 }
 

@@ -26,6 +26,6 @@ export function followPromptBar(panel: HTMLElement | null): (() => void) | undef
     const block = entries.at(-1)?.borderBoxSize?.[0]?.blockSize
     if (block) set("--phone-prompt-height", Math.round(block) + "px")
   }) : null
-  size?.observe(bar)
+  size?.observe(bar, { box: "border-box" })
   return () => { attributes.disconnect(); size?.disconnect() }
 }

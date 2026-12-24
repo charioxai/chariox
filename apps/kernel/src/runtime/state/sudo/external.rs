@@ -162,7 +162,7 @@ impl KernelRuntimeState {
             .await
     }
 
-    pub(super) fn attach_external_sudo_source(
+    pub(in crate::runtime::state) fn attach_external_sudo_source(
         &self,
         session_id: &str,
         owner: &str,
@@ -181,6 +181,10 @@ impl KernelRuntimeState {
         {
             return Err(super::entry::not_session_host(session.owner_user_id()));
         }
+        // A room made before enrollment knows its owner by the name it stored.
+        let owner = self
+            .owned
+            .room_member_user_id_in(session.owner_user_id(), owner);
         self.owned.attachment_store.attach(
             &mut sessions,
             crate::attachment::AttachRequest::for_user(

@@ -30,7 +30,7 @@ impl OpenCodeClient {
         if let Some(resolved) = cached {
             return Ok(Some(resolved));
         }
-        let catalog = self.provider_catalog()?;
+        let catalog = self.v2_provider_catalog(Some(requested))?;
         let resolved = resolve_model(&catalog, requested)
             .map_err(|message| self.protocol_error("opencode_prompt_model", message))?;
         *self
@@ -123,8 +123,10 @@ mod tests {
 
     use serde_json::{json, Value};
 
+    use crate::provider::opencode_client::wire_fixture;
     use crate::provider::{AgentExecutionMode, OpenCodeClient};
 
+    /// Answers until the wished prompts have arrived; with none, until the model list was read.
     fn server(prompt_count: usize) -> (String, thread::JoinHandle<Vec<Value>>) {
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
@@ -157,24 +159,24 @@ mod tests {
                 }
                 let text = String::from_utf8(bytes).unwrap();
                 let (headers, body) = text.split_once("\r\n\r\n").unwrap();
-                let post = headers.starts_with("POST ");
-                requests.push(json!({"post": post, "body": serde_json::from_str::<Value>(body).unwrap_or(Value::Null)}));
-                let payload = if post {
-                    String::new()
+                let line = headers.lines().next().unwrap();
+                let post = line.starts_with("POST /api/session/") && line.contains("/prompt ");
+                requests.push(json!({"line": line, "post": post,
+                    "body": serde_json::from_str::<Value>(body).unwrap_or(Value::Null)}));
+                let payload = wire_fixture::models(line, &[("linked", &["available", "second"])])
+                    .unwrap_or_default();
+                let status = if payload.is_empty() {
+                    "204 No Content"
                 } else {
-                    assert!(headers.starts_with("GET /provider "));
-                    json!({"all": [{"id": "linked", "name": "Linked", "models": {
-                        "available": {"id": "available", "name": "Available"},
-                        "second": {"id": "second", "name": "Second"}
-                    }}], "connected": ["linked"], "default": {"linked": "available"}})
-                    .to_string()
+                    "200 OK"
                 };
-                let status = if post { "204 No Content" } else { "200 OK" };
                 write!(stream, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}", payload.len()).unwrap();
                 if post {
                     prompts += 1;
                 }
-                if prompts >= prompt_count {
+                if prompts >= prompt_count.max(1)
+                    || (prompt_count == 0 && line.starts_with("GET /api/model/default "))
+                {
                     break;
                 }
             }
@@ -200,8 +202,6 @@ mod tests {
                     None,
                     AgentExecutionMode::Build,
                     false,
-                    false,
-                    false,
                 )
                 .unwrap();
         }
@@ -217,12 +217,10 @@ mod tests {
                 None,
                 AgentExecutionMode::Build,
                 false,
-                false,
-                false,
             )
             .unwrap();
         let requests = captured.join().unwrap();
-        assert_eq!(requests.iter().filter(|r| r["post"] == false).count(), 3,
+        assert_eq!(requests.iter().filter(|r| r["line"] == "GET /api/provider HTTP/1.1").count(), 3,
             "same selection/qualified alias must reuse validation; changed model and another client must validate");
         assert_eq!(requests.iter().filter(|r| r["post"] == true).count(), 4);
     }
@@ -239,8 +237,6 @@ mod tests {
                 Some(model),
                 None,
                 AgentExecutionMode::Build,
-                false,
-                false,
                 false,
             )
     }
@@ -265,11 +261,13 @@ mod tests {
         let (endpoint, captured) = server(1);
         submit(&endpoint, "available").unwrap();
         let requests = captured.join().unwrap();
+        let chosen = requests
+            .iter()
+            .find(|r| r["line"] == "POST /api/session/session/model HTTP/1.1")
+            .unwrap();
         assert_eq!(
-            requests.last().unwrap()["body"]["model"],
-            json!({
-                "providerID": "linked", "modelID": "available"
-            })
+            chosen["body"]["model"],
+            json!({"providerID": "linked", "id": "available"})
         );
     }
 }

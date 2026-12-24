@@ -150,6 +150,7 @@ fn discover_at(
         for profile in profiles
             .iter()
             .filter(|profile| needs_validation(profile, now_ms))
+            .filter(|profile| !still_signed_out_of_opencode(registry, owner_user_id, profile))
         {
             if crate::shutdown::cancelled() {
                 return outcome;
@@ -218,6 +219,56 @@ fn needs_validation(profile: &ProviderAccountProfile, now_ms: u64) -> bool {
                     .is_none_or(|checked| now_ms.saturating_sub(checked) >= LOGIN_RECHECK_MS)
         }
     }
+}
+
+/// OpenCode answered once that nobody is signed in and none of its sign-in files changed since:
+/// asking again would start it only to hear the same. A sign-in in OpenCode 2 writes to
+/// `opencode.db` (or its SQLite WAL/journal while open); version 1 wrote `auth.json`.
+fn still_signed_out_of_opencode(
+    registry: &ProviderAccountProfileRegistry,
+    owner_user_id: &str,
+    profile: &ProviderAccountProfile,
+) -> bool {
+    if profile.provider != "opencode"
+        || profile.auth_state != ProviderAccountAuthState::NotConfigured
+    {
+        return false;
+    }
+    let Some(checked_ms) = profile.last_validated_at_ms else {
+        return false;
+    };
+    let Some(data) = registry
+        .resolve_environment(owner_user_id, "opencode", &profile.profile_id)
+        .ok()
+        .and_then(|environment| environment.get("XDG_DATA_HOME").map(PathBuf::from))
+    else {
+        return false;
+    };
+    let opencode_dir = data.join("opencode");
+    const LOGIN_FILES: &[&str] = &[
+        "opencode.db",
+        "opencode.db-wal",
+        "opencode.db-journal",
+        "auth.json",
+    ];
+    LOGIN_FILES
+        .iter()
+        .all(|name| file_not_newer_than(&opencode_dir.join(name), checked_ms))
+}
+
+fn file_not_newer_than(path: &Path, checked_ms: u64) -> bool {
+    let metadata = match std::fs::metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return true,
+        Err(_) => return false,
+    };
+    let Ok(modified) = metadata.modified() else {
+        return false;
+    };
+    let Ok(since_epoch) = modified.duration_since(std::time::UNIX_EPOCH) else {
+        return false;
+    };
+    (since_epoch.as_millis() as u64) <= checked_ms
 }
 
 /// True when the provider CLI answered, whatever the answer was.

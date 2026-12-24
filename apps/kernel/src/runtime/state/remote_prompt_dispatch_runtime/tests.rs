@@ -1854,7 +1854,7 @@ mod receipt_reconciliation {
         assert_eq!(queued[0].id(), fixture.dispatch.prompt_id);
         assert_eq!(
             queued[0].launch_wait(),
-            Some("Waiting for memory on the worker")
+            Some("Waiting for the other machine")
         );
         assert!(!queued[0].durable_delivery_reconciliation_pending());
         assert_eq!(queued[1].id(), fixture.successor_prompt_id);
@@ -2356,8 +2356,14 @@ mod receipt_reconciliation {
             .await
             .expect("fake relay listener should bind");
         let relay_url = format!("ws://{}", listener.local_addr().unwrap());
-        let fixture =
-            make_receipt_reconciliation_fixture(&relay_url, &format!("same-run-{restart}")).await;
+        // B stays open and nobody answers for its worker, so the home asks until its program ends.
+        let home = crate::test_support::HomeProgram::start();
+        let fixture = home
+            .run(make_receipt_reconciliation_fixture(
+                &relay_url,
+                &format!("same-run-{restart}"),
+            ))
+            .await;
         let config = fixture.app.lock().await.config().clone();
         let session_id = fixture.session_id.clone();
         let agent_id = fixture.agent_id.clone();
@@ -2385,9 +2391,8 @@ mod receipt_reconciliation {
             .expect("home agent should be leased");
         let unbinding = fail_worker_run_unbinding(&fixture.runtime, &agent_id);
         let terminal_event = fail_terminal_event(&fixture.runtime, &prompt_id);
-        let _ = fixture
-            .runtime
-            .settle_remote_prompt_receipt(
+        let _ = home
+            .run(fixture.runtime.settle_remote_prompt_receipt(
                 &session_id,
                 &agent_id,
                 super::super::super::remote_prompt_lifecycle_runtime::RemotePromptReceipt {
@@ -2398,7 +2403,7 @@ mod receipt_reconciliation {
                     diagnostic: None,
                 },
                 None,
-            )
+            ))
             .await;
         assert!(
             owned
@@ -2424,11 +2429,13 @@ mod receipt_reconciliation {
                 None,
             )
             .expect("the successor is dispatching");
-        fixture
-            .runtime
-            .finish_remote_prompt_dispatch(successor, Ok(worker_run.to_string()))
-            .await
-            .expect("the worker's acknowledgement of B on A's run should settle");
+        home.run(
+            fixture
+                .runtime
+                .finish_remote_prompt_dispatch(successor, Ok(worker_run.to_string())),
+        )
+        .await
+        .expect("the worker's acknowledgement of B on A's run should settle");
         unbinding
             .execute_batch("DROP TRIGGER fail_worker_run_unbinding;")
             .expect("fault trigger should drop");
@@ -2450,7 +2457,7 @@ mod receipt_reconciliation {
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
         if restart {
-            drop(fixture);
+            drop((home, fixture));
             let restarted = tokio::time::timeout(std::time::Duration::from_secs(10), async {
                 loop {
                     match crate::test_support::bootstrap_authenticated_app(config.clone()) {
@@ -2731,6 +2738,64 @@ mod receipt_reconciliation {
                 .map(|prompt| prompt.id()),
             Some(successor_prompt_id.as_str()),
             "the restarted home keeps B queued"
+        );
+    }
+
+    // Row 1894: a message the worker puts back starts again later. The conversation shows it once,
+    // where it started last; one behind it that has not started is not shown.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_message_the_worker_put_back_is_in_the_conversation_once() {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("fake relay listener should bind");
+        let relay_url = format!("ws://{}", listener.local_addr().unwrap());
+        let fixture = make_receipt_reconciliation_fixture(&relay_url, "put-back-once").await;
+        let (session_id, agent_id) = (&fixture.session_id, &fixture.agent_id);
+        let owned = &fixture.runtime.owned;
+        let shown = |prompt_id: &str| {
+            owned
+                .operational_history_store
+                .load_latest_user_prompt_events(session_id, agent_id, None, 50)
+                .expect("the conversation should load")
+                .iter()
+                .filter(|event| event.prompt_id.as_deref() == Some(prompt_id))
+                .map(|event| event.sequence)
+                .collect::<Vec<_>>()
+        };
+        let put_back = |dispatch: &crate::app::KernelRemotePromptDispatch| {
+            assert!(matches!(
+                owned
+                    .defer_remote_dispatch_for_memory(dispatch, "Waiting for the other machine")
+                    .expect("the message goes back into the queue"),
+                super::super::super::remote_prompt_owned_state::RemotePromptDispatchSettlement::Settled(_)
+            ));
+        };
+        let start_next = || {
+            owned
+                .advance_next_queued_remote_prompt_dispatch(session_id, agent_id)
+                .expect("the next message should start")
+                .expect("a message waits")
+                .remote_dispatch
+                .expect("it goes to the worker")
+        };
+        let first = fixture.dispatch.prompt_id.clone();
+        put_back(&fixture.dispatch);
+        let again = start_next();
+        assert_eq!(again.prompt_id, first, "it keeps its place");
+        let second_start = shown(&first);
+        assert_eq!(second_start.len(), 1);
+        put_back(&again);
+        assert_eq!(start_next().prompt_id, first);
+        let third_start = shown(&first);
+        assert_eq!(third_start.len(), 1);
+        assert!(
+            third_start > second_start,
+            "it stands where it started last"
+        );
+        assert_eq!(
+            shown(&fixture.successor_prompt_id),
+            Vec::<u64>::new(),
+            "the message behind it has not started"
         );
     }
 
@@ -3631,6 +3696,42 @@ mod receipt_reconciliation {
                 held.durable_delivery_phase(),
                 Some(crate::session::DurablePromptDeliveryPhase::Dispatching)
             );
+            let history = fixture
+                .runtime
+                .owned
+                .operational_history_store
+                .load_session_history_entries(&fixture.session_id, Some(&fixture.agent_id))
+                .expect("home history should load");
+            let key = format!("remote-dispatch-uncertain:{}", fixture.dispatch.prompt_id);
+            let notice = history
+                .iter()
+                .find(|entry| entry.merge_key.as_deref() == Some(key.as_str()))
+                .expect("a person sees that the message is not confirmed");
+            assert_eq!(
+                notice.text,
+                crate::runtime::state::remote_prompt_receipt_reconciliation_runtime::REMOTE_PROMPT_UNCONFIRMED
+            );
+            // A page folds a provider error away while the turn is open: the person reads the
+            // sentence as a note in that turn, once however often the kernel asks again.
+            let notes = || {
+                fixture
+                    .runtime
+                    .owned
+                    .operational_history_store
+                    .load_session_history_entries(&fixture.session_id, Some(&fixture.agent_id))
+                    .expect("home history should load")
+                    .into_iter()
+                    .filter(|entry| {
+                        entry.kind == crate::history::SessionHistoryEntryKind::Notice
+                            && entry.text == crate::runtime::state::remote_prompt_receipt_reconciliation_runtime::REMOTE_PROMPT_UNCONFIRMED
+                    })
+                    .count()
+            };
+            assert_eq!(notes(), 1, "the person reads what is going on");
+            fixture
+                .runtime
+                .report_remote_prompt_reconciliation_pending(&fixture.dispatch, "still no answer");
+            assert_eq!(notes(), 1, "asking again adds no second note");
         }
         // The append that would drop the original prompt from durable state fails, once.
         let fault = fail_settlement_once.then(|| {
@@ -4383,6 +4484,7 @@ mod receipt_reconciliation {
         let receipt = query_remote_prompt_worker_receipt_with_transport(
             &runtime,
             &dispatch,
+            true,
             move |_config, target, request| async move {
                 assert!(
                     app_during_send.try_lock().is_ok(),
@@ -4418,6 +4520,7 @@ mod receipt_reconciliation {
         let completed_receipt = query_remote_prompt_worker_receipt_with_transport(
             &runtime,
             &dispatch,
+            true,
             move |_config, _target, _request| async move {
                 assert!(app.try_lock().is_ok());
                 Ok(RelayPeerResponse::LeasedPromptReceiptQueried {
@@ -4441,6 +4544,7 @@ mod receipt_reconciliation {
         let no_receipt = query_remote_prompt_worker_receipt_with_transport(
             &runtime,
             &dispatch,
+            true,
             |_config, _target, _request| async move {
                 Ok(RelayPeerResponse::LeasedPromptReceiptQueried { receipt: None })
             },
@@ -4789,9 +4893,10 @@ mod receipt_reconciliation {
             .into_iter()
             .filter(|record| record.kind == crate::terminal::TerminalOutputKind::ProviderError)
             .collect::<Vec<_>>();
+        let key = format!("remote-dispatch-uncertain:{}", dispatch.prompt_id);
+        let notice = crate::runtime::state::remote_prompt_receipt_reconciliation_runtime::REMOTE_PROMPT_UNCONFIRMED;
         assert!(errors.iter().any(|record| {
-            let message = String::from_utf8_lossy(&record.bytes);
-            message.contains(&dispatch.prompt_id) && message.contains("exact worker receipt")
+            record.merge_key.as_deref() == Some(key.as_str()) && record.bytes == notice.as_bytes()
         }));
     }
 }
@@ -7649,7 +7754,17 @@ mod dispatch_settlement {
             .operational_history_store
             .load_session_history_entries(&session_id, Some(&agent_id))
             .unwrap();
-        assert_eq!(after_history.len(), before_history.len() + 1);
+        // The provider error, and the line a person reads in the open turn.
+        assert_eq!(after_history.len(), before_history.len() + 2);
+        let shown = after_history
+            .iter()
+            .filter(|entry| entry.kind == crate::history::SessionHistoryEntryKind::Notice)
+            .map(|entry| entry.text.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            shown,
+            [crate::runtime::state::remote_prompt_receipt_reconciliation_runtime::REMOTE_PROMPT_UNCONFIRMED_CONNECTION_REPLACED]
+        );
         let warning = after_history
             .iter()
             .find(|entry| {
@@ -7657,8 +7772,10 @@ mod dispatch_settlement {
                     == Some(format!("remote-dispatch-uncertain:{prompt_id}").as_str())
             })
             .expect("delivery-uncertain diagnostic must be durable");
-        assert!(warning.text.contains("remains pending"));
-        assert!(warning.text.contains("not replayed or cancelled"));
+        assert_eq!(
+            warning.text,
+            crate::runtime::state::remote_prompt_receipt_reconciliation_runtime::REMOTE_PROMPT_UNCONFIRMED_CONNECTION_REPLACED
+        );
         assert!(
             runtime
                 .owned

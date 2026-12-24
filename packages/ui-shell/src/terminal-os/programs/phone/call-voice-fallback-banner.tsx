@@ -3,6 +3,7 @@
 // Shared call voice-fallback banner (Row 1364): surfaces CallAudit.voice_fallback on live
 // agent calls (full-screen phone call, desktop/remote call banner, PhoneInCall) and recent
 // call detail with a direct "Fix in Settings → Voice" action.
+import { ActionButton } from "../../../design-system/ActionButton.js"
 export const callVoiceFallbackStyles = `
 .terminal-os .call-voice-fallback {
   box-sizing: border-box;
@@ -66,14 +67,13 @@ export function CallVoiceFallbackBanner({
         <small className="call-voice-fallback-reason" data-call-voice-fallback-reason>{reason}</small>
       </div>
       {onOpenVoiceSettings ? (
-        <button
-          type="button"
-          className="button-secondary call-voice-fallback-action"
+        <ActionButton
+          kind="secondary" className="call-voice-fallback-action"
           data-action="fix-call-voice-settings"
           onClick={onOpenVoiceSettings}
         >
           Fix in Settings → Voice
-        </button>
+        </ActionButton>
       ) : null}
     </div>
   )

@@ -3549,10 +3549,13 @@ mod tests {
         std::fs::create_dir_all(&worktree.0).expect("workflow test worktree should exist");
         let mut app = DaemonApp::bootstrap(DaemonConfig::for_tests()).expect("daemon should boot");
         let (session, agent) = KernelSessionService::new(&mut app)
-            .create_session(CreateSessionRequest::new(
-                "workspace-workflow-failure",
-                worktree.0.to_string_lossy(),
-            ))
+            .create_session(
+                CreateSessionRequest::new(
+                    "workspace-workflow-failure",
+                    worktree.0.to_string_lossy(),
+                )
+                .with_agent_defaults(crate::session::SessionAgentDefaults::new("dev-stub")),
+            )
             .expect("session should create");
         let workflow = app
             .sessions_mut()

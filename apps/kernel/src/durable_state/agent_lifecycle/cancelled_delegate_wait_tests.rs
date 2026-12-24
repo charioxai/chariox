@@ -68,7 +68,7 @@ fn ended_waits(tasks: Vec<AgentTaskExecution>) -> Vec<String> {
 fn found(f: &Fixture) -> Vec<String> {
     ended_waits(
         f.store
-            .agent_tasks_with_cancelled_delegate_waits(ROOM)
+            .agent_tasks_with_cancelled_or_left_delegates(ROOM)
             .unwrap(),
     )
 }

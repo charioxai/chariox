@@ -127,6 +127,77 @@ async fn path_2_a_handed_over_pid_shows_waiting_and_wakes_with_its_exit_code() {
     let _ = command.wait();
 }
 
+/// The command's parent leaves no zombie behind, so nobody can read how the command ended. It failed
+/// here, and the agent must not be told that it succeeded.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_command_whose_exit_code_nobody_can_read_ends_with_an_unknown_result() {
+    let team = team_with("row1699-unknown-exit", None, false).await;
+    let scratch = crate::test_support::TestWorktree::new("row1699-unknown-exit-pid");
+    let pid_file = scratch.path().join("command.pid");
+    let mut parent = command_of_run(
+        &team,
+        &format!(
+            r#"exec python3 -c '
+import signal, subprocess, time
+signal.signal(signal.SIGCHLD, signal.SIG_IGN)
+command = subprocess.Popen(["sh", "-c", "sleep 2; exit 3"])
+open({:?}, "w").write(str(command.pid))
+time.sleep(60)
+'"#,
+            pid_file.display().to_string()
+        ),
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let pid = loop {
+        if let Some(pid) = std::fs::read_to_string(&pid_file)
+            .ok()
+            .and_then(|text| text.parse::<u32>().ok())
+        {
+            break pid;
+        }
+        assert!(std::time::Instant::now() < deadline, "the command starts");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    };
+    let answer = team
+        .runtime
+        .adopt_handed_over_process(&team.task, &run(&team), pid, "the test suite".into())
+        .expect("a command below the agent's own is accepted");
+    let ended = until_ended(&team, answer["wake_id"].as_str().unwrap()).await;
+    let _ = parent.kill();
+    let _ = parent.wait();
+
+    assert_eq!((ended.state.as_str(), ended.exit_code), ("exited", None));
+    assert!(
+        ended.summary.ends_with("ended, result unknown"),
+        "{ended:?}"
+    );
+    let event = team
+        .runtime
+        .owned
+        .durable_state_store
+        .agent_inbox(&team.room, &team.child, 0)
+        .unwrap()
+        .into_iter()
+        .find(|event| event.source_id == ended.id)
+        .expect("its end is in the agent's inbox");
+    assert_eq!(
+        crate::runtime::state::agent_inbox_wake_text::event_label(&event),
+        "ended, result unknown"
+    );
+    let payload = event.payload;
+    assert_eq!(payload["success"], false, "{payload}");
+    let result = &payload["public_answer"];
+    assert_eq!(result["end"], "unknown", "{payload}");
+    assert_eq!(result["exit_code"], serde_json::Value::Null, "{payload}");
+    assert!(
+        result["note"]
+            .as_str()
+            .is_some_and(|note| note.contains("read the output")),
+        "{payload}"
+    );
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn path_2_a_pid_outside_the_agents_tree_is_refused_with_what_to_do() {

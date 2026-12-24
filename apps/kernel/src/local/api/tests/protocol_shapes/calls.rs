@@ -9,7 +9,7 @@ fn calls_1040_snapshot() {
     let bytes = include_bytes!("calls-1040.json");
     assert_eq!(
         format!("{:x}", Sha256::digest(bytes)),
-        "87bf797d89daf83ce4cf5faa55137ae37b4cd9f0128e060211a2fae352018162"
+        "ed3fb0d4dca8783fd6ae8a0e7deb497a6279f03c22578ec660644fa266b56ecf"
     );
     let snapshot: serde_json::Value = serde_json::from_slice(bytes).unwrap();
     let card: crate::session::RuntimeInteraction =
@@ -78,8 +78,29 @@ fn calls_wire_types_1042_contract_hash() {
     // Any CallCommand or call wire-shape change in `types/calls.rs` must bump protocol & update this pin.
     assert_eq!(
         format!("{:x}", Sha256::digest(include_str!("../../types/calls.rs"))),
-        "ebef4440f4946e72780ef849c1d2d428089a819e603811e9a75f3f6113e589c6"
+        "218561dcaae0b9f52ebcf347f12517853351abe5fcd4c2828b30a56958f59593"
     );
+}
+
+#[test]
+fn call_agent_unavailable_1066_round_trip() {
+    const {
+        assert!(LOCAL_DAEMON_PROTOCOL_VERSION >= 1066);
+    };
+    let card = serde_json::json!({
+        "number": "+12025550146", "contact_name": null, "machine_id": "machine-1", "machine_name": "phone",
+        "agent_unavailable": {"reason": "On Wi-Fi it can.", "remedy": "wifi"}
+    });
+    let parsed: crate::local::CallCard = serde_json::from_value(card.clone()).unwrap();
+    assert_eq!(serde_json::to_value(parsed).unwrap(), card);
+    for state in [
+        serde_json::json!({"unavailable": {"reason": "Sign in again.", "remedy": "accounts"}}),
+        serde_json::json!({"unavailable": {"reason": "Choose one.", "remedy": "call_agent"}}),
+        serde_json::json!({"unavailable": {"reason": "Try again in a moment."}}),
+    ] {
+        let parsed: crate::local::CallAgentState = serde_json::from_value(state.clone()).unwrap();
+        assert_eq!(serde_json::to_value(parsed).unwrap(), state);
+    }
 }
 
 #[test]
@@ -95,6 +116,8 @@ fn call_mark_missed_seen_and_missed_count_round_trip() {
         call_agent: None,
         open_calls: Vec::new(),
         missed_count: 2,
+        deleted_calls: 0,
+        texts_locked: false,
         default_system_prompt: None,
     };
     let encoded = serde_json::to_value(&status).unwrap();
@@ -103,6 +126,78 @@ fn call_mark_missed_seen_and_missed_count_round_trip() {
         serde_json::from_value::<crate::local::CallServiceStatus>(encoded).unwrap(),
         status
     );
+}
+
+#[test]
+fn deleting_a_call_round_trips_and_an_agent_may_send_it() {
+    let request = serde_json::json!({"Call": {"command": {"op": "delete", "call_id": "call-1"}}});
+    let parsed: crate::local::LocalDaemonRequest = serde_json::from_value(request.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&parsed).unwrap(), request);
+    let crate::local::LocalDaemonRequest::Call(call) = parsed else {
+        panic!("a call request");
+    };
+    assert!(call.open_to_agents());
+
+    let answer = serde_json::json!({"event": "deleted", "call_id": "call-1"});
+    let parsed: crate::local::CallResult = serde_json::from_value(answer.clone()).unwrap();
+    assert_eq!(serde_json::to_value(parsed).unwrap(), answer);
+
+    // The count is left out while nothing was deleted, as an older phone sends it.
+    let status = |deleted_calls| crate::local::CallServiceStatus {
+        modem: crate::local::CallModemState::NoModem,
+        policy: crate::calls::CallPolicy::default(),
+        policy_warning: None,
+        call_agent: None,
+        open_calls: Vec::new(),
+        missed_count: 0,
+        deleted_calls,
+        texts_locked: false,
+        default_system_prompt: None,
+    };
+    let none = serde_json::to_value(status(0)).unwrap();
+    assert!(none.get("deleted_calls").is_none());
+    let some = serde_json::to_value(status(3)).unwrap();
+    assert_eq!(some["deleted_calls"], 3);
+    for value in [none, some] {
+        let parsed: crate::local::CallServiceStatus =
+            serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(serde_json::to_value(parsed).unwrap(), value);
+    }
+}
+
+#[test]
+fn a_call_with_a_locked_text_says_why_it_is_missing() {
+    const { assert!(LOCAL_DAEMON_PROTOCOL_VERSION >= 1081) };
+    for (lock, word) in [
+        (crate::local::CallTextLock::Vault, "vault"),
+        (crate::local::CallTextLock::OtherVault, "other_vault"),
+    ] {
+        assert_eq!(serde_json::to_value(lock).unwrap(), word);
+        assert_eq!(
+            serde_json::from_value::<crate::local::CallTextLock>(word.into()).unwrap(),
+            lock
+        );
+    }
+    let status = |texts_locked| crate::local::CallServiceStatus {
+        modem: crate::local::CallModemState::NoModem,
+        policy: crate::calls::CallPolicy::default(),
+        policy_warning: None,
+        call_agent: None,
+        open_calls: Vec::new(),
+        missed_count: 0,
+        deleted_calls: 0,
+        texts_locked,
+        default_system_prompt: None,
+    };
+    let open = serde_json::to_value(status(false)).unwrap();
+    assert!(
+        open.get("texts_locked").is_none(),
+        "an older phone sends nothing"
+    );
+    let locked = serde_json::to_value(status(true)).unwrap();
+    assert_eq!(locked["texts_locked"], true);
+    let parsed: crate::local::CallServiceStatus = serde_json::from_value(locked).unwrap();
+    assert!(parsed.texts_locked);
 }
 
 #[test]
@@ -129,6 +224,8 @@ fn call_agent_system_prompt_and_audit_version_round_trip() {
         call_agent: None,
         open_calls: Vec::new(),
         missed_count: 0,
+        deleted_calls: 0,
+        texts_locked: false,
         default_system_prompt: Some(crate::local::CallDefaultSystemPrompt::current()),
     };
     let encoded = serde_json::to_value(&status).unwrap();
@@ -173,4 +270,31 @@ fn call_agent_system_prompt_and_audit_version_round_trip() {
         serde_json::from_value::<crate::local::CallAudit>(encoded_audit).unwrap(),
         audit
     );
+}
+
+#[test]
+fn call_policy_1100_omits_removed_outbound_fields() {
+    const {
+        assert!(LOCAL_DAEMON_PROTOCOL_VERSION >= 1100);
+    };
+    let encoded = serde_json::to_value(crate::calls::CallPolicy::default()).unwrap();
+    assert!(
+        encoded.get("outbound_requires_confirmation").is_none(),
+        "{encoded}"
+    );
+    assert!(
+        encoded.get("outbound_allowed_numbers").is_none(),
+        "{encoded}"
+    );
+    let with_removed = serde_json::json!({
+        "inbound_mode": "ask_owner",
+        "allowed_numbers": [],
+        "blocked_numbers": ["+14155550199"],
+        "outbound_requires_confirmation": true,
+        "outbound_allowed_numbers": ["+14155550111"],
+        "max_call_duration_secs": 600,
+        "quiet_hours": null
+    });
+    let parsed: crate::calls::CallPolicy = serde_json::from_value(with_removed).unwrap();
+    assert_eq!(parsed.blocked_numbers, vec!["+14155550199".to_string()]);
 }

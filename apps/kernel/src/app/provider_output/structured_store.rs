@@ -35,6 +35,7 @@ pub(crate) struct StructuredOutputRecordStore {
     output_ready: Arc<Mutex<BTreeSet<String>>>,
     next_poll_due_at_ms: Arc<Mutex<BTreeMap<String, u64>>>,
     in_flight_prompt_ids: Arc<Mutex<BTreeMap<String, Option<String>>>>,
+    last_usage_prompt: Arc<Mutex<BTreeMap<String, (String, String)>>>,
     consecutive_poll_failures: Arc<Mutex<BTreeMap<String, PollFailureState>>>,
 }
 
@@ -247,6 +248,29 @@ impl StructuredOutputRecordStore {
             .min()
     }
 
+    pub(crate) fn note_active_usage_prompt(
+        &self,
+        provider_run_id: &str,
+        agent_id: &str,
+        prompt_id: &str,
+    ) {
+        self.last_usage_prompt
+            .lock()
+            .expect("structured output last usage prompt poisoned")
+            .insert(
+                provider_run_id.to_string(),
+                (agent_id.to_string(), prompt_id.to_string()),
+            );
+    }
+
+    pub(crate) fn last_usage_prompt(&self, provider_run_id: &str) -> Option<(String, String)> {
+        self.last_usage_prompt
+            .lock()
+            .expect("structured output last usage prompt poisoned")
+            .get(provider_run_id)
+            .cloned()
+    }
+
     pub(crate) fn clear(&self, provider_run_id: &str) {
         self.records
             .lock()
@@ -256,6 +280,10 @@ impl StructuredOutputRecordStore {
         self.in_flight_prompt_ids
             .lock()
             .expect("structured output poll prompt map poisoned")
+            .remove(provider_run_id);
+        self.last_usage_prompt
+            .lock()
+            .expect("structured output last usage prompt poisoned")
             .remove(provider_run_id);
         self.clear_poll_failures(provider_run_id);
     }

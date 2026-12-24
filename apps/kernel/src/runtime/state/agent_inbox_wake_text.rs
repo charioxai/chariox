@@ -20,7 +20,7 @@ pub(super) fn wake_text(lead: &InboxEvent, batch: &[InboxEvent], after: u64) -> 
     let count = 1 + batch.len();
     let mut kinds: Vec<(String, usize)> = Vec::new();
     for event in std::iter::once(lead).chain(batch) {
-        let label = kind_label(&event.kind);
+        let label = event_label(event);
         match kinds.iter_mut().find(|(known, _)| *known == label) {
             Some((_, n)) => *n += 1,
             None => kinds.push((label, 1)),
@@ -124,7 +124,7 @@ pub(super) fn notification_batch(
             wake.sequence,
             format!(
                 "{} (from {source}), inbox event {}{}",
-                kind_label(&wake.kind),
+                event_label(wake),
                 wake.sequence,
                 arrival_suffix(wake.arrived_at_ms),
             ),
@@ -162,9 +162,18 @@ pub(super) fn brief_text(parent_name: &str, sequence: u64, message: &str) -> Str
     )
 }
 
+/// The word for an event: its kind, and for an ended source whose result nobody could read,
+/// that it is unknown.
+pub(crate) fn event_label(event: &InboxEvent) -> String {
+    if event.kind == "source_completed" && event.payload["public_answer"]["end"] == "unknown" {
+        return "ended, result unknown".into();
+    }
+    kind_label(&event.kind)
+}
+
 /// A kernel word for the kind of an event. Kinds come from the kernel, never
 /// from an agent; anything outside the plain-word shape is not named.
-pub(crate) fn kind_label(kind: &str) -> String {
+pub(super) fn kind_label(kind: &str) -> String {
     let label = match kind {
         "message" => "message",
         "source_completed" => "finished",

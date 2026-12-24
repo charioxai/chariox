@@ -1,4 +1,6 @@
 #!/usr/bin/env node
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 
 import { resolve as resolvePath } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -49,6 +51,7 @@ export function createCdpMessenger(socket, requestTimeoutMs = 15000) {
   let nextId = 1;
   let closed = false;
   const pending = new Map();
+  const eventListeners = new Map();
 
   const failAll = (reason) => {
     closed = true;
@@ -57,6 +60,12 @@ export function createCdpMessenger(socket, requestTimeoutMs = 15000) {
       entry.reject(new Error(reason));
     }
     pending.clear();
+    for (const listeners of eventListeners.values()) {
+      for (const listener of listeners) {
+        listener(null);
+      }
+    }
+    eventListeners.clear();
   };
 
   socket.addEventListener("close", () => failAll("WebSocket closed"));
@@ -69,6 +78,14 @@ export function createCdpMessenger(socket, requestTimeoutMs = 15000) {
       return;
     }
     if (!message || typeof message !== "object") return;
+    if (typeof message.method === "string") {
+      const listeners = eventListeners.get(message.method);
+      if (listeners) {
+        for (const listener of [...listeners]) {
+          listener(message);
+        }
+      }
+    }
     const entry = pending.get(message.id);
     if (entry) {
       pending.delete(message.id);
@@ -76,6 +93,53 @@ export function createCdpMessenger(socket, requestTimeoutMs = 15000) {
       entry.resolve(message);
     }
   });
+
+  const waitForEvent = (method, timeoutMs = requestTimeoutMs) => {
+    let settled = false;
+    let timer = null;
+    let onEvent = null;
+    const cleanup = () => {
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      if (onEvent) {
+        const listeners = eventListeners.get(method);
+        listeners?.delete(onEvent);
+        if (listeners?.size === 0) eventListeners.delete(method);
+        onEvent = null;
+      }
+    };
+    const promise = new Promise((resolve) => {
+      if (closed) {
+        settled = true;
+        resolve(null);
+        return;
+      }
+      const finish = (value) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve(value);
+      };
+      onEvent = finish;
+      let listeners = eventListeners.get(method);
+      if (!listeners) {
+        listeners = new Set();
+        eventListeners.set(method, listeners);
+      }
+      listeners.add(onEvent);
+      timer = setTimeout(() => finish(null), timeoutMs);
+    });
+    return {
+      promise,
+      cancel: () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+      },
+    };
+  };
 
   const send = async (method, params = {}) => {
     if (closed) throw new Error(`${method}: WebSocket closed`);
@@ -100,7 +164,36 @@ export function createCdpMessenger(socket, requestTimeoutMs = 15000) {
     return response.result;
   };
 
-  return { send, failAll };
+  return { send, waitForEvent, failAll };
+}
+
+export async function dispatchMouseClickAllowDialog(send, waitForEvent, x, y, timeoutMs = 15000) {
+  await send("Page.enable");
+  const dialogWaiter = waitForEvent("Page.javascriptDialogOpening", timeoutMs);
+  const dispatch = async (params) => {
+    const command = send("Input.dispatchMouseEvent", params);
+    const outcome = await Promise.race([
+      command.then(() => ({ kind: "completed" })),
+      dialogWaiter.promise.then((event) => ({ kind: event ? "dialog" : "event_timeout" })),
+    ]);
+    if (outcome.kind === "dialog") {
+      void command.catch(() => {});
+      return true;
+    }
+    if (outcome.kind === "event_timeout") {
+      await command;
+    }
+    return false;
+  };
+  try {
+    await send("Input.dispatchMouseEvent", { type: "mouseMoved", x, y });
+    if (await dispatch({ type: "mousePressed", x, y, button: "left", clickCount: 1 })) {
+      return true;
+    }
+    return await dispatch({ type: "mouseReleased", x, y, button: "left", clickCount: 1 });
+  } finally {
+    dialogWaiter.cancel();
+  }
 }
 
 async function getPage() {
@@ -115,7 +208,7 @@ async function getPage() {
 async function withSocket(callback) {
   const page = await getPage();
   const socket = new WebSocket(validateDebuggerWebSocketUrl(page.webSocketDebuggerUrl));
-  const { send, failAll } = createCdpMessenger(socket);
+  const { send, waitForEvent, failAll } = createCdpMessenger(socket);
 
   await new Promise((resolve, reject) => {
     const timer = setTimeout(() => reject(new Error("WebSocket open timed out")), 5000);
@@ -124,7 +217,7 @@ async function withSocket(callback) {
   });
 
   try {
-    const result = await callback(send);
+    const result = await callback(send, { waitForEvent });
     await new Promise((resolve) => setTimeout(resolve, 1000));
     return result;
   } finally {
@@ -620,7 +713,7 @@ async function browserFind(query, kind = "any") {
 }
 
 async function clickSelector(selector) {
-  await withSocket(async (send) => {
+  await withSocket(async (send, { waitForEvent }) => {
     const result = await evaluate(send, `
       ${browserDomScript()}
       const element = resolveTarget(__charioxArgs.selector, ["button", "link", "field"]);
@@ -636,25 +729,7 @@ async function clickSelector(selector) {
     `, { selector });
     if (!result?.ok) throw new Error(result?.error ?? "browser_click_failed");
     await showAgentCursor(send, result.x, result.y, true);
-    await send("Input.dispatchMouseEvent", {
-      type: "mouseMoved",
-      x: result.x,
-      y: result.y,
-    });
-    await send("Input.dispatchMouseEvent", {
-      type: "mousePressed",
-      x: result.x,
-      y: result.y,
-      button: "left",
-      clickCount: 1,
-    });
-    await send("Input.dispatchMouseEvent", {
-      type: "mouseReleased",
-      x: result.x,
-      y: result.y,
-      button: "left",
-      clickCount: 1,
-    });
+    await dispatchMouseClickAllowDialog(send, waitForEvent, result.x, result.y);
   });
 }
 
@@ -754,11 +829,9 @@ if (command === "click") {
   if (!Number.isFinite(x) || !Number.isFinite(y)) {
     throw new Error("click requires finite x and y coordinates");
   }
-  await withSocket(async (send) => {
+  await withSocket(async (send, { waitForEvent }) => {
     await showAgentCursor(send, x, y, true);
-    await send("Input.dispatchMouseEvent", { type: "mouseMoved", x, y });
-    await send("Input.dispatchMouseEvent", { type: "mousePressed", x, y, button: "left", clickCount: 1 });
-    await send("Input.dispatchMouseEvent", { type: "mouseReleased", x, y, button: "left", clickCount: 1 });
+    await dispatchMouseClickAllowDialog(send, waitForEvent, x, y);
   });
 } else if (command === "type") {
   const text = args.join(" ");

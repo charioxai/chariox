@@ -40,7 +40,7 @@ class UploadOwnershipTests(unittest.TestCase):
                 os.close(descriptor)
 
     def test_lock_wait_has_finite_deadline(self):
-        with patch.object(store.fcntl, "flock", side_effect=BlockingIOError), patch.object(store.time, "monotonic", side_effect=[0, 0, 2]), patch.object(store.time, "sleep"):
+        with patch.object(store.fcntl, "flock", side_effect=BlockingIOError), patch.object(store.time, "monotonic", side_effect=[0, 0, 6]), patch.object(store.time, "sleep"):
             with self.assertRaises(BlockingIOError):
                 store.lock_quota(123)
 

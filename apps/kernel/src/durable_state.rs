@@ -22,6 +22,7 @@ use crate::error::DaemonError;
 
 pub(crate) mod acquire_choices;
 mod agent_deletion_provenance;
+mod agent_instructions;
 pub(crate) mod agent_lifecycle;
 pub(crate) mod agent_subtree_deletion;
 pub(crate) mod app_accounts;
@@ -29,6 +30,7 @@ pub(crate) mod app_activation;
 pub(crate) mod app_active_release;
 #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
 pub(crate) mod app_agent_permissions;
+pub(crate) mod app_agent_rules;
 pub(crate) mod app_automations;
 pub(crate) mod app_bindings;
 pub(crate) mod app_connections;
@@ -46,12 +48,11 @@ pub(crate) mod app_inbox;
 pub(crate) mod app_installation_operations;
 pub(crate) mod app_installation_staging;
 pub(crate) mod app_logs;
-pub(crate) mod app_owner_enrollment;
 pub(crate) mod app_publisher_operations;
 pub(crate) mod app_publishers;
+mod app_requests;
 pub(crate) mod app_snapshot_restore;
 pub(crate) mod app_snapshots;
-pub(crate) mod app_standing;
 pub(crate) mod app_state;
 #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
 pub(crate) mod app_tools;
@@ -65,8 +66,12 @@ mod apps_tests;
 pub(crate) mod browser_import;
 mod created_resources;
 mod decision_holders;
+mod ended_room_runs;
+pub(crate) mod joined_accounts;
 pub(crate) mod local_ui_state;
+pub(crate) mod owner_enrollment;
 mod owner_view;
+pub(crate) mod person_contacts;
 pub(crate) mod person_doc;
 mod person_inbox;
 pub(crate) mod remote_prompt_settlements;
@@ -77,9 +82,11 @@ pub(crate) use messages::StoredSmsRecord;
 #[cfg(any(all(target_os = "linux", not(chariox_device_unsupported)), test))]
 pub(crate) use person_inbox::DEVICE_NOTICE_PREFIX;
 pub(crate) use person_inbox::{
-    PersonInboxState, StoredNotice, APP_NOTICE_PREFIX, APP_NOTIFY_NOTICE_PREFIX,
-    CLOUD_MACHINE_NOTICE_PREFIX, KERNEL_PRESENCE_NOTICE_PREFIX, PHONE_NOTICE_PREFIX, RETENTION_MS,
-    USAGE_ALERT_ACCOUNT_PREFIX, WORKFLOW_RELINK_ORIGIN, WORKFLOW_START_NOTICE_PREFIX,
+    sms_card_id, PersonInboxState, StoredNotice, APP_NOTICE_PREFIX, APP_NOTIFY_NOTICE_PREFIX,
+    CALL_SUMMARY_NOTICE_PREFIX, CLOUD_MACHINE_NOTICE_PREFIX, KERNEL_PRESENCE_NOTICE_PREFIX,
+    PHONE_NOTICE_PREFIX, PHONE_SIGN_IN_NOTICE_PREFIX, RETENTION_MS, SLICE_UPDATED_NOTICE_PREFIX,
+    SMS_NOTICE_TEXT_ID, USAGE_ALERT_ACCOUNT_PREFIX, WORKFLOW_RELINK_ORIGIN,
+    WORKFLOW_START_NOTICE_PREFIX,
 };
 pub(crate) use usage_alerts::StoredUsageAlertRule;
 mod event_connection_imports;
@@ -108,11 +115,16 @@ mod writer_latency_tests;
 use writer_fence::fenced_writer_error;
 pub(crate) mod acquired_machines;
 mod answer_turns;
+mod log_words;
+mod message_lock;
+mod text_lock;
+pub(crate) use text_lock::locked_words;
 pub(crate) mod messages;
 pub(crate) mod notification_target;
 mod steered_prompts;
 mod trigger_firings;
 pub(crate) mod trigger_resends;
+pub(crate) mod trigger_visitors;
 pub(crate) mod workflow_dispatch_intents;
 pub(crate) mod workflow_gate;
 pub(crate) mod workflow_notifications;
@@ -166,6 +178,7 @@ pub struct DurableKernelStateStore {
     writer: Arc<DurableStateWriter>,
     workflow_runtime_transition_lock: Arc<Mutex<()>>,
     app_wake_changed: Arc<tokio::sync::Notify>,
+    app_request_changed: Arc<tokio::sync::Notify>,
     #[cfg(test)]
     app_wake_poll_count: Arc<AtomicU64>,
     agent_lifecycle_committed: Arc<tokio::sync::Notify>,
@@ -181,6 +194,7 @@ pub struct DurableKernelStateStore {
     workflow_instruction_root: Option<Arc<Path>>,
     deleted_agents: Arc<Mutex<agent_subtree_deletion::DeletedAgents>>,
     active_release_cache: Arc<app_active_release::ActiveReleaseMetadataCache>,
+    text_lock: Arc<text_lock::TextLock>,
 }
 
 /// How long a finished record stays readable before the next write or the next start drops it.
@@ -207,9 +221,23 @@ pub(crate) fn is_retryable_durable_write_error(error: &DaemonError) -> bool {
                 operation: "durable_state.lock_writer"
                     | "durable_state.enqueue_write"
                     | "durable_state.await_write"
-                    | "durable_state.commit_write",
+                    | "durable_state.commit_write"
+                    | "durable_state.commit_outcome",
                 ..
             }
+    )
+}
+
+/// Whether a failed write may have been kept all the same. Only then does what the
+/// kernel holds in memory possibly differ from the store in a way only a start can
+/// tell; every other failure kept nothing, and the kernel goes on saving.
+pub(crate) fn durable_write_outcome_unknown(error: &DaemonError) -> bool {
+    matches!(
+        error,
+        DaemonError::LocalTransport {
+            operation: "durable_state.await_write" | "durable_state.commit_outcome",
+            ..
+        }
     )
 }
 
@@ -251,6 +279,13 @@ struct DurableWriterHealth {
     received: AtomicU64,
 }
 
+impl DurableWriterHealth {
+    /// A request stands in the writer's queue.
+    fn write_waits(&self) -> bool {
+        self.enqueued.load(Ordering::Acquire) > self.received.load(Ordering::Acquire)
+    }
+}
+
 /// The durable writer's queue depth and its commit counters since the kernel started.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct DurableWriterHealthSnapshot {
@@ -288,6 +323,11 @@ enum DurableWriteError {
         volume: Option<String>,
         detail: String,
     },
+    /// The writer had stopped before this write: nothing of it was kept.
+    Fenced,
+    /// The commit itself failed: the write may or may not have been kept.
+    OutcomeUnknown(String),
+    /// Refused before the commit and rolled back: nothing of it was kept.
     Other(String),
 }
 
@@ -341,9 +381,11 @@ enum DurableWriterRequest {
     AppInbox(Box<app_inbox::AppInboxRequest>),
     AppLog(Box<app_logs::AppLogRequest>),
     UsageAlert(Box<usage_alerts::UsageAlertRequest>),
+    AgentInstructions(Box<agent_instructions::AgentInstructionsRequest>),
     AppKernelEntries(Box<app_logs::AppKernelEntriesRequest>),
-    AppOwnerEnrollment(Box<app_owner_enrollment::AppOwnerEnrollmentRequest>),
+    OwnerEnrollment(Box<owner_enrollment::OwnerEnrollmentRequest>),
     LocalUiState(Box<local_ui_state::LocalUiStateRequest>),
+    PersonContacts(Box<person_contacts::PersonContactsRequest>),
     PersonDoc(Box<person_doc::PersonDocRequest>),
     AppValidation(Box<app_validations::ValidationRequest>),
     AppFileGrant(Box<app_file_grants::FileGrantRequest>),
@@ -351,7 +393,7 @@ enum DurableWriterRequest {
     AppHostAction(Box<app_host_actions::HostActionRequest>),
     AppConnectionGrant(Box<app_connections::ConnectionGrantRequest>),
     AppAccount(Box<app_accounts::AccountRequest>),
-    AppStanding(Box<app_standing::StandingRequest>),
+    AppAgentRule(Box<app_agent_rules::AgentRuleRequest>),
     AppAgentPermission(Box<app_agent_permissions::AgentPermissionRequest>),
     AppBinding(Box<app_bindings::AppBindingRequest>),
     AppAutomation(Box<app_automations::AppAutomationRequest>),
@@ -378,6 +420,7 @@ enum DurableWriterRequest {
 enum DurableWriteOperation {
     AcquiredMachine(acquired_machines::AcquiredMachineWrite),
     AcquireChoice(acquire_choices::AcquireChoiceTransition),
+    TriggerVisitor(trigger_visitors::TriggerVisitorWrite),
     RoomEnvironment(room_environment::RoomEnvironmentWrite),
     Call(calls::CallWrite),
     RoomSetup(room_setup::RoomSetupWrite),
@@ -390,6 +433,9 @@ enum DurableWriteOperation {
         owner_id: String,
         records: Vec<(String, String, String)>,
         sequence: u64,
+    },
+    SettleEndedRooms {
+        owner_id: String,
     },
     Event {
         event_id: String,
@@ -580,6 +626,7 @@ impl DurableKernelStateStore {
 
     pub(crate) fn open_owned(path: PathBuf) -> Result<Self, DaemonError> {
         let owner = owner::acquire(&path)?;
+        messages::forget::clear_words_left_by_older_versions(&path);
         let mut store = Self::open(path)?;
         store._owner = Some(Arc::new(owner));
         // A deadline counts uptime: the time this kernel was stopped is given back before anything reads it.
@@ -640,6 +687,13 @@ impl DurableKernelStateStore {
             .pragma_update(None, "journal_mode", "WAL")
             .map_err(|error| DaemonError::LocalTransport {
                 operation: "durable_state.wal",
+                message: error.to_string(),
+            })?;
+        // Creating a table can take over a page that held texts; its old content is overwritten.
+        connection
+            .execute_batch("PRAGMA secure_delete=FAST;")
+            .map_err(|error| DaemonError::LocalTransport {
+                operation: "durable_state.secure_delete",
                 message: error.to_string(),
             })?;
         connection
@@ -713,8 +767,20 @@ impl DurableKernelStateStore {
             operation: "durable_state.messages",
             message: error.to_string(),
         })?;
+        log_words::initialize(&connection).map_err(|error| DaemonError::LocalTransport {
+            operation: "durable_state.log_words",
+            message: error.to_string(),
+        })?;
         local_ui_state::initialize(&connection).map_err(|error| DaemonError::LocalTransport {
             operation: "durable_state.local_ui_state",
+            message: error.to_string(),
+        })?;
+        person_contacts::initialize(&connection).map_err(|error| DaemonError::LocalTransport {
+            operation: "durable_state.person_contacts",
+            message: error.to_string(),
+        })?;
+        joined_accounts::initialize(&connection).map_err(|error| DaemonError::LocalTransport {
+            operation: "durable_state.joined_accounts",
             message: error.to_string(),
         })?;
         person_doc::initialize(&connection).map_err(|error| DaemonError::LocalTransport {
@@ -724,6 +790,12 @@ impl DurableKernelStateStore {
         usage_alerts::initialize(&connection).map_err(|error| DaemonError::LocalTransport {
             operation: "durable_state.usage_alerts",
             message: error.to_string(),
+        })?;
+        agent_instructions::initialize(&connection).map_err(|error| {
+            DaemonError::LocalTransport {
+                operation: "durable_state.agent_instructions",
+                message: error.to_string(),
+            }
         })?;
         event_connection_imports::initialize(&connection).map_err(|error| {
             DaemonError::LocalTransport {
@@ -746,7 +818,7 @@ impl DurableKernelStateStore {
             .and_then(|()| app_host_actions::initialize(&connection))
             .and_then(|()| app_connections::initialize(&connection))
             .and_then(|()| app_accounts::initialize(&connection))
-            .and_then(|()| app_standing::initialize(&connection))
+            .and_then(|()| app_agent_rules::initialize(&connection))
             .and_then(|()| app_agent_permissions::initialize(&connection))
             .map_err(|_| DaemonError::LocalTransport {
                 operation: "durable_state.app_file_grants",
@@ -782,8 +854,17 @@ impl DurableKernelStateStore {
             operation: "durable_state.calls",
             message: error.to_string(),
         })?;
+        let text_lock =
+            text_lock::initialize(&connection).map_err(|error| DaemonError::LocalTransport {
+                operation: "durable_state.text_lock",
+                message: error.to_string(),
+            })?;
         trigger_firings::initialize(&connection).map_err(|error| DaemonError::LocalTransport {
             operation: "durable_state.trigger_firings",
+            message: error.to_string(),
+        })?;
+        trigger_visitors::initialize(&connection).map_err(|error| DaemonError::LocalTransport {
+            operation: "durable_state.trigger_visitors",
             message: error.to_string(),
         })?;
         acquired_machines::initialize(&connection).map_err(|error| {
@@ -839,6 +920,7 @@ impl DurableKernelStateStore {
             writer: Arc::new(writer),
             workflow_runtime_transition_lock: Arc::new(Mutex::new(())),
             app_wake_changed: Arc::new(tokio::sync::Notify::new()),
+            app_request_changed: Arc::new(tokio::sync::Notify::new()),
             #[cfg(test)]
             app_wake_poll_count: Arc::new(AtomicU64::new(0)),
             agent_lifecycle_committed: Arc::new(tokio::sync::Notify::new()),
@@ -854,6 +936,7 @@ impl DurableKernelStateStore {
             workflow_instruction_root: None,
             deleted_agents: Default::default(),
             active_release_cache: Default::default(),
+            text_lock: Arc::new(text_lock),
         })
     }
 
@@ -1928,6 +2011,11 @@ impl DurableStateWriter {
                 DurableWriteError::StorageFull { volume, detail } => {
                     storage_full::storage_full_error("durable_state.commit_write", &detail, volume)
                 }
+                DurableWriteError::Fenced => writer_fence::fenced_writer_error(),
+                DurableWriteError::OutcomeUnknown(message) => DaemonError::LocalTransport {
+                    operation: "durable_state.commit_outcome",
+                    message,
+                },
                 DurableWriteError::Other(message) => DaemonError::LocalTransport {
                     operation: "durable_state.commit_write",
                     message,
@@ -2070,13 +2158,7 @@ fn run_durable_writer_with(
     event_writes: Arc<DurableEventWriteTracker>,
     deadline_clock: Arc<agent_lifecycle::DeadlineClockState>,
 ) {
-    struct MarkStopped(Arc<DurableWriterHealth>);
-    impl Drop for MarkStopped {
-        fn drop(&mut self) {
-            self.0.fatal.store(true, Ordering::Release);
-        }
-    }
-    let _stopped = MarkStopped(health.clone());
+    let _stopped = writer_fence::MarkStopped(health.clone());
     let mut storage = storage_full::StorageProbe::new(&connection);
     let mut pending = None;
     loop {
@@ -2132,8 +2214,7 @@ fn run_durable_writer_with(
             }
             #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
             DurableWriterRequest::AppRestore(request) => {
-                if app_snapshot_restore::execute(&mut connection, *request, &health.fatal) {
-                    health.fatal.store(true, Ordering::Release);
+                if app_snapshot_restore::execute(&mut connection, *request, &health) {
                     break;
                 }
                 continue;
@@ -2158,16 +2239,30 @@ fn run_durable_writer_with(
                 usage_alerts::execute(&mut connection, *request);
                 continue;
             }
+            DurableWriterRequest::AgentInstructions(request) => {
+                agent_instructions::execute(&mut connection, *request);
+                continue;
+            }
             DurableWriterRequest::AppKernelEntries(request) => {
                 app_logs::execute_kernel_entries(&mut connection, *request);
                 continue;
             }
-            DurableWriterRequest::AppOwnerEnrollment(request) => {
-                app_owner_enrollment::execute(&mut connection, *request);
+            DurableWriterRequest::OwnerEnrollment(request) => {
+                if matches!(
+                    owner_enrollment::execute(&mut connection, *request, &event_writes),
+                    app_event_delivery::WriterDisposition::Stop
+                ) {
+                    health.stop_uncertain("owner_enrollment");
+                    break;
+                }
                 continue;
             }
             DurableWriterRequest::LocalUiState(request) => {
                 local_ui_state::execute(&mut connection, *request);
+                continue;
+            }
+            DurableWriterRequest::PersonContacts(request) => {
+                person_contacts::execute(&mut connection, *request);
                 continue;
             }
             DurableWriterRequest::PersonDoc(request) => {
@@ -2194,8 +2289,8 @@ fn run_durable_writer_with(
                 app_accounts::execute(&mut connection, *request);
                 continue;
             }
-            DurableWriterRequest::AppStanding(request) => {
-                app_standing::execute(&mut connection, *request);
+            DurableWriterRequest::AppAgentRule(request) => {
+                app_agent_rules::execute(&mut connection, *request);
                 continue;
             }
             DurableWriterRequest::AppAgentPermission(request) => {
@@ -2226,7 +2321,7 @@ fn run_durable_writer_with(
                 continue;
             }
             DurableWriterRequest::StorageMaintenance(request) => {
-                storage_maintenance::execute(&mut connection, *request);
+                storage_maintenance::execute(&mut connection, *request, &health);
                 continue;
             }
             DurableWriterRequest::WorkflowNotification(request) => {
@@ -2355,6 +2450,67 @@ fn collect_ready_durable_batch(
     batch
 }
 
+/// What rusqlite gives every connection.
+const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Runs `write` so that SQLite overwrites what it deletes with zeros instead of leaving it in the file's free space.
+/// Only for what a person can delete for good: it costs a write for every freed page.
+fn overwriting_deleted<T>(
+    connection: &Connection,
+    write: impl FnOnce() -> rusqlite::Result<T>,
+) -> rusqlite::Result<T> {
+    connection.execute_batch("PRAGMA secure_delete=ON;")?;
+    let written = write();
+    connection.execute_batch("PRAGMA secure_delete=OFF;")?;
+    written
+}
+
+/// The write-ahead log still holds the pages as they were before a deletion. A reader in the way is not waited for:
+/// the log then empties with a later checkpoint.
+fn empty_write_ahead_log(connection: &Connection) {
+    let _ = connection.busy_timeout(Duration::from_millis(250));
+    let emptied = connection.query_row("PRAGMA wal_checkpoint(TRUNCATE);", [], |row| {
+        row.get::<_, i64>(0)
+    });
+    let _ = connection.busy_timeout(SQLITE_BUSY_TIMEOUT);
+    if emptied != Ok(0) {
+        crate::logging::warn_with_fields(
+            "durable_state.deleted",
+            "a deleted call or message leaves the log file with a later checkpoint",
+            serde_json::json!({ "result": format!("{emptied:?}") }),
+        );
+    }
+}
+
+/// After a commit that took words away for good: the state file and its log keep no earlier version of them. The
+/// answer to the writes comes after this, so "deleted" is true when it is said.
+fn clean_after_commit(connection: &Connection, batch: &[DurableWriteRequest]) {
+    let deletes_for_good = batch.iter().any(|request| match &request.operation {
+        DurableWriteOperation::Call(
+            calls::CallWrite::Delete { .. } | calls::CallWrite::Lock { .. },
+        ) => true,
+        DurableWriteOperation::Event {
+            kind, subject_id, ..
+        } => {
+            messages::takes_words_away(kind)
+                || person_inbox::changes_sms_notice(kind, subject_id.as_deref())
+        }
+        _ => false,
+    });
+    let rewrites = batch.iter().any(|request| {
+        matches!(
+            request.operation,
+            DurableWriteOperation::Call(calls::CallWrite::Rewrite)
+        )
+    });
+    if rewrites {
+        text_lock::rewrite_file(connection);
+    }
+    if deletes_for_good || rewrites {
+        empty_write_ahead_log(connection);
+    }
+}
+
 fn commit_durable_write_batch(
     connection: &mut Connection,
     batch: Vec<DurableWriteRequest>,
@@ -2362,10 +2518,7 @@ fn commit_durable_write_batch(
     event_writes: &DurableEventWriteTracker,
 ) {
     if health.fatal.load(Ordering::Acquire) {
-        send_durable_batch_error(
-            batch,
-            DurableWriteError::Other("durable writer requires recovery".into()),
-        );
+        send_durable_batch_error(batch, DurableWriteError::Fenced);
         return;
     }
     let sync_started = sync_timing::sync_us();
@@ -2380,9 +2533,7 @@ fn commit_durable_write_batch(
     let mut failure = None;
     for request in &batch {
         if health.fatal.load(Ordering::Acquire) {
-            failure = Some(DurableWriteError::Other(
-                "durable writer requires recovery".into(),
-            ));
+            failure = Some(DurableWriteError::Fenced);
             break;
         }
         let result = match &request.operation {
@@ -2391,11 +2542,17 @@ fn commit_durable_write_batch(
                 records,
                 sequence,
             } => retired_sessions::commit_backfill(&transaction, owner_id, records, *sequence),
+            DurableWriteOperation::SettleEndedRooms { owner_id } => {
+                ended_room_runs::settle_all_in(&transaction, owner_id)
+            }
             DurableWriteOperation::AcquiredMachine(write) => {
                 acquired_machines::apply(&transaction, write)
             }
             DurableWriteOperation::AcquireChoice(transition) => {
                 acquire_choices::apply(&transaction, transition)
+            }
+            DurableWriteOperation::TriggerVisitor(write) => {
+                trigger_visitors::apply(&transaction, write)
             }
             DurableWriteOperation::RoomSetup(write) => room_setup::apply(&transaction, write),
             DurableWriteOperation::RoomSetupStorageFailure {
@@ -2415,82 +2572,14 @@ fn commit_durable_write_batch(
                 subject_id,
                 timestamp_ms,
                 payload_json,
-            } => transaction
-                .execute(
-                    "INSERT INTO durable_state_events (
-                        event_id, kind, subject_id, timestamp_ms, payload_json
-                    ) VALUES (?1, ?2, ?3, ?4, ?5)",
-                    params![
-                        event_id,
-                        kind,
-                        subject_id,
-                        *timestamp_ms as i64,
-                        payload_json
-                    ],
-                )
-                .and_then(|_| {
-                    let sequence = transaction.last_insert_rowid().max(0) as u64;
-                    retired_sessions::apply_event(&transaction, kind, payload_json)?;
-                    created_resources::apply_event(&transaction, kind, payload_json)?;
-                    event_connection_imports::apply_event(&transaction, kind, payload_json)?;
-                    decision_holders::apply_event(&transaction, kind, payload_json)?;
-                    owner_view::apply_event(&transaction, kind, payload_json)?;
-                    person_inbox::apply_event(&transaction, kind, payload_json)?;
-                    messages::apply_event(&transaction, kind, payload_json)?;
-                    if kind == crate::durable_prompt_state::DURABLE_PROMPT_STATE_EVENT_KIND {
-                        let prompt_state =
-                            crate::durable_prompt_state::DurablePromptStateEventPayload::decode(
-                                payload_json,
-                            )
-                            .map_err(|_| rusqlite::Error::InvalidQuery)?;
-                        agent_lifecycle::record_prompt_state_in(&transaction, &prompt_state)?;
-                        workflow_notifications::agent_lineage::record_prompt_state_in(
-                            &transaction,
-                            &prompt_state,
-                        )?;
-                        workflow_notifications::agent_steer::record_prompt_state_in(
-                            &transaction,
-                            &prompt_state,
-                        )?;
-                        workflow_dispatch_intents::record_prompt_state_in(
-                            &transaction,
-                            &prompt_state,
-                        )?;
-                        trigger_resends::record_prompt_state_in(&transaction, &prompt_state)?;
-                        remote_prompt_settlements::record_prompt_state_in(
-                            &transaction,
-                            &prompt_state,
-                        )?;
-                        app_event_maintenance::agent::record_prompt_state_in(
-                            &transaction,
-                            &prompt_state,
-                        )?;
-                    }
-                    if kind == remote_prompt_settlements::FINISHED_EVENT_KIND {
-                        remote_prompt_settlements::finish_in(
-                            &transaction,
-                            subject_id.as_deref(),
-                            payload_json,
-                        )?;
-                    }
-                    if kind == steered_prompts::EVENT_KIND {
-                        steered_prompts::record_in(
-                            &transaction,
-                            subject_id.as_deref(),
-                            payload_json,
-                        )?;
-                    }
-                    if kind == "session.updated"
-                        && payload_json.contains("\"settled_trigger_prompt_id\"")
-                    {
-                        trigger_firings::record_settlement_in(
-                            &transaction,
-                            subject_id.as_deref(),
-                            payload_json,
-                        )?;
-                    }
-                    Ok(sequence)
-                }),
+            } => insert_event_in(
+                &transaction,
+                event_id,
+                kind,
+                subject_id.as_deref(),
+                *timestamp_ms,
+                payload_json,
+            ),
             DurableWriteOperation::QuiescenceSnapshotEvent {
                 event_id,
                 subject_id,
@@ -2616,9 +2705,7 @@ fn commit_durable_write_batch(
         }
     }
     if health.fatal.load(Ordering::Acquire) {
-        failure = Some(DurableWriteError::Other(
-            "durable writer requires recovery".into(),
-        ));
+        failure = Some(DurableWriteError::Fenced);
     }
     if let Some(error) = failure {
         drop(transaction);
@@ -2627,9 +2714,16 @@ fn commit_durable_write_batch(
     }
     let commit_started = Instant::now();
     if let Err(error) = transaction.commit() {
-        send_durable_batch_error(batch, DurableWriteError::from_sqlite(&error));
+        let error = match DurableWriteError::from_sqlite(&error) {
+            DurableWriteError::Other(message) => DurableWriteError::OutcomeUnknown(message),
+            known => known,
+        };
+        send_durable_batch_error(batch, error);
         return;
     }
+    let committed_in = commit_started.elapsed();
+    let synced_for = sync_timing::sync_us().saturating_sub(sync_started);
+    clean_after_commit(connection, &batch);
     let batch_len = batch.len() as u64;
     let max_event_sequence = batch
         .iter()
@@ -2653,11 +2747,71 @@ fn commit_durable_write_batch(
         .fetch_max(batch_len, Ordering::AcqRel);
     for (request, sequence) in batch.into_iter().zip(results) {
         if let Some(observation) = &request.observation {
-            observation.record_durable_commit(commit_started.elapsed());
-            observation.record_fsync(sync_timing::sync_us().saturating_sub(sync_started));
+            observation.record_durable_commit(committed_in);
+            observation.record_fsync(synced_for);
         }
         let _ = request.response.send(Ok(sequence));
     }
+}
+
+/// Stores one event and everything the kernel keeps from it.
+fn insert_event_in(
+    transaction: &rusqlite::Transaction<'_>,
+    event_id: &str,
+    kind: &str,
+    subject_id: Option<&str>,
+    timestamp_ms: u64,
+    payload_json: &str,
+) -> Result<u64, rusqlite::Error> {
+    transaction.execute(
+        "INSERT INTO durable_state_events (
+            event_id, kind, subject_id, timestamp_ms, payload_json
+        ) VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![
+            event_id,
+            kind,
+            subject_id,
+            timestamp_ms as i64,
+            log_words::without_words(kind, payload_json)
+        ],
+    )?;
+    let sequence = transaction.last_insert_rowid().max(0) as u64;
+    retired_sessions::apply_event(transaction, kind, payload_json)?;
+    created_resources::apply_event(transaction, kind, payload_json)?;
+    event_connection_imports::apply_event(transaction, kind, payload_json)?;
+    decision_holders::apply_event(transaction, kind, payload_json)?;
+    owner_view::apply_event(transaction, kind, payload_json)?;
+    if kind.starts_with("person_inbox.") || kind.starts_with("messages.") {
+        overwriting_deleted(transaction, || {
+            person_inbox::apply_event(transaction, kind, payload_json)?;
+            messages::apply_event(transaction, kind, payload_json)
+        })?;
+    } else {
+        person_inbox::apply_event(transaction, kind, payload_json)?;
+        messages::apply_event(transaction, kind, payload_json)?;
+    }
+    if kind == crate::durable_prompt_state::DURABLE_PROMPT_STATE_EVENT_KIND {
+        let prompt_state =
+            crate::durable_prompt_state::DurablePromptStateEventPayload::decode(payload_json)
+                .map_err(|_| rusqlite::Error::InvalidQuery)?;
+        agent_lifecycle::record_prompt_state_in(transaction, &prompt_state)?;
+        workflow_notifications::agent_lineage::record_prompt_state_in(transaction, &prompt_state)?;
+        workflow_notifications::agent_steer::record_prompt_state_in(transaction, &prompt_state)?;
+        workflow_dispatch_intents::record_prompt_state_in(transaction, &prompt_state)?;
+        trigger_resends::record_prompt_state_in(transaction, &prompt_state)?;
+        remote_prompt_settlements::record_prompt_state_in(transaction, &prompt_state)?;
+        app_event_maintenance::agent::record_prompt_state_in(transaction, &prompt_state)?;
+    }
+    if kind == remote_prompt_settlements::FINISHED_EVENT_KIND {
+        remote_prompt_settlements::finish_in(transaction, subject_id, payload_json)?;
+    }
+    if kind == steered_prompts::EVENT_KIND {
+        steered_prompts::record_in(transaction, subject_id, payload_json)?;
+    }
+    if kind == "session.updated" && payload_json.contains("\"settled_trigger_prompt_id\"") {
+        trigger_firings::record_settlement_in(transaction, subject_id, payload_json)?;
+    }
+    Ok(sequence)
 }
 
 fn send_durable_batch_error(batch: Vec<DurableWriteRequest>, error: DurableWriteError) {

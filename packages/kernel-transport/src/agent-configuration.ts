@@ -18,6 +18,8 @@ export function updateAgentConfigRequest(options: {
   clearWorkspaceId?: boolean
   worktreeId?: string | null
   clearWorktreeId?: boolean
+  /** The agent's lasting instructions, sent alone; an empty text removes them. */
+  instructions?: string
   /** Settles the agent's usage-limit stop; sent alone. */
   usageLimit?: UsageLimitAction
 }) {
@@ -33,6 +35,7 @@ export function updateAgentConfigRequest(options: {
       clear_workspace_id: options.clearWorkspaceId ?? false,
       worktree_id: options.worktreeId ?? null,
       clear_worktree_id: options.clearWorktreeId ?? false,
+      ...(options.instructions !== undefined ? { instructions: options.instructions } : {}),
       ...(options.usageLimit ? { usage_limit: options.usageLimit } : {}),
     },
   }

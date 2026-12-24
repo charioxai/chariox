@@ -76,9 +76,24 @@ impl ReplyListeners {
 pub struct SentenceSplitter {
     texts: HashMap<Option<String>, (String, usize)>,
     order: Vec<Option<String>>,
+    /// Nothing was handed out yet, and the first sentence may start with its first part.
+    starts_early: bool,
 }
 
+/// The least a voice can start with, so that it does not stop after a word.
+const FIRST_PART: usize = 16;
+/// A sentence up to this length is said as a whole: its sound is ready soon enough.
+const SHORT_SENTENCE: usize = 60;
+
 impl SentenceSplitter {
+    /// For an answer somebody waits for: a long first sentence is handed out in two parts.
+    pub fn starting_early() -> Self {
+        Self {
+            starts_early: true,
+            ..Self::default()
+        }
+    }
+
     /// The sentences this piece completes.
     pub fn push(&mut self, piece: &ReplyText) -> Vec<String> {
         if !self.texts.contains_key(&piece.merge_key) {
@@ -103,9 +118,18 @@ impl SentenceSplitter {
             text.push_str(&piece.text);
         }
         let mut sentences = Vec::new();
-        while let Some(end) = sentence_end(&text[*handed..]) {
+        loop {
+            let rest = &text[*handed..];
+            let sentence = sentence_end(rest);
+            let part = (self.starts_early && sentence.is_none_or(|end| end > SHORT_SENTENCE))
+                .then(|| first_part_end(&rest[..sentence.unwrap_or(rest.len())]))
+                .flatten();
+            let Some(end) = part.or(sentence) else {
+                break;
+            };
             let sentence = text[*handed..*handed + end].trim();
             if !sentence.is_empty() {
+                self.starts_early = false;
                 sentences.push(sentence.to_owned());
             }
             *handed += end;
@@ -152,6 +176,21 @@ fn sentence_end(text: &str) -> Option<usize> {
             }
             ('\n', Some('\n')) => return Some(index + 2),
             _ => {}
+        }
+    }
+    None
+}
+
+/// The byte length of the first part of a sentence: up to a comma, semicolon or dash that whitespace follows.
+fn first_part_end(text: &str) -> Option<usize> {
+    let mut chars = text.char_indices().peekable();
+    while let Some((index, ch)) = chars.next() {
+        let next = chars.peek().map(|(_, next)| *next);
+        if index >= FIRST_PART
+            && matches!(ch, ',' | ';' | '–' | '—')
+            && next.is_some_and(char::is_whitespace)
+        {
+            return Some(index + ch.len_utf8());
         }
     }
     None

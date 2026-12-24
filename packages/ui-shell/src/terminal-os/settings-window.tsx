@@ -8,7 +8,8 @@ warmHeadStyle("settings-device", settingsDeviceStyles)
 // rows to pick a section and open machine setup.
 import type { KernelAccessGrantsService } from "@chariox/terminal-domain"
 import { reportUiError } from "./ui-error.js"
-import { lazy, memo, Suspense, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react"
+import { deferredChunk } from "./deferred-chunk.js"
+import { memo, Suspense, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentProps, type ReactNode } from "react"
 import { KioskWifiContext } from "./shell-link.js"
 import { LocalWifiButton } from "./local-wifi.js"
 import { ActionControl } from "./action-control.js"
@@ -19,13 +20,15 @@ import { SETTINGS_COMMAND_EVENT, useSettingsCommands, type SettingsCommandEnvelo
 import { useCompact } from "./use-compact.js"
 import { useFastTouchTap } from "./use-fast-touch-tap.js"
 import { usePhoneScreenBack } from "./use-phone-screen-back.js"
-import { deviceLockResource, kernelRefusesDeviceLock, kernelSupportsDeviceLock, listedKernels, type ClientStorage, KernelToolLoading, KernelDictation, KernelId, type Navigator, OutlineKernel, type PendingKernelRemoval, type ProviderAccountsRegistry } from "@chariox/terminal-domain"
+import { deviceLockResource, kernelRefusesDeviceLock, kernelSupportsDeviceLock, listedKernels, type ClientStorage, KernelToolLoading, type DictationRecorder, KernelDictation, KernelId, type Navigator, OutlineKernel, type PendingKernelRemoval, type ProviderAccountsRegistry } from "@chariox/terminal-domain"
 import { kernelVoiceFor, type KernelVoice } from "@chariox/terminal-domain/voice"
 import { isDeviceSettingsSection, isSettingsSection, loadSettingsSection, lookKit, saveSettingsSection, settingsSections, type DeviceSettingsSection, type SettingsSection, type WorkspaceSettingsSection } from "@chariox/terminal-os-model"
 import { areaStatusOf, useDeviceSettingsHost } from "./data/use-device-settings.js"
 import { sortedSettingsSections, type SettingsExtensions, type SettingsSlotContext } from "./extensions.js"
 
 import { Icon } from "./icon.js"
+import { ChunkLoadFailed } from "./chunk-load-failed.js"
+import { openedSurface } from "./lazy-surfaces.js"
 import { LoadingMark } from "./loading-mark.js"
 import { TileBadge } from "./dock.js"
 import type { AccountsServices } from "./settings-accounts.js"
@@ -51,7 +54,13 @@ installSettingsWindowStyles(settingsWindowStyles)
 export type { SettingsSection } from "@chariox/terminal-os-model"
 
 export type QuickSettingsSection = "wifi" | "bluetooth" | "mobile" | "location" | PhoneMode
-export type SettingsRequest = { readonly section: SettingsPage | QuickSettingsSection; readonly kernelId: KernelId | null; readonly sequence: number }
+export type SettingsRequest = {
+  readonly section: SettingsPage | QuickSettingsSection
+  readonly kernelId: KernelId | null
+  readonly sequence: number
+  /** Voice settings open at the machine's call agent instead of at dictation. */
+  readonly callAgent?: boolean
+}
 
 type SettingsPage = SettingsSection | PhoneMode | string
 export type SettingsServices = {
@@ -81,6 +90,8 @@ export type SettingsServices = {
   readonly dictation: KernelDictation
   readonly voice?: KernelVoice
   readonly voiceNavigator?: Pick<Navigator, "openViewLink">
+  /** The device's microphone, where it has one: recording one's own voice for calls. */
+  readonly microphone?: DictationRecorder | undefined
   /** Present where the phone kernel's designated Call agent can be configured in Settings. */
   readonly callNavigator?: Pick<Navigator, "launch" | "watchKernelResource" | "requestKernel">
   /** Per-machine tool loading settings for Assistants and Room agents. */
@@ -107,7 +118,7 @@ const deviceSectionLooks: Readonly<Record<DeviceSettingsSection, { readonly labe
   sound: { label: "Sound", icon: "mic" },
   display: { label: "Display", icon: "eye" },
   location: { label: "Location", icon: "location" },
-  power: { label: "Power", icon: "bolt" },
+  power: { label: "Battery", icon: "battery" },
   about: { label: "About", icon: "info" },
 }
 
@@ -129,10 +140,15 @@ const sectionLooks: Readonly<Record<WorkspaceSettingsSection | "archived", { rea
 const dictationIndex = settingsSections.indexOf("dictation")
 const sections = [...settingsSections.slice(0, dictationIndex + 1), "archived" as const, ...settingsSections.slice(dictationIndex + 1)].map(id => ({ id, ...sectionLooks[id] }))
 // Section pages load in one deferred chunk so opening Settings on phone (section list only) skips parsing and evaluating off-screen pages.
-const LazySettingsSectionPage = lazy(() => import("./settings-pages.js"))
+// Not lazy(): React then held a page that came a moment after Settings itself back for 300 ms.
+type SettingsPageProps = ComponentProps<typeof import("./settings-pages.js")["default"]>
+const { Surface: SettingsSectionPage } = openedSurface("settings-pages.load", () => import("./settings-pages.js"), (module, props: SettingsPageProps) => <module.default {...props} />, () => <ChunkLoadFailed message="Settings did not load." />, () => <LoadingMark />)
 
 type CustomizeModule = typeof import("./appearance/customize.js")
-const LazyWifiSettings = lazy(() => import("./wifi-settings.js").then(module => ({ default: module.WifiSettingsPage })))
+export const customizeChunk = deferredChunk<CustomizeModule>("appearance.customize", () => import("./appearance/customize.js"))
+type WifiSettingsProps = ComponentProps<typeof import("./wifi-settings.js")["WifiSettingsPage"]>
+const { Surface: WifiSettings } = openedSurface("wifi-settings.load", () => import("./wifi-settings.js"), (module, props: WifiSettingsProps) => <module.WifiSettingsPage {...props} />, () => <ChunkLoadFailed message="Wi-Fi settings did not load." />,
+  () => <div className="settings-window" data-wifi-settings role="status"><LoadingMark /></div>)
 type DeviceSettingsModule = typeof import("./device-settings/device-settings-page.js")
 
 const PhoneBackTrap = memo(function PhoneBackTrap({ onBack }: { readonly onBack: () => void }) {
@@ -205,15 +221,15 @@ export const SettingsWindow = memo(function SettingsWindow({ services, programs,
   const mode = availableModes.find(entry => entry.id === rawSection)
   const detail = showDetail && (isValidSection(rawSection) || !!mode || !!activeExtensionSection)
   const section = isValidSection(rawSection) && (rawSection !== "lock" || supportsLock) ? rawSection : "appearance"
-  // Customize replaces this window's section list with its tree and the section with its page; its code loads on the first open.
-  const [customize, setCustomize] = useState<CustomizeModule | null>(null)
+  // Customize replaces this window's section list with its tree and the section with its page; its code loads while Appearance is shown, so the first press answers at once.
+  const customize = useSyncExternalStore(customizeChunk.subscribe, customizeChunk.state, customizeChunk.state)
   const [customizing, setCustomizing] = useState(false)
   const [nodeDetail, setNodeDetail] = useState(false)
   const [node, setNode] = useState("everything")
   const openCustomize = () => {
     setNodeDetail(false)
-    if (customize) { setCustomizing(true); return }
-    import("./appearance/customize.js").then(module => { setCustomize(() => module); setCustomizing(true) }, error => reportUiError("appearance.customize", error))
+    setCustomizing(true)
+    if (typeof customize === "string") customizeChunk.load().catch(() => {})
   }
   const kernels = services.kernels
   // Every section here shows the machine the top-bar chip selected; Settings has no machine picker or machine heading of its own.
@@ -232,7 +248,11 @@ export const SettingsWindow = memo(function SettingsWindow({ services, programs,
       ? !selectedKernel ? "appearance" : deviceHost.sections.includes(section) ? section : "about"
       : section
   const [deviceModule, setDeviceModule] = useState<DeviceSettingsModule | null>(null)
-  const editor = customizing && effectiveSection === "appearance" ? customize : null
+  const editor = customizing && effectiveSection === "appearance" && typeof customize === "object" ? customize : null
+  // Chrome keeps a failed load for the life of the page: the press that needs it offers the reload.
+  const customizeFailed = customizing && effectiveSection === "appearance" && customize === "failed"
+  const appearanceShown = effectiveSection === "appearance" && (!phone || detail)
+  useEffect(() => { if (appearanceShown) customizeChunk.load().catch(() => {}) }, [appearanceShown])
   const exitCustomize = () => { returned.current = "appearance"; setNodeDetail(false); setCustomizing(false) }
   const selectNode = (next: string) => { setNode(next); setNodeDetail(true) }
   const backToTree = () => { returned.current = "tree"; setNodeDetail(false) }
@@ -241,6 +261,7 @@ export const SettingsWindow = memo(function SettingsWindow({ services, programs,
   const updateRequest = selection.request?.section === "updates" ? selection.request : null
   const voice = useMemo(() => services.voice ?? (services.voiceNavigator ? kernelVoiceFor(services.voiceNavigator) : undefined), [services.voice, services.voiceNavigator])
   const chooseSection = (next: SettingsPage) => {
+    if (customizeFailed) setCustomizing(false)
     entered.current = true
     returned.current = null
     setDetail(true)
@@ -399,11 +420,9 @@ export const SettingsWindow = memo(function SettingsWindow({ services, programs,
             {!mode && effectiveSection === "appearance" ? <span hidden data-phone-service-subtitle>Appearance</span> : null}
             <PhoneLocalButton data-phone-local="settings-back" type="button" className="nav-row" ref={back} data-phone-page-back onClick={() => { entered.current = false; returned.current = "sections"; setDetail(false) }}><Icon name="chevron" />Settings</PhoneLocalButton>
           </>)}
-        {showWorkspace ? <section className="workspace-surface settings-view"><Suspense fallback={<LoadingMark />}>{editor ? <editor.CustomizePage look={services.look} node={node} onNode={selectNode} Chooser={OptionChooser} phone={phone} PhoneBack={phoneBack} /> : activeExtensionSection ? activeExtensionSection.render(settingsSlotContext) : mode && phoneKernel ? <PhoneModePage key={mode.id} mode={mode} enabled={mode.enabled} navigator={programs.navigator} kernel={phoneKernel} /> : isDeviceSettingsSection(effectiveSection) && selectedKernel ? (deviceModule ? <deviceModule.DeviceSettingsPage section={effectiveSection} navigator={programs.navigator} host={deviceHost} renderWifi={services.renderWifi ?? (context => (
-          <Suspense fallback={<div className="settings-window" data-wifi-settings role="status"><LoadingMark /></div>}>
-            <LazyWifiSettings key={context.kernelId} {...context} active={programs.current && (!phone || detail)} openVault={() => services.accounts.openVault(selectedKernel)} />
-          </Suspense>
-        ))} /> : <LoadingMark />) : <LazySettingsSectionPage section={effectiveSection} services={services} programs={programs} kernels={kernels} selectedKernel={selectedKernel} selectedTargets={selectedTargets} shown={shown} phone={phone} PhoneBack={phoneBack} onCustomize={openCustomize} onOpenMachines={() => chooseSection("machines")} updateRequest={updateRequest} dictationRequest={dictationRequest} voice={voice} voiceKernel={voiceKernel} archived={archived} />}</Suspense></section> : null}
+        {showWorkspace ? <section className="workspace-surface settings-view"><Suspense fallback={<LoadingMark />}>{editor ? <editor.CustomizePage look={services.look} node={node} onNode={selectNode} Chooser={OptionChooser} phone={phone} PhoneBack={phoneBack} /> : customizeFailed ? <ChunkLoadFailed message="Customize did not load." /> : activeExtensionSection ? activeExtensionSection.render(settingsSlotContext) : mode && phoneKernel ? <PhoneModePage key={mode.id} mode={mode} enabled={mode.enabled} navigator={programs.navigator} kernel={phoneKernel} /> : isDeviceSettingsSection(effectiveSection) && selectedKernel ? (deviceModule ? <deviceModule.DeviceSettingsPage section={effectiveSection} navigator={programs.navigator} host={deviceHost} renderWifi={services.renderWifi ?? (context => (
+          <WifiSettings key={context.kernelId} {...context} active={programs.current && (!phone || detail)} openVault={() => services.accounts.openVault(selectedKernel)} />
+        ))} /> : <LoadingMark />) : <SettingsSectionPage section={effectiveSection} services={services} programs={programs} kernels={kernels} selectedKernel={selectedKernel} selectedTargets={selectedTargets} shown={shown} phone={phone} PhoneBack={phoneBack} onCustomize={openCustomize} onOpenMachines={() => chooseSection("machines")} onOpenLock={() => chooseSection("lock")} updateRequest={updateRequest} dictationRequest={dictationRequest} voice={voice} voiceKernel={voiceKernel} archived={archived} />}</Suspense></section> : null}
       </div>
     </section>
   )

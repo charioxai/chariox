@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Phone Settings > Mobile (GNOME Mobile structure in Chariox patterns, row 1041).
 // SIM lock belongs strictly here (never on Lock); unavailable data controls state why in one muted line.
+import { Switch } from "../../design-system/Switch.js"
+import { ActionButton } from "../../design-system/ActionButton.js"
 import { memo, useState } from "react"
 import type { MobileState } from "@chariox/kernel-client/device"
 import type { KernelId, Navigator } from "@chariox/terminal-domain"
@@ -71,7 +73,7 @@ export const MobilePanel = memo(function MobilePanel({
         <div className="status-row settings-kernel settings-kernel-management-row" role="status">
           {mobile.unavailable ? <>
             <span>Mobile service isn't available on this machine.</span>
-            <button type="button" className="button-secondary" data-action="mobile-refresh" disabled={mobile.busy} onClick={() => { void mobile.refresh() }}>Try again</button>
+            <ActionButton kind="secondary" data-action="mobile-refresh" disabled={mobile.busy} onClick={() => { void mobile.refresh() }}>Try again</ActionButton>
           </> : <span>Checking mobile service…</span>}
         </div>
       ) : (
@@ -81,7 +83,7 @@ export const MobilePanel = memo(function MobilePanel({
               <SettingsRow
                 label="SIM PIN required"
                 detail={state.sim.retries_left !== undefined ? `${simTriesLabel(state.sim.retries_left)}` : "Enter your SIM PIN to connect to the cellular network."}
-                action={<button type="button" className="button-inverted" data-action="mobile-unlock-sim" onClick={() => setUnlocking(true)}>Unlock SIM</button>}
+                action={<ActionButton kind="inverted" data-action="mobile-unlock-sim" onClick={() => setUnlocking(true)}>Unlock SIM</ActionButton>}
                 data-sim-status="pin_required"
               />
             ) : state.sim.state === "puk_required" ? (
@@ -94,7 +96,7 @@ export const MobilePanel = memo(function MobilePanel({
                     : "Enter the PUK from your carrier and a new PIN."}
                 action={state.sim.retries_left === 0
                   ? undefined
-                  : <button type="button" className="button-inverted" data-action="mobile-unlock-puk" onClick={() => setUnlocking(true)}>Unlock with PUK</button>}
+                  : <ActionButton kind="inverted" data-action="mobile-unlock-puk" onClick={() => setUnlocking(true)}>Unlock with PUK</ActionButton>}
                 data-sim-status="puk_required"
               />
             ) : state.sim.state === "carrier_locked" ? (
@@ -122,10 +124,8 @@ export const MobilePanel = memo(function MobilePanel({
                 <div className="notification-exit-switch device-switch-row">
                   <label htmlFor="device-mobile-data">
                     <span className="settings-kernel-name">Mobile data</span>
-                    <input
+                    <Switch
                       id="device-mobile-data"
-                      type="checkbox"
-                      role="switch"
                       className="device-switch"
                       checked={state.data_enabled}
                       disabled={mobile.busy}
@@ -144,10 +144,8 @@ export const MobilePanel = memo(function MobilePanel({
                 <div className="notification-exit-switch device-switch-row">
                   <label htmlFor="device-mobile-roaming">
                     <span className="settings-kernel-name">Data roaming</span>
-                    <input
+                    <Switch
                       id="device-mobile-roaming"
-                      type="checkbox"
-                      role="switch"
                       className="device-switch"
                       checked={state.data_roaming_allowed}
                       disabled={mobile.busy}

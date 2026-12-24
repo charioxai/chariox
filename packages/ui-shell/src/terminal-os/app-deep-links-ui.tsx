@@ -13,6 +13,7 @@ import {
   type MatchedAppDeepLink,
 } from "./app-deep-links.js"
 import type { PaneAppLinkRenderer } from "./pane-references.js"
+import { AppIconArtwork } from "./app-icon.js"
 import { Icon } from "./icon.js"
 
 const appLinkStyles = `
@@ -44,7 +45,7 @@ export const AppDeepLinkChip = memo(function AppDeepLinkChip({ match, label, onO
       title={`Open in ${match.name}: ${match.route}`}
       onClick={event => { event.preventDefault(); onOpen(match) }}
     >
-      {match.icon ? <img className="ap-app-link-icon" src={match.icon} alt="" draggable={false} /> : <Icon name="extensions" />}
+      {match.icon ? <AppIconArtwork className="ap-app-link-icon" src={match.icon} /> : <Icon name="extensions" />}
       <span className="ap-app-link-title">{display}</span>
     </ShellLink>
   )

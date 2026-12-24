@@ -19,6 +19,24 @@ impl CommandRouter {
         self.config_projection.snapshot()
     }
 
+    pub(crate) fn config_change_sequence(&self) -> u64 {
+        self.config_projection.change_sequence()
+    }
+
+    pub(crate) async fn wait_for_config_change_after(&self, sequence: u64) {
+        self.config_projection.wait_for_change_after(sequence).await
+    }
+
+    pub(crate) fn remote_machines_change_sequence(&self) -> u64 {
+        self.remote_relay_inventory_projection.change_sequence()
+    }
+
+    pub(crate) async fn wait_for_remote_machines_change_after(&self, sequence: u64) {
+        self.remote_relay_inventory_projection
+            .wait_for_change_after(sequence)
+            .await
+    }
+
     /// See `DaemonConfigProjectionStore::observe_updates`.
     pub(crate) fn observe_relay_config_updates(
         &self,
@@ -67,6 +85,10 @@ impl CommandRouter {
             body["metadata"]["direct_signal_url"] = route.url.as_str().into();
             body["metadata"]["direct_signal_network"] = route.network.as_str().into();
         }
+        if self.runtime_state.device_services().has_own_screen() {
+            // Settings in a browser then offers that this phone may sign in other devices.
+            body["metadata"]["signs_in_devices"] = true.into();
+        }
         if !online {
             let relay = self.relay_state.read().await;
             let url = config.relay_url.as_deref();
@@ -86,7 +108,14 @@ impl CommandRouter {
         )
         .await;
         match result {
-            Ok(_) => Ok(()),
+            Ok(answer) => {
+                if online && profile.kernel_credential.is_some() {
+                    let mark = answer["phoneSignInNotices"].as_str().map(str::to_owned);
+                    self.runtime_state
+                        .phone_sign_in_notices_marked(profile, mark);
+                }
+                Ok(())
+            }
             Err(error) => {
                 if let Some(removal) =
                     record_cloud_kernel_removal(&self.runtime_state, profile, &error).await?

@@ -372,8 +372,21 @@ impl KernelRuntimeOwnedState {
         session_id: &str,
         alias: String,
     ) -> Result<crate::session::RuntimeSession, DaemonError> {
-        SessionStateOwner::new(self.session_store.clone())
+        self.durable_state_store.require_writer_healthy()?;
+        let previous = self.session_store.get_session(session_id)?;
+        let updated = SessionStateOwner::new(self.session_store.clone())
             .assign_session_alias(session_id, alias)?;
+        if let Err(error) = self.durable_state_store.append_event(
+            "session.updated",
+            Some(updated.id().to_string()),
+            serde_json::json!({
+                "session": &updated,
+                "reason": "alias_session",
+            }),
+        ) {
+            self.session_store.restore_session(previous);
+            return Err(error);
+        }
         self.session_snapshot(session_id)
     }
 
@@ -513,6 +526,8 @@ impl KernelRuntimeOwnedState {
             return Ok((ended, Vec::new()));
         }
 
+        self.end_turns_of_ending_session(&session);
+
         let removed_attachments = self.attachment_store.remove_session_attachments(session_id);
         let terminated_runs = self
             .provider_store
@@ -568,6 +583,55 @@ impl KernelRuntimeOwnedState {
             }),
         );
         Ok((ended, terminated_run_ids))
+    }
+
+    /// A Room ends with its agents' turns: each open one ends cancelled in the history, so a
+    /// restored Room shows it stopped and its agent idle.
+    fn end_turns_of_ending_session(&self, session: &crate::session::RuntimeSession) {
+        for agent in self.agent_store.get_session_agents(session.id()) {
+            // First the queue: the turn's end stores the agent's prompt state, and the Room's
+            // end has already let its queued prompts go.
+            self.prompt_state_owner
+                .remove_queued_prompts_for_agent(session, agent.id());
+            let ended = match self
+                .prompt_state_owner
+                .held_ended_turn(session.id(), agent.id())
+            {
+                Some(held) => self
+                    .publish_ended_turn(session.id(), agent.id(), held.prompt.id())
+                    .map(|_| ()),
+                None => Ok(()),
+            }
+            .and_then(|()| {
+                match self.end_turn(
+                    session.id(),
+                    agent.id(),
+                    None,
+                    crate::runtime::prompt_state::TurnTake::Any,
+                    super::prompt_cancellation_owned_state::TurnEnding::default(),
+                ) {
+                    Ok(_) | Err(DaemonError::NoActivePrompt { .. }) => Ok(()),
+                    Err(error) => Err(error),
+                }
+            });
+            if let Err(error) = ended {
+                // The Room's end is stored already, so it goes on without this turn's outcome.
+                crate::logging::warn_with_fields(
+                    "daemon.session",
+                    "a turn of an ending session was not settled",
+                    serde_json::json!({
+                        "session_id": session.id(),
+                        "agent_id": agent.id(),
+                        "error": error.to_string(),
+                    }),
+                );
+            }
+            if agent.state() == crate::agent::AgentState::Working {
+                let _ = self
+                    .agent_store
+                    .set_agent_state(agent.id(), crate::agent::AgentState::Idle);
+            }
+        }
     }
 
     fn remove_session_workflow_dispatch_claims(&self, session_id: &str) {

@@ -125,6 +125,143 @@ async fn a_folded_receipt_replaces_its_initial_history_outcome_after_reopen() {
     );
 }
 
+/// Row 1732: a goal's turn stopped by Pause goes on after Resume in turns of the kernel's own, whose
+/// answers show under the person's prompt. The turn ends as the last of them did, also when another
+/// message was sent in between; a turn nobody resumed, or another task's follow-up, stays as it was.
+#[test]
+fn a_paused_turn_that_was_resumed_ends_as_its_follow_up_did() {
+    // (the settled turns after the first: id, status, at), the first turn's expected end.
+    for (later, lifecycle, completed_at_ms) in [
+        (vec![], "cancelled", 2_000),
+        (
+            vec![("goal-continue-prompt-1-3", "completed", 9_000)],
+            "completed",
+            9_000,
+        ),
+        (
+            vec![("task-resume-prompt-1-7", "completed", 9_000)],
+            "completed",
+            9_000,
+        ),
+        (
+            vec![
+                ("goal-continue-prompt-1-3", "cancelled", 6_000),
+                ("goal-continue-prompt-1-4", "completed", 9_000),
+            ],
+            "completed",
+            9_000,
+        ),
+        (
+            vec![
+                ("goal-continue-prompt-1-3", "completed", 6_000),
+                ("goal-continue-prompt-1-4", "cancelled", 9_000),
+            ],
+            "cancelled",
+            9_000,
+        ),
+        (
+            vec![
+                ("prompt-2", "completed", 6_000),
+                ("goal-continue-prompt-1-3", "completed", 9_000),
+            ],
+            "completed",
+            9_000,
+        ),
+        // The correction the kernel sends once has no number.
+        (
+            vec![
+                ("task-resume-prompt-1-7", "completed", 6_000),
+                ("task-correction-prompt-1", "cancelled", 9_000),
+            ],
+            "cancelled",
+            9_000,
+        ),
+        (
+            vec![("task-correction-prompt-1", "completed", 9_000)],
+            "completed",
+            9_000,
+        ),
+        (
+            vec![("task-correction-prompt-1-1", "completed", 9_000)],
+            "cancelled",
+            2_000,
+        ),
+        (
+            vec![("goal-continue-prompt-1-1-3", "completed", 9_000)],
+            "cancelled",
+            2_000,
+        ),
+        (
+            vec![("goal-check-prompt-1-1-1", "completed", 9_000)],
+            "cancelled",
+            2_000,
+        ),
+    ] {
+        let context = |prompt: &str| HistoryEventTurnContext {
+            session_id: Some("session-1".into()),
+            agent_id: Some("agent-1".into()),
+            turn_id: Some(prompt.into()),
+            prompt_id: Some(prompt.into()),
+            provider_run_id: Some("run-1".into()),
+            ..HistoryEventTurnContext::default()
+        };
+        let mut events = Vec::new();
+        for (prompt, status, at) in
+            std::iter::once(&("prompt-1", "cancelled", 2_000_u64)).chain(&later)
+        {
+            let sequence = events.len() as u64 + 1;
+            let mut row =
+                SessionHistoryEntry::user_prompt("session-1", "attachment-1", "agent-1", "work");
+            row.timestamp_ms = at - 1_000;
+            events.push(HistoryEvent::transcript(sequence, &row, context(prompt)));
+            let mut settlement = HistoryEvent::operational(
+                sequence + 1,
+                HistoryEventKind::ProviderStatus,
+                Some(crate::history::HistoryEventRole::System),
+                None,
+                BTreeMap::from([
+                    (
+                        crate::history::PROMPT_SETTLED_AT_MS_METADATA_KEY.into(),
+                        serde_json::json!(at),
+                    ),
+                    (
+                        crate::history::PROMPT_SETTLEMENT_STATUS_METADATA_KEY.into(),
+                        serde_json::json!(status),
+                    ),
+                    (
+                        crate::history::TURN_OUTCOME_METADATA_KEY.into(),
+                        serde_json::json!({ "kind": status, "retryable": false, "reason": "" }),
+                    ),
+                ]),
+                context(prompt),
+            );
+            settlement.timestamp_ms = *at;
+            events.push(settlement);
+        }
+        let path = std::env::temp_dir().join(format!(
+            "chariox-resumed-outline-{}-{}.db",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        let store = OperationalHistoryStore::open(path.clone()).expect("open history");
+        store.append_many(&events).expect("persist turns");
+        let outline = load_scoped_agent_outline(&store, "session-1", "agent-1", 4, None, None)
+            .expect("outline");
+        drop(store);
+        for end in ["db", "db-wal", "db-shm"] {
+            let _ = std::fs::remove_file(path.with_extension(end));
+        }
+        let turn = serde_json::to_value(&outline.turns[0]).expect("serialize turn");
+        assert_eq!(turn["prompt_id"], "prompt-1", "{later:?}");
+        assert_eq!(turn["lifecycle"], lifecycle, "{later:?}: {turn}");
+        assert_eq!(turn["outcome"]["kind"], lifecycle, "{later:?}: {turn}");
+        assert_eq!(
+            turn["completed_at_ms"], completed_at_ms,
+            "{later:?}: {turn}"
+        );
+    }
+}
+
 /// The turn as the outline reports it after the store reopens, settled as `status` with
 /// `saved` as the only other settlement metadata.
 async fn settled_turn_after_store_reopen(
@@ -3023,6 +3160,90 @@ async fn r16_inbox_only_agent_shows_its_wake_prompt_as_a_system_prompt() {
     assert_eq!(
         turn.summary.as_ref().unwrap().entry.text,
         "child public answer"
+    );
+    for p in [
+        path.clone(),
+        path.with_extension("db-wal"),
+        path.with_extension("db-shm"),
+    ] {
+        let _ = std::fs::remove_file(p);
+    }
+}
+
+#[tokio::test]
+async fn row_1727_usage_resume_turn_projects_as_small_system_line_not_user_prompt() {
+    let context = HistoryEventTurnContext {
+        session_id: Some("session-1".into()),
+        agent_id: Some("agent-1".into()),
+        turn_id: Some("usage-resume-agent-1-42".into()),
+        prompt_id: Some("usage-resume-agent-1-42".into()),
+        provider_run_id: Some("run-1".into()),
+        ..Default::default()
+    };
+    let path = std::env::temp_dir().join(format!(
+        "chariox-row-1727-usage-resume-{}-{}.db",
+        std::process::id(),
+        rand::random::<u64>()
+    ));
+    let store = OperationalHistoryStore::open(path.clone()).unwrap();
+    store
+        .append_many(&[
+            HistoryEvent::transcript(
+                1,
+                &SessionHistoryEntry::user_prompt(
+                    "session-1",
+                    "attachment-1",
+                    "agent-1",
+                    "[Chariox usage resume] The provider usage limit has reset. Continue the work you were doing when it stopped. Do not repeat completed work.",
+                ),
+                context.clone(),
+            ),
+            HistoryEvent::transcript(
+                2,
+                &SessionHistoryEntry::provider_output(
+                    "session-1",
+                    "run-1",
+                    Some("agent-1"),
+                    TerminalOutputKind::ProviderOutput,
+                    None,
+                    "Continuing after reset.",
+                ),
+                context,
+            ),
+        ])
+        .unwrap();
+    let LocalDaemonResponse::SessionHistoryOutline { agents, .. } =
+        execute_session_history_outline_request(
+            store.clone(),
+            GetSessionHistoryOutlineRequest {
+                session_id: "session-1".into(),
+                agent_ids: Some(vec!["agent-1".into()]),
+                latest_prompt_count: Some(4),
+                after_sequence: None,
+                include_prefetched_content: false,
+                cursor: None,
+            },
+        )
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(agents[0].turns.len(), 1);
+    let turn = &agents[0].turns[0];
+    assert!(turn.system_prompt);
+    assert_eq!(turn.user_prompt.entry.text, "Usage is back, work goes on");
+    assert_eq!(
+        turn.user_prompt.total_chars,
+        "Usage is back, work goes on".chars().count()
+    );
+    assert_eq!(
+        turn.summary.as_ref().unwrap().entry.text,
+        "Continuing after reset."
+    );
+    assert!(
+        crate::session::is_internal_prompt_echo_id("usage-resume-agent-1-42"),
+        "usage resume prompt id must stay internal so prompt input history and public history never treat it as user input"
     );
     for p in [
         path.clone(),

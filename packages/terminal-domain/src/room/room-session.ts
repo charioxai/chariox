@@ -1,10 +1,12 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
+import { keepIdentity } from "../data/merge.js"
 import { nextRoomStateReadOrder } from "./room-state-read-order.js"
 import { roomSudoBanners } from "./room-sudo.js"
 import type { SkillCatalogEvent } from "../requests/skills-v2-requests.js"
 import { roomEnded } from "./room-ended.js"
 import { readRoomImage, readRoomVisual, type RoomImage, type RoomVisual } from "./room-file.js"
+import { grantAppFiles, takeAppFile, takeAppHostAction } from "./app-offers.js"
 import { customReplyProblem, readSudoWindows, type RoomAnswer, type RoomDecision, type RoomInteraction, type RoomSudoWindow } from "./room-state.js"
 import { PASSKEY_REQUIRED_TEXT, passkeyRefusal } from "./passkey-refusal.js"
 import { respondToInteractionRequest } from "@chariox/kernel-transport/interaction"
@@ -58,6 +60,8 @@ export interface RoomState {
   readonly roomNotices?: readonly SessionHistoryPageEntry[]
   /** Output this client has actually presented; the kernel's unread flag is kept separately. */
   readonly presentedOutput?: Readonly<Record<string, string>>
+  /** Bumped when `session.agent_work` changes in `knownSessionState()` so Room History refreshes despite `keepIdentity`. */
+  readonly taskRevision?: number
   readonly error: string | null
 }
 /** A Room as the Navigator's Room list shows it. */
@@ -235,7 +239,8 @@ export function startRoomSession(deps: {
   const changeSetup = async (shown: RoomState["setup"], send: () => Promise<unknown>) => {
     const before = state.get().setup
     set({ setup: shown })
-    try { await send() } catch (error) { if (state.get().setup === shown) set({ setup: before }); throw error }
+    const asked = state.get().setup
+    try { await send() } catch (error) { if (state.get().setup === asked) set({ setup: before }); throw error }
     await refresh()
   }
   const stops = createStore<{ readonly waits: readonly string[]; readonly wakes: readonly string[] }>({ waits: [], wakes: [] })
@@ -306,6 +311,8 @@ export function startRoomSession(deps: {
   let rawState: Record<string, unknown> | null = null
   let stateRevision: number | null = null
   let interactionRevision = 0
+  let taskSignature = ""
+  let taskRevision = 0
   /** What decides whether history may have changed: a state that leaves it as it was needs no history read. */
   let historyMarks = new Map<string, string>()
   // What the next read must cover when events arrived during a read in flight; nothing until the first one, so its agents are not widened to all.
@@ -314,9 +321,10 @@ export function startRoomSession(deps: {
   const announced = new Map<string, Record<string, unknown>>()
   const acknowledged = new Set<string>()
   const acknowledging = new Map<string, Promise<AcknowledgeResult>>()
+  // Every answer of the kernel is read anew; what it leaves as it was stays the same object, so only what changed is drawn again.
   const set = (update: Partial<RoomState>) => {
     if (closed || state.get().phase === "archived") return
-    state.update(previous => ({ ...previous, ...update }))
+    state.update(previous => keepIdentity(previous, { ...previous, ...update }))
   }
   // A read the kernel failed (a state too large for the relay, a refusal) is not asked again by every event of a busy Room:
   // the next read waits a growing pause, and one timer reads again when it ends, so the Room recovers without events too.
@@ -365,9 +373,14 @@ export function startRoomSession(deps: {
     const merged = withObservedTasks(response, rawState)
     const snapshot = readRoomSnapshot(merged, deps.roomId)
     rawState = record(merged); stateRevision = label; heard = true
+    const nextTaskSignature = JSON.stringify(record(record(rawState?.SessionState)?.session)?.agent_work ?? null)
+    if (nextTaskSignature !== taskSignature) {
+      taskSignature = nextTaskSignature
+      taskRevision += 1
+    }
     if (readOrder !== undefined) acceptedStateReadOrder = readOrder
     memberAgentIds = new Set(snapshot.memberAgentIds)
-    set({ ...snapshot, agents: accessSnapshot ? roomSudoBanners(snapshot.agents, accessSnapshot, deps.roomId) : snapshot.agents })
+    set({ ...snapshot, agents: accessSnapshot ? roomSudoBanners(snapshot.agents, accessSnapshot, deps.roomId) : snapshot.agents, taskRevision })
     ensureTranscripts()
     return true
   }
@@ -672,7 +685,7 @@ export function startRoomSession(deps: {
       // another detach is redundant and can stall streaming until it times out.
       retiredAttachments.clear()
       // What reads `attachment()` (the navigator's held Room) reads it again now that the view watches it.
-      set({})
+      if (!closed) state.update(previous => ({ ...previous }))
     }, error => readFailed(error, epoch, everything)).finally(() => { if (subscribing === following) subscribing = null })
     subscribing = following
   }
@@ -714,9 +727,10 @@ export function startRoomSession(deps: {
       invalidate()
       failedReads++; lastFailure = reason(error)
       failing = failing ? merged(failing, everything) : everything
-      const status = link?.status().state
+      const linkStatus = link?.status()
+      const status = linkStatus?.state
       set({ phase: "offline", error: reason(error) })
-      if (status === "unreachable" || status === "access-expired") retryLink()
+      if (status === "unreachable" || (status === "access-expired" && linkStatus?.issuer !== "local")) retryLink()
       else if (status === "ready") {
         if (staleReattachAttempts === 0) {
           staleReattachAttempts += 1
@@ -734,10 +748,11 @@ export function startRoomSession(deps: {
     } else {
       failedReads++; lastFailure = reason(error)
       failing = failing ? merged(failing, what) : what
-      const status = link?.status().state
+      const linkStatus = link?.status()
+      const status = linkStatus?.state
       const away = isKernelAwayMessage(reason(error))
       set({ phase: status === "ready" && !away ? "failed" : "offline", error: reason(error) })
-      if (away || status === "unreachable" || status === "access-expired") retryLink()
+      if (away || status === "unreachable" || (status === "access-expired" && linkStatus?.issuer !== "local")) retryLink()
       else if (status === "ready") {
         readAllowedAt = now() + readPausesMs[Math.min(readPauses++, readPausesMs.length - 1)]!
         cancelPausedRead ??= schedule(retryPaused, readAllowedAt - now())
@@ -1054,12 +1069,19 @@ export function startRoomSession(deps: {
         else if (status.state !== "reconnecting" || !status.transportReady) interruptReads()
         const connectionLost = connectedBefore && !(status.state === "reconnecting" && status.transportReady)
         const manualRetry = connectionLost && status.state === "unreachable" && deps.retry?.delay() === null
-        set({ phase: "offline", connectionLost, manualRetry, error: status.state === "access-expired" ? "Machine access expired. Reconnect from the Navigator." : "reason" in status ? status.reason : "Connecting to the machine…" })
+        set({
+          phase: "offline",
+          connectionLost,
+          manualRetry,
+          error: status.state === "access-expired"
+            ? (status.issuer === "local" ? "Chariox was restarted. Open it again to go on." : "Machine access expired. Reconnect from the Navigator.")
+            : "reason" in status ? status.reason : "Connecting to the machine…",
+        })
         // An old lease may report its retirement after the central connection recovered.
         if (status.state === "unreachable" && wasReady && deps.retry?.connected()) {
           wasReady = false
           void replaceLink()
-        } else if (status.state === "unreachable" || status.state === "access-expired") retryLink()
+        } else if (status.state === "unreachable" || (status.state === "access-expired" && status.issuer !== "local")) retryLink()
       }
     })
     stopLink = () => { stopEvent(); stopStatus() }
@@ -1397,24 +1419,19 @@ export function startRoomSession(deps: {
     },
     async grantAppFile(operationId, files) {
       if (!link || state.get().phase !== "ready") throw new Error("Reconnect this Room before choosing files.")
-      const reply = record(await link.send<Record<string, unknown>>({ GrantAppFile: { session_id: deps.roomId, operation_id: operationId, files: files.map(file => ({ name: file.name, contents_base64: file.contentsBase64 })) } }))
-      if (record(reply?.AppFileGranted)?.operation_id !== operationId) throw new Error("The machine did not take the files. Choose them again.")
+      const kernel = link
+      await grantAppFiles(request => kernel.send(request), deps.roomId, operationId, files)
       await refresh()
     },
     async acceptAppHostAction(operationId) {
       if (!link || state.get().phase !== "ready") throw new Error("Reconnect this Room before accepting.")
-      const accepted = record(record(await link.send<Record<string, unknown>>({ AcceptAppHostAction: { session_id: deps.roomId, operation_id: operationId } }))?.AppHostActionAccepted)
-      const action = record(accepted?.action)
-      if (accepted?.operation_id !== operationId || !action) throw new Error("The machine did not take the offer. It may have expired.")
-      if (action.kind === "clipboard_write" && typeof action.text === "string") return { kind: "clipboard_write", text: action.text }
-      if (action.kind === "open_link" && typeof action.url === "string") return { kind: "open_link", url: action.url }
-      throw new Error("The machine offered an action this client does not know.")
+      const kernel = link
+      return takeAppHostAction(request => kernel.send(request), deps.roomId, operationId)
     },
     async saveAppFileExport(operationId) {
       if (!link || state.get().phase !== "ready") throw new Error("Reconnect this Room before saving.")
-      const file = record(record(await link.send<Record<string, unknown>>({ SaveAppFileExport: { session_id: deps.roomId, operation_id: operationId } }))?.AppFileExport)
-      if (file?.operation_id !== operationId || typeof file.name !== "string" || typeof file.contents_base64 !== "string") throw new Error("The machine did not give the file. It may have expired.")
-      return { name: file.name, contentsBase64: file.contents_base64 }
+      const kernel = link
+      return takeAppFile(request => kernel.send(request), deps.roomId, operationId)
     },
     async inspectAppConfirmationInput(interactionId) {
       if (!link || state.get().phase !== "ready") throw new Error("Reconnect this Room before inspecting.")

@@ -5,7 +5,9 @@ import { existsSync } from "node:fs"
 import { join } from "node:path"
 import test from "node:test"
 import { chromium } from "playwright-core"
+import { phoneShellStyles } from "@chariox/ui-shell/terminal-os/phone-shell-styles"
 import { terminalOsStyles } from "@chariox/ui-shell/terminal-os/styles"
+import { filesStyles, phoneFilesStyles } from "@chariox/ui-shell/terminal-os/programs/files/files-styles"
 
 const executablePath = [process.env.CHROME_PATH, "/usr/bin/google-chrome", "/usr/bin/chromium", chromium.executablePath()].find(path => path && existsSync(path))
 
@@ -55,7 +57,8 @@ test("the built terminal starts offline, with one account link and no hosted req
     await form.locator("#relay-client-token").fill("fixture")
     assert.equal(await submit.isEnabled(), true)
     await page.keyboard.press("Escape")
-    assert.equal(await form.count(), 0)
+    // On a phone the closed sheet first moves out (row 1394).
+    await form.waitFor({ state: "detached", timeout: 2000 })
     assert.deepEqual(failures, [])
     await page.close()
   }
@@ -88,6 +91,52 @@ test("the standalone directory contains the hosts, styles, fonts and lazy render
   assert.ok(!bundle.includes("url(/assets/"))
 })
 
+test("in a narrow Room list a press on an icon opens its view, not the button beside it", { timeout: 60_000 }, async t => {
+  if (!executablePath && !process.env.REQUIRE_BROWSER_TESTS) return t.skip("No local browser installed")
+  assert.ok(executablePath)
+  const browser = await chromium.launch({ executablePath, headless: true, args: ["--disable-dev-shm-usage"] })
+  t.after(() => browser.close())
+  const page = await browser.newPage({ viewport: { width: 1440, height: 900 } })
+  const pressed = async (collapsed, x) => {
+    await page.setContent(`<!doctype html><html data-theme="light"><style>${terminalOsStyles}</style><div class="terminal-os"><div class="room-shell${collapsed ? " inner-panel-collapsed" : ""}" style="display:grid;width:900px;height:600px;grid-template-columns:${collapsed ? 42 : 240}px 1fr">
+      <aside class="inner-panel"><nav class="inner-panel-tabs"><div class="nav-row-action"><button class="nav-row nav-row-primary" data-pressed="view"><svg class="icon"></svg><span>Agents</span><small class="nav-row-count">1</small></button><button class="nav-row-trailing-action" data-pressed="create"><svg class="icon"></svg></button></div></nav></aside></div></div>`)
+    const row = await page.locator(".nav-row-action").boundingBox()
+    const at = [row.x + row.width * x, row.y + row.height / 2]
+    await page.mouse.move(...at)
+    await page.waitForTimeout(200)
+    return page.evaluate(([left, top]) => document.elementFromPoint(left, top).closest("button").dataset.pressed, at)
+  }
+  for (const x of [0.3, 0.5, 0.7]) assert.equal(await pressed(true, x), "view", `narrow list, ${x} of its width`)
+  assert.equal(await pressed(false, 0.3), "view")
+  assert.equal(await pressed(false, 0.92), "create", "a wide list keeps the button at the row's end")
+})
+
+test("the words in an empty folder stand in the middle of every view", { timeout: 60_000 }, async t => {
+  if (!executablePath && !process.env.REQUIRE_BROWSER_TESTS) return t.skip("No local browser installed")
+  assert.ok(executablePath)
+  const browser = await chromium.launch({ executablePath, headless: true, args: ["--disable-dev-shm-usage"] })
+  t.after(() => browser.close())
+  const words = `<p class="files-empty">No files yet.</p>`
+  for (const [width, name, view] of [
+    [1440, "columns", `<div class="files-columns"><div class="files-column">${words}</div></div>`],
+    [1440, "icons", `<div class="files-icons">${words}</div>`],
+    [390, "phone list", `<div data-files-finder-mode="list"><div class="phone-files-list">${words}</div></div>`],
+    [390, "phone icons", `<div data-files-finder-mode="icons"><div class="phone-files-list">${words}</div></div>`],
+  ]) {
+    const page = await browser.newPage({ viewport: { width, height: 800 } })
+    await page.setContent(`<!doctype html><html data-theme="light"><style>${terminalOsStyles}${filesStyles}${phoneFilesStyles}</style><body style="margin:0"><div class="terminal-os" style="width:${width}px">${view}</div></body></html>`)
+    const seen = await page.evaluate(() => {
+      const words = document.querySelector(".files-empty"), folder = words.parentElement.getBoundingClientRect(), range = document.createRange()
+      range.selectNodeContents(words)
+      const text = range.getBoundingClientRect()
+      return { aside: Math.round((text.left + text.right - folder.left - folder.right) / 2), above: parseFloat(getComputedStyle(words).marginTop) }
+    })
+    assert.ok(Math.abs(seen.aside) <= 1, `${name}: ${seen.aside} px beside the middle`)
+    assert.equal(seen.above, 48, name)
+    await page.close()
+  }
+})
+
 // The list a menu row opens stands beside the menu, where it was placed on the screen, whole and on top.
 test("a menu's second list is placed on the screen, not inside the menu", { timeout: 60_000 }, async t => {
   if (!executablePath && !process.env.REQUIRE_BROWSER_TESTS) return t.skip("No local browser installed")
@@ -95,7 +144,7 @@ test("a menu's second list is placed on the screen, not inside the menu", { time
   const browser = await chromium.launch({ executablePath, headless: true, args: ["--disable-dev-shm-usage"] })
   t.after(() => browser.close())
   const page = await browser.newPage({ viewport: { width: 1440, height: 900 } })
-  for (const menu of ["provider-menu agent-options-menu agent-row-options-menu", "provider-menu prompt-plus-menu", "session-flyout-panel"]) {
+  for (const menu of ["provider-menu agent-options-menu agent-row-options-menu", "provider-menu agent-options-menu prompt-options-menu", "provider-menu prompt-plus-menu", "session-flyout-panel room-window-settings-menu"]) {
     await page.setContent(`<!doctype html><html data-theme="light"><style>${terminalOsStyles}</style><div class="terminal-os" data-look="" style="--glass-frost: blur(20px)"><div class="shell variant-a">
       <div class="${menu}" role="menu" data-has-list style="position: fixed; left: 1172px; top: 112px; right: auto; bottom: auto; width: 260px; height: 255px"><button class="agent-option-row">Provider</button>
         <div class="provider-menu agent-option-submenu" role="menu" style="left: 990px; top: 117px; width: 172px"><div class="agent-option-choices"><button id="choice" class="agent-option-choice">Local</button></div></div></div></div></div></html>`)
@@ -103,9 +152,131 @@ test("a menu's second list is placed on the screen, not inside the menu", { time
     const seen = await page.locator(".agent-option-submenu").evaluate(list => {
       const box = list.getBoundingClientRect(), choice = document.getElementById("choice").getBoundingClientRect(), parent = list.parentElement
       return { left: Math.round(box.left), top: Math.round(box.top), onTop: document.elementFromPoint(choice.left + 10, choice.top + 5)?.closest("#choice") !== null,
-        blurred: [getComputedStyle(parent), getComputedStyle(parent, "::before")].filter(style => style.backdropFilter.includes("blur")).length }
+        blurred: [getComputedStyle(parent), getComputedStyle(parent, "::before")].filter(style => style.backdropFilter.includes("blur")).length,
+        topLine: getComputedStyle(parent, "::before").boxShadow.includes("inset") }
     })
-    assert.deepEqual(seen, { left: 990, top: 117, onTop: true, blurred: 1 }, menu)
+    assert.deepEqual(seen, { left: 990, top: 117, onTop: true, blurred: 1, topLine: true }, menu)
+  }
+})
+
+// Row 1669: on the phone an approval stands above notices, but a sheet that opens after it (the SIM card's PIN) has to stay reachable.
+test("a phone sheet opened after an approval lies above it and takes the taps", { timeout: 60_000 }, async t => {
+  if (!executablePath && !process.env.REQUIRE_BROWSER_TESTS) return t.skip("No local browser installed")
+  assert.ok(executablePath)
+  const { build } = await import("esbuild")
+  const built = await build({
+    stdin: {
+      contents: `
+        import React, { useState } from "react"
+        import { createRoot } from "react-dom/client"
+        import { Overlay } from "@chariox/ui-shell/terminal-os/overlay"
+        const h = React.createElement
+        function Harness() {
+          const [later, setLater] = useState(false), [pressed, setPressed] = useState("")
+          window.openLater = () => setLater(true)
+          return h(React.Fragment, null,
+            h("output", { id: "pressed" }, pressed),
+            h(Overlay, { label: "Approval", className: "app-popup passkey-popup short-sheet", layer: "app-popup-layer passkey-popup-layer", onClose() {} },
+              h("button", { id: "allow", type: "button", onClick: () => setPressed("allow") }, "Allow")),
+            later ? h(Overlay, { label: "SIM unlock", className: "short-sheet", onClose: () => setLater(false) },
+              h("button", { id: "unlock", type: "button", onClick: () => { setPressed("unlock"); setLater(false) } }, "Unlock")) : null)
+        }
+        createRoot(document.getElementById("app")).render(h(Harness))
+      `,
+      resolveDir: join(import.meta.dirname, "../../packages/ui-shell"),
+      loader: "js",
+    },
+    bundle: true, write: false, format: "esm",
+  })
+  const browser = await chromium.launch({ executablePath, headless: true, args: ["--disable-dev-shm-usage"] })
+  t.after(() => browser.close())
+  const page = await browser.newPage({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true })
+  await page.route("**/*", route => {
+    const { pathname } = new URL(route.request().url())
+    if (pathname === "/sheet.js") return route.fulfill({ contentType: "application/javascript", body: built.outputFiles[0].text })
+    return pathname === "/check" ? route.fulfill({ contentType: "text/html", body: `<!doctype html><html data-theme="light"><head><meta name="viewport" content="width=device-width"><style>${terminalOsStyles}</style></head>
+      <body style="margin:0"><div class="terminal-os" data-look="opal-light"><div class="shell variant-a" tabindex="-1" style="width:100vw;height:100vh"><div id="app"></div></div></div><script type="module" src="/sheet.js"></script></body></html>` }) : route.abort()
+  })
+  await page.goto("http://127.0.0.1:4175/check")
+  const layerOf = id => page.locator(id).evaluate(node => Number(getComputedStyle(node.closest(".shell-overlay")).zIndex))
+  const onTop = id => page.waitForFunction(id => {
+    const button = document.querySelector(id), at = button?.getBoundingClientRect()
+    return at && button.contains(document.elementFromPoint(at.x + at.width / 2, at.y + at.height / 2))
+  }, id, { timeout: 5000 })
+  await onTop("#allow")
+  const banner = await page.evaluate(() => { const node = document.createElement("i"); node.style.cssText = "position:fixed;z-index:calc(var(--z-toast) * 8)"; document.querySelector(".shell").append(node); const z = Number(getComputedStyle(node).zIndex); node.remove(); return z })
+  assert.ok(await layerOf("#allow") > banner, "the approval alone stands above a notice")
+  await page.evaluate(() => window.openLater())
+  await onTop("#unlock")
+  // The covered approval is inert, so taps would pass through it even if it were drawn over the sheet: the order itself has to be right.
+  const sheet = await layerOf("#unlock"), approval = await layerOf("#allow")
+  assert.ok(sheet > approval, `the later sheet (${sheet}) is drawn above the approval (${approval})`)
+  await page.locator("#unlock").tap()
+  assert.equal(await page.locator("#pressed").textContent(), "unlock")
+  await onTop("#allow")
+  assert.ok(await layerOf("#allow") > banner, "once the other sheet is gone the approval is above notices again")
+})
+
+// A Room's second view (its Workflows) has no header of its own on the phone: it must not keep an empty row for it.
+test("a Room's Workflows take the whole height on the phone", { timeout: 60_000 }, async t => {
+  if (!executablePath && !process.env.REQUIRE_BROWSER_TESTS) return t.skip("No local browser installed")
+  assert.ok(executablePath)
+  const browser = await chromium.launch({ executablePath, headless: true, args: ["--disable-dev-shm-usage"] })
+  t.after(() => browser.close())
+  for (const [width, header] of [[390, 0], [1440, 1]]) {
+    const page = await browser.newPage({ viewport: { width, height: 700 } })
+    await page.setContent(`<!doctype html><html data-theme="light"><style>${terminalOsStyles}${phoneShellStyles}</style><body style="margin:0"><div class="terminal-os"><div class="shell variant-a"><div class="room-views-layout has-secondary" data-phone-service-layout="workbench" style="height: 600px; width: ${width}px">
+      <div class="room-secondary-views"><div class="room-secondary-tiles"><div class="room-secondary-column"><section class="workspace-surface room-view-surface secondary-view view-focused">
+        <header class="workspace-related-header room-view-header">Workflows</header><section id="workflows" class="workspace-surface workspace-workflow"><p>Create Workflow</p></section>
+      </section></div></div></div></div></div></div></body></html>`)
+    const seen = await page.evaluate(() => ({ height: Math.round(document.getElementById("workflows").getBoundingClientRect().height), header: Math.round(document.querySelector(".room-view-header").getBoundingClientRect().height) }))
+    assert.equal(seen.header > 0, header > 0, `${width}: the header of the view`)
+    assert.ok(Math.abs(seen.height + seen.header - 600) <= 2, `${width}: ${seen.height} of 600 px`)
+    await page.close()
+  }
+})
+
+// The line under a Room has its pane overview only while agents are shown. It must not grow and push the Room up when they come.
+test("the line under a Room is as high without its pane overview as with it", { timeout: 60_000 }, async t => {
+  if (!executablePath && !process.env.REQUIRE_BROWSER_TESTS) return t.skip("No local browser installed")
+  assert.ok(executablePath)
+  const browser = await chromium.launch({ executablePath, headless: true, args: ["--disable-dev-shm-usage"] })
+  t.after(() => browser.close())
+  const field = `<div class="room-footer-context"><span class="room-footer-field"><span class="room-footer-value">work</span></span></div>`
+  const panes = `<div class="room-footer-panes"><button class="pane-action room-footer-step"></button><div class="room-minimap"></div><button class="pane-action room-footer-step"></button></div>`
+  for (const width of [390, 1440]) {
+    const page = await browser.newPage({ viewport: { width, height: 700 } })
+    await page.setContent(`<!doctype html><html data-theme="light"><style>${terminalOsStyles}${phoneShellStyles}</style><body style="margin:0"><div class="terminal-os"><div class="shell variant-a">
+      <main><section><footer class="app-kernel-footer room-window-footer">${field}${panes}</footer></section><section><footer class="app-kernel-footer room-window-footer">${field}</footer></section></main></div></div></body></html>`)
+    // Each line stands in a box of its own, so none is stretched to the height of the other or of the shell's own rows.
+    const [shown, hidden] = await page.locator("footer").evaluateAll(lines => lines.map(line => line.getBoundingClientRect().height))
+    assert.equal(hidden, shown, `${width} px wide`)
+    await page.close()
+  }
+})
+
+test("in the narrow Room bar nothing lies over an icon: a press on it opens its view, also the second time", { timeout: 60_000 }, async t => {
+  if (!executablePath && !process.env.REQUIRE_BROWSER_TESTS) return t.skip("No local browser installed")
+  assert.ok(executablePath)
+  const browser = await chromium.launch({ executablePath, headless: true, args: ["--disable-dev-shm-usage"] })
+  t.after(() => browser.close())
+  for (const [narrow, width] of [[true, 390], [true, 1440], [false, 1440]]) {
+    const page = await browser.newPage({ viewport: { width, height: 844 } })
+    const row = (view, action, closable = "") => `<div class="nav-row-action ${closable}"><button type="button" class="nav-row nav-row-primary" data-view="${view}"><svg class="icon" viewBox="0 0 16 16"></svg><span>${view}</span></button><button type="button" class="nav-row-trailing-action" data-extra="${view}" aria-label="${action} ${view}"><svg class="icon" viewBox="0 0 16 16"></svg></button></div>`
+    await page.setContent(`<!doctype html><html data-theme="light"><style>${terminalOsStyles}</style><div class="terminal-os" data-look="opal-light"><div class="shell variant-a" style="display:block">
+      <section class="room-shell${narrow ? " inner-panel-collapsed" : ""}" style="display:grid;height:600px;grid-template-columns:${narrow ? 42 : 200}px 1fr"><div class="inner-panel room-panel"><nav class="inner-panel-tabs">${row("agents", "Create")}${row("workflows", "Create")}${row("terminal", "Close", "room-view-closable")}</nav></div><div></div></section></div></div></html>`)
+    for (const view of ["agents", "workflows", "terminal"]) {
+      const icon = page.locator(`[data-view="${view}"] .icon`), extra = page.locator(`[data-extra="${view}"]`)
+      const box = await icon.boundingBox()
+      await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2)
+      await page.mouse.down()
+      await page.mouse.up()
+      await page.waitForTimeout(200)
+      const under = await page.evaluate(([x, y]) => document.elementFromPoint(x, y)?.closest("button")?.dataset.view ?? null, [box.x + box.width / 2, box.y + box.height / 2])
+      assert.equal(under, view, `${view} at ${width} px, ${narrow ? "narrow" : "wide"}`)
+      assert.equal(await extra.evaluate(node => getComputedStyle(node).visibility === "visible" && getComputedStyle(node).opacity === "1"), !narrow, `the button beside ${view}`)
+    }
+    await page.close()
   }
 })
 
@@ -223,4 +394,335 @@ test("the terminal screen uses the really computed pixel text size without overl
     assert.ok(after.cols < before.cols, `${spec.name} larger font must refit to fewer columns (${before.cols} -> ${after.cols})`)
     await page.close()
   }
+})
+
+// Row 1653: Settings > Appearance rows keep readable labels and unclipped colour/font values in a narrow desktop window at both 14 px and 20 px text sizes.
+test("Settings Appearance rows stay unclipped in a narrow window at normal and large text sizes", { timeout: 60_000 }, async t => {
+  if (!executablePath && !process.env.REQUIRE_BROWSER_TESTS) return t.skip("No local browser installed")
+  assert.ok(executablePath)
+  const { appearanceStyles } = await import("@chariox/ui-shell/terminal-os/appearance/appearance-styles")
+  const { customizeStyles } = await import("@chariox/ui-shell/terminal-os/appearance/customize-styles")
+  const browser = await chromium.launch({ executablePath, headless: true, args: ["--disable-dev-shm-usage"] })
+  t.after(() => browser.close())
+  const page = await browser.newPage({ viewport: { width: 1440, height: 900 } })
+  const rowsMarkup = `
+    <div class="settings-kernel-inventory">
+      <div class="settings-kernel settings-kernel-management-row appearance-row" data-token="ui-font">
+        <span class="kernel-choice-name"><span>Font</span><small>ui-font</small></span>
+        <span class="appearance-value"><button type="button" class="workflow-settings-button" data-token-value><span class="customize-font"><span>Instrument Sans</span></span></button></span>
+        <span class="appearance-trail"></span>
+      </div>
+      <div class="settings-kernel settings-kernel-management-row appearance-row" data-token="mono-font">
+        <span class="kernel-choice-name"><span>Code font</span><small>mono-font</small></span>
+        <span class="appearance-value"><button type="button" class="workflow-settings-button" data-token-value><span class="customize-font"><span>SFMono-Regular</span></span></button></span>
+        <span class="appearance-trail"></span>
+      </div>
+      <div class="settings-kernel settings-kernel-management-row appearance-row" data-token="ui-text">
+        <span class="kernel-choice-name"><span>Text size</span><small>ui-text</small></span>
+        <span class="appearance-value"><button type="button" class="workflow-settings-button" data-token-value><span>20px</span></button></span>
+        <span class="appearance-trail"><button type="button" class="workflow-settings-button" data-action="reset-token">Reset</button></span>
+      </div>
+      <div class="settings-kernel settings-kernel-management-row appearance-row" data-token="accent">
+        <span class="kernel-choice-name"><span>Accent</span><small>accent</small></span>
+        <span class="appearance-value"><button type="button" class="workflow-settings-button" data-token-value><span class="customize-swatch" style="background:#75513c"></span><span>#75513c</span></button></span>
+        <span class="appearance-trail"></span>
+      </div>
+      <div class="settings-kernel settings-kernel-management-row appearance-row" data-token="paper">
+        <span class="kernel-choice-name"><span>Page background</span><small>paper</small></span>
+        <span class="appearance-value"><button type="button" class="workflow-settings-button" data-token-value><span class="customize-swatch" style="background:#f8f7ef"></span><span>#f8f7ef</span></button></span>
+        <span class="appearance-trail"></span>
+      </div>
+    </div>`
+  for (const spec of [
+    { name: "narrow-20px", width: 300, textSize: "20px", expectSingleRow: false },
+    { name: "narrow-14px", width: 300, textSize: "14px", expectSingleRow: false },
+    { name: "wide-14px", width: 680, textSize: "14px", expectSingleRow: true },
+  ]) {
+    await page.setContent(`<!doctype html><html data-theme="light"><head><style>${terminalOsStyles}\n${appearanceStyles}\n${customizeStyles}</style></head>
+      <body style="margin:0"><div class="terminal-os" data-look="opal-light" style="--ui-text:${spec.textSize};--ui-text-user:${spec.textSize};font-size:${spec.textSize}">
+        <div class="shell variant-a" style="display:block;width:${spec.width}px;overflow:hidden">
+          <div class="settings-window workflow-settings appearance-page customize-page" style="width:${spec.width}px;box-sizing:border-box">${rowsMarkup}</div>
+        </div>
+      </div></body></html>`)
+    const report = await page.evaluate(() => {
+      const box = document.querySelector(".appearance-page").getBoundingClientRect()
+      return [...document.querySelectorAll(".appearance-row")].map(row => {
+        const label = row.querySelector(".kernel-choice-name > span")
+        const valueBtn = row.querySelector(".appearance-value > button")
+        const labelRect = label.getBoundingClientRect()
+        const valueRect = valueBtn.getBoundingClientRect()
+        return {
+          token: row.getAttribute("data-token"),
+          labelClipped: label.scrollWidth > label.clientWidth + 1,
+          labelWidth: Math.round(labelRect.width),
+          valueRightOverflow: Math.round(valueRect.right - box.right),
+          valueClipped: valueBtn.scrollWidth > valueBtn.clientWidth + 1,
+          sameLine: Math.abs(labelRect.top - valueRect.top) < 12,
+        }
+      })
+    })
+    for (const row of report) {
+      assert.equal(row.labelClipped, false, `${spec.name} ${row.token} label clipped (${JSON.stringify(row)})`)
+      assert.ok(row.valueRightOverflow <= 1, `${spec.name} ${row.token} value overflows right edge (${JSON.stringify(row)})`)
+      assert.equal(row.valueClipped, false, `${spec.name} ${row.token} value text clipped (${JSON.stringify(row)})`)
+      assert.equal(row.sameLine, spec.expectSingleRow, `${spec.name} ${row.token} row alignment (${JSON.stringify(row)})`)
+    }
+  }
+  await page.close()
+})
+
+// Row 1694: pressing outside an approval card over an open sheet (Rooms / New Room) on desktop closes only the card and keeps keyboard focus inside the sheet underneath.
+test("pressing outside a stacked overlay on desktop keeps focus in the sheet underneath", { timeout: 60_000 }, async t => {
+  if (!executablePath && !process.env.REQUIRE_BROWSER_TESTS) return t.skip("No local browser installed")
+  assert.ok(executablePath)
+  const esbuild = await import("esbuild")
+  const built = await esbuild.build({
+    stdin: {
+      contents: `
+        import React, { useState } from "react"
+        import { createRoot } from "react-dom/client"
+        import { Overlay } from "@chariox/ui-shell/terminal-os/overlay"
+        function Harness() {
+          const [rooms, setRooms] = useState(true)
+          const [card, setCard] = useState(false)
+          return React.createElement(React.Fragment, null,
+            React.createElement("button", { id: "behind", type: "button" }, "Behind window"),
+            rooms ? React.createElement(Overlay, { label: "Rooms", className: "rooms-sheet", onClose: () => setRooms(false) },
+              React.createElement("button", { id: "room-item", type: "button", onClick: () => setCard(true) }, "Open moving_house")
+            ) : null,
+            card ? React.createElement(Overlay, { label: "Access request", className: "app-popup passkey-popup", layer: "passkey-popup-layer", onClose: () => setCard(false) },
+              React.createElement("button", { id: "approve", type: "button" }, "Allow")
+            ) : null,
+          )
+        }
+        createRoot(document.getElementById("app")).render(React.createElement(Harness))
+      `,
+      resolveDir: join(import.meta.dirname, "../../packages/ui-shell"),
+      loader: "js",
+    },
+    bundle: true,
+    write: false,
+    format: "esm",
+  })
+  const js = built.outputFiles[0].text
+  const browser = await chromium.launch({ executablePath, headless: true, args: ["--disable-dev-shm-usage"] })
+  t.after(() => browser.close())
+  const page = await browser.newPage({ viewport: { width: 1440, height: 900 } })
+  const origin = "http://127.0.0.1:4175"
+  await page.route("**/*", route => {
+    const url = new URL(route.request().url())
+    if (url.pathname === "/check") {
+      return route.fulfill({
+        contentType: "text/html",
+        body: `<!doctype html><html data-theme="light"><head><style>${terminalOsStyles}</style></head>
+          <body style="margin:0"><div class="terminal-os" data-look="opal-light">
+            <div class="shell variant-a" tabindex="-1" style="width:100vw;height:100vh"><div id="app"></div></div>
+          </div><script type="module" src="/harness.js"></script></body></html>`,
+      })
+    }
+    if (url.pathname === "/harness.js") return route.fulfill({ contentType: "application/javascript", body: js })
+    return route.abort()
+  })
+  await page.goto(`${origin}/check`)
+  await page.locator("#room-item").waitFor({ timeout: 5000 })
+  await page.locator("#room-item").click()
+  await page.locator("#approve").waitFor({ timeout: 5000 })
+  // Click outside the top approval card over the backdrop at top-left (same as cards2.mjs).
+  await page.mouse.click(8, 8)
+  await page.locator("#approve").waitFor({ state: "detached", timeout: 5000 })
+  const afterCard = await page.evaluate(() => ({
+    activeId: document.activeElement?.id ?? "",
+    activeClass: document.activeElement?.className ?? "",
+    focusIn: document.activeElement?.closest("[role=dialog]")?.getAttribute("aria-label") ?? null,
+    openDialogs: [...document.querySelectorAll(".shell-overlay > [role=dialog]")].map(n => n.getAttribute("aria-label")),
+  }))
+  assert.deepEqual(afterCard.openDialogs, ["Rooms"], "only the top approval card closes")
+  assert.equal(afterCard.focusIn, "Rooms", `focus must stay in Rooms instead of ${afterCard.activeClass || afterCard.activeId}`)
+  assert.equal(afterCard.activeId, "room-item")
+  // Pressing outside the single remaining sheet lets the focus leave it.
+  const behindBox = await page.locator("#behind").boundingBox()
+  assert.ok(behindBox)
+  await page.mouse.click(behindBox.x + 8, behindBox.y + 8)
+  await page.locator("#room-item").waitFor({ state: "detached", timeout: 5000 })
+  const afterSingle = await page.evaluate(() => ({
+    openDialogs: [...document.querySelectorAll(".shell-overlay > [role=dialog]")].map(n => n.getAttribute("aria-label")),
+    onDesk: document.activeElement?.classList.contains("shell") ?? false,
+  }))
+  assert.deepEqual(afterSingle.openDialogs, [])
+  // The sheet is gone before the browser places the focus, so the press puts it on the desk itself, as before.
+  assert.ok(afterSingle.onDesk, "a press outside the only sheet still moves the keyboard to the desk")
+  await page.close()
+})
+
+// Row 1711: Customize title line truncates with an ellipsis instead of hard-clipping, while keeping Pick from screen and Reset in place.
+test("Settings Customize title truncates with ellipsis and keeps action buttons inside narrow and phone widths", { timeout: 60_000 }, async t => {
+  if (!executablePath && !process.env.REQUIRE_BROWSER_TESTS) return t.skip("No local browser installed")
+  assert.ok(executablePath)
+  const { appearanceStyles } = await import("@chariox/ui-shell/terminal-os/appearance/appearance-styles")
+  const { customizeStyles } = await import("@chariox/ui-shell/terminal-os/appearance/customize-styles")
+  const browser = await chromium.launch({ executablePath, headless: true, args: ["--disable-dev-shm-usage"] })
+  t.after(() => browser.close())
+  for (const spec of [
+    { name: "phone-390-20px", viewport: { width: 390, height: 844 }, width: 390, textSize: "20px" },
+    { name: "narrow-desktop-320-20px", viewport: { width: 1440, height: 900 }, width: 320, textSize: "20px" },
+  ]) {
+    const page = await browser.newPage({ viewport: spec.viewport })
+    await page.setContent(`<!doctype html><html data-theme="light"><head><style>${terminalOsStyles}\n${appearanceStyles}\n${customizeStyles}</style></head>
+      <body style="margin:0"><div class="terminal-os" data-look="opal-light" style="--ui-text:${spec.textSize};--ui-text-user:${spec.textSize};font-size:${spec.textSize}">
+        <div class="shell variant-a" style="display:block;width:${spec.width}px;overflow:hidden">
+          <div class="settings-window workflow-settings settings-shell appearance-page customize-page" data-customize-page style="width:${spec.width}px;box-sizing:border-box">
+            <div class="settings-kernel settings-kernel-management-row appearance-row customize-title" data-customize-title>
+              <h3 class="settings-window-section kernel-choice-name">Everything</h3>
+              <span class="appearance-value"><button type="button" class="button-secondary customize-pick-button">Pick from screen</button></span>
+              <span class="appearance-trail"><button type="button" class="button-secondary">Reset</button></span>
+            </div>
+          </div>
+        </div>
+      </div></body></html>`)
+    const report = await page.evaluate(() => {
+      const box = document.querySelector("[data-customize-page]").getBoundingClientRect()
+      const title = document.querySelector("[data-customize-title] > .settings-window-section")
+      const pick = document.querySelector(".customize-pick-button")
+      const reset = document.querySelector("[data-customize-title] > .appearance-trail > button")
+      const cs = getComputedStyle(title)
+      const tr = title.getBoundingClientRect()
+      const pr = pick.getBoundingClientRect()
+      const rr = reset.getBoundingClientRect()
+      return {
+        display: cs.display,
+        overflow: cs.overflow,
+        textOverflow: cs.textOverflow,
+        whiteSpace: cs.whiteSpace,
+        // On a narrow window the title has a line of its own, with the buttons below it (row 1653).
+        titleOverlapsPick: tr.right > pr.left + 1 && tr.bottom > pr.top + 1,
+        pickRightOverflow: Math.round(pr.right - box.right),
+        resetRightOverflow: Math.round(rr.right - box.right),
+      }
+    })
+    assert.equal(report.display, "block", `${spec.name} title must be block so text-overflow: ellipsis applies (${JSON.stringify(report)})`)
+    assert.equal(report.textOverflow, "ellipsis", `${spec.name} title must use ellipsis (${JSON.stringify(report)})`)
+    assert.equal(report.whiteSpace, "nowrap", `${spec.name} title must stay single-line (${JSON.stringify(report)})`)
+    assert.equal(report.titleOverlapsPick, false, `${spec.name} title must not overlap Pick from screen (${JSON.stringify(report)})`)
+    assert.ok(report.pickRightOverflow <= 1, `${spec.name} Pick from screen overflows (${JSON.stringify(report)})`)
+    assert.ok(report.resetRightOverflow <= 1, `${spec.name} Reset overflows (${JSON.stringify(report)})`)
+    await page.close()
+  }
+})
+
+// Row 1734: On narrow phone widths (and at 20 px text size), conversation status notices wrap instead of ellipsizing before the new permission value.
+test("conversation status notice wraps so permission change value stays readable at 390px and 20px", { timeout: 60_000 }, async t => {
+  if (!executablePath && !process.env.REQUIRE_BROWSER_TESTS) return t.skip("No local browser installed")
+  assert.ok(executablePath)
+  const { freeformStyles } = await import("@chariox/ui-shell/styles/freeform")
+  const browser = await chromium.launch({ executablePath, headless: true, args: ["--disable-dev-shm-usage"] })
+  t.after(() => browser.close())
+  for (const spec of [
+    { name: "phone-390-14px", width: 390, textSize: "14px" },
+    { name: "phone-390-20px", width: 390, textSize: "20px" },
+  ]) {
+    const page = await browser.newPage({ viewport: { width: spec.width, height: 844 } })
+    await page.setContent(`<!doctype html><html data-theme="light"><head><style>${terminalOsStyles}\n${freeformStyles}</style></head>
+      <body style="margin:0"><div class="terminal-os" data-look="opal-light" style="--ui-text:${spec.textSize};--ui-text-user:${spec.textSize};font-size:${spec.textSize}">
+        <div class="shell variant-a" style="display:block;width:${spec.width}px;padding:0 16px;box-sizing:border-box">
+          <div style="width:calc(${spec.width}px - 74px)">
+            <section class="freeform-message freeform-agent-output freeform-status-output freeform-collapsible-output" data-expanded="false">
+              <button class="freeform-blob-header" type="button" data-freeform-blob-toggle aria-expanded="false">
+                <span class="freeform-blob-title">status</span>
+                <span class="freeform-blob-action">Permission changed to Full access by you.</span>
+                <span class="freeform-blob-chevron" aria-hidden="true">&gt;</span>
+              </button>
+            </section>
+          </div>
+        </div>
+      </div></body></html>`)
+    const report = await page.evaluate(() => {
+      const header = document.querySelector(".freeform-blob-header").getBoundingClientRect()
+      const action = document.querySelector(".freeform-blob-action")
+      const chevron = document.querySelector(".freeform-blob-chevron").getBoundingClientRect()
+      const cs = getComputedStyle(action)
+      return {
+        whiteSpace: cs.whiteSpace,
+        scrollWidth: action.scrollWidth,
+        clientWidth: action.clientWidth,
+        clipped: action.scrollWidth > action.clientWidth + 1,
+        chevronOverflow: Math.round(chevron.right - header.right),
+      }
+    })
+    assert.equal(report.clipped, false, `${spec.name} status notice must not clip horizontally (${JSON.stringify(report)})`)
+    assert.notEqual(report.whiteSpace, "nowrap", `${spec.name} status notice must allow wrapping (${JSON.stringify(report)})`)
+    assert.ok(report.chevronOverflow <= 1, `${spec.name} chevron must stay inside header (${JSON.stringify(report)})`)
+    await page.close()
+  }
+})
+
+// Row 1718: In the Room's collapsed narrow rail, the red E error badge gets its own place beside the agent's initial instead of overlapping it.
+test("collapsed Room agent rail keeps error mark separate from the agent initial at 14px and 20px", { timeout: 60_000 }, async t => {
+  if (!executablePath && !process.env.REQUIRE_BROWSER_TESTS) return t.skip("No local browser installed")
+  assert.ok(executablePath)
+  const { paneStripStyles } = await import("@chariox/ui-shell/terminal-os/pane-strip-styles")
+  const browser = await chromium.launch({ executablePath, headless: true, args: ["--disable-dev-shm-usage"] })
+  t.after(() => browser.close())
+  for (const spec of [
+    { name: "phone-390-14px", textSize: "14px" },
+    { name: "phone-390-20px", textSize: "20px" },
+  ]) {
+    const page = await browser.newPage({ viewport: { width: 390, height: 844 } })
+    await page.setContent(`<!doctype html><html data-theme="light"><head><style>${terminalOsStyles}\n${paneStripStyles}</style></head>
+      <body style="margin:0"><div class="terminal-os" data-look="opal-light" style="--ui-text:${spec.textSize};--ui-text-user:${spec.textSize};font-size:${spec.textSize}">
+        <div class="shell variant-a">
+          <section class="room-shell inner-panel-collapsed" style="display:grid;grid-template-columns:42px minmax(0,1fr);width:390px">
+            <aside class="inner-panel">
+              <div class="room-section-items">
+                <div class="room-agent-item">
+                  <button type="button" class="inner-list-row nav-row nav-row-compact room-agent-row" data-room-agent="a1" data-status="error">
+                    <span class="compact-item-initial">W</span>
+                    <span class="room-agent-content">
+                      <span class="room-agent-primary" data-active-dot="true">
+                        <strong>Worker4</strong>
+                        <span class="room-agent-state"><span class="agent-dot error">E</span></span>
+                      </span>
+                      <span class="room-agent-secondary"><span class="room-agent-provider">*</span></span>
+                    </span>
+                  </button>
+                </div>
+              </div>
+            </aside>
+          </section>
+        </div>
+      </div></body></html>`)
+    const report = await page.evaluate(() => {
+      const row = document.querySelector(".room-agent-row").getBoundingClientRect()
+      const initial = document.querySelector(".compact-item-initial").getBoundingClientRect()
+      const state = document.querySelector(".room-agent-state").getBoundingClientRect()
+      return {
+        rowRight: Math.round(row.right),
+        initialLeft: Math.round(initial.left),
+        initialRight: Math.round(initial.right),
+        stateLeft: Math.round(state.left),
+        stateRight: Math.round(state.right),
+        overlaps: initial.right > state.left + 0.5 && initial.left < state.right - 0.5 && initial.bottom > state.top + 0.5 && initial.top < state.bottom - 0.5,
+      }
+    })
+    assert.equal(report.overlaps, false, `${spec.name} red E must not overlap initial W (${JSON.stringify(report)})`)
+    assert.ok(report.stateRight <= report.rowRight + 1, `${spec.name} error mark must stay inside the collapsed row (${JSON.stringify(report)})`)
+    await page.close()
+  }
+})
+
+test("Chrome compiles what every start and the first Room need while it loads, and nothing else ahead", async () => {
+  const { readdir, readFile } = await import("node:fs/promises")
+  const dir = join(import.meta.dirname, "dist/assets")
+  const names = (await readdir(dir)).filter(name => /^(part|main)\..+\.js$/.test(name))
+  const files = new Map(await Promise.all(names.map(async name => [name, await readFile(join(dir, name), "utf8")])))
+  const needed = new Set()
+  const need = name => {
+    if (needed.has(name)) return
+    needed.add(name)
+    for (const [, next] of files.get(name).matchAll(/(?:\bfrom|\bimport)\s*"\.\/([^"]+\.js)"/g)) need(next)
+  }
+  need(names.find(name => name.startsWith("main.")))
+  const start = needed.size
+  need(names.find(name => files.get(name).includes("inner-panel-width-splitter")))
+  assert.ok(needed.size > start && needed.size < names.length, `${start}, ${needed.size} of ${names.length}`)
+  assert.deepEqual(names.filter(name => files.get(name).startsWith("//# allFunctionsCalledOnLoad\n")).sort(), [...needed].sort())
 })

@@ -1,3 +1,6 @@
+<!-- SPDX-FileCopyrightText: Chariox contributors -->
+<!-- SPDX-License-Identifier: AGPL-3.0-only -->
+
 # Chariox v1 Protocol
 
 ### Catalog workflow copy reuse and run provenance (local 1041 / row 844)
@@ -138,6 +141,13 @@ and retries consecutive identical refusals after 15 s, then every 30 s, so a
 relay replaced under a refused kernel registers it within a minute. The first
 refusal of a grant is answered at once with a new one from Cloud; if the relay
 refuses that too, the same schedule applies.
+
+A Cloud older than the kernel issues relay tokens without the relay's address
+(`aud`), which the kernel does not use. `registration_refused` then says that the
+web is older than this device and that updating it is enough, the owner gets one
+notice on the device, and the kernel keeps asking Cloud, at least once a minute.
+Both go when Cloud issues a token with an address. Machines on the device's own page
+shows the refusal.
 
 ### MP-08 / MP-09 / MP-10 / MP-11 artifact read pages (local993 / peer432)
 
@@ -613,7 +623,7 @@ Provider hidden-context injection contract:
 Provider adapter hidden-context channels:
 
 - Codex adapters MUST send hidden context through `thread/start.developerInstructions` or `thread/resume.developerInstructions` when a Codex thread is created or resumed. Codex does not accept this context through `turn/start`; for kernel-managed Codex runs, the kernel MUST wait for the managed thread to become idle, unsubscribe, and resume the same Codex thread before a turn when the assembled hidden context fingerprint changes, preserving its conversation.
-- OpenCode adapters MUST send turn-scoped hidden context through the provider session prompt request `system` field, currently `POST /session/{id}/prompt_async` body `system`.
+- OpenCode adapters MUST send turn-scoped hidden context through the instructions of the provider session, currently `PUT /api/experimental/session/{id}/instructions/entries/chariox`.
 - Claude Code adapters MUST send turn-scoped hidden context through the `UserPromptSubmit` hook response `hookSpecificOutput.additionalContext`.
 - If a provider channel is unavailable, the adapter may run without hidden context for that turn or restart the provider process with an initialization-scoped system prompt only when the caller explicitly accepts that behavior; it must not silently fall back to visible prompt injection.
 - Live provider drills validate direct provider hidden-context channels in current supported harnesses. Prompt assembly changes that touch these channels must keep or update `pnpm --filter @chariox/cli run provider-context-injection:drill`.
@@ -623,6 +633,7 @@ Failed requests (protocol 393):
 
 - A turn that fails before completing (provider error, rate or usage limit, crash, or a dispatch the provider did not accept) is not retried: its request is dropped. A user cancel keeps its own semantics and adds nothing.
 - The failed turn gets a provider-error transcript entry, `Request not carried out: <reason>. It was dropped; send it again to retry.`, on every surface; provider rate, usage and billing limits read `usage limit reached`.
+- Exception: a turn on another machine whose provider stopped answering (`stream_ended`, retryable, outside a workflow) gets no such entry. Its worker reports the failure alone; the home sends the request again, at most twice, or says that the turn stopped, through the turn's outcome and its own notice.
 - The request stays on the agent as `AgentInstance.failed_requests` (`{prompt_id, excerpt, reason}`, omitted when empty, durable across kernel restarts). The next turn delivered to the agent's provider, which may resume a session still holding the request (Claude `--resume`, a Codex thread, an OpenCode session), carries a one-time `hidden_system_context` note: `Your previous request ("<excerpt>") failed (<reason>) and was not carried out. Do not act on it unless the user asks again; answer only the current request.` The field clears once the provider accepted that turn.
 
 Prompt template storage:
@@ -725,7 +736,7 @@ Semantics:
 - MP-08 / MP-10 / MP-11: a queued prompt retains its kernel-owned identity when promoted to active work; promotion clears its pending marker without replacing its ID, so native display turns, permissions and exact-prompt controls keep one binding
 - native TUI provider runs are marked with `client_interface = native_tui`
 - Claude's own folder-trust question on a native terminal (it appears when the folder is the person's home or the root, since a launch trusts the agent's chosen workspace itself) is one kernel-owned `RuntimeInteraction` per provider run, "Trust this Claude Code workspace?" with `Trust workspace` and `Don't trust`, in the session's active interactions: every client sees it, including one that attaches later. An answer from any client is typed into Claude's selector; answering in Claude's terminal withdraws the card. No serialized shape changes. Codex's and OpenCode's own first-run dialogs and the model-retirement dialog are drawn by the provider's terminal and have no card yet.
-- Chariox clients must treat model/variant controls for those runs as provider-controlled; provider-native changes may be recorded when observable, but Chariox-side parameter mutation is disabled for the active native TUI run
+- Chariox clients must treat model/variant controls for those runs as provider-controlled; provider-native changes may be recorded when observable, but Chariox-side parameter mutation is disabled for the active native TUI run. OpenCode is the exception for model and effort: every prompt of its window goes through the kernel, so `UpdateAgentProfile` with only these two changes the agent and its run in place, idle or during a turn (the next message takes it)
 - daemon health reports `duplicate_chariox_agent_bindings` when more than one active Chariox provider run is bound to one session/agent, and `multi_interface_agent_bindings` when active Chariox and native TUI provider runs are bound to the same session/agent
 - daemon health `provider_catalog` reports whether provider/model metadata is cached, expired, and how old it is; clients should surface stale catalog state near provider/session launch diagnostics
 - daemon-tracked provider process listings include PID and best-effort current RSS (`resident_set_bytes`) when the host can read it; clients should surface this beside teardown safety so provider memory pressure is diagnosable without external process tools
@@ -738,7 +749,7 @@ Remote native TUI composition:
 - provider-native TUIs and Chariox TUIs attach to the home kernel session through the same client/session attachment semantics used locally
 - provider-native TUI prompts MUST enter the home kernel through the same `SubmitPrompt` path as Chariox prompts
 - the home kernel MUST dispatch remote execution through the existing leased-agent relay path (`SubmitLeasedPrompt`, remote prompt attachments, remote MCP/skill checks, and related completion/cancel paths)
-- `ExecutionLeaseCreated` MUST include `relay_peer_protocol_version`; the home kernel must reject a worker that omits it or advertises a lower version before `SpawnLeasedAgent`, and persist the negotiated version on the binding. Restored bindings with a missing or mismatched version MUST be rejected before any leased prompt/native-provider dispatch and require a rebind, so stale remote kernels fail with an upgrade/restart action instead of breaking during provider tool calls
+- `ExecutionLeaseCreated` MUST include `relay_peer_protocol_version`; the home kernel must reject a worker that omits it or advertises a lower version before `SpawnLeasedAgent`, and persist the negotiated version on the binding. For a restored binding with a missing or mismatched version the home kernel MUST first ask the worker for its present version with `Ping` and record the answer on the same lease. A worker that still speaks an older version MUST be refused before any leased prompt/native-provider dispatch, so stale remote kernels fail with an upgrade/restart action instead of breaking during provider tool calls
 - the worker kernel MUST talk to the provider through the same kernel-provider adapter/server path used by ordinary worker-owned provider runs
 - relay peer protocol v43 adds an optional profile-bound launch credential to leased prompt and remote native-provider launch requests. Home resolves this field only from the selected Claude profile's Chariox-vault setup token and sends it inside the end-to-end-encrypted peer packet. The worker rejects provider/profile mismatches, moves the value into the existing non-serializable zeroizing launch environment, injects only `CLAUDE_CODE_OAUTH_TOKEN` into the official CLI child, and never writes `.credentials.json` or durable kernel state. Missing fields remain compatible for providers and already-running worker runs; a new unattended Claude run without the field fails closed.
 - relay peer protocol 453 (local 1016, Landing 15, row 577) removes that field again: a leased prompt or native-launch request carries no provider credential, and a request that still carries it is refused as an unknown field. A leased Claude agent launches from the worker's own tracked copy of the account (docs/PROVIDER_ACCOUNTS.md, "Leased Claude agents"). A profile's `materializations` can name a `copy` target.
@@ -811,7 +822,7 @@ Native TUI hidden context:
 Provider-specific transport:
 
 - Codex uses a native WebSocket proxy in front of a kernel-managed Codex app-server launched through the normal provider adapter (MP-08 / MP-10). Local, remote-worker, and slice placement all materialize agent grants through that adapter before the provider TUI connects. The proxy routes native prompts into the home kernel and projects kernel-managed turns into the native TUI; the existing leased-agent path selects worker execution. `--server-in-kernel` remains accepted for compatibility.
-- OpenCode uses a native HTTP proxy in front of a launcher-managed `opencode serve` endpoint. The kernel binds its provider run to the proxy endpoint, while the provider TUI attaches to the same proxy/provider session.
+- OpenCode uses a native HTTP proxy in front of a kernel-managed `opencode serve`. The server's password never leaves the kernel that runs it: the proxy sends prompts, stops, model choices (`UpdateAgentProfile`) and permission answers as the kernel's own requests, and everything else as `NativeProviderServer { session_id, agent_id, operation }`. The kernel that runs the agent finds its run, so a window outlives a restart that replaces it; while the agent has no run, the request is refused with `native_provider_not_running`; the window then has the run started again (`LaunchProviderRun` with `native_tui`, after 5 s and at most every 30 s, with the model the agent has in the kernel by then; not if the agent left OpenCode or its account), and so does the agent's next message. The window sends the model it shows with each message. The proxy tells it (`session.model.selected`) when the kernel's agent gets another one (`ListAgents`, every 2 s at most), so that only a model chosen in the window changes the agent. While a message typed in the window waits for the agent, the proxy reads the queue (`GetSessionState`, every 3 s at most) and takes the message out of the window (`session.inbox.cancelled`) when it was removed or changed there. `request` puts one request to the server, if it is on the kernel's list of what the window needs (what it reads, and a few changes to the agent's own conversation), and answers its status and body, up to 8 MB (without the keys and headers in OpenCode's settings); `open_events`, `read_events` (after a position, waiting up to `wait_ms`) and `close_events` read its event stream. Only who acts for the agent's owner may send it. For a leased agent the home kernel forwards it as `leased_native_provider_server` over the encrypted link, and the worker adds the password. A stream that ended, that nobody read for a minute, or that a kernel restart took away reads as `ended`; the client then opens a new one and reads the conversation again. The proxy asks its own window for a password that only the two know.
 - Claude Code has no stable provider UI/server split. Local and remote native TUI mode therefore use a kernel-owned PTY: the provider process runs where execution belongs, and the launcher streams/render-controls that PTY while the kernel projects prompts, output, attachments, status, and supported interactions back into the Chariox session.
 
 ## 3.3.2.1 Agent Pane Feed (local 1015)
@@ -993,10 +1004,24 @@ an existing directory; `--worktree <path> --branch <branch>` creates a worktree
 from the parent's repository, including outside the parent's folders. An unrelated
 existing directory or repository outside those folders is refused. The end of a child's work reaches its
 parent as one urgent `child_finished` inbox event carrying `child_agent_id`,
-`success`, the typed turn `outcome` and `deadline_reached`. Its
-`public_answer.excerpt` carries the child's answer or explains why there is no
+`success`, the typed turn `outcome` and `deadline_reached`. It comes when the
+turn ends; work the child left running is named in `background_work_still_running`
+(absent when there is none), and its later end is the child's own event. When a newer wait of the
+child took over what the task waited for, `continues_in_task` names the newer task and `note` says
+that nothing was interrupted. Once all of the earlier task's work has ended, `ends_earlier_tasks`
+names it in the notice of the newer task, or, when that task ended first, in the notice of the task
+whose turn got the work's end or handled it from the inbox. Agents read `continues_in_task` as `continues_in_work`. The result of
+`chariox.agents.run` carries the same fields. Its `public_answer.excerpt` carries the child's answer or explains why there is no
 text answer and identifies the child agent and prompt to open in
-`chariox.history.turn`. A turn that waited on a question when the kernel
+`chariox.history.turn`. The answer is the turn's last message (behind a short one, under 1,024
+characters, also the messages before it, which get the room it leaves), whole up to 4,000
+characters and 7,000 bytes of JSON.
+A longer one is its beginning up to the end of a word and one line that says how many characters
+are missing and how to read them; `missing_chars` carries the number. The same text goes to an
+agent on another kernel and to one that asked for a reply and gets the final answer. A reply sent
+as a message (`Reply to message N: ...`) settles its request whole; a message over 32 KiB of JSON
+is refused to its sender, never cut. `other_tasks_unfinished` is true while the child still works or
+waits on another task. A turn that waited on a question when the kernel
 restarted ends as `interrupted_by_restart`. The kernel
 never deletes a finished sub-agent for its parent: it can still own running units,
 live wakes or results nobody collected. Acking the event with `handled: true` keeps
@@ -1132,6 +1157,22 @@ headless CLI accepts `chariox agent settings [set] <agent> [--session ROOM]`. It
 `GetAgentSettings {session_id?, agent}` to read settings by ID, reference or alias, including
 for a sub-agent. An ambiguous name requires a Room or agent ID.
 
+### Lasting instructions of one agent (local 1090)
+
+`UpdateAgentConfig.instructions` sets what one agent follows in every conversation, on every
+provider; an empty text removes it. It is sent alone, counts from the agent's next message and needs
+no confirmation. `SpawnAgent` and each `SpawnAgents` item take the same field, a sub-agent does not
+inherit it, and a copy or replacement of an agent keeps it. A text over 8,192 bytes is refused with
+its size and is never cut. `GetAgentSettings` returns `instructions: {text, changed_at_ms,
+changed_by}`; `changed_by.kind` is `person`, `agent` (with `agent_id` and the `name` it had then) or
+`external_agent`. `agent.settings_changed` records the size of the old and the new text, not the text.
+The room command is `agent settings set [<agent>] --instructions TEXT | --clear-instructions`.
+
+The kernel puts the text into the standing text of each run, after the runtime instructions and the
+rules for all agents, which stay above it. Where it disagrees with AGENTS.md or CLAUDE.md, it wins;
+those files are neither read nor changed. After a compaction Claude gets it again with the turn's
+ids. The home kernel sends a leased agent's text with the launch and prompt messages it already sends.
+
 The user setting `browser.h264` (`true` by default; `SetUserConfigValue`, read back in `GetUserConfig` as
 `config.browser.h264`) says whether Browser and screen video may be H.264, the codec that can use the OpenH264 Video
 Codec provided by Cisco Systems, Inc. Off, the kernel takes `avc1.420033` out of every `display_subscribe` offer and
@@ -1142,8 +1183,7 @@ know the setting: the home kernel removes H.264 from the offer it forwards. A ch
 same `display_retired` refusal as a navigation, and each viewer subscribes again. A Computer screen in VP8 needs PyAV
 on the machine; without it the refusal says to turn the setting on or install the library.
 
-Three known limits of the setting. The web client's Room browser card decodes only H.264, so with the setting off it shows
-the message that says to turn H.264 back on, not the page. The setting does not reach a slice's own screen viewer
+Two known limits of the setting. It does not reach a slice's own screen viewer
 (Selkies): it always encodes H.264, in software with x264, never with OpenH264. Last, a slice's kernel
 does not know the setting: once a Room browser in a slice was watched in H.264, its encoder goes on with VP8 after the
 setting is switched off, and keeps Cisco's OpenH264 loaded, unused, while that encoder process lives.
@@ -1164,7 +1204,7 @@ the reset one decision, `...-back`, titled **Usage is back** ("<agent>: usage is
 (**Resume**) and `not_now` (**Leave paused**, the stop becomes `declined` and the row still says paused, with
 `agent resume` to go on). `automatic` arms the stop at the reset time and never raises a card.
 The kernel alone resumes: its one-second scheduler fires an armed stop at its time,
-one agent per 20 seconds, so nothing depends on an agent that may sit on the same exhausted account,
+the first agent of an account alone for 20 seconds, then one every 5 seconds until the account is limited again (an agent an urgent message waits for goes on at once), so nothing depends on an agent that may sit on the same exhausted account,
 and a restart finds the stop on the agent again. A task that was blocked by the stop goes on as the same
 task; otherwise the agent gets one kernel prompt in the same conversation. The stop follows the turn that
 failed last, so a resumed task that stops again is found again. `sent` is set once the resume turn was
@@ -1182,8 +1222,10 @@ A `declined` stop is part of `usage_limit_stop` so the row says paused. A sub-ag
 `ListDescendants` (omitted when none; withheld from a viewer who may not read the node's parameters).
 `child_finished` carries `resumes_at_ms` while a resume is armed. The room commands `agent
 resume <agent>` and `agent resume cancel <agent>` let an agent above take an armed resume back at any
-time and arm one unless the person set Ask me themselves; nothing depends on them. The kernel
-reads no usage meters for this and paces nothing: it only reacts to a limit stop.
+time and arm one unless the person set Ask me themselves; nothing depends on them. While agents wait for
+an account whose newest reading is used up, the kernel reads its meter every minute. A reading that shows usage back
+before the named reset sets `at_ms` of every armed stop of the account to that moment: an `at_ms` in the past means the
+agent goes on as soon as its turn comes, and clients show no reset date then. `resumes_at_ms` keeps what the provider named.
 
 ### Agent deadlines (MP-08 / MP-09 / MP-10 / MP-11)
 
@@ -1293,7 +1335,11 @@ MP-08 / MP-10 / MP-11 G08: legacy recall tools (`chariox.search_recall`,
 `scope` values `current_session` and `all`; the argument shape is unchanged.
 Both values resolve to the caller's own session, including under `/sudo`; any
 other `session_id` is denied before lookup. The room history tools
-(`chariox.history.search`, `chariox.history.read`) follow the same rule. An agent
+(`chariox.history.search`, `chariox.history.read`) follow the same rule.
+`chariox.history.turn` also reads one turn in another room of the same owner: its answer and, when
+it failed, its `outcome` and `failure_reason`, and nothing else. The caller names the exact
+`agent_ref` (agent id) and `turn_ref`, and either is above that agent or was told that turn's answer
+in its inbox. A guest's turn reads no other room. An agent
 in a live `/sudo` window reads another session through `chariox_kernel_request`
 with the typed recall request, which needs the owner's per-operation scope
 approval and is audited.
@@ -1469,8 +1515,9 @@ A blocked task is status, not a card (Local 1015, the Landing 14 union). The pro
 while the task is `blocked`, for a task the owner settles by command): what unblocks it, `agent resume <agent>` and
 `agent resume cancel <agent>`. The agent's row shows blocked, the reason and these words. A helper's parent is told
 once, with an urgent `child_blocked` inbox event
-`{child_agent_id, child_alias, task_id, reason, unblock, resume_command, cancel_command, needs_answer: false}`;
-a root agent has no one to tell. The person (`chariox agent resume [cancel] <agent>`, `UpdateAgentConfig.usage_limit`)
+`{child_agent_id, child_alias, child_work_id, reason, unblock, resume_command, cancel_command, needs_answer: false}`;
+a root agent has no one to tell. A task that the usage limit leaves blocked is told the same way when its turn ends, and
+`unblock` says when it goes on by itself; under Ask me it says that the person decides, and both commands are absent. A resume the provider refuses again is not told again. The person (`chariox agent resume [cancel] <agent>`, `UpdateAgentConfig.usage_limit`)
 and the agents above the blocked agent resume (`agent resume <agent>`) or cancel (`agent resume cancel <agent>`)
 it: the same authority that answered the retired **Agent needs your action** decision (`work-blocked-…`), which is
 no longer raised, and an older one is withdrawn. A card is raised only for what no command can give: the
@@ -1503,8 +1550,10 @@ paths fail visibly instead of fabricating acceptance.
 
 ## 3.3.6 Hybrid Goals (MP-08 / MP-09 / MP-10 / MP-11, A12)
 
-With room agent tools enabled, owner terminal prompts `/goal [--interval N]
-<objective>` enter ordinary prompt admission on the focused ordinary agent.
+With room agent tools enabled, `/goal [--interval N] <objective>` prompts of the owner's
+terminal, or of an agent that acts for the owner, enter ordinary prompt admission on the
+focused ordinary agent. The same two may pause, resume, edit and cancel a goal. A schedule, an
+App or a message never starts one: only a prompt that its sender submitted itself does.
 The interval defaults to 10 minutes and accepts 1–60. `/sudo /goal` uses the
 existing fresh elevation interaction; goal and elevation duration remain
 independent. Delegates inherit neither goal mode nor elevation.
@@ -1545,7 +1594,7 @@ New `/goal` no longer invokes `planner-worker-reviewer`. Existing templates,
 `/loop` and workflow history remain available. Legacy records without trustworthy
 command provenance continue draining and require explicit owner adoption:
 `/goal adopt <run-id> <owner-confirmed objective>` on the authoritative ordinary
-entry agent. Adoption atomically fences the run ID, records its original
+entry agent, from the owner or an agent that acts for the owner. Adoption atomically fences the run ID, records its original
 invocation reference, and tracks the existing run/nodes as covered obligations.
 It never replays a template launch. Completed/cancelled runs stay terminal;
 restart retains the migration receipt, source cursors and finite check-in.
@@ -1621,6 +1670,13 @@ number. The home treats it as a known pre-admission rejection and settles the pr
 as failed with the worker's message instead of reconciling it as indeterminate. A home
 that predates the code treats it as an unknown error and reconciles through the
 worker's `Rejected` receipt.
+
+A worker also refuses a `SubmitLeasedPrompt` that needs another provider run (another
+profile, changed Project inputs, MCP set or tool catalog) while the last turn is still
+finishing on the current one. The code is the retryable `leased_turn_still_running`,
+additive in the same error field, without a peer protocol number. The worker stores no
+receipt for it, so the prompt stays open, and the home sends the same prompt again for
+up to 30 seconds until that turn has ended.
 
 Version 25 also removes the separate `ForwardWorkflowProviderFailure` request and
 its acknowledgement. Workers settle failed leased turns locally without waiting
@@ -1703,7 +1759,8 @@ Row 868. An agent whose turn ended while long work runs shows as waiting, and cl
    Claude starts the agent's turn itself, so one end is one turn.
 
 An adopted command's end (`background_command_ended`) carries `exit_code` when the kernel read it
-from the zombie before its parent reaped it, else `null` with a note. The person's cancel
+from the zombie before its parent reaped it, else `null` with a note, `success: false` and
+`end: "unknown"`: the agent reads "ended, result unknown" and looks at the output. The person's cancel
 (`CancelAgentWake`, `CancelAgentWait`) ends the wait and stops what runs: a watched process as
 before, an adopted command and everything below it (TERM, KILL after 3 s, each by PID and start
 time), a terminal's command with Ctrl-C. The agent gets a notice at its next turn (for a declared
@@ -2131,6 +2188,7 @@ Current slice-management surface:
 - Local daemon protocol v369 and relay peer protocol v64 coordinate canonical signed daemon admission. A signed `Kernel` token registers only its canonical kernel subject, including production-shaped temporary peer IDs derived from that subject; display aliases do not authorize another daemon ID. Signed `Machine` tokens do not register daemons. Trusted `Service` admission and legacy self-host tokens retain their existing behavior. New slice kernels use their unique `slice:<id>` worker reference as both canonical daemon ID and display alias, so their existing bootstrap, key-bound runtime and recovery tokens identify the actual registered worker. The owner-only `allowed_targets` transport scope remains separate from the worker registration identity. Existing client minimum protocol versions remain unchanged.
 - Local Docker slices use the kernel-configured relay when it has a token and a non-loopback `ws://` or `wss://` URL, so hosted Cloud and self-hosted relay deployments expose the slice worker on the same relay fabric as other remote workers. A hosted slice initially receives a short bootstrap token limited to registration and heartbeat. After discovering its relay key, the home kernel obtains a key-bound token that targets only that owner kernel and installs it through the encrypted peer lane with a fresh activation nonce. The worker queues the encrypted install acknowledgement before closing its bootstrap relay socket. After reconnecting, the worker must return that nonce in a worker-originated confirmation whose relay caller identity is bound to the installed key. The owner matches the slice, worker id, relay subject, full relay key, and nonce, then requires same-key live presence plus an encrypted ping before reporting the slice as running. The slice receives no Cloud session or machine credential. Loopback or incomplete relay configuration falls back to a private per-slice relay owned by the home kernel; clients should render the projected `relay_endpoint.private` flag rather than guessing from the URL.
 - Kernel restart reconciliation must not leave runtime-only states active. Local Docker reconciliation inspects the host container: missing/stopped previously running slices become `stopped`, still-running or unverifiable runtime state becomes `unhealthy`, and interrupted `starting`/`stopping` transitions become `unhealthy`.
+- Local 1094 (relay peer unchanged): while the machine starts a slice, `slice.list` answers one `starts` entry for it: `slice_id`, `step` (`building_image`, `loading_image` for the ready-made image of a release, or `starting`), `running_ms` by the machine's clock, and optional `activity`, what the image step works on. A first image build can take hours, and a client may stop waiting for the answer of `slice.start` long before; `status` stays `starting` until the start ends. Clients show `activity` as text only. No client minimum changes: the field is absent when nothing starts.
 - `slice.logs.get` returns structured log entries for local Docker slice provisioner actions and recent container logs. Clients should render these as diagnostics only and must not treat log text as control data.
 - Slice provider auth import/login/alias/remove requests are scoped by provider and the kernel owns displayed provider auth summaries. Removal purges the slice-side provider credential files and clears matching auth summaries from kernel state; `opencode` removes all `opencode:*` account summaries for that slice.
 - Local daemon protocol v770 / relay peer v320 exposes `GetProviderUsageSnapshot {}` with opaque `account_id`, provider/profile id/label, `auth_state`, safe configured `services`, and provider-observed usage meters. Account identities group provider-reported email identities across kernels; profiles without such an identity group only when the machine and native credential scope match. Identity hashes never use credentials. Unobserved/unconfigured native defaults without usage are omitted; explicit profiles retain their status. Clients group by account identity, keep fixed order and select each meter's latest observation. No credential/profile locations leave the kernel. `GetAgentUsageSnapshot {session_id, agent_id}` still requires Room membership and returns observed context and execution route without remote admission credentials. Usage references require protocol 770; missing balances/windows are never estimated.
@@ -2144,7 +2202,7 @@ Current slice-management surface:
 - Relay peer protocol v23 adds an offline-recovery credential beside the short-lived active credential. The recovery token is bound to the same slice relay key and exactly one owner target, permits only `daemon.register`, `daemon.heartbeat`, and `peer.request`, and is capped at 30 days. It cannot route packets or receive peer events. The slice persists it atomically with the relay owner and key, uses it only when the active credential is missing or expired, then asks that owner for a replacement active/recovery pair over the encrypted peer lane. Each successful refresh rotates the recovery credential. A restart after an outage spanning active-token expiry must retain this same-key recovery path; a key or owner mismatch fails closed.
 - Relay peer protocol v24 adds the nonce-bound `ConfirmManagedSliceRelayToken` request and `ManagedSliceRelayTokenActivated` response. The bootstrap credential cannot send a valid confirmation because it lacks the worker-key-bound kernel identity required by the owner. Owner expectations and worker retries are short-lived and bounded; a matching confirmation remains idempotently acknowledgeable for a short window so response loss does not strand the worker. A v24 owner rejects a worker that returns the older install response or cannot perform the confirmation handshake, so mixed-version activation fails closed and requires the owner and slice worker to run the same release.
 - MP-08 / MP-09 / MP-10 / MP-11: a Docker slice has 20 reserved Codex session endpoints. Worker admission counts idle and running Codex leased agents against that pool and refuses another agent with `provider_capacity_reached` before creating its backing session or agent. Delete an unused Codex agent or choose another worker. The endpoint ceiling does not guarantee that the container can run 20 providers: the default 4 GiB memory and 1024-process/thread limits supported roughly 12 Codex agents in a startup drill, with the actual count depending on provider threads, desktop activity and tools. Set `slices.linux.memory_mb` and the provisioner's `CHARIOX_SLICE_DOCKER_PIDS_LIMIT` for a larger workload, then validate it; increasing these resources does not enlarge the endpoint pool.
-- Slice saved state is a kernel-owned product concept, not a Docker-management UX. `slice.state.save` overwrites the active state for the slice, `slice.state.status` returns the active saved-state metadata, `slice.state.reset` removes the active state so future starts use the base slice image, `slice.backup.create` creates an immutable named backup, and `slice.backup.restore` transactionally restores a stopped, agent-free slice. Protocol v301 adds backup archive digests and Docker image identities: restore rejects legacy, corrupt, mismatched, cross-slice, or ambiguous backups before mutation, captures an internal rollback generation, and durably journals that recovery intent before it recreates the container or home volume. The restored state and journal resolution are published in one durable event; only then may the kernel reclaim the previous active generation and rollback backup. If replacement, active-state capture, or durable publication fails, the kernel restores the rollback generation and republishes it as active. After a process or host interruption, durable replay finds any unresolved journal and performs the same rollback before normal runtime reconciliation; failed rollback remains journaled and retains its artifacts so startup fails closed instead of accepting an uncertain machine state. While that journal remains unresolved, the kernel quarantines the slice and rejects start, stop, delete, state, backup, authentication, and Environment operations; it also refuses to journal a second restore for the slice. Durable commit or rollback resolution clears the quarantine. On managed slices, that same resolution event records the broker acknowledgement still owed for the published home generation; the kernel retries it at startup and before the slice's next restore, refuses a new restore while it is owed, retains any rollback archive it names until acknowledged, and never rolls the committed resolution back. A successful restore leaves the slice stopped. Saved state is composite: a Docker image tag and a `/home/slice` archive under the Chariox slice state root. Before save or backup mutates either generation, every local kernel sharing the Docker engine contends on one host-wide disk-admission lock. Chariox first quiesces the source; live capture stops the desktop and pauses the remaining container processes. While the source remains quiesced and the admission lock remains held, Chariox measures the real home volume, target writable layer, Docker capacity, and state-root capacity, budgets archive overhead, retains 2 GiB on both filesystems, and completes commit and archive publication. Missing or unsafe measurements fail closed, the read-only measurement helper is removed, and a paused live source is resumed even when admission rejects the snapshot. Slice records expose only metadata (`saved_state_ref`, `saved_state_status`, `saved_state_updated_at_ms`); clients must not inspect archive contents or expose them to provider transcripts.
+- Slice saved state is a kernel-owned product concept, not a Docker-management UX. `slice.state.save` overwrites the active state for the slice, `slice.state.status` returns the active saved-state metadata, `slice.state.reset` removes the active state and leaves the slice's own container and home as they are, `slice.backup.create` creates an immutable named backup, and `slice.backup.restore` transactionally restores a stopped, agent-free slice. Protocol v301 adds backup archive digests and Docker image identities: restore rejects legacy, corrupt, mismatched, cross-slice, or ambiguous backups before mutation, captures an internal rollback generation, and durably journals that recovery intent before it recreates the container or home volume. The restored state and journal resolution are published in one durable event; only then may the kernel reclaim the previous active generation and rollback backup. If replacement, active-state capture, or durable publication fails, the kernel restores the rollback generation and republishes it as active. After a process or host interruption, durable replay finds any unresolved journal and performs the same rollback before normal runtime reconciliation; failed rollback remains journaled and retains its artifacts so startup fails closed instead of accepting an uncertain machine state. While that journal remains unresolved, the kernel quarantines the slice and rejects start, stop, delete, state, backup, authentication, and Environment operations; it also refuses to journal a second restore for the slice. Durable commit or rollback resolution clears the quarantine. On managed slices, that same resolution event records the broker acknowledgement still owed for the published home generation; the kernel retries it at startup and before the slice's next restore, refuses a new restore while it is owed, retains any rollback archive it names until acknowledged, and never rolls the committed resolution back. A successful restore leaves the slice stopped. Saved state is composite: a Docker image tag and a `/home/slice` archive under the Chariox slice state root. Before save or backup mutates either generation, every local kernel sharing the Docker engine contends on one host-wide disk-admission lock. Chariox first quiesces the source; live capture stops the desktop and pauses the remaining container processes. While the source remains quiesced and the admission lock remains held, Chariox measures the real home volume, target writable layer, Docker capacity, and state-root capacity, budgets archive overhead, retains 2 GiB on both filesystems, and completes commit and archive publication. Missing or unsafe measurements fail closed, the read-only measurement helper is removed, and a paused live source is resumed even when admission rejects the snapshot. Slice records expose only metadata (`saved_state_ref`, `saved_state_status`, `saved_state_updated_at_ms`); clients must not inspect archive contents or expose them to provider transcripts.
 
 The saved-state archive budget includes apparent home bytes, compression slack,
 and a conservative per-entry tar-metadata bound. When Docker and state storage
@@ -3113,7 +3171,8 @@ protocol is unchanged: a leased agent's UI call runs on its home kernel, which h
 ```
 Subscribe { session_id: "__ui_surface__", attachment_id: "__ui_surface__", subscription_scope: "ui_surface", heartbeat_interval_ms? }
 Request  RegisterUiSurface { subscription_request_id, name, kind: "desktop"|"phone"|"tablet",
-                             registrations: [UiActionDeclaration], state: Object }   -> UiSurfaceRegistered { surface_id }
+                             registrations: [UiActionDeclaration], state: Object,
+                             resume_surface_id? }                                    -> UiSurfaceRegistered { surface_id }
 Request  UpdateUiState { surface_id, revision: u64, state: Object }                  -> UiStateUpdated { revision }
 Request  AnswerUiAction { call_id, ok: bool, value?, code?, message? }               -> UiActionAnswered { call_id }
 Request  UnregisterUiSurface { surface_id }                                          -> UiSurfaceUnregistered { surface_id }
@@ -3122,10 +3181,18 @@ Event    ui_action_cancelled { surface_id, call_id, code }                      
 ```
 
 - Relay only, like `kernel_resources`: a direct socket refuses the scope and the four requests with `ui_surface_relay_only`.
-- The surface is bound to the named subscription and lives exactly as long as it; a new registration on it replaces the
-  surface. A call in flight on a surface that ends fails `UI_CLIENT_GONE` and is never sent again.
+- The surface is bound to the named subscription; a new registration on it replaces the surface. Unsubscribe ends the
+  surface at once. A call in flight on a surface that ends fails `UI_CLIENT_GONE` and is never sent again.
+- When the link drops, the surface and its open calls stay for 3 seconds (protocol 1078). In that time the same client can
+  register on a new subscription with `resume_surface_id`: it gets the same `surface_id` back, the open calls go on, and
+  cancellations from the time without a link are sent. The registration raises the state's `revision` by one on both
+  sides. An unknown or ended `resume_surface_id` registers a new surface; one of another client is refused
+  `ui_surface_not_yours`.
 - Registrations are checked against the compiled `apps/kernel/src/runtime/ui_surface/shell-ui-actions.json` with
   `check_registration` (`ui_action_mismatch`). State is at most 64 KiB, an answer at most 256 KiB.
+- protocol 1099: `room.job` takes `show_in_machines` and `stop` only. Moving a waiting command to a paid machine is the
+  person's click (`machine.acquire`, person-only): the kernel refuses `run_remotely` from an agent as `person_only` and names
+  `chariox.machines.acquire`, where the owner's card or no-ask limits decide.
 - The subscription belongs to the person client that opened it (its authenticated identity and subscription key);
   Register, UpdateUiState, AnswerUiAction and UnregisterUiSurface from any other client are refused `ui_surface_not_yours`.
 - The surface's client is the requester's authenticated identity (`KernelCaller.client_id`). A person relay connection's
@@ -3209,6 +3276,50 @@ Rules:
   cannot apply `changes` re-watches the key with `known_revision: null`.
 - The owner's `incoming_call` and `call_hand_over` interactions (local 1040) carry
   `call: { number, contact_name, machine_id, machine_name }`. All four are strings.
+  Local 1066: `call.agent_unavailable: { reason, remedy? }` on a ringing card says why the call agent is not offered
+  (`agent_answers` and the typed reply are absent then); `remedy` is the settings page that helps:
+  `wifi | call_agent | accounts`. The card changes in place while it rings. `CallAgentState.unavailable` carries the
+  same `remedy`, and while a call takes away the phone's internet the agent is `unavailable`, `hand_to_agent` is
+  refused with `call_agent_unavailable`, and the person keeps the call.
+  Local 1075: an agent gets the words of a call only when the person's own message started its turn or
+  came into it. The person is the owner of the phone's kernel: a message that a guest of the Room wrote or
+  changed is not theirs, and a turn that a guest began or wrote in has no words, also when the owner wrote in
+  it. A message of an agent that a guest owns, or sent from a turn a guest wrote in, counts as the guest's from the
+  moment the turn gets or reads it, and so does a message from another machine, which does not say who asked for
+  it; only a phone's own fixed sentence that a requested call ended is nobody's message. What an agent sends with a kernel request counts the same way. An agent started in a turn a guest wrote in,
+  alone, in a batch, by a workflow or as a fork, stays the guest's for its whole life (`works_for_a_guest` on the agent, only
+  when true). A task with such a turn stays the guest's too (`for_a_guest` in `agent_work`, only when true): its later
+  turns, after a wait, a question, a usage limit or in a fresh agent, count as written by the guest. What a turn was
+  given before stays given. Otherwise
+  `read` answers `call_text_not_asked` and `history` leaves the words out. While the phone is locked an agent's
+  `read` and `history` answer `call_text_locked`. An agent outside Chariox gets no words at all: `read` answers
+  `call_text_only_in_chariox`. The same agent's `person_inbox` says that a call took place, without
+  the summary. A forwarded `Call` or Inbox request says that the person asked in the optional
+  `on_behalf_of.person_asked`, sent only to a kernel that advertises `person_asked_v1`; absent means not asked.
+  The agent that sent a `request_call` may `read` that one call once it ended, without the person asking again and
+  under the same lock, but not in a turn that a guest wrote in; for a call on another kernel its own kernel refuses that
+  read before it is sent. The kernel goes by who sent the request, not by its `requester`, and forgets it when it restarts.
+  The message to `requester` says how the call ended and nothing of what was said.
+  Local 1077: `Call` with `command: { op: "delete", call_id }` deletes one ended call: its entry, its text and its
+  notices. The answer is `{ event: "deleted", call_id }`, also when the call was deleted before. An open call answers
+  `call_still_open`. An agent may send it in a turn that the person's message began; otherwise it gets
+  `call_delete_not_asked`, while the phone is locked `call_text_locked`, and outside Chariox
+  `call_delete_only_in_chariox`.
+  `CallServiceStatus.deleted_calls` counts the deletions (absent while there are none); a client that shows the
+  call list reads it again when the number changes.
+  Local 1081: once the phone's Vault was open, the words of a call (its text, the summary, the instruction and what
+  the person told the agent) are kept locked, and read only while the Vault is open. A call whose words are missing
+  for that reason carries `text_locked`: `vault` while the Vault is closed, `other_vault` when they were locked with a
+  Vault this kernel no longer has. `CallServiceStatus.texts_locked` is true while the closed Vault hides kept texts;
+  a client that shows a call reads it again when it changes. A summary in the Inbox says instead of its words how
+  to read them.
+  A text message is locked the same way once it was read (`mark_read`), or at once when it was sent. An unread one
+  stays readable, also while the Vault is closed. A locked `SmsMessageRecord` has an empty `body` and `text_locked`;
+  its `SmsThreadSummary` has an empty `last_message_preview` and `text_locked` when that text is the newest. A client
+  never sends an empty body again. `messages` changes when the Vault opens.
+  Local 1100: `CallPolicy` drops `outbound_requires_confirmation` and `outbound_allowed_numbers`. An agent dials
+  when the person asks without a confirmation card and without checking `blocked_numbers` (which apply to incoming
+  calls only; emergency numbers remain refused).
   A withheld number, missing contact name or unavailable machine name is `null`.
   The title gives the caller's name, number or “Unknown caller”. A viewer on
   another machine can add the phone's name once.
@@ -3927,15 +4038,26 @@ Workflow trigger and deployment direction:
 - protocol 1012 / relay peer 449: `AppConfirmationFrame.input`, the exact input
   the kernel runs when the person confirms (sorted pretty JSON, cut with a "N more bytes" note
   past 4096 bytes), written by the kernel and required in every `app_confirmation`.
-- protocol 1011 / relay peer 448: standing permissions and a backend preview. `GrantAppStanding
-  {installation_id, account, repo, class: merge|close|delete_branch|review, expires_at_ms?}`, `RevokeAppStanding
-  {installation_id, standing_id}` and `ListAppStanding {installation_id}` answer `AppStanding {installation_id,
-  standing: [{standing_id, account, repo, class, created_at_ms, expires_at_ms?, uses, last_used_ms?}]}`; only the
-  owner can, the account must be bound and the installation must declare an action of that class
-  (`standing: {class, repo, account}` in `schemas/ui-actions.json`). `AppInstallationSummary.standing_permissions` counts
-  them (absent when none). `app_confirmation.preview` (`[{label, value}]`, 1 to 12 rows of plain text) carries the
-  rows a backend-served App answered when no App Tab shows the preview; the card then has no `view`. A direct tool
-  call of an action that needs approval or confirmation is refused with `USE_APP_VIEW_INVOKE`.
+- protocol 1063 / relay peer 477: what agents may do in an App, one switch per group of its actions.
+  `ListAppAgentRules {installation_id}` and `SetAppAgentRule {installation_id, change: {switch: {group, value:
+  allow|ask|off}} | {end_exception: {exception_id}}}` answer `AppAgentRules {installation_id, groups: [{id, name, does:
+  read|change, labels?, start, value}], exceptions: [{exception_id, group, agent_id, agent_name, scope?, created_at_ms,
+  uses, last_used_ms?}]}`. Only the owner reads them; an agent's own request may make a switch stricter and nothing else
+  (`person_only`). `AppInstallationSummary.agent_groups` carries the same groups (absent when the App says nothing).
+  `app_confirmation` gains the required `group_name` and the optional `labels`
+  (`private|reaches_people|spends|permanent|security`), and its card has three answers: `confirm`, `always` and
+  `cancel`. An action the person turned off answers `TURNED_OFF`. `GrantAppStanding`, `RevokeAppStanding`,
+  `ListAppStanding`, `standing_permissions`, `AppViewAction.effect` and the camera's `policy` with `set_policy` are gone:
+  the camera's commands follow the switches of the Camera App.
+  The reserved `installation_id` `chariox:texts` carries one group, `send`: whether agents may send texts from this
+  machine (`docs/KERNEL_ACCESS.md`). Same requests and answers, no new shape.
+- protocol 1086: `ListAppInstallations` answers the owner with `builtin_apps_missing`, one sentence that names the built-in
+  Apps this start could not add, why, and what to do (for example no usable Node.js). An App whose first start failed after
+  it was accepted joins the sentence then. Clients and agents show it as it is; it is absent when none is missing, and a
+  later start replaces it. The new failure code `app_install_node_configured_unusable` says that `CHARIOX_NODE_BIN` names
+  a Node.js the App runtime refuses.
+- protocol 1011 / relay peer 448: `app_confirmation.preview` (`[{label, value}]`, 1 to 12 rows of plain text) carries the
+  rows a backend-served App answered.
 - protocol 1012: sign in to a provider from a Vault entry. `SendProviderLoginVaultEntry {login_id, credential_id}`
   answers `ProviderLoginVaultEntrySent {login_id}`. The login must be a running terminal API-key login
   (`opencode_go_api_key`, `opencode_zen_api_key`); the kernel waits for the provider's "Enter your API key" prompt,
@@ -4682,7 +4804,10 @@ Workflow trigger and deployment direction:
   (both take `--kernel NAME`).
   A stalled turn's decision (**Agent stalled**: Resume, Cancel, Start fresh; id
   `provider-stall-…`) shows in its agent's pane instead of as a card and is marked critical for
-  its severity only. It is listed and answered like a card: it is in `OwnerInteractionsListed`
+  its severity only. A command that stands still raises the same kind of decision (**Command
+  stands still**: End command, Keep waiting) once none of its processes has run for ten minutes
+  while a tool call waits for it; End command ends that command alone and the turn goes on.
+  Either one is listed and answered like a card: it is in `OwnerInteractionsListed`
   with no `person_only`, and outside events carry it as a question, so an agent acting for the
   owner recovers a stalled turn with `chariox interaction answer` (row 931).
 
@@ -5065,7 +5190,8 @@ a failed host action or lost reply requires a new App request.
 
 The offer's card carries **Accept** (`accept_host_action`) next to **Decline**: a client's Accept sends `AcceptAppHostAction`
 (the same request `/app host accept` sends) and does the action it returns; answering the card with that choice id through
-`RespondToInteraction` is refused. The file-share card likewise carries **Choose files** (`choose_files`, answered by
+`RespondToInteraction` is refused. These cards say who asks, for what and on which machine, in the sentences of
+`docs/runtime-card-types.json`; a text terminal adds its own command line. The file-share card likewise carries **Choose files** (`choose_files`, answered by
 `GrantAppFile`) and the file-save card **Save file** (`save_file`, answered by `SaveAppFileExport`); neither is a reply.
 
 The accepting terminal performs the action on its own machine. TUI users type
@@ -5183,7 +5309,9 @@ ends, settlement can finish the wait immediately. Done requires public output an
 unresolved obligation, except open watched processes, jobs, terminal watches and
 delegates: the turn ends done and their end wakes the agent as an `after_turn`
 event. For any other unresolved obligation one persisted correction is permitted;
-another invalid end blocks on one kernel-owned interaction. Provider failures also block.
+another invalid end blocks on one kernel-owned interaction. A successful outcome that comes too late
+for those turns to read wakes the agent as an `after_turn` event; the last one also ends the work.
+Provider failures also block.
 The kernel sweeps every 30 seconds; 15 minutes without progress notifies
 attached/reconnecting clients; uncertain submission escalates after 2 minutes
 without replay.
@@ -5209,13 +5337,19 @@ prompt id because the worker fences a rejected one.
 row 787) is the mutating reconciliation: the worker answers with its receipt for the exact home prompt
 under the home binding's execution lease, and when it has none it records `AdmissionRejected(not_received)`
 under the admission lock, so a submit that arrives later is refused and the home settles the turn once
-with that reason (no automatic replay). A worker that no longer holds the leased agent (a restart, a
+with that reason (no automatic replay, except once right after a broken direct link, below). A worker that no longer holds the leased agent (a restart, a
 dropped lease) and kept no receipt of the prompt answers `not_received` for that lease too, once the
 caller's retained binding authorizes it. Its admission of a prompt the restart interrupted, left
 `Dispatching` or waiting for memory, it settles durably too: `not_received` before the prompt's provider
 run was bound, `interrupted` after, when the turn may have started. The home settles only on this encrypted answer after its usual
 receipt checks; a relay error, which the relay reports before the worker's key is checked, keeps the
 prompt in reconciliation.
+When the direct link broke before the answer to a submit and the relay did not repeat it, the home first asks
+the worker, for up to 30 s, with `GetLeasedPromptReceipt`. It sends the prompt once more, under the same
+prompt id, only on the worker's own word that it never arrived: the worker holds the leased agent and has no
+receipt, or, when that agent is gone, it answers `not_received` to `ReconcileLeasedPromptReceipt`; the home
+then renews the agent first. No answer, any other answer or a second broken link sends nothing and leaves
+the prompt in reconciliation.
 `GetLeasedPromptReceipt` stays read-only; the lease probe relies on it changing nothing. A leased turn's completion
 settles the home task as a local turn does, so delegators wake, and a leased
 run's `chariox.events.*` calls are forwarded home over `ForwardMetaRuntimeTool`
@@ -5996,11 +6130,18 @@ relay error codes `dictation_model_missing`, `dictation_audio_invalid`,
 `dictation_603_snapshot`). Older kernels refuse the request; clients require603 for the expanded contract. See
 `docs/DICTATION.md`.
 
+Allocated 1082 (relay peer unchanged): on a phone the `Dictation` status has `better`, a better speech model beside the
+small one: `model_id`, `size_bytes`, `free_bytes_needed`, `memory_bytes`, `model` (the same states), `in_use` and
+`small_model_ready`. A machine with one model leaves it out. `download_better_model { mobile_data }` starts or resumes it;
+with `mobile_data: false` it is refused off Wi-Fi with `dictation_mobile_data`, and the person decides whether to send
+`true`. `use_better_model { on }` changes between the two. New refusals: `dictation_mobile_data`, `dictation_no_space` and
+`dictation_no_better_model`. The owner's agents may send both.
+
 Allocated 1040 (relay peer unchanged) adds the `Device` request and reply: device services, a phone's
 system controls on the Linux services its shell uses, so the shell's quick settings and Chariox
 always show the same state. `Device { command }` names the area in `op` and the step in `action`;
 the reply is `Device { result }` with the state after the command. `areas` lists `network`,
-`bluetooth`, `modem`, `sound`, `display`, `power` and `contacts`, each `available` with its
+`bluetooth`, `modem`, `sound`, `display` and `power`, each `available` with its
 `service` or `absent` with a `reason` (off Linux every area is absent: "Device services need
 Linux."). `wifi` (NetworkManager): `status`, `set_enabled { enabled }`, `scan`,
 `connect { ssid, selection_id?, password_ref?, request_password? }` (1041) and `forget { ssid }` answer `{ enabled, radio_available, networks }`,
@@ -6030,35 +6171,16 @@ request comes from the device's locked screen.
 device with `id`, `name`, `default`, `volume_percent` and `muted`, the default one first; volume
 and mute go to the default device of the `target`. `display` (the kernel backlight, read from its
 files and set through logind on the foreground session of the kernel's user): `status` and
-`set_brightness { percent }` (1 to 100, never 0) answer `{ brightness_percent }`. `power` (UPower and Linux `/sys/class/power_supply`, read only): `status` answers `{ battery_percent, state, seconds_to_empty?, seconds_to_full?,
-on_external_power, warning, not_charging_reason? }`, where `state` is `charging`, `discharging`, `full`, `not_charging`
+`set_brightness { percent }` (1 to 100, never 0) answer `{ brightness_percent }`. `power` (UPower and Linux `/sys/class/power_supply`): `status` and, since 1068,
+`set_battery_saving { enabled }` answer `{ battery_percent, state, seconds_to_empty?, seconds_to_full?,
+on_external_power, warning, not_charging_reason?, battery_saving? }`, where `state` is `charging`, `discharging`, `full`, `not_charging`
 or `unknown`, `warning` is `none`, `low`, `critical` or `shutdown_imminent`, and `not_charging_reason`
 (omitted while charging, unplugged, or when no cause is identified) is `thermal`, `charge_limit`,
-`paused`, `weak_charger` or `full`. `contacts`
-(evolution-data-server on the session bus, the address book GNOME Contacts, Calls and Chatty
-read): `list { query?, limit?, offset? }` (`limit` 1 to 2000, 50 when absent; `offset` 0 when absent) answers
-`{ kind: "list", contacts, total, next_offset? }`, the contacts as `{ id, name, phones, emails, organization?, favorite, is_me, photo_data_url? }` sorted by name,
-`total` counting every match and `next_offset` present when more contacts remain beyond the page; `query` keeps the contacts whose name, organization or email address contains
-it or one of whose phone numbers it is, where spaces, dashes and brackets do not count and a
-national number finds its `+` country-code form. `get { id }`,
-`create { name, phones, emails, note?, organization?, favorite?, is_me? }` and `update { id, name, phones, emails,
-note?, organization?, favorite?, is_me? }` answer `{ kind: "contact", contact }`, the contact with its `note`,
-`organization`, `favorite` (`X-FOLKS-FAVOURITE`), `is_me` (`X-CHARIOX-MY-CARD`, atomically cleared on all other contacts when set true) and inline `photo_data_url` (validated JPEG/PNG/WebP/GIF up to 256 KiB); `delete { id }` answers `{ kind: "deleted", id }`. A phone is `{ number, label? }`
-with `label` `mobile`, `home`, `work` or `other`; an email is `{ address, label? }` with `label`
-`home`, `work` or `other`. `update` replaces these fields and leaves every other line of the
-contact's vCard (photo, addresses, `X-` fields) as it was. Protocol 1041 (row 1145) adds
-`preview_import { vcard_text?, path? }` (read-only dry run returning `{ kind: "import_preview", total_in_file, new_count, merge_count, unchanged_count, skipped_count, items }`),
-`import_vcard { vcard_text?, path? }` (imports vCard 2.1/3.0/4.0, merges duplicates by normalized phone or case-insensitive email, stores a memory-only undo batch, and returns `{ kind: "imported", batch_id, total_in_file, created, merged, unchanged, skipped }`),
-`undo_import { batch_id }` (removes created contacts and restores merged contacts byte-for-byte, returning `{ kind: "import_undone", batch_id, removed, restored }`),
-and `export_vcard { ids? }` (read-only export of all contacts or named ids returning `{ kind: "exported", vcard_text, count }`). `device-contacts-1041.json` pins the 1041 shapes (Rust hash test `device_1041_contacts_snapshot`).
+`paused`, `weak_charger` or `full`.
 The target kernel resolves the Wi-Fi entry locally and passes its value only to NetworkManager.
 The SIM `pin`, `puk` and `new_pin` exist only in the request. The kernel hands them to
 the SIM, redacts them in command records and keeps them out of receipt
-fingerprints. Contact data is the person's: a contacts command record (type `device.contacts`)
-holds the step and the contact's `id` only, the contact fields, `vcard_text`/`path` and a `query` are redacted in it and
-so in receipt fingerprints, the reply to a contacts change is kept in the command cache's memory
-and never in its file, `Debug` output shows ids and counts, and the kernel logs no contact text.
-The reads (`areas`, each `status`, and the contacts `list`, `get`, `preview_import` and `export_vcard`) run again on a retry and are
+fingerprints. The reads (`areas` and each `status`) run again on a retry and are
 neither cached nor audited; every other command is a change with a receipt. A gateway caller waits 120 s longer for
 a Wi-Fi `connect` and 75 s longer for a Bluetooth `pair` or `connect`. Refusals are machine request
 errors with a `code` and a message saying what to do next: `device_bus_unavailable`,
@@ -6074,9 +6196,7 @@ errors with a `code` and a message saying what to do next: `device_bus_unavailab
 `sim_puk_required`, `sim_puk_invalid`, `sim_puk_wrong`, `sim_puk_blocked`, `sim_carrier_locked`; `sound_absent`, `sound_no_device`, `sound_device_unknown`,
 `sound_volume_invalid`, `sound_refused`, `sound_unavailable`; `display_absent`,
 `display_no_session`, `display_screen_off`, `display_brightness_invalid`, `display_refused`,
-`display_unavailable`; `power_no_battery`, `power_unavailable`; `contacts_absent`,
-`contacts_not_found`, `contacts_invalid`, `contacts_limit_invalid`, `contacts_refused` and
-`contacts_unavailable`. `device-1040.json` pins the shape (Rust hash test
+`display_unavailable`; `power_no_battery` and `power_unavailable`. `device-1040.json` pins the shape (Rust hash test
 `device_1040_snapshot`). `device-sim-puk-1040.json` pins the PUK request in
 `device_1040_sim_puk_snapshot`. Older kernels refuse the request; clients feature-detect 1040. Agents
 send it through `chariox.kernel_request` (guide `device/phone-settings`).
@@ -6097,17 +6217,31 @@ that waits for its PIN are also Inbox notices of origin `kernel` (card type
 `notify_person_notice_origin_agent`, ids `device:battery_low` and `device:sim_pin_required`) for
 as long as the condition lasts: raised when it begins or is found at start, removed when it ends.
 
+1068 adds battery saving (row 1827). The mode belongs to the machine, survives a restart of its
+kernel and is `battery_saving` in the `power` status; a page follows the mode of the device it is
+shown on, never of a machine it looks at. While the battery charges, the mode ends at 80 percent,
+however it was turned on; turned on by hand at 80 percent or more, it stays until the next charge
+passes 80 percent. At 20 percent and discharging, the kernel asks once with the Inbox notice
+`device:battery_saving_question`, whose action is `turn_on_battery_saving` (`kernel_id`, `label`,
+`dismiss_label`), and again only after the battery was charged above 20 percent. A charger or
+turning the mode on removes the question. While it stands, `device:battery_low` is not shown
+beside it. A client shows the question only on the device `kernel_id` is. Where the device pack
+made the directory `/run/chariox-battery`, the kernel writes `normal` or `saving` to
+`/run/chariox-battery/mode` for the machine's own services; a missing file means `normal`. Heat
+never changes the mode.
+
 1040 serves a machine's device settings as kernel resources (section 4.1.1), so no settings
 panel reads them on a timer. `device_areas` (no params) is the `areas` reply. `device_area`
-(`{ area }`, one of `network`, `bluetooth`, `modem`, `sound`, `display`, `power`, `contacts`,
+(`{ area }`, one of `network`, `bluetooth`, `modem`, `sound`, `display`, `power`,
 `lock`) is the reply of that area's `status` request, `{ result: { op, ... } }`, read through the router as
 the watching caller; a client paints the copy it holds and is answered `unchanged` or the
-snapshot, as for every resource. `contacts` is the exception: its data is `{ mark }` and holds no
-contact, and a client lists again with its own query when the revision moves. The mark is not
-kept across kernel starts and moves whenever nobody watched for a while, so a client that was
-away always lists again. A status the machine cannot give (`power_no_battery`, `mobile_absent`,
+snapshot, as for every resource. A status the machine cannot give (`power_no_battery`, `mobile_absent`,
 `device_bus_unavailable`, ...) refuses the watch with the request's own code; `device_areas`
-tells when to watch again. Unlike the other resources, these are never read to find a change:
+tells when to watch again. The refusals of a phone's modem that is late keep the watch, and its
+snapshot follows once the modem is there, without a new request: `mobile_absent` for `modem`, and
+while the modem's program does not answer, `mobile_unavailable` for `modem` and the
+`local_transport_error` of the resource `messages`.
+Unlike the other resources, these are never read to find a change:
 the device services follow each watched area and the feed reads it when they say it changed,
 at most once per 500 ms per area, and sends a snapshot only if its revision moved. A follower
 that has just started says so once, so what changed while it started is read too. Followed
@@ -6115,10 +6249,14 @@ while at least one client watches the area and not otherwise: NetworkManager, Bl
 ModemManager and UPower by the D-Bus signals of the properties the panel shows (a Wi-Fi
 strength or a modem signal quality counts once it moved 5 points); sound by one
 `pw-dump --monitor` process; the screen by inotify on the backlight's files, which the Linux
-backlight class notifies on every change; the address book by an EDS book view
-(`ObjectsAdded`, `ObjectsModified`, `ObjectsRemoved`). A change made through the `Device`
+backlight class notifies on every change. On the phone image `device_areas` also
+follows the modem guard's file `/sys/kernel/chariox_modem_guard/state` by inotify. While it reads
+`dead` (the modem's program crashed twice, and the guard leaves the modem off), `modem` is
+`absent` with the reason `Calls and Wi-Fi stopped. Restart your phone.`, even though ModemManager
+still runs. With any other word, or without the file, `modem` again follows ModemManager; the guard
+leaves `dead` only when the phone restarts. A change made through the `Device`
 request is told to the same follower, so the snapshot follows the reply. Off Linux `device_areas`
-answers every area absent and each `device_area` but `contacts` is refused with
+answers every area absent and each `device_area` is refused with
 `device_unsupported`.
 
 Allocated 1040 adds `DeviceArea::Lock` (`op: "lock"`) and
@@ -6133,7 +6271,20 @@ kernel refuses agent inference and data requests (and non-lock resource watches/
 the device's own screen — matched both by local transport (`same_computer`) and by persisted
 `public_key_thumbprint` of browsers that previously connected over local loopback so reloading the
 phone UI cannot bypass the lock — returning `device_locked`, while leaving remote owner clients
-unaffected. `device-lock-1040.json` pins the shape (Rust hash test `device_1040_lock_snapshot`).
+unaffected. Refused resource watches are not kept, and the ones already running end when the
+device locks: a client on that screen sends its watch set and its refused reads again once
+`device_area { area: "lock" }` says `locked: false`.
+`device-lock-1040.json` pins the shape (Rust hash test `device_1040_lock_snapshot`).
+The power button and the way to sleep lock only a machine with a screen: a panel, a device pack's screen, a kiosk
+session, or a desktop login on a seat of a machine with a display output. On any other machine a saved lock without a PIN is released when the kernel
+starts, because nobody could open it there; one with a PIN stays until `unlock`.
+
+Allocated 1073 (row 1764, relay peer unchanged) adds what an App plays on this device's own speaker: optional
+`LockState.sound { title, line?, playing }`, sent only to the device's own screen and only while `locked`,
+and the `lock` actions `pause_sound` and `resume_sound`, which that screen may send while locked. From any
+other caller they are refused with `device_screen_only`; an agent uses the App that plays. A paused sound is
+shown for ten minutes, a failed one too with `playing: false` and a `line` that says so, and nothing is shown during a call. The `device_area` snapshot of `lock` follows each
+change. `device-lock-1073.json` pins the shape (Rust hash test `device_1073_lock_screen_sound_snapshot`).
 
 The same row has the kernel show its owner's Inbox on the machine's own shell, with no protocol
 shape: where the session bus has a notification service (`org.freedesktop.Notifications`, on the
@@ -6410,6 +6561,61 @@ create request sends `{"kind": "http"}` and the kernel picks both), `InvokeAgent
 The `schedule`, `http` and `notification` prompt origins also travel in
 `SubmitLeasedPrompt.git_context.prompt_origin`: the home refuses a worker below peer 381 instead of sending one. `local_daemon_protocol_http_agent_trigger_shape_is_versioned` pins the shapes.
 
+Allocated 1087 (relay peer unchanged, row 2000) adds `new_key` to `UpdateAgentTrigger`: true gives the address of an HTTP trigger a
+new key at once. `ingress_id` is that key: 256 random bits, sent to the owner of the trigger's agent only. Other members of the Room
+and every agent, whichever Room or kernel it asks about, get the trigger with an empty `ingress_id`, and the key is masked in the
+Room's history. The local gateway answers 401 on every path without it. An address of an earlier kernel, whose key was the
+trigger's `id`, gets a new one when this kernel starts. After each new key the trigger's `last_error` says that the address must be
+copied again, until a request arrives; a gateway that does not start is reported beside it and started again. Whoever calls the address from a command line shows the key to the computer's other users
+while that command runs. An agent that sets the address up elsewhere calls `chariox.vault.generate` with `trigger_id`: the address gets
+a new key and is stored in the Vault for the one use named there, and the agent gets the entry's id only.
+
+Allocated 1070 (relay peer unchanged, row 1855) makes an HTTP trigger's page a visitor's own: a
+visitor sees their own requests and the answers to them, the Room stays the owner's full view.
+`OpenAgentTriggerVisitor {session_id, trigger_id, visitor?}` answers `AgentTriggerVisitorOpened
+{visitor}`: the value given, or a new one when the kernel does not know it for this trigger. The
+kernel keeps only its hash; the page server keeps the value in an `HttpOnly` cookie for the page's
+path. `InvokeAgentTrigger` takes `visitor?` (a page sends the value it has or an empty one, a
+program none and is a visitor of its own for that request) and `accepted` returns `visitor`.
+`ReadAgentTriggerTranscript {session_id, trigger_id, visitor?, before?}` answers
+`AgentTriggerTranscript {page: {ingress_id, agent_id, agent_alias, enabled, online, turns,
+next_before}}` with up to 20 of the visitor's requests, oldest first: `{position, prompt_id, input,
+sent_at_ms, state: waiting|working|done|stopped, finished_at_ms, answers: [{text, at_ms}],
+answered_elsewhere, not_confirmed, images}`. Answers carry the agent's text, without its reasoning
+and tools. `answered_elsewhere` says that the answer, or the rest of it, belongs to another
+conversation; `ReadAgentTriggerReply` takes `visitor` and has the matching reply
+`answered_elsewhere {text}`. `ReadAgentTriggerPicture {session_id, trigger_id, visitor, prompt_id,
+image}` answers `WorkspaceFileContent` for the picture at that place in the turn's `images`.
+`ResendTriggerDelivery` takes `visitor?`; without it the owner resends. A `steer` request from a
+page joins a running turn only when that whole turn is the same visitor's, otherwise it waits for a
+turn of its own. Requests from before 1070 stay in the Room only. A stored `http` source no longer
+carries `recent_firings`. The shapes are pinned by
+`local_daemon_protocol_http_agent_trigger_shape_is_versioned`.
+
+Allocated 1079 (relay peer unchanged, row 1860) gives every visitor of an HTTP trigger's page an
+agent of their own. It has the settings of the trigger's agent and an empty conversation, runs
+without a runtime token or any other tool of the kernel, and works in a folder of its own beside a
+read-only view of the trigger's folder. A program that calls the address, one without a visitor,
+keeps the trigger's agent. Where an agent cannot be kept to such a place, `InvokeAgentTrigger`
+answers a page `visitors_refused` and starts nothing. `ReadAgentVisitorAccess {session_id,
+agent_id}` answers `AgentVisitorAccessRead {refused: string | null}`: the reason in words for the
+owner's trigger menu, `null` when visitors are taken. The page carries `takes_visitors`, and each
+turn `new_conversation`: the agent that got this request knows nothing of the ones before it. The
+page's `agent_id` is the visitor's own agent once they have one. The shapes are pinned by
+`local_daemon_protocol_http_agent_trigger_shape_is_versioned`.
+
+Allocated 1091 (relay peer unchanged, row 1997) lets the owner choose what the agents of an HTTP
+trigger's visitors may use beyond reading the shared folder. A stored `http` source carries
+`visitor_access`, a map of name to bool that names only what this kernel keeps to. Everything is
+`false` in a new trigger and in one stored before 1091. `UpdateAgentTrigger` takes `visitor_access?`
+with the names to change; an unknown name, or a trigger that is not `http`, refuses the whole
+request. The first name is `change_files`: the visitors' agents may change files of the shared
+folder, except those that set up programs and agents there (`.git`, `AGENTS.md`, `.mcp.json` and
+the like). What is turned off ends at once, also in the middle of an answer; what is turned on comes
+with the next request an idle agent gets, so one already waiting behind an answer runs without it.
+The shapes are pinned by
+`local_daemon_protocol_http_agent_trigger_shape_is_versioned`.
+
 Allocated 1006 (relay peer 445) gives agent triggers the Workflows panel's trigger options. A
 `schedule` source is `{"kind": "schedule", "trigger": {"kind": "interval", "every_seconds"} |
 {"kind": "cron", "expression", "timezone"}, "repeat": "once"|"every", "overlap_policy"?:
@@ -6427,7 +6633,7 @@ default both), `parser` (`{"kind": "path_template", "template"}` with a `:prompt
 `recent_firings` (the last 64 HTTP firings). `InvokeAgentTrigger` is now `{session_id, trigger_id,
 input, http?: {body_base64, content_type}}`: `input` is what the gateway's parser (the publication
 parser) made of the request; a non-conforming `input` answers `invalid_input {message}` and
-delivers nothing. `ReadAgentTriggerHttpOptions {session_id, trigger_id}` answers
+delivers nothing. (1070 drops `recent_firings` and names the visitor.) `ReadAgentTriggerHttpOptions {session_id, trigger_id}` answers
 `AgentTriggerHttpOptionsRead {enabled, options}` for the local gateway and the hosted ingress, and
 `ReadAgentTriggerReply {session_id, trigger_id, prompt_id}` answers `AgentTriggerReplyRead {reply:
 pending | completed {text} | failed {message}}` for a sync response, only for the trigger's own
@@ -6451,8 +6657,7 @@ Relay peer 380 carries the new `schedule` and `notification` origins in a leased
 `prompt_origin`: a worker below 380 cannot read them, so the home refuses it instead of sending one.
 Once admitted, it stays `resent` even after the replacement finishes, a later processing error,
 or a restart from a stale session event or snapshot. Whoever may prompt the agent may resend. An HTTP
-trigger's `AgentTriggerTranscript` also carries `deliveries`, the `not_confirmed` entries of that
-trigger, for the local trigger page. The shape is
+trigger's page shows a visitor their own `not_confirmed` requests (1070). The shape is
 pinned by `local_daemon_protocol_trigger_delivery_shape_is_versioned`.
 
 The TUI advertises `/trigger resend <prompt-id>` and shows unconfirmed firings
@@ -7032,7 +7237,8 @@ dispatch failed: <message>` entry and, for a process exit, the bare exit text; t
 entry text carries no new serialized field. A Claude account whose plan limit is
 reached still passes the credential check, because the limit answer proves the token
 authenticated. Claude's `You've hit your <session|weekly|usage|...> limit` dialogs are
-all usage limits.
+all usage limits. A turn on another machine whose provider stopped answering gets no
+such entry (see Failed requests).
 
 Every source kernel filters its own durable part. The gateway commits imported
 records and each source cursor together before acknowledging that source. Target
@@ -7064,6 +7270,10 @@ prompt produces the normal prompt lifecycle events. If the event cannot be recor
 delivery, the request fails with the code `prompt_steer_event_unrecorded` and a
 message that names the steer id, says it was delivered and must not be sent again;
 it is distinct from `prompt_steer_rejected`, which means nothing was delivered.
+When `SteerQueuedPrompt` goes to an agent on another machine and that machine does
+not confirm it, the request fails with `prompt_steer_waiting`: the message is held
+in the queue and settles by itself, so do not send it again. If the hold could not
+be saved, the code is `prompt_steer_unconfirmed`; check the agent first.
 Local 591 and relay peer 197 add this event shape, and
 `RelayStatus.status.capabilities` advertises `outside_steer_events_v1` for it.
 
@@ -7184,15 +7394,51 @@ later.
 
 Local 1015 (relay peer unchanged) adds the opt-in `mirror_subscribe` capability `layout_delta:true` for `wire:2`; the
 subscribed reply echoes it when accepted. The viewer already re-lays out its copy of the page at a new size in the same
-frame (the live layout contract above). For such a subscription, once its snapshot is complete (`snapshot_complete`,
-so no `deferred` box still holds the old geometry), a change of the page size no longer resets the stream with
-`resetReason` `layout`: the next credit is an ordinary delta whose header carries `css_width` and `css_height`, sent at
+frame (the live layout contract above). For such a subscription, a change of the page size no longer resets the stream with
+`resetReason` `layout` once its snapshot is complete (`snapshot_complete`, so no `deferred` box still holds the old
+geometry), nor before that while the page keeps its width: the next credit is an ordinary delta whose header carries `css_width` and `css_height`, sent at
 once to a credit that is waiting for the page. Region stills are taken again at the new size, and what the page's own
 script changes in reaction (sizes, moved nodes, classes) follows as ordinary ops. A delta without the two fields keeps
-the base's size. The viewer keeps its DOM, so no transition replays and the page is not laid out twice. A subscription
-without the capability, or with deferred boxes open, still re-snapshots as before. Older kernels refuse the unknown field,
+the base's size. The first packet follows the same rule: it names the size its region stills were taken at, which can be
+newer than the one its read began at. The viewer keeps its DOM, so no transition replays and the page is not laid out twice. A subscription
+without the capability, or with deferred boxes open at another width, still re-snapshots as before. Older kernels refuse the unknown field,
 so the web asks only kernels at 1015 or later. `browser-mirror2-layout-delta-1015.json` pins the shape (Rust hash test
 `browser_mirror2_layout_delta_1015_shape_is_pinned`).
+
+### Row 2007: changed lists of children (local 1092)
+
+Local 1092 (relay peer unchanged) adds the opt-in `mirror_subscribe` capability `child_splice:true` for `wire:2`; the
+subscribed reply echoes it when accepted. A `children` op names every child its parent has. Each part of a large page, and
+each later change of a long list, therefore repeated the whole list, which is larger than the deflate window and so is not
+packed away. For a subscription with the capability such an op may carry `splice: [first, removed]`: `children` then
+holds only the ids that replace `removed` entries from position `first` on in the parent's last list. `nodes` is as before.
+
+Both sides remember a parent's last list from the `children` ops alone, in the order of the packets and by the same rules:
+a reset packet (`reset`) forgets all lists; a list of fewer than 64 children is not remembered; at most 64 lists are, and the
+one that no op named for longest goes first. The first op for a parent, and one whose list is new for the most part, names
+all children without `splice`. A viewer refuses a `splice` that does not fit the remembered list and asks for a reset on the same subscription.
+Subscriptions without the capability get whole lists. Older kernels refuse the unknown field, so the web asks only kernels at
+1092 or later. `browser-mirror2-child-splice-1092.json` pins the shape (Rust hash test
+`browser_mirror2_child_splice_1092_shape_is_pinned`).
+
+
+### Row 1449: a live region cut out of the screen (local 1088)
+
+Local 1088 (relay peer unchanged) adds `layers_included: true` to the answer of a `display_subscribe` for a region. It says that
+the region's pixels are cut out of the screen: what the page draws over the region (a dark see-through layer over a video) is in
+them. The viewer draws that layer again above the video, so it takes the share of every even see-through layer out of the live
+picture. Without the field the pixels are the element's own and stay as they are; an older kernel sends none, and its viewer
+behaves as before. `browser-display-layers-1088.json` pins the shape (Rust hash test `browser_display_layers_1088_shape_is_pinned`).
+
+
+### Row 1449: the room of a page's scrollbar (local 1083)
+
+Local 1083 (relay peer unchanged) adds the mirror v2 op `{op:"gutter", id, width, hidden:[x, y]}` for a document. `width` is the
+measured room in CSS px that the page's own scrollbar takes beside the document; `hidden` names the axes whose scrollbar the page
+hides itself. The viewer lays its copy out beside exactly that room instead of working it out from the page's style rules, so text
+wraps where the page's does. It arrives with the snapshot and again when it changes; a document that was never named has no room
+and hides nothing. `browser-mirror2-scrollbar-room-1083.json` pins the shape (Rust hash test
+`browser_mirror2_scrollbar_room_1083_shape_is_pinned`).
 
 ### MP-08 / MP-10 / MP-11: visible-page video follows a resize (local 1015)
 
@@ -7490,6 +7736,63 @@ requests share the batch's commit/sync time. Response size measures the JSON res
 Metrics contain no request payloads, identifiers, paths or credentials. The health
 response samples timing entries when necessary, with the full kind count in
 `sample_counts.request_timings`. Relay peer shapes are unchanged.
+
+### Contacts
+
+`PersonContacts { command }` (local 1052, relay peer 474) reads and changes the person's contacts, which every
+machine the person owns keeps, with or without a phone's address book. Only the kernel's owner may send it (`not_owner`),
+and a locked phone refuses it (`device_locked`). It replaces the `contacts` area of `Device`, which no longer exists. The
+step is in `action`, and the reply is `PersonContacts { contacts }`, told apart by `kind`.
+
+A contact is `{ id, details }`. `details` has a `name` (empty for one saved with a number or an address only), `phones`
+(`{ number, label? }` with `mobile`, `home`, `work` or `other`), `emails` (`{ address, label? }` with `home`, `work` or
+`other`), `aliases` (other names), `handles` (`{ namespace, value }`, what a service knows the person by), `note`,
+`organization`, `photo` (the sha256 of a person asset, read with `ReadPersonAsset`), `favorite` and `is_me`. What a
+contact does not have is left out.
+
+- `list { query?, limit?, offset? }` answers `list { contacts, total, next_offset? }` by name; `limit` is 1 to 2000, 50
+  when absent. `query` keeps those with it in a name, the organization, an address or a handle, and those whose number it
+  is, however it is written. `by_number { number }` answers everyone who has the number, and `get { id }` one `contact`.
+- `create { contact }`, `update { id, was?, now }` and `delete { id }`. An update changes what differs between `was`, the
+  contact as the editor opened it, and `now`, so what another machine changed meanwhile stays; without `was` the contact
+  says afterwards what `now` says. A client with an editor sends `was`.
+- Two contacts are shown as one only when they share a number or an address and their names are equal or one has none.
+  `maybe_one` answers the other pairs that may be one person, and `answer_maybe_one { one, other, same }` takes the
+  person's answer: they become one contact, or are not asked about again. No client and no agent answers for the person.
+- `preview_import { vcard_text? | path? }` says what an import of a vCard 2.1, 3.0 or 4.0 text or file of at most 16 MiB
+  would do, `import_vcard` does it, and `undo_import { batch_id }` takes one of the latest eight imports back until the
+  kernel stops. `kept` counts contacts that were changed since and stay. `export_vcard { ids?, offset? }` answers vCard
+  text in parts; the parts in their order, each asked for with the `next_offset` before it, are the file.
+- On a machine with a phone's address book (evolution-data-server), `take_book_over` takes every contact of it over, after
+  the kernel wrote a private copy and read it back, and keeps both the same from then on. `book_status` answers how it
+  stands: `no_address_book`, `not_taken_over`, `taking_over`, `take_over_failed` (nothing was changed),
+  `taken_over { since_ms }`, `many_gone { since_ms, known, gone }` or `put_back`. Until the contacts are taken over, names
+  of callers still come from the phone's address book. `put_book_back` makes the address book as the copy has it and ends
+  the exchange, until `take_book_over` starts it again; the contacts here stay.
+  When many contacts were gone from the address book at once, nothing goes on until `answer_book_gone { deleted }`.
+
+Every machine of the owner keeps a full copy, and they exchange changes directly (relay peer 474), with no client open.
+`ReadContactChanges { after? }` answers `ContactChanges { contacts, read, more? }`: contacts with their history, deleted
+ones too, after the place `read` of an earlier answer; a place in another store answers everything. The reader stores the
+contacts and the place together, so a stop in between loses and doubles nothing. `ContactsChanged { now }` tells the others
+that there is something to read, and `ReadContactPhoto { sha256 }` answers a photo that a contact names. A machine asks
+every other one when it starts, when its relay link is up and every 30 minutes. Only kernels of the same owner are
+answered; slices and leased workers neither ask nor answer.
+
+The kernel resource `person_contacts` (no parameters) is `{ sequence, photos, book }` and holds no contact: `sequence`
+moves with every change, whoever made it, and a client reads its list again then. `photos` moves when photos came from
+another machine after their contacts, and a client asks again for those it could not read. `list`, `get`, `by_number`, `maybe_one`,
+`preview_import`, `export_vcard` and `book_status` are reads; they run again on a retry and are neither cached nor audited.
+Every other command is a change with a receipt.
+
+Contact data is the person's. A command record holds the step and ids only, so do receipt fingerprints; an answer is never
+in the command cache's file, `Debug` output shows counts, and the kernel logs no contact. Refusals are machine request
+errors: `contacts_not_found`, `contacts_invalid`, `contacts_limit_invalid`, `contacts_import_not_found`,
+`contacts_absent`, `contacts_unavailable`, `contacts_refused`, `contacts_book_not_taken_over`, `contacts_book_copy_failed`
+and `contacts_photos_failed`. `person-contacts-1052.json` pins the shapes (Rust test `person_contacts_1052_snapshot`).
+
+Minimum-client decision: a client that shows contacts requires 1052 (`contactsMinimumProtocolVersion`) and says that an
+older machine needs an update.
 
 ### Room state, finished tasks and machine resources
 
@@ -8219,7 +8522,8 @@ change the Tab Chrome shows: an agent's new Tab opens behind the shown one, sele
 `activate` is a no-op for the view, and a page an agent's click opened is put behind the shown Tab again. Only a
 person does: `KernelBrowser.command={op:"show_tab",tab_id,generation}` makes Chrome itself show that Tab and answers
 with the browser state; the host refuses it for an agent. A person's typing, click or scroll in a Tab holds an agent's
-input to that same Tab until the person has been idle for two seconds. Each agent's native tab group is titled with
+input to that same Tab until the person has been idle for two seconds; moving the pointer over the page with no
+button held does not. Each agent's native tab group is titled with
 its status dot, and with a spinner while the agent acts in one of its Tabs.
 
 Rendering follows use, so a kernel browser nobody watches costs next to nothing. An agent's Tab behind the shown one
@@ -8407,6 +8711,12 @@ list, so a change of stock or rate needs a fresh decision. Agents use the same l
 card names the chosen option, and its title names the requesting agent and the one-line purpose it gave
 (a kernel-local tool argument: no wire shape changes). The shape is pinned by the `machine_options_1011_shapes_and_hash` protocol test.
 
+Logins on a rented machine (local 1052, row 1868): an order copies only the logins it names. `acquire` takes
+`logins: [{provider, account_profile}]` (CLI: `--logins PROVIDER/ACCOUNT,...`); without them no login is copied. The
+owner's card says which logins are copied and marks a full Claude login, `Acquired` repeats the list, a login this
+kernel does not have is refused with the names it has, and a retry with the same `request_id` cannot change the list.
+The selection `{"kind":"all"}` is read only from the records of machines rented before; nothing is copied for it.
+
 ### Vault capture with env — relay peer 453 (local 1016, Landing 15)
 
 - relay peer 453 (local 1016): `CaptureForHomeVault` `Prepare` carries `env_uses`, the existing Vault entries the worker's `chariox.vault.capture_command` runs with (`origin` and `env`). The home checks each against its origin before it asks for an unlock, so an unknown entry or a wrong origin is refused at once.
@@ -8531,13 +8841,18 @@ A child appears in the tree and, when placed across Rooms, in its destination Ro
 
 MP-08 / MP-09 / MP-10 / MP-11: a profile whose login is a Vault credential (a Claude setup token) is part of the
 managed-context provider-account component (`providerAccounts` selection; the plan, its digest and the manifest do
-not change). Each such profile travels as `{schema_version, profile, sealed, generated_at_ms}`:
+not change). Each such profile travels as `{schema_version, profile, sealed, generated_at_ms, token_issued_at_ms}`
+(the last optional, relay peer 481: when the token was issued, so its one-year end stays right on the copy):
 `sealed` is an `EncryptedRelayPayload` from the source kernel's relay key to the new machine's, bound to the context,
 both kernel ids, the provider and the profile id. The package, its digest and the receipt hold ciphertext and ids only.
 The new machine opens the seal, runs the provider's own check, writes the value into its own Vault (local 973) under the
 deterministic handle, then registers the profile authenticated; a profile of that id already there is a typed refusal and
 the accounts installed before it roll back. `ProviderAccountProfile.context_transfer` is `available` (omitted) or
-`unavailable`, which marks only a login whose Vault is not a Chariox Vault (the earlier `vault_credential` is gone).
+`unavailable`, which marks a login whose Vault is not a Chariox Vault and a Claude account without a setup token.
+`ProviderAccountProfile.preferred_login_method` (optional, local 1080) names the sign-in method a client offers first;
+a rented machine sets `setup_token` on Claude accounts, the owner's own computer `terminal` on those that are signed in
+or hold a setup token. The other Claude method follows it; absent, a client offers the subscription only. An account copy
+(`InstallProviderAccountCopy`, peer 481) carries the optional `token_issued_at_ms` beside the credential.
 `PreflightProviderAccountPortability` accepts a Vault login and, with a Vault login selected, finds the Vault unlocked:
 the existing unlock card appears in the launching session, an agent's included, and a caller without a session gets the
 typed `vault_locked` refusal. That unlock is held, once and for a bounded time, for the export of the same launch.
@@ -8846,31 +9161,23 @@ base64 text before it reads the reply, except that a web viewer hands the deflat
 slice that is not canonical base64 on its own stays text in the header. This removes the 33 % base64 expansion of every mirror
 packet (a GitHub first paint's reset: 123 KB to about 93 KB) and of the page picture the viewer's view cache takes.
 
-### APP-CONFIRM-01: person-confirmed App actions — local 1008 / relay peer 447
+### APP-CONFIRM-01: the card for an App action — local 1063 / relay peer 477
 
-A signed `schemas/ui-actions.json` action may have `effect: "person_confirmed"` with a
-`confirmationView` (the name of the compact view the App registers with
-`chariox.view.confirmation`); every other effect refuses the field. The kernel runs such an action only after
-the person confirms the exact input on one card. The card is an agent interaction (`app-confirm-*`, kind
-`choice`, `Confirm` / `Cancel`, 300 s, default `cancel`) with two additions a client reads:
+An agent's call of an App action whose group stands on Ask runs only after the person answers one card. The card is an
+agent interaction (`app-confirm-*`, kind `choice`, 300 s, default `cancel`) with the choices `confirm` (this call),
+`always` (this call, and an exception for this agent and group) and `cancel`. A client reads:
 
-- `app_confirmation`: `{installation_id, app_id, app_name, publisher_id, publisher_name, action_name, input}`,
-  written by the kernel from the verified release and the call (all seven present, none other). A client
-  frames the preview with the six words and never with text the App supplied. `input` is the exact input the
-  kernel runs on Confirm, formatted once by the kernel: sorted-key pretty JSON, secret-shaped values and
-  secret-named fields masked as `[redacted:<kind>]`, and cut at 4096 bytes with a final `… N more bytes` line.
-  A client shows it beside the App's preview and never rebuilds it.
-- `app_confirmation.preview`: for an App whose backend serves its view and so has no Tab, the rows its
-  backend answered (`[{label, value}]`, at most 12, plain text); the card then carries no `view`, and a client
-  that shows the rows offers Confirm.
-- `view.browser_region`: the App's own preview, found by the browser host (not the App or the agent) in the
-  App's Tab, shown through the existing protected card region. A client that cannot show it offers no
-  Confirm; the card's `message` repeats `input` for clients that read text.
+- `app_confirmation`: `{installation_id, app_id, app_name, publisher_id, publisher_name, action_name, group_name, input}`
+  and, when the release states any, `labels`, written by the kernel from the verified release and the call. A client
+  puts the labels into its own fixed words (`docs/runtime-card-types.json`, `fact_*`). `input` is the exact input the
+  kernel runs, formatted once by the kernel: sorted-key pretty JSON, secret-shaped values and secret-named fields masked
+  as `[redacted:<kind>]`, and cut at 4096 bytes with a final `… N more bytes` line. A client never rebuilds it.
+- `app_confirmation.preview`: the rows the App's backend answered for this input (`[{label, value}]`, at most 12, plain
+  text). Without them a client shows `input`.
 
-Only the person answers: no agent holder or owner agent, `/sudo`, session approval or earlier answer stands
-in for it. `AppViewAction.effect` in a catalog may be `person_confirmed`, with `confirmationView`. Relay peer
-447 forwards `app_confirmation` with its interaction. Focused check: `cargo test -p chariox-kernel --lib --
-view_agent protocol_shapes::app_confirmation user_only`. Contracts: `docs/APPS_V2_CONTRACTS.md`.
+Only the person answers: no agent holder or owner agent, session approval or earlier answer to another question stands in
+for it. A live `/sudo` task raises no card. Focused check: `cargo test -p chariox-kernel --lib -- view_agent
+protocol_shapes::app_confirmation protocol_shapes::app_agent_rules`. Contracts: `docs/APPS_V2_CONTRACTS.md`.
 
 ### MP-08 / MP-09 / MP-10 / MP-11: Files on the owner's machines — local 1005 / relay peer 444
 
@@ -9067,6 +9374,20 @@ Client minimums do not change: no web or native client offers the header. Focuse
 `cargo test -p chariox-relay --lib -- binary_request control_during_bulk a_small_reply_waits frame_transport`
 and `cargo test -p chariox-kernel --lib -- framed_plaintext relay_upload kernel_gateway::link`;
 the measurement is `node scripts/relay-load-proof/file-share.mjs` (see its README).
+
+### Store install progress: measured bytes and steps — local 1057
+
+`Store { action: "progress" }` -> `Store { result: { kind: "progress", installs } }` lists the
+owner's running Store installs and those that ended in the last five minutes. The kernel answers
+from its own memory and the durable install operation, never from the Store, so it also answers
+while the Store is unreachable.
+
+- `received_bytes` is what arrived. `total_bytes` is the package's signed length and appears once
+  the Store has answered the download; before that it is absent, and a client shows no fraction.
+- `step`: `downloading`, `checking`, `preparing`, `awaiting_approval`, `queued`, `starting`, then
+  `installed`, `cancelled` or `failed` (with the error code in `failure`).
+- An install runs apart from the request that started it: a client that disconnects or reloads
+  during the download finds the same install again. A kernel restart ends a running download.
 
 ### App install approval: one prompt for the owner's terminals that waits — local 1003
 
@@ -9513,6 +9834,9 @@ while its attention is open. `WorkflowFailureKind::StepNeedsHelp` (`step_needs_h
 ends a step whose agent could not go on: its task blocked, or it asked for a
 permission, an answer or the browser. A workflow run never raises a card or a Blocked
 row; the provider is refused at once and the run says why.
+A failure event of a run that stopped because its Room was ended carries
+`cause: "room_ended"` (local 1094); every other stop omits the field. Read it instead of
+the message, which is a sentence for people and may change.
 
 `SetWorkflowResponsible{session_id, workflow_ref, responsible}` answers
 `WorkflowResponsibleSet{workflow, session}`; the person may always set, an agent may
@@ -9552,6 +9876,12 @@ or waiting run of a workflow whose responsible is the person; it leaves when the
 run starts) or `flag{subscription_id, subscriber_name, source_name, health, at_ms}` (a subscription that stopped
 delivering; it leaves when the subscription is fixed or removed). `SetInboxCardState{card_ids, change}` reads,
 snoozes and wakes cards, and `SetInboxMute{origin:{session_id, agent_id}, muted}` mutes one agent's notices; needs-you cards cannot be muted.
+
+Signing in another device with this phone (local 1084, row 1926): `Device{command:{op: "sign_ins", action}}` with
+`status`, `show_code{code}`, `approve{code, pin}`, `refuse{code}`, `allow{pin}`, `disallow` and `sign_out{id}`. Only
+the phone's own screen may send it; an agent and a client elsewhere are refused. The kernel checks the PIN itself and
+never sends it on; codes and PINs stay out of every record. Every machine of the person tells one sign-in with the same
+`card_id`, so a client shows one card. Its action `sign_out_device` is `SetInboxCardState` with `change: {sign_out: {}}`.
 
 `ListNotificationSubscriptions` answers `NotificationSubscriptions{subscriptions, responsibilities}`: one row per
 subscription whose subscriber lives on this kernel (`subscription`, `source` or null when it is gone,
@@ -9651,6 +9981,12 @@ A worker under memory pressure records `waiting_for_memory` for the home prompt
 and execution lease before reporting `provider_memory_wait` to the home kernel.
 The receipt carries no worker provider run. The home kernel can recover a lost
 response by querying this receipt, then return the same prompt to its queue.
+
+A worker that is stopping for a restart answers the same way: `waiting_for_memory` and
+`provider_memory_wait` then mean that nothing of the prompt ran and that it waits for
+that machine. The home kernel keeps the prompt in its place and sends it again until the
+restarted worker takes it. Once the worker accepts or rejects the prompt, the home kernel
+clears `launch_wait` from the prompts behind it.
 
 ### Machine acquisition for the owner and their agents — local 1014 / relay peer 451
 
@@ -9831,7 +10167,7 @@ owner's authority (the owner's agents and approved external agents, `docs/KERNEL
 All three requests are the owner's: a Room collaborator's relay client, an access grant, a reach grant and an agent's
 `chariox_kernel_request` (`/sudo`) are refused. Installs are found from files only: Homebrew `Cellar/<formula>/<version>`
 or `Caskroom/<cask>/<version>` paths, the official npm package (`@anthropic-ai/claude-code`, `@openai/codex`,
-`opencode-ai`) that holds the launched executable or its platform package, and Claude's native
+`@opencode/cli`) that holds the launched executable or its platform package, and Claude's native
 `claude/versions/<version>`; anything else is `unknown`. Releases come from the npm `latest` dist-tag (also for Claude's
 native installer, whose default channel it is) and the Homebrew formula and cask API. Managed kernels report only their
 own row: their release pins the provider versions.
@@ -9920,3 +10256,40 @@ to `RunCommand` `exec_output` outcomes of kind `timed_out` so callers see which 
 when its deadline elapsed. Client minimum version is unchanged: older clients ignore the additive field and newer
 clients fall back when talking to kernels below 1041. `exec-timeout-phase-1041.json` and `exec_timeout_phase.rs` pin
 the populated wire shape.
+
+### A video below the page on the phone's own screen — local 1067, row 1363
+
+A phone that shows its own Browser decodes and paints every picture of a video twice: Chromium in the Browser, then the
+page that mirrors it. With this request the page gives one video region's pictures away: Chariox hands them straight to
+the screen program, which draws them *below* the page and leaves out the page's pixels of one agreed colour (`#020102`)
+inside that place. The page paints that colour over the video (the hole) and decodes nothing meanwhile.
+
+- `KernelBrowser` `{op: "display_film", subscription_id, generation, spot?}` for a `region` display of the caller.
+  `spot` is `{place: [left, top, width, height], view: [width, height]}`: the hole in CSS px of the whole page of the
+  window, and that page's size. The page must fill the screen; Chariox rounds the place outwards.
+- With `spot`: `{film: true}` once the film's first picture is on its way to the screen, so the page opens its hole over a
+  film that is there. Again with a `spot` it moves the film, or with the same one only asks; the answer adds `pictures`,
+  how many it showed since. `{film: false, refused}` is an answer, not an error: `not_this_screen` (another device, a
+  locked phone, no single screen program), `no_native_region`, `unsupported` (the screen program cannot do it),
+  `not_now` (a protected field, a page that is not still, a covered Tab) or what the screen said.
+- A picture is copied once inside Chariox: the Browser's X server writes it straight into the memory the screen program
+  shows (MIT-SHM 1.2, `libX11-xcb.so.1` and `libxcb-shm.so.0`). Where that is missing the picture worker copies it, as it
+  does for the short time in which the encoded stream still runs beside the film.
+- One picture waits in reserve while the screen still draws the one before, so two pictures within one turn of the screen
+  take two turns instead of one being lost. A picture is at most one turn later for it, and a waiting one is dropped with
+  the film.
+- Without `spot`: the page wants its own pictures. The first one starts the encoded stream again and leaves the film for
+  at most 2.5 s; the page closes its hole over its first own picture and sends the second one, which ends the film.
+- While the film shows, the display's encoded stream rests and still counts as watched. Whatever ends the film starts the
+  stream again. An encoded picture that reaches the page while its hole is open therefore says that the film ended.
+- The client never names the screen. Chariox does, only for a request from the page on this device's own unlocked
+  screen, and takes every film off the screen when it locks. The film lies on the lowest layer: the lock screen, an
+  incoming call, menus and every card of Chariox lie above it whatever the page does. It shows only while the Browser's
+  host renews its permission (300 ms), under the rules of a direct display lease: a protected field, a navigation or a
+  scroll takes it away before the next picture. When the host
+  is only late, the last permitted picture stands still for at most 0.7 s more and nothing new is shown.
+- Kernels that can do this advertise the capability `display_film_v1`. Agents and guests cannot send the request.
+
+Focused checks: `cargo test -p chariox-kernel --lib row1363`, `cargo test -p chariox-kernel-display --features
+native-display below`, `kernel-browser-film-below.test.mjs`, `browser-mirror2-film-below.test.ts` and
+`browser-mirror2-film-hole.browser-test.mjs`, and `native-capture-film.test.mjs` for the one copy.

@@ -392,7 +392,7 @@ impl<'a> ProviderRunLivenessRuntime<'a> {
             &self.app.prompt_activity_store(),
             &outcome.session_id,
             &outcome.provider_run_id,
-            &termination,
+            &termination.reason,
         );
         let session_outcome =
             ProviderRunLivenessSessionEffects::apply_provider_exit(self.app, &outcome)?;

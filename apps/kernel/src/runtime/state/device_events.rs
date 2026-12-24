@@ -7,12 +7,14 @@ use sha2::{Digest, Sha256};
 use tokio::sync::mpsc;
 
 use super::KernelRuntimeState;
-use crate::device::{DeviceEvent, DeviceSignal};
+use crate::device::{DeviceCondition, DeviceEvent, DeviceSignal, Followed};
 use crate::durable_state::workflow_notifications::{
     error, NotificationOperation, NotificationOutcome, SourceAdmission,
 };
 use crate::error::DaemonError;
-use crate::local::{NotificationSourceKind, NotificationSourceOption, WorkflowNotificationSource};
+use crate::local::{
+    DeviceArea, NotificationSourceKind, NotificationSourceOption, WorkflowNotificationSource,
+};
 use crate::session::{unix_epoch_ms, WorkflowOutputPayload};
 
 /// Signals the watcher may be ahead of the notification store by.
@@ -112,15 +114,69 @@ impl KernelRuntimeState {
                 calls.changes().wait_for_change_after(seen).await;
             }
         };
+        let call_internet = self.follow_call_internet();
+
+        // Asked by the watcher's charge, answered by whoever turns battery saving on.
+        let mut asks = self.device_services().battery_question();
+        let battery_question = async {
+            while asks.changed().await.is_ok() {
+                if let Err(error) = self.reconcile_battery_question() {
+                    let code = crate::transport::kernel_protocol::map_kernel_error(&error).code;
+                    crate::logging::warn_with_fields(
+                        "daemon.device_events",
+                        "the battery saving question did not reach the Inbox",
+                        serde_json::json!({"error": code}),
+                    );
+                }
+            }
+        };
         tokio::join!(
             watch,
             calls_watch,
             take,
+            battery_question,
             lock_watch,
             lock_cleanup,
             call_hold,
+            call_internet,
+            self.run_press_to_talk(),
             connectivity_recovery
         );
+    }
+
+    /// While a call is open, says when its internet goes or comes back (Wi-Fi joined, mobile data back): what the
+    /// person can hand to the call agent changes with it.
+    async fn follow_call_internet(&self) {
+        let calls = &self.owned.calls;
+        loop {
+            let seen = calls.changes().sequence();
+            if !calls.call_open() {
+                calls.changes().wait_for_change_after(seen).await;
+                continue;
+            }
+            let device = self.device_services();
+            let mut network = device.follow(Followed::Area(DeviceArea::Network));
+            let mut modem = device.follow(Followed::Area(DeviceArea::Modem));
+            // A client may have read the call before this watch began: a cut found first is news to it as well.
+            let mut cut = false;
+            loop {
+                // Read before the call's state, so its end is never missed.
+                let seen = calls.changes().sequence();
+                if !calls.call_open() {
+                    break;
+                }
+                let now = device.mobile_data_cut().await;
+                if now != cut {
+                    cut = now;
+                    calls.changes().record_change();
+                }
+                tokio::select! {
+                    () = calls.changes().wait_for_change_after(seen) => {}
+                    () = network.changed() => {}
+                    () = modem.changed() => {}
+                }
+            }
+        }
     }
 
     /// Puts one report of the device services where it belongs.
@@ -147,6 +203,9 @@ impl KernelRuntimeState {
                     .map(drop)
             }
             DeviceSignal::Condition { condition, holds } => {
+                if condition == DeviceCondition::BatteryLow {
+                    self.device_services().note_battery_low(holds);
+                }
                 self.reconcile_device_notice(condition, holds)
             }
         }

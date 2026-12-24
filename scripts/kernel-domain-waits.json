@@ -162,7 +162,7 @@
   {
     "path": "apps/kernel/src/runtime/kernel_browser_host.rs",
     "method": "wait",
-    "context": "== && matches!( params[ ].as_str(), Some( | | | ) ); let display_subscribe = method == && params[ ] == ; let note = method == && matches!( params[ ].as_str(), Some( | | ) ); let display_release = method == && params[ ] == ; let mut result = if method == { let pending = backend.begin_app_view_request(method, params)?; drop(backend); pending"
+    "context": "&& matches!( params[ ].as_str(), Some( | | | ) ); let display_subscribe = method == && params[ ] == ; let note = method == && matches!( params[ ].as_str(), Some( | | | ) ); let display_release = method == && params[ ] == ; let mut result = if method == { let pending = backend.begin_app_view_request(method, params)?; drop(backend); pending"
   },
   {
     "path": "apps/kernel/src/runtime/state/metaagent_task_runtime_state.rs",
@@ -187,7 +187,7 @@
   {
     "path": "apps/kernel/src/runtime/state/remote_agent_profile_runtime.rs",
     "method": "wait",
-    "context": ".. } => , RelayPeerRequest::GetLeasedPromptReceipt { .. } => , _ => , }, }), ); let queued = tokio::time::timeout(REMOTE_PROFILE_QUEUE_DEADLINE, async { match self.transport_for_peer(config, &target).await { Some(relay_state) => crate::transport::relay_client::enqueue_peer_request_via_connected_relay_with_timeout( config, &relay_state, target.clone(), request.clone(), response_timeout, ) .await .map(Some), None => Ok(None), } }) .await .map_err(|_| DaemonError::LocalTransport { operation: , message: format!( , REMOTE_PROFILE_QUEUE_DEADLINE.as_secs() ), })??; match queued { Some(waiter) => waiter"
+    "context": ".. } => , RelayPeerRequest::Ping { .. } => , _ => , }, }), ); let queued = tokio::time::timeout(REMOTE_PROFILE_QUEUE_DEADLINE, async { match self.transport_for_peer(config, &target).await { Some(relay_state) => crate::transport::relay_client::enqueue_peer_request_via_connected_relay_with_timeout( config, &relay_state, target.clone(), request.clone(), response_timeout, ) .await .map(Some), None => Ok(None), } }) .await .map_err(|_| DaemonError::LocalTransport { operation: , message: format!( , REMOTE_PROFILE_QUEUE_DEADLINE.as_secs() ), })??; match queued { Some(waiter) => waiter"
   },
   {
     "path": "apps/kernel/src/runtime/state/restart_recovery_runtime.rs",

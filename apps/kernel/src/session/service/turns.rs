@@ -913,6 +913,7 @@ impl SessionService {
         workflow_run.clear_active_node_run();
         workflow_run.set_status(WorkflowRunStatus::Failed);
         let failed = workflow_run.clone();
+        session.remove_queued_prompts_by_workflow_run(workflow_run_id);
         let _ = session.release_workflow_runtime_instance_for_run(workflow_run_id);
         Ok(failed)
     }
@@ -950,6 +951,7 @@ impl SessionService {
         workflow_run.clear_active_node_run();
         workflow_run.set_status(WorkflowRunStatus::Failed);
         let failed = workflow_run.clone();
+        session.remove_queued_prompts_by_workflow_run(workflow_run_id);
         let _ = session.release_workflow_runtime_instance_for_run(workflow_run_id);
         Ok(failed)
     }

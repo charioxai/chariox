@@ -1,9 +1,8 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Data-layer hooks for the built-in Phone window (row 1038): opens a view link on the selected
-// kernel, establishes the owner's kernel event subscription (`watchRoomList`), reads and updates
-// memory-only `phoneStatusResource` and `phoneHistoryResource` through the client DataStore, and
-// loads memory-only Contacts outside the view component (Cloud AGENTS.md UI rule 6).
+// kernel, establishes the owner's kernel event subscription (`watchRoomList`), and reads and updates
+// memory-only `phoneStatusResource` and `phoneHistoryResource` through the client DataStore.
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import {
   phoneHistoryResource,
@@ -18,7 +17,6 @@ import {
   type Navigator,
   type OutlineKernel,
   type PhoneActionOutcome,
-  type PhoneContact,
   type PhoneStatus,
   type Store,
 } from "@chariox/terminal-domain"
@@ -118,13 +116,14 @@ export interface PhoneDataState {
   readonly activeCall: CallSnapshot | null
   readonly transcript: readonly CallTranscriptLine[]
   readonly history: readonly CallSnapshot[]
-  readonly contacts: readonly PhoneContact[]
-  readonly contactsLoading: boolean
-  readonly contactsUnavailable: string | null
   readonly readError: string | null
   readonly applyOutcome: (outcome: PhoneActionOutcome) => string | null
+  /** Takes a deleted call out of the shown list at once. */
+  readonly forgetCall: (callId: string) => void
   /** Reads the phone's status again from the kernel (after a call moved on); resolves once it is shown. */
   readonly resync: () => Promise<void>
+  /** Reads status once to show the true call state after a refusal without incrementing `syncCount`. */
+  readonly refreshStatusOnly: () => Promise<PhoneStatus | null>
   readonly clearReadError: () => void
   /** Counts the status reads that succeeded, so a view can drop a failure the fresh status replaced. */
   readonly syncCount: number
@@ -153,9 +152,6 @@ export function usePhoneData(
   const [localActiveCall, setActiveCall] = useState<CallSnapshot | null>(null)
   const [syncCount, setSyncCount] = useState(0)
   const [localHistory, setLocalHistory] = useState<readonly CallSnapshot[]>([])
-  const [contacts, setContacts] = useState<readonly PhoneContact[]>([])
-  const [contactsLoading, setContactsLoading] = useState(false)
-  const [contactsUnavailable, setContactsUnavailable] = useState<string | null>(null)
   const [readError, setReadError] = useState<string | null>(null)
 
   const status = statusView.state === "data" ? statusView.data : localStatus
@@ -172,10 +168,12 @@ export function usePhoneData(
   const transcript = useCallTranscript(client, activeCall)
   const statusRef = useRef<PhoneStatus | null>(status)
   statusRef.current = status
+  const statusRevisionRef = useRef(0)
   const historyRef = useRef<readonly CallSnapshot[]>(history)
   historyRef.current = history
 
   const publishStatus = useCallback((next: PhoneStatus) => {
+    statusRevisionRef.current += 1
     setLocalStatus(next)
     if (store && kernelId) store.put(phoneStatusResource, kernelId, undefined, next)
   }, [store, kernelId])
@@ -188,12 +186,13 @@ export function usePhoneData(
   const refresh = useCallback(async () => {
     if (!client) return
     const before = store?.view(phoneStatusResource, client.kernelId, undefined)
+    const revision = statusRevisionRef.current
     try {
       const reply = await client.status()
-      // The subscription can deliver a modem change while this read is in flight.
+      // The subscription or a local action (such as Hang up) can update status while this read is in flight.
       const current = store?.view(phoneStatusResource, client.kernelId, undefined)
-      const newer = current !== before && current?.state === "data"
-      const nextStatus = newer ? current.data : reply
+      const newer = statusRevisionRef.current !== revision || (current !== before && current?.state === "data")
+      const nextStatus = newer ? (current?.state === "data" ? current.data : statusRef.current ?? reply) : reply
       if (!newer) publishStatus(nextStatus)
       setStatusLoaded(true)
       const open = nextStatus.open_calls.find(call => call.state !== "ended") ?? null
@@ -230,29 +229,33 @@ export function usePhoneData(
     void client.history().then(publishHistory, err => reportBackgroundReadError("phone.history", err))
   }, [client, activeCallId, publishHistory])
 
+  // A call was deleted, here or on another machine: it leaves an open list too.
+  const deletedCalls = status ? status.deleted_calls ?? 0 : null
+  const deletedCallsRef = useRef<{ readonly client: KernelPhoneClient | null; readonly count: number | null }>({ client, count: deletedCalls })
   useEffect(() => {
-    if (!client || !status?.voice_capable) return
-    let cancelled = false
-    setContactsLoading(true)
-    setContactsUnavailable(null)
-    void client.contacts().then(
-      list => {
-        if (!cancelled) {
-          setContacts(list)
-          setContactsLoading(false)
-        }
-      },
-      err => {
-        if (!cancelled) {
-          setContactsUnavailable(errorMessage(err))
-          setContactsLoading(false)
-        }
-      },
-    )
-    return () => {
-      cancelled = true
+    const previous = deletedCallsRef.current
+    deletedCallsRef.current = { client, count: deletedCalls }
+    if (!client || previous.client !== client || previous.count === null || deletedCalls === null || previous.count === deletedCalls) return
+    void client.history().then(publishHistory, err => reportBackgroundReadError("phone.history", err))
+  }, [client, deletedCalls, publishHistory])
+
+  const forgetCall = useCallback((callId: string) => {
+    publishHistory(historyRef.current.filter(call => call.call_id !== callId))
+  }, [publishHistory])
+
+  const refreshStatusOnly = useCallback(async (): Promise<PhoneStatus | null> => {
+    if (!client) return null
+    const revision = statusRevisionRef.current
+    try {
+      const reply = await client.status()
+      if (statusRevisionRef.current !== revision) return statusRef.current
+      publishStatus(reply)
+      setActiveCall(reply.open_calls.find(call => call.state !== "ended") ?? null)
+      return reply
+    } catch {
+      return null
     }
-  }, [client, status?.voice_capable])
+  }, [client, publishStatus])
 
   const clearReadError = useCallback(() => setReadError(null), [])
 
@@ -289,12 +292,11 @@ export function usePhoneData(
     activeCall,
     transcript,
     history,
-    contacts,
-    contactsLoading,
-    contactsUnavailable,
     readError,
     applyOutcome,
+    forgetCall,
     resync: refresh,
+    refreshStatusOnly,
     clearReadError,
     syncCount,
   }
@@ -349,10 +351,11 @@ export function useCallBannerActions(
     [activeClient],
   )
 
-  const resyncStatus = useCallback(async () => {
-    if (!activeClient) return
+  const resyncStatus = useCallback(async (): Promise<PhoneStatus | null> => {
+    if (!activeClient) return null
     const nextStatus = await activeClient.status()
     if (store) store.put(phoneStatusResource, kernelId, undefined, nextStatus)
+    return nextStatus
   }, [activeClient, store, kernelId])
 
   return { setAudioRoute, hangup, handToAgent, resyncStatus }

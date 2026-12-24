@@ -67,8 +67,8 @@ export const notificationCenterStyles = `
 .terminal-os .center-card-body span { display:inline; color:inherit; white-space:normal; overflow:visible; text-overflow:clip; line-height:inherit; }
 .terminal-os .center-card-body.has-inline-code { line-height:1.7; }
 .terminal-os .center-card-body code { padding:calc(var(--density-pad-block) / 4) var(--tooltip-radius); border:var(--rule); border-radius:calc(var(--density-radius) / 2); background:var(--paper); color:var(--ink); word-break:break-word; }
-.terminal-os .center-card-preview { display:grid; gap:calc(var(--density-pad-block) / 2); margin:0; padding:var(--density-gap); border:var(--rule); border-radius:calc(var(--density-radius) * 0.75); background:var(--paper); color:var(--ink); }
-.terminal-os .center-card-preview > div { display:grid; grid-template-columns:minmax(calc(var(--density-row) * 2), auto) minmax(0, 1fr); gap:var(--density-gap); align-items:baseline; }
+.terminal-os .center-card-preview { display:grid; grid-template-columns:minmax(calc(var(--density-row) * 2), auto) minmax(0, 1fr); gap:calc(var(--density-pad-block) / 2) var(--density-gap); margin:0; padding:var(--density-gap); border:var(--rule); border-radius:calc(var(--density-radius) * 0.75); background:var(--paper); color:var(--ink); }
+.terminal-os .center-card-preview > div { display:grid; grid-column:1 / -1; grid-template-columns:subgrid; align-items:baseline; }
 .terminal-os .center-card-preview dt { color:var(--muted); white-space:nowrap; }
 .terminal-os .center-card-preview dd { margin:0; color:var(--ink); white-space:pre-wrap; overflow-wrap:anywhere; }
 .terminal-os .center-list section[aria-label="For your information"] .center-card.is-read :is(.center-card-body, .center-card-message, .center-card-note) { color:var(--muted); }
@@ -112,13 +112,14 @@ export const notificationCenterStyles = `
 @container (max-width: 704px) {
   .terminal-os .center-split { flex-direction:column; gap:calc(var(--density-gap) * 1.5); }
   .terminal-os .center-split[data-has-inspector="true"] > .inventory-table-scroll { flex:0 1 auto; max-height:44%; }
-  .terminal-os .center-view [data-inventory-table] > tbody > tr { flex-wrap:wrap; align-items:center; gap:var(--density-pad-block) var(--density-gap); padding:var(--density-gap) var(--density-pad-inline); border-radius:var(--density-radius); }
-  .terminal-os .center-view [data-inventory-table] > tbody > tr > :is(th, td:first-child) { display:block; flex:1 1 calc(100% - var(--density-row) - var(--density-gap)); order:0; min-width:0; padding:0; border:0; color:var(--ink); font-weight:500; }
+  .terminal-os .center-view [data-inventory-table] > tbody > tr { --center-value-gap:calc(var(--density-pad-inline) * 2 + var(--size-6)); flex-wrap:wrap; align-items:center; gap:var(--density-pad-block) var(--center-value-gap); padding:var(--density-gap) var(--density-pad-inline); border-radius:var(--density-radius); overflow:clip; }
+  .terminal-os .center-view [data-inventory-table] > tbody > tr > :is(th, td:first-child) { display:block; flex:1 1 0; order:0; min-width:0; padding:0; border:0; color:var(--ink); font-weight:500; }
   .terminal-os .center-view [data-inventory-table] > tbody > tr[aria-selected="true"] > :is(th, td:first-child) { font-weight:600; }
-  .terminal-os .center-view [data-inventory-table] > tbody > tr > td:last-child { display:flex; align-items:center; flex:0 0 auto; order:1; margin-left:auto; padding:0; border:0; }
+  .terminal-os .center-view [data-inventory-table] > tbody > tr > td:last-child { display:flex; align-items:center; flex:0 0 auto; order:1; margin-left:calc(var(--density-gap) - var(--center-value-gap)); padding:0; border:0; }
   .terminal-os .center-view [data-inventory-table] > tbody > tr > td:nth-child(2):not(:last-child) { display:block; flex:1 0 100%; order:2; padding:0; border:0; color:var(--muted); }
-  .terminal-os .center-view [data-inventory-table] > tbody > tr > td:nth-child(n+3):not(:last-child) { display:inline-flex; align-items:baseline; order:3; padding:0; border:0; color:var(--muted); line-height:1.45; }
-  .terminal-os .center-view [data-inventory-table] > tbody > tr > td:nth-child(n+4):not(:last-child)::before { content:"·"; margin-right:var(--density-gap); opacity:0.65; }
+  .terminal-os .center-view [data-inventory-table] > tbody > tr > td:nth-child(n+3):not(:last-child) { position:relative; display:inline-flex; align-items:baseline; order:3; padding:0; border:0; color:var(--muted); line-height:1.45; }
+  /* The dot stands in the middle of the gap before its value. The gap is wider than the row's padding on both sides of the dot, so the dot of a value that starts a line lies outside the row, which cuts it off. */
+  .terminal-os .center-view [data-inventory-table] > tbody > tr > td:nth-child(n+4):not(:last-child)::before { content:"·"; position:absolute; right:100%; width:var(--center-value-gap); text-align:center; opacity:0.65; }
   .terminal-os .center-inspector { flex:0 0 auto; width:100%; min-width:0; max-width:100%; height:auto; align-self:stretch; }
 }
 @container (max-width: 544px) {
@@ -145,7 +146,7 @@ export const notificationCenterStyles = `
     height:auto;
   }
   .terminal-os .shell .provider-menu.center-filter-menu[data-phone-sheet] {
-    inset:auto 0 0 !important;
+    inset:auto calc(var(--px) * -1) 0 !important;
     height:auto;
     max-height:75dvh !important;
     padding-bottom:max(var(--density-gap), env(safe-area-inset-bottom));

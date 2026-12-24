@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! MP-08 / MP-10 / MP-11: publish small session projections before bulk output.
 use crate::runtime::projection::SessionSnapshotProjection;
 use crate::transport::kernel_protocol::{
@@ -549,6 +551,30 @@ mod tests {
             )),
             "the tree delta cannot carry notification availability"
         );
+    }
+
+    #[test]
+    fn row2000_an_agents_stream_has_no_key_of_an_address() {
+        let mut now = snapshot();
+        let trigger = now
+            .session
+            .add_agent_trigger(crate::session::AgentTrigger::http(
+                "hook".into(),
+                "agent",
+                crate::session::DEFAULT_LOCAL_USER_ID,
+                std::num::NonZeroU16::new(32126).unwrap(),
+                crate::session::AgentHttpOptions::from_request(Default::default()).unwrap(),
+                crate::session::AgentTriggerBusyPolicy::Queue,
+                "prompt".into(),
+                1,
+            ));
+        let key = trigger.address_key().unwrap();
+        let events = session_projection_events(&now, None, false);
+        let sent = |events: &[KernelEvent]| serde_json::to_string(events).unwrap();
+        assert!(sent(&events).contains(key), "the person's terminal gets it");
+        let events: Vec<_> = events.into_iter().map(KernelEvent::for_agent).collect();
+        assert!(sent(&events).contains("\"hook\""));
+        assert!(!sent(&events).contains(key));
     }
 
     #[test]

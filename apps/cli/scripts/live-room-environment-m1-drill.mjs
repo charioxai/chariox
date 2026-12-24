@@ -430,6 +430,7 @@ async function main() {
   await mkdir(evidenceRoot, { recursive: true })
 
   const ports = makePorts()
+  testIssuer.useRelay(`ws://127.0.0.1:${ports.relay}`)
   const home = {
     daemonId: `room-environment-home-${process.pid}`,
     alias: `room-environment-home-${process.pid}`,

@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 pub(crate) mod attachment_artifacts;
-mod config_runtime;
+pub(crate) mod config_runtime;
 mod daemon_lifecycle;
 mod durable_runtime_state;
 mod state_check;
@@ -22,6 +22,8 @@ mod lease_handover;
 mod leased_agent_table;
 #[cfg(unix)]
 pub(crate) use lease_handover::LeaseHandover;
+#[cfg(all(test, unix))]
+pub(crate) use lease_handover::ANSWER_MAY_BE_MISSING;
 mod external_provider_sessions;
 mod history_access;
 mod history_event_context;
@@ -34,7 +36,6 @@ mod prompt_lifecycle;
 mod prompt_state_owner;
 mod provider_account_authority;
 mod provider_activation;
-mod provider_endpoint_identity;
 mod provider_focus;
 mod provider_launch_failure_retry;
 mod provider_launch_policy;
@@ -46,6 +47,7 @@ mod provider_output_claude_native;
 mod provider_output_fanout;
 mod provider_output_prompt_settlement;
 mod provider_output_resume;
+pub(crate) use provider_output_resume::delivery_without_session;
 #[cfg(test)]
 pub(crate) use provider_output_resume::persist_resolved_resume_state;
 mod provider_output_trace;
@@ -183,7 +185,7 @@ pub(crate) use provider_processes::{
 pub(crate) use provider_run_read::ProviderRunReadService;
 pub(crate) use remote_lease::{
     DrainedLeasedProjection, HeldTurnRecovery, LeaseCallerBinding, PreparedLeasedProviderRun,
-    RemoteCompletionHarvest, RemoteLeaseRuntime,
+    RemoteCompletionHarvest, RemoteLeaseRuntime, TURN_REPEAT_PREFIX,
 };
 #[cfg(test)]
 pub(crate) use remote_lease::{
@@ -481,8 +483,8 @@ impl DaemonApp {
             active_turns: ActiveTurnStore::default(),
             prompt_activity: PromptActivityStore::default(),
             runtime_tool_call_activity: crate::runtime::state::RuntimeToolCallActivity::default(),
-            kernel_browser_host:
-                crate::runtime::kernel_browser_host::KernelBrowserHost::for_database(
+            kernel_browser_host: {
+                let host = crate::runtime::kernel_browser_host::KernelBrowserHost::for_database(
                     config.private_runtime_state_root(),
                     &config.durable_state_path(),
                     config.user_config.browser.h264,
@@ -490,7 +492,12 @@ impl DaemonApp {
                 .map_err(|_| DaemonError::InvalidConfig {
                     field: "durable_state_path",
                     message: "must be an absolute file path for private App storage",
-                })?,
+                })?;
+                if let Err(error) = host.sync_cloud_owner(config.owner_user_id()) {
+                    tracing::warn!(%error, "Row 1547: failed to align browser profile owner on startup");
+                }
+                host
+            },
             // A test kernel has a simulated voice modem; tests drive its calls.
             #[cfg(test)]
             calls: crate::calls::CallService::with_test_modem(
@@ -621,6 +628,7 @@ impl DaemonApp {
             .set_room_setup(app.room_setup.clone());
         let restore_started = Instant::now();
         app.restore_durable_state()?;
+        app.finish_account_join()?;
         app.enroll_existing_local_state()?;
         app.restore_agent_move_backings()?;
         #[cfg(unix)]

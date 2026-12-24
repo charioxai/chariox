@@ -14,10 +14,9 @@ test("MP-08/MP-10 keys typed while the band display reconnects keep their order"
   assert.deepEqual(outbox.drain(), [])
 })
 
-test("MP-08/MP-10 only keyboard input waits; a click aimed at a gone frame is dropped", () => {
+test("MP-08/MP-10 keys, clicks and drags wait; a click with no frame to aim at and the wheel do not", () => {
   const outbox = new BandKeyOutbox({ now: () => 0, maxAgeMs: 15_000, max: 4 })
   assert.equal(outbox.push({ kind: "click", x: 1, y: 2 }), false, "no frame to aim at yet")
-  assert.equal(outbox.push({ kind: "click", x: 1, y: 2, button: "right" }, "1280x87"), false)
   assert.equal(outbox.push({ kind: "scroll", x: 1, y: 2, delta_x: 0, delta_y: 5 }), false)
   assert.deepEqual(outbox.drain(), [])
 })
@@ -321,4 +320,89 @@ test("MP-08/MP-10 Row 1449: the block of a lost click ends after each way to los
   assert.deepEqual(outbox.drain("900x88"), [])
   now += 1000
   assert.equal(outbox.pending, false)
+})
+
+// Row 1549 (#434): under heavy load, a second display loss can reach outbox.away() more than QUIET_MS after the last key.
+test("MP-08/MP-10 Row 1549 (#434): a delayed away() after a second display loss keeps the fence so resumed typing never leaks", () => {
+  let now = 0
+  const outbox = new BandKeyOutbox({ now: () => now, maxAgeMs: 15_000, max: 256, pointerMaxAgeMs: 2000 })
+  outbox.push({ kind: "click", x: 420, y: 63 }, "1280x87")
+  now = 2128
+  assert.deepEqual(outbox.drain("1280x87"), [], "first reconnect drops expired click")
+  for (now = 2300; now <= 4605; now += 170) outbox.push({ kind: "text", text: "q" })
+  // Second loss occurs at 4605; person pauses 1.5 s; away() arrives late (>1 s after 4605).
+  now = 5700
+  outbox.away()
+  now = 6106
+  for (let i = 0; i < 4; i += 1, now += 170) outbox.push({ kind: "text", text: "q" })
+  now = 7021
+  assert.deepEqual(outbox.drain("1280x87"), [], "keys typed during the second outage must not drain into the earlier field")
+  now = 8021
+  assert.equal(outbox.pending, false, "a pause after the second reconnect still lifts the fence")
+})
+
+const names = (inputs: { kind: string; text?: string; button?: string }[]) => inputs.map(input => input.text ?? input.button ?? input.kind)
+
+test("MP-08/MP-10 Row 1549 (o#3652): refused input returns to its own place, whenever its refusal arrives", () => {
+  let now = 0
+  const outbox = new BandKeyOutbox({ now: () => now, maxAgeMs: 15_000, max: 8, pointerMaxAgeMs: 2000 })
+  const click = { kind: "click", x: 520, y: 63 } as const, [a, b, c, d] = [..."abcd"].map(text => ({ kind: "text", text }) as const)
+  for (const input of [click, a!, b!]) outbox.take(input) // sent at once
+  now = 100
+  outbox.push(c!)
+  outbox.push(a!)
+  outbox.push(d!)
+  outbox.push(b!)
+  outbox.push(click, "1280x87")
+  assert.deepEqual(names(outbox.drain("1280x87")), ["click", "a", "b", "c", "d"])
+})
+
+test("MP-08/MP-10 Row 1549 (o#3652): a drain that stops at an input keeps the rest, in order and with its deadline", () => {
+  let now = 0
+  const outbox = new BandKeyOutbox({ now: () => now, maxAgeMs: 15_000, max: 8, pointerMaxAgeMs: 2000 })
+  const stop = (input: { kind: string }) => input.kind === "click"
+  outbox.push({ kind: "text", text: "a" })
+  outbox.push({ kind: "click", x: 1260, y: 63 }, "1280x87")
+  outbox.push({ kind: "text", text: "b" })
+  outbox.push({ kind: "click", x: 1200, y: 63 }, "1280x87")
+  outbox.push({ kind: "text", text: "c" })
+  assert.deepEqual(names(outbox.drain("1280x87", stop)), ["a", "click"])
+  assert.equal(outbox.pending, true)
+  assert.deepEqual(outbox.drain("1142x87", stop), [{ kind: "text", text: "b" }, { kind: "click", x: 1062, y: 63 }])
+  now = 2100
+  assert.deepEqual(names(outbox.drain("1142x87", stop)), ["c"])
+})
+
+test("MP-08/MP-10 Row 1549 (o#3652): a click that failed takes the keys up to the next click with it, not those before it", () => {
+  const outbox = new BandKeyOutbox({ now: () => 0, maxAgeMs: 15_000, max: 8 })
+  const before = { kind: "text", text: "a" } as const, first = { kind: "click", x: 520, y: 63 } as const
+  outbox.take(before); outbox.take(first)
+  outbox.push({ kind: "text", text: "b" })
+  outbox.push({ kind: "click", x: 100, y: 63 }, "1280x87")
+  outbox.push({ kind: "text", text: "c" })
+  outbox.lose(first)
+  outbox.push(before)
+  assert.deepEqual(names(outbox.drain("1280x87")), ["a", "click", "c"])
+  assert.equal(outbox.pending, false)
+})
+
+test("MP-08/MP-10 Row 1549 (o#3652): a menu click or a drag that is lost takes its keys with it; a middle click leaves the keyboard alone", () => {
+  const outbox = new BandKeyOutbox({ now: () => 0, maxAgeMs: 15_000, max: 8 })
+  outbox.push({ kind: "click", x: 200, y: 20, button: "right" }, "1280x87")
+  outbox.push({ kind: "key", key: "Enter" })
+  assert.deepEqual(outbox.drain("1100x87"), [])
+  outbox.push({ kind: "drag", x: 200, y: 20, to_x: 400, to_y: 20 }, "1280x87")
+  outbox.push({ kind: "text", text: "a" })
+  assert.deepEqual(names(outbox.drain("1280x87")), ["drag", "a"])
+  outbox.push({ kind: "click", x: 200, y: 20, button: "middle" }, "1280x87")
+  outbox.push({ kind: "text", text: "b" })
+  assert.deepEqual(names(outbox.drain("1100x87")), ["b"])
+})
+
+test("MP-08/MP-10 Row 1549 (#434): ChromeBand calls outbox.away() immediately on transport loss and serializes drained clicks ahead of keys", async () => {
+  const { readFile } = await import("node:fs/promises")
+  const source = await readFile(new URL("../../src/kernel-browser/ChromeBand.tsx", import.meta.url), "utf8")
+  assert.match(source, /event\.event === "display_transport_lost" \|\| event\.event === "transport_closed"/, "ChromeBand must mark outbox away immediately on transport loss")
+  assert.match(source, /displayReady\?\.subscribe\(/, "ChromeBand must mark outbox away immediately when displayReady flips false")
+  assert.match(source, /outbox\.drain\(aimOf\(viewport\), needsAnswer\)/, "ChromeBand must wait for the answer to a held click before the keys behind it go out")
 })

@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-FileCopyrightText: Chariox contributors
+# SPDX-License-Identifier: AGPL-3.0-only
 """Host-runnable unit tests for OnePlus 6 local-UI launch URL and loopback probe rules."""
 import os
 import stat

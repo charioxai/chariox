@@ -3,7 +3,9 @@
  * Covers: ACC-03..ACC-08, ACC-12, ACC-13, FLD-05..FLD-07, FLD-10,
  *         PRV-01, PRV-02, RD-02 allowlist manager, APP-01..APP-03.
  */
+import { ask, tell } from './action-modal.mjs';
 import {
+  accountTrouble,
   ACCOUNT_AVATAR_ICONS,
   ACTOR_COLORS,
   validateMailPort,
@@ -13,31 +15,19 @@ import { normalizeAccountSlug } from '../setup-helpers.mjs';
 const GOOGLE_DEFAULT_CONFIG = Object.freeze({
   providerId: 'google',
   recommendedAuth: 'oauth2',
-  oauth: Object.freeze({ scopes: Object.freeze(['https://mail.google.com/']) }),
   imap: Object.freeze({ host: 'imap.gmail.com', port: 993 }),
   smtp: Object.freeze({ host: 'smtp.gmail.com', port: 465 }),
 });
 
-const OAUTH_PROVIDER_SCOPES = Object.freeze({
-  google: ['https://mail.google.com/'],
-  microsoft: [
-    'offline_access',
-    'https://outlook.office.com/IMAP.AccessAsUser.All',
-    'https://outlook.office.com/SMTP.Send',
-  ],
-  yahoo: ['mail-w'],
-  aol: ['mail-w'],
-});
-
-// A provider Mail can sign in to with its own button (Google, Microsoft, Yahoo, AOL).
-const offersProviderSignIn = (cfg) => Boolean(OAUTH_PROVIDER_SCOPES[(cfg?.providerId || '').toLowerCase()]);
-
+// The providers Mail can sign in to with its own button. What each sign-in may do, and with which servers, is in app.json.
 const OAUTH_PROVIDER_LABELS = Object.freeze({
   google: 'Google',
   microsoft: 'Microsoft',
   yahoo: 'Yahoo',
   aol: 'AOL',
 });
+
+const offersProviderSignIn = (cfg) => Boolean(OAUTH_PROVIDER_LABELS[(cfg?.providerId || '').toLowerCase()]);
 
 export function normalizeAccountLabel(raw, fallback = 'mail-acct') {
   const cleaned = String(raw || '')
@@ -48,43 +38,15 @@ export function normalizeAccountLabel(raw, fallback = 'mail-acct') {
   return cleaned || fallback;
 }
 
-const CALENDAR_ACCESS = {
-  google: { host: 'www.googleapis.com', scope: 'https://www.googleapis.com/auth/calendar' },
-  microsoft: { host: 'graph.microsoft.com', scope: 'https://graph.microsoft.com/Calendars.ReadWrite' },
-};
+// The sign-ins in app.json that also connect Calendar.
+const CALENDAR_SIGN_INS = Object.freeze({ google: 'google-calendar', microsoft: 'microsoft-calendar' });
 
-export function buildHostOAuthStartPayload({
-  providerId,
-  email,
-  vaultAccountLabel,
-  imap,
-  smtp,
-  scopes,
-  calendar = false,
-}) {
-  const normalizedProvider = String(providerId || '').trim().toLowerCase();
-  const account = normalizeAccountLabel(vaultAccountLabel || email?.split('@')[0], 'mail-acct');
-  const vaultCredentialId = `mail-oauth-${normalizedProvider || 'provider'}-${account}`.slice(0, 128);
-  const extra = calendar && CALENDAR_ACCESS[normalizedProvider];
-  const resolvedScopes =
-    Array.isArray(scopes) && scopes.length > 0
-      ? scopes
-      : OAUTH_PROVIDER_SCOPES[normalizedProvider] || [];
+export function buildHostOAuthStartPayload({ providerId, email, vaultAccountLabel, calendar = false }) {
+  const provider = String(providerId || '').trim().toLowerCase();
   return {
-    provider_id: normalizedProvider,
-    vault_credential_id: vaultCredentialId,
-    scopes: extra ? [...resolvedScopes, extra.scope] : resolvedScopes,
-    tcp_endpoints: [
-      { host: imap.host, port: imap.port, ...(imap.starttls ? { starttls: true } : {}) },
-      { host: smtp.host, port: smtp.port, ...(smtp.starttls ? { starttls: true } : {}) },
-      ...(extra ? [{ host: extra.host, port: 443 }] : []),
-    ],
-    login_hint: email,
-    bind_on_complete: {
-      account,
-      credential: extra ? 'mail-calendar' : 'mail-account',
-      allow: 'write',
-    },
+    sign_in: (calendar && CALENDAR_SIGN_INS[provider]) || provider,
+    account: normalizeAccountLabel(vaultAccountLabel || email?.split('@')[0], 'mail-acct'),
+    email,
   };
 }
 
@@ -96,19 +58,19 @@ export function describeOAuthErrorCode(errorCode, providerId) {
     case 'cancelled':
       return 'Sign-in was cancelled.';
     case 'imap_disabled_by_tenant':
-      return `${label} organization policy has IMAP disabled or requires admin consent. Ask your tenant administrator to enable IMAP/SMTP OAuth or switch to another mailbox.`;
+      return `Your ${label} organization does not let mail apps read this mailbox. Ask its administrator to allow IMAP, or use another mailbox.`;
     case 'redirect_rejected':
-      return `${label} rejected the kernel-local OAuth redirect. Switch Authentication method to App Password / Vault Secret below to connect instead.`;
+      return `${label} did not accept the sign-in from this machine. Choose "App password" below instead.`;
     case 'client_not_configured':
-      return `OAuth client configuration for ${label} is not set in Chariox Vault yet. Add the OAuth client entry in Vault or switch to App Password / Vault Secret.`;
+      return `Sign-in with ${label} is not set up on this machine. Choose "App password" below instead.`;
     case 'vault_locked':
-      return 'Chariox Vault is locked. Unlock the Vault in Chariox and try signing in again.';
+      return 'Vault is locked. Unlock it, then sign in again.';
     case 'callback_timeout':
-      return `Sign-in with ${label} timed out before completion. Try again when ready.`;
+      return `The sign-in with ${label} took too long. Try again.`;
     case 'reauth_required':
-      return `${label} did not grant offline access. Try signing in again and approve offline mail access.`;
+      return `${label} did not allow Mail to stay signed in. Sign in again and allow it.`;
     default:
-      return `Sign-in with ${label} could not be completed (${errorCode || 'unknown_error'}). Try again or switch to App Password / Vault Secret.`;
+      return `The sign-in with ${label} could not be completed. Try again, or choose "App password" below.`;
   }
 }
 
@@ -124,6 +86,10 @@ export function createSettingsController({
   let latestDiscovery = null;
   // An address another part of Mail (or an agent's mail_open_add_account) wants the setup form to start with.
   let pendingSetupEmail = null;
+  // The account that was just added, until its mail server has let it in.
+  let connecting = null;
+  // An account Mail has, to be signed in or set up again: the form starts with what Mail knows of it.
+  let pendingSetupAccount = null;
   let editingAccountId = null;
   let activeOAuthCleanup = null;
 
@@ -148,15 +114,18 @@ export function createSettingsController({
     callbacks.onTabChange?.(btn.dataset.settingsTab);
   });
 
-  closeBtnEl?.addEventListener('click', () => {
+  function close() {
     activeOAuthCleanup?.();
+    connecting = null;
     modalEl?.classList.add('hidden');
-  });
+  }
+  closeBtnEl?.addEventListener('click', close);
 
   // ---- Tab 1: Add Account (Google-first in plain words; server details tucked behind Manual setup) ----
   function renderSetupTab(panel, state = null) {
     if (!panel) return;
     activeOAuthCleanup?.();
+    connecting = null;
     panel.replaceChildren();
 
     const intro = document.createElement('p');
@@ -241,16 +210,16 @@ export function createSettingsController({
     authNote.className = 'setup-manual-note';
 
     const displayName = mkField('Your name', 'text', '', 'Your name (optional)');
-    const vaultLabel = mkField('Vault account label', 'text', '', 'my-mail');
+    const vaultLabel = mkField('Name in Vault', 'text', '', 'my-mail');
 
-    const dav = mkField('CalDAV server (optional)', 'text', '', 'caldav.icloud.com');
+    const dav = mkField('Calendar server (optional)', 'text', '', 'caldav.icloud.com');
     const authField = document.createElement('label');
     authField.className = 'field';
     const authSpan = document.createElement('span');
     authSpan.textContent = 'Sign-in method';
     const authSel = document.createElement('select');
     authSel.innerHTML =
-      '<option value="oauth2">Browser sign-in (OAuth 2.0)</option><option value="app_password">App password</option>';
+      '<option value="oauth2">Sign in on the provider\'s website</option><option value="app_password">App password</option>';
     authField.append(authSpan, authSel);
 
     const imapRow = document.createElement('div');
@@ -287,9 +256,9 @@ export function createSettingsController({
 
     const syncAuthButtons = () => {
       const supportsHostOAuth =
-        authSel.value === 'oauth2' && Boolean(OAUTH_PROVIDER_SCOPES[activeProviderId]);
+        authSel.value === 'oauth2' && Boolean(OAUTH_PROVIDER_LABELS[activeProviderId]);
       dav.wrap.hidden = authSel.value !== 'app_password';
-      calendarLabel.hidden = !supportsHostOAuth || !CALENDAR_ACCESS[activeProviderId];
+      calendarLabel.hidden = !supportsHostOAuth || !CALENDAR_SIGN_INS[activeProviderId];
       oauthRow.classList.toggle('hidden', !supportsHostOAuth);
       oauthBtn.textContent = `Sign in with ${activeProviderLabel}`;
       saveBtn.className = supportsHostOAuth ? 'btn-ghost' : 'btn-primary';
@@ -311,6 +280,17 @@ export function createSettingsController({
       return collision && normalizedEmail ? normalizeAccountSlug(normalizedEmail) : candidate;
     };
 
+    /** Says so when the label belongs to another mailbox, before a sign-in could take that one's place. */
+    const labelIsFree = (email) => {
+      const label = normalizeAccountLabel(vaultLabel.inp.value, 'mail-acct');
+      const owner = (state?.accounts ?? []).find((a) => a.id === label && String(a.email).toLowerCase() !== email.toLowerCase());
+      if (!owner) return true;
+      errBox.textContent = `"${label}" is already the Vault label of ${owner.email}. Choose another label for ${email}.`;
+      manualDetails.open = true;
+      vaultLabel.inp.focus?.();
+      return false;
+    };
+
     const applyConfig = (cfg = {}, { expandManual = false } = {}) => {
       activeOAuthCleanup?.();
       activeCfg = cfg;
@@ -329,17 +309,32 @@ export function createSettingsController({
 
       const email = emailInput.value.trim();
       vaultLabel.inp.value = defaultVaultLabelFor(email, cfg.vaultAccountLabel || '');
-      imapHost.inp.value = cfg.imap?.host || '';
-      imapPort.inp.value = String(cfg.imap?.port || 993);
-      smtpHost.inp.value = cfg.smtp?.host || '';
-      smtpPort.inp.value = String(cfg.smtp?.port || 465);
+      showServers();
       authSel.value = authKind;
 
       syncAuthButtons();
       manualDetails.open = Boolean(expandManual);
     };
 
-    authSel.addEventListener('change', syncAuthButtons);
+    // A provider sign-in works only with that provider's own servers (app.json): another server typed in by hand takes an
+    // app password, and choosing the sign-in again brings the provider's servers back.
+    const showServers = () => {
+      imapHost.inp.value = activeCfg.imap?.host || '';
+      imapPort.inp.value = String(activeCfg.imap?.port || 993);
+      smtpHost.inp.value = activeCfg.smtp?.host || '';
+      smtpPort.inp.value = String(activeCfg.smtp?.port || 465);
+    };
+    for (const { inp } of [imapHost, imapPort, smtpHost, smtpPort]) {
+      inp.addEventListener('input', () => {
+        if (authSel.value !== 'oauth2') return;
+        authSel.value = 'app_password';
+        syncAuthButtons();
+      });
+    }
+    authSel.addEventListener('change', () => {
+      if (authSel.value === 'oauth2' && OAUTH_PROVIDER_LABELS[activeProviderId]) showServers();
+      syncAuthButtons();
+    });
 
     let activeFlowId = null;
     let pollTimer = null;
@@ -367,11 +362,11 @@ export function createSettingsController({
     const registerAccount = async (accountLabelOverride, vaultBindingIdOverride = '') => {
       const email = emailInput.value.trim();
       const checkImap = validateMailPort(Number(imapPort.inp.value), 'IMAP');
-      if (!checkImap.ok) throw new Error(`${checkImap.code}: ${checkImap.message}`);
+      if (!checkImap.ok) throw new Error(checkImap.message);
       const checkSmtp = validateMailPort(Number(smtpPort.inp.value), 'SMTP');
-      if (!checkSmtp.ok) throw new Error(`${checkSmtp.code}: ${checkSmtp.message}`);
-      // Key the Mail account on the same kernel-valid vaultAccountLabel used by GrantAppAccount
-      // and GrantAppStanding so standing send_message grants match mail_send({ accountId }).
+      if (!checkSmtp.ok) throw new Error(checkSmtp.message);
+      // Key the Mail account on the same kernel-valid vaultAccountLabel used by GrantAppAccount, so
+      // "Always for this agent" on one account matches mail_send({ accountId }).
       // Treat an untouched placeholder ('mail-acct') or whitespace-only label as unset so direct
       // Manual setup derives a unique email-based label instead of overwriting 'mail-acct'.
       const rawLabel = vaultLabel.inp.value.trim();
@@ -392,7 +387,8 @@ export function createSettingsController({
         authKind: authSel.value,
         vaultAccountLabel,
         vaultBindingId: vaultBindingIdOverride || '',
-        providerId: activeCfg.providerId || 'generic',
+        // Another server typed in by hand is another provider.
+        providerId: activeCfg.imap?.host === imapHost.inp.value.trim() ? activeCfg.providerId || 'generic' : 'generic',
         imap: {
           host: imapHost.inp.value.trim(),
           port: checkImap.port,
@@ -432,33 +428,13 @@ export function createSettingsController({
       if (!vaultLabel.inp.value.trim() || vaultLabel.inp.value.trim() === 'mail-acct') {
         vaultLabel.inp.value = defaultVaultLabelFor(email);
       }
-      const checkImap = validateMailPort(Number(imapPort.inp.value), 'IMAP');
-      if (!checkImap.ok) {
-        errBox.textContent = `${checkImap.code}: ${checkImap.message}`;
-        return;
-      }
-      const checkSmtp = validateMailPort(Number(smtpPort.inp.value), 'SMTP');
-      if (!checkSmtp.ok) {
-        errBox.textContent = `${checkSmtp.code}: ${checkSmtp.message}`;
-        return;
-      }
+      if (!labelIsFree(email)) return;
       const providerId = activeProviderId;
       const providerLabel = activeProviderLabel;
       const payload = buildHostOAuthStartPayload({
         providerId,
         email,
         vaultAccountLabel: vaultLabel.inp.value,
-        imap: {
-          host: imapHost.inp.value.trim(),
-          port: checkImap.port,
-          starttls: checkImap.port === 143,
-        },
-        smtp: {
-          host: smtpHost.inp.value.trim(),
-          port: checkSmtp.port,
-          starttls: checkSmtp.port === 587 || checkSmtp.port === 2525,
-        },
-        scopes: activeCfg.oauth?.scopes,
         calendar: calendar.checked,
       });
       stopOAuthPoll();
@@ -525,11 +501,11 @@ export function createSettingsController({
                 stopOAuthPoll();
                 try {
                   const accountId = await registerAccount(
-                    flow.bound_account?.account || payload.bind_on_complete.account,
+                    flow.bound_account?.account || payload.account,
                     flow.bound_account?.vault_binding_id || '',
                   );
                   latestDiscovery = null;
-                  statusMsg.textContent = `Connected ${email}.`;
+                  waitForServer(accountId, email);
                   callbacks.onAccountsChanged?.({ added: true, accountId });
                 } catch (regErr) {
                   errBox.textContent = regErr?.message || 'Sign-in succeeded, but saving the mail account failed.';
@@ -553,6 +529,12 @@ export function createSettingsController({
       }
     });
 
+    const waitForServer = (accountId, email) => {
+      errBox.textContent = '';
+      statusMsg.textContent = `Connecting ${email}…`;
+      connecting = { accountId, email, statusMsg, errBox };
+    };
+
     saveBtn.addEventListener('click', async () => {
       errBox.textContent = '';
       const email = emailInput.value.trim();
@@ -561,10 +543,11 @@ export function createSettingsController({
         emailInput.focus?.();
         return;
       }
+      if (!labelIsFree(email)) return;
       try {
         const accountId = await registerAccount();
         latestDiscovery = null;
-        statusMsg.textContent = `Connected ${email}.`;
+        waitForServer(accountId, email);
         callbacks.onAccountsChanged?.({ added: true, accountId });
       } catch (err) {
         errBox.textContent = err?.message || 'Could not save account.';
@@ -605,7 +588,13 @@ export function createSettingsController({
     applyConfig(latestDiscovery?.imap ? latestDiscovery : GOOGLE_DEFAULT_CONFIG, { expandManual: false });
 
     panel.append(intro, emailField, actionsWrap, statusMsg, errBox, manualDetails);
-    if (pendingSetupEmail) {
+    if (pendingSetupAccount) {
+      const { email, displayName: name, provider, authKind, vaultAccountLabel, imap, smtp } = pendingSetupAccount;
+      pendingSetupAccount = null;
+      emailInput.value = email;
+      displayName.inp.value = name && name !== email ? name : '';
+      applyConfig({ providerId: provider, authKind, vaultAccountLabel, imap, smtp }, { expandManual: authKind !== 'oauth2' });
+    } else if (pendingSetupEmail) {
       emailInput.value = pendingSetupEmail;
       pendingSetupEmail = null;
       void runDiscovery();
@@ -785,13 +774,34 @@ export function createSettingsController({
     removeBtn.className = 'btn-danger-ghost';
     removeBtn.textContent = 'Remove account';
     removeBtn.addEventListener('click', async () => {
-      if (!window.confirm(`Remove ${acc.email} and purge its local cache?`)) return;
-      await callBackend('mail_account_remove', { accountId: acc.id });
+      const yes = await ask({
+        title: `Remove ${acc.email}?`,
+        text: 'Mail deletes what it has stored for this account on this machine. The messages on the mail server stay.',
+        confirmLabel: 'Remove account',
+        danger: true,
+      });
+      if (!yes) return;
+      try {
+        await callBackend('mail_account_remove', { accountId: acc.id });
+      } catch (error) {
+        await tell({ title: `${acc.email} was not removed`, text: error?.message || 'Mail could not remove the account.' });
+        return;
+      }
       callbacks.onAccountsChanged?.();
     });
 
-    actionRow.append(saveBtn, removeBtn);
-    panel.append(selWrap, nameField, swatchField, avatarRow, replyToField, sigField, sigPosField, actionRow);
+    const serversNote = document.createElement('div');
+    serversNote.className = 'setup-manual-note';
+    const named = [acc.imap, acc.smtp].filter((server) => server?.host).map(({ host, port }) => `${host} (port ${port})`);
+    serversNote.textContent = `Mail servers: ${named.join(' and ')}`;
+    const againBtn = document.createElement('button');
+    againBtn.type = 'button';
+    againBtn.className = 'btn-ghost';
+    againBtn.textContent = acc.authKind === 'oauth2' ? 'Sign in again' : 'Set up again';
+    againBtn.addEventListener('click', () => open(state, 'setup', { account: acc }));
+
+    actionRow.append(saveBtn, againBtn, removeBtn);
+    panel.append(selWrap, serversNote, nameField, swatchField, avatarRow, replyToField, sigField, sigPosField, actionRow);
   }
 
   // ---- Tab 3: Sync, Delete & Display Policies ----
@@ -922,10 +932,10 @@ export function createSettingsController({
       mkToggle('Mark read on delete', 'Automatically mark deleted messages as read.', uiPrefs.markReadOnDelete, (v) =>
         callbacks.onUpdateUiPrefs({ markReadOnDelete: v }),
       ),
-      mkToggle('Subscribed folders only (LSUB)', 'Show only IMAP subscribed folders.', uiPrefs.subscribedOnly, (v) =>
+      mkToggle('Subscribed folders only', 'Hide folders you did not subscribe to with your provider.', uiPrefs.subscribedOnly, (v) =>
         callbacks.onUpdateUiPrefs({ subscribedOnly: v }),
       ),
-      mkToggle('Reduce animations', 'Disable UI transitions and motion effects.', uiPrefs.reducedMotion, (v) =>
+      mkToggle('Reduce animations', 'Show changes at once, without movement.', uiPrefs.reducedMotion, (v) =>
         callbacks.onUpdateUiPrefs({ reducedMotion: v }),
       ),
     );
@@ -933,7 +943,7 @@ export function createSettingsController({
     panel.append(row1, row2, row3, row4, row5, toggles);
   }
 
-  // ---- Tab 4: Privacy & Data (hideUserAgent, hideTimezone, blockRemoteImages, allowlist, JSON export/import) ----
+  // ---- Tab 4: Privacy & Data (hideUserAgent, hideTimezone, blockRemoteImages, allowlist, JSON import) ----
   function renderPrivacyTab(panel, state) {
     if (!panel) return;
     panel.replaceChildren();
@@ -955,20 +965,20 @@ export function createSettingsController({
     const toggles = document.createElement('div');
     toggles.append(
       mkToggle(
-        'Hide User-Agent header',
-        'Omit User-Agent and X-Mailer headers on outbound SMTP messages.',
+        'Do not name the mail app',
+        'Your messages do not say that they were written in Chariox.',
         prefs.hideUserAgent,
         (v) => callbacks.onUpdatePreferences({ hideUserAgent: v }),
       ),
       mkToggle(
-        'Hide local timezone in Date header',
-        'Emit UTC (+0000) Date headers on outbound messages.',
+        'Do not tell your time zone',
+        'Your messages carry the time in UTC.',
         prefs.hideTimezone,
         (v) => callbacks.onUpdatePreferences({ hideTimezone: v }),
       ),
       mkToggle(
-        'Block remote images by default',
-        'Enforce strict CSP img-src data: cid: to stop tracking pixels unless allowed per sender.',
+        'Do not load pictures from the web',
+        'Senders cannot see when you read an email. You can allow it for single senders.',
         prefs.blockRemoteImages !== false,
         (v) => callbacks.onUpdatePreferences({ blockRemoteImages: v }),
       ),
@@ -977,7 +987,7 @@ export function createSettingsController({
     // Remote-image allowlist manager (RD-02)
     const allowTitle = document.createElement('div');
     allowTitle.className = 'rail-section-title settings-section-title';
-    allowTitle.textContent = 'Remote-Image Sender Allowlist';
+    allowTitle.textContent = 'Senders whose pictures are always loaded';
 
     const allowListWrap = document.createElement('div');
     allowListWrap.className = 'settings-list-stack';
@@ -986,7 +996,7 @@ export function createSettingsController({
     if (allowed.length === 0) {
       const empty = document.createElement('div');
       empty.className = 'settings-hint';
-      empty.textContent = 'No senders allowed. Remote images remain blocked for all senders.';
+      empty.textContent = 'None yet.';
       allowListWrap.append(empty);
     } else {
       for (const sender of allowed) {
@@ -1007,24 +1017,18 @@ export function createSettingsController({
       }
     }
 
-    // Settings JSON Export / Import (ACC-12)
+    // Settings from a file (ACC-12). No Export here: an App's page cannot hand the person a file.
     const dataTitle = document.createElement('div');
     dataTitle.className = 'rail-section-title settings-section-title';
-    dataTitle.textContent = 'Settings Export & Import (Non-Secret JSON)';
+    dataTitle.textContent = 'Settings from a file';
 
     const dataRow = document.createElement('div');
     dataRow.className = 'reader-toolbar-group';
 
-    const exportBtn = document.createElement('button');
-    exportBtn.type = 'button';
-    exportBtn.className = 'btn-secondary';
-    exportBtn.textContent = 'Export settings JSON';
-    exportBtn.addEventListener('click', () => callbacks.onExportSettings());
-
     const importLabel = document.createElement('label');
     importLabel.className = 'btn-secondary';
     importLabel.style.cursor = 'pointer';
-    importLabel.textContent = 'Import settings JSON';
+    importLabel.textContent = 'Choose a file';
     const importInput = document.createElement('input');
     importInput.type = 'file';
     importInput.accept = 'application/json,.json';
@@ -1032,89 +1036,33 @@ export function createSettingsController({
     importInput.addEventListener('change', async (e) => {
       const file = e.target.files?.[0];
       if (!file) return;
-      try {
-        const parsed = JSON.parse(await file.text());
-        callbacks.onImportSettings(parsed);
-      } catch {
-        window.alert('Invalid settings JSON file.');
-      }
+      const parsed = await file.text().then(JSON.parse).catch(() => null);
       e.target.value = '';
+      if (parsed && typeof parsed === 'object') callbacks.onImportSettings(parsed);
+      else await tell({ title: 'Settings were not imported', text: `${file.name} is not a file with Mail settings.` });
     });
     importLabel.append(importInput);
 
     const dataNote = document.createElement('small');
     dataNote.className = 'settings-hint';
-    dataNote.textContent = 'Passwords and OAuth tokens are never exported; credentials remain in Chariox Vault.';
+    dataNote.textContent = 'The file holds no passwords; those stay in the Vault.';
 
-    // Agent Endpoint Access (per-endpoint opt-out; all enabled by default)
     const agentTitle = document.createElement('div');
     agentTitle.className = 'rail-section-title settings-section-title';
-    agentTitle.textContent = 'Agent Endpoint Access';
+    agentTitle.textContent = 'Agents';
 
-    const agentDesc = document.createElement('small');
-    agentDesc.className = 'settings-hint';
-    agentDesc.textContent = 'All Mail actions are available to Chariox agents by default (send, permanent delete, account changes, and preferences still require confirmation). Uncheck any endpoint you do not want agents to access.';
+    const agentNote = document.createElement('small');
+    agentNote.className = 'settings-hint';
+    agentNote.textContent = 'What agents may do in Mail is set in Chariox: Settings > Apps > Mail > Agents.';
 
-    const agentListWrap = document.createElement('div');
-    agentListWrap.id = 'agent-permissions-list';
-    agentListWrap.className = 'settings-list-stack';
-
-    const disabledSet = new Set(Array.isArray(prefs.disabledAgentActions) ? prefs.disabledAgentActions : []);
-    const availableActions = Array.isArray(state.availableAgentActions) && state.availableAgentActions.length > 0
-      ? state.availableAgentActions
-      : [];
-
-    if (availableActions.length === 0) {
-      const emptyAgents = document.createElement('div');
-      emptyAgents.className = 'settings-hint';
-      emptyAgents.textContent = 'Connect to the Mail engine to configure per-endpoint agent access.';
-      agentListWrap.append(emptyAgents);
-    } else {
-      const quickRow = document.createElement('div');
-      quickRow.className = 'reader-toolbar-group';
-      quickRow.style.marginBottom = '4px';
-      const enableAllBtn = document.createElement('button');
-      enableAllBtn.type = 'button';
-      enableAllBtn.className = 'btn-secondary';
-      enableAllBtn.textContent = 'Enable all';
-      enableAllBtn.addEventListener('click', () => {
-        callbacks.onUpdatePreferences({ disabledAgentActions: [] });
-      });
-      const readOnlyBtn = document.createElement('button');
-      readOnlyBtn.type = 'button';
-      readOnlyBtn.className = 'btn-secondary';
-      readOnlyBtn.textContent = 'Read-only for agents';
-      readOnlyBtn.addEventListener('click', () => {
-        const nonRead = availableActions.filter((a) => a.effect !== 'read').map((a) => a.name).sort();
-        callbacks.onUpdatePreferences({ disabledAgentActions: nonRead });
-      });
-      quickRow.append(enableAllBtn, readOnlyBtn);
-      agentListWrap.append(quickRow);
-
-      for (const action of availableActions) {
-        const enabled = !disabledSet.has(action.name);
-        const row = mkToggle(
-          `${action.name} (${action.effect})`,
-          action.description || '',
-          enabled,
-          (checked) => {
-            const next = new Set(disabledSet);
-            if (checked) next.delete(action.name);
-            else next.add(action.name);
-            callbacks.onUpdatePreferences({ disabledAgentActions: [...next].sort() });
-          },
-        );
-        row.dataset.agentAction = action.name;
-        agentListWrap.append(row);
-      }
-    }
-
-    dataRow.append(exportBtn, importLabel);
-    panel.append(toggles, agentTitle, agentDesc, agentListWrap, allowTitle, allowListWrap, dataTitle, dataRow, dataNote);
+    dataRow.append(importLabel);
+    panel.append(toggles, agentTitle, agentNote, allowTitle, allowListWrap, dataTitle, dataRow, dataNote);
   }
 
-  function open(state, tab = 'setup', { email = null } = {}) {
+  function open(state, tab = 'setup', { email = null, account = null } = {}) {
     pendingSetupEmail = email;
+    if (account && tab === 'setup') pendingSetupAccount = account;
+    if (account) editingAccountId = account.id;
     setTab(tab);
     render(state);
     modalEl?.classList.remove('hidden');
@@ -1130,9 +1078,20 @@ export function createSettingsController({
   return {
     open,
     render,
-    close: () => {
-      activeOAuthCleanup?.();
-      modalEl?.classList.add('hidden');
+    close,
+    /** Says in the form how the account that was just added got on; answers its address once the server let it in. */
+    followNewAccount(accounts, letIn) {
+      if (!connecting) return null;
+      const { accountId, email, statusMsg, errBox } = connecting;
+      const account = accounts.find(({ id }) => id === accountId);
+      if (letIn.has(accountId) || account?.status === 'connected') {
+        close();
+        return email;
+      }
+      const failed = account?.status === 'error';
+      statusMsg.textContent = failed ? '' : `Connecting ${email}…`;
+      errBox.textContent = (failed && accountTrouble(account)?.text) || '';
+      return null;
     },
     isOpen: () => !modalEl?.classList.contains('hidden'),
   };

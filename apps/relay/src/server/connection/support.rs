@@ -15,7 +15,8 @@ use crate::meter::{ConnectionMeter, Direction, CONTROL_SCOPE};
 use crate::outgoing::SendRefused;
 use crate::protocol::{
     canonical_peer_daemon_id, ClientTarget, DaemonRegistration, EncryptedRelayPayload,
-    RelayCallerIdentity, RelayConnectionRole, RelayEnvelope, RelayError,
+    RelayCallerIdentity, RelayConnectionRole, RelayEnvelope, RelayError, TARGET_BACKPRESSURE_CODE,
+    TARGET_NOT_CONNECTED_CODE,
 };
 use crate::registry::{
     ActiveEventRoute, DaemonKey, PendingClientRequest, PendingDaemonPeerRequest,
@@ -134,7 +135,7 @@ pub(super) async fn handle_client_packet_route_envelope_with_target_pin(
                         request_id,
                         encrypted_response: None,
                         error: Some(relay_error(
-                            "target_not_connected",
+                            TARGET_NOT_CONNECTED_CODE,
                             "target daemon is not connected to relay",
                             true,
                         )),
@@ -190,7 +191,7 @@ pub(super) async fn handle_client_packet_route_envelope_with_target_pin(
                                 request_id,
                                 encrypted_response: None,
                                 error: Some(relay_error(
-                                    "target_not_connected",
+                                    TARGET_NOT_CONNECTED_CODE,
                                     "target daemon is not connected to relay",
                                     true,
                                 )),
@@ -341,7 +342,7 @@ pub(super) async fn handle_client_packet_route_envelope_with_target_pin(
                         request_id,
                         encrypted_response: None,
                         error: Some(relay_error(
-                            "target_not_connected",
+                            TARGET_NOT_CONNECTED_CODE,
                             "target daemon is not connected to relay",
                             true,
                         )),
@@ -452,7 +453,7 @@ pub(super) async fn handle_client_packet_route_envelope_with_target_pin(
                         request_id,
                         encrypted_response: None,
                         error: Some(relay_error(
-                            "target_not_connected",
+                            TARGET_NOT_CONNECTED_CODE,
                             "target daemon is not connected to relay",
                             true,
                         )),
@@ -618,7 +619,7 @@ pub(super) async fn handle_client_packet_route_envelope_with_target_pin(
                                 request_id,
                                 encrypted_response: None,
                                 error: Some(relay_error(
-                                    "target_not_connected",
+                                    TARGET_NOT_CONNECTED_CODE,
                                     "target daemon is not connected to relay",
                                     true,
                                 )),
@@ -694,7 +695,7 @@ pub(super) async fn route_daemon_peer_request(
                 from_daemon_id: target_daemon_key.daemon_id,
                 encrypted_response: None,
                 error: Some(relay_error(
-                    "target_not_connected",
+                    TARGET_NOT_CONNECTED_CODE,
                     "target daemon is not connected to relay",
                     true,
                 )),
@@ -1481,7 +1482,7 @@ pub(super) fn finish_delivery(
                     from_daemon_id: from_daemon_id.to_owned(),
                     encrypted_response: None,
                     error: Some(relay_error(
-                        "target_backpressure",
+                        TARGET_BACKPRESSURE_CODE,
                         "the relay queue carrying the peer reply is full",
                         true,
                     )),
@@ -1550,7 +1551,7 @@ pub(super) fn invalid_runtime_identifier(field: &str, value: &str) -> Option<Rel
 
 pub(super) fn target_backpressure_error() -> RelayError {
     relay_error(
-        "target_backpressure",
+        TARGET_BACKPRESSURE_CODE,
         "target daemon relay queue is full",
         true,
     )

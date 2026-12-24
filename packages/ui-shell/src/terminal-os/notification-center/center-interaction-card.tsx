@@ -3,10 +3,11 @@
 import { memo, type ReactNode } from "react"
 import { runtimeCardCopy } from "@chariox/kernel-client/runtime-card-copy"
 import { isStoppedWork, sudoCardContent, type RoomInteraction } from "@chariox/terminal-domain"
+import { appInstallNoticeSummary } from "@chariox/terminal-domain/passkeys/app-install"
 import { ActionControl } from "../action-control.js"
 import type { InteractionActions } from "../interaction-stripes.js"
-import { AppConfirmationPreviewRows, appConfirmationTitle, hasInlineAppConfirmationPreview, isAppConfirmationCancelChoice } from "../app-confirmation-card.js"
-import { cardText, ChooseFilesButton, InlineReply, type InteractionCardRenderContext } from "../interaction-cards.js"
+import { AppConfirmationSummary } from "../app-confirmation-card.js"
+import { cardText, ChooseFilesButton, InlineReply, replyWord, type InteractionCardRenderContext } from "../interaction-cards.js"
 import { formatLocaleDateTime } from "../locale-format.js"
 import { formatRecentTimestamp } from "../recent-timestamp.js"
 import { compactCardActionLabel, splitCardActions, type CardActionItem } from "./card-actions.js"
@@ -26,6 +27,8 @@ export interface CenterInteractionCardProps {
   readonly menu: (interaction: RoomInteraction, overflowActions?: readonly ((close: () => void) => ReactNode)[]) => ReactNode
   /** A call banner supplies its own summary in place of the generic heading and Read button. */
   readonly summary?: ReactNode
+  /** Choices that stay in their place but cannot be taken now; the card says why. */
+  readonly unavailableChoices?: readonly string[]
   /** When true, choices styled as "danger" render with the shared solid .button-danger style (used by call banners). */
   readonly useDangerButton?: boolean
   /** When true, the primary choice renders with the shared solid green .button-success style (used by incoming call banners). */
@@ -50,21 +53,21 @@ const leadingChoice = (interaction: RoomInteraction) =>
 /** Tiled card presentation used in the Notification center (one-row buttons, zero red, lazy-loaded). */
 export function renderCenterInteractionCard(ctx: InteractionCardRenderContext, props: CenterInteractionCardProps): ReactNode {
   const { interaction, failed, now, pending } = ctx
-  const { origin, roomName, machineName, held, actions, menu, summary, useDangerButton = false, useSuccessButton = false, footer } = props
+  const { origin, roomName, machineName, held, actions, menu, summary, unavailableChoices, useDangerButton = false, useSuccessButton = false, footer } = props
   const unlock = Boolean(interaction.customChoice?.secret && interaction.choices.some(choice => choice.unlock !== null))
   const tabId = interaction.browserTabId ?? interaction.browserRegion?.tab_id
   const confirming = interaction.appConfirmation
+  const appInstallNotice = interaction.appInstall ? appInstallNoticeSummary(interaction.appInstall) : null
   const sudo = (interaction.cardType === "sudo_task_approval" || interaction.sudoRequest)
     ? sudoCardContent({ title: interaction.title, message: interaction.message, sudoRequest: interaction.sudoRequest, sessionAlias: roomName })
     : null
-  const inlineConfirm = hasInlineAppConfirmationPreview(interaction)
   const asker = "An agent"
-  const confirmTitle = confirming ? appConfirmationTitle(interaction, asker) : ""
-  const label = confirming ? confirmTitle : interaction.payment ? `${asker} wants to pay` : sudo ? sudo.title : (interaction.title || kindLabel(interaction))
-  const words = confirming ? confirmTitle : interaction.payment ? `${asker} wants to pay at ${interaction.payment.origin.replace(/^https:\/\//, "")}` : interaction.title && requestedCommand(interaction.message) ? null : cardText(interaction)
+  const confirmTitle = interaction.title
+  const label = confirming ? confirmTitle : appInstallNotice ? appInstallNotice.heading : interaction.payment ? `${asker} wants to pay` : sudo ? sudo.title : (interaction.title || kindLabel(interaction))
+  const words = confirming ? confirmTitle : appInstallNotice ? appInstallNotice.oneLine : interaction.payment ? `${asker} wants to pay at ${interaction.payment.origin.replace(/^https:\/\//, "")}` : interaction.title && requestedCommand(interaction.message) ? null : cardText(interaction)
   const sudoLabels = sudo ? [roomName ?? (machineName !== undefined ? sudo.room : null), machineName].filter((value): value is string => Boolean(value)) : []
   const time = formatRecentTimestamp(interaction.requestedAtMs, now)
-  const visibleChoices = interaction.choices.filter(choice => (!unlock || choice.unlock === null) && (!confirming || inlineConfirm || isAppConfirmationCancelChoice(choice)) && !(choice.id === "choose_files" && interaction.filePick && actions.grantFiles))
+  const visibleChoices = interaction.choices.filter(choice => (!unlock || choice.unlock === null) && !(choice.id === "choose_files" && interaction.filePick && actions.grantFiles))
   const leading = leadingChoice(interaction)
 
   const buttons: CenterCardButton[] = []
@@ -79,26 +82,17 @@ export function renderCenterInteractionCard(ctx: InteractionCardRenderContext, p
       renderMenu: close => <ActionControl key="show-page" action="browser.tab_show"><button type="button" role="menuitem" className="agent-option-choice" data-action="show-page" disabled={disabled} onClick={() => { close(); runShowPage() }}>Show page</button></ActionControl>,
     })
   }
-  if (confirming && !inlineConfirm) {
-    buttons.push({
-      id: "review-interaction",
-      label: "Review",
-      primary: false,
-      renderRow: () => <ActionControl key="review-interaction" action="interaction.answer"><button type="button" className="work-icon-action work-choice" data-action="review-interaction" onClick={ctx.onRead}>Review</button></ActionControl>,
-      renderMenu: close => <ActionControl key="review-interaction" action="interaction.answer"><button type="button" role="menuitem" className="agent-option-choice" data-action="review-interaction" onClick={() => { close(); ctx.onRead() }}>Review</button></ActionControl>,
-    })
-  }
   for (const choice of visibleChoices) {
     const displayLabel = compactCardActionLabel(choice.label)
     const isPrimary = choice.id === leading
     const isDanger = useDangerButton && choice.style === "danger"
     const isSuccess = useSuccessButton && isPrimary && !isDanger
-    const disabled = held || pending
+    const disabled = held || pending || unavailableChoices?.includes(choice.id)
     buttons.push({
       id: choice.id,
       label: displayLabel,
       primary: isPrimary,
-      refusal: choice.style === "danger" || isAppConfirmationCancelChoice(choice),
+      refusal: choice.style === "danger" || choice.id === "cancel",
       renderRow: () => (
         <ActionControl key={choice.id} action="interaction.answer"><button
          
@@ -141,7 +135,9 @@ export function renderCenterInteractionCard(ctx: InteractionCardRenderContext, p
       renderMenu: close => <ActionControl key="reply-interaction" action="interaction.answer"><button type="button" role="menuitem" className="agent-option-choice" data-action="reply-interaction" disabled={disabled} onClick={() => { close(); ctx.onRead() }}>{text}</button></ActionControl>,
     })
   }
-  const { row, overflow } = splitCardActions(buttons)
+  const split = splitCardActions(buttons)
+  // A card with its own summary draws no menu: every button stays in the row.
+  const { row, overflow } = summary ? { row: [...split.row, ...split.overflow], overflow: [] } : split
   const hasInlineReply = Boolean(interaction.customChoice && !unlock && !interaction.customChoice.secret)
   const hasChooseFiles = Boolean(interaction.filePick && actions.grantFiles)
   const hasFooter = hasInlineReply || hasChooseFiles || row.length > 0 || Boolean(footer)
@@ -178,20 +174,20 @@ export function renderCenterInteractionCard(ctx: InteractionCardRenderContext, p
           <ActionControl action="interaction.answer"><button type="button" className={`center-card-body center-card-title${!failed && !words ? " has-inline-code" : ""}`} data-action="read-interaction" aria-label={`${words ?? joined(interaction.title, interaction.message)}. Read it`} onClick={ctx.onRead}>
             {failed ? <span role="alert">{failed}</span> : <span>{words ?? <>{interaction.title} <code className="inline">{requestedCommand(interaction.message)}</code></>}</span>}
           </button></ActionControl>
-          <ScrollableMessage contentKey={inlineConfirm ? interaction.id : null}>
-            {inlineConfirm ? <AppConfirmationPreviewRows preview={confirming!.preview!} className="center-card-preview" /> : null}
+          <ScrollableMessage contentKey={confirming ? interaction.id : null}>
+            {confirming ? <AppConfirmationSummary confirmation={confirming} className="center-card-preview" /> : null}
           </ScrollableMessage>
         </>}
       </>}
       {summary ? (hasFooter ? <div className="center-card-foot">
-        {hasInlineReply ? <InlineReply key={interaction.id} custom={interaction.customChoice!} primary={leading === undefined} disabled={held || pending} className="center-card-reply" onSend={reply => ctx.onSend({ id: interaction.customChoice!.id }, reply)} /> : null}
+        {hasInlineReply ? <InlineReply key={interaction.id} custom={interaction.customChoice!} word={replyWord(interaction)} primary={leading === undefined} disabled={held || pending} className="center-card-reply" onSend={reply => ctx.onSend({ id: interaction.customChoice!.id }, reply)} /> : null}
         {hasChooseFiles || row.length > 0 ? <div className="center-card-actions">
           {hasChooseFiles ? <ChooseFilesButton disabled={held || pending} onChosen={ctx.onChooseFiles} /> : null}
           {row.map(item => item.renderRow())}
         </div> : null}
         {footer}
       </div> : null) : <div className={`center-card-foot${hasFooter ? "" : " is-empty"}`}>
-        {hasInlineReply ? <InlineReply key={interaction.id} custom={interaction.customChoice!} primary={leading === undefined} disabled={held || pending} className="center-card-reply" onSend={reply => ctx.onSend({ id: interaction.customChoice!.id }, reply)} /> : null}
+        {hasInlineReply ? <InlineReply key={interaction.id} custom={interaction.customChoice!} word={replyWord(interaction)} primary={leading === undefined} disabled={held || pending} className="center-card-reply" onSend={reply => ctx.onSend({ id: interaction.customChoice!.id }, reply)} /> : null}
         {hasChooseFiles || row.length > 0 ? <div className="center-card-actions">
           {hasChooseFiles ? <ChooseFilesButton disabled={held || pending} onChosen={ctx.onChooseFiles} /> : null}
           {row.map(item => item.renderRow())}

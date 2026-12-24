@@ -588,6 +588,11 @@ impl KernelRuntimeState {
         poll_result
             .chunks
             .retain(|chunk| !jobs::is_job_launch_snapshot(&chunk.kind, &chunk.bytes));
+        for chunk in &mut poll_result.chunks {
+            if let Some(row) = call_read::row_without_call_words(&chunk.kind, &chunk.bytes) {
+                chunk.bytes = row;
+            }
+        }
         if !poll_result.chunks.is_empty()
             || !poll_result.completions.is_empty()
             || !poll_result.notices.is_empty()
@@ -639,96 +644,167 @@ impl KernelRuntimeState {
         let projected_provider_run = owned
             .provider_store
             .preview_structured_output_metadata(provider_run_id, &poll_result)?;
+        let active_usage_prompt = provider_run
+            .agent_instance_id()
+            .and_then(|agent_id| {
+                owned
+                    .prompt_state_owner
+                    .active_prompt_for_agent_snapshot(&session, agent_id)
+                    .map(|prompt| (agent_id, prompt))
+            })
+            .filter(|(_, prompt)| {
+                prompt.durable_delivery_provider_run_id() == Some(provider_run_id)
+            });
+        if let Some((agent_id, prompt)) = active_usage_prompt.as_ref() {
+            owned.structured_output_records.note_active_usage_prompt(
+                provider_run_id,
+                agent_id,
+                prompt.id(),
+            );
+        }
+        for flushed in owned.operational_history_store.flush_pending_model_usage() {
+            self.evaluate_model_usage_alerts(
+                &flushed.session_id,
+                &flushed.agent_id,
+                &flushed.run_id,
+                &flushed.account_provider,
+                flushed.account_profile.as_deref(),
+                &flushed.owner_user_id,
+                flushed.recorded_at_ms,
+            );
+        }
         if !poll_result.model_usage.is_empty() {
-            if let Some((agent_id, prompt)) = provider_run
-                .agent_instance_id()
-                .and_then(|agent_id| {
+            let usage_target = active_usage_prompt
+                .map(|(agent_id, prompt)| (agent_id.to_string(), prompt.id().to_string()))
+                .or_else(|| {
+                    let expected_agent = provider_run.agent_instance_id()?;
                     owned
-                        .prompt_state_owner
-                        .active_prompt_for_agent_snapshot(&session, agent_id)
-                        .map(|prompt| (agent_id, prompt))
-                })
-                .filter(|(_, prompt)| {
-                    prompt.durable_delivery_provider_run_id() == Some(provider_run_id)
-                })
-            {
+                        .structured_output_records
+                        .last_usage_prompt(provider_run_id)
+                        .filter(|(agent_id, _)| agent_id == expected_agent)
+                });
+            if let Some((agent_id, prompt_id)) = usage_target {
                 let recorded_at_ms = crate::session::unix_epoch_ms();
                 let account_profile = Some(projected_provider_run.account_profile());
-                let recorded = if provider_run.adapter_key() == "claude" {
-                    owned
-                        .operational_history_store
-                        .save_claude_model_usage_with_account(
-                            session_id,
-                            agent_id,
-                            prompt.id(),
-                            provider_run_id,
-                            projected_provider_run
-                                .provider_session_id()
-                                .unwrap_or(provider_run_id),
-                            account_profile,
+                let claude_session_id = (provider_run.adapter_key() == "claude").then(|| {
+                    projected_provider_run
+                        .provider_session_id()
+                        .unwrap_or(provider_run_id)
+                        .to_string()
+                });
+                let claude_deferred_behind_pending =
+                    claude_session_id.as_deref().is_some_and(|claude_sid| {
+                        owned
+                            .operational_history_store
+                            .has_pending_claude_model_usage(session_id, &agent_id, claude_sid)
+                    });
+                if claude_deferred_behind_pending {
+                    // Keep cumulative Claude reports for the same session strictly ordered behind
+                    // any earlier failed report without delaying turn completion.
+                    owned.operational_history_store.queue_failed_model_usage(
+                        crate::history::model_usage::PendingModelUsageWrite {
+                            session_id: session_id.to_string(),
+                            agent_id: agent_id.clone(),
+                            prompt_id: prompt_id.clone(),
+                            run_id: provider_run_id.to_string(),
+                            provider: provider_run.adapter_key().to_string(),
+                            account_provider: provider_run.provider().to_string(),
+                            claude_session_id,
+                            account_profile: account_profile.map(str::to_string),
+                            owner_user_id: provider_run.owner_user_id().to_string(),
                             recorded_at_ms,
-                            &poll_result.model_usage,
-                        )
+                            usage: poll_result.model_usage.clone(),
+                        },
+                    );
                 } else {
-                    owned
-                        .operational_history_store
-                        .save_model_usage_with_account(
+                    let recorded = if let Some(claude_session_id) = claude_session_id.as_deref() {
+                        owned
+                            .operational_history_store
+                            .save_claude_model_usage_with_account(
+                                session_id,
+                                &agent_id,
+                                &prompt_id,
+                                provider_run_id,
+                                claude_session_id,
+                                account_profile,
+                                recorded_at_ms,
+                                &poll_result.model_usage,
+                            )
+                    } else {
+                        owned
+                            .operational_history_store
+                            .save_model_usage_with_account(
+                                session_id,
+                                &agent_id,
+                                &prompt_id,
+                                provider_run_id,
+                                provider_run.adapter_key(),
+                                account_profile,
+                                recorded_at_ms,
+                                &poll_result.model_usage,
+                            )
+                    };
+                    if let Err(error) = recorded {
+                        // Usage is advisory: a failed write must not block reply completion, so queue
+                        // it for retry on the next poll or usage read instead of dropping it.
+                        owned.operational_history_store.queue_failed_model_usage(
+                            crate::history::model_usage::PendingModelUsageWrite {
+                                session_id: session_id.to_string(),
+                                agent_id: agent_id.clone(),
+                                prompt_id: prompt_id.clone(),
+                                run_id: provider_run_id.to_string(),
+                                provider: provider_run.adapter_key().to_string(),
+                                account_provider: provider_run.provider().to_string(),
+                                claude_session_id,
+                                account_profile: account_profile.map(str::to_string),
+                                owner_user_id: provider_run.owner_user_id().to_string(),
+                                recorded_at_ms,
+                                usage: poll_result.model_usage.clone(),
+                            },
+                        );
+                        tracing::warn!(
                             session_id,
-                            agent_id,
-                            prompt.id(),
+                            agent_id = %agent_id,
+                            %error,
+                            "could not record model usage; queued for retry"
+                        );
+                    } else {
+                        self.evaluate_model_usage_alerts(
+                            session_id,
+                            &agent_id,
                             provider_run_id,
-                            provider_run.adapter_key(),
-                            account_profile,
-                            recorded_at_ms,
-                            &poll_result.model_usage,
-                        )
-                };
-                if let Err(error) = recorded {
-                    // Usage is advisory. A failed write must not consume the reply's completion.
-                    tracing::warn!(session_id, agent_id, %error, "could not record model usage");
-                } else {
-                    if let Err(error) =
-                        crate::runtime::usage_alerts::evaluate_agent_alert_from_runtime(
-                            self, session_id, agent_id,
-                        )
-                    {
-                        tracing::warn!(session_id, agent_id, %error, "could not evaluate agent usage alert");
-                    }
-                    if !owned
-                        .provider_run_projection
-                        .is_leased_provider_run(provider_run_id)
-                    {
-                        let account_owner_user_id = self
-                            .provider_account_authority_owner_user_id(provider_run.owner_user_id());
-                        if let Ok(profile) = owned.provider_account_profiles.get(
-                            &account_owner_user_id,
                             provider_run.provider(),
-                            projected_provider_run.account_profile(),
-                        ) {
-                            if let Ok(Some(rule)) =
-                                owned.durable_state_store.usage_alert_rule_for_target(
-                                    &account_owner_user_id,
-                                    &crate::local::UsageAlertTarget::Account {
-                                        provider: profile.provider.clone(),
-                                        profile_id: profile.profile_id.clone(),
-                                    },
-                                )
-                            {
-                                let _ = crate::runtime::usage_alerts::evaluate_account_rule_with_profile(
-                                    &owned.durable_state_store,
-                                    &owned.operational_history_store,
-                                    || self.record_person_inbox_change(),
-                                    &rule,
-                                    &profile,
-                                    recorded_at_ms,
-                                );
-                            }
-                        }
+                            account_profile,
+                            provider_run.owner_user_id(),
+                            recorded_at_ms,
+                        );
                     }
                 }
             }
         }
         if let Some(resume_state) = poll_result.resolved_resume_state.as_ref() {
+            if let Some((agent_id, provider_session_id)) = projected_provider_run
+                .agent_instance_id()
+                .zip(resume_state.provider_session_id(projected_provider_run.adapter_key()))
+            {
+                if let Some((prompt_id, phase)) = owned
+                    .prompt_state_owner
+                    .active_prompt_for_agent_snapshot(&session, agent_id)
+                    .as_ref()
+                    .and_then(|prompt| {
+                        crate::app::delivery_without_session(prompt, provider_run_id)
+                    })
+                {
+                    owned.mark_active_prompt_delivery(
+                        session_id,
+                        agent_id,
+                        &prompt_id,
+                        phase,
+                        Some(provider_run_id.to_string()),
+                        Some(provider_session_id.to_string()),
+                    )?;
+                }
+            }
             // A substitute run reruns one turn; it never becomes the agent's profile.
             if let Some(agent_id) = projected_provider_run
                 .agent_instance_id()
@@ -749,6 +825,56 @@ impl KernelRuntimeState {
             }
         }
         Ok(poll_result)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn evaluate_model_usage_alerts(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        provider_run_id: &str,
+        provider: &str,
+        account_profile: Option<&str>,
+        owner_user_id: &str,
+        recorded_at_ms: u64,
+    ) {
+        let owned = &self.owned;
+        if let Err(error) = crate::runtime::usage_alerts::evaluate_agent_alert_from_runtime(
+            self, session_id, agent_id,
+        ) {
+            tracing::warn!(session_id, agent_id, %error, "could not evaluate agent usage alert");
+        }
+        if !owned
+            .provider_run_projection
+            .is_leased_provider_run(provider_run_id)
+        {
+            if let Some(account_profile) = account_profile {
+                let account_owner_user_id =
+                    self.provider_account_authority_owner_user_id(owner_user_id);
+                if let Ok(profile) = owned.provider_account_profiles.get(
+                    &account_owner_user_id,
+                    provider,
+                    account_profile,
+                ) {
+                    if let Ok(Some(rule)) = owned.durable_state_store.usage_alert_rule_for_target(
+                        &account_owner_user_id,
+                        &crate::local::UsageAlertTarget::Account {
+                            provider: profile.provider.clone(),
+                            profile_id: profile.profile_id.clone(),
+                        },
+                    ) {
+                        let _ = crate::runtime::usage_alerts::evaluate_account_rule_with_profile(
+                            &owned.durable_state_store,
+                            &owned.operational_history_store,
+                            || self.record_person_inbox_change(),
+                            &rule,
+                            &profile,
+                            recorded_at_ms,
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[cfg(test)]
@@ -910,7 +1036,20 @@ impl KernelRuntimeState {
                 })
                 .unwrap_or_else(|| failure.notice())
         });
-        project_terminal_failure_chunk(&mut poll_result, failure_notice.as_deref());
+        if active_prompt
+            .as_ref()
+            .zip(failure.as_ref())
+            .is_some_and(|(prompt, failure)| {
+                owned.home_decides_failed_turn(provider_run_id, prompt, failure)
+            })
+        {
+            // No line tells the person to send a request again that the home may repeat.
+            poll_result
+                .chunks
+                .retain(|chunk| chunk.kind != crate::terminal::TerminalOutputKind::ProviderError);
+        } else {
+            project_terminal_failure_chunk(&mut poll_result, failure_notice.as_deref());
+        }
         let mut recorded_notice_messages = std::collections::HashSet::new();
         recorded_notice_messages.extend(terminal_failure.iter().cloned());
         recorded_notice_messages.extend(
@@ -993,6 +1132,12 @@ impl KernelRuntimeState {
             || poll_result.chunks.last().is_some_and(|chunk| {
                 chunk.kind == crate::terminal::TerminalOutputKind::ProviderTool
             });
+        // Everything that follows the turn has seen the output by now; what is left is what the Room keeps of it.
+        if agent_id.as_deref().is_some_and(|agent_id| {
+            self.turn_holds_call_words(session_id, agent_id, active_prompt.as_ref())
+        }) {
+            call_room::take_out_call_words(&mut poll_result.chunks);
+        }
         let completions = poll_result.completions;
         let prompt_completed = poll_result.prompt_completed;
         if let Some(message) = terminal_failure.as_deref() {
@@ -1081,7 +1226,7 @@ impl KernelRuntimeState {
             Some(super::provider_turn_adoption::HeldRelease::LeasedNotification { .. })
         );
         if let Some(release) = held_release {
-            self.release_held_after_own_turn(session_id, release)
+            self.release_held_after_own_turn(session_id, release, failure.as_ref())
                 .await?;
         }
         for completion in &completions {

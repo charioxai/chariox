@@ -49,6 +49,9 @@ impl KernelRuntimeState {
                     "provider policy relaunch authority invalidated",
                     serde_json::json!({"error":error.to_string()}),
                 );
+                state
+                    .drop_leased_prompt_without_relaunch(terminated_run_id.as_deref(), &error)
+                    .await;
                 return;
             }
             let started = match state.owned.start_provider_launch(launch_request) {
@@ -59,6 +62,9 @@ impl KernelRuntimeState {
                         "provider policy relaunch failed",
                         serde_json::json!({ "error": error.to_string() }),
                     );
+                    state
+                        .drop_leased_prompt_without_relaunch(terminated_run_id.as_deref(), &error)
+                        .await;
                     return;
                 }
             };
@@ -136,6 +142,20 @@ impl KernelRuntimeState {
                 }
             }
         });
+    }
+
+    /// The run a leased prompt waited for was ended for a replacement that never starts.
+    async fn drop_leased_prompt_without_relaunch(
+        &self,
+        terminated_run_id: Option<&str>,
+        error: &DaemonError,
+    ) {
+        if let Some(run) =
+            terminated_run_id.and_then(|id| self.owned.provider_store.get_run(id).ok())
+        {
+            self.drop_leased_prompt_of_failed_start(&run, Some(error))
+                .await;
+        }
     }
 }
 

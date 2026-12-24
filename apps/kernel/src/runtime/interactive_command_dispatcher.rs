@@ -287,7 +287,7 @@ async fn assistants(
     let owner = runtime_state.check_assistant_caller(&command)?;
     let result = match request {
         Request::List => Result_::Listed {
-            assistants: runtime_state.list_assistants(),
+            assistants: runtime_state.list_assistants(&owner),
         },
         Request::Create {
             name,
@@ -299,15 +299,17 @@ async fn assistants(
                 session_runtime,
                 &runtime_state,
                 &command,
-                owner,
+                owner.clone(),
                 name,
                 choices,
             )
             .await?;
-            if make_default || runtime_state.default_assistant().is_none() {
-                runtime_state.set_default_assistant(&assistant).await?;
+            if make_default || runtime_state.default_assistant(&owner).is_none() {
+                runtime_state
+                    .set_default_assistant(&owner, &assistant)
+                    .await?;
             }
-            let assistant = assistant_by_id(&runtime_state, &assistant)?;
+            let assistant = assistant_by_id(&runtime_state, &owner, &assistant)?;
             runtime_state.spawn_assistant_provider_prewarm(
                 &assistant.thread.session_id,
                 &assistant.thread.agent_id,
@@ -316,7 +318,7 @@ async fn assistants(
         }
         Request::EnsureDefault { choices } => {
             let _default = crate::runtime::state::DEFAULT_ASSISTANT.lock().await;
-            match runtime_state.default_assistant() {
+            match runtime_state.default_or_first_assistant(&owner).await? {
                 Some(assistant) => {
                     runtime_state.spawn_assistant_provider_prewarm(
                         &assistant.thread.session_id,
@@ -332,13 +334,15 @@ async fn assistants(
                         session_runtime,
                         &runtime_state,
                         &command,
-                        owner,
+                        owner.clone(),
                         None,
                         choices,
                     )
                     .await?;
-                    runtime_state.set_default_assistant(&assistant).await?;
-                    let assistant = assistant_by_id(&runtime_state, &assistant)?;
+                    runtime_state
+                        .set_default_assistant(&owner, &assistant)
+                        .await?;
+                    let assistant = assistant_by_id(&runtime_state, &owner, &assistant)?;
                     runtime_state.spawn_assistant_provider_prewarm(
                         &assistant.thread.session_id,
                         &assistant.thread.agent_id,
@@ -352,7 +356,9 @@ async fn assistants(
         }
         Request::SetDefault { assistant_id } => {
             let _default = crate::runtime::state::DEFAULT_ASSISTANT.lock().await;
-            runtime_state.set_default_assistant(&assistant_id).await?
+            runtime_state
+                .set_default_assistant(&owner, &assistant_id)
+                .await?
         }
         Request::Rename { assistant_id, name } => {
             let result = runtime_state.rename_assistant(&assistant_id, &name).await?;
@@ -388,7 +394,7 @@ async fn create_assistant(
     name: Option<String>,
     choices: crate::local::AssistantChoices,
 ) -> Result<String, DaemonError> {
-    let request = runtime_state.assistant_session_request(owner, name, choices)?;
+    let request = runtime_state.assistant_session_request(owner.clone(), name, choices)?;
     let assistant_id = request
         .assistant
         .as_ref()
@@ -405,7 +411,7 @@ async fn create_assistant(
     name_thread_agent(
         session_runtime,
         command,
-        &assistant_by_id(runtime_state, &assistant_id)?,
+        &assistant_by_id(runtime_state, &owner, &assistant_id)?,
     )
     .await?;
     Ok(assistant_id)
@@ -433,13 +439,16 @@ async fn name_thread_agent(
 
 fn assistant_by_id(
     runtime_state: &KernelRuntimeState,
+    person: &str,
     assistant_id: &str,
 ) -> Result<crate::local::AssistantView, DaemonError> {
-    runtime_state
-        .list_assistants()
-        .into_iter()
-        .find(|assistant| assistant.assistant_id == assistant_id)
-        .ok_or_else(|| {
-            crate::room_exec::error("assistant_refused", "the new assistant has no thread")
-        })
+    let room = runtime_state.assistant_room(assistant_id)?;
+    let mut view = runtime_state.assistant_view(&room).ok_or_else(|| {
+        crate::room_exec::error("assistant_refused", "the new assistant has no thread")
+    })?;
+    if !runtime_state.acts_for_room_owner(&room, person) {
+        view.is_default = false;
+        view.default_since_ms = None;
+    }
+    Ok(view)
 }

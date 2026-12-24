@@ -10,10 +10,13 @@ mod exhaustion;
 pub(crate) use exhaustion::kernel_protection;
 mod growth_window;
 use control::WatchCommand;
-pub(crate) use control::{end_owner, outside_ended_for_key, start_now_for_key, stop_for_key};
 #[cfg(test)]
 pub(crate) use control::{
-    hold_registry_for_test, pause_sampling_for_key, register_paused_process_for_test, stop_released,
+    age_samples_for_test, hold_registry_for_test, pause_sampling_for_key,
+    register_paused_process_for_test, stop_released,
+};
+pub(crate) use control::{
+    end_owner, lists_process, outside_ended_for_key, start_now_for_key, stop_for_key,
 };
 pub use control::{ProcessControlOutcome, ProcessControlResult, ProcessControlTarget};
 pub(crate) use handover::{
@@ -103,6 +106,8 @@ pub(super) fn check_kernel_protection() {
 mod projection;
 mod sampling;
 mod session_sweep;
+mod still;
+pub(crate) use still::{still_command_for_key, StillCommand};
 mod submissions;
 mod terminal_groups;
 mod waits;
@@ -187,6 +192,11 @@ const INTERVAL: Duration = Duration::from_millis(250);
 const IDLE_BACKOFF_TICKS: u8 = 8;
 /// Slowest cadence for a steady workload with no pressure, holds, or disk writes.
 const IDLE_MAX_INTERVAL: Duration = Duration::from_secs(15);
+/// A measurement this old counts without a second look.
+const FRESH_SAMPLE_MS: u64 = 5_000;
+/// A quiet workload is measured again only after `IDLE_MAX_INTERVAL`; until then,
+/// with some room for a late tick, its last measurement counts while the process runs.
+const KEPT_SAMPLE_MS: u64 = IDLE_MAX_INTERVAL.as_millis() as u64 + FRESH_SAMPLE_MS;
 /// Maximum exponential shift (2^6 * 250ms = 16s, clamped to `IDLE_MAX_INTERVAL`).
 const IDLE_MAX_BACKOFF_SHIFT: u8 = 6;
 /// Per-process RSS change below which a tick counts as steady.
@@ -982,6 +992,8 @@ impl PreparedDomain {
             std::collections::BTreeMap::<u32, std::collections::VecDeque<(u64, u64)>>::new();
         // Per command: its growth over the last minute while it ran.
         let mut windows = std::collections::BTreeMap::<u32, growth_window::Window>::new();
+        // Per command: when one of its processes last ran.
+        let mut still = still::Watch::default();
         // Consecutive steady ticks without growth, pressure, holds, or control activity.
         let mut quiet_ticks = 0u8;
         let worker = std::thread::Builder::new()
@@ -1049,6 +1061,14 @@ impl PreparedDomain {
                     .filter(|(_, entry)| entry.wait.is_some())
                     .map(|(pid, _)| *pid)
                     .collect::<std::collections::BTreeSet<_>>();
+                let stands_still = still.due(sampled_at).then(|| {
+                    still.look(
+                        tree.whole_commands(&samples),
+                        &samples,
+                        sampled_at,
+                        still::ran,
+                    )
+                });
                 let commands = tree
                     .commands(&samples)
                     .into_iter()
@@ -1185,6 +1205,9 @@ impl PreparedDomain {
                         .retain(|pid| samples.iter().any(|sample| sample.pid == *pid));
                     observation.samples = samples;
                     observation.commands = commands;
+                    if let Some(stands_still) = stands_still {
+                        observation.still = stands_still;
+                    }
                     observation.disk_writes = disk_writes;
                     observation.owned = Some(tree.owned());
                 }
@@ -1834,6 +1857,8 @@ struct Observation {
     outside_ended: bool,
     samples: Vec<ProcessSample>,
     commands: Vec<pool::CommandUse>,
+    /// Per command of the harness, with all its jobs: since when none of its processes ran.
+    still: std::collections::BTreeMap<u32, still::Seen>,
     disk_writes: std::collections::BTreeMap<u32, Vec<disk_use::VolumeWrites>>,
     /// Admission per command, by the command's top process.
     admission: std::collections::BTreeMap<u32, admission::Entry>,
@@ -1853,6 +1878,25 @@ struct Observation {
 impl Observation {
     fn resident(&self) -> u64 {
         self.samples.iter().map(|p| p.resident_set_bytes).sum()
+    }
+
+    /// Whether `sample` still says what runs at `now_ms`. Past `FRESH_SAMPLE_MS` its
+    /// process is looked up, so a command that ended leaves no later than that.
+    fn counts(&self, sample: &ProcessSample, now_ms: u64) -> bool {
+        let age = now_ms.saturating_sub(sample.sampled_at_ms);
+        age <= FRESH_SAMPLE_MS
+            || age <= KEPT_SAMPLE_MS
+                && self
+                    .owned
+                    .as_ref()
+                    .is_some_and(|owned| owned.runs(sample.pid))
+    }
+
+    /// The processes that run at `now_ms`, as last measured.
+    fn current_samples(&self, now_ms: u64) -> impl Iterator<Item = &ProcessSample> {
+        self.samples
+            .iter()
+            .filter(move |sample| self.counts(sample, now_ms))
     }
 }
 
@@ -2474,15 +2518,11 @@ pub(crate) fn samples_for_key(key: &str) -> Vec<ProcessSample> {
             state
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .samples
-                .clone()
+                .current_samples(crate::session::unix_epoch_ms())
+                .cloned()
+                .collect()
         })
         .unwrap_or_default()
-        .into_iter()
-        .filter(|sample| {
-            crate::session::unix_epoch_ms().saturating_sub(sample.sampled_at_ms) <= 5000
-        })
-        .collect()
 }
 
 fn running_command_in_observation(
@@ -2499,7 +2539,7 @@ fn running_command_in_observation(
                 .samples
                 .iter()
                 .find(|sample| sample.pid == command.pid)?;
-            if sample.outlived || now_ms.saturating_sub(sample.sampled_at_ms) > 5_000 {
+            if sample.outlived || !observation.counts(sample, now_ms) {
                 return None;
             }
             let started_at_ms = sample.sampled_at_ms.saturating_sub(sample.age_ms);

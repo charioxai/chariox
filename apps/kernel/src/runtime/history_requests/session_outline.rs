@@ -335,6 +335,26 @@ fn load_scoped_agent_outline(
             if let Some(settlement) =
                 operational_history.load_prompt_settlement_event(session_id, agent_id, prompt_id)?
             {
+                // A turn that was stopped or failed can go on: a paused goal is resumed. The kernel
+                // continues it in turns of its own, shown under this prompt, so it ended as the
+                // last of them did.
+                let follow_up = if settled_as(&settlement, "completed") {
+                    None
+                } else {
+                    operational_history.load_follow_up_settlement_event(
+                        session_id,
+                        agent_id,
+                        prompt_id,
+                        settlement.sequence,
+                    )?
+                };
+                let settlement = match follow_up {
+                    Some(follow_up) => {
+                        events.retain(|event| persisted_prompt_settlement_at_ms(event).is_none());
+                        follow_up
+                    }
+                    None => settlement,
+                };
                 if !events
                     .iter()
                     .any(|event| event.event_id == settlement.event_id)
@@ -344,6 +364,16 @@ fn load_scoped_agent_outline(
                 }
             }
         }
+        // The row of an earlier start of a prompt its worker put back lies in the turn before it.
+        let mut started_again = BTreeSet::new();
+        for event in &events {
+            if event.sequence != prompt.sequence
+                && operational_history.prompt_started_again_later(session_id, agent_id, event)?
+            {
+                started_again.insert(event.sequence);
+            }
+        }
+        events.retain(|event| !started_again.contains(&event.sequence));
         // A hidden check turn's reply sits between two visible prompts.
         events.retain(|event| {
             !event.is_completion_check_turn()
@@ -461,7 +491,11 @@ fn load_visible_outline_prompt_events(
                     || prompt
                         .prompt_id
                         .as_deref()
-                        .is_some_and(crate::session::is_agent_inbox_prompt_id))
+                        .is_some_and(crate::session::is_agent_inbox_prompt_id)
+                    || prompt
+                        .prompt_id
+                        .as_deref()
+                        .is_some_and(crate::session::is_usage_resume_prompt_id))
                 && !external_observed_tool_call_prompt(prompt)
                 && !external_recovery_envelope_prompt(prompt)
         });
@@ -855,14 +889,25 @@ fn outline_turn_from_events_with_lifecycle(
         .prompt_id
         .as_deref()
         .is_some_and(crate::session::is_agent_inbox_prompt_id);
+    let usage_resume = prompt
+        .prompt_id
+        .as_deref()
+        .is_some_and(crate::session::is_usage_resume_prompt_id);
     let system_prompt = inbox_wake
+        || usage_resume
         || matches!(
             prompt_origin,
             crate::session::PromptOrigin::Schedule
                 | crate::session::PromptOrigin::Http
                 | crate::session::PromptOrigin::Notification
         );
-    if !inbox_wake
+    if usage_resume {
+        // Show usage recovery as a short system line, never the machine's raw instruction.
+        user_prompt.entry.text = crate::session::USAGE_RESUME_DISPLAY_LINE.to_string();
+        user_prompt.fragment_start = 0;
+        user_prompt.fragment_end = user_prompt.entry.text.chars().count();
+        user_prompt.total_chars = user_prompt.fragment_end;
+    } else if !inbox_wake
         && prompt
             .prompt_id
             .as_deref()
@@ -876,7 +921,7 @@ fn outline_turn_from_events_with_lifecycle(
         user_prompt.total_chars = 0;
     }
     project_workflow_user_prompt(&mut user_prompt, prompt_origin);
-    if !inbox_wake && prompt.is_internal_prompt_echo() {
+    if !inbox_wake && !usage_resume && prompt.is_internal_prompt_echo() {
         // Preserve the agent's reply and turn identity without a user instruction row.
         user_prompt.entry.text.clear();
         user_prompt.fragment_start = 0;
@@ -999,6 +1044,15 @@ fn history_event_merge_key(event: &HistoryEvent) -> Option<&str> {
         .and_then(|value| value.as_str())
 }
 
+/// Whether `event` is a prompt's settlement with this `status`.
+fn settled_as(event: &HistoryEvent, status: &str) -> bool {
+    event
+        .metadata
+        .get(crate::history::PROMPT_SETTLEMENT_STATUS_METADATA_KEY)
+        .and_then(serde_json::Value::as_str)
+        == Some(status)
+}
+
 fn outline_turn_lifecycle(
     completed_at_ms: Option<u64>,
     events: &[HistoryEvent],
@@ -1006,22 +1060,10 @@ fn outline_turn_lifecycle(
     if completed_at_ms.is_none() {
         return SessionHistoryOutlineTurnLifecycle::Open;
     }
-    if events.iter().any(|event| {
-        event
-            .metadata
-            .get(crate::history::PROMPT_SETTLEMENT_STATUS_METADATA_KEY)
-            .and_then(serde_json::Value::as_str)
-            == Some("failed")
-    }) {
+    if events.iter().any(|event| settled_as(event, "failed")) {
         return SessionHistoryOutlineTurnLifecycle::Failed;
     }
-    if events.iter().any(|event| {
-        event
-            .metadata
-            .get(crate::history::PROMPT_SETTLEMENT_STATUS_METADATA_KEY)
-            .and_then(serde_json::Value::as_str)
-            == Some("cancelled")
-    }) {
+    if events.iter().any(|event| settled_as(event, "cancelled")) {
         return SessionHistoryOutlineTurnLifecycle::Cancelled;
     }
     SessionHistoryOutlineTurnLifecycle::Completed

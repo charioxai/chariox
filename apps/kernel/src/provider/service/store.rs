@@ -16,10 +16,38 @@ use super::{
     ProviderRuntimeBinding, ProviderSessionRunsTerminatedOutcome,
 };
 
+#[derive(Clone, Default)]
+pub(crate) struct ProviderStartCancellation {
+    cancelled: Arc<std::sync::atomic::AtomicBool>,
+    notify: Arc<tokio::sync::Notify>,
+}
+
+impl ProviderStartCancellation {
+    pub(crate) fn cancel(&self) {
+        self.cancelled
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.notify.notify_waiters();
+    }
+
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.cancelled.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub(crate) async fn cancelled(&self) {
+        let notified = self.notify.notified();
+        if self.is_cancelled() {
+            return;
+        }
+        notified.await;
+    }
+}
+
 #[derive(Clone)]
 pub struct ProviderProcessServiceStore {
     inner: Arc<CheckedMutex<ProviderProcessService>>,
     spawn_lanes: ProviderRunOperationLanes,
+    start_cancellations:
+        Arc<std::sync::Mutex<std::collections::HashMap<String, ProviderStartCancellation>>>,
     agent_move_admission: Arc<CheckedMutex<Option<crate::agent_move::AgentMoveStore>>>,
     skill_prompt_bridge:
         Arc<CheckedMutex<Option<Arc<dyn crate::provider::skill_delivery::SkillPromptBridge>>>>,
@@ -52,9 +80,60 @@ impl ProviderProcessServiceStore {
         Self {
             inner: Arc::new(CheckedMutex::new("provider_service", service)),
             spawn_lanes: Default::default(),
+            start_cancellations: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             agent_move_admission: Arc::new(CheckedMutex::new("provider_move_admission", None)),
             skill_prompt_bridge: Arc::new(CheckedMutex::new("provider_skill_prompt_bridge", None)),
             managed_admission_gate: Arc::new(CheckedMutex::new("provider_managed_admission", None)),
+        }
+    }
+
+    pub(crate) fn start_cancellation(&self, run_id: &str) -> ProviderStartCancellation {
+        let token = self
+            .start_cancellations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(run_id.to_string())
+            .or_default()
+            .clone();
+        if self
+            .read()
+            .get_run(run_id)
+            .is_ok_and(|run| run.state() == crate::provider::ProviderRunState::Ended)
+        {
+            token.cancel();
+        }
+        token
+    }
+
+    pub(crate) fn cancel_run_start(&self, run_id: &str) {
+        let token = self
+            .start_cancellations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(run_id)
+            .cloned();
+        if let Some(token) = token {
+            token.cancel();
+        }
+    }
+
+    pub(crate) fn clear_start_cancellation(&self, run_id: &str) {
+        self.start_cancellations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(run_id);
+    }
+
+    fn cancel_all_starts(&self) {
+        let tokens: Vec<_> = self
+            .start_cancellations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+            .cloned()
+            .collect();
+        for token in tokens {
+            token.cancel();
         }
     }
 
@@ -480,7 +559,32 @@ impl ProviderProcessServiceStore {
         run_id: &str,
     ) -> Result<ProviderRunEndedOutcome, DaemonError> {
         let _spawn = self.acquire_spawn_permit(run_id)?;
-        self.write().terminate_run_provider_only(session_id, run_id)
+        let outcome = self
+            .write()
+            .terminate_run_provider_only(session_id, run_id)?;
+        self.cancel_run_start(run_id);
+        Ok(outcome)
+    }
+
+    /// The person or an agent stops the starting run; its prompt then ends as a stopped turn.
+    pub(crate) fn note_start_stopped(
+        &self,
+        run_id: &str,
+        by: crate::durable_state::agent_lifecycle::CancelInitiator,
+    ) -> Result<(), DaemonError> {
+        self.write()
+            .get_run_mut(run_id)?
+            .note_start_stopped(Some(by));
+        Ok(())
+    }
+
+    /// The Stop could not end the starting run: it may still go live and carry a turn.
+    pub(crate) fn forget_start_stopped(&self, run_id: &str) {
+        if let Ok(run) = self.write().get_run_mut(run_id) {
+            if run.state() != super::super::ProviderRunState::Ended {
+                run.note_start_stopped(None);
+            }
+        }
     }
 
     pub(crate) fn retire_run_before_prompt_write(
@@ -495,7 +599,10 @@ impl ProviderProcessServiceStore {
         service
             .get_run_mut(run_id)?
             .preserve_unwritten_prompt(prompt_id);
-        service.get_run(run_id)
+        let run = service.get_run(run_id)?;
+        drop(service);
+        self.cancel_run_start(run_id);
+        Ok(run)
     }
 
     pub(crate) fn run_ids_for_session(&self, session_id: &str) -> Vec<String> {
@@ -688,8 +795,11 @@ impl ProviderProcessServiceStore {
         run_id: &str,
     ) -> Result<ProviderRunEndedOutcome, DaemonError> {
         let _spawn = self.acquire_spawn_permit(run_id)?;
-        self.write()
-            .mark_run_ended_provider_only(session_id, run_id)
+        let outcome = self
+            .write()
+            .mark_run_ended_provider_only(session_id, run_id)?;
+        self.cancel_run_start(run_id);
+        Ok(outcome)
     }
 
     pub(crate) fn update_run_remote_extension_manifest(
@@ -770,6 +880,7 @@ impl ProviderProcessServiceStore {
     pub(crate) fn stop_launches_for_shutdown(&self) {
         let gate = self.spawn_gate();
         gate.close();
+        self.cancel_all_starts();
     }
 
     /// Every provider process start of this kernel goes through it.
@@ -795,8 +906,13 @@ impl ProviderProcessServiceStore {
             .iter()
             .map(|id| self.acquire_spawn_permit(id))
             .collect::<Result<Vec<_>, _>>()?;
-        self.write()
-            .terminate_session_runs_provider_only(session_id, ending)
+        let outcome = self
+            .write()
+            .terminate_session_runs_provider_only(session_id, ending)?;
+        for id in &ids {
+            self.cancel_run_start(id);
+        }
+        Ok(outcome)
     }
 
     pub fn initialize_runtime(&self, run: &RuntimeProviderRun) -> Result<(), DaemonError> {
@@ -827,7 +943,15 @@ impl ProviderProcessServiceStore {
     ) -> Result<Option<ProviderRuntimeBinding>, DaemonError> {
         let gate = self.spawn_gate();
         gate.refuse_if_closed()?;
-        ProviderProcessService::initialize_runtime_binding_with_credentials(run, credentials, &gate)
+        let start_cancel = self.start_cancellation(run.id());
+        let result = ProviderProcessService::initialize_runtime_binding_with_credentials_and_cancel(
+            run,
+            credentials,
+            &gate,
+            Some(&start_cancel),
+        );
+        self.clear_start_cancellation(run.id());
+        result
     }
     pub(crate) fn apply_runtime_binding(
         &self,
@@ -870,6 +994,8 @@ impl ProviderProcessServiceStore {
     }
 
     pub fn clear_runtime(&self, provider_run_id: &str) {
+        self.cancel_run_start(provider_run_id);
+        self.clear_start_cancellation(provider_run_id);
         self.write().clear_runtime(provider_run_id)
     }
 

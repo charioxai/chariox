@@ -70,6 +70,8 @@ pub(crate) fn authorize_kernel_cloud_request(
             | LocalDaemonRequest::CloudRelayStatus(_)
             | LocalDaemonRequest::StartCloudRelayLogin(_)
             | LocalDaemonRequest::PollCloudRelayLogin(_)
+            | LocalDaemonRequest::ApproveCloudRelayLogin(_)
+            | LocalDaemonRequest::ListCloudRelayLoginApprovals(_)
             | LocalDaemonRequest::LogoutCloudRelay(_)
             | LocalDaemonRequest::ConnectCloudRelay(_)
             | LocalDaemonRequest::IssueCloudRelayClientToken(_)

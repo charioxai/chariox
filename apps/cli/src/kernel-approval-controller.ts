@@ -69,6 +69,15 @@ export function appHostOperationId(interaction: RuntimeInteraction): string | un
   return operation && interaction.id === `app_host_${operation}` ? operation : undefined
 }
 
+/** What a text terminal types to take an App's request; the card itself says who asks for what. */
+export function appRequestCommand(interaction: Pick<RuntimeInteraction, "id" | "kernel_operation_id">): string | undefined {
+  const [, kind, operation] = interaction.kernel_operation_id?.match(/^(host_action|file_pick|file_export):(.+)$/) ?? []
+  if (kind === "host_action") return `/app host accept ${operation}`
+  if (kind === "file_pick") return `/app file grant ${operation} "FILE"`
+  if (kind === "file_export") return `/app file save ${operation} "PATH"`
+  return undefined
+}
+
 export function createKernelApprovalController(deps: {
   getSession(): RuntimeSession
   detachedInteractions?(): readonly RuntimeInteraction[]
@@ -256,7 +265,7 @@ export function createKernelApprovalController(deps: {
     }
     // Choosing or saving a file is done in the terminal with a path; the card says the command.
     if (choiceId === "choose_files" || choiceId === "save_file") {
-      error = choiceId === "choose_files" ? "Choose files with /app file grant OPERATION \"FILE\" (the card names the operation)." : "Save the file with /app file save OPERATION \"PATH\" (the card names the operation)."
+      error = choiceId === "choose_files" ? "Choose files with the /app file grant command on this card." : "Save the file with the /app file save command on this card."
       render()
       return
     }

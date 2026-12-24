@@ -1,44 +1,213 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 import test from "node:test"
 import assert from "node:assert/strict"
-import type { AgentTrigger } from "@chariox/kernel-client/kernel-types"
 import { buildAgentTriggerServer, loopbackHost } from "./agent-trigger-server.js"
-import type { Conversation, Invocation } from "./agent-trigger-client.js"
+import { visitorConversation, type Invocation } from "./agent-trigger-client.js"
+import type { VisitorTurn } from "@chariox/agent-trigger-gateway/types"
+import type { InjectOptions } from "fastify"
 import type { AgentHttpOptions, TriggerReply } from "@chariox/agent-trigger-gateway/http-trigger"
 
+/** Stands in for the kernel: it knows every visitor by the value it gave them and answers each read with their requests only. */
 async function fixture(httpOptions: AgentHttpOptions = { route: "/", methods: ["GET", "POST"], parser: { kind: "json" }, mode: "async" }) {
-  const trigger: AgentTrigger = { id: "http-test", agent_id: "agent-test", source: { kind: "http", ingress_id: "local-test", port: 12345, ...httpOptions },
-    created_by_user_id: "local", busy_policy: "queue", prompt: "Act on this input", enabled: true, created_at_ms: 1, fired: 0, coalesced: 0 }
-  let online = true
+  const trigger = { enabled: true }
+  let online = true, takesVisitors = true
   const invocations: unknown[] = []
   const bodies: Array<{ body_base64: string; content_type: string } | null> = []
   const replies: TriggerReply[] = []
   let refusal: Invocation | null = null
   const resends: string[] = []
-  let unconfirmed: Conversation["unconfirmed"] = []
+  const visitors = new Map<string, VisitorTurn[]>()
+  const callers: Array<string | undefined> = []
+  let changed: (output: boolean) => void = () => {}
+  let reads = 0
+  const open = (visitor: string | undefined) => {
+    if (visitor !== undefined && visitors.has(visitor)) return visitor
+    const value = `value-${visitors.size + 1}.sig`
+    visitors.set(value, [])
+    return value
+  }
+  const own = (visitor: string, promptId: string) => visitors.get(visitor)?.find(turn => turn.prompt_id === promptId)
   const client = {
-    async metadata() { return { trigger, agent_alias: "Test agent", online, busy: false, history: { SessionHistoryOutline: { agents: [] } }, deliveries: [] } },
-    async subscribe() {}, async close() {}, onChange() { return () => {} },
-    async resend(promptId: string) { if (promptId === "gone") throw Error("already sent again"); resends.push(promptId) },
+    triggerId: "http-test",
+    async ingress() { return "local-test" },
+    async open(visitor: string | undefined) { return open(visitor) },
+    async subscribe() {}, async close() {}, onChange(callback: (output: boolean) => void) { changed = callback; return () => {} },
+    async resend(promptId: string, visitor: string) { if (!own(visitor, promptId)) throw Error("this visitor sent no such request"); resends.push(promptId) },
     async options() { return { enabled: trigger.enabled, options: httpOptions } },
-    async reply(): Promise<TriggerReply> { return replies.shift() ?? { status: "pending" } },
-    async invoke(input: unknown, http: { body_base64: string; content_type: string } | null): Promise<Invocation> {
+    async reply(promptId: string, visitor: string): Promise<TriggerReply> { assert.ok(own(visitor, promptId), "a reply is read by whoever sent the request"); return replies.shift() ?? { status: "pending" } },
+    async invoke(input: unknown, http: { body_base64: string; content_type: string } | null, visitor?: string): Promise<Invocation> {
       if (!online) return { status: "offline" }
+      if (!takesVisitors && visitor !== undefined) return { status: "visitors_refused" }
       if (refusal) return refusal
-      invocations.push(input); bodies.push(http)
-      return { status: "accepted", prompt_id: `prompt-${invocations.length}`, outcome: "started" }
+      invocations.push(input); bodies.push(http); callers.push(visitor)
+      const value = open(visitor), n = invocations.length
+      visitors.get(value)!.push({ position: n, prompt_id: `prompt-${n}`, input, sent_at_ms: n, state: "working", finished_at_ms: null, answers: [], answered_elsewhere: false, not_confirmed: false, images: [], new_conversation: false })
+      return { status: "accepted", prompt_id: `prompt-${n}`, outcome: "started", visitor: value }
     },
-    async workspaceImage(path: string) { return path === "charts/cost.png" ? { mime: "image/png", bytes: Buffer.from("png-bytes") } : null },
-    async conversation(): Promise<Conversation> { return { alias: "Test agent", online, busy: false, enabled: trigger.enabled, entries: [
-      { key: "1", role: "user", agentId: "agent-test", text: "conversation before trigger creation </script><script>bad()</script>" },
-    ], turns: [], nextCursor: null, unconfirmed } },
+    async picture(promptId: string, image: number, visitor: string) { return own(visitor, promptId)?.images[image] === "charts/cost.png" ? { mime: "image/png", bytes: Buffer.from("png-bytes") } : null },
+    async conversation(visitor: string | undefined, before: number | null = null) {
+      reads++
+      const turns = (visitor === undefined ? undefined : visitors.get(visitor)) ?? []
+      return visitorConversation({ ingress_id: "local-test", agent_id: "agent-test", agent_alias: "Test agent", online, enabled: trigger.enabled, takes_visitors: takesVisitors, turns: turns.filter(turn => before === null || turn.position < before), next_before: null })
+    },
   }
   const app = await buildAgentTriggerServer(client, "127.0.0.1")
-  return { app, trigger, invocations, bodies, replies, resends, refuse: (value: Invocation) => { refusal = value }, offline: () => { online = false }, unconfirm: (items: Conversation["unconfirmed"]) => { unconfirmed = items } }
+  /** A browser: it keeps the cookie the page gives it. */
+  const browser = () => {
+    let cookie = ""
+    const request = async (options: InjectOptions) => {
+      const response = await app.inject({ ...options, headers: { accept: "text/html", ...options.headers, ...(cookie ? { cookie } : {}) } })
+      const set = response.headers["set-cookie"]
+      if (set) cookie = String(set).split(";")[0]!
+      return response
+    }
+    return { request, get cookie() { return cookie }, get visitor() { return cookie.split("=")[1]! } }
+  }
+  const turnOf = (promptId: string) => [...visitors.values()].flat().find(turn => turn.prompt_id === promptId)!
+  return { app, trigger, invocations, bodies, replies, resends, callers, browser, turnOf, change: (output: boolean) => changed(output), get reads() { return reads },
+    refuse: (value: Invocation) => { refusal = value }, offline: () => { online = false }, refuseVisitors: () => { takesVisitors = false } }
 }
+const initial = (body: string) => JSON.parse(body.match(/id="initial-conversation">([^]*?)<\/script>/)![1]!) as ReturnType<typeof visitorConversation>
+
+test("row 1860: where an agent answers no visitor the page says so and takes nothing, and a program is still served", async () => {
+  const f = await fixture()
+  try {
+    const ada = f.browser()
+    await ada.request({ url: "/local-test/" })
+    await ada.request({ method: "POST", url: "/local-test/send", payload: { prompt: "BEFORE" }, headers: { accept: "application/json" } })
+    f.refuseVisitors()
+    const page = await ada.request({ url: "/local-test/" })
+    assert.equal(page.statusCode, 200)
+    assert.match(page.body, /<p id="offline-hint">This page takes no messages\. Its owner sees why in the agent&#39;s HTTP trigger menu\.<\/p>/)
+    assert.match(page.body, /<textarea[^>]* disabled>/)
+    assert.match(page.body, /<button id="send" disabled>/)
+    assert.match(page.body, /BEFORE/, "what the visitor sent before stays readable")
+    const sent = await ada.request({ method: "POST", url: "/local-test/send", payload: { prompt: "AFTER" }, headers: { accept: "application/json" } })
+    assert.deepEqual([sent.statusCode, sent.json()], [403, { error: "this page takes no messages" }])
+    for (let i = 0; i < 4; i++) assert.equal((await ada.request({ url: "/local-test/?prompt=AFTER" })).statusCode, 403, "a refused request does not use up the program's share")
+    const program = await f.app.inject({ method: "POST", url: "/local-test/", payload: { build: 1 }, headers: { accept: "application/json" } })
+    assert.equal(program.statusCode, 202)
+    assert.equal(f.invocations.length, 2)
+  } finally { await f.app.close() }
+})
+
+test("row 1855: two visitors each get their own requests and answers, on the first load, after a reload and with a late answer", async () => {
+  const f = await fixture()
+  try {
+    const ada = f.browser(), ben = f.browser()
+    const first = await ada.request({ url: "/local-test/" })
+    assert.match(String(first.headers["set-cookie"]), /^chariox_visitor=value-1\.sig; Path=\/local-test\/; Max-Age=\d+; HttpOnly; SameSite=Lax$/)
+    assert.deepEqual(initial(first.body).entries, [])
+    await ben.request({ url: "/local-test/" })
+    assert.notEqual(ada.visitor, ben.visitor)
+    const sent = await ada.request({ method: "POST", url: "/local-test/send", payload: { prompt: "ADA_ASKS" }, headers: { accept: "application/json" } })
+    assert.equal(sent.statusCode, 202)
+    assert.equal(sent.headers["set-cookie"], undefined, "a known visitor keeps the value")
+    await ben.request({ method: "POST", url: "/local-test/send", payload: { prompt: "BEN_ASKS" }, headers: { accept: "application/json" } })
+    assert.deepEqual(f.callers, [ada.visitor, ben.visitor])
+    f.turnOf("prompt-1").answers = [{ text: "ADA_LATE_ANSWER", at_ms: 9 }]
+    f.turnOf("prompt-2").answers = [{ text: "BEN_ANSWER", at_ms: 5 }]
+    for (const url of ["/local-test/", "/local-test/history", "/local-test/history?before=99"]) {
+      const adaReads = await ada.request({ url }), benReads = await ben.request({ url })
+      assert.match(adaReads.body, /ADA_ASKS[^]*ADA_LATE_ANSWER/, url)
+      assert.doesNotMatch(adaReads.body, /BEN_/, url)
+      assert.match(benReads.body, /BEN_ASKS[^]*BEN_ANSWER/, url)
+      assert.doesNotMatch(benReads.body, /ADA_/, url)
+      assert.equal(adaReads.headers["cache-control"], "no-store", url)
+      for (const page of [adaReads, benReads]) assert.doesNotMatch(page.body, /value-\d/, "the page never holds the value")
+    }
+    const stranger = f.browser()
+    assert.deepEqual(initial((await stranger.request({ url: "/local-test/" })).body).entries, [])
+    const unknown = await f.app.inject({ url: "/local-test/", headers: { cookie: "chariox_visitor=made-up.value" } })
+    assert.deepEqual(initial(unknown.body).entries, [])
+    assert.match(String(unknown.headers["set-cookie"]), /^chariox_visitor=value-/, "an unknown value is a new visitor")
+    assert.doesNotMatch((await f.app.inject("/local-test/history")).body, /ADA_|BEN_/)
+  } finally { await f.app.close() }
+})
+
+test("row 1855: live updates carry the visitor's own page only, and only when it changed", async () => {
+  const f = await fixture()
+  const origin = await f.app.listen({ host: "127.0.0.1", port: 0 })
+  const stop = new AbortController()
+  const until = async (done: () => boolean) => { for (const end = Date.now() + 5_000; !done();) { assert.ok(Date.now() < end, "timed out"); await new Promise(resolve => setTimeout(resolve, 10)) } }
+  try {
+    const people = [f.browser(), f.browser()]
+    const streams = [] as Array<{ text: string }>
+    for (const [index, person] of people.entries()) {
+      await person.request({ url: "/local-test/" })
+      await person.request({ method: "POST", url: "/local-test/send", payload: { prompt: `ASKS_${index}` } })
+      const response = await fetch(`${origin}/local-test/events`, { headers: { cookie: person.cookie }, signal: stop.signal })
+      const stream = { text: "" }
+      streams.push(stream)
+      void (async () => { for await (const chunk of response.body!) stream.text += Buffer.from(chunk as Uint8Array).toString() })().catch(() => {})
+    }
+    await until(() => streams.every((stream, index) => stream.text.includes(`ASKS_${index}`)))
+    f.turnOf("prompt-1").answers = [{ text: "ANSWER_0", at_ms: 5 }]
+    f.change(true)
+    await until(() => streams[0]!.text.includes("ANSWER_0"))
+    f.change(false)
+    await new Promise(resolve => setTimeout(resolve, 400))
+    assert.doesNotMatch(streams[0]!.text, /ASKS_1/)
+    assert.doesNotMatch(streams[1]!.text, /ASKS_0|ANSWER_0/)
+    assert.equal(streams[1]!.text.match(/event:/g)!.length, 1, "a page that did not change hears nothing")
+    for (const stream of streams) assert.doesNotMatch(stream.text, /event: output/)
+    // An answer in many pieces is read a few times, not once for each piece, and not for a visitor who waits for nothing.
+    f.turnOf("prompt-2").state = "done"
+    f.change(false)
+    await new Promise(resolve => setTimeout(resolve, 400))
+    const before = f.reads
+    for (let piece = 0; piece < 200; piece++) f.change(true)
+    await new Promise(resolve => setTimeout(resolve, 400))
+    assert.equal(f.reads - before, 1)
+  } finally { stop.abort(); await f.app.close() }
+})
+
+test("row 1855: an address opened in the browser belongs to that browser; a program gets its own answer and no cookie", async () => {
+  const f = await fixture()
+  try {
+    const ada = f.browser()
+    const fired = await ada.request({ url: "/local-test/?prompt=FROM_THE_ADDRESS" })
+    assert.equal(fired.statusCode, 303)
+    assert.match(String(fired.headers["set-cookie"]), /HttpOnly/)
+    assert.match((await ada.request({ url: "/local-test/" })).body, /FROM_THE_ADDRESS/)
+    const program = await f.app.inject({ method: "POST", url: "/local-test/", payload: { prompt: "program" }, headers: { cookie: ada.cookie } })
+    assert.equal(program.headers["set-cookie"], undefined)
+    assert.doesNotMatch(program.body, /value-/)
+    assert.deepEqual(f.callers, ["", undefined])
+    assert.doesNotMatch((await ada.request({ url: "/local-test/" })).body, /program/)
+  } finally { await f.app.close() }
+})
 
 test("MP-08/MP-10/MP-11: non-loopback ingress is refused", () => {
   for (const host of ["0.0.0.0", "::", "example.org"]) assert.throws(() => loopbackHost(host), /loopback/)
   assert.equal(loopbackHost("127.0.0.1"), "127.0.0.1")
+})
+test("row 2000: a program without the key in the address reaches nothing and is not told the key", async () => {
+  const f = await fixture()
+  try {
+    const refused = [
+      ...(["GET", "HEAD", "POST", "PUT", "DELETE", "OPTIONS"] as const).map(method => ({ method, url: "/" })),
+      ...["/http-test/", "/http-test/?prompt=hi", "/local-tes/", "/local-test2/", "/local-tesT/?prompt=hi", "//local-test/", "/x/local-test/?prompt=hi", "/local-test%2f?prompt=hi", "/health", "/local-tes/events", "/favicon.ico"].map(url => ({ method: "GET" as const, url })),
+      { method: "POST" as const, url: "/http-test/", payload: { prompt: "hi" } },
+      { method: "POST" as const, url: "/http-test/send", payload: { prompt: "hi" } },
+      { method: "GET" as const, url: "/", headers: { host: "other.example" } },
+    ]
+    for (const accept of ["application/json", "text/html"]) for (const request of refused) {
+      const response = await f.app.inject({ ...request, headers: { ...("headers" in request ? request.headers : {}), accept } })
+      assert.equal(response.statusCode, 401, `${request.method} ${request.url}`)
+      assert.doesNotMatch(response.body + JSON.stringify(response.headers), /local-test/, "a refusal does not tell the key")
+      if (request.method !== "HEAD") assert.match(response.body, /This address needs its key/)
+      assert.equal(response.headers["set-cookie"], undefined, "a refused program is no visitor")
+    }
+    assert.equal(f.reads, 0, "a refusal asks the kernel nothing")
+    assert.equal(f.invocations.length, 0)
+    // The kernel asks whether its gateway is up by the trigger's id and learns nothing else.
+    const ready = await f.app.inject("/http-test/health")
+    assert.deepEqual([ready.statusCode, ready.json()], [200, { trigger_id: "http-test" }])
+    assert.equal((await f.app.inject("/local-test/")).statusCode, 200)
+    assert.equal((await f.app.inject("/local-test/none")).statusCode, 404)
+  } finally { await f.app.close() }
 })
 test("MP-08/MP-10/MP-11: URL GET and POST invoke once; HEAD and prefetch do not", async () => {
   const f = await fixture()
@@ -56,15 +225,25 @@ test("MP-08/MP-10/MP-11: URL GET and POST invoke once; HEAD and prefetch do not"
     assert.equal(f.invocations.length, 2)
   } finally { await f.app.close() }
 })
-test("MP-08/MP-10/MP-11: history predates the trigger and cannot escape its JSON script", async () => {
+test("MP-08/MP-10/MP-11: a request cannot escape the page's JSON script", async () => {
   const f = await fixture()
   try {
-    const response = await f.app.inject("/local-test/")
-    assert.match(response.body, /conversation before trigger creation/)
+    const ada = f.browser(), text = "</script><script>bad()</script>"
+    await ada.request({ url: "/local-test/" })
+    await ada.request({ method: "POST", url: "/local-test/send", payload: { prompt: text } })
+    const response = await ada.request({ url: "/local-test/" })
     assert.doesNotMatch(response.body, /<script>bad\(\)<\/script>/)
-    const state = JSON.parse(response.body.match(/id="initial-conversation">([^]*?)<\/script>/)![1]!) as Conversation
-    assert.equal(state.entries[0]?.text, "conversation before trigger creation </script><script>bad()</script>")
-    assert.equal(f.invocations.length, 0)
+    assert.equal(initial(response.body).entries[0]?.text, text)
+    assert.equal(f.invocations.length, 1)
+  } finally { await f.app.close() }
+})
+test("the trigger page follows the light or dark setting of the visitor's device", async () => {
+  const f = await fixture()
+  try {
+    const { body } = await f.app.inject("/local-test/")
+    assert.doesNotMatch(body, /<html[^>]*data-theme/)
+    assert.match(body, /:root\{color-scheme:light dark;/)
+    assert.match(body, /@media\(prefers-color-scheme:light\)\{:root\{--text:/)
   } finally { await f.app.close() }
 })
 test("AT-10: a malformed JSON body is a 400 while the agent is online, and never enqueues", async () => {
@@ -126,36 +305,46 @@ test("MP-08/MP-10/MP-11: other websites cannot read or invoke the local page, th
   } finally { await f.app.close() }
 })
 
-test("MP-08/MP-10: the trigger page lists an unconfirmed firing and resends it once, refusing other websites", async () => {
+test("MP-08/MP-10: the page lists the visitor's unconfirmed request and resends it once, refusing other websites and other visitors", async () => {
   const f = await fixture()
   try {
-    f.unconfirm([{ prompt_id: "prompt-7", origin: "http", prompt: "Check <the> build.\nThen report." }])
-    const page = await f.app.inject("/local-test/")
-    assert.match(page.body, /<strong>Not confirmed<\/strong> · HTTP · Check &lt;the&gt; build\./)
-    assert.match(page.body, /data-resend="prompt-7"/)
-    const foreign = await f.app.inject({ method: "POST", url: "/local-test/resend", payload: { prompt_id: "prompt-7" }, headers: { origin: "https://evil.example" } })
-    assert.equal(foreign.statusCode, 403)
+    const ada = f.browser(), ben = f.browser()
+    await ada.request({ url: "/local-test/" }); await ben.request({ url: "/local-test/" })
+    await ada.request({ method: "POST", url: "/local-test/send", payload: { prompt: "Check <the> build.\nThen report." } })
+    f.turnOf("prompt-1").not_confirmed = true
+    const page = await ada.request({ url: "/local-test/" })
+    assert.match(page.body, /<strong>Not confirmed<\/strong> · Check &lt;the&gt; build\./)
+    assert.match(page.body, /data-resend="prompt-1"/)
+    assert.doesNotMatch((await ben.request({ url: "/local-test/" })).body, /data-resend/)
+    const resend = { method: "POST" as const, url: "/local-test/resend", payload: { prompt_id: "prompt-1" }, headers: { accept: "application/json" } }
+    assert.equal((await ada.request({ ...resend, headers: { origin: "https://evil.example" } })).statusCode, 403)
+    const foreign = await ben.request(resend)
+    assert.equal(foreign.statusCode, 409)
+    assert.match(foreign.body, /no longer waiting/)
     assert.deepEqual(f.resends, [])
-    const own = await f.app.inject({ method: "POST", url: "/local-test/resend", payload: { prompt_id: "prompt-7" }, headers: { accept: "application/json" } })
-    assert.equal(own.statusCode, 202)
-    assert.deepEqual(f.resends, ["prompt-7"])
-    assert.equal((await f.app.inject({ method: "POST", url: "/local-test/resend", payload: {} })).statusCode, 400)
-    const gone = await f.app.inject({ method: "POST", url: "/local-test/resend", payload: { prompt_id: "gone" }, headers: { accept: "application/json" } })
-    assert.equal(gone.statusCode, 409)
-    assert.match(gone.body, /no longer waiting/)
+    assert.equal((await ada.request(resend)).statusCode, 202)
+    assert.deepEqual(f.resends, ["prompt-1"])
+    assert.equal((await ada.request({ ...resend, payload: {} })).statusCode, 400)
   } finally { await f.app.close() }
 })
 
-test("#1263 P2 the trigger page serves a workspace picture a reply references, and nothing it cannot read", async () => {
+test("#1263 P2 the page serves a picture an answer to this visitor names, and no path a browser sends", async () => {
   const f = await fixture()
   try {
-    const image = await f.app.inject({ method: "GET", url: "/local-test/workspace-image?path=charts%2Fcost.png" })
+    const ada = f.browser(), ben = f.browser()
+    await ada.request({ url: "/local-test/" }); await ben.request({ url: "/local-test/" })
+    await ada.request({ method: "POST", url: "/local-test/send", payload: { prompt: "chart" } })
+    f.turnOf("prompt-1").images = ["charts/cost.png"]
+    const url = "/local-test/workspace-image?prompt_id=prompt-1&image=0"
+    const image = await ada.request({ url })
     assert.equal(image.statusCode, 200)
     assert.equal(image.headers["content-type"], "image/png")
     assert.equal(image.headers["x-content-type-options"], "nosniff")
     assert.equal(image.body, "png-bytes")
-    assert.equal((await f.app.inject({ method: "GET", url: "/local-test/workspace-image?path=..%2Fsecret.png" })).statusCode, 404)
-    assert.equal((await f.app.inject({ method: "GET", url: "/local-test/workspace-image" })).statusCode, 400)
+    assert.equal((await ben.request({ url })).statusCode, 404)
+    assert.equal((await f.app.inject(url)).statusCode, 404)
+    assert.equal((await ada.request({ url: "/local-test/workspace-image?prompt_id=prompt-1&image=1" })).statusCode, 404)
+    for (const query of ["", "?path=charts%2Fcost.png", "?prompt_id=prompt-1&image=-1", "?prompt_id=prompt-1&image=charts%2Fcost.png"]) assert.equal((await ada.request({ url: `/local-test/workspace-image${query}` })).statusCode, 400, query)
   } finally { await f.app.close() }
 })
 
@@ -215,6 +404,10 @@ test("AT-27: sync waits for the reply, polling, and answers the reply, the failu
     assert.equal(done.json().reply, "The build is green.")
     assert.equal(done.json().status, "completed")
     assert(Date.now() - started >= 100, "it polled twice before the reply")
+    f.replies.push({ status: "answered_elsewhere", text: "" })
+    const elsewhere = await f.app.inject({ method: "POST", url: "/local-test/", payload: {} })
+    assert.equal(elsewhere.statusCode, 200)
+    assert.deepEqual([elsewhere.json().status, elsewhere.json().reply], ["answered_elsewhere", "Answered in another conversation."])
     f.replies.push({ status: "failed", message: "The turn was stopped before the agent answered." })
     const failed = await f.app.inject({ method: "POST", url: "/local-test/", payload: {} })
     assert.equal(failed.statusCode, 502)

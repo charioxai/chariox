@@ -1,10 +1,10 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 //! A private D-Bus for device tests: the real daemon, a socket in the test's own directory.
+use std::io::BufRead as _;
 use std::os::fd::AsRawFd;
-use std::os::unix::net::UnixStream;
 use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use zbus::Connection;
 
 /// A private `dbus-daemon` on a socket in the test's own directory, stopped on drop.
@@ -16,6 +16,10 @@ pub(crate) struct PrivateBus {
 
 impl PrivateBus {
     pub(crate) fn start(dir: &std::path::Path, name: &str) -> Self {
+        Self::start_daemon(Command::new("dbus-daemon"), dir, name)
+    }
+
+    fn start_daemon(mut daemon: Command, dir: &std::path::Path, name: &str) -> Self {
         // The isolated Vault environment can nest TMPDIR beyond the Unix socket
         // path limit. Both the daemon and the client use the same short Linux path.
         let handle = std::fs::File::open(dir).unwrap();
@@ -41,29 +45,35 @@ impl PrivateBus {
             </busconfig>"#,
         )
         .unwrap();
-        let child = Command::new("dbus-daemon")
+        let mut child = daemon
             .arg(format!("--config-file={}", config.display()))
-            .args(["--nofork", "--nopidfile"])
+            .args(["--nofork", "--nopidfile", "--print-address=1"])
             .arg(format!("--address={address}"))
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
+            .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
             .expect("device tests need dbus-daemon (Debian package dbus-daemon)");
-        let deadline = Instant::now() + Duration::from_secs(10);
-        // The daemon creates the file before it listens, so only a connection proves it is ready.
-        while UnixStream::connect(&socket).is_err() {
-            assert!(
-                Instant::now() < deadline,
-                "dbus-daemon did not accept a connection on {socket}"
-            );
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        Self {
+        // The socket's file is there before the daemon listens on it, and a connection made in
+        // between is refused. The daemon says its address once it takes connections.
+        let mut said = std::io::BufReader::new(child.stdout.take().unwrap());
+        let (listening, listens) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut line = String::new();
+            let read = said.read_line(&mut line);
+            let _ = listening.send(read.is_ok() && !line.is_empty());
+        });
+        let bus = Self {
             child,
             address,
             _dir: handle,
-        }
+        };
+        assert_eq!(
+            listens.recv_timeout(Duration::from_secs(10)),
+            Ok(true),
+            "dbus-daemon did not open {socket:?}"
+        );
+        bus
     }
 
     /// A machine whose system and session bus are both this bus and which has no device files.
@@ -74,15 +84,21 @@ impl PrivateBus {
             settings_dir: dir.join("device"),
             system_bus: super::BusAddress::At(self.address.clone()),
             session_bus: super::BusAddress::At(self.address.clone()),
+            session_programs: Vec::new(),
             backlight_dir: dir.join("no-backlight"),
             power_supply_dir: dir.join("no-power-supply"),
+            drm_dir: dir.join("no-display-output"),
+            input_class_dir: dir.join("no-input-class"),
+            input_dir: dir.join("no-input"),
             runtime_dir: None,
             tool_path: None,
             rfkill: dir.join("no-rfkill"),
             rfkill_dir: dir.join("no-rfkill-state"),
+            modem_guard_state: dir.join("no-modem-guard"),
             lock_state_path: dir.join("device-lock.json"),
             devices: Default::default(),
             ringer_volume_path: Some(dir.join("call-volume.json")),
+            battery_mode_path: None,
             waits: super::DeviceWaits {
                 call: wait,
                 wifi_join: wait,
@@ -130,4 +146,21 @@ async fn wifi_bus_connects_inside_deep_vault_test_directories() {
     let bus = PrivateBus::start(&dir, "system");
     let _service = bus.serve("org.freedesktop.NetworkManager").await;
     assert!(dir.join("system").exists());
+}
+
+/// A busy machine can stop the daemon between making its socket's file and listening on it.
+#[tokio::test]
+async fn a_bus_is_ready_only_once_it_listens_and_not_when_its_file_is_there() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut slow = Command::new("sh");
+    slow.args([
+        "-c",
+        r#"for arg; do case "$arg" in --address=unix:path=*) file="${arg#--address=unix:path=}";; esac; done
+        : > "$file" && sleep 0.5 && rm "$file" && exec dbus-daemon "$@""#,
+        "sh",
+    ]);
+
+    let bus = PrivateBus::start_daemon(slow, temp.path(), "system");
+
+    let _service = bus.serve("org.freedesktop.NetworkManager").await;
 }

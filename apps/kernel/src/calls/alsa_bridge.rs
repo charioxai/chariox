@@ -157,7 +157,7 @@ impl AlsaCallBridge {
         }
     }
 
-    fn streams(&self, handle: &BridgeHandle) -> Result<AlsaCallConfig, DaemonError> {
+    pub(super) fn streams(&self, handle: &BridgeHandle) -> Result<AlsaCallConfig, DaemonError> {
         let config = AlsaCallConfig {
             capture_device: handle.capture_source.clone(),
             playback_device: handle.playback_target.clone(),

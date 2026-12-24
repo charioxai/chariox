@@ -365,6 +365,7 @@ async fn fixture() -> Fixture {
         target_kernel_id: target.daemon_id.clone(),
         target_key_thumbprint: selection.target.key_thumbprint.clone(),
         vault: None,
+        allowed_claude_provider_credential_ids: None,
     })
     .unwrap();
     let package = export_managed_context_package(ManagedContextPackageExportRequest {

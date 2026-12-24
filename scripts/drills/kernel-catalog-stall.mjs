@@ -194,6 +194,7 @@ async function main() {
   writeFileSync(wrapper, `#!/usr/bin/python3\nimport os,sys,time,signal,pathlib,subprocess\nr=pathlib.Path(${JSON.stringify(root)})\nif 'app-server' in sys.argv and not any('mcp_servers.' in a for a in sys.argv):\n signal.signal(signal.SIGTERM,signal.SIG_IGN)\n (r/'catalog.pid').write_text(str(os.getpid()))\n if (r/'stall-next').exists():\n  (r/'stall-next').unlink()\n  (r/'stalled').write_text(str(os.getpid()))\n  end=time.monotonic()+25\n  while not (r/'release').exists() and time.monotonic()<end: time.sleep(.02)\n child=subprocess.Popen([${JSON.stringify(realCodex)}]+sys.argv[1:])\n while child.poll() is None: time.sleep(.02)\n sys.exit(child.returncode)\nos.execv(${JSON.stringify(realCodex)},[${JSON.stringify(realCodex)}]+sys.argv[1:])\n`, { mode: 0o700 })
   const relayPort = await port(), kernelPort = await port(), mcpPort = await port(), codexPort = await port(), opencodePort = await port()
   const relayUrl = `ws://127.0.0.1:${relayPort}`, endpoint = `ws://127.0.0.1:${kernelPort}/kernel`
+  testIssuer.useRelay(relayUrl)
   start(relayBinary, [], { ...baseEnv, HOME: root, CHARIOX_HOME: join(root, 'relay'), CHARIOX_RELAY_HOST: '127.0.0.1', CHARIOX_RELAY_PORT: String(relayPort), CHARIOX_RELAY_SCOPED_ISSUER: issuer, ...testIssuer.env, CHARIOX_RELAY_STUN_ADDRESS: 'off' }, 'relay')
   const env = { ...baseEnv, HOME: join(root, 'home'), TMPDIR: join(root, 'tmp'), CHARIOX_HOME: join(root, 'chariox'),
     XDG_CONFIG_HOME: join(root, 'config'), XDG_CACHE_HOME: join(root, 'cache'), XDG_STATE_HOME: join(root, 'state'),

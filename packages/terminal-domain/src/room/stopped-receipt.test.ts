@@ -9,7 +9,7 @@ const stopped = { work_id: 'old', agent_id: 'a', prompt_id: 'p1', state: 'cancel
 const banners = (tasks: readonly unknown[]) => readRoomSnapshot(snapshot(tasks), 'r').agents[0]!.banners
 
 test("the latest kernel cancellation stays as a Stopped receipt until the next task starts", () => {
-  assert.deepEqual(banners([stopped]), [{ id: 'task:old', label: 'Agent', text: 'Stopped by the user', outcome: 'Stopped' }])
+  assert.deepEqual(banners([stopped]), [{ id: 'task:old', label: 'Agent', stoppedPromptId: 'p1', text: 'Stopped by the user', outcome: 'Stopped' }])
   assert.deepEqual(banners([stopped]), banners([stopped]), 'a refreshed snapshot retains the kernel receipt')
   const next = { ...stopped, work_id: 'next', prompt_id: 'p2', state: 'working', last_progress_at_ms: 20, revision: 1 }
   assert.deepEqual(banners([stopped, next]), [])

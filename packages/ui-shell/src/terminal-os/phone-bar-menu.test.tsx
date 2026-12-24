@@ -58,3 +58,23 @@ test("on a phone, the window's tabs still open as a sheet that no control places
   assert.equal(menu.style.top, "")
   assert.equal(followed, false, "a sheet needs no measuring of its control")
 })
+
+test("on a phone, the Room menu closes an opened view: the narrow bar has no button for it", async t => {
+  const pressed: string[] = []
+  const desktop = document.body.appendChild(document.createElement("div"))
+  t.after(async () => { desktop.remove() })
+  desktop.className = "desktop"
+  desktop.innerHTML = `<div data-window-id="window-1"><nav class="inner-panel-tabs">
+    <div class="nav-row-action"><button data-room-panel="agents" aria-current="true"><span>Agents</span></button><button class="nav-row-trailing-action" data-room-action="create-agent" aria-label="Create Agent"></button></div>
+    <div class="nav-row-action room-view-closable"><button data-room-panel="vault"><span>Vault</span></button><button class="nav-row-trailing-action" data-action="close-room-view" aria-label="Close Vault"></button></div>
+    <div class="nav-row-action room-view-closable"><button data-room-panel="history"><span>History</span></button><button class="nav-row-trailing-action" data-action="close-room-view" aria-label="Close History"></button></div></nav></div>`
+  desktop.addEventListener("click", event => { pressed.push((event.target as Element).closest("button")!.getAttribute("aria-label") ?? "a view") })
+  const room = { id: "window-1", activeTabId: "a", tabs: [{ id: "a", title: "Launch plan", kind: "room", roomId: "room-1" }] } as unknown as WindowFrame
+  await phoneBar(t, room)
+  await act(async () => { document.querySelector<HTMLButtonElement>("[data-phone-window-menu]")!.click() })
+  const rows = () => [...document.querySelectorAll<HTMLButtonElement>(".phone-room-menu-list [role=menuitem]")]
+  assert.deepEqual(rows().map(row => row.textContent), ["Agents", "Vault", "Close Vault", "History", "Close History"])
+  await act(async () => { rows()[4]!.click() })
+  assert.deepEqual(pressed, ["Close History"], "only that view is closed, and nothing is opened")
+  assert.equal(rows().length, 0, "the menu closes")
+})

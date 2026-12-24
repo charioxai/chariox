@@ -28,9 +28,10 @@ test(`stdio upload cancellation during ${boundary} reports the physical outcome 
         case "Runtime.callFunctionOn": return { result: { value: "file" } };
         case "DOM.setFileInputFiles": uploads++; return {};
         case "Runtime.releaseObject": releases++; return {};
-        case "Target.setDiscoverTargets": case "Target.setAutoAttach": case "Page.enable":
-        case "Page.setLifecycleEventsEnabled": case "Runtime.enable": case "Network.enable":
-        case "Inspector.enable": case "Emulation.setScrollbarsHidden": return {};
+        case "Target.setDiscoverTargets": case "Target.setAutoAttach": case "Target.detachFromTarget":
+        case "Page.enable": case "Page.setLifecycleEventsEnabled": case "Runtime.enable":
+        case "Runtime.addBinding": case "Page.addScriptToEvaluateOnNewDocument":
+        case "Network.enable": case "Inspector.enable": case "Emulation.setScrollbarsHidden": return {};
         default: throw new Error(`unexpected command ${method}`);
       }
     },

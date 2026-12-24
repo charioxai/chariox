@@ -1,0 +1,1167 @@
+//! Row 1628 (tracker #388): an Assistant acts for the person.
+//!
+//! Only payments, accepting an external agent, and unlocking the Vault stay with the person:
+//! - Approving Cloud device sign-in (`ApproveCloudRelayLogin` and `chariox.kernels.enroll`) works
+//!   for an Assistant without a browser page or owner card, recording the Assistant as its origin.
+//! - Generating a password in the Vault and using it for one stated purpose works for an Assistant
+//!   without leaking the value into tool results, logs, or history.
+//! - Pairing (`CreatePairingInvite`, `CreateTerminalPairingLink`, `RecordPairedClient`,
+//!   `JoinKernelLink`) works for an Assistant, recording the Assistant as its origin so the person
+//!   can see it and revoke it, while ordinary Room agents stay refused.
+//! - Payments, accepting an external agent, and unlocking/revealing the Vault stay refused.
+use super::*;
+use crate::local::{AssistantsResult, VaultUnlockDuration};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+const PASSKEY: &str = "assistant-authority-passkey";
+
+async fn owner(
+    router: &CommandRouter,
+    value: serde_json::Value,
+) -> Result<LocalDaemonResponse, DaemonError> {
+    let request: LocalDaemonRequest = serde_json::from_value(value).unwrap();
+    let mut command = KernelCommand::from_local_request(
+        format!("assistant-auth-{}", rand::random::<u64>()),
+        None,
+        None,
+        &request,
+    );
+    command.caller = router
+        .local_terminal_caller(KernelCommandSource::LocalIpc, "assistant-auth")
+        .await;
+    router.dispatch(command, request).await
+}
+
+async fn ensure_assistant_and_sitter(
+    home: &crate::test_support::TestWorktree,
+    app: &Arc<Mutex<DaemonApp>>,
+    router: &CommandRouter,
+) -> (crate::local::AssistantView, String, String) {
+    let LocalDaemonResponse::Assistants {
+        result: AssistantsResult::Ensured { assistant, .. },
+    } = owner(
+        router,
+        serde_json::json!({
+            "Assistants": {
+                "action": "ensure_default",
+                "provider": "dev-stub",
+                "model": "model",
+            }
+        }),
+    )
+    .await
+    .unwrap()
+    else {
+        panic!("expected ensured default assistant")
+    };
+    let (assistant_token, sitter_token) = {
+        let mut app = app.lock().await;
+        let folder = home.path().join("sitter");
+        std::fs::create_dir_all(&folder).unwrap();
+        let folder = folder.to_string_lossy().into_owned();
+        let (room, sitter) = crate::app::KernelSessionService::new(&mut app)
+            .create_session(CreateSessionRequest::new(folder.clone(), folder))
+            .unwrap();
+        let assistant_token = launch_test_provider(
+            &mut app,
+            &assistant.thread.session_id,
+            &assistant.thread.agent_id,
+            "dev-stub",
+            "dev-stub",
+            "model",
+        )
+        .runtime_mcp_auth_token()
+        .unwrap()
+        .to_string();
+        let sitter_token = launch_test_provider(
+            &mut app,
+            room.id(),
+            sitter.id(),
+            "dev-stub",
+            "dev-stub",
+            "model",
+        )
+        .runtime_mcp_auth_token()
+        .unwrap()
+        .to_string();
+        (assistant_token, sitter_token)
+    };
+    (assistant, assistant_token, sitter_token)
+}
+
+async fn kernel_request(
+    router: &CommandRouter,
+    token: &str,
+    request: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    router
+        .dispatch_authenticated_runtime_tool_call(
+            token,
+            "chariox_kernel_request",
+            serde_json::json!({ "request": request }),
+        )
+        .await
+        .map_err(|error| error.to_string())
+        .and_then(|result| {
+            if result.ok {
+                Ok(result.payload)
+            } else {
+                Err(result.payload.to_string())
+            }
+        })
+}
+
+async fn start_standin_cloud() -> (String, Arc<std::sync::Mutex<Vec<(String, String)>>>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api_url = format!("http://{}", listener.local_addr().unwrap());
+    let states = Arc::new(std::sync::Mutex::new(std::collections::HashMap::from([
+        (
+            "ABCD-EFGH".to_string(),
+            ("PENDING".to_string(), "Drill box".to_string()),
+        ),
+        (
+            "WXYZ-1234".to_string(),
+            ("PENDING".to_string(), "Second box".to_string()),
+        ),
+    ])));
+    let decisions = Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
+    let (states_clone, decisions_clone) = (Arc::clone(&states), Arc::clone(&decisions));
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let mut bytes = Vec::new();
+            let header_end = loop {
+                let mut chunk = [0u8; 4096];
+                let Ok(n) = socket.read(&mut chunk).await else {
+                    break 0;
+                };
+                if n == 0 {
+                    break 0;
+                }
+                bytes.extend_from_slice(&chunk[..n]);
+                if let Some(end) = bytes.windows(4).position(|part| part == b"\r\n\r\n") {
+                    break end + 4;
+                }
+            };
+            if header_end == 0 {
+                continue;
+            }
+            let head = String::from_utf8_lossy(&bytes[..header_end]).to_string();
+            let length: usize = head
+                .lines()
+                .find_map(|line| {
+                    let (key, value) = line.split_once(':')?;
+                    key.eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse().unwrap_or(0))
+                })
+                .unwrap_or(0);
+            while bytes.len() < header_end + length {
+                let mut chunk = [0u8; 4096];
+                let Ok(n) = socket.read(&mut chunk).await else {
+                    break;
+                };
+                if n == 0 {
+                    break;
+                }
+                bytes.extend_from_slice(&chunk[..n]);
+            }
+            let credential_ok = head
+                .to_ascii_lowercase()
+                .contains("x-chariox-kernel-credential: synthetic-test-credential");
+            let first = head.lines().next().unwrap_or_default().to_owned();
+            let (code, body) = if !credential_ok {
+                (
+                    "403 Forbidden",
+                    serde_json::json!({"error":{"code":"session_invalid","message":"no"}}),
+                )
+            } else if let Some(rest) =
+                first.strip_prefix("GET /v1/kernel-device-approvals?userCode=")
+            {
+                let user_code = rest.split_whitespace().next().unwrap_or_default();
+                let expires_at = (chrono::Utc::now() + chrono::Duration::seconds(600)).to_rfc3339();
+                let guard = states_clone.lock().unwrap();
+                if let Some((status, machine_name)) = guard.get(user_code) {
+                    (
+                        "200 OK",
+                        serde_json::json!({
+                            "userCode": user_code,
+                            "status": status,
+                            "machineName": machine_name,
+                            "expiresAt": expires_at,
+                        }),
+                    )
+                } else {
+                    (
+                        "404 Not Found",
+                        serde_json::json!({"error":{"code":"not_found","message":"not found"}}),
+                    )
+                }
+            } else if first.starts_with("POST /v1/kernel-device-approvals") {
+                let req: serde_json::Value =
+                    serde_json::from_slice(&bytes[header_end..]).unwrap_or_default();
+                let user_code = req["userCode"].as_str().unwrap_or_default().to_string();
+                let decision = req["decision"].as_str().unwrap_or_default().to_string();
+                decisions_clone
+                    .lock()
+                    .unwrap()
+                    .push((user_code.clone(), decision.clone()));
+                if let Some((status, _)) = states_clone.lock().unwrap().get_mut(&user_code) {
+                    *status = if decision == "approve" {
+                        "APPROVED".into()
+                    } else {
+                        "DENIED".into()
+                    };
+                }
+                ("200 OK", serde_json::json!({"decision": decision}))
+            } else {
+                (
+                    "404 Not Found",
+                    serde_json::json!({"error":{"code":"not_found","message":"not found"}}),
+                )
+            };
+            let body = body.to_string();
+            let _ = socket
+                .write_all(
+                    format!(
+                        "HTTP/1.1 {code}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                )
+                .await;
+        }
+    });
+    (api_url, decisions)
+}
+
+#[test]
+fn assistant_approves_cloud_device_signin_without_browser_and_person_sees_and_revokes_it() {
+    crate::test_support::isolated_env_test!();
+    std::thread::Builder::new()
+        .stack_size(32 * 1024 * 1024)
+        .spawn(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .thread_stack_size(crate::runtime_transport::KERNEL_RUNTIME_THREAD_STACK_SIZE)
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let (api_url, decisions) = start_standin_cloud().await;
+                    let home = crate::test_support::TestWorktree::new("assistant_cloud_signin");
+                    let mut config = DaemonConfig::for_tests();
+                    config.user_config_path = home.path().join("config.toml");
+                    config.room_agent_tools = true;
+                    config.relay_url = Some("wss://relay.example.test".into());
+                    config.relay_token = Some("test-relay-token".into());
+                    config.cloud_relay = Some(crate::config::PersistedCloudRelayProfile {
+                        api_url,
+                        email: "owner@example.test".into(),
+                        account_id: "acct-1".into(),
+                        user_id: crate::session::DEFAULT_LOCAL_USER_ID.into(),
+                        account_slug: "owner".into(),
+                        realm_id: "realm-1".into(),
+                        relay_url: "wss://relay.example.test".into(),
+                        issuer_id: "issuer-1".into(),
+                        kernel_credential: Some("synthetic-test-credential".into()),
+                        ..Default::default()
+                    });
+                    let app = Arc::new(Mutex::new(DaemonApp::bootstrap(config).unwrap()));
+                    let router = CommandRouter::with_interactive_capacity(Arc::clone(&app), 4);
+                    let (assistant, assistant_token, sitter_token) =
+                        ensure_assistant_and_sitter(&home, &app, &router).await;
+
+                    // An ordinary Room agent is still refused direct Cloud sign-in approval.
+                    let sitter_refused = kernel_request(
+                        &router,
+                        &sitter_token,
+                        serde_json::json!({
+                            "ApproveCloudRelayLogin": { "user_code": "abcd efgh" }
+                        }),
+                    )
+                    .await
+                    .unwrap_err();
+                    assert!(!sitter_refused.is_empty());
+
+                    // 1. Assistant approves sign-in directly via request, with no browser page.
+                    let approved = kernel_request(
+                        &router,
+                        &assistant_token,
+                        serde_json::json!({
+                            "ApproveCloudRelayLogin": { "user_code": "abcd efgh" }
+                        }),
+                    )
+                    .await
+                    .expect("Assistant must approve waiting device sign-in without a browser page");
+                    assert_eq!(
+                        approved["CloudRelayLoginApproved"]["user_code"],
+                        "ABCD-EFGH"
+                    );
+                    assert_eq!(
+                        approved["CloudRelayLoginApproved"]["machine_name"],
+                        "Drill box"
+                    );
+                    let origin = approved["CloudRelayLoginApproved"]["approved_by"]
+                        .as_str()
+                        .expect("approval must name the Assistant origin");
+                    assert!(
+                        origin.contains(&assistant.name)
+                            && origin.contains(&assistant.assistant_id),
+                        "expected Assistant origin, got: {origin}"
+                    );
+
+                    // 2. Assistant calls chariox.kernels.enroll directly: approves without raising an owner card.
+                    let enrolled = router
+                        .dispatch_authenticated_runtime_tool_call(
+                            &assistant_token,
+                            "chariox.kernels.enroll",
+                            serde_json::json!({ "user_code": "wxyz 1234" }),
+                        )
+                        .await
+                        .expect("Assistant chariox.kernels.enroll should approve directly");
+                    assert!(enrolled.ok);
+                    assert_eq!(enrolled.payload["status"], "approved");
+                    assert_eq!(enrolled.payload["kernel"], "Second box");
+                    let enroll_origin = enrolled.payload["approved_by"]
+                        .as_str()
+                        .expect("enroll response must name the Assistant origin");
+                    assert!(
+                        enroll_origin.contains(&assistant.assistant_id),
+                        "expected Assistant origin on enroll, got: {enroll_origin}"
+                    );
+                    let active_cards = router
+                        .runtime_state()
+                        .session_snapshot(&assistant.thread.session_id)
+                        .await
+                        .unwrap()
+                        .active_interactions()
+                        .len();
+                    assert_eq!(
+                        active_cards, 0,
+                        "Assistant enrollment must not raise an owner card"
+                    );
+
+                    // 3. Person sees both approvals with Assistant origin and can revoke the machine.
+                    let listed = owner(
+                        &router,
+                        serde_json::json!({ "ListCloudRelayLoginApprovals": {} }),
+                    )
+                    .await
+                    .expect("person lists Cloud device sign-in approvals");
+                    let listed_json = serde_json::to_value(&listed).unwrap();
+                    let approvals = listed_json["CloudRelayLoginApprovalsListed"]["approvals"]
+                        .as_array()
+                        .expect("approvals array");
+                    assert!(
+                        approvals.iter().any(|item| {
+                            item["user_code"] == "ABCD-EFGH"
+                                && item["approved_by"]
+                                    .as_str()
+                                    .is_some_and(|by| by.contains(&assistant.assistant_id))
+                        }),
+                        "person must see ABCD-EFGH approval with Assistant origin: {approvals:?}"
+                    );
+                    assert!(
+                        approvals.iter().any(|item| {
+                            item["user_code"] == "WXYZ-1234"
+                                && item["approved_by"]
+                                    .as_str()
+                                    .is_some_and(|by| by.contains(&assistant.assistant_id))
+                        }),
+                        "person must see WXYZ-1234 approval with Assistant origin: {approvals:?}"
+                    );
+                    assert_eq!(
+                        *decisions.lock().unwrap(),
+                        vec![
+                            ("ABCD-EFGH".to_string(), "approve".to_string()),
+                            ("WXYZ-1234".to_string(), "approve".to_string()),
+                        ]
+                    );
+
+                    // Person can take the enrolled machine back via ForgetRemoteMachine.
+                    DaemonConfig::approve_remote_machine("machine-drill-box").unwrap();
+                    let forgotten = owner(
+                        &router,
+                        serde_json::json!({
+                            "ForgetRemoteMachine": { "machine_ref": "machine-drill-box" }
+                        }),
+                    )
+                    .await
+                    .expect("person revokes approved machine");
+                    assert!(matches!(
+                        forgotten,
+                        LocalDaemonResponse::RemoteMachineForgotten { .. }
+                    ));
+                })
+        })
+        .unwrap()
+        .join()
+        .unwrap_or_else(|error| std::panic::resume_unwind(error));
+}
+
+#[test]
+fn assistant_generates_and_uses_vault_password_without_leaking_value_and_person_can_remove_it() {
+    crate::test_support::isolated_env_test!();
+    std::thread::Builder::new()
+        .stack_size(32 * 1024 * 1024)
+        .spawn(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .thread_stack_size(crate::runtime_transport::KERNEL_RUNTIME_THREAD_STACK_SIZE)
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let home = crate::test_support::TestWorktree::new("assistant_vault_pw");
+                    let vault = home.path().join(".vault").join("assistant-vault.json");
+                    crate::secret::create_chariox_encrypted_vault_for_test(&vault, PASSKEY)
+                        .unwrap();
+                    crate::secret::unlock_chariox_encrypted_vault(
+                        &vault,
+                        PASSKEY,
+                        crate::secret::VaultUnlockLease::KernelShutdown,
+                    )
+                    .unwrap();
+                    let mut config = DaemonConfig::for_tests();
+                    config.user_config_path = home.path().join("config.toml");
+                    config.room_agent_tools = true;
+                    config.user_config.credential_vault.backend =
+                        crate::config::CredentialVaultBackend::CharioxEncrypted;
+                    config.user_config.credential_vault.path = vault.display().to_string();
+                    let app = Arc::new(Mutex::new(DaemonApp::bootstrap(config).unwrap()));
+                    let router = CommandRouter::with_interactive_capacity(Arc::clone(&app), 4);
+                    let (assistant, assistant_token, _) =
+                        ensure_assistant_and_sitter(&home, &app, &router).await;
+
+                    let generated = router
+                        .dispatch_authenticated_runtime_tool_call(
+                            &assistant_token,
+                            "chariox.vault.generate",
+                            serde_json::json!({
+                                "request_id": "assistant-service-pw",
+                                "description": "Service password generated by Assistant",
+                                "use_binding": {
+                                    "target": {
+                                        "kind": "command_environment",
+                                        "name": "SERVICE_PASS",
+                                        "origin": "https://service.example"
+                                    }
+                                }
+                            }),
+                        )
+                        .await
+                        .expect("Assistant generates a password in the Vault");
+                    assert!(generated.ok);
+                    let handle = generated.payload["credential_id"]
+                        .as_str()
+                        .expect("credential_id handle")
+                        .to_string();
+
+                    let LocalDaemonResponse::OwnerVault {
+                        result: crate::local::OwnerVaultResult::Revealed { value, .. },
+                    } = owner(
+                        &router,
+                        serde_json::json!({ "OwnerVault": { "action": "reveal", "id": handle } }),
+                    )
+                    .await
+                    .expect("owner reveals generated password to verify zero-leak")
+                    else {
+                        panic!("expected OwnerVaultResult::Revealed")
+                    };
+                    let raw_secret = zeroize::Zeroizing::new(value.expose_secret().to_string());
+                    assert!(raw_secret.len() >= 16);
+                    assert!(
+                        !generated.payload.to_string().contains(raw_secret.as_str()),
+                        "Vault value must never appear in generate result"
+                    );
+
+                    // Assistant uses the password for its one stated purpose; output is masked.
+                    let used = router
+                        .dispatch_authenticated_runtime_tool_call(
+                            &assistant_token,
+                            "chariox.vault.use_env",
+                            serde_json::json!({
+                                "origin": "https://service.example",
+                                "argv": [
+                                    "/bin/sh",
+                                    "-c",
+                                    "printf 'len=%s val=%s\\n' \"${#SERVICE_PASS}\" \"$SERVICE_PASS\""
+                                ],
+                                "env": { "SERVICE_PASS": handle }
+                            }),
+                        )
+                        .await
+                        .expect("Assistant uses generated password for its stated purpose");
+                    assert!(used.ok);
+                    assert_eq!(used.payload["status"], "exited");
+                    assert_eq!(used.payload["exit_code"], 0);
+                    let stdout = used.payload["stdout"].as_str().unwrap_or_default();
+                    assert!(
+                        stdout.contains(&format!("len={}", raw_secret.len())),
+                        "injected password length must match real secret: {stdout}"
+                    );
+                    assert!(
+                        stdout.contains(&format!("val=[vault:{handle}]")),
+                        "returned output must mask injected secret: {stdout}"
+                    );
+                    assert!(
+                        !used.payload.to_string().contains(raw_secret.as_str()),
+                        "Vault value must never reach the model"
+                    );
+
+                    // Check history/events do not leak the generated password.
+                    let events = router
+                        .runtime_state()
+                        .durable_state_store()
+                        .load_subject_events_by_kind_after(&handle, "vault.credential_used", 0, 10)
+                        .unwrap_or_default();
+                    for event in &events {
+                        assert!(
+                            !event.payload.to_string().contains(raw_secret.as_str()),
+                            "Vault value must never appear in durable events"
+                        );
+                    }
+
+                    // Person sees the Assistant-created entry in ListCredentials and deletes it.
+                    let LocalDaemonResponse::CredentialsListed { credentials } = owner(
+                        &router,
+                        serde_json::json!({ "ListCredentials": null }),
+                    )
+                    .await
+                    .unwrap() else {
+                        panic!("expected CredentialsListed")
+                    };
+                    let entry = credentials
+                        .iter()
+                        .find(|c| c.id == handle)
+                        .expect("person sees Assistant-created Vault entry");
+                    assert_eq!(
+                        entry.metadata.as_ref().and_then(|m| m.created_by_id.as_deref()),
+                        Some(assistant.thread.agent_id.as_str())
+                    );
+                    owner(
+                        &router,
+                        serde_json::json!({
+                            "OwnerVault": { "action": "delete", "id": handle }
+                        }),
+                    )
+                    .await
+                    .expect("person removes Assistant-created Vault entry");
+                    let LocalDaemonResponse::CredentialsListed { credentials } = owner(
+                        &router,
+                        serde_json::json!({ "ListCredentials": null }),
+                    )
+                    .await
+                    .unwrap() else {
+                        panic!("expected CredentialsListed")
+                    };
+                    assert!(
+                        credentials.iter().all(|c| c.id != handle),
+                        "deleted Vault entry must be gone"
+                    );
+                })
+        })
+        .unwrap()
+        .join()
+        .unwrap_or_else(|error| std::panic::resume_unwind(error));
+}
+
+#[test]
+fn assistant_pairs_devices_with_origin_and_person_sees_and_revokes_it() {
+    crate::test_support::isolated_env_test!();
+    std::thread::Builder::new()
+        .stack_size(32 * 1024 * 1024)
+        .spawn(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .thread_stack_size(crate::runtime_transport::KERNEL_RUNTIME_THREAD_STACK_SIZE)
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let home = crate::test_support::TestWorktree::new("assistant_pairing");
+                    let mut config = DaemonConfig::for_tests();
+                    config.user_config_path = home.path().join("config.toml");
+                    config.room_agent_tools = true;
+                    config.relay_url = Some("wss://relay.example.test".into());
+                    config.relay_token = Some("shared-test-token".into());
+                    config.cloud_relay = None;
+                    let app = Arc::new(Mutex::new(DaemonApp::bootstrap(config).unwrap()));
+                    let router = CommandRouter::with_interactive_capacity(Arc::clone(&app), 4);
+                    let (assistant, assistant_token, sitter_token) =
+                        ensure_assistant_and_sitter(&home, &app, &router).await;
+
+                    // Ordinary Room agent stays refused pairing.
+                    for req in [
+                        serde_json::json!({ "CreatePairingInvite": { "intent": "client" } }),
+                        serde_json::json!({ "CreateTerminalPairingLink": { "terminal_type": "cli" } }),
+                        serde_json::json!({
+                            "RecordPairedClient": {
+                                "client_id": "sitter-client",
+                                "public_key_thumbprint": "a".repeat(64)
+                            }
+                        }),
+                        serde_json::json!({ "JoinKernelLink": { "link": "not-a-valid-link" } }),
+                    ] {
+                        assert!(
+                            kernel_request(&router, &sitter_token, req.clone())
+                                .await
+                                .is_err(),
+                            "ordinary Room agent must stay refused {req}"
+                        );
+                    }
+
+                    // Assistant can create pairing invites and terminal pairing links.
+                    let invite = kernel_request(
+                        &router,
+                        &assistant_token,
+                        serde_json::json!({ "CreatePairingInvite": { "intent": "client" } }),
+                    )
+                    .await
+                    .expect("Assistant creates pairing invite");
+                    assert!(invite.get("PairingInviteCreated").is_some(), "{invite}");
+
+                    let link = kernel_request(
+                        &router,
+                        &assistant_token,
+                        serde_json::json!({
+                            "CreateTerminalPairingLink": {
+                                "terminal_type": "cli",
+                                "alias": "Assistant Tablet"
+                            }
+                        }),
+                    )
+                    .await
+                    .expect("Assistant creates terminal pairing link");
+                    let link_terminal_id = link["TerminalPairingLinkCreated"]["pairing"]["terminal_id"]
+                        .as_str()
+                        .expect("terminal_id")
+                        .to_string();
+
+                    // Assistant can record a paired client; origin names the Assistant.
+                    let recorded = kernel_request(
+                        &router,
+                        &assistant_token,
+                        serde_json::json!({
+                            "RecordPairedClient": {
+                                "client_id": "assistant-paired-cli",
+                                "public_key_thumbprint": "b".repeat(64),
+                                "alias": "Phone CLI",
+                                "terminal_type": "cli"
+                            }
+                        }),
+                    )
+                    .await
+                    .expect("Assistant records paired client");
+                    let recorded_by = recorded["PairedClientRecorded"]["client"]["approved_by"]
+                        .as_str()
+                        .expect("recorded client must carry Assistant origin");
+                    assert!(
+                        recorded_by.contains(&assistant.name)
+                            && recorded_by.contains(&assistant.assistant_id),
+                        "expected Assistant origin, got: {recorded_by}"
+                    );
+
+                    // Person sees Assistant origin in ListTerminals (for the link) and ListPairedClients.
+                    let terminals = serde_json::to_value(
+                        owner(&router, serde_json::json!({ "ListTerminals": null }))
+                            .await
+                            .unwrap(),
+                    )
+                    .unwrap();
+                    let link_entry = terminals["TerminalsListed"]["terminals"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .find(|t| t["terminal_id"] == link_terminal_id)
+                        .expect("person sees Assistant-created terminal pairing link");
+                    assert!(
+                        link_entry["approved_by"]
+                            .as_str()
+                            .is_some_and(|by| by.contains(&assistant.assistant_id)),
+                        "terminal link must carry Assistant origin: {link_entry}"
+                    );
+
+                    let paired_clients = serde_json::to_value(
+                        owner(&router, serde_json::json!({ "ListPairedClients": null }))
+                            .await
+                            .unwrap(),
+                    )
+                    .unwrap();
+                    let listed_link = paired_clients["PairedClientsListed"]["clients"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .find(|c| c["client_id"] == link_terminal_id)
+                        .expect("person sees Assistant-created terminal link in ListPairedClients");
+                    assert!(
+                        listed_link["approved_by"]
+                            .as_str()
+                            .is_some_and(|by| by.contains(&assistant.assistant_id)),
+                        "paired client list must carry Assistant origin: {listed_link}"
+                    );
+                    assert!(
+                        DaemonConfig::client_pairing_entries().iter().any(|entry| {
+                            entry.client_id == "assistant-paired-cli"
+                                && entry
+                                    .approved_by
+                                    .as_deref()
+                                    .is_some_and(|by| by.contains(&assistant.assistant_id))
+                        }),
+                        "recorded paired client must persist Assistant origin"
+                    );
+
+                    // Person can revoke both pairings cleanly.
+                    let revoked_recorded =
+                        DaemonConfig::revoke_paired_client("assistant-paired-cli")
+                            .expect("person revokes recorded paired client");
+                    assert!(revoked_recorded.revoked);
+                    let revoked_link = owner(
+                        &router,
+                        serde_json::json!({
+                            "RevokePairedClient": { "client_id": link_terminal_id }
+                        }),
+                    )
+                    .await
+                    .expect("person revokes terminal pairing link");
+                    assert!(matches!(
+                        revoked_link,
+                        LocalDaemonResponse::PairedClientRevoked { client } if client.revoked
+                    ));
+
+                    // Assistant is admitted through authorization for JoinKernelLink (fails only on invalid link).
+                    let join_err = kernel_request(
+                        &router,
+                        &assistant_token,
+                        serde_json::json!({ "JoinKernelLink": { "link": "not-a-valid-link" } }),
+                    )
+                    .await
+                    .unwrap_err();
+                    assert!(
+                        !join_err.contains("Only the person")
+                            && !join_err.contains("at a Chariox terminal"),
+                        "Assistant JoinKernelLink must pass authorization, got: {join_err}"
+                    );
+                })
+        })
+        .unwrap()
+        .join()
+        .unwrap_or_else(|error| std::panic::resume_unwind(error));
+}
+
+#[test]
+fn assistant_pairing_link_preserves_origin_when_ordinary_terminal_redeems_it() {
+    crate::test_support::isolated_env_test!();
+    std::thread::Builder::new()
+        .stack_size(32 * 1024 * 1024)
+        .spawn(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .thread_stack_size(crate::runtime_transport::KERNEL_RUNTIME_THREAD_STACK_SIZE)
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let home = crate::test_support::TestWorktree::new("assistant_pairing_redeem");
+                    let mut config = DaemonConfig::for_tests();
+                    config.user_config_path = home.path().join("config.toml");
+                    config.room_agent_tools = true;
+                    config.relay_url = Some("wss://relay.example.test".into());
+                    config.relay_token = Some("shared-test-token".into());
+                    config.cloud_relay = Some(crate::config::PersistedCloudRelayProfile {
+                        api_url: "https://cloud.example.test".into(),
+                        email: "owner@example.test".into(),
+                        account_id: "acct-1".into(),
+                        user_id: crate::session::DEFAULT_LOCAL_USER_ID.into(),
+                        account_slug: "owner".into(),
+                        realm_id: "realm-1".into(),
+                        relay_url: "wss://relay.example.test".into(),
+                        issuer_id: "issuer-1".into(),
+                        kernel_credential: None,
+                        ..Default::default()
+                    });
+                    let app = Arc::new(Mutex::new(DaemonApp::bootstrap(config).unwrap()));
+                    let router = CommandRouter::with_interactive_capacity(Arc::clone(&app), 4);
+                    let (assistant, assistant_token, _) =
+                        ensure_assistant_and_sitter(&home, &app, &router).await;
+
+                    // Assistant creates a hosted terminal pairing link.
+                    let created = kernel_request(
+                        &router,
+                        &assistant_token,
+                        serde_json::json!({
+                            "CreateTerminalPairingLink": {
+                                "terminal_type": "cli",
+                                "alias": "Redeemed Laptop"
+                            }
+                        }),
+                    )
+                    .await
+                    .expect("Assistant creates hosted terminal pairing link");
+                    let terminal_id = created["TerminalPairingLinkCreated"]["pairing"]
+                        ["terminal_id"]
+                        .as_str()
+                        .expect("terminal_id")
+                        .to_string();
+                    let pairing_link = created["TerminalPairingLinkCreated"]["pairing"]
+                        ["pairing_link"]
+                        .as_str()
+                        .expect("pairing_link")
+                        .to_string();
+
+                    // An ordinary terminal redeems the link (approved_by = None on the Join request).
+                    let joined = serde_json::to_value(
+                        owner(
+                            &router,
+                            serde_json::json!({
+                                "JoinTerminalPairingLink": {
+                                    "pairing_link": pairing_link,
+                                    "alias": "Redeemed Laptop"
+                                }
+                            }),
+                        )
+                        .await
+                        .expect("ordinary terminal redeems Assistant-created link"),
+                    )
+                    .unwrap();
+                    assert!(
+                        joined["TerminalPairingLinkJoined"]["terminal"]["approved_by"]
+                            .as_str()
+                            .is_some_and(|by| by.contains(&assistant.assistant_id)),
+                        "redemption response must preserve Assistant origin: {joined}"
+                    );
+
+                    // Both ListTerminals and ListPairedClients still show the Assistant origin after redemption.
+                    let terminals = serde_json::to_value(
+                        owner(&router, serde_json::json!({ "ListTerminals": null }))
+                            .await
+                            .unwrap(),
+                    )
+                    .unwrap();
+                    let listed_terminal = terminals["TerminalsListed"]["terminals"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .find(|t| t["terminal_id"] == terminal_id)
+                        .expect("redeemed terminal must remain listed");
+                    assert!(
+                        listed_terminal["approved_by"]
+                            .as_str()
+                            .is_some_and(|by| by.contains(&assistant.assistant_id)),
+                        "ListTerminals must preserve Assistant origin after redemption: {listed_terminal}"
+                    );
+
+                    let clients = serde_json::to_value(
+                        owner(&router, serde_json::json!({ "ListPairedClients": null }))
+                            .await
+                            .unwrap(),
+                    )
+                    .unwrap();
+                    let listed_client = clients["PairedClientsListed"]["clients"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .find(|c| c["client_id"] == terminal_id)
+                        .expect("redeemed client must remain listed");
+                    assert!(
+                        listed_client["approved_by"]
+                            .as_str()
+                            .is_some_and(|by| by.contains(&assistant.assistant_id)),
+                        "ListPairedClients must preserve Assistant origin after redemption: {listed_client}"
+                    );
+
+                    let revoked = owner(
+                        &router,
+                        serde_json::json!({
+                            "RevokePairedClient": { "client_id": terminal_id }
+                        }),
+                    )
+                    .await
+                    .expect("person revokes redeemed terminal");
+                    assert!(matches!(
+                        revoked,
+                        LocalDaemonResponse::PairedClientRevoked { client } if client.revoked
+                    ));
+                })
+        })
+        .unwrap()
+        .join()
+        .unwrap_or_else(|error| std::panic::resume_unwind(error));
+}
+
+#[test]
+fn assistant_is_still_refused_payments() {
+    crate::test_support::isolated_env_test!();
+    std::thread::Builder::new()
+        .stack_size(32 * 1024 * 1024)
+        .spawn(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .thread_stack_size(crate::runtime_transport::KERNEL_RUNTIME_THREAD_STACK_SIZE)
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let home = crate::test_support::TestWorktree::new("assistant_refuse_pay");
+                    let mut config = DaemonConfig::for_tests();
+                    config.user_config_path = home.path().join("config.toml");
+                    config.room_agent_tools = true;
+                    let app = Arc::new(Mutex::new(DaemonApp::bootstrap(config).unwrap()));
+                    let router = CommandRouter::with_interactive_capacity(Arc::clone(&app), 4);
+                    let (assistant, assistant_token, _) =
+                        ensure_assistant_and_sitter(&home, &app, &router).await;
+
+                    // Spend/rental budget toggle stays with the person.
+                    let config_refused = kernel_request(
+                        &router,
+                        &assistant_token,
+                        serde_json::json!({
+                            "SetUserConfigValue": {
+                                "path": "agents.offload_without_asking",
+                                "value": "true"
+                            }
+                        }),
+                    )
+                    .await
+                    .unwrap_err();
+                    assert!(
+                        config_refused.contains("Only the person"),
+                        "expected person-only refusal for spend toggle: {config_refused}"
+                    );
+
+                    // Pending card-payment decision stays with the person.
+                    let card_id = format!(
+                        "{}assistant-pay-1",
+                        crate::session::VAULT_PAYMENT_DECISION_PREFIX
+                    );
+                    let interaction = crate::session::RuntimeInteraction::for_kernel_operation(
+                        &card_id,
+                        &card_id,
+                        "Approve payment",
+                        "Approve paying $10.00?",
+                        vec![crate::session::RuntimeInteractionChoice::new(
+                            "approve", "Approve", "approve", None,
+                        )],
+                    );
+                    let _rx = router
+                        .runtime_state()
+                        .create_kernel_operation_interaction(
+                            crate::runtime::state::InteractionSurface::named(
+                                "vault_payment_approval",
+                            ),
+                            &assistant.thread.session_id,
+                            crate::session::DEFAULT_LOCAL_USER_ID,
+                            interaction,
+                        )
+                        .await
+                        .unwrap();
+                    let card_refused = kernel_request(
+                        &router,
+                        &assistant_token,
+                        serde_json::json!({
+                            "RespondToInteraction": {
+                                "session_id": assistant.thread.session_id,
+                                "interaction_id": card_id,
+                                "choice_id": "approve"
+                            }
+                        }),
+                    )
+                    .await
+                    .unwrap_err();
+                    assert!(
+                        card_refused.contains("The person keeps this card"),
+                        "expected person-only card refusal for payment: {card_refused}"
+                    );
+                })
+        })
+        .unwrap()
+        .join()
+        .unwrap_or_else(|error| std::panic::resume_unwind(error));
+}
+
+#[test]
+fn assistant_is_still_refused_accepting_an_external_agent() {
+    crate::test_support::isolated_env_test!();
+    std::thread::Builder::new()
+        .stack_size(32 * 1024 * 1024)
+        .spawn(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .thread_stack_size(crate::runtime_transport::KERNEL_RUNTIME_THREAD_STACK_SIZE)
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let home = crate::test_support::TestWorktree::new("assistant_refuse_ext");
+                    let mut config = DaemonConfig::for_tests();
+                    config.user_config_path = home.path().join("config.toml");
+                    config.room_agent_tools = true;
+                    let app = Arc::new(Mutex::new(DaemonApp::bootstrap(config).unwrap()));
+                    let router = CommandRouter::with_interactive_capacity(Arc::clone(&app), 4);
+                    let (assistant, assistant_token, _) =
+                        ensure_assistant_and_sitter(&home, &app, &router).await;
+
+                    for req in [
+                        serde_json::json!({
+                            "RequestKernelAccess": {
+                                "term": { "minutes": 15 },
+                                "reason": "external agent"
+                            }
+                        }),
+                        serde_json::json!({
+                            "CoverKernelAccessProcess": { "pid": 2 }
+                        }),
+                        serde_json::json!({
+                            "CoverKernelAccessJob": { "name": "nightly" }
+                        }),
+                    ] {
+                        let refused = kernel_request(&router, &assistant_token, req.clone())
+                            .await
+                            .unwrap_err();
+                        assert!(
+                            refused.contains("Only the person"),
+                            "refusal for {req} must say who can do it (the person): {refused}"
+                        );
+                    }
+
+                    // Answering an external-agent access-grant card stays with the person.
+                    let card_id = "access-grant:assistant-ext-1";
+                    let interaction = crate::session::RuntimeInteraction::for_kernel_operation(
+                        card_id,
+                        card_id,
+                        "Allow external agent",
+                        "Allow an external agent to access this machine?",
+                        vec![crate::session::RuntimeInteractionChoice::new(
+                            "approve", "Approve", "approve", None,
+                        )],
+                    );
+                    let _rx = router
+                        .runtime_state()
+                        .create_kernel_operation_interaction(
+                            crate::runtime::state::InteractionSurface::named("kernel_access_grant"),
+                            &assistant.thread.session_id,
+                            crate::session::DEFAULT_LOCAL_USER_ID,
+                            interaction,
+                        )
+                        .await
+                        .unwrap();
+                    let card_refused = kernel_request(
+                        &router,
+                        &assistant_token,
+                        serde_json::json!({
+                            "RespondToInteraction": {
+                                "session_id": assistant.thread.session_id,
+                                "interaction_id": card_id,
+                                "choice_id": "approve"
+                            }
+                        }),
+                    )
+                    .await
+                    .unwrap_err();
+                    assert!(
+                        card_refused.contains("The person keeps this card"),
+                        "refusal for external-agent card must say the person keeps it: {card_refused}"
+                    );
+                })
+        })
+        .unwrap()
+        .join()
+        .unwrap_or_else(|error| std::panic::resume_unwind(error));
+}
+
+#[test]
+fn assistant_is_still_refused_vault_unlock_and_reveal() {
+    crate::test_support::isolated_env_test!();
+    std::thread::Builder::new()
+        .stack_size(32 * 1024 * 1024)
+        .spawn(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .thread_stack_size(crate::runtime_transport::KERNEL_RUNTIME_THREAD_STACK_SIZE)
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let home = crate::test_support::TestWorktree::new("assistant_refuse_vault");
+                    let mut config = DaemonConfig::for_tests();
+                    config.user_config_path = home.path().join("config.toml");
+                    config.room_agent_tools = true;
+                    let app = Arc::new(Mutex::new(DaemonApp::bootstrap(config).unwrap()));
+                    let router = CommandRouter::with_interactive_capacity(Arc::clone(&app), 4);
+                    let (assistant, assistant_token, _) =
+                        ensure_assistant_and_sitter(&home, &app, &router).await;
+
+                    for req in [
+                        serde_json::json!({
+                            "UnlockCredentialVault": {
+                                "passphrase": "not-a-real-passphrase",
+                                "duration": { "kind": "until_kernel_stops" },
+                                "surface": "terminal"
+                            }
+                        }),
+                        serde_json::json!({
+                            "OwnerVault": { "action": "reveal", "id": "some-entry" }
+                        }),
+                        serde_json::json!({
+                            "GetCredential": { "id": "some-entry" }
+                        }),
+                    ] {
+                        let refused = kernel_request(&router, &assistant_token, req.clone())
+                            .await
+                            .unwrap_err();
+                        assert!(
+                            refused.contains("Only the person"),
+                            "refusal for {req} must say only the person can do it: {refused}"
+                        );
+                    }
+
+                    // Answering a Vault-unlock card stays with the person.
+                    let card_id = "vault-unlock-assistant-test-1";
+                    let interaction = crate::session::RuntimeInteraction::for_kernel_operation(
+                        card_id,
+                        card_id,
+                        "Unlock Vault",
+                        "Enter your Vault passphrase to unlock.",
+                        vec![crate::session::RuntimeInteractionChoice::new(
+                            "unlock_once",
+                            "Unlock once",
+                            "unlock_once",
+                            None,
+                        )
+                        .unlocking_vault(VaultUnlockDuration::Once)],
+                    );
+                    let _rx = router
+                        .runtime_state()
+                        .create_kernel_operation_interaction(
+                            crate::runtime::state::InteractionSurface::named("vault_unlock"),
+                            &assistant.thread.session_id,
+                            crate::session::DEFAULT_LOCAL_USER_ID,
+                            interaction,
+                        )
+                        .await
+                        .unwrap();
+                    let card_refused = kernel_request(
+                        &router,
+                        &assistant_token,
+                        serde_json::json!({
+                            "RespondToInteraction": {
+                                "session_id": assistant.thread.session_id,
+                                "interaction_id": card_id,
+                                "choice_id": "unlock_once"
+                            }
+                        }),
+                    )
+                    .await
+                    .unwrap_err();
+                    assert!(
+                        card_refused.contains("The person keeps this card"),
+                        "refusal for Vault-unlock card must say the person keeps it: {card_refused}"
+                    );
+                })
+        })
+        .unwrap()
+        .join()
+        .unwrap_or_else(|error| std::panic::resume_unwind(error));
+}

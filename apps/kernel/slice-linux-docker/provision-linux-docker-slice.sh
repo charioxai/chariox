@@ -78,8 +78,11 @@ runtime_source_revision() {
       exit 1
     fi
     local git_status=0
+    # A repository above this directory, such as a home folder kept in Git, says nothing about these files.
+    export GIT_CEILING_DIRECTORIES="${REPO_ROOT%/*}"
     if run_with_timeout 20 git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-      run_with_timeout 20 git ls-files --cached --others --exclude-standard "${roots[@]}"
+      run_with_timeout 20 git ls-files --cached --others --exclude-standard "${roots[@]}" \
+        | awk '$0 == "apps/kernel/slice-linux-docker/prebuilt/.gitkeep" || $0 !~ /^apps\/kernel\/slice-linux-docker\/prebuilt\//'
     else
       git_status=$?
       [[ "$git_status" != 124 ]] || fail "Git source identity probe timed out"
@@ -88,9 +91,10 @@ runtime_source_revision() {
         -type f \
         ! -path '*/target/*' \
         ! -path '*/node_modules/*' \
+        ! \( -path 'apps/kernel/slice-linux-docker/prebuilt/*' ! -path 'apps/kernel/slice-linux-docker/prebuilt/.gitkeep' \) \
         | LC_ALL=C sort
     fi
-  ) | python3 "$SCRIPT_DIR/slice-command-guard.py" digest-paths "$REPO_ROOT"
+  ) | PYTHONDONTWRITEBYTECODE=1 python3 "$SCRIPT_DIR/slice-command-guard.py" digest-paths "$REPO_ROOT"
 }
 
 DRILL_LABELS=()
@@ -177,7 +181,7 @@ SLICE_DAEMON_ID="${CHARIOX_SLICE_DAEMON_ID:-$SLICE_DAEMON_ALIAS}"
 SLICE_MACHINE_ID="${CHARIOX_SLICE_MACHINE_ID:-slice:linux}"
 SLICE_MACHINE_ALIAS="${CHARIOX_SLICE_MACHINE_ALIAS:-linux}"
 SLICE_CODEX_AUTH="${CHARIOX_SLICE_CODEX_AUTH:-$HOME/.codex/auth.json}"
-SLICE_OPENCODE_AUTH="${CHARIOX_SLICE_OPENCODE_AUTH:-$HOME/.local/share/opencode/auth.json}"
+SLICE_OPENCODE_AUTH="${CHARIOX_SLICE_OPENCODE_AUTH:-$HOME/.local/share/opencode/credentials.json}"
 SLICE_CLAUDE_JSON="${CHARIOX_SLICE_CLAUDE_JSON:-$HOME/.claude.json}"
 SLICE_CLAUDE_SETTINGS="${CHARIOX_SLICE_CLAUDE_SETTINGS:-$HOME/.claude/settings.json}"
 SLICE_CLAUDE_STATS="${CHARIOX_SLICE_CLAUDE_STATS:-$HOME/.claude/stats-cache.json}"
@@ -251,6 +255,9 @@ if [[ ! "$SLICE_APPARMOR_PROFILE" =~ ^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$ ]]; the
   fail "CHARIOX_SLICE_APPARMOR_PROFILE is invalid"
 fi
 
+# Set only while this script runs again as one guarded step (copy-support-files).
+SLICE_INSIDE_GUARDED_STEP=""
+
 run_guarded_command() {
   local mode="$1"
   shift
@@ -271,7 +278,11 @@ run_guarded_command() {
       command="$(type -P docker)" || return 127
     fi
   fi
-  if [[ "$mode" == run ]]; then
+  if [[ -n "${SLICE_INSIDE_GUARDED_STEP:-}" ]]; then
+    # The guard of the whole step owns this command and counts its limit from this line.
+    printf '%s\n' "${!#}"
+    "$command" "$@"
+  elif [[ "$mode" == run ]]; then
     python3 "$SCRIPT_DIR/slice-command-guard.py" run "$seconds" -- "$command" "$@"
   else
     python3 "$SCRIPT_DIR/slice-command-guard.py" unbounded -- "$command" "$@"
@@ -297,8 +308,8 @@ Usage: $(basename "$0") [build-source-image|build-image|provision|recover|status
 
 build-source-image constructs runtime layers on the release builder. Managed
 build-image/provision verifies and loads the signed image; it never builds
-missing image layers from the network. Ordinary installations build locally
-when their bundle does not ship an image.
+missing image layers from the network. An installation from a release bundle
+downloads the image of its release, a source checkout builds it.
 
 CHARIOX_SLICE_DOCKER_PIDS_LIMIT caps container processes and threads (default:
 1024). Set a positive integer to tune it for the workload. Reused containers
@@ -545,6 +556,23 @@ refresh_slice_support_files() {
       /opt/chariox-selkies/bin/python -c '"'"'import Xlib, gi, pyatspi; from PIL import Image'"'"'
     fi
   ' || fail "could not prepare desktop services in the existing slice image"
+  # About 200 copies under one guard: a guard for each reads every process of the machine each time.
+  # Its lines go to a file, not a pipe: the guard ends with its parent, which has to be this script.
+  local status=0 progress_file last_file
+  progress_file="$(mktemp "${TMPDIR:-/tmp}/chariox-slice-copies.XXXXXX")" || fail "could not create a temporary file"
+  CHARIOX_SLICE_NAME="$SLICE_NAME" CHARIOX_SLICE_VIEWER_BACKEND="$SLICE_VIEWER_BACKEND" \
+    python3 "$SCRIPT_DIR/slice-command-guard.py" progress 30 -- "$BASH" -p "${BASH_SOURCE[0]}" copy-support-files \
+    > "$progress_file" || status=$?
+  last_file="$(tail -n 1 "$progress_file")"
+  rm -f "$progress_file"
+  case "$status" in
+    0) ;;
+    1) exit 1 ;; # The step named what failed.
+    *) fail "failed to refresh required slice support overlays (status $status) at ${last_file#*:}" ;;
+  esac
+}
+
+copy_slice_support_files() {
   copy_required_slice_overlay "$REPO_ROOT/apps/kernel/slice-linux-docker/owned_process_signals.py" "$SLICE_NAME:/opt/chariox-slice/owned_process_signals.py" "shared process ownership guard"
   copy_required_slice_overlay "$REPO_ROOT/apps/kernel/slice-linux-docker/docker/runtime-process-owner.py" "$SLICE_NAME:/opt/chariox-slice/runtime-process-owner.py" "runtime process ownership guard"
   copy_required_slice_overlay "$REPO_ROOT/apps/kernel/slice-linux-docker/docker/start-runtime.sh" "$SLICE_NAME:/opt/chariox-slice/start-runtime.sh" "runtime launcher"
@@ -586,6 +614,15 @@ refresh_slice_support_files() {
   copy_required_slice_overlay "$REPO_ROOT/apps/kernel/slice-linux-docker/docker/browser-controller-cursor.mjs" "$SLICE_NAME:/opt/chariox-slice/browser-controller-cursor.mjs" "Browser Controller cursor dependency"
   copy_required_slice_overlay "$REPO_ROOT/apps/kernel/slice-linux-docker/docker/browser-submit-outcome.mjs" "$SLICE_NAME:/opt/chariox-slice/browser-submit-outcome.mjs" "Browser Controller submit outcome dependency"
   copy_required_slice_overlay "$REPO_ROOT/apps/kernel/slice-linux-docker/docker/browser-controller-display.mjs" "$SLICE_NAME:/opt/chariox-slice/browser-controller-display.mjs" "Canonical display support"
+  copy_required_slice_overlay "$REPO_ROOT/apps/kernel/slice-linux-docker/docker/browser-controller-page-display.mjs" "$SLICE_NAME:/opt/chariox-slice/browser-controller-page-display.mjs" "Browser Controller page display module"
+  copy_required_slice_overlay "$REPO_ROOT/apps/kernel/slice-linux-docker/docker/browser-controller-room-card-region.mjs" "$SLICE_NAME:/opt/chariox-slice/browser-controller-room-card-region.mjs" "Browser Controller room card region module"
+  copy_required_slice_overlay "$REPO_ROOT/apps/kernel/slice-linux-docker/docker/browser-page-fonts.mjs" "$SLICE_NAME:/opt/chariox-slice/browser-page-fonts.mjs" "Browser page fonts module"
+  copy_required_slice_overlay "$REPO_ROOT/apps/kernel/slice-linux-docker/docker/browser-page-font-recorder.mjs" "$SLICE_NAME:/opt/chariox-slice/browser-page-font-recorder.mjs" "Browser page font recorder module"
+  copy_required_slice_overlay "$REPO_ROOT/apps/kernel/slice-linux-docker/docker/browser-password-capture.mjs" "$SLICE_NAME:/opt/chariox-slice/browser-password-capture.mjs" "Browser password capture module"
+  copy_required_slice_overlay "$REPO_ROOT/apps/kernel/slice-linux-docker/docker/browser-password-capture-shim.mjs" "$SLICE_NAME:/opt/chariox-slice/browser-password-capture-shim.mjs" "Browser password capture shim module"
+  copy_required_slice_overlay "$REPO_ROOT/apps/kernel/slice-linux-docker/docker/browser-page-permissions.mjs" "$SLICE_NAME:/opt/chariox-slice/browser-page-permissions.mjs" "Browser page permissions module"
+  copy_required_slice_overlay "$REPO_ROOT/apps/kernel/slice-linux-docker/docker/browser-page-permission-shim.mjs" "$SLICE_NAME:/opt/chariox-slice/browser-page-permission-shim.mjs" "Browser page permission shim module"
+  copy_required_slice_overlay "$REPO_ROOT/apps/kernel/slice-linux-docker/docker/browser-controller-web-bot-auth.mjs" "$SLICE_NAME:/opt/chariox-slice/browser-controller-web-bot-auth.mjs" "Browser Controller web bot auth module"
   copy_required_slice_overlay "$REPO_ROOT/apps/kernel/slice-linux-docker/docker/canonical-display.py" "$SLICE_NAME:/opt/chariox-slice/canonical-display.py" "Canonical display support"
   copy_required_slice_overlay "$REPO_ROOT/apps/kernel/slice-linux-docker/docker/canonical_vnc.py" "$SLICE_NAME:/opt/chariox-slice/canonical_vnc.py" "Canonical display support"
   copy_required_slice_overlay "$REPO_ROOT/apps/kernel/slice-linux-docker/docker/xorg-dummy.conf" "$SLICE_NAME:/opt/chariox-slice/xorg-dummy.conf" "Canonical display support"
@@ -845,8 +882,41 @@ released_image_loaded() {
   [[ "$loaded" == "$layers," ]] && image_runtime_compatible "$ref" && image_selkies_capable "$ref"
 }
 
+# The kernel passes the sentence of a `[slice-image] error:` line on to the person as it is.
+fail_image() {
+  printf '[slice-image] error: %s\n' "$*" >&2
+  exit 1
+}
+
+# Loads a verified release archive and prints the id Docker gave the image.
+load_release_archive() {
+  local archive="$1" size="$2" layers="$3" load_output loaded
+  log "loading the signed release's runtime image ($size bytes); no build is needed"
+  if ! load_output="$({ python3 "$SCRIPT_DIR/released-slice-image.py" stream "$archive" \
+    | run_guarded_command unbounded -- docker load -q; })"; then
+    fail_image "Docker could not load the runtime image. Free disk space for Docker (about $((size * 3 / 1000000000 + 1)) GB) and start the slice again."
+  fi
+  loaded="$(sed -n 's/^Loaded image ID: \(sha256:[a-f0-9]\{64\}\)$/\1/p' <<<"$load_output" | tail -n 1)"
+  [[ -n "$loaded" ]] || fail_image "Docker did not report the loaded runtime image. Start the slice again."
+  if ! released_image_loaded "$loaded" "$layers"; then
+    docker rmi "$loaded" >/dev/null 2>&1 || true
+    fail_image "The loaded runtime image does not match the signed release; it was removed. Reinstall the Chariox release bundle."
+  fi
+  printf '%s\n' "$loaded"
+}
+
+use_released_image() {
+  local loaded="$1" tag="$2" image="$3"
+  docker tag "$loaded" "$tag"
+  docker tag "$loaded" "$image"
+  if [[ "${CHARIOX_SLICE_BUILD_CONTEXT_DIGEST:-}" =~ ^sha256:[a-f0-9]{64}$ && -n "${CHARIOX_SLICE_PROTECTED_IMAGE_PROOF_ROOT:-}" ]]; then
+    node "$REPO_ROOT/apps/kernel/slice-linux-docker/protected-image-proof.mjs" --record-standard-build "$image"
+  fi
+  log "release runtime image ready as $image (protocol $SLICE_RELAY_PEER_PROTOCOL_VERSION, runtime $SLICE_RUNTIME_SOURCE_REVISION)"
+}
+
 load_released_image() {
-  local image="$1" directory description tag archive size sha256 layers load_output loaded
+  local image="$1" directory description tag archive size sha256 layers loaded
   directory="$(released_image_directory)" || return 1
   description="$(python3 "$SCRIPT_DIR/released-slice-image.py" describe "$directory" \
     "$SLICE_RUNTIME_SOURCE_REVISION" "$SLICE_RELAY_PEER_PROTOCOL_VERSION" "$(docker_target_arch)")" || exit 1
@@ -856,24 +926,36 @@ load_released_image() {
     log "release runtime image $tag is already loaded"
     loaded="$tag"
   else
-    log "loading the signed release's runtime image ($size bytes); no build is needed"
-    if ! load_output="$({ python3 "$SCRIPT_DIR/released-slice-image.py" stream "$archive" \
-      | run_guarded_command unbounded -- docker load -q; })"; then
-      fail "docker load of the release runtime image failed. Free disk space for Docker (about $((size * 3 / 1000000000 + 1)) GB) and start the slice again."
-    fi
-    loaded="$(sed -n 's/^Loaded image ID: \(sha256:[a-f0-9]\{64\}\)$/\1/p' <<<"$load_output" | tail -n 1)"
-    [[ -n "$loaded" ]] || fail "docker load did not report the loaded release runtime image. Start the slice again."
-    if ! released_image_loaded "$loaded" "$layers"; then
-      docker rmi "$loaded" >/dev/null 2>&1 || true
-      fail "the loaded release runtime image does not match the signed release; it was removed. Reinstall the Chariox release bundle."
-    fi
+    loaded="$(load_release_archive "$archive" "$size" "$layers")" || exit 1
   fi
-  docker tag "$loaded" "$tag"
-  docker tag "$loaded" "$image"
-  if [[ "${CHARIOX_SLICE_BUILD_CONTEXT_DIGEST:-}" =~ ^sha256:[a-f0-9]{64}$ && -n "${CHARIOX_SLICE_PROTECTED_IMAGE_PROOF_ROOT:-}" ]]; then
-    node "$REPO_ROOT/apps/kernel/slice-linux-docker/protected-image-proof.mjs" --record-standard-build "$image"
+  use_released_image "$loaded" "$tag" "$image"
+}
+
+# A release bundle names its image instead of carrying it: the archive is another file of the same release. Docker keeps
+# the loaded image, so the archive goes away again; an unfinished one stays and the next start continues it.
+download_released_image() {
+  local image="$1" description tag url size sha256 layers downloads archive loaded
+  description="$(python3 "$SCRIPT_DIR/released-slice-image.py" describe-download "$REPO_ROOT/slice-image.json" \
+    "$SLICE_RUNTIME_SOURCE_REVISION" "$SLICE_RELAY_PEER_PROTOCOL_VERSION" "$(docker_target_arch)")" || exit 1
+  IFS=$'\t' read -r tag url size sha256 layers <<<"$description"
+  loaded="$tag"
+  if ! released_image_loaded "$tag" "$layers"; then
+    downloads="${XDG_CACHE_HOME:-${HOME:?}/.cache}/chariox/slice-image"
+    mkdir -p "$downloads"
+    chmod 700 "$downloads"
+    # One start downloads and loads; the lock stays with descriptor 9 until it is closed.
+    exec 9>"$downloads/lock"
+    python3 "$SCRIPT_DIR/released-slice-image.py" lock 9
+    if ! released_image_loaded "$tag" "$layers"; then
+      archive="$downloads/$sha256.tar.gz"
+      run_guarded_command unbounded -- python3 "$SCRIPT_DIR/released-slice-image.py" download "$url" "$archive" "$size" "$sha256" || exit 1
+      loaded="$(load_release_archive "$archive" "$size" "$layers")" || exit 1
+      rm -f "$archive"
+    fi
+    docker tag "$loaded" "$tag"
+    exec 9>&-
   fi
-  log "release runtime image ready as $image (protocol $SLICE_RELAY_PEER_PROTOCOL_VERSION, runtime $SLICE_RUNTIME_SOURCE_REVISION)"
+  use_released_image "$loaded" "$tag" "$image"
 }
 
 build_standard_runtime_image() {
@@ -883,6 +965,10 @@ build_standard_runtime_image() {
   fi
   if [[ -f "$SCRIPT_DIR/prebuilt/.managed-release" && "${SLICE_EXPLICIT_SOURCE_BUILD:-0}" != 1 ]]; then
     fail "prebuilt runtime image is missing; install the complete signed release before starting a slice"
+  fi
+  if [[ -f "$REPO_ROOT/slice-image.json" && "$SLICE_EXPLICIT_SOURCE_BUILD" != 1 ]]; then
+    download_released_image "$1"
+    return
   fi
 
   local image="$1"
@@ -898,6 +984,7 @@ build_standard_runtime_image() {
       --build-arg "CARGO_PROFILE_RELEASE_OPT_LEVEL=$SLICE_CARGO_PROFILE_RELEASE_OPT_LEVEL" \
       --build-arg "CHARIOX_RELAY_PEER_PROTOCOL_VERSION=$SLICE_RELAY_PEER_PROTOCOL_VERSION" \
       --build-arg "CHARIOX_RUNTIME_SOURCE_REVISION=$SLICE_RUNTIME_SOURCE_REVISION" \
+      --build-arg "CHARIOX_SOURCE_COMMIT=${CHARIOX_SOURCE_COMMIT:-}" \
       -f "$REPO_ROOT/apps/kernel/slice-linux-docker/docker/Dockerfile" \
       -t "$image" \
       "$REPO_ROOT"
@@ -906,12 +993,17 @@ build_standard_runtime_image() {
     fi
     return
   fi
+  # The release builder has nothing else to do; a person's machine has.
+  local cargo_jobs=1
+  [[ "$SLICE_EXPLICIT_SOURCE_BUILD" != 1 ]] || cargo_jobs=2
   docker_build \
     --build-arg "TARGETARCH=$target_arch" \
+    --build-arg "CHARIOX_CARGO_BUILD_JOBS=$cargo_jobs" \
     --build-arg "CHARIOX_RUNTIME_BUILD_PROFILE=$SLICE_RUNTIME_BUILD_PROFILE" \
     --build-arg "CARGO_PROFILE_RELEASE_OPT_LEVEL=$SLICE_CARGO_PROFILE_RELEASE_OPT_LEVEL" \
     --build-arg "CHARIOX_RELAY_PEER_PROTOCOL_VERSION=$SLICE_RELAY_PEER_PROTOCOL_VERSION" \
     --build-arg "CHARIOX_RUNTIME_SOURCE_REVISION=$SLICE_RUNTIME_SOURCE_REVISION" \
+    --build-arg "CHARIOX_SOURCE_COMMIT=${CHARIOX_SOURCE_COMMIT:-}" \
     -f "$REPO_ROOT/apps/kernel/slice-linux-docker/docker/Dockerfile" \
     -t "$image" \
     "$REPO_ROOT"
@@ -1019,35 +1111,129 @@ build_image() {
   build_standard_runtime_image "$SLICE_IMAGE"
 }
 
-refresh_saved_state_runtime() {
-  [[ -n "$SLICE_SAVED_HOME_ARCHIVE" ]] || return 0
+# What Chariox itself owns in a slice, the worker's folder last: its revision file says that all of them are new.
+SLICE_CHARIOX_FOLDERS=(opt/chariox-selkies opt/chariox-toolchain usr/local/libexec/chariox opt/chariox-slice)
+
+# The sentence is for the person; the kernel passes a `[slice-image] error:` line on as it is.
+fail_slice_update() {
+  printf '[slice-image] error: %s\n' "$*" >&2
+  exit 1
+}
+
+# Gives the space of a copy back that will not be used. The next start clears what is left all the same.
+drop_slice_copy() {
+  run_with_timeout 60 docker exec -u root "$SLICE_NAME" rm -rf /opt/.chariox-next >/dev/null 2>&1 || true
+}
+
+# Runs in the new image: names the Debian packages it has and the slice (its list comes on stdin) has not, then
+# prints the size of all that has to be copied (`size`) or the files themselves as a tar stream (`copy`).
+SLICE_UPDATE_SOURCE='
+set -euo pipefail
+mode=$1; shift
+cd /; list=tmp/chariox-new-packages; mkdir "$list"
+sort -u > /tmp/slice-packages
+dpkg-query -W -f "\${binary:Package}\n" | sort -u | comm -13 /tmp/slice-packages - > /tmp/new-packages
+: > "$list/status"; mkdir "$list/info"
+while read -r package; do
+  dpkg-query -s "$package" >> "$list/status"; echo >> "$list/status"
+  dpkg-query --control-path "$package" | while read -r file; do cp "$file" "$list/info/"; done
+  # The package list file is no control file, dpkg needs it all the same.
+  for file in "/var/lib/dpkg/info/$package.list" "/var/lib/dpkg/info/${package%%:*}.list"; do [ ! -e "$file" ] || cp "$file" "$list/info/"; done
+  dpkg-query -L "$package" | while read -r file; do [ -L "$file" ] || [ -f "$file" ] || continue; printf "%s\0" "${file#/}"; done
+done < /tmp/new-packages > /tmp/new-files
+if [ "$mode" = size ]; then
+  { printf "%s\0" "$@" "$list"; cat /tmp/new-files; } | du -cm --files0-from=- | tail -n 1 | cut -f1
+else
+  { printf "%s\0" "$@" "$list"; cat /tmp/new-files; } | tar --numeric-owner --null -T - -cf -
+fi
+'
+
+# Runs in the slice before a copy. A start that was killed can leave its copy running, and that one works in this folder.
+SLICE_UPDATE_CLEAR='# clear
+for attempt in {1..50}; do
+  for process in $(find /proc/[0-9]*/cwd -maxdepth 0 -lname "/opt/.chariox-next*" -printf "%h\n"); do kill -9 "${process#/proc/}"; done
+  ! rm -rf /opt/.chariox-next || exit 0
+  sleep 0.2
+done 2>/dev/null
+exit 1
+'
+
+# Runs in the slice after everything is copied. A break here is repaired by the next start, which copies again.
+SLICE_UPDATE_EXCHANGE='
+set -euo pipefail
+next=/opt/.chariox-next; list=$next/tmp/chariox-new-packages; worker=${!#}
+for folder in "${@:1:$#-1}"; do rm -rf "/$folder"; mkdir -p "/${folder%/*}"; mv "$next/$folder" "/$folder"; done
+if [ -s "$list/status" ]; then
+  # A file the person put there stays.
+  (cd "$next" && find . \( -path ./tmp -o -path "./$worker" \) -prune -o ! -type d -print0 | tar --null -T - -cf -) \
+    | tar -C / --skip-old-files -xpf -
+  cp -n "$list"/info/* /var/lib/dpkg/info/
+  { echo; cat "$list/status"; } >> /var/lib/dpkg/status
+  ldconfig
+fi
+rm -rf "/$worker"; mv "$next/$worker" "/$worker"
+rm -rf "$next"
+'
+
+# An update never removes a slice's container: programs installed in it and files outside the home would go with it.
+# The slice goes on, and only Chariox's own folders are exchanged for those of the new image. They are copied beside
+# the old ones first, so a copy that does not finish leaves the slice as it was.
+renew_chariox_folders() {
   local installed_revision=""
   installed_revision="$(run_with_timeout 20 docker exec -u slice "$SLICE_NAME" cat /opt/chariox-slice/runtime-source-revision 2>/dev/null || true)"
-  if [[ "$installed_revision" == "$SLICE_RUNTIME_SOURCE_REVISION" ]]; then
-    return 0
+  [[ "$installed_revision" != "$SLICE_RUNTIME_SOURCE_REVISION" ]] || return 0
+  local source_image="$SLICE_IMAGE"
+  if ! image_runtime_compatible "$source_image"; then
+    # Actions other than a start come here without a current image; they use the slice as it is.
+    [[ -n "$SLICE_SAVED_HOME_ARCHIVE" ]] || return 0
+    ensure_runtime_base_image
+    source_image="$SLICE_BASE_IMAGE"
   fi
 
-  ensure_runtime_base_image
-  local helper="${SLICE_NAME}-runtime-refresh-$$"
-  local runtime_dir
-  runtime_dir="$(mktemp -d "${TMPDIR:-/tmp}/chariox-slice-runtime.XXXXXX")"
-  run_with_timeout 30 docker rm -f "$helper" >/dev/null 2>&1 || true
-  if ! run_with_timeout 60 docker create "${DRILL_LABELS[@]}" --name "$helper" "$SLICE_BASE_IMAGE" sleep infinity >/dev/null \
-    || ! run_with_timeout 60 docker cp "$helper:/opt/chariox-slice/bin/." "$runtime_dir/" \
-    || ! run_with_timeout 60 docker cp "$runtime_dir/." "$SLICE_NAME:/opt/chariox-slice/bin/"; then
-    run_with_timeout 30 docker rm -f "$helper" >/dev/null 2>&1 || true
-    rm -rf "$runtime_dir"
-    fail "failed to refresh the saved slice worker runtime from $SLICE_BASE_IMAGE"
+  log "updating Chariox in $SLICE_NAME; its programs and files stay"
+  local packages needed_mb available_mb
+  # Without a log: Docker would keep the whole stream in it, also when nothing reads it any more.
+  local source=(run --rm -i "${DRILL_LABELS[@]}" --log-driver none --network none --user root --entrypoint bash "$source_image" -c "$SLICE_UPDATE_SOURCE" bash)
+  packages="$(run_with_timeout 30 docker exec -u root "$SLICE_NAME" dpkg-query -W -f '${binary:Package}\n')" \
+    || fail_slice_update "This virtual computer was not updated: the list of its programs could not be read. Nothing in it was changed. Start it again."
+  run_with_timeout 60 docker exec -u root "$SLICE_NAME" bash -c "$SLICE_UPDATE_CLEAR" \
+    || fail_slice_update "This virtual computer was not updated: an unfinished earlier update could not be cleared. Nothing in it was changed. Start it again."
+  needed_mb="$(run_with_timeout 120 docker "${source[@]}" size "${SLICE_CHARIOX_FOLDERS[@]}" <<< "$packages")" || needed_mb=""
+  [[ "$needed_mb" =~ ^[0-9]+$ ]] \
+    || fail_slice_update "This virtual computer was not updated: the new version of Chariox could not be read. Nothing in it was changed. Start it again."
+  # What every start needs stays free after the copy.
+  needed_mb=$((needed_mb + 10#$SLICE_MIN_FREE_MB))
+  available_mb="$(available_mb_for_path /opt || true)"
+  if [[ "$available_mb" =~ ^[0-9]+$ ]] && (( available_mb < needed_mb )); then
+    fail_slice_update "This virtual computer was not updated: that needs ${needed_mb} MB of free disk space and ${available_mb} MB are free. Nothing in it was changed. Make room, then start it again; the update goes on by itself."
   fi
-  if ! run_with_timeout 30 docker exec -u root "$SLICE_NAME" \
-    sh -lc "chown -R slice:slice /opt/chariox-slice/bin && chmod 0755 /opt/chariox-slice/bin/chariox-kernel /opt/chariox-slice/bin/chariox-relay && printf '%s\n' '$SLICE_RUNTIME_SOURCE_REVISION' > /opt/chariox-slice/runtime-source-revision && chown slice:slice /opt/chariox-slice/runtime-source-revision"; then
-    run_with_timeout 30 docker rm -f "$helper" >/dev/null 2>&1 || true
-    rm -rf "$runtime_dir"
-    fail "failed to activate the refreshed saved slice worker runtime"
+
+  local docker_command=("$(type -P docker)")
+  [[ -z "${CHARIOX_SLICE_MANAGED_DOCKER_HOST:-}" ]] || docker_command=(/usr/bin/docker --host "$CHARIOX_SLICE_MANAGED_DOCKER_HOST")
+  # Both ends under one guard: the stream of about 2 GB goes from one to the other and not through this script.
+  if ! run_with_timeout 1800 bash -c '
+      set -o pipefail
+      count=$1; shift; docker=("${@:1:$count}"); shift "$count"; slice=$1; shift
+      "${docker[@]}" "$@" | "${docker[@]}" exec -i -u root "$slice" \
+        sh -c "mkdir -m 700 /opt/.chariox-next && cd /opt/.chariox-next && exec tar -xpf -"' \
+      bash "${#docker_command[@]}" "${docker_command[@]}" "$SLICE_NAME" "${source[@]}" copy "${SLICE_CHARIOX_FOLDERS[@]}" <<< "$packages"; then
+    drop_slice_copy
+    fail_slice_update "This virtual computer was not updated: copying the new version of Chariox into it did not finish. Nothing in it was changed. Start it again; the update goes on by itself."
   fi
-  run_with_timeout 30 docker rm -f "$helper" >/dev/null 2>&1 || true
-  rm -rf "$runtime_dir"
-  log "refreshed saved slice worker runtime to $SLICE_RUNTIME_SOURCE_REVISION"
+
+  # A managed host trusts a container by its image. The kept one runs the new worker from here on; the start checks
+  # that worker itself against this proof.
+  if [[ -n "${CHARIOX_SLICE_PRIVATE_HOST_ROOT:-}" ]]; then
+    node "$REPO_ROOT/apps/kernel/slice-linux-docker/protected-image-proof.mjs" --carry-to-updated-slice \
+      "$(docker container inspect -f '{{.Image}}' "$SLICE_NAME")" "$(docker image inspect -f '{{.Id}}' "$source_image")" \
+      || { drop_slice_copy; fail_slice_update "This virtual computer was not updated: the new version of Chariox could not be verified for it. Nothing in it was changed."; }
+  fi
+
+  # Only Chariox's own processes end; a service the person runs in the slice goes on.
+  stop_chariox_processes
+  run_with_timeout 300 docker exec -u root "$SLICE_NAME" bash -c "$SLICE_UPDATE_EXCHANGE" bash "${SLICE_CHARIOX_FOLDERS[@]}" \
+    || fail_slice_update "The update of this virtual computer did not finish. Your programs and files are still in it. Start it again; the update goes on by itself."
+  log "updated Chariox in $SLICE_NAME; its programs and files stayed"
 }
 
 probe_provider_sandbox_compatibility() {
@@ -1098,15 +1284,6 @@ ensure_container() {
   if [[ "$SLICE_RECREATE" == "1" ]] && container_exists; then
     log "recreating container $SLICE_NAME"
     run_with_timeout 60 docker rm -f "$SLICE_NAME" >/dev/null
-  fi
-  if container_exists; then
-    local container_image_id desired_image_id
-    container_image_id="$(docker container inspect -f '{{.Image}}' "$SLICE_NAME" 2>/dev/null || true)"
-    desired_image_id="$(docker image inspect -f '{{.Id}}' "$SLICE_IMAGE" 2>/dev/null || true)"
-    if [[ -n "$desired_image_id" && "$container_image_id" != "$desired_image_id" ]]; then
-      log "recreating $SLICE_NAME because its worker image is stale"
-      run_with_timeout 60 docker rm -f "$SLICE_NAME" >/dev/null
-    fi
   fi
   case "$SLICE_WORKSPACE_MOUNT_MODE" in
     rw|ro) ;;
@@ -1277,11 +1454,11 @@ ensure_container() {
       || log "home directory ownership refresh unavailable; continuing"
     prepare_development_workspace_access
   fi
+  renew_chariox_folders
   configure_stable_machine_identity
   configure_chromium_browser_policy
   configure_slice_state_directory
   refresh_slice_support_files
-  refresh_saved_state_runtime
   probe_provider_sandbox_compatibility
 }
 
@@ -1664,7 +1841,7 @@ remove_codex_auth() {
 }
 
 import_opencode_auth() {
-  copy_provider_auth_file "$SLICE_OPENCODE_AUTH" "$SLICE_ACCOUNT_ROOT/opencode/$SLICE_ACCOUNT_PROFILE/data/opencode/auth.json" "OpenCode"
+  copy_provider_auth_file "$SLICE_OPENCODE_AUTH" "$SLICE_ACCOUNT_ROOT/opencode/$SLICE_ACCOUNT_PROFILE/data/opencode/credentials.json" "OpenCode"
 }
 
 remove_opencode_auth() {
@@ -1799,7 +1976,7 @@ print_provider_auth_status() {
     }
     echo '--- provider auth'
     probe codex codex login status || true
-    probe opencode opencode providers list || true
+    probe opencode opencode auth list --standalone || true
     probe claude claude auth status --text || probe claude claude auth status || true
   "; then
     log "provider auth status diagnostics unavailable"
@@ -1812,7 +1989,7 @@ provider_login_command() {
       printf '%s\n' "CODEX_HOME='$SLICE_ACCOUNT_ROOT/codex/$SLICE_ACCOUNT_PROFILE/codex' codex login --device-auth"
       ;;
     opencode|opencode:openai)
-      printf '%s\n' "XDG_DATA_HOME='$SLICE_ACCOUNT_ROOT/opencode/$SLICE_ACCOUNT_PROFILE/data' XDG_CONFIG_HOME='$SLICE_ACCOUNT_ROOT/opencode/$SLICE_ACCOUNT_PROFILE/config' XDG_STATE_HOME='$SLICE_ACCOUNT_ROOT/opencode/$SLICE_ACCOUNT_PROFILE/state' XDG_CACHE_HOME='$SLICE_ACCOUNT_ROOT/opencode/$SLICE_ACCOUNT_PROFILE/cache' OPENCODE_CONFIG_DIR='$SLICE_ACCOUNT_ROOT/opencode/$SLICE_ACCOUNT_PROFILE/config/opencode' opencode auth login"
+      printf '%s\n' "XDG_DATA_HOME='$SLICE_ACCOUNT_ROOT/opencode/$SLICE_ACCOUNT_PROFILE/data' XDG_CONFIG_HOME='$SLICE_ACCOUNT_ROOT/opencode/$SLICE_ACCOUNT_PROFILE/config' XDG_STATE_HOME='$SLICE_ACCOUNT_ROOT/opencode/$SLICE_ACCOUNT_PROFILE/state' XDG_CACHE_HOME='$SLICE_ACCOUNT_ROOT/opencode/$SLICE_ACCOUNT_PROFILE/cache' OPENCODE_CONFIG_DIR='$SLICE_ACCOUNT_ROOT/opencode/$SLICE_ACCOUNT_PROFILE/config/opencode' opencode auth login --standalone"
       ;;
     claude|claude:claudeai)
       printf '%s\n' "CLAUDE_CONFIG_DIR='$SLICE_ACCOUNT_ROOT/claude/$SLICE_ACCOUNT_PROFILE/claude' claude auth login"
@@ -1906,6 +2083,14 @@ print_status() {
   print_provider_auth_status
 }
 
+stop_chariox_processes() {
+  docker exec -u slice "$SLICE_NAME" bash -lc "
+    screen -S chariox-slice-relay -X quit >/dev/null 2>&1 || true
+    screen -S chariox-slice-kernel -X quit >/dev/null 2>&1 || true
+    /opt/chariox-slice/slice-screen.sh stop >/dev/null 2>&1 || true
+  " || true
+}
+
 stop_container() {
   local all_names running_names
   all_names="$(docker ps -a --format '{{.Names}}')" || fail "failed to inspect containers before stop"
@@ -1916,11 +2101,7 @@ stop_container() {
   running_names="$(docker ps --format '{{.Names}}')" || fail "failed to inspect running containers before stop"
   if grep -Fxq "$SLICE_NAME" <<< "$running_names"; then
     log "stopping slice processes in $SLICE_NAME"
-    docker exec -u slice "$SLICE_NAME" bash -lc "
-      screen -S chariox-slice-relay -X quit >/dev/null 2>&1 || true
-      screen -S chariox-slice-kernel -X quit >/dev/null 2>&1 || true
-      /opt/chariox-slice/slice-screen.sh stop >/dev/null 2>&1 || true
-    " || true
+    stop_chariox_processes
     docker stop "$SLICE_NAME" >/dev/null
   else
     log "container $SLICE_NAME is already stopped"
@@ -2070,12 +2251,12 @@ main() {
     login-opencode)
       require_docker
       ensure_container
-      docker exec -it -u slice "$SLICE_NAME" opencode auth login
+      docker exec -it -u slice "$SLICE_NAME" opencode auth login --standalone
       ;;
     logout-opencode)
       require_docker
       ensure_container
-      docker exec -it -u slice "$SLICE_NAME" opencode auth logout
+      docker exec -it -u slice "$SLICE_NAME" opencode auth logout --standalone
       ;;
     start-desktop)
       require_docker
@@ -2117,5 +2298,10 @@ main() {
   esac
 }
 
+if [[ "${1:-}" == copy-support-files ]]; then
+  SLICE_INSIDE_GUARDED_STEP=1
+  copy_slice_support_files
+  exit 0
+fi
 SLICE_RUNTIME_SOURCE_REVISION="$(runtime_source_revision)"
 main "$@"

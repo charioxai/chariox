@@ -7,7 +7,10 @@
 use super::remote_prompt_worker_submission_runtime::remote_prompt_error_should_refresh_binding;
 use super::*;
 
+use crate::app::TURN_REPEAT_PREFIX;
+
 impl KernelRuntimeState {
+    #[cfg(test)]
     pub(super) async fn cancel_remote_agent_prompt_if_remote(
         &self,
         session_id: &str,
@@ -199,13 +202,6 @@ impl KernelRuntimeState {
         else {
             return Ok(None);
         };
-        if !remote_execution.relay_peer_protocol_compatible() {
-            return Err(DaemonError::LocalTransport {
-                operation: "cancel remote prompt",
-                message: "worker relay peer protocol does not support run-scoped cancellation"
-                    .to_string(),
-            });
-        }
         let delivered_run_id = active_prompt.durable_delivery_provider_run_id();
         if active_prompt.durable_delivery_phase()
             != Some(crate::session::DurablePromptDeliveryPhase::Delivered)
@@ -722,6 +718,22 @@ impl KernelRuntimeState {
             worker_provider_run_id,
         );
         let cancelled = completed.status() == crate::session::PromptStatus::Cancelled;
+        let repeats = self
+            .repeats_unanswered_leased_turn(session_id, agent_id, completed, &run, failure)
+            .unwrap_or_else(|error| {
+                // The person then reads that the turn stopped.
+                crate::logging::warn_with_fields(
+                    "daemon.remote_prompt_dispatch",
+                    "a leased turn whose provider stopped answering is not sent again",
+                    serde_json::json!({
+                        "session_id": session_id,
+                        "agent_id": agent_id,
+                        "prompt_id": completed.id(),
+                        "error": error.to_string(),
+                    }),
+                );
+                false
+            });
         let settlement = (|| {
             if !cancelled
                 && failure.is_none()
@@ -774,6 +786,10 @@ impl KernelRuntimeState {
             }
         })();
         let settled = match settlement {
+            Ok(_) if repeats => {
+                self.publish_task_change(session_id);
+                Ok(())
+            }
             Ok(settlement) => {
                 Box::pin(self.finish_failed_agent_task_settlement(settlement, completed, failure))
                     .await
@@ -788,6 +804,134 @@ impl KernelRuntimeState {
             self.spawn_remote_prompt_projection_drain(session_id.to_string(), agent_id.to_string());
         }
         settled
+    }
+
+    /// The home sends a leased turn again whose provider stopped answering, as it does for a turn
+    /// of its own (row 1477). Its worker does not: only the home knows whether the person stopped
+    /// the turn and what waits behind it. The repeat goes into the agent's stored queue before the
+    /// failed turn's task ends and starts from there after the delay, so a home that restarts in
+    /// between neither loses it nor sends it twice. True when it waits there or already runs.
+    fn repeats_unanswered_leased_turn(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        completed: &crate::session::PromptQueueItem,
+        run: &str,
+        failure: Option<&crate::provider::TurnOutcome>,
+    ) -> Result<bool, DaemonError> {
+        use crate::durable_state::agent_lifecycle::ExecutionState;
+        let owned = &self.owned;
+        let unanswered = failure.is_some_and(|failure| {
+            failure.retryable && failure.kind == crate::provider::TurnOutcomeKind::StreamEnded
+        }) && completed.status() != crate::session::PromptStatus::Cancelled
+            && completed.workflow_run_id().is_none();
+        if !unanswered {
+            owned.clear_unresponsive_turn_retries(agent_id);
+            return Ok(false);
+        }
+        if !owned.config_projection.snapshot().room_agent_tools {
+            return Ok(false);
+        }
+        owned.ensure_agent_task(session_id, agent_id, completed, Some(run))?;
+        // An ending that is finished twice repeats its turn once.
+        if owned
+            .durable_state_store
+            .agent_turn_task(session_id, agent_id, completed.id())?
+            .is_none_or(|task| task.state != ExecutionState::Working || task.goal.is_some())
+        {
+            return Ok(false);
+        }
+        let repeat_id = format!("{TURN_REPEAT_PREFIX}{}", completed.id());
+        let session = owned.session_store.get_session(session_id)?;
+        let (active, queued) = owned.prompt_state_owner.state_parts(&session, agent_id);
+        if active
+            .iter()
+            .chain(&queued)
+            .any(|prompt| prompt.id() == repeat_id)
+        {
+            return Ok(true);
+        }
+        // The next message goes on instead, and the person reads that this one stopped.
+        if active.is_some() || !queued.is_empty() {
+            owned.clear_unresponsive_turn_retries(agent_id);
+            return Ok(false);
+        }
+        let Some((attempt, delay_ms)) = owned.next_unresponsive_turn_retry(
+            agent_id,
+            super::agent_goal_runtime::UNRESPONSIVE_TURN_MAX_RETRIES,
+        ) else {
+            return Ok(false);
+        };
+        let agent = owned.agent_store.get_agent(agent_id)?;
+        let mut repeat =
+            self.interrupted_request_again(&agent, completed, repeat_id.clone(), None)?;
+        repeat.force_queue = true;
+        owned.admit_agent_task(&repeat)?;
+        let waits = owned.submit_remote_prepared_prompt(&repeat);
+        if !matches!(waits, Ok(Some(_))) {
+            owned.withdraw_agent_task(&repeat_id)?;
+            // `None`: the agent works on this machine by now.
+            return waits.map(|_| false);
+        }
+        crate::logging::info_with_fields(
+            "daemon.remote_prompt_dispatch",
+            "a leased turn's provider stopped answering; the home sends the request again",
+            serde_json::json!({
+                "session_id": session_id,
+                "agent_id": agent_id,
+                "prompt_id": completed.id(),
+                "repeat_prompt_id": repeat_id,
+                "attempt": attempt,
+                "delay_ms": delay_ms,
+            }),
+        );
+        self.start_stored_repeat_after(session_id, agent_id, delay_ms);
+        Ok(true)
+    }
+
+    /// Starts the queue the repeat waits in, unless something else did before.
+    pub(super) fn start_stored_repeat_after(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        delay_ms: u64,
+    ) {
+        let state = self.clone();
+        let (session_id, agent_id) = (session_id.to_string(), agent_id.to_string());
+        tokio::spawn(async move {
+            let started = loop {
+                tokio::time::sleep(std::time::Duration::from_millis(delay_ms.max(1))).await;
+                // The failed turn's ending is written first.
+                match state
+                    .owned
+                    .agent_has_pending_remote_prompt_settlement(&session_id, &agent_id)
+                {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        break state.resume_idle_agent_trigger_queue(&session_id, &agent_id)
+                    }
+                    Err(error) => break Err(error),
+                }
+            };
+            if let Err(error) = started {
+                crate::logging::warn_with_fields(
+                    "daemon.remote_prompt_dispatch",
+                    "could not start the repeat of an unanswered turn; it stays in the queue",
+                    serde_json::json!({
+                        "session_id": session_id,
+                        "agent_id": agent_id,
+                        "error": error.to_string(),
+                    }),
+                );
+            }
+        });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn delay_leased_turn_repeats_for_test(&self, delay_ms: u64) {
+        self.owned
+            .goal_continuation_retry_base_ms
+            .store(delay_ms, std::sync::atomic::Ordering::Relaxed);
     }
 
     fn verify_remote_prompt_cancellation_run(

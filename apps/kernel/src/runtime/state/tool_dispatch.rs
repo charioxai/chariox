@@ -194,16 +194,32 @@ impl KernelRuntimeState {
         &self,
         auth_token: &str,
     ) -> Vec<crate::transport::runtime_tools::RuntimeToolSpec> {
-        let mut specs = self.runtime_tool_specs_without_apps_for_auth_token(auth_token);
+        self.runtime_tool_catalog_for_current_grants(auth_token).0
+    }
+
+    pub(crate) fn runtime_tool_catalog_for_current_grants(
+        &self,
+        auth_token: &str,
+    ) -> (
+        Vec<crate::transport::runtime_tools::RuntimeToolSpec>,
+        std::collections::BTreeSet<String>,
+    ) {
+        if self.token_belongs_to_a_visitors_agent(auth_token) {
+            return (Vec::new(), std::collections::BTreeSet::new());
+        }
+        let (mut specs, mut granted) =
+            self.runtime_tool_catalog_without_apps_for_auth_token(auth_token);
         #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
         // Legacy synchronous callers have a Vec-only interface. Production HTTP
         // discovery uses the Result-returning async path below so a failed App
         // projection is never cached as a successful incomplete catalog.
-        specs.extend(
-            self.app_runtime_tool_specs_for_auth_token(auth_token, &specs, None)
-                .unwrap_or_default(),
-        );
-        specs
+        if let Ok((app_specs, app_granted)) =
+            self.app_runtime_tool_catalog_for_auth_token(auth_token, &specs, None)
+        {
+            specs.extend(app_specs);
+            granted.extend(app_granted);
+        }
+        (specs, granted)
     }
 
     /// HTTP discovery can touch current App trust in SQLite. Reserve admission
@@ -212,13 +228,31 @@ impl KernelRuntimeState {
         &self,
         auth_token: String,
     ) -> Result<Vec<crate::transport::runtime_tools::RuntimeToolSpec>, DaemonError> {
+        self.runtime_tool_catalog_for_auth_token_async(auth_token)
+            .await
+            .map(|(specs, _)| specs)
+    }
+
+    pub(crate) async fn runtime_tool_catalog_for_auth_token_async(
+        &self,
+        auth_token: String,
+    ) -> Result<
+        (
+            Vec<crate::transport::runtime_tools::RuntimeToolSpec>,
+            std::collections::BTreeSet<String>,
+        ),
+        DaemonError,
+    > {
+        if self.token_belongs_to_a_visitors_agent(&auth_token) {
+            return Ok((Vec::new(), std::collections::BTreeSet::new()));
+        }
         self.refresh_user_domain_grants();
         #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
         let needs_apps = self.has_app_grants_for_auth_token(&auth_token);
         #[cfg(not(any(target_os = "macos", all(target_os = "linux", target_env = "gnu"))))]
         let needs_apps = false;
         if !needs_apps {
-            return Ok(self.runtime_tool_specs_without_apps_for_auth_token(&auth_token));
+            return Ok(self.runtime_tool_catalog_without_apps_for_auth_token(&auth_token));
         }
         let Ok(permit) = self.app_control().try_admit() else {
             // Saturated: an agent whose Apps neither run nor are dormant keeps
@@ -227,7 +261,7 @@ impl KernelRuntimeState {
             #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
             if !self.has_active_apps_for_auth_token(&auth_token) {
                 self.refresh_app_catalog_later(&auth_token);
-                return Ok(self.runtime_tool_specs_without_apps_for_auth_token(&auth_token));
+                return Ok(self.runtime_tool_catalog_without_apps_for_auth_token(&auth_token));
             }
             return Err(DaemonError::LocalTransport {
                 operation: "runtime_tools.list",
@@ -236,15 +270,20 @@ impl KernelRuntimeState {
         };
         let state = self.clone();
         tokio::task::spawn_blocking(move || {
-            let mut specs = state.runtime_tool_specs_without_apps_for_auth_token(&auth_token);
+            let (mut specs, mut granted) =
+                state.runtime_tool_catalog_without_apps_for_auth_token(&auth_token);
             #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
-            specs.extend(state.app_runtime_tool_specs_for_auth_token(
-                &auth_token,
-                &specs,
-                Some(&permit),
-            )?);
+            {
+                let (app_specs, app_granted) = state.app_runtime_tool_catalog_for_auth_token(
+                    &auth_token,
+                    &specs,
+                    Some(&permit),
+                )?;
+                specs.extend(app_specs);
+                granted.extend(app_granted);
+            }
             drop(permit);
-            Ok(specs)
+            Ok((specs, granted))
         })
         .await
         .map_err(|_| DaemonError::LocalTransport {
@@ -253,10 +292,33 @@ impl KernelRuntimeState {
         })?
     }
 
-    fn runtime_tool_specs_without_apps_for_auth_token(
+    /// MP-08/MP-10/MP-11: a visitor is a stranger. Their agent is started without a token; one that
+    /// had it anyway (an agent of an older run) still gets nothing.
+    fn token_belongs_to_a_visitors_agent(&self, auth_token: &str) -> bool {
+        self.owned
+            .provider_store
+            .get_runs_by_runtime_mcp_auth_token(auth_token)
+            .iter()
+            .filter_map(|run| run.agent_instance_id())
+            .any(|agent| {
+                self.owned
+                    .agent_store
+                    .get_agent(agent)
+                    .is_ok_and(|agent| agent.answers_visitor())
+            })
+    }
+
+    fn runtime_tool_catalog_without_apps_for_auth_token(
         &self,
         auth_token: &str,
-    ) -> Vec<crate::transport::runtime_tools::RuntimeToolSpec> {
+    ) -> (
+        Vec<crate::transport::runtime_tools::RuntimeToolSpec>,
+        std::collections::BTreeSet<String>,
+    ) {
+        if self.token_belongs_to_a_visitors_agent(auth_token) {
+            return (Vec::new(), std::collections::BTreeSet::new());
+        }
+        let mut granted_extension_tools = std::collections::BTreeSet::new();
         let provider_runs = self
             .owned
             .provider_store
@@ -328,7 +390,14 @@ impl KernelRuntimeState {
             && (meta_tools || provider_runs.len() == 1)
             && self.messages_service().sms_capable_cached()
         {
-            specs.extend(crate::transport::runtime_tools::messages_tool_specs());
+            let may_text = !self.agent_texts_are_off();
+            specs.extend(
+                crate::transport::runtime_tools::messages_tool_specs()
+                    .into_iter()
+                    .filter(|spec| {
+                        may_text || !crate::transport::runtime_tools::sends_a_text(&spec.name)
+                    }),
+            );
         }
         if meta_tools {
             specs.extend(
@@ -358,28 +427,23 @@ impl KernelRuntimeState {
             if !room_tools {
                 specs.extend(crate::transport::runtime_tools::recall_runtime_tool_specs());
             }
-            specs.extend(
-                provider_runs
-                    .iter()
-                    .filter(|_| provider_runs.len() == 1)
-                    .flat_map(|run| {
-                        run.remote_extension_manifest()
-                            .tools
-                            .iter()
-                            .filter(|tool| {
-                                tool.kind == crate::extension::ExtensionKind::App
-                                    && tool.execution_location
-                                        == crate::extension::ExtensionExecutionLocation::Home
-                            })
-                            .map(|tool| crate::transport::runtime_tools::RuntimeToolSpec {
-                                name: tool.tool_name.clone(),
-                                description: tool.description.clone(),
-                                input_schema: tool.input_schema.clone(),
-                            })
-                    }),
-            );
+            if let [run] = provider_runs.as_slice() {
+                for tool in &run.remote_extension_manifest().tools {
+                    if tool.kind == crate::extension::ExtensionKind::App
+                        && tool.execution_location
+                            == crate::extension::ExtensionExecutionLocation::Home
+                    {
+                        granted_extension_tools.insert(tool.tool_name.clone());
+                        specs.push(crate::transport::runtime_tools::RuntimeToolSpec {
+                            name: tool.tool_name.clone(),
+                            description: tool.description.clone(),
+                            input_schema: tool.input_schema.clone(),
+                        });
+                    }
+                }
+            }
             specs.extend(self.slice_tool_specs_for_provider_runs(&provider_runs));
-            return specs;
+            return (specs, granted_extension_tools);
         }
         if let [run] = provider_runs.as_slice() {
             if room_tools {
@@ -396,12 +460,21 @@ impl KernelRuntimeState {
                 specs.extend(crate::transport::runtime_tools::recall_runtime_tool_specs());
             }
             specs.extend(crate::transport::runtime_tools::terminal_runtime_tool_specs());
-            specs.extend(provider_runs.iter().flat_map(|run| {
+            for spec in provider_runs.iter().flat_map(|run| {
                 run.remote_extension_manifest()
                     .home_proxy_runtime_tool_specs()
-            }));
-            specs.extend(self.script_runtime_tool_specs_for_auth_token(auth_token));
-            specs.extend(self.connector_runtime_tool_specs_for_auth_token(auth_token));
+            }) {
+                granted_extension_tools.insert(spec.name.clone());
+                specs.push(spec);
+            }
+            for spec in self.script_runtime_tool_specs_for_auth_token(auth_token) {
+                granted_extension_tools.insert(spec.name.clone());
+                specs.push(spec);
+            }
+            for spec in self.connector_runtime_tool_specs_for_auth_token(auth_token) {
+                granted_extension_tools.insert(spec.name.clone());
+                specs.push(spec);
+            }
             specs.extend(crate::transport::runtime_tools::credential_runtime_tool_specs());
             specs.extend(self.slice_tool_specs_for_provider_runs(&provider_runs));
         }
@@ -418,7 +491,7 @@ impl KernelRuntimeState {
         if workflow_tools_enabled {
             specs.extend(crate::transport::runtime_tools::workflow_runtime_tool_specs());
         }
-        specs
+        (specs, granted_extension_tools)
     }
 
     fn conditional_agent_event_tool_specs(
@@ -599,6 +672,12 @@ impl KernelRuntimeState {
         tool_name: &str,
         arguments: serde_json::Value,
     ) -> Result<crate::transport::runtime_tools::RuntimeToolResult, DaemonError> {
+        if self.token_belongs_to_a_visitors_agent(auth_token) {
+            return Err(DaemonError::LocalTransport {
+                operation: "runtime_tools.call",
+                message: "an agent that answers a visitor has no tools of this computer".into(),
+            });
+        }
         self.clear_satisfied_runtime_catalog_continuation_for_tool(auth_token, tool_name);
         if tool_name == super::kernel_restart_tool::TOOL {
             return self.kernel_restart_tool(auth_token, arguments).await;

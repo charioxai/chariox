@@ -132,7 +132,7 @@ async function requireKernelGateway(socket: string | undefined, timeoutSeconds: 
 // `--kernel <remote>` (row 994) — so the agent needs no access grant and has the same reach as
 // MCP `chariox_kernel_request`; the kernel's own reach and gateway gates answer for what an agent
 // may not do. An explicit `--socket` still selects that grant socket.
-function kernelClientFor(
+export function kernelClientFor(
   socket: string | undefined,
   route: {
     kernel?: KernelTarget | undefined

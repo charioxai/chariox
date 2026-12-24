@@ -59,6 +59,8 @@ struct HostState {
     #[cfg(test)]
     purge_paused: Option<Arc<dyn Fn() + Send + Sync>>,
     presence: BTreeMap<(String, String), presence::AgentPresence>,
+    /// Row 1547: durable per-account Browser profile ownership for the machine owner.
+    account_owner: account_owner::BrowserAccountOwner,
     actors: BTreeMap<String, Arc<Mutex<KernelBrowserActors>>>,
     loaded: BTreeSet<(String, String, KernelBrowserCapability)>,
     download_sessions: BTreeMap<String, BTreeSet<String>>,
@@ -270,6 +272,7 @@ impl KernelBrowserHost {
         Ok(Self {
             inner: Arc::new(Mutex::new(HostState {
                 loaded: presence::read_loaded(&root),
+                account_owner: account_owner::read_account_owner(&root),
                 ..HostState::default()
             })),
             root,
@@ -342,8 +345,19 @@ impl KernelBrowserHost {
         Ok(())
     }
 
+    fn profile_root_with_owner(
+        &self,
+        user: &str,
+        owner: &account_owner::BrowserAccountOwner,
+    ) -> PathBuf {
+        let effective = account_owner::profile_user_key(user, owner);
+        self.root.join(Self::profile_key(&effective))
+    }
+
+    #[cfg(test)]
     pub(crate) fn profile_root(&self, user: &str) -> PathBuf {
-        self.root.join(Self::profile_key(user))
+        let state = self.inner.lock().unwrap_or_else(|error| error.into_inner());
+        self.profile_root_with_owner(user, &state.account_owner)
     }
     pub(crate) fn update_web_bot_auth_policy(
         &self,
@@ -500,7 +514,9 @@ impl KernelBrowserHost {
                 vec![
                     script.display().to_string(),
                     "stdio".into(),
-                    self.profile_root(user).display().to_string(),
+                    self.profile_root_with_owner(user, &state.account_owner)
+                        .display()
+                        .to_string(),
                     self.app_storage_root.display().to_string(),
                 ],
                 Duration::from_secs(20),
@@ -613,7 +629,10 @@ impl KernelBrowserHost {
         let agent_tab = (input && admission.is_some_and(|a| a.agent.is_some()))
             .then(|| params["tab_id"].as_str().map(str::to_owned))
             .flatten();
-        let _person_input = if input && admission.is_none_or(|a| a.agent.is_none()) {
+        let _person_input = if input
+            && !person_input::hovers(&params["input"])
+            && admission.is_none_or(|a| a.agent.is_none())
+        {
             params["tab_id"]
                 .as_str()
                 .map(|tab| self.person_inputs.begin(user, tab))
@@ -804,6 +823,7 @@ impl KernelBrowserHost {
                             | "unsubscribe"
                             | "display_subscribe"
                             | "display_attach"
+                            | "display_film"
                             | "note_selection"
                             | "pointer_cursor"
                             | "mirror_subscribe"
@@ -909,7 +929,7 @@ impl KernelBrowserHost {
                     }
                     Some(
                         "screenshot" | "display_attach" | "mirror_next" | "display_park"
-                        | "display_suspend",
+                        | "display_film" | "display_suspend",
                     ) => {
                         state.renew_display_subscription(user, subscription, now);
                         state.touch_activity(user, now);
@@ -918,7 +938,7 @@ impl KernelBrowserHost {
                 }
             } else if !matches!(
                 params["op"].as_str(),
-                Some("state" | "unsubscribe" | "mirror_close" | "stop")
+                Some("state" | "signed_in_sites" | "unsubscribe" | "mirror_close" | "stop")
             ) {
                 self.inner
                     .lock()
@@ -1167,11 +1187,11 @@ impl KernelBrowserHost {
         // before dispatch and after readiness, as for other observations.
         let display_subscribe = method == "host.browser" && params["op"] == "display_subscribe";
         // r55: a selection note or the cursor under the pointer on a busy page waits for its renderer;
-        // neither may hold the controller lock meanwhile.
+        // neither may hold the controller lock meanwhile. Row 1363: a film's request waits for its first picture.
         let note = method == "host.browser"
             && matches!(
                 params["op"].as_str(),
-                Some("note_selection" | "pointer_cursor" | "popup_region")
+                Some("note_selection" | "pointer_cursor" | "popup_region" | "display_film")
             );
         // Dropping a display stream releases its compositor on the controller, which can take seconds
         // (the Browser view does it right after a navigation paints): input must not queue behind it.
@@ -1431,13 +1451,16 @@ impl KernelBrowserHost {
         if !state.actors.contains_key(user) && state.actors.len() >= 16 {
             return Err("MD-3: browser user limit reached".into());
         }
+        let opener_path = self
+            .profile_root_with_owner(user, &state.account_owner)
+            .join("chariox-tab-openers.json");
         Ok(state
             .actors
             .entry(user.into())
             .or_insert_with(|| {
                 let mut model = KernelBrowserActors::default();
                 // Row 548: a hot reload or restart rebuilds this model; the agents' Tabs stay theirs.
-                model.persist_tab_openers(self.profile_root(user).join("chariox-tab-openers.json"));
+                model.persist_tab_openers(opener_path);
                 for (_, viewer) in leases.keys().filter(|(leased, _)| leased == user) {
                     model.viewer_connected(EnvironmentActor::new(
                         viewer,
@@ -1574,6 +1597,57 @@ impl KernelBrowserHost {
         };
         let _ = pending.wait(&signal);
         Ok(())
+    }
+    /// Row 1363: the screen locks. Takes every film off it; returns once they are gone.
+    pub(crate) fn films_hide(&self, user: &str) -> Result<(), String> {
+        let browser = self.backend(user)?;
+        let signal = Arc::new(BrowserCancellation::default());
+        let pending = {
+            let mut backend = browser
+                .lock()
+                .map_err(|_| "MD-2: browser operation lock poisoned")?;
+            if !backend.host_is_live()? {
+                return Ok(());
+            }
+            let params = serde_json::json!({"op": "films_hide"});
+            backend.begin_cancellable_mutation("host.browser", &params, &signal)?
+        };
+        pending
+            .wait(&signal)?
+            .into_host_result("host.browser")
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    }
+
+    /// Row 1764: one request about the sound of an App. `None`: no browser runs; the caller starts it the ordinary way.
+    /// A sound that runs keeps a browser without Tabs from being stopped as idle.
+    pub(crate) fn sound(&self, user: &str, params: &Value) -> Result<Option<Value>, String> {
+        let browser = self.backend(user)?;
+        let signal = Arc::new(BrowserCancellation::default());
+        let pending = {
+            let mut backend = browser
+                .lock()
+                .map_err(|_| "MD-2: browser operation lock poisoned")?;
+            if !backend.host_is_live()? {
+                return Ok(None);
+            }
+            backend.begin_cancellable_mutation("host.sound", params, &signal)?
+        };
+        let told = pending.wait(&signal).and_then(|response| {
+            response
+                .into_host_result("host.sound")
+                .map_err(|error| error.to_string())
+        })?;
+        if matches!(
+            told["state"].as_str(),
+            Some("starting" | "playing" | "waiting")
+        ) {
+            self.inner
+                .lock()
+                .map_err(|_| "MD-2: browser host lock poisoned")?
+                .touch_activity(user, std::time::Instant::now());
+        }
+        Ok(Some(told))
     }
     pub(crate) fn downloads_wait(
         &self,
@@ -2467,6 +2541,7 @@ mod restart_tests;
 #[cfg(test)]
 mod shutdown_tests;
 
+mod account_owner;
 mod person_input;
 mod presence;
 mod profile_cleanup;

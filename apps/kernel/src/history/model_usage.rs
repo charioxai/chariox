@@ -1,5 +1,6 @@
 use rusqlite::{params, Connection, OptionalExtension, Row, Transaction};
 use serde::Deserialize;
+use std::collections::VecDeque;
 use std::sync::OnceLock;
 
 use crate::account_profile::ProviderAccountUsageSnapshot;
@@ -11,6 +12,45 @@ use super::usage_rates::{AccountMeterSample, UsageTurnRecord};
 use super::{operational_history_error, OperationalHistoryStore};
 
 const ACCOUNT_USAGE_SAMPLE_RETENTION_MS: u64 = 14 * 24 * 60 * 60 * 1_000;
+const MAX_PENDING_MODEL_USAGE_WRITES: usize = 512;
+
+#[derive(Debug, Clone)]
+pub(crate) struct PendingModelUsageWrite {
+    pub(crate) session_id: String,
+    pub(crate) agent_id: String,
+    pub(crate) prompt_id: String,
+    pub(crate) run_id: String,
+    pub(crate) provider: String,
+    pub(crate) account_provider: String,
+    pub(crate) claude_session_id: Option<String>,
+    pub(crate) account_profile: Option<String>,
+    pub(crate) owner_user_id: String,
+    pub(crate) recorded_at_ms: u64,
+    pub(crate) usage: Vec<ModelTurnUsage>,
+}
+
+fn merge_model_usage(existing: &mut Vec<ModelTurnUsage>, incoming: &[ModelTurnUsage]) {
+    for report in incoming {
+        if let Some(current) = existing.iter_mut().find(|item| item.model == report.model) {
+            current.tokens.input_tokens =
+                current.tokens.input_tokens.max(report.tokens.input_tokens);
+            current.tokens.output_tokens = current
+                .tokens
+                .output_tokens
+                .max(report.tokens.output_tokens);
+            current.tokens.cached_input_tokens = current
+                .tokens
+                .cached_input_tokens
+                .max(report.tokens.cached_input_tokens);
+            current.tokens.cache_write_input_tokens = current
+                .tokens
+                .cache_write_input_tokens
+                .max(report.tokens.cache_write_input_tokens);
+        } else {
+            existing.push(report.clone());
+        }
+    }
+}
 
 pub(super) fn migrate(connection: &Connection) -> Result<(), DaemonError> {
     connection
@@ -278,8 +318,25 @@ impl OperationalHistoryStore {
         )
     }
 
+    pub(crate) fn has_pending_claude_model_usage(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        provider_session_id: &str,
+    ) -> bool {
+        let queue = self
+            .pending_model_usage
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        queue.iter().any(|entry| {
+            entry.session_id == session_id
+                && entry.agent_id == agent_id
+                && entry.claude_session_id.as_deref() == Some(provider_session_id)
+        })
+    }
+
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn save_claude_model_usage_with_account(
+    fn save_claude_model_usage_inner(
         &self,
         session_id: &str,
         agent_id: &str,
@@ -305,6 +362,197 @@ impl OperationalHistoryStore {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub(crate) fn save_claude_model_usage_with_account(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        prompt_id: &str,
+        run_id: &str,
+        provider_session_id: &str,
+        account_profile: Option<&str>,
+        recorded_at_ms: u64,
+        totals: &[ModelTurnUsage],
+    ) -> Result<(), DaemonError> {
+        // Never advance a Claude session's cumulative baseline ahead of an older queued report.
+        if self.has_pending_claude_model_usage(session_id, agent_id, provider_session_id) {
+            return Err(DaemonError::SessionHistoryFailed {
+                session_id: Some(session_id.to_string()),
+                operation: "record Claude model usage",
+                message: "older Claude model usage report for this session is still pending retry"
+                    .to_string(),
+            });
+        }
+        self.save_claude_model_usage_inner(
+            session_id,
+            agent_id,
+            prompt_id,
+            run_id,
+            provider_session_id,
+            account_profile,
+            recorded_at_ms,
+            totals,
+        )
+    }
+
+    pub(crate) fn queue_failed_model_usage(&self, entry: PendingModelUsageWrite) {
+        if entry.usage.is_empty() {
+            return;
+        }
+        let mut queue = self
+            .pending_model_usage
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(existing) = queue.iter_mut().find(|queued| {
+            queued.session_id == entry.session_id
+                && queued.agent_id == entry.agent_id
+                && queued.prompt_id == entry.prompt_id
+                && queued.run_id == entry.run_id
+                && queued.claude_session_id == entry.claude_session_id
+        }) {
+            merge_model_usage(&mut existing.usage, &entry.usage);
+            if existing.account_profile.is_none() {
+                existing.account_profile = entry.account_profile;
+            }
+            if existing.recorded_at_ms == 0 {
+                existing.recorded_at_ms = entry.recorded_at_ms;
+            }
+            return;
+        }
+        if queue.len() >= MAX_PENDING_MODEL_USAGE_WRITES {
+            if let Some(dropped) = queue.pop_front() {
+                tracing::warn!(
+                    session_id = %dropped.session_id,
+                    agent_id = %dropped.agent_id,
+                    prompt_id = %dropped.prompt_id,
+                    "dropped oldest pending model usage write after retry queue reached capacity"
+                );
+            }
+        }
+        queue.push_back(entry);
+    }
+
+    fn persist_pending_model_usage_queue(&self) -> Vec<PendingModelUsageWrite> {
+        let mut pending = {
+            let mut queue = self
+                .pending_model_usage
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if queue.is_empty() {
+                return Vec::new();
+            }
+            std::mem::take(&mut *queue)
+        };
+        let mut flushed = Vec::new();
+        while let Some(entry) = pending.pop_front() {
+            let outcome = if let Some(claude_session_id) = entry.claude_session_id.as_deref() {
+                self.save_claude_model_usage_inner(
+                    &entry.session_id,
+                    &entry.agent_id,
+                    &entry.prompt_id,
+                    &entry.run_id,
+                    claude_session_id,
+                    entry.account_profile.as_deref(),
+                    entry.recorded_at_ms,
+                    &entry.usage,
+                )
+            } else {
+                self.save_model_usage_with_account(
+                    &entry.session_id,
+                    &entry.agent_id,
+                    &entry.prompt_id,
+                    &entry.run_id,
+                    &entry.provider,
+                    entry.account_profile.as_deref(),
+                    entry.recorded_at_ms,
+                    &entry.usage,
+                )
+            };
+            match outcome {
+                Ok(()) => flushed.push(entry),
+                Err(error) => {
+                    tracing::warn!(
+                        session_id = %entry.session_id,
+                        agent_id = %entry.agent_id,
+                        prompt_id = %entry.prompt_id,
+                        %error,
+                        "retry of pending model usage write failed; keeping queued"
+                    );
+                    let mut queue = self
+                        .pending_model_usage
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let mut restored = VecDeque::with_capacity(1 + pending.len() + queue.len());
+                    restored.push_back(entry);
+                    restored.extend(pending);
+                    for newer in queue.drain(..) {
+                        if let Some(existing) = restored.iter_mut().find(|queued| {
+                            queued.session_id == newer.session_id
+                                && queued.agent_id == newer.agent_id
+                                && queued.prompt_id == newer.prompt_id
+                                && queued.run_id == newer.run_id
+                                && queued.claude_session_id == newer.claude_session_id
+                        }) {
+                            merge_model_usage(&mut existing.usage, &newer.usage);
+                        } else {
+                            restored.push_back(newer);
+                        }
+                    }
+                    while restored.len() > MAX_PENDING_MODEL_USAGE_WRITES {
+                        restored.pop_front();
+                    }
+                    *queue = restored;
+                    break;
+                }
+            }
+        }
+        flushed
+    }
+
+    /// Retry failed model usage writes and return every entry persisted since the last alert pass.
+    pub(crate) fn flush_pending_model_usage(&self) -> Vec<PendingModelUsageWrite> {
+        let mut flushed = {
+            let mut alerts = self
+                .flushed_model_usage_alerts
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            alerts.drain(..).collect::<Vec<_>>()
+        };
+        flushed.extend(self.persist_pending_model_usage_queue());
+        flushed
+    }
+
+    fn flush_pending_model_usage_for_reads(&self) {
+        let flushed = self.persist_pending_model_usage_queue();
+        if flushed.is_empty() {
+            return;
+        }
+        let mut alerts = self
+            .flushed_model_usage_alerts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for entry in flushed {
+            if alerts.len() >= MAX_PENDING_MODEL_USAGE_WRITES {
+                alerts.pop_front();
+            }
+            alerts.push_back(entry);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fail_next_model_usage_writes(&self, count: u64) {
+        self.fail_next_model_usage_writes
+            .store(count, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending_model_usage_count(&self) -> usize {
+        self.pending_model_usage
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn save_model_usage_report(
         &self,
         session_id: &str,
@@ -321,6 +569,22 @@ impl OperationalHistoryStore {
         };
         if usage.is_empty() {
             return Ok(());
+        }
+        #[cfg(test)]
+        if self
+            .fail_next_model_usage_writes
+            .try_update(
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+                |remaining| remaining.checked_sub(1),
+            )
+            .is_ok()
+        {
+            return Err(DaemonError::SessionHistoryFailed {
+                session_id: Some(session_id.to_string()),
+                operation: "record model usage",
+                message: "injected model usage write failure".to_string(),
+            });
         }
         let mut connection =
             self.connection
@@ -415,6 +679,7 @@ impl OperationalHistoryStore {
         prompt_id: &str,
         run_id: &str,
     ) -> Result<Vec<ModelTurnUsage>, DaemonError> {
+        self.flush_pending_model_usage_for_reads();
         let connection = self.lock_read_connection(Some(session_id))?;
         let result = (|| {
             let mut query = connection.prepare_cached(
@@ -440,6 +705,7 @@ impl OperationalHistoryStore {
         session_id: &str,
         agent_id: &str,
     ) -> Result<Vec<AgentModelUsage>, DaemonError> {
+        self.flush_pending_model_usage_for_reads();
         let connection = self.lock_read_connection(Some(session_id))?;
         let result = (|| {
             let mut query = connection.prepare_cached(
@@ -552,6 +818,7 @@ impl OperationalHistoryStore {
         session_id: &str,
         agent_id: &str,
     ) -> Result<Vec<UsageTurnRecord>, DaemonError> {
+        self.flush_pending_model_usage_for_reads();
         let connection = self.lock_read_connection(Some(session_id))?;
         let result = (|| {
             let mut query = connection.prepare_cached(
@@ -573,6 +840,7 @@ impl OperationalHistoryStore {
         account_profile: &str,
         since_ms: Option<u64>,
     ) -> Result<Vec<UsageTurnRecord>, DaemonError> {
+        self.flush_pending_model_usage_for_reads();
         let connection = self.lock_read_connection(None)?;
         let since_i64 = since_ms
             .map(token_count_for_storage)
@@ -773,5 +1041,214 @@ mod tests {
             .unwrap();
         assert_eq!(usage[0].tokens.input_tokens, 10);
         assert_eq!(usage[0].tokens.output_tokens, 1);
+    }
+
+    #[test]
+    fn row_1513_failed_model_usage_write_is_queued_coalesced_and_persisted_on_retry() {
+        let scratch = crate::test_support::TestTempDir::new("row1513-model-usage-retry");
+        let store = OperationalHistoryStore::open(scratch.join("history.sqlite")).unwrap();
+        let make = |input, output| PendingModelUsageWrite {
+            session_id: "room".into(),
+            agent_id: "agent".into(),
+            prompt_id: "prompt-1".into(),
+            run_id: "run-1".into(),
+            provider: "codex".into(),
+            account_provider: "codex".into(),
+            claude_session_id: None,
+            account_profile: Some("default".into()),
+            owner_user_id: "owner".into(),
+            recorded_at_ms: 1_700_000_000_000,
+            usage: vec![ModelTurnUsage {
+                model: "gpt-5.4".into(),
+                tokens: ModelTokenCounts {
+                    input_tokens: input,
+                    output_tokens: output,
+                    cached_input_tokens: 0,
+                    cache_write_input_tokens: 0,
+                },
+            }],
+        };
+
+        store.fail_next_model_usage_writes(2);
+        assert!(store
+            .save_model_usage_with_account(
+                "room",
+                "agent",
+                "prompt-1",
+                "run-1",
+                "codex",
+                Some("default"),
+                1_700_000_000_000,
+                &make(400, 40).usage,
+            )
+            .is_err());
+        store.queue_failed_model_usage(make(400, 40));
+        store.queue_failed_model_usage(make(650, 75));
+        assert_eq!(store.pending_model_usage_count(), 1);
+
+        // First retry still fails -> entry remains queued.
+        assert!(store.flush_pending_model_usage().is_empty());
+        assert_eq!(store.pending_model_usage_count(), 1);
+
+        // Second retry succeeds -> coalesced higher counters are persisted and returned for alerts.
+        let flushed = store.flush_pending_model_usage();
+        assert_eq!(flushed.len(), 1);
+        assert_eq!(store.pending_model_usage_count(), 0);
+        let stored = store
+            .turn_model_usage("room", "agent", "prompt-1", "run-1")
+            .unwrap();
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].tokens.input_tokens, 650);
+        assert_eq!(stored[0].tokens.output_tokens, 75);
+    }
+
+    #[test]
+    fn row_1513_pending_model_usage_flushes_on_read_when_no_more_turns_arrive() {
+        let scratch = crate::test_support::TestTempDir::new("row1513-model-usage-read-flush");
+        let store = OperationalHistoryStore::open(scratch.join("history.sqlite")).unwrap();
+        store.queue_failed_model_usage(PendingModelUsageWrite {
+            session_id: "room".into(),
+            agent_id: "agent".into(),
+            prompt_id: "prompt-1".into(),
+            run_id: "run-1".into(),
+            provider: "codex".into(),
+            account_provider: "codex".into(),
+            claude_session_id: None,
+            account_profile: Some("default".into()),
+            owner_user_id: "owner".into(),
+            recorded_at_ms: 1_700_000_000_000,
+            usage: vec![ModelTurnUsage {
+                model: "gpt-5.4".into(),
+                tokens: ModelTokenCounts {
+                    input_tokens: 900,
+                    output_tokens: 90,
+                    cached_input_tokens: 0,
+                    cache_write_input_tokens: 0,
+                },
+            }],
+        });
+
+        let stored = store.agent_model_usage("room", "agent").unwrap();
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].input_tokens, 900);
+        assert_eq!(stored[0].output_tokens, 90);
+        assert_eq!(store.pending_model_usage_count(), 0);
+        // Alert metadata is still surfaced to the next runtime flush pass.
+        let alerts = store.flush_pending_model_usage();
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(alerts[0].prompt_id, "prompt-1");
+    }
+
+    #[test]
+    fn row_1513_claude_usage_stays_ordered_when_older_retry_still_fails() {
+        let scratch = crate::test_support::TestTempDir::new("row1513-claude-usage-order");
+        let store = OperationalHistoryStore::open(scratch.join("history.sqlite")).unwrap();
+        let make = |prompt_id: &str, total: u64| PendingModelUsageWrite {
+            session_id: "room".into(),
+            agent_id: "agent".into(),
+            prompt_id: prompt_id.into(),
+            run_id: "run-1".into(),
+            provider: "claude".into(),
+            account_provider: "claude".into(),
+            claude_session_id: Some("claude-sess-1".into()),
+            account_profile: Some("default".into()),
+            owner_user_id: "owner".into(),
+            recorded_at_ms: 1_700_000_000_000,
+            usage: vec![ModelTurnUsage {
+                model: "claude-sonnet-4".into(),
+                tokens: ModelTokenCounts {
+                    input_tokens: total,
+                    output_tokens: 0,
+                    cached_input_tokens: 0,
+                    cache_write_input_tokens: 0,
+                },
+            }],
+        };
+
+        // Fail initial write for prompt A (cumulative total 100) and its first retry.
+        store.fail_next_model_usage_writes(2);
+        let entry_a = make("prompt-a", 100);
+        assert!(store
+            .save_claude_model_usage_with_account(
+                "room",
+                "agent",
+                "prompt-a",
+                "run-1",
+                "claude-sess-1",
+                Some("default"),
+                1_700_000_000_000,
+                &entry_a.usage,
+            )
+            .is_err());
+        store.queue_failed_model_usage(entry_a);
+
+        // Next batch arrives for prompt B (cumulative total 150): retry of A still fails.
+        assert!(store.flush_pending_model_usage().is_empty());
+        assert!(store.has_pending_claude_model_usage("room", "agent", "claude-sess-1"));
+
+        // Direct write of B must be refused while A is still pending, so B queues behind A
+        // instead of advancing the cumulative baseline to 150 ahead of A.
+        let entry_b = make("prompt-b", 150);
+        assert!(store
+            .save_claude_model_usage_with_account(
+                "room",
+                "agent",
+                "prompt-b",
+                "run-1",
+                "claude-sess-1",
+                Some("default"),
+                1_700_000_000_000,
+                &entry_b.usage,
+            )
+            .is_err());
+        store.queue_failed_model_usage(entry_b);
+        assert_eq!(store.pending_model_usage_count(), 2);
+
+        // Once writes recover, A (100) flushes before B (delta 50), keeping total at 150 (not 250).
+        let flushed = store.flush_pending_model_usage();
+        assert_eq!(flushed.len(), 2);
+        assert_eq!(flushed[0].prompt_id, "prompt-a");
+        assert_eq!(flushed[1].prompt_id, "prompt-b");
+        assert_eq!(
+            store
+                .turn_model_usage("room", "agent", "prompt-a", "run-1")
+                .unwrap()[0]
+                .tokens
+                .input_tokens,
+            100
+        );
+        assert_eq!(
+            store
+                .turn_model_usage("room", "agent", "prompt-b", "run-1")
+                .unwrap()[0]
+                .tokens
+                .input_tokens,
+            50
+        );
+
+        // Follow-up prompt C (cumulative total 180) computes delta 30 from baseline 150.
+        let entry_c = make("prompt-c", 180);
+        store
+            .save_claude_model_usage_with_account(
+                "room",
+                "agent",
+                "prompt-c",
+                "run-1",
+                "claude-sess-1",
+                Some("default"),
+                1_700_000_000_000,
+                &entry_c.usage,
+            )
+            .unwrap();
+        assert_eq!(
+            store
+                .turn_model_usage("room", "agent", "prompt-c", "run-1")
+                .unwrap()[0]
+                .tokens
+                .input_tokens,
+            30
+        );
+        let agent_totals = store.agent_model_usage("room", "agent").unwrap();
+        assert_eq!(agent_totals[0].input_tokens, 180);
     }
 }

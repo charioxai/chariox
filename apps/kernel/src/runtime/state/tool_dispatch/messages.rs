@@ -6,8 +6,8 @@ use crate::local::{
     MessagesAgentRef, MessagesCommand, MessagesResult, MessagesRules, SmsContactRule, SmsRule,
 };
 use crate::transport::runtime_tools::{
-    RuntimeToolResult, MESSAGES_GET_RULES, MESSAGES_LIST_THREADS, MESSAGES_PROPOSE_REPLY,
-    MESSAGES_READ_THREAD, MESSAGES_SEND, MESSAGES_SET_RULES,
+    RuntimeToolResult, MESSAGES_DELETE_MESSAGE, MESSAGES_GET_RULES, MESSAGES_LIST_THREADS,
+    MESSAGES_PROPOSE_REPLY, MESSAGES_READ_THREAD, MESSAGES_SEND, MESSAGES_SET_RULES,
 };
 
 #[derive(serde::Deserialize)]
@@ -51,6 +51,12 @@ struct SetRulesArgs {
 struct ProposeReplyArgs {
     thread_id: String,
     body: String,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DeleteMessageArgs {
+    message_id: String,
 }
 
 fn invalid_args(error: impl std::fmt::Display) -> DaemonError {
@@ -121,6 +127,13 @@ impl KernelRuntimeState {
                 MessagesCommand::ProposeAgentReply {
                     thread_id: args.thread_id,
                     body: args.body,
+                }
+            }
+            MESSAGES_DELETE_MESSAGE => {
+                let args: DeleteMessageArgs =
+                    serde_json::from_value(arguments).map_err(invalid_args)?;
+                MessagesCommand::DeleteMessage {
+                    message_id: args.message_id,
                 }
             }
             other => {

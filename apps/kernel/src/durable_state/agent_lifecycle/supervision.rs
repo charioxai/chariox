@@ -57,6 +57,71 @@ fn close_outlived(
     save(tx, t)
 }
 
+/// Set on an end that the correction prompt names, with the calls that settle it.
+const NAMED_IN_CORRECTION: &str = "named_in_correction";
+
+/// The ends of `t`'s watched work that no turn has read. A stop the agent or the person asked for
+/// is no such end: it starts no turn (row 868).
+fn unread_ends(
+    tx: &Transaction<'_>,
+    t: &AgentTaskExecution,
+) -> Result<Vec<InboxEvent>, DaemonError> {
+    let mut ends = Vec::new();
+    let sources = t
+        .obligations
+        .iter()
+        .filter(|o| o.reports_after_turn() && !o.stop_requested())
+        .filter_map(|o| o.completion_source());
+    for source in sources {
+        let unread: Vec<i64> = tx
+            .prepare(
+                "SELECT sequence FROM agent_inbox WHERE room_id=?1 AND agent_id=?2 AND source_id=?3
+                 AND json_extract(payload,'$.kind') IN ('source_completed','source_lost')
+                 AND json_extract(payload,'$.state')='pending'
+                 AND NOT EXISTS(SELECT 1 FROM agent_inbox_shown s WHERE s.sequence=agent_inbox.sequence)",
+            )
+            .and_then(|mut query| {
+                query
+                    .query_map(params![t.room_id, t.agent_id, source], |row| row.get(0))?
+                    .collect()
+            })
+            .map_err(sql)?;
+        for sequence in unread {
+            let sequence = u64::try_from(sequence).map_err(|_| error("corrupt inbox sequence"))?;
+            ends.push(get_event(tx, &t.room_id, &t.agent_id, sequence)?);
+        }
+    }
+    Ok(ends)
+}
+
+/// `t` gets its correction turn, whose prompt names every end that is there by now.
+pub(super) fn name_unread_ends_in_correction(
+    tx: &Transaction<'_>,
+    t: &AgentTaskExecution,
+) -> Result<(), DaemonError> {
+    for mut end in unread_ends(tx, t)? {
+        end.payload[NAMED_IN_CORRECTION] = true.into();
+        save_event(tx, &end)?;
+    }
+    Ok(())
+}
+
+/// `t`'s last turn is over, Done or Blocked. The end of watched work that came while that turn ran
+/// and that no turn has read reaches the agent as an event of its own; left tied to the ended task
+/// it would expire unread (row 2129). An end the correction prompt named starts no further turn.
+pub(super) fn tell_unread_ends_after_turn(
+    tx: &Transaction<'_>,
+    t: &AgentTaskExecution,
+) -> Result<(), DaemonError> {
+    for mut end in unread_ends(tx, t)? {
+        if end.payload[NAMED_IN_CORRECTION] != true {
+            end.payload["after_turn"] = true.into();
+            save_event(tx, &end)?;
+        }
+    }
+    Ok(())
+}
+
 /// Ends the open delegate obligations of `t` that `release` picks, and the registrations that
 /// follow them: the delegate is gone or no longer this task's. A task parked on one of them wakes
 /// to see it ended.
@@ -287,7 +352,14 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
             if let Some(answer) = public_answer.as_mut() {
                 crate::secret_redaction::redact_json_secrets(answer);
                 let job: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM agent_wakes WHERE id=?1 AND room_id=?2 AND json_extract(payload,'$.kind')='job')", params![source, room], |row| row.get(0)).map_err(sql)?;
-                if encode(answer)?.len() > if job { 256 * 1024 } else { 8_192 } {
+                let limit = if job {
+                    256 * 1024
+                } else if super::replies::is_reply_outcome(&id) {
+                    super::replies::OUTCOME_LIMIT
+                } else {
+                    8_192
+                };
+                if encode(answer)?.len() > limit {
                     return Err(error("public answer excerpt limit"));
                 }
             }
@@ -358,11 +430,17 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
                 };
                 // The owner was asked only because the turn ended with this work still open; its
                 // success answers that, and no model is left to acknowledge it.
-                let turn_end_block = success
-                    && t.state == ExecutionState::Blocked
-                    && t.reason == super::transitions::INVALID_TURN_END_REASON
-                    && t.goal.is_none()
-                    && t.wait.is_none();
+                let turn_end_block = success && super::transitions::blocked_by_its_turn_end(&t);
+                // Its turn is over all the same: the agent hears of watched work in a new turn, but
+                // not of work the person cancelled or a timer that ended without firing.
+                let mut after_turn = super::transitions::blocked_by_its_turn_end(&t)
+                    && t.obligations.iter().any(|o| {
+                        o.completion_source() == Some(&source)
+                            && o.status == "open"
+                            && o.dispatch_state != "cancel_requested"
+                            && o.reports_after_turn()
+                            && (success || o.kind != "timer")
+                    });
                 let mut changed = false;
                 for o in &mut t.obligations {
                     if o.completion_source() == Some(&source)
@@ -382,6 +460,9 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
                             "failed"
                         }
                         .into();
+                        // The reply of an asked agent is news too; a child's end has its own event.
+                        after_turn |=
+                            turn_end_block && o.kind != "delegate" && !o.reports_after_turn();
                         changed = true;
                     }
                 }
@@ -414,7 +495,7 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
                     t.reason.clear();
                 }
                 if changed {
-                    let e = super::transitions::source_end(
+                    let mut e = super::transitions::source_end(
                         &t,
                         &source,
                         &id,
@@ -428,6 +509,10 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
                             super::transitions::EndHeardBy::Follower
                         },
                     );
+                    // A wake that only names an ended or blocked task is retired; this is still news.
+                    if after_turn {
+                        e.payload["after_turn"] = true.into();
+                    }
                     let told = event(tx, e)?;
                     // The child's end was already handled through its child_finished, or the
                     // run's end told by the agent's notification of it, so its receipt arrives

@@ -62,7 +62,7 @@ impl OpenCodeCatalogStartup {
             "OpenCode catalog helper failed to start",
             serde_json::json!({
                 "provider": "opencode",
-                "version": self.version(),
+                "version": super::installed_opencode_version(std::path::Path::new(&self.executable)),
                 "port": self.port,
                 "exit_status": status.map(|status| status.to_string()),
                 "diagnostic_class": if address_in_use { "address_in_use" } else if recognized.is_some() { "recognized" } else { "unclassified" },
@@ -88,41 +88,6 @@ impl OpenCodeCatalogStartup {
             message,
         }
     }
-
-    fn version(&self) -> Option<String> {
-        crate::provider::cached_provider_version_probe(
-            "opencode:catalog-version",
-            std::path::Path::new(&self.executable),
-            || {
-                let command = crate::provider::managed_isolated_utility_command(
-                    self.executable.clone(),
-                    vec!["--version".into()],
-                    BTreeMap::new(),
-                    None,
-                    "opencode:version",
-                )
-                .map_err(|error| error.to_string())?;
-                let output = crate::runtime::bounded_process::capture::capture(
-                    command,
-                    Duration::from_secs(2),
-                )
-                .map_err(|error| format!("{error:?}"))?;
-                let version = std::str::from_utf8(&output.stdout)
-                    .map_err(|_| "invalid utf8".to_string())?
-                    .trim();
-                (output.status.success()
-                    && version.len() <= 32
-                    && version.split('.').count() == 3
-                    && version.split('.').all(|part| {
-                        !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit())
-                    }))
-                .then(|| version.to_string())
-                .ok_or_else(|| "invalid opencode version".to_string())
-            },
-            std::convert::identity,
-        )
-        .ok()
-    }
 }
 
 static OPENCODE_ACCOUNT_ENDPOINTS: OnceLock<AccountEndpoints> = OnceLock::new();
@@ -139,7 +104,12 @@ pub(crate) fn ensure_opencode_account_endpoint(
 ) -> Result<String, DaemonError> {
     let key = format!("{owner_user_id}\0{account_profile}");
     let executable_revision = super::peek_opencode_executable()
-        .and_then(|path| crate::provider::provider_executable_revision(&path));
+        .and_then(|path| crate::provider::provider_executable_revision(&path))
+        // Once the person's own plugins are installed, the list is read again with them.
+        .map(|revision| {
+            let pending = super::settings_folder::install_pending(&environment, None);
+            format!("{revision} install_pending={pending}")
+        });
     let owner_user_id = owner_user_id.to_string();
     let account_profile = account_profile.to_string();
     OPENCODE_ACCOUNT_ENDPOINTS
@@ -166,8 +136,17 @@ pub(crate) fn ensure_opencode_account_endpoint(
                 )
                 .with_owner_user_id(&owner_user_id)
                 .with_provider_account_env(environment);
+                let notes = super::settings_folder::hold_settings_folders(
+                    &request.provider_account_env,
+                    None,
+                    super::settings_folder::noted_folders_path(),
+                );
                 let launch = super::plan_opencode_catalog_launch(&request)?;
                 let explicit_endpoint = launch.structured_endpoint.clone();
+                let password = launch
+                    .pty_env
+                    .get(super::server_access::PASSWORD_ENV)
+                    .cloned();
                 let startup = OpenCodeCatalogStartup {
                     executable: launch
                         .pty_program
@@ -211,10 +190,13 @@ pub(crate) fn ensure_opencode_account_endpoint(
                     },
                 )?;
                 if endpoint.endpoint.is_empty() {
-                    endpoint.announced_endpoint =
-                        Some(capture_announced_opencode_endpoint(&mut endpoint.child));
+                    endpoint.announced_endpoint = Some(capture_announced_opencode_endpoint(
+                        &mut endpoint.child,
+                        password,
+                    ));
                 }
                 endpoint.opencode_startup = Some(startup);
+                endpoint.opencode_notes = Some(notes);
                 Ok(endpoint)
             },
         )
@@ -332,7 +314,7 @@ const MAX_ANNOUNCEMENT_LINE_BYTES: usize = 512;
 
 fn parse_announced_opencode_endpoint(line: &str) -> Option<String> {
     let line = line.trim();
-    let rest = line.strip_prefix("opencode server listening on ")?;
+    let rest = line.strip_prefix("server listening on ")?;
     let rest = rest.strip_prefix("http://")?;
     let (host, port_str) = rest.rsplit_once(':')?;
     let port_str = port_str.trim_end_matches('/');
@@ -348,7 +330,10 @@ fn parse_announced_opencode_endpoint(line: &str) -> Option<String> {
 /// Reads `opencode serve`'s stdout until it announces its OS-assigned loopback
 /// listening URL, then continues draining stdout until EOF so the pipe buffer
 /// can never fill and stall the child. Never retains arbitrary provider output.
-fn capture_announced_opencode_endpoint(child: &mut Child) -> Arc<Mutex<Option<String>>> {
+fn capture_announced_opencode_endpoint(
+    child: &mut Child,
+    password: Option<String>,
+) -> Arc<Mutex<Option<String>>> {
     let announced = Arc::new(Mutex::new(None));
     let Some(mut stdout) = child.stdout.take() else {
         return announced;
@@ -357,6 +342,15 @@ fn capture_announced_opencode_endpoint(child: &mut Child) -> Arc<Mutex<Option<St
     let _ = std::thread::Builder::new()
         .name("opencode-catalog-stdout".to_string())
         .spawn(move || {
+            // The password is known before anybody can learn the address.
+            let announce = |url: String| {
+                if let Some(password) = password.as_deref() {
+                    super::server_access::remember_password(&url, password);
+                }
+                if let Ok(mut guard) = slot.lock() {
+                    *guard = Some(url);
+                }
+            };
             let mut chunk = [0_u8; 4096];
             let mut line = Vec::<u8>::new();
             let mut line_overflowed = false;
@@ -373,9 +367,7 @@ fn capture_announced_opencode_endpoint(child: &mut Child) -> Arc<Mutex<Option<St
                         if !line_overflowed {
                             let text = String::from_utf8_lossy(&line);
                             if let Some(url) = parse_announced_opencode_endpoint(&text) {
-                                if let Ok(mut guard) = slot.lock() {
-                                    *guard = Some(url);
-                                }
+                                announce(url);
                                 found = true;
                                 line.clear();
                                 break;
@@ -395,9 +387,7 @@ fn capture_announced_opencode_endpoint(child: &mut Child) -> Arc<Mutex<Option<St
             if !found && !line_overflowed && !line.is_empty() {
                 let text = String::from_utf8_lossy(&line);
                 if let Some(url) = parse_announced_opencode_endpoint(&text) {
-                    if let Ok(mut guard) = slot.lock() {
-                        *guard = Some(url);
-                    }
+                    announce(url);
                 }
             }
         });
@@ -658,6 +648,19 @@ mod tests {
             vec!["serve", "--hostname", "127.0.0.1", "--port", "0"]
         );
         assert_eq!(dynamic.structured_endpoint, None);
+        assert!(!dynamic.pty_env.contains_key("OPENCODE_PURE"));
+
+        // Row 2144: with own tools the list must not wait minutes for their package.
+        let config = root.path().join("config");
+        std::fs::create_dir_all(config.join("opencode/tools")).unwrap();
+        std::fs::write(config.join("opencode/tools/own.ts"), "").unwrap();
+        let own_tools = request.clone().with_provider_account_env(BTreeMap::from([(
+            "XDG_CONFIG_HOME".into(),
+            config.display().to_string(),
+        )]));
+        let listed = super::super::plan_opencode_catalog_launch_unlocked(&own_tools).unwrap();
+        assert_eq!(listed.pty_env["OPENCODE_PURE"], "1");
+        assert_eq!(listed.pty_env["npm_config_registry"], "http://127.0.0.1:1/");
 
         let reserved_port = TcpListener::bind(("127.0.0.1", 0))
             .unwrap()
@@ -702,32 +705,25 @@ mod tests {
     #[test]
     fn row1427_parse_announced_opencode_endpoint_accepts_loopback_and_rejects_external() {
         assert_eq!(
-            parse_announced_opencode_endpoint(
-                "opencode server listening on http://127.0.0.1:43210\n"
-            )
-            .as_deref(),
+            parse_announced_opencode_endpoint("server listening on http://127.0.0.1:43210\n")
+                .as_deref(),
             Some("http://127.0.0.1:43210")
         );
         assert_eq!(
-            parse_announced_opencode_endpoint(
-                "opencode server listening on http://localhost:4096\r\n"
-            )
-            .as_deref(),
+            parse_announced_opencode_endpoint("server listening on http://localhost:4096\r\n")
+                .as_deref(),
             Some("http://127.0.0.1:4096")
         );
         assert_eq!(
-            parse_announced_opencode_endpoint("opencode server listening on http://[::1]:4096")
-                .as_deref(),
+            parse_announced_opencode_endpoint("server listening on http://[::1]:4096").as_deref(),
             Some("http://[::1]:4096")
         );
         assert_eq!(
-            parse_announced_opencode_endpoint("opencode server listening on http://127.0.0.1:0"),
+            parse_announced_opencode_endpoint("server listening on http://127.0.0.1:0"),
             None
         );
         assert_eq!(
-            parse_announced_opencode_endpoint(
-                "opencode server listening on http://evil.example:4096"
-            ),
+            parse_announced_opencode_endpoint("server listening on http://evil.example:4096"),
             None
         );
         assert_eq!(
@@ -785,7 +781,7 @@ mod tests {
     fn row1427_account_endpoints_discovers_announced_port_and_drains_large_stdout() {
         use std::io::Write as _;
 
-        // Local stub server answering GET /global/health with {"healthy":true}.
+        // A local stand-in that answers GET /api/info.
         let health_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let health_port = health_listener.local_addr().unwrap().port();
         let stop_server = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -801,7 +797,7 @@ mod tests {
                         let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
                         let mut buf = [0_u8; 512];
                         let _ = stream.read(&mut buf);
-                        let body = r#"{"healthy":true,"version":"1.19.0"}"#;
+                        let body = r#"{"version":"2.6.7","pid":1}"#;
                         let resp = format!(
                             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                             body.len()
@@ -829,7 +825,7 @@ mod tests {
                             "-c",
                             &format!(
                                 "printf 'Warning: OPENCODE_SERVER_PASSWORD is not set; server is unsecured.\\n'; \
-                                 printf 'opencode server listening on http://127.0.0.1:{health_port}\\n'; \
+                                 printf 'server listening on http://127.0.0.1:{health_port}\\n'; \
                                  head -c 131072 /dev/zero | tr '\\0' 'x'; \
                                  sleep 30"
                             ),
@@ -844,7 +840,7 @@ mod tests {
                         }
                     })?;
                     ep.announced_endpoint =
-                        Some(capture_announced_opencode_endpoint(&mut ep.child));
+                        Some(capture_announced_opencode_endpoint(&mut ep.child, None));
                     Ok(ep)
                 },
             )

@@ -63,6 +63,9 @@ const agentCallFailureFallback = (action: "hangup" | "take_over"): string =>
 /** Pending key used while switching mute/speaker on an agent call so Hang up remains actionable. */
 export const agentCallAudioPendingKey = (entryKey: string): string => `${entryKey}\u0000audio`
 
+/** How long a failed action/audio line on a running agent call stays before clearing (row 2241). */
+export const agentCallErrorDismissMs = 5_000
+
 /** An active phone call whose audio is currently streamed to a remote client over the relay (Row 1052). */
 export interface ActiveRemoteCallEntry {
   readonly key: string
@@ -226,6 +229,60 @@ export function useActiveAgentCalls(
   const [pending, setPending] = useState<ReadonlySet<string>>(() => new Set())
   const [actionErrors, setActionErrors] = useState<ReadonlyMap<string, string>>(() => new Map())
   const [audioErrors, setAudioErrors] = useState<ReadonlyMap<string, string>>(() => new Map())
+  const actionErrorTimersRef = useRef(new Map<string, ReturnType<typeof setTimeout>>())
+  const audioErrorTimersRef = useRef(new Map<string, ReturnType<typeof setTimeout>>())
+  useEffect(() => () => {
+    for (const timer of actionErrorTimersRef.current.values()) clearTimeout(timer)
+    for (const timer of audioErrorTimersRef.current.values()) clearTimeout(timer)
+    actionErrorTimersRef.current.clear()
+    audioErrorTimersRef.current.clear()
+  }, [])
+  const clearTimedError = useCallback((
+    timers: Map<string, ReturnType<typeof setTimeout>>,
+    setter: typeof setActionErrors,
+    key: string,
+  ) => {
+    const existing = timers.get(key)
+    if (existing !== undefined) {
+      clearTimeout(existing)
+      timers.delete(key)
+    }
+    setter(current => {
+      if (!current.has(key)) return current
+      const next = new Map(current)
+      next.delete(key)
+      return next
+    })
+  }, [])
+  const setTimedError = useCallback((
+    timers: Map<string, ReturnType<typeof setTimeout>>,
+    setter: typeof setActionErrors,
+    key: string,
+    message: string,
+  ) => {
+    const existing = timers.get(key)
+    if (existing !== undefined) clearTimeout(existing)
+    setter(current => {
+      const next = new Map(current)
+      next.set(key, message)
+      return next
+    })
+    // `calls_audio_not_restored` can mean the other side cannot hear the person, so keep it visible.
+    if (/could not restore the previous audio settings/i.test(message)) {
+      timers.delete(key)
+      return
+    }
+    const timer = setTimeout(() => {
+      timers.delete(key)
+      setter(current => {
+        if (!current.has(key)) return current
+        const next = new Map(current)
+        next.delete(key)
+        return next
+      })
+    }, agentCallErrorDismissMs)
+    timers.set(key, timer)
+  }, [])
   const ownListedIds = [...new Set(
     kernels.filter(kernel => !kernel.shared && kernel.availability.listed).map(kernel => kernel.id),
   )].join("\n")
@@ -387,12 +444,7 @@ export function useActiveAgentCalls(
     (entry, _action, _onCall) => entry.key,
     async (entry, action, onCall) => {
       setPending(current => new Set(current).add(entry.key))
-      setActionErrors(current => {
-        if (!current.has(entry.key)) return current
-        const next = new Map(current)
-        next.delete(entry.key)
-        return next
-      })
+      clearTimedError(actionErrorTimersRef.current, setActionErrors, entry.key)
       try {
         const request = action === "hangup" ? callHangupRequest(entry.call.call_id) : callTakeOverRequest(entry.call.call_id)
         const response = await navigator.requestKernel(entry.kernel.id, request)
@@ -408,11 +460,7 @@ export function useActiveAgentCalls(
         }
       } catch (error) {
         const message = formatRollbackReason(agentCallFailureFallback(action), error, { machineName: entry.kernel.name })
-        setActionErrors(current => {
-          const next = new Map(current)
-          next.set(entry.key, message)
-          return next
-        })
+        setTimedError(actionErrorTimersRef.current, setActionErrors, entry.key, message)
         throw error
       } finally {
         setPending(current => {
@@ -435,12 +483,7 @@ export function useActiveAgentCalls(
     async (entry: ActiveAgentCallEntry, muted: boolean, speaker: boolean) => {
       const pendingKey = agentCallAudioPendingKey(entry.key)
       setPending(current => new Set(current).add(pendingKey))
-      setAudioErrors(current => {
-        if (!current.has(entry.key)) return current
-        const next = new Map(current)
-        next.delete(entry.key)
-        return next
-      })
+      clearTimedError(audioErrorTimersRef.current, setAudioErrors, entry.key)
       try {
         const response = await navigator.requestKernel(
           entry.kernel.id,
@@ -457,11 +500,7 @@ export function useActiveAgentCalls(
         }
       } catch (error) {
         const message = formatRollbackReason("Couldn’t change call audio", error, { machineName: entry.kernel.name })
-        setAudioErrors(current => {
-          const next = new Map(current)
-          next.set(entry.key, message)
-          return next
-        })
+        setTimedError(audioErrorTimersRef.current, setAudioErrors, entry.key, message)
         throw error
       } finally {
         setPending(current => {

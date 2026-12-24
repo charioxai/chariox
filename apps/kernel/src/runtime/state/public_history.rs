@@ -344,6 +344,45 @@ impl KernelRuntimeState {
         Ok(session.clone())
     }
 
+    /// The room whose turn `args` names: the caller's own, or another room of the same owner for
+    /// the answer of an agent the caller started or asked. There it needs the exact turn, and
+    /// only the answer is read. Everything else is refused as an agent this room does not have.
+    fn authorize_public_turn_room(
+        &self,
+        session: &crate::session::RuntimeSession,
+        agent: &crate::agent::AgentInstance,
+        args: &crate::transport::runtime_tools::MetaTurnOverviewArgs,
+    ) -> Result<crate::session::RuntimeSession, DaemonError> {
+        let room = self.authorize_public_history_room(session, agent, None)?;
+        let (Some(reference), Some(turn)) = (args.agent_ref.as_deref(), args.turn_ref.as_deref())
+        else {
+            return Ok(room);
+        };
+        let Ok(target) = self.owned.agent_store.get_agent(reference) else {
+            return Ok(room);
+        };
+        if target.session_id() == room.id() || self.drives_as_room_guest(&room, agent) {
+            return Ok(room);
+        }
+        let Ok(other) = self.owned.session_store.get_session(target.session_id()) else {
+            return Ok(room);
+        };
+        if !self.same_owner(other.owner_user_id(), room.owner_user_id()) {
+            return Ok(room);
+        }
+        let ledger = &self.owned.durable_state_store;
+        let told = || -> Result<bool, DaemonError> {
+            match ledger.agent_turn_task(other.id(), target.id(), turn)? {
+                Some(task) => ledger.agent_was_told_answer(room.id(), agent.id(), &task, turn),
+                None => Ok(false),
+            }
+        };
+        if self.owned.agent_store.is_ancestor(agent.id(), &target) || told()? {
+            return Ok(other);
+        }
+        Ok(room)
+    }
+
     // Canonical state -> projection is the writer lock order. Revalidate outside
     // the projection mutex, then fence invalidation without taking canonical locks.
     fn finish_public_history_snapshot<'a>(
@@ -355,6 +394,15 @@ impl KernelRuntimeState {
         revision: u64,
     ) -> Result<std::sync::MutexGuard<'a, ()>, DaemonError> {
         let current = self.authorize_public_history_room(session, agent, requested)?;
+        self.fence_public_history(&current, room, revision)
+    }
+
+    fn fence_public_history<'a>(
+        &'a self,
+        current: &crate::session::RuntimeSession,
+        room: &crate::session::RuntimeSession,
+        revision: u64,
+    ) -> Result<std::sync::MutexGuard<'a, ()>, DaemonError> {
         let guard = self.owned.operational_history_store.lock_public_history()?;
         self.owned
             .room_secret_observations
@@ -511,7 +559,8 @@ impl KernelRuntimeState {
         let session = session.clone();
         let agent = agent.clone();
         tokio::task::spawn_blocking(move || {
-                let room = state.authorize_public_history_room(&session, &agent, None)?;
+                let room = state.authorize_public_turn_room(&session, &agent, &args)?;
+                let elsewhere = room.id() != session.id();
                 let agents = state.owned.agent_store.get_session_agents(room.id());
                 let _guard = state.owned.operational_history_store.lock_public_history()?;
                 state.owned.room_secret_observations.require(room.id(), false)?;
@@ -520,7 +569,9 @@ impl KernelRuntimeState {
                 // open the turn that holds it, on that agent.
                 let hit = match args.turn_ref.as_deref() {
                     Some(reference) => state.owned.operational_history_store
-                        .read_public_history_locked(room.owner_user_id(), room.id(), reference)?,
+                        .read_public_history_locked(room.owner_user_id(), room.id(), reference)?
+                        // Another room was opened for the named agent only.
+                        .filter(|hit| !elsewhere || args.agent_ref.as_deref() == Some(hit.agent_id.as_str())),
                     None => None,
                 };
                 let target = crate::runtime::room_tool_admission::resolve_agent(
@@ -533,8 +584,13 @@ impl KernelRuntimeState {
                     args.turns_back.unwrap_or(0), args.limit.unwrap_or(200),
                 )?;
                 let mut events = turn.events;
+                // Of another room the answer, and below why the turn failed; not what was asked.
+                if elsewhere {
+                    events.retain(|event| event.kind == HistoryEventKind::ProviderOutput);
+                }
                 drop(_guard);
-                let _guard = state.finish_public_history_snapshot(&session, &agent, &room, None, revision)?;
+                let current = state.authorize_public_turn_room(&session, &agent, &args)?;
+                let _guard = state.fence_public_history(&current, &room, revision)?;
                 for event in &mut events {
                     event.text = state.owned.room_secret_observations
                         .scrub_text_or_withhold(room.id(), &event.text);

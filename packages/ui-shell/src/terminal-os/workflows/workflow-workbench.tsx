@@ -5,6 +5,9 @@ import { ActionControl } from "../action-control.js"
 import { notificationSourcePlace } from "../notification-source-menu.js"
 import { useMenuKeys } from "../use-choice-menu.js"
 import { reportUiError } from "../ui-error.js"
+import { useActionFailureNotice } from "../data/data-context.js"
+import { formatRollbackReason } from "../data/use-action.js"
+import { workflowRefusal } from "../data/workflow-refusals.js"
 import { ChunkLoadFailed } from "../chunk-load-failed.js"
 import { deferredChunk, useDeferredChunk } from "../deferred-chunk.js"
 import { Overlay } from "../overlay.js"
@@ -127,7 +130,8 @@ const WorkflowWorkbench = memo(function WorkflowWorkbench({ controller, navigato
   useMenuKeys(viewMenuOpen ? viewMenu.current?.querySelector<HTMLElement>(".workflow-view-overflow-trigger") ?? null : null, viewMenu, () => setViewMenuOpen(false))
   const selectedId = typeof tab.selectedNodeId === "string" ? tab.selectedNodeId : null
   const select = useCallback((id: string | null) => actions.node(id), [actions.node])
-  const run = (action: () => Promise<unknown>) => { void Promise.resolve().then(action).catch(error => reportUiError("workflow.edit", error)) }
+  const notify = useActionFailureNotice()
+  const run = (action: () => Promise<unknown>) => { void Promise.resolve().then(action).catch(error => { reportUiError("workflow.edit", error); notify?.(formatRollbackReason("Couldn’t change this workflow", workflowRefusal(error))) }) }
   useEffect(() => { if (deskActive && workflow && workflow.id !== tab.workflowId) actions.workflow(workflow.id) }, [deskActive, workflow?.id, tab.workflowId, actions.workflow])
   useEffect(() => {
     let current = true
@@ -693,7 +697,7 @@ const WorkflowWorkbench = memo(function WorkflowWorkbench({ controller, navigato
         return
     }
   })
-  const recovery = state.bridgeLoadFailed ? <div className="workflow-settings"><ChunkLoadFailed message="This Workflow did not load." /></div> : null
+  const recovery = state.bridgeLoadFailed ? <div className="workflow-settings" data-chunk-failed><ChunkLoadFailed message="This Workflow did not load." /></div> : null
   if (!workflow || !state.session) return <div className="workflow-stage workflow-stage-empty" aria-label="Empty workflow canvas">
     {recovery}
     {state.phase === "ready" && state.session && workflows.length === 0 && create ? <ActionControl action="workflow.new"><button type="button" className="desktop-tile desktop-new-room-tile" disabled={creatingWorkflow} onClick={create}>
@@ -715,7 +719,8 @@ const WorkflowWorkbench = memo(function WorkflowWorkbench({ controller, navigato
   const pauseReason = owned.length > 1 ? "Choose a workflow copy before pausing or resuming" : !pauseTarget ? "No active workflow run" : undefined
   const pausePaused = pauseTarget?.status?.toLowerCase() === "paused"
   const stopReason = unfinished.length > 1 ? "Choose a workflow copy before stopping" : !stopTarget ? "No active workflow run" : undefined
-  const status = latestRun?.status?.toLowerCase() === "paused" ? "paused" : latestRun ? "running" : "idle"
+  const starting = state.starting?.has(workflow.id) === true
+  const status = latestRun?.status?.toLowerCase() === "paused" ? "paused" : latestRun || starting ? "running" : "idle"
   const endpoint = workflow.endpoints?.[0]
   const inspectorTitle = inspector?.type === "node_extensions" ? ["Node extensions", `for ${agent?.alias || agent?.id || "Agent"}`] : inspector?.type === "node" ? ["Node", `${node?.public_label || node?.id || ""} (${node?.id || ""})`] : inspector?.type === "workflow" ? ["Workflow", workflow.alias || workflow.id] : inspector?.type === "edge" ? ["Edge", inspector.id] : inspector?.type === "endpoint" ? ["Entry point", inspector.id.slice("endpoint:".length)] : ["Exit", inspector?.id.slice("exit:".length)]
   const workflowReady = surface !== "canvas" || graph.nodes.length === 0 || canvasReady
@@ -730,7 +735,7 @@ const WorkflowWorkbench = memo(function WorkflowWorkbench({ controller, navigato
       </div>
       {phone && surface === "canvas" && <ActionControl action="workflow.inspect"><button type="button" className="workflow-settings-button" aria-label="Select by name" data-phone-section="pick" onClick={event => { event.currentTarget.focus(); setPicking(true) }}>Select by name</button></ActionControl>}
       <div className="workflow-run-controls"><span className={`workflow-run-status ${status}`}><span />{status === "running" ? "Running" : status === "paused" ? "Paused" : "Idle"}</span>
-        <ActionControl action="workflow.run"><button type="button" aria-label="Run workflow" disabled={!endpoint || unfinished.length > 0 || creating !== null} onClick={() => endpoint && unfinished.length === 0 && !creating && run(() => controller.request(invokeWorkflowEndpointRequest(roomId, workflow.id, endpoint.id)))}><Icon name="play" /></button></ActionControl>
+        <ActionControl action="workflow.run"><button type="button" aria-label="Run workflow" disabled={!endpoint || unfinished.length > 0 || starting || creating !== null} onClick={() => endpoint && unfinished.length === 0 && !creating && run(() => controller.request(invokeWorkflowEndpointRequest(roomId, workflow.id, endpoint.id)))}><Icon name="play" /></button></ActionControl>
         <ActionControl action="workflow.run"><button type="button" aria-label={`${pausePaused ? "Resume" : "Pause"} workflow`} disabled={!pauseTarget} title={pauseReason} onClick={() => pauseTarget && run(() => controller.request(pauseTarget.status?.toLowerCase() === "paused" ? resumeWorkflowRunRequest(roomId, pauseTarget.id) : pauseWorkflowRunRequest(roomId, pauseTarget.id)))}><Icon name={pausePaused ? "play" : "pause"} /></button></ActionControl>
         <ActionControl action="workflow.run"><button type="button" aria-label="Stop workflow" disabled={!stopTarget} title={stopReason} onClick={() => stopTarget && run(() => controller.request(cancelWorkflowRunRequest(roomId, stopTarget.id)))}><Icon name="stop" /></button></ActionControl>
       </div>

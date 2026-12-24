@@ -579,6 +579,8 @@ async fn a_free_opencode_substitute_runs_without_a_login_and_a_go_one_does_not()
 async fn an_unauthenticated_go_primary_runs_a_plain_turn_on_the_substitute() {
     crate::test_support::isolated_env_test!();
     let fixture = healthy_primary(&[SUBSTITUTE_A]).await;
+    let opencode = crate::test_support::opencode_2::write_program(fixture._worktree.path());
+    std::env::set_var("CHARIOX_OPENCODE_BIN", &opencode);
     opencode_account_without_login(&fixture);
     fixture
         .runtime
@@ -606,7 +608,7 @@ async fn an_unauthenticated_go_primary_runs_a_plain_turn_on_the_substitute() {
 }
 
 /// An authenticated account whose provider reports every allowance used up until `resets_at_ms`.
-fn exhaust_provider_account(
+pub(super) fn exhaust_provider_account(
     registry: &ProviderAccountProfileRegistry,
     owner_user_id: &str,
     provider: &str,
@@ -641,8 +643,8 @@ fn exhaust_provider_account(
         source: "test.fixture".to_string(),
         observed_at_ms: now_ms,
     };
-    // Codex draws credits once its allowance is gone, so it is blocked only
-    // when its credits are used up too.
+    // Codex and Claude draw credits once the allowance is gone, so an account is
+    // blocked only when its credits are used up too.
     let credits = ProviderAccountUsageMeter {
         meter_id: "credits".to_string(),
         label: "Credits".to_string(),
@@ -652,11 +654,7 @@ fn exhaust_provider_account(
         resets_at_ms: None,
         ..weekly.clone()
     };
-    let meters = if provider == "codex" {
-        vec![weekly, credits]
-    } else {
-        vec![weekly]
-    };
+    let meters = vec![weekly, credits];
     registry.update_usage(
         owner_user_id,
         provider,

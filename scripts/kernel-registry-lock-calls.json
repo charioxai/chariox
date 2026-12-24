@@ -126,12 +126,6 @@
     "reason": "known, tracked: samples_for_key copies a watch snapshot under the registry mutex on the runtime thread for a session process stop or start-now request"
   },
   {
-    "path": "apps/kernel/src/runtime/state/session_process_control.rs",
-    "fn": "stop_session_processes",
-    "call": "samples_for_key",
-    "reason": "known, tracked: samples_for_key copies a watch snapshot under the registry mutex on the runtime thread for a session process stop or start-now request"
-  },
-  {
     "path": "apps/kernel/src/runtime/state/slice_runtime_state.rs",
     "fn": "park_slice_agent_provider_runs",
     "call": "remove_run",

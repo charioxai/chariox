@@ -10,6 +10,7 @@ mod catalog;
 mod download;
 mod engine;
 pub mod languages;
+mod models;
 mod parakeet;
 mod remote;
 pub mod streaming;
@@ -41,13 +42,18 @@ use crate::local::{
     DictationStatus, DICTATION_SAMPLE_RATE_HZ,
 };
 
-pub(crate) fn phone_runtime() -> Option<PathBuf> {
-    std::env::var_os("CHARIOX_PHONE_STT_RUNTIME")
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
+/// The speech library a phone came with. One that was fetched later does not speak in Piper's place yet.
+pub(crate) fn given_runtime() -> Option<PathBuf> {
+    models::given_library()
 }
 
-const RELEASE_MODEL_AFTER: Duration = Duration::from_secs(300);
+/// The phone's speech library. `state_root` is the kernel's private state.
+pub(crate) fn phone_runtime(state_root: &std::path::Path) -> Option<PathBuf> {
+    models::library(&state_root.join("dictation"))
+}
+
+/// How long live words pause on a machine that is too slow for them.
+const PARTIALS_PAUSE: Duration = Duration::from_secs(300);
 const MIN_SPEECH_BYTES: usize = DICTATION_SAMPLE_RATE_HZ as usize * 2 * 3 / 10;
 const PARTIAL_SLOW_THRESHOLD: Duration = Duration::from_millis(2500);
 const SHORT_PARTIAL_AUDIO_BYTES: usize = DICTATION_SAMPLE_RATE_HZ as usize * 2 * 3;
@@ -86,6 +92,8 @@ struct Settings {
     service_explicit: bool,
     /// Each person's recognition languages; without an entry, the phone's language.
     recognition: HashMap<String, languages::LanguageChoice>,
+    /// The person wants the small model although the better one is there.
+    small_model: bool,
 }
 
 enum Download {
@@ -105,13 +113,14 @@ struct Inner {
 
 pub struct DictationService {
     dir: PathBuf,
-    spec: ModelSpec,
-    engine: Arc<dyn SpeechEngine>,
+    small: models::Model,
+    better: Option<models::Better>,
     services: remote::SpeechServices,
     inner: Mutex<Inner>,
     transcribing: Arc<tokio::sync::Semaphore>,
     /// Changes whenever the model is touched, so only the newest idle timer releases it.
     model_use: Arc<AtomicU64>,
+    rest: Arc<crate::speech_rest::ModelRest>,
 }
 
 fn refuse(code: &str, message: &str, retryable: bool) -> DaemonError {
@@ -130,29 +139,43 @@ impl DictationService {
     }
 
     pub(crate) fn new(dir: PathBuf) -> Arc<Self> {
-        if let Some(runtime) = phone_runtime() {
-            return Self::with_parts(
-                dir,
-                ModelSpec::parakeet(),
-                Arc::new(parakeet::Parakeet::new(runtime)),
-            );
-        }
-        Self::with_parts(dir, ModelSpec::pinned(), Arc::new(WhisperEngine::default()))
+        let better = models::Better::for_this_machine(&dir);
+        Self::with_models(
+            dir,
+            ModelSpec::pinned(),
+            Arc::new(WhisperEngine::default()),
+            better,
+        )
     }
 
+    #[cfg(test)]
     pub(crate) fn with_parts(
         dir: PathBuf,
         spec: ModelSpec,
         engine: Arc<dyn SpeechEngine>,
     ) -> Arc<Self> {
-        let settings = std::fs::read(dir.join("settings.json"))
+        Self::with_models(dir, spec, engine, None)
+    }
+
+    fn with_models(
+        dir: PathBuf,
+        spec: ModelSpec,
+        engine: Arc<dyn SpeechEngine>,
+        better: Option<models::Better>,
+    ) -> Arc<Self> {
+        let settings: Settings = std::fs::read(dir.join("settings.json"))
             .ok()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .unwrap_or_default();
+        if let Some(better) = &better {
+            better
+                .unwanted
+                .store(settings.small_model, Ordering::SeqCst);
+        }
         Arc::new(Self {
             dir,
-            spec,
-            engine,
+            small: models::Model { spec, engine },
+            better,
             services: remote::SpeechServices::default(),
             inner: Mutex::new(Inner {
                 download: Download::Idle,
@@ -164,6 +187,7 @@ impl DictationService {
             }),
             transcribing: Arc::new(tokio::sync::Semaphore::new(1)),
             model_use: Arc::new(AtomicU64::new(0)),
+            rest: Arc::default(),
         })
     }
 
@@ -223,6 +247,8 @@ impl DictationService {
                     status: self.start_download(owner),
                 })
             }
+            DictationCommand::DownloadBetterModel { .. } => self.start_better_download(owner),
+            DictationCommand::UseBetterModel { on } => self.use_better_model(owner, on),
             DictationCommand::SetService { service } => self.set_service(owner, service),
             DictationCommand::ClearService => self.set_configured(owner, false),
             DictationCommand::SetLanguages {
@@ -311,16 +337,160 @@ impl DictationService {
         })
     }
 
+    /// The model that works now. The better one only once all of it is there.
+    fn model(&self) -> &models::Model {
+        match &self.better {
+            Some(better)
+                if better.ready(&self.dir)
+                    && !(better.unwanted.load(Ordering::SeqCst) && self.small.ready(&self.dir)) =>
+            {
+                &better.model
+            }
+            _ => &self.small,
+        }
+    }
+
+    /// Fetches the better model. The caller has checked that the person agrees to the network it goes over.
+    fn start_better_download(
+        self: &Arc<Self>,
+        owner: &str,
+    ) -> Result<DictationResult, DaemonError> {
+        let better = self.better_for(owner)?;
+        if !better.ready(&self.dir) && !better.is_downloading() {
+            // Until it is complete, and has been looked at again.
+            self.keep_choice(true)?;
+        }
+        let _ = std::fs::create_dir_all(&self.dir);
+        let free = || crate::runtime::app_snapshot_broker::free_bytes(&self.dir);
+        let begun = better
+            .begin(&self.dir, free)
+            .map_err(|message| refuse("dictation_no_space", &message, true))?;
+        if let Some(received) = begun {
+            let (service, owner) = (self.clone(), owner.to_string());
+            tokio::task::spawn_blocking(move || {
+                let Some(better) = &service.better else {
+                    return;
+                };
+                better.fetch(&service.dir, &received, || service.let_better_work(&owner));
+            });
+        }
+        Ok(DictationResult::Status {
+            status: self.status(owner),
+        })
+    }
+
+    /// Who asked for the better model wants to use it. A language it does not know may have been chosen meanwhile; then
+    /// the small one goes on.
+    fn let_better_work(&self, owner: &str) {
+        let mut inner = self.lock();
+        let phone = languages::phone_language();
+        let knows_all = models::better_knows(&inner.settings.recognition, owner, &phone);
+        if !knows_all {
+            return;
+        }
+        if let Err(error) = self.set_choice(&mut inner, false) {
+            tracing::warn!(%error, "the better speech model could not take over");
+            return;
+        }
+        // Its sentence may still be worked out.
+        drop(inner);
+        self.small.engine.release();
+    }
+
+    fn better_for(&self, owner: &str) -> Result<&models::Better, DaemonError> {
+        let better = self.better.as_ref().ok_or_else(|| {
+            refuse(
+                "dictation_no_better_model",
+                "This machine has one speech model; there is no better one for it.",
+                false,
+            )
+        })?;
+        if let languages::RecognitionLanguages::Only(codes) = self.recognition_languages(owner) {
+            parakeet::validate(&codes)
+                .map_err(|message| refuse("dictation_language_invalid", &message, false))?;
+        }
+        Ok(better)
+    }
+
+    fn use_better_model(
+        self: &Arc<Self>,
+        owner: &str,
+        on: bool,
+    ) -> Result<DictationResult, DaemonError> {
+        let there = if on {
+            self.better_for(owner)?.ready(&self.dir)
+        } else {
+            self.small.ready(&self.dir)
+        };
+        if !there {
+            return Err(refuse(
+                "dictation_model_missing",
+                "That speech model is not downloaded. Download it first.",
+                false,
+            ));
+        }
+        self.keep_choice(!on)?;
+        let service = self.clone();
+        // The other one gives its memory back once its sentence is done.
+        tokio::task::spawn_blocking(move || {
+            for model in [
+                Some(&service.small),
+                service.better.as_ref().map(|b| &b.model),
+            ]
+            .into_iter()
+            .flatten()
+            .filter(|model| !std::ptr::eq(*model, service.model()))
+            {
+                model.engine.release();
+            }
+        });
+        Ok(DictationResult::Status {
+            status: self.status(owner),
+        })
+    }
+
+    fn keep_choice(&self, small_model: bool) -> Result<(), DaemonError> {
+        self.set_choice(&mut self.lock(), small_model)
+    }
+
+    fn set_choice(&self, inner: &mut Inner, small_model: bool) -> Result<(), DaemonError> {
+        let mut next = inner.settings.clone();
+        next.small_model = small_model;
+        self.save_settings(&next)?;
+        inner.settings = next;
+        if let Some(better) = &self.better {
+            better.unwanted.store(small_model, Ordering::SeqCst);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn better_model_is_downloading(&self) -> bool {
+        self.better
+            .as_ref()
+            .is_some_and(models::Better::is_downloading)
+    }
+
+    pub(crate) fn stop_better_download(&self, reason: &str) {
+        if let Some(better) = &self.better {
+            better.stop_download(reason);
+        }
+    }
+
     pub(crate) fn selected_service(&self) -> DictationProvider {
         self.lock().settings.service
     }
 
     pub(crate) fn model_path(&self) -> PathBuf {
-        self.spec.path(&self.dir)
+        self.model().path(&self.dir)
+    }
+
+    /// How long the model stays loaded.
+    pub(crate) fn rest(&self) -> &crate::speech_rest::ModelRest {
+        &self.rest
     }
 
     pub(crate) fn uses_parakeet(&self) -> bool {
-        self.spec.id == parakeet::ID
+        self.model().is_parakeet()
     }
 
     #[cfg(test)]
@@ -331,11 +501,18 @@ impl DictationService {
     pub(crate) fn warm_for_call(&self) {
         if self.model_ready() {
             self.model_use.fetch_add(1, Ordering::SeqCst);
-            if let Err(error) = self.engine.warm(&self.model_path()) {
+            let model = self.model();
+            if let Err(error) = model.engine.warm(&model.path(&self.dir)) {
                 tracing::warn!(%error, "could not preload the speech model");
             }
             self.release_model_when_idle();
         }
+    }
+
+    /// The phone is in use again before the model was loaded for later.
+    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+    pub(crate) fn stop_loading(&self) {
+        self.model().engine.stop_loading();
     }
 
     pub(crate) async fn recognize_caller(
@@ -370,9 +547,11 @@ impl DictationService {
                 // Aborting a speculative turn cannot stop native inference. Hold its permit
                 // until it actually finishes so a resumed sentence never queues unbounded work.
                 let _permit = permit;
-                let heard = service
-                    .engine
-                    .transcribe(&service.model_path(), &samples, &languages);
+                let model = service.model();
+                let heard =
+                    model
+                        .engine
+                        .transcribe(&model.path(&service.dir), &samples, &languages);
                 service.release_model_when_idle();
                 heard
             })
@@ -414,11 +593,7 @@ impl DictationService {
     }
 
     pub(crate) fn model_ready(&self) -> bool {
-        if self.uses_parakeet() {
-            return parakeet::ready(&self.model_path());
-        }
-        std::fs::metadata(self.spec.path(&self.dir))
-            .is_ok_and(|meta| meta.len() == self.spec.size_bytes)
+        self.model().ready(&self.dir)
     }
 
     /// True when an active upload holds only near-digital-zero audio (`<= -85 dBFS`, e.g.
@@ -438,21 +613,24 @@ impl DictationService {
         let _ = inner.uploads.take(owner, upload_id);
     }
 
+    /// Hands over a finished recording for something other than transcription; it is not kept here.
+    pub(crate) fn take_recording(
+        &self,
+        owner: &str,
+        upload_id: &str,
+    ) -> Result<Vec<u8>, DaemonError> {
+        let mut inner = self.lock();
+        inner.partials.clear(owner, upload_id);
+        inner.uploads.take(owner, upload_id).map_err(audio_refusal)
+    }
+
     fn status(&self, owner: &str) -> DictationStatus {
         let inner = self.lock();
-        let model = if self.model_ready() {
+        let used = self.model();
+        let model = if used.ready(&self.dir) {
             DictationModelState::Ready
         } else {
-            match &inner.download {
-                Download::Running(received) => DictationModelState::Downloading {
-                    received_bytes: received.load(Ordering::Relaxed),
-                    total_bytes: self.spec.size_bytes,
-                },
-                Download::Failed(reason) => DictationModelState::Failed {
-                    reason: reason.clone(),
-                },
-                Download::Idle => DictationModelState::NotDownloaded,
-            }
+            inner.download.state(used.spec.size_bytes)
         };
         DictationStatus {
             configured: inner.settings.configured.unwrap_or_else(|| {
@@ -465,9 +643,16 @@ impl DictationService {
             },
             service: inner.settings.service,
             vault_key: vault_key(owner, inner.settings.service),
-            model_id: self.spec.id.clone(),
-            model_size_bytes: self.spec.size_bytes,
+            model_id: used.spec.id.clone(),
+            model_size_bytes: used.spec.size_bytes,
             model,
+            better: self.better.as_ref().map(|better| {
+                better.status(
+                    &self.dir,
+                    self.small.ready(&self.dir),
+                    std::ptr::eq(used, &better.model),
+                )
+            }),
             languages: match inner.settings.recognition.get(owner) {
                 Some(choice) => choice.languages.clone(),
                 None => vec![languages::phone_language()],
@@ -485,7 +670,7 @@ impl DictationService {
         let received = Arc::new(AtomicU64::new(0));
         {
             let mut inner = self.lock();
-            if self.model_ready() || matches!(inner.download, Download::Running(_)) {
+            if self.small.ready(&self.dir) || matches!(inner.download, Download::Running(_)) {
                 drop(inner);
                 return self.status(owner);
             }
@@ -493,7 +678,7 @@ impl DictationService {
         }
         let service = self.clone();
         tokio::task::spawn_blocking(move || {
-            let outcome = download::download_model(&service.spec, &service.dir, &received);
+            let outcome = download::download_model(&service.small.spec, &service.dir, &received);
             service.lock().download = match outcome {
                 Ok(()) => Download::Idle,
                 Err(reason) => Download::Failed(reason),
@@ -684,10 +869,11 @@ impl DictationService {
                         language: language.label(),
                     });
                 }
-                let samples = prepare_local_samples(&pcm, !service.uses_parakeet());
-                let heard = service
+                let model = service.model();
+                let samples = prepare_local_samples(&pcm, !model.is_parakeet());
+                let heard = model
                     .engine
-                    .transcribe(&service.spec.path(&service.dir), &samples, &language)
+                    .transcribe(&model.path(&service.dir), &samples, &language)
                     .map_err(|message| refuse("dictation_transcription_failed", &message, true))?;
                 return Ok(heard);
             }
@@ -724,10 +910,11 @@ impl DictationService {
                             language: language.label(),
                         });
                     }
-                    let samples = prepare_local_samples(&pcm, !service.uses_parakeet());
-                    let heard = service
+                    let model = service.model();
+                    let samples = prepare_local_samples(&pcm, !model.is_parakeet());
+                    let heard = model
                         .engine
-                        .transcribe(&service.spec.path(&service.dir), &samples, &language)
+                        .transcribe(&model.path(&service.dir), &samples, &language)
                         .map_err(|message| {
                             refuse("dictation_transcription_failed", &message, true)
                         })?;
@@ -836,7 +1023,7 @@ impl DictationService {
                     false,
                 ));
             }
-            if !self.engine.supports_fast_partials() {
+            if !self.model().engine.supports_fast_partials() {
                 return Err(refuse(
                     "dictation_partial_unsupported",
                     "Streaming partial transcription is disabled while local speech recognition is too slow for live updates.",
@@ -942,7 +1129,7 @@ impl DictationService {
         };
         let was_loaded = if provider == DictationProvider::Local {
             self.model_use.fetch_add(1, Ordering::SeqCst);
-            self.engine.is_loaded()
+            self.model().engine.is_loaded()
         } else {
             false
         };
@@ -971,7 +1158,7 @@ impl DictationService {
                     Err(remote_err)
                         if error_code_of(&remote_err) == Some("dictation_network")
                             && service.model_ready()
-                            && service.engine.supports_fast_partials() =>
+                            && service.model().engine.supports_fast_partials() =>
                     {
                         local_fallback_inner.store(true, Ordering::SeqCst);
                         service.model_use.fetch_add(1, Ordering::SeqCst);
@@ -986,9 +1173,10 @@ impl DictationService {
                 });
             }
             let samples = prepare_local_samples(&window_pcm, false);
-            service
+            let model = service.model();
+            model
                 .engine
-                .transcribe(&service.spec.path(&service.dir), &samples, &model_language)
+                .transcribe(&model.path(&service.dir), &samples, &model_language)
                 .map_err(|message| refuse("dictation_transcription_failed", &message, true))
         })
         .await;
@@ -1015,7 +1203,7 @@ impl DictationService {
             provider == DictationProvider::Local && elapsed >= inner.partial_slow_threshold;
         // Only a slow warm decode trips the host-wide breaker; a cold load pauses only this upload.
         if is_slow && was_loaded && window_bytes <= SHORT_PARTIAL_AUDIO_BYTES {
-            inner.partials_slow_until = Some(std::time::Instant::now() + RELEASE_MODEL_AFTER);
+            inner.partials_slow_until = Some(std::time::Instant::now() + PARTIALS_PAUSE);
         }
         if inner
             .uploads
@@ -1065,27 +1253,30 @@ impl DictationService {
         languages: &languages::RecognitionLanguages,
     ) -> languages::RecognitionLanguages {
         if let languages::RecognitionLanguages::Only(candidates) = languages {
+            let model = self.model();
             if candidates.len() >= 2
                 && pcm.len() <= MAX_REMOTE_LID_BYTES
-                && self.model_ready()
-                && !self.uses_parakeet()
+                && model.ready(&self.dir)
+                && !model.is_parakeet()
             {
                 let aligned = &pcm[..pcm.len() & !1];
                 if engine::has_local_speech_pcm(aligned) {
                     let samples = prepare_local_samples(aligned, false);
                     let spans = audio::split_pause_segments(&samples);
-                    let model_path = self.spec.path(&self.dir);
+                    let model_path = model.path(&self.dir);
                     self.model_use.fetch_add(1, Ordering::SeqCst);
                     let detected = detect_uniform_language(&spans, |start, end| {
                         if start == 0 && end == samples.len() {
-                            self.engine
+                            model
+                                .engine
                                 .detect_language(&model_path, &samples, candidates)
                         } else {
                             let padded = audio::pad_segment_silence(
                                 &samples[start..end],
                                 audio::WHISPER_PAD_SAMPLES,
                             );
-                            self.engine
+                            model
+                                .engine
                                 .detect_language(&model_path, &padded, candidates)
                         }
                     });
@@ -1109,9 +1300,8 @@ impl DictationService {
             tokio::spawn(async move {
                 let warm_service = service.clone();
                 let _ = tokio::task::spawn_blocking(move || {
-                    let _ = warm_service
-                        .engine
-                        .warm(&warm_service.spec.path(&warm_service.dir));
+                    let model = warm_service.model();
+                    let _ = model.engine.warm(&model.path(&warm_service.dir));
                 })
                 .await;
                 service.release_model_when_idle();
@@ -1130,12 +1320,20 @@ impl DictationService {
     /// Runs after every attempt that can have loaded the model, failed or not.
     fn release_model_when_idle(&self) {
         let latest = self.model_use.fetch_add(1, Ordering::SeqCst) + 1;
-        let engine = self.engine.clone();
+        // Both: the person may have changed the model since the last use.
+        let engines = [
+            Some(&self.small),
+            self.better.as_ref().map(|better| &better.model),
+        ]
+        .map(|model| model.map(|model| model.engine.clone()));
         let model_use = self.model_use.clone();
+        let rest = Arc::clone(&self.rest);
         tokio::spawn(async move {
-            tokio::time::sleep(RELEASE_MODEL_AFTER).await;
-            if model_use.load(Ordering::SeqCst) == latest {
-                engine.release();
+            let unused = || model_use.load(Ordering::SeqCst) == latest;
+            if rest.is_over(unused).await {
+                for engine in engines.into_iter().flatten() {
+                    engine.release();
+                }
             }
         });
     }

@@ -28,13 +28,23 @@ impl KernelRuntimeState {
         &self,
         token: &str,
     ) -> Vec<(String, String, serde_json::Value)> {
-        let mut tools: Vec<_> = self
-            .runtime_tool_specs_for_current_grants(token)
+        self.runtime_catalog_listing_with_granted(token).0
+    }
+
+    pub(crate) fn runtime_catalog_listing_with_granted(
+        &self,
+        token: &str,
+    ) -> (
+        Vec<(String, String, serde_json::Value)>,
+        std::collections::BTreeSet<String>,
+    ) {
+        let (specs, granted) = self.runtime_tool_catalog_for_current_grants(token);
+        let mut tools: Vec<_> = specs
             .into_iter()
             .map(|tool| (tool.name, tool.description, tool.input_schema))
             .collect();
         tools.sort_by(|a, b| a.0.cmp(&b.0));
-        tools
+        (tools, granted)
     }
 
     /// What catalog-change detection compares.

@@ -174,6 +174,7 @@ export class BrowserKernelClient {
   private directSpeedConfirmTimer: ReturnType<typeof setTimeout> | null = null
   private directSpeedCheckInFlight: Promise<void> | null = null
   private readonly onMachineName: ((name: string) => void) | undefined
+  private discoveredMachineName: string | null = null
   private readonly resolveRelayKeypair: () => Promise<RelayKeypair>
 
   constructor(
@@ -650,9 +651,18 @@ export class BrowserKernelClient {
     const protocol = response.refused ? this.bootstrapState.localDaemonProtocolVersion : status?.local_daemon_protocol_version
     if (typeof protocol !== "number" || !Number.isSafeInteger(protocol) || protocol <= 0) throw new KernelNeedsUpdate(null)
     const name = [status?.machine_alias, status?.os_machine_name].find((value): value is string => typeof value === "string" && !!value.trim())
-    if (name) this.onMachineName?.(name.trim())
+    if (name) {
+      const trimmed = name.trim()
+      this.discoveredMachineName = trimmed
+      this.onMachineName?.(trimmed)
+    }
     const advertised = status?.capabilities
     this.bootstrapState.rememberConnectedProtocol(protocol, Array.isArray(advertised) ? advertised.filter((value): value is string => typeof value === "string") : [])
+  }
+
+  /** Machine display name reported by the kernel's latest RelayStatus discovery. */
+  get machineName(): string | null {
+    return this.discoveredMachineName
   }
 
   /** A closed client rejects every request; its owner must replace it. */
@@ -890,6 +900,7 @@ export class BrowserKernelClient {
             () => carrierStillAllowsDirect() && stagedStillValid(),
             () => {
               this.pathSpeed.reset()
+              if (kernelRef) this.localDirect?.noteDirectFast(kernelRef)
             },
           )
         })
@@ -1060,6 +1071,10 @@ export class BrowserKernelClient {
     }
     if (!stillSameDirect()) return
     const decision = this.pathSpeed.evaluateActiveDirect(directRttMs, relayRttMs)
+    if (decision === "keep" && relayRttMs !== null) {
+      this.localDirect?.noteDirectFast(kernelRef)
+      return
+    }
     if (decision === "confirm") {
       if (this.directSpeedConfirmTimer === null) {
         this.directSpeedConfirmTimer = setTimeout(() => {

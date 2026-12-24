@@ -219,13 +219,20 @@ impl DurableKernelStateStore {
         &self,
         command: ValidationCommand,
     ) -> Result<Option<ValidationOperation>, &'static str> {
+        // The pass that shows the cards expires old requests itself; only that must not call for one more.
+        let shows_cards = !matches!(command, ValidationCommand::Expire { .. });
         let (response, receiver) = mpsc::channel();
         self.writer
             .enqueue(DurableWriterRequest::AppValidation(Box::new(
                 ValidationRequest { command, response },
             )))
             .map_err(|_| "STORAGE_UNAVAILABLE")?;
-        crate::durable_state::await_writer_response(receiver).map_err(|_| "STORAGE_UNAVAILABLE")?
+        let reply = crate::durable_state::await_writer_response(receiver)
+            .map_err(|_| "STORAGE_UNAVAILABLE")?;
+        if shows_cards && reply.is_ok() {
+            self.signal_app_request();
+        }
+        reply
     }
 
     /// Owner- and installation-scoped read for `validation.status`.

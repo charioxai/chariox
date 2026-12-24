@@ -138,19 +138,26 @@ fn reads_opencode_observed_sqlite_turns() {
     assert_eq!(turns.len(), 5);
     assert_eq!(turns[0].role, ObservedExternalProviderTurnRole::User);
     assert_eq!(turns[0].text, "Investigate SQLite-backed OpenCode imports.");
-    assert_eq!(turns[0].provider_turn_id.as_deref(), Some("prt_user_text"));
+    assert_eq!(turns[0].provider_turn_id.as_deref(), Some("msg_user"));
     assert_eq!(turns[1].role, ObservedExternalProviderTurnRole::Reasoning);
     assert_eq!(turns[1].text, "Internal reasoning");
-    assert_eq!(turns[1].provider_turn_id.as_deref(), Some("prt_reasoning"));
+    assert_eq!(
+        turns[1].provider_turn_id.as_deref(),
+        Some("msg_assistant:0")
+    );
     assert_eq!(turns[2].role, ObservedExternalProviderTurnRole::Tool);
     assert!(turns[2].text.contains("TOOL_STEP_01"));
+    assert!(turns[2].text.contains("shell"));
     assert!(turns[2].text.contains("created"));
-    assert_eq!(turns[2].provider_turn_id.as_deref(), Some("prt_tool"));
+    assert_eq!(
+        turns[2].provider_turn_id.as_deref(),
+        Some("msg_assistant:1")
+    );
     assert_eq!(turns[3].role, ObservedExternalProviderTurnRole::Assistant);
-    assert_eq!(turns[3].text, "Use the session, message, and part tables.");
+    assert_eq!(turns[3].text, "Read the messages and their parts.");
     assert_eq!(
         turns[3].provider_turn_id.as_deref(),
-        Some("prt_assistant_text")
+        Some("msg_assistant:2")
     );
     assert_eq!(turns[4].role, ObservedExternalProviderTurnRole::Status);
     assert_eq!(
@@ -159,6 +166,54 @@ fn reads_opencode_observed_sqlite_turns() {
     );
     assert!(turns[4].text.contains("opencode message completed"));
     assert!(turns[4].text.contains("kimi-k2.6"));
+}
+
+/// Row 1644: after a restart a turn whose record ends with the final answer is not asked again.
+#[test]
+fn only_a_finished_opencode_record_has_a_final_answer() {
+    for (finish, expected) in [
+        ("stop", Some("Read the messages and their parts.")),
+        // Between two steps, and cut off.
+        ("tool-calls", None),
+        ("length", None),
+    ] {
+        let temp = temp_dir(&format!("opencode-final-answer-{finish}"));
+        let db_path = temp.path().join("opencode.db");
+        seed_opencode_sqlite(&db_path);
+        Connection::open(&db_path)
+            .expect("sqlite fixture should reopen")
+            .execute(
+                "update session_message set data = json_set(data, '$.finish', ?1) where id = 'msg_assistant'",
+                [finish],
+            )
+            .unwrap();
+        let turns = read_opencode_observed_turns(temp.path(), "ses_sqlite_1");
+        assert_eq!(
+            crate::provider::ExternalProviderObservationPolicy::for_provider("opencode")
+                .final_answer_since(&turns, 0),
+            expected,
+            "{finish}: {turns:?}"
+        );
+    }
+    // The provider named an error in the message it closed.
+    let temp = temp_dir("opencode-final-answer-error");
+    let db_path = temp.path().join("opencode.db");
+    seed_opencode_sqlite(&db_path);
+    Connection::open(&db_path)
+        .expect("sqlite fixture should reopen")
+        .execute(
+            "update session_message set data = json_set(data, '$.finish', 'stop', '$.error', \
+             json('{\"name\":\"APIError\"}')) where id = 'msg_assistant'",
+            [],
+        )
+        .unwrap();
+    let turns = read_opencode_observed_turns(temp.path(), "ses_sqlite_1");
+    assert_eq!(
+        crate::provider::ExternalProviderObservationPolicy::for_provider("opencode")
+            .final_answer_since(&turns, 0),
+        None,
+        "{turns:?}"
+    );
 }
 
 #[test]
@@ -174,19 +229,19 @@ fn opencode_sqlite_observation_cache_is_scoped_to_the_attached_session() {
     let connection = Connection::open(&db_path).expect("sqlite fixture should reopen");
     connection
         .execute(
-            "update part set session_id = ?1 where session_id = 'ses_sqlite_1'",
+            "update session_part set session_id = ?1 where session_id = 'ses_sqlite_1'",
             [provider_session_id],
         )
         .unwrap();
     connection
         .execute(
-            "update message set session_id = ?1 where session_id = 'ses_sqlite_1'",
+            "update session_message set session_id = ?1 where session_id = 'ses_sqlite_1'",
             [provider_session_id],
         )
         .unwrap();
     connection
         .execute(
-            "update session set id = ?1 where id = 'ses_sqlite_1'",
+            "update session_v2 set id = ?1 where id = 'ses_sqlite_1'",
             [provider_session_id],
         )
         .unwrap();
@@ -203,23 +258,14 @@ fn opencode_sqlite_observation_cache_is_scoped_to_the_attached_session() {
     connection
         .execute_batch(
             r#"
-            insert into session (
-                id, project_id, slug, directory, title, version,
-                time_created, time_updated
-            ) values (
+            insert into session_v2 values (
                 'ses_sqlite_unrelated', 'project_2', 'unrelated',
-                '/repo/unrelated', 'Unrelated session', '0.0.0',
+                '/repo/unrelated', 'Unrelated session', '2.6.7',
                 1782114000000, 1782114000000
             );
-            insert into message (id, session_id, time_created, time_updated, data)
-            values (
-                'msg_unrelated', 'ses_sqlite_unrelated', 1782114000001, 1782114000001,
-                '{"role":"user"}'
-            );
-            insert into part (id, message_id, session_id, time_created, time_updated, data)
-            values (
-                'prt_unrelated', 'msg_unrelated', 'ses_sqlite_unrelated',
-                1782114000001, 1782114000001, '{"type":"text","text":"Unrelated"}'
+            insert into session_message values (
+                'msg_unrelated', 'ses_sqlite_unrelated', 'user', 1,
+                1782114000001, 1782114000001, '{"text":"Unrelated"}'
             );
             "#,
         )
@@ -235,13 +281,13 @@ fn opencode_sqlite_observation_cache_is_scoped_to_the_attached_session() {
     let connection = Connection::open(&db_path).expect("sqlite fixture should reopen");
     connection
         .execute(
-            "update part set data = ?1, time_updated = 1782115000000 where id = 'prt_assistant_text'",
+            "update session_part set data = ?1, time_updated = 1782115000000 where message_id = 'msg_assistant' and ordinal = 2",
             [r#"{"type":"text","text":"Session-specific update."}"#],
         )
         .unwrap();
     connection
         .execute(
-            "update session set time_updated = 1782115000000 where id = ?1",
+            "update session_v2 set time_updated = 1782115000000 where id = ?1",
             [provider_session_id],
         )
         .unwrap();

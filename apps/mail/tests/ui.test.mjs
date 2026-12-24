@@ -14,9 +14,7 @@ import {
   chunkBytesForStaging,
   composeBodyWithSignatureAndQuote,
   createRemoteImagePolicy,
-  extractLinksFromHtml,
   getOutboxActionsForRow,
-  isDeceptiveLink,
   parseAuthResultsSummary,
   parseSearchQuery,
   resolveKeyboardShortcut,
@@ -24,6 +22,7 @@ import {
   summarizeOutboxCounts,
   validateMailPort,
 } from '../ui/components/utils.mjs';
+import { LINK_REPORTER, LINK_REPORTER_HASH } from '../../../packages/app-view-host/link-reporter.mjs';
 import { createMessageListView, groupMessagesByThread, sortMessageItems } from '../ui/components/message-list.mjs';
 import { createReaderView } from '../ui/components/reader.mjs';
 import { MailDatabase } from '../runtime/db.mjs';
@@ -32,19 +31,20 @@ import { MailOutboxService } from '../runtime/outbox.mjs';
 import { createComposerController } from '../ui/components/composer.mjs';
 
 describe('HTML iframe sandbox & strict CSP generation', () => {
-  it('generates strict default CSP blocking remote images and empty sandbox attribute', () => {
+  it('generates strict default CSP blocking remote images, and lets only the link reporter run', () => {
     const html = '<p>Hello</p><script>alert(1)</script><img src="https://tracker.test/pixel.png" onerror="evil()" /><a href="javascript:alert(2)">click</a>';
     const spec = buildReaderIframeSpec(html, { readerTheme: 'dark' });
 
-    assert.equal(spec.sandbox, '');
+    assert.equal(spec.sandbox, 'allow-scripts');
     assert.equal(spec.referrerPolicy, 'no-referrer');
     assert.equal(
       spec.csp,
-      "default-src 'none'; style-src data:; img-src data: cid:; font-src data:;",
+      `default-src 'none'; script-src ${LINK_REPORTER_HASH}; style-src data:; img-src data: cid:; font-src data:;`,
     );
     assert.equal(spec.blockedCount, 1);
     assert.ok(spec.srcdoc.includes('http-equiv="Content-Security-Policy"'));
-    assert.ok(!spec.srcdoc.includes('<script>'));
+    assert.deepEqual(spec.srcdoc.match(/<script[\s\S]*?<\/script>/gi), [`<script>${LINK_REPORTER}</script>`]);
+    assert.ok(spec.srcdoc.indexOf('<script>') < spec.srcdoc.indexOf('<body>'), 'it listens before the email is read');
     assert.ok(!spec.srcdoc.includes('onerror='));
     assert.ok(!spec.srcdoc.includes('javascript:alert'));
     assert.ok(spec.srcdoc.includes('class="chx-blocked-img chx-blocked-img-unsized"'));
@@ -72,7 +72,7 @@ describe('HTML iframe sandbox & strict CSP generation', () => {
     ]);
     const spec = buildReaderIframeSpec(preSanitized, { loadedImages });
     assert.equal(spec.csp, buildSafeHtmlCsp());
-    assert.equal(buildSafeHtmlCsp(), "default-src 'none'; style-src data:; img-src data: cid:; font-src data:;");
+    assert.equal(buildSafeHtmlCsp(), `default-src 'none'; script-src ${LINK_REPORTER_HASH}; style-src data:; img-src data: cid:; font-src data:;`);
     assert.ok(spec.srcdoc.includes('<img src="data:image/jpeg;base64,/9j/AAAA" alt="hero">'));
     assert.ok(spec.srcdoc.includes('aria-label="Image too large to load"'));
     assert.ok(spec.srcdoc.includes('<span class="chx-blocked-img-note">Image too large to load</span>'));
@@ -333,25 +333,25 @@ describe('Keyboard shortcut dispatch', () => {
 describe('Outbox state action mapping & summary counts', () => {
   it('maps paused_rebind, partial_failure, uncertain, queued, and sending to exact actions and reconcile RPCs', () => {
     const rebindActs = getOutboxActionsForRow({ status: 'paused_rebind' });
-    assert.deepEqual(rebindActs.map((a) => a.label), ['Send with new account', 'Discard']);
+    assert.deepEqual(rebindActs.map((a) => a.label), ['Send', 'Edit', 'Move to Drafts']);
     assert.deepEqual(buildOutboxReconcileInput('out-1', 'send_new_account', 'paused_rebind'), {
       resolveOutboxId: 'out-1',
       resolution: 'send_again',
     });
-    assert.deepEqual(buildOutboxReconcileInput('out-1', 'discard', 'paused_rebind'), {
+    assert.deepEqual(buildOutboxReconcileInput('out-1', 'to_drafts', 'paused_rebind'), {
       resolveOutboxId: 'out-1',
-      resolution: 'discard',
+      resolution: 'to_draft',
     });
 
     const partialActs = getOutboxActionsForRow({ status: 'partial_failure' });
-    assert.deepEqual(partialActs.map((a) => a.label), ['Retry failed', 'Discard']);
+    assert.deepEqual(partialActs.map((a) => a.label), ['Try again', 'Move to Drafts']);
     assert.deepEqual(buildOutboxReconcileInput('out-2', 'retry_failed', 'partial_failure'), {
       resolveOutboxId: 'out-2',
       resolution: 'retry_rejected',
     });
 
     const uncertainActs = getOutboxActionsForRow({ status: 'uncertain' });
-    assert.deepEqual(uncertainActs.map((a) => a.label), ['Mark as sent', 'Send again', 'Discard']);
+    assert.deepEqual(uncertainActs.map((a) => a.label), ['It was sent', 'Send again', 'Move to Drafts']);
     assert.deepEqual(buildOutboxReconcileInput('out-3', 'mark_sent', 'uncertain'), {
       resolveOutboxId: 'out-3',
       resolution: 'mark_sent',
@@ -458,7 +458,7 @@ describe('Structured search, folder tree, port validation, signature & threading
 });
 
 describe('M3 real entry-point flows (HTML paging, thread paging, schedule send, SQLite prefs, links)', () => {
-  it('strips iframe link navigation and detects deceptive links for openLink handoff', () => {
+  it('strips iframe link navigation and gives each link a number and its real address', () => {
     const html = '<p><a href="https://evil.test/login">https://paypal.com/verify</a> and <a href="https://docs.chariox.com/mail">Read docs</a></p>';
     const spec = buildReaderIframeSpec(html, { readerTheme: 'light' });
     assert.ok(!/<a\b[^>]*\shref=/i.test(spec.srcdoc), 'iframe srcdoc must not contain navigable link href attributes');
@@ -467,14 +467,13 @@ describe('M3 real entry-point flows (HTML paging, thread paging, schedule send, 
     const hrefTags = spec.srcdoc.match(/<[^>]*\shref\s*=[^>]*>/gi) ?? [];
     assert.equal(hrefTags.length, 1, `only the reader stylesheet may carry an href: ${hrefTags.join(' | ')}`);
     assert.match(hrefTags[0], /^<link rel="stylesheet" href="data:text\/css;base64,[A-Za-z0-9+/=]+">$/);
-    assert.ok(spec.srcdoc.includes('data-external-href="https://evil.test/login"'));
-
-    const links = extractLinksFromHtml(html);
-    assert.equal(links.length, 2);
-    assert.equal(links[0].deceptive, true);
-    assert.equal(links[1].deceptive, false);
-    assert.equal(isDeceptiveLink('paypal.com', 'https://evil.test/x'), true);
-    assert.equal(isDeceptiveLink('paypal.com', 'https://www.paypal.com/x'), false);
+    const [[first, evil], [, docs]] = spec.hrefs;
+    assert.deepEqual([evil, docs], ['https://evil.test/login', 'https://docs.chariox.com/mail']);
+    assert.ok(spec.srcdoc.includes(`<a data-chx-link="${first}" title="https://evil.test/login" role="link" tabindex="0">https://paypal.com/verify</a>`), spec.srcdoc);
+    // A number is new each time, so an email cannot know it; what the sender writes stands behind ours and is not read.
+    assert.ok(!buildReaderIframeSpec(html, {}).hrefs.has(first));
+    const forged = buildReaderIframeSpec('<a data-chx-link="1" title="https://bank.test/" href="https://evil.test/">x</a>', {});
+    assert.match(forged.srcdoc, /<a data-chx-link="\d+" title="https:\/\/evil\.test\/" role="link" tabindex="0" data-chx-link="1"/);
   });
 
   it('row 1209: no link, refresh or animation of any element or spelling can navigate the reader frame', () => {
@@ -663,10 +662,9 @@ describe('M3 real entry-point flows (HTML paging, thread paging, schedule send, 
       assert.ok(parts.some((part) => part.includes(inlineImage)), 'one part carries the whole inline image');
       assert.equal(parts.join(''), inlineHtml);
 
-      // 3. SQLite identities + remote_image_allowlist + disabledAgentActions round-trip
+      // 3. SQLite identities + remote_image_allowlist round-trip
       const prefRes = actions.mailPreferences({
         update: {
-          disabledAgentActions: ['mail_delete'],
           identitiesByAccount: {
             'acct-1': [
               { id: 'id-work', accountId: 'acct-1', name: 'Alice CEO', email: 'ceo@example.test', replyTo: 'reply@example.test', isDefault: true },
@@ -679,10 +677,6 @@ describe('M3 real entry-point flows (HTML paging, thread paging, schedule send, 
       assert.equal(prefRes.remoteImageAllowlist.length, 1);
       assert.equal(prefRes.remoteImageAllowlist[0].accountId, 'acct-1');
       assert.equal(prefRes.remoteImageAllowlist[0].senderAddress, 'news@example.test');
-
-      const vs = actions.viewState();
-      assert.deepEqual(vs.disabledAgentActions, ['mail_delete']);
-      assert.ok(!actions.viewActions().some((a) => a.name === 'mail_delete'));
 
       // 4. Draft uses selected SQLite identity for From and can be undone (discarded) cleanly
       const draft = actions.mailDraft({
@@ -699,7 +693,7 @@ describe('M3 real entry-point flows (HTML paging, thread paging, schedule send, 
       const futureMs = Date.now() + 3_600_000;
       const preview = actions.mailSendPreview({ ...draft.sendSnapshot, sendAfterMs: futureMs });
       assert.ok(
-        preview.rows.some((r) => r.label === 'Scheduled for' && r.value.includes('T')),
+        preview.rows.some((r) => r.label === 'Scheduled for' && r.value === `${new Date(futureMs).toISOString().slice(0, 16).replace('T', ' ')} UTC`),
         'mailSendPreview must display Scheduled for timestamp',
       );
       const schedRes = await actions.mailSend({ ...draft.sendSnapshot, sendAfterMs: futureMs });
@@ -1337,6 +1331,7 @@ describe('Row 1155: Mail follows Chariox theme light/dark and palette tokens', (
     };
     globalThis.window = {
       matchMedia: () => ({ matches: true }),
+      addEventListener: () => {},
     };
 
     try {
@@ -1458,7 +1453,7 @@ describe('Row 1158: Apple Mail-style icon toolbar, Chariox menu, UI fonts, and p
     for (const expected of [
       'reply_all', 'forward', 'edit_as_new', 'toggle-read', 'star', 'label',
       'toggle-format', 'toggle-fixed-width', 'toggle-reader-theme',
-      'zoom-out', 'zoom-in', 'raw_headers', 'print', 'delete_permanent',
+      'zoom-out', 'zoom-in', 'raw_headers', 'delete_permanent',
     ]) {
       assert.ok(menuActions.includes(expected), `expected ${expected} inside #reader-more-menu`);
     }
@@ -1593,7 +1588,7 @@ describe('Row 1158: Apple Mail-style icon toolbar, Chariox menu, UI fonts, and p
       const menuEl = makeNode('div', { id: 'more-menu', class: 'chariox-menu hidden' });
       const item1 = makeNode('button', { role: 'menuitem', dataset: { readerAction: 'reply_all' } });
       const item2 = makeNode('button', { role: 'menuitem', dataset: { readerAction: 'forward' } });
-      const item3 = makeNode('button', { role: 'menuitem', dataset: { readerAction: 'print' } });
+      const item3 = makeNode('button', { role: 'menuitem', dataset: { readerAction: 'star' } });
       menuEl.children.push(item1, item2, item3);
 
       const picked = [];
@@ -1764,4 +1759,10 @@ it('uses the same 24-hour clock in the list and the reader, even at midnight', a
   const midnight = new Date(2026, 11, 15, 0, 7).getTime();
   assert.equal(formatTimestamp(midnight, 'contextual', midnight), '00:07');
   assert.match(formatTimestamp(midnight, 'full'), /00:07/);
+  // The line above a quoted text says it the same way: the person's own format, without seconds.
+  for (const replyMode of ['reply', 'forward']) {
+    const quote = composeBodyWithSignatureAndQuote({ replyMode, originalMessage: { from: 'bob@example.net', dateMs: midnight, subject: 'Report', textBody: 'Hello' } });
+    assert.ok(quote.includes(formatTimestamp(midnight, 'full')), quote);
+    assert.doesNotMatch(quote, /00?:07:/);
+  }
 });

@@ -2,19 +2,59 @@
 import {PortableEncoder} from './kernel-browser-display.mjs';
 import {randomUUID} from 'node:crypto';
 function codecRuntime() {
- let encoder,pending,configuration,encoderShape,selected,busy=false,lastTimestamp=0,hardwareFailed=false;
+ let encoder,pending,configuration,encoderShape,selected,busy=false,lastTimestamp=0,hardwareFailed=false,vp8NeedsBt709=false,i420Canvas=null,i420Ctx=null,i420Buffer=null;
  const finish=(error,value)=>{const p=pending;pending=null;if(!p)return;clearTimeout(p.timer);error?p.reject(error):p.resolve(value)};
  const base64=bytes=>{let text='';for(let i=0;i<bytes.length;i+=8192)text+=String.fromCharCode(...bytes.subarray(i,i+8192));return btoa(text)};
  const decodeBase64=image=>{if(typeof Uint8Array.fromBase64==='function')return Uint8Array.fromBase64(image);const text=atob(image),bytes=new Uint8Array(text.length);for(let i=0;i<text.length;i++)bytes[i]=text.charCodeAt(i);return bytes};
  const resetEncoder=()=>{try{encoder?.close()}catch{}encoder=null;configuration=null;encoderShape=null};
  const makeConfig=(codec,width,height,bitrate,useSoftware)=>({codec,width,height,framerate:60,bitrate:Math.floor(bitrate*.45),bitrateMode:'variable',latencyMode:'realtime',hardwareAcceleration:useSoftware?'prefer-software':'prefer-hardware',...(codec.startsWith('avc')?{avc:{format:'annexb'}}:{})});
+ // Row 1610: browsers such as Debian Chromium 147 convert RGB ImageBitmaps to BT.601 (smpte170m) for VP8 while
+ // WebCodecs VideoDecoder defaults to BT.709, shifting motion colours until exact PNG repair settles. Convert to
+ // explicit BT.709 limited-range I420 only when the browser's VP8 encoder reports a non-BT.709 matrix.
+ const toBt709I420Frame=(bitmap,timestamp)=>{
+  if(typeof OffscreenCanvas==='undefined')return null;
+  const w=bitmap.width,h=bitmap.height;
+  if(!i420Canvas||i420Canvas.width!==w||i420Canvas.height!==h){
+   i420Canvas=new OffscreenCanvas(w,h);
+   i420Ctx=i420Canvas.getContext('2d',{willReadFrequently:true});
+   i420Buffer=null;
+  }
+  if(!i420Ctx)return null;
+  i420Ctx.drawImage(bitmap,0,0);
+  const rgba=i420Ctx.getImageData(0,0,w,h).data;
+  const ySize=w*h,uvW=(w+1)>>1,uvH=(h+1)>>1,uvSize=uvW*uvH,total=ySize+uvSize*2;
+  if(!i420Buffer||i420Buffer.length!==total)i420Buffer=new Uint8Array(total);
+  const out=i420Buffer,uOff=ySize,vOff=ySize+uvSize;
+  for(let y=0;y<h;y+=2){
+   const y1=y+1<h?y+1:y,row0=y*w,row1=y1*w,uvRow=(y>>1)*uvW;
+   for(let x=0;x<w;x+=2){
+    const x1=x+1<w?x+1:x;
+    const p00=(row0+x)<<2,p01=(row0+x1)<<2,p10=(row1+x)<<2,p11=(row1+x1)<<2;
+    const r00=rgba[p00],g00=rgba[p00+1],b00=rgba[p00+2];
+    const r01=rgba[p01],g01=rgba[p01+1],b01=rgba[p01+2];
+    const r10=rgba[p10],g10=rgba[p10+1],b10=rgba[p10+2];
+    const r11=rgba[p11],g11=rgba[p11+1],b11=rgba[p11+2];
+    out[row0+x]=((47*r00+157*g00+16*b00+128)>>8)+16;
+    if(x1!==x)out[row0+x1]=((47*r01+157*g01+16*b01+128)>>8)+16;
+    if(y1!==y){
+     out[row1+x]=((47*r10+157*g10+16*b10+128)>>8)+16;
+     if(x1!==x)out[row1+x1]=((47*r11+157*g11+16*b11+128)>>8)+16;
+    }
+    const r=(r00+r01+r10+r11+2)>>2,g=(g00+g01+g10+g11+2)>>2,b=(b00+b01+b10+b11+2)>>2;
+    const ui=uvRow+(x>>1);
+    out[uOff+ui]=((-26*r-87*g+112*b+128)>>8)+128;
+    out[vOff+ui]=((112*r-102*g-10*b+128)>>8)+128;
+   }
+  }
+  return new VideoFrame(out,{format:'I420',codedWidth:w,codedHeight:h,timestamp,colorSpace:{primaries:'bt709',transfer:'bt709',matrix:'bt709',fullRange:false}});
+ };
  const encodeFrame=(bitmap,config,keyFrame,timeoutMs=5000)=>{
   const signature=JSON.stringify(config);
   const shape=JSON.stringify([config.codec,config.width,config.height,config.hardwareAcceleration]);
   let needKey=Boolean(keyFrame);
   if(!encoder||encoderShape!==shape){
    resetEncoder();
-   encoder=new VideoEncoder({output:chunk=>{try{if(chunk.byteLength>3*1024*1024)throw Error('output bound');const value=new Uint8Array(chunk.byteLength);chunk.copyTo(value);finish(null,{data_base64:base64(value),key:chunk.type==='key',acceleration:config.hardwareAcceleration})}catch(error){finish(error)}},error:()=>{resetEncoder();finish(Error('encode failed'))}});
+   encoder=new VideoEncoder({output:(chunk,metadata)=>{try{if(chunk.byteLength>3*1024*1024)throw Error('output bound');const value=new Uint8Array(chunk.byteLength);chunk.copyTo(value);finish(null,{data_base64:base64(value),key:chunk.type==='key',acceleration:config.hardwareAcceleration,colorMatrix:metadata?.decoderConfig?.colorSpace?.matrix??null})}catch(error){finish(error)}},error:()=>{resetEncoder();finish(Error('encode failed'))}});
    try{encoder.configure(config);}catch(error){resetEncoder();throw error;}
    encoderShape=shape;configuration=signature;needKey=true;
   }else if(configuration!==signature){
@@ -25,12 +65,22 @@ function codecRuntime() {
   return new Promise((resolve,reject)=>{
    pending={resolve,reject,timer:setTimeout(()=>{resetEncoder();finish(Error('encode timeout'))},timeoutMs)};
    lastTimestamp=Math.max(lastTimestamp+1,Math.round(performance.now()*1000));
-   const frame=new VideoFrame(bitmap,{timestamp:lastTimestamp});
+   const frame=(config.codec==='vp8'&&vp8NeedsBt709?toBt709I420Frame(bitmap,lastTimestamp):null)??new VideoFrame(bitmap,{timestamp:lastTimestamp});
    try{encoder.encode(frame,{keyFrame:needKey})}catch(error){resetEncoder();finish(error)}finally{frame.close()}
   });
  };
+ const encodeWithBt709Check=async(bitmap,config,keyFrame,timeoutMs)=>{
+  let result=await encodeFrame(bitmap,config,keyFrame,timeoutMs);
+  if(config.codec==='vp8'&&!vp8NeedsBt709&&typeof result.colorMatrix==='string'&&result.colorMatrix!=='bt709'&&typeof OffscreenCanvas!=='undefined'){
+   vp8NeedsBt709=true;
+   resetEncoder();
+   result=await encodeFrame(bitmap,config,true,timeoutMs);
+  }
+  const {colorMatrix:_ignore,...clean}=result;
+  return clean;
+ };
  const codec={
-  close(){resetEncoder();finish(Error('closed'));selected=null;lastTimestamp=0},
+  close(){resetEncoder();i420Canvas=null;i420Ctx=null;i420Buffer=null;finish(Error('closed'));selected=null;lastTimestamp=0},
   async probe({codec,preferSoftware}){
    if(typeof VideoEncoder==='undefined')return false;
    const useSoftware=Boolean(preferSoftware||hardwareFailed);
@@ -69,7 +119,7 @@ function codecRuntime() {
      selected={signature:requestSignature,config};
     }
     try{
-     return await encodeFrame(bitmap,config,reset,config.hardwareAcceleration==='prefer-hardware'?2000:5000);
+     return await encodeWithBt709Check(bitmap,config,reset,config.hardwareAcceleration==='prefer-hardware'?2000:5000);
     }catch(error){
      // Row 1218: if hardware acceleration (e.g. VideoToolbox on macOS) fails or stalls mid-stream,
      // switch cleanly to prefer-software with an independent keyframe instead of killing the push pump.
@@ -78,7 +128,7 @@ function codecRuntime() {
      const swConfig=makeConfig(codec,bitmap.width,bitmap.height,bitrate,true);
      if(!(await VideoEncoder.isConfigSupported(swConfig).catch(()=>null))?.supported)throw error;
      selected={signature:JSON.stringify([codec,bitmap.width,bitmap.height,bitrate,true]),config:swConfig};
-     return {...await encodeFrame(bitmap,swConfig,true,5000),softwareFallback:true};
+     return {...await encodeWithBt709Check(bitmap,swConfig,true,5000),softwareFallback:true};
     }
    }finally{bitmap?.close();full?.close();busy=false}
   }

@@ -83,8 +83,14 @@ impl KernelRuntimeState {
             .user_config
             .credential_vault;
 
-        match command {
-            VoiceCommand::Status => Ok(VoiceResult::Status {
+        if let VoiceCommand::RecordOwnerVoice { .. } | VoiceCommand::DeleteOwnerVoice = &command {
+            self.set_owner_voice(owner, &command).await?;
+        }
+
+        let mut result = match command {
+            VoiceCommand::Status
+            | VoiceCommand::RecordOwnerVoice { .. }
+            | VoiceCommand::DeleteOwnerVoice => Ok(VoiceResult::Status {
                 status: self.owned.voice.status(owner, Some(&config)),
             }),
             VoiceCommand::DownloadModel => Ok(VoiceResult::Status {
@@ -275,7 +281,43 @@ impl KernelRuntimeState {
                     provider_id: canonical_provider.to_string(),
                 })
             }
+        }?;
+        if let VoiceResult::Status { status } = &mut result {
+            let voice = self.owned.calls.owner_voice();
+            status.owner_voice = voice.map(|voice| voice.status(owner));
         }
+        Ok(result)
+    }
+
+    /// Row 1409: records or deletes how the person sounds on calls from their own number.
+    async fn set_owner_voice(
+        &self,
+        owner: &str,
+        command: &VoiceCommand,
+    ) -> Result<(), DaemonError> {
+        let Some(voice) = self.owned.calls.owner_voice().cloned() else {
+            return Err(DaemonError::RelayTransport {
+                operation: "voice",
+                code: "owner_voice_unavailable".into(),
+                message:
+                    "Only a phone with local speech recognition can recognise your voice on calls."
+                        .into(),
+                retryable: false,
+            });
+        };
+        if let VoiceCommand::RecordOwnerVoice { upload_id } = command {
+            let recording = self.owned.dictation.take_recording(owner, upload_id)?;
+            return voice.set_up(owner, recording).await;
+        }
+        let owner = owner.to_string();
+        tokio::task::spawn_blocking(move || voice.delete(&owner))
+            .await
+            .map_err(|error| DaemonError::RelayTransport {
+                operation: "voice",
+                code: "owner_voice_not_deleted".into(),
+                message: format!("Your voice could not be deleted: {error}. Try again."),
+                retryable: true,
+            })?
     }
 
     /// Where a prompt the person submitted stands: still queued or running, answered, or ended with no answer.

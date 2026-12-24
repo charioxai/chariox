@@ -253,6 +253,28 @@ test("row 1071: the agent totals alone open Start and name each state", async t 
   assert.equal(start_.getAttribute("aria-expanded"), "true")
 })
 
+test("the keyboard goes to Start when the agents panel closes with the focused control in it", async t => {
+  const shell = await start(t), start_ = shell.doc.querySelector<HTMLElement>("[data-dock-start]")!, hint = shell.doc.querySelector(".app-tooltip")!
+  // The test page does not know which focus came by keyboard; here every one did.
+  start_.matches = selector => selector === ":focus-visible" || shell.doc.defaultView!.HTMLElement.prototype.matches.call(start_, selector)
+  for (const close of ["Escape", "New assistant"] as const) {
+    await shell.click("[data-dock-start]")
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 30)) })
+    const button = shell.doc.querySelector<HTMLElement>("[data-agents-panel] [data-action='new-assistant']")!
+    await act(async () => { button.focus() })
+    assert.ok(shell.doc.activeElement === button)
+    if (close === "Escape") await shell.press({ key: "Escape" }); else await shell.click("[data-agents-panel] [data-action='new-assistant']")
+    assert.ok(shell.doc.querySelector("[data-agents-panel]") === null, `${close} closes the panel`)
+    assert.ok(shell.doc.activeElement === start_, `after ${close} the keyboard is on Start, not on nothing`)
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 1100)) })
+    assert.ok(!hint.classList.contains("visible"), `after ${close} Start's hint does not cover the prompt`)
+  }
+  // Moved there by the person, from a control that stays, Start still says what it is.
+  await act(async () => { shell.doc.querySelector<HTMLElement>("[data-dock-item='settings']")!.focus(); start_.focus() })
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 1100)) })
+  assert.ok(hint.classList.contains("visible"), "Start shows its hint when the person moves to it")
+})
+
 test("Start opens the agents panel; unpinned it closes on Esc and outside clicks, pinned it stays, and its pin is remembered", async t => {
   const storage = memoryStorage()
   const shell = await start(t, { storage })

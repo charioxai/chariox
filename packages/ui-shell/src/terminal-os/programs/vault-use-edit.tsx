@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
+import { ActionButton } from "../../design-system/ActionButton.js"
 import { memo, useState } from "react"
 import { suggestsApiKey, vaultUseErrors, type VaultChange, type VaultEntry } from "@chariox/terminal-domain/vault"
 import { VaultKindUseFields, editableVaultKinds } from "./vault-kind-use-fields.js"
@@ -17,8 +18,8 @@ export const VaultUseEdit = memo(function VaultUseEdit({ entry, busy, connected 
   }
   return <form className="vault-new-form vault-use-edit" data-vault-use-form aria-label={`Change Kind and Use of ${entry.name}`} onSubmit={event => { event.preventDefault(); void submit() }} onKeyDown={event => { if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); cancel() } }}>
     <VaultKindUseFields kinds={editableVaultKinds} kind={kind} onKind={next => { setKind(next); setNotice(null) }} use={use} onUse={setUse} errors={refused ? errors : []} disabled={busy} autoFocus />
-    {suggestsApiKey(kind, use.usage, false) ? <p className="vault-kind-hint" data-vault-kind-hint>An <code>api.</code> site usually takes an API key. As a Password it is only filled in the browser. <button type="button" className="button-inverted" data-vault-hint-apply disabled={busy} onClick={() => setKind("API key")}>Use API key</button></p> : null}
-    <div className="vault-new-actions"><button type="submit" className="button-inverted" data-vault-use-save disabled={busy || !connected}>Save</button><button type="button" className="button-secondary" disabled={busy} onClick={cancel}>Cancel</button></div>
+    {suggestsApiKey(kind, use.usage, false) ? <p className="vault-kind-hint" data-vault-kind-hint>An <code>api.</code> site usually takes an API key. As a Password it is only filled in the browser. <ActionButton kind="inverted" data-vault-hint-apply disabled={busy} onClick={() => setKind("API key")}>Use API key</ActionButton></p> : null}
+    <div className="vault-new-actions"><ActionButton kind="inverted" type="submit" data-vault-use-save disabled={busy || !connected}>Save</ActionButton><ActionButton kind="secondary" disabled={busy} onClick={cancel}>Cancel</ActionButton></div>
     {notice ? <p className="vault-action-notice" role="alert">{notice}</p> : null}
   </form>
 })

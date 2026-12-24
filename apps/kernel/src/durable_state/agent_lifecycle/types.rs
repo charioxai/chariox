@@ -66,6 +66,10 @@ pub struct AgentTaskExecution {
     pub last_progress_at_ms: u64,
     pub correction_used: bool,
     pub pending_prompt_id: Option<String>,
+    /// A guest of the Room, or an agent of theirs, wrote in one of its turns: what goes on with it is for the guest too,
+    /// so its later turns get no words of a phone call (decision 221).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub for_a_guest: bool,
 }
 impl AgentTaskExecution {
     /// A queued notification can give its prompt to a retained task before it starts work.
@@ -387,6 +391,21 @@ impl AgentObligation {
                 ))
     }
 
+    /// Watched work whose end the agent hears of in a turn of its own when the turn that started it
+    /// is over: that turn's task may have ended Done or, after two invalid ends, Blocked. A
+    /// delegate's end arrives as `child_finished`.
+    pub(crate) fn reports_after_turn(&self) -> bool {
+        matches!(
+            self.kind.as_str(),
+            "process" | "job" | "terminal" | "adopted_process" | "timer"
+        )
+    }
+
+    /// The agent or the person asked to stop this work, whether or not it has ended yet.
+    pub(crate) fn stop_requested(&self) -> bool {
+        self.status == "cancelled" || self.dispatch_state == "cancel_requested"
+    }
+
     /// A card that waits for the person (row 1216): it stays open until the person answers, it
     /// expires, or its asker withdraws it or is removed. Ending, stopping or cancelling the work
     /// that raised it does not close it; its answer wakes the agent.
@@ -594,6 +613,8 @@ pub(crate) enum WakeEnd {
     Succeeded,
     #[allow(dead_code, reason = "reported by the terminal driver")]
     Failed,
+    /// The source ended and nobody can tell how: never counted as success.
+    Unknown,
     /// The source can no longer be observed; it is never relaunched.
     Lost,
 }
@@ -611,6 +632,12 @@ pub(crate) struct InboxReader {
 )]
 pub(crate) enum Operation {
     Outside(super::outside::Mutation),
+    /// The first sign-in: the tasks of these Rooms follow them to their signed-in owner.
+    EnrollOwner {
+        rooms: Vec<String>,
+        old: String,
+        new: String,
+    },
     SetDeadline {
         room: String,
         agent: String,
@@ -677,6 +704,10 @@ pub(crate) enum Operation {
         task: String,
         prompt: String,
         now: u64,
+    },
+    /// A guest wrote in the turn of this task that ends now.
+    MarkForAGuest {
+        task: String,
     },
     BindGoalCheckLease {
         task: String,

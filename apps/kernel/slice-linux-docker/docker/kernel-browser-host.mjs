@@ -19,15 +19,15 @@ import { DesktopDisplay } from './kernel-desktop-display.mjs';
 import {displayGeometry as geometry,hostViewport,featureOn,chromeBandHeight,pageBound} from './kernel-browser-geometry.mjs';
 import {DisplayCpuGovernor} from './kernel-browser-cpu-governor.mjs';
 // MD-2: sessionless host adapter over the shared controller/CDP implementation.
-import { classifyNavigationLoadError } from "./browser-controller-compatibility.mjs";
+import { classifyNavigationLoadError, navigationStillLoading, sendNavigation } from "./browser-controller-compatibility.mjs";
 import { AgentToolRefusal, CaptureRefusal, PointerOutsideViewport, ResizeRefusal, UserDomainRefusal, isTransientTabGroupsError } from "./kernel-browser-refusal.mjs";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
-import { displayTiming, slowMark, timestamp, timedHostRequests } from './kernel-browser-timing.mjs';
-import { hostErrorLabel, hostFailureMessage, classifyBrowserExit, browserExitSummary, isCrashExit } from './kernel-browser-error-label.mjs';
+import { displayTiming, slowMark, stallWatch, timestamp, timedHostRequests } from './kernel-browser-timing.mjs';
+import { machineCannotStart, hostErrorLabel, hostFailureMessage, classifyBrowserExit, browserExitSummary, isCrashExit } from './kernel-browser-error-label.mjs';
 // The kernel's daemon log carries the lines of the controller's stderr that start with this prefix (fixed labels only).
 const LAUNCH_FAILURES_BEFORE_REBUILD = 3;
 const lifecycleLog = text => process.stderr.write(`CHARIOX-LOG ${text}\n`);
@@ -57,9 +57,11 @@ import { MirrorService, MirrorInputEpochRefusal } from "./kernel-browser-mirror.
 import { VisitedLinks } from "./kernel-browser-visited-links.mjs";
 import { WindowForeground } from './kernel-browser-foreground.mjs';
 import { BrowserAudioHub } from './kernel-browser-audio.mjs';
+import { AppSoundListener, AppSoundPlayer } from './kernel-browser-app-sound.mjs';
 import { SampleLane } from './kernel-browser-sample-lane.mjs';
 import { DisplaySessions } from './kernel-display-resumption.mjs';
 import { DisplayDocuments } from './kernel-browser-display-document.mjs';
+import { filmBelow, hideFilms } from './kernel-browser-film-below.mjs';
 
 // Private display operations may overlap input; lifecycle still settles all
 // owned work before closing. Public admission/Vault barriers stay in Rust.
@@ -78,7 +80,7 @@ export function scheduleHostRequest(request, browser, viewport = hostViewport(),
   // it only observes, so input does not queue behind it.
   // Ending a person's parked input never waits behind a browser operation: its authority is already gone.
   // Ending the viewers' waits makes room for an operation, so it never queues behind one either.
-  return ['host.end_waits','host.browser.retire_input','host.browser.retire_observer','host.downloads.wait'].includes(request.method) || request.method === 'host.browser' && request.params?.op === 'dialog' ||
+  return ['host.end_waits','host.browser.retire_input','host.browser.retire_observer','host.downloads.wait','host.sound'].includes(request.method) || request.method === 'host.browser' && request.params?.op === 'dialog' ||
     request.method === 'host.secret' && ['peek_password_save', 'discard_password_save'].includes(request.params?.op) ||
     ['host.browser','host.computer'].includes(request.method) && (request.params?.op === 'screenshot' &&
     typeof request.params.display_subscription_id === 'string' || request.params?.op === 'mirror_next' && typeof request.params.subscription_id === 'string' ||
@@ -91,6 +93,13 @@ export function scheduleHostRequest(request, browser, viewport = hostViewport(),
     ? {kind:'bridge'} : {kind:'barrier'};
 }
 const TAB_LIMIT = 128;
+// Row 1768: how long one question to a page may stay open before the page counts as being left.
+const LEAVING_PROBE_MS = 250;
+const HELD_KINDS = new Set(['text', 'key', 'selection', 'click', 'focus', 'blur']); // what MirrorTypingHold keeps and repeats
+const heldByViewer = command => command.input?.kind === 'mirror' && HELD_KINDS.has(command.input.action?.kind);
+const passingBy = command => command.input?.kind === 'mirror' && ['move', 'leave'].includes(command.input.action?.kind);
+// The one refusal every viewer reads as "not carried out, bring it again": the copy it was aimed at is about to be replaced.
+const leavingRefusal = () => new Error('MP-11: stale mirror protection policy or subscription');
 // A Tab the person types or clicks in is theirs until they have been idle this long (an agent's input to it waits).
 export const PERSON_IDLE_MS = 2000;
 // B3: a viewer's hover move or leave (no button) is the person's pointer, not the person acting in the Tab.
@@ -114,19 +123,33 @@ export const UNWATCHED_MEDIA_PAUSE_MS = 5_000;
 // never burn CPU/heat on the phone even while Chromium runs with renderer backgrounding disabled for active agents.
 export const BACKGROUND_FREEZE_MS = 30_000;
 const SHOWN_IDLE_CHECK_MS = 5_000;
-const PAUSE_MEDIA_EXPRESSION = `(() => {
+// Unwatched Tabs pause playing <video> elements (stopping background video playback/30fps decode)
+// while leaving <audio> / Web Audio music playing on Home or behind another tab (Row 1566).
+const PAUSE_VIDEO_EXPRESSION = `(() => {
   let paused = 0;
-  const pauseDocument = (doc) => {
+  let pausedAudible = 0;
+  let audioPlaying = 0;
+  const visit = (doc) => {
     if (!doc) return;
-    for (const media of doc.querySelectorAll('video, audio')) {
-      try { if (!media.paused) { media.pause(); paused++; } } catch {}
+    for (const video of doc.querySelectorAll('video')) {
+      try {
+        if (!video.paused) {
+          const audible = !video.muted && (video.volume ?? 1) > 0;
+          video.pause();
+          paused++;
+          if (audible) pausedAudible++;
+        }
+      } catch {}
+    }
+    for (const audio of doc.querySelectorAll('audio')) {
+      try { if (!audio.paused && !audio.muted) audioPlaying++; } catch {}
     }
     for (const frame of doc.querySelectorAll('iframe')) {
-      try { pauseDocument(frame.contentDocument); } catch {}
+      try { visit(frame.contentDocument); } catch {}
     }
   };
-  pauseDocument(document);
-  return paused;
+  visit(document);
+  return { paused, pausedAudible, audioPlaying };
 })()`;
 // A group's mark: a dot at rest, a spinner while the agent acts, and "needs you" while a card asks the person to act in one of its Tabs.
 const SPINNER = ['◐', '◓', '◑', '◒'], IDLE_MARK = '●', NEEDS_MARK = '▲';
@@ -165,15 +188,14 @@ export class KernelBrowserHost {
     this.backgroundFreezeMs = backgroundFreezeMs;
     this.usedAt = Date.now(); this.running = 0; this.frozen = null; this.freezing = null;
     this.agentActivity = new Map(); this.tabUnwatchedAt = new Map();
-    this.frozenTargets = new Map(); this.mediaPausedTargets = new Set();
+    this.frozenTargets = new Map(); this.mediaPausedTargets = new Set(); this.audioPlayingTargets = new Set();
     this.shownTimer = setInterval(() => { this.freezing ??= this.freezeIdleShown().catch(() => {}).finally(() => { this.freezing = null; }); }, SHOWN_IDLE_CHECK_MS);
     this.shownTimer.unref?.();
     this.timing = displayTiming(root);
     this.visitedLinks = new VisitedLinks();
-    // r55: a Node event loop that stalls delays every request behind it without any step to name: mark the stall itself.
-    let tick = timestamp();
-    setInterval(() => { const now = timestamp(), late = now - tick - 100; tick = now; if (late > 400) this.timing('node_loop_stall', now - late); }, 100).unref();
-    this.busyInputs = new BusyInputQueue(this.requestNow.bind(this), command => this.parkedState(command.observed_by ?? "adapter"), { lane: command => this.inputLane(command), sameDocument: command => command.generation === this.generation && typeof command.document_id === 'string' && this.tabs.get(command.tab_id)?.document_id === command.document_id, event: (name, cause) => this.timing(cause ? hostErrorLabel(cause).replace('host_error', `busy_${name} by`) : `busy_${name}`, timestamp()) });
+    this.stalls = stallWatch(this.timing);
+    this.leavingProbes = new WeakMap();
+    this.busyInputs = new BusyInputQueue(this.requestNow.bind(this), command => this.parkedState(command.observed_by ?? "adapter"), { lane: command => this.inputLane(command), away: command => Boolean(this.leavingFrame(command)), refusal: command => this.leavingFrame(command) && heldByViewer(command) ? leavingRefusal() : null, sameDocument: command => command.generation === this.generation && typeof command.document_id === 'string' && this.tabs.get(command.tab_id)?.document_id === command.document_id, event: (name, cause) => this.timing(cause ? hostErrorLabel(cause).replace('host_error', `busy_${name} by`) : `busy_${name}`, timestamp()) });
     this.retiredEpochs = new Map();
     this.chromium = chromium;
     // MP-08/MP-10/MP-11 (§2b): the native Chrome window binding and its input arbiter.
@@ -185,6 +207,7 @@ export class KernelBrowserHost {
     this.lifecycle = Promise.resolve();
     this.restoredOpeners = new Map();
     this.launchFailures = 0;
+    this.startRefusal = null;
     // Row 548: only a host that built its own Chromium can build another.
     this.chromiumFactory = chromiumFactory ?? (arguments[1]?.chromium ? null : () => new HostChromium(root, { appStorageRoot }));
     this.recovery = new BrowserRecovery(this);
@@ -245,14 +268,16 @@ export class KernelBrowserHost {
     });
     this.mirror = new MirrorService(this);
     this.audio = new BrowserAudioHub({
-      startCapture: target => {
+      startCapture: (target, { speaker } = {}) => {
         if (typeof this.tabGroups?.startAudioCapture !== "function") {
           throw new BrowserActionError("browser_audio_unavailable", "browser audio capture requires the kernel tab extension");
         }
-        return this.tabGroups.startAudioCapture(target);
+        return this.tabGroups.startAudioCapture(target, speaker);
       },
       stopCapture: target => this.tabGroups?.stopAudioCapture?.(target),
     });
+    this.soundListener = new AppSoundListener({ audio: this.audio, target: () => this.keepaliveTarget, onLost: () => this.sound.unheard() });
+    this.sound = new AppSoundPlayer({ ready: signal => this.start({ signal }), target: () => ({ connection: this.browser?.connection, targetId: this.keepaliveTarget }), listen: on => this.soundListener.set(on) });
     this.protection = { values: [], targets: [], unknown: false };
     // MP-08/MP-11: desktop consumers place CDP protection regions on X11 pixels.
     if (this.chromium.desktop) this.chromium.desktop.browser = () => this.browser;
@@ -362,7 +387,8 @@ export class KernelBrowserHost {
     if (this.starting) return this.starting;
     if (this.isBrowserLive()) return;
     if (!allowStart && !this.recovery.enabled) throw new BrowserActionError("browser_unavailable", "MP-11: user browser is stopped or unavailable; explicitly start/open the browser");
-    if (!allowStart && this.recovery.waiting()) throw new BrowserActionError("browser_unavailable", this.browserLostMessage("MP-08: the browser was lost and restarts after a short wait", this.browserExitInfo()));
+    // Row 2089: a browser this machine cannot start was not lost; every screen hears what is missing.
+    if (!allowStart && this.recovery.waiting()) throw this.startRefusal ?? new BrowserActionError("browser_unavailable", this.browserLostMessage("MP-08: the browser was lost and restarts after a short wait", this.browserExitInfo()));
     const recovering = this.recovery.enabled;
     this.recovery.enabled = true;
     this.recovery.disarm();
@@ -372,8 +398,9 @@ export class KernelBrowserHost {
     // Recovery belongs to the shared browser, not the viewer whose read first
     // notices the loss. Its caller still checks cancellation after this wait.
     this.starting = this.serial(() => this.startNow({ signal: recovering ? undefined : signal }));
-    try { const started = await this.starting; this.launchFailures = 0; return started; }
+    try { const started = await this.starting; this.launchFailures = 0; this.startRefusal = null; return started; }
     catch (error) {
+      this.startRefusal = machineCannotStart(error) ? error : null;
       this.recovery.schedule();
       if (++this.launchFailures >= LAUNCH_FAILURES_BEFORE_REBUILD) { this.launchFailures = 0; this.rebuildChromium(); }
       throw error;
@@ -422,7 +449,7 @@ export class KernelBrowserHost {
     catch { preserveDesktop = false; } // a failed physical release still resets the owned display
     finally { await this.chromium.stop(undefined, { preserveDesktop }); this.nativeAccessibility.clear(); }
     this.mirror.clear();
-    await this.audio.retireAll("browser_stopped");
+    await this.audio.retireAll("browser_stopped"); this.sound.lost();
     this.displays.clear(); this.scales.clear(); this.inputEpochs.clear();
     this.tabGroups?.close?.();this.tabGroups=null;
     await this.browser?.close();
@@ -434,7 +461,7 @@ export class KernelBrowserHost {
     if(this.displayTeardownErrors.length)throw new AggregateError(this.displayTeardownErrors.splice(0),'MD-DISPLAY: owned display teardown failed');
     this.backgroundHolds.clear();this.personInputAt.clear();
     clearInterval(this.spinner);this.spinner=null;this.agentBusy.clear();clearInterval(this.keepTimer);this.keepTimer=null;this.frozen=null;
-    this.agentActivity.clear();this.tabUnwatchedAt.clear();this.frozenTargets.clear();this.mediaPausedTargets.clear();
+    this.agentActivity.clear();this.tabUnwatchedAt.clear();this.frozenTargets.clear();this.mediaPausedTargets.clear();this.audioPlayingTargets.clear();
     this.tabs.clear();this.restoredOpeners.clear();this.tabHistory.clear();this.header.clear();this.layouts.clear();this.layoutRevisions.clear();this.windowLayout=null;this.resizeSettled=null;
     this.quarantinedRestoreUrls.clear();
     this.popupEvidence.clear();
@@ -1187,7 +1214,7 @@ export class KernelBrowserHost {
       await this.nativeComputer.close().catch(() => { preserveDesktop = false; });
       await this.chromium.stop(this.browser?.connection, { preserveDesktop });
       this.mirror.clear();
-      await this.audio.retireAll("browser_stopped");
+      await this.audio.retireAll("browser_stopped"); this.sound.lost();
       this.displays.clear(); this.scales.clear();
       this.tabGroups?.close?.();this.tabGroups=null;
       await this.browser?.close();
@@ -1350,7 +1377,7 @@ export class KernelBrowserHost {
         if (browser !== this.browser || generation !== this.generation) throw new BrowserActionError('browser_unavailable', 'MP-08: browser restarted; interrupted action was not replayed');
         const replacement = await this.replaceKeepalive(connection);
         if (browser !== this.browser || generation !== this.generation) throw new BrowserActionError('browser_unavailable', 'MP-08: browser restarted; interrupted action was not replayed');
-        if (this.keepaliveTarget === keepaliveTarget) this.keepaliveTarget = replacement;
+        if (this.keepaliveTarget === keepaliveTarget) { this.sound.lost(); this.keepaliveTarget = replacement; }
         return replacement;
       })().finally(() => {
         if (this.replacingKeepalive === pending) this.replacingKeepalive = null;
@@ -1527,7 +1554,7 @@ export class KernelBrowserHost {
     }
     const frame = tab && this.browser?.currentPageFrame?.(tab.target_id);
     const committedDoc = frame?.frame?.loaderId ?? (tab && this.browser?.committedPageDocument?.(tab.target_id)?.document_id);
-    if (tab && (committedDoc || created?.deferredSession) && !this.pendingActive && !this.restoring && !this.webBotAuthRestoreUrls.has(tabId)) {
+    if (tab && (committedDoc || created?.deferredSession || created?.still_loading) && !this.pendingActive && !this.restoring && !this.webBotAuthRestoreUrls.has(tabId)) {
       if (committedDoc) tab.document_id = committedDoc;
       if (!background) {
         const previousTarget = this.activeTarget;
@@ -1540,7 +1567,7 @@ export class KernelBrowserHost {
       const state = this.tabState();
       if (!background && navigationUrl(url) === "about:blank") this.mirror?.v2?.prewarmOpen?.(tab);
       void this.save().catch(() => {});
-      return { ...state, tab_id: tabId, ...(created?.deferredSession ? { deferredSession: true } : {}), ...(loadError ? { load_error: loadError } : {}) };
+      return { ...state, tab_id: tabId, ...(created?.deferredSession ? { deferredSession: true } : {}), ...(created?.still_loading ? { still_loading: true } : {}), ...(loadError ? { load_error: loadError } : {}) };
     }
     const state = await this.reconcile();
     return { ...state, tab_id: tabId, ...(loadError ? { load_error: loadError } : {}) };
@@ -1628,16 +1655,17 @@ export class KernelBrowserHost {
       } else if (this.windowLayout && !this.restoring) {
         layoutDone = this.setLayout(this.tabs.get(tabId), 'resize', this.windowLayout, nativeVp).catch(() => {});
       }
-      const frameDone = !this.restoring && !browser.currentPageFrame?.(targetId) && !browser.committedPageDocument?.(targetId) && browser.seedPageFrame
-        ? connection.send("Page.getFrameTree", {}, sessionId).then(tree => { if (tree?.frameTree?.frame?.loaderId) browser.seedPageFrame(targetId, connection, sessionId, tree.frameTree.frame, tree.frameTree); }, () => {})
-        : null;
-      if (layoutDone || frameDone) await Promise.all([layoutDone, frameDone]);
-      if (browser.webBotAuth?.byTab.has(tabId) === true) await browser.attachWebBotAuth(tabId, targetId, sessionId);
       // Open answers once the Tab exists for human viewers; for agent opens (Row 1462),
       // await Page.navigate and report DNS/connection/HTTP load errors so no agent reports an unreachable page as open.
       let openNavOutcome = canPipelineNavigate && awaitNavigation
         ? (browser.consumeOpenNavigationOutcome?.(targetId) ?? null)
         : null;
+      // A page whose server has not answered yet does not answer for its frames either.
+      const frameDone = !openNavOutcome?.still_loading && !this.restoring && !browser.currentPageFrame?.(targetId) && !browser.committedPageDocument?.(targetId) && browser.seedPageFrame
+        ? connection.send("Page.getFrameTree", {}, sessionId).then(tree => { if (tree?.frameTree?.frame?.loaderId) browser.seedPageFrame(targetId, connection, sessionId, tree.frameTree.frame, tree.frameTree); }, () => {})
+        : null;
+      if (layoutDone || frameDone) await Promise.all([layoutDone, frameDone]);
+      if (browser.webBotAuth?.byTab.has(tabId) === true) await browser.attachWebBotAuth(tabId, targetId, sessionId);
       if (targetUrl !== "about:blank" && !canPipelineNavigate) {
         if (awaitNavigation) {
           try {
@@ -1652,7 +1680,7 @@ export class KernelBrowserHost {
               load_error: loadError,
             };
           } catch (navError) {
-            openNavOutcome = {
+            openNavOutcome = navigationStillLoading(navError) ? { loader_id: null, still_loading: true } : {
               loader_id: null,
               load_error: classifyNavigationLoadError({ errorText: navError?.message || "navigation_failed", url: targetUrl }),
             };
@@ -1666,6 +1694,7 @@ export class KernelBrowserHost {
         if (currentTab && currentTab.target_id === targetId) currentTab.document_id = openNavOutcome.loader_id;
       }
       if (openNavOutcome?.load_error) return { load_error: openNavOutcome.load_error };
+      if (openNavOutcome?.still_loading) return { still_loading: true };
     } catch (error) {
       this.tabs.delete(tabId);
       if (browser.closePageTarget) await browser.closePageTarget(connection, targetId).catch(() => {});
@@ -1685,28 +1714,28 @@ export class KernelBrowserHost {
     const connection = await this.browser.ensureConnection();
     const sessionId = await this.browser.ensureTargetSession(connection, tab.target_id);
     this.tabHistory.noteTabCreated(tabId, deferred.url);
-    await connection.send("Page.navigate", { url: deferred.url }, sessionId);
+    await sendNavigation(connection, deferred.url, sessionId);
     this.webBotAuthRestoreUrls.delete(tabId);
     tab.url = deferred.url;
     this.stateSignal.notify();
   }
   async resumeQuarantinedRestore(tabId) {
     const url = this.quarantinedRestoreUrls.get(tabId);
-    if (!url) return false;
+    if (!url) return { still_loading: false };
     const tab = this.tabs.get(tabId);
     if (!tab) {
       this.quarantinedRestoreUrls.delete(tabId);
-      return false;
+      return { still_loading: false };
     }
     const connection = await this.browser.ensureConnection();
     const sessionId = await this.browser.ensureTargetSession(connection, tab.target_id);
     this.tabHistory.noteTabCreated(tabId, url);
-    await connection.send("Page.navigate", { url }, sessionId);
+    const sent = await sendNavigation(connection, url, sessionId);
     this.quarantinedRestoreUrls.delete(tabId);
     tab.url = url;
     await this.save().catch(() => {});
     this.stateSignal.notify();
-    return true;
+    return sent;
   }
   async target(command) {
     const started = timestamp();
@@ -1771,6 +1800,8 @@ export class KernelBrowserHost {
     clearTimeout(stream.timer);
     stream.timer = setTimeout(() => {
       if (this.displays.get(stream.subscription_id) !== stream) return;
+      // A renewed lease moves `expires` without a credit that would arm this timer again.
+      if (stream.expires > Date.now()) return this.armDisplayExpiry(stream);
       void this.removeDisplay(stream).catch(()=>{});
     }, Math.max(1, stream.expires - Date.now()));
     stream.timer.unref?.();
@@ -1835,12 +1866,40 @@ export class KernelBrowserHost {
     for (const id of observed.keys()) if (!this.tabs.has(id)) observed.delete(id);
     return result;
   }
+  // Row 1768: Chrome answers nothing about a page once it loads another document in its place. The frame record of the
+  // navigation that takes the document this page copy's input was aimed at, or undefined.
+  leavingFrame(command) {
+    if (command.input?.kind !== 'mirror' || typeof command.document_id !== 'string') return undefined;
+    const browser = this.browser, target = this.tabs.get(command.tab_id)?.target_id, frame = browser?.suspendedPageFrames?.get(target);
+    if (frame?.frame?.loaderId !== command.document_id || browser.pageFramesByTarget.has(target)) return undefined;
+    // A closed connection, or another session of the tab, says nothing about the page: the input's own checks report it.
+    if (frame.connection !== browser.connection || frame.connection?.isOpen?.() !== true || frame.sessionId !== browser.sessionsByTarget.get(target)) return undefined;
+    // It answered since that navigation began: the load came to nothing. If the page is busy later, its input is parked as before.
+    return this.leavingProbes.get(frame)?.answered ? undefined : frame;
+  }
+  // One question per navigation, asked beside the inputs and never waited for longer than LEAVING_PROBE_MS: unanswered, the page
+  // is being left. An answer means that the load came to nothing, and the page takes input again.
+  async leaving(command) {
+    const frame = this.leavingFrame(command);
+    if (!frame) return false;
+    let probe = this.leavingProbes.get(frame);
+    if (!probe) {
+      probe = { until: performance.now() + LEAVING_PROBE_MS, answered: false };
+      probe.done = frame.connection.send('Runtime.evaluate', { expression: '0' }, frame.sessionId, { timeoutMs: null }).then(() => { probe.answered = true; this.busyInputs.wake(); }, () => { this.leavingProbes.delete(frame); });
+      this.leavingProbes.set(frame, probe);
+    }
+    const left = probe.until - performance.now();
+    if (!probe.answered && left > 0) { let timer; await Promise.race([probe.done, new Promise(resolve => { timer = setTimeout(resolve, left); })]); clearTimeout(timer); }
+    return this.leavingFrame(command) === frame;
+  }
   // The surface a person's input acts on: Chrome's own band (no page renderer behind its fences) or the page.
   inputLane(command) {
     const stream = typeof command.binding_id === 'string' ? [...this.displays.values()].find(s => s.binding_id === command.binding_id) : null;
     if (['browser_chrome', 'browser_auxiliary'].includes(stream?.regionTarget?.kind)) return 'band';
     // A wheel parked behind a busy renderer is not what a key waits for: it scrolls, the key types where focus already is.
-    return command.input?.kind === 'scroll' ? 'wheel' : 'page';
+    // One Tab's page never holds back the input of another Tab.
+    const kind = command.input?.kind === 'mirror' ? command.input.action?.kind : command.input?.kind;
+    return `${kind === 'scroll' || kind === 'scroll_to' ? 'wheel' : 'page'}${typeof command.tab_id === 'string' ? `\0${command.tab_id}` : ''}`;
   }
   // A person's input queues in order while a busy renderer cannot answer the fences; agents keep awaiting their ack.
   async request(command, options) {
@@ -1851,6 +1910,14 @@ export class KernelBrowserHost {
     const acting = !person && typeof command.tab_id === 'string' && ['input', 'navigate', 'snapshot', 'screenshot', 'save', 'wait', 'resize'].includes(command.op) ? command.tab_id : null;
     if (acting) this.noteAgentBusy(acting, 1);
     try {
+      // Refused at once, so nothing else waits behind it: its viewer keeps it in order and repeats it, to the next page or to this one.
+      if (command.op === 'input' && person && await this.leaving(command)) {
+        this.timing('busy_input_page_leaving', timestamp());
+        if (heldByViewer(command)) throw leavingRefusal();
+        if (passingBy(command)) return this.parkedState(command.observed_by ?? "adapter"); // a pointer passing over a page that goes away moves nothing
+        // Row 1835: a scroll or a form choice waits here from the start, not after a fence of 5 s: carried out if this page stays.
+        return this.busyInputs.hold(command.observed_by ?? "adapter", command, options);
+      }
       return await (command.op === "input" && person
         ? this.busyInputs.submit(command.observed_by ?? "adapter", command, options) : this.requestNow(command, options));
     } finally {
@@ -1948,9 +2015,9 @@ export class KernelBrowserHost {
       await hold.pending;
     }
   }
-  // A viewer stream that is not parked watches the owned window.
+  // A viewer stream that is not parked watches the owned window. The recording of an App's sound is no viewer.
   watched() {
-    return this.mirror.streams.size > 0 || this.audio.size > 0 || [...this.displays.values()].some(stream => !stream.parked);
+    return this.mirror.streams.size > 0 || this.audio.size > (this.soundListener.on ? 1 : 0) || [...this.displays.values()].some(stream => !stream.parked);
   }
   isTabActiveOrProtected(tab, now = Date.now()) {
     if (!tab) return true;
@@ -1979,6 +2046,7 @@ export class KernelBrowserHost {
     if (!targetId) return;
     await this.freezing;
     this.mediaPausedTargets.delete(targetId);
+    this.audioPlayingTargets.delete(targetId);
     for (const tab of this.tabs.values()) {
       if (tab.target_id === targetId) this.tabUnwatchedAt.delete(tab.tab_id);
     }
@@ -1989,6 +2057,19 @@ export class KernelBrowserHost {
       await frozen.connection.send('Page.setWebLifecycleState', { state: 'active' }, frozen.sessionId).catch(() => {});
     }
   }
+  isTabPlayingBackgroundAudio(tab) {
+    return Boolean(tab && !tab.muted && (this.audioPlayingTargets.has(tab.target_id) || tab.audible));
+  }
+  parsePauseVideoResult(evalResult) {
+    const raw = evalResult?.result?.value;
+    if (typeof raw === 'object' && raw !== null) {
+      const pausedCount = Number(raw.paused ?? 0);
+      const pausedAudibleCount = raw.pausedAudible !== undefined ? Number(raw.pausedAudible) : pausedCount;
+      return { pausedCount, pausedAudibleCount, audioPlaying: Number(raw.audioPlaying ?? 0) };
+    }
+    const pausedCount = Number(raw ?? 0);
+    return { pausedCount, pausedAudibleCount: pausedCount, audioPlaying: 0 };
+  }
   async pauseUnwatchedMedia() {
     if (this.running || !this.browser) return;
     const now = Date.now();
@@ -1997,12 +2078,14 @@ export class KernelBrowserHost {
     for (const id of this.tabUnwatchedAt.keys()) if (!liveTabIds.has(id)) this.tabUnwatchedAt.delete(id);
     for (const id of this.agentActivity.keys()) if (!liveTabIds.has(id)) this.agentActivity.delete(id);
     for (const targetId of this.mediaPausedTargets) if (!liveTargets.has(targetId)) this.mediaPausedTargets.delete(targetId);
+    for (const targetId of this.audioPlayingTargets) if (!liveTargets.has(targetId)) this.audioPlayingTargets.delete(targetId);
     for (const targetId of this.frozenTargets.keys()) if (!liveTargets.has(targetId)) this.frozenTargets.delete(targetId);
     for (const tab of this.tabs.values()) {
       if (this.running || !this.browser) return;
       if (this.isTabActiveOrProtected(tab, now)) {
         this.tabUnwatchedAt.delete(tab.tab_id);
         this.mediaPausedTargets.delete(tab.target_id);
+        this.audioPlayingTargets.delete(tab.target_id);
         continue;
       }
       const unwatchedSince = this.tabUnwatchedAt.get(tab.tab_id);
@@ -2014,14 +2097,26 @@ export class KernelBrowserHost {
       try {
         const { connection, sessionId } = await this.browser.resolvePageTarget(tab.target_id);
         if (this.running || this.isTabActiveOrProtected(tab)) continue;
-        const evalResult = await connection.send('Runtime.evaluate', { expression: PAUSE_MEDIA_EXPRESSION, returnByValue: true }, sessionId);
-        const pausedCount = Number(evalResult?.result?.value ?? 0);
-        if (pausedCount > 0 && !this.running && !this.isTabActiveOrProtected(tab)) {
+        const evalResult = await connection.send('Runtime.evaluate', { expression: PAUSE_VIDEO_EXPRESSION, returnByValue: true }, sessionId);
+        const { pausedCount, pausedAudibleCount, audioPlaying } = this.parsePauseVideoResult(evalResult);
+        // Keep a tab that already had confirmed background audio unfrozen even when a later <video> (e.g. ad) is paused;
+        // once Chrome reports audible=false or muted=true, protection drops and idle freeze proceeds normally.
+        const keepsAudio = !tab.muted && (audioPlaying > 0 || (Boolean(tab.audible) && (pausedAudibleCount === 0 || this.audioPlayingTargets.has(tab.target_id))));
+        if (keepsAudio) {
+          this.audioPlayingTargets.add(tab.target_id);
+        } else {
+          this.audioPlayingTargets.delete(tab.target_id);
+        }
+        if (pausedCount > 0 && !keepsAudio && !this.running && !this.isTabActiveOrProtected(tab)) {
           await connection.send('Page.setWebLifecycleState', { state: 'frozen' }, sessionId);
           const entry = { connection, sessionId, targetId: tab.target_id };
           this.mediaPausedTargets.add(tab.target_id);
           this.frozenTargets.set(tab.target_id, entry);
           if (tab.target_id === this.activeTarget) this.frozen = entry;
+          if (pausedAudibleCount > 0 && tab.audible) {
+            tab.audible = false;
+            this.stateSignal.notify();
+          }
         }
       } catch {
         // Closing or unavailable target is skipped; next idle tick retries if it stays unwatched.
@@ -2039,6 +2134,7 @@ export class KernelBrowserHost {
         this.tabUnwatchedAt.delete(tab.tab_id);
         continue;
       }
+      if (this.isTabPlayingBackgroundAudio(tab)) continue;
       const unwatchedSince = this.tabUnwatchedAt.get(tab.tab_id);
       if (unwatchedSince === undefined) {
         this.tabUnwatchedAt.set(tab.tab_id, now);
@@ -2047,11 +2143,20 @@ export class KernelBrowserHost {
       if (now - unwatchedSince < this.backgroundFreezeMs) continue;
       try {
         const { connection, sessionId } = await this.browser.resolvePageTarget(tab.target_id);
-        if (this.running || tab.target_id === this.activeTarget || this.isTabActiveOrProtected(tab) || this.frozenTargets.has(tab.target_id)) continue;
-        await connection.send('Runtime.evaluate', { expression: PAUSE_MEDIA_EXPRESSION, returnByValue: true }, sessionId).catch(() => {});
+        if (this.running || tab.target_id === this.activeTarget || this.isTabActiveOrProtected(tab) || this.isTabPlayingBackgroundAudio(tab) || this.frozenTargets.has(tab.target_id)) continue;
+        const evalResult = await connection.send('Runtime.evaluate', { expression: PAUSE_VIDEO_EXPRESSION, returnByValue: true }, sessionId).catch(() => null);
+        const { pausedCount, pausedAudibleCount, audioPlaying } = this.parsePauseVideoResult(evalResult);
+        if (!tab.muted && (audioPlaying > 0 || (pausedAudibleCount === 0 && Boolean(tab.audible)))) {
+          this.audioPlayingTargets.add(tab.target_id);
+          continue;
+        }
         if (this.running || tab.target_id === this.activeTarget || this.isTabActiveOrProtected(tab) || this.frozenTargets.has(tab.target_id)) continue;
         await connection.send('Page.setWebLifecycleState', { state: 'frozen' }, sessionId);
         this.frozenTargets.set(tab.target_id, { connection, sessionId, targetId: tab.target_id });
+        if (pausedAudibleCount > 0 && tab.audible) {
+          tab.audible = false;
+          this.stateSignal.notify();
+        }
       } catch {
         // Closing or unavailable target is skipped; next idle tick retries if it stays unwatched.
       }
@@ -2064,7 +2169,7 @@ export class KernelBrowserHost {
     const target = this.activeTarget;
     if (this.frozen || this.running || !this.browser || !target || this.watched() || Date.now() - this.usedAt < this.shownIdleMs) return;
     const activeTab = [...this.tabs.values()].find(tab => tab.target_id === target);
-    if (activeTab && this.isTabActiveOrProtected(activeTab)) return;
+    if (activeTab && (this.isTabActiveOrProtected(activeTab) || this.isTabPlayingBackgroundAudio(activeTab))) return;
     const { connection, sessionId } = await this.browser.resolvePageTarget(target);
     await connection.send('Page.setWebLifecycleState', { state: 'frozen' }, sessionId);
     const entry = { connection, sessionId, targetId: target };
@@ -2127,7 +2232,7 @@ export class KernelBrowserHost {
       return result;
     }
     // MP-11: observation never launches/relaunches the browser.
-    await this.start({ signal, allowStart: !["cancel_download", "dialog", "state", "snapshot", "screenshot", "save", "wait", "unsubscribe", "display_subscribe", "display_attach", "display_suspend", "display_resume", "display_park", "display_input_target", "resize", "note_selection", "pointer_cursor", "mirror_subscribe", "mirror_next", "mirror_close", "chrome_window_follow", "popup_region", "audio_subscribe"].includes(command.op) });
+    await this.start({ signal, allowStart: !["cancel_download", "dialog", "state", "snapshot", "screenshot", "save", "wait", "unsubscribe", "display_subscribe", "display_attach", "display_suspend", "display_resume", "display_park", "display_film", "display_input_target", "resize", "note_selection", "pointer_cursor", "mirror_subscribe", "mirror_next", "mirror_close", "chrome_window_follow", "popup_region", "audio_subscribe"].includes(command.op) });
     assertNotCancelled(signal);
     const browserAtStart = this.browser;
     if (this.protection.unknown) throw new Error("MD-5: observation registry unavailable");
@@ -2197,7 +2302,11 @@ export class KernelBrowserHost {
         }
         const tab = this.tabs.get(opened.tab_id);
         if (agentRequest && tab) this.noteAgentTabActivity(tab);
-        if (background && tab) await this.holdBackground(tab).catch(() => {});
+        if (background && tab) {
+          // A page that has not arrived cannot confirm its hold yet; the answer does not wait for that.
+          const held = this.holdBackground(tab).catch(() => {});
+          if (!opened.still_loading) await held;
+        }
         if (wantInlineMirror && !deferredSession && tab) {
           if (this.browser === browserAtStart && this.tabs.get(tab.tab_id) === tab && !signal?.aborted) {
             const totalBudgetMs = Number.isFinite(this.inlineOpenMirrorMs) ? Math.max(0, this.inlineOpenMirrorMs) : 220;
@@ -2281,6 +2390,8 @@ export class KernelBrowserHost {
       stream.lastCreditAt=Date.now();stream.expires=Date.now()+60_000;this.armDisplayExpiry(stream);
       return {generation:this.generation,parked:Boolean(stream.parked)};
     }
+    // Row 1363: the phone's own page puts this region's film below its hole, or takes its pictures back.
+    if(command.op==='display_film')return filmBelow(this,command,scope);
     // Row 871: a viewer reports whether its Browser view has focus so CPU-bound fallback keeps the focused view at full rate.
     if(command.op==='display_focus'){
       if(command.focused_agent||command._agent_input)throw new UserDomainRefusal('not_granted');
@@ -2373,7 +2484,9 @@ export class KernelBrowserHost {
       && this.tabs.has(command.tab_id)
       && this.browser?.rendererRecovery?.crashed?.has(this.tabs.get(command.tab_id).target_id);
     // A person's address names no page: one typed while the Tab's page is still opening goes ahead, whichever page is there by then.
-    const anyDocument = command.op === "navigate" && !agentRequest && typeof command.document_id !== "string";
+    // An agent's address does the same while the next page is still on its way: no page is there to be named.
+    const arriving = this.browser?.arrivingTargets?.has(this.tabs.get(command.tab_id)?.target_id) === true;
+    const anyDocument = command.op === "navigate" && (!agentRequest || arriving) && typeof command.document_id !== "string";
     let tab = crashedTab
       ? (() => {
           const owned = this.ownedTab(command);
@@ -2391,7 +2504,8 @@ export class KernelBrowserHost {
     if (agentRequest) this.noteAgentTabActivity(tab);
     // Row 1373: skip the background hold on an Assistant foreground `navigate` (matching `open`).
     if (agentRequest && !(command.op === "navigate" && command._bring_to_front === true)) {
-      await this.holdBackground(tab).catch(() => {});
+      const held = this.holdBackground(tab).catch(() => {});
+      if (!arriving) await held;
     }
     if (agentRequest && command.op === "input" && !command._person_idle_checked) await this.personQuiet(tab.tab_id, signal);
     if(command.op==='resize')return resizeBrowserPage(this,tab,command,signal);
@@ -2477,7 +2591,10 @@ export class KernelBrowserHost {
       const applied = await this.tabGroups.setMuted(tab.target_id, command.muted);
       if (applied === null) throw new UserDomainRefusal("stale_reference", "display_retired");
       tab.muted = Boolean(applied);
-      if (tab.muted) tab.audible = false;
+      if (tab.muted) {
+        tab.audible = false;
+        this.audioPlayingTargets.delete(tab.target_id);
+      }
       this.stateSignal.notify();
       void this.save().catch(() => {});
       return this.observe(this.tabState(), null, scope);
@@ -2558,7 +2675,8 @@ export class KernelBrowserHost {
       const requestedUrl = navigationUrl(command.url);
       // Reloading a held-back tab from the client toolbar sends navigate(about:blank); resume its saved URL instead.
       const targetUrl = requestedUrl === "about:blank" ? (this.quarantinedRestoreUrls.get(tab.tab_id) ?? requestedUrl) : requestedUrl;
-      const navigated = await this.browser.navigate({ ...binding, url: targetUrl, anyDocument, reportLoadError: Boolean(agentRequest) }, { signal });
+      const navigated = await this.browser.navigate({ ...binding, url: targetUrl, anyDocument, reportLoadError: Boolean(agentRequest) }, { signal })
+        .catch(error => { if (!navigationStillLoading(error)) throw error; return { still_loading: true }; });
       const loadError = agentRequest ? (navigated?.load_error ?? null) : null;
       const withLoadError = (observed) => (loadError ? { ...observed, load_failed: true, navigation_error: loadError } : observed);
       // MP-08/MP-10: answer at commit, like a browser's address bar; the page loads
@@ -2574,6 +2692,11 @@ export class KernelBrowserHost {
       this.header.invalidate(tab.tab_id);
       this.restoredOpeners.delete(tab.tab_id);
       const stored = this.tabs.get(tab.tab_id);
+      // Reading the pages waits for the same server: answer with what is known, later state reads bring the new document.
+      if (navigated?.still_loading) {
+        if (stored && (wasDeferred || wasQuarantined)) stored.url = targetUrl;
+        return { ...this.observe(this.tabState(), null, scope), still_loading: true };
+      }
       if (!stored || typeof navigated?.document_id !== 'string' || !navigated.document_id) return withLoadError(this.observe(await this.reconcile(), null, scope));
       // A redirect commits another address: read the committed target, fenced to this document.
       const committed = await this.displayTarget({ generation: this.generation, tab_id: tab.tab_id });
@@ -2618,7 +2741,8 @@ export class KernelBrowserHost {
       if (!observed || observed !== tab.document_id) throw new UserDomainRefusal("stale_reference");
       // Reloading a crash-quarantined tab resumes its saved URL instead of reloading about:blank.
       if (isReloadKey && this.quarantinedRestoreUrls.has(tab.tab_id) && tab.url === 'about:blank') {
-        await this.resumeQuarantinedRestore(tab.tab_id);
+        const resumed = await this.resumeQuarantinedRestore(tab.tab_id);
+        if (resumed.still_loading) return { ...this.observe(this.tabState(), null, scope), still_loading: true };
         return this.observe(await this.reconcile(), null, scope);
       }
       if (isReloadKey && this.browser?.rendererRecovery?.crashed?.has(tab.target_id)) {
@@ -2626,7 +2750,7 @@ export class KernelBrowserHost {
         return this.observe(await this.reconcile(), null, scope);
       }
       const at = timestamp();
-      let dispatched = false, uploadResult, historyUrl = null, contextMenu = null;
+      let dispatched = false, uploadResult, historyUrl = null, stillLoading = false, contextMenu = null;
       // MD-DISPLAY-02/04: input retires exact verification through its epoch.
       // MP-08/MP-10: all physical input keeps bounded video dependencies.
       // Retiring an encoded row on each key forces an IDR and can delay echo
@@ -2698,6 +2822,7 @@ export class KernelBrowserHost {
           const result = await dispatch();
           if (command.input.kind === 'upload') uploadResult = result;
           if (historyKey && typeof result?.history_url === 'string' && result.history_url) historyUrl = result.history_url;
+          if (historyKey) stillLoading = result?.still_loading === true;
           if (result?.context_menu && typeof result.context_menu === 'object') contextMenu = result.context_menu;
           rememberSelection();
           return result;
@@ -2787,7 +2912,7 @@ export class KernelBrowserHost {
             void this.reconcile().catch(() => {});
           }, () => { clearTimeout(watchExpire); });
         }
-        return this.observe({ ...this.tabState(), ...(historyUrl ? { history_url: historyUrl } : {}) }, null, scope);
+        return this.observe({ ...this.tabState(), ...(historyUrl ? { history_url: historyUrl } : {}), ...(stillLoading ? { still_loading: true } : {}) }, null, scope);
       }
       // A human mirror/display click without file upload does not block mirror2's echo drain behind a synchronous
       // Tab-list reconcile: target creation/destruction events and a short background reconcile update state_wait.
@@ -2838,15 +2963,24 @@ export class KernelBrowserHost {
       node_ref: params.node_ref, reveal_node_ref: params.reveal_node_ref ?? null, read: params.read ?? "node",
       expected_document_url: params.expected_document_url }, { signal }));
   }
+  async playSound({ action, after, wait_ms, ...params } = {}, signal) {
+    if (action === "wait") {
+      await this.sound.signal.wait(Number.isSafeInteger(after) ? after : null, Math.min(Number(wait_ms) || 0, 10_000), signal);
+      return this.sound.status();
+    }
+    if (action === "frames") return this.soundListener.next(Math.min(Number(wait_ms) || 0, 10_000), signal);
+    if (!["play", "pause", "resume", "seek", "volume", "stop"].includes(action)) throw new BrowserActionError("invalid_request", "unknown sound action");
+    return this.sound[action](params, signal);
+  }
   // Every request but a parked state read or an unwatched park is a use: it wakes the shown Tab before it runs, and
   // the linger starts again when the last one ends.
   async handle(request, options) {
-    const use = request.method !== 'health' && request.method !== 'host.downloads.wait' && !(request.method === 'host.browser' && (request.params?.op === 'state_signal'
+    const use = request.method !== 'health' && request.method !== 'host.downloads.wait' && request.method !== 'host.sound' && !(request.method === 'host.browser' && (request.params?.op === 'state_signal'
       || request.params?.op === 'display_park' && request.params.parked === true));
     if (!use) return this.handleNow(request, options);
-    this.running++;
+    this.running++; this.stalls.begin();
     try { await this.wakeShown(); return await this.handleNow(request, options); }
-    finally { this.running--; this.usedAt = Date.now(); }
+    finally { this.running--; this.stalls.end(); this.usedAt = Date.now(); }
   }
   async handleNow(request, { signal } = {}) {
     if (request.method === "host.downloads.wait") {
@@ -2871,6 +3005,8 @@ export class KernelBrowserHost {
       if (request.method === "health") return { id: request.id, ok: true, result: { state: "ready", process_id: process.pid, diagnostic_code: null } };
       if (request.method === "shutdown") return { id: request.id, ok: true, result: await this.stop() };
       if (request.method === "host.protect") return { id: request.id, ok: true, result: await this.protect(request.params) };
+      // Row 1764: what an App plays. It uses no Tab, so it neither wakes the shown one nor waits for a page operation.
+      if (request.method === "host.sound") return { id: request.id, ok: true, result: await this.playSound(request.params, signal) };
       if (request.method === "host.end_waits") {
         this.mirror.endWaits();
         return { id: request.id, ok: true, result: {} };
@@ -3026,6 +3162,9 @@ export class KernelBrowserHost {
         const parked = await this.stateSignal.wait(Number.isSafeInteger(after) ? after : null, Math.min(Number(wait_ms) || 0, 10_000), signal);
         return { id: request.id, ok: true, result: { signal: parked } };
       }
+      // Row 1363: the screen locks. This waits for no browser operation and no barrier.
+      if (request.method === "host.browser" && request.params?.op === "films_hide")
+        return { id: request.id, ok: true, result: await hideFilms(this) };
       // Row 1347: remote browser audio pull/teardown stay outside input and Vault protection barriers.
       if (request.method === "host.browser" && request.params?.op === "audio_next") {
         const result = await this.audio.next(request.params, signal);
@@ -3096,9 +3235,9 @@ export class KernelBrowserHost {
       if (isTrustedStaleReferenceError(error)) return {id:request.id,ok:false,error:{code:"user_domain_stale_reference",message:"User-domain request refused"}};
       // A cancelled request that may have dispatched input stops the browser (no held keys/buttons). A
       // cancelled non-input request (a viewer's credit on a huge page, a Settings site list) must not stop every Tab (MP-08/MP-10).
-      if (error?.code === "browser_action_cancelled" && request.method !== "host.computer" && !request.params?.display_subscription_id
+      if (error?.code === "browser_action_cancelled" && !["host.computer", "host.sound"].includes(request.method) && !request.params?.display_subscription_id
         && this.browser === browserAtEntry && !(request.method === "host.browser" && NON_INPUT_OPS.has(request.params?.op))) { await this.resetBrowser(browserAtEntry, 'browser_reset after cancelled request'); }
-      if (["browser_unavailable"].includes(error?.code)) {
+      if (["browser_unavailable", "sound_file_missing"].includes(error?.code)) {
         return { id: request.id, ok: false, error: { code: error.code, message: error.message } };
       }
       if (error?.code === "browser_dialog_invalid") return { id: request.id, ok: false, error: {

@@ -21,7 +21,7 @@ const protectedPaintSelector = protectedSelector.split(",").flatMap(selector => 
 export type CaptureOmission={reason:string;rect:Rect}
 /** A surface's own pixels, placed in its box in CSS pixels. */
 export type SurfacePicture=Rect&{url:string}
-export async function renderVisibleDom(region: Rect, options: {surfacePicture?(element:Element):SurfacePicture|undefined;onOmission?(omission:CaptureOmission):void} = captureRecord({})): Promise<Blob> {
+async function renderVisibleDomCanvas(region: Rect, options: {surfacePicture?(element:Element):SurfacePicture|undefined;onOmission?(omission:CaptureOmission):void} = captureRecord({})): Promise<{canvas: HTMLCanvasElement; verify: () => void}> {
   const p = domPrimitives
   if (!p) throw new Error("DOM capture needs a browser document")
   if (!p.finite(region.x) || !p.finite(region.y) || !p.finite(region.width) || !p.finite(region.height) || region.width <= 0 || region.height <= 0
@@ -31,10 +31,12 @@ export async function renderVisibleDom(region: Rect, options: {surfacePicture?(e
   if(pixelWidth*pixelHeight>16*1024*1024)throw new p.Error("Capture region exceeds limit")
   const bounded=modalCaptureRoot(region)
   const sourceRoot=bounded?.root??p.root(document)
-  const maskPaint=await prepareProviderMasks(sourceRoot,region,scale)
-  const wallpaper=await prepareWallpaper()
+  const [maskPaint,wallpaper]=await p.pinPromise(p.promiseAll([
+    prepareProviderMasks(sourceRoot,region,scale),
+    prepareWallpaper(),
+    loadDeclaredFonts(),
+  ]))
   const policy=createPaintPolicy(e=>!!options.surfacePicture && isScreenshotSurface(e),sourceRoot,region,maskPaint,wallpaper)
-  await loadDeclaredFonts()
   policy.verifyDocument()
   const fonts=await embedDocumentFonts(policy.fonts()),imageCss=wallpaper.style+fontFaceCss(fonts)
   const verification=captureVerification(region,policy,sourceRoot,()=>{if(bounded&&bounded.check()!==bounded.background)verification.fail()})
@@ -108,7 +110,7 @@ export async function renderVisibleDom(region: Rect, options: {surfacePicture?(e
     let css = ""
     for(let i=0;i<p.styleCount(style);i++) {
       const key=p.styleAt(style,i),value=cssValue(style,key)
-      css+=key+":"+(key==="background-image" ? paint(value) : value)+";"
+      css+=key+":"+(key==="background-image" && value!=="none" ? paint(value) : value)+";"
     }
     // The hidden measurement document must lay out auto-visible content.
     // Retain its implicit containing block and paint containment explicitly.
@@ -293,10 +295,33 @@ export async function renderVisibleDom(region: Rect, options: {surfacePicture?(e
     const b=p.bounds(element)
     p.fill(context,p.floor(b.x-region.x),p.floor(b.y-region.y),p.ceil(b.width)+1,p.ceil(b.height)+1)
   }
+  return p.record({canvas: canvas as HTMLCanvasElement, verify: verification.verify})
+}
+
+export async function renderVisibleDomBitmap(region: Rect, options: {surfacePicture?(element:Element):SurfacePicture|undefined;onOmission?(omission:CaptureOmission):void} = captureRecord({})): Promise<ImageBitmap> {
+  const p = domPrimitives
+  if (!p) throw new Error("DOM capture needs a browser document")
+  const {canvas, verify} = await renderVisibleDomCanvas(region, options)
+  if (!p.createImageBitmap) {
+    const blob = await new p.Promise<Blob>((resolve,reject)=>p.toBlob(canvas,blob=>{
+      if(blob){try{verify();resolve(blob)}catch(error){reject(error)}}
+      else reject(new p.Error("DOM capture failed"))
+    },"image/png"))
+    return createImageBitmap(blob)
+  }
+  const bitmap = await p.pinPromise(p.createImageBitmap(canvas))
+  verify()
+  return bitmap
+}
+
+export async function renderVisibleDom(region: Rect, options: {surfacePicture?(element:Element):SurfacePicture|undefined;onOmission?(omission:CaptureOmission):void} = captureRecord({})): Promise<Blob> {
+  const p = domPrimitives
+  if (!p) throw new Error("DOM capture needs a browser document")
+  const {canvas, verify} = await renderVisibleDomCanvas(region, options)
   const encoded = new p.Promise<Blob>((resolve,reject)=>p.toBlob(canvas,blob=>{
     // A mutable Blob.prototype.then must not replace pixels when an async
     // return resolves. Structured cloning still preserves the native Blob.
-    if(blob) { try {verification.verify();p.setPrototype(blob,null);p.preventExtensions(blob);resolve(blob)}catch(error){reject(error)} }
+    if(blob) { try {verify();p.setPrototype(blob,null);p.preventExtensions(blob);resolve(blob)}catch(error){reject(error)} }
     else reject(new p.Error("DOM capture failed"))
   },"image/png"))
   // Async return must not resolve through an App-provided Promise.then either.

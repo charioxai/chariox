@@ -29,8 +29,30 @@ test("bound display uses the Room attachment and the same native viewer identity
   const f=fixture(),held=f.open();await held.display(canvas,()=>{},()=>{})
   const request=f.requests.find(r=>r.GetSliceDisplayEndpoint)!.GetSliceDisplayEndpoint as Record<string,unknown>
   assert.equal(request.session_id,"room");assert.equal(request.attachment_id,"attachment");assert.equal(request.slice_ref,"slice");assert.equal(request.viewer_public_key,"viewer-key")
-  assert.deepEqual(request.shared_display,{codecs:["avc1.420033"],bitrate:8000000,device_scale_factor:2})
+  assert.deepEqual(request.shared_display,{codecs:["avc1.420033","vp8"],bitrate:8000000,device_scale_factor:2})
   assert.equal(f.connections.length,1);assert(f.requests.every(r=>!r.KernelBrowser));await held.close();assert.equal(f.closes,1)
+})
+
+test("row 1536 (#423): bound display offers vp8 alongside H.264 and connects a VP8 slice display when H.264 is off",async()=>{
+  const requests:Record<string,unknown>[]=[],connected:unknown[]=[]
+  const client={localDaemonProtocolVersion:1020,async send<T>(value:unknown):Promise<T>{
+    const r=value as Record<string,unknown>;requests.push(r)
+    if(r.GetRoomEnvironmentState)return {RoomEnvironmentState:{environment:{session_id:"room",environment_id:"environment",runtime_generation:1,lifecycle:"ready",health:[],viewport:{css_width:1280,css_height:800,device_scale_factor:1,desktop_pixel_width:1280,desktop_pixel_height:800,revision:1,last_actor_id:null},actors:[],tabs:[{tab_id:"tab",url:"https://example.test",title:"Page",document_revision:2,focused:true}],focused_tab_id:"tab",actions:[],input_ownership:[],event_cursor:1}}} as T
+    if(r.GetRoomEnvironmentSlice)return {RoomEnvironmentSlice:{binding:{session_id:"room",slice_id:"slice"}}} as T
+    if(r.GetSliceDisplayEndpoint){
+      const offered=(r.GetSliceDisplayEndpoint as {shared_display:{codecs:string[]}}).shared_display.codecs
+      assert.deepEqual(offered,["avc1.420033","vp8"])
+      // Home kernel strips H.264 when browser.h264 is false and admits vp8 from the slice.
+      return {SliceDisplayEndpoint:{endpoint:{slice_id:"slice",url:"wss://relay.example.test/display",stream_protocol:"CXD1",stream_id:"stream-vp8",peer_public_key:"worker-key",shared_display:{generation:3,subscription_id:"stream-vp8",codec:"vp8",bitrate:8000000,device_scale_factor:1,source:{kind:"desktop",surface_id:"desktop",generation:"3",width:1280,height:800}}}}} as T
+    }
+    return {} as T
+  }}
+  const links={open:()=>({client:Promise.resolve(client),close:async()=>{}}),display:{binding:async()=>({viewerPublicKey:"viewer-key"}),connect:(options:unknown)=>{connected.push(options);return{close:async()=>{}}}}}
+  const held=openBoundRoomBrowser(links as never,"kernel" as never,{session_id:"room",environment_id:"environment"},"tab",{roomId:"room",attachment:()=>"attachment"})
+  await held.display(canvas,()=>{},()=>{})
+  assert.equal(connected.length,1)
+  assert.equal((connected[0] as {endpoint:{sharedDisplay:{codec:string}}}).endpoint.sharedDisplay.codec,"vp8")
+  await held.close()
 })
 test("foreign Room is rejected before opening a kernel link",()=>{
   const f=fixture();assert.throws(()=>openBoundRoomBrowser(f.links as never,"kernel" as never,{session_id:"foreign",environment_id:"environment"},"tab",{roomId:"room",attachment:()=>"attachment"}),/another Room/);assert.equal(f.requests.length,0)

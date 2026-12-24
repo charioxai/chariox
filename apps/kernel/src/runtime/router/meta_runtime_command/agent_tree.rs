@@ -120,13 +120,14 @@ impl CommandRouter {
                         &self.runtime_state.list_agents(),
                         args.first().map(String::as_str),
                     )
-                    .map(|agent| {
-                        serde_json::json!({
+                    .and_then(|agent| {
+                        Ok(serde_json::json!({
                             "type": "AgentSettings",
                             "agent": super::summary::summarize_meta_agent(agent),
                             "settings": super::result::agent_settings_details(agent),
+                            "instructions": self.runtime_state.agent_instructions(agent.id())?,
                             "pending": agent.pending_profile(),
-                        })
+                        }))
                     }),
                     _ => Err(meta_command_error("usage: agent settings [<agent>]")),
                 };

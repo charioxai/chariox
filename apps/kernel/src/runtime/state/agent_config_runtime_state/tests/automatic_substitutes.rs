@@ -538,6 +538,131 @@ async fn a_user_cancel_is_not_a_provider_failure() {
         .is_none_or(|run| run.turn_substitute().is_none()));
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_substitute_waiting_for_its_provider_leaves_the_app_to_other_agents() {
+    for workflow in [false, true] {
+        let turn = Arc::new(
+            failing_turn_with(
+                &[("dev-stub", SUBSTITUTE_A, None)],
+                workflow,
+                "dev-stub",
+                crate::config::DaemonConfig::for_tests(),
+            )
+            .await,
+        );
+        let hold = held_start(&turn);
+        let failing = fail_in_background(&turn);
+        assert!(
+            turn.runtime
+                .another_agent_starts_during(&hold, &turn.session_id)
+                .await,
+            "workflow: {workflow}"
+        );
+        failing.await.unwrap();
+        turn.assert_rerun_on(0, SUBSTITUTE_A);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_turn_stopped_while_its_substitute_starts_does_not_run_on_it() {
+    for aimed_at_the_failed_run in [false, true] {
+        let mut config = crate::config::DaemonConfig::for_tests();
+        config.room_agent_tools = true;
+        let substitutes = [("dev-stub", SUBSTITUTE_A, None)];
+        let turn = Arc::new(failing_turn_with(&substitutes, false, "dev-stub", config).await);
+        turn.runtime
+            .owned
+            .bind_agent_task_run(
+                &turn.session_id,
+                &turn.agent_id,
+                &turn.prompt_id,
+                &turn.failed_run_id,
+            )
+            .expect("the turn is an agent task on the failed run");
+        turn.runtime.start_active_turn_with_trace_id(
+            &turn.session_id,
+            &turn.agent_id,
+            &turn.prompt_id,
+            &turn.failed_run_id,
+            "trace-1",
+        );
+        let hold = held_start(&turn);
+        let failing = fail_in_background(&turn);
+        while !hold.entered() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let owned = &turn.runtime.owned;
+        if aimed_at_the_failed_run {
+            // Its own end finds a newer run in place and leaves the turn alone.
+            let session = owned.session_store.get_session(&turn.session_id).unwrap();
+            owned
+                .prompt_state_owner
+                .begin_cancelling_active_prompt(&session, &turn.agent_id)
+                .expect("the turn is cancelling");
+        } else {
+            let prompt = turn.active_prompt().expect("the turn is active");
+            let stop = turn
+                .runtime
+                .cancel_agent_prompt_with_external_authority(
+                    &turn.session_id,
+                    &turn.agent_id,
+                    prompt.source_attachment_id(),
+                    None,
+                )
+                .await
+                .expect("the person's Stop is accepted during the start");
+            if let Some(dispatch) = stop.dispatch {
+                turn.runtime
+                    .spawn_prompt_abort(dispatch, turn.runtime.provider_runtime_lanes.clone());
+            }
+        }
+        hold.release();
+        failing.await.unwrap();
+
+        let over = async {
+            while turn.active_prompt().is_some() || !turn.runtime.active_turn_snapshot().is_empty()
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(20), over)
+            .await
+            .unwrap_or_else(|_| {
+                panic!(
+                    "the stopped turn is over and the agent idle (aimed at the failed run: {aimed_at_the_failed_run}): {:?}",
+                    turn.runtime.active_turn_snapshot().keys()
+                )
+            });
+        assert!(owned
+            .terminal_stream
+            .input_records()
+            .iter()
+            .all(|record| !String::from_utf8_lossy(&record.bytes).contains("review this change")));
+        let task = owned
+            .durable_state_store
+            .agent_turn_task(&turn.session_id, &turn.agent_id, &turn.prompt_id)
+            .unwrap()
+            .expect("the turn's task");
+        assert_eq!(
+            task.state,
+            crate::durable_state::agent_lifecycle::ExecutionState::Cancelled
+        );
+    }
+}
+
+/// The next provider start of the turn's agent waits, as during OpenCode's install.
+fn held_start(turn: &FailingTurn) -> crate::provider::ProviderInitializationHold {
+    crate::provider::ProviderInitializationHold::install(
+        &turn.agent_id,
+        std::time::Duration::from_secs(5),
+    )
+}
+
+fn fail_in_background(turn: &Arc<FailingTurn>) -> tokio::task::JoinHandle<()> {
+    let turn = Arc::clone(turn);
+    tokio::spawn(async move { turn.fail_run(&turn.failed_run_id, SERVER_OVERLOADED).await })
+}
+
 #[tokio::test]
 async fn the_next_turn_starts_on_the_primary_again() {
     let turn = failing_turn(&[("dev-stub", SUBSTITUTE_A, None)]).await;

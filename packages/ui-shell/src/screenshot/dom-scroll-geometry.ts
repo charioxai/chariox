@@ -29,7 +29,7 @@ export async function openMeasurementFrame(width: number, height: number, fonts:
       const face=new Face(font.family,`url(${font.dataUrl})`,p.record({style:font.style,weight:font.weight,stretch:font.stretch,unicodeRange:font.unicodeRange}))
       p.fontAdd(p.fonts(target),face);faces[faces.length]=face
     }
-    for(const face of faces)await p.pinPromise(p.fontLoad(face))
+    if(faces.length)await p.pinPromise(p.promiseAll(faces.map(face=>p.pinPromise(p.fontLoad(face)))))
     return p.record({document:target,expectedFaces:fonts.length,release})
   } catch(error) {release();throw error}
 }

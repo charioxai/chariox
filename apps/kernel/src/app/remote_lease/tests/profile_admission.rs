@@ -102,10 +102,13 @@ async fn assert_run_profile_reconciliation(field: &str, queued_work: Option<bool
         .await;
     let mut app = app.lock().await;
     if let Some(queued) = queued_work {
-        assert!(result
-            .unwrap_err()
-            .to_string()
-            .contains("differs from the selected profile"));
+        let refusal = result.unwrap_err().to_string();
+        let expected = if queued {
+            "differs from the selected profile"
+        } else {
+            crate::transport::relay_peer::LEASED_TURN_STILL_RUNNING_OPERATION
+        };
+        assert!(refusal.contains(expected), "{refusal}");
         assert_eq!(
             app.providers().get_run(stale.id()).unwrap().state(),
             stale.state()
@@ -636,7 +639,7 @@ async fn assert_leased_claude_home_credential(environment_changed: bool) {
             matches!(
                 busy,
                 Err(DaemonError::LocalTransport {
-                    operation: "remote Project environment reload",
+                    operation: crate::transport::relay_peer::LEASED_TURN_STILL_RUNNING_OPERATION,
                     ..
                 })
             ),
@@ -841,6 +844,41 @@ fn fresh_leased_agent_resume_state_clears_stale_backing_thread_and_preserves_liv
         app.providers().get_run(run.id()).unwrap().resume_state(),
         &worker_state
     );
+}
+
+// MP-08 / MP-11: a restart of the worker ends the run of an idle leased agent and the next prompt
+// starts another one, so OpenCode's window at home asks for the agent's run, never for a number.
+#[test]
+fn the_window_of_a_leased_agent_finds_the_run_the_agent_has_now() {
+    crate::test_support::isolated_env_test!();
+    let (mut app, lease) = leased_agent_fixture(false);
+    let found = |app: &mut DaemonApp| {
+        RemoteLeaseRuntime::new(app)
+            .leased_agent_run(&lease.id)
+            .unwrap()
+            .map(|run| run.id().to_string())
+    };
+    assert_eq!(found(&mut app), None);
+    let mut seen = Vec::new();
+    for _ in 0..2 {
+        let manifest = crate::extension::RemoteExtensionManifest::default();
+        let LeasedProviderRunMatch::LaunchRequired(request) = RemoteLeaseRuntime::new(&mut app)
+            .prepare_leased_provider_run_matches_mcps(&lease, &[], &manifest)
+            .unwrap()
+        else {
+            panic!("fresh launch")
+        };
+        let mut run = app.providers_mut().launch_run_detached(request).unwrap();
+        assert_eq!(found(&mut app).as_deref(), Some(run.id()));
+        seen.push(run.id().to_string());
+        run.mark_ended();
+        app.providers_mut().insert_run_for_test(run);
+        assert_eq!(found(&mut app), None);
+    }
+    assert_ne!(seen[0], seen[1]);
+    assert!(RemoteLeaseRuntime::new(&mut app)
+        .leased_agent_run("another-lease")
+        .is_err());
 }
 
 // Review P2 (row 577), seen live: the worker lost its copy of the home's Claude account. The

@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-import { memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react"
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type RefObject } from "react"
 import { PhoneTerminalKeys } from "./phone-terminal-keys.js"
 import { useHeadStyle, warmHeadStyle } from "./head-style.js"
 import { phoneTerminalStyles } from "./phone-terminal-styles.js"
@@ -29,8 +29,10 @@ import { useRoomTerminalCommands, type RoomTerminalResult } from "./room-termina
 import { useRoomLayoutTerminal } from "./room-view-layout.js"
 import { roomAgentLine } from "./room-agent-line.js"
 import { RoomRoute, type RoomMachine } from "./room-machine.js"
+import { keepTerminalLink, takeTerminalLink } from "./kept-terminal-links.js"
 import { holdRoomBrowserLink } from "./room-browser-link.js"
 import { loadRoomTerminalEmulator, type RoomTerminalEmulator } from "./room-terminal-emulator.js"
+import { TerminalMachineLink } from "./room-terminal-machine-link.js"
 import { RoomTerminalList, refusalText } from "./room-terminal-list.js"
 import { RoomTerminalSession } from "./room-terminal-session.js"
 import { useMenuKeys } from "./use-choice-menu.js"
@@ -46,6 +48,8 @@ const maxTerminals = 16
 
 /** A failure goes to the log; a refusal also goes to the pane, in the kernel's own words (see `refusalText`). */
 const logFailure = (what: string) => (error: unknown) => console.warn(`The kernel did not ${what}`, error instanceof Error ? error.message : String(error))
+
+const closeRefusal = (error: unknown): string => refusalText(error) ?? "Could not close this terminal. Try again."
 
 /** Why a terminal ended, in one or two words. */
 const endedWord = (status: RoomTerminalSummary["status"]) => {
@@ -69,18 +73,24 @@ const hideCursor = new TextEncoder().encode("\x1b[?25l")
 
 type Link = { readonly client: RoomBrowserClient | null }
 
+const holdTerminalLink = (host: RoomBrowserHost, kernelId: KernelId, onChange: (state: Link) => void) => {
+  const kept = takeTerminalLink(host, kernelId)
+  kept?.setOnChange(onChange)
+  return kept ?? holdRoomBrowserLink(host, kernelId, onChange)
+}
+
 /** The Room's Terminal view: the Room's terminals as tabs, the active one drawn by a terminal emulator. */
 const RoomTerminal = memo(function RoomTerminal({ host, kernelId, roomId, agents, selectedAgent, machineOf, visible = true, offlineLine = null }: { readonly host: RoomBrowserHost; readonly kernelId: KernelId; readonly roomId: string | null; readonly name: string; readonly agents: readonly RoomAgent[]; readonly selectedAgent: string | null; readonly machineOf: (agentId: string) => RoomMachine | null; readonly visible?: boolean; /** What the one shared link state says of an unreachable kernel; shown only while there is no terminal to show. */ readonly offlineLine?: string | null }) {
-  const clientRef = useRef<RoomBrowserClient | null>(null)
+  const [clientRef] = useState(() => new TerminalMachineLink())
   const visibleRef = useRef(visible)
   visibleRef.current = visible
   const [list, setList] = useState<RoomTerminalList | null>(null)
   useEffect(() => {
     const created = new RoomTerminalList({ client: () => clientRef.current, target: terminalTarget(roomId) })
-    const held = holdRoomBrowserLink(host, kernelId, (state: Link) => { clientRef.current = state.client; if (state.client && visibleRef.current) void created.refresh() })
+    const held = holdTerminalLink(host, kernelId, (state: Link) => { clientRef.current = state.client; if (state.client && visibleRef.current) void created.refresh() })
     setList(created)
     if (visibleRef.current) created.start()
-    return () => { held.close(); created.stop(); clientRef.current = null; setList(null) }
+    return () => { keepTerminalLink(host, kernelId, held); created.stop(); clientRef.current = null; setList(null) }
   }, [host, kernelId, roomId])
   useEffect(() => {
     if (!list) return
@@ -93,7 +103,14 @@ const RoomTerminal = memo(function RoomTerminal({ host, kernelId, roomId, agents
 
 export default RoomTerminal
 
-const TerminalTabs = memo(function TerminalTabs({ offlineLine, visible, list, clientRef, roomId, agents, selectedAgent, machineOf }: { readonly offlineLine: string | null; readonly visible: boolean; readonly list: RoomTerminalList; readonly clientRef: { readonly current: RoomBrowserClient | null }; readonly roomId: string | null; readonly agents: readonly RoomAgent[]; readonly selectedAgent: string | null; readonly machineOf: (agentId: string) => RoomMachine | null }) {
+/** The close button of the terminal the question is about. A tab that comes back with the question is on the page only after this render. */
+function useCloseButton(strip: RefObject<HTMLElement | null>, asking: string | null, shown: number): HTMLElement | null {
+  const [button, setButton] = useState<HTMLElement | null>(null)
+  useLayoutEffect(() => { setButton(asking === null ? null : strip.current?.querySelector<HTMLElement>(`[data-terminal-close="${asking}"]`) ?? null) }, [strip, asking, shown])
+  return button
+}
+
+const TerminalTabs = memo(function TerminalTabs({ offlineLine, visible, list, clientRef, roomId, agents, selectedAgent, machineOf }: { readonly offlineLine: string | null; readonly visible: boolean; readonly list: RoomTerminalList; readonly clientRef: TerminalMachineLink; readonly roomId: string | null; readonly agents: readonly RoomAgent[]; readonly selectedAgent: string | null; readonly machineOf: (agentId: string) => RoomMachine | null }) {
   const state = useSyncExternalStore(list.subscribe.bind(list), () => list.state)
   const [chosen, setChosen] = useState<string | null>(null)
   const phone = useCompact()
@@ -127,13 +144,12 @@ const TerminalTabs = memo(function TerminalTabs({ offlineLine, visible, list, cl
     strip.querySelector(".window-tab.active")?.scrollIntoView({ block: "nearest", inline: "nearest" })
   }, [active?.terminal_id, terminals.length])
   const dismiss = useCallback(() => setAsking(null), [])
-  useMenuKeys(!phone && asking ? tabStrip.current?.querySelector<HTMLElement>(`[data-terminal-close="${asking}"]`) ?? null : null, confirmation, dismiss, false)
-  const closeTerminal = async (id: string) => {
-    // The list is up to three seconds old; a program started since then still counts.
-    await list.refresh()
-    const current = list.state.terminals.find(terminal => terminal.terminal_id === id)
-    if (current?.status.state === "running" && current.driver.state === "busy") setAsking(id)
-    else await list.close(id)
+  useMenuKeys(useCloseButton(tabStrip, phone ? null : asking, terminals.length), confirmation, dismiss, false)
+  const closeTerminal = async (id: string, unlessBusy = true) => {
+    try {
+      if (await list.close(id, unlessBusy) === "busy") setAsking(id)
+      else setOpenRefusal(null)
+    } catch (error) { setOpenRefusal(closeRefusal(error)); logFailure("close a Room terminal")(error) }
   }
   const asked = terminals.find(terminal => terminal.terminal_id === asking)
   // A new terminal opens on the machine of the agent selected in the Room; an agent without a machine of its own leaves it on the Room's kernel.
@@ -162,8 +178,8 @@ const TerminalTabs = memo(function TerminalTabs({ offlineLine, visible, list, cl
         const match = command.terminal === undefined ? active : named(command.terminal)
         if (!match) return notFound(command.terminal ?? "shown")
         if (terminals.length <= 1) return { done: false, code: "last_terminal", message: "The Room's last terminal stays open; open another one first" }
-        if (command.force) { setAsking(null); void list.close(match.terminal_id).catch(logFailure("close a Room terminal")) }
-        else void closeTerminal(match.terminal_id).catch(logFailure("close a Room terminal"))
+        if (command.force) { setAsking(null); void closeTerminal(match.terminal_id, false) }
+        else void closeTerminal(match.terminal_id)
         return { done: true }
       }
       case "retry":
@@ -190,7 +206,7 @@ const TerminalTabs = memo(function TerminalTabs({ offlineLine, visible, list, cl
             <ActionControl action="room.terminal"><button type="button" className="window-tab-main" role="tab" aria-selected={id === active?.terminal_id} data-terminal-tab={id} data-tooltip={machine ? `${terminal.title} · ${machine.name}` : terminal.title} data-tooltip-placement="bottom" data-tooltip-overflow="span" onClick={() => { setChosen(id); setChoosing(false) }}>
               <Icon name="code" /><TabText label={terminal.title} agent={drivingAgent(terminal, agents)} agentLine={agentLine} />{machine ? <RoomRoute machine={machine} /> : null}
             </button></ActionControl>
-            {terminals.length > 1 ? <ActionControl action="room.terminal"><button type="button" className="window-tab-action window-tab-close" data-terminal-close={id} aria-label={`Close ${terminal.title} terminal`} data-tooltip="Close terminal" data-tooltip-placement="bottom" onClick={() => { void closeTerminal(id).catch(logFailure("close a Room terminal")) }}><Icon name="close" /></button></ActionControl> : null}
+            {terminals.length > 1 ? <ActionControl action="room.terminal"><button type="button" className="window-tab-action window-tab-close" data-terminal-close={id} aria-label={`Close ${terminal.title} terminal`} data-tooltip="Close terminal" data-tooltip-placement="bottom" onClick={() => { void closeTerminal(id) }}><Icon name="close" /></button></ActionControl> : null}
           </div>
         })}
       </div>
@@ -200,7 +216,7 @@ const TerminalTabs = memo(function TerminalTabs({ offlineLine, visible, list, cl
         <span><strong>Close {asked.title}?</strong><small>A program is still running.</small></span>
         <span className="dialog-actions">
           <ActionControl action="room.terminal"><button type="button" className="button-secondary" onClick={() => setAsking(null)}>Cancel</button></ActionControl>
-          <ActionControl action="room.terminal"><button type="button" className="button-danger" data-solid="true" onClick={() => { setAsking(null); void list.close(asked.terminal_id).catch(logFailure("close a Room terminal")) }}>Close</button></ActionControl>
+          <ActionControl action="room.terminal"><button type="button" className="button-danger" data-solid="true" onClick={() => { setAsking(null); void closeTerminal(asked.terminal_id, false) }}>Close</button></ActionControl>
         </span>
       </div> : null
   return <section ref={root} className="workspace-surface workspace-terminal" data-room-terminal aria-label="Room terminal">
@@ -231,7 +247,7 @@ const TerminalTabs = memo(function TerminalTabs({ offlineLine, visible, list, cl
 })
 
 /** One terminal's screen. It stays mounted, laid out at the view's size but not painted, while another tab shows: switching back never redraws from nothing, and rows drawn while it was away are never cut off by a later fit. */
-const TerminalScreen = memo(function TerminalScreen({ terminal, roomId, clientRef, tabs, shown, phone }: { readonly phone: boolean; readonly terminal: RoomTerminalSummary; readonly roomId: string | null; readonly clientRef: { readonly current: RoomBrowserClient | null }; readonly tabs: RoomTerminalList; readonly shown: boolean }) {
+const TerminalScreen = memo(function TerminalScreen({ terminal, roomId, clientRef, tabs, shown, phone }: { readonly phone: boolean; readonly terminal: RoomTerminalSummary; readonly roomId: string | null; readonly clientRef: TerminalMachineLink; readonly tabs: RoomTerminalList; readonly shown: boolean }) {
   // The emulator measures the box it opens in, so that box carries no padding of its own: the screen's inset is the surface's offset.
   const surface = useRef<HTMLDivElement>(null)
   const emulator = useRef<RoomTerminalEmulator | null>(null)
@@ -291,6 +307,7 @@ const TerminalScreen = memo(function TerminalScreen({ terminal, roomId, clientRe
             else if (key === "Tab") input(Uint8Array.of(0x09))
           },
           isConnected: () => textarea.isConnected,
+          dismiss: () => { textarea.blur() },
         }
         const unregisterTarget = registerBrowserKeyboardTarget(textarea, target)
         const onPointerDown = () => { if (isPhoneKeyboardActive()) notifyBrowserKeyboardTap(target) }
@@ -303,7 +320,7 @@ const TerminalScreen = memo(function TerminalScreen({ terminal, roomId, clientRe
         }
       }
       session.current = new RoomTerminalSession({
-        client: async () => { const client = clientRef.current; if (!client) throw new Error("No machine link."); return client },
+        client: () => clientRef.ready(),
         target: roomId !== null && terminal.host_agent ? { sessionId: roomId, hostAgent: terminal.host_agent } : terminalTarget(roomId),
         terminalId: terminal.terminal_id, screen: made.screen,
         // An ended terminal shows what it last drew, without a cursor waiting for keys.
@@ -366,8 +383,9 @@ const TerminalScreen = memo(function TerminalScreen({ terminal, roomId, clientRe
 interface KernelTerminalPool {
   readonly kernelId: KernelId
   readonly list: RoomTerminalList
-  readonly clientRef: { current: RoomBrowserClient | null }
-  readonly close: () => void
+  readonly clientRef: TerminalMachineLink
+  /** `keep`: the window closed, and the machine's link waits a while for the next one. */
+  readonly close: (keep?: boolean) => void
 }
 
 const terminalMinProtocol = 1012
@@ -422,7 +440,7 @@ export const MachineTerminal = memo(function MachineTerminal({ navigator, host, 
     }
     for (const id of kernels.filter(usable).map(k => k.id)) {
       if (pools.current.has(id)) continue
-      const clientRef: { current: RoomBrowserClient | null } = { current: null }
+      const clientRef = new TerminalMachineLink()
       const list = new RoomTerminalList({
         client: () => clientRef.current,
         target: terminalTarget(null),
@@ -430,9 +448,9 @@ export const MachineTerminal = memo(function MachineTerminal({ navigator, host, 
         onTerminals: terminals => { navigator.data?.put(kernelTerminalsResource, id, undefined, terminals) },
       })
       const unsub = list.subscribe(() => bump(v => v + 1))
-      const held = holdRoomBrowserLink(host, id, (state: Link) => { clientRef.current = state.client; if (state.client && visibleRef.current) void list.refresh() })
+      const held = holdTerminalLink(host, id, (state: Link) => { clientRef.current = state.client; if (state.client && visibleRef.current) void list.refresh() })
       if (visibleRef.current) list.start()
-      pools.current.set(id, { kernelId: id, list, clientRef, close: () => { unsub(); held.close(); list.stop(); clientRef.current = null } })
+      pools.current.set(id, { kernelId: id, list, clientRef, close: (keep = false) => { unsub(); if (keep) keepTerminalLink(host, id, held); else held.close(); list.stop(); clientRef.current = null } })
     }
     bump(v => v + 1)
   }, [host, navigator, kernelIds, outdatedKey])
@@ -450,7 +468,7 @@ export const MachineTerminal = memo(function MachineTerminal({ navigator, host, 
       bump(v => v + 1)
     })
   }, [navigator])
-  useEffect(() => () => { for (const pool of pools.current.values()) pool.close(); pools.current.clear() }, [])
+  useEffect(() => () => { for (const pool of pools.current.values()) pool.close(true); pools.current.clear() }, [])
 
   // Only the selected machine's terminals are shown, falling back to remembered terminals before its pool attaches.
   const pool = selected ? pools.current.get(selected.id) : undefined
@@ -494,13 +512,13 @@ export const MachineTerminal = memo(function MachineTerminal({ navigator, host, 
   })
 
   const dismiss = useCallback(() => setAsking(null), [])
-  useMenuKeys(!phone && asking ? tabStrip.current?.querySelector<HTMLElement>(`[data-terminal-close="${asking}"]`) ?? null : null, confirmation, dismiss, false)
-  const closeEntry = async (entry: (typeof entries)[number]) => {
+  useMenuKeys(useCloseButton(tabStrip, phone ? null : asking, entries.length), confirmation, dismiss, false)
+  const closeEntry = async (entry: (typeof entries)[number], unlessBusy = true) => {
     if (!entry.pool) return
-    await entry.pool.list.refresh()
-    const current = entry.pool.list.state.terminals.find(t => t.terminal_id === entry.terminal.terminal_id)
-    if (current?.status.state === "running" && current.driver.state === "busy") setAsking(entry.key)
-    else await entry.pool.list.close(entry.terminal.terminal_id)
+    try {
+      if (await entry.pool.list.close(entry.terminal.terminal_id, unlessBusy) === "busy") setAsking(entry.key)
+      else setOpenRefusal(null)
+    } catch (error) { setOpenRefusal(closeRefusal(error)); logFailure("close a kernel terminal")(error) }
   }
   const asked = entries.find(entry => entry.key === asking)
   const refusals = [openRefusal, ...kernels.flatMap(k => { const st = pools.current.get(k.id)?.list.state; return st ? [st.refusal, ...st.notices] : [] })].filter((text): text is string => text !== null)
@@ -516,7 +534,7 @@ export const MachineTerminal = memo(function MachineTerminal({ navigator, host, 
             onClick={() => { setChosen(entry.key); setChoosing(false) }}>
             <Icon name="code" /><TabText label={entry.terminal.title} agent={undefined} agentLine={undefined} />
           </button>
-          {entries.length > 1 ? <button type="button" className="window-tab-action window-tab-close" data-terminal-close={entry.key} aria-label={`Close ${entry.terminal.title} terminal`} data-tooltip="Close terminal" data-tooltip-placement="bottom" onClick={() => { void closeEntry(entry).catch(logFailure("close a kernel terminal")) }}><Icon name="close" /></button> : null}
+          {entries.length > 1 ? <button type="button" className="window-tab-action window-tab-close" data-terminal-close={entry.key} aria-label={`Close ${entry.terminal.title} terminal`} data-tooltip="Close terminal" data-tooltip-placement="bottom" onClick={() => { void closeEntry(entry) }}><Icon name="close" /></button> : null}
         </div>
       })}
     </div>
@@ -529,7 +547,7 @@ export const MachineTerminal = memo(function MachineTerminal({ navigator, host, 
     <span><strong>Close {asked.terminal.title}?</strong><small>A program is still running.</small></span>
     <span className="dialog-actions">
       <button type="button" className="button-secondary" onClick={() => setAsking(null)}>Cancel</button>
-      <button type="button" className="button-danger" data-solid="true" onClick={() => { setAsking(null); void asked.pool?.list.close(asked.terminal.terminal_id).catch(logFailure("close a kernel terminal")) }}>Close</button>
+      <button type="button" className="button-danger" data-solid="true" onClick={() => { setAsking(null); void closeEntry(asked, false) }}>Close</button>
     </span>
   </div> : null
 

@@ -80,7 +80,7 @@ test('Row 1382: mail_draft_get manifest/schema/action hydrates assistant drafts 
 
   assert.ok(appJson.idempotentTools.includes('mail_draft_get'), 'app.json idempotentTools must include mail_draft_get');
   assert.ok(toolsJson.tools.some((tool) => tool.name === 'mail_draft_get'), 'schemas/tools.json must define mail_draft_get');
-  assert.ok(uiActionsJson.uiActions.some((act) => act.name === 'mail_draft_get' && act.effect === 'read'), 'schemas/ui-actions.json must define mail_draft_get');
+  assert.ok(uiActionsJson.uiActions.some((act) => act.name === 'mail_draft_get'), 'schemas/ui-actions.json must define mail_draft_get');
 
   const db = makeTempDb(t);
   const actions = new MailActions({ db, sync: {}, outbox: {}, uiActions: [] });
@@ -628,7 +628,7 @@ test('Row 1382 (Sol P2 #1): local-draft selection disables unsupported bulk acti
     sortBy: 'date',
     sortDir: 'desc',
     quickFilter: 'all',
-    searchFilters: { rawQuery: '', includeServer: false },
+    searchFilters: { rawQuery: '' },
     preferences: { messageListDensity: 'comfortable' },
     uiPrefs: { threadedView: true, dateFormat: 'contextual' },
   };

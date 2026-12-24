@@ -67,6 +67,7 @@ fn evaluate(bytes: &[u8], evaluation: &Evaluation, validate_only: bool) -> Repor
         store.limiter(|memory| memory);
         store.set_fuel(contract::FUEL)?;
         store.set_epoch_deadline(contract::EXECUTION_MS / 5);
+        let _running = engine.clock().running();
         let result = (|| {
             let instance = linker.instantiate(&mut store, &component)?;
             let (_, interface) = instance

@@ -3,7 +3,9 @@
 //! ends, and its parent hears of one `child_finished` that carries that turn's text.
 use super::background_tool_settlement::{lifecycle, tool_chunk};
 use super::child_finished::{child_finished, team_with, Team};
-use crate::durable_state::agent_lifecycle::{ExecutionState, Operation};
+use crate::durable_state::agent_lifecycle::{
+    AgentTaskExecution, ExecutionState, Operation, Outcome, Registration,
+};
 use crate::provider::{
     ProviderAssistantCompletion, ProviderOwnTurnSignal, ProviderPromptChunk,
     ProviderPromptSignalBatch,
@@ -49,8 +51,13 @@ fn ended_at(ended_at_ms: u64) -> ProviderPromptChunk {
 /// A child that answered and ended its turn while its background command still runs.
 async fn child_with_a_call_running(label: &str) -> Team {
     let team = team_with(label, None, false).await;
+    end_turn_with_a_call_running(&team).await;
+    team
+}
+
+async fn end_turn_with_a_call_running(team: &Team) {
     apply(
-        &team,
+        team,
         vec![
             tool_chunk(&lifecycle("claude_background_launched")),
             text_chunk("started the server"),
@@ -76,7 +83,6 @@ async fn child_with_a_call_running(label: &str) -> Team {
         settlement.is_none(),
         "the turn ended with a call running: {settlement:?}"
     );
-    team
 }
 
 fn working(team: &Team) -> bool {
@@ -106,6 +112,115 @@ async fn a_turn_that_ends_with_a_background_call_running_leaves_the_child_workin
     sweep(&team).await;
     assert!(working(&team));
     assert!(child_finished(&team).is_empty());
+}
+
+/// Row 1854: the turn that ends with a call running handled the result an older task of the child
+/// waited for. That task is over with the turn, and the parent hears it then, not with the call.
+#[tokio::test]
+async fn row1854_a_turn_held_for_a_call_ends_the_older_wait_it_handled() {
+    let team = team_with("row1854-held-turn", None, false).await;
+    let store = &team.runtime.owned.durable_state_store;
+    let apply_op = |op| store.agent_lifecycle(op).unwrap();
+    let now = crate::session::unix_epoch_ms();
+    let older = "older-turn";
+    apply_op(Operation::Begin {
+        owner: "local".into(),
+        room: team.room.clone(),
+        agent: team.child.clone(),
+        prompt: older.into(),
+        run: Some(team.child_run.clone()),
+        now,
+    });
+    apply_op(Operation::RegisterObligation {
+        owner: "local".into(),
+        room: team.room.clone(),
+        agent: team.child.clone(),
+        prompt: older.into(),
+        run: Some(team.child_run.clone()),
+        id: "older-build".into(),
+        kind: "delegate".into(),
+        resource: Some("build".into()),
+        now,
+    });
+    apply_op(Operation::Subscribe {
+        task: older.into(),
+        prompt: older.into(),
+        registration: Registration {
+            id: "older-reg".into(),
+            task_id: older.into(),
+            source_id: "build".into(),
+            obligation_id: Some("older-build".into()),
+            source_cursor: 0,
+            live: true,
+            peer: false,
+        },
+    });
+    apply_op(Operation::Yield {
+        task: older.into(),
+        prompt: older.into(),
+        registrations: vec!["older-reg".into()],
+        cursor: 0,
+        deadline: Some(now + 6 * 60 * 60_000),
+        reason: "the build".into(),
+        now,
+    });
+    apply_op(Operation::Settle {
+        room: team.room.clone(),
+        agent: team.child.clone(),
+        prompt: older.into(),
+        run: team.child_run.clone(),
+        has_answer: true,
+        cancelled: false,
+        now,
+    });
+    apply_op(Operation::SourceOutcome {
+        room: team.room.clone(),
+        source: "build".into(),
+        occurrence: "build-result".into(),
+        success: true,
+        public_answer: None,
+        now,
+    });
+    let result = store.agent_inbox(&team.room, &team.child, 0).unwrap()[0].sequence;
+    // The running turn was handed the result.
+    rusqlite::Connection::open(store.path())
+        .unwrap()
+        .execute(
+            "UPDATE agent_inbox SET payload=json_set(payload,'$.state','accepted','$.prompt_id',?2) \
+             WHERE sequence=?1",
+            rusqlite::params![result as i64, team.child_prompt.id()],
+        )
+        .unwrap();
+    apply_op(Operation::Ack {
+        room: team.room.clone(),
+        agent: team.child.clone(),
+        sequence: result,
+        handled: true,
+        now,
+        reader: None,
+    });
+    let state = |task: &str| store.agent_task(task).unwrap().unwrap().state;
+    assert_eq!(state(older), ExecutionState::Waiting);
+
+    let publisher = {
+        let runtime = team.runtime.clone();
+        tokio::spawn(async move { runtime.run_finished_task_publisher().await })
+    };
+    end_turn_with_a_call_running(&team).await;
+    let heard = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while child_finished(&team).is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    publisher.abort();
+    assert_eq!(state(older), ExecutionState::Done);
+    assert!(working(&team), "the call still runs");
+    heard.expect("the parent hears the older task's end while the call runs");
+    let told = child_finished(&team);
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert_eq!(told[0].payload["child_task_id"], older);
+    assert_eq!(told[0].payload["other_tasks_unfinished"], true);
 }
 
 #[tokio::test]
@@ -2300,5 +2415,450 @@ async fn a_request_read_in_the_older_held_tasks_notification_turn_settles_at_its
             "agent_id": team.child,
             "reason": "No answer to this request. It arrived while the agent was busy.",
         })]
+    );
+}
+
+/// A child whose turn started a background command and ended without saying anything.
+async fn silent_child_with_a_call_running(label: &str) -> Team {
+    let team = team_with(label, None, false).await;
+    apply(
+        &team,
+        vec![tool_chunk(&lifecycle("claude_background_launched"))],
+    )
+    .await;
+    team.runtime
+        .owned
+        .complete_local_prompt_without_advance(&team.room, &team.child, Some(&team.child_run))
+        .unwrap();
+    let settlement = team
+        .runtime
+        .owned
+        .settle_agent_task(
+            &team.room,
+            &team.child,
+            &team.child_prompt,
+            &team.child_run,
+            false,
+        )
+        .unwrap();
+    assert!(settlement.is_none() && working(&team), "{settlement:?}");
+    team
+}
+
+fn finishes_of_held_task(team: &Team) -> Vec<serde_json::Value> {
+    child_finished(team)
+        .into_iter()
+        .filter(|event| event.payload["child_task_id"] == team.task.task_id)
+        .map(|event| event.payload)
+        .collect()
+}
+
+/// Row 1899: nobody stopped this turn. Its parent hears of a finish, not of a cancellation.
+#[tokio::test]
+async fn row1899_a_silent_held_turn_is_finished_not_interrupted_once_its_command_ended() {
+    let team = silent_child_with_a_call_running("row1899-silent").await;
+    sweep(&team).await;
+    assert!(working(&team), "the command still runs");
+    apply(
+        &team,
+        vec![ended_at(crate::session::unix_epoch_ms() - 2 * MINUTE_MS)],
+    )
+    .await;
+    for _ in 0..3 {
+        sweep(&team).await;
+    }
+    let told = finishes_of_held_task(&team);
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert_eq!(told[0]["success"], true, "{told:?}");
+    assert_eq!(told[0]["outcome"]["kind"], "completed", "{told:?}");
+}
+
+/// Row 1899: the command's end was taken in by a later turn that still runs. The held task waits
+/// for that turn and finishes with it.
+#[tokio::test]
+async fn row1899_a_silent_held_turn_waits_for_the_turn_that_took_in_its_commands_end() {
+    let team = silent_child_with_a_call_running("row1899-merged").await;
+    let message_prompt = status_message(&team, false).await;
+    wait_for_prompt_delivery(&team, &message_prompt).await;
+    team.runtime
+        .apply_owned_structured_output_batch(
+            &team.room,
+            &team.child_run,
+            Vec::new(),
+            ProviderPromptSignalBatch {
+                background_notifications: vec![crate::provider::ProviderBackgroundNotification {
+                    tool_use_id: Some("toolu_bg".into()),
+                    task_id: Some("b1".into()),
+                }],
+                chunks: vec![
+                    ended_at(crate::session::unix_epoch_ms()),
+                    text_chunk("the one combined answer"),
+                ],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    team.runtime
+        .release_tasks_held_for_notification(&team.room, &team.child, &team.child_run)
+        .await
+        .unwrap();
+    assert!(working(&team), "the turn with the result still runs");
+    assert!(team
+        .runtime
+        .owned
+        .is_held_for_background_calls(&team.task.task_id));
+    apply_own_turn(&team, ProviderOwnTurnSignal::None, true, Vec::new()).await;
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    team.runtime
+        .settle_owned_provider_prompt(&team.room, &team.child_run, false, false, true)
+        .await
+        .unwrap();
+    for _ in 0..3 {
+        team.runtime
+            .sweep_agent_lifecycle_at_for_test(crate::session::unix_epoch_ms() + 2 * MINUTE_MS)
+            .await
+            .unwrap();
+    }
+    let told = finishes_of_held_task(&team);
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert_eq!(told[0]["outcome"]["kind"], "answered_in_turn", "{told:?}");
+}
+
+/// Row 1899: the turn that took in the command's end leaves a command of its own running. That
+/// holds its own task only: the older silent one is finished.
+#[tokio::test]
+async fn row1899_a_silent_held_turn_does_not_wait_for_another_turns_own_command() {
+    let team = silent_child_with_a_call_running("row1899-second-command").await;
+    let message_prompt = status_message(&team, false).await;
+    wait_for_prompt_delivery(&team, &message_prompt).await;
+    let mut launched = lifecycle("claude_background_launched");
+    launched["id"] = "message-job".into();
+    team.runtime
+        .apply_owned_structured_output_batch(
+            &team.room,
+            &team.child_run,
+            Vec::new(),
+            ProviderPromptSignalBatch {
+                background_notifications: vec![crate::provider::ProviderBackgroundNotification {
+                    tool_use_id: Some("toolu_bg".into()),
+                    task_id: Some("b1".into()),
+                }],
+                chunks: vec![
+                    ended_at(crate::session::unix_epoch_ms() - 2 * MINUTE_MS),
+                    tool_chunk(&launched),
+                    text_chunk("read it and started the server"),
+                ],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    team.runtime
+        .settle_owned_provider_prompt(&team.room, &team.child_run, true, false, true)
+        .await
+        .unwrap();
+    let message_task = team
+        .runtime
+        .owned
+        .durable_state_store
+        .agent_turn_task(&team.room, &team.child, &message_prompt)
+        .unwrap()
+        .unwrap();
+    assert!(team
+        .runtime
+        .owned
+        .is_held_for_background_calls(&message_task.task_id));
+    for _ in 0..3 {
+        sweep(&team).await;
+    }
+    assert!(!working(&team), "another task's command cannot hold it");
+    let told = finishes_of_held_task(&team);
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert_eq!(told[0]["success"], true, "{told:?}");
+    assert!(
+        team.runtime
+            .owned
+            .is_held_for_background_calls(&message_task.task_id),
+        "the server still runs"
+    );
+}
+
+/// Row 1899: the provider's program ended with the command still running. The kernel closes the
+/// command's row, but nobody reported a result: the parent hears of a failure, not of a finish.
+#[tokio::test]
+async fn row1899_a_silent_held_turn_whose_program_ended_is_failed_not_finished() {
+    let team = silent_child_with_a_call_running("row1899-program-ended").await;
+    let owned = &team.runtime.owned;
+    owned
+        .provider_store
+        .terminate_run_provider_only(&team.room, &team.child_run)
+        .unwrap();
+    // The row the kernel writes for such a command, older than the minute a follow-up turn has.
+    let mut closed = lifecycle("claude_background_finished");
+    closed["status"] = "cancelled".into();
+    closed["finished_at_ms"] = (crate::session::unix_epoch_ms() - 2 * MINUTE_MS).into();
+    owned.append_history_entries(
+        &team.room,
+        vec![crate::history::SessionHistoryEntry::provider_output(
+            &team.room,
+            &team.child_run,
+            Some(&team.child),
+            TerminalOutputKind::ProviderTool,
+            closed["id"].as_str().map(str::to_string),
+            closed.to_string(),
+        )],
+    );
+    for _ in 0..3 {
+        sweep(&team).await;
+    }
+    assert!(!working(&team));
+    let told = finishes_of_held_task(&team);
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert_eq!(told[0]["success"], false, "{told:?}");
+    assert_eq!(told[0]["outcome"]["kind"], "provider_crashed", "{told:?}");
+}
+
+/// Row 1899: the follow-up turn about the command waits behind a message, and the provider stops
+/// before it says anything. The batch that reports the stop releases the held task before the run
+/// is retired: its parent hears of the failure, not of a finish.
+#[tokio::test]
+async fn row1899_a_silent_held_turn_whose_waiting_follow_up_turn_crashes_is_failed() {
+    let team = silent_child_with_a_call_running("row1899-follow-up-crash").await;
+    status_message(&team, false).await;
+    apply_own_turn(
+        &team,
+        ProviderOwnTurnSignal::Running,
+        false,
+        vec![ended_at(crate::session::unix_epoch_ms())],
+    )
+    .await;
+    let owned = &team.runtime.owned;
+    let session = owned.session_store.get_session(&team.room).unwrap();
+    assert!(owned
+        .prompt_state_owner
+        .provider_turn_pending(&session, &team.child, &team.child_run));
+    assert!(working(&team));
+    // The kernel handles the run's end only after this batch: held here, the run is still alive
+    // when the task is released.
+    assert_ne!(
+        owned
+            .provider_store
+            .get_run(&team.child_run)
+            .unwrap()
+            .state(),
+        crate::provider::ProviderRunState::Ended
+    );
+    team.runtime
+        .apply_owned_structured_output_batch(
+            &team.room,
+            &team.child_run,
+            Vec::new(),
+            ProviderPromptSignalBatch {
+                prompt_completed: true,
+                terminal_failure: Some(
+                    "Claude stopped unexpectedly before finishing the reply".into(),
+                ),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    for _ in 0..3 {
+        sweep(&team).await;
+    }
+    assert!(!working(&team));
+    let told = finishes_of_held_task(&team);
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert_eq!(told[0]["success"], false, "{told:?}");
+    assert_ne!(told[0]["outcome"]["kind"], "completed", "{told:?}");
+}
+
+/// The running turn of `task` waits on a watched program.
+fn wait_on_program(team: &Team, task: &AgentTaskExecution) {
+    let store = &team.runtime.owned.durable_state_store;
+    let now = crate::session::unix_epoch_ms();
+    let wake: crate::durable_state::agent_lifecycle::AgentWake =
+        serde_json::from_value(serde_json::json!({
+            "id": "program", "task_id": task.task_id, "room_id": team.room,
+            "agent_id": team.child, "registration_id": "completion-program", "kind": "process",
+            "label": "watched build", "state": "starting", "created_at_ms": now,
+            "verified_at_ms": null, "next_due_ms": null, "interval_ms": null, "command": [],
+            "match_text": null, "matched_at_ms": null, "pid": null, "exit_code": null,
+            "fire_count": 0, "missed_fires": 0, "last_fired_at_ms": null, "last_sequence": null,
+            "last_delivery": null, "last_delivered_at_ms": null,
+            "last_acknowledged_at_ms": null, "alerted_sequence": null
+        }))
+        .unwrap();
+    for operation in [
+        Operation::ArmWake {
+            task: task.task_id.clone(),
+            prompt: task.prompt_id.clone(),
+            wake: Box::new(wake),
+        },
+        Operation::ProcessStarted {
+            id: "program".into(),
+            pid: 42,
+            now,
+        },
+        Operation::Yield {
+            task: task.task_id.clone(),
+            prompt: task.prompt_id.clone(),
+            registrations: vec!["completion-program".into()],
+            cursor: u32::MAX.into(),
+            deadline: Some(now + 60 * MINUTE_MS),
+            reason: "Wait for the watched build".into(),
+            now,
+        },
+    ] {
+        store.agent_lifecycle(operation).unwrap();
+    }
+}
+
+/// Row 1899: the agent waits on a watched program for an earlier task, a
+/// short turn answers with a text and leaves a command running, and the command's end is taken in
+/// by a later turn that goes on waiting for the program. The short turn's parent hears that it
+/// finished, with its text, although the agent has no running turn and still waits.
+#[tokio::test]
+async fn row1899_a_short_turn_with_a_text_is_finished_while_the_agent_waits_on_a_program() {
+    let team = child_with_a_call_running("row1899-program").await;
+    let message_prompt = status_message(&team, false).await;
+    wait_for_prompt_delivery(&team, &message_prompt).await;
+    let store = &team.runtime.owned.durable_state_store;
+    let later = store
+        .agent_turn_task(&team.room, &team.child, &message_prompt)
+        .unwrap()
+        .unwrap();
+    wait_on_program(&team, &later);
+    let now = crate::session::unix_epoch_ms();
+    team.runtime
+        .apply_owned_structured_output_batch(
+            &team.room,
+            &team.child_run,
+            Vec::new(),
+            ProviderPromptSignalBatch {
+                background_notifications: vec![crate::provider::ProviderBackgroundNotification {
+                    tool_use_id: Some("toolu_bg".into()),
+                    task_id: Some("b1".into()),
+                }],
+                chunks: vec![
+                    ended_at(now - 2 * MINUTE_MS),
+                    text_chunk("the build goes on"),
+                ],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    apply_own_turn(&team, ProviderOwnTurnSignal::None, true, Vec::new()).await;
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    team.runtime
+        .settle_owned_provider_prompt(&team.room, &team.child_run, false, false, true)
+        .await
+        .unwrap();
+    assert_eq!(
+        store.agent_task(&later.task_id).unwrap().unwrap().state,
+        ExecutionState::Waiting
+    );
+    for _ in 0..3 {
+        team.runtime
+            .sweep_agent_lifecycle_at_for_test(crate::session::unix_epoch_ms() + 2 * MINUTE_MS)
+            .await
+            .unwrap();
+    }
+    let told = finishes_of_held_task(&team);
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert_eq!(told[0]["success"], true, "{told:?}");
+    assert_eq!(told[0]["outcome"]["kind"], "completed", "{told:?}");
+    assert!(
+        told[0]["public_answer"]["excerpt"]
+            .as_str()
+            .is_some_and(|text| text.contains("started the server")),
+        "the turn's own text: {told:?}"
+    );
+}
+
+/// Row 1899, the case seen on 12-23: a turn ends waiting on a watched program, and the queued next
+/// turn has started when the row of that wait is written, so the row is filed in the next turn.
+/// That turn answers with a text and leaves nothing running: it is finished when it ends, and its
+/// parent hears so, with its text, while the earlier task goes on waiting.
+#[tokio::test]
+async fn row1899_a_turn_is_not_held_for_the_wait_of_the_turn_before_it() {
+    let team = team_with("row1899-wait-row", None, false).await;
+    let owned = &team.runtime.owned;
+    let store = &owned.durable_state_store;
+    let now = crate::session::unix_epoch_ms();
+    let Outcome::Task(earlier) = store
+        .agent_lifecycle(Operation::Begin {
+            owner: "local".into(),
+            room: team.room.clone(),
+            agent: team.child.clone(),
+            prompt: "turn-earlier".into(),
+            run: Some(team.child_run.clone()),
+            now,
+        })
+        .unwrap()
+    else {
+        panic!("the earlier turn has a task");
+    };
+    wait_on_program(&team, &earlier);
+    let Outcome::Settled { task: waiting, .. } = store
+        .agent_lifecycle(Operation::Settle {
+            room: team.room.clone(),
+            agent: team.child.clone(),
+            prompt: "turn-earlier".into(),
+            run: team.child_run.clone(),
+            has_answer: true,
+            cancelled: false,
+            now,
+        })
+        .unwrap()
+    else {
+        panic!("the earlier turn ended");
+    };
+    assert_eq!(waiting.state, ExecutionState::Waiting);
+    owned.record_wait_started(&waiting);
+    let rows = owned
+        .operational_history_store
+        .load_provider_tool_entries_for_prompt(&team.room, &team.child_run, team.child_prompt.id())
+        .unwrap();
+    assert!(
+        rows.iter().any(|row| row.text.contains("chariox.wait")),
+        "the wait's row stands in the turn that runs: {rows:?}"
+    );
+
+    apply(&team, vec![text_chunk("the short answer")]).await;
+    owned
+        .complete_local_prompt_without_advance(&team.room, &team.child, Some(&team.child_run))
+        .unwrap();
+    let settlement = owned
+        .settle_agent_task(
+            &team.room,
+            &team.child,
+            &team.child_prompt,
+            &team.child_run,
+            false,
+        )
+        .unwrap();
+    assert!(!working(&team), "the turn left nothing running");
+    team.runtime
+        .finish_agent_task_settlement(settlement, &team.child_prompt)
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        sweep(&team).await;
+    }
+    let told = finishes_of_held_task(&team);
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert_eq!(told[0]["outcome"]["kind"], "completed", "{told:?}");
+    assert!(
+        told[0]["public_answer"]["excerpt"]
+            .as_str()
+            .is_some_and(|text| text.contains("the short answer")),
+        "{told:?}"
+    );
+    assert_eq!(
+        store.agent_task(&earlier.task_id).unwrap().unwrap().state,
+        ExecutionState::Waiting
     );
 }

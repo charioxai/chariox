@@ -153,6 +153,30 @@ test("Row 1312: accounts copy --from surfaces unavailable or outdated peer error
   )
 })
 
+test("Row 1834: accounts copy says the machine is not connected instead of not_found", async () => {
+  const copy = (status: Record<string, unknown>, extra: string[] = []) =>
+    runAccountsCopyRequest(
+      parseArguments("accounts copy", ["--from", "studio", ...extra, "claude", "work"]),
+      async body => {
+        if ("ListProviderAccountCopyOffers" in body) return { ProviderAccountCopyOffers: { offers: [SELF_OFFER] } }
+        if ("RelayStatus" in body) return { RelayStatus: { status: { daemon_id: "kernel-worker", ...status } } }
+        throw new Error(`unexpected request: ${JSON.stringify(body)}`)
+      },
+      { resolveSourceSelfOffer: async () => null },
+    )
+
+  for (const extra of [[], ["--replace"], ["--operation-id", "op-1834"]]) {
+    await assert.rejects(copy({ configured: true, connected: false }, extra), (error: unknown) => {
+      assert.equal((error as { code?: string }).code, "provider_account_copy_unavailable")
+      assert.match((error as Error).message, /not connected yet.*"studio"/)
+      return true
+    })
+  }
+  for (const status of [{ configured: true, connected: true }, { configured: false, connected: false }]) {
+    await assert.rejects(copy(status), (error: unknown) => (error as { code?: string }).code === "not_found")
+  }
+})
+
 test("Row 764: accounts copy resolves by source label or kernel ID and validates ProviderAccountCopied receipt", async () => {
   const sent: Record<string, unknown>[] = []
   const result = await runAccountsCopyRequest(

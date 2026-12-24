@@ -55,6 +55,7 @@ impl DaemonApp {
         Ok((selected.profile_id == launched.profile_id).then_some(run))
     }
 
+    #[cfg(test)]
     pub(crate) fn ensure_prompt_provider_run_for_agent(
         &mut self,
         session_id: &str,
@@ -81,8 +82,12 @@ impl DaemonApp {
         &mut self,
         run: PromptProviderRun,
     ) -> Result<String, DaemonError> {
-        let binding = run.handshake(self.providers.spawn_gate())();
-        self.finish_prompt_provider_run(run, binding)
+        let run_id = run.provider_run_id().to_string();
+        let start_cancel = self.providers.start_cancellation(&run_id);
+        let binding = run.handshake(self.providers.spawn_gate(), start_cancel)();
+        let result = self.finish_prompt_provider_run(run, binding);
+        self.providers.clear_start_cancellation(&run_id);
+        result
     }
 
     /// Applies the provider handshake of `run`: its new process goes live, or it ends with the
@@ -377,6 +382,7 @@ impl PromptProviderRun {
     pub(crate) fn handshake(
         &self,
         spawn_gate: crate::provider::ProviderSpawnGate,
+        start_cancel: crate::provider::ProviderStartCancellation,
     ) -> impl FnOnce() -> Result<Option<crate::provider::ProviderRuntimeBinding>, DaemonError>
            + Send
            + 'static {
@@ -391,10 +397,11 @@ impl PromptProviderRun {
                 return Ok(None);
             };
             spawn_gate.refuse_if_closed()?;
-            crate::provider::ProviderProcessService::initialize_runtime_binding_with_credentials(
+            crate::provider::ProviderProcessService::initialize_runtime_binding_with_credentials_and_cancel(
                 &run,
                 &credentials,
                 &spawn_gate,
+                Some(&start_cancel),
             )
         }
     }

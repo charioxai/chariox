@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 mod agent_config;
 mod assistant;
 pub use assistant::SessionAssistant;
@@ -6,11 +8,12 @@ mod agent_triggers;
 mod internal_prompts;
 pub(crate) use internal_prompts::{
     is_agent_inbox_prompt_id, is_internal_prompt_echo_id, is_internal_prompt_turn,
-    WORKFLOW_OUTPUT_FOLLOW_UP_PREFIX,
+    is_usage_resume_prompt_id, USAGE_RESUME_DISPLAY_LINE, WORKFLOW_OUTPUT_FOLLOW_UP_PREFIX,
 };
 mod metaagent_task;
 mod owner;
 mod prompt_queue;
+pub(crate) use prompt_queue::{is_not_a_persons_client, PromptWriter, KERNEL_PROMPT_CLIENT_PREFIX};
 mod prompt_runtime;
 mod queued_agent_message;
 pub use queued_agent_message::QueuedAgentMessage;
@@ -123,28 +126,28 @@ pub use types::{
     WorkflowArtifactRef, WorkflowCanvasLayout, WorkflowCanvasLayoutPatch, WorkflowCanvasPoint,
     WorkflowCodeSourceBinding, WorkflowCodeSourceOrigin, WorkflowCompletionSnapshot,
     WorkflowConsole, WorkflowConsoleEntry, WorkflowDefinition, WorkflowEdgeDefinition,
-    WorkflowEdgeEndpointSide, WorkflowEndpointDefinition, WorkflowFailureEvent,
-    WorkflowFailureKind, WorkflowFailurePolicy, WorkflowFailurePolicyMode, WorkflowHandoffPayload,
-    WorkflowIntermediateOutput, WorkflowMessage, WorkflowNodeDefinition, WorkflowNodeRun,
-    WorkflowNodeRunProvider, WorkflowNodeRunStatus, WorkflowNodeThinkingTrace, WorkflowNodeWait,
-    WorkflowNodeWaitingReason, WorkflowOrigin, WorkflowOriginReason, WorkflowOriginSurface,
-    WorkflowOutputPayload, WorkflowPromptQueueDefinition, WorkflowPublicationDefinition,
-    WorkflowPublicationInvocationEnvelope, WorkflowQueuedPrompt, WorkflowQueuedPromptSource,
-    WorkflowQueuedPromptStatus, WorkflowRegistrySource, WorkflowResponsible, WorkflowRun,
-    WorkflowRunOutcome, WorkflowRunOutputSubmission, WorkflowRunStatus,
-    WorkflowRuntimeToolCallEvent, WorkflowScheduleDefinition, WorkflowScheduleOverlapPolicy,
-    WorkflowScheduleTrigger, WorkflowSchemaDefinition, WorkflowTurnEnvelope,
-    WorkflowTurnOutputSubmissions, WorkflowTurnRuntimeState, WorkflowTurnSubmissionKind,
-    WorkflowWaitingOn, WorkflowWatchdogDefinition, WorkflowWatchdogPolicy, WorkspaceLinkAttachment,
-    WorkspaceLinkDefinition, WorktreeIsolationMode, DEFAULT_LOCAL_USER_ID,
-    DEFAULT_WORKFLOW_CODE_MAX_AGENTS, DEFAULT_WORKFLOW_CODE_MAX_CONCURRENT,
-    DEFAULT_WORKFLOW_CODE_MAX_EDGES, DEFAULT_WORKFLOW_CODE_MAX_ENDPOINTS,
-    DEFAULT_WORKFLOW_CODE_MAX_GENERATED_PROMPT_BYTES, DEFAULT_WORKFLOW_CODE_MAX_NODES,
-    DEFAULT_WORKFLOW_CODE_MAX_QUEUES, DEFAULT_WORKFLOW_CODE_MAX_SCHEMA_BYTES,
-    DEFAULT_WORKFLOW_CODE_MAX_WATCHDOGS, DEFAULT_WORKFLOW_CODE_SCRIPT_MEMORY_BYTES,
-    DEFAULT_WORKFLOW_CODE_SCRIPT_TIMEOUT_MS, DEFAULT_WORKFLOW_RUN_MAX_TURNS_SAFETY_LIMIT,
-    DEFAULT_WORKFLOW_SCHEDULE_MAX_RUNS, DEFAULT_WORKFLOW_WATCHDOG_MAX_WAKEUPS,
-    OUTCOME_DETAIL_CHARS,
+    WorkflowEdgeEndpointSide, WorkflowEndpointDefinition, WorkflowFailureCause,
+    WorkflowFailureEvent, WorkflowFailureKind, WorkflowFailurePolicy, WorkflowFailurePolicyMode,
+    WorkflowHandoffPayload, WorkflowIntermediateOutput, WorkflowMessage, WorkflowNodeDefinition,
+    WorkflowNodeRun, WorkflowNodeRunProvider, WorkflowNodeRunStatus, WorkflowNodeThinkingTrace,
+    WorkflowNodeWait, WorkflowNodeWaitingReason, WorkflowOrigin, WorkflowOriginReason,
+    WorkflowOriginSurface, WorkflowOutputPayload, WorkflowPromptQueueDefinition,
+    WorkflowPublicationDefinition, WorkflowPublicationInvocationEnvelope, WorkflowQueuedPrompt,
+    WorkflowQueuedPromptSource, WorkflowQueuedPromptStatus, WorkflowRegistrySource,
+    WorkflowResponsible, WorkflowRun, WorkflowRunOutcome, WorkflowRunOutputSubmission,
+    WorkflowRunStatus, WorkflowRuntimeToolCallEvent, WorkflowScheduleDefinition,
+    WorkflowScheduleOverlapPolicy, WorkflowScheduleTrigger, WorkflowSchemaDefinition,
+    WorkflowTurnEnvelope, WorkflowTurnOutputSubmissions, WorkflowTurnRuntimeState,
+    WorkflowTurnSubmissionKind, WorkflowWaitingOn, WorkflowWatchdogDefinition,
+    WorkflowWatchdogPolicy, WorkspaceLinkAttachment, WorkspaceLinkDefinition,
+    WorktreeIsolationMode, DEFAULT_LOCAL_USER_ID, DEFAULT_WORKFLOW_CODE_MAX_AGENTS,
+    DEFAULT_WORKFLOW_CODE_MAX_CONCURRENT, DEFAULT_WORKFLOW_CODE_MAX_EDGES,
+    DEFAULT_WORKFLOW_CODE_MAX_ENDPOINTS, DEFAULT_WORKFLOW_CODE_MAX_GENERATED_PROMPT_BYTES,
+    DEFAULT_WORKFLOW_CODE_MAX_NODES, DEFAULT_WORKFLOW_CODE_MAX_QUEUES,
+    DEFAULT_WORKFLOW_CODE_MAX_SCHEMA_BYTES, DEFAULT_WORKFLOW_CODE_MAX_WATCHDOGS,
+    DEFAULT_WORKFLOW_CODE_SCRIPT_MEMORY_BYTES, DEFAULT_WORKFLOW_CODE_SCRIPT_TIMEOUT_MS,
+    DEFAULT_WORKFLOW_RUN_MAX_TURNS_SAFETY_LIMIT, DEFAULT_WORKFLOW_SCHEDULE_MAX_RUNS,
+    DEFAULT_WORKFLOW_WATCHDOG_MAX_WAKEUPS, OUTCOME_DETAIL_CHARS,
 };
 pub(crate) use types::{
     DurablePromptDeliveryPhase, DurablePromptPrivateState, PendingGoal, QueuedNotification,
@@ -178,10 +181,12 @@ pub use agent_trigger_http_options::{
     AgentHttpMethod, AgentHttpOptions, AgentHttpOptionsRequest, AgentHttpParser, AgentHttpResponse,
     AgentHttpResponseMode,
 };
+#[cfg(test)]
+pub(crate) use agent_triggers::ADDRESS_IS_NEW;
 pub use agent_triggers::{
     AgentSchedule, AgentTrigger, AgentTriggerBusyPolicy, AgentTriggerDispatch,
     AgentTriggerNotificationSource, AgentTriggerOutcome, AgentTriggerRepeat, AgentTriggerSource,
-    ReplacedListener, TriggerDelivery, TriggerDeliveryState, TriggerInputKind,
+    ReplacedListener, TriggerDelivery, TriggerDeliveryState, TriggerInputKind, VisitorAccess,
 };
 
 pub(crate) use service::{PreparedWorkflowQueueRun, WorkflowQueueRun};

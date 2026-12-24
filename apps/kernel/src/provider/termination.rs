@@ -186,14 +186,14 @@ impl ProviderRunTermination {
         )
     }
 
-    /// The local provider server stopped answering requests and was retired.
-    pub fn unresponsive_provider(reason: &str, timestamp_ms: u64) -> Self {
+    /// The provider stopped answering requests and its run was retired.
+    pub fn unresponsive_provider(provider: &str, reason: &str, timestamp_ms: u64) -> Self {
         Self::bounded(
             ProviderRunTerminationCategory::RuntimeFailure,
             reason,
             "provider process stopped responding",
             timestamp_ms,
-            TurnOutcome::provider_failure(TurnOutcomeKind::ProviderCrashed, true),
+            TurnOutcome::provider_unresponsive(provider),
         )
     }
 

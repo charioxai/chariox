@@ -186,7 +186,11 @@ async fn run(
         let _ = stream
             .send(
                 &StreamEvent::RoomTerminalStreamEnded {
-                    message: "This device is locked. Enter your PIN to unlock.",
+                    message: stream
+                        .router
+                        .runtime_state()
+                        .device_services()
+                        .locked_message(),
                 },
                 reached,
                 &[],
@@ -473,7 +477,7 @@ mod protocol_shape {
             include_bytes!("../../local/api/tests/protocol_shapes/room-terminal-stream-1006.json");
         assert_eq!(
             format!("{:x}", Sha256::digest(bytes)),
-            "b7027557f5789549c6bf4762490583197f25551aac1edcda40de9c2535404f30"
+            "d28b96acf806a9e5c5b0b61365e9f6e8257b5c116c5c09a3873f10be77998084"
         );
         let fixture: serde_json::Value = serde_json::from_slice(bytes).unwrap();
         assert_eq!(

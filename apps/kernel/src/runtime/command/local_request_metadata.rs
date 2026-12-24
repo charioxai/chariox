@@ -360,6 +360,18 @@ pub(super) fn local_request_metadata(request: &LocalDaemonRequest) -> LocalReque
             LocalRequestMetadata::new("agent_trigger.resend_delivery", Interactive)
                 .session(&request.session_id)
         }
+        LocalDaemonRequest::ReadAgentVisitorAccess(request) => {
+            LocalRequestMetadata::new("agent_trigger.visitor_access", Background)
+                .session(&request.session_id)
+        }
+        LocalDaemonRequest::OpenAgentTriggerVisitor(request) => {
+            LocalRequestMetadata::new("agent_trigger.open_visitor", Background)
+                .session(&request.session_id)
+        }
+        LocalDaemonRequest::ReadAgentTriggerPicture(request) => {
+            LocalRequestMetadata::new("agent_trigger.image", Background)
+                .session(&request.session_id)
+        }
         LocalDaemonRequest::ReadAgentTriggerTranscript(request) => {
             LocalRequestMetadata::new("agent_trigger.transcript", Background)
                 .session(&request.session_id)
@@ -460,6 +472,11 @@ pub(super) fn local_request_metadata(request: &LocalDaemonRequest) -> LocalReque
         }
         LocalDaemonRequest::RequestNativeProviderTurnInteraction(request) => {
             LocalRequestMetadata::new("native_provider.interaction.request", Normal)
+                .session(&request.session_id)
+                .agent(&request.agent_id)
+        }
+        LocalDaemonRequest::NativeProviderServer(request) => {
+            LocalRequestMetadata::new("native_provider.server", Normal)
                 .session(&request.session_id)
                 .agent(&request.agent_id)
         }
@@ -752,6 +769,7 @@ fn local_request_command_type(request: &LocalDaemonRequest) -> &'static str {
         LocalDaemonRequest::RenewKernelSudoRequester(_) => "kernel_access.sudo_requester_renew",
         LocalDaemonRequest::ListKernelAccessGrants(_) => "kernel_access.list",
         LocalDaemonRequest::RestartKernel(_) => "kernel.restart",
+        LocalDaemonRequest::AccountJoin(_) => "accounts.join",
         LocalDaemonRequest::ListOwnerInteractions(_) => "kernel_access.owner_interactions",
         LocalDaemonRequest::RevokeKernelAccessGrant(_) => "kernel_access.revoke",
         LocalDaemonRequest::SubscribeEvents(_) => "events.subscribe",
@@ -787,16 +805,15 @@ fn local_request_command_type(request: &LocalDaemonRequest) -> &'static str {
         // Messages replies hold the person's SMS threads and bodies, which the command cache
         // keeps off the disk by this type.
         LocalDaemonRequest::Messages(_) => "messages",
-        // Contacts have a type of their own: their replies hold the person's contacts, which
-        // the command cache keeps off the disk by this type.
-        LocalDaemonRequest::Device(crate::local::DeviceRequest {
-            command: crate::local::DeviceCommand::Contacts(_),
-        }) => "device.contacts",
         // Location replies can hold coordinates, which stay in memory only and never enter
         // durable command results on disk.
         LocalDaemonRequest::Device(crate::local::DeviceRequest {
             command: crate::local::DeviceCommand::Location(_),
         }) => "device.location",
+        // The devices signed in with this phone, and a code that still waits.
+        LocalDaemonRequest::Device(crate::local::DeviceRequest {
+            command: crate::local::DeviceCommand::SignIns(_),
+        }) => "device.sign_ins",
         LocalDaemonRequest::Device(_) => "device",
         LocalDaemonRequest::Call(_) => "call",
         LocalDaemonRequest::Voice(_) => "voice",
@@ -858,11 +875,11 @@ fn local_request_command_type(request: &LocalDaemonRequest) -> &'static str {
         LocalDaemonRequest::GrantAppAccount(_) => "app.account.grant",
         LocalDaemonRequest::RevokeAppAccount(_) => "app.account.revoke",
         LocalDaemonRequest::ListAppAccounts(_) => "app.account.list",
-        LocalDaemonRequest::GrantAppStanding(_) => "app.standing.grant",
-        LocalDaemonRequest::RevokeAppStanding(_) => "app.standing.revoke",
-        LocalDaemonRequest::ListAppStanding(_) => "app.standing.list",
+        LocalDaemonRequest::ListAppAgentRules(_) => "app.agent_rule.list",
+        LocalDaemonRequest::SetAppAgentRule(_) => "app.agent_rule.set",
         LocalDaemonRequest::ListAppAgentPermissions(_) => "app.agent_permission.list",
         LocalDaemonRequest::RevokeAppAgentPermission(_) => "app.agent_permission.revoke",
+        LocalDaemonRequest::SetAppAgentPermission(_) => "app.agent_permission.set",
         LocalDaemonRequest::TestAppInboxRoute(_) => "app.inbox.route.test",
         LocalDaemonRequest::GrantAppFile(_) => "app.file.grant",
         LocalDaemonRequest::OpenAppExternalFiles(_) => "app.file.open_external",
@@ -1015,6 +1032,8 @@ fn local_request_command_type(request: &LocalDaemonRequest) -> &'static str {
         LocalDaemonRequest::CloudRelayStatus(_) => "cloud_relay.status",
         LocalDaemonRequest::StartCloudRelayLogin(_) => "cloud_relay.login.start",
         LocalDaemonRequest::PollCloudRelayLogin(_) => "cloud_relay.login.poll",
+        LocalDaemonRequest::ApproveCloudRelayLogin(_) => "cloud_relay.login.approve",
+        LocalDaemonRequest::ListCloudRelayLoginApprovals(_) => "cloud_relay.login.approvals.list",
         LocalDaemonRequest::LogoutCloudRelay(_) => "cloud_relay.logout",
         LocalDaemonRequest::ConnectCloudRelay(_) => "cloud_relay.connect",
         LocalDaemonRequest::IssueCloudRelayClientToken(_) => "cloud_relay.client_token.issue",
@@ -1094,6 +1113,8 @@ fn local_request_command_type(request: &LocalDaemonRequest) -> &'static str {
         LocalDaemonRequest::SetInboxCardState(_) => "person_inbox.set_card_state",
         LocalDaemonRequest::SetInboxMute(_) => "person_inbox.set_mute",
         LocalDaemonRequest::SetAppNotificationRule(_) => "person_inbox.set_app_rule",
+        // The command cache keeps the replies off the disk by this type.
+        LocalDaemonRequest::PersonContacts(_) => "person_contacts",
         LocalDaemonRequest::SyncPersonDoc(_) => "person_doc.sync",
         LocalDaemonRequest::ReadPersonAsset(_) => "person_doc.asset_read",
         LocalDaemonRequest::WritePersonAsset(_) => "person_doc.asset_write",
@@ -1173,12 +1194,16 @@ fn local_request_command_type(request: &LocalDaemonRequest) -> &'static str {
         LocalDaemonRequest::RequestNativeProviderTurnInteraction(_) => {
             "native_provider.interaction.request"
         }
+        LocalDaemonRequest::NativeProviderServer(_) => "native_provider.server",
         LocalDaemonRequest::CompletePrompt(_) => "prompt.complete",
         LocalDaemonRequest::CreateAgentTrigger(_) => "agent_trigger.create",
         LocalDaemonRequest::UpdateAgentTrigger(_) => "agent_trigger.update",
         LocalDaemonRequest::DeleteAgentTrigger(_) => "agent_trigger.delete",
         LocalDaemonRequest::InvokeAgentTrigger(_) => "agent_trigger.invoke",
         LocalDaemonRequest::ResendTriggerDelivery(_) => "agent_trigger.resend_delivery",
+        LocalDaemonRequest::ReadAgentVisitorAccess(_) => "agent_trigger.visitor_access",
+        LocalDaemonRequest::OpenAgentTriggerVisitor(_) => "agent_trigger.open_visitor",
+        LocalDaemonRequest::ReadAgentTriggerPicture(_) => "agent_trigger.image",
         LocalDaemonRequest::ReadAgentTriggerTranscript(_) => "agent_trigger.transcript",
         LocalDaemonRequest::ReadAgentTriggerReply(_) => "agent_trigger.reply",
         LocalDaemonRequest::ReadAgentTriggerHttpOptions(_) => "agent_trigger.http_options",

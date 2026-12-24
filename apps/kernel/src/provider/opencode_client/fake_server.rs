@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-/// What the server answers to `POST /session/{id}/prompt_async`.
+/// What the server answers to `POST /api/session/{id}/prompt`.
 #[derive(Clone)]
 pub(crate) enum PromptReply {
     Status {
@@ -28,11 +28,18 @@ pub(crate) struct FakeOpenCodeServer {
 
 impl FakeOpenCodeServer {
     pub(crate) fn start(prompt_reply: PromptReply) -> Self {
-        Self::start_with_messages(prompt_reply, "[]")
+        Self::start_with_messages(prompt_reply, "{}", "[]")
     }
 
-    /// Like `start`, with `messages` as the session's message history.
-    pub(crate) fn start_with_messages(prompt_reply: PromptReply, messages: &'static str) -> Self {
+    /// Like `start`, with what the conversations are doing and the messages of one of them.
+    pub(crate) fn start_with_messages(
+        prompt_reply: PromptReply,
+        statuses: &'static str,
+        messages: &'static str,
+    ) -> Self {
+        let [statuses, messages] = [statuses, messages].map(|text| {
+            serde_json::from_str::<serde_json::Value>(text).expect("a stand-in's JSON")
+        });
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind fake OpenCode server");
         listener
             .set_nonblocking(true)
@@ -60,21 +67,22 @@ impl FakeOpenCodeServer {
                         .lock()
                         .expect("request log")
                         .push(request_line.clone());
-                    let (code, body) = if request_line.contains("/prompt_async ") {
-                        match &prompt_reply {
-                            PromptReply::Status { code, body } => (*code, *body),
-                            PromptReply::Dropped => continue,
-                        }
-                    } else if request_line.starts_with("GET ") && request_line.contains("/message")
-                    {
-                        (200, messages)
-                    } else if request_line.starts_with("GET /config") {
-                        (200, "{}")
-                    } else if request_line.starts_with("GET ") {
-                        (200, "[]")
-                    } else {
-                        (200, "{}")
-                    };
+                    let read = super::wire_fixture::answer(&request_line, &statuses, &messages);
+                    let (code, body) =
+                        if request_line.starts_with("POST ") && request_line.contains("/prompt ") {
+                            match &prompt_reply {
+                                PromptReply::Status { code, body } => (*code, *body),
+                                PromptReply::Dropped => continue,
+                            }
+                        } else if let Some(read) = &read {
+                            (200, read.as_str())
+                        } else if request_line.starts_with("GET /api/config") {
+                            (200, "[]")
+                        } else if request_line.starts_with("GET ") {
+                            (200, r#"{"data":[]}"#)
+                        } else {
+                            (200, "{}")
+                        };
                     let _ = write!(
                         stream,
                         "HTTP/1.1 {code} Reply\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",

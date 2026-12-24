@@ -40,6 +40,7 @@ mod local_page_sign_in;
 pub(crate) mod local_ui_state;
 mod managed_context_bridge;
 mod pane_feed;
+mod person_contacts;
 pub(crate) mod person_doc;
 mod session_view;
 pub(crate) use managed_context_bridge::{
@@ -106,6 +107,7 @@ pub(crate) struct CommandRouter {
     provider_run_projection: ProviderRunProjectionStore,
     provider_process_projection: ProviderProcessProjectionStore,
     credential_enrollment_control: CredentialEnrollmentControl,
+    account_approvals: crate::runtime::account_join::AccountApprovals,
     provider_account_profiles: crate::account_profile::ProviderAccountProfileRegistry,
     managed_context_transfers: crate::managed_context::transfer::ManagedContextTransferStore,
     managed_context_outbound:
@@ -132,6 +134,16 @@ pub(crate) struct CommandRouter {
 }
 
 #[cfg(test)]
+impl CommandRouter {
+    pub(crate) async fn send_now_order_for_test(
+        &self,
+        agent_id: &str,
+    ) -> tokio::sync::mpsc::UnboundedReceiver<String> {
+        self.agent_runtime.send_now_order_for_test(agent_id).await
+    }
+}
+
+#[cfg(test)]
 mod tests {
     mod agent_deadline_owner;
     mod agent_parent_owner;
@@ -142,7 +154,9 @@ mod tests {
     mod local_ui_state;
     mod metaagent_task_owner;
     mod native_interaction_owner;
+    mod native_provider_server;
     mod person_assets;
+    mod person_contacts;
     mod person_doc;
     mod prompt_input_history_owner;
     mod provider_run_read_owner;
@@ -269,8 +283,11 @@ mod tests {
     mod app_capability_grants;
     #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
     mod app_open;
+    #[cfg(unix)]
+    mod app_sign_in;
     #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
     mod app_tools;
+    mod assistant_authority;
     mod assistants;
     mod browser_import;
     mod credential_enrollment;
@@ -308,6 +325,7 @@ mod tests {
     mod user_app_views;
     // Kernel resource telemetry reads /proc; other platforms report it as unsupported.
     mod agent_workflow;
+    mod app_sound;
     // Device services are Linux services; other platforms answer every area as absent.
     mod archived_rooms;
     mod call_agent;

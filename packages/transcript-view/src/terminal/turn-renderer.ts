@@ -859,8 +859,9 @@ export function formatSystemDateTime(
   options: Pick<TerminalTurnRenderOptions, "formatDateTime"> = {},
 ): string {
   return options.formatDateTime?.(timestampMs) ?? formatLocalInstant(timestampMs, {
-    dateStyle: "short",
-    timeStyle: "medium",
+    // As the rest of Chariox writes an exact time ("12/23/2026, 08:05:07"): some languages drop the zero of the hour otherwise.
+    year: "numeric", month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit", second: "2-digit",
+    hourCycle: "h23",
   }) ?? ""
 }
 

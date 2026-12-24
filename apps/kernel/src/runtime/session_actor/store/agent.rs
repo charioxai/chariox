@@ -84,6 +84,19 @@ impl SessionRuntimeStore {
         Option<SessionProjectionAction>,
     ) {
         let session_id = request.session_id.clone();
+        let kinds = [
+            request.usage_limit.is_some(),
+            request.instructions.is_some(),
+            request.changes_config(),
+        ];
+        if kinds.into_iter().filter(|given| *given).count() > 1 {
+            return self
+                .with_session_projection_action_result(Err(DaemonError::LocalTransport {
+                    operation: "agent.config",
+                    message: "change the instructions, the usage-limit stop and the other settings each in a request of its own; nothing was changed".to_string(),
+                }))
+                .await;
+        }
         if let Some(action) = request.usage_limit.clone() {
             let result = match self
                 .state
@@ -96,6 +109,29 @@ impl SessionRuntimeStore {
                 )
                 .await
             {
+                Ok(agent) => self
+                    .state
+                    .session_snapshot(&session_id)
+                    .await
+                    .map(|session| LocalDaemonResponse::AgentConfigUpdated {
+                        agent,
+                        session,
+                        applies: Default::default(),
+                    }),
+                Err(error) => Err(error),
+            };
+            return self.with_session_projection_action_result(result).await;
+        }
+        if let Some(instructions) = request.instructions.as_deref() {
+            let context =
+                settings_context(caller_agent_id.as_deref(), connection_class, request.reason);
+            let result = match self.state.set_agent_instructions(
+                &request.session_id,
+                &request.agent_id,
+                &caller_user_id,
+                instructions,
+                &context,
+            ) {
                 Ok(agent) => self
                     .state
                     .session_snapshot(&session_id)
@@ -295,6 +331,7 @@ impl SessionRuntimeStore {
         request: SpawnAgentRequest,
         caller_user_id: String,
         caller_metaagent_id: Option<String>,
+        connection_class: Option<KernelConnectionClass>,
         idempotency_key: Option<String>,
     ) -> (
         Result<LocalDaemonResponse, DaemonError>,
@@ -308,6 +345,16 @@ impl SessionRuntimeStore {
                 }))
                 .await;
         }
+        let instructions = match request
+            .instructions
+            .as_deref()
+            .map(crate::agent::checked_agent_instructions)
+            .transpose()
+        {
+            Ok(instructions) => instructions,
+            Err(error) => return self.with_session_projection_action_result(Err(error)).await,
+        };
+        let spawned_by = settings_context(caller_metaagent_id.as_deref(), connection_class, None);
         let peer_spawn = request.peer_spawn;
         if request.initial_task.as_deref().is_some_and(|task| {
             task.trim().is_empty() || (caller_metaagent_id.is_none() && peer_spawn.is_none())
@@ -392,6 +439,12 @@ impl SessionRuntimeStore {
                     agent.parent_agent_id() == parent_id && agent.spawn_key() == Some(key)
                 });
             if let Some(agent) = existing {
+                if let Err(error) =
+                    self.state
+                        .start_agent_with_instructions(&agent, instructions, &spawned_by)
+                {
+                    return self.with_session_projection_action_result(Err(error)).await;
+                }
                 if let Err(error) = self
                     .admit_spawn_follow_and_prompt(&agent, peer_spawn.as_ref(), initial_prompt)
                     .await
@@ -609,6 +662,12 @@ impl SessionRuntimeStore {
                         return self.with_session_projection_action_result(Err(error)).await;
                     }
                 }
+                if let Err(error) =
+                    self.state
+                        .start_agent_with_instructions(&agent, instructions, &spawned_by)
+                {
+                    return self.with_session_projection_action_result(Err(error)).await;
+                }
                 if let Err(error) = self
                     .admit_spawn_follow_and_prompt(&agent, peer_spawn.as_ref(), initial_prompt)
                     .await
@@ -678,6 +737,7 @@ impl SessionRuntimeStore {
         request: SpawnAgentsRequest,
         caller_user_id: String,
         caller_metaagent_id: Option<String>,
+        connection_class: Option<KernelConnectionClass>,
     ) -> (
         Result<LocalDaemonResponse, DaemonError>,
         Option<SessionProjectionAction>,
@@ -763,6 +823,7 @@ impl SessionRuntimeStore {
         let mut slice_kernel_refs = HashMap::<String, String>::new();
         let mut create_requests = Vec::with_capacity(request.agents.len());
         let mut slice_refs_for_agents = Vec::with_capacity(request.agents.len());
+        let mut instructions_for_agents = Vec::with_capacity(request.agents.len());
         for (item, slice_ref_for_agent) in
             request.agents.into_iter().zip(&slice_admission.slice_ids)
         {
@@ -897,6 +958,15 @@ impl SessionRuntimeStore {
             ) {
                 return self.with_session_projection_action_result(Err(error)).await;
             }
+            match item
+                .instructions
+                .as_deref()
+                .map(crate::agent::checked_agent_instructions)
+                .transpose()
+            {
+                Ok(instructions) => instructions_for_agents.push(instructions),
+                Err(error) => return self.with_session_projection_action_result(Err(error)).await,
+            }
             let mut create_request = CreateAgentRequest::new(&request.session_id, item_provider)
                 .with_max_context_tokens(item.max_context_tokens)
                 .with_owner_user_id(member_user_id.clone());
@@ -962,6 +1032,15 @@ impl SessionRuntimeStore {
                 return (Err(error), projection);
             }
         };
+        let spawned_by = settings_context(caller_metaagent_id.as_deref(), connection_class, None);
+        for (agent, instructions) in agents.iter().zip(instructions_for_agents) {
+            if let Err(error) =
+                self.state
+                    .start_agent_with_instructions(agent, instructions, &spawned_by)
+            {
+                return self.with_session_projection_action_result(Err(error)).await;
+            }
+        }
         let slice_attachments = agents
             .iter()
             .zip(slice_refs_for_agents.iter())
@@ -1023,11 +1102,16 @@ impl SessionRuntimeStore {
         &self,
         request: ForkAgentRequest,
         caller_user_id: String,
+        caller_agent_id: Option<String>,
     ) -> (
         Result<LocalDaemonResponse, DaemonError>,
         Option<SessionProjectionAction>,
     ) {
-        let result = match self.state.fork_agent(request, caller_user_id).await {
+        let forked = self
+            .state
+            .fork_agent(request, caller_user_id, caller_agent_id.as_deref())
+            .await;
+        let result = match forked {
             Ok((source_agent_id, agent, provider_run, session)) => {
                 match self.reconcile_room_environment_actors_if_started(session.id()) {
                     Ok(()) => Ok(LocalDaemonResponse::AgentForked {

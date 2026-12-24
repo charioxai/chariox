@@ -16,6 +16,14 @@ fn only_unacknowledged_outcomes(task: &AgentTaskExecution) -> bool {
 pub(super) const INVALID_TURN_END_REASON: &str =
     "Repeated invalid turn end; owner must resume or cancel";
 
+/// The kernel blocked `t` only because its corrected turn ended with work still open.
+pub(super) fn blocked_by_its_turn_end(t: &AgentTaskExecution) -> bool {
+    t.state == ExecutionState::Blocked
+        && t.reason == INVALID_TURN_END_REASON
+        && t.goal.is_none()
+        && t.wait.is_none()
+}
+
 pub(super) fn registration_by_id(
     tx: &Transaction<'_>,
     id: &str,
@@ -110,6 +118,15 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
             Ok(Outcome::Saved)
         }
         Operation::Outside(mutation) => super::outside::apply(tx, mutation),
+        Operation::EnrollOwner { rooms, old, new } => {
+            super::owner_enrollment::enroll_owner_in(
+                tx,
+                rooms.iter().map(String::as_str),
+                &old,
+                &new,
+            )?;
+            Ok(Outcome::Saved)
+        }
         Operation::SetDeadline {
             room,
             agent,
@@ -172,6 +189,12 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
         } => super::goals::adopt(tx, owner, room, agent, run, nodes, objective, now),
         Operation::TimeoutGoal { task, prompt, now } => {
             super::goals::timeout(tx, task, prompt, now)
+        }
+        Operation::MarkForAGuest { task } => {
+            let mut task = load(tx, &task)?;
+            task.for_a_guest = true;
+            save(tx, &task)?;
+            Ok(Outcome::Task(task))
         }
         Operation::BindGoalCheckLease {
             task,
@@ -632,6 +655,7 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
                     "nothing to wait on: every source you named has ended and its outcome is in your inbox; read it and reply with the final answer",
                 ));
             }
+            super::wakes::tell_cancelled_exits(tx, &selected)?;
             let mut ids: Vec<String> = selected.iter().map(|r| r.id.clone()).collect();
             for id in taken {
                 if !ids.contains(&id) {
@@ -796,6 +820,7 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
             }
             super::unread_steers::turn_ended(tx, &t.room_id, &t.agent_id, &prompt)?;
             super::replies::held_turn_ended(tx, &t.room_id, &t.task_id, &prompt)?;
+            super::settled_waits::finish_agent_waits(tx, &t.room_id, &t.agent_id, &prompt)?;
             Ok(Outcome::Task(t))
         }
         Operation::Settle {
@@ -859,6 +884,8 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
                 let correction = super::goals::work_end(&mut t, has_answer, valid_wait, now);
                 t.revision += 1;
                 save(tx, &t)?;
+                // The goal goes on; the turn that ended handled what it handled.
+                super::settled_waits::finish_agent_waits(tx, &t.room_id, &t.agent_id, &prompt)?;
                 return Ok(Outcome::Settled {
                     task: t,
                     correction,
@@ -869,6 +896,7 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
                 && (t.goal.as_ref().is_some_and(|g| g.paused)
                     || (super::goals::is_check(&t, &prompt) && t.state == ExecutionState::Blocked))
             {
+                super::settled_waits::finish_agent_waits(tx, &t.room_id, &t.agent_id, &prompt)?;
                 return Ok(Outcome::Settled {
                     task: t,
                     correction: false,
@@ -892,6 +920,12 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
                     t.provider_run_id = Some(run);
                     t.revision += 1;
                     save(tx, &t)?;
+                    super::settled_waits::finish_agent_waits(
+                        tx,
+                        &t.room_id,
+                        &t.agent_id,
+                        &t.prompt_id,
+                    )?;
                     return Ok(Outcome::Settled {
                         task: t,
                         correction: false,
@@ -903,7 +937,7 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
                 } else if valid_wait {
                     t.state = ExecutionState::Waiting;
                     let turn = t.prompt_id.clone();
-                    super::settled_waits::finish(tx, &mut t, now, Some(&turn))?;
+                    super::settled_waits::finish_at_turn_end(tx, &mut t, &turn)?;
                 } else if !t.correction_used {
                     t.correction_used = true;
                     correction = true;
@@ -913,33 +947,36 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
                         t.task_id
                     ));
                     t.reason="Turn ended without completing its obligations or a valid live wait; correct once".into();
-                } else if only_unacknowledged_outcomes(&t) {
-                    // Every source finished and its outcome was shown to two turns. Nothing is
-                    // left that a person could decide: the outcomes stay in the inbox.
-                    for o in &mut t.obligations {
-                        if o.status == "settling" {
-                            o.status = "satisfied".into();
-                        }
-                    }
-                    t.state = ExecutionState::Done;
-                    t.reason.clear();
+                    super::supervision::name_unread_ends_in_correction(tx, &t)?;
                 } else {
-                    t.state = ExecutionState::Blocked;
-                    t.blocked_revision = t.revision + 1;
-                    t.wait = None;
-                    t.reason = INVALID_TURN_END_REASON.into();
+                    // When every source has finished, nothing is left that a person could decide.
+                    let all_finished = only_unacknowledged_outcomes(&t);
+                    super::supervision::tell_unread_ends_after_turn(tx, &t)?;
+                    super::told_answers::tell_after_turn(tx, &mut t)?;
+                    if all_finished {
+                        t.state = ExecutionState::Done;
+                        t.reason.clear();
+                    } else {
+                        t.state = ExecutionState::Blocked;
+                        t.blocked_revision = t.revision + 1;
+                        t.wait = None;
+                        t.reason = INVALID_TURN_END_REASON.into();
+                    }
                 }
             }
             t.provider_run_id = Some(run);
             t.revision += 1;
             save(tx, &t)?;
-            super::settled_waits::finish_agent_waits(
-                tx,
-                &t.room_id,
-                &t.agent_id,
-                now,
-                &t.prompt_id,
-            )?;
+            if correction {
+                super::settled_waits::handling_goes_on(tx, &t)?;
+            } else {
+                super::settled_waits::finish_agent_waits(
+                    tx,
+                    &t.room_id,
+                    &t.agent_id,
+                    &t.prompt_id,
+                )?;
+            }
             Ok(Outcome::Settled {
                 task: t,
                 correction,
@@ -1080,9 +1117,9 @@ pub(super) fn source_end(
     )
 }
 
-/// A watched process or wake source that exited normally with a non-zero status
-/// reached its real end (`process_lost: false` / `end: "failed"`), so it is
-/// `source_completed` rather than `source_lost`.
+/// A watched process or wake source that exited with a non-zero status, or with one
+/// nobody could read, reached its real end (`process_lost: false` / `end: "failed"` /
+/// `end: "unknown"`), so it is `source_completed` rather than `source_lost`.
 fn source_completed(success: bool, public_answer: &Option<serde_json::Value>) -> bool {
     if success {
         return true;
@@ -1091,7 +1128,7 @@ fn source_completed(success: bool, public_answer: &Option<serde_json::Value>) ->
         return false;
     };
     if let Some(end) = answer.get("end").and_then(serde_json::Value::as_str) {
-        return end == "failed";
+        return matches!(end, "failed" | "unknown");
     }
     answer.get("kind").and_then(serde_json::Value::as_str) == Some("process")
         && answer

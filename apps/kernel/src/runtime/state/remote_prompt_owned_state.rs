@@ -372,6 +372,7 @@ impl KernelRuntimeOwnedState {
         let prompt = if will_queue
             || self.config_projection.snapshot().room_agent_tools
             || crate::session::is_internal_prompt_echo_id(prompt.id())
+            || prompt.is_visitor_request()
         {
             prompt
         } else {
@@ -526,7 +527,13 @@ impl KernelRuntimeOwnedState {
             );
         }
         let session = self.session_store.get_session(session_id)?;
-        let started_next = if let Some(expected_next) = next_queued_prompt {
+        // The caller read the queue before the ending: a held message may have left it since, and
+        // the one behind it takes its place.
+        let next_queued_prompt = next_queued_prompt.and_then(|_| {
+            self.prompt_state_owner
+                .peek_next_queued_prompt(&session, agent_id)
+        });
+        let started_next = if let Some(expected_next) = next_queued_prompt.as_ref() {
             match self.begin_managed_activity_admission() {
                 Err(_) => None,
                 Ok(_admission) => {
@@ -808,6 +815,9 @@ impl KernelRuntimeOwnedState {
         ) else {
             return Ok(None);
         };
+        self.store_begun_cancellation(session_id, target_agent_id, &active_prompt)?;
+        // Only a stop that counts names who asked for it: after one that was taken back, the next
+        // one is the first again.
         if record_initiator {
             self.note_turn_cancel(
                 session_id,
@@ -817,7 +827,6 @@ impl KernelRuntimeOwnedState {
                 true,
             );
         }
-        self.mirror_prompt_owner_agent_state(session_id, target_agent_id)?;
         let worker_kernel_id = target_agent
             .remote_execution()
             .map(|remote| remote.worker_kernel_id.clone())
@@ -1955,6 +1964,187 @@ mod tests {
         );
     }
 
+    /// A worker reports that the provider of `prompt` stopped answering.
+    async fn mp11_provider_stopped_answering(
+        runtime: &KernelRuntimeState,
+        session: &str,
+        agent: &str,
+        prompt: &str,
+    ) {
+        runtime
+            .project_relay_remote_runtime_projection(
+                crate::runtime::relay_peer_authority::test_projection_authority("worker-kernel-1"),
+                crate::transport::relay_peer::RelayPeerEvent::LeasedRuntimeProjection {
+                    home_session_id: session.into(),
+                    home_agent_id: agent.into(),
+                    provider_run_id: "worker-run-1".into(),
+                    provider_run: None,
+                    prompts: Vec::new(),
+                    output_chunks: Vec::new(),
+                    notices: Vec::new(),
+                    completions: vec![crate::transport::relay_peer::RelayProjectedCompletion {
+                        model_usage: Vec::new(),
+                        background_notifications: Vec::new(),
+                        message_id: format!("quiet:{prompt}"),
+                        completed_at_ms: crate::session::unix_epoch_ms(),
+                        home_prompt_id: Some(prompt.into()),
+                        provider_termination: None,
+                        failure: Some(crate::provider::TurnOutcome::new(
+                            crate::provider::TurnOutcomeKind::StreamEnded,
+                            true,
+                            "The provider stopped responding, so this request was stopped.",
+                        )),
+                    }],
+                },
+            )
+            .await
+            .unwrap();
+    }
+
+    /// Row 1930: the home, not the worker, sends a leased turn again whose provider stopped
+    /// answering. A turn the person stopped, or one with a message behind it, is not repeated; one
+    /// that had started other work is, although that work keeps its task open.
+    #[tokio::test]
+    async fn the_home_repeats_a_leased_turn_only_when_nobody_stopped_it() {
+        use crate::durable_state::agent_lifecycle::{ExecutionState, Operation};
+        for (stopped, queued, other_work) in [
+            (false, false, false),
+            (true, false, false),
+            (false, true, false),
+            (false, false, true),
+        ] {
+            // Nobody listens there: the repeat stays the running turn while its sending is tried
+            // again. Without an address it would end at once, before the test could see it.
+            let mut unreachable = crate::DaemonConfig::for_tests();
+            unreachable.relay_url = Some("ws://127.0.0.1:1".into());
+            unreachable.relay_token = Some("test-relay-token".into());
+            let (runtime, session, agent, attachment, binding) = mp11_fixture(unreachable).await;
+            let mut config = runtime.owned.config_projection.snapshot();
+            config.room_agent_tools = true;
+            runtime.owned.config_projection.update(config);
+            // Long enough to look at the plan before it runs.
+            runtime
+                .owned
+                .goal_continuation_retry_base_ms
+                .store(300, std::sync::atomic::Ordering::Relaxed);
+            let prompt = mp11_submit(&runtime, &session, &agent, &attachment, "work");
+            if queued {
+                mp11_submit(&runtime, &session, &agent, &attachment, "next message");
+            }
+            let store = &runtime.owned.durable_state_store;
+            if other_work {
+                let run = crate::provider::projected_leased_provider_run_id(
+                    &binding.leased_agent_id,
+                    "worker-run-1",
+                );
+                store
+                    .agent_lifecycle(Operation::RegisterObligation {
+                        owner: "owner".into(),
+                        room: session.clone(),
+                        agent: agent.clone(),
+                        prompt: prompt.id().into(),
+                        run: Some(run),
+                        id: "asked-another-agent".into(),
+                        kind: "delegate".into(),
+                        resource: Some("another-agent".into()),
+                        now: crate::session::unix_epoch_ms(),
+                    })
+                    .unwrap();
+            }
+            let active = || {
+                let session = runtime.owned.session_store.get_session(&session).unwrap();
+                runtime
+                    .owned
+                    .prompt_state_owner
+                    .active_prompt_for_agent(&session, &agent)
+            };
+            if stopped {
+                let session = runtime.owned.session_store.get_session(&session).unwrap();
+                runtime
+                    .owned
+                    .prompt_state_owner
+                    .begin_cancelling_prompt_if_matches(&session, &agent, Some(prompt.id()))
+                    .unwrap();
+            }
+
+            mp11_provider_stopped_answering(&runtime, &session, &agent, prompt.id()).await;
+            // The same ending once more: a turn is repeated once.
+            mp11_provider_stopped_answering(&runtime, &session, &agent, prompt.id()).await;
+
+            let planned = runtime
+                .owned
+                .unresponsive_turn_retries
+                .lock()
+                .unwrap()
+                .contains_key(&agent);
+            assert_eq!(
+                planned,
+                !stopped && !queued,
+                "stopped {stopped}, queued {queued}, other work {other_work}"
+            );
+            if !stopped {
+                let told = runtime
+                    .owned
+                    .terminal_stream
+                    .notice_records()
+                    .iter()
+                    .filter(|notice| notice.message.contains(" stopped: "))
+                    .count();
+                assert_eq!(
+                    told,
+                    usize::from(queued),
+                    "the person reads once that the turn stopped, and only when it is not repeated"
+                );
+            }
+            if queued {
+                let session = runtime.owned.session_store.get_session(&session).unwrap();
+                assert!(
+                    runtime
+                        .owned
+                        .prompt_state_owner
+                        .peek_next_queued_prompt(&session, &agent)
+                        .is_none(),
+                    "the message behind it goes on"
+                );
+            }
+            if !planned {
+                continue;
+            }
+            let task = store
+                .agent_turn_task(&session, &agent, prompt.id())
+                .unwrap()
+                .expect("the ended turn has a task");
+            assert_eq!(
+                task.state == ExecutionState::Blocked,
+                other_work,
+                "{task:?}"
+            );
+            assert!(active().is_none());
+            assert_ne!(
+                runtime.owned.agent_store.get_agent(&agent).unwrap().state(),
+                crate::agent::AgentState::Error,
+                "the person reads no failure before the repeat"
+            );
+            let repeated = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                loop {
+                    if let Some(prompt) = active() {
+                        return prompt;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("the home sends the request again");
+            assert_eq!(repeated.prompt(), "work");
+            assert_eq!(repeated.id(), format!("repeat:{}", prompt.id()));
+            let (_, queued) = runtime.owned.prompt_state_owner.state_parts(
+                &runtime.owned.session_store.get_session(&session).unwrap(),
+                &agent,
+            );
+            assert!(queued.is_empty(), "{queued:?}");
+        }
+    }
+
     #[tokio::test]
     async fn leased_check_reply_is_correlated_cases() {
         // MP-08 / MP-10 / MP-11: a prompt boundary is not an assessment identity.
@@ -2191,6 +2381,40 @@ mod tests {
             "The Vault unlock was declined; unlock the Vault and Resume"
         );
         std::fs::remove_dir_all(vault.parent().unwrap()).unwrap();
+    }
+
+    /// The queue is read before the ending is written. A held message that leaves the queue in
+    /// between must not take the turn of the one behind it.
+    #[tokio::test]
+    async fn the_ending_starts_what_waits_now_not_what_waited_before() {
+        let (runtime, session, agent, attachment, binding) =
+            mp11_fixture(crate::DaemonConfig::for_tests()).await;
+        let first = mp11_submit(&runtime, &session, &agent, &attachment, "first");
+        let held = mp11_submit(&runtime, &session, &agent, &attachment, "held");
+        let behind = mp11_submit(&runtime, &session, &agent, &attachment, "behind");
+        let room = runtime.owned.session_store.get_session(&session).unwrap();
+        assert!(runtime
+            .owned
+            .prompt_state_owner
+            .remove_queued_prompt(&room, &agent, held.id())
+            .is_some());
+        let completion = runtime
+            .owned
+            .complete_remote_prompt_owner_for_receipt(
+                &session,
+                &agent,
+                "worker-run-1",
+                Some(&held),
+                None,
+                None,
+                None,
+                Some((first.id(), &binding)),
+            )
+            .expect("the ending does not fail over a message that left the queue");
+        assert_eq!(
+            completion.started_next.as_ref().map(PromptQueueItem::id),
+            Some(behind.id())
+        );
     }
 
     #[tokio::test]
@@ -2539,6 +2763,53 @@ mod tests {
             .1
             .iter()
             .any(|prompt| prompt.id() == queued.id()));
+    }
+
+    /// Row 1770: "Send now" waits until the messages before it have been answered. When the person
+    /// stops the turn meanwhile, the message stays in the queue: nothing goes to the worker.
+    #[tokio::test]
+    async fn row_1770_a_message_that_waited_is_not_sent_into_a_stopped_turn() {
+        let (runtime, session, agent, attachment, _) =
+            mp11_fixture(crate::DaemonConfig::for_tests()).await;
+        mp11_submit(&runtime, &session, &agent, &attachment, "active");
+        let queued = mp11_submit(&runtime, &session, &agent, &attachment, "queued");
+        let snapshot = runtime.owned.session_store.get_session(&session).unwrap();
+        let prompts = &runtime.owned.prompt_state_owner;
+        let waiting = || {
+            let (_, waiting) = prompts.state_parts(&snapshot, &agent);
+            waiting
+                .into_iter()
+                .find(|prompt| prompt.id() == queued.id())
+                .expect("the message should still wait")
+        };
+        let message_before_it = runtime.leased_agent_operations.lock(&agent).await;
+        let stop_meanwhile = async {
+            while !waiting().remote_steer_reserved() {
+                tokio::task::yield_now().await;
+            }
+            prompts
+                .begin_cancelling_active_prompt(&snapshot, &agent)
+                .expect("the running turn should stop");
+            drop(message_before_it);
+        };
+        let (sent, ()) = tokio::join!(
+            runtime.steer_queued_prompt_with_external_authority(
+                &session,
+                &agent,
+                &attachment,
+                queued.id(),
+                None,
+            ),
+            stop_meanwhile,
+        );
+        let refusal = sent.err().expect("a stopped turn takes no message");
+        assert!(
+            refusal.to_string().contains("is no longer running"),
+            "{refusal}"
+        );
+        let waiting = waiting();
+        assert!(waiting.remote_steer_outcome_uncertainty().is_none());
+        assert!(!waiting.remote_steer_reserved());
     }
 
     #[tokio::test]

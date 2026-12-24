@@ -35,7 +35,6 @@ pub(super) fn dispatch_workflow_prompt(
 ) -> Result<Option<crate::app::KernelRemotePromptDispatch>, DaemonError> {
     let target_agent = app.agents().get_agent(target_agent_id)?;
     if let Some(remote_execution) = target_agent.remote_execution().cloned() {
-        app.ensure_remote_agent_binding_protocol(&remote_execution)?;
         let session = app.sessions().get_session(session_id)?;
         let workspace_live_sync_mode =
             crate::provider::provider_workspace_live_sync_mode_for_session(
@@ -165,7 +164,13 @@ fn launch_workflow_provider_run_for_agent(
     }
     app.retire_finished_turn_substitute_run(session_id, agent_id)?;
     if let Some(run) = app.providers().get_run_for_agent(session_id, agent_id) {
-        if run.workflow_tools_enabled() {
+        // A run of another kernel's agent offers the workflow actions from its start. A second
+        // run beside it would take the turn away from the one the home kernel follows.
+        if run.workflow_tools_enabled()
+            || app
+                .provider_run_projection_store()
+                .is_leased_provider_run(run.id())
+        {
             let run = app.start_prompt_provider_run_for_agent(session_id, agent_id)?;
             // A started run becomes the session's active run once its handshake is applied.
             if let PromptProviderRun::Ready(provider_run_id) = &run {

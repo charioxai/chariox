@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
@@ -325,6 +327,16 @@ pub(crate) enum KernelEvent {
         kernel_now_ms: u64,
         closed: Vec<crate::local::PasskeyPromptClosure>,
     },
+}
+
+impl KernelEvent {
+    /// Row 2000: the event as an agent's connection gets it, without the key of any address.
+    pub(crate) fn for_agent(mut self) -> Self {
+        if let Self::SessionSnapshot { session, .. } = &mut self {
+            session.forget_address_keys();
+        }
+        self
+    }
 }
 
 /// The session metadata a `session_metadata_changed` event carries; a change of anything else
@@ -1306,6 +1318,9 @@ pub(crate) fn map_kernel_error(error: &DaemonError) -> KernelTransportError {
         DaemonError::ProviderAccountNameTaken { .. } => {
             kernel_error("provider_account_name_taken", error, false)
         }
+        DaemonError::ProviderAccountInUse { .. } => {
+            kernel_error("provider_account_in_use", error, false)
+        }
         DaemonError::DuplicateProviderAccount { .. } => {
             kernel_error("provider_account_duplicate", error, false)
         }
@@ -1354,8 +1369,14 @@ pub(crate) fn map_kernel_error(error: &DaemonError) -> KernelTransportError {
             operation: "steer active prompt",
             ..
         } => kernel_error("prompt_steer_rejected", error, false),
+        DaemonError::LostTurnEnding => {
+            kernel_error(crate::error::LOST_TURN_ENDING_CODE, error, true)
+        }
         DaemonError::SteerDeliveredEventUnrecorded { .. } => {
             kernel_error("prompt_steer_event_unrecorded", error, false)
+        }
+        DaemonError::RemoteQueuedSteerUnconfirmed { held, .. } => {
+            kernel_error(crate::error::remote_steer_code(*held), error, false)
         }
         DaemonError::SessionNotFound { .. } => kernel_error("session_not_found", error, false),
         DaemonError::SessionAliasConflict { .. } => {
@@ -1390,6 +1411,9 @@ pub(crate) fn map_kernel_error(error: &DaemonError) -> KernelTransportError {
         }
         DaemonError::WorkflowCodeCpuLimitExceeded { .. } => {
             kernel_error("workflow_code_cpu_limit_exceeded", error, false)
+        }
+        DaemonError::WorkflowCodeCompilerStopped { .. } => {
+            kernel_error("workflow_code_compiler_stopped", error, false)
         }
         DaemonError::ProviderProtocol { .. } => {
             kernel_error("provider_protocol_error", error, true)
@@ -1495,6 +1519,21 @@ pub(crate) fn map_kernel_error(error: &DaemonError) -> KernelTransportError {
             )
         }
         DaemonError::StorageFull { .. } => kernel_error("storage_full", error, false),
+        // Row 2135: the durable writer stopped, so nothing more is saved until a restart. Clients
+        // know the state by this code; what to do now stands once in the Inbox notice.
+        DaemonError::LocalTransport {
+            operation: "durable_state.fenced",
+            ..
+        } => saving_stopped_error("saving_stopped", "kernel_saving_stopped_refusal", error),
+        // The same state for someone who has no such notice: it goes to the machine's owner only.
+        DaemonError::LocalTransport {
+            operation: "durable_state.fenced_for_guest",
+            ..
+        } => saving_stopped_error(
+            "saving_stopped_guest",
+            "kernel_saving_stopped_guest_refusal",
+            error,
+        ),
         DaemonError::LocalTransport { .. } => kernel_error("local_transport_error", error, true),
         DaemonError::PtySpawn { .. } => kernel_error("pty_spawn_failed", error, true),
         DaemonError::TooManyOpenFiles => kernel_error("too_many_open_files", error, true),
@@ -1507,6 +1546,18 @@ pub(crate) fn map_kernel_error(error: &DaemonError) -> KernelTransportError {
 
 #[cfg(test)]
 mod tests;
+
+fn saving_stopped_error(code: &str, words: &str, error: &DaemonError) -> KernelTransportError {
+    KernelTransportError {
+        code: code.to_string(),
+        message: crate::session::runtime_card_copy(
+            crate::runtime::person_inbox::cloud_machine::CARD_TYPE,
+            words,
+        )
+        .map_or_else(|| error.to_string(), str::to_owned),
+        retryable: false,
+    }
+}
 
 fn kernel_error(code: &str, error: &DaemonError, retryable: bool) -> KernelTransportError {
     KernelTransportError {

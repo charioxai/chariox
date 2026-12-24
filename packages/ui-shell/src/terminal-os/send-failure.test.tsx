@@ -54,6 +54,14 @@ test("dp-S1 a prompt refused because the kernel needs an update says so in the p
   assert.match(alert.textContent ?? "", /Update this machine\./)
 })
 
+test("row 2135 a prompt refused because the machine can no longer save says so in the pane, once and without a retry", async t => {
+  const document = await render(t, [{ agent, action: "send", kernelName: "studio", cause: { kind: "saving-stopped" } }], [])
+  const alerts = document.querySelectorAll("[role=alert]")
+  assert.equal(alerts.length, 1)
+  assert.equal(alerts[0]!.textContent, "studio can no longer save, so this prompt was not sent.Your draft is still in the Prompt bar. Its notice in the Notification center says what to do now.")
+  assert.equal(alerts[0]!.querySelector("button"), null, "sending again cannot help")
+})
+
 test("unauthenticated provider refusal wrapped in kernel/local transport shows one plain sentence + Sign in action without internal wording", async t => {
   for (const [reason, expectedLine, expectedButton] of [
     [

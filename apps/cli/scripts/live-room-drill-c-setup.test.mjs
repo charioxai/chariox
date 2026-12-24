@@ -35,7 +35,7 @@ test("isolated Drill C kernel credential covers the bounded local observer windo
   const nowMs = 1_000
   const token = mintDrillCKernelRelayToken({
     issuer: "fixture",
-    testIssuer: relayTestIssuer(),
+    testIssuer: relayTestIssuer({ audience: "ws://127.0.0.1:47000" }),
     machineId: "machine-1",
     daemonId: "kernel-1",
     nowMs,

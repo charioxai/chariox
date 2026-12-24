@@ -5,6 +5,22 @@
 use super::*;
 
 impl KernelRuntimeOwnedState {
+    /// Row 1930: a leased turn belongs to its home, which repeats one whose provider stopped
+    /// answering or tells the person that it stopped. Its worker reports the failure alone.
+    pub(super) fn home_decides_failed_turn(
+        &self,
+        provider_run_id: &str,
+        prompt: &crate::session::PromptQueueItem,
+        failure: &crate::provider::TurnOutcome,
+    ) -> bool {
+        prompt.workflow_run_id().is_none()
+            && self
+                .provider_run_projection
+                .is_leased_provider_run(provider_run_id)
+            && failure.retryable
+            && failure.kind == crate::provider::TurnOutcomeKind::StreamEnded
+    }
+
     pub(super) fn record_failed_request(
         &self,
         session_id: &str,
@@ -21,6 +37,18 @@ impl KernelRuntimeOwnedState {
             agent_id,
             crate::agent::failed_request_notice(&reason),
         );
+        self.remember_failed_request(session_id, agent_id, failed_prompt, failure);
+    }
+
+    /// The note for the agent's next turn alone; nobody reads it.
+    pub(super) fn remember_failed_request(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        failed_prompt: &crate::session::PromptQueueItem,
+        failure: Option<&crate::provider::TurnOutcome>,
+    ) {
+        let reason = crate::agent::failed_request_reason(failure);
         if let Err(error) = self.agent_store.record_failed_request_durably(
             &self.durable_state_store,
             agent_id,
@@ -39,13 +67,16 @@ impl KernelRuntimeOwnedState {
         }
     }
 
-    pub(super) fn hidden_context_with_failed_requests(
+    pub(super) fn delivered_hidden_context(
         &self,
         agent_id: &str,
         hidden_system_context: &str,
-    ) -> String {
-        self.agent_store
-            .hidden_context_with_failed_requests(agent_id, hidden_system_context)
+    ) -> Result<String, DaemonError> {
+        self.agent_store.delivered_hidden_context(
+            &self.durable_state_store,
+            agent_id,
+            hidden_system_context,
+        )
     }
 
     /// Clears the one-time context the provider accepted with a turn: the

@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
+import { OpenArea } from "../design-system/OpenArea.js"
 import { memo, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react"
 import { navigatorOutline, roomsOf, type AgentSummary, type AgentsState, type KernelId, type Navigator, type OutlineRoom } from "@chariox/terminal-domain"
 import { ConfirmAgentSummaryDelete } from "./delete-agent-confirm.js"
@@ -54,13 +55,13 @@ export const ProjectWindow = memo(function ProjectWindow({ navigator, kernel, pr
   useFastTouchTap(viewRef, compact && deskActive, ".project-room-tile", ".project-view")
   const listed = project !== undefined || outline?.roomList.state === "ready"
   return <div ref={viewRef} className="project-view" {...cachedViewMarks("project", listed)}><div className="project-room-grid">
-    {project && project.id !== null ? <ActionControl action="environment.open"><button type="button" className="desktop-tile project-room-tile" data-action="open-environment" aria-label="Open Environment" onClick={() => openEnvironment({ id: project.id!, name: project.name })}>
+    {project && project.id !== null ? <ActionControl action="environment.open"><OpenArea className="desktop-tile project-room-tile" data-action="open-environment" aria-label="Open Environment" onClick={() => openEnvironment({ id: project.id!, name: project.name })}>
       <span className="desktop-icon-bubble desktop-room-icon"><Icon name="settings" /></span>
       <span className="desktop-tile-caption"><strong>Environment</strong></span>
-    </button></ActionControl> : null}
-    {project?.rooms.map(entry => <ActionControl key={entry.room.id} action="room.open"><button type="button" className={`desktop-tile project-room-tile${flyout?.roomId === entry.room.id ? " flyout-expanded" : ""}`} data-action="open-project-room" aria-label={`Open ${entry.room.title}`} aria-haspopup="true" aria-expanded={flyout?.roomId === entry.room.id} onPointerEnter={event => { const anchor = event.currentTarget; warmRoom?.(entry); later(() => setFlyout({ roomId: entry.room.id, anchor }), flyout ? 0 : 1000) }} onPointerDown={() => warmRoom?.(entry)} onPointerLeave={() => later(close, 140)} onFocus={event => { cancel(); setFlyout({ roomId: entry.room.id, anchor: event.currentTarget }) }} onBlur={event => { if (!(event.relatedTarget as Element | null)?.closest?.(".sidebar-session-flyout, .delete-agent-popup")) later(close, 140) }} onKeyDown={event => { if (event.key === "ArrowRight" || event.key === "ArrowDown") { event.preventDefault(); event.stopPropagation(); cancel(); setFlyout({ roomId: entry.room.id, anchor: event.currentTarget, keyboard: true }) } }} onClick={() => { close(); openRoom(entry) }}>
+    </OpenArea></ActionControl> : null}
+    {project?.rooms.map(entry => <ActionControl key={entry.room.id} action="room.open"><OpenArea className={`desktop-tile project-room-tile${flyout?.roomId === entry.room.id ? " flyout-expanded" : ""}`} data-action="open-project-room" aria-label={`Open ${entry.room.title}`} aria-haspopup="true" aria-expanded={flyout?.roomId === entry.room.id} onPointerEnter={event => { const anchor = event.currentTarget; warmRoom?.(entry); later(() => setFlyout({ roomId: entry.room.id, anchor }), flyout ? 0 : 1000) }} onPointerDown={() => warmRoom?.(entry)} onPointerLeave={() => later(close, 140)} onFocus={event => { cancel(); setFlyout({ roomId: entry.room.id, anchor: event.currentTarget }) }} onBlur={event => { if (!(event.relatedTarget as Element | null)?.closest?.(".sidebar-session-flyout, .delete-agent-popup")) later(close, 140) }} onKeyDown={event => { if (event.key === "ArrowRight" || event.key === "ArrowDown") { event.preventDefault(); event.stopPropagation(); cancel(); setFlyout({ roomId: entry.room.id, anchor: event.currentTarget, keyboard: true }) } }} onClick={() => { close(); openRoom(entry) }}>
       <span className="desktop-icon-bubble desktop-room-icon"><Icon name="room" /></span>
       <span className="desktop-tile-caption"><strong>{entry.room.title}</strong></span>
-    </button></ActionControl>)}
+    </OpenArea></ActionControl>)}
   </div>{deskActive && flyout && selected && outline ? <RoomContentsFlyout navigator={navigator} kernel={outline} entry={selected} anchor={flyout.anchor} focusOnOpen={flyout.keyboard === true} openRoom={agentId => openRoom(selected, agentId)} openWorkflow={(id, title) => openWorkflow(selected, id, title)} close={close} keepOpen={cancel} delayClose={() => later(close, 140)} onConfirmDelete={(agent, host) => { close(); setDeletingAgent({ agent, host }) }} /> : null}{deskActive && deletingAgent ? <ConfirmAgentSummaryDelete navigator={navigator} agent={deletingAgent.agent} host={deletingAgent.host} onClose={() => setDeletingAgent(null)} /> : null}</div>
 })

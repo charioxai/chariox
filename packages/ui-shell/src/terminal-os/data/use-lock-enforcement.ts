@@ -60,6 +60,14 @@ export function useEnforcedDeviceLock(
   }, [capable, holders])
 }
 
+/** The machine whose own screen shows this page; null in a browser elsewhere. */
+export function useOwnScreenKernel(outline: readonly OutlineKernel[]): OutlineKernel | null {
+  const holders = useHolders(deviceLockResource)
+  return useMemo(() => outline.find(kernel => (
+    holders.some(entry => entry.kernel === kernel.id && entry.data?.enforced_for_client === true)
+  )) ?? null, [outline, holders])
+}
+
 /**
  * Row 1484: true when this client's own enforced device screen is physically blanked (DPMS Off),
  * independent of whether a PIN lock is active. Remote viewers always have `enforced_for_client === false`.

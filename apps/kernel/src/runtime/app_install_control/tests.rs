@@ -1162,7 +1162,7 @@ async fn install_and_dev_push_refuse_unwired_voice_capabilities_without_approval
         "appId": "com.example.voice.dev",
         "version": "1.0.0",
         "publisher": {"id":"com.example","keyId":"developer-1","name":"Developer"},
-        "appContractVersion": 2,
+        "appContractVersion": 3,
         "resourcePolicy": "chariox.app.resources.v1",
         "brokerContract": "1.0.0",
         "requiredFeatures": ["node-v8", "voice"],

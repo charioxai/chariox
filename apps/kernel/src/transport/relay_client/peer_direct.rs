@@ -161,6 +161,10 @@ struct PeerDirectLink {
 /// remembers it longer than this, so it never runs twice.
 pub(super) const PEER_DIRECT_REPLAY_WINDOW: Duration = Duration::from_secs(240);
 const _: () = assert!(PEER_REPLAY_TTL.as_secs() > PEER_DIRECT_REPLAY_WINDOW.as_secs());
+/// The direct link dropped while a request waited for its answer.
+pub(crate) const PEER_DIRECT_DISCONNECTED_CODE: &str = "peer_direct_disconnected";
+/// The same, too late to send the request again.
+pub(crate) const PEER_DIRECT_AMBIGUOUS_CODE: &str = "peer_direct_ambiguous_disconnect";
 
 struct Dial {
     started: Instant,
@@ -1855,7 +1859,7 @@ async fn run_peer_direct_reader(
                     from_daemon_id: peer_daemon_id.clone(),
                     encrypted_response: None,
                     error: Some(relay_error(
-                        "peer_direct_disconnected",
+                        PEER_DIRECT_DISCONNECTED_CODE,
                         "direct peer channel disconnected; retry over relay",
                         true,
                     )),

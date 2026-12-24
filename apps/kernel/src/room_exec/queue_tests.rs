@@ -821,3 +821,89 @@ async fn row1283_direct_and_enveloped_jobs_get_dev_null_eof_instead_of_hanging_o
     assert!(stdout.is_empty());
     service.close("room", &env_id).unwrap();
 }
+
+#[tokio::test]
+async fn row1866_a_job_from_a_machine_of_another_version_says_which_machine_to_update() {
+    // The job start of the versions before 0.1.0, word for word.
+    const OLDER_START: &str = r#"import json,os,sys
+request=json.loads(sys.stdin.buffer.readline())
+env={key:os.environ[key] for key in ('PATH','HOME','USER','LOGNAME','LANG','LC_ALL','LC_CTYPE','TZ','TMPDIR','CHARIOX_KERNEL_URL','CHARIOX_AGENT_CLI_TOKEN','CHARIOX_KERNEL_JOB','CHARIOX_CLI','CHARIOX_DAEMON_SOCKET') if key in os.environ}
+env.update(request['env'])
+if 'CHARIOX_SETUP_CLAIM' in os.environ:
+    env['CHARIOX_SETUP_CLAIM']=os.environ['CHARIOX_SETUP_CLAIM']
+env['CHARIOX_AGENT_WAKE_ID']=request['job_id']
+os.execvpe(request['argv'][0],request['argv'],env)
+"#;
+    let directory = TempDir::new();
+    let service = limited(2 * 1024 * 1024 * 1024, 1 << 40);
+    let open = |command: &[String]| {
+        service
+            .open_job_as(
+                "room",
+                crate::session::DEFAULT_LOCAL_USER_ID,
+                directory.path(),
+                command,
+                &crate::local::JobNeeds {
+                    memory_gib: Some(1),
+                    cpus: None,
+                },
+                None,
+                Some("agent".into()),
+                None,
+            )
+            .unwrap()
+    };
+    let command: Vec<String> = vec!["sh".into(), "-c".into(), "printf ran > ran".into()];
+    let envelope = base64::engine::general_purpose::STANDARD.encode(
+        serde_json::json!({ "argv": command, "env": {}, "job_id": "job-row1866" }).to_string()
+            + "\n",
+    );
+
+    // 1) From an older machine: the answer names the reason, and the command never ran.
+    let mut older = vec!["python3".into(), "-c".into(), OLDER_START.into()];
+    older.extend(command.clone());
+    let older_id = open(&older);
+    let refused = service
+        .write("room", &older_id, 0, &envelope)
+        .expect_err("a job of another version cannot be fed");
+    assert!(
+        matches!(&refused, crate::error::DaemonError::MachineRequest { code, .. } if code == "exec_stdin_closed"),
+        "{refused:?}"
+    );
+    let said = refused.to_string();
+    assert!(
+        said.contains("run different Chariox versions: update the older one"),
+        "{said}"
+    );
+    assert!(!said.contains("start a new exec"), "{said}");
+    let (_, _, outcome) =
+        tokio::time::timeout(Duration::from_secs(10), tests::collect(&service, &older_id))
+            .await
+            .expect("the refused job ends by itself");
+    assert!(
+        matches!(outcome, ExecOutcome::Exited { code } if code != 0),
+        "{outcome:?}"
+    );
+    assert!(!directory.path().join("ran").exists());
+    service.close("room", &older_id).unwrap();
+
+    // 2) From a machine of this version the job runs; input after its end of input is refused as before.
+    let same_id = open(&crate::jobs::wrap_command_for_wire(command));
+    let next = service.write("room", &same_id, 0, &envelope).unwrap();
+    service.close_stdin("room", &same_id, next).unwrap();
+    let late = service
+        .write("room", &same_id, next, &envelope)
+        .expect_err("closed input stays closed");
+    assert!(late.to_string().contains("start a new exec"), "{late}");
+    let (_, stderr, outcome) =
+        tokio::time::timeout(Duration::from_secs(10), tests::collect(&service, &same_id))
+            .await
+            .expect("the job runs");
+    assert_eq!(
+        outcome,
+        ExecOutcome::Exited { code: 0 },
+        "stderr={stderr:?}"
+    );
+    assert!(directory.path().join("ran").exists());
+    service.close("room", &same_id).unwrap();
+}

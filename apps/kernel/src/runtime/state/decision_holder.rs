@@ -198,6 +198,9 @@ impl KernelRuntimeOwnedState {
         let Some(start) = agents.iter().find(|agent| agent.id() == from) else {
             return DecisionHolder::User;
         };
+        if start.answers_visitor() {
+            return DecisionHolder::User;
+        }
         ancestors(start, &agents)
             .into_iter()
             .find(|ancestor| {

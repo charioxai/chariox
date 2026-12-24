@@ -1,5 +1,6 @@
 //! MP-08 / MP-09 / MP-10 / MP-11 A02: bounded public task answer projection.
 use super::*;
+use crate::durable_state::agent_lifecycle::answer_excerpt::TurnAnswer;
 use crate::durable_state::agent_lifecycle::{self as ledger, AgentTaskExecution, ExecutionState};
 /// The task whose live turn an artifact change counts as progress for. A completion check
 /// cannot mutate work, so the change it happens to observe is not progress for it (the ledger
@@ -17,8 +18,29 @@ pub(super) fn artifact_progress_task(
             && !ledger::goals::is_check(t, prompt)
     })
 }
-/// The excerpt of a task's answer an inbox event carries.
-const EVENT_ANSWER_CHARS: usize = 1_024;
+/// A short last message ("Done.") is shown with the messages before it, back to this much text.
+const ANSWER_CONTEXT_CHARS: usize = 1_024;
+
+/// How an agent that was told of an answer reads the rest of it, also from another room of the
+/// owner. History stays on the answering agent's machine, so a reader on another one asks it.
+fn answer_rest(task: &AgentTaskExecution) -> String {
+    format!(
+        "Read the whole answer with chariox.history.turn (agent_ref: {}, turn_ref: {}); if that agent is on another machine, ask it for the rest with chariox.send_agent_message.",
+        task.agent_id, task.prompt_id,
+    )
+}
+
+/// The answer with what an event may carry of it; `missing_chars` is there when it was cut.
+fn answer_value(
+    mut answer: serde_json::Value,
+    excerpt: ledger::answer_excerpt::AnswerExcerpt,
+) -> serde_json::Value {
+    answer["excerpt"] = excerpt.text.into();
+    if excerpt.missing > 0 {
+        answer["missing_chars"] = excerpt.missing.into();
+    }
+    answer
+}
 
 impl KernelRuntimeOwnedState {
     pub(super) fn record_agent_artifact_progress(
@@ -75,15 +97,15 @@ impl KernelRuntimeOwnedState {
         task: &AgentTaskExecution,
         failure: Option<&crate::provider::TurnOutcome>,
     ) -> Result<Option<serde_json::Value>, DaemonError> {
-        self.public_agent_task_answer_within(task, failure, EVENT_ANSWER_CHARS)
+        self.public_agent_task_answer_within(task, failure, None)
     }
 
-    /// The same answer with the caller's own bound on the excerpt.
+    /// The same answer with the caller's own bound on the excerpt; `None` is an event's.
     pub(super) fn public_agent_task_answer_within(
         &self,
         task: &AgentTaskExecution,
         failure: Option<&crate::provider::TurnOutcome>,
-        excerpt_chars: usize,
+        excerpt_chars: Option<usize>,
     ) -> Result<Option<serde_json::Value>, DaemonError> {
         if task.state == ExecutionState::Cancelled {
             return self.failed_task_answer(task, failure);
@@ -94,10 +116,25 @@ impl KernelRuntimeOwnedState {
         if self.background_answer_target(task)?.is_some() {
             return Ok(None);
         }
+        let rest = answer_rest(task);
+        let bounded = |answer: &TurnAnswer| match excerpt_chars {
+            Some(chars) => {
+                ledger::answer_excerpt::bounded_turn_answer(answer, chars, usize::MAX, &rest)
+            }
+            None => ledger::answer_excerpt::event_turn_answer(answer, &rest),
+        };
         if let Some(goal) = &task.goal {
-            return Ok(Some(
-                serde_json::json!({"goal_id":goal.id,"task_id":task.task_id,"excerpt":goal.final_answer,"evidence":goal.evidence}),
-            ));
+            let answer = serde_json::json!({"goal_id":goal.id,"task_id":task.task_id,"excerpt":goal.final_answer,"evidence":goal.evidence});
+            return Ok(Some(match &goal.final_answer {
+                Some(text) => answer_value(
+                    answer,
+                    bounded(&TurnAnswer {
+                        before: String::new(),
+                        last: text.clone(),
+                    }),
+                ),
+                None => answer,
+            }));
         }
         let entries = self
             .operational_history_store
@@ -108,15 +145,15 @@ impl KernelRuntimeOwnedState {
                     .protect_transcript_entry(entry)
             })
             .collect::<Vec<_>>();
-        // Output entries are streamed deltas; the conclusion is at the end.
-        let output = task_public_outputs(
+        let output = final_answer(
             &entries,
             &task.prompt_id,
             task_answer_history_run(task.provider_run_id.as_deref()),
-        )
-        .concat();
-        let excerpt = answer_tail(output.trim(), excerpt_chars);
-        let answer = serde_json::json!({"agent_id":task.agent_id,"task_id":task.task_id,"prompt_id":task.prompt_id,"excerpt":excerpt});
+        );
+        let answer = answer_value(
+            serde_json::json!({"agent_id":task.agent_id,"task_id":task.task_id,"prompt_id":task.prompt_id}),
+            bounded(&output),
+        );
         let mut answer = self.answer_with_running_background_note(task, Some(answer))?;
         if let Some(answer) = answer.as_mut() {
             crate::secret_redaction::redact_json_secrets(answer);
@@ -360,6 +397,58 @@ pub(super) fn task_public_output_entries<'a>(
                     .is_none_or(|id| !managed_items.contains(id.provider_turn_id.as_str()))
         })
         .collect()
+}
+
+/// The answer a turn ended with: its last message, not what the agent said between its tool calls.
+/// Behind a short last message the ones before it belong to the answer too.
+pub(super) fn final_answer(
+    entries: &[crate::history::SessionHistoryEntry],
+    prompt: &str,
+    run: Option<&str>,
+) -> TurnAnswer {
+    use crate::history::SessionHistoryEntryKind as Kind;
+    let mut outputs = task_public_output_entries(entries, prompt, run)
+        .into_iter()
+        .peekable();
+    let mut messages: Vec<(Option<&str>, String)> = Vec::new();
+    // Deltas of one message share its id. Without ids a tool call separates two messages.
+    let mut tool_between = false;
+    for entry in prompt_turn_entries(entries, prompt) {
+        if outputs
+            .next_if(|output| std::ptr::eq(*output, entry))
+            .is_none()
+        {
+            tool_between |= entry.kind == Kind::ProviderTool;
+            continue;
+        }
+        let key = entry.merge_key.as_deref();
+        match messages.last_mut() {
+            Some((last, text)) if *last == key && (key.is_some() || !tool_between) => {
+                text.push_str(&entry.text);
+            }
+            _ => messages.push((key, entry.text.clone())),
+        }
+        tool_between = false;
+    }
+    let mut shown = Vec::new();
+    let mut chars = 0;
+    for (_, text) in messages.iter().rev() {
+        let text = text.trim();
+        if text.is_empty() {
+            continue;
+        }
+        shown.push(text);
+        chars += text.chars().count();
+        if chars >= ANSWER_CONTEXT_CHARS {
+            break;
+        }
+    }
+    let last = shown.first().copied().unwrap_or_default().to_owned();
+    let before: Vec<&str> = shown.into_iter().skip(1).rev().collect();
+    TurnAnswer {
+        before: before.join("\n\n"),
+        last,
+    }
 }
 
 /// The same bounded message projection is used for current and prior goal work.
@@ -654,5 +743,55 @@ mod tests {
         let tail = answer_tail(&streamed, 12);
         assert_eq!(tail, "…ools exist.");
         assert_eq!(tail.chars().count(), 12);
+    }
+
+    fn said(kind: &str, key: Option<&str>, text: &str) -> crate::history::SessionHistoryEntry {
+        serde_json::from_value(
+            serde_json::json!({"session_id":"room","kind":kind,"merge_key":key,
+            "provider_run_id":"run","text":text,"timestamp_ms":1}),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn row2044_the_answer_is_the_last_message_and_not_the_remarks_before_it() {
+        let answer = format!("The number is 4711. {}", "word ".repeat(400));
+        for keys in [[Some("m1"), Some("m2")], [None, None]] {
+            let half = answer.len() / 2;
+            let entries = vec![
+                said("user_prompt", Some("prompt:p"), "task"),
+                said("provider_output", keys[0], "I look into the file first."),
+                said("provider_tool", Some("tool"), "{}"),
+                said("provider_output", keys[1], &answer[..half]),
+                said("provider_output", keys[1], &answer[half..]),
+            ];
+            assert_eq!(
+                final_answer(&entries, "p", Some("run")),
+                TurnAnswer {
+                    before: String::new(),
+                    last: answer.trim().to_owned()
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn row2044_a_short_last_message_brings_the_answer_before_it() {
+        let answer = format!("The number is 4711. {}", "word ".repeat(400));
+        let entries = vec![
+            said("user_prompt", Some("prompt:p"), "task"),
+            said("provider_output", Some("m1"), "An early remark."),
+            said("provider_tool", Some("tool"), "{}"),
+            said("provider_output", Some("m2"), &answer),
+            said("provider_tool", Some("ack"), "{}"),
+            said("provider_output", Some("m3"), "Done."),
+        ];
+        assert_eq!(
+            final_answer(&entries, "p", Some("run")),
+            TurnAnswer {
+                before: answer.trim().to_owned(),
+                last: "Done.".into()
+            }
+        );
     }
 }

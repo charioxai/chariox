@@ -99,10 +99,15 @@ impl MigrationWorker {
         store.task_group_hook(attribution.clone());
         store.epoch_deadline_trap();
         store.set_epoch_deadline(self.limits.slice_ms.div_ceil(5));
-        let instance = tokio::time::timeout_at(deadline, self.pre.instantiate_async(&mut store))
-            .await
-            .map_err(|_| error("DEADLINE_EXCEEDED", "migration startup deadline exceeded"))?
-            .map_err(|_| error("APP_TRAPPED", "migration startup trapped"))?;
+        let instance = tokio::time::timeout_at(
+            deadline,
+            self.engine
+                .clock()
+                .during(self.pre.instantiate_async(&mut store)),
+        )
+        .await
+        .map_err(|_| error("DEADLINE_EXCEEDED", "migration startup deadline exceeded"))?
+        .map_err(|_| error("APP_TRAPPED", "migration startup trapped"))?;
         let migration = bindings::Migration::new(&mut store, &instance)
             .map_err(|_| error("APP_UNAVAILABLE", "invalid migration export"))?;
         check_scope(&scope, deadline)?;
@@ -113,12 +118,15 @@ impl MigrationWorker {
         })
         .map_err(|_| error("APP_RESOURCE_LIMIT", "migration future table full"))?;
         attribution.starting(scope.clone());
-        let running = store.run_concurrent(async |accessor| {
-            migration
-                .chariox_app1_0_0_migration_handlers()
-                .call_migrate(accessor, from, to, context, cancel)
-                .await
-        });
+        let running = self
+            .engine
+            .clock()
+            .during(store.run_concurrent(async |accessor| {
+                migration
+                    .chariox_app1_0_0_migration_handlers()
+                    .call_migrate(accessor, from, to, context, cancel)
+                    .await
+            }));
         tokio::pin!(running);
         let reason = tokio::select! {
             biased;

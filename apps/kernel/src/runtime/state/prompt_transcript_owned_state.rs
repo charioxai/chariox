@@ -233,12 +233,12 @@ impl KernelRuntimeOwnedState {
         session_id: &str,
         provider_run_id: &str,
         agent_id: &str,
-        termination: &crate::provider::ProviderRunTermination,
+        reason: &str,
     ) {
         let metadata = self.active_prompt_transcript_metadata_for_agent(session_id, Some(agent_id));
         let outputs = self
             .prompt_activity
-            .take_failed_provider_tools(provider_run_id, &termination.reason)
+            .take_failed_provider_tools(provider_run_id, reason)
             .into_iter()
             .map(|chunk| {
                 let entry = SessionHistoryEntry::provider_output(
@@ -416,11 +416,10 @@ impl KernelRuntimeOwnedState {
                 ))
             }
             DaemonError::ProviderProtocol { .. }
-                if crate::provider::is_opencode_server_stall_error(adapter_key, error) =>
+                if crate::provider::is_unresponsive_provider_error(error) =>
             {
-                Some(crate::provider::TurnOutcome::provider_failure(
-                    crate::provider::TurnOutcomeKind::ProviderCrashed,
-                    true,
+                Some(crate::provider::TurnOutcome::provider_unresponsive(
+                    adapter_key,
                 ))
             }
             _ => None,
@@ -1940,7 +1939,10 @@ fn warn_operational_history_append_failed(
 }
 
 fn user_prompt_history_merge_key(prompt_id: &str) -> String {
-    format!("prompt:{prompt_id}")
+    format!(
+        "{}{prompt_id}",
+        crate::history::STARTED_PROMPT_MERGE_KEY_PREFIX
+    )
 }
 
 #[cfg(test)]

@@ -683,6 +683,21 @@ pub(crate) fn take_attachments() -> Vec<crate::attachment::RuntimeAttachment> {
         .collect()
 }
 
+/// Row 1900: accounts became one at this start. A run that worked on through the restart
+/// acts for its agent's owner before a recovered prompt claims it, and so do its clients.
+pub(crate) fn handed_over_things_change_owner(accounts: &[String], owner: &str) {
+    for run in lock(&UNCLAIMED_RUNS).values_mut() {
+        if accounts.iter().any(|old| old == run.owner_user_id()) {
+            run.follow_joined_account(owner);
+        }
+    }
+    for attachment in lock(&RECEIVED_ATTACHMENTS).iter_mut() {
+        if accounts.contains(&attachment.owner_user_id) {
+            attachment.owner_user_id = owner.into();
+        }
+    }
+}
+
 /// The leased agents the previous program handed over, once.
 pub(crate) fn take_leases() -> Vec<crate::app::LeaseHandover> {
     std::mem::take(&mut *lock(&RECEIVED_LEASES))
@@ -804,8 +819,10 @@ fn receive_credentials(fd: i32, providers: &mut [ProviderHandover]) {
         for (name, value) in runs.remove(&provider.run_id).unwrap_or_default() {
             credentials.insert(name, zeroize::Zeroizing::new(value));
         }
-        if let HandedOverProcess::Claude(claude) = &mut provider.process {
-            claude.set_credentials(credentials);
+        match &mut provider.process {
+            HandedOverProcess::Claude(claude) => claude.set_credentials(credentials),
+            HandedOverProcess::OpenCode { turn, .. } => turn.set_credentials(credentials),
+            HandedOverProcess::Codex { .. } | HandedOverProcess::Antigravity(_) => {}
         }
     }
 }
@@ -856,9 +873,10 @@ fn send_credentials(providers: &[ProviderHandover]) -> std::io::Result<Option<i3
             HandedOverProcess::Claude(claude) => {
                 Some((p.run_id.as_str(), claude.credentials().iter().collect()))
             }
-            HandedOverProcess::Codex { .. }
-            | HandedOverProcess::Antigravity(_)
-            | HandedOverProcess::OpenCode { .. } => None,
+            HandedOverProcess::OpenCode { turn, .. } => {
+                Some((p.run_id.as_str(), turn.credentials().iter().collect()))
+            }
+            HandedOverProcess::Codex { .. } | HandedOverProcess::Antigravity(_) => None,
         })
         .collect();
     let body = zeroize::Zeroizing::new(serde_json::to_vec(&runs)?);
@@ -1243,11 +1261,19 @@ pub(crate) fn take_opencode(run_id: &str) -> Option<crate::provider::OpenCodeHan
     }
 }
 
+/// Takes the turn over as the next program does, and returns what the handover file said.
 #[cfg(test)]
-pub(crate) fn adopt_opencode_for_tests(run_id: &str, turn: crate::provider::OpenCodeHandover) {
-    lock(&ADOPTING).insert(
-        run_id.to_string(),
-        HandedOverProcess::OpenCode {
+pub(crate) fn adopt_opencode_for_tests(
+    run_id: &str,
+    turn: crate::provider::OpenCodeHandover,
+) -> String {
+    let sent = [ProviderHandover {
+        session_id: String::new(),
+        agent_id: None,
+        run_id: run_id.to_string(),
+        runtime_mcp_auth_token: None,
+        identity: None,
+        process: HandedOverProcess::OpenCode {
             pty: crate::pty::PtyHandover {
                 master_fd: -1,
                 pid: 0,
@@ -1258,7 +1284,16 @@ pub(crate) fn adopt_opencode_for_tests(run_id: &str, turn: crate::provider::Open
             },
             turn: Box::new(turn),
         },
-    );
+        tree: None,
+        deferred_stop: false,
+    }];
+    let credentials = send_credentials(&sent).unwrap();
+    let file = serde_json::to_string(&sent).unwrap();
+    let mut received: Vec<ProviderHandover> = serde_json::from_str(&file).unwrap();
+    receive_credentials(credentials.unwrap(), &mut received);
+    let received = received.remove(0);
+    lock(&ADOPTING).insert(received.run_id, received.process);
+    file
 }
 
 /// A new run of a leased agent takes its reserved run's id: the home names it. A run whose
@@ -4165,6 +4200,61 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let (output, diagnostic) = run_child(name, CHILD, temp.path());
         assert!(output.status.success(), "{diagnostic}");
+    }
+
+    #[test]
+    fn row1900_a_run_that_worked_on_and_its_client_follow_the_joined_account() {
+        for (run_id, owner) in [
+            ("run-row1900-joined", "person-earlier"),
+            ("run-row1900-other", "someone-else"),
+        ] {
+            let run = handed_over_run(run_id, owner);
+            hold_unclaimed_run_for_tests(run_after_handover_for_tests(&run));
+            lock(&RECEIVED_ATTACHMENTS).push(AttachmentHandover {
+                id: run_id.into(),
+                session_id: "session-1".into(),
+                client_id: "client".into(),
+                capability_level: crate::attachment::ClientCapabilityLevel::FullTerminal,
+                owner_user_id: owner.into(),
+            });
+        }
+        handed_over_things_change_owner(&["person-earlier".into()], "person-now");
+        for (run_id, owner) in [
+            ("run-row1900-joined", "person-now"),
+            ("run-row1900-other", "someone-else"),
+        ] {
+            assert_eq!(lock(&UNCLAIMED_RUNS)[run_id].owner_user_id(), owner);
+            forget_unclaimed_run_for_test(run_id);
+            let mut attachments = lock(&RECEIVED_ATTACHMENTS);
+            let index = attachments.iter().position(|it| it.id == run_id).unwrap();
+            assert_eq!(attachments.remove(index).owner_user_id, owner);
+        }
+    }
+
+    fn handed_over_run(run_id: &str, owner: &str) -> crate::provider::RuntimeProviderRun {
+        let mut run = crate::provider::RuntimeProviderRun::new(
+            run_id,
+            &crate::provider::LaunchProviderRequest::new(
+                "session-1",
+                "antigravity",
+                "antigravity",
+                "default",
+                "gemini-4-neon",
+            ),
+            crate::provider::ProviderLaunchResult {
+                endpoint_mode: crate::provider::AgentEndpointMode::Managed,
+                process_label: "antigravity:acp".into(),
+                pty_target: None,
+                pty_program: None,
+                pty_args: vec![],
+                pty_env: Default::default(),
+                pty_env_remove: vec![],
+                working_directory: None,
+                structured_endpoint: None,
+            },
+        );
+        run.follow_joined_account(owner);
+        run
     }
 
     #[test]

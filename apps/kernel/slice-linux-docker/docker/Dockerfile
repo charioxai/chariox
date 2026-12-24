@@ -46,6 +46,7 @@ RUN printf '%s\n' 'deb [check-valid-until=no] https://snapshot.debian.org/archiv
     protobuf-compiler \
   && rm -rf /var/lib/apt/lists/*
 COPY Cargo.toml Cargo.lock ./
+COPY .cargo .cargo
 COPY docs/runtime-card-types.json docs/runtime-card-types.json
 COPY docs/card-decisions.json docs/card-decisions.json
 COPY fixtures fixtures
@@ -99,7 +100,8 @@ RUN mkdir -p /opt/chariox-runtime-bin /opt/chariox-runtime-lib/chariox/display-c
       && install -m 0755 /opt/chariox-prebuilt/chariox-kernel /opt/chariox-runtime-bin/chariox-kernel \
       && install -m 0755 /opt/chariox-prebuilt/chariox-relay /opt/chariox-runtime-bin/chariox-relay \
       && if [ -e /opt/chariox-prebuilt/chariox ]; then \
-        install -m 0755 /opt/chariox-prebuilt/chariox /opt/chariox-runtime-bin/chariox; \
+        bash apps/kernel/slice-linux-docker/docker/check-prebuilt-glibc.sh /opt/chariox-prebuilt/chariox \
+        && install -m 0755 /opt/chariox-prebuilt/chariox /opt/chariox-runtime-bin/chariox; \
       fi \
       && if [ -f /opt/chariox-prebuilt/libavcodec.so.61 ] && [ -f /opt/chariox-prebuilt/libavutil.so.59 ]; then \
         bash apps/kernel/slice-linux-docker/docker/check-prebuilt-glibc.sh /opt/chariox-prebuilt/libavcodec.so.61 /opt/chariox-prebuilt/libavutil.so.59 /opt/chariox-prebuilt/libva.so.2 /opt/chariox-prebuilt/libva-drm.so.2 /opt/chariox-prebuilt/libdrm.so.2 \
@@ -263,6 +265,7 @@ RUN printf '%s\n' 'deb [check-valid-until=no] https://snapshot.debian.org/archiv
     protobuf-compiler \
     pulseaudio \
     python3 \
+    python3-av \
     python3-cairo \
     python3-gi \
     python3-venv \
@@ -326,9 +329,9 @@ RUN /opt/chariox-selkies/bin/python -c 'import pyatspi; from gi.repository impor
 RUN --mount=type=bind,source=apps/kernel/slice-linux-docker/docker,target=/tmp/chariox-slice-runtime-tests \
     PYTHONDONTWRITEBYTECODE=1 /opt/chariox-selkies/bin/python -m unittest discover \
       -s /tmp/chariox-slice-runtime-tests -p 'test_*.py'
-COPY apps/kernel/slice-linux-docker/owned_process_signals.py /opt/chariox-slice/owned_process_signals.py
-COPY apps/kernel/slice-linux-docker/docker/runtime-process-owner.py /opt/chariox-slice/runtime-process-owner.py
-COPY apps/kernel/slice-linux-docker/docker/slice-selkies.py \
+COPY apps/kernel/slice-linux-docker/owned_process_signals.py \
+     apps/kernel/slice-linux-docker/docker/runtime-process-owner.py \
+     apps/kernel/slice-linux-docker/docker/slice-selkies.py \
      apps/kernel/slice-linux-docker/docker/slice-selkies-stream.py \
      apps/kernel/slice-linux-docker/docker/selkies_viewers.py /opt/chariox-slice/
 
@@ -338,7 +341,7 @@ COPY deploy/runtime-release/provider-versions.env ./
 RUN . ./provider-versions.env \
   && npm_config_cache=/tmp/chariox-npm-cache npm ci --omit=dev \
   && test "$(node_modules/.bin/codex --version)" = "codex-cli ${CHARIOX_CODEX_VERSION}" \
-  && test "$(node_modules/.bin/opencode --version)" = "${CHARIOX_OPENCODE_VERSION}" \
+  && test "$(node_modules/.bin/opencode --version)" = "opencode v${CHARIOX_OPENCODE_VERSION}" \
   && test "$(node_modules/.bin/claude --version)" = "${CHARIOX_CLAUDE_VERSION} (Claude Code)" \
   && test "$(node_modules/.bin/pnpm --version)" = "11.22.0" \
   && rm -rf /tmp/chariox-npm-cache /root/.npm
@@ -353,34 +356,38 @@ COPY --from=rust-builder --chown=slice:slice /opt/chariox-runtime-bin/ /opt/char
 COPY --from=rust-builder --chown=slice:slice /opt/chariox-runtime-lib/ /opt/chariox-slice/lib/
 COPY --chmod=0555 apps/kernel/slice-linux-docker/docker/check-runtime.sh /opt/chariox-slice/check-runtime.sh
 RUN /opt/chariox-slice/check-runtime.sh
-COPY --chown=slice:slice apps/kernel/slice-linux-docker/docker/browser-cdp.mjs /opt/chariox-slice/browser-cdp.mjs
-COPY --chown=slice:slice apps/kernel/slice-linux-docker/docker/install-display-codec.py apps/kernel/slice-linux-docker/docker/display-codec-pin.json /opt/chariox-slice/
-COPY --chown=slice:slice apps/kernel/slice-linux-docker/docker/browser-controller-actions.mjs /opt/chariox-slice/browser-controller-actions.mjs
-COPY --chown=slice:slice apps/kernel/slice-linux-docker/docker/browser-controller-capture.mjs /opt/chariox-slice/browser-controller-capture.mjs
-COPY --chown=slice:slice apps/kernel/slice-linux-docker/docker/browser-controller-web-bot-auth.mjs /opt/chariox-slice/browser-controller-web-bot-auth.mjs
-COPY --chown=slice:slice apps/kernel/slice-linux-docker/docker/browser-controller-input.mjs /opt/chariox-slice/browser-controller-input.mjs
-COPY --chown=slice:slice apps/kernel/slice-linux-docker/docker/browser-controller-notes.mjs /opt/chariox-slice/browser-controller-notes.mjs
-COPY --chown=slice:slice apps/kernel/slice-linux-docker/docker/browser-focus-world.mjs /opt/chariox-slice/browser-focus-world.mjs
-COPY --chown=slice:slice apps/kernel/slice-linux-docker/docker/browser-controller-cursor.mjs /opt/chariox-slice/browser-controller-cursor.mjs
-COPY --chown=slice:slice apps/kernel/slice-linux-docker/docker/browser-controller-cdp.mjs /opt/chariox-slice/browser-controller-cdp.mjs
-COPY --chown=slice:slice apps/kernel/slice-linux-docker/docker/browser-submit-outcome.mjs /opt/chariox-slice/browser-submit-outcome.mjs
-COPY --chown=slice:slice apps/kernel/slice-linux-docker/docker/selkies-capture.py /opt/chariox-slice/selkies-capture.py
-COPY --chown=slice:slice apps/kernel/slice-linux-docker/docker/browser-controller-resources.mjs /opt/chariox-slice/browser-controller-resources.mjs
-COPY --chown=slice:slice apps/kernel/slice-linux-docker/docker/browser-controller-response-bodies.mjs apps/kernel/slice-linux-docker/docker/browser-memory.mjs apps/kernel/slice-linux-docker/docker/browser-renderer-recovery.mjs /opt/chariox-slice/
-COPY --chown=slice:slice apps/kernel/slice-linux-docker/docker/linux-browser-user.mjs /opt/chariox-slice/linux-browser-user.mjs
-COPY --chown=slice:slice apps/kernel/slice-linux-docker/docker/linux-owned-desktop.mjs /opt/chariox-slice/linux-owned-desktop.mjs
-COPY --chown=slice:slice apps/kernel/slice-linux-docker/docker/browser-capture-presentation.mjs \
+# One step for all files with one owner: every step is a layer, and a machine built from an image with too many
+# layers is written out whole at each backup and save (MAX_BUILT_IMAGE_LAYERS in captured-image-depth.mjs).
+COPY --chown=slice:slice apps/kernel/slice-linux-docker/docker/browser-cdp.mjs \
+     apps/kernel/slice-linux-docker/docker/install-display-codec.py \
+     apps/kernel/slice-linux-docker/docker/display-codec-pin.json \
+     apps/kernel/slice-linux-docker/docker/browser-controller-actions.mjs \
+     apps/kernel/slice-linux-docker/docker/browser-controller-capture.mjs \
+     apps/kernel/slice-linux-docker/docker/browser-controller-web-bot-auth.mjs \
+     apps/kernel/slice-linux-docker/docker/browser-controller-input.mjs \
+     apps/kernel/slice-linux-docker/docker/browser-controller-notes.mjs \
+     apps/kernel/slice-linux-docker/docker/browser-focus-world.mjs \
+     apps/kernel/slice-linux-docker/docker/browser-controller-cursor.mjs \
+     apps/kernel/slice-linux-docker/docker/browser-controller-cdp.mjs \
+     apps/kernel/slice-linux-docker/docker/browser-submit-outcome.mjs \
+     apps/kernel/slice-linux-docker/docker/selkies-capture.py \
+     apps/kernel/slice-linux-docker/docker/browser-controller-resources.mjs \
+     apps/kernel/slice-linux-docker/docker/browser-controller-response-bodies.mjs \
+     apps/kernel/slice-linux-docker/docker/browser-memory.mjs \
+     apps/kernel/slice-linux-docker/docker/browser-renderer-recovery.mjs \
+     apps/kernel/slice-linux-docker/docker/linux-browser-user.mjs \
+     apps/kernel/slice-linux-docker/docker/linux-owned-desktop.mjs \
+     apps/kernel/slice-linux-docker/docker/browser-capture-presentation.mjs \
      apps/kernel/slice-linux-docker/docker/desktop-applications.mjs \
      apps/kernel/slice-linux-docker/docker/desktop-applications.py \
      apps/kernel/slice-linux-docker/docker/room-desktop-environment.py \
      apps/kernel/slice-linux-docker/docker/kernel-browser-mirror2-closed.mjs \
-     /opt/chariox-slice/
-COPY --chown=slice:slice apps/kernel/slice-linux-docker/docker/browser-controller-cookie-fence.mjs /opt/chariox-slice/browser-controller-cookie-fence.mjs
-COPY --chown=slice:slice apps/kernel/slice-linux-docker/docker/browser-controller-dialogs.mjs /opt/chariox-slice/browser-controller-dialogs.mjs
-COPY --chown=slice:slice apps/kernel/slice-linux-docker/docker/browser-controller-compatibility.mjs /opt/chariox-slice/browser-controller-compatibility.mjs
-COPY --chown=slice:slice apps/kernel/slice-linux-docker/docker/browser-controller-bar.mjs /opt/chariox-slice/browser-controller-bar.mjs
-COPY --chown=slice:slice apps/kernel/slice-linux-docker/docker/browser-controller-events.mjs /opt/chariox-slice/browser-controller-events.mjs
-COPY --chown=slice:slice apps/kernel/slice-linux-docker/docker/browser-page-permissions.mjs \
+     apps/kernel/slice-linux-docker/docker/browser-controller-cookie-fence.mjs \
+     apps/kernel/slice-linux-docker/docker/browser-controller-dialogs.mjs \
+     apps/kernel/slice-linux-docker/docker/browser-controller-compatibility.mjs \
+     apps/kernel/slice-linux-docker/docker/browser-controller-bar.mjs \
+     apps/kernel/slice-linux-docker/docker/browser-controller-events.mjs \
+     apps/kernel/slice-linux-docker/docker/browser-page-permissions.mjs \
      apps/kernel/slice-linux-docker/docker/browser-page-permission-shim.mjs \
      apps/kernel/slice-linux-docker/docker/browser-password-capture.mjs \
      apps/kernel/slice-linux-docker/docker/browser-password-capture-shim.mjs \
@@ -393,53 +400,69 @@ COPY --chown=slice:slice apps/kernel/slice-linux-docker/docker/browser-page-perm
      apps/kernel/slice-linux-docker/docker/kernel-browser-save.mjs \
      apps/kernel/slice-linux-docker/docker/kernel-browser-workspace-file.mjs \
      apps/kernel/slice-linux-docker/docker/kernel-browser-payment.mjs \
-     apps/kernel/slice-linux-docker/docker/kernel-browser-wait.mjs /opt/chariox-slice/
-COPY --chown=slice:slice apps/kernel/slice-linux-docker/docker/browser-controller-files.mjs /opt/chariox-slice/browser-controller-files.mjs
-COPY --chown=slice:slice apps/kernel/slice-linux-docker/docker/browser-controller-artifacts.mjs /opt/chariox-slice/browser-controller-artifacts.mjs
-COPY --chown=slice:slice apps/kernel/slice-linux-docker/docker/browser-controller-image.mjs /opt/chariox-slice/browser-controller-image.mjs
-COPY --chown=slice:slice apps/kernel/slice-linux-docker/docker/browser-protection-regions.mjs /opt/chariox-slice/browser-protection-regions.mjs
-COPY --chown=slice:slice apps/kernel/slice-linux-docker/docker/kernel-browser-pixels.mjs /opt/chariox-slice/kernel-browser-pixels.mjs
-COPY --chown=slice:slice apps/kernel/slice-linux-docker/docker/kernel-browser-geometry.mjs /opt/chariox-slice/kernel-browser-geometry.mjs
-COPY --chown=slice:slice apps/kernel/slice-linux-docker/docker/kernel-browser-timing.mjs /opt/chariox-slice/kernel-browser-timing.mjs
-COPY --chown=slice:slice apps/kernel/slice-linux-docker/docker/browser-controller-upload-staging.mjs /opt/chariox-slice/browser-controller-upload-staging.mjs
-COPY --chown=slice:slice apps/kernel/slice-linux-docker/docker/browser-upload-store.py /opt/chariox-slice/browser-upload-store.py
-COPY --chown=slice:slice apps/kernel/slice-linux-docker/docker/browser-lifecycle.py /opt/chariox-slice/browser-lifecycle.py
-COPY --chown=slice:slice apps/kernel/slice-linux-docker/docker/browser-controller-frames.mjs /opt/chariox-slice/browser-controller-frames.mjs
-COPY --chown=slice:slice apps/kernel/slice-linux-docker/docker/browser-controller-history.mjs /opt/chariox-slice/browser-controller-history.mjs
-COPY --chown=slice:slice apps/kernel/slice-linux-docker/docker/browser-controller-permissions.mjs /opt/chariox-slice/browser-controller-permissions.mjs
-COPY --chown=slice:slice apps/kernel/slice-linux-docker/docker/browser-controller-snapshot.mjs /opt/chariox-slice/browser-controller-snapshot.mjs
-COPY --chown=slice:slice apps/kernel/slice-linux-docker/docker/browser-controller.mjs /opt/chariox-slice/browser-controller.mjs
-COPY --chown=slice:slice apps/kernel/slice-linux-docker/docker/browser-controller-page-display.mjs /opt/chariox-slice/browser-controller-page-display.mjs
-COPY --chown=slice:slice apps/kernel/slice-linux-docker/docker/browser-controller-room-card-region.mjs /opt/chariox-slice/browser-controller-room-card-region.mjs
-COPY --chown=slice:slice apps/browser-session-import/chrome-cookie-batch.mjs /opt/chariox-slice/browser-session-import/chrome-cookie-batch.mjs
-COPY --chown=slice:slice apps/browser-session-import/controller-cookie-import.mjs /opt/chariox-slice/browser-session-import/controller-cookie-import.mjs
-COPY --chown=slice:slice apps/browser-session-import/cookie-import-completion.mjs /opt/chariox-slice/browser-session-import/cookie-import-completion.mjs
-COPY --chown=slice:slice apps/browser-session-import/cookie-import-journal.mjs /opt/chariox-slice/browser-session-import/cookie-import-journal.mjs
-COPY --chown=slice:slice apps/browser-session-import/cookie-import-transaction.mjs /opt/chariox-slice/browser-session-import/cookie-import-transaction.mjs
-COPY --chown=slice:slice apps/browser-session-import/production-destination.mjs /opt/chariox-slice/browser-session-import/production-destination.mjs
-COPY --chown=slice:slice apps/kernel/slice-linux-docker/docker/managed-provider-isolation-probe.mjs /opt/chariox-slice/managed-provider-isolation-probe.mjs
-COPY --chown=slice:slice apps/kernel/slice-linux-docker/docker/public-runtime-diagnostics.mjs /opt/chariox-slice/public-runtime-diagnostics.mjs
-COPY --chown=slice:slice apps/kernel/slice-linux-docker/docker/managed-provider-isolation-probe-wrapper.sh /opt/chariox-slice/managed-provider-isolation-probe-wrapper.sh
-COPY --chown=slice:slice apps/kernel/slice-linux-docker/docker/provider-port-bridge.mjs /opt/chariox-slice/provider-port-bridge.mjs
-COPY --chown=slice:slice apps/kernel/slice-linux-docker/docker/slice-screen.sh /opt/chariox-slice/slice-screen.sh
-COPY apps/kernel/slice-linux-docker/docker/xorg-dummy.conf /opt/chariox-slice/xorg-dummy.conf
-COPY apps/kernel/slice-linux-docker/docker/canonical-display.py /opt/chariox-slice/canonical-display.py
-COPY apps/kernel/slice-linux-docker/docker/canonical_vnc.py /opt/chariox-slice/canonical_vnc.py
-COPY apps/kernel/slice-linux-docker/docker/browser-controller-display.mjs /opt/chariox-slice/browser-controller-display.mjs
-COPY --chown=slice:slice apps/kernel/slice-linux-docker/docker/tint2rc /opt/chariox-slice/tint2rc
-# MP-08 / MP-11: shared native Computer adapter and typed-refusal assets.
-COPY --chown=slice:slice apps/kernel/slice-linux-docker/docker/native-keyboard-channel.mjs apps/kernel/slice-linux-docker/docker/native-computer.mjs apps/kernel/slice-linux-docker/docker/native-computer.py apps/kernel/slice-linux-docker/docker/native-accessibility.mjs apps/kernel/slice-linux-docker/docker/room-native-accessibility.mjs apps/kernel/slice-linux-docker/docker/kernel-browser-refusal.mjs apps/kernel/slice-linux-docker/docker/native-accessibility.py apps/kernel/slice-linux-docker/docker/browser-desktop-protection.py apps/kernel/slice-linux-docker/docker/browser-protection-regions.mjs apps/kernel/slice-linux-docker/docker/linux-owned-process.mjs apps/kernel/slice-linux-docker/docker/linux-desktop-session.py apps/kernel/slice-linux-docker/docker/x11-text-keyboard.py apps/kernel/slice-linux-docker/docker/x11-keymap-fence.py /opt/chariox-slice/
-COPY --chown=slice:slice apps/kernel/slice-linux-docker/docker/native-clipboard.py apps/kernel/slice-linux-docker/docker/native-x11.py apps/kernel/slice-linux-docker/docker/native-input-destination.py /opt/chariox-slice/
-COPY --chown=slice:slice apps/kernel/slice-linux-docker/docker/native-fill-targets.py /opt/chariox-slice/native-fill-targets.py
-COPY --chown=slice:slice apps/kernel/slice-linux-docker/docker/slice-keyboard.py /opt/chariox-slice/slice-keyboard.py
-COPY --chown=slice:slice apps/kernel/slice-linux-docker/docker/slice-text-finder.py /opt/chariox-slice/slice-text-finder.py
-COPY --chown=slice:slice apps/kernel/slice-linux-docker/docker/slice-observation-mask.py apps/kernel/slice-linux-docker/docker/room-native-protection.py /opt/chariox-slice/
+     apps/kernel/slice-linux-docker/docker/kernel-browser-wait.mjs \
+     apps/kernel/slice-linux-docker/docker/browser-controller-files.mjs \
+     apps/kernel/slice-linux-docker/docker/browser-controller-artifacts.mjs \
+     apps/kernel/slice-linux-docker/docker/browser-controller-image.mjs \
+     apps/kernel/slice-linux-docker/docker/browser-protection-regions.mjs \
+     apps/kernel/slice-linux-docker/docker/kernel-browser-pixels.mjs \
+     apps/kernel/slice-linux-docker/docker/kernel-browser-geometry.mjs \
+     apps/kernel/slice-linux-docker/docker/kernel-browser-timing.mjs \
+     apps/kernel/slice-linux-docker/docker/browser-controller-upload-staging.mjs \
+     apps/kernel/slice-linux-docker/docker/browser-upload-store.py \
+     apps/kernel/slice-linux-docker/docker/browser-lifecycle.py \
+     apps/kernel/slice-linux-docker/docker/browser-controller-frames.mjs \
+     apps/kernel/slice-linux-docker/docker/browser-controller-history.mjs \
+     apps/kernel/slice-linux-docker/docker/browser-controller-permissions.mjs \
+     apps/kernel/slice-linux-docker/docker/browser-controller-snapshot.mjs \
+     apps/kernel/slice-linux-docker/docker/browser-controller.mjs \
+     apps/kernel/slice-linux-docker/docker/browser-controller-page-display.mjs \
+     apps/kernel/slice-linux-docker/docker/browser-controller-room-card-region.mjs \
+     apps/kernel/slice-linux-docker/docker/managed-provider-isolation-probe.mjs \
+     apps/kernel/slice-linux-docker/docker/public-runtime-diagnostics.mjs \
+     apps/kernel/slice-linux-docker/docker/managed-provider-isolation-probe-wrapper.sh \
+     apps/kernel/slice-linux-docker/docker/provider-port-bridge.mjs \
+     apps/kernel/slice-linux-docker/docker/slice-screen.sh \
+     apps/kernel/slice-linux-docker/docker/tint2rc \
+     apps/kernel/slice-linux-docker/docker/native-keyboard-channel.mjs \
+     apps/kernel/slice-linux-docker/docker/native-computer.mjs \
+     apps/kernel/slice-linux-docker/docker/native-computer.py \
+     apps/kernel/slice-linux-docker/docker/native-accessibility.mjs \
+     apps/kernel/slice-linux-docker/docker/room-native-accessibility.mjs \
+     apps/kernel/slice-linux-docker/docker/kernel-browser-refusal.mjs \
+     apps/kernel/slice-linux-docker/docker/native-accessibility.py \
+     apps/kernel/slice-linux-docker/docker/browser-desktop-protection.py \
+     apps/kernel/slice-linux-docker/docker/linux-owned-process.mjs \
+     apps/kernel/slice-linux-docker/docker/linux-desktop-session.py \
+     apps/kernel/slice-linux-docker/docker/x11-text-keyboard.py \
+     apps/kernel/slice-linux-docker/docker/x11-keymap-fence.py \
+     apps/kernel/slice-linux-docker/docker/native-clipboard.py \
+     apps/kernel/slice-linux-docker/docker/native-x11.py \
+     apps/kernel/slice-linux-docker/docker/native-input-destination.py \
+     apps/kernel/slice-linux-docker/docker/native-fill-targets.py \
+     apps/kernel/slice-linux-docker/docker/slice-keyboard.py \
+     apps/kernel/slice-linux-docker/docker/slice-text-finder.py \
+     apps/kernel/slice-linux-docker/docker/slice-observation-mask.py \
+     apps/kernel/slice-linux-docker/docker/room-native-protection.py \
+     apps/kernel/slice-linux-docker/docker/browser-observation-regions.mjs \
+     apps/kernel/slice-linux-docker/docker/start-providers.sh \
+     apps/kernel/slice-linux-docker/docker/start-runtime.sh \
+     apps/kernel/slice-linux-docker/docker/validate-screen.sh \
+     /opt/chariox-slice/
+COPY --chown=slice:slice apps/browser-session-import/chrome-cookie-batch.mjs \
+     apps/browser-session-import/controller-cookie-import.mjs \
+     apps/browser-session-import/cookie-import-completion.mjs \
+     apps/browser-session-import/cookie-import-journal.mjs \
+     apps/browser-session-import/cookie-import-transaction.mjs \
+     apps/browser-session-import/production-destination.mjs \
+     /opt/chariox-slice/browser-session-import/
+COPY apps/kernel/slice-linux-docker/docker/xorg-dummy.conf \
+     apps/kernel/slice-linux-docker/docker/canonical-display.py \
+     apps/kernel/slice-linux-docker/docker/canonical_vnc.py \
+     apps/kernel/slice-linux-docker/docker/browser-controller-display.mjs \
+     /opt/chariox-slice/
 # MP-11: import the installed native helpers (not the bind-mounted source) so a missing sibling fails the build.
-RUN cd / && PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 -c 'import importlib.util as u,sys; [(s:=u.spec_from_file_location(n.replace("-","_"),"/opt/chariox-slice/"+n+".py")).loader.exec_module(u.module_from_spec(s)) for n in sys.argv[1:]]' native-x11 native-clipboard native-accessibility slice-keyboard room-native-protection native-computer
-COPY --chown=slice:slice apps/kernel/slice-linux-docker/docker/browser-observation-regions.mjs /opt/chariox-slice/browser-observation-regions.mjs
-COPY --chown=slice:slice apps/kernel/slice-linux-docker/docker/start-providers.sh /opt/chariox-slice/start-providers.sh
-COPY --chown=slice:slice apps/kernel/slice-linux-docker/docker/start-runtime.sh /opt/chariox-slice/start-runtime.sh
-COPY --chown=slice:slice apps/kernel/slice-linux-docker/docker/validate-screen.sh /opt/chariox-slice/validate-screen.sh
+RUN cd / && PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 -c 'import av, importlib.util as u,sys; [(s:=u.spec_from_file_location(n.replace("-","_"),"/opt/chariox-slice/"+n+".py")).loader.exec_module(u.module_from_spec(s)) for n in sys.argv[1:]]' native-x11 native-clipboard native-accessibility slice-keyboard room-native-protection native-computer
 
 RUN chmod +x /opt/chariox-slice/browser-cdp.mjs \
     /opt/chariox-slice/browser-controller-actions.mjs \
@@ -543,6 +566,7 @@ COPY --chown=slice:slice apps/kernel/slice-linux-docker/docker/kernel-browser-cd
      apps/kernel/slice-linux-docker/docker/kernel-browser-font-subset.wasm \
      apps/kernel/slice-linux-docker/docker/kernel-browser-mirror2-observer.mjs \
      apps/kernel/slice-linux-docker/docker/kernel-browser-visited-links.mjs \
+     apps/kernel/slice-linux-docker/docker/kernel-browser-mirror2-child-lists.mjs \
      apps/kernel/slice-linux-docker/docker/kernel-browser-mirror2-regions.mjs \
      apps/kernel/slice-linux-docker/docker/kernel-browser-mirror2.mjs \
      apps/kernel/slice-linux-docker/docker/kernel-browser-motion.mjs \
@@ -556,6 +580,7 @@ COPY --chown=slice:slice apps/kernel/slice-linux-docker/docker/kernel-browser-cd
      apps/kernel/slice-linux-docker/docker/kernel-browser-state-signal.mjs \
      apps/kernel/slice-linux-docker/docker/kernel-browser-native-viewport.mjs \
      apps/kernel/slice-linux-docker/docker/kernel-browser-native-windows.mjs \
+     apps/kernel/slice-linux-docker/docker/kernel-browser-film-below.mjs \
      apps/kernel/slice-linux-docker/docker/kernel-browser-native-worker.mjs \
      apps/kernel/slice-linux-docker/docker/kernel-browser-native.mjs \
      apps/kernel/slice-linux-docker/docker/kernel-browser-visible-page.mjs \
@@ -575,6 +600,7 @@ COPY --chown=slice:slice apps/kernel/slice-linux-docker/docker/kernel-browser-cd
      apps/kernel/slice-linux-docker/docker/kernel-browser-sample-lane.mjs \
      apps/kernel/slice-linux-docker/docker/kernel-browser-shared-raster.mjs \
      apps/kernel/slice-linux-docker/docker/kernel-browser-sites.mjs \
+     apps/kernel/slice-linux-docker/docker/kernel-browser-app-sound.mjs \
      apps/kernel/slice-linux-docker/docker/kernel-browser-audio.mjs \
      apps/kernel/slice-linux-docker/docker/kernel-browser-tab-groups.mjs \
      apps/kernel/slice-linux-docker/docker/kernel-browser-tiles.mjs \

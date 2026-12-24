@@ -116,6 +116,7 @@ impl CommandRouter {
         // The owner as this room knows it: `local` in a room made before enrollment.
         let creator = self.runtime_state.room_member_user_id(&room, owner);
         let spawn = LocalDaemonRequest::SpawnAgent(SpawnAgentRequest {
+            instructions: None,
             initial_task: prompt,
             peer_spawn: Some(crate::local::PeerSpawnOrigin {
                 kernel_id: kernel.to_string(),

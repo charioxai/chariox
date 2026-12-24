@@ -14,6 +14,9 @@ const MAX_RESPONSE_BODY_BYTES: usize = 32 * 1024 * 1024;
 const RESPONSE_LIMIT_MESSAGE: &str =
     "OpenCode response exceeds the 32 MiB limit; narrow the requested output and retry";
 
+/// What the window tells the server about itself: pictures come as references, not as text.
+const WINDOW_HEADERS: &str = "X-OpenCode-Capabilities: experimental-media-uri\r\n";
+
 impl OpenCodeClient {
     const REQUEST_RETRY_ATTEMPTS: usize = 5;
     const REQUEST_RETRY_DELAY: Duration = Duration::from_millis(100);
@@ -44,39 +47,6 @@ impl OpenCodeClient {
         })
     }
 
-    /// A prompt submission that OpenCode answers with its own error text is
-    /// the provider's refusal; any other failure stays a protocol fault.
-    pub(super) fn send_prompt_request(
-        &self,
-        path: &str,
-        body: &serde_json::Value,
-        steering: bool,
-    ) -> Result<(), DaemonError> {
-        let (status_code, response_body) = self.send_request("POST", path, Some(body))?;
-        if steering && status_code == 409 {
-            return Err(DaemonError::OpenCodeSteerConflict);
-        }
-        if status_code >= 400 {
-            if let Some(message) = provider_error_message(&response_body) {
-                return Err(DaemonError::ProviderRefusal { message });
-            }
-            return Err(self.protocol_error(
-                method_to_operation("POST", path),
-                format!("OpenCode returned HTTP {status_code}"),
-            ));
-        }
-        if !response_body.is_empty() {
-            return Err(self.protocol_error(
-                method_to_operation("POST", path),
-                format!(
-                    "expected empty response body; got {}",
-                    preview_response_body(&response_body)
-                ),
-            ));
-        }
-        Ok(())
-    }
-
     pub(super) fn send_request(
         &self,
         method: &'static str,
@@ -104,7 +74,7 @@ impl OpenCodeClient {
                 serde_json::json!({"provider_run_id": self.provider_run_id,
                     "operation": method_to_operation(method, path), "attempt": attempt}),
             );
-            let result = self.send_request_once(method, path, body, read_timeout);
+            let result = self.send_request_once(method, path, body, read_timeout, "");
             crate::logging::debug_with_fields(
                 "daemon.provider.opencode.timing",
                 "http request finished",
@@ -146,12 +116,49 @@ impl OpenCodeClient {
         Err(self.protocol_error(operation, message))
     }
 
-    fn send_request_once(
+    /// One request of OpenCode's own window, with the server's answer whatever its status is. It is
+    /// tried once: the window repeats what it wants repeated.
+    pub(crate) fn window_request(
+        &self,
+        method: &'static str,
+        path: &str,
+        body: Option<&serde_json::Value>,
+        limit: Duration,
+    ) -> Result<(u16, Vec<u8>), DaemonError> {
+        self.send_request_once(method, path, body, limit, WINDOW_HEADERS)
+            .map_err(|error| error.into_daemon_error(self, method, path))
+    }
+
+    /// Whether the server's process is still there, also while it answers nothing.
+    pub(super) fn check_listening(&self) -> Result<(), DaemonError> {
+        let address = self.base_url.trim_start_matches("http://");
+        match TcpStream::connect(address) {
+            Err(error) if error.kind() == ErrorKind::ConnectionRefused => {
+                Err(self.protocol_error("connect", error.to_string()))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Makes the server begin the work behind `path`, and leaves when it has not answered in time.
+    pub(super) fn ask_without_answer(&self, path: &str, wait: Duration) {
+        if let Err(error) = self.send_request_once("GET", path, None, wait, "") {
+            crate::logging::debug_with_fields(
+                "daemon.provider.opencode",
+                "opencode did not answer yet",
+                serde_json::json!({"provider_run_id": self.provider_run_id,
+                    "error": error.to_string()}),
+            );
+        }
+    }
+
+    pub(super) fn send_request_once(
         &self,
         method: &'static str,
         path: &str,
         body: Option<&serde_json::Value>,
         read_timeout: Duration,
+        more_headers: &str,
     ) -> Result<(u16, Vec<u8>), OpenCodeHttpFailure> {
         let address = self.base_url.strip_prefix("http://").ok_or_else(|| {
             OpenCodeHttpFailure::protocol(format!(
@@ -173,7 +180,8 @@ impl OpenCodeClient {
             .map_err(|error| OpenCodeHttpFailure::protocol(error.to_string()))?
             .unwrap_or_default();
         let request = format!(
-            "{method} {path} HTTP/1.1\r\nHost: {address}\r\nContent-Type: application/json\r\nX-Chariox-Provider-Client: kernel\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            "{method} {path} HTTP/1.1\r\nHost: {address}\r\nContent-Type: application/json\r\nX-Chariox-Provider-Client: kernel\r\n{more_headers}{}Content-Length: {}\r\nConnection: close\r\n\r\n",
+            crate::provider::opencode::server_access::authorization_header(&self.base_url),
             body_bytes.len()
         );
         stream
@@ -187,7 +195,7 @@ impl OpenCodeClient {
 }
 
 #[derive(Debug)]
-struct OpenCodeHttpFailure {
+pub(super) struct OpenCodeHttpFailure {
     message: String,
     io_kind: Option<ErrorKind>,
 }
@@ -218,10 +226,7 @@ impl OpenCodeHttpFailure {
         } else {
             method_to_operation(method, path)
         };
-        if matches!(
-            path,
-            "/config" | "/agent" | "/provider" | "/config/providers"
-        ) {
+        if is_instance_bootstrap_request(method, path) {
             crate::logging::warn_with_fields(
                 "daemon.provider.opencode",
                 "MP-08 OpenCode catalog request failed",
@@ -287,7 +292,7 @@ fn is_retryable_request(method: &'static str, path: &str) -> bool {
     method == "GET"
         // OpenCode prompt submission is retried because the body carries Chariox's stable
         // messageID, so a retry can be deduplicated by the provider side.
-        || (method == "POST" && path.ends_with("/prompt_async"))
+        || (method == "POST" && path.ends_with("/prompt"))
         // OpenCode can briefly accept TCP connections before the app server is ready
         // to complete MCP connect requests. Connecting an already-connected MCP is
         // idempotent for Chariox's runtime initialization path.
@@ -318,12 +323,22 @@ fn retry_attempts_for_request(method: &'static str, path: &str) -> usize {
     OpenCodeClient::REQUEST_RETRY_ATTEMPTS
 }
 
+/// The first of these loads the settings, tools and models of a folder.
 fn is_instance_bootstrap_request(method: &str, path: &str) -> bool {
-    method == "GET" && matches!(path, "/config" | "/agent" | "/provider")
+    method == "GET"
+        && matches!(
+            path.split('?').next().unwrap_or(path),
+            "/api/config"
+                | "/api/agent"
+                | "/api/skill"
+                | "/api/provider"
+                | "/api/model"
+                | "/api/model/default"
+        )
 }
 
 fn read_timeout_for_request(method: &'static str, path: &str) -> Duration {
-    // MP-08 / MP-11: global health does not initialize the native directory Instance.
+    // MP-08 / MP-11: the health answer does not initialize the native directory Instance.
     // Bound its cold config/plugin/catalog load across retries, keeping live reads fast.
     if is_instance_bootstrap_request(method, path) {
         return Duration::from_secs(30);
@@ -331,51 +346,38 @@ fn read_timeout_for_request(method: &'static str, path: &str) -> Duration {
     if method == "POST" && is_mcp_connect_path(path) {
         return Duration::from_secs(12);
     }
-    // MP-08/MP-11: the official server's global health is available before
-    // workspace config, agent defaults and the provider catalog finish loading.
-    // Keep health/status polls short; let a catalog read finish on one socket.
-    if method == "GET"
-        && matches!(
-            path,
-            "/config" | "/agent" | "/provider" | "/config/providers"
-        )
-    {
-        return Duration::from_secs(30);
-    }
     Duration::from_secs(2)
 }
 
 fn method_to_operation(method: &str, path: &str) -> &'static str {
     match (method, path) {
-        ("GET", "/global/health") => "health",
-        ("GET", "/provider") => "provider_catalog",
-        ("GET", "/config") => "configuration_read",
-        ("GET", "/agent") => "agent_catalog",
-        ("GET", "/mcp") => "mcp_status",
-        ("POST", "/mcp") => "mcp_registration",
-        ("GET", "/config/providers") => "provider_configuration",
-        ("GET", "/event") => "event_subscribe",
-        ("POST", "/session") => "session_create",
-        ("GET", "/session/status") => "session_status",
-        _ if method == "POST" && path.ends_with("/prompt_async") => "session_prompt",
-        _ if method == "POST" && path.ends_with("/message") => "session_prompt",
-        _ if method == "POST" && path.ends_with("/abort") => "session_abort",
+        ("GET", "/api/info") => "health",
+        ("GET", "/api/model" | "/api/model/default" | "/api/provider") => "provider_catalog",
+        ("GET", "/api/config") => "configuration_read",
+        ("GET", "/api/mcp") => "mcp_status",
+        ("GET", "/api/event") => "event_subscribe",
+        ("POST", "/api/session") => "session_create",
+        ("GET", "/api/session/active") => "session_status",
+        ("GET", _) if path.starts_with("/api/agent") => "agent_catalog",
+        ("GET", _) if path.starts_with("/api/skill") => "skill_catalog",
+        _ if method == "POST" && path.ends_with("/prompt") => "session_prompt",
+        _ if method == "POST" && path.ends_with("/interrupt") => "session_abort",
         _ if method == "POST" && is_mcp_connect_path(path) => "mcp_connect",
         _ if method == "GET" && path.split('?').next().unwrap_or(path).ends_with("/message") => {
             "session_messages"
         }
-        _ if method == "PATCH" && path.starts_with("/session/") => "session_permissions",
+        _ if method == "PATCH" && path.starts_with("/api/session/") => "session_permissions",
         _ => "opencode_http",
     }
 }
 
 fn is_mcp_connect_path(path: &str) -> bool {
-    path.starts_with("/mcp/") && path.ends_with("/connect")
+    path.starts_with("/api/experimental/mcp/") && path.ends_with("/connect")
 }
 
 /// The message OpenCode itself wrote in an error response body
 /// (`{"name": ..., "data": {"message": ...}}`).
-fn provider_error_message(body: &[u8]) -> Option<String> {
+pub(super) fn provider_error_message(body: &[u8]) -> Option<String> {
     let value: serde_json::Value = serde_json::from_slice(body).ok()?;
     let message = value
         .pointer("/data/message")
@@ -618,7 +620,7 @@ mod tests {
                         let mut request = [0; 1024];
                         if let Ok(count) = stream.read(&mut request) {
                             assert!(String::from_utf8_lossy(&request[..count])
-                                .starts_with("GET /provider "));
+                                .starts_with("GET /api/provider "));
                             server_requests.fetch_add(1, Ordering::SeqCst);
                             thread::sleep(Duration::from_millis(2500));
                             let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}");
@@ -632,7 +634,7 @@ mod tests {
             }
         });
         let client = super::OpenCodeClient::new("run", format!("http://{address}")).unwrap();
-        let result = client.send_json_request::<serde_json::Value>("GET", "/provider", None);
+        let result = client.send_json_request::<serde_json::Value>("GET", "/api/provider", None);
         done.store(true, Ordering::SeqCst);
         server.join().unwrap();
         assert!(
@@ -648,18 +650,18 @@ mod tests {
 
     #[test]
     fn instance_bootstrap_timeout_keeps_health_and_session_reads_fast() {
-        for path in ["/config", "/agent", "/provider"] {
+        for path in ["/api/config", "/api/agent?x=1", "/api/model"] {
             assert_eq!(
                 read_timeout_for_request("GET", path),
                 Duration::from_secs(30)
             );
         }
         for (method, path) in [
-            ("GET", "/global/health"),
-            ("GET", "/session/status"),
-            ("POST", "/session"),
-            ("POST", "/session/s1/prompt_async"),
-            ("POST", "/config"),
+            ("GET", "/api/info"),
+            ("GET", "/api/session/active"),
+            ("POST", "/api/session"),
+            ("POST", "/api/session/s1/prompt"),
+            ("POST", "/api/config"),
         ] {
             assert_eq!(
                 read_timeout_for_request(method, path),
@@ -761,51 +763,6 @@ mod tests {
     }
 
     #[test]
-    fn cold_instance_catalog_survives_fast_global_health() {
-        use std::io::{Read, Write};
-        use std::net::TcpListener;
-
-        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        let address = listener.local_addr().unwrap();
-        let server = std::thread::spawn(move || {
-            for (path, body) in [
-                ("/global/health", r#"{"healthy":true}"#),
-                ("/provider", r#"{"all":[],"default":{},"connected":[]}"#),
-            ] {
-                let (mut stream, _) = listener.accept().unwrap();
-                stream
-                    .set_read_timeout(Some(Duration::from_secs(5)))
-                    .unwrap();
-                let mut request = Vec::new();
-                let mut chunk = [0_u8; 1024];
-                while !request.windows(4).any(|part| part == b"\r\n\r\n") {
-                    let size = stream.read(&mut chunk).unwrap();
-                    assert!(size > 0);
-                    request.extend_from_slice(&chunk[..size]);
-                }
-                assert!(String::from_utf8_lossy(&request).starts_with(&format!("GET {path} ")));
-                if path == "/provider" {
-                    // Native global health precedes per-directory Instance bootstrap.
-                    std::thread::sleep(Duration::from_millis(2_300));
-                }
-                let response = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                let _ = stream.write_all(response.as_bytes());
-            }
-        });
-        let client = super::OpenCodeClient::new("cold-start", format!("http://{address}")).unwrap();
-        client.check_health().unwrap();
-        let catalog = client.provider_catalog();
-        server.join().unwrap();
-        assert!(catalog
-            .expect("healthy native server must finish its cold Instance bootstrap")
-            .all
-            .is_empty());
-    }
-
-    #[test]
     fn cold_native_catalog_and_defaults_can_finish_after_health_is_ready() {
         use std::io::{Read, Write};
         use std::net::TcpListener;
@@ -856,7 +813,7 @@ mod tests {
             requests
         });
         let client = super::OpenCodeClient::new("cold-native", &endpoint).unwrap();
-        let responses = ["/provider", "/config", "/agent"]
+        let responses = ["/api/provider", "/api/config", "/api/agent"]
             .map(|path| client.send_json_request::<serde_json::Value>("GET", path, None));
         stopped.store(true, Ordering::Release);
         let requests = server.join().unwrap();
@@ -875,25 +832,23 @@ mod tests {
 
     #[test]
     fn names_native_initialization_and_permission_dispatch_failures() {
-        assert_eq!(method_to_operation("GET", "/mcp"), "mcp_status");
-        assert_eq!(method_to_operation("POST", "/mcp"), "mcp_registration");
+        assert_eq!(method_to_operation("GET", "/api/mcp"), "mcp_status");
         assert_eq!(
-            method_to_operation("GET", "/config/providers"),
-            "provider_configuration"
+            method_to_operation("GET", "/api/config"),
+            "configuration_read"
         );
-        assert_eq!(method_to_operation("GET", "/config"), "configuration_read");
-        assert_eq!(method_to_operation("GET", "/agent"), "agent_catalog");
+        assert_eq!(method_to_operation("GET", "/api/agent"), "agent_catalog");
         assert_eq!(
-            method_to_operation("PATCH", "/session/private-session"),
+            method_to_operation("PATCH", "/api/session/private-session"),
             "session_permissions"
         );
         assert_eq!(
-            read_timeout_for_request("PATCH", "/session/private-session"),
+            read_timeout_for_request("PATCH", "/api/session/private-session"),
             Duration::from_secs(2)
         );
         assert!(!is_retryable_opencode_http_error(
             "PATCH",
-            "/session/private-session",
+            "/api/session/private-session",
             &OpenCodeHttpFailure {
                 message: "timed out".into(),
                 io_kind: Some(ErrorKind::TimedOut),
@@ -910,19 +865,19 @@ mod tests {
 
         assert!(is_retryable_opencode_http_error(
             "POST",
-            "/mcp/chariox/connect",
+            "/api/experimental/mcp/chariox/connect",
             &error
         ));
         assert_eq!(
-            method_to_operation("POST", "/mcp/chariox/connect"),
+            method_to_operation("POST", "/api/experimental/mcp/chariox/connect"),
             "mcp_connect"
         );
         assert_eq!(
-            read_timeout_for_request("POST", "/mcp/chariox/connect"),
+            read_timeout_for_request("POST", "/api/experimental/mcp/chariox/connect"),
             Duration::from_secs(12)
         );
         assert_eq!(
-            retry_attempts_for_request("POST", "/mcp/chariox/connect"),
+            retry_attempts_for_request("POST", "/api/experimental/mcp/chariox/connect"),
             6
         );
     }
@@ -936,7 +891,7 @@ mod tests {
 
         assert!(is_retryable_opencode_http_error(
             "POST",
-            "/session/session-1/prompt_async",
+            "/api/session/session-1/prompt",
             &error
         ));
     }
@@ -948,6 +903,10 @@ mod tests {
             io_kind: Some(ErrorKind::WouldBlock),
         };
 
-        assert!(!is_retryable_opencode_http_error("POST", "/mcp", &error));
+        assert!(!is_retryable_opencode_http_error(
+            "POST",
+            "/api/session",
+            &error
+        ));
     }
 }

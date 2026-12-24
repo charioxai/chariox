@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // The "Arrange tabs" popover of a window: pick a layout, drag tabs into its slots, apply. Nothing changes in the
 // window until Apply.
+import { ToolbarButton } from "../design-system/ToolbarButton.js"
+import { ActionButton } from "../design-system/ActionButton.js"
 import { memo, useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react"
 
 import {
@@ -15,7 +17,7 @@ import { installTabArrangementStyles } from "./shell-sheets.js"
 import { tabArrangementStyles } from "./tab-arrangement-styles.js"
 import { useChoiceMenu } from "./use-choice-menu.js"
 import { trackPointerDrag } from "./tab-drag.js"
-import { windowIcon } from "./window-title.js"
+import { WindowIcon } from "./window-icon.js"
 
 installTabArrangementStyles(tabArrangementStyles)
 
@@ -99,8 +101,8 @@ export const TabArrangementPopover = memo(function TabArrangementPopover({ ancho
 
   const item = (tab: WindowTab, slot: number | null) => (
     <article key={tab.id} className={`arrangement-window tab-arrangement-item${dragging === tab.id ? " dragging" : ""}`} data-tab-arrangement-item={tab.id} data-tab-arrangement-source-slot={slot ?? undefined} onPointerDown={event => beginDrag(tab.id, event)}>
-      <div className="arrangement-window-screen tab-arrangement-preview"><Icon name={windowIcon(tab)} /></div>
-      <span className="arrangement-window-title"><Icon name={windowIcon(tab)} /><strong>{String(tab.title ?? tab.id)}</strong></span>
+      <div className="arrangement-window-screen tab-arrangement-preview"><WindowIcon tab={tab} /></div>
+      <span className="arrangement-window-title"><WindowIcon tab={tab} /><strong>{String(tab.title ?? tab.id)}</strong></span>
     </article>
   )
   const column = (side: "left" | "right", rows: number, start: number) => (
@@ -137,9 +139,9 @@ export const TabArrangementPopover = memo(function TabArrangementPopover({ ancho
             <span key={side} style={{ display: "contents" }}>
               <span className="custom-grid-label">{side}</span>
               <span className="custom-grid-stepper">
-                <ActionControl action="window.arrange_tabs"><button type="button" aria-label={`One fewer row on the ${side}`} onClick={() => setDraft(current => resizeCustomArrangement(current, side, current[side] - 1, tabIds))}><Icon name="minus" /></button></ActionControl>
+                <ActionControl action="window.arrange_tabs"><ToolbarButton label={`One fewer row on the ${side}`} onClick={() => setDraft(current => resizeCustomArrangement(current, side, current[side] - 1, tabIds))}><Icon name="minus" /></ToolbarButton></ActionControl>
                 <output>{draft[side]}</output>
-                <ActionControl action="window.arrange_tabs"><button type="button" aria-label={`One more row on the ${side}`} onClick={() => setDraft(current => resizeCustomArrangement(current, side, current[side] + 1, tabIds))}><Icon name="plus" /></button></ActionControl>
+                <ActionControl action="window.arrange_tabs"><ToolbarButton label={`One more row on the ${side}`} onClick={() => setDraft(current => resizeCustomArrangement(current, side, current[side] + 1, tabIds))}><Icon name="plus" /></ToolbarButton></ActionControl>
               </span>
             </span>
           ))}
@@ -153,8 +155,8 @@ export const TabArrangementPopover = memo(function TabArrangementPopover({ ancho
         <div>{tray.length ? tray.map(tab => item(tab, null)) : <span className="arrangement-tray-empty">All tabs are placed</span>}</div>
       </div>
       <footer className="arrangement-footer">
-        <ActionControl action="window.arrange_tabs"><button type="button" className="button-secondary" data-action="close-tab-arrangement" onClick={onClose}>Cancel</button></ActionControl>
-        <ActionControl action="window.arrange_tabs"><button type="button" className="button-inverted" data-action="apply-tab-arrangement" disabled={draft.preset === null} onClick={() => onApply(draft)}>Apply</button></ActionControl>
+        <ActionControl action="window.arrange_tabs"><ActionButton kind="secondary" data-action="close-tab-arrangement" onClick={onClose}>Cancel</ActionButton></ActionControl>
+        <ActionControl action="window.arrange_tabs"><ActionButton kind="inverted" data-action="apply-tab-arrangement" disabled={draft.preset === null} onClick={() => onApply(draft)}>Apply</ActionButton></ActionControl>
       </footer>
     </section>
   )

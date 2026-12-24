@@ -147,6 +147,26 @@ async fn a_follower_runs_only_while_somebody_watches_and_one_serves_every_watch(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_level_of_a_voice_reaches_the_lock_screen_without_the_pause_between_changes() {
+    let temp = TestTempDir::new("device-panel-talk");
+    let services = DeviceServices::new(DeviceEnvironment::without_buses(temp.path()));
+    let mut watch = services.follow(Followed::Area(DeviceArea::Lock));
+    for level in 1..=8 {
+        services.show_talk(Some(crate::local::LockTalk {
+            levels: vec![level],
+            ..crate::local::LockTalk::new(crate::local::LockTalkState::Listening)
+        }));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), watch.changed())
+                .await
+                .is_ok(),
+            "level {level} waited for the pause"
+        );
+        tokio::time::sleep(Duration::from_millis(60)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_change_made_through_the_kernel_is_said_and_one_nobody_watches_costs_nothing() {
     let temp = TestTempDir::new("device-panel-request");
     let services = DeviceServices::new(DeviceEnvironment::without_buses(temp.path()));
@@ -248,6 +268,18 @@ async fn the_wifi_panel_hears_its_switch_its_networks_and_strength_by_five_point
     })
     .await;
     assert_eq!(phone.connections().await, 2, "one follower");
+
+    // Row 1801: Wi-Fi took over from mobile data; what a call offers changes with it.
+    tokio::time::sleep(SETTLED).await;
+    says(
+        NETWORK_MANAGER_PATH,
+        NETWORK_MANAGER,
+        "PrimaryConnectionType",
+        Value::from("802-11-wireless"),
+    )
+    .await;
+    assert!(hears(&mut watch).await, "the primary connection changed");
+    tokio::time::sleep(SETTLED).await;
 
     strength(60).await;
     assert!(hears(&mut watch).await, "a strength first heard counts");
@@ -419,6 +451,16 @@ async fn the_mobile_panel_hears_the_modem_its_data_connection_and_signal_by_five
     )
     .await;
     assert!(hears(&mut watch).await);
+    tokio::time::sleep(SETTLED).await;
+
+    // Row 1801: whether a call takes away the internet; what a call offers changes with it.
+    modem_says(
+        MODEM_3GPP_INTERFACE,
+        "PacketServiceState",
+        Value::from(1u32),
+    )
+    .await;
+    assert!(hears(&mut watch).await, "mobile data came or went");
     tokio::time::sleep(SETTLED).await;
 
     // SIM removal/insertion & dual-SIM slot changes wake the panel immediately.
@@ -744,12 +786,72 @@ async fn the_display_panel_hears_the_backlight_change_whoever_set_it() {
     })
     .await;
 
-    std::fs::write(panel.join("brightness"), "900\n").unwrap();
+    // A write empties the file before it fills it, and a panel may hear that as one change or as
+    // two. Here the parts come apart, so both are said: the second only after the first was heard.
+    let mut file = std::fs::File::create(panel.join("brightness")).unwrap();
     assert!(hears(&mut watch).await);
-    tokio::time::sleep(SETTLED).await;
+    std::io::Write::write_all(&mut file, b"900\n").unwrap();
+    assert!(hears(&mut watch).await);
+    // Whoever reads the area after the last change sees what was written.
+    let DeviceResult::Display { display } = services
+        .handle(DeviceCommand::Display(DisplayCommand::Status))
+        .await
+        .unwrap()
+    else {
+        panic!("the display's status was asked for");
+    };
+    assert_eq!(display.brightness_percent, 88);
+
     // Reading the file, as every status does, is no change.
     let _ = std::fs::read_to_string(panel.join("brightness")).unwrap();
     quiet(&mut watch).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_modem_that_stopped_for_good_is_said_and_asks_for_a_restart() {
+    let temp = TestTempDir::new("device-modem-guard");
+    let system = PrivateBus::start(temp.path(), "system");
+    let _modem_manager = system.serve("org.freedesktop.ModemManager1").await;
+    let state = temp.path().join("state");
+    std::fs::write(&state, "idle\n").unwrap();
+    let services = DeviceServices::new(DeviceEnvironment {
+        modem_guard_state: state.clone(),
+        ..system.environment(temp.path())
+    });
+    let modem = || async {
+        let DeviceResult::Areas { areas } = services.handle(DeviceCommand::Areas).await.unwrap()
+        else {
+            panic!("the areas were asked for");
+        };
+        let row = areas.into_iter().find(|row| row.area == DeviceArea::Modem);
+        row.unwrap().availability
+    };
+    let here = DeviceAvailability::Available {
+        service: "ModemManager".into(),
+    };
+    let mut watch = services.follow(Followed::Areas);
+
+    // The first crash: the modem comes back by itself.
+    heard_after(&mut watch, || async {
+        std::fs::write(&state, "recovering\n").unwrap();
+    })
+    .await;
+    assert_eq!(modem().await, here);
+
+    // The second: ModemManager still runs, and the modem stays away.
+    std::fs::write(&state, "dead\n").unwrap();
+    assert!(hears(&mut watch).await);
+    assert_eq!(
+        modem().await,
+        DeviceAvailability::Absent {
+            reason: modem_guard::STOPPED.into()
+        }
+    );
+
+    tokio::time::sleep(SETTLED).await;
+    std::fs::write(&state, "idle\n").unwrap();
+    assert!(hears(&mut watch).await);
+    assert_eq!(modem().await, here);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

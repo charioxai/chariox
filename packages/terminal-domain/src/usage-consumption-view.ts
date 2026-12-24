@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Presentation formatters for per-agent and per-account consumption summaries (loaded by lazy usage views).
+import { exactDateTime } from "./clock-time.js"
 import { isAccountUsageStale, type AccountUsageFreshness, type AccountUsageSummary, type AgentConsumptionSummary } from "./usage-reference.js"
 import { usageAge } from "./usage-view.js"
 
@@ -114,8 +115,8 @@ export function accountUsageReadingView(summary: AccountUsageSummary | undefined
   const ageText = freshness && freshness.observedAtMs !== null ? usageAge(freshness.observedAtMs, nowMs) : null
   const stale = isAccountUsageStale(freshness, nowMs)
   const titleParts = [
-    freshness?.observedAtMs != null ? `Observed ${new Date(freshness.observedAtMs).toLocaleString()}` : "",
-    freshness?.resetsAtMs != null ? `Resets ${new Date(freshness.resetsAtMs).toLocaleString()}` : "",
+    freshness?.observedAtMs != null ? `Observed ${exactDateTime(freshness.observedAtMs)}` : "",
+    freshness?.resetsAtMs != null ? `Resets ${exactDateTime(freshness.resetsAtMs)}` : "",
     stale ? "Stale reading" : "",
   ].filter(Boolean)
   return { summaryText, ageText, stale, title: titleParts.length ? titleParts.join(" · ") : undefined }

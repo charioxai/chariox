@@ -271,7 +271,7 @@ export const NewRoom = memo(function NewRoom({ navigator, storage, principal, pr
             const providerSetup = row.key === "provider" && needsProvider
             const editing = editor?.key === row.key
             const hasChoices = (row.key === "machine" && (machineChoices.length > 1 || machineChoices.some(item => item.value === newManagedMachine || item.disabled))) || row.options.length > 0 || (row.key === "workspace" || ["account", "collaborations"].includes(row.key))
-            const icon = row.key === "machine" ? (pendingMachine ? <Icon name="cloud" /> : connectivity ? <KernelStatus connectivity={connectivity} /> : <Icon name={rowIcons[row.key]} />) : <Icon name={rowIcons[row.key]} />
+            const icon = row.key === "machine" ? (pendingMachine ? <Icon name="cloud" /> : connectivity ? <KernelStatus connectivity={connectivity} kernelId={kernel} /> : <Icon name={rowIcons[row.key]} />) : <Icon name={rowIcons[row.key]} />
             const label = <span className="room-setup-label">{row.label}</span>
             if (editing) return <div key={row.key} tabIndex={-1} className="room-setup-row" data-row={row.key}>{icon}{label}<input autoFocus aria-label={row.key === "workspace" ? "Workspace path" : row.label} value={editor.value} maxLength={row.key === "workspace" ? undefined : 80} placeholder={row.key === "alias" ? "Auto" : row.key === "agentName" ? defaultAgentName : undefined}
               onChange={event => { setEditor({ ...editor, value: event.target.value }) }}

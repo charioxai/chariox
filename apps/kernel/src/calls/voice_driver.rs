@@ -135,6 +135,7 @@ pub(super) async fn run_call_voice_duplex_owned(
                     let frame = frame?;
                     let voiced = pcm16_rms_dbfs(&frame) > DEFAULT_SPEECH_THRESHOLD_DBFS;
                     conversation.on_stage(LoopStage::CallerFrame { voiced });
+                    conversation.on_caller_sound(&frame, voiced);
                     let event = match session.ingest_frame(&frame, elapsed_secs)? {
                         FrameAction::Event(event) => event,
                         FrameAction::Transcribe => {

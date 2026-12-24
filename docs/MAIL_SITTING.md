@@ -18,7 +18,7 @@ All seven decisions from [docs/MAIL.md](MAIL.md) §9 and release/authority postu
 4. **D4 — Google restricted-scope CASA Tier 2 assessment:** **Confirmed do not start CASA now** (submit for verification, run Gmail OAuth with up to 100 test users, keep app passwords as the general path; revisit when demand passes ~100 users or Google asks).
 5. **D5 — Mail-specific runtime card types:** **Confirmed keep existing registered card types only** (`popup_browser_region`, `vault_unlock`, `vault_secret_request`, `app_binding_permission`, `app_view_confirmation`, `app_view_action`, `Question`) plus in-app Mail status banners.
 6. **D6 — GitHub `release` environment secrets (`CHARIOX_BUILTIN_APP_KEY`, `CHARIOX_BUILTIN_APP_TRUST`):** **Confirmed Miguel sets them himself before the first tagged release shipping `com.chariox.mail`** (not part of the sitting).
-7. **D7 — `mail_send_permission_status`:** **Confirmed v1 ships advisory summary** (labelled kernel-managed, kernel remains sole enforcement authority); generic read-only kernel RPC for Apps to query their own standing grants & `/sudo` state goes in a post-stack follow-up with its own protocol number.
+7. **D7 — send permission view in Mail:** gone; the person sets "Send mail" in Settings > Apps > Mail > Agents (`docs/MAIL.md` §3.3).
 8. **OAuth Host UI (`(c) + (a)`):** **Confirmed two-step:** Sitting #1 runs app-password + real-agent cells; next work builds the generic host OAuth UI option (a) (kernel opens consent page in `popup_browser_region` card and hands off via `app_binding_permission` to `GrantAppAccount`), followed by Sitting #2 for the OAuth cells.
 
 ---
@@ -106,7 +106,7 @@ All client secrets are entered directly into the deployment Vault / secret store
 |---|---|---|---|---|
 | 1 | `mail/M2-GMAIL-APPPW` | **READY** (`arroba.fortytwo@gmail.com`) | Gmail sign-in + 2FA (`popup_browser_region`) + `app_binding_permission` | Agent creates Gmail app password, stores in Vault, owner approves binding, syncs & sends |
 | 2 | `mail/M1-ADD-APPPW` | **BLOCKED** until iCloud or Fastmail lent | iCloud (or Fastmail) sign-in + 2FA (`popup_browser_region`) + `app_binding_permission` | Agent creates app password, stores in Vault, owner approves binding, syncs mailbox |
-| 3 | `mail/M5-SEND-PERM` | **READY** (`arroba.fortytwo@gmail.com`) | One `app_view_confirmation` send preview card (full envelope incl. Bcc + body; Cancel/Confirm), then owner grants `GrantAppStanding(send_message, account)`, plus live `/sudo` check | Upgrades `PASS (stand-in)` -> `PASS` |
+| 3 | `mail/M5-SEND-PERM` | **READY** (`arroba.fortytwo@gmail.com`) | One `app_view_confirmation` send preview card (full envelope incl. Bcc + body; No/Send), then the switch on Allow and on Off, plus live `/sudo` check | Upgrades `PASS (stand-in)` -> `PASS` |
 | 4 | `mail/M1-EVENT-AGENT` | **READY** (unattended after #1) | None (runs with copied `ma.gutierrez` Codex agent) | Upgrades `PASS (stand-in)` -> `PASS` |
 | 5 | `mail/M5-RULES` | **READY** (unattended after #1) | None (runs with copied `ma.gutierrez` Codex agent) | Upgrades `PASS (stand-in)` -> `PASS` |
 | 6 | `mail/M1-SECRETS` | **READY** (unattended after #1–#5) | None (recursive grep of sitting kernel home excluding encrypted Vault) | Zero tokens/passwords outside encrypted Vault |
@@ -124,4 +124,4 @@ All client secrets are entered directly into the deployment Vault / secret store
 ## Additional Release & Design Decisions (Confirmed 2026-12-04)
 
 1. **D6 — GitHub `release` environment secrets for built-in Mail packaging (M1):** **Confirmed** — Miguel sets `CHARIOX_BUILTIN_APP_KEY` (secret) and `CHARIOX_BUILTIN_APP_TRUST` (variable) himself before the first tagged release shipping `com.chariox.mail`.
-2. **D7 — `mail_send_permission_status` authority posture (M5):** **Confirmed** — v1 ships advisory summary (kernel remains sole enforcement authority); add a generic read-only kernel RPC for Apps to query their own standing grants & `/sudo` state as a post-stack follow-up with its own protocol number.
+2. **D7 — send permission view in Mail (M5):** gone; the person sets "Send mail" in Settings > Apps > Mail > Agents (`docs/MAIL.md` §3.3).

@@ -25,7 +25,6 @@ mod codex_refresh_tests;
 mod opencode_console_sync;
 mod opencode_model_cache;
 use crate::runtime::bounded_process::capture as probe_capture;
-pub(crate) use opencode_console_sync::enroll_opencode_companion_key;
 pub(crate) use opencode_model_cache::prepare_opencode_model_cache;
 
 // Merged provider catalog stays fresh for 5 minutes; explicit login/logout,
@@ -122,22 +121,27 @@ pub(crate) fn load_provider_catalog_for(
             &opencode_profile.profile_id,
         )?;
         let cache_root = config.private_runtime_state_root();
-        let result = crate::provider::load_or_fetch_opencode_catalog(
-            &cache_root,
-            &opencode_profile.owner_user_id,
-            &opencode_profile.profile_id,
-            &opencode_environment,
-            || {
-                crate::provider::ensure_opencode_account_endpoint(
+        // Before the cache looks at the sign-in file: a new account's first start writes it, and the
+        // list just read would count as outdated.
+        let result =
+            crate::provider::hand_over_opencode_sign_ins(&opencode_environment).and_then(|()| {
+                crate::provider::load_or_fetch_opencode_catalog(
+                    &cache_root,
                     &opencode_profile.owner_user_id,
                     &opencode_profile.profile_id,
-                    opencode_environment.clone(),
+                    &opencode_environment,
+                    || {
+                        crate::provider::ensure_opencode_account_endpoint(
+                            &opencode_profile.owner_user_id,
+                            &opencode_profile.profile_id,
+                            opencode_environment.clone(),
+                        )
+                        .and_then(|endpoint| OpenCodeClient::new("catalog", endpoint.as_str()))
+                        .and_then(|client| client.provider_catalog())
+                        .map(opencode_backend_catalog)
+                    },
                 )
-                .and_then(|endpoint| OpenCodeClient::new("catalog", endpoint.as_str()))
-                .and_then(|client| client.provider_catalog())
-                .map(opencode_backend_catalog)
-            },
-        );
+            });
         check_catalog_load_cancelled()?;
         append_catalog_source(
             "opencode",
@@ -597,7 +601,7 @@ pub(crate) fn refresh_opencode_account_for_usage(
         &updated.profile_id,
         observed.services,
     )?;
-    if observed.go_usage_unavailable {
+    if matches!(observed.go_usage, OpenCodeGoUsage::Unavailable) {
         return Ok(
             crate::account_profile::ProviderAccountUsageSnapshot::unavailable(
                 &profile.profile_id,
@@ -605,7 +609,12 @@ pub(crate) fn refresh_opencode_account_for_usage(
             ),
         );
     }
-    Ok(observed.usage)
+    Ok(opencode_usage_snapshot(
+        &profile.profile_id,
+        &environment,
+        observed.go_usage,
+        observed_at_ms,
+    ))
 }
 
 fn saved_claude_token_observation(
@@ -752,13 +761,19 @@ fn refresh_provider_account_profile_observation(
                 sync_opencode_companion,
             )?;
             opencode_services = Some(observed.services);
-            preserve_existing_usage = observed.go_usage_unavailable
+            preserve_existing_usage = matches!(observed.go_usage, OpenCodeGoUsage::Unavailable)
                 && profile
                     .usage
                     .meters
                     .iter()
                     .any(|meter| meter.source == "opencode.go_usage");
-            (observed.status, observed.usage)
+            let usage = opencode_usage_snapshot(
+                &profile.profile_id,
+                &environment,
+                observed.go_usage,
+                observed_at_ms,
+            );
+            (observed.status, usage)
         }
         Some("antigravity") => {
             if reload_codex_endpoint {
@@ -1011,45 +1026,12 @@ fn bounded_output(
     })
 }
 
-/// `opencode auth list` under the profile's roots: the official CLI accepts the
-/// stored login files. Returns the resolved executable.
-fn run_opencode_auth_list(
-    environment: &BTreeMap<String, String>,
-) -> Result<std::path::PathBuf, DaemonError> {
-    let executable = resolve_opencode_executable()?;
-    // MP-08 / MP-10 / MP-11: auth list exits before background model refresh
-    // settles, which can strand its native lock ahead of explicit provisioning.
-    let mut auth_environment = environment.clone();
-    auth_environment.insert("OPENCODE_DISABLE_MODELS_FETCH".into(), "1".into());
-    let mut command = crate::provider::managed_isolated_utility_command(
-        executable.display().to_string(),
-        vec!["auth".to_string(), "list".to_string()],
-        auth_environment,
-        None,
-        "opencode:auth-status",
-    )?;
-    remove_account_auth_environment(&mut command, "opencode");
-    let output = bounded_status_output(command, "OpenCode auth list")?;
-    if !output.status.success() {
-        return Err(DaemonError::LocalTransport {
-            operation: "get_provider_auth_status",
-            message: format!(
-                "OpenCode auth list failed ({}); authentication state is inconclusive; {}",
-                output.status,
-                crate::provider::startup_diagnostic::summarize_provider_startup_output(
-                    &output.stderr
-                ),
-            ),
-        });
-    }
-    Ok(executable)
-}
-
 struct ObservedOpenCodeProfile {
     status: ProviderAuthStatus,
     services: Vec<crate::account_profile::ProviderAccountService>,
-    usage: crate::account_profile::ProviderAccountUsageSnapshot,
-    go_usage_unavailable: bool,
+    /// What the account's plan reports. Local token counts are read only for a usage request
+    /// (`opencode_usage_snapshot`): they start OpenCode once more.
+    go_usage: OpenCodeGoUsage,
 }
 
 fn observe_opencode_profile(
@@ -1059,6 +1041,7 @@ fn observe_opencode_profile(
     observed_at_ms: u64,
     sync_companion: bool,
 ) -> Result<ObservedOpenCodeProfile, DaemonError> {
+    crate::provider::refresh_opencode_sign_ins(environment)?;
     let go_key = opencode_provider_api_key(environment, "opencode-go");
     let zen_key = opencode_provider_api_key(environment, "opencode");
     let go_probe = match (go_key, zen_key) {
@@ -1072,11 +1055,9 @@ fn observe_opencode_profile(
                 )
                 && opencode_console_key_accepted_by_zen(&go_key)
             {
-                if let Err(error) = opencode_console_sync::enroll_opencode_companion_key(
-                    environment,
-                    "opencode",
-                    go_key,
-                ) {
+                if let Err(error) =
+                    crate::provider::add_opencode_key(environment, "opencode", &go_key)
+                {
                     crate::logging::warn_with_fields(
                         "provider.account",
                         "OpenCode Console Zen companion enrollment did not finish during refresh",
@@ -1098,11 +1079,9 @@ fn observe_opencode_profile(
             let probe = opencode_go_probe_for_key(&zen_key, observed_at_ms);
             match &probe.usage {
                 OpenCodeGoUsage::Available(_) | OpenCodeGoUsage::VerifiedWithoutMeters => {
-                    if let Err(error) = opencode_console_sync::enroll_opencode_companion_key(
-                        environment,
-                        "opencode-go",
-                        zen_key,
-                    ) {
+                    if let Err(error) =
+                        crate::provider::add_opencode_key(environment, "opencode-go", &zen_key)
+                    {
                         crate::logging::warn_with_fields(
                             "provider.account",
                             "OpenCode Console Go companion enrollment did not finish during refresh",
@@ -1150,13 +1129,10 @@ fn observe_opencode_profile(
         &services,
         go_probe.identity.as_deref(),
     )?;
-    let go_usage_unavailable = matches!(go_probe.usage, OpenCodeGoUsage::Unavailable);
-    let usage = opencode_usage_snapshot(profile_id, environment, go_probe.usage, observed_at_ms);
     Ok(ObservedOpenCodeProfile {
         status,
         services,
-        usage,
-        go_usage_unavailable,
+        go_usage: go_probe.usage,
     })
 }
 
@@ -1166,7 +1142,7 @@ fn opencode_auth_status(
     services: &[crate::account_profile::ProviderAccountService],
     go_identity: Option<&str>,
 ) -> Result<ProviderAuthStatus, DaemonError> {
-    let executable = run_opencode_auth_list(environment)?;
+    let executable = resolve_opencode_executable()?;
     let credential_inspection = inspect_opencode_credentials(environment);
     use crate::account_profile::ProviderAccountAuthState;
     let auth_state = if services
@@ -1187,7 +1163,7 @@ fn opencode_auth_status(
     } else {
         "not_logged_in"
     };
-    let auth_document = read_opencode_auth_document(environment);
+    let auth_document = crate::provider::opencode_sign_ins(environment);
     let identity_summary =
         opencode_console_sync::opencode_identity_summary(auth_document.as_ref(), None)
             .or_else(|| go_identity.map(str::to_string));
@@ -1208,7 +1184,7 @@ fn opencode_auth_status(
                 "Use Provider Accounts to run `opencode auth login` for this account.".to_string()
             },
         ),
-        detected_version: command_version(&executable).ok(),
+        detected_version: crate::provider::installed_opencode_version(&executable),
     })
 }
 
@@ -1229,8 +1205,9 @@ fn opencode_usage_snapshot(
             executable.display().to_string(),
             vec![
                 "stats".to_string(),
-                "--format".to_string(),
-                "json".to_string(),
+                "--all".to_string(),
+                "--json".to_string(),
+                "--standalone".to_string(),
             ],
             environment.clone(),
             None,
@@ -1244,7 +1221,14 @@ fn opencode_usage_snapshot(
     });
     if let Some(used) = local_stats
         .as_ref()
-        .and_then(|value| find_numeric_field(value, &["tokens", "totalTokens", "total_tokens"]))
+        .and_then(|value| value["tokens"].as_object())
+        .map(|tokens| {
+            // Reading the cache costs next to nothing and would drown the rest.
+            ["input", "output", "reasoning"]
+                .iter()
+                .filter_map(|kind| tokens.get(*kind)?.as_f64())
+                .sum::<f64>()
+        })
     {
         meters.push(ProviderAccountUsageMeter {
             meter_id: "local/tokens".to_string(),
@@ -1266,7 +1250,7 @@ fn opencode_usage_snapshot(
     }
     if let Some(used) = local_stats
         .as_ref()
-        .and_then(|value| find_numeric_field(value, &["cost", "totalCost", "total_cost"]))
+        .and_then(|value| value["cost"].as_f64())
     {
         meters.push(ProviderAccountUsageMeter {
             meter_id: "local/cost".to_string(),
@@ -1471,8 +1455,8 @@ pub(crate) fn check_copied_opencode_login(
     if inspect_opencode_credentials(environment) != OpenCodeCredentialInspection::Valid {
         return Err(OpenCodeCopyCheck::Rejected);
     }
-    match run_opencode_auth_list(environment) {
-        Ok(_) => {}
+    match crate::provider::refresh_opencode_sign_ins(environment) {
+        Ok(()) => {}
         Err(DaemonError::ProviderExecutableNotFound { .. }) => {
             return Err(OpenCodeCopyCheck::CliMissing)
         }
@@ -1493,7 +1477,7 @@ pub(crate) fn opencode_provider_api_key(
     environment: &BTreeMap<String, String>,
     provider_id: &str,
 ) -> Option<zeroize::Zeroizing<String>> {
-    let value = read_opencode_auth_document(environment)?;
+    let value = crate::provider::opencode_sign_ins(environment)?;
     value
         .get(provider_id)?
         .get("key")?
@@ -1530,7 +1514,7 @@ enum OpenCodeCredentialInspection {
 fn inspect_opencode_credentials(
     environment: &BTreeMap<String, String>,
 ) -> OpenCodeCredentialInspection {
-    let Some(document) = read_opencode_auth_document(environment) else {
+    let Some(document) = crate::provider::opencode_sign_ins(environment) else {
         return OpenCodeCredentialInspection::NotObserved;
     };
     let Some(entries) = document.as_object() else {
@@ -1540,7 +1524,7 @@ fn inspect_opencode_credentials(
     for credential in entries.values() {
         let credential_type = credential.get("type").and_then(serde_json::Value::as_str);
         let secret_field = match credential_type {
-            Some("api") => Some("key"),
+            Some("key") => Some("key"),
             Some("oauth") => Some("access"),
             _ => None,
         };
@@ -1623,7 +1607,7 @@ fn inspect_opencode_services(
         ProviderAccountAuthState, ProviderAccountService, ProviderAccountServiceCredentialType,
         ProviderCredentialKind,
     };
-    let Some(document) = read_opencode_auth_document(environment) else {
+    let Some(document) = crate::provider::opencode_sign_ins(environment) else {
         return Vec::new();
     };
     let Some(entries) = document.as_object() else {
@@ -1633,7 +1617,7 @@ fn inspect_opencode_services(
         .iter()
         .map(|(service_id, credential)| {
             let credential_type = match credential.get("type").and_then(serde_json::Value::as_str) {
-                Some("api") => ProviderAccountServiceCredentialType::ApiKey,
+                Some("key") => ProviderAccountServiceCredentialType::ApiKey,
                 Some("oauth") => ProviderAccountServiceCredentialType::Oauth,
                 _ => ProviderAccountServiceCredentialType::Unknown,
             };
@@ -1672,14 +1656,6 @@ fn opencode_service_label(service_id: &str) -> String {
         "anthropic" => "Anthropic".to_string(),
         other => other.to_string(),
     }
-}
-
-fn read_opencode_auth_document(
-    environment: &BTreeMap<String, String>,
-) -> Option<serde_json::Value> {
-    let data_home = environment.get("XDG_DATA_HOME")?;
-    let auth_path = std::path::Path::new(data_home).join("opencode/auth.json");
-    serde_json::from_slice(&std::fs::read(auth_path).ok()?).ok()
 }
 
 fn valid_opencode_secret(secret: &str) -> bool {
@@ -1767,6 +1743,7 @@ fn remove_account_auth_environment(command: &mut Command, provider: &str) {
     }
 }
 
+#[cfg(test)]
 fn command_version(executable: &std::path::Path) -> Result<String, DaemonError> {
     crate::provider::cached_provider_version_probe(
         "provider:version",
@@ -1795,23 +1772,6 @@ fn command_version(executable: &std::path::Path) -> Result<String, DaemonError> 
             message,
         },
     )
-}
-
-fn find_numeric_field(value: &serde_json::Value, keys: &[&str]) -> Option<f64> {
-    match value {
-        serde_json::Value::Object(object) => keys
-            .iter()
-            .find_map(|key| object.get(*key).and_then(serde_json::Value::as_f64))
-            .or_else(|| {
-                object
-                    .values()
-                    .find_map(|value| find_numeric_field(value, keys))
-            }),
-        serde_json::Value::Array(values) => values
-            .iter()
-            .find_map(|value| find_numeric_field(value, keys)),
-        _ => None,
-    }
 }
 
 fn claude_version() -> Result<String, DaemonError> {
@@ -3422,8 +3382,8 @@ exit 2
             let data_home = root.join("data");
             fs::create_dir_all(data_home.join("opencode")).expect("auth directory should create");
             fs::write(
-                data_home.join("opencode/auth.json"),
-                r#"{"opencode-go":{"type":"api","key":"go-selected-profile-key"},"opencode":{"type":"api","key":"zen-selected-profile-key"},"openai":{"type":"oauth","access":"ignored"}}"#,
+                data_home.join("opencode/credentials.json"),
+                r#"[{"id":"cred_opencode-go","integrationID":"opencode-go","value":{"type":"key","key":"go-selected-profile-key"}},{"id":"cred_opencode","integrationID":"opencode","value":{"type":"key","key":"zen-selected-profile-key"}},{"id":"cred_openai","integrationID":"openai","value":{"type":"oauth","access":"ignored"}}]"#,
             )
             .expect("auth file should write");
             let environment =
@@ -3453,8 +3413,8 @@ exit 2
             let data_home = root.join("data");
             fs::create_dir_all(data_home.join("opencode")).expect("auth directory should create");
             fs::write(
-                data_home.join("opencode/auth.json"),
-                r#"{"opencode-go":{"type":"api","key":"└ enter"}}"#,
+                data_home.join("opencode/credentials.json"),
+                r#"[{"id":"cred_opencode-go","integrationID":"opencode-go","value":{"type":"key","key":"└ enter"}}]"#,
             )
             .expect("auth file should write");
             let environment =
@@ -3485,8 +3445,8 @@ exit 2
 
             fs::create_dir_all(data_home.join("opencode")).expect("auth directory should create");
             fs::write(
-                data_home.join("opencode/auth.json"),
-                r#"{"opencode-go":{"type":"api","key":"opaque\u0000key"}}"#,
+                data_home.join("opencode/credentials.json"),
+                r#"[{"id":"cred_opencode-go","integrationID":"opencode-go","value":{"type":"key","key":"opaque\u0000key"}}]"#,
             )
             .expect("auth file should write");
             assert_eq!(opencode_provider_api_key(&environment, "opencode-go"), None);
@@ -3511,8 +3471,8 @@ exit 2
             BTreeMap::from([("XDG_DATA_HOME".to_string(), data_home.display().to_string())]);
 
         fs::write(
-            data_home.join("opencode/auth.json"),
-            r#"{"openai":{"type":"oauth","access":"oauth-token","refresh":"refresh-token"}}"#,
+            data_home.join("opencode/credentials.json"),
+            r#"[{"id":"cred_openai","integrationID":"openai","value":{"type":"oauth","access":"oauth-token","refresh":"refresh-token"}}]"#,
         )
         .expect("OAuth auth file should write");
         assert_eq!(
@@ -3521,8 +3481,8 @@ exit 2
         );
 
         fs::write(
-            data_home.join("opencode/auth.json"),
-            r#"{"opencode-go":{"type":"api","key":"go-key"},"opencode":{"type":"api","key":"zen-key"},"openai":{"type":"oauth","access":"oauth-token"}}"#,
+            data_home.join("opencode/credentials.json"),
+            r#"[{"id":"cred_opencode-go","integrationID":"opencode-go","value":{"type":"key","key":"go-key"}},{"id":"cred_opencode","integrationID":"opencode","value":{"type":"key","key":"zen-key"}},{"id":"cred_openai","integrationID":"openai","value":{"type":"oauth","access":"oauth-token"}}]"#,
         )
         .expect("mixed service auth file should write");
         let services = inspect_opencode_services(&environment);
@@ -3559,8 +3519,8 @@ exit 2
         );
 
         fs::write(
-            data_home.join("opencode/auth.json"),
-            r#"{"opencode-go":{"type":"api","key":"短鍵"}}"#,
+            data_home.join("opencode/credentials.json"),
+            r#"[{"id":"cred_opencode-go","integrationID":"opencode-go","value":{"type":"key","key":"短鍵"}}]"#,
         )
         .expect("API auth file should write");
         assert_eq!(
@@ -3607,21 +3567,18 @@ exit 2
         let data_home = root.path().join("data");
         fs::create_dir_all(data_home.join("opencode")).expect("auth directory should create");
         fs::write(
-            data_home.join("opencode/auth.json"),
-            r#"{"opencode-go":{"type":"api","key":"synthetic-go-key"}}"#,
+            data_home.join("opencode/credentials.json"),
+            r#"[{"id":"cred_opencode-go","integrationID":"opencode-go","value":{"type":"key","key":"synthetic-go-key"}}]"#,
         )
         .expect("auth file should write");
         let environment =
             BTreeMap::from([("XDG_DATA_HOME".to_string(), data_home.display().to_string())]);
+        // The copy arrives anew each time: OpenCode has not taken it yet.
+        let arrive_again = || {
+            let _ = fs::remove_file(data_home.join("opencode/credentials.known"));
+        };
 
-        let ok_cli = root.path().join("opencode-ok");
-        fs::write(
-            &ok_cli,
-            "#!/bin/sh\n[ \"$1 $2\" = 'auth list' ] || exit 2\n[ -s \"$XDG_DATA_HOME/opencode/auth.json\" ] || exit 1\n",
-        )
-        .expect("fixture CLI should write");
-        fs::set_permissions(&ok_cli, fs::Permissions::from_mode(0o700))
-            .expect("fixture CLI should be executable");
+        let ok_cli = crate::test_support::opencode_2::write_program(root.path());
         std::env::set_var("CHARIOX_OPENCODE_BIN", &ok_cli);
 
         std::env::set_var("CHARIOX_TEST_OPENCODE_GO_USAGE_STATUS", "401");
@@ -3644,12 +3601,18 @@ exit 2
         std::env::set_var("CHARIOX_TEST_OPENCODE_GO_USAGE_STATUS", "200");
         assert_eq!(check_copied_opencode_login(&environment), Ok(()));
 
+        assert_eq!(
+            crate::provider::installed_opencode_version(&ok_cli).as_deref(),
+            Some("2.6.7")
+        );
+
         // Official CLI failures still fail closed even when usage would succeed.
         let failing_cli = root.path().join("opencode-fail");
         fs::write(&failing_cli, "#!/bin/sh\nexit 2\n").expect("failing CLI should write");
         fs::set_permissions(&failing_cli, fs::Permissions::from_mode(0o700))
             .expect("failing CLI should be executable");
         std::env::set_var("CHARIOX_OPENCODE_BIN", &failing_cli);
+        arrive_again();
         assert_eq!(
             check_copied_opencode_login(&environment),
             Err(OpenCodeCopyCheck::Inconclusive)

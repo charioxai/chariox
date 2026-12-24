@@ -115,11 +115,9 @@ export const assistantStatusDot = (
     ? "unreachable"
     : ({ working: "working", waiting: "waiting", blocked: "error", done: "unread", idle: "idle" } as const)[row.status]
 
-/** Person's default assistant: newest default_since_ms among machines the client sees (docs/ASSISTANTS.md). */
+/** Person's default assistant: newest default_since_ms among machines the client sees (docs/ASSISTANTS.md). None marked: the machine is asked for one, as a listed assistant can be another person's. */
 export function defaultAssistantOf(rows: readonly PersonAssistantRow[]): PersonAssistantRow | null {
-  if (rows.length === 0) return null
   const defaults = rows.filter(row => row.is_default)
-  if (defaults.length === 0) return rows[0] ?? null
   return [...defaults].sort((a, b) => (b.default_since_ms ?? 0) - (a.default_since_ms ?? 0))[0] ?? null
 }
 

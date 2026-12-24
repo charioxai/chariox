@@ -1160,6 +1160,7 @@ pub(crate) struct CancelledDelegateWait {
 /// run, read once for the activity of its agents.
 #[derive(Default)]
 pub(crate) struct YieldedSources {
+    /// The waiting tasks, and the done ones whose sub-agent left work running, with only that.
     pub tasks: Vec<AgentTaskExecution>,
     pub wakes: Vec<AgentWake>,
     pub registrations: Vec<Registration>,
@@ -1201,39 +1202,69 @@ impl YieldedSources {
     ) -> Self {
         // Only waiting tasks yield on sources; the Room's finished turns are not read. A live wake
         // whose task has settled still names what its agent waits on.
-        let tasks = store.agent_waiting_tasks(room).unwrap_or_default();
+        let mut tasks = store.agent_waiting_tasks(room).unwrap_or_default();
         let wakes = store.agent_live_wakes(room).unwrap_or_default();
         let registrations = tasks
             .iter()
             .flat_map(|task| store.agent_registrations(&task.task_id).unwrap_or_default())
             .collect();
-        let cancelled_delegate_waits = if sub_agents.is_empty() {
-            Vec::new()
-        } else {
-            store
-                .agent_tasks_with_cancelled_delegate_waits(room)
+        let children = child_agents(store, sub_agents);
+        let mut cancelled_delegate_waits = Vec::new();
+        if !sub_agents.is_empty() {
+            for mut task in store
+                .agent_tasks_with_cancelled_or_left_delegates(room)
                 .unwrap_or_default()
-                .into_iter()
-                .flat_map(|task| {
-                    let parent_id = task.agent_id;
-                    let cancelled_at_ms = task.last_progress_at_ms;
+            {
+                cancelled_delegate_waits.extend(
                     task.obligations
-                        .into_iter()
+                        .iter()
                         .filter(|o| o.kind == "delegate" && o.status == "cancelled")
-                        .map(move |o| CancelledDelegateWait {
-                            parent_id: parent_id.clone(),
-                            child_agent_id: o.resource_id,
-                            child_task_id: o.completion_task_id,
-                            cancelled_at_ms,
+                        .map(|o| CancelledDelegateWait {
+                            parent_id: task.agent_id.clone(),
+                            child_agent_id: o.resource_id.clone(),
+                            child_task_id: o.completion_task_id.clone(),
+                            cancelled_at_ms: task.last_progress_at_ms,
+                        }),
+                );
+                if task.state != ExecutionState::Done {
+                    continue;
+                }
+                // Row 777: the sub-agent's turn ended and was told; what it left running is still
+                // ended by a Stop of this agent, which has to name it, also while the sub-agent
+                // is busy with a later turn.
+                task.obligations.retain(|o| {
+                    let (Some(child), Some(delegated)) =
+                        (o.resource_id.as_deref(), o.completion_task_id.as_deref())
+                    else {
+                        return false;
+                    };
+                    o.kind == "delegate"
+                        && o.needs_live_source()
+                        && children.iter().any(|known| {
+                            known.agent_id == child && known.task_id.as_deref() != Some(delegated)
                         })
-                })
-                .collect()
-        };
+                        && store
+                            .agent_task(delegated)
+                            .ok()
+                            .flatten()
+                            .is_some_and(|ended| {
+                                ended.state == ExecutionState::Done
+                                    && ended
+                                        .obligations
+                                        .iter()
+                                        .any(|left| left.outlives_turn() && !left.is_person_card())
+                            })
+                });
+                if !task.obligations.is_empty() {
+                    tasks.push(task);
+                }
+            }
+        }
         Self {
             tasks,
             wakes,
             registrations,
-            children: child_agents(store, sub_agents),
+            children,
             cancelled_delegate_waits,
         }
     }

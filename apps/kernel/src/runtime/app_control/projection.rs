@@ -48,7 +48,7 @@ pub(super) fn installation(value: Installation) -> AppInstallationSummary {
         admission_paused: value.admission_paused,
         data_kept,
         events: Vec::new(),
-        standing_permissions: 0,
+        agent_groups: Vec::new(),
     }
 }
 
@@ -70,12 +70,18 @@ pub(crate) fn installation_with_events(
                 .collect()
         })
         .unwrap_or_default();
-    let standing_permissions = store
-        .app_standing_count(owner, &value.installation_id)
-        .unwrap_or_default();
+    let agent_groups = crate::runtime::state::app_agent_rules_runtime::current_rules(
+        store,
+        owner,
+        &value.installation_id,
+    )
+    .map(|(groups, rules)| {
+        crate::runtime::state::app_agent_rules_runtime::agent_groups(&groups, &rules)
+    })
+    .unwrap_or_default();
     AppInstallationSummary {
         events,
-        standing_permissions,
+        agent_groups,
         ..installation(value)
     }
 }

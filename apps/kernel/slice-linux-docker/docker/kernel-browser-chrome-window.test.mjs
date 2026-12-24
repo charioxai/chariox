@@ -229,20 +229,27 @@ test("MP-11 omnibox focus is told apart from the page's remembered sensitive foc
   const source = { surface: "browser_chrome", isCurrent: () => true, click: async () => (calls.push("click"), true), chord: async k => (calls.push(k), true) };
   const send = input => arbiter.input({ stream: { regionSource: source }, command: { tab_id: "host-tab-b", document_id: "db", generation: 3, input } });
   assert.deepEqual(await send({ kind: "text", text: "x" }), { dispatched: true }, "a password field focused in the page");
+  const windowKeys = host.browser.chariox_window_keys = new Set(["tb"]);
   await send({ kind: "click", x: 520, y: 63 }); // the omnibox
+  assert.equal(windowKeys.has("tb"), false, "the address field took the window's keyboard from the page");
   assert.deepEqual(await send({ kind: "key", key: "a", modifiers: 2 }), { dispatched: true }, "Ctrl+A selects the address");
   assert.deepEqual(await send({ kind: "text", text: "wiki" }), { dispatched: true });
   assert.deepEqual(await send({ kind: "key", key: "Backspace" }), { dispatched: true });
   assert.deepEqual(await send({ kind: "key", key: "Enter" }), { dispatched: true });
   assert.deepEqual(await send({ kind: "text", text: "x" }), { dispatched: true }, "Enter hands focus back to the page");
+  windowKeys.add("tb");
   assert.deepEqual(await send({ kind: "key", key: "l", modifiers: 2 }), { dispatched: true }, "Ctrl+L");
+  assert.equal(windowKeys.has("tb"), false, "Ctrl+L too");
+  windowKeys.add("tb");
   assert.deepEqual(await send({ kind: "text", text: "a" }), { dispatched: true }, "Ctrl+L focuses the omnibox");
   arbiter.pageFocused();
   assert.deepEqual(await send({ kind: "text", text: "x" }), { dispatched: true }, "a native click into the page took focus back");
   await send({ kind: "click", x: 520, y: 63 }); await send({ kind: "key", key: "Tab" });
+  windowKeys.add("tb");
   assert.deepEqual(await send({ kind: "text", text: "x" }), { dispatched: true }, "Tab moves focus on");
   await send({ kind: "click", x: 300, y: 20 }); // a Tab in the strip: the page keeps its focus
   assert.deepEqual(await send({ kind: "text", text: "x" }), { dispatched: true }, "a strip click does not focus Chrome's UI");
+  assert.equal(windowKeys.has("tb"), true);
 });
 
 // Protocol 540: the person's keys in the address bar (a click on it, Ctrl+L, typing there) keep its list

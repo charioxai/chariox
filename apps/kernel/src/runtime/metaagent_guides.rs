@@ -682,24 +682,31 @@ mod tests {
             include_str!("../device/sound.rs"),
             include_str!("../device/display.rs"),
             include_str!("../device/power.rs"),
-            include_str!("../device/contacts.rs"),
+            include_str!("../device/address_book.rs"),
+            include_str!("router/person_contacts.rs"),
+            include_str!("router/person_contacts/import.rs"),
+            include_str!("state/address_book.rs"),
             include_str!("../device/unsupported.rs"),
         ] {
-            // A code is a whole string literal, so it stands alone between two quotes.
+            // A code is a whole string literal, so it stands alone between two quotes. A field read
+            // from a file is none.
+            let mut before = "";
             for literal in source.split('"') {
-                let is_code = [
-                    "device_",
-                    "wifi_",
-                    "bluetooth_",
-                    "mobile_",
-                    "sim_",
-                    "sound_",
-                    "display_",
-                    "power_",
-                    "contacts_",
-                ]
-                .iter()
-                .any(|prefix| literal.starts_with(prefix))
+                let is_field = std::mem::replace(&mut before, literal).ends_with(".get(");
+                let is_code = !is_field
+                    && [
+                        "device_",
+                        "wifi_",
+                        "bluetooth_",
+                        "mobile_",
+                        "sim_",
+                        "sound_",
+                        "display_",
+                        "power_",
+                        "contacts_",
+                    ]
+                    .iter()
+                    .any(|prefix| literal.starts_with(prefix))
                     && literal
                         .bytes()
                         .all(|byte| byte.is_ascii_lowercase() || byte == b'_');

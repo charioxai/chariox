@@ -1,12 +1,29 @@
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import { discoverMailConfig } from './autoconfig.mjs';
-import { ISPDB_PROVIDERS } from './ispdb-snapshot.mjs';
+import { ISPDB_PROVIDERS, lookupIspdbByDomain } from './ispdb-snapshot.mjs';
+import { syncWhole } from './sync-engine.mjs';
 import { classifyMailAuthError, mailSetupPlan } from './oauth-setup.mjs';
 import { canonicalPinnedMessage, computeMessageDigest, sha256Hex } from './canonical.mjs';
 import { sanitizeHtml } from './html-sanitize.mjs';
 import { generateRfc822MessageId, initRecipientOutcomes } from './outbox.mjs';
 import { parseSanitizedFromAddress, sanitizeSenderDisplayName } from './sender-name.mjs';
+
+const SETTING_NAMES = {
+  hideUserAgent: 'Name of the mail app in messages',
+  hideTimezone: 'Your time zone in messages',
+  blockRemoteImages: 'Pictures from the web',
+  allowRemoteImageSender: 'Always load the pictures of a sender',
+  removeRemoteImageSender: 'No longer load the pictures of a sender',
+  defaultView: 'First folder',
+  messageListDensity: 'Space between emails',
+  swipeLeft: 'Swipe left',
+  swipeRight: 'Swipe right',
+  confirmDelete: 'Question before deleting',
+  undoSendDelaySeconds: 'Time to take back a message',
+  theme: 'Colors',
+  identitiesByAccount: 'Names and signatures',
+};
 
 /**
  * Signed UI actions registration list (must match `schemas/ui-actions.json` verbatim).
@@ -33,8 +50,32 @@ function assertSupportedPort(port, role) {
   }
 }
 
+// The providers whose own page Mail signs in on (`capabilities.signIn` in app.json).
+const SIGN_IN_PROVIDERS = Object.freeze({ google: 'Google', microsoft: 'Microsoft', yahoo: 'Yahoo', aol: 'AOL' });
+const MAX_SIGN_INS_KEPT = 8;
+// What a connection says when the server's name or port leads nowhere.
+const UNREACHABLE = new Set([
+  'CONNECT_FAILED', 'CONNECT_TIMEOUT', 'DNS_ERROR', 'DNS_TIMEOUT', 'TLS_HANDSHAKE_TIMEOUT',
+  'EAI_AGAIN', 'ECONNREFUSED', 'EHOSTUNREACH', 'ENETUNREACH', 'ENOTFOUND', 'ETIMEDOUT',
+]);
+
+/** An account's servers and what keeps mail from coming: the bar, Settings and the agent all name the same server. */
+function mailServers(account) {
+  const code = account.lastErrorCode;
+  const trouble = !code ? null : UNREACHABLE.has(code) ? 'server_unreachable' : code === 'sign_in_refused' ? 'server_refused' : 'mail_not_fetched';
+  const named = (server) => ({ host: server?.host ?? '', port: server?.port ?? 0 });
+  return { server: account.imap?.host ?? '', trouble, imap: named(account.imap), smtp: named(account.smtp) };
+}
+const SIGN_IN_LOOKS_LOST = 5;
+
+const isAddress = (text) => text.length <= 254 && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(text);
+
+function actionError(code, message) {
+  return Object.assign(new Error(message), { code });
+}
+
 export class MailActions {
-  constructor({ db, tcp, sync, outbox, dns, fetchFn, notifications = null, log, uiActions }) {
+  constructor({ db, tcp, sync, outbox, dns, fetchFn, notifications = null, log, uiActions, contacts = null }) {
     this.db = db;
     this.tcp = tcp;
     this.sync = sync;
@@ -44,10 +85,14 @@ export class MailActions {
     this.notifications = notifications;
     this.log = log;
     this.uiActions = uiActions ?? [];
+    this.contacts = contacts;
     this.changeSeq = 0;
     this.changeLog = [];
     // Active agent-prepared draft to show visibly in Mail's Compose modal until sent or discarded.
     this.activeComposeDraft = null;
+    this.stopped = false;
+    // The address and the account name of every sign-in that has not ended yet.
+    this.signInsUnderWay = new Set();
   }
 
   #clearMailNotifications(messageIds) {
@@ -64,12 +109,25 @@ export class MailActions {
     }
   }
 
+  /** Each address of the people a search in the person's contacts finds. Mail works without contacts. */
+  async mailPeople({ query } = {}) {
+    let people = [];
+    try {
+      people = (await this.contacts?.search(String(query ?? ''), 20)) ?? [];
+    } catch (err) {
+      // The code only: a message could name whom the person looked for.
+      this.log?.write('debug', 'contacts search failed', JSON.stringify({ code: err?.code ?? 'UNKNOWN' }));
+    }
+    return {
+      people: people.flatMap((person) =>
+        person.emails.map((email) => ({ name: person.name, address: email.address }))),
+    };
+  }
+
   // ---- Reserved AV3 backend-served view tools ----
 
   viewActions() {
-    const prefs = this.db.getPreferences();
-    const disabled = new Set(Array.isArray(prefs.disabledAgentActions) ? prefs.disabledAgentActions : []);
-    return this.uiActions.filter((action) => !disabled.has(action.name));
+    return this.uiActions;
   }
 
   viewState() {
@@ -77,8 +135,6 @@ export class MailActions {
     const folders = this.db.listFolders();
     const outbox = this.db.listOutbox(['queued', 'sending', 'partial_failure', 'paused_rebind', 'uncertain', 'failed']);
     const recent = this.db.searchMessages({ limit: 30 });
-    const prefs = this.db.getPreferences();
-    const disabled = new Set(Array.isArray(prefs.disabledAgentActions) ? prefs.disabledAgentActions : []);
     return {
       revision: this.changeSeq,
       accounts: accounts.map((a) => ({
@@ -86,9 +142,11 @@ export class MailActions {
         email: a.email,
         displayName: a.displayName,
         provider: a.providerId,
+        authKind: a.authKind,
         vaultAccountLabel: a.vaultAccountLabel,
         status: a.status,
         lastErrorCode: a.lastErrorCode,
+        ...mailServers(a),
         unreadCount: a.unreadCount,
       })),
       folders,
@@ -96,23 +154,19 @@ export class MailActions {
       outboxPending: outbox.map((o) => ({
         id: o.id,
         accountId: o.accountId,
+        from: o.snapshot.from,
         subject: o.snapshot.subject,
         to: o.snapshot.to,
         status: o.status,
+        attempts: o.attempts,
         sendAfterMs: o.sendAfterMs || 0,
+        recipientOutcomes: o.recipientOutcomes,
         acceptedRecipients: o.acceptedRecipients,
         rejectedRecipients: o.rejectedRecipients,
         lastErrorCode: o.lastErrorCode,
       })),
       identitiesByAccount: this.db.listAllIdentitiesByAccount(),
       remoteImageAllowlist: this.db.listRemoteImageAllowlist(),
-      disabledAgentActions: [...disabled].sort(),
-      availableAgentActions: this.uiActions.map((a) => ({
-        name: a.name,
-        effect: a.effect,
-        description: a.description,
-        enabled: !disabled.has(a.name),
-      })),
       activeComposeDraft: this.activeComposeDraft ? { ...this.activeComposeDraft } : null,
     };
   }
@@ -162,7 +216,7 @@ export class MailActions {
     }
     const sendAfterMs = Number(input?.sendAfterMs ?? 0);
     if (Number.isFinite(sendAfterMs) && sendAfterMs > 0) {
-      rows.push({ label: 'Scheduled for', value: clip(new Date(sendAfterMs).toISOString(), 380) });
+      rows.push({ label: 'Scheduled for', value: `${new Date(sendAfterMs).toISOString().slice(0, 16).replace('T', ' ')} UTC` });
     }
     return { rows: rows.slice(0, 12) };
   }
@@ -175,15 +229,15 @@ export class MailActions {
       .join('; ');
     return {
       rows: [
-        { label: 'Action', value: 'Permanently delete messages (irreversible)' },
+        { label: 'Action', value: 'Delete emails for good. This cannot be undone.' },
         { label: 'Count', value: String(ids.length) },
-        { label: 'Messages', value: clip(subjects || '(none)', 380) },
+        { label: 'Emails', value: clip(subjects || '(none)', 380) },
       ],
     };
   }
 
   mailConnectCalDavPreview({ account, host }) {
-    return { rows: [{ label: 'Account', value: account }, { label: 'CalDAV server', value: host }] };
+    return { rows: [{ label: 'Account', value: account }, { label: 'Calendar server', value: host }] };
   }
 
   async mailConnectCalDav({ account, host }) {
@@ -206,11 +260,10 @@ export class MailActions {
   mailAccountRegisterPreview(input) {
     return {
       rows: [
-        { label: 'Action', value: 'Register or update mail account' },
-        { label: 'Account ID', value: clip(String(input?.id || ''), 380) },
+        { label: 'Action', value: this.db.getAccount(input?.id) ? 'Change a mail account' : 'Add a mail account' },
         { label: 'Email', value: clip(String(input?.email || ''), 380) },
-        { label: 'IMAP', value: clip(`${input?.imap?.host || ''}:${input?.imap?.port || ''}`, 380) },
-        { label: 'SMTP', value: clip(`${input?.smtp?.host || ''}:${input?.smtp?.port || ''}`, 380) },
+        { label: 'Incoming server', value: clip(`${input?.imap?.host || ''}:${input?.imap?.port || ''}`, 380) },
+        { label: 'Outgoing server', value: clip(`${input?.smtp?.host || ''}:${input?.smtp?.port || ''}`, 380) },
       ],
     };
   }
@@ -218,18 +271,25 @@ export class MailActions {
   mailAccountRemovePreview(input) {
     return {
       rows: [
-        { label: 'Action', value: 'Remove mail account and local cache' },
-        { label: 'Account ID', value: clip(String(input?.accountId || ''), 380) },
+        { label: 'Action', value: 'Remove a mail account and its mail from this machine' },
+        { label: 'Account', value: clip(this.db.getAccount(input?.accountId)?.email || String(input?.accountId || ''), 380) },
       ],
     };
   }
 
   mailOutboxReconcilePreview(input) {
+    const { resolveOutboxId, resolution } = input ?? {};
+    const snapshot = resolveOutboxId ? this.db.getOutboxRow(resolveOutboxId)?.snapshot : null;
+    const action = {
+      mark_sent: 'Note a message as sent',
+      to_draft: 'Do not send a message: move it back to Drafts',
+      send_again: 'Send a message from the Outbox',
+      retry_rejected: 'Send a message again to those who did not get it',
+    }[resolution];
     return {
       rows: [
-        { label: 'Action', value: 'Reconcile mail outbox' },
-        { label: 'Outbox ID', value: clip(String(input?.resolveOutboxId || '(all queued)'), 380) },
-        { label: 'Resolution', value: clip(String(input?.resolution || 'retry_queued'), 380) },
+        { label: 'Action', value: action ?? 'Send the messages that wait in the Outbox' },
+        ...(snapshot ? [{ label: 'To', value: clip(snapshot.to.join(', ') || '(none)', 380) }, { label: 'Subject', value: clip(snapshot.subject || '(no subject)', 380) }] : []),
       ],
     };
   }
@@ -239,11 +299,8 @@ export class MailActions {
     const keys = update ? Object.keys(update) : [];
     return {
       rows: [
-        { label: 'Action', value: update ? 'Update Mail settings' : 'Read Mail settings' },
-        { label: 'Changed fields', value: clip(keys.length ? keys.join(', ') : '(read-only)', 380) },
-        ...(Array.isArray(update?.disabledAgentActions)
-          ? [{ label: 'Disabled agent actions', value: clip(update.disabledAgentActions.join(', ') || '(none)', 380) }]
-          : []),
+        { label: 'Action', value: update ? 'Change the settings of Mail' : 'Read the settings of Mail' },
+        { label: 'Settings', value: clip(keys.map((key) => SETTING_NAMES[key] ?? key).join(', ') || 'None', 380) },
       ],
     };
   }
@@ -263,6 +320,7 @@ export class MailActions {
         vaultAccountLabel: a.vaultAccountLabel,
         status: a.status,
         lastErrorCode: a.lastErrorCode,
+        ...mailServers(a),
         unreadCount: a.unreadCount,
         sendPermitted: true,
       })),
@@ -273,6 +331,10 @@ export class MailActions {
     assertSupportedPort(input.imap?.port, 'IMAP');
     assertSupportedPort(input.smtp?.port, 'SMTP');
     const prev = this.db.getAccount(input.id);
+    // The Vault label is the account's name in Mail: a second mailbox under it would take the place of the first.
+    if (prev && prev.email.toLowerCase() !== String(input.email).trim().toLowerCase()) {
+      throw Object.assign(new Error(`"${prev.vaultAccountLabel}" is already the Vault label of ${prev.email}. Choose another label for ${input.email}.`), { code: 'LABEL_IN_USE' });
+    }
     if (prev && prev.vaultBindingId && input.vaultBindingId && prev.vaultBindingId !== input.vaultBindingId) {
       this.sync?.stopIdle?.(input.id);
     }
@@ -297,7 +359,7 @@ export class MailActions {
       this.db.setAccountStatus(account.id, 'syncing', null);
       this.recordChange('account_registered', { accountId: account.id });
       queueMicrotask(() => {
-        this.sync.syncAccount(account.id).catch((err) => {
+        syncWhole(this.sync, account.id).catch((err) => {
           this.log?.write?.(
             'debug',
             'initial account sync failed',
@@ -324,7 +386,7 @@ export class MailActions {
 
   async mailSync({ accountId = null, folder = null } = {}) {
     if (accountId) {
-      return await this.sync.syncAccount(accountId, folder);
+      return folder ? await this.sync.syncAccount(accountId, folder) : await syncWhole(this.sync, accountId);
     }
     return { results: await this.sync.syncAllAccounts() };
   }
@@ -341,7 +403,7 @@ export class MailActions {
 
   mailSearch(input = {}) {
     const messages = this.db.searchMessages(input).map(summarizeMessage);
-    if (!input.unreadOnly && !input.starredOnly && this.#isDraftsFolderQuery(input)) {
+    if (!input.unreadOnly && !input.starredOnly && (input.everywhere || this.#isDraftsFolderQuery(input))) {
       const drafts = this.db.listDrafts(input);
       if (drafts.length > 0) {
         const accountsById = new Map(this.db.listAccounts().map((a) => [a.id, a]));
@@ -404,11 +466,6 @@ export class MailActions {
       throw err;
     }
 
-    if (input.markRead) {
-      this.mailFlag({ messageIds: messages.map((m) => m.id), read: true });
-      messages = messages.map((m) => this.db.getMessageById(m.id) ?? { ...m, unread: false });
-    }
-
     const MAX_RESPONSE_BYTES = 192 * 1024;
     const isThreadQuery = !input.occurrenceId && !input.messageId && Boolean(input.threadId);
     const messageCursor = Math.max(0, Number(input.messageCursor ?? 0));
@@ -444,7 +501,7 @@ export class MailActions {
         accountId: m.accountId,
         folder: clip(m.folder, 256),
         threadId: m.threadId,
-        subject: clip(m.subject, 512),
+        subject: m.subject ? clip(m.subject, 512) : '',
         from: clipAddress(m.from),
         to: [],
         toTotal: allTo.length,
@@ -914,6 +971,8 @@ export class MailActions {
     const pinnedBindingId = pinned.vaultBindingId || account?.vaultBindingId || '';
     const outboxId = `out-${randomUUID().slice(0, 12)}`;
     const rfc822MessageId = generateRfc822MessageId(pinned.from);
+    // The corrected message takes the place of the refused one.
+    if (input.draftId) this.db.settleFailedOutboxOf(input.draftId);
     const sendAfterMs =
       input.sendAfterMs != null && Number.isFinite(Number(input.sendAfterMs)) && Number(input.sendAfterMs) > 0
         ? Math.floor(Number(input.sendAfterMs))
@@ -1227,16 +1286,14 @@ export class MailActions {
         draftIds.push(id);
       }
     }
-    let discardedDrafts = 0;
-    for (const draftId of draftIds) {
-      const undone = this.mailUndo({ undoToken: `draft:${draftId}` });
-      if (undone?.undone) discardedDrafts += 1;
-    }
-    if (realMessageIds.length === 0) {
-      return { moved: 0, discardedDrafts, undoToken: null };
-    }
-    const movedRes = this.mailMove({ messageIds: realMessageIds, targetFolder: 'trash' });
-    return discardedDrafts > 0 ? { ...movedRes, discardedDrafts } : movedRes;
+    const movedRes =
+      realMessageIds.length > 0
+        ? this.mailMove({ messageIds: realMessageIds, targetFolder: 'trash' })
+        : { moved: 0, undoToken: null };
+    // One token brings back the messages and the drafts of one call.
+    const undoToken = movedRes.undoToken ?? `undo-${randomUUID().slice(0, 12)}`;
+    const discardedDrafts = draftIds.filter((draftId) => this.#discardDraft(draftId, undoToken)).length;
+    return discardedDrafts > 0 ? { ...movedRes, discardedDrafts, undoToken } : movedRes;
   }
 
   mailDeletePermanent({ messageIds }) {
@@ -1302,10 +1359,15 @@ export class MailActions {
         headers: { 'content-type': 'application/x-www-form-urlencoded' },
         body: 'List-Unsubscribe=One-Click',
       });
-      return { unsubscribed: Boolean(res?.ok), method: 'rfc8058_http_post', status: res?.status ?? 0 };
+      // A refusal leaves the other ways: the list's website, or an email to it.
+      if (!res?.ok) return { unsubscribed: false, method: 'refused', status: res?.status ?? 0, url: lu.http, ...(lu.mailto ? { mailto: lu.mailto } : {}) };
+      return { unsubscribed: true, method: 'rfc8058_http_post', status: res.status };
     }
     if (lu.http) {
       return { unsubscribed: false, method: 'link_required', url: lu.http };
+    }
+    if (lu.mailto) {
+      return { unsubscribed: false, method: 'email_required', mailto: lu.mailto };
     }
     return { unsubscribed: false, method: 'none' };
   }
@@ -1321,13 +1383,149 @@ export class MailActions {
    */
   mailOpenAddAccount({ email } = {}) {
     const address = typeof email === 'string' ? email.trim() : '';
-    if (address.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(address)) {
-      const err = new Error('mail_open_add_account needs one email address');
-      err.code = 'INVALID_INPUT';
-      throw err;
-    }
+    if (!isAddress(address)) throw actionError('INVALID_INPUT', 'mail_open_add_account needs one email address');
     this.recordChange('open_add_account', { email: address });
     return { ok: true, email: address };
+  }
+
+  #signInOf({ email, provider } = {}) {
+    const address = typeof email === 'string' ? email.trim() : '';
+    if (!isAddress(address)) throw actionError('INVALID_INPUT', 'mail_sign_in needs one email address');
+    const id = provider || lookupIspdbByDomain(address.split('@')[1])?.providerId;
+    if (!Object.hasOwn(SIGN_IN_PROVIDERS, id ?? '')) {
+      throw actionError(
+        'PROVIDER_UNKNOWN',
+        'Mail cannot tell who hosts this address. Name the provider (google, microsoft, yahoo or aol), or use mail_setup_discover.',
+      );
+    }
+    const { imap, smtp } = ISPDB_PROVIDERS[id];
+    return { address, id, name: SIGN_IN_PROVIDERS[id], imap, smtp };
+  }
+
+  #accountOf(address) {
+    const same = (account) => String(account.email || '').trim().toLowerCase() === address.toLowerCase();
+    return this.db.listAccounts().find(same);
+  }
+
+  /** A short name for a new account that no saved account and no other sign-in under way has. */
+  #freeAccountName(address) {
+    const underWay = [...this.signInsUnderWay];
+    const again = underWay.find(({ email }) => email.toLowerCase() === address.toLowerCase());
+    if (again) return again.account;
+    const taken = new Set([
+      ...this.db.listAccounts().flatMap(({ id, vaultAccountLabel }) => [id, vaultAccountLabel]),
+      ...underWay.map(({ account }) => account),
+    ]);
+    const slug = (text, size = 32) => text.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+/, '').slice(0, size).replace(/-+$/, '');
+    const free = (name) => name && !taken.has(name);
+    const names = [slug(address.split('@')[0]), slug(address)];
+    for (let n = 2; !names.some(free); n += 1) names.push(`${slug(address, 28)}-${n}`);
+    return names.find(free);
+  }
+
+  /** Starts the provider's sign-in page directly; the sign-in itself is the person's, on that page. */
+  async mailSignIn(input) {
+    const { address, id, imap, smtp } = this.#signInOf(input);
+    const kept = this.#accountOf(address);
+    const account = kept?.vaultAccountLabel || this.#freeAccountName(address);
+    // Held from here on: another sign-in may be asked for before the machine has answered this one.
+    const held = { email: address, account };
+    this.signInsUnderWay.add(held);
+    let flowId;
+    try {
+      ({ flowId } = await this.tcp.startSignIn({ signIn: id, account, email: address }));
+    } catch (err) {
+      this.signInsUnderWay.delete(held);
+      throw err;
+    }
+    const saved = {
+      id: kept?.id ?? account,
+      email: address,
+      displayName: kept?.displayName ?? '',
+      color: kept?.color,
+      authKind: 'oauth2',
+      vaultAccountLabel: account,
+      providerId: id,
+      imap: { ...imap, username: address },
+      smtp: { ...smtp, username: address },
+    };
+    this.db.addSignIn({ flowId, email: address, account: saved }, MAX_SIGN_INS_KEPT);
+    this.#finishSignIn(flowId, saved, held);
+    return { email: address, status: 'waiting_for_person', errorCode: null, account, next: 'The person signs in on the provider\'s page. mail_sign_in_status says how it ended.' };
+  }
+
+  /** After a restart: takes up the sign-ins that were under way, so each still ends. */
+  resumeSignIns() {
+    for (const { flowId, status, account } of this.db.listSignIns()) {
+      if (status === 'waiting_for_person') this.#finishSignIn(flowId, account);
+    }
+  }
+
+  stopSignIns() {
+    this.stopped = true;
+  }
+
+  /** Waits for the end of a sign-in and saves the account, whether or not Mail's window is open. */
+  async #finishSignIn(flowId, account, held = { email: account.email, account: account.vaultAccountLabel }) {
+    this.signInsUnderWay.add(held);
+    try {
+      await this.#awaitSignIn(flowId, account);
+    } finally {
+      this.signInsUnderWay.delete(held);
+    }
+  }
+
+  async #awaitSignIn(flowId, account) {
+    let lost = 0;
+    let result = { status: 'waiting' };
+    while (result.status === 'waiting') {
+      try {
+        result = await this.tcp.signInResult(flowId);
+        if (this.stopped) return;
+        lost = 0;
+      } catch (err) {
+        if (this.stopped) return;
+        lost += 1;
+        if (err?.code === 'NOT_FOUND' || lost >= SIGN_IN_LOOKS_LOST) {
+          result = { status: 'failed', errorCode: 'lost' };
+        } else {
+          await new Promise((resolve) => setTimeout(resolve, 1_000));
+        }
+      }
+    }
+    try {
+      if (result.status === 'connected') {
+        await this.mailAccountRegister({ ...account, vaultBindingId: result.bindingId });
+      }
+      this.db.endSignIn(flowId, result.status === 'connected' ? 'fetching_mail' : result.status, result.errorCode);
+    } catch (err) {
+      this.db.endSignIn(flowId, 'failed', 'not_saved');
+      this.log?.write?.('warn', 'saving a signed-in account failed', JSON.stringify({ error: err?.message ?? String(err) }));
+    }
+  }
+
+  mailSignInStatus() {
+    return { signIns: this.db.listSignIns().map((signIn) => this.#signInStanding(signIn)) };
+  }
+
+  /** `connected` only once mail came: until then, what the first fetch met. */
+  #signInStanding({ flowId, email, status, errorCode, account }) {
+    const standing = (now, code, next) => ({ email, status: now, errorCode: code, ...(next ? { next } : {}) });
+    if (status === 'failed') return standing(status, errorCode, 'This sign-in ended. Start again with mail_sign_in.');
+    if (status !== 'fetching_mail') return standing(status, errorCode);
+    const kept = this.db.getAccount(account.id);
+    if (!kept) return standing('failed', 'account_removed', 'The account is no longer in Mail. Start again with mail_sign_in.');
+    if (kept.status === 'connected') {
+      this.db.endSignIn(flowId, 'connected');
+      return standing('connected', null);
+    }
+    const { server, trouble } = mailServers(kept);
+    const next = {
+      server_unreachable: `The sign-in worked, but Mail cannot reach ${server}. The person checks the server in Account settings; mail_sync tries again.`,
+      server_refused: `${server} refused the sign-in for ${email}. Start again with mail_sign_in; the person signs in with that address.`,
+      mail_not_fetched: 'The sign-in worked, but Mail could not fetch mail. The person looks in Account settings; mail_sync tries again.',
+    }[trouble];
+    return standing(trouble ?? 'fetching_mail', kept.lastErrorCode, next ?? 'The sign-in worked and Mail fetches mail now. Ask again in a moment.');
   }
 
   async mailSetupPlan({ email, preferredRoute = null, authError = null, providerId = null } = {}) {
@@ -1359,24 +1557,35 @@ export class MailActions {
     }
   }
 
+  #discardDraft(draftId, undoToken) {
+    if (!this.db.discardDraft(draftId, undoToken)) return false;
+    if (this.activeComposeDraft?.draftId === draftId) {
+      this.activeComposeDraft = null;
+      this.recordChange('close_compose', { draftId });
+    }
+    this.recordChange('draft_deleted', { draftId });
+    return true;
+  }
+
   mailUndo({ undoToken }) {
     if (typeof undoToken === 'string' && undoToken.startsWith('draft:')) {
       const draftId = undoToken.slice('draft:'.length).trim();
-      const deleted = this.db.deleteDraft(draftId);
-      if (deleted) {
+      const bringBack = `undo-${randomUUID().slice(0, 12)}`;
+      if (this.#discardDraft(draftId, bringBack)) {
         this.#markActivityUndoneByToken(undoToken);
-        if (this.activeComposeDraft?.draftId === draftId) {
-          this.activeComposeDraft = null;
-          this.recordChange('close_compose', { draftId });
-        }
-        this.recordChange('draft_deleted', { draftId });
-        return { undone: true, kind: 'draft', draftId };
+        return { undone: true, kind: 'draft', draftId, undoToken: bringBack };
       }
       return { undone: false, reason: 'not_found' };
     }
+    const restoredDrafts = this.db.restoreDiscardedDrafts(undoToken);
+    for (const draftId of restoredDrafts) this.recordChange('draft_saved', { draftId });
     const ops = this.db.listPendingOpsByUndoToken(undoToken);
-    if (!ops.length) return { undone: false, reason: 'not_found' };
+    if (!restoredDrafts.length) return ops.length ? this.#undoOps(ops, undoToken) : { undone: false, reason: 'not_found' };
+    // The drafts are back, whatever became of the messages: the answer says both.
+    return { ...(ops.length ? this.#undoOps(ops, undoToken) : { undone: true }), restoredDrafts };
+  }
 
+  #undoOps(ops, undoToken) {
     let undoneCount = 0;
     let deferred = false;
     for (const snap of ops) {
@@ -1562,11 +1771,37 @@ export class MailActions {
     return { undone: false };
   }
 
+  /** The draft of a message in the Outbox. A scheduled one has none any more: it is made again from what was to be sent. */
+  #draftOf({ draftId, snapshot }) {
+    if (draftId && this.db.getDraft(draftId)) return draftId;
+    const { vaultBindingId: _account, from: _from, parts, ...written } = snapshot;
+    const draft = this.mailDraft({
+      ...written,
+      ...(draftId ? { draftId } : {}),
+      openCompose: false,
+      parts: parts.map(({ id, sizeBytes: _size, sha256: _sum, ...part }) => ({ stagedPartId: id, ...part })),
+    });
+    return draft.draftId;
+  }
+
   async mailOutboxReconcile({ resolveOutboxId = null, resolution = null } = {}) {
     if (resolveOutboxId && resolution) {
       const row = this.db.getOutboxRow(resolveOutboxId);
       if (!row) return { resolved: false, reason: 'not_found' };
+      if (resolution === 'to_draft') {
+        // Being sent right now: it can no longer be taken back.
+        if (row.status === 'sending' || row.status === 'sent') return { resolved: false, reason: row.status };
+        const draftId = this.#draftOf(row);
+        this.db.updateOutboxStatus(resolveOutboxId, 'drafted');
+        this.outbox?.armScheduledTimer?.();
+        this.recordChange('outbox_resolved', { outboxId: resolveOutboxId, status: 'drafted' });
+        return { resolved: true, outboxId: resolveOutboxId, status: 'drafted', draftId };
+      }
       if (resolution === 'retry_rejected' || resolution === 'send_again') {
+        // The person asks again after a refusal: every recipient gets another try.
+        if (row.status === 'failed') {
+          this.db.updateOutboxStatus(resolveOutboxId, 'queued', { sendAfterMs: 0, recipientOutcomes: {}, rejectedRecipients: [] });
+        }
         const res = await this.outbox.dispatchOutboxRow(resolveOutboxId, {
           retryRejectedOnly: resolution === 'retry_rejected',
           confirmRebind: row.status === 'paused_rebind',
@@ -1579,11 +1814,10 @@ export class MailActions {
         this.recordChange('outbox_resolved', { outboxId: resolveOutboxId, status: res.status });
         return { resolved: true, ...res };
       }
-      const next = resolution === 'mark_sent' ? 'sent' : 'failed';
-      this.db.updateOutboxStatus(resolveOutboxId, next, { lastErrorCode: null });
+      this.db.updateOutboxStatus(resolveOutboxId, 'sent');
       this.outbox?.armScheduledTimer?.();
-      this.recordChange('outbox_resolved', { outboxId: resolveOutboxId, status: next });
-      return { resolved: true, outboxId: resolveOutboxId, status: next };
+      this.recordChange('outbox_resolved', { outboxId: resolveOutboxId, status: 'sent' });
+      return { resolved: true, outboxId: resolveOutboxId, status: 'sent' };
     }
     return { results: await this.outbox.reconcileOutbox({ retryQueued: true, ignoreBackoff: true }) };
   }

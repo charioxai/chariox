@@ -223,12 +223,14 @@ export async function uploadBrowserFiles({
     metadataByFile.push({ ...metadata, size });
   }
 
-  const staged = await stageUploads({ files, metadata: metadataByFile,
-    browserIdentity: connection.browserInstanceId, signal, connection }).catch(error => {
+  const stagingFailed = error => {
     if (error?.code === "browser_action_cancelled") throw error;
     throw new BrowserFileTransferError("browser_upload_staging_unavailable",
       error?.code === "browser_upload_staging_unavailable" ? error.message : "upload staging could not prepare private files");
-  });
+  };
+  const staged = await stageUploads({ files, metadata: metadataByFile,
+    browserIdentity: connection.browserInstanceId, signal, connection }).catch(stagingFailed);
+  let failure;
   let objectId;
   let chooserIntercepted = false;
   let chooserWait;
@@ -324,7 +326,7 @@ export async function uploadBrowserFiles({
     // Dispatch may have succeeded even if its reply is lost. Retain these
     // browser-owned File backing bytes across CDP/controller reconnects.
     await assertChooserContext();
-    await staged.markExposed();
+    try { await staged.markExposed(); } catch (error) { stagingFailed(error); }
     await assertChooserContext();
     await assertContext();
     await assertCurrentDocument(connection, sessionId, targetId, documentId);
@@ -335,13 +337,14 @@ export async function uploadBrowserFiles({
       sessionId,
     ));
   } catch (error) {
-    if (error?.code !== "browser_cdp_command_failed") throw error;
-    throw staleFileInput();
+    failure = error?.code === "browser_cdp_command_failed" ? staleFileInput() : error;
+    throw failure;
   } finally {
     chooserWait?.cancel();
     if (chooserIntercepted) await connection.send("Page.setInterceptFileChooserDialog", { enabled: false }, sessionId).catch(() => {});
     if (objectId) await connection.send("Runtime.releaseObject", { objectId }, sessionId).catch(() => {});
-    await staged.discard();
+    // The first failure says why; a cleanup that meets the same held lock must not replace it.
+    try { await staged.discard(); } catch (error) { if (!failure) throw error; }
   }
   return {
     target_id: targetId,

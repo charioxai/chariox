@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! whisper.cpp behind a small trait so the service can be tested without a model.
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -7,6 +9,21 @@ use whisper_rs::{
 };
 
 use super::languages::RecognitionLanguages;
+use crate::phone_cores::SpeechCores;
+
+extern "C" {
+    fn speech_processor_name() -> *const std::ffi::c_char;
+}
+
+/// Which build of the speech library's processor part this computer runs (`speech/speech-processors.c`):
+/// "plain" runs everywhere, the others are faster. A kernel whose library was compiled without
+/// `.cargo/config.toml`, for the build computer's processor only, does not link.
+pub(super) fn speech_processor() -> &'static str {
+    // SAFETY: no arguments; returns a pointer to one of a few constant strings.
+    unsafe { std::ffi::CStr::from_ptr(speech_processor_name()) }
+        .to_str()
+        .unwrap_or("unknown")
+}
 
 /// Whisper segments at or above this no-speech probability are dropped as silence hallucinations.
 const WHISPER_NO_SPEECH_PROB_THRESHOLD: f32 = 0.6;
@@ -85,6 +102,10 @@ pub(crate) trait SpeechEngine: Send + Sync {
         Ok(())
     }
 
+    /// Ends a load that has begun; whoever waits for it gets an error.
+    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+    fn stop_loading(&self) {}
+
     /// Whether streaming partials finish fast enough not to stall final transcription on Stop.
     fn supports_fast_partials(&self) -> bool {
         true
@@ -124,6 +145,7 @@ struct Loaded {
 #[derive(Default)]
 pub(crate) struct WhisperEngine {
     loaded: Mutex<Option<Loaded>>,
+    cores: SpeechCores,
 }
 
 impl WhisperEngine {
@@ -135,7 +157,9 @@ impl WhisperEngine {
         if let Some(current) = loaded.as_ref().filter(|current| current.model == model) {
             return Ok(current.context.clone());
         }
+        let _held = self.cores.hold_this_thread();
         let path = model.to_str().ok_or("the model path is not valid UTF-8")?;
+        tracing::info!(processor = speech_processor(), "loading the speech model");
         let context = Arc::new(
             WhisperContext::new_with_params(path, WhisperContextParameters::default())
                 .map_err(|error| format!("cannot load the speech model: {error}"))?,
@@ -176,6 +200,7 @@ impl SpeechEngine for WhisperEngine {
             return None;
         }
         let context = self.context(model).ok()?;
+        let _held = self.cores.hold_this_thread();
         let mut state = context.create_state().ok()?;
         let threads = std::thread::available_parallelism().map_or(2, |count| count.get().min(4));
         most_likely(&mut state, samples, candidates, threads).ok()
@@ -194,6 +219,7 @@ impl SpeechEngine for WhisperEngine {
             });
         }
         let context = self.context(model)?;
+        let _held = self.cores.hold_this_thread();
         let threads = std::thread::available_parallelism().map_or(2, |count| count.get().min(4));
         if languages.allows_multiple() {
             let spans = super::audio::split_pause_segments(samples);

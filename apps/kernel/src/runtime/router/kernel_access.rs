@@ -344,9 +344,9 @@ impl CommandRouter {
         Ok(LocalDaemonResponse::AttachmentsHeartbeated { lapsed })
     }
 
-    /// Pairing the gateway with a kernel carries an admission secret: a person's act at a
-    /// Chariox terminal. Forgetting one only reduces reach: an ordinary owner action that the
-    /// owner's agents also take (row 405), already admitted as the owner upstream.
+    /// Pairing the gateway with a kernel is open to the owner at a Chariox terminal or an
+    /// Assistant acting for the person (row 1628 / tracker #388), while staying refused to
+    /// ordinary Room agents and external agents. Forgetting one only reduces reach.
     async fn machine_pairing(
         &self,
         command: &KernelCommand,
@@ -354,18 +354,20 @@ impl CommandRouter {
     ) -> Result<LocalDaemonResponse, DaemonError> {
         let as_owner =
             command_caller_user_id(command) == self.config_projection.local_owner_user_id();
+        let assistant_origin = self.runtime_state.assistant_approval_origin(command);
         let owner = as_owner
             && (command.is_terminal_caller()
+                || assistant_origin.is_some()
                 || matches!(request, LocalDaemonRequest::ForgetGatewayKernel(_)));
         if !owner {
             return Err(denied(
-                "only the kernel's owner at a Chariox terminal can pair a kernel",
+                "only the kernel's owner at a Chariox terminal or an Assistant can pair a kernel",
             ));
         }
         let outcome = match request {
             LocalDaemonRequest::JoinKernelLink(join) => self
                 .kernel_gateway
-                .join(join.clone())
+                .join(join.clone(), assistant_origin)
                 .await
                 .map(|kernel| LocalDaemonResponse::GatewayKernelJoined { kernel }),
             LocalDaemonRequest::ForgetGatewayKernel(forget) => self
@@ -787,6 +789,7 @@ mod user_domain_admission_tests {
             grant_id: "access-1".into(),
             harness: "codex".into(),
             assistant: false,
+            person_asked: false,
         };
         let answer = router
             .dispatch_remote_sudo(&command, &origin, &request)
@@ -818,6 +821,7 @@ mod user_domain_admission_tests {
                 via,
                 protocol: Some(crate::local::LOCAL_DAEMON_PROTOCOL_VERSION),
                 update: crate::local::GatewayKernelUpdate::Current,
+                approved_by: None,
             }
         };
         let gateway = vec![
@@ -902,6 +906,8 @@ mod voice_settings_admission_tests {
         let settings = [
             dictation(DictationCommand::Status),
             dictation(DictationCommand::DownloadModel),
+            dictation(DictationCommand::DownloadBetterModel { mobile_data: false }),
+            dictation(DictationCommand::UseBetterModel { on: true }),
             dictation(DictationCommand::SetService {
                 service: crate::local::DictationProvider::Openai,
             }),
@@ -952,6 +958,10 @@ mod voice_settings_admission_tests {
                 offset: 0,
             }),
             voice(VoiceCommand::CancelSpeak { utterance_id: None }),
+            voice(VoiceCommand::RecordOwnerVoice {
+                upload_id: "u".into(),
+            }),
+            voice(VoiceCommand::DeleteOwnerVoice),
             voice(VoiceCommand::Capabilities),
             voice(VoiceCommand::BindAppProvider {
                 installation_id: "i".into(),

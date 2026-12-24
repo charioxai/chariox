@@ -132,7 +132,7 @@ def main():
                 w,h=raw.get('width'),raw.get('height')
                 if type(w) is not int or type(h) is not int or type(raw.get('length')) is not int:raise ValueError('raw bound')
                 size=w*h*4
-                if not (1<=w<=2560 and 1<=h<=2560 and w*h<=2560*1600) or raw.get('format')!='bgr0' or raw['length']!=size:raise ValueError('raw bound')
+                if not (1<=w<=2560 and 1<=h<=2816 and w*h<=2560*2816) or raw.get('format')!='bgr0' or raw['length']!=size:raise ValueError('raw bound')
                 if raw.get('shared'):
                     shared=raw['shared']
                     if not isinstance(shared, dict) or not isinstance(shared.get('path'), str) or type(shared.get('length')) is not int or shared['length']!=size:raise ValueError('shared size')
@@ -171,7 +171,7 @@ def main():
                         raise ValueError('crop bound')
                     cw-=cw%2;ch-=ch%2
                     frame=av.VideoFrame.from_ndarray(frame.to_ndarray(format='rgb24')[y:y+ch,x:x+cw],format='rgb24')
-            if request.get('operation')!='stripes' and (frame.width > 2560 or frame.height > 2560 or frame.width * frame.height > 2560 * 1600):
+            if request.get('operation')!='stripes' and (frame.width > 2560 or frame.height > 2816 or frame.width * frame.height > 2560 * 2816):
                 raise ValueError('geometry bound')
             if request.get('operation')=='stripes':
                 import importlib.util
@@ -245,10 +245,11 @@ def main():
             # cadence. Hardware retains native DPR; protected exact PNG/tiles
             # never pass through this branch. Bounded experimental clients accept
             # CSS-sized or1080p-to720p video and upscale into the native canvas.
+            reformat_cs={'dst_colorspace':'itu709'} if selected=='vp8' else {}
             if request.get('raw',{}).get('motion') is True and (frame.width,frame.height)==(2560,1600) and request['bitrate']<=16000000:
-                frame=frame.reformat(width=1280,height=800,format='yuv420p')
+                frame=frame.reformat(width=1280,height=800,format='yuv420p',**reformat_cs)
             elif request.get('raw',{}).get('motion') is True and (frame.width,frame.height)==(1920,1080) and request['bitrate']<=16000000:
-                frame=frame.reformat(width=1280,height=720,format='yuv420p',interpolation='FAST_BILINEAR')
+                frame=frame.reformat(width=1280,height=720,format='yuv420p',interpolation='FAST_BILINEAR',**reformat_cs)
             software_h264=os.environ.get('CHARIOX_BROWSER_DISPLAY_SOFTWARE_ENCODER','libx264')
             if selected.startswith('avc1') and software_h264 not in ('libx264','libopenh264'):raise ValueError('software H264 selection')
             config = (frame.width, frame.height, request['bitrate'], selected,software_h264,repr(regions))
@@ -286,7 +287,7 @@ def main():
                      'x264-params':f'keyint=infinite:scenecut=0:sync-lookahead=0:repeat-headers=1:annexb=1:rc-lookahead=0{private_qp}:bitrate={codec.bit_rate//1000}:vbv-maxrate={codec.bit_rate//1000}:vbv-bufsize={max(32,codec.bit_rate*3//120000)}:filler=0'}
                 configuration, sequence = config, 0
                 mask_guard=protection.DecodedMaskGuard(selected) if regions else None
-            frame = frame.reformat(format='yuv420p')
+            frame = frame.reformat(format='yuv420p',**reformat_cs)
             # PNG decoders mark every input as I; clear that hint for inter prediction.
             frame.pict_type = av.video.frame.PictureType.I if request.get('reset') else av.video.frame.PictureType.NONE
             # Image demuxers supply their own timebase (often 25fps). Its PTS must

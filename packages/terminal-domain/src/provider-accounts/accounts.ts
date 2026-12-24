@@ -26,10 +26,16 @@ export function providerAccountGroups(kernelId: KernelId, profiles: readonly Pro
       identitySummary: profile.identity_summary ?? null,
       plan: providerAccountPlan(profile),
       managementUrl: openCodeManagementUrl(profile),
+      preferredLoginMethod: profile.preferred_login_method ?? null,
     })
     groups.set(profile.provider, accounts)
   }
   return [...groups].map(([provider, accounts]) => ({ provider, accounts }))
+}
+
+/** The sign-in method the machine wants offered first for a new account of this provider: the one its listed accounts name. */
+export function providerPreferredLoginMethod(groups: readonly ProviderAccountsGroup[], provider: string): string | null {
+  return groups.find(group => group.provider === provider)?.accounts.find(account => account.preferredLoginMethod)?.preferredLoginMethod ?? null
 }
 
 function providerAccountPlan(profile: ProviderAccountProfile): string | null {

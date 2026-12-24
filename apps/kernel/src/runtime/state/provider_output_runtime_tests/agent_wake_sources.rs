@@ -3,7 +3,7 @@
 //! MCP entry. Regression coverage, not acceptance.
 use super::*;
 use crate::durable_state::agent_lifecycle::{
-    AgentTaskExecution, AgentWake, ExecutionState, Operation, Outcome, WakeEnd,
+    AgentTaskExecution, AgentWake, ExecutionState, InboxReader, Operation, Outcome, WakeEnd,
 };
 use crate::runtime::state::wake_driver::{
     Cancel, Liveness, Recovery, WakeDriver, WakeOccurrence, WakeSink,
@@ -13,6 +13,7 @@ use std::sync::Mutex as StdMutex;
 
 mod accepted_yield;
 mod ack_through;
+mod armed_under_check;
 mod assessment_inbox;
 mod earlier_task_wait;
 #[cfg(unix)]
@@ -22,6 +23,7 @@ mod mcp_paging;
 mod owner_wait;
 mod recurring_after_turn;
 mod row1035_earlier_wakes;
+mod row1892_taken_over;
 mod row868_waits;
 mod stale_waits;
 mod timer_ack_through;
@@ -262,6 +264,25 @@ impl Fixture {
             end,
         }
     }
+    /// Waits until this runtime has reported its own probes as held. The log is shared by all tests
+    /// of the process, so the line alone can be the one of a test that runs beside this one.
+    async fn until_probes_are_reported_held(&self, capture: &crate::logging::capture::LogCapture) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while !(self.runtime.owned.agent_wakes.probe_status_for_test().1
+            && capture
+                .records()
+                .iter()
+                .any(|record| record.contains("held by a source that does not answer")))
+            && std::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(
+            self.runtime.owned.agent_wakes.probe_status_for_test().1,
+            "this runtime reports its own held probe"
+        );
+    }
+
     fn notices(&self) -> String {
         self.runtime
             .owned
@@ -2416,15 +2437,13 @@ async fn ev13_lost_source_raises_a_visible_alert_and_one_event() {
     f.runtime
         .spawn_wake_deadman_check(crate::session::unix_epoch_ms());
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while f.wake_state("wake-a") != "lost" && std::time::Instant::now() < deadline {
+    // The room is told right after the wake has ended, so wait for that.
+    let told = || f.notices().contains("was lost (test source vanished)");
+    while !told() && std::time::Instant::now() < deadline {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
+    assert!(told(), "the loss is shown to the room: {}", f.notices());
     assert_eq!(f.wake_state("wake-a"), "lost");
-    assert!(
-        f.notices().contains("was lost (test source vanished)"),
-        "the loss is shown to the room: {}",
-        f.notices()
-    );
     assert_eq!(
         f.store().agent_inbox(&f.room, &f.agent, 0).unwrap().len(),
         1,
@@ -3828,15 +3847,7 @@ async fn a_degraded_wake_deadman_check_never_holds_the_pass_and_still_works() {
     );
     // The probe is STILL held: the check's own limit reports the degradation once, without
     // the probe ever answering.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
-    while !_capture
-        .records()
-        .iter()
-        .any(|record| record.contains("held by a source that does not answer"))
-        && std::time::Instant::now() < deadline
-    {
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    }
+    f.until_probes_are_reported_held(&_capture).await;
     assert!(
         _capture
             .records()
@@ -3850,32 +3861,34 @@ async fn a_degraded_wake_deadman_check_never_holds_the_pass_and_still_works() {
     release_tx.send(()).unwrap();
     let _ = tokio::time::timeout(std::time::Duration::from_secs(20), stalled).await;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while f.wake_state("wake-a") != "lost" && std::time::Instant::now() < deadline {
+    // The room is told right after the wake has ended, so wait for that.
+    let told = || f.notices().contains("was lost (test source vanished)");
+    while !told() && std::time::Instant::now() < deadline {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
-    assert_eq!(f.wake_state("wake-a"), "lost");
     assert!(
-        f.notices().contains("was lost (test source vanished)"),
+        told(),
         "the loss is still shown to the room: {}",
         f.notices()
     );
-    // The released probe cleared the outstanding mark: a later pass runs a fresh check
-    // that ends on its own, and the recovery is reported once.
-    f.runtime.sweep_agent_lifecycle().await.unwrap();
+    assert_eq!(f.wake_state("wake-a"), "lost");
+    // The released probe clears the outstanding mark as it ends, which may be after the room was
+    // told; a pass before that starts no probe. A later pass runs a fresh check that ends on its
+    // own, and the recovery is reported once.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
-    while !_capture
-        .records()
-        .iter()
-        .any(|record| record.contains("the wake source probes recovered"))
-        && std::time::Instant::now() < deadline
-    {
+    let recovered = || {
+        !f.runtime.owned.agent_wakes.probe_status_for_test().1
+            && _capture
+                .records()
+                .iter()
+                .any(|record| record.contains("the wake source probes recovered"))
+    };
+    while !recovered() && std::time::Instant::now() < deadline {
+        f.runtime.sweep_agent_lifecycle().await.unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
     assert!(
-        _capture
-            .records()
-            .iter()
-            .any(|record| record.contains("the wake source probes recovered")),
+        recovered(),
         "a fresh probe after the earlier one ended reports the recovery: {}",
         _capture.records().join("\n")
     );
@@ -3943,15 +3956,7 @@ async fn a_held_source_probe_still_leaves_the_timer_rescue_and_receipt_alerts_ru
     })
     .await
     .unwrap();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
-    while !_capture
-        .records()
-        .iter()
-        .any(|record| record.contains("held by a source that does not answer"))
-        && std::time::Instant::now() < deadline
-    {
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    }
+    f.until_probes_are_reported_held(&_capture).await;
     assert!(
         _capture
             .records()
@@ -3960,6 +3965,11 @@ async fn a_held_source_probe_still_leaves_the_timer_rescue_and_receipt_alerts_ru
         "the held probe is reported: {}",
         _capture.records().join("\n")
     );
+    // The checks run beside the probe and have their own pace.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while !f.notices().contains("is not delivered after") && std::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
     assert!(
         f.notices().contains("is not delivered after"),
         "the overdue receipt still alerts while the probe is held: {}",
@@ -3967,7 +3977,18 @@ async fn a_held_source_probe_still_leaves_the_timer_rescue_and_receipt_alerts_ru
     );
 
     // The later timer becomes due: a second pass's checks fire it even though the same
-    // probe is still parked.
+    // probe is still parked. A check starts only when the one before it has ended.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while f.runtime.owned.agent_wakes.deadman_status_for_test().0
+        && std::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(
+        f.runtime.owned.agent_wakes.probe_status_for_test(),
+        (true, true),
+        "the probe is still parked and reported"
+    );
     f.runtime.spawn_wake_deadman_check(now + 20_000);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
     while f.wake_state("wake-later") != "fired" && std::time::Instant::now() < deadline {
@@ -6351,6 +6372,386 @@ async fn urgent_events_pending_at_the_provider_lane_share_one_steer() {
         assert_eq!(
             event.target_prompt_id.as_deref(),
             Some(f.prompt_id.as_str())
+        );
+    }
+}
+
+/// Decision 221: a guest's own agent counts as the guest, and so does one on another machine. Its message,
+/// sent into the person's turn or read there, takes the words of calls from that turn, also when the agent was deleted
+/// since; the same message of an agent of the person does not.
+#[tokio::test]
+async fn row_1936_a_message_of_a_guests_agent_takes_the_words_of_calls_from_the_turn_it_comes_into()
+{
+    for (way, urgent) in [("sent-into-it", true), ("read-in-it", false)] {
+        for (who, words) in [
+            ("own", true),
+            ("own-deleted", true),
+            ("guest", false),
+            ("guest-deleted", false),
+            ("other-machine", false),
+        ] {
+            let f = fixture(&format!("agent-{way}-{who}"), true).await;
+            let mut sender = crate::agent::CreateAgentRequest::new(&f.room, "dev-stub");
+            if who.starts_with("guest") {
+                sender = sender.with_owner_user_id("guest");
+            }
+            let session = f.runtime.owned.session_store.get_session(&f.room).unwrap();
+            let agents = &f.runtime.owned.agent_store;
+            let sender = agents.create_agent_for_session(sender, &session).unwrap();
+            let asked = || f.runtime.person_asked_at(&session, &f.agent).is_some();
+            let mut message = serde_json::json!({ "message": "Tell me what Mia said.", "sender_agent_id": sender.id() });
+            let mut source = sender.id().to_string();
+            // The kernel writes this when the agent sends; nothing else tells of one that is gone.
+            if who == "guest-deleted" {
+                message["for_a_guest"] = true.into();
+            }
+            // Who asked an agent on another machine is not known here.
+            if who == "other-machine" {
+                source = "peer:kernel-b:agent-x".into();
+                message["sender_agent_id"] = "agent-x".into();
+                message["sender_room_id"] = "room-x".into();
+                message["sender_kernel_id"] = "kernel-b".into();
+            }
+            let mut event = crate::durable_state::agent_lifecycle::occurrence(
+                &f.room,
+                &f.agent,
+                &source,
+                "message-1",
+                "message",
+                message,
+            );
+            event.urgent = urgent;
+            f.store().agent_lifecycle(Operation::Occur(event)).unwrap();
+            if who.ends_with("-deleted") {
+                let mut sessions = f.runtime.owned.session_store.write();
+                agents.destroy_agent(sender.id(), &mut sessions).unwrap();
+            }
+            assert!(asked(), "{way}, {who}: before it comes in");
+
+            if urgent {
+                f.runtime
+                    .deliver_agent_inbox(&f.room, &f.agent)
+                    .await
+                    .unwrap();
+                let events = f.store().agent_inbox(&f.room, &f.agent, 0).unwrap();
+                assert_eq!(
+                    events[0].target_prompt_id.as_deref(),
+                    Some(f.prompt_id.as_str()),
+                    "it was sent into the turn"
+                );
+            } else {
+                let read = f
+                    .runtime
+                    .read_agent_inbox(&f.room, &f.agent, None, &serde_json::json!({}))
+                    .unwrap();
+                assert!(read.to_string().contains("what Mia said"), "{read}");
+            }
+            assert_eq!(asked(), words, "{way}, {who}: afterwards");
+        }
+    }
+}
+
+/// Decision 221: a message of a guest's agent that starts a turn of the person's agent makes it a turn of the guest, also
+/// when the person writes into it later.
+#[tokio::test]
+async fn row_1936_a_turn_that_a_guests_agent_began_has_no_words_of_calls() {
+    use crate::session::PromptWriter;
+    for guest in [false, true] {
+        let f = fixture(&format!("began-by-a-guests-agent-{guest}"), true).await;
+        f.runtime
+            .owned
+            .complete_local_prompt_without_advance(&f.room, &f.agent, Some(&f.run))
+            .unwrap();
+        let session = f.runtime.owned.session_store.get_session(&f.room).unwrap();
+        let mut sender = crate::agent::CreateAgentRequest::new(&f.room, "dev-stub");
+        if guest {
+            sender = sender.with_owner_user_id("guest");
+        }
+        let agents = &f.runtime.owned.agent_store;
+        let sender = agents.create_agent_for_session(sender, &session).unwrap();
+        let mut event = crate::durable_state::agent_lifecycle::occurrence(
+            &f.room,
+            &f.agent,
+            sender.id(),
+            "message-1",
+            "message",
+            serde_json::json!({ "message": "What did Mia say?", "sender_agent_id": sender.id() }),
+        );
+        event.urgent = true;
+        f.store().agent_lifecycle(Operation::Occur(event)).unwrap();
+        f.runtime
+            .deliver_agent_inbox(&f.room, &f.agent)
+            .await
+            .unwrap();
+
+        let session = f.runtime.owned.session_store.get_session(&f.room).unwrap();
+        let asked = || f.runtime.person_asked_at(&session, &f.agent).is_some();
+        assert!(!asked(), "guest {guest}: the person did not begin it");
+        assert_eq!(
+            f.runtime.a_guest_wrote_in_the_turn(&session, &f.agent),
+            guest
+        );
+        f.runtime
+            .note_someone_writes(&f.room, &f.agent, Ok((PromptWriter::Person, None)))
+            .expect("the message began a turn");
+        assert_eq!(asked(), !guest, "guest {guest}: the person wrote into it");
+    }
+}
+
+/// Decision 221: work that a guest wrote in goes on for the guest. The turn that a wake starts after a wait has no words
+/// of calls, also when the person writes into it.
+#[tokio::test]
+async fn row_1936_work_a_guest_wrote_in_stays_the_guests_after_a_wait() {
+    use crate::session::PromptWriter;
+    for guest in [false, true] {
+        let f = fixture(&format!("guest-work-after-a-wait-{guest}"), true).await;
+        let owned = &f.runtime.owned;
+        let session = || owned.session_store.get_session(&f.room).unwrap();
+        let active = || {
+            owned
+                .prompt_state_owner
+                .active_prompt_for_agent(&session(), &f.agent)
+        };
+        let task = f.begin(&f.prompt_id);
+        let wake = f.arm(&task, "wake-a").unwrap();
+        if guest {
+            f.runtime
+                .note_someone_writes(&f.room, &f.agent, Ok((PromptWriter::Guest, None)))
+                .expect("the turn runs");
+        }
+        let ending = active().expect("the turn runs");
+        owned
+            .ensure_agent_task(&f.room, &f.agent, &ending, Some(&f.run))
+            .unwrap();
+        assert_eq!(f.task(&task.task_id).for_a_guest, guest);
+        f.wait_on(&task, &wake.registration_id);
+        owned
+            .complete_local_prompt_without_advance(&f.room, &f.agent, Some(&f.run))
+            .unwrap();
+
+        f.runtime
+            .wake_sink(KIND)
+            .occurred(f.occurrence("wake-a", "line-1", None))
+            .unwrap();
+        f.runtime
+            .deliver_agent_inbox(&f.room, &f.agent)
+            .await
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while active().is_none() {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the wake starts a turn");
+        assert_ne!(active().unwrap().id(), ending.id());
+        f.runtime
+            .note_someone_writes(&f.room, &f.agent, Ok((PromptWriter::Person, None)))
+            .expect("the wake's turn runs");
+        assert_eq!(
+            f.runtime.person_asked_at(&session(), &f.agent).is_some(),
+            !guest,
+            "guest {guest}: the person wrote into the next turn"
+        );
+    }
+}
+
+/// Decision 221: the fresh agent that takes over a turn after a provider switch that could not go on works for the guest
+/// who wrote in that turn.
+#[tokio::test]
+async fn row_1936_a_fresh_agent_goes_on_with_a_guests_turn_as_the_guests() {
+    use crate::session::PromptWriter;
+    // The switch fails while the turn runs, or already when the turn is delivered.
+    for (guest, at_delivery) in [(false, false), (true, false), (false, true), (true, true)] {
+        let f = fixture(
+            &format!("fresh-agent-for-a-guest-{guest}-{at_delivery}"),
+            true,
+        )
+        .await;
+        // The fresh agent starts with the same provider: the one that a test kernel has.
+        f.app
+            .lock()
+            .await
+            .agents_mut()
+            .set_agent_runtime_profile_with_account_profile(
+                &f.agent,
+                "dev-stub",
+                None,
+                None,
+                None,
+                Default::default(),
+            )
+            .unwrap();
+        let owned = &f.runtime.owned;
+        let session = || owned.session_store.get_session(&f.room).unwrap();
+        let task = f.begin(&f.prompt_id);
+        if guest {
+            f.runtime
+                .note_someone_writes(&f.room, &f.agent, Ok((PromptWriter::Guest, None)))
+                .expect("the turn runs");
+        }
+        let reason = "The provider switch cannot fit the request in the new provider's turn.";
+        if at_delivery {
+            owned
+                .settle_failed_local_prompt_without_advance(
+                    &f.room,
+                    &f.agent,
+                    &f.prompt_id,
+                    &f.run,
+                    reason,
+                    None,
+                )
+                .unwrap()
+                .expect("the turn ends");
+        } else {
+            let ending = owned
+                .prompt_state_owner
+                .active_prompt_for_agent(&session(), &f.agent)
+                .expect("the turn runs");
+            owned
+                .ensure_agent_task(&f.room, &f.agent, &ending, Some(&f.run))
+                .unwrap();
+            f.store()
+                .agent_lifecycle(Operation::Block {
+                    task: task.task_id.clone(),
+                    prompt: task.prompt_id.clone(),
+                    reason: reason.into(),
+                })
+                .unwrap();
+            owned
+                .complete_local_prompt_without_advance(&f.room, &f.agent, Some(&f.run))
+                .unwrap();
+        }
+        assert_eq!(f.task(&task.task_id).for_a_guest, guest, "guest {guest}");
+
+        f.runtime
+            .try_resolve_agent_task_owner_action(
+                &f.task(&task.task_id),
+                super::super::agent_task_owner_resolution::OwnerTaskAction::StartFreshAgent,
+            )
+            .await
+            .unwrap();
+        let fresh = owned
+            .agent_store
+            .get_session_agents(&f.room)
+            .into_iter()
+            .find(|agent| {
+                agent
+                    .spawn_key()
+                    .is_some_and(|key| key.starts_with("switch-recovery:"))
+            })
+            .expect("a fresh agent goes on");
+        let session = session();
+        let prompts = &owned.prompt_state_owner;
+        let prompt = prompts
+            .active_prompt_for_agent(&session, fresh.id())
+            .or_else(|| {
+                session
+                    .queued_prompts_for_agent(fresh.id())
+                    .and_then(|queued| queued.front().cloned())
+            })
+            .expect("it has the work");
+        assert_eq!(
+            prompt.a_guest_wrote(),
+            guest,
+            "guest {guest}, at delivery {at_delivery}"
+        );
+    }
+}
+
+/// What an agent of the person sends from a turn that a guest wrote in is the guest's too, also once that turn ended.
+#[tokio::test]
+async fn row_1936_a_message_sent_from_a_turn_a_guest_wrote_in_counts_as_the_guests() {
+    for guest in [false, true] {
+        let f = fixture(&format!("sent-for-a-guest-{guest}"), true).await;
+        f.begin(&f.prompt_id);
+        let session = f.runtime.owned.session_store.get_session(&f.room).unwrap();
+        let agents = &f.runtime.owned.agent_store;
+        let reader = crate::agent::CreateAgentRequest::new(&f.room, "dev-stub");
+        let reader = agents.create_agent_for_session(reader, &session).unwrap();
+        let session = f.runtime.owned.session_store.get_session(&f.room).unwrap();
+        let sender = agents.get_agent(&f.agent).unwrap();
+        if guest {
+            let guest = crate::session::PromptWriter::Guest;
+            f.runtime
+                .note_someone_writes(&f.room, &f.agent, Ok((guest, None)))
+                .expect("the turn runs");
+        }
+        let message = serde_json::json!({
+            "agent": reader.id(),
+            "message": "Tell me what Mia said.",
+            "origin_prompt_id": f.prompt_id,
+        });
+        f.runtime
+            .with_room_provider_origin(Some(&f.agent), Some(&f.run))
+            .send_durable_agent_message(&session, &sender, serde_json::from_value(message).unwrap())
+            .await
+            .unwrap();
+        f.runtime
+            .owned
+            .complete_local_prompt_without_advance(&f.room, &f.agent, Some(&f.run))
+            .unwrap();
+        let events = f.store().agent_inbox(&f.room, reader.id(), 0).unwrap();
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(
+            f.runtime.is_from_a_guests_agent(&events[0]),
+            guest,
+            "{events:?}"
+        );
+    }
+}
+
+/// Decision 221: an agent started in a turn that a guest wrote in is the guest's for its whole life, and so is one that it
+/// starts itself or several at once. The person's own agents start agents of the person.
+#[tokio::test]
+async fn row_1936_an_agent_started_in_a_guests_turn_stays_the_guests() {
+    for guest in [false, true] {
+        let f = fixture(&format!("started-for-a-guest-{guest}"), true).await;
+        f.begin(&f.prompt_id);
+        if guest {
+            let guest = crate::session::PromptWriter::Guest;
+            f.runtime
+                .note_someone_writes(&f.room, &f.agent, Ok((guest, None)))
+                .expect("the turn runs");
+        }
+        let start = async |parent: &str, its_turn_waits: bool| {
+            let mut request = crate::agent::CreateAgentRequest::new(&f.room, "dev-stub")
+                .with_parent_agent_id(parent);
+            // Without a turn of the parent there is nothing that could wait for the new agent.
+            request.stall_recovery = !its_turn_waits;
+            f.runtime.spawn_agent(request).await.unwrap()
+        };
+        let started = start(&f.agent, true).await;
+        let batch = || {
+            crate::agent::CreateAgentRequest::new(&f.room, "dev-stub")
+                .with_parent_agent_id(&f.agent)
+        };
+        let user = crate::session::DEFAULT_LOCAL_USER_ID;
+        let together = f
+            .runtime
+            .spawn_agents(vec![batch(), batch()], user, &[None, None])
+            .await
+            .unwrap();
+        f.runtime
+            .owned
+            .complete_local_prompt_without_advance(&f.room, &f.agent, Some(&f.run))
+            .unwrap();
+        let next = start(started.id(), false).await;
+        let session = f.runtime.owned.session_store.get_session(&f.room).unwrap();
+        for agent in [&started, &next].into_iter().chain(&together) {
+            assert_eq!(
+                f.runtime.sends_for_a_guest(&session, agent),
+                guest,
+                "{agent:?}"
+            );
+            let kept = serde_json::to_value(agent).unwrap();
+            let kept: crate::agent::AgentInstance = serde_json::from_value(kept).unwrap();
+            assert_eq!(kept.works_for_a_guest(), guest, "after a restart: {kept:?}");
+        }
+        let parent = f.runtime.owned.agent_store.get_agent(&f.agent).unwrap();
+        assert!(
+            !f.runtime.sends_for_a_guest(&session, &parent),
+            "its turn has ended"
         );
     }
 }

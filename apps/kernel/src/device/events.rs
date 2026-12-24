@@ -3,6 +3,7 @@
 //! nothing on a timer: it reads a service once when it starts and again when one of the service's
 //! change signals names something it follows. A change counts once it has held for a while, so a
 //! connection that drops for a second or a headset that reconnects at once says nothing.
+use super::battery_saving::{Charge, ASK_AT, CHARGED_UNSEEN_AT, ENOUGH_AT};
 use super::signals::{self, Signals, Told, Watched};
 use super::{
     bluetooth, bus_name, error_name, log_debug, log_info, log_warn, mobile, network, power, Bus,
@@ -45,6 +46,12 @@ impl Area {
 enum Fact {
     BatteryLow,
     BatteryFull,
+    /// What battery saving goes by, see `Charge`.
+    BatteryShort,
+    BatteryPlugged,
+    BatteryRecharged,
+    BatteryEnough,
+    BatteryBelowEnough,
     SimMissing,
     SimPinRequired,
     SimReady,
@@ -58,7 +65,13 @@ enum Fact {
 impl Fact {
     fn area(&self) -> Area {
         match self {
-            Self::BatteryLow | Self::BatteryFull => Area::Power,
+            Self::BatteryLow
+            | Self::BatteryFull
+            | Self::BatteryShort
+            | Self::BatteryPlugged
+            | Self::BatteryRecharged
+            | Self::BatteryEnough
+            | Self::BatteryBelowEnough => Area::Power,
             Self::SimMissing | Self::SimPinRequired | Self::SimReady | Self::MobileNetwork => {
                 Area::Modem
             }
@@ -203,9 +216,17 @@ impl Facts {
             (Fact::Bluetooth(address), false) => Some(DeviceEvent::BluetoothDisconnected {
                 name: bluetooth_name(address),
             }),
-            // A battery that is no longer low or full, a SIM that is back, unlocked or busy:
+            // Battery saving's own rules are no news. A battery that is no longer low or full, a SIM that is back, unlocked or busy:
             // the opposite events say what came instead.
             (
+                Fact::BatteryShort
+                | Fact::BatteryPlugged
+                | Fact::BatteryRecharged
+                | Fact::BatteryEnough
+                | Fact::BatteryBelowEnough,
+                _,
+            )
+            | (
                 Fact::BatteryLow
                 | Fact::BatteryFull
                 | Fact::SimMissing
@@ -214,6 +235,27 @@ impl Facts {
                 false,
             ) => None,
         }
+    }
+
+    /// The settled charge; `None` until the battery was read once.
+    fn charge(&self) -> Option<Charge> {
+        let settled = |fact| self.facts.get(&fact).map(|settling| settling.settled);
+        Some(Charge {
+            short: settled(Fact::BatteryShort)?,
+            plugged: settled(Fact::BatteryPlugged)?,
+            recharged: settled(Fact::BatteryRecharged)?,
+            enough: settled(Fact::BatteryEnough)?,
+            below_enough: settled(Fact::BatteryBelowEnough)?,
+        })
+    }
+
+    /// Whether a charge of `percent` can change a fact. The charge moves all the time, and
+    /// between two of these levels it says nothing new.
+    fn charge_counts(&self, percent: u32) -> bool {
+        let passed = |percent: u32| {
+            [ASK_AT + 1, CHARGED_UNSEEN_AT, ENOUGH_AT].map(|level| percent >= u32::from(level))
+        };
+        passed(percent) != passed(self.battery_percent.into())
     }
 
     /// A Bluetooth device that is settled as not connected is like one never seen.
@@ -259,7 +301,7 @@ impl DeviceServices {
             );
             return;
         };
-        match Watcher::start(&listening, reading, waits.event_hold, signals).await {
+        match Watcher::start(self, &listening, reading, waits.event_hold, signals).await {
             Ok(watcher) => watcher.run().await,
             Err(error) => log_debug(
                 "the system bus refused to say what changes",
@@ -269,7 +311,8 @@ impl DeviceServices {
     }
 }
 
-struct Watcher {
+struct Watcher<'a> {
+    services: &'a DeviceServices,
     reading: Connection,
     changes: SelectAll<Signals<Area>>,
     hold: Duration,
@@ -283,10 +326,13 @@ struct Watcher {
     default_data_pending: bool,
     present_told: bool,
     facts: Facts,
+    /// The charge battery saving last went by.
+    charge: Option<Charge>,
 }
 
-impl Watcher {
+impl<'a> Watcher<'a> {
     async fn start(
+        services: &'a DeviceServices,
         listening: &Connection,
         reading: Connection,
         hold: Duration,
@@ -308,6 +354,7 @@ impl Watcher {
             }
         }
         Ok(Self {
+            services,
             reading,
             changes: select_all(streams),
             hold,
@@ -317,6 +364,7 @@ impl Watcher {
             default_data_pending: false,
             present_told: false,
             facts: Facts::default(),
+            charge: None,
         })
     }
 
@@ -346,6 +394,17 @@ impl Watcher {
                 self.ensure_default_mobile_data().await;
             }
             signals.extend(self.facts.settle(Instant::now(), self.hold));
+            // Before the signals: whether the person is asked about battery saving decides what
+            // a low battery says.
+            let charge = self.facts.charge();
+            if charge != self.charge {
+                self.charge = charge;
+                if let Some(charge) = charge {
+                    self.services
+                        .battery_charge(charge, self.facts.battery_percent)
+                        .await;
+                }
+            }
             for signal in signals {
                 if self.signals.send(signal).await.is_err() {
                     return;
@@ -395,7 +454,8 @@ impl Watcher {
                     self.changed.insert(area);
                 }
             }
-            // The facts follow no level; one that moved is read like any change.
+            // The only level the facts follow is the battery's charge.
+            Told::Level { value, .. } if !self.facts.charge_counts(value) => {}
             Told::Changed | Told::Level { .. } => {
                 self.changed.insert(area);
             }
@@ -410,9 +470,15 @@ impl Watcher {
             Area::Power => {
                 let battery = power::battery(&self.reading).await?;
                 self.facts.battery_percent = battery.percent;
+                let charge = Charge::of(battery.percent, battery.state);
                 Some(vec![
                     (Fact::BatteryLow, battery.low),
                     (Fact::BatteryFull, battery.full),
+                    (Fact::BatteryShort, charge.short),
+                    (Fact::BatteryPlugged, charge.plugged),
+                    (Fact::BatteryRecharged, charge.recharged),
+                    (Fact::BatteryEnough, charge.enough),
+                    (Fact::BatteryBelowEnough, charge.below_enough),
                 ])
             }
             Area::Modem => {

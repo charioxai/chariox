@@ -19,7 +19,7 @@ pub(crate) fn folder_request_interaction_id(operation_id: &str) -> String {
 struct FolderRequestCardSpec {
     owner: String,
     installation_id: String,
-    app_name: String,
+    names: super::app_request_card::AppRequestNames,
     session_id: String,
     operation_id: String,
     reason: String,
@@ -55,15 +55,18 @@ impl KernelRuntimeState {
         let folder_grants = self.app_control().folder_grants().clone();
         let fg_owner = owner.to_owned();
         let fg_inst = installation.to_owned();
-        let declined_operation_ids = tokio::task::spawn_blocking(move || {
+        let declined = tokio::task::spawn_blocking(move || {
             folder_grants.revoke_for_installation(
                 &fg_owner,
                 &fg_inst,
                 crate::session::unix_epoch_ms(),
             )
         })
-        .await
-        .map_err(|_| AppRequestErrorCode::StorageUnavailable)??;
+        .await;
+        // Only now: a Play that comes in between finds no folder any more.
+        self.stop_app_sound(owner, installation).await;
+        let declined_operation_ids =
+            declined.map_err(|_| AppRequestErrorCode::StorageUnavailable)??;
         self.close_folder_request_prompts(&declined_operation_ids)
             .await;
         Ok(())
@@ -221,30 +224,10 @@ impl KernelRuntimeState {
                 Ok(false) => continue,
                 Err(_) => continue,
             }
-            let store = self.owned.durable_state_store.clone();
-            let owner_lookup = req.owner_id.clone();
-            let inst_lookup = req.installation_id.clone();
-            let active_name = tokio::task::spawn_blocking(move || {
-                store
-                    .get_app_installation(&owner_lookup, &inst_lookup)
-                    .ok()
-                    .and_then(|inst| {
-                        let active = inst.active?;
-                        let display = active
-                            .release
-                            .display_name
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|name| !name.is_empty())
-                            .map(str::to_owned)
-                            .unwrap_or(inst.app_id);
-                        Some(display)
-                    })
-            })
-            .await
-            .ok()
-            .flatten();
-            let Some(app_name) = active_name else {
+            let Some(app_name) = self
+                .active_app_name(&req.owner_id, &req.installation_id)
+                .await
+            else {
                 continue;
             };
             let Some(session_id) = self.validation_session(&req.owner_id) else {
@@ -253,7 +236,7 @@ impl KernelRuntimeState {
             self.admit_folder_request_card(FolderRequestCardSpec {
                 owner: req.owner_id,
                 installation_id: req.installation_id,
-                app_name,
+                names: self.names_of_app(app_name),
                 session_id,
                 operation_id: req.operation_id,
                 reason: req.reason,
@@ -299,7 +282,7 @@ impl KernelRuntimeState {
         let FolderRequestCardSpec {
             owner,
             installation_id,
-            app_name,
+            names,
             session_id,
             operation_id,
             reason,
@@ -309,7 +292,7 @@ impl KernelRuntimeState {
         let card = crate::runtime::state::runtime_interaction_owned_state::app_folder_request_card(
             &operation_id,
             &installation_id,
-            &app_name,
+            &names,
             &reason,
             suggested_path,
             mode,
@@ -333,10 +316,11 @@ impl KernelRuntimeState {
         {
             Ok(receiver) => receiver,
             Err(error) => {
-                tracing::warn!(
-                    %error,
-                    operation_id = %operation_id,
-                    "app folder request card admission failed"
+                // The person never sees this question, so the machine's own log has to say why.
+                crate::logging::warn_with_fields(
+                    "apps.folder",
+                    "an App's folder request could not be shown",
+                    serde_json::json!({ "operation_id": operation_id, "error": error.to_string() }),
                 );
                 self.app_control().end_validation_prompt(&operation_id);
                 return;
@@ -347,7 +331,9 @@ impl KernelRuntimeState {
         tokio::spawn(async move {
             let mut receiver = initial_receiver;
             let mut retries = 0usize;
+            let mut closed = false;
             while let Ok(resolution) = receiver.await {
+                closed = true;
                 if resolution.status != "answered" {
                     break;
                 }
@@ -432,7 +418,7 @@ impl KernelRuntimeState {
                             crate::runtime::state::runtime_interaction_owned_state::app_folder_request_card(
                                 &operation_id,
                                 &installation_id,
-                                &app_name,
+                                &names,
                                 &reason,
                                 (!reply_path.trim().is_empty()).then_some(reply_path),
                                 mode,
@@ -461,7 +447,11 @@ impl KernelRuntimeState {
                     _ => break,
                 }
             }
-            runtime.app_control().end_validation_prompt(&operation_id);
+            if closed {
+                runtime.end_app_card(&operation_id);
+            } else {
+                runtime.app_control().end_validation_prompt(&operation_id);
+            }
         });
     }
 
@@ -575,7 +565,7 @@ impl KernelRuntimeState {
         })
     }
 
-    pub(super) async fn revoke_app_folder_grant(
+    pub(in crate::runtime) async fn revoke_app_folder_grant(
         &self,
         owner: String,
         installation: String,
@@ -585,12 +575,16 @@ impl KernelRuntimeState {
         let permit = self.app_control().try_admit()?;
         let inst = installation.clone();
         let grant_id = request.grant_id.clone();
+        let person = owner.clone();
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            folder_grants.revoke_grant(&owner, &inst, &grant_id)
+            folder_grants.revoke_grant(&person, &inst, &grant_id)
         })
         .await
         .map_err(|_| AppRequestErrorCode::StorageUnavailable)??;
+        // Only now: a Play that comes in between finds no folder any more.
+        self.stop_sound_of_folder(&owner, &installation, &request.grant_id)
+            .await;
 
         Ok(LocalDaemonResponse::AppFolderGrantRevoked {
             installation_id: installation,

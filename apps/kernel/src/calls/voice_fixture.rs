@@ -17,6 +17,7 @@ use super::agent_call::{CallVoiceKit, CallVoiceParts};
 use super::agent_loop::{BufferCallAudioSink, CallAudioSink, CallFuture, CallTranscriber};
 use super::alsa_bridge::CallAudioCapture;
 use super::bridge::BridgeHandle;
+use super::caller_voice::CallerVoiceCheck;
 
 /// Agent words become 0.4 s of tone per sentence at 16 kHz.
 const TTS_SAMPLES: usize = 6_400;
@@ -48,9 +49,12 @@ pub struct ScriptedVoiceKit {
     script: Arc<Mutex<VecDeque<String>>>,
     pub sink: Arc<BufferCallAudioSink>,
     sink_override: Mutex<Option<Arc<dyn CallAudioSink>>>,
+    /// The phone's own output, for tests of what the person hears.
+    pub person: Mutex<Option<Arc<dyn CallAudioSink>>>,
     pub tts: Arc<RecordingTts>,
     opened: Mutex<usize>,
     held: Arc<Mutex<Option<Held>>>,
+    pub voice_check: Mutex<Option<Arc<dyn CallerVoiceCheck>>>,
 }
 
 impl Default for ScriptedVoiceKit {
@@ -60,9 +64,11 @@ impl Default for ScriptedVoiceKit {
             script: Arc::default(),
             sink: Arc::new(BufferCallAudioSink::new()),
             sink_override: Mutex::new(None),
+            person: Mutex::new(None),
             tts: Arc::new(RecordingTts::default()),
             opened: Mutex::new(0),
             held: Arc::default(),
+            voice_check: Mutex::new(None),
         }
     }
 }
@@ -187,9 +193,11 @@ impl CallVoiceKit for ScriptedVoiceKit {
                 held: self.held.clone(),
             }),
             sink,
-            transcriber: Arc::new(ScriptedTranscriber(self.script.clone())),
+            person: self.person.lock().unwrap().clone(),
+            transcriber: Arc::new(ScriptedTranscriber(self.script.clone(), self.tts.clone())),
             tts: self.tts.clone(),
             voice_dir: PathBuf::from("/nonexistent/voice"),
+            voice_check: self.voice_check.lock().unwrap().clone(),
         })
     }
 }
@@ -238,9 +246,13 @@ impl CallAudioCapture for FrameCapture {
     }
 }
 
-struct ScriptedTranscriber(Arc<Mutex<VecDeque<String>>>);
+struct ScriptedTranscriber(Arc<Mutex<VecDeque<String>>>, Arc<RecordingTts>);
 
 impl CallTranscriber for ScriptedTranscriber {
+    fn warm(&self) {
+        self.1.loads.lock().unwrap().push("recogniser");
+    }
+
     fn transcribe_16khz_pcm<'a>(&'a self, _pcm: &'a [u8]) -> CallFuture<'a, String> {
         let text = self.0.lock().unwrap().pop_front().unwrap_or_default();
         Box::pin(async move { Ok(text) })
@@ -250,6 +262,8 @@ impl CallTranscriber for ScriptedTranscriber {
 #[derive(Default)]
 pub struct RecordingTts {
     pub calls: Mutex<Vec<String>>,
+    /// What the call has loaded, in order.
+    pub loads: Mutex<Vec<&'static str>>,
     /// Synthesis fails from now on (a broken voice).
     pub broken: std::sync::atomic::AtomicBool,
     held: Mutex<Option<(String, Receiver<()>)>>,
@@ -266,6 +280,12 @@ impl RecordingTts {
 }
 
 impl TtsEngine for RecordingTts {
+    fn prepare(&self, _dir: &Path, _voice: &VoiceSpec) {
+        // A load that takes its time: the next one must not have begun meanwhile.
+        std::thread::sleep(Duration::from_millis(50));
+        self.loads.lock().unwrap().push("voice");
+    }
+
     fn synthesize(
         &self,
         _dir: &Path,

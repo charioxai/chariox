@@ -1,93 +1,183 @@
 //! MP-08/MP-10/MP-11: Cloud enrollment keeps the OS owner's existing work.
 use crate::app::DaemonApp;
+use crate::durable_state::owner_enrollment::{EnrolledRoom, OwnerEnrollment};
 use crate::error::DaemonError;
 use crate::session::DEFAULT_LOCAL_USER_ID;
+use std::collections::BTreeSet;
 
 impl DaemonApp {
     pub(crate) fn enroll_existing_local_state(&self) -> Result<(), DaemonError> {
-        let Some(profile) = self.config.cloud_relay.as_ref() else {
+        let Some(owner) = self.signed_in_person() else {
             return Ok(());
         };
-        let owner = profile.user_id.trim();
-        if owner.is_empty() || owner == DEFAULT_LOCAL_USER_ID {
-            return Ok(());
+        // The account is persisted before this. Startup runs it again, so an interrupted
+        // sign-in is finished there; work of other people is untouched.
+        let run_error = self.change_owners(&[DEFAULT_LOCAL_USER_ID.to_owned()], owner, None)?;
+        if let Err(error) = self.history_follows_owners(&[DEFAULT_LOCAL_USER_ID.to_owned()], owner)
+        {
+            crate::logging::warn_with_fields(
+                "kernel",
+                "searchable history follows its owner at the next start",
+                serde_json::json!({"error": error.to_string()}),
+            );
         }
-        // Persist the account first, then idempotently adopt its local records.
-        // Startup retries after any interrupted write; foreign-owned work is untouched.
-        let mut sessions = self.sessions.write();
-        for mut project in sessions.durable_projects() {
-            if project.owner_user_id() != DEFAULT_LOCAL_USER_ID {
-                continue;
-            }
-            project.enroll_local_owner(owner);
-            self.durable_state.append_event(
-                "project.updated",
-                Some(project.id().into()),
-                serde_json::json!({"project": &project}),
-            )?;
-            sessions.restore_projects(vec![project]);
-        }
-        let mut updated = Vec::new();
-        for mut session in sessions.list_all_sessions() {
-            if session.owner_user_id() != DEFAULT_LOCAL_USER_ID
-                || session.host_daemon_id() != self.config.daemon_id
-            {
-                continue;
-            }
-            for mut agent in self.agents.get_session_agents(session.id()) {
-                if agent.owner_user_id() != DEFAULT_LOCAL_USER_ID {
-                    continue;
-                }
-                agent.set_owner_user_id(owner);
-                self.durable_state.append_event(
-                    "agent.updated",
-                    Some(session.id().into()),
-                    serde_json::json!({"agent": &agent}),
-                )?;
-                self.agents.restore_agent(agent);
-            }
-            for run in self
-                .providers
-                .write()
-                .enroll_local_run_owner(session.id(), owner)?
-            {
-                self.update_provider_run_projection(run);
-            }
-            self.attachments
-                .write()
-                .enroll_local_session_owner(session.id(), owner);
-            session.enroll_local_owner(owner);
-            self.durable_state
-                .enroll_gate_owner(DEFAULT_LOCAL_USER_ID, &session)?;
-            self.durable_state.append_event("session.updated", Some(session.id().into()),
-                serde_json::json!({"session": session.durable_runtime_snapshot(), "reason": "cloud_owner_enrolled"}))?;
-            updated.push(sessions.restore_session(session));
-        }
-        drop(sessions);
-        for session in updated {
-            self.update_session_projection(session);
-        }
-        // The Apps follow their Rooms: their automations must resolve the
-        // workflows of the enrolled owner.
-        self.durable_state
-            .enroll_app_owner(DEFAULT_LOCAL_USER_ID, owner)?;
-        // Notification sources, subscriptions, watchers and remote-install metadata
-        // follow their Rooms and Apps to the enrolled owner.
-        self.durable_state
-            .enroll_notification_owner(DEFAULT_LOCAL_USER_ID, owner)?;
-        // A view the owner took away from an agent stays taken away after enrollment.
-        self.durable_state
-            .enroll_owner_view_owner(DEFAULT_LOCAL_USER_ID, owner)?;
         #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
         self.app_control
             .enroll_owner(DEFAULT_LOCAL_USER_ID, owner)?;
+        run_error.map_or(Ok(()), Err)
+    }
+
+    pub(super) fn signed_in_person(&self) -> Option<&str> {
+        let owner = self.config.cloud_relay.as_ref()?.user_id.trim();
+        (!owner.is_empty() && owner != DEFAULT_LOCAL_USER_ID).then_some(owner)
+    }
+
+    /// Hands everything in the durable state that belongs to `accounts` to `owner`, all of
+    /// it or none, and lets memory follow. `order` is the join order this carries out.
+    /// Answers the error of a run that could not follow, once everything else has.
+    pub(super) fn change_owners(
+        &self,
+        accounts: &[String],
+        owner: &str,
+        order: Option<i64>,
+    ) -> Result<Option<DaemonError>, DaemonError> {
+        let mut enrollments = Vec::with_capacity(accounts.len());
+        let mut owned_rooms = BTreeSet::new();
+        let mut room_cards = Vec::new();
+        let mut sessions = self.sessions.write();
+        for old in accounts {
+            let mut enrollment = OwnerEnrollment::new(old, owner);
+            for mut project in sessions.durable_projects() {
+                if project.owner_user_id() == old {
+                    project.change_owner(old, owner);
+                    enrollment.projects.push(project);
+                }
+            }
+            enrollments.push(enrollment);
+        }
+        for mut session in sessions.list_all_sessions() {
+            if session.host_daemon_id() != self.config.daemon_id {
+                continue;
+            }
+            let moving = accounts
+                .iter()
+                .position(|old| old == session.owner_user_id());
+            if let Some(index) = moving {
+                let old = &accounts[index];
+                let mut agents = self.agents.get_session_agents(session.id());
+                agents.retain(|agent| agent.owner_user_id() == old);
+                for agent in &mut agents {
+                    agent.set_owner_user_id(owner);
+                }
+                session.change_owner(old, owner);
+                enrollments[index].rooms.push(EnrolledRoom {
+                    session: session.clone(),
+                    agents,
+                });
+            }
+            if session.owner_user_id() == owner {
+                owned_rooms.insert(session.id().to_owned());
+                room_cards.extend(
+                    session
+                        .named_active_interactions()
+                        .iter()
+                        .map(|question| question.id().to_owned()),
+                );
+            }
+        }
+        for enrollment in &mut enrollments {
+            enrollment.owned_rooms.clone_from(&owned_rooms);
+            enrollment.room_cards.clone_from(&room_cards);
+        }
+        let enrollments = self.durable_state.enroll_owners(enrollments, order)?;
+        // Memory follows only what is stored: after a refused write nothing has moved.
+        let mut first_error = None;
+        let mut updated = Vec::new();
+        for enrollment in enrollments {
+            sessions.restore_projects(enrollment.projects);
+            for EnrolledRoom { session, agents } in enrollment.rooms {
+                // An agent may have changed since it was read: only its owner is set.
+                for agent in agents {
+                    let followed = self.agents.enroll_agent_owner(
+                        &self.durable_state,
+                        &enrollment.old,
+                        &agent,
+                    );
+                    first_error = first_error.or(followed.err());
+                }
+                // Only the first sign-in happens while something runs; accounts are joined
+                // at a start, before the first run and the first client.
+                if enrollment.old == DEFAULT_LOCAL_USER_ID {
+                    let runs = self
+                        .providers
+                        .write()
+                        .enroll_local_run_owner(session.id(), owner);
+                    match runs {
+                        Ok(runs) => runs
+                            .into_iter()
+                            .for_each(|run| self.update_provider_run_projection(run)),
+                        Err(error) => first_error = first_error.or(Some(error)),
+                    }
+                    self.attachments
+                        .write()
+                        .enroll_local_session_owner(session.id(), owner);
+                }
+                updated.push(sessions.restore_session(session));
+            }
+        }
+        // Every Room of the owner, not only those above: an earlier kernel left their tasks behind.
+        let rooms = sessions
+            .list_all_sessions()
+            .into_iter()
+            .filter(|session| {
+                session.owner_user_id() == owner
+                    && session.host_daemon_id() == self.config.daemon_id
+            })
+            .map(|session| session.id().to_string())
+            .collect();
+        drop(sessions);
+        self.durable_state
+            .enroll_task_owner(rooms, DEFAULT_LOCAL_USER_ID, owner)?;
+        for session in updated {
+            self.update_session_projection(session);
+        }
+        self.person_inbox_changes.record_change();
+        Ok(first_error)
+    }
+
+    /// The searchable history is a file of its own, so it follows after the durable state.
+    /// Running it again changes nothing.
+    pub(super) fn history_follows_owners(
+        &self,
+        accounts: &[String],
+        owner: &str,
+    ) -> Result<(), DaemonError> {
+        let owned_rooms = self
+            .sessions
+            .list_all_sessions()
+            .into_iter()
+            .filter(|room| {
+                room.host_daemon_id() == self.config.daemon_id && room.owner_user_id() == owner
+            })
+            .map(|room| room.id().to_owned())
+            .collect::<BTreeSet<_>>();
+        for old in accounts {
+            self.operational_history
+                .enroll_public_history_owner(old, owner, &owned_rooms)?;
+        }
         Ok(())
     }
 }
 
 #[cfg(test)]
+mod first_sign_in_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    use crate::durable_state::agent_lifecycle::{
+        AgentTaskExecution, Operation as TaskOperation, Outcome,
+    };
     #[test]
     fn cloud_enrollment_adopts_existing_work_and_preserves_collaborators_after_restart() {
         crate::test_support::isolated_env_test!();
@@ -364,15 +454,21 @@ mod tests {
         };
         assert_eq!(owners(), [DEFAULT_LOCAL_USER_ID]);
         store
-            .enroll_app_owner(DEFAULT_LOCAL_USER_ID, "enrolled-person")
+            .enroll_owner(OwnerEnrollment::new(
+                DEFAULT_LOCAL_USER_ID,
+                "enrolled-person",
+            ))
             .unwrap();
         assert_eq!(owners(), ["enrolled-person"]);
         store
-            .enroll_app_owner(DEFAULT_LOCAL_USER_ID, "enrolled-person")
+            .enroll_owner(OwnerEnrollment::new(
+                DEFAULT_LOCAL_USER_ID,
+                "enrolled-person",
+            ))
             .unwrap();
         assert_eq!(owners(), ["enrolled-person"]);
         store
-            .enroll_app_owner("other-person", "third-person")
+            .enroll_owner(OwnerEnrollment::new("other-person", "third-person"))
             .unwrap();
         assert_eq!(owners(), ["enrolled-person"]);
     }
@@ -395,7 +491,7 @@ mod tests {
             .unwrap()
             .collect::<Result<std::collections::BTreeSet<_>, _>>()
             .unwrap();
-        // Adopted by `enroll_gate_owner`.
+        // Adopted with their Rooms by the gate step.
         const ADOPTED: &[&str] = &[
             "workflow_gate_entries",
             "workflow_gate_lanes",
@@ -417,7 +513,7 @@ mod tests {
             "project_archive_ended_sessions",
             "retired_sessions",
         ];
-        // Adopted by `enroll_notification_owner`: sources, subscriptions, watchers,
+        // Adopted by the notification step: sources, subscriptions, watchers,
         // grants and remote-install metadata follow their Rooms and Apps.
         const NOTIFICATION_ADOPTED: &[&str] = &[
             "notification_watchers",
@@ -428,20 +524,19 @@ mod tests {
             "workflow_notification_source_cache",
             "workflow_notification_source_fence",
         ];
-        // Adopted by `enroll_owner_view_owner`: a revoked owner view stays revoked.
+        // Adopted by the owner view step: a revoked owner view stays revoked.
         const OWNER_VIEW_ADOPTED: &[&str] = &["owner_view_revocations"];
-        // Adopted by `enroll_app_owner`: an App stays with its Rooms.
-        const APP_ADOPTED: &[&str] = crate::durable_state::app_owner_enrollment::APP_OWNER_TABLES;
-        // Keyed by the project's creator, not an App record. Known gap, reported
-        // for an owner decision; not silently exempt.
-        const NOT_ADOPTED: &[&str] = &["created_resources"];
+        // Adopted by the App step: an App stays with its Rooms.
+        const APP_ADOPTED: &[&str] = crate::durable_state::owner_enrollment::APP_OWNER_TABLES;
+        // Follow their projects.
+        const RESOURCES_ADOPTED: &[&str] = &["created_resources"];
         let classified = ADOPTED
             .iter()
             .chain(KERNEL_KEYED)
             .chain(NOTIFICATION_ADOPTED)
             .chain(OWNER_VIEW_ADOPTED)
             .chain(APP_ADOPTED)
-            .chain(NOT_ADOPTED)
+            .chain(RESOURCES_ADOPTED)
             .map(|t| t.to_string())
             .collect::<std::collections::BTreeSet<_>>();
         assert_eq!(
@@ -631,16 +726,18 @@ mod tests {
             .unwrap();
         }
 
-        // Run in the exact order `enroll_existing_local_state` uses: `enroll_app_owner` first,
-        // then `enroll_notification_owner`, then an idempotent second pass.
+        // The second pass must change nothing.
         store
-            .enroll_app_owner(DEFAULT_LOCAL_USER_ID, "enrolled-person")
+            .enroll_owner(OwnerEnrollment::new(
+                DEFAULT_LOCAL_USER_ID,
+                "enrolled-person",
+            ))
             .unwrap();
         store
-            .enroll_notification_owner(DEFAULT_LOCAL_USER_ID, "enrolled-person")
-            .unwrap();
-        store
-            .enroll_notification_owner(DEFAULT_LOCAL_USER_ID, "enrolled-person")
+            .enroll_owner(OwnerEnrollment::new(
+                DEFAULT_LOCAL_USER_ID,
+                "enrolled-person",
+            ))
             .unwrap();
 
         let (local_sources, local_subs, _) =
@@ -730,5 +827,102 @@ mod tests {
             serde_json::from_str(&ri_desired).unwrap();
         assert_eq!(ri_prior.owner_user_id, "enrolled-person");
         assert_eq!(ri_desired.owner_user_id, "enrolled-person");
+    }
+
+    const PERSON: &str = "enrolled-person";
+
+    fn give_goal(app: &DaemonApp, owner: &str, room: &str, agent: &str, task: &str) {
+        let now = crate::session::unix_epoch_ms();
+        for operation in [
+            TaskOperation::Begin {
+                owner: owner.into(),
+                room: room.into(),
+                agent: agent.into(),
+                prompt: task.into(),
+                run: None,
+                now,
+            },
+            TaskOperation::StartGoal {
+                task: task.into(),
+                owner: owner.into(),
+                objective: "finish the drill".into(),
+                minutes: 10,
+                now,
+            },
+        ] {
+            app.durable_state.agent_lifecycle(operation).unwrap();
+        }
+    }
+
+    fn task(app: &DaemonApp, room: &str) -> AgentTaskExecution {
+        app.durable_state
+            .agent_tasks(Some(room), None)
+            .unwrap()
+            .remove(0)
+    }
+
+    fn edit(app: &DaemonApp, room: &str, owner: &str) -> Result<Outcome, DaemonError> {
+        let task = task(app, room);
+        app.durable_state
+            .agent_lifecycle(TaskOperation::ControlGoal {
+                task: task.task_id,
+                owner: owner.into(),
+                revision: task.revision,
+                action: "edit".into(),
+                value: Some("finish it twice".into()),
+                now: crate::session::unix_epoch_ms(),
+            })
+    }
+
+    #[test]
+    fn row_2006_goals_from_before_the_sign_in_obey_the_signed_in_owner() {
+        crate::test_support::isolated_env_test!();
+        let root = crate::test_support::TestWorktree::new("enrollment-goal-owner");
+        let mut config = crate::config::DaemonConfig::for_tests();
+        config.user_config.state.path =
+            Some(root.path().join("kernel/state.db").display().to_string());
+        let mut app = DaemonApp::bootstrap(config).unwrap();
+        let mut room = |owner: &str| {
+            let root = crate::test_support::TestWorktree::new("enrollment-goal-room");
+            let (room, agent) = crate::app::KernelSessionService::new(&mut app)
+                .create_session(root.session_request().with_owner_user_id(owner))
+                .unwrap();
+            (room.id().to_string(), agent.id().to_string(), root)
+        };
+        let (own, other) = (room(DEFAULT_LOCAL_USER_ID), room("other-person"));
+        give_goal(&app, DEFAULT_LOCAL_USER_ID, &own.0, &own.1, "own-goal");
+        give_goal(&app, "other-person", &other.0, &other.1, "other-goal");
+        app.save_durable_state_snapshot().unwrap();
+        app.persist_cloud_relay_profile(Some(crate::config::PersistedCloudRelayProfile {
+            user_id: PERSON.into(),
+            realm_id: "realm".into(),
+            kernel_id: Some(app.config.daemon_id.clone()),
+            ..Default::default()
+        }))
+        .unwrap();
+
+        let enrolled = task(&app, &own.0);
+        assert_eq!(enrolled.owner_user_id, PERSON);
+        assert_eq!(enrolled.goal.unwrap().owner_user_id, PERSON);
+        edit(&app, &own.0, DEFAULT_LOCAL_USER_ID).unwrap_err();
+        edit(&app, &own.0, PERSON).unwrap();
+        assert_eq!(task(&app, &other.0).owner_user_id, "other-person");
+
+        // Signed in with an earlier kernel: the Room has its owner, its goal does not.
+        app.durable_state
+            .enroll_task_owner(vec![own.0.clone()], PERSON, DEFAULT_LOCAL_USER_ID)
+            .unwrap();
+        assert_eq!(task(&app, &own.0).owner_user_id, DEFAULT_LOCAL_USER_ID);
+        let config = app.config.clone();
+        drop(app);
+        let app = DaemonApp::bootstrap(config).unwrap();
+        edit(&app, &own.0, PERSON).unwrap();
+        assert_eq!(task(&app, &other.0).owner_user_id, "other-person");
+
+        // Joined with that account (row 1900): its goals come along with its Rooms.
+        let joined = app.change_owners(&["other-person".into()], PERSON, None);
+        assert!(joined.unwrap().is_none());
+        assert_eq!(task(&app, &other.0).owner_user_id, PERSON);
+        edit(&app, &other.0, PERSON).unwrap();
     }
 }

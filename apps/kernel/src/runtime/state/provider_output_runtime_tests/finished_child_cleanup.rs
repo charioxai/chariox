@@ -734,29 +734,11 @@ async fn kfinish_the_turn_that_handled_the_newest_receipt_answers_the_wait() {
     assert_eq!(answer["task_id"], event_task.task_id.as_str(), "{answer}");
 }
 
+/// Row 1854: the agent has other open work when a result it waited for is handled. The wait ends
+/// with the turn that handled it, and publishes that turn's answer at that moment.
 #[tokio::test]
-async fn wait_closed_after_its_receipt_turn_answers_for_itself_cases() {
-    // Row 816 review: another task of the parent holds the handled wait open past the receipt turn's
-    // end, until the wait's deadline. The sweep that then closes the wait is not that turn's end:
-    // the wait publishes its own answer, not the earlier receipt turn's.
-    {
-        eprintln!(
-            "case: kfinish_a_wait_the_sweep_closes_after_its_receipt_turn_publishes_its_own_answer"
-        );
-        wait_closed_after_its_receipt_turn_answers_for_itself("kfinish-sweep-closes", false).await;
-        // The same wait, closed instead by a repeated acknowledgement of the handled receipt once the
-        // deadline has passed: the retry still reconciles the wait, but the receipt turn has ended and
-        // cannot answer for it.
-    }
-    {
-        eprintln!("case: kfinish_a_wait_a_repeated_ack_closes_after_its_receipt_turn_publishes_its_own_answer");
-        wait_closed_after_its_receipt_turn_answers_for_itself("kfinish-ack-retry-closes", true)
-            .await;
-    }
-}
-
-async fn wait_closed_after_its_receipt_turn_answers_for_itself(room: &str, retry_ack: bool) {
-    let team = family_of(room, 1, None, true, true).await;
+async fn row1854_other_open_work_does_not_hold_a_handled_wait() {
+    let team = family_of("row1854-other-work", 1, None, true, true).await;
     let (parent_task, receipt) = parent_waits_and_child_finishes(&team).await;
     let store = &team.runtime.owned.durable_state_store;
     let event_task = store
@@ -765,7 +747,6 @@ async fn wait_closed_after_its_receipt_turn_answers_for_itself(room: &str, retry
         .into_iter()
         .find(|task| task.task_id != parent_task && task.state == ExecutionState::Working)
         .expect("the receipt has its own event turn");
-    // Sibling work of the parent that is still open keeps the handled wait from closing early.
     store
         .agent_lifecycle(Operation::Begin {
             owner: "local".into(),
@@ -777,6 +758,11 @@ async fn wait_closed_after_its_receipt_turn_answers_for_itself(room: &str, retry
         })
         .unwrap();
     ack(&team, receipt, true).await;
+    assert_eq!(
+        store.agent_task(&parent_task).unwrap().unwrap().state,
+        ExecutionState::Waiting,
+        "the turn is still handling the result"
+    );
     let event_prompt = team
         .runtime
         .owned
@@ -816,37 +802,173 @@ async fn wait_closed_after_its_receipt_turn_answers_for_itself(room: &str, retry
         .finish_agent_task_settlement(Some((event_settled, correction)), &event_prompt)
         .await
         .unwrap();
-    let held = store.agent_task(&parent_task).unwrap().unwrap();
     assert_eq!(
-        held.state,
-        ExecutionState::Waiting,
-        "the sibling holds the wait"
+        store.agent_task(&parent_task).unwrap().unwrap().state,
+        ExecutionState::Done
     );
-    let deadline = held.wait.as_ref().unwrap().deadline_ms.unwrap();
-    if retry_ack {
-        team.runtime
-            .ack_agent_inbox(
-                &team.room,
-                &team.parent,
-                None,
-                &serde_json::json!({"sequence": receipt, "handled": true}),
-                deadline + 1,
-            )
-            .await
-            .unwrap();
-    }
+    let answer = published_answer(&team, &parent_task).expect("published at the turn's end");
+    assert_eq!(answer["task_id"], event_task.task_id.as_str(), "{answer}");
+}
+
+/// Row 1854: a goal's turn handled the result. The goal goes on in its next prompt, but the wait
+/// ends with that turn and is told before the next prompt starts, with no publisher or sweep.
+#[tokio::test]
+async fn row1854_a_goals_turn_tells_the_wait_it_ended_before_the_goal_goes_on() {
+    let team = family_of("row1854-goal-turn", 1, None, true, true).await;
+    let (parent_task, receipt) = parent_waits_and_child_finishes(&team).await;
+    let store = &team.runtime.owned.durable_state_store;
+    let event_task = store
+        .agent_tasks(Some(&team.room), Some(&team.parent))
+        .unwrap()
+        .into_iter()
+        .find(|task| task.task_id != parent_task && task.state == ExecutionState::Working)
+        .expect("the receipt has its own event turn");
     store
-        .agent_lifecycle(Operation::Sweep {
-            now: deadline + 1,
-            vault_wait_recipients: Vec::new(),
-            busy_recipients: Vec::new(),
-            held_work: Vec::new(),
+        .agent_lifecycle(Operation::StartGoal {
+            task: event_task.task_id.clone(),
+            owner: "local".into(),
+            objective: "Implement and verify real work".into(),
+            minutes: 60,
+            now: crate::session::unix_epoch_ms(),
         })
+        .unwrap();
+    ack(&team, receipt, true).await;
+    assert_eq!(
+        store.agent_task(&parent_task).unwrap().unwrap().state,
+        ExecutionState::Waiting,
+        "the goal's turn is still handling the result"
+    );
+    let event_prompt = team
+        .runtime
+        .owned
+        .prompt_state_owner
+        .active_prompt_for_agent(
+            &team
+                .runtime
+                .owned
+                .session_store
+                .get_session(&team.room)
+                .unwrap(),
+            &team.parent,
+        )
+        .unwrap();
+    let crate::durable_state::agent_lifecycle::Outcome::Settled {
+        task: goal,
+        correction,
+    } = store
+        .agent_lifecycle(Operation::Settle {
+            room: team.room.clone(),
+            agent: team.parent.clone(),
+            prompt: event_task.prompt_id.clone(),
+            run: team.parent_run.clone(),
+            has_answer: true,
+            cancelled: false,
+            now: crate::session::unix_epoch_ms(),
+        })
+        .unwrap()
+    else {
+        panic!("the goal's turn settled")
+    };
+    assert!(
+        correction && goal.state == ExecutionState::Working,
+        "{goal:?}"
+    );
+    team.runtime
+        .owned
+        .complete_local_prompt_without_advance(&team.room, &team.parent, Some(&team.parent_run))
+        .unwrap();
+    team.runtime
+        .finish_agent_task_settlement(Some((goal, correction)), &event_prompt)
+        .await
         .unwrap();
     assert_eq!(
         store.agent_task(&parent_task).unwrap().unwrap().state,
-        ExecutionState::Done,
-        "the wait closes at its deadline"
+        ExecutionState::Done
+    );
+    published_answer(&team, &parent_task).expect("told at the end of the goal's turn");
+}
+
+#[tokio::test]
+async fn wait_closed_after_its_receipt_turn_answers_for_itself_cases() {
+    // Row 816 review: a receipt its turn did not read is only handled after that turn ended. It cannot
+    // answer for the wait, whether the late acknowledgement closes it or another turn's end does.
+    eprintln!("case: a late acknowledgement closes the wait");
+    wait_closed_after_its_receipt_turn_answers_for_itself("kfinish-late-ack-closes", false).await;
+    eprintln!("case: another turn holds the wait and closes it as it ends");
+    wait_closed_after_its_receipt_turn_answers_for_itself("kfinish-other-turn-closes", true).await;
+}
+
+async fn wait_closed_after_its_receipt_turn_answers_for_itself(room: &str, other_turn: bool) {
+    let team = family_of(room, 1, None, true, true).await;
+    let (parent_task, receipt) = parent_waits_and_child_finishes(&team).await;
+    let store = &team.runtime.owned.durable_state_store;
+    let event_task = store
+        .agent_tasks(Some(&team.room), Some(&team.parent))
+        .unwrap()
+        .into_iter()
+        .find(|task| task.task_id != parent_task && task.state == ExecutionState::Working)
+        .expect("the receipt has its own event turn");
+    // A prompt that carries the finish handles it as it is accepted. Model one that did not.
+    assert_eq!(
+        rusqlite::Connection::open(store.path())
+            .unwrap()
+            .execute(
+                "UPDATE agent_inbox SET payload=json_set(payload,'$.state','accepted') \
+                 WHERE sequence=?1 AND json_extract(payload,'$.state')='handled'",
+                [receipt as i64],
+            )
+            .unwrap(),
+        1
+    );
+    store
+        .agent_lifecycle(Operation::Settle {
+            room: team.room.clone(),
+            agent: team.parent.clone(),
+            prompt: event_task.prompt_id.clone(),
+            run: team.parent_run.clone(),
+            has_answer: true,
+            cancelled: false,
+            now: crate::session::unix_epoch_ms(),
+        })
+        .unwrap();
+    team.runtime
+        .owned
+        .complete_local_prompt_without_advance(&team.room, &team.parent, Some(&team.parent_run))
+        .unwrap();
+    if other_turn {
+        store
+            .agent_lifecycle(Operation::Begin {
+                owner: "local".into(),
+                room: team.room.clone(),
+                agent: team.parent.clone(),
+                prompt: "sibling-work".into(),
+                run: Some(team.parent_run.clone()),
+                now: crate::session::unix_epoch_ms(),
+            })
+            .unwrap();
+    }
+    ack(&team, receipt, true).await;
+    if other_turn {
+        assert_eq!(
+            store.agent_task(&parent_task).unwrap().unwrap().state,
+            ExecutionState::Waiting,
+            "a running turn holds the wait"
+        );
+        store
+            .agent_lifecycle(Operation::Settle {
+                room: team.room.clone(),
+                agent: team.parent.clone(),
+                prompt: "sibling-work".into(),
+                run: team.parent_run.clone(),
+                has_answer: true,
+                cancelled: false,
+                now: crate::session::unix_epoch_ms(),
+            })
+            .unwrap();
+    }
+    assert_eq!(
+        store.agent_task(&parent_task).unwrap().unwrap().state,
+        ExecutionState::Done
     );
     let answer = publish_in_the_gap(&team, &parent_task).await;
     assert_eq!(

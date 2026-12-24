@@ -371,6 +371,28 @@ impl KernelRuntimeState {
         }
     }
 
+    /// A person's switch changed what agents may do in one App: its agents on other machines
+    /// list its functions from their manifest, so that is sent again.
+    pub(crate) fn refresh_leased_app_lists(&self, owner: &str, installation: &str) {
+        for agent in self.owned.agent_store.list_agents() {
+            if agent.remote_execution().is_none()
+                || !agent.has_extension_grant(ExtensionKind::App, installation)
+                || !self.acts_for_owner(agent.session_id(), owner, agent.owner_user_id())
+            {
+                continue;
+            }
+            let state = self.clone();
+            tokio::spawn(async move {
+                if let Err(error) = state
+                    .sync_remote_extension_manifest_for_agent(&agent, None, Some(false))
+                    .await
+                {
+                    tracing::warn!(%error, agent_id = agent.id(), "App switch did not reach the agent's machine");
+                }
+            });
+        }
+    }
+
     /// Preserve the binding while the inactive App has no authority or tools:
     /// inspectors see it as broken, and reinstalling the kept installation
     /// makes it live again.

@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 use super::*;
 use crate::session::{AgentSchedule, TriggerDelivery, TriggerDeliveryState};
 
@@ -120,6 +122,66 @@ impl SessionService {
             .add_agent_trigger(trigger))
     }
 
+    /// Gives every address of this session that can be guessed a key.
+    pub(crate) fn key_guessable_agent_addresses(
+        &mut self,
+        session_id: &str,
+    ) -> Result<(), DaemonError> {
+        for trigger in self
+            .agent_trigger_session_mut(session_id)?
+            .agent_triggers_mut()
+        {
+            if trigger.address_is_guessable() {
+                trigger.renew_address_key();
+            }
+        }
+        Ok(())
+    }
+
+    /// Only an HTTP trigger has an address, and with it a key.
+    pub(crate) fn ensure_agent_trigger_has_address(
+        &mut self,
+        session_id: &str,
+        trigger_id: &str,
+    ) -> Result<(), DaemonError> {
+        let trigger = self
+            .agent_trigger_session_mut(session_id)?
+            .agent_triggers_mut()
+            .iter()
+            .find(|trigger| trigger.id() == trigger_id)
+            .ok_or_else(|| agent_trigger_not_found(session_id, trigger_id))?;
+        if matches!(
+            trigger.source(),
+            crate::session::AgentTriggerSource::Http { .. }
+        ) {
+            return Ok(());
+        }
+        Err(DaemonError::LocalTransport {
+            operation: "agent trigger update",
+            message: "only an HTTP trigger has an address with a key".into(),
+        })
+    }
+
+    pub(crate) fn renew_agent_address_key(
+        &mut self,
+        session_id: &str,
+        trigger_id: &str,
+    ) -> Result<AgentTrigger, DaemonError> {
+        let trigger = self
+            .agent_trigger_session_mut(session_id)?
+            .agent_triggers_mut()
+            .iter_mut()
+            .find(|trigger| trigger.id() == trigger_id)
+            .ok_or_else(|| agent_trigger_not_found(session_id, trigger_id))?;
+        if trigger.renew_address_key() {
+            return Ok(trigger.clone());
+        }
+        Err(DaemonError::LocalTransport {
+            operation: "agent trigger update",
+            message: "only an HTTP trigger has an address with a key".into(),
+        })
+    }
+
     /// The notification trigger of an agent: the picker's name for the source is kept for display.
     #[expect(
         clippy::too_many_arguments,
@@ -227,6 +289,7 @@ impl SessionService {
             busy_policy: trigger.busy_policy(),
             responsible: trigger.responsible_for().is_some(),
             notification: None,
+            sender: None,
         }))
     }
 
@@ -237,6 +300,26 @@ impl SessionService {
         busy_policy: Option<AgentTriggerBusyPolicy>,
         prompt: Option<String>,
         enabled: Option<bool>,
+    ) -> Result<AgentTrigger, DaemonError> {
+        self.update_agent_trigger_and_visitor_access(
+            session_id,
+            trigger_id,
+            busy_policy,
+            prompt,
+            enabled,
+            None,
+        )
+    }
+
+    /// Also lets the agents of this trigger's visitors do more or less. What is refused changes nothing.
+    pub(crate) fn update_agent_trigger_and_visitor_access(
+        &mut self,
+        session_id: &str,
+        trigger_id: &str,
+        busy_policy: Option<AgentTriggerBusyPolicy>,
+        prompt: Option<String>,
+        enabled: Option<bool>,
+        visitor_access: Option<&std::collections::BTreeMap<String, bool>>,
     ) -> Result<AgentTrigger, DaemonError> {
         let prompt = match prompt.map(|prompt| prompt.trim().to_string()) {
             Some(prompt) if prompt.is_empty() => {
@@ -254,6 +337,14 @@ impl SessionService {
             .iter_mut()
             .find(|trigger| trigger.id() == trigger_id)
             .ok_or_else(|| agent_trigger_not_found(session_id, trigger_id))?;
+        if let Some(changes) = visitor_access {
+            trigger.change_visitor_access(changes).map_err(|message| {
+                DaemonError::LocalTransport {
+                    operation: "agent trigger update",
+                    message,
+                }
+            })?;
+        }
         trigger.update(busy_policy, prompt, enabled, unix_epoch_ms());
         Ok(trigger.clone())
     }
@@ -313,6 +404,7 @@ impl SessionService {
                         busy_policy: trigger.busy_policy(),
                         responsible: false,
                         notification: None,
+                        sender: None,
                     });
                 }
             }
@@ -333,23 +425,6 @@ impl SessionService {
         })
     }
 
-    pub(crate) fn note_agent_trigger_http_firing(
-        &mut self,
-        session_id: &str,
-        trigger_id: &str,
-        prompt_id: &str,
-    ) -> Result<(), DaemonError> {
-        if let Some(trigger) = self
-            .agent_trigger_session_mut(session_id)?
-            .agent_triggers_mut()
-            .iter_mut()
-            .find(|trigger| trigger.id() == trigger_id)
-        {
-            trigger.note_http_firing(prompt_id);
-        }
-        Ok(())
-    }
-
     pub fn mark_agent_trigger_failed(
         &mut self,
         session_id: &str,
@@ -367,6 +442,39 @@ impl SessionService {
         };
         trigger.mark_failed(now_ms, error);
         Ok(Some(trigger.clone()))
+    }
+
+    pub(crate) fn mark_agent_gateway_failed(
+        &mut self,
+        session_id: &str,
+        trigger_id: &str,
+        now_ms: u64,
+        error: String,
+    ) -> Result<(), DaemonError> {
+        for trigger in self
+            .agent_trigger_session_mut(session_id)?
+            .agent_triggers_mut()
+        {
+            if trigger.id() == trigger_id {
+                trigger.mark_gateway_failed(now_ms, error);
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// True when the trigger said that its gateway had failed.
+    pub(crate) fn mark_agent_gateway_started(
+        &mut self,
+        session_id: &str,
+        trigger_id: &str,
+    ) -> Result<bool, DaemonError> {
+        Ok(self
+            .agent_trigger_session_mut(session_id)?
+            .agent_triggers_mut()
+            .iter_mut()
+            .find(|trigger| trigger.id() == trigger_id)
+            .is_some_and(AgentTrigger::mark_gateway_started))
     }
 
     /// Releases a claim whose agent could not take the firing; a one-shot
@@ -474,6 +582,17 @@ impl SessionService {
             return Ok(session.remove_agent_trigger(trigger_id));
         }
         Ok(Some(trigger.clone()))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn replace_agent_trigger_for_test(
+        &mut self,
+        session_id: &str,
+        trigger: AgentTrigger,
+    ) {
+        let session = self.agent_trigger_session_mut(session_id).unwrap();
+        session.remove_agent_trigger(trigger.id());
+        session.add_agent_trigger(trigger);
     }
 
     fn agent_trigger_session_mut(

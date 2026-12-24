@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -36,6 +38,11 @@ pub struct KernelCommand {
     pub(crate) terminal_lifetime: Option<TerminalLifetime>,
     #[serde(skip)]
     pub(crate) same_computer: bool,
+    #[serde(skip)]
+    pub(crate) forwarded_assistant_origin: Option<String>,
+    /// An agent on another of the owner's kernels sent this through its gateway. `None`: not forwarded for an agent.
+    #[serde(skip)]
+    pub(crate) forwarded_for_agent: Option<ForwardedAgent>,
     pub session_id: Option<String>,
     pub attachment_id: Option<String>,
     pub agent_id: Option<String>,
@@ -49,7 +56,51 @@ pub struct KernelCommand {
     pub payload: Value,
 }
 
+/// The agent a request was forwarded for, as its own kernel describes it (row 1936).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ForwardedAgent {
+    InChariox {
+        kernel: String,
+        grant_id: String,
+        /// Its kernel vouches that the person asked in its current turn.
+        person_asked: bool,
+    },
+    /// It runs outside Chariox and has no turn there: it came in with an access grant.
+    OutsideChariox,
+}
+
+impl ForwardedAgent {
+    pub(crate) fn of(on_behalf_of: &crate::local::OnBehalfOf) -> Self {
+        let in_chariox = [crate::runtime::state::reach::REACH_PREFIX, "sudo:"]
+            .iter()
+            .any(|prefix| on_behalf_of.grant_id.starts_with(prefix));
+        if !in_chariox {
+            return Self::OutsideChariox;
+        }
+        Self::InChariox {
+            kernel: on_behalf_of.origin_kernel.clone(),
+            grant_id: on_behalf_of.grant_id.clone(),
+            person_asked: on_behalf_of.person_asked,
+        }
+    }
+}
+
 impl KernelCommand {
+    /// Whether an agent, inside or outside a Room or on another machine through its gateway, asked
+    /// for this, not the person from a client of theirs.
+    pub(crate) fn is_from_an_agent(&self) -> bool {
+        self.forwarded_for_agent.is_some()
+            || self
+                .caller
+                .connection_class
+                .is_some_and(crate::local::KernelConnectionClass::is_agent)
+            || self
+                .caller
+                .metaagent_id
+                .as_deref()
+                .is_some_and(|id| !id.trim().is_empty())
+    }
+
     pub(crate) fn external_grant_id(&self) -> Option<String> {
         // A request a gateway forwards for an external agent names no grant of this kernel.
         ((self.caller.connection_class == Some(crate::local::KernelConnectionClass::ExternalAgent)
@@ -58,6 +109,18 @@ impl KernelCommand {
                 == Some(crate::local::KernelConnectionClass::KernelAgent)
                 && self.caller.caller_id.starts_with("sudo:")))
         .then(|| self.caller.caller_id.clone())
+    }
+
+    /// The user an agent acts for, when an agent sent this command; `None` for everyone else.
+    pub(crate) fn agent_user(&self) -> Option<String> {
+        matches!(
+            self.caller.connection_class,
+            Some(
+                crate::local::KernelConnectionClass::ExternalAgent
+                    | crate::local::KernelConnectionClass::KernelAgent
+            )
+        )
+        .then(|| command_caller_user_id(self))
     }
 
     /// A command a kernel owner's Room agent sent through its reach tools.
@@ -74,6 +137,12 @@ impl KernelCommand {
     pub(crate) fn is_sudo_command(&self) -> bool {
         self.external_grant_id()
             .is_some_and(|id| id.starts_with("sudo:") && self.causation_id.as_deref() == Some(&id))
+    }
+
+    /// A command another kernel of the owner forwarded for an agent under its live `/sudo` there.
+    pub(crate) fn is_forwarded_sudo(&self) -> bool {
+        self.caller.connection_class == Some(crate::local::KernelConnectionClass::ExternalAgent)
+            && self.caller.caller_id.starts_with("sudo:")
     }
 
     pub(crate) fn durable_operation_id(&self, suffix: Option<&str>) -> String {
@@ -147,6 +216,8 @@ impl KernelCommand {
             caller,
             terminal_lifetime: None,
             same_computer: false,
+            forwarded_assistant_origin: None,
+            forwarded_for_agent: None,
             session_id: metadata.session_id,
             attachment_id: metadata.attachment_id,
             agent_id: metadata.agent_id,
@@ -291,6 +362,24 @@ fn local_request_payload(request: &LocalDaemonRequest) -> Value {
             }
         }),
         LocalDaemonRequest::Device(crate::local::DeviceRequest {
+            command: crate::local::DeviceCommand::SignIns(sign_ins),
+        }) => {
+            use crate::local::SignInsCommand as S;
+            // A code that still waits, and the PIN, stay out of every record.
+            let action = match sign_ins {
+                S::Status {} => "status",
+                S::ShowCode { .. } => "show_code",
+                S::Approve { .. } => "approve",
+                S::Refuse { .. } => "refuse",
+                S::Allow { .. } => "allow",
+                S::Disallow {} => "disallow",
+                S::SignOut { .. } => "sign_out",
+            };
+            serde_json::json!({
+                "Device": { "command": { "op": "sign_ins", "action": action } }
+            })
+        }
+        LocalDaemonRequest::Device(crate::local::DeviceRequest {
             command: crate::local::DeviceCommand::Lock(crate::local::LockCommand::Unlock { .. }),
         }) => serde_json::json!({
             "Device": {
@@ -322,47 +411,9 @@ fn local_request_payload(request: &LocalDaemonRequest) -> Value {
         // Contact data is the person's. A command record tells the step and the contact's id,
         // and a receipt's fingerprint is taken from this record, so no name or number can be
         // guessed from a stored hash.
-        LocalDaemonRequest::Device(crate::local::DeviceRequest {
-            command: crate::local::DeviceCommand::Contacts(command),
-        }) => {
-            use crate::local::ContactsCommand;
-            let command = match command {
-                ContactsCommand::List {
-                    query,
-                    limit,
-                    offset,
-                } => serde_json::json!({
-                    "op": "contacts", "action": "list",
-                    "query": query.as_ref().map(|_| "[redacted]"), "limit": limit, "offset": offset
-                }),
-                ContactsCommand::Create { .. } => serde_json::json!({
-                    "op": "contacts", "action": "create", "contact": "[redacted]"
-                }),
-                ContactsCommand::Update { id, .. } => serde_json::json!({
-                    "op": "contacts", "action": "update", "id": id, "contact": "[redacted]"
-                }),
-                ContactsCommand::Get { id } => serde_json::json!({
-                    "op": "contacts", "action": "get", "id": id
-                }),
-                ContactsCommand::Delete { id } => serde_json::json!({
-                    "op": "contacts", "action": "delete", "id": id
-                }),
-                ContactsCommand::PreviewImport { .. } => serde_json::json!({
-                    "op": "contacts", "action": "preview_import", "vcard": "[redacted]"
-                }),
-                ContactsCommand::ImportVcard { .. } => serde_json::json!({
-                    "op": "contacts", "action": "import_vcard", "vcard": "[redacted]"
-                }),
-                ContactsCommand::UndoImport { batch_id } => serde_json::json!({
-                    "op": "contacts", "action": "undo_import", "batch_id": batch_id
-                }),
-                ContactsCommand::ExportVcard { ids } => serde_json::json!({
-                    "op": "contacts", "action": "export_vcard",
-                    "ids_count": ids.as_ref().map(Vec::len)
-                }),
-            };
-            serde_json::json!({ "Device": { "command": command } })
-        }
+        LocalDaemonRequest::PersonContacts(request) => serde_json::json!({
+            "PersonContacts": { "command": request.command.without_contact() }
+        }),
         // SMS bodies, phone numbers and rules belong to the person: redact them from command
         // records and receipt fingerprints so no message text or phone number hits logs or disk.
         LocalDaemonRequest::Messages(crate::local::MessagesRequest { command }) => {
@@ -639,6 +690,7 @@ mod tests {
             None,
             None,
             &LocalDaemonRequest::SpawnAgent(SpawnAgentRequest {
+                instructions: None,
                 initial_task: None,
                 peer_spawn: None,
                 max_context_tokens: None,
@@ -835,87 +887,75 @@ mod tests {
             "ana@example.org",
             "harbour",
             "Harbour",
+            "ana1",
+            "SECRETPHOTO",
         ];
-        let device = |command: serde_json::Value| -> LocalDaemonRequest {
-            serde_json::from_value(serde_json::json!({"Device": {"command": command}})).unwrap()
-        };
-        let fields = serde_json::json!({
+        let details = serde_json::json!({
             "name": "Ana García",
             "phones": [{"number": "+34 612 345 678", "label": "mobile"}],
             "emails": [{"address": "ana@example.org"}],
+            "aliases": ["Ana"],
+            "handles": [{"namespace": "example.chat", "value": "ana1"}],
             "note": "met at the harbour",
             "organization": "Harbour Ltd",
+            "photo": "SECRETPHOTO",
+            "favorite": true,
+            "is_me": false,
         });
-        let mut create = fields.clone();
-        create["op"] = "contacts".into();
-        create["action"] = "create".into();
-        let mut update = create.clone();
-        update["action"] = "update".into();
-        update["id"] = "pas-id-1".into();
-        for (request, payload) in [
+        let card = "BEGIN:VCARD\r\nFN:Ana García\r\nTEL:+34 612 345 678\r\nEND:VCARD";
+        for (command, told) in [
             (
-                device(create),
-                serde_json::json!({"op": "contacts", "action": "create", "contact": "[redacted]"}),
+                serde_json::json!({"action": "create", "contact": details}),
+                serde_json::json!({"action": "create", "contact": "[redacted]"}),
             ),
             (
-                device(update),
-                serde_json::json!({
-                    "op": "contacts", "action": "update", "id": "pas-id-1", "contact": "[redacted]"
-                }),
+                serde_json::json!({"action": "update", "id": "one", "was": details, "now": details}),
+                serde_json::json!({"action": "update", "id": "one", "contact": "[redacted]"}),
             ),
             (
-                device(serde_json::json!({
-                    "op": "contacts", "action": "list", "query": "García", "limit": 20
-                })),
-                serde_json::json!({
-                    "op": "contacts", "action": "list", "query": "[redacted]", "limit": 20, "offset": null
-                }),
+                serde_json::json!({"action": "list", "query": "García", "limit": 20}),
+                serde_json::json!({"action": "list", "query": "[redacted]", "limit": 20, "offset": null}),
             ),
             (
-                device(serde_json::json!({"op": "contacts", "action": "list", "offset": 50})),
-                serde_json::json!({
-                    "op": "contacts", "action": "list", "query": null, "limit": null, "offset": 50
-                }),
+                serde_json::json!({"action": "list", "offset": 50}),
+                serde_json::json!({"action": "list", "query": null, "limit": null, "offset": 50}),
             ),
             (
-                device(serde_json::json!({"op": "contacts", "action": "get", "id": "pas-id-1"})),
-                serde_json::json!({"op": "contacts", "action": "get", "id": "pas-id-1"}),
+                serde_json::json!({"action": "get", "id": "one"}),
+                serde_json::json!({"action": "get", "id": "one"}),
             ),
             (
-                device(serde_json::json!({"op": "contacts", "action": "delete", "id": "pas-id-1"})),
-                serde_json::json!({"op": "contacts", "action": "delete", "id": "pas-id-1"}),
+                serde_json::json!({"action": "by_number", "number": "+34 612 345 678"}),
+                serde_json::json!({"action": "by_number", "number": "[redacted]"}),
             ),
             (
-                device(serde_json::json!({
-                    "op": "contacts", "action": "preview_import",
-                    "vcard_text": "BEGIN:VCARD\r\nFN:Ana García\r\nTEL:+1 555 0101\r\nEND:VCARD"
-                })),
-                serde_json::json!({"op": "contacts", "action": "preview_import", "vcard": "[redacted]"}),
+                serde_json::json!({"action": "delete", "id": "one"}),
+                serde_json::json!({"action": "delete", "id": "one"}),
             ),
             (
-                device(serde_json::json!({
-                    "op": "contacts", "action": "import_vcard",
-                    "path": "/home/Ana/García/harbour.vcf"
-                })),
-                serde_json::json!({"op": "contacts", "action": "import_vcard", "vcard": "[redacted]"}),
+                serde_json::json!({"action": "preview_import", "vcard_text": card}),
+                serde_json::json!({"action": "preview_import", "source": "[redacted]"}),
             ),
             (
-                device(serde_json::json!({
-                    "op": "contacts", "action": "undo_import", "batch_id": "imp-1"
-                })),
-                serde_json::json!({"op": "contacts", "action": "undo_import", "batch_id": "imp-1"}),
+                serde_json::json!({"action": "import_vcard", "path": "/home/Ana/García/harbour.vcf"}),
+                serde_json::json!({"action": "import_vcard", "source": "[redacted]"}),
             ),
             (
-                device(serde_json::json!({
-                    "op": "contacts", "action": "export_vcard", "ids": ["pas-id-1"]
-                })),
-                serde_json::json!({"op": "contacts", "action": "export_vcard", "ids_count": 1}),
+                serde_json::json!({"action": "undo_import", "batch_id": "imp-1"}),
+                serde_json::json!({"action": "undo_import", "batch_id": "imp-1"}),
+            ),
+            (
+                serde_json::json!({"action": "export_vcard", "ids": ["one"]}),
+                serde_json::json!({"action": "export_vcard", "ids_count": 1, "offset": null}),
             ),
         ] {
+            let request: LocalDaemonRequest =
+                serde_json::from_value(serde_json::json!({"PersonContacts": {"command": command}}))
+                    .unwrap();
             let command = KernelCommand::from_local_request("contacts-1", None, None, &request);
 
-            assert_eq!(command.command_type, "device.contacts");
-            assert_eq!(command.payload["Device"]["command"], payload);
+            assert_eq!(command.command_type, "person_contacts");
+            assert_eq!(command.payload["PersonContacts"]["command"], told);
             let debug = format!("{request:?} {command:?}");
             for word in contact {
                 assert!(!debug.contains(word), "{word} in {debug}");
@@ -927,8 +967,7 @@ mod tests {
     fn redacts_contacts_in_the_debug_text_of_a_reply() {
         let response: crate::local::LocalDaemonResponse =
             serde_json::from_value(serde_json::json!({
-                "Device": {"result": {"op": "contacts", "contacts": {"kind": "contact", "contact": {
-                    "id": "pas-id-1",
+                "PersonContacts": {"contacts": {"kind": "contact", "contact": {"id": "one", "details": {
                     "name": "Ana García",
                     "phones": [{"number": "+34 612 345 678", "label": "mobile"}],
                     "emails": [{"address": "ana@example.org"}],
@@ -936,14 +975,13 @@ mod tests {
                     "organization": "Harbour Ltd",
                     "favorite": true,
                     "is_me": true,
-                    "photo_data_url": "data:image/png;base64,SECRETPHOTOBASE64"
+                    "photo": "SECRETPHOTO"
                 }}}}
             }))
             .unwrap();
 
         let debug = format!("{response:?}");
 
-        assert!(debug.contains("pas-id-1"), "{debug}");
         for word in [
             "Ana",
             "García",
@@ -951,18 +989,18 @@ mod tests {
             "ana@example.org",
             "harbour",
             "Harbour",
-            "SECRETPHOTOBASE64",
+            "SECRETPHOTO",
         ] {
             assert!(!debug.contains(word), "{word} in {debug}");
         }
 
         let exported: crate::local::LocalDaemonResponse =
             serde_json::from_value(serde_json::json!({
-                "Device": {"result": {"op": "contacts", "contacts": {
+                "PersonContacts": {"contacts": {
                     "kind": "exported",
                     "vcard_text": "BEGIN:VCARD\r\nFN:Ana García\r\nTEL:+1 555 0101\r\nEND:VCARD",
                     "count": 1
-                }}}
+                }}
             }))
             .unwrap();
         let exported_debug = format!("{exported:?}");
@@ -972,7 +1010,7 @@ mod tests {
 
         let preview: crate::local::LocalDaemonResponse =
             serde_json::from_value(serde_json::json!({
-                "Device": {"result": {"op": "contacts", "contacts": {
+                "PersonContacts": {"contacts": {
                     "kind": "import_preview",
                     "total_in_file": 1,
                     "new_count": 0,
@@ -988,7 +1026,7 @@ mod tests {
                         "emails": [{"address": "ana@example.org"}],
                         "has_photo": true
                     }]
-                }}}
+                }}
             }))
             .unwrap();
         let preview_debug = format!("{preview:?}");

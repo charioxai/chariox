@@ -65,8 +65,12 @@ pub(super) struct AgentCommandEnvelope {
     pub(super) command_type: String,
     pub(super) telemetry: LaneCommandTrace,
     pub(super) external_grant_id: Option<String>,
+    pub(super) from_an_agent: bool,
+    /// Who sent this by their login, whatever client the request names.
+    pub(super) from_a_guest: bool,
     /// MP-08/MP-11: keep the submitting turn, including a missing binding.
     pub(super) sudo_binding: Option<(String, String)>,
+    pub(super) agent_user: Option<String>,
     pub(super) command: AgentCommand,
     /// A revocable transport's mark that this command has not begun: a cancelled one is skipped.
     pub(super) start_gate: Option<crate::runtime::start_gate::StartGate>,
@@ -98,6 +102,25 @@ impl AgentRuntime {
         )
     }
 
+    /// Row 1770: the waiting messages told to go now, in the order they stand in the agent's line.
+    #[cfg(test)]
+    pub(crate) async fn send_now_order_for_test(
+        &self,
+        agent_id: &str,
+    ) -> mpsc::UnboundedReceiver<String> {
+        let (tx, mut rx) = mpsc::channel::<AgentCommandEnvelope>(AGENT_COMMAND_QUEUE_LIMIT);
+        let (order_tx, order) = mpsc::unbounded_channel();
+        self.lanes.lock().await.insert(agent_id.to_owned(), tx);
+        tokio::spawn(async move {
+            while let Some(envelope) = rx.recv().await {
+                if let AgentCommand::SteerQueuedPrompt { request } = envelope.command {
+                    let _ = order_tx.send(request.prompt_id);
+                }
+            }
+        });
+        order
+    }
+
     pub(super) async fn dispatch_to_agent(
         &self,
         agent_id: String,
@@ -126,12 +149,16 @@ impl AgentRuntime {
             command_type: telemetry.command_type().to_string(),
             telemetry: telemetry.clone(),
             external_grant_id,
+            from_an_agent: kernel_command.is_from_an_agent(),
+            from_a_guest: self.store.state.is_sent_for_a_guest(kernel_command),
             sudo_binding,
+            agent_user: kernel_command.agent_user(),
             command,
             start_gate,
             result_tx,
         }) {
             Ok(()) => {
+                crate::transport::relay_client::release_input_turn();
                 let queue_depth_after = self.queue_limit.saturating_sub(lane.capacity());
                 log_lane_enqueued(
                     &telemetry,
@@ -302,7 +329,11 @@ async fn run_agent_command(
                         ),
                         None => executor.clone(),
                     };
-                    executor.execute(envelope.command).await
+                    executor
+                        .with_agent_user(envelope.agent_user)
+                        .sent_by(envelope.from_an_agent, envelope.from_a_guest)
+                        .execute(envelope.command)
+                        .await
                 }
             }
         })

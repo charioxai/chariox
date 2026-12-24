@@ -1,4 +1,5 @@
 mod enrollment;
+pub(crate) mod joined_accounts;
 use crate::app::DaemonApp;
 use crate::error::DaemonError;
 
@@ -34,6 +35,9 @@ impl DaemonApp {
             .persist_cloud_kernel_removal(expected, removal)?
         {
             self.config_projection.update(self.config.clone());
+            if removal == crate::config::CloudKernelRemoval::Permanent {
+                self.refresh_inventory_after_cloud_directory_retirement();
+            }
             let sessions = self.sessions.read().list_all_sessions();
             for session in sessions {
                 if session.host_daemon_id() == self.config.daemon_id
@@ -100,9 +104,22 @@ impl DaemonApp {
         &mut self,
         profile: Option<crate::config::PersistedCloudRelayProfile>,
     ) -> Result<(), DaemonError> {
+        let previous_directory = self
+            .config
+            .cloud_relay
+            .as_ref()
+            .map(crate::transport::relay_discovery::authorization::cloud_directory_key);
         self.config.persist_cloud_relay_profile(profile)?;
         self.enroll_existing_local_state()?;
         self.config_projection.update(self.config.clone());
+        let next_directory = self
+            .config
+            .cloud_relay
+            .as_ref()
+            .map(crate::transport::relay_discovery::authorization::cloud_directory_key);
+        if previous_directory.is_some() && previous_directory != next_directory {
+            self.refresh_inventory_after_cloud_directory_retirement();
+        }
         Ok(())
     }
 
@@ -112,11 +129,31 @@ impl DaemonApp {
         relay_token: Option<String>,
         profile: Option<crate::config::PersistedCloudRelayProfile>,
     ) -> Result<(), DaemonError> {
+        let previous_directory = self
+            .config
+            .cloud_relay
+            .as_ref()
+            .map(crate::transport::relay_discovery::authorization::cloud_directory_key);
         self.config
             .persist_relay_with_cloud_profile(relay_url, relay_token, profile)?;
         self.enroll_existing_local_state()?;
         self.config_projection.update(self.config.clone());
+        let next_directory = self
+            .config
+            .cloud_relay
+            .as_ref()
+            .map(crate::transport::relay_discovery::authorization::cloud_directory_key);
+        if previous_directory.is_some() && previous_directory != next_directory {
+            self.refresh_inventory_after_cloud_directory_retirement();
+        }
         Ok(())
+    }
+
+    fn refresh_inventory_after_cloud_directory_retirement(&self) {
+        let _ = crate::transport::relay_client::retain_remembered_machines(
+            &self.config.host_machine_id,
+            &self.remote_relay_inventory_projection_store(),
+        );
     }
 
     pub(crate) fn apply_no_ask_settings(

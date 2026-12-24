@@ -965,7 +965,7 @@ async fn a_scan_bluez_never_answers_ends_in_time_and_blocks_no_other_request() {
         stuck,
         (
             "bluetooth_unavailable".to_owned(),
-            "BlueZ did not answer in time. Try again.".to_owned()
+            "The Bluetooth service of this machine did not answer in time. Try again.".to_owned()
         )
     );
 }
@@ -1034,7 +1034,7 @@ async fn an_unblocked_radio_bluez_keeps_refusing_ends_in_time_as_refused() {
         refusal,
         (
             "bluetooth_refused".to_owned(),
-            "BlueZ refused that; its reason is in the kernel's log. Try again.".to_owned()
+            "The Bluetooth service of this machine refused it. Try again.".to_owned()
         )
     );
     assert_eq!(phone.rfkill(), UNBLOCK_BLUETOOTH);

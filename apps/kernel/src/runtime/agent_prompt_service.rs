@@ -6,12 +6,18 @@ use crate::app::{
 use crate::error::DaemonError;
 use crate::provider::ProviderRunOperationLanes;
 use crate::runtime::state::KernelRuntimeState;
-use crate::session::{PromptCompletion, PromptQueueItem};
+use crate::session::{PromptCompletion, PromptQueueItem, PromptWriter};
 
 #[derive(Clone)]
 pub(crate) struct AgentPromptCommandService {
     state: KernelRuntimeState,
     external_authority: Option<(String, crate::local::LocalDaemonRequest)>,
+    /// Whom the agent acts for that sent this command; `None` for a terminal and for the kernel.
+    agent_user: Option<String>,
+    /// The commands come from an agent: their words are not the person's (row 1936).
+    from_an_agent: bool,
+    /// The commands come from the login of a guest of the Room, or of an agent of theirs.
+    from_a_guest: bool,
     provider_runtime_lanes: ProviderRunOperationLanes,
 }
 
@@ -57,8 +63,34 @@ impl AgentPromptCommandService {
         Self {
             state,
             external_authority: None,
+            agent_user: None,
+            from_an_agent: false,
+            from_a_guest: false,
             provider_runtime_lanes,
         }
+    }
+
+    pub(crate) fn sent_by(mut self, from_an_agent: bool, from_a_guest: bool) -> Self {
+        self.from_an_agent = from_an_agent;
+        self.from_a_guest = from_a_guest;
+        self
+    }
+
+    /// Whose words these are: the person's whose phone it is, or those of a guest who may write to the owner's agents
+    /// in this Room. The login that sent them decides first: a request can name the owner's client. `None`: an agent
+    /// of the owner.
+    fn writer(&self, attachment_id: &str) -> Option<PromptWriter> {
+        if self.is_a_guests(attachment_id) {
+            Some(PromptWriter::Guest)
+        } else {
+            (!self.from_an_agent && self.state.is_the_phone_owners_client(attachment_id))
+                .then_some(PromptWriter::Person)
+        }
+    }
+
+    /// Whether a guest of the Room, or an agent of theirs, sent this.
+    pub(crate) fn is_a_guests(&self, attachment_id: &str) -> bool {
+        self.from_a_guest || self.state.is_a_guests_client(attachment_id)
     }
 
     pub(crate) fn with_external_authority(
@@ -76,6 +108,11 @@ impl AgentPromptCommandService {
         service
     }
 
+    pub(crate) fn with_agent_user(mut self, agent_user: Option<String>) -> Self {
+        self.agent_user = agent_user;
+        self
+    }
+
     pub(crate) fn authorize_command(&self) -> Result<(), DaemonError> {
         self.state.authorize_current_external_command()
     }
@@ -88,14 +125,27 @@ impl AgentPromptCommandService {
 
     pub(crate) async fn submit_prepared_prompt(
         &self,
-        prepared: KernelPreparedPromptSubmission,
+        mut prepared: KernelPreparedPromptSubmission,
     ) -> Result<KernelPromptSubmission, DaemonError> {
+        let writer = self.writer(prepared.prompt.source_attachment_id());
+        if writer != Some(PromptWriter::Person) {
+            prepared.prompt.mark_not_the_persons();
+        }
+        if writer == Some(PromptWriter::Guest) {
+            prepared
+                .prompt
+                .mark_written_by(PromptWriter::Guest, crate::session::unix_epoch_ms());
+        }
         let session_id = prepared.session_id.clone();
         let target_agent_id = prepared.prompt.target_agent_id().to_string();
         let prompt_id = prepared.prompt.id().to_string();
         match self
             .state
-            .submit_prepared_prompt_with_external_authority(prepared, self.request_authority())
+            .submit_prepared_prompt_with_external_authority(
+                prepared,
+                self.request_authority(),
+                self.agent_user.as_deref(),
+            )
             .await
         {
             Ok(submission) => Ok(submission),
@@ -177,25 +227,52 @@ impl AgentPromptCommandService {
         attachment_id: &str,
         prompt_id: &str,
     ) -> Result<KernelQueuedPromptSteer, DaemonError> {
-        self.state
-            .steer_queued_prompt_with_external_authority(
+        let wrote = self
+            .state
+            .note_someone_writes(session_id, target_agent_id, Err(prompt_id));
+        let steered = self
+            .state
+            .send_queued_prompt_now(
                 session_id,
                 target_agent_id,
                 attachment_id,
                 prompt_id,
                 self.request_authority(),
             )
-            .await
+            .await;
+        let arrived = steered.as_ref().map(|_| true);
+        self.state
+            .note_how_it_ended(session_id, target_agent_id, wrote, arrived);
+        steered
     }
 
     pub(crate) async fn steer_active_prompt(
         &self,
         request: &crate::local::SteerActivePromptRequest,
     ) -> Result<Option<(String, PromptQueueItem)>, DaemonError> {
-        self.state
+        // Before the delivery: the agent may act on the words before the provider confirms them.
+        let turn = request
+            .require_exact_turn
+            .then_some(request.expected_active_prompt_id.as_str());
+        let wrote = self.writer(&request.attachment_id).and_then(|writer| {
+            self.state.note_someone_writes(
+                &request.session_id,
+                &request.target_agent_id,
+                Ok((writer, turn)),
+            )
+        });
+        let steered = self
+            .state
             .with_external_command_authority(self.request_authority())
             .steer_active_prompt(request)
-            .await
+            .await;
+        self.state.note_how_it_ended(
+            &request.session_id,
+            &request.target_agent_id,
+            wrote,
+            steered.as_ref().map(Option::is_some),
+        );
+        steered
     }
 
     pub(crate) async fn cancel_queued_prompt(
@@ -218,6 +295,12 @@ impl AgentPromptCommandService {
         prompt_id: &str,
         prompt: &str,
     ) -> Result<KernelQueuedPromptUpdate, DaemonError> {
+        // Before the edit: these words must not start a turn as the person's in between.
+        let writer = self.writer(attachment_id);
+        if writer != Some(PromptWriter::Person) {
+            self.state
+                .note_another_edits(session_id, target_agent_id, prompt_id, writer);
+        }
         self.state
             .update_queued_prompt(
                 session_id,
@@ -225,6 +308,7 @@ impl AgentPromptCommandService {
                 attachment_id,
                 prompt_id,
                 prompt,
+                self.agent_user.as_deref(),
             )
             .await
     }

@@ -8,7 +8,8 @@ use serde::{Deserialize, Serialize};
 use crate::error::DaemonError;
 
 /// Optional self-hosted or custom Chariox Store configuration (`[store]` in `config.toml`).
-/// A release with its Chariox publisher pins uses the public Store by default.
+/// Without a URL here, the Store of the linked Cloud is used, then the public Store
+/// of a release with its Chariox publisher pins.
 /// An explicit URL can also use an owner-configured custom publisher.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -137,8 +138,8 @@ impl UserStoreConfig {
         Ok(())
     }
 
-    /// Share the release origin with Setup and the kernel client. Account preferences
-    /// and sign-in state do not select a registry.
+    /// Share the release origin with Setup and the kernel client. It does not depend on
+    /// account preferences or sign-in state.
     pub(crate) fn public_url() -> Result<String, DaemonError> {
         let origin =
             include_str!("../../../../packages/kernel-client/src/default-control-plane.ts")

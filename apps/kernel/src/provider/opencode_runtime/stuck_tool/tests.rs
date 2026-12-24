@@ -25,6 +25,14 @@ impl ServerChildren for Server {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn row1979_a_child_whose_name_is_no_text_is_among_the_children() {
+    let odd = crate::runtime::proc_file::OddlyNamed::start(|_| {});
+    let children = super::linux::children(std::process::id()).unwrap();
+    assert!(children.iter().any(|child| child.pid == odd.pid()));
+}
+
 fn child(pid: u32, started_ms: u64, argv: &[&str]) -> ChildProcess {
     ChildProcess {
         pid,

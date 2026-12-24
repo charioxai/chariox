@@ -2,11 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // This tab as a UI surface of each kernel it is linked to (UI plan part C, C0): it registers the actions it can run and its state,
 // runs the calls an agent sends it, and answers each one. The kernel decides which surface a call goes to; this side never guesses.
-import { uiSurfaceSentinel, type KernelEventRecord, type KernelId, type KernelLink } from "../platform/kernel-link.js"
-
-/** The first local protocol whose kernel takes `RegisterUiSurface` with this shell's catalogue (C1, rows 883/908); an older
- *  kernel holds another catalogue and refuses the registration, so the tab does not try. */
-export const uiSurfaceMinimumProtocolVersion = 1042
+import { announcesUnlock, uiSurfaceSentinel, type KernelEventRecord, type KernelId, type KernelLink, type KernelLinkStatus } from "../platform/kernel-link.js"
 
 export type UiClientKind = "desktop" | "phone" | "tablet"
 
@@ -53,13 +49,14 @@ export interface UiSurfaceHubDeps {
   readonly host: UiSurfaceHost
   readonly log?: (message: string, detail: Readonly<Record<string, unknown>>) => void
   readonly retryDelaysMs?: readonly number[]
+  readonly slowRetryDelayMs?: number
   readonly stateDelayMs?: number
   readonly schedule?: (run: () => void, delayMs: number) => () => void
 }
 
 export interface UiSurfaceHub {
   /** Registers this tab on a kernel until the returned release; several users of one kernel share it. */
-  retain(kernelId: KernelId, protocol?: number): () => void
+  retain(kernelId: KernelId, protocol?: number, program?: string | null): () => void
   /** The tab's current UI state; every registered kernel gets it (the latest one, after a short delay). */
   setState(state: Readonly<Record<string, unknown>>): void
   /** The page is going away: every surface is unregistered and nothing more is sent. */
@@ -67,31 +64,111 @@ export interface UiSurfaceHub {
 }
 
 const defaultRetryDelaysMs = [2_000, 4_000, 8_000, 15_000] as const
+const defaultSlowRetryDelayMs = 60_000
 const defaultStateDelayMs = 150
-const permanentRefusalCodes = new Set(["ui_action_mismatch", "invalid_ui_surface", "ui_surface_unsupported", "ui_surface_relay_only"])
+/** Refusals fixed for this (page build, kernel program): resending the same list to the same program cannot succeed. */
+const permanentRefusalCodes = new Set([
+  "ui_action_mismatch",
+  "invalid_ui_surface",
+  "ui_surface_unsupported",
+  "ui_surface_relay_only",
+  "request_too_large",
+])
+/** Non-retryable refusals whose cause can clear without a new page or program (lock, access, dropped subscription, stale key, oversized state). */
+const recoverableRefusalCodes = new Set([
+  "device_locked",
+  "authorization_denied",
+  "unauthorized",
+  "ui_surface_subscription_required",
+  "ui_surface_not_yours",
+  "ui_state_too_large",
+])
+
+/** The first local protocol whose kernel takes `RegisterUiSurface` with `resume_surface_id` (row 1523). */
+export const uiSurfaceResumeMinimumProtocolVersion = 1078
+
+type RefusedProgram = {
+  readonly protocol: number | null
+  program: string | null
+}
 
 type Surface = {
   readonly kernelId: KernelId
-  readonly protocol: number | null
+  protocol: number | null
+  program: string | null
   readonly link: KernelLink
   users: number
   surfaceId: string | null
   revision: number
   registering: boolean
+  pendingResume: boolean
+  dirtyState: boolean
   refused: boolean
+  slowRetry: boolean
+  linkInterrupted: boolean
+  checkingProgram: boolean
   failures: number
   stopRetry: (() => void) | null
   readonly running: Map<string, AbortController>
   readonly stopEvents: () => void
+  readonly stopStatus: () => void
 }
+
+const errorMessage = (error: unknown): string => (error instanceof Error ? error.message : typeof error === "string" ? error : "")
 
 const refusalCode = (error: unknown): string | undefined => {
   const code = (error as { readonly code?: unknown } | null)?.code
   if (typeof code === "string" && permanentRefusalCodes.has(code)) return code
-  const message = error instanceof Error ? error.message : typeof error === "string" ? error : ""
-  const embedded = /\b(ui_action_mismatch|invalid_ui_surface|ui_surface_unsupported|ui_surface_relay_only|unknown_ui_surface)\b/.exec(message)?.[1]
+  const message = errorMessage(error)
+  const embedded = /\b(ui_action_mismatch|invalid_ui_surface|ui_surface_unsupported|ui_surface_relay_only|request_too_large|unknown_ui_surface)\b/.exec(message)?.[1]
   if (embedded) return embedded
-  return typeof code === "string" ? code : undefined
+  if (typeof code === "string") return code
+  return /\bcode=([a-z0-9_]+)\b/i.exec(message)?.[1]
+}
+
+const explicitRetryable = (error: unknown): boolean | undefined => {
+  const retryable = (error as { readonly retryable?: unknown } | null)?.retryable
+  if (typeof retryable === "boolean") return retryable
+  const message = errorMessage(error)
+  const hasFalse = /\bretryable=false\b/i.test(message)
+  const hasTrue = /\bretryable=true\b/i.test(message)
+  if (hasFalse && !hasTrue) return false
+  if (hasTrue && !hasFalse) return true
+  return undefined
+}
+
+type RefusalKind = "program" | "recoverable" | "transient"
+
+const classifyRefusal = (error: unknown, code: string | undefined): RefusalKind => {
+  if (code && permanentRefusalCodes.has(code)) return "program"
+  const retryable = explicitRetryable(error)
+  const message = errorMessage(error)
+  // `daemon_requests/prepare.rs` uses `"invalid relay request payload"` for decryption/stale-key errors (recoverable)
+  // and `"invalid request:"` for schema/list decode refusals (fixed for this page + kernel program).
+  if (code === "invalid_request" && retryable !== true && !/invalid relay request payload/i.test(message)) return "program"
+  if (retryable === false || (code !== undefined && recoverableRefusalCodes.has(code))) return "recoverable"
+  return "transient"
+}
+
+async function readProgramIdentity(link: KernelLink): Promise<string | null> {
+  try {
+    const reply = await link.send<{
+      readonly RelayStatus?: {
+        readonly status?: {
+          readonly runtime_process_identity?: {
+            readonly pid?: unknown
+            readonly linux_boot_id?: unknown
+            readonly start_time_ticks?: unknown
+          }
+        }
+      }
+    }>({ RelayStatus: null })
+    const identity = reply?.RelayStatus?.status?.runtime_process_identity
+    if (!identity || typeof identity.pid !== "number" || typeof identity.linux_boot_id !== "string" || typeof identity.start_time_ticks !== "string") return null
+    return `${identity.pid}:${identity.linux_boot_id}:${identity.start_time_ticks}`
+  } catch {
+    return null
+  }
 }
 
 const stringField = (value: unknown): string => (typeof value === "string" ? value : "")
@@ -113,11 +190,12 @@ function readCall(kernelId: KernelId, event: KernelEventRecord): UiCall | null {
 export function createUiSurfaceHub(deps: UiSurfaceHubDeps): UiSurfaceHub {
   const schedule = deps.schedule ?? ((run, delayMs) => { const timer = setTimeout(run, delayMs); return () => clearTimeout(timer) })
   const retryDelays = deps.retryDelaysMs ?? defaultRetryDelaysMs
+  const slowRetryDelay = deps.slowRetryDelayMs ?? defaultSlowRetryDelayMs
   const log = deps.log ?? (() => {})
   const surfaces = new Map<KernelId, Surface>()
-  // Row 1466: permanent schema/protocol refusals survive release + re-retain for the same (kernelId, protocol)
-  // so outline churn or reconnects against older kernels never spam RegisterUiSurface or console logs.
-  const refusedProtocols = new Map<KernelId, number | null>()
+  // Row 1466 / 2234: permanent list/program refusals survive release + re-retain on the same healthy connection and program
+  // so outline churn never spams RegisterUiSurface, and clear on a new connection, protocol change, or replaced kernel process.
+  const refusedPrograms = new Map<KernelId, RefusedProgram>()
   let state: Readonly<Record<string, unknown>> = {}
   let stopStateSend: (() => void) | null = null
   let closed = false
@@ -127,11 +205,39 @@ export function createUiSurfaceHub(deps: UiSurfaceHubDeps): UiSurfaceHub {
     surface.running.clear()
   }
 
-  const register = (surface: Surface) => {
-    if (closed || surface.registering || surface.refused || surfaces.get(surface.kernelId) !== surface) return
-    surface.registering = true
+  const scheduleRetry = (surface: Surface, slow = false) => {
+    if (closed || surface.registering || surface.refused || surface.stopRetry || surfaces.get(surface.kernelId) !== surface) return
+    surface.slowRetry = slow
+    const delay = slow ? slowRetryDelay : (retryDelays[Math.min(surface.failures, retryDelays.length - 1)] ?? 15_000)
+    if (!slow) surface.failures += 1
+    const retryResumeId = surface.surfaceId
+    surface.stopRetry = schedule(() => { surface.stopRetry = null; surface.slowRetry = false; register(surface, retryResumeId) }, delay)
+  }
+
+  const retryNow = (surface: Surface, resumeSurfaceId?: string | null) => {
+    surface.slowRetry = false
     surface.stopRetry?.()
     surface.stopRetry = null
+    register(surface, resumeSurfaceId)
+  }
+
+  const clearProgramRefusal = (surface: Surface) => {
+    surface.refused = false
+    refusedPrograms.delete(surface.kernelId)
+  }
+
+  const register = (surface: Surface, resumeSurfaceId?: string | null) => {
+    if (closed || surface.refused || surfaces.get(surface.kernelId) !== surface) return
+    if (surface.registering) {
+      if (resumeSurfaceId !== undefined) surface.pendingResume = true
+      return
+    }
+    surface.registering = true
+    surface.pendingResume = false
+    surface.stopRetry?.()
+    surface.stopRetry = null
+    const canResume = Boolean(resumeSurfaceId)
+      && (surface.protocol === null || surface.protocol >= uiSurfaceResumeMinimumProtocolVersion)
     void (async () => {
       const subscriptionId = await surface.link.openUiSurface!()
       const registrations = await deps.host.declarations()
@@ -142,6 +248,7 @@ export function createUiSurfaceHub(deps: UiSurfaceHubDeps): UiSurfaceHub {
           kind: deps.identity.kind,
           registrations,
           state,
+          ...(canResume ? { resume_surface_id: resumeSurfaceId } : {}),
         },
       })
       const surfaceId = stringField(reply.UiSurfaceRegistered?.surface_id)
@@ -149,26 +256,70 @@ export function createUiSurfaceHub(deps: UiSurfaceHubDeps): UiSurfaceHub {
       return surfaceId
     })().then(surfaceId => {
       surface.registering = false
+      const previousSurfaceId = surface.surfaceId
+      const resumed = Boolean(resumeSurfaceId && surfaceId === resumeSurfaceId)
       surface.surfaceId = surfaceId
       // Released while the kernel was registering it: `end` kept the lease for this answer, so the new surface is unregistered.
       if (surfaces.get(surface.kernelId) !== surface) { giveBack(surface); return }
-      surface.revision = 0
+      if (resumed) {
+        // Match the kernel's unconditional revision bump on resume so subsequent UpdateUiState
+        // messages stay strictly ahead even when state changed while the link was switching.
+        surface.revision += 1
+      } else {
+        if (previousSurfaceId !== null && previousSurfaceId !== surfaceId) giveUpRunning(surface)
+        surface.revision = 0
+      }
       surface.failures = 0
+      surface.slowRetry = false
+      if (surface.pendingResume) {
+        surface.pendingResume = false
+        register(surface, surface.surfaceId)
+      } else if (surface.dirtyState) {
+        surface.dirtyState = false
+        pushState(surface)
+      }
     }, error => {
       surface.registering = false
       if (surfaces.get(surface.kernelId) !== surface) { giveBack(surface); return }
       if (closed) return
       const code = refusalCode(error)
       log("ui_surface_register_failed", { kernelId: surface.kernelId, code: code ?? null, message: error instanceof Error ? error.message : String(error) })
-      // A refused declaration is this build's bug, and a link that cannot carry a surface stays so: registering again cannot change the answer.
-      if (code && permanentRefusalCodes.has(code)) {
+      const kind = classifyRefusal(error, code)
+      // A list/program refusal cannot change until the page reloads, the link reconnects, or the kernel program changes.
+      if (kind === "program") {
         surface.refused = true
-        refusedProtocols.set(surface.kernelId, surface.protocol)
+        const record: RefusedProgram = { protocol: surface.protocol, program: surface.program }
+        refusedPrograms.set(surface.kernelId, record)
+        if (record.program === null) {
+          void readProgramIdentity(surface.link).then(id => {
+            if (!id || closed || refusedPrograms.get(surface.kernelId) !== record) return
+            record.program = id
+            if (surfaces.get(surface.kernelId) === surface) surface.program = id
+          })
+        }
         return
       }
-      const delay = retryDelays[Math.min(surface.failures, retryDelays.length - 1)] ?? 15_000
-      surface.failures += 1
-      surface.stopRetry = schedule(() => { surface.stopRetry = null; register(surface) }, delay)
+      if (kind === "recoverable") {
+        if (code === "ui_surface_not_yours" || code === "ui_surface_subscription_required") surface.surfaceId = null
+        scheduleRetry(surface, true)
+        return
+      }
+      scheduleRetry(surface)
+    })
+  }
+
+  /** A refused surface asks again only when the kernel's program is another one than the one that refused it. */
+  const checkProgram = (surface: Surface) => {
+    const refused = refusedPrograms.get(surface.kernelId)
+    if (!refused?.program || surface.checkingProgram) return
+    surface.checkingProgram = true
+    void readProgramIdentity(surface.link).then(currentProgram => {
+      surface.checkingProgram = false
+      if (closed || surfaces.get(surface.kernelId) !== surface || !surface.refused) return
+      if (!currentProgram || currentProgram === refused.program) return
+      surface.program = currentProgram
+      clearProgramRefusal(surface)
+      retryNow(surface)
     })
   }
 
@@ -193,13 +344,50 @@ export function createUiSurfaceHub(deps: UiSurfaceHubDeps): UiSurfaceHub {
     })
   }
 
+  const onStatus = (surface: Surface) => (status: KernelLinkStatus) => {
+    if (closed || surfaces.get(surface.kernelId) !== surface) return
+    if (status.state !== "ready") {
+      // Connection dropped or access ended: the next ready state is a new connection (possibly a replaced kernel program).
+      surface.linkInterrupted = true
+      if (surface.refused) clearProgramRefusal(surface)
+      return
+    }
+    const protocolChanged = surface.protocol !== null && status.protocol !== null && status.protocol !== surface.protocol
+    if (status.protocol !== null && (!surface.refused || protocolChanged)) surface.protocol = status.protocol
+    if (!surface.linkInterrupted && !protocolChanged) return
+    surface.linkInterrupted = false
+    if (surface.refused) clearProgramRefusal(surface)
+    if (surface.surfaceId === null || surface.slowRetry || protocolChanged) retryNow(surface)
+  }
+
   const onEvent = (surface: Surface) => (event: KernelEventRecord) => {
     const record = event as unknown as Readonly<Record<string, unknown>>
+    if (record.event === "transport_reconnect_completed") {
+      // A new transport connection completed: a replaced kernel (even with the same protocol) or newly authorized link must be asked again.
+      if (surface.refused) clearProgramRefusal(surface)
+      if (surface.surfaceId === null || surface.slowRetry) retryNow(surface)
+      return
+    }
+    if (announcesUnlock(event)) {
+      if (!surface.refused && (surface.slowRetry || surface.surfaceId === null)) retryNow(surface)
+      return
+    }
     if (record.event === "transport_resumed" && record.session_id === uiSurfaceSentinel) {
-      // The kernel ended the old surface with its subscription, and every call on it: none of them may run now.
+      if (surface.refused) { checkProgram(surface); return }
+      if (surface.slowRetry) {
+        retryNow(surface)
+        return
+      }
+      // Try to resume the same surface on the new link so in-flight actions finish and answer once.
+      // If the kernel already expired the surface, it returns a new surface_id and register() aborts stale calls.
+      register(surface, surface.surfaceId)
+      return
+    }
+    if (record.event === "transport_subscription_dropped" && record.session_id === uiSurfaceSentinel) {
+      // The machine ended the UI surface subscription after reconnect; abort stale calls and reopen after a pause.
       giveUpRunning(surface)
       surface.surfaceId = null
-      register(surface)
+      scheduleRetry(surface)
       return
     }
     if (record.event === "ui_action_cancelled") {
@@ -225,42 +413,79 @@ export function createUiSurfaceHub(deps: UiSurfaceHubDeps): UiSurfaceHub {
   // The surface is gone. A registration still on its way gives the lease back itself, once the kernel has answered it.
   const end = (surface: Surface) => {
     surface.stopEvents()
+    surface.stopStatus()
     surface.stopRetry?.()
+    if (surface.linkInterrupted || (typeof surface.link.status === "function" && surface.link.status().state !== "ready")) {
+      refusedPrograms.delete(surface.kernelId)
+    }
     giveUpRunning(surface)
     if (!surface.registering) giveBack(surface)
+  }
+
+  const pushState = (surface: Surface) => {
+    if (surface.surfaceId === null) return
+    const surfaceId = surface.surfaceId
+    surface.revision += 1
+    void surface.link.send({ UpdateUiState: { surface_id: surfaceId, revision: surface.revision, state } }).catch(error => {
+      if (refusalCode(error) !== "unknown_ui_surface" || surface.surfaceId !== surfaceId) return
+      surface.surfaceId = null
+      register(surface)
+    })
   }
 
   const sendState = () => {
     stopStateSend = null
     for (const surface of surfaces.values()) {
-      if (surface.surfaceId === null) continue
-      const surfaceId = surface.surfaceId
-      surface.revision += 1
-      void surface.link.send({ UpdateUiState: { surface_id: surfaceId, revision: surface.revision, state } }).catch(error => {
-        if (refusalCode(error) !== "unknown_ui_surface" || surface.surfaceId !== surfaceId) return
-        surface.surfaceId = null
-        register(surface)
-      })
+      if (surface.registering) { surface.dirtyState = true; continue }
+      pushState(surface)
     }
   }
 
   return {
-    retain(kernelId, protocol) {
+    retain(kernelId, protocol, program) {
       const normalizedProtocol = typeof protocol === "number" ? protocol : null
-      if (refusedProtocols.has(kernelId)) {
-        if (refusedProtocols.get(kernelId) === normalizedProtocol) return () => {}
-        // Kernel upgraded to a different protocol: clear the stale refusal so it can register cleanly.
-        refusedProtocols.delete(kernelId)
+      const normalizedProgram = typeof program === "string" && program.length > 0 ? program : null
+      const refused = refusedPrograms.get(kernelId)
+      let stillRefused = false
+      if (refused) {
+        const sameProtocol = refused.protocol === normalizedProtocol
+        const sameProgram = normalizedProgram === null || refused.program === normalizedProgram
+        // The same refusal stands, but the surface still listens: the kernel may have been replaced meanwhile, or be later.
+        if (sameProtocol && sameProgram) stillRefused = true
+        // Kernel upgraded to a different protocol or replaced its program: clear the stale refusal so it can register cleanly.
+        else refusedPrograms.delete(kernelId)
       }
       let surface = surfaces.get(kernelId)
       if (!surface) {
         const link = deps.openLink(kernelId)
         if (!link.openUiSurface) { void link.close().catch(() => {}); return () => {} }
-        const created: Surface = { kernelId, protocol: normalizedProtocol, link, users: 0, surfaceId: null, revision: 0, registering: false, refused: false, failures: 0, stopRetry: null, running: new Map(), stopEvents: () => {} }
+        const created: Surface = {
+          kernelId,
+          protocol: normalizedProtocol,
+          program: normalizedProgram,
+          link,
+          users: 0,
+          surfaceId: null,
+          revision: 0,
+          registering: false,
+          pendingResume: false,
+          dirtyState: false,
+          refused: stillRefused,
+          slowRetry: false,
+          linkInterrupted: false,
+          checkingProgram: false,
+          failures: 0,
+          stopRetry: null,
+          running: new Map(),
+          stopEvents: () => {},
+          stopStatus: () => {},
+        }
         const stopEvents = link.onEvent(onEvent(created))
-        surface = Object.assign(created, { stopEvents })
+        const stopStatus = typeof link.onStatus === "function" ? link.onStatus(onStatus(created)) : () => {}
+        surface = Object.assign(created, { stopEvents, stopStatus })
         surfaces.set(kernelId, surface)
-        register(surface)
+        if (stillRefused) checkProgram(surface)
+        else register(surface)
       }
       const held = surface
       held.users += 1
@@ -284,7 +509,7 @@ export function createUiSurfaceHub(deps: UiSurfaceHubDeps): UiSurfaceHub {
       stopStateSend?.()
       for (const surface of surfaces.values()) end(surface)
       surfaces.clear()
-      refusedProtocols.clear()
+      refusedPrograms.clear()
     },
   }
 }

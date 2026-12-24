@@ -1,4 +1,4 @@
-//! MP-08 / MP-10 / MP-11: inspect the pinned official schema before inventory.
+//! MP-08 / MP-10 / MP-11: the skills an OpenCode agent has.
 use super::OpenCodeClient;
 use crate::{
     error::DaemonError, provider::skill_inventory::NativeSkillCandidate,
@@ -7,33 +7,19 @@ use crate::{
 use serde_json::Value;
 
 impl OpenCodeClient {
-    /// The 1.19.0 schema advertises app.skills plus app.agents. No assumed
-    /// stable listing endpoint: an unsupported schema returns None so callers
-    /// can expose skill-only filesystem candidates explicitly as unverified.
     pub fn native_skill_candidates(
         &self,
         cwd: &std::path::Path,
         agent: &str,
-    ) -> Result<Option<Vec<NativeSkillCandidate>>, DaemonError> {
-        let schema: Value = self.send_json_request("GET", "/doc", None)?;
-        if !schema_advertises(&schema, "/skill", "app.skills")
-            || !schema_advertises(&schema, "/agent", "app.agents")
-        {
-            return Ok(None);
-        }
-        let query = url::form_urlencoded::Serializer::new(String::new())
-            .append_pair("directory", &cwd.to_string_lossy())
-            .finish();
-        let skills: Value = self.send_json_request("GET", &format!("/skill?{query}"), None)?;
-        let agents: Value = self.send_json_request("GET", &format!("/agent?{query}"), None)?;
-        opencode_skill_candidates(&skills, &agents, agent).map(Some)
+    ) -> Result<Vec<NativeSkillCandidate>, DaemonError> {
+        let (skills, agents) = self.v2_skill_listing(cwd)?;
+        opencode_skill_candidates(&skills, &agents, agent)
     }
 }
 impl OpenCodeClient {
     /// OpenCode lists the skills its instance loaded when it started. When the skill
-    /// files changed since and no session is busy, dispose the instance through its
-    /// documented `instance.dispose` so the next request loads them again; sessions
-    /// stay on disk, so the conversation continues. Returns whether it reloaded.
+    /// files changed since and no conversation is at work, it loads them again; the
+    /// conversations stay on disk and continue. Returns whether it reloaded.
     pub fn reload_stale_skills(
         &self,
         cwd: &std::path::Path,
@@ -43,28 +29,7 @@ impl OpenCodeClient {
         if !opencode_listing_is_stale(listed, on_disk) {
             return Ok(false);
         }
-        let schema: Value = self.send_json_request("GET", "/doc", None)?;
-        if !schema_advertises_method(&schema, "/instance/dispose", "post", "instance.dispose")
-            || !schema_advertises(&schema, "/session/status", "session.status")
-        {
-            return Ok(false);
-        }
-        let query = url::form_urlencoded::Serializer::new(String::new())
-            .append_pair("directory", &cwd.to_string_lossy())
-            .finish();
-        let status: Value =
-            self.send_json_request("GET", &format!("/session/status?{query}"), None)?;
-        let busy = status.as_object().is_none_or(|sessions| {
-            sessions
-                .values()
-                .any(|session| session.get("type").and_then(Value::as_str) != Some("idle"))
-        });
-        if busy {
-            return Ok(false);
-        }
-        let _: Value =
-            self.send_json_request("POST", &format!("/instance/dispose?{query}"), None)?;
-        Ok(true)
+        self.v2_reload_skills(cwd)
     }
 }
 
@@ -100,18 +65,6 @@ pub(crate) fn opencode_listing_is_stale(
             })
 }
 
-fn schema_advertises(schema: &Value, path: &str, operation: &str) -> bool {
-    schema_advertises_method(schema, path, "get", operation)
-}
-fn schema_advertises_method(schema: &Value, path: &str, method: &str, operation: &str) -> bool {
-    schema
-        .get("paths")
-        .and_then(|v| v.get(path))
-        .and_then(|v| v.get(method))
-        .and_then(|v| v.get("operationId"))
-        .and_then(Value::as_str)
-        == Some(operation)
-}
 fn opencode_skill_candidates(
     skills: &Value,
     agents: &Value,
@@ -218,19 +171,6 @@ fn glob_matches(pattern: &str, name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn requires_advertised_schema_not_a_guessed_endpoint() {
-        assert!(!schema_advertises(
-            &serde_json::json!({"paths":{"/skill":{"get":{"operationId":"other"}}}}),
-            "/skill",
-            "app.skills"
-        ));
-        assert!(schema_advertises(
-            &serde_json::json!({"paths":{"/skill":{"get":{"operationId":"app.skills"}}}}),
-            "/skill",
-            "app.skills"
-        ));
-    }
     #[test]
     fn effective_agent_rules_distinguish_denied_ask_and_allowed() {
         let skills = serde_json::json!([

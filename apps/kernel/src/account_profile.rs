@@ -59,7 +59,7 @@ pub(crate) fn provider_supports_managed_account_profiles(provider: &str) -> bool
 pub(crate) fn native_login_relative_paths(provider: &str) -> Option<&'static [&'static str]> {
     match provider {
         "codex" => Some(&["auth.json"]),
-        "opencode" => Some(&["data/opencode/auth.json"]),
+        "opencode" => Some(&["data/opencode/credentials.json"]),
         "antigravity" => Some(&[
             "antigravity-acp/antigravity-oauth-token",
             "antigravity-acp/jetski_state.pbtxt",
@@ -201,18 +201,9 @@ impl ProviderAccountMaterialization {
                 file.relative_path == auth_store
                     && base64::engine::general_purpose::STANDARD
                         .decode(&file.contents_base64)
-                        .is_ok_and(|contents| opencode_auth_store_lists_no_service(&contents))
+                        .is_ok_and(|contents| crate::provider::opencode_names_no_sign_in(&contents))
             })
     }
-}
-
-/// True only for a plain empty JSON object; anything else is kept as a login to validate.
-fn opencode_auth_store_lists_no_service(contents: &[u8]) -> bool {
-    serde_json::from_slice::<serde_json::Value>(contents).is_ok_and(|value| {
-        value
-            .as_object()
-            .is_some_and(|services| services.is_empty())
-    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -910,6 +901,10 @@ pub struct ProviderAccountProfile {
         skip_serializing_if = "ProviderAccountContextTransfer::is_available"
     )]
     pub context_transfer: ProviderAccountContextTransfer,
+    /// The enrollment method a client offers first for this account. Filled by the kernel when it
+    /// answers a read; never stored. Absent when the client's own order holds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preferred_login_method: Option<String>,
 }
 
 /// Whether a managed machine's context transfer can carry this login. Provider-native
@@ -1323,6 +1318,10 @@ struct StoredProviderAccountProfile {
     /// Only same-kernel copies depend on another registration; remote provenance is independent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     local_credential_source: Option<String>,
+    /// Whether a check ever found this account signed in. `None` on records written before this
+    /// was kept: nobody knows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    signed_in_once: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1626,6 +1625,7 @@ impl ProviderAccountProfileRegistry {
                 managed_context_replica: None,
                 transferred_from: None,
                 local_credential_source: None,
+                signed_in_once: None,
             });
             changed = true;
         }
@@ -2016,6 +2016,9 @@ impl ProviderAccountProfileRegistry {
         let profile = &mut document.profiles[profile_index];
         let previous_identity = profile.public.identity_summary.take();
         profile.public.auth_state = auth_state;
+        if auth_state == ProviderAccountAuthState::Authenticated {
+            profile.signed_in_once = Some(true);
+        }
         profile.public.auth_error = matches!(
             auth_state,
             ProviderAccountAuthState::Error | ProviderAccountAuthState::Expired
@@ -2045,6 +2048,9 @@ impl ProviderAccountProfileRegistry {
             }
             // One native credential has one authentication state, including across aliases.
             peer.public.auth_state = result.auth_state;
+            if auth_state == ProviderAccountAuthState::Authenticated {
+                peer.signed_in_once = Some(true);
+            }
             peer.public.auth_error = result
                 .auth_error
                 .as_ref()
@@ -2390,6 +2396,32 @@ impl ProviderAccountProfileRegistry {
         Ok(environment)
     }
 
+    /// The access a Claude sign-in holds now, without what renews it.
+    pub(crate) fn claude_access(
+        &self,
+        owner_user_id: &str,
+        profile_id: &str,
+    ) -> Result<Option<ClaudeAccess>, DaemonError> {
+        let locator = {
+            let document = self.read_document()?;
+            resolve_stored_profile(&document, owner_user_id, "claude", profile_id)?
+                .locator
+                .clone()
+        };
+        let ProviderAccountLocator::Claude {
+            claude_config_dir, ..
+        } = locator
+        else {
+            return Ok(None);
+        };
+        let credentials = read_bounded_regular_file_no_follow(
+            &claude_config_dir.join(".credentials.json"),
+            MAX_MATERIALIZATION_BYTES,
+            ".credentials.json",
+        )?;
+        Ok(credentials.as_deref().and_then(ClaudeAccess::read))
+    }
+
     pub(crate) fn has_portable_claude_credentials(
         &self,
         owner_user_id: &str,
@@ -2481,6 +2513,7 @@ impl ProviderAccountProfileRegistry {
             managed_context_replica: None,
             transferred_from: None,
             local_credential_source: None,
+            signed_in_once: Some(false),
         });
         self.persist_locked(&document)?;
         Ok(profile)
@@ -2559,6 +2592,7 @@ impl ProviderAccountProfileRegistry {
             managed_context_replica: None,
             transferred_from: None,
             local_credential_source: None,
+            signed_in_once: None,
         });
         self.persist_locked(&document)?;
         Ok(profile)
@@ -2628,6 +2662,7 @@ impl ProviderAccountProfileRegistry {
             managed_context_replica: None,
             transferred_from: None,
             local_credential_source: None,
+            signed_in_once: None,
         });
         self.persist_locked(&document)?;
         Ok(profile)
@@ -3260,6 +3295,26 @@ impl ProviderAccountProfileRegistry {
         Ok(project_usage_freshness(removed.public))
     }
 
+    /// Asks OpenCode for its newest sign-ins before an export reads the file. The program runs
+    /// outside the registry's lock.
+    fn refresh_sign_ins_for_export(
+        &self,
+        owner_user_id: &str,
+        provider: &str,
+        profile_id: &str,
+    ) -> Result<(), DaemonError> {
+        if provider != "opencode" {
+            return Ok(());
+        }
+        let environment = {
+            let document = self.read_document()?;
+            resolve_stored_profile(&document, owner_user_id, provider, profile_id)?
+                .locator
+                .environment()
+        };
+        crate::provider::refresh_used_opencode_sign_ins(&environment)
+    }
+
     pub(crate) fn export_materialization(
         &self,
         owner_user_id: &str,
@@ -3267,6 +3322,7 @@ impl ProviderAccountProfileRegistry {
         profile_id: &str,
     ) -> Result<ProviderAccountMaterialization, DaemonError> {
         let provider = normalize_provider(provider)?;
+        self.refresh_sign_ins_for_export(owner_user_id, provider, profile_id)?;
         // One read of the registry: a second read_document() while this guard is held deadlocks
         // the kernel as soon as a writer queues between the two (std's RwLock prefers writers).
         let (profile, mut files, credential_source) = {
@@ -3334,7 +3390,7 @@ impl ProviderAccountProfileRegistry {
             return Ok(profile);
         }
         let locator = ProviderAccountLocator::home_relative(provider, source_home)?;
-        let files = materialization_files(&locator)?;
+        let mut files = materialization_files(&locator)?;
         let credential_path = if provider == "claude" {
             ".credentials.json"
         } else {
@@ -3342,6 +3398,16 @@ impl ProviderAccountProfileRegistry {
                 .and_then(|paths| paths.first().copied())
                 .ok_or_else(|| unsupported_provider(provider))?
         };
+        if provider == "opencode" && !materialization_has_file(&files, credential_path) {
+            use base64::Engine as _;
+            let data_home = source_home.join(".local/share");
+            if let Some(contents) = crate::provider::opencode_sign_ins_of_home(&data_home)? {
+                files.push(ProviderAccountMaterializationFile {
+                    relative_path: credential_path.to_string(),
+                    contents_base64: base64::engine::general_purpose::STANDARD.encode(contents),
+                });
+            }
+        }
         require_materialization_file(&files, credential_path, provider, profile_id)?;
         self.materialize_replica(
             owner_user_id,
@@ -3379,6 +3445,8 @@ impl ProviderAccountProfileRegistry {
     ) -> Result<ProviderAccountMaterialization, AccountMaterializationExportError> {
         let provider =
             normalize_provider(provider).map_err(AccountMaterializationExportError::Other)?;
+        self.refresh_sign_ins_for_export(owner_user_id, provider, profile_id)
+            .map_err(AccountMaterializationExportError::Other)?;
         let document = self
             .read_document()
             .map_err(AccountMaterializationExportError::Other)?;
@@ -3386,35 +3454,15 @@ impl ProviderAccountProfileRegistry {
             .map_err(AccountMaterializationExportError::Other)?;
         let mut files = Vec::new();
         match &stored.locator {
-            ProviderAccountLocator::Claude {
-                claude_config_dir,
-                ambient_default,
-            } => {
-                validate_materialization_root(claude_config_dir)
-                    .map_err(AccountMaterializationExportError::Other)?;
-                collect_optional_file_bounded_checked(
-                    claude_config_dir,
-                    ".credentials.json",
-                    ".credentials.json",
-                    &mut files,
-                    MAX_MANAGED_CONTEXT_MATERIALIZATION_BYTES,
-                )?;
-                discard_nonportable_claude_credentials(&mut files);
-                if !materialization_has_file(&files, ".credentials.json") {
-                    collect_claude_keychain_credentials_for_scope(
-                        claude_config_dir,
-                        ambient_default == &Some(true),
-                        &mut files,
-                    )
-                    .map_err(AccountMaterializationExportError::Other)?;
-                }
-                require_managed_materialization_file(
-                    &files,
-                    ".credentials.json",
-                    provider,
-                    profile_id,
-                )
-                .map_err(AccountMaterializationExportError::Other)?;
+            ProviderAccountLocator::Claude { .. } => {
+                // #457: Claude accounts travel to rented machines only as a Vault setup token,
+                // never as a full login file (.credentials.json or macOS Keychain).
+                return Err(AccountMaterializationExportError::Other(registry_error(
+                    "export managed context provider account",
+                    format!(
+                        "selected {provider} provider account `{profile_id}` has no transferable credentials; create a Claude setup token in Provider Accounts first"
+                    ),
+                )));
             }
             locator => {
                 let paths = collect_native_login_files_bounded_checked(
@@ -3519,6 +3567,44 @@ impl ProviderAccountProfileRegistry {
             return Err(error);
         }
         Ok(())
+    }
+
+    /// An account made here whose sign-in never worked and that holds no credential: no agent can
+    /// have run on it. An account that worked once, or of which that is not known, is none.
+    pub(crate) fn is_failed_sign_in_trial(
+        &self,
+        owner_user_id: &str,
+        provider: &str,
+        profile_id: &str,
+    ) -> Result<bool, DaemonError> {
+        let provider = normalize_provider(provider)?;
+        let stored = {
+            let document = self.read_document()?;
+            resolve_stored_profile(&document, owner_user_id, provider, profile_id)?.clone()
+        };
+        let public = &stored.public;
+        let never_signed_in = match public.auth_state {
+            ProviderAccountAuthState::NotConfigured => stored.signed_in_once != Some(true),
+            ProviderAccountAuthState::Unknown | ProviderAccountAuthState::Error => {
+                stored.signed_in_once == Some(false)
+            }
+            ProviderAccountAuthState::Authenticated | ProviderAccountAuthState::Expired => false,
+        };
+        Ok(never_signed_in
+            && !public.is_default
+            && public.origin == ProviderAccountProfileOrigin::CharioxCreated
+            && !stored.materialized_replica
+            && public.identity_summary.is_none()
+            && public.plan.is_none()
+            && !public
+                .services
+                .iter()
+                .any(|service| service.auth_state == ProviderAccountAuthState::Authenticated)
+            && !crate::provider::provider_account_credential_registered(
+                owner_user_id,
+                provider,
+                &public.profile_id,
+            )?)
     }
 
     /// A lease replica of a home Claude account carries no credential file:
@@ -3819,6 +3905,12 @@ impl ProviderAccountProfileRegistry {
         package_sha256: &str,
         materialization: &ProviderAccountMaterialization,
     ) -> Result<ManagedContextProviderAccountReceipt, DaemonError> {
+        if normalize_provider(&materialization.profile.provider)? == "claude" {
+            return Err(registry_error(
+                "materialize managed context provider account",
+                "Claude accounts transfer to rented machines only via a Vault setup token",
+            ));
+        }
         let materialization_sha256 = provider_account_materialization_sha256(materialization)?;
         let mut target_materialization = materialization.clone();
         if materialization.profile.is_default {
@@ -4324,6 +4416,7 @@ impl ProviderAccountProfileRegistry {
                 managed_context_replica: managed_context_binding,
                 transferred_from: None,
                 local_credential_source: None,
+                signed_in_once: None,
             });
             public
         };
@@ -4452,6 +4545,7 @@ impl ProviderAccountProfileRegistry {
                 managed_context_replica: None,
                 transferred_from: None,
                 local_credential_source: replaced.local_credential_source,
+                signed_in_once: None,
             };
         } else {
             document.profiles.remove(index);
@@ -4922,6 +5016,7 @@ fn new_public_profile(
         usage: ProviderAccountUsageSnapshot::unavailable(profile_id, provider),
         materializations: Vec::new(),
         context_transfer: ProviderAccountContextTransfer::Available,
+        preferred_login_method: None,
     }
 }
 
@@ -5448,7 +5543,7 @@ fn opencode_locator_has_no_credentials(
 ) -> Result<bool, DaemonError> {
     match locator {
         ProviderAccountLocator::Opencode { xdg_data_home, .. } => {
-            let auth = xdg_data_home.join("opencode/auth.json");
+            let auth = xdg_data_home.join(crate::provider::OPENCODE_SIGN_INS_FILE);
             if !path_entry_exists(&auth)? {
                 return Ok(true);
             }
@@ -5460,7 +5555,7 @@ fn opencode_locator_has_no_credentials(
             }
             let contents =
                 fs::read(&auth).map_err(registry_io("read account profile auth store"))?;
-            Ok(opencode_auth_store_lists_no_service(&contents))
+            Ok(crate::provider::opencode_names_no_sign_in(&contents))
         }
         _ => Ok(false),
     }
@@ -5776,6 +5871,34 @@ fn discard_nonportable_claude_credentials(files: &mut Vec<ProviderAccountMateria
                 .decode(&file.contents_base64)
                 .is_ok_and(|contents| claude_credentials_are_portable(&contents))
     });
+}
+
+/// A Claude sign-in's short-lived access.
+pub(crate) struct ClaudeAccess {
+    pub(crate) token: zeroize::Zeroizing<String>,
+    pub(crate) ends_at_ms: u64,
+}
+
+impl ClaudeAccess {
+    fn read(contents: &[u8]) -> Option<Self> {
+        #[derive(serde::Deserialize)]
+        struct File {
+            #[serde(rename = "claudeAiOauth")]
+            login: Login,
+        }
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Login {
+            access_token: String,
+            expires_at: u64,
+        }
+        let login = serde_json::from_slice::<File>(contents).ok()?.login;
+        let token = zeroize::Zeroizing::new(login.access_token);
+        (!token.trim().is_empty()).then_some(Self {
+            token,
+            ends_at_ms: login.expires_at,
+        })
+    }
 }
 
 fn claude_credentials_are_portable(contents: &[u8]) -> bool {
@@ -6111,7 +6234,7 @@ fn remove_managed_root(root: &Path, registry_path: &Path) -> Result<(), DaemonEr
     }
 }
 
-fn atomic_write_private(path: &Path, bytes: &[u8]) -> Result<(), DaemonError> {
+pub(crate) fn atomic_write_private(path: &Path, bytes: &[u8]) -> Result<(), DaemonError> {
     atomic_write_private_internal(path, bytes, false)
 }
 
@@ -6653,7 +6776,7 @@ mod tests {
         let registry_path = root.join("accounts.json");
         let mut original = codex_replica_materialization("legacy-opencode", false);
         original.profile.provider = "opencode".to_string();
-        original.files[0].relative_path = "data/opencode/auth.json".to_string();
+        original.files[0].relative_path = "data/opencode/credentials.json".to_string();
         registry
             .materialize_replica_with_rollback_state("owner-a", &original)
             .expect("old OpenCode materialization should commit");
@@ -6687,7 +6810,7 @@ mod tests {
             .expect("failed old OpenCode replica should be retained")
             .expect("old root should exist");
         assert_eq!(
-            fs::read(retained.join("data/opencode/auth.json")).unwrap(),
+            fs::read(retained.join("data/opencode/credentials.json")).unwrap(),
             br#"{"token":"fixture"}"#
         );
         assert!(reopened
@@ -10037,7 +10160,7 @@ mod tests {
         let mut materializations = Vec::new();
         for (provider, environment_key, relative_path) in [
             ("codex", "CODEX_HOME", "auth.json"),
-            ("opencode", "XDG_DATA_HOME", "opencode/auth.json"),
+            ("opencode", "XDG_DATA_HOME", "opencode/credentials.json"),
         ] {
             let profile = source
                 .create_managed("owner-a", provider, provider)
@@ -10225,8 +10348,8 @@ mod tests {
             (
                 "opencode",
                 "XDG_DATA_HOME",
-                "opencode/auth.json",
-                "data/opencode/auth.json",
+                "opencode/credentials.json",
+                "data/opencode/credentials.json",
             ),
         ] {
             let (source_root, source) = fixture();
@@ -10281,7 +10404,7 @@ mod tests {
     }
 
     #[test]
-    fn managed_context_round_trips_only_claude_refresh_credentials() {
+    fn managed_context_refuses_claude_sign_in_files_on_export_and_import() {
         let (source_root, source) = fixture();
         let profile = source
             .create_managed("owner-a", "claude", "Work")
@@ -10295,34 +10418,33 @@ mod tests {
         )
         .expect("write provider-owned credential fixture");
 
-        let materialization = source
+        let export_error = source
             .export_managed_context_materialization("owner-a", "claude", &profile.profile_id)
-            .expect("Claude refresh credentials should transfer to managed contexts");
-        assert_eq!(materialization.files.len(), 1);
-        assert_eq!(materialization.files[0].relative_path, ".credentials.json");
+            .expect_err("Claude full login files must never export to managed contexts");
+        assert!(
+            export_error.to_string().contains("setup token"),
+            "{export_error}"
+        );
 
+        let raw_materialization = source
+            .export_materialization("owner-a", "claude", &profile.profile_id)
+            .expect("ordinary local materialization");
         let (target_root, target) = fixture();
-        let receipt = target
+        let import_error = target
             .materialize_managed_context_replica(
                 "owner-a",
                 "context-claude",
                 &"a".repeat(64),
-                &materialization,
+                &raw_materialization,
             )
-            .expect("materialize Claude refresh credentials");
-        let target_environment = target
-            .resolve_environment("owner-a", "claude", &profile.profile_id)
-            .expect("resolve target Claude account");
-        let target_credentials =
-            Path::new(&target_environment["CLAUDE_CONFIG_DIR"]).join(".credentials.json");
-        assert_eq!(
-            fs::read_to_string(&target_credentials).expect("read target Claude credentials"),
-            r#"{"claudeAiOauth":{"refreshToken":"secret"}}"#
+            .expect_err("managed context must refuse Claude file materializations");
+        assert!(
+            import_error.to_string().contains("setup token"),
+            "{import_error}"
         );
-        target
-            .rollback_managed_context_replica("owner-a", &receipt)
-            .expect("roll back Claude credentials");
-        assert!(!target_credentials.exists());
+        assert!(target
+            .get("owner-a", "claude", &profile.profile_id)
+            .is_err());
 
         let _ = fs::remove_dir_all(source_root);
         let _ = fs::remove_dir_all(target_root);
@@ -10341,7 +10463,7 @@ mod tests {
         )
         .unwrap();
         let valid = source
-            .export_managed_context_materialization("owner-a", "claude", &profile.profile_id)
+            .export_materialization("owner-a", "claude", &profile.profile_id)
             .unwrap();
 
         let mut empty = valid.clone();
@@ -10361,23 +10483,15 @@ mod tests {
                 contents_base64: base64::engine::general_purpose::STANDARD.encode(b"{}"),
             });
 
-        for (context_id, materialization, expected) in [
-            ("context-claude-empty", empty, "no transferable credentials"),
+        for (context_id, materialization) in [
+            ("context-claude-valid", valid),
+            ("context-claude-empty", empty),
             (
                 "context-claude-whitespace-refresh-token",
                 whitespace_refresh_token,
-                "no transferable credentials",
             ),
-            (
-                "context-claude-nonrefreshable",
-                nonrefreshable,
-                "no transferable credentials",
-            ),
-            (
-                "context-claude-extra",
-                with_extra_file,
-                "provider homes transfer credentials only",
-            ),
+            ("context-claude-nonrefreshable", nonrefreshable),
+            ("context-claude-extra", with_extra_file),
         ] {
             let (target_root, target) = fixture();
             let registry_path = target_root.join("accounts.json");
@@ -10389,8 +10503,8 @@ mod tests {
                     &"a".repeat(64),
                     &materialization,
                 )
-                .expect_err("invalid Claude credentials must fail before provisioning");
-            assert!(error.to_string().contains(expected), "{error}");
+                .expect_err("Claude file materializations must fail before provisioning");
+            assert!(error.to_string().contains("setup token"), "{error}");
             assert!(target
                 .get("owner-a", "claude", &profile.profile_id)
                 .is_err());

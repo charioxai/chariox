@@ -14,6 +14,10 @@ mod model_selection;
 mod prompt_request;
 mod session;
 mod skills;
+mod v2;
+mod v2_turn;
+#[cfg(test)]
+pub(crate) mod wire_fixture;
 
 pub use catalog::{
     OpenCodeProviderCatalog, OpenCodeProviderInfo, OpenCodeProviderModel,
@@ -72,32 +76,13 @@ mod tests {
     use std::thread;
     use std::time::Duration;
 
-    use crate::provider::AgentExecutionMode;
-
     use super::{
         defaults::{
-            parse_agent_infos, resolve_configured_defaults, OpenCodeAgentInfo, OpenCodeConfig,
-            OpenCodeConfigAgent,
+            resolve_configured_defaults, OpenCodeAgentInfo, OpenCodeConfig, OpenCodeConfigAgent,
         },
-        events::parse_sse_event,
         prompt_request::parse_model,
         OpenCodeClient, OpenCodeEvent, OpenCodeMessageInfo, OpenCodeSelectedModel,
     };
-
-    fn respond_to_model_catalog(listener: &TcpListener) {
-        let (mut stream, _) = listener.accept().unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(2)))
-            .unwrap();
-        let mut request = [0_u8; 2048];
-        let count = stream.read(&mut request).unwrap();
-        assert!(String::from_utf8_lossy(&request[..count]).starts_with("GET /provider "));
-        let payload = serde_json::json!({"all": [{"id": "opencode", "name": "OpenCode",
-            "models": {"gpt-5.4": {"id": "gpt-5.4", "name": "Test model"}}}],
-            "default": {}, "connected": ["opencode"]})
-        .to_string();
-        write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}", payload.len()).unwrap();
-    }
 
     #[test]
     fn parses_provider_model_ids() {
@@ -221,57 +206,6 @@ mod tests {
     }
 
     #[test]
-    fn parses_current_opencode_agent_payload_without_failing() {
-        let agents = parse_agent_infos(serde_json::json!([
-            {
-                "name": "build",
-                "description": "The default agent. Executes tools based on configured permissions.",
-                "options": {
-                    "timeout": 4000
-                },
-                "permission": [
-                    {
-                        "permission": "*",
-                        "action": "allow",
-                        "pattern": "*"
-                    }
-                ],
-                "prompt": "ignored by chariox"
-            },
-            {
-                "name": "plan",
-                "mode": "subagent",
-                "hidden": true,
-                "model": "opencode/gpt-5.4",
-                "variant": "medium"
-            }
-        ]));
-
-        assert_eq!(
-            agents,
-            vec![
-                OpenCodeAgentInfo {
-                    name: "build".to_string(),
-                    mode: "primary".to_string(),
-                    hidden: None,
-                    model: None,
-                    variant: None,
-                },
-                OpenCodeAgentInfo {
-                    name: "plan".to_string(),
-                    mode: "subagent".to_string(),
-                    hidden: Some(true),
-                    model: Some(OpenCodeSelectedModel {
-                        provider_id: "opencode".to_string(),
-                        model_id: "gpt-5.4".to_string(),
-                    }),
-                    variant: Some("medium".to_string()),
-                },
-            ]
-        );
-    }
-
-    #[test]
     fn decodes_chunked_http_json_responses() {
         let listener = TcpListener::bind(("127.0.0.1", 0)).expect("test listener should bind");
         let port = listener
@@ -283,7 +217,7 @@ mod tests {
             let (mut stream, _) = listener.accept().expect("client should connect");
             let mut request = [0_u8; 1024];
             let _ = stream.read(&mut request);
-            let body = r#"{"healthy":true}"#;
+            let body = r#"{"version":"2.6.7","pid":1}"#;
             let response = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:X}\r\n{}\r\n0\r\n\r\n",
                 body.len(),
@@ -303,221 +237,6 @@ mod tests {
     }
 
     #[test]
-    fn create_session_sends_permission_rules() {
-        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("test listener should bind");
-        let port = listener
-            .local_addr()
-            .expect("test listener should expose a local address")
-            .port();
-
-        let server = thread::spawn(move || {
-            let (mut stream, _) = listener.accept().expect("client should connect");
-            stream
-                .set_read_timeout(Some(Duration::from_secs(1)))
-                .expect("read timeout should be set");
-            let mut request = Vec::new();
-            let mut buf = [0_u8; 1024];
-            loop {
-                let size = stream.read(&mut buf).expect("request should read");
-                request.extend_from_slice(&buf[..size]);
-                let request_text = String::from_utf8_lossy(&request);
-                let Some((headers, body)) = request_text.split_once("\r\n\r\n") else {
-                    continue;
-                };
-                let content_length = headers
-                    .lines()
-                    .find_map(|line| line.strip_prefix("Content-Length: "))
-                    .and_then(|value| value.trim().parse::<usize>().ok())
-                    .expect("request should include content length");
-                if body.len() >= content_length {
-                    break;
-                }
-            }
-            let request_text = String::from_utf8_lossy(&request).into_owned();
-            assert!(request_text.starts_with("POST /session "));
-            assert!(request_text.contains("\"permission\""));
-            assert!(request_text.contains("\"edit\""));
-            assert!(request_text.contains("\"deny\""));
-            let body = r#"{"id":"session-1"}"#;
-            let response = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                body.len(),
-                body
-            );
-            stream
-                .write_all(response.as_bytes())
-                .expect("server should write response");
-        });
-
-        let client =
-            OpenCodeClient::new("provider-run-1", format!("http://127.0.0.1:{port}")).unwrap();
-        let session_id = client
-            .create_session(Some(serde_json::json!([
-                {
-                    "permission": "edit",
-                    "pattern": "*",
-                    "action": "deny"
-                }
-            ])))
-            .expect("session should be created");
-        assert_eq!(session_id, "session-1");
-        server.join().expect("server thread should join");
-    }
-
-    #[test]
-    fn submit_prompt_sends_native_plan_agent() {
-        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("test listener should bind");
-        let port = listener
-            .local_addr()
-            .expect("test listener should expose a local address")
-            .port();
-
-        let server = thread::spawn(move || {
-            respond_to_model_catalog(&listener);
-            let (mut stream, _) = listener.accept().expect("client should connect");
-            stream
-                .set_read_timeout(Some(Duration::from_secs(1)))
-                .expect("read timeout should be set");
-            let mut request = Vec::new();
-            let mut buf = [0_u8; 2048];
-            loop {
-                let size = stream.read(&mut buf).expect("request should read");
-                request.extend_from_slice(&buf[..size]);
-                let request_text = String::from_utf8_lossy(&request);
-                let Some((headers, body)) = request_text.split_once("\r\n\r\n") else {
-                    continue;
-                };
-                let content_length = headers
-                    .lines()
-                    .find_map(|line| line.strip_prefix("Content-Length: "))
-                    .and_then(|value| value.trim().parse::<usize>().ok())
-                    .expect("request should include content length");
-                if body.len() >= content_length {
-                    break;
-                }
-            }
-            let request_text = String::from_utf8_lossy(&request).into_owned();
-            let (_, body) = request_text
-                .split_once("\r\n\r\n")
-                .expect("request should include body");
-            let body: serde_json::Value =
-                serde_json::from_str(body).expect("request body should be JSON");
-            assert_eq!(body.get("agent"), Some(&serde_json::json!("plan")));
-            assert_eq!(
-                body.get("system"),
-                Some(&serde_json::json!("hidden system context"))
-            );
-            assert_eq!(
-                body.get("model"),
-                Some(&serde_json::json!({
-                    "providerID": "opencode",
-                    "modelID": "gpt-5.4",
-                }))
-            );
-            let response =
-                "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-            stream
-                .write_all(response.as_bytes())
-                .expect("server should write response");
-        });
-
-        let client =
-            OpenCodeClient::new("provider-run-1", format!("http://127.0.0.1:{port}")).unwrap();
-        client
-            .submit_prompt(
-                "session-1",
-                "message-1",
-                "make a plan",
-                &[],
-                Some("hidden system context"),
-                Some("opencode/gpt-5.4"),
-                Some("low"),
-                AgentExecutionMode::Plan,
-                false,
-                false,
-                false,
-            )
-            .expect("prompt should be accepted");
-        server.join().expect("server thread should join");
-    }
-
-    #[test]
-    fn workspace_live_sync_prompt_disables_native_writes_but_allows_fenced_bash() {
-        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("test listener should bind");
-        let port = listener
-            .local_addr()
-            .expect("test listener should expose a local address")
-            .port();
-
-        let server = thread::spawn(move || {
-            respond_to_model_catalog(&listener);
-            let (mut stream, _) = listener.accept().expect("client should connect");
-            stream
-                .set_read_timeout(Some(Duration::from_secs(1)))
-                .expect("read timeout should be set");
-            let mut request = Vec::new();
-            let mut buf = [0_u8; 4096];
-            loop {
-                let size = stream.read(&mut buf).expect("request should read");
-                request.extend_from_slice(&buf[..size]);
-                let request_text = String::from_utf8_lossy(&request);
-                let Some((headers, body)) = request_text.split_once("\r\n\r\n") else {
-                    continue;
-                };
-                let content_length = headers
-                    .lines()
-                    .find_map(|line| line.strip_prefix("Content-Length: "))
-                    .and_then(|value| value.trim().parse::<usize>().ok())
-                    .expect("request should include content length");
-                if body.len() >= content_length {
-                    break;
-                }
-            }
-            let request_text = String::from_utf8_lossy(&request).into_owned();
-            let (_, body) = request_text
-                .split_once("\r\n\r\n")
-                .expect("request should include body");
-            let body: serde_json::Value =
-                serde_json::from_str(body).expect("request body should be JSON");
-            assert_eq!(
-                body.get("tools"),
-                Some(&serde_json::json!({
-                    "edit": false,
-                    "write": false,
-                    "apply_patch": false,
-                    "multiedit": false,
-                    "task": false,
-                    "bash": true,
-                }))
-            );
-            let response =
-                "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-            stream
-                .write_all(response.as_bytes())
-                .expect("server should write response");
-        });
-
-        let client =
-            OpenCodeClient::new("provider-run-1", format!("http://127.0.0.1:{port}")).unwrap();
-        client
-            .submit_prompt(
-                "session-1",
-                "message-1",
-                "write outside the synced root",
-                &[],
-                None,
-                Some("opencode/gpt-5.4"),
-                None,
-                AgentExecutionMode::Build,
-                true,
-                true,
-                false,
-            )
-            .expect("prompt should be accepted");
-        server.join().expect("server thread should join");
-    }
-
-    #[test]
     fn preserves_first_sse_payload_when_headers_and_body_arrive_together() {
         let listener = TcpListener::bind(("127.0.0.1", 0)).expect("test listener should bind");
         let port = listener
@@ -530,15 +249,9 @@ mod tests {
             let mut request = [0_u8; 1024];
             let _ = stream.read(&mut request);
             let payload = serde_json::json!({
-                "payload": {
-                    "type": "session.error",
-                    "properties": {
-                        "sessionID": "session-1",
-                        "error": {
-                            "message": "bundled first event"
-                        }
-                    }
-                }
+                "type": "session.execution.failed",
+                "created": 1,
+                "data": {"sessionID": "session-1", "error": {"message": "bundled first event"}}
             })
             .to_string();
             let response = format!(
@@ -576,43 +289,6 @@ mod tests {
     }
 
     #[test]
-    fn parses_wrapped_sse_event_payloads() {
-        let payload = serde_json::json!({
-            "payload": {
-                "type": "message.part.delta",
-                "properties": {
-                    "sessionID": "session-1",
-                    "messageID": "message-1",
-                    "partID": "part-1",
-                    "field": "text",
-                    "delta": "hello"
-                }
-            }
-        })
-        .to_string();
-
-        let event =
-            parse_sse_event(&payload, "provider-run-1").expect("wrapped payload should parse");
-
-        match event {
-            OpenCodeEvent::MessagePartDelta {
-                session_id,
-                message_id,
-                part_id,
-                field,
-                delta,
-            } => {
-                assert_eq!(session_id, "session-1");
-                assert_eq!(message_id, "message-1");
-                assert_eq!(part_id, "part-1");
-                assert_eq!(field, "text");
-                assert_eq!(delta, "hello");
-            }
-            other => panic!("unexpected event: {other:?}"),
-        }
-    }
-
-    #[test]
     fn snapshot_treats_missing_status_entry_as_idle() {
         let listener = TcpListener::bind(("127.0.0.1", 0)).expect("test listener should bind");
         let port = listener
@@ -626,16 +302,10 @@ mod tests {
                 let mut request = [0_u8; 2048];
                 let size = stream.read(&mut request).expect("request should read");
                 let request_text = String::from_utf8_lossy(&request[..size]).into_owned();
-                let path = request_text
-                    .lines()
-                    .next()
-                    .and_then(|line| line.split_whitespace().nth(1))
-                    .unwrap_or("/");
-                let body = match path {
-                    "/session/status" => "{}".to_string(),
-                    "/session/session-1/message?limit=100" => "[]".to_string(),
-                    other => panic!("unexpected path: {other}"),
-                };
+                let line = request_text.lines().next().unwrap_or_default();
+                let nothing = serde_json::json!([]);
+                let body = super::wire_fixture::answer(line, &serde_json::json!({}), &nothing)
+                    .unwrap_or_else(|| panic!("unexpected request: {line}"));
                 let response = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                     body.len(),
@@ -674,7 +344,7 @@ mod tests {
                 .unwrap();
             let mut request = [0_u8; 2048];
             let size = stream.read(&mut request).expect("request should read");
-            assert!(String::from_utf8_lossy(&request[..size]).starts_with("GET /event "));
+            assert!(String::from_utf8_lossy(&request[..size]).starts_with("GET /api/event "));
             stream
                 .write_all(
                     b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",

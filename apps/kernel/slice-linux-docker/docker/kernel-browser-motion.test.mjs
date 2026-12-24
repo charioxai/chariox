@@ -286,6 +286,12 @@ test('MP-08/MP-10 small damage of a settling page continues the video chain in h
   assert.equal(nativePatchable(stream,{serial:12,raw:{...raw,serial:12,base_serial:10}}),false,'queued video work of a settling page keeps the chain');
   assert.equal(nativePatchable(stream,{serial:11,raw},{holdsVideo:false}),true);
   assert.equal(nativePatchable(stream,{serial:12,raw:{...raw,serial:12,base_serial:10}},f.m,stream.keyAt+1001),true,'a second after the key an animated page patches again: its canvas becomes exact');
+  const small={serial:11,raw},at=Math.round(performance.now()); // whole ms: (at+250)-at is exact
+ stream.revealedAt=at;
+  assert.equal(nativePatchable(stream,small,{holdsVideo:false},at),false,'right after the kernel switched the page to video its pictures go as video');
+  assert.equal(nativePatchable(stream,small,{holdsVideo:false},at+249),false);
+  assert.equal(nativePatchable(stream,small,{holdsVideo:false},at+250),true,'then small damage patches again');
+  stream.revealedAt=undefined;
   f.hold();f.offer(12);assert.equal(f.m.holdsVideo,true,'an encode in flight holds video too');f.release();await f.m.active;
  }finally{await stream.close()}
 });
@@ -354,4 +360,19 @@ test('Row 871: sustained continuous sample arrivals while encoding still obey mi
     m.take();
     assert.deepEqual(encodeTimes,[1000,1115],'only one sample encodes per pacing window even under continuous arrivals');
   }finally{await m.close();}
+});
+
+test('row 1448 a waiting picture the worker encoded ahead keeps its place; only what follows it is replaced',async()=>{
+ const listeners=new Set(),released=[],encoded=[],skipped=[];let latest=null,open;
+ const source={closed:false,valid:()=>true,sample:()=>latest,subscribe(f){listeners.add(f);return()=>listeners.delete(f)},rejected:(_,s)=>skipped.push(s.serial)};
+ const offer=(serial,auto)=>{latest={serial,raw:{width:8,height:8,nativeEncode(){},retain(){},release(){released.push(serial)},...(auto?{auto:{generation:1}}:{})}};for(const f of listeners)f(latest);};
+ const m=new MotionEncoder(source,{liveRateControl:true,discard(){},async encode(raw,_,key){if(encoded.length===1)await new Promise(r=>open=r);encoded.push(key===true);return {data_base64:'x',key:key===true}}},{bitrate:1e6});
+ offer(1);await m.active;m.take();encoded.length=1;
+ offer(2);offer(3,true);offer(4);offer(5); // 2 is being encoded, 3 waits and is encoded already
+ assert.deepEqual(skipped,[5]);assert(released.includes(4));assert(!released.includes(3));
+ open();await m.active;assert.equal(m.take().serial,2);await m.active;assert.equal(m.take().serial,3);await m.active;assert.equal(m.take().serial,5);
+ assert.deepEqual(encoded,[true,false,false,false]);
+ // Work given up as a whole gives up both, and a picture nobody encoded is replaced as before.
+ encoded.length=1;offer(6);offer(7,true);offer(8);m.invalidate(false);assert(released.includes(7)&&released.includes(8));assert.equal(m.pending,null);assert.equal(m.later,null);
+ open();await m.active;await m.close();
 });

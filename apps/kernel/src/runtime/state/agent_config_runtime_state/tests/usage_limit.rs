@@ -135,8 +135,9 @@ async fn team_on(
                         crate::attachment::ClientCapabilityLevel::FullTerminal,
                     ),
                 )?;
+                // A prompt's id is its task's too, so no two lanes share one.
                 let mut prompt = crate::session::PromptQueueItem::new(
-                    "stopped-prompt",
+                    format!("stopped-prompt-{index}"),
                     attachment.id(),
                     &agent_for_prompt,
                     "review this change",
@@ -609,7 +610,7 @@ async fn with_no_agent_awake_the_kernel_resumes_every_stopped_agent_at_the_reset
     tick(team.rt(), reset - 1).await;
     assert_eq!(count_resuming(&team), 0);
 
-    // At the reset one agent resumes; the others wait their turn, a stagger apart.
+    // At the reset one agent resumes alone; once it has run a while the others follow faster.
     tick(team.rt(), reset).await;
     assert_eq!(count_resuming(&team), 1);
     tick(team.rt(), reset + 1_000).await;
@@ -618,16 +619,174 @@ async fn with_no_agent_awake_the_kernel_resumes_every_stopped_agent_at_the_reset
         1,
         "the stagger holds the second agent back"
     );
-    let stagger = super::super::usage_limit_runtime::RESUME_STAGGER_MS;
+    let stagger = super::super::usage_limit_pace::FIRST_ALONE_MS;
     tick(team.rt(), reset + stagger).await;
     assert_eq!(count_resuming(&team), 2);
-    tick(team.rt(), reset + 2 * stagger).await;
+    let next = super::super::usage_limit_pace::NEXT_AFTER_MS;
+    tick(team.rt(), reset + stagger + next - 1).await;
+    assert_eq!(count_resuming(&team), 2);
+    tick(team.rt(), reset + stagger + next).await;
     assert_eq!(count_resuming(&team), 3);
 
     // Each agent goes on with a turn of its own in its own conversation.
     for lane in 0..3 {
         assert!(team.has_turn(lane), "agent {lane} has its turn back");
     }
+}
+
+/// An account that is still used up costs one refused turn per 20 seconds, however many agents wait,
+/// and does not hold back the agents of another account.
+#[tokio::test]
+async fn a_new_limit_slows_the_agents_of_its_own_account_only() {
+    use super::super::usage_limit_pace::{FIRST_ALONE_MS, NEXT_AFTER_MS};
+    let team = team(config(UsageLimitResume::Automatic), 4).await;
+    for lane in 0..4 {
+        team.hit_the_limit(lane).await;
+    }
+    let reset = team.stop(0).unwrap().resumes_at_ms.unwrap();
+    team.put_stop(
+        3,
+        crate::agent::UsageLimitStop {
+            account_profile: "another-account".into(),
+            ..team.stop(3).unwrap()
+        },
+    );
+
+    tick(team.rt(), reset).await;
+    assert!(team.has_turn(3), "the other account goes on at the reset");
+    let first = (0..3)
+        .find(|&lane| team.has_turn(lane))
+        .expect("one agent of the first account goes on");
+    let rest: Vec<usize> = (0..3).filter(|&lane| lane != first).collect();
+    assert_eq!(count_resuming(&team), 2);
+
+    team.the_provider_still_refuses(first).await;
+    // Its next try is a minute from the real time, which the test's clock has long passed.
+    team.put_stop(
+        first,
+        crate::agent::UsageLimitStop {
+            state: UsageLimitStopState::Armed {
+                at_ms: reset + 60_000,
+            },
+            ..team.stop(first).unwrap()
+        },
+    );
+    tick(team.rt(), reset + NEXT_AFTER_MS).await;
+    assert!(rest.iter().all(|&lane| !team.has_turn(lane)));
+    tick(team.rt(), reset + FIRST_ALONE_MS).await;
+    let second = rest
+        .iter()
+        .copied()
+        .find(|&lane| team.has_turn(lane))
+        .expect("the next one tries alone");
+    let third = rest.into_iter().find(|&lane| lane != second).unwrap();
+    assert!(
+        !team.has_turn(third),
+        "only one tries alone after a new limit"
+    );
+    tick(team.rt(), reset + FIRST_ALONE_MS + NEXT_AFTER_MS).await;
+    assert!(!team.has_turn(third), "it has not run long enough yet");
+    tick(team.rt(), reset + 2 * FIRST_ALONE_MS).await;
+    assert!(team.has_turn(third));
+}
+
+#[tokio::test]
+async fn continue_on_paces_the_target_account_not_the_exhausted_account() {
+    use super::super::usage_limit_pace::{FIRST_ALONE_MS, NEXT_AFTER_MS};
+    let team = team(config(UsageLimitResume::Automatic), 3).await;
+    for lane in 0..3 {
+        team.hit_the_limit(lane).await;
+    }
+    let reset = team.stop(1).unwrap().resumes_at_ms.unwrap();
+
+    // Move lane 0 to another account while its stop still names the old exhausted account, then resume it.
+    team.rt()
+        .owned
+        .agent_store
+        .set_agent_runtime_profile_with_account_profile(
+            &team.lanes[0].agent_id,
+            "dev-stub",
+            Some("claude-haiku-5-5".to_string()),
+            None,
+            Some("other-account".to_string()),
+            crate::provider::ProviderResumeState::default(),
+        )
+        .unwrap();
+    let agent0 = team
+        .rt()
+        .owned
+        .agent_store
+        .get_agent(&team.lanes[0].agent_id)
+        .unwrap();
+    assert_eq!(agent0.provider_account_profile(), "other-account");
+    team.rt()
+        .resume_stopped_agent_now(&agent0, reset - 60_000)
+        .await
+        .unwrap();
+    let_senders_run().await;
+
+    // When the exhausted account's reset arrives 60s later, its remaining agents still start with one alone for 20s.
+    tick(team.rt(), reset).await;
+    let first = (1..3)
+        .find(|&lane| team.has_turn(lane))
+        .expect("one agent of the exhausted account tries alone");
+    let second = (1..3).find(|&lane| lane != first).unwrap();
+    assert!(!team.has_turn(second), "only one tries at reset");
+    tick(team.rt(), reset + NEXT_AFTER_MS).await;
+    assert!(
+        !team.has_turn(second),
+        "ContinueOn to another account must not fast-track the exhausted account"
+    );
+    tick(team.rt(), reset + FIRST_ALONE_MS).await;
+    assert!(team.has_turn(second));
+}
+
+#[tokio::test]
+async fn non_stopped_workflow_step_limit_resets_its_account_pace_and_owners_stay_isolated() {
+    use super::super::usage_limit_pace::{FIRST_ALONE_MS, NEXT_AFTER_MS};
+    let team = team_of(config(UsageLimitResume::Automatic), 4, true).await;
+    // Lanes 1, 2, 3 hit the limit and get armed stops; lane 0 is a workflow step.
+    for lane in 1..4 {
+        team.hit_the_limit(lane).await;
+    }
+    let reset = team.stop(1).unwrap().resumes_at_ms.unwrap();
+
+    // First agent runs alone for 20s and unlocks 5s pacing; second agent goes on at reset + 20s.
+    tick(team.rt(), reset).await;
+    tick(team.rt(), reset + FIRST_ALONE_MS).await;
+    let remaining: Vec<usize> = (1..4).filter(|&lane| !team.has_turn(lane)).collect();
+    assert_eq!(remaining.len(), 1);
+    let last = remaining[0];
+
+    // Workflow step lane 0 hits a usage limit: it records no stop, yet still resets the account pace.
+    team.hit_the_limit(0).await;
+    assert!(team.stop(0).is_none());
+
+    tick(team.rt(), reset + FIRST_ALONE_MS + NEXT_AFTER_MS).await;
+    assert!(
+        !team.has_turn(last),
+        "a non-stopped workflow step usage limit must reset fast pacing"
+    );
+    tick(team.rt(), reset + 2 * FIRST_ALONE_MS).await;
+    assert!(team.has_turn(last));
+
+    // Distinct owners sharing the same profile name keep independent paces.
+    let now = reset + 3 * FIRST_ALONE_MS;
+    team.rt()
+        .owned
+        .resume_pace_for("owner-a", "claude", "default", |pace| pace.claimed(now));
+    assert!(!team
+        .rt()
+        .owned
+        .resume_pace_for("owner-a", "claude", "default", |pace| {
+            pace.lets_next_go(now + NEXT_AFTER_MS)
+        }));
+    assert!(team
+        .rt()
+        .owned
+        .resume_pace_for("owner-b", "claude", "default", |pace| {
+            pace.lets_next_go(now + NEXT_AFTER_MS)
+        }));
 }
 
 #[tokio::test]
@@ -674,7 +833,7 @@ async fn a_restart_before_the_reset_loses_nothing() {
         running, 1,
         "the restarted kernel resumes at the reset, staggered"
     );
-    let stagger = super::super::usage_limit_runtime::RESUME_STAGGER_MS;
+    let stagger = super::super::usage_limit_pace::FIRST_ALONE_MS;
     tick(&after, reset + stagger).await;
     let session = after
         .owned
@@ -700,7 +859,7 @@ async fn the_provider_refusing_at_the_reset_is_retried_a_few_times_and_then_asks
     team.hit_the_limit(0).await;
     let mut at = team.stop(0).unwrap().resumes_at_ms.unwrap();
     let waits = [60_000u64, 300_000, 900_000];
-    let stagger = super::super::usage_limit_runtime::RESUME_STAGGER_MS;
+    let stagger = super::super::usage_limit_pace::FIRST_ALONE_MS;
     let mut ticked = 0;
     for (refused, wait) in waits.iter().enumerate() {
         // The scheduler's clock is the test's; it never runs back.
@@ -774,7 +933,7 @@ async fn usage_limit_retry_at_reset_waits_for_retiring_provider_process() {
         )
         .unwrap();
     team.hit_the_limit(0).await;
-    let stagger = super::super::usage_limit_runtime::RESUME_STAGGER_MS;
+    let stagger = super::super::usage_limit_pace::FIRST_ALONE_MS;
     let first_at = team.stop(0).unwrap().resumes_at_ms.unwrap();
     let ticked = first_at.max(stagger);
     tick(team.rt(), ticked).await;
@@ -1093,7 +1252,7 @@ async fn a_task_that_hits_the_limit_again_after_its_resume_is_brought_back_as_th
     config.room_agent_tools = true;
     let team = team(config, 1).await;
     let task_id = owe_work(&team, 0);
-    let stagger = super::super::usage_limit_runtime::RESUME_STAGGER_MS;
+    let stagger = super::super::usage_limit_pace::FIRST_ALONE_MS;
 
     team.hit_the_limit(0).await;
     let reset = team.stop(0).unwrap().resumes_at_ms.unwrap();
@@ -1198,7 +1357,7 @@ async fn a_resume_that_cannot_dispatch_stays_armed_for_the_next_tick() {
     config.room_agent_tools = true;
     let team = team(config, 2).await;
     let task_id = owe_work(&team, 0);
-    let stagger = super::super::usage_limit_runtime::RESUME_STAGGER_MS;
+    let stagger = super::super::usage_limit_pace::FIRST_ALONE_MS;
     team.hit_the_limit(0).await;
     let reset = team.stop(0).unwrap().resumes_at_ms.unwrap();
     // The agent ended up archived: its task cannot be resumed until it is back.
@@ -1526,6 +1685,38 @@ async fn a_plain_task_the_limit_cancelled_still_resumes_when_usage_is_back() {
     assert!(team.has_turn(0), "the failure is not a decision to stop");
 }
 
+/// Decision 221: a turn that a guest wrote in and that goes on after the limit is for the guest still: it has no words of
+/// calls, also when the person writes into it.
+#[tokio::test]
+async fn row_1936_a_turn_of_a_guest_that_goes_on_after_the_limit_stays_the_guests() {
+    use crate::session::PromptWriter;
+    for guest in [false, true] {
+        let mut config = config(UsageLimitResume::Automatic);
+        config.room_agent_tools = true;
+        let team = team(config, 1).await;
+        admit_plain_task(&team, 0);
+        let (room, agent) = (&team.session_id, &team.lanes[0].agent_id);
+        if guest {
+            team.rt()
+                .note_someone_writes(room, agent, Ok((PromptWriter::Guest, None)))
+                .expect("the turn runs");
+        }
+
+        team.hit_the_limit(0).await;
+        let reset = team.stop(0).unwrap().resumes_at_ms.unwrap();
+        tick(team.rt(), reset).await;
+        team.rt()
+            .note_someone_writes(room, agent, Ok((PromptWriter::Person, None)))
+            .expect("the work goes on");
+        let session = team.rt().owned.session_store.get_session(room).unwrap();
+        assert_eq!(
+            team.rt().person_asked_at(&session, agent).is_some(),
+            !guest,
+            "guest {guest}: the person wrote into the turn after the limit"
+        );
+    }
+}
+
 /// The task the limit cancelled on a plain turn: nothing was owed on it, so its failure ended it.
 fn failure_cancelled_task(team: &Team, lane: usize) -> String {
     admit_plain_task(team, lane);
@@ -1819,7 +2010,7 @@ async fn a_stop_claimed_once_is_not_claimed_again_by_a_second_claim_that_selecte
         .await
         .unwrap();
     assert_eq!(
-        first,
+        first.map(|(stop, _)| stop),
         Some(selected.clone()),
         "the first claim takes the stop it selected"
     );
@@ -2273,7 +2464,7 @@ async fn a_turn_on_another_account_that_finished_before_the_tick_ends_the_stop_a
     );
     tick(
         team.rt(),
-        reset + super::super::usage_limit_runtime::RESUME_STAGGER_MS,
+        reset + super::super::usage_limit_pace::FIRST_ALONE_MS,
     )
     .await;
     assert!(!team.has_turn(0), "and nothing resumes later");
@@ -2475,28 +2666,129 @@ async fn usage_limit_early_recovery_claims_the_armed_stop_after_a_new_meter_read
         .owned
         .usage_limit_capacity_is_back(&agent, &stop, observed));
     assert!(observed < reset);
-    assert!(team
-        .rt()
-        .claim_resume(&agent, observed, ResumeReason::Recovered(&stop))
-        .await
-        .unwrap()
-        .is_some());
+    let sends = team.rt().tick_usage_limit_stops(observed).await.unwrap();
+    assert_eq!(sends.len(), 1, "the reading starts the continuation");
     assert!(
         team.rt()
-            .claim_resume(&agent, observed, ResumeReason::Recovered(&stop))
+            .tick_usage_limit_stops(observed)
             .await
             .unwrap()
-            .is_none(),
+            .is_empty(),
         "one observation claims only one continuation"
     );
-    team.rt().end_resume_send(&agent);
+}
+
+/// The account is renewed days before its reset: no stopped agent keeps the old date while it
+/// waits its turn behind the others.
+#[tokio::test]
+async fn an_early_renewal_takes_the_old_date_from_every_stopped_agent_at_once() {
+    use crate::account_profile::ProviderAccountUsageMeterState::{Exhausted, Healthy};
+    let team = team_claude(config(UsageLimitResume::Automatic), 3).await;
+    let registry = &team.rt().owned.provider_account_profiles;
+    let profile = registry.create_managed(OWNER, "claude", "Limited").unwrap();
+    registry
+        .set_default(OWNER, "claude", &profile.profile_id)
+        .unwrap();
+    crate::test_support::authenticate_provider_account(
+        registry,
+        OWNER,
+        "claude",
+        &profile.profile_id,
+    )
+    .unwrap();
+    let now = crate::session::unix_epoch_ms();
+    let reset = now + 4 * 24 * 3_600_000;
+    let read = |state, resets_at_ms, observed_at_ms| {
+        registry
+            .update_usage(
+                OWNER,
+                "claude",
+                &profile.profile_id,
+                weekly_reading(&profile.profile_id, state, resets_at_ms, observed_at_ms),
+            )
+            .unwrap();
+    };
+    read(Exhausted, reset, now);
+    for lane in 0..3 {
+        team.hit_the_limit(lane).await;
+        assert_eq!(
+            team.stop(lane).unwrap().state,
+            UsageLimitStopState::Armed { at_ms: reset }
+        );
+    }
+    let waited = |team: &Team| {
+        super::super::usage_limit_runtime::waited_for_accounts(
+            &team.rt().owned.agent_store,
+            registry,
+            &team.rt().owned.config_projection,
+        )
+    };
+    // The stop names its account as `default`; the meter is read by the account's own id.
+    assert_eq!(
+        waited(&team),
+        std::collections::HashSet::from([("claude".to_string(), profile.profile_id.clone())])
+    );
+
+    let renewed = crate::session::unix_epoch_ms() + 1;
+    read(Healthy, renewed + 7 * 24 * 3_600_000, renewed);
+    let sends = team.rt().tick_usage_limit_stops(renewed).await.unwrap();
+    assert_eq!(sends.len(), 1, "the others wait their turn");
+    let waiting = (0..3)
+        .filter_map(|lane| team.stop(lane))
+        .filter(|stop| matches!(stop.state, UsageLimitStopState::Armed { .. }))
+        .collect::<Vec<_>>();
+    assert_eq!(waiting.len(), 2);
+    for stop in waiting {
+        assert_eq!(
+            stop.state,
+            UsageLimitStopState::Armed { at_ms: renewed },
+            "a waiting agent no longer shows the old date"
+        );
+    }
+}
+
+fn weekly_reading(
+    profile_id: &str,
+    state: crate::account_profile::ProviderAccountUsageMeterState,
+    resets_at_ms: u64,
+    observed_at_ms: u64,
+) -> crate::account_profile::ProviderAccountUsageSnapshot {
+    use crate::account_profile::{
+        ProviderAccountUsageAvailability, ProviderAccountUsageMeter, ProviderAccountUsageMeterKind,
+        ProviderAccountUsageMeterScope, ProviderAccountUsageSnapshot,
+    };
+    ProviderAccountUsageSnapshot {
+        profile_id: profile_id.to_string(),
+        provider: "claude".into(),
+        availability: ProviderAccountUsageAvailability::Partial,
+        meters: vec![ProviderAccountUsageMeter {
+            meter_id: "weekly".into(),
+            label: "Weekly".into(),
+            service_id: None,
+            kind: ProviderAccountUsageMeterKind::RollingLimit,
+            scope: ProviderAccountUsageMeterScope::Account,
+            used_percent: None,
+            used: None,
+            remaining: None,
+            total: None,
+            unit: None,
+            window_duration_minutes: Some(10080),
+            resets_at_ms: Some(resets_at_ms),
+            state,
+            source: "refresh".into(),
+            observed_at_ms,
+        }],
+        observed_at_ms: Some(observed_at_ms),
+        source: "refresh".into(),
+        management_url: None,
+    }
 }
 
 #[tokio::test]
 async fn a_usage_limit_retry_succeeds_while_the_previous_process_takes_time_to_retire() {
     let team = team(config(UsageLimitResume::Automatic), 1).await;
     team.hit_the_limit(0).await;
-    let stagger = super::super::usage_limit_runtime::RESUME_STAGGER_MS;
+    let stagger = super::super::usage_limit_pace::FIRST_ALONE_MS;
     let at = team.stop(0).unwrap().resumes_at_ms.unwrap();
     let ticked = at.max(stagger);
     tick(team.rt(), ticked).await;
@@ -2628,7 +2920,7 @@ async fn a_usage_read_of_the_same_used_up_window_resumes_nothing_before_the_stat
         .owned
         .usage_limit_capacity_is_back(&team.agent(0), &stop, later));
     team.rt().tick_provider_usage_resets(later).await;
-    let stagger = super::super::usage_limit_runtime::RESUME_STAGGER_MS;
+    let stagger = super::super::usage_limit_pace::FIRST_ALONE_MS;
     tick(team.rt(), later + stagger).await;
     assert_eq!(
         team.stop(0).map(|stop| stop.state),
@@ -2695,7 +2987,7 @@ async fn row1047_exhausted_admission_defers_resume_to_stated_reset_instead_of_re
     team.hit_the_limit(0).await;
     let now = crate::session::unix_epoch_ms();
     let stated_reset = now + 7_200_000;
-    let stagger = super::super::usage_limit_runtime::RESUME_STAGGER_MS;
+    let stagger = super::super::usage_limit_pace::FIRST_ALONE_MS;
     registry
         .update_usage(
             OWNER,
@@ -2869,7 +3161,7 @@ async fn row1047_exhausted_admission_without_reset_time_backs_off_instead_of_ret
     .unwrap();
     team.hit_the_limit(0).await;
     let now = crate::session::unix_epoch_ms();
-    let stagger = super::super::usage_limit_runtime::RESUME_STAGGER_MS;
+    let stagger = super::super::usage_limit_pace::FIRST_ALONE_MS;
     registry
         .update_usage(
             OWNER,

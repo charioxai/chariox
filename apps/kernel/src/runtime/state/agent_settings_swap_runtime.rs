@@ -128,13 +128,7 @@ impl KernelRuntimeState {
         let adapter_key = old_run.adapter_key().to_string();
         // The old process's native session goes on only under the same account; under another
         // the kernel carries the conversation, whose request the continuation then repeats.
-        let keeps_native_session = agent
-            .provider_resume_state()
-            .provider_session_id(&adapter_key)
-            .is_some()
-            || (crate::account_profile::provider_account_selection_for_run(old_run)
-                == agent.provider_account_profile()
-                && old_run.provider_session_id().is_some());
+        let keeps_native_session = continues_native_session(agent, old_run);
         if keeps_native_session {
             if let Some(provider_session_id) = old_run.provider_session_id() {
                 self.persist_recovered_provider_session(agent, &adapter_key, provider_session_id)?;
@@ -328,13 +322,9 @@ impl KernelRuntimeState {
             held.keeps_native_session
         } else {
             held.keeps_native_session
-                && agent.as_ref().is_some_and(|agent| {
-                    let adapter_key = crate::provider::adapter_key_for_provider(agent.provider());
-                    agent
-                        .provider_resume_state()
-                        .provider_session_id(adapter_key)
-                        .is_some()
-                })
+                && agent
+                    .as_ref()
+                    .is_some_and(|agent| self.owned.resumes_latest_native_session(agent))
         };
         let _ = self
             .continue_settings_swap(
@@ -347,6 +337,26 @@ impl KernelRuntimeState {
                 held.by,
             )
             .await;
+    }
+}
+
+/// Whether the agent's next process goes on with the native session `old_run` ran the turn in.
+/// An id alone does not say so: a switch back to an earlier account restores that account's
+/// remembered session, which has not seen this turn.
+pub(super) fn continues_native_session(
+    agent: &crate::agent::AgentInstance,
+    old_run: &crate::provider::RuntimeProviderRun,
+) -> bool {
+    let stored = agent
+        .provider_resume_state()
+        .provider_session_id(old_run.adapter_key());
+    let same_account = crate::account_profile::provider_account_selection_for_run(old_run)
+        == agent.provider_account_profile()
+        || old_run.account_profile() == agent.provider_account_profile();
+    if same_account {
+        stored.is_some() || old_run.provider_session_id().is_some()
+    } else {
+        stored.is_some() && stored == super::context_handoff::native_session_id(old_run)
     }
 }
 

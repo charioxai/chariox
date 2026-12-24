@@ -4,7 +4,10 @@ import "./test-dom.js"
 import assert from "node:assert/strict"
 import test from "node:test"
 import { act } from "react"
+import { appears } from "./appears-test-support.js"
+import { phoneQuickStyles } from "./phone-quick-styles.js"
 import { codexConfigured, id, mount } from "./shell-test-support.js"
+import { setPhoneKeyboardActive, setPhoneKeyboardVisible } from "../kernel-browser/phone-keyboard-sink.js"
 
 const kiosk = {
   compact: true, url: "https://app.test/terminal?kiosk=1&top_inset=32&machine=k1",
@@ -27,7 +30,7 @@ test("1090 only deliberate swipes from the kiosk edges open Quick settings or re
   const { doc, openRoom, kernel } = await mount(t, kiosk)
   await act(async () => kernel.setStatus({ state: "ready", protocol: 1041 }))
   await openRoom()
-  const bar = doc.querySelector(".phone-status-bar")!
+  const bar = await appears(() => doc.querySelector(".phone-status-bar"), "the phone status bar shows")
   const panel = () => doc.querySelector("dialog[aria-label='Quick settings']")
   const frame = doc.querySelector("[data-window-id]")!
   const inWindow = () => doc.querySelector(".shell")!.getAttribute("data-phone-window")
@@ -41,7 +44,7 @@ test("1090 only deliberate swipes from the kiosk edges open Quick settings or re
   assert.ok(panel() === null)
   assert.equal(inWindow(), "true")
   await act(async () => { swipe(bar, 10, 112) })
-  assert.ok(panel(), "down from the status bar opens Quick settings")
+  await appears(panel, "down from the status bar opens Quick settings")
   await act(async () => { swipe(panel()!, 190, 60) })
   assert.ok(panel() === null)
   assert.equal(inWindow(), "true")
@@ -53,6 +56,7 @@ test("1090 only deliberate swipes from the kiosk edges open Quick settings or re
 test("1090 Quick settings and status share live device areas and send one typed command per tap", async t => {
   const { doc, kernel } = await mount(t, kiosk)
   await act(async () => kernel.setStatus({ state: "ready", protocol: 1041 }))
+  await appears(() => doc.querySelector(".phone-status-bar"), "the phone status bar shows")
   const push = async (area: string, result: unknown) => act(async () => {
     kernel.emit({ event: "kernel_resource_changed", resource: area ? "device_area" : "device_areas",
       params: area ? { area } : {}, revision: JSON.stringify(result), body: { snapshot: { data: { result } } } } as never)
@@ -71,8 +75,7 @@ test("1090 Quick settings and status share live device areas and send one typed 
   await push("sound", { op: "sound", sound: { outputs: [{ id: 1, name: "Speaker", default: true, volume_percent: 40, muted: false }], inputs: [] } })
   await push("display", { op: "display", display: { brightness_percent: 60 } })
   await act(async () => { swipe(doc.querySelector(".phone-status-bar")!, 8, 105) })
-  const panel = doc.querySelector("dialog[aria-label='Quick settings']")
-  assert.ok(panel)
+  const panel = await appears(() => doc.querySelector("dialog[aria-label='Quick settings']"), "down from the status bar opens Quick settings")
   const sent: unknown[] = []
   const send = kernel.send.bind(kernel)
   kernel.send = async function<T>(request: Parameters<typeof send>[0]): Promise<T> {
@@ -107,6 +110,7 @@ test("1090 Quick settings and status share live device areas and send one typed 
 test("1090 the bar and Quick settings show the same battery fill and charging bolt as power changes", async t => {
   const { doc, kernel } = await mount(t, kiosk)
   await act(async () => kernel.setStatus({ state: "ready", protocol: 1041 }))
+  await appears(() => doc.querySelector(".phone-status-bar"), "the phone status bar shows")
   const publish = async (result: unknown, area?: string) => act(async () => {
     kernel.emit({ event: "kernel_resource_changed", resource: area ? "device_area" : "device_areas",
       params: area ? { area } : {}, revision: JSON.stringify(result), body: { snapshot: { data: { result } } } } as never)
@@ -131,6 +135,7 @@ for (const [source, draft] of [["room", ""], ["room", "Room draft"], ["files", "
     const shell = await mount(t, { ...kiosk, beforeStart: codexConfigured })
     const { doc, kernel } = shell
     await act(async () => kernel.setStatus({ state: "ready", protocol: 1041 }))
+    await appears(() => doc.querySelector(".phone-status-bar"), "the phone status bar shows")
     const field = () => doc.querySelector<HTMLTextAreaElement>("[data-prompt-input]")!
     const type = (value: string) => act(async () => {
       field().value = value
@@ -154,6 +159,7 @@ for (const [source, draft] of [["room", ""], ["room", "Room draft"], ["files", "
     const text = `Desk check after ${source} ${draft ? "with draft" : "without draft"}`
     await type(text)
     await shell.click("[data-action=send-prompt]")
+    await appears(() => kernel.requests.slice(start).find(request => "SubmitPrompt" in request), "the prompt goes to the assistant")
     await act(async () => { await new Promise(resolve => setTimeout(resolve, 50)) })
     const requests = kernel.requests.slice(start)
     assert.equal(requests.filter(request => "Assistants" in request).length, 1)
@@ -166,10 +172,102 @@ for (const [source, draft] of [["room", ""], ["room", "Room draft"], ["files", "
   })
 }
 
+test("1586 a second person's home prompt never goes to the first person's Assistant and ensures one of their own", async t => {
+  const firstPersons = {
+    assistant_id: "asst-first",
+    name: "First",
+    is_default: false,
+    default_since_ms: null,
+    machine_name: "k1",
+    provider: "codex",
+    model: "gpt-5",
+    account_profile: null,
+    status: "idle" as const,
+    last_active_ms: null,
+    thread: { session_id: "hidden-first", agent_id: "agent-first" },
+    created_at_ms: 1000,
+  }
+  const shell = await mount(t, {
+    ...kiosk,
+    beforeStart: parts => {
+      codexConfigured(parts)
+      // First person's Assistant is listed by the phone without the default mark for the second person.
+      parts.kernel.assistants = [firstPersons]
+    },
+  })
+  const { doc, kernel } = shell
+  await act(async () => kernel.setStatus({ state: "ready", protocol: 1041 }))
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 40)) })
+
+  const field = () => doc.querySelector<HTMLTextAreaElement>("[data-prompt-input]")!
+  assert.equal(field().placeholder, "Ask an assistant…", "never pre-selects another person's Assistant")
+  kernel.startedPromptId = "second-person-turn"
+  const start = kernel.requests.length
+  await act(async () => {
+    field().value = "Hello from second person"
+    field().dispatchEvent(new doc.defaultView!.Event("input", { bubbles: true }))
+  })
+  await shell.click("[data-action=send-prompt]")
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 50)) })
+
+  const requests = kernel.requests.slice(start)
+  assert.ok(requests.some(request => "Assistants" in request && (request.Assistants as { action?: string }).action === "ensure_default"))
+  const sends = requests.flatMap(request => "SubmitPrompt" in request ? [request.SubmitPrompt as { session_id: string; target_agent_id: string; prompt: string }] : [])
+  assert.equal(sends.length, 1)
+  assert.notEqual(sends[0]!.session_id, firstPersons.thread.session_id, "must never submit to the first person's Assistant")
+  assert.notEqual(sends[0]!.target_agent_id, firstPersons.thread.agent_id)
+  assert.equal(sends[0]!.prompt, "Hello from second person")
+})
+
+test("1586 hiding a person's default Assistant sends their home prompt to their first visible Assistant without offering a new one", async t => {
+  // When the stored default is hidden, the kernel marks the person's first visible Assistant as default (default_since_ms: 0).
+  const firstVisible = {
+    assistant_id: "asst-visible",
+    name: "Second",
+    is_default: true,
+    default_since_ms: 0,
+    machine_name: "k1",
+    provider: "codex",
+    model: "gpt-5",
+    account_profile: null,
+    status: "idle" as const,
+    last_active_ms: null,
+    thread: { session_id: "hidden-visible", agent_id: "agent-visible" },
+    created_at_ms: 1500,
+  }
+  const shell = await mount(t, {
+    ...kiosk,
+    beforeStart: parts => {
+      codexConfigured(parts)
+      parts.kernel.assistants = [firstVisible]
+    },
+  })
+  const { doc, kernel } = shell
+  await act(async () => kernel.setStatus({ state: "ready", protocol: 1041 }))
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 40)) })
+
+  const field = () => doc.querySelector<HTMLTextAreaElement>("[data-prompt-input]")!
+  assert.equal(field().placeholder, "Ask Second…", "home prompt targets the first visible Assistant directly")
+  kernel.startedPromptId = "visible-fallback-turn"
+  const start = kernel.requests.length
+  await act(async () => {
+    field().value = "Go to the visible one"
+    field().dispatchEvent(new doc.defaultView!.Event("input", { bubbles: true }))
+  })
+  await shell.click("[data-action=send-prompt]")
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 50)) })
+
+  const requests = kernel.requests.slice(start)
+  assert.equal(requests.filter(request => "Assistants" in request && (request.Assistants as { action?: string }).action === "ensure_default").length, 0, "does not ask to create a new Assistant")
+  const sends = requests.flatMap(request => "SubmitPrompt" in request ? [request.SubmitPrompt as { session_id: string; target_agent_id: string; prompt: string }] : [])
+  assert.deepEqual(sends.map(s => [s.session_id, s.target_agent_id, s.prompt]), [["hidden-visible", "agent-visible", "Go to the visible one"]])
+})
+
 for (const [area, label] of [["airplane", "Airplane mode"], ["notifications", "Do not disturb"]] as const) {
   test("1090 " + label + " opens a live Settings switch without toggling and follows capability loss", async t => {
     const { doc, kernel } = await mount(t, kiosk)
     await act(async () => kernel.setStatus({ state: "ready", protocol: 1041 }))
+    await appears(() => doc.querySelector(".phone-status-bar"), "the phone status bar shows")
     const publish = async (result: unknown, detail = false) => act(async () => {
       kernel.emit({ event: "kernel_resource_changed", resource: detail ? "device_area" : "device_areas",
         params: detail ? { area } : {}, revision: JSON.stringify(result), body: { snapshot: { data: { result } } } } as never)
@@ -210,6 +308,7 @@ for (const [area, label] of [["airplane", "Airplane mode"], ["notifications", "D
 test("the local Wi-Fi shortcut opens without waiting for any radio feed", async t => {
   const { doc, kernel, click } = await mount(t, { ...kiosk, url: kiosk.url + "&local_wifi=1" })
   await act(async () => kernel.setStatus({ state: "reconnecting", reason: "USB unplugged" }))
+  await appears(() => doc.querySelector(".phone-status-bar"), "the phone status bar shows")
   await act(async () => { swipe(doc.querySelector(".phone-status-bar")!, 8, 105) })
   assert.ok(doc.querySelector("#chariox-wifi-quick"), "Wi-Fi must remain reachable while disconnected")
   await click("#chariox-wifi-quick")
@@ -219,6 +318,7 @@ test("the local Wi-Fi shortcut opens without waiting for any radio feed", async 
 test("Quick settings keeps stable tile grid slots during hydration and transient radio toggles", async t => {
   const { doc, kernel } = await mount(t, kiosk)
   await act(async () => kernel.setStatus({ state: "ready", protocol: 1041 }))
+  await appears(() => doc.querySelector(".phone-status-bar"), "the phone status bar shows")
   const push = async (area: string, result: unknown) => act(async () => {
     kernel.emit({ event: "kernel_resource_changed", resource: area ? "device_area" : "device_areas",
       params: area ? { area } : {}, revision: JSON.stringify(result), body: { snapshot: { data: { result } } } } as never)
@@ -267,6 +367,7 @@ test("Quick settings keeps stable tile grid slots during hydration and transient
 test("Location and agent access share two switches across Control Center and Settings", async t => {
   const { doc, kernel } = await mount(t, kiosk)
   await act(async () => kernel.setStatus({ state: "ready", protocol: 1047 }))
+  await appears(() => doc.querySelector(".phone-status-bar"), "the phone status bar shows")
   const publish = async (result: unknown, detail = false) => act(async () => {
     kernel.emit({ event: "kernel_resource_changed", resource: detail ? "device_area" : "device_areas",
       params: detail ? { area: "location" } : {}, revision: JSON.stringify(result), body: { snapshot: { data: { result } } } } as never)
@@ -297,6 +398,7 @@ test("Location and agent access share two switches across Control Center and Set
   await act(async () => {
     tile("Agent location").dispatchEvent(new doc.defaultView!.KeyboardEvent("keydown", { key: "ContextMenu", bubbles: true }))
   })
+  await appears(() => doc.querySelector("[data-device-panel=location]"), "Settings shows the Location panel")
   assert.match(doc.querySelector("[data-device-panel=location]")!.textContent!, /Receiver disconnected/)
   await publish({ op: "areas", areas: [{ area: "location", availability: { state: "available", service: "ModemManager" } }] })
   const switches = doc.querySelectorAll<HTMLInputElement>("[data-device-panel=location] [role=switch]")
@@ -353,6 +455,7 @@ test("Location and agent access share two switches across Control Center and Set
 test("Location settings actions surface a visible reason when a request fails without a feed update", async t => {
   const { doc, kernel } = await mount(t, kiosk)
   await act(async () => kernel.setStatus({ state: "ready", protocol: 1047 }))
+  await appears(() => doc.querySelector(".phone-status-bar"), "the phone status bar shows")
   const publish = async (result: unknown, detail = false) => act(async () => {
     kernel.emit({ event: "kernel_resource_changed", resource: detail ? "device_area" : "device_areas",
       params: detail ? { area: "location" } : {}, revision: JSON.stringify(result), body: { snapshot: { data: { result } } } } as never)
@@ -372,6 +475,7 @@ test("Location settings actions surface a visible reason when a request fails wi
       .dispatchEvent(new doc.defaultView!.KeyboardEvent("keydown", { key: "ContextMenu", bubbles: true }))
   })
   const panel = () => doc.querySelector("[data-device-panel=location]")!
+  await appears(panel, "Settings shows the Location panel")
   const toast = () => doc.querySelector<HTMLElement>(".toast")
   const switches = () => panel().querySelectorAll<HTMLInputElement>("[role=switch]")
   const stopButton = () => Array.from(panel().querySelectorAll<HTMLButtonElement>("button")).find(btn => btn.textContent === "Stop")!
@@ -414,6 +518,7 @@ test("Location settings actions surface a visible reason when a request fails wi
 test("Location Quick Settings tiles surface failure notices and save/retry issues", async t => {
   const { doc, kernel } = await mount(t, kiosk)
   await act(async () => kernel.setStatus({ state: "ready", protocol: 1047 }))
+  await appears(() => doc.querySelector(".phone-status-bar"), "the phone status bar shows")
   const publish = async (result: unknown, detail = false) => act(async () => {
     kernel.emit({ event: "kernel_resource_changed", resource: detail ? "device_area" : "device_areas",
       params: detail ? { area: "location" } : {}, revision: JSON.stringify(result), body: { snapshot: { data: { result } } } } as never)
@@ -485,7 +590,7 @@ test("Location Quick Settings tiles surface failure notices and save/retry issue
 test("1365 Wave 10: edge swipes trigger on touchmove threshold without waiting for touchend", async t => {
   const { doc, kernel } = await mount(t, kiosk)
   await act(async () => kernel.setStatus({ state: "ready", protocol: 1041 }))
-  const bar = doc.querySelector(".phone-status-bar")!
+  const bar = await appears(() => doc.querySelector(".phone-status-bar"), "the phone status bar shows")
   const panel = () => doc.querySelector("dialog[aria-label='Quick settings']")
   const fire = (el: Element, type: string, clientX: number, clientY: number) => {
     const event = new el.ownerDocument.defaultView!.Event(type, { bubbles: true, cancelable: true })
@@ -565,13 +670,29 @@ test("1394 Wave 24: PhoneStatusBar bottom home-edge drag targets the active Desk
   assert.equal(inactiveFrame.dataset.homeDragging, undefined, "retained Desk 1 frame must not be modified")
   assert.equal(inactiveFrame.style.transform, "")
 
+  const dock = shell.querySelector<HTMLElement>(":scope > .dock")!, prompt = shell.querySelector<HTMLElement>(":scope > .prompt-bar")!
+  const bars = () => [dock.style.transform, dock.style.opacity, prompt.style.transform]
   await act(async () => {
-    fire("touchend", 216, 720, 280)
-    const endEv = new doc.defaultView!.Event("transitionend", { bubbles: true })
-    Object.assign(endEv, { propertyName: "transform" })
-    activeFrame.dispatchEvent(endEv)
+    fire("touchmove", 216, 890, 400)
+    fire("touchend", 216, 890, 600)
   })
-  assert.equal(shell.getAttribute("data-phone-window"), null, "completing active Desk 2 swipe returns to Desk")
+  assert.deepEqual(bars(), ["", "", ""], "a swipe taken back leaves the Dock and the input bar with the window")
+  await act(async () => {
+    const back = new doc.defaultView!.Event("transitionend", { bubbles: true })
+    activeFrame.dispatchEvent(Object.assign(back, { propertyName: "transform" }))
+  })
+  assert.equal(shell.getAttribute("data-phone-window"), "true", "a swipe taken back keeps the window")
+  await act(async () => {
+    fire("touchstart", 216, 904, 700)
+    fire("touchmove", 216, 800, 780)
+  })
+  await act(async () => { fire("touchend", 216, 720, 840) })
+  assert.equal(shell.getAttribute("data-phone-window"), "true", "the page has not drawn the Desk yet")
+  assert.equal(dock.style.transform, "none", "the Dock comes in with the finger's lift")
+  assert.equal(prompt.style.transform, "var(--prompt-desk-place)", "the input bar goes to its place on the Desk with the finger's lift")
+  await act(async () => { fire("touchstart", 216, 904, 900) })
+  assert.equal(shell.getAttribute("data-phone-window"), null, "a second touch on the way brings the Desk at once")
+  assert.deepEqual(bars(), ["", "", ""], "the Desk's own rules hold the bars again")
   assert.equal(activeHome.dataset.homeDragging, undefined)
   assert.equal(activeFrame.dataset.homeDragging, undefined)
 })
@@ -579,6 +700,7 @@ test("1394 Wave 24: PhoneStatusBar bottom home-edge drag targets the active Desk
 test("Location settings offers the keep-off retry only for a failed save, never under a GPS issue", async t => {
   const { doc, kernel } = await mount(t, kiosk)
   await act(async () => kernel.setStatus({ state: "ready", protocol: 1047 }))
+  await appears(() => doc.querySelector(".phone-status-bar"), "the phone status bar shows")
   const publish = async (result: unknown, detail = false) => act(async () => {
     kernel.emit({ event: "kernel_resource_changed", resource: detail ? "device_area" : "device_areas",
       params: detail ? { area: "location" } : {}, revision: JSON.stringify(result), body: { snapshot: { data: { result } } } } as never)
@@ -599,6 +721,7 @@ test("Location settings offers the keep-off retry only for a failed save, never 
       .dispatchEvent(new doc.defaultView!.KeyboardEvent("keydown", { key: "ContextMenu", bubbles: true }))
   })
   const panel = () => doc.querySelector("[data-device-panel=location]")!
+  await appears(panel, "Settings shows the Location panel")
   const retry = () => panel().querySelector<HTMLButtonElement>("button[data-retry-off]")
   const alert = () => panel().querySelector<HTMLElement>("[role=alert]")
 
@@ -623,6 +746,7 @@ test("Location settings offers the keep-off retry only for a failed save, never 
 test("Location Quick Settings offers the keep-off retry only for a failed save, never under a GPS issue", async t => {
   const { doc, kernel } = await mount(t, kiosk)
   await act(async () => kernel.setStatus({ state: "ready", protocol: 1047 }))
+  await appears(() => doc.querySelector(".phone-status-bar"), "the phone status bar shows")
   const publish = async (result: unknown, detail = false) => act(async () => {
     kernel.emit({ event: "kernel_resource_changed", resource: detail ? "device_area" : "device_areas",
       params: detail ? { area: "location" } : {}, revision: JSON.stringify(result), body: { snapshot: { data: { result } } } } as never)
@@ -641,4 +765,105 @@ test("Location Quick Settings offers the keep-off retry only for a failed save, 
   }
   await publish({ op: "location", location: { ...idle, issue: "Location settings were not saved. Check storage and retry before restarting." } }, true)
   assert.equal(retry()?.textContent, "Keep agent access off", "a failed save still offers its retry")
+})
+
+test("row 2249: home bar stays visible when Terminal keeps focus with keyboard closed, and chariox:phone-home returns to Desk", async t => {
+  const { doc, openRoom, kernel } = await mount(t, kiosk)
+  await act(async () => kernel.setStatus({ state: "ready", protocol: 1047 }))
+  await openRoom()
+  const edge = doc.querySelector<HTMLElement>(".phone-home-edge")!
+  assert.ok(edge, "phone home edge renders")
+  const term = doc.createElement("div")
+  term.setAttribute("data-room-terminal-screen", "term-2249")
+  const textarea = doc.createElement("textarea")
+  term.append(textarea)
+  doc.querySelector(".shell")!.append(term)
+  t.after(() => {
+    setPhoneKeyboardActive(false)
+    term.remove()
+  })
+
+  await act(async () => {
+    setPhoneKeyboardActive(true)
+    setPhoneKeyboardVisible(true)
+    textarea.focus()
+  })
+  assert.equal(edge.dataset.fieldFocused, "true", "home bar hides while in-app keyboard is open")
+  await act(async () => {
+    setPhoneKeyboardVisible(false)
+  })
+  assert.equal(doc.activeElement, textarea, "Terminal still holds typing focus")
+  assert.equal(edge.dataset.fieldFocused, undefined, "home bar stays available when keyboard is closed")
+
+  // Same rule for any ordinary text field (e.g. Contacts search): bar follows keyboard open state, not focus alone.
+  const search = doc.createElement("input")
+  search.type = "search"
+  search.setAttribute("aria-label", "Search contacts")
+  doc.querySelector(".shell")!.append(search)
+  t.after(() => { search.remove() })
+  await act(async () => {
+    search.focus()
+  })
+  assert.equal(doc.activeElement, search, "ordinary search input holds focus")
+  assert.equal(edge.dataset.fieldFocused, "true", "home bar hides while in-app keyboard opens for search input")
+  // Closing the keyboard without blurring the input (e.g. Escape / hardware typing) restores the home bar while focus remains.
+  await act(async () => {
+    doc.dispatchEvent(new doc.defaultView!.KeyboardEvent("keydown", { key: "Escape", bubbles: true }))
+  })
+  assert.equal(doc.activeElement, search, "search input still holds focus after keyboard closes")
+  assert.equal(edge.dataset.fieldFocused, undefined, "home bar returns when keyboard closes even while search input stays focused")
+
+  // Prompt bar textarea: dismissing the in-app keyboard while the prompt keeps focus must clear data-phone-typing on .prompt-bar, .dock, and .phone-home-edge together.
+  const promptBar = doc.querySelector<HTMLElement>("[data-prompt-bar]")!
+  const promptField = doc.querySelector<HTMLTextAreaElement>("[data-prompt-input]")!
+  const dock = doc.querySelector<HTMLElement>(".shell > .dock")!
+  await act(async () => { promptField.focus() })
+  assert.equal(edge.dataset.phoneTyping, "true", "home bar hides while in-app keyboard is open for prompt")
+  assert.equal(promptBar.dataset.phoneTyping, "true", "prompt bar enters typing state while in-app keyboard is open")
+  assert.equal(dock.dataset.phoneTyping, "true", "dock hides while in-app keyboard is open for prompt")
+  await act(async () => {
+    doc.dispatchEvent(new doc.defaultView!.KeyboardEvent("keydown", { key: "Escape", bubbles: true }))
+  })
+  assert.equal(doc.activeElement, promptField, "prompt textarea still holds focus after Escape")
+  assert.equal(edge.dataset.fieldFocused, undefined, "home bar clears fieldFocused after prompt keyboard closes")
+  assert.equal(edge.dataset.phoneTyping, undefined, "home bar clears phoneTyping after prompt keyboard closes")
+  assert.equal(dock.dataset.phoneTyping, undefined, "dock clears phoneTyping after prompt keyboard closes")
+  assert.equal(promptBar.dataset.phoneTyping, "false", "prompt bar clears phoneTyping after keyboard closes so it stays above home bar and Desk dock")
+
+  assert.equal(doc.querySelector(".shell")!.getAttribute("data-phone-window"), "true")
+  await act(async () => {
+    doc.dispatchEvent(new doc.defaultView!.Event("chariox:phone-home"))
+  })
+  assert.equal(doc.querySelector(".shell")!.getAttribute("data-phone-window"), null, "chariox:phone-home returns to Desk")
+  // On Desk with prompt focused and Escape closing the keyboard, prompt bar and dock stay in sync (dock never covers prompt bar).
+  await act(async () => { promptField.blur() })
+  await act(async () => { promptField.focus() })
+  assert.equal(promptBar.dataset.phoneTyping, "true", "Desk prompt enters typing state when keyboard opens")
+  assert.equal(dock.dataset.phoneTyping, "true", "Desk dock hides when keyboard opens")
+  await act(async () => {
+    doc.dispatchEvent(new doc.defaultView!.KeyboardEvent("keydown", { key: "Escape", bubbles: true }))
+  })
+  assert.equal(promptBar.dataset.phoneTyping, "false", "Desk prompt returns above dock when keyboard closes")
+  assert.equal(dock.dataset.phoneTyping, undefined, "Desk dock reappears when keyboard closes")
+})
+
+test("row 2249: Rooms overview shows the home bar above the sheet and closes on home swipe without Back", async t => {
+  const { doc, openRoom, kernel, click } = await mount(t, kiosk)
+  await act(async () => kernel.setStatus({ state: "ready", protocol: 1047 }))
+  await openRoom()
+  const edge = doc.querySelector<HTMLElement>(".phone-home-edge")!
+  const host = doc.querySelector<HTMLElement>(".terminal-os")!
+
+  // Return to Desk so no window is focused, then open Rooms overview from the Desk dock.
+  await act(async () => { doc.dispatchEvent(new doc.defaultView!.Event("chariox:phone-home")) })
+  assert.equal(host.dataset.phoneWindow, undefined, "back on Desk with no focused window")
+  await click('[data-dock-item="room"]')
+  assert.equal(Boolean(doc.querySelector('.service-window-overview [aria-label="Rooms"]')), true, "Rooms overview opens")
+
+  assert.equal(host.dataset.phoneOverlay, "true", "host marks active phone overlay so home bar renders")
+  assert.match(phoneQuickStyles, /\[data-phone-overlay="true"\][^}]*\.phone-home-edge/, "phoneQuickStyles shows .phone-home-edge over phone overlays")
+  edge.getBoundingClientRect = () => ({ top: 896, bottom: 912, left: 0, right: 432, width: 432, height: 16, x: 0, y: 896, toJSON() {} })
+  await act(async () => { swipe(edge, 908, 720) })
+  assert.equal(Boolean(doc.querySelector('.service-window-overview [aria-label="Rooms"]')), false, "home swipe closes Rooms overview without pressing Back")
+  assert.equal(host.dataset.phoneOverlay, undefined, "overlay marker clears after home swipe")
 })

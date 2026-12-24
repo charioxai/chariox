@@ -120,6 +120,8 @@ sys.stdin.read()
         matches!(rows[0].1, ContextCompaction::Failed { .. }),
         "{rows:?}"
     );
+    // Readers of the history wait for its writer.
+    runtime.flush_provider_history(run.id()).await.unwrap();
     let history = app
         .lock()
         .await

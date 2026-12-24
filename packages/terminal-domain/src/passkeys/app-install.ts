@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // An App install, update or reinstall waiting for its owner: the kernel's signed review as readable lines, and the outcome after the owner approves.
 
+import { appAccessLines } from "@chariox/kernel-client/app-access-lines"
 import { runtimeCardCopy } from "@chariox/kernel-client/runtime-card-copy"
 import { record, text, type AppInstallOperation, type AppInstallPrompt } from "./app-install-wire.js"
 
@@ -14,6 +15,8 @@ export interface AppInstallSummary {
   readonly detail: string
   /** What the App can reach, one plain line each. */
   readonly access: readonly string[]
+  /** What happens to the data an earlier installation left; null for a first install. */
+  readonly data: string | null
 }
 
 const verb: Readonly<Record<AppInstallOperation, string>> = { install: "Install", update: "Update", reinstall: "Reinstall" }
@@ -113,6 +116,50 @@ function networkAccessLines(network: unknown): string[] {
 }
 
 const installCopy = runtimeCardCopy.app_install
+const dataLine: Readonly<Record<AppInstallOperation, string | null>> = { install: null, update: installCopy.update_data, reinstall: installCopy.reinstall_data }
+
+function friendlyAppIdName(appId: string): string {
+  const trimmed = appId.trim()
+  if (!trimmed.includes(".")) return trimmed
+  const segment = trimmed.split(".").filter(Boolean).at(-1) ?? trimmed
+  const words = segment.split(/[-_]+/).filter(Boolean).map(word => `${word.slice(0, 1).toUpperCase()}${word.slice(1)}`)
+  return words.length > 0 ? words.join(" ") : trimmed
+}
+
+/** The App's display name for cards and notices: preferred catalog/origin name, signed review name, or a readable fallback from its reverse-DNS id. */
+export function appInstallDisplayName(review: Readonly<Record<string, unknown>>, preferredName?: string | null): string {
+  const appId = text(review["appId"]) ? review["appId"].trim() : ""
+  if (text(preferredName) && preferredName.trim() !== appId) return preferredName.trim()
+  if (text(review["displayName"])) return review["displayName"].trim()
+  if (text(review["display_name"])) return review["display_name"].trim()
+  return appId ? friendlyAppIdName(appId) : ""
+}
+
+export interface AppInstallNoticeSummary {
+  readonly displayName: string
+  /** "Install Mail?", "Update Mail?" or "Reinstall Mail?". */
+  readonly heading: string
+  /** Plain-language capabilities in one short sentence matching the install card. */
+  readonly summary: string
+  /** One-line combination of heading and capabilities for notification rows. */
+  readonly oneLine: string
+}
+
+/** Short plain-language summary for notice banners and notification rows, matching the approval card without raw JSON. */
+export function appInstallNoticeSummary(install: AppInstallPrompt, preferredName?: string | null): AppInstallNoticeSummary {
+  const displayName = appInstallDisplayName(install.review, preferredName)
+  const template = install.operation === "update"
+    ? installCopy.update_heading
+    : install.operation === "reinstall"
+      ? installCopy.reinstall_heading
+      : installCopy.install_heading
+  const heading = template.replace("{name}", displayName)
+  const { access } = appInstallSummary(install)
+  const joined = access.join("; ").trim()
+  const summary = joined ? (/[.!?]$/.test(joined) ? joined : `${joined}.`) : ""
+  const oneLine = summary ? `${heading} ${summary}` : heading
+  return { displayName, heading, summary, oneLine }
+}
 
 function tcpAccessLine(tcp: unknown): string | null {
   if (!record(tcp)) return null
@@ -185,6 +232,7 @@ export function appInstallSummary(install: AppInstallPrompt): AppInstallSummary 
         }
       }
     }
+    access.push(...appAccessLines(capabilities))
   }
   if (install.operation === "update") {
     const accounts = appInstallAccounts(install)
@@ -202,6 +250,7 @@ export function appInstallSummary(install: AppInstallPrompt): AppInstallSummary 
     heading: `${verb[install.operation]} ${app}`,
     detail,
     access: access.length > 0 ? access : ["No access beyond its own data"],
+    data: dataLine[install.operation],
   }
 }
 

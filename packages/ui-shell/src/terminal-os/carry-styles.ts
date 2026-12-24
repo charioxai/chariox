@@ -1,6 +1,9 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Carried agent token and floating panel rules: loaded lazily with carry-pane.tsx on the first carry.
+import { carryBatteryModeStyles } from "./battery-mode.js"
+import { hiddenAreas } from "./hidden-animation-styles.js"
+
 export const carryStyles = `
 .terminal-os .carry-layer {
   position: fixed;
@@ -132,4 +135,11 @@ export const carryStyles = `
 @keyframes carry-panel-arrive {
   from { opacity: 0; transform: scale(.96) translateY(var(--tooltip-offset)); }
 }
+
+${hiddenAreas} .carry-token.working::before { animation-play-state: paused !important; }
+@media (max-width: 700px) {
+  .terminal-os[data-look] .carry-token { backdrop-filter: none; -webkit-backdrop-filter: none; }
+  .terminal-os .carry-token.working::before { will-change: transform; }
+}
+${carryBatteryModeStyles.trim()}
 `

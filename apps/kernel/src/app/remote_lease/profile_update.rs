@@ -106,15 +106,16 @@ impl RemoteLeaseRuntime<'_> {
                 &leased_agent.backing_agent_id,
             )?
             .is_some();
-        if if active_turn {
-            !while_turn_runs
-        } else {
-            queued
-        } {
+        if active_turn && !while_turn_runs {
+            return Err(super::provider_run::leased_turn_still_running_error(
+                "a provider run with the selected profile",
+            ));
+        }
+        if !active_turn && queued {
             return Err(DaemonError::LocalTransport {
                 operation: "update leased agent profile",
                 message: format!(
-                    "leased agent `{leased_agent_id}` has an active turn or queued prompt; update the profile after pending work finishes"
+                    "leased agent `{leased_agent_id}` has a queued prompt; update the profile after pending work finishes"
                 ),
             });
         }
@@ -205,8 +206,10 @@ impl RemoteLeaseRuntime<'_> {
         let resume_state = backing_agent.provider_resume_state().after_profile_change(
             backing_agent.provider(),
             &source_account,
+            backing_agent.model(),
             &provider,
             &account_profile,
+            model.as_deref(),
         );
         let mut backing_updated = self
             .app

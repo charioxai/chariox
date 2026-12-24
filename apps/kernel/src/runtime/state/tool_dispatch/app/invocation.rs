@@ -14,107 +14,6 @@ impl Drop for CancelOnDrop {
     }
 }
 
-/// Whether the backend tool `tool` is an action whose approval or confirmation card only the
-/// view path (`chariox.app_view_invoke`) raises.
-fn needs_view_path(actions: &[chariox_app_package::v2::UiActionDeclaration], tool: &str) -> bool {
-    use chariox_app_package::v2::UiActionEffect::{Approval, PersonConfirmed};
-    actions
-        .iter()
-        .any(|action| action.name == tool && matches!(action.effect, Approval | PersonConfirmed))
-}
-
-/// Returns the local declared action name when the catalog's tool `called` (the
-/// installation-namespaced name the agent calls) is the backend tool of an action whose approval
-/// or confirmation card only `chariox.app_view_invoke` raises.
-fn gated_backend_action<'a>(
-    catalog: &'a chariox_app_runtime::app_catalog::AppCatalog,
-    called: &str,
-) -> Option<&'a str> {
-    gated_local_action(
-        catalog.ui_actions(),
-        catalog
-            .tools()
-            .map(|tool| (tool.name.as_str(), tool.local_name.as_str())),
-        called,
-    )
-}
-
-fn gated_local_action<'a>(
-    actions: &[chariox_app_package::v2::UiActionDeclaration],
-    tools: impl IntoIterator<Item = (&'a str, &'a str)>,
-    called: &str,
-) -> Option<&'a str> {
-    tools
-        .into_iter()
-        .find(|(namespaced, _)| *namespaced == called)
-        .and_then(|(_, local)| needs_view_path(actions, local).then_some(local))
-}
-
-#[cfg(test)]
-mod needs_view_path_tests {
-    use super::*;
-    use chariox_app_package::v2::{UiActionDeclaration, UiActionEffect};
-
-    fn action(name: &str, effect: UiActionEffect) -> UiActionDeclaration {
-        serde_json::from_value(serde_json::json!({
-            "name": name, "description": "d", "inputSchema": {"type": "object"},
-            "effect": match effect {
-                UiActionEffect::Read => "read",
-                UiActionEffect::Write => "write",
-                UiActionEffect::Approval => "approval",
-                UiActionEffect::PersonConfirmed => "person_confirmed",
-            },
-            "approvalReason": (effect == UiActionEffect::Approval).then_some("why"),
-            "confirmationView": (effect == UiActionEffect::PersonConfirmed).then_some("preview"),
-        }))
-        .unwrap()
-    }
-
-    #[test]
-    fn only_an_action_that_asks_the_person_must_go_through_the_view() {
-        let actions = vec![
-            action("get_pull_request", UiActionEffect::Read),
-            action("comment", UiActionEffect::Write),
-            action("approve", UiActionEffect::Approval),
-            action("merge_pull_request", UiActionEffect::PersonConfirmed),
-        ];
-        for tool in ["approve", "merge_pull_request"] {
-            assert!(needs_view_path(&actions, tool), "{tool}");
-        }
-        for tool in ["get_pull_request", "comment", "undeclared"] {
-            assert!(!needs_view_path(&actions, tool), "{tool}");
-        }
-        // An agent names the namespaced tool; the declarations and app_view_invoke name the local one.
-        let tools = [
-            ("app_merge_82bd", "merge_pull_request"),
-            ("app_get_82bd", "get_pull_request"),
-        ];
-        let local_action = gated_local_action(&actions, tools, "app_merge_82bd");
-        assert_eq!(local_action, Some("merge_pull_request"));
-        assert_eq!(gated_local_action(&actions, tools, "app_get_82bd"), None);
-        assert_eq!(
-            gated_local_action(&actions, tools, "merge_pull_request"),
-            None,
-            "the local name is not a callable tool"
-        );
-        assert_eq!(gated_local_action(&actions, tools, "app_unknown"), None);
-        let refused = app_call_errors::needs_approval_path(local_action.unwrap(), "github");
-        assert_eq!(refused.0, "USE_APP_VIEW_INVOKE");
-        assert!(
-            refused.1.contains(
-                "call chariox.app_view_invoke with view \"github\" and action \"merge_pull_request\""
-            ),
-            "{}",
-            refused.1
-        );
-        assert!(
-            !refused.1.contains("app_merge_82bd"),
-            "refusal must not tell the agent to pass the namespaced tool name: {}",
-            refused.1
-        );
-    }
-}
-
 impl KernelRuntimeState {
     /// `caller_run_id` is the provider run that made the call: the local run,
     /// or a leased agent's worker run.
@@ -161,6 +60,22 @@ impl KernelRuntimeState {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         };
+        // The person's switches come before the App: nothing starts for a call they refuse.
+        let run_id = remote.as_ref().map_or_else(
+            || caller_run_id.to_owned(),
+            |remote| {
+                crate::provider::projected_leased_provider_run_id(
+                    &remote.leased_agent_id,
+                    &remote.worker_provider_run_id,
+                )
+            },
+        );
+        let admitted = tokio::select! {
+            biased;
+            _ = authority_lost() => return Err(unavailable()),
+            admitted = self.admit_direct_call(&run_id, agent, tool, input) => admitted?,
+        };
+        let input = admitted.input;
         let lease_result = tokio::select! {
             biased;
             _ = authority_lost() => return Err(unavailable()),
@@ -187,13 +102,6 @@ impl KernelRuntimeState {
         if tool.version_hash.as_deref() != Some(expected_version.as_str()) {
             return Err(unavailable());
         }
-        // An action the person must approve is asked for only on the view path: a tool call
-        // would run it without the card, whatever the App's own code checks.
-        if let Some(action) = gated_backend_action(lease.catalog().app_catalog(), &tool.tool_name) {
-            return Err(coded(app_call_errors::needs_approval_path(
-                action, &tool.name,
-            )));
-        }
         let slot = lease
             .reserve_call(Duration::from_secs(30))
             .map_err(|error| coded(app_call_errors::busy_error(&error)))?;
@@ -207,6 +115,13 @@ impl KernelRuntimeState {
         let expected = agent.clone();
         let tool = tool.clone();
         let commit_epoch = binding_epoch.clone();
+        let operation_id = format!("app-operation-{:016x}", rand::random::<u64>());
+        // Held until the call is answered or dropped: the person's yes is for this call alone.
+        let _approval = admitted.by_person.then(|| {
+            self.app_control()
+                .approved_operations()
+                .approve(&operation_id)
+        });
         let response = tokio::task::spawn_blocking(move || {
             // The blocking closure retains admission even if the awaiting MCP
             // connection closes. No guard is held while awaiting App execution.
@@ -227,7 +142,7 @@ impl KernelRuntimeState {
             let caller = CallerContext {
                 actor: Actor::Agent(current.id().into()),
                 room_id: Some(current.session_id().into()),
-                operation_id: format!("app-operation-{:016x}", rand::random::<u64>()),
+                operation_id,
                 task_id: None,
                 turn_id,
             };

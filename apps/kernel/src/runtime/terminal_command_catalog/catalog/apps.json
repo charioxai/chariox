@@ -460,40 +460,50 @@
         ]
       },
       {
-        "id": "app-standing",
-        "label": "standing",
-        "description": "Decide once that an action needs no card in one repository",
-        "value": "/app standing ",
+        "id": "app-agents",
+        "label": "agents",
+        "description": "See what agents may do with an App",
+        "value": "/app agents ",
         "surfaces": [
           "session",
           "room_list"
         ],
         "children": [
           {
-            "id": "app-standing-list",
-            "label": "list",
-            "description": "List the standing permissions you gave an App",
-            "value": "/app standing list ",
+            "id": "app-agents-allow",
+            "label": "allow",
+            "description": "Let agents use a group of an App's actions",
+            "value": "/app agents allow ",
             "surfaces": [
               "session",
               "room_list"
             ]
           },
           {
-            "id": "app-standing-grant",
-            "label": "grant",
-            "description": "Skip the card for an action class in a repository (ACCOUNT OWNER/REPO CLASS)",
-            "value": "/app standing grant ",
+            "id": "app-agents-ask",
+            "label": "ask",
+            "description": "Ask you before an agent uses a group of an App's actions",
+            "value": "/app agents ask ",
             "surfaces": [
               "session",
               "room_list"
             ]
           },
           {
-            "id": "app-standing-revoke",
-            "label": "revoke",
-            "description": "End a standing permission",
-            "value": "/app standing revoke ",
+            "id": "app-agents-off",
+            "label": "off",
+            "description": "Turn a group of an App's actions off for agents",
+            "value": "/app agents off ",
+            "surfaces": [
+              "session",
+              "room_list"
+            ]
+          },
+          {
+            "id": "app-agents-end",
+            "label": "end",
+            "description": "End an Always for one agent",
+            "value": "/app agents end ",
             "surfaces": [
               "session",
               "room_list"

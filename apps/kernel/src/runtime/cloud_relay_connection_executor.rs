@@ -37,6 +37,11 @@ use crate::transport::relay_client::{refresh_remote_inventory_projection, RelayC
 
 const KERNEL_CONNECTION_INVENTORY_REFRESH_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Why a kernel newer than the web has no relay connection, and what ends it: the older web
+/// issues relay tokens without the relay's address.
+pub(crate) const WEB_OLDER_REASON: &str = "The web is too old";
+pub(crate) const WEB_OLDER_NEXT_STEP: &str = "Update the web to connect";
+
 /// Use only the fresh response from the enrolled account service. A cached grant
 /// or an incoming peer message must never redirect this machine. The destination
 /// relay independently verifies the signature and its exact audience.
@@ -53,6 +58,12 @@ fn issued_route(
     if claims["realm_id"].as_str() != Some(profile.realm_id.as_str()) || profile.realm_id.is_empty()
     {
         return Err(invalid());
+    }
+    if claims.get("aud").is_none() {
+        return Err(DaemonError::LocalTransport {
+            operation: "read issued Cloud relay grant",
+            message: format!("{WEB_OLDER_REASON}. {WEB_OLDER_NEXT_STEP}."),
+        });
     }
     let audience = claims["aud"].as_str().ok_or_else(invalid)?;
     let url =

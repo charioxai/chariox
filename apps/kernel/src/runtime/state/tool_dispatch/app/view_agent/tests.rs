@@ -1,22 +1,25 @@
 //! The agent's side of a backend-served App view: every gate that comes before
-//! the backend, through the real kernel state, grants, standing permissions,
+//! the backend, through the real kernel state, grants, the person's switches,
 //! confirmation cards, and secret scrubbing.
 use super::*;
+use crate::runtime::app_agent_decision::without_field;
 use crate::{
     agent::CreateAgentRequest, extension::ExtensionGrant, provider::LaunchProviderRequest,
     runtime::router::CommandRouter, session::CreateSessionRequest, DaemonApp, DaemonConfig,
 };
+use chariox_app_package::v2::{AgentActionGroup, UiActionDeclaration};
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
 mod confirmation;
 mod remote_assistant;
-mod standing;
+mod rules;
 
 const APP: &str = "installed";
 const GENERATION: u64 = 3;
 
 struct Rig {
+    router: CommandRouter,
     runtime: KernelRuntimeState,
     session: String,
     agent: crate::agent::AgentInstance,
@@ -106,9 +109,10 @@ fn rig_from(install_fixture: bool, with_tools: bool, config: DaemonConfig) -> Ri
     // The agent is mid-turn, as it is whenever it calls a tool: the approval is tied to that turn.
     crate::test_support::admit_room_test_turn(&mut app, session.id(), agent.id());
     let session = session.id().to_owned();
-    let runtime =
-        CommandRouter::with_interactive_capacity(Arc::new(Mutex::new(app)), 4).runtime_state();
+    let router = CommandRouter::with_interactive_capacity(Arc::new(Mutex::new(app)), 4);
+    let runtime = router.runtime_state();
     Rig {
+        router,
         runtime,
         session,
         agent,
@@ -123,31 +127,6 @@ impl Rig {
             .runtime
             .grant_agent_extension(self.agent.id(), ExtensionGrant::app(APP), "alice")
             .await
-            .unwrap();
-    }
-
-    fn stage_signed_v2_fixture(&self) {
-        use chariox_app_package::{verify, VerificationPolicy};
-        use chariox_app_runtime::release_store::{ReleaseStore, StageBudget};
-
-        let store = &self.runtime.owned.durable_state_store;
-        let (bytes, publisher) = crate::durable_state::app_state::fixture_tool_package();
-        let package = verify(
-            &bytes,
-            &VerificationPolicy::new(crate::local::LOCAL_DAEMON_PROTOCOL_VERSION, vec![publisher]),
-        )
-        .unwrap();
-        ReleaseStore::open_or_create(store.path())
-            .unwrap()
-            .stage(
-                &package,
-                &bytes,
-                StageBudget {
-                    max_stage_bytes: 1024 * 1024,
-                    reserved_bytes: 1024 * 1024,
-                    host_reserve_bytes: 1024 * 1024,
-                },
-            )
             .unwrap();
     }
 
@@ -176,7 +155,8 @@ impl Rig {
                 logical_tab: None,
             },
             authority,
-            declared,
+            facts: facts(declared),
+            registered: true,
             approved: false,
         }
     }
@@ -185,6 +165,35 @@ impl Rig {
         &self,
         version: &str,
         actions: &[UiActionDeclaration],
+        update: bool,
+    ) -> u64 {
+        self.install_signed_v2_app("com.example.state", version, actions, update)
+    }
+
+    fn install_signed_v2_app(
+        &self,
+        app_id: &str,
+        version: &str,
+        actions: &[UiActionDeclaration],
+        update: bool,
+    ) -> u64 {
+        self.install_signed_v2_app_with_groups(
+            app_id,
+            version,
+            actions,
+            groups(actions),
+            json!({}),
+            update,
+        )
+    }
+
+    fn install_signed_v2_app_with_groups(
+        &self,
+        app_id: &str,
+        version: &str,
+        actions: &[UiActionDeclaration],
+        agent_groups: Vec<AgentActionGroup>,
+        capabilities: Value,
         update: bool,
     ) -> u64 {
         use crate::durable_state::{
@@ -229,25 +238,41 @@ impl Rig {
         });
 
         let key = SigningKey::from_bytes(&[71; 32]);
+        let publisher_id = app_id.rsplit_once('.').unwrap().0;
         let publisher = TrustedPublisher {
-            publisher_id: "com.example".into(),
+            publisher_id: publisher_id.into(),
             key_id: "state-key".into(),
             public_key: key.verifying_key(),
         };
+        // The view's own tools, and the function of each action.
+        let tools: Vec<Value> = ["view_actions", "view_state"]
+            .into_iter()
+            .chain(actions.iter().map(|action| action.name.as_str()))
+            .map(|name| {
+                let schema = actions.iter().find(|action| action.name == name).map_or(
+                    json!({"type": "object", "additionalProperties": false}),
+                    |action| action.input_schema.clone(),
+                );
+                json!({"name": name, "description": name, "inputSchema": schema,
+                    "outputSchema": {}})
+            })
+            .collect();
         let manifest = serde_json::from_value(json!({
             "schema": "chariox.app.v2",
-            "appId": "com.example.state",
+            "appId": app_id,
             "version": version,
-            "publisher": {"id": "com.example", "keyId": "state-key", "name": "Developer"},
-            "appContractVersion": 2,
+            "publisher": {"id": publisher_id, "keyId": "state-key", "name": "Developer"},
+            "appContractVersion": 3,
             "resourcePolicy": "chariox.app.resources.v1",
             "world": chariox_app_package::v2::APP_WORLD,
             "requiredFeatures": ["wasm-component", "ui-actions"],
             "runtime": {"engine": "wasm", "component": "runtime/app.wasm"},
             "build": {"language": "fixture", "toolchain": "wit-component 0.262.0", "sdkVersion": "1.0.0"},
             "ui": {"entry": "ui/index.html"},
+            "tools": "schemas/tools.json",
             "uiActions": "schemas/ui-actions.json",
-            "capabilities": {}
+            "agentActions": agent_groups,
+            "capabilities": capabilities
         }))
         .unwrap();
         let bytes = chariox_app_package::v2::pack(
@@ -257,6 +282,10 @@ impl Rig {
                 (
                     "ui/index.html".into(),
                     b"<!doctype html><title>v2 actions fixture</title>".to_vec(),
+                ),
+                (
+                    "schemas/tools.json".into(),
+                    serde_json::to_vec(&json!({"tools": tools})).unwrap(),
                 ),
                 (
                     "schemas/ui-actions.json".into(),
@@ -306,7 +335,7 @@ impl Rig {
             )
             .unwrap();
         let trust = store
-            .trusted_app_publisher("alice", "com.example", "state-key")
+            .trusted_app_publisher("alice", publisher_id, "state-key")
             .unwrap();
         let candidate = VerifiedInstallCandidate::from_verified(&verified, &trust).unwrap();
         let mutation = if update {
@@ -381,28 +410,55 @@ impl Rig {
     }
 }
 
-fn action(name: &str, effect: UiActionEffect) -> UiActionDeclaration {
+fn action(name: &str) -> UiActionDeclaration {
     UiActionDeclaration {
         name: name.into(),
         description: format!("{name} the list"),
-        input_schema: json!({"type": "object", "additionalProperties": false, "properties": {"text": {"type": "string"}}}),
+        input_schema: json!({"type": "object", "additionalProperties": false, "properties": {
+            "text": {"type": "string"}, "list": {"type": "string"}}}),
         output_schema: None,
-        effect,
-        approval_reason: (effect == UiActionEffect::Approval).then(|| "Deletes the list".into()),
-        confirmation_view: (effect == UiActionEffect::PersonConfirmed)
-            .then(|| "review_payment".into()),
-        standing: None,
+        confirmation_view: None,
+    }
+}
+
+/// What the fixture App says: adding to the list runs at once, `Clear lists` asks about each list
+/// apart, because it costs money.
+fn groups(declared: &[UiActionDeclaration]) -> Vec<AgentActionGroup> {
+    let (asks, runs): (Vec<_>, Vec<_>) = declared
+        .iter()
+        .map(|action| action.name.as_str())
+        .partition(|name| ["wipe", "pay", "leave"].contains(name));
+    [
+        json!({"id": "add", "name": "Add to lists", "does": "change", "actions": runs}),
+        json!({"id": "clear", "name": "Clear lists", "does": "change", "labels": ["spends"],
+            "per": ["list"], "actions": asks}),
+    ]
+    .into_iter()
+    .filter(|group| !group["actions"].as_array().unwrap().is_empty())
+    .map(|group| serde_json::from_value(group).unwrap())
+    .collect()
+}
+
+/// As the kernel reads them from the installed release, whose fixtures carry no display name.
+fn facts(declared: Vec<UiActionDeclaration>) -> AppFacts {
+    let groups = groups(&declared);
+    let functions = declared
+        .iter()
+        .map(|action| (action.name.as_str(), &action.input_schema));
+    AppFacts {
+        app_name: "com.example.state".into(),
+        without_field: without_field(&groups, functions),
+        leaves_the_machine: false,
+        groups,
+        declared,
     }
 }
 
 fn declared() -> Vec<UiActionDeclaration> {
-    vec![
-        action("add_todo", UiActionEffect::Write),
-        action("wipe", UiActionEffect::Approval),
-    ]
+    vec![action("add_todo"), action("wipe")]
 }
 
-async fn pending_approval(rig: &Rig) -> Option<crate::session::RuntimeInteraction> {
+async fn pending_card(rig: &Rig) -> Option<crate::session::RuntimeInteraction> {
     for _ in 0..200 {
         let session = rig
             .runtime
@@ -413,7 +469,7 @@ async fn pending_approval(rig: &Rig) -> Option<crate::session::RuntimeInteractio
         if let Some(found) = session
             .active_interactions()
             .iter()
-            .find(|i| i.id().starts_with("app-view-action-"))
+            .find(|i| i.id().starts_with("app-confirm-"))
         {
             return Some(found.clone());
         }
@@ -422,7 +478,7 @@ async fn pending_approval(rig: &Rig) -> Option<crate::session::RuntimeInteractio
     None
 }
 
-async fn pending_approval_none(rig: &Rig) -> bool {
+async fn nobody_asked(rig: &Rig) -> bool {
     let session = rig
         .runtime
         .owned
@@ -432,7 +488,7 @@ async fn pending_approval_none(rig: &Rig) -> bool {
     !session
         .active_interactions()
         .iter()
-        .any(|i| i.id().starts_with("app-view-action-"))
+        .any(|i| i.id().starts_with("app-confirm-"))
 }
 
 #[tokio::test]
@@ -485,8 +541,7 @@ async fn a_view_whose_release_changed_stops_the_call_before_the_backend() {
         .ensure_context_current(&context)
         .await
         .expect("matching signed v2 release passes release verification");
-    let gen2 =
-        rig.install_signed_v2_actions("2.0.0", &[action("add_todo", UiActionEffect::Write)], true);
+    let gen2 = rig.install_signed_v2_actions("2.0.0", &[action("add_todo")], true);
     assert!(gen2 > gen1);
     let refused = rig
         .runtime
@@ -583,32 +638,34 @@ async fn an_undeclared_action_or_bad_input_is_refused_before_the_backend() {
         "a declared action with fitting input passes validation and ensure_context_current and reaches backend dispatch"
     );
     assert!(
-        pending_approval_none(&rig).await,
+        nobody_asked(&rig).await,
         "read and write actions never prompt"
     );
 }
 
 #[tokio::test]
-async fn an_approval_action_asks_the_user_and_a_denial_never_reaches_the_backend() {
-    let mut rig = rig();
+async fn an_action_that_asks_shows_a_card_and_a_no_never_reaches_the_backend() {
+    let mut rig = rig_with(false, false);
+    let generation = rig.install_signed_v2_actions("1.0.0", &declared(), false);
     rig.grant().await;
-    let context = rig.context(declared());
+    let context = rig.context_at(generation, declared());
     let invoke = rig
         .runtime
         .invoke_declared(rig.run.id(), &rig.agent, &context, "wipe", json!({}));
     let (outcome, ()) = tokio::join!(invoke, async {
-        let asked = pending_approval(&rig).await.expect("the user is asked");
+        let asked = pending_card(&rig).await.expect("the user is asked");
+        assert_eq!(asked.title(), Some("com.example.state: Clear lists?"));
         assert!(
-            asked.message().contains("Deletes the list") && asked.message().contains("wipe"),
+            asked.message().contains("It costs money"),
             "{}",
             asked.message()
         );
         rig.runtime
-            .resolve_runtime_interaction(&rig.session, asked.id(), "deny", None)
+            .resolve_runtime_interaction(&rig.session, asked.id(), "cancel", None)
             .await
             .unwrap();
     });
-    assert_eq!(outcome.unwrap_err().code, "approval_denied");
+    assert_eq!(outcome.unwrap_err().code, "DECLINED");
 }
 
 #[tokio::test]
@@ -626,9 +683,9 @@ async fn an_approved_action_goes_on_to_the_backend() {
         .runtime
         .invoke_declared(rig.run.id(), &rig.agent, &context, "wipe", json!({}));
     let (outcome, ()) = tokio::join!(invoke, async {
-        let asked = pending_approval(&rig).await.expect("the user is asked");
+        let asked = pending_card(&rig).await.expect("the user is asked");
         rig.runtime
-            .resolve_runtime_interaction(&rig.session, asked.id(), "allow_once", None)
+            .resolve_runtime_interaction(&rig.session, asked.id(), "confirm", None)
             .await
             .unwrap();
     });
@@ -693,164 +750,11 @@ async fn known_secret_values_never_reach_the_model_in_a_state_a_result_or_an_err
     );
 }
 
-// MP-08/MP-10/MP-11: reuse the existing kernel interaction's lasting choice.
-#[tokio::test]
-async fn an_existing_session_action_approval_skips_the_next_prompt_and_revocation_fences_it() {
-    let mut rig = rig();
-    rig.grant().await;
-    let context = rig.context(declared());
-    let action = action("wipe", UiActionEffect::Approval);
-    let input = json!({});
-    let approve =
-        rig.runtime
-            .approve_view_action(rig.run.id(), &rig.agent, &context, &action, &input);
-    let (outcome, lasting) = tokio::join!(approve, async {
-        let asked = pending_approval(&rig)
-            .await
-            .expect("the user is asked once");
-        let lasting = asked.choices().iter().any(|c| c.id() == "allow_session");
-        rig.runtime
-            .resolve_runtime_interaction(
-                &rig.session,
-                asked.id(),
-                if lasting { "allow_session" } else { "deny" },
-                None,
-            )
-            .await
-            .unwrap();
-        lasting
-    });
-    assert!(
-        lasting,
-        "offer the existing Allow for session permission choice"
-    );
-    outcome.unwrap();
-    let repeated = tokio::time::timeout(
-        std::time::Duration::from_millis(200),
-        rig.runtime
-            .approve_view_action(rig.run.id(), &rig.agent, &context, &action, &input),
-    )
-    .await;
-    assert!(
-        matches!(repeated, Ok(Ok(()))),
-        "an existing approval adds no prompt: {repeated:?}"
-    );
-    assert!(pending_approval_none(&rig).await);
-    // A lasting answer belongs to the Room, not to an open page or its pump.
-    rig.runtime
-        .app_control()
-        .views()
-        .forget_session(&rig.session);
-    assert!(!rig.runtime.app_control().views().keep_pumping(&rig.session));
-    let context = rig.context(declared());
-    assert!(tokio::time::timeout(
-        std::time::Duration::from_millis(200),
-        rig.runtime
-            .approve_view_action(rig.run.id(), &rig.agent, &context, &action, &input)
-    )
-    .await
-    .unwrap()
-    .is_ok());
-
-    rig.runtime
-        .revoke_agent_extension(rig.agent.id(), ExtensionKind::App, APP, "alice")
-        .await
-        .unwrap();
-    rig.grant().await;
-    assert_eq!(
-        rig.runtime
-            .approve_view_action(rig.run.id(), &rig.agent, &context, &action, &input)
-            .await
-            .unwrap_err()
-            .code,
-        "AGENT_APP_NOT_GRANTED"
-    );
-    let context = rig.context(declared());
-    let approve =
-        rig.runtime
-            .approve_view_action(rig.run.id(), &rig.agent, &context, &action, &input);
-    let (outcome, ()) = tokio::join!(approve, async {
-        let asked = pending_approval(&rig)
-            .await
-            .expect("regrant must ask again");
-        rig.runtime
-            .resolve_runtime_interaction(&rig.session, asked.id(), "deny", None)
-            .await
-            .unwrap();
-    });
-    assert_eq!(outcome.unwrap_err().code, "approval_denied");
-}
-
-async fn decide_action_approval(
-    rig: &Rig,
-    context: &ViewContext,
-    action: &UiActionDeclaration,
-    choice: &str,
-) -> Result<(), ViewError> {
-    let input = json!({});
-    let approve =
-        rig.runtime
-            .approve_view_action(rig.run.id(), &rig.agent, context, action, &input);
-    let (outcome, ()) = tokio::join!(approve, async {
-        let asked = pending_approval(rig)
-            .await
-            .expect("this action needs its own approval");
-        rig.runtime
-            .resolve_runtime_interaction(&rig.session, asked.id(), choice, None)
-            .await
-            .unwrap();
-    });
-    outcome
-}
-
-// MP-08/MP-10/MP-11: allow once never becomes lasting authority, and an answer
-// for one signed action/generation cannot approve another.
-#[tokio::test]
-async fn action_approvals_keep_their_choice_action_and_generation_scope() {
-    let mut rig = rig();
-    rig.grant().await;
-    let mut context = rig.context(declared());
-    let wipe = action("wipe", UiActionEffect::Approval);
-    decide_action_approval(&rig, &context, &wipe, "allow_once")
-        .await
-        .unwrap();
-    assert_eq!(
-        decide_action_approval(&rig, &context, &wipe, "deny")
-            .await
-            .unwrap_err()
-            .code,
-        "approval_denied"
-    );
-    decide_action_approval(&rig, &context, &wipe, "allow_session")
-        .await
-        .unwrap();
-    assert_eq!(
-        decide_action_approval(
-            &rig,
-            &context,
-            &action("another_wipe", UiActionEffect::Approval),
-            "deny"
-        )
-        .await
-        .unwrap_err()
-        .code,
-        "approval_denied"
-    );
-    context.binding.generation += 1;
-    assert_eq!(
-        decide_action_approval(&rig, &context, &wipe, "deny")
-            .await
-            .unwrap_err()
-            .code,
-        "approval_denied"
-    );
-}
-
 #[tokio::test]
 async fn remote_view_batches_keep_the_local_result_and_deadline_contract() {
     let mut rig = rig();
     rig.grant().await;
-    let tool = KernelRuntimeState::remote_app_view_tools(&rig.agent)
+    let tool = KernelRuntimeState::remote_app_view_tools(&rig.agent, &[])
         .into_iter()
         .find(|tool| tool.tool_name == BATCH)
         .unwrap();

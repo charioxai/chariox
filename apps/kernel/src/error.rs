@@ -4,7 +4,8 @@ pub(crate) mod provider_profile_refusal;
 pub(crate) mod runtime_tool;
 mod user_domain_refusal;
 pub(crate) use actionable_refusals::{
-    message as actionable_refusal_message, PROVIDER_DEV_STUB_DISABLED_CODE,
+    message as actionable_refusal_message, remote_steer_code, LOST_TURN_ENDING_CODE,
+    PROVIDER_DEV_STUB_DISABLED_CODE,
 };
 pub use provider_profile_refusal::{ProviderProfileRefusal, UsageExhaustion};
 pub(crate) use user_domain_refusal::HostFailure;
@@ -82,6 +83,8 @@ pub(crate) fn format_duplicate_provider_account_message(
 pub enum DaemonError {
     #[error("An account named {label} already exists. Choose another name.")]
     ProviderAccountNameTaken { label: String },
+    #[error("{message}")]
+    ProviderAccountInUse { message: String },
     #[error(
         "{}",
         format_duplicate_provider_account_message(provider, existing_label)
@@ -144,6 +147,10 @@ pub enum DaemonError {
     /// `Display` is the plain reason shown to people; agent tool results add the cap and limit.
     #[error("the workflow script used up its CPU time")]
     WorkflowCodeCpuLimitExceeded { cpu_limit_seconds: u64 },
+    /// The isolated workflow compiler ended without an answer. `message` is the whole plain
+    /// sentence for people and agents; the compiler's own output goes to the kernel log only.
+    #[error("{message}")]
+    WorkflowCodeCompilerStopped { message: String },
     #[error(
         "{}",
         crate::durable_state::storage_full::client_message(volume.as_deref())
@@ -497,6 +504,9 @@ pub enum DaemonError {
     #[error("idle provider process for run `{provider_run_id}` exited before prompt submission")]
     IdleProviderProcessExited { provider_run_id: String },
 
+    #[error("{}", actionable_refusals::LOST_TURN_ENDING_MESSAGE)]
+    LostTurnEnding,
+
     #[error("OpenCode rejected the steering prompt with HTTP 409 Conflict")]
     OpenCodeSteerConflict,
 
@@ -507,12 +517,22 @@ pub enum DaemonError {
         #[source]
         source: Box<DaemonError>,
     },
+    /// The turn a steer was meant for ended before the provider could take the steer.
+    #[error("active {provider} turn settled before steering delivery (run `{provider_run_id}`)")]
+    SteeredTurnEnded {
+        provider_run_id: String,
+        provider: &'static str,
+    },
     /// The provider holds the steer, but the outside event for it was not recorded.
     /// The caller must not send it again; the message carries only the kernel's own id.
     #[error(
         "steer `{steer_id}` was delivered but its event was not recorded; do not send it again"
     )]
     SteerDeliveredEventUnrecorded { steer_id: String },
+    /// The other machine did not confirm a queued message that was sent into its running turn.
+    /// `held`: the message is saved as waiting and settles by itself once that machine answers.
+    #[error("{}", actionable_refusals::remote_steer_message(*.held))]
+    RemoteQueuedSteerUnconfirmed { held: bool, cause: Box<DaemonError> },
     /// A steer was written but its acknowledgement failed, so the provider may
     /// already hold it. Replaying it could show the agent the message twice.
     #[error("provider steer for run `{provider_run_id}` was not confirmed and is not replayed")]
@@ -647,6 +667,41 @@ impl DaemonError {
         }
     }
 
+    /// The message is in the running turn, or may be: only the confirmation or the record of it is missing.
+    pub(crate) fn steer_may_have_arrived(&self) -> bool {
+        matches!(
+            self,
+            Self::SteerDeliveredEventUnrecorded { .. }
+                | Self::ProviderPromptSteerUnconfirmed { .. }
+        )
+    }
+
+    /// Whether a steer was refused only because the turn it was meant for had ended. A worker's
+    /// refusal carries the reason in its text.
+    pub(crate) fn steered_turn_ended(&self) -> bool {
+        match self {
+            Self::SteeredTurnEnded { .. } => true,
+            Self::ProviderPromptSteerRejected { source } => source.steered_turn_ended(),
+            Self::RelayTransport { code, message, .. } => {
+                code == "no_active_prompt"
+                    || (code == "prompt_steer_rejected"
+                        && message.contains("turn settled before steering delivery"))
+            }
+            _ => false,
+        }
+    }
+
+    /// The message is certainly not in the running turn: the provider or the other machine refused it.
+    pub(crate) fn steer_was_refused(&self) -> bool {
+        match self {
+            Self::ProviderPromptSteerRejected { .. } | Self::OpenCodeSteerConflict => true,
+            Self::RelayTransport { code, .. } => {
+                matches!(code.as_str(), "no_active_prompt" | "prompt_steer_rejected")
+            }
+            _ => false,
+        }
+    }
+
     /// True when a worker reports that the prompt it was asked to settle is no
     /// longer active. Prefer the stable relay code; retain text compatibility
     /// for older peers that did not project a typed refusal.
@@ -680,9 +735,8 @@ impl DaemonError {
                 .is_exact_peer_refusal(crate::transport::relay_peer::LEASED_PROMPT_RUN_CHANGED_CODE)
     }
 
-    /// The relay or the worker kernel answered the request with an error. Only a
-    /// worker that disconnected after the relay forwarded the request leaves
-    /// its side unknown.
+    /// The relay or the worker kernel answered the request with an error, and nothing came of
+    /// it. An answer that was lost is no refusal: see [`Self::is_peer_answer_lost`].
     pub(crate) fn is_answered_peer_refusal(&self) -> bool {
         matches!(
             self,
@@ -690,7 +744,7 @@ impl DaemonError {
                 operation: "read relay peer response" | "read temporary relay peer response",
                 code,
                 ..
-            } if code != "target_disconnected"
+            } if !leaves_the_peer_unknown(code)
         )
     }
 
@@ -707,11 +761,12 @@ impl DaemonError {
         )
     }
 
-    /// The relay handed the request to the other kernel and no answer came back: that kernel
-    /// dropped off, or the wait for its answer ran out. What it did is unknown.
+    /// The other kernel got the request, or may have, and its answer is not to be had: the link
+    /// to it dropped, the wait ran out, or it ran the request and no longer keeps the answer.
+    /// What it did is unknown here.
     pub(crate) fn is_peer_answer_lost(&self) -> bool {
         match self {
-            Self::RelayTransport { code, .. } => code == "target_disconnected",
+            Self::RelayTransport { code, .. } => leaves_the_peer_unknown(code),
             Self::LocalTransport {
                 operation: "read relay peer response",
                 message,
@@ -731,4 +786,19 @@ impl DaemonError {
             } if code == expected_code
         )
     }
+}
+
+/// The error codes of a request the other kernel may have carried out.
+fn leaves_the_peer_unknown(code: &str) -> bool {
+    use crate::transport::relay_client::{
+        peer_replay::PEER_ANSWER_DROPPED_CODE, PEER_DIRECT_AMBIGUOUS_CODE,
+        PEER_DIRECT_DISCONNECTED_CODE,
+    };
+    matches!(
+        code,
+        "target_disconnected"
+            | PEER_ANSWER_DROPPED_CODE
+            | PEER_DIRECT_DISCONNECTED_CODE
+            | PEER_DIRECT_AMBIGUOUS_CODE
+    )
 }

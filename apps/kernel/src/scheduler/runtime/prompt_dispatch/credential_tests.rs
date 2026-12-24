@@ -10,6 +10,7 @@ enum Caller {
     Workflow,
     Compatibility,
     Queued,
+    QueuedWorkflow,
 }
 
 struct Fixture {
@@ -156,6 +157,59 @@ impl Fixture {
         (router, deferred.remove(0))
     }
 
+    /// A workflow run whose first turn is prepared: its run id and node run id.
+    fn prepared_workflow_turn(&mut self) -> (String, String) {
+        let workflow = self
+            .app
+            .as_mut()
+            .unwrap()
+            .sessions_mut()
+            .create_workflow(&self.session_id, None)
+            .unwrap();
+        let node = self
+            .app
+            .as_mut()
+            .unwrap()
+            .sessions_mut()
+            .add_workflow_node(&self.session_id, workflow.id(), &self.agent_id)
+            .unwrap();
+        let endpoint = self
+            .app
+            .as_mut()
+            .unwrap()
+            .sessions_mut()
+            .create_workflow_endpoint(&self.session_id, workflow.id(), node.id(), None)
+            .unwrap();
+        let run = self
+            .app
+            .as_mut()
+            .unwrap()
+            .sessions_mut()
+            .invoke_workflow_endpoint(
+                &self.session_id,
+                workflow.id(),
+                endpoint.id(),
+                Some("workflow fixture".into()),
+            )
+            .unwrap();
+        let node_run_id = run.node_runs()[0].id();
+        self.app
+            .as_mut()
+            .unwrap()
+            .sessions_mut()
+            .prepare_workflow_turn(
+                &self.session_id,
+                run.id(),
+                node_run_id,
+                "fixture-delivery".into(),
+                "workflow fixture".into(),
+                None,
+                None,
+            )
+            .unwrap();
+        (run.id().to_string(), node_run_id.to_string())
+    }
+
     fn dispatch(&mut self, caller: Caller) -> Result<(), DaemonError> {
         match caller {
             Caller::Compatibility => KernelAgentService::new(self.app.as_mut().unwrap())
@@ -167,14 +221,26 @@ impl Fixture {
                     Vec::new(),
                 )
                 .map(|_| ()),
-            Caller::Queued => {
-                let prompt = PromptQueueItem::new(
-                    "queued",
-                    &self.attachment_id,
-                    &self.agent_id,
-                    "queued fixture",
-                    PromptStatus::Queued,
-                );
+            Caller::Queued | Caller::QueuedWorkflow => {
+                let prompt = if matches!(caller, Caller::QueuedWorkflow) {
+                    let (run_id, node_run_id) = self.prepared_workflow_turn();
+                    PromptQueueItem::new(
+                        "queued",
+                        crate::scheduler::runtime::workflow_prompt_source_attachment_id(&run_id),
+                        &self.agent_id,
+                        "queued fixture",
+                        PromptStatus::Queued,
+                    )
+                    .with_workflow_context(&run_id, &node_run_id)
+                } else {
+                    PromptQueueItem::new(
+                        "queued",
+                        &self.attachment_id,
+                        &self.agent_id,
+                        "queued fixture",
+                        PromptStatus::Queued,
+                    )
+                };
                 let prompt = match self
                     .app
                     .as_mut()
@@ -197,59 +263,12 @@ impl Fixture {
                     .map(|_| ())
             }
             Caller::Workflow => {
-                let workflow = self
-                    .app
-                    .as_mut()
-                    .unwrap()
-                    .sessions_mut()
-                    .create_workflow(&self.session_id, None)
-                    .unwrap();
-                let node = self
-                    .app
-                    .as_mut()
-                    .unwrap()
-                    .sessions_mut()
-                    .add_workflow_node(&self.session_id, workflow.id(), &self.agent_id)
-                    .unwrap();
-                let endpoint = self
-                    .app
-                    .as_mut()
-                    .unwrap()
-                    .sessions_mut()
-                    .create_workflow_endpoint(&self.session_id, workflow.id(), node.id(), None)
-                    .unwrap();
-                let run = self
-                    .app
-                    .as_mut()
-                    .unwrap()
-                    .sessions_mut()
-                    .invoke_workflow_endpoint(
-                        &self.session_id,
-                        workflow.id(),
-                        endpoint.id(),
-                        Some("workflow fixture".into()),
-                    )
-                    .unwrap();
-                let node_run_id = run.node_runs()[0].id();
-                self.app
-                    .as_mut()
-                    .unwrap()
-                    .sessions_mut()
-                    .prepare_workflow_turn(
-                        &self.session_id,
-                        run.id(),
-                        node_run_id,
-                        "fixture-delivery".into(),
-                        "workflow fixture".into(),
-                        None,
-                        None,
-                    )
-                    .unwrap();
+                let (run_id, node_run_id) = self.prepared_workflow_turn();
                 let prompt = match submit_claimed_workflow_prompt(
                     self.app.as_mut().unwrap(),
                     &self.session_id,
-                    run.id(),
-                    node_run_id,
+                    &run_id,
+                    &node_run_id,
                     &self.agent_id,
                     "workflow fixture",
                 )
@@ -283,6 +302,36 @@ impl Drop for Fixture {
             None => std::env::remove_var("CHARIOX_HOME"),
         }
         let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+// Row 2087: the binding may still name the format from before both machines were updated. Only the
+// worker can say what it speaks now, and the submission asks it, so no caller may refuse earlier.
+#[tokio::test]
+async fn remote_dispatch_callers_leave_an_older_worker_format_to_the_submission() {
+    crate::test_support::isolated_env_test!();
+    let _env = crate::env_lock::lock();
+    for caller in [
+        Caller::Compatibility,
+        Caller::Queued,
+        Caller::Workflow,
+        Caller::QueuedWorkflow,
+    ] {
+        let mut fixture = Fixture::new();
+        let agents = fixture.app.as_ref().unwrap().agents();
+        let mut binding = agents
+            .get_agent(&fixture.agent_id)
+            .unwrap()
+            .remote_execution()
+            .cloned()
+            .unwrap();
+        binding.relay_peer_protocol_version =
+            Some(crate::transport::relay_peer::MINIMUM_RELAY_PEER_RUNTIME_VERSION - 1);
+        agents
+            .bind_remote_execution(&fixture.agent_id, binding)
+            .unwrap();
+        let handed_over = fixture.dispatch(caller);
+        assert!(handed_over.is_ok(), "{caller:?}: {handed_over:?}");
     }
 }
 

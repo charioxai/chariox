@@ -9,15 +9,70 @@ use super::{
     WorkspaceLiveSyncFileChangeKind, WorkspaceLiveSyncTrackedFileSnapshot,
 };
 
+/// Where the content of a changed file is read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum FilesAfter {
+    InWorktree,
+    InPicture,
+}
+
+impl FilesAfter {
+    fn read(self, after: &GitTurnSnapshot, path: &str) -> Option<TrackedContentSnapshot> {
+        let worktree_path = Path::new(&after.worktree_path);
+        if self == Self::InWorktree {
+            return worktree_snapshot(worktree_path, path);
+        }
+        if let Some(file) = after.workspace_live_sync_file_snapshots.get(path) {
+            return file
+                .content_base64
+                .clone()
+                .map(|content_base64| TrackedContentSnapshot {
+                    content_base64,
+                    binary: file.binary,
+                });
+        }
+        // Not changed since the last commit: git writes it as it does on checkout. For a folder it
+        // would write the folder's entries, so the path must name a file there.
+        let revision = after.head_sha.as_deref()?;
+        git_blob_snapshot(Path::new(&after.repo_root), revision, path)?;
+        let output = crate::process_spawn::command("git")
+            .arg("-C")
+            .arg(&after.repo_root)
+            .args(["cat-file", "--filters"])
+            .arg(format!("{revision}:{path}"))
+            .bounded_output()
+            .ok()?;
+        output
+            .status
+            .success()
+            .then(|| content_snapshot(output.stdout))
+    }
+
+    /// Whether a file without content is deleted. An untracked file is also missing in the picture
+    /// once git ignores it or names only its folder, so there it must be gone from the disk too.
+    fn is_gone(self, after: &GitTurnSnapshot, path: &str) -> bool {
+        self == Self::InWorktree
+            || after.workspace_live_sync_file_snapshots.contains_key(path)
+            || match std::fs::symlink_metadata(Path::new(&after.worktree_path).join(path)) {
+                Ok(found) => found.is_dir(),
+                Err(error) => matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ),
+            }
+    }
+}
+
 pub(super) fn change_after_turn(
     before: &GitTurnSnapshot,
     after: &GitTurnSnapshot,
+    files_after: FilesAfter,
 ) -> Option<WorkspaceLiveSyncChange> {
     if before.repo_root != after.repo_root || before.worktree_path != after.worktree_path {
         return None;
     }
     if before.is_dirty {
-        return dirty_change_after_turn(before, after);
+        return dirty_change_after_turn(before, after, files_after);
     }
     if before.status_fingerprint == after.status_fingerprint
         && committed_path_changes(before, after).is_empty()
@@ -44,7 +99,7 @@ pub(super) fn change_after_turn(
     if changed_paths.is_empty() {
         return None;
     }
-    let file_changes = file_changes(before, &path_changes).unwrap_or_default();
+    let file_changes = file_changes(before, after, files_after, &path_changes).unwrap_or_default();
     Some(WorkspaceLiveSyncChange {
         session_id: before.session_id.clone(),
         agent_id: before.agent_id.clone(),
@@ -62,9 +117,9 @@ pub(super) fn change_after_turn(
 fn dirty_change_after_turn(
     before: &GitTurnSnapshot,
     after: &GitTurnSnapshot,
+    files_after: FilesAfter,
 ) -> Option<WorkspaceLiveSyncChange> {
     let repo_root = PathBuf::from(&before.repo_root);
-    let worktree_path = PathBuf::from(&after.worktree_path);
     let revision = before.head_sha.as_deref().unwrap_or("HEAD");
     let committed_changes = committed_path_changes(before, after);
     let paths = before
@@ -77,7 +132,7 @@ fn dirty_change_after_turn(
     let mut file_changes = Vec::new();
     for path in paths {
         let before_snapshot = before_file_snapshot(before, &repo_root, revision, &path);
-        let after_snapshot = after_file_snapshot(after, &worktree_path, &path);
+        let after_snapshot = after_file_snapshot(after, files_after, &path);
         if before_snapshot == after_snapshot {
             continue;
         }
@@ -90,6 +145,7 @@ fn dirty_change_after_turn(
                 .and_then(|snapshot| snapshot.content_base64.as_ref()),
         ) {
             (None, Some(_)) => WorkspaceLiveSyncFileChangeKind::Added,
+            (Some(_), None) if !files_after.is_gone(after, &path) => continue,
             (Some(_), None) => WorkspaceLiveSyncFileChangeKind::Deleted,
             (Some(_), Some(_)) => WorkspaceLiveSyncFileChangeKind::Modified,
             (None, None) => continue,
@@ -308,7 +364,7 @@ fn before_file_snapshot(
 
 fn after_file_snapshot(
     after: &GitTurnSnapshot,
-    worktree_path: &Path,
+    files_after: FilesAfter,
     path: &str,
 ) -> Option<WorkspaceLiveSyncTrackedFileSnapshot> {
     after
@@ -316,7 +372,7 @@ fn after_file_snapshot(
         .get(path)
         .cloned()
         .or_else(|| {
-            worktree_snapshot(worktree_path, path).map(|snapshot| {
+            files_after.read(after, path).map(|snapshot| {
                 WorkspaceLiveSyncTrackedFileSnapshot::from_content_snapshot(Some(snapshot))
             })
         })
@@ -324,10 +380,11 @@ fn after_file_snapshot(
 
 fn file_changes(
     before: &GitTurnSnapshot,
+    after: &GitTurnSnapshot,
+    files_after: FilesAfter,
     path_changes: &[TrackedPathChange],
 ) -> Option<Vec<WorkspaceLiveSyncFileChange>> {
     let repo_root = PathBuf::from(&before.repo_root);
-    let worktree_path = PathBuf::from(&before.worktree_path);
     let revision = before.head_sha.as_deref().unwrap_or("HEAD");
     Some(
         path_changes
@@ -347,7 +404,7 @@ fn file_changes(
                     WorkspaceLiveSyncFileChangeKind::Added
                     | WorkspaceLiveSyncFileChangeKind::Modified
                     | WorkspaceLiveSyncFileChangeKind::Renamed => {
-                        worktree_snapshot(&worktree_path, &change.path)
+                        files_after.read(after, &change.path)
                     }
                 };
                 let binary = before_snapshot
@@ -384,6 +441,7 @@ impl WorkspaceLiveSyncTrackedFileSnapshot {
     }
 }
 
+/// The file as it is in `revision`; nothing for a folder, which `git show` would list.
 fn git_blob_snapshot(
     repo_root: &Path,
     revision: &str,
@@ -392,7 +450,7 @@ fn git_blob_snapshot(
     let output = crate::process_spawn::command("git")
         .arg("-C")
         .arg(repo_root)
-        .arg("show")
+        .args(["cat-file", "blob"])
         .arg(format!("{revision}:{path}"))
         .bounded_output()
         .ok()?;

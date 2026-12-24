@@ -159,3 +159,126 @@ async fn prompt_completion_uses_the_connected_worker_without_new_discovery() {
     ));
     assert_eq!(result.unwrap().unwrap().completed.id(), prompt_id);
 }
+
+// MP-08 / MP-11: OpenCode's window at home asks the worker that runs the agent. No message
+// carries the server's password.
+#[tokio::test]
+async fn a_request_of_opencodes_window_goes_to_the_worker_that_runs_the_agent() {
+    use crate::local::{
+        LocalDaemonResponse, NativeProviderServerRequest, NativeServerOperation, NativeServerResult,
+    };
+
+    let mut home = leased_home("leased-route-window").await;
+    let owner = home
+        .state
+        .owned
+        .agent_store
+        .get_agent(&home.agent_id)
+        .unwrap()
+        .owner_user_id()
+        .to_string();
+    let operation = NativeServerOperation::Request {
+        method: "GET".into(),
+        path: "/api/session/ses_1".into(),
+        body: None,
+    };
+    let ask = NativeProviderServerRequest {
+        session_id: home.session_id.clone(),
+        agent_id: home.agent_id.clone(),
+        operation: operation.clone(),
+    };
+    let answer = NativeServerResult::Response {
+        status: 200,
+        body: "{}".into(),
+    };
+    let call = home.state.native_provider_server_for_client(&owner, ask);
+    let reply = home
+        .rig
+        .answer(|_| RelayPeerResponse::LeasedNativeProviderServer {
+            result: answer.clone(),
+        });
+    let (result, request) = tokio::join!(call, reply);
+    assert_eq!(
+        result.unwrap(),
+        LocalDaemonResponse::NativeProviderServer {
+            result: answer.clone()
+        }
+    );
+    assert_eq!(
+        serde_json::to_value(&request).unwrap(),
+        serde_json::json!({
+            "kind": "leased_native_provider_server", "leased_agent_id": LEASED_AGENT,
+            "operation": serde_json::to_value(&operation).unwrap(),
+        })
+    );
+
+    // Neither kernel needs to remember the window. A home kernel that restarted passes on a
+    // stream it has never seen, and a worker that restarted says that the stream has ended.
+    let read = NativeProviderServerRequest {
+        session_id: home.session_id.clone(),
+        agent_id: home.agent_id.clone(),
+        operation: NativeServerOperation::ReadEvents {
+            stream_id: "from-before".into(),
+            after: 7,
+            wait_ms: 4_000,
+        },
+    };
+    let ended = NativeServerResult::Events {
+        events: Vec::new(),
+        next: 7,
+        ended: true,
+    };
+    let call = home.state.native_provider_server_for_client(&owner, read);
+    let reply = home
+        .rig
+        .answer(|_| RelayPeerResponse::LeasedNativeProviderServer {
+            result: ended.clone(),
+        });
+    let (result, _) = tokio::join!(call, reply);
+    assert_eq!(
+        result.unwrap(),
+        LocalDaemonResponse::NativeProviderServer {
+            result: ended.clone()
+        }
+    );
+}
+
+// MP-08 / MP-11: whether the worker still knows the agent without a run, or came back without its
+// leases, the window reads the one code on which it has the run started again.
+#[tokio::test]
+async fn a_worker_without_the_run_or_the_lease_lets_the_window_start_it_again() {
+    use crate::local::{NativeProviderServerRequest, NativeServerOperation};
+
+    for refusal in [
+        DaemonError::MachineRequest {
+            code: "native_provider_not_running".into(),
+            message: "no run".into(),
+        },
+        DaemonError::LeasedAgentNotFound {
+            leased_agent_id: LEASED_AGENT.into(),
+        },
+    ] {
+        // A refusal makes the home forget the worker's key, so each case has its own worker.
+        let mut home = leased_home("leased-route-window-restart").await;
+        let owner = home
+            .state
+            .owned
+            .agent_store
+            .get_agent(&home.agent_id)
+            .unwrap()
+            .owner_user_id()
+            .to_string();
+        let ask = NativeProviderServerRequest {
+            session_id: home.session_id.clone(),
+            agent_id: home.agent_id.clone(),
+            operation: NativeServerOperation::OpenEvents,
+        };
+        let call = home.state.native_provider_server_for_client(&owner, ask);
+        let reply = home.rig.serve(|_| async { Err(refusal) });
+        let (result, ()) = tokio::join!(call, reply);
+        assert!(
+            matches!(&result, Err(DaemonError::MachineRequest { code, .. }) if code == "native_provider_not_running"),
+            "{result:?}"
+        );
+    }
+}

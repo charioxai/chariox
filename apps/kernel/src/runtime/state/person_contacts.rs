@@ -1,0 +1,357 @@
+//! This machine's contacts while it runs: read from memory, written through the store.
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+
+use crate::durable_state::person_contacts::ContactChange;
+use crate::error::DaemonError;
+use crate::person_contacts::import::ImportUndo;
+use crate::person_contacts::{details_on_card, CardNow, ContactRecord, ShownContacts};
+use crate::person_doc::Stamp;
+
+use super::address_book::{address_book_is_absent, no_session_yet};
+use super::{KernelRuntimeState, RuntimeChangeSignal};
+
+/// This many imports can be undone.
+const IMPORTS_TO_UNDO: usize = 8;
+
+#[derive(Default)]
+pub(crate) struct PersonContactsLive {
+    /// `None` until something first asks. Held while a change is stored, so memory follows the store's order.
+    held: Mutex<Option<Held>>,
+    /// What the last stored change left, for readers: they never wait while another is stored.
+    shown: RwLock<Option<Arc<ShownContacts>>>,
+    /// Moves with every stored change: the `person_contacts` resource watches wake on it.
+    changes: RuntimeChangeSignal,
+    /// Moves when photos of contacts that are here already came from another machine: a window asks for those again.
+    photos: AtomicU64,
+    /// The latest imports, for an undo. In memory only.
+    imports: Mutex<VecDeque<(String, ImportUndo)>>,
+    #[cfg(test)]
+    test_contacts: Mutex<Option<TestContacts>>,
+}
+
+#[cfg(test)]
+type TestContacts = tokio::sync::watch::Receiver<Option<Arc<ShownContacts>>>;
+
+struct Held {
+    records: BTreeMap<String, ContactRecord>,
+    shown: Arc<ShownContacts>,
+}
+
+impl Held {
+    fn new(records: BTreeMap<String, ContactRecord>, sequence: u64) -> Self {
+        let shown = Arc::new(ShownContacts::new(records.values(), sequence));
+        Self { records, shown }
+    }
+}
+
+impl KernelRuntimeState {
+    /// The contacts as they are now. Reads the store the first time only.
+    pub(crate) fn person_contacts(&self) -> Result<Arc<ShownContacts>, DaemonError> {
+        let shown = self
+            .owned
+            .person_contacts
+            .shown
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        match shown {
+            Some(shown) => Ok(shown),
+            None => self.with_person_contacts(|held| Ok(Arc::clone(&held.shown))),
+        }
+    }
+
+    pub(crate) fn is_owner_of_this_machine(&self, user_id: &str) -> bool {
+        let config = self.owned.config_projection.snapshot();
+        self.owned
+            .config_projection
+            .is_kernel_owner(&config.daemon_id, user_id)
+    }
+
+    /// The contacts for a caller's or a sender's name; `None` when they cannot be read.
+    pub(crate) async fn contacts_for_names(&self) -> Option<Arc<ShownContacts>> {
+        let names = self.names_now().await?;
+        // Without contacts either, nobody can say that the number is unknown.
+        let nothing_read =
+            names.missing == Some(BookMissing::Unreadable) && names.contacts.people().is_empty();
+        (!nothing_read).then_some(names.contacts)
+    }
+
+    /// The contacts as far as they can be read now, and whether the phone's address book is still missing in them.
+    /// `None` when not even the contacts here can be read.
+    pub(super) async fn names_now(&self) -> Option<NamesNow> {
+        #[cfg(test)]
+        {
+            let held = self
+                .owned
+                .person_contacts
+                .test_contacts
+                .lock()
+                .unwrap()
+                .clone();
+            if let Some(mut held) = held {
+                let contacts = held.wait_for(Option::is_some).await.ok()?.clone()?;
+                return Some(NamesNow::all(contacts));
+            }
+        }
+        // Only the first read of all goes to the disk.
+        let state = self.clone();
+        let stored = tokio::task::spawn_blocking(move || {
+            if state.address_book_is_followed() {
+                state.person_contacts().map(NamesFrom::Contacts)
+            } else {
+                state
+                    .with_contact_records(|records| records.values().cloned().collect())
+                    .map(NamesFrom::ContactsAndBook)
+            }
+        })
+        .await
+        .ok()?
+        .ok()?;
+        let mut records = match stored {
+            NamesFrom::Contacts(shown) => return Some(NamesNow::all(shown)),
+            NamesFrom::ContactsAndBook(records) => records,
+        };
+        // Not taken over yet, or put back: a name may be known only to the phone's address book.
+        let missing = match self.owned.device.address_book_cards().await {
+            Ok(cards) => {
+                records.extend(records_of_cards(&cards));
+                None
+            }
+            // There is none, so the contacts here are all there are.
+            Err(error) if address_book_is_absent(&error) => None,
+            Err(error) if no_session_yet(&error) => self
+                .owned
+                .device
+                .address_book_comes_with_a_session()
+                .then_some(BookMissing::NotLoadedYet),
+            Err(_) => Some(BookMissing::Unreadable),
+        };
+        Some(NamesNow {
+            contacts: Arc::new(ShownContacts::new(&records, 0)),
+            missing,
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_contacts(&self, contacts: ShownContacts) {
+        self.hold_test_contacts()
+            .send_replace(Some(Arc::new(contacts)));
+    }
+
+    /// The contacts answer once the returned sender gives them.
+    #[cfg(test)]
+    pub(crate) fn hold_test_contacts(
+        &self,
+    ) -> tokio::sync::watch::Sender<Option<Arc<ShownContacts>>> {
+        let (sender, contacts) = tokio::sync::watch::channel(None);
+        *self.owned.person_contacts.test_contacts.lock().unwrap() = Some(contacts);
+        sender
+    }
+
+    /// Stores the changes `make` finds in the contacts as they are now; nothing else is stored in between.
+    pub(crate) fn change_person_contacts(
+        &self,
+        make: impl FnOnce(&ShownContacts) -> Result<Vec<ContactChange>, DaemonError>,
+    ) -> Result<Arc<ShownContacts>, DaemonError> {
+        self.change_held_contacts(|held| make(&held.shown))
+            .map(|(shown, _)| shown)
+    }
+
+    /// As `change_person_contacts`, from the contacts' records. Answers how many of them changed.
+    pub(super) fn change_contact_records(
+        &self,
+        make: impl FnOnce(&BTreeMap<String, ContactRecord>) -> Result<Vec<ContactChange>, DaemonError>,
+    ) -> Result<u64, DaemonError> {
+        self.change_held_contacts(|held| make(&held.records))
+            .map(|(_, changed)| changed)
+    }
+
+    pub(super) fn with_contact_records<T>(
+        &self,
+        read: impl FnOnce(&BTreeMap<String, ContactRecord>) -> T,
+    ) -> Result<T, DaemonError> {
+        self.with_person_contacts(|held| Ok(read(&held.records)))
+    }
+
+    fn change_held_contacts(
+        &self,
+        make: impl FnOnce(&Held) -> Result<Vec<ContactChange>, DaemonError>,
+    ) -> Result<(Arc<ShownContacts>, u64), DaemonError> {
+        let (shown, changed) = self.with_person_contacts(|held| {
+            let changes = make(held)?;
+            let changed = self
+                .durable_state_store()
+                .change_person_contacts(changes, crate::session::unix_epoch_ms())?;
+            let count = changed.len() as u64;
+            if count > 0 {
+                let sequence = held.shown.sequence + count;
+                let mut records = std::mem::take(&mut held.records);
+                records.extend(
+                    changed
+                        .into_iter()
+                        .map(|record| (record.id().to_owned(), record)),
+                );
+                *held = Held::new(records, sequence);
+            }
+            Ok((Arc::clone(&held.shown), count))
+        })?;
+        if changed > 0 {
+            self.person_contacts_moved();
+        }
+        Ok((shown, changed))
+    }
+
+    fn with_person_contacts<T>(
+        &self,
+        run: impl FnOnce(&mut Held) -> Result<T, DaemonError>,
+    ) -> Result<T, DaemonError> {
+        let mut held = self
+            .owned
+            .person_contacts
+            .held
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if held.is_none() {
+            let store = self.durable_state_store();
+            // Also without a change the details of contacts deleted long ago go, at the latest with the next start.
+            store.change_person_contacts(Vec::new(), crate::session::unix_epoch_ms())?;
+            let stored = store.person_contacts()?;
+            let records = stored
+                .records
+                .into_iter()
+                .map(|record| (record.id().to_owned(), record))
+                .collect();
+            *held = Some(Held::new(records, stored.sequence));
+        }
+        let held = held.as_mut().expect("filled above");
+        let result = run(held);
+        *self
+            .owned
+            .person_contacts
+            .shown
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Arc::clone(&held.shown));
+        result
+    }
+
+    /// Answers the id an undo names the import by.
+    pub(crate) fn remember_contact_import(&self, undo: ImportUndo) -> String {
+        let id = format!("imp-{}", uuid::Uuid::new_v4());
+        let mut imports = self.contact_imports();
+        imports.push_back((id.clone(), undo));
+        if imports.len() > IMPORTS_TO_UNDO {
+            imports.pop_front();
+        }
+        id
+    }
+
+    /// How many contacts were removed, restored and kept because they were changed since; `None` for an import that
+    /// is not known any more.
+    pub(crate) fn undo_contact_import(
+        &self,
+        id: &str,
+    ) -> Result<Option<(usize, usize, usize)>, DaemonError> {
+        let mut imports = self.contact_imports();
+        let Some(index) = imports.iter().position(|(known, _)| known == id) else {
+            return Ok(None);
+        };
+        let mut done = (0, 0, 0);
+        self.change_contact_records(|records| {
+            let plan = imports[index].1.plan(records);
+            done = (plan.removed, plan.restored, plan.kept);
+            Ok(plan.changes)
+        })?;
+        imports.remove(index);
+        Ok(Some(done))
+    }
+
+    fn contact_imports(&self) -> std::sync::MutexGuard<'_, VecDeque<(String, ImportUndo)>> {
+        self.owned
+            .person_contacts
+            .imports
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Wakes those who watch the contacts, also when only the state of the phone's address book moved.
+    pub(super) fn person_contacts_moved(&self) {
+        self.owned.person_contacts.changes.record_change();
+    }
+
+    /// Photos of contacts came from another machine.
+    pub(super) fn contact_photos_came(&self) {
+        self.owned
+            .person_contacts
+            .photos
+            .fetch_add(1, Ordering::SeqCst);
+        self.person_contacts_moved();
+    }
+
+    /// What the `person_contacts` resource says: that something moved, and nothing of a contact.
+    pub(crate) fn person_contacts_resource(&self) -> Result<serde_json::Value, DaemonError> {
+        Ok(serde_json::json!({
+            "sequence": self.person_contacts()?.sequence,
+            "photos": self.owned.person_contacts.photos.load(Ordering::SeqCst),
+            "book": self.address_book_state()?,
+        }))
+    }
+
+    pub(crate) fn person_contacts_change_sequence(&self) -> u64 {
+        self.owned.person_contacts.changes.sequence()
+    }
+
+    pub(crate) async fn wait_for_person_contacts_change_after(&self, sequence: u64) {
+        self.owned
+            .person_contacts
+            .changes
+            .wait_for_change_after(sequence)
+            .await;
+    }
+}
+
+/// The contacts for names at one moment.
+pub(super) struct NamesNow {
+    pub(super) contacts: Arc<ShownContacts>,
+    /// Why somebody who is only in the phone's address book is not among them; `None` when nobody is left out.
+    pub(super) missing: Option<BookMissing>,
+}
+
+impl NamesNow {
+    fn all(contacts: Arc<ShownContacts>) -> Self {
+        Self {
+            contacts,
+            missing: None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum BookMissing {
+    /// Right after a start: it comes with the desktop session.
+    NotLoadedYet,
+    /// It did not answer.
+    Unreadable,
+}
+
+enum NamesFrom {
+    Contacts(Arc<ShownContacts>),
+    ContactsAndBook(Vec<ContactRecord>),
+}
+
+/// The address book's cards as contacts for one reading; nothing of them is stored.
+fn records_of_cards(cards: &[CardNow]) -> impl Iterator<Item = ContactRecord> + '_ {
+    cards.iter().map(|card| {
+        let stamp = Stamp {
+            ms: 0,
+            n: 0,
+            r: "0".repeat(16),
+        };
+        ContactRecord::new(
+            format!("card-{}", card.uid),
+            &details_on_card(&card.card),
+            &stamp,
+        )
+    })
+}

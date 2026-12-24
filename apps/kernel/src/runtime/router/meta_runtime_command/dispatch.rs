@@ -136,7 +136,11 @@ impl CommandRouter {
         if let Some(vault_uses) =
             crate::runtime::state::vault_command::vault_uses_command(&args.command)
         {
-            let result = match vault_uses {
+            let held = self
+                .runtime_state
+                .hold_until_unlocked(session.id(), metaagent.id())
+                .await;
+            let result = match held.and(vault_uses) {
                 Ok(arguments) => self
                     .runtime_state
                     .vault_uses_for_provider_run(&provider_run, arguments)
@@ -331,7 +335,7 @@ impl CommandRouter {
             return Ok(result);
         }
         let request = match self
-            .meta_command_request(&session, &metaagent, &tokens)
+            .unlocked_command_request(&session, &metaagent, &tokens)
             .await
         {
             Ok(request) => request,
@@ -1126,6 +1130,7 @@ impl CommandRouter {
         };
         let same_provider = spawns_same_provider(spawn.provider.as_deref(), metaagent);
         let request = LocalDaemonRequest::SpawnAgent(SpawnAgentRequest {
+            instructions: spawn.instructions,
             initial_task: spawn.initial_task,
             peer_spawn: None,
             max_context_tokens: spawn.max_context_tokens,
@@ -1326,6 +1331,15 @@ impl CommandRouter {
     ) -> RuntimeToolResult {
         let outcome = match ui {
             Ok((tool, arguments)) => {
+                if crate::runtime::state::locked_turn::tool_waits(tool) {
+                    if let Err(error) = self
+                        .runtime_state
+                        .hold_until_unlocked(session_id, agent_id)
+                        .await
+                    {
+                        return meta_command_failure_result(command, error);
+                    }
+                }
                 self.runtime_state
                     .ui_room_command(session_id, agent_id, tool, arguments)
                     .await
@@ -1410,6 +1424,22 @@ impl CommandRouter {
                 "usage: trigger notification <source> [prompt] | trigger add schedule (--every <N>m | --cron '<expr>' [--timezone <zone>]) [--prompt <text>] | trigger list | trigger remove <trigger-id>",
             )),
         }
+    }
+
+    /// The request a room command stands for, once the phone lets a spoken turn do it.
+    async fn unlocked_command_request(
+        &self,
+        session: &crate::session::RuntimeSession,
+        metaagent: &crate::agent::AgentInstance,
+        tokens: &[String],
+    ) -> Result<LocalDaemonRequest, DaemonError> {
+        let request = self
+            .meta_command_request(session, metaagent, tokens)
+            .await?;
+        self.runtime_state
+            .hold_request_until_unlocked(session.id(), metaagent.id(), &request)
+            .await?;
+        Ok(request)
     }
 
     async fn meta_command_request(

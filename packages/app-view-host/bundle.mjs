@@ -115,7 +115,7 @@ export async function verifyViewControls(bundle, trust) {
   const manifest = JSON.parse(bundle.manifest), inventory = JSON.parse(bundle.inventory);
   // Requiring the canonical encoding also rejects duplicate keys and lone surrogates.
   if (canonical(manifest) !== bundle.manifest || canonical(inventory) !== bundle.inventory) throw new Error('App controls must use canonical JSON');
-  if (manifest.schema !== 'chariox.app.v2' || manifest.appContractVersion !== 2
+  if (manifest.schema !== 'chariox.app.v2' || manifest.appContractVersion !== 3
       || manifest.publisher?.id !== trust.publisherId || manifest.publisher?.keyId !== trust.keyId
       || inventory.schema !== 'chariox.integrity.v2' || !Array.isArray(inventory.files) || inventory.files.length > 4093) throw new Error('App publisher or package contract mismatch');
   const signature = bundle.signature;

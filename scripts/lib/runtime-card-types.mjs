@@ -1,4 +1,6 @@
-const header = "// Generated from docs/runtime-card-types.json; edit the authoritative list, not this file.\n"
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+const header = "// SPDX-FileCopyrightText: Chariox contributors\n// SPDX-License-Identifier: MIT OR Apache-2.0\n// Generated from docs/runtime-card-types.json; edit the authoritative list, not this file.\n"
 
 // One authoring list; Rust includes the JSON and clients use these checked projections. The texts have their own file, so a page that only
 // tells card classes apart does not load them.

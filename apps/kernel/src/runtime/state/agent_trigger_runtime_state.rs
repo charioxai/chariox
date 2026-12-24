@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 use super::prompt_dispatch::TriggerSteerDelivery;
 use super::*;
 use crate::session::{
@@ -187,17 +189,69 @@ impl KernelRuntimeState {
             caller_user_id,
             "update agent trigger",
         )?;
-        let trigger = self.owned.session_store.write().update_agent_trigger(
-            &request.session_id,
-            &request.trigger_id,
-            request.busy_policy,
-            request.prompt,
-            request.enabled,
-        )?;
+        let trigger = {
+            let mut sessions = self.owned.session_store.write();
+            // Whatever is refused changes nothing: neither the key nor what visitors may use.
+            if request.new_key {
+                sessions
+                    .ensure_agent_trigger_has_address(&request.session_id, &request.trigger_id)?;
+            }
+            let trigger = sessions.update_agent_trigger_and_visitor_access(
+                &request.session_id,
+                &request.trigger_id,
+                request.busy_policy,
+                request.prompt,
+                request.enabled,
+                request.visitor_access.as_ref(),
+            )?;
+            if request.new_key {
+                sessions.renew_agent_address_key(&request.session_id, &request.trigger_id)?
+            } else {
+                trigger
+            }
+        };
         let session = self
             .owned
             .persist_agent_trigger_session(&request.session_id, "agent_trigger_updated")?;
+        if request.new_key {
+            // The new key is saved whatever happens here: a gateway that does not start is
+            // started again, and reported at the trigger, by the regular check.
+            let _ = self
+                .restart_agent_trigger_gateway(&request.session_id, &trigger)
+                .await;
+        }
+        if request.visitor_access.is_some() {
+            self.keep_visitors_agents_to_the_owners_choice(
+                &request.session_id,
+                &request.trigger_id,
+            )
+            .await?;
+        }
         Ok(crate::local::LocalDaemonResponse::AgentTriggerUpdated { trigger, session })
+    }
+
+    /// Row 2000: gives the owner's trigger a new key for `chariox.vault.generate`, which stores
+    /// the address. The caller restarts the gateway.
+    pub(super) fn renew_agent_address(
+        &self,
+        session_id: &str,
+        trigger_id: &str,
+        owner_user_id: &str,
+    ) -> Result<AgentTrigger, DaemonError> {
+        self.ensure_agent_trigger_access(
+            session_id,
+            trigger_id,
+            owner_user_id,
+            "store agent trigger address",
+        )?;
+        let trigger = self
+            .owned
+            .session_store
+            .write()
+            .renew_agent_address_key(session_id, trigger_id)?;
+        self.owned
+            .persist_agent_trigger_session(session_id, "agent_trigger_updated")?;
+        Ok(trigger)
     }
 
     pub(crate) async fn delete_agent_trigger(
@@ -243,6 +297,22 @@ impl KernelRuntimeState {
             caller_user_id,
             "resend trigger delivery",
         )?;
+        if let Some(value) = &request.visitor {
+            let store = &self.owned.durable_state_store;
+            let (session_id, trigger_id) = (&request.session_id, delivery.trigger_id());
+            let theirs = match store.trigger_visitor(session_id, trigger_id, value)? {
+                Some(visitor) => store
+                    .visitor_request(session_id, trigger_id, &visitor, &request.prompt_id)?
+                    .is_some(),
+                None => false,
+            };
+            if !theirs {
+                return Err(DaemonError::LocalTransport {
+                    operation: "resend trigger delivery",
+                    message: "this visitor sent no such request".into(),
+                });
+            }
+        }
         let key = (request.session_id.clone(), request.prompt_id.clone());
         let claims = Arc::clone(&self.owned.trigger_resend_claims);
         let reserved = claims
@@ -298,6 +368,7 @@ impl KernelRuntimeState {
             busy_policy: delivery.busy_policy(),
             responsible: false,
             notification: None,
+            sender: None,
         };
         self.deliver_agent_trigger_prompt(
             &dispatch,
@@ -368,6 +439,8 @@ impl KernelRuntimeState {
         let session = self
             .owned
             .persist_agent_trigger_session(session_id, "agent_trigger_deleted")?;
+        // Its visitors' agents go with it.
+        self.schedule_agent_lifecycle_sweep();
         Ok((trigger, session))
     }
 
@@ -597,6 +670,28 @@ impl KernelRuntimeState {
             .owned
             .ensure_agent_trigger_attachment(&dispatch.session_id)?;
         let prompt_id = self.owned.session_store.reserve_prompt_id();
+        let store = &self.owned.durable_state_store;
+        let sent_at_ms = crate::session::unix_epoch_ms();
+        if let Some(original_prompt_id) = resend_of {
+            store.record_visitor_resend(
+                &dispatch.session_id,
+                original_prompt_id,
+                &prompt_id,
+                sent_at_ms,
+            )?;
+        } else if let (Some(sender), Some(payload)) = (&dispatch.sender, &dispatch.payload) {
+            store.record_visitor_request(
+                &dispatch.session_id,
+                &dispatch.trigger_id,
+                sender,
+                crate::durable_state::trigger_visitors::NewVisitorRequest {
+                    prompt_id: &prompt_id,
+                    input: &payload["input"],
+                    sent_at_ms,
+                    agent_id: &dispatch.agent_id,
+                },
+            )?;
+        }
         // A resent firing already carries its quoted input in the text.
         let template_id = match origin {
             crate::session::PromptOrigin::Notification => "runtime/notification",
@@ -716,6 +811,13 @@ impl KernelRuntimeState {
             )
             .await;
         drop(admission_hold);
+        if submission.is_err() {
+            self.owned.forget_refused_visitor_request(
+                &dispatch.session_id,
+                &dispatch.agent_id,
+                &prompt_id,
+            );
+        }
         let mut submission = match submission {
             Err(DaemonError::LocalTransport {
                 operation: "agent trigger claim",
@@ -755,7 +857,14 @@ impl KernelRuntimeState {
         if resend_of.is_some() {
             self.resume_idle_agent_trigger_queue(&dispatch.session_id, &dispatch.agent_id)?;
         }
-        if dispatch.busy_policy == AgentTriggerBusyPolicy::Queue {
+        if dispatch.busy_policy == AgentTriggerBusyPolicy::Queue
+            || !self.owned.visitor_request_may_join_turn(
+                &dispatch.session_id,
+                &dispatch.trigger_id,
+                &dispatch.agent_id,
+                &queued_prompt_id,
+            )?
+        {
             return Ok(AgentTriggerFiring::Fired {
                 prompt_id: queued_prompt_id.clone(),
                 outcome: AgentTriggerOutcome::Queued,
@@ -843,6 +952,17 @@ impl KernelRuntimeState {
         session_id: &str,
         agent_id: &str,
     ) -> Result<(), DaemonError> {
+        self.resume_idle_agent_queue(session_id, agent_id, false)
+    }
+
+    /// `person_sent`: the person just sent this agent a message. It replaces a stopped turn, as a
+    /// message to an agent with an empty queue does.
+    pub(super) fn resume_idle_agent_queue(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        person_sent: bool,
+    ) -> Result<(), DaemonError> {
         let session = self.owned.session_store.get_session(session_id)?;
         let (active, queued) = self
             .owned
@@ -851,9 +971,14 @@ impl KernelRuntimeState {
         if active.is_some() || queued.is_empty() {
             return Ok(());
         }
-        if self
-            .owned
-            .agent_has_open_blocked_task(session_id, agent_id)?
+        let held = if person_sent {
+            self.owned
+                .agent_has_blocked_task_a_message_keeps(session_id, agent_id)?
+        } else {
+            self.owned
+                .agent_has_open_blocked_task(session_id, agent_id)?
+        };
+        if held
             || self
                 .owned
                 .agent_has_pending_remote_prompt_settlement(session_id, agent_id)?
@@ -924,7 +1049,10 @@ impl KernelRuntimeOwnedState {
     ) -> Result<String, DaemonError> {
         // Firings of different agents share this attachment. Keep lookup and
         // creation atomic so a concurrent attach cannot detach a firing's input.
-        let client_id = format!("agent-schedules:{session_id}");
+        let client_id = format!(
+            "{}{session_id}",
+            crate::session::KERNEL_PROMPT_CLIENT_PREFIX
+        );
         let mut sessions = self.session_store.write();
         let mut attachments = self.attachment_store.write();
         if let Some(attachment) = attachments
@@ -2614,6 +2742,7 @@ pub(super) mod tests {
                     crate::local::ResendTriggerDeliveryRequest {
                         session_id: session_id.clone(),
                         prompt_id: original.prompt_id().into(),
+                        visitor: None,
                     },
                     owner.owner_user_id()
                 )
@@ -2941,6 +3070,7 @@ pub(super) mod tests {
                 crate::local::ResendTriggerDeliveryRequest {
                     session_id: session_id.clone(),
                     prompt_id: "original-firing".into(),
+                    visitor: None,
                 },
                 owner.owner_user_id(),
             )
@@ -2978,6 +3108,7 @@ pub(super) mod tests {
                     crate::local::ResendTriggerDeliveryRequest {
                         session_id: session_id.clone(),
                         prompt_id: "original-firing".into(),
+                        visitor: None,
                     },
                     owner.owner_user_id(),
                 )
@@ -3011,6 +3142,7 @@ pub(super) mod tests {
             let request = crate::local::ResendTriggerDeliveryRequest {
                 session_id: session_id.clone(),
                 prompt_id: "original-firing".into(),
+                visitor: None,
             };
             runtime
                 .resend_trigger_delivery(request.clone(), owner.owner_user_id())
@@ -3107,6 +3239,7 @@ pub(super) mod tests {
             let request = crate::local::ResendTriggerDeliveryRequest {
                 session_id: session_id.clone(),
                 prompt_id: "original-firing".into(),
+                visitor: None,
             };
             let before = runtime
                 .owned
@@ -3291,6 +3424,7 @@ pub(super) mod tests {
             let request = crate::local::ResendTriggerDeliveryRequest {
                 session_id: session_id.clone(),
                 prompt_id: delivery.prompt_id().to_string(),
+                visitor: None,
             };
             let runtime = runtime.clone();
             let owner_user_id = owner.owner_user_id().to_string();
@@ -3569,6 +3703,8 @@ pub(super) mod tests {
                             busy_policy: None,
                             prompt: None,
                             enabled: Some(enabled),
+                            new_key: false,
+                            visitor_access: None,
                         },
                         owner.owner_user_id(),
                     )
@@ -3614,6 +3750,8 @@ pub(super) mod tests {
                         busy_policy: Some(AgentTriggerBusyPolicy::Queue),
                         prompt: None,
                         enabled: None,
+                        new_key: false,
+                        visitor_access: None,
                     },
                     owner.owner_user_id(),
                 )
@@ -3637,6 +3775,8 @@ pub(super) mod tests {
                             busy_policy: None,
                             prompt: None,
                             enabled: Some(enabled),
+                            new_key: false,
+                            visitor_access: None,
                         },
                         owner.owner_user_id(),
                     )

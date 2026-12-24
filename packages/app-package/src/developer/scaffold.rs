@@ -6,7 +6,11 @@ use serde::Serialize;
 use serde_json::json;
 
 use super::{fs, v2::generate_manifest, ManifestOptions, PublisherFile};
-use crate::{json as package_json, v2::ManifestV2, Limits, Result};
+use crate::{
+    json as package_json,
+    v2::{ActionDoes, AgentActionGroup, ManifestV2},
+    Limits, Result,
+};
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -36,6 +40,14 @@ pub fn create_scaffold(
     );
     options.runtime_entry = "runtime/index.mjs".into();
     options.tools = Some("schemas/tools.json".into());
+    options.agent_actions = vec![AgentActionGroup {
+        id: "greet".into(),
+        name: "Greet someone".into(),
+        does: ActionDoes::Read,
+        labels: Default::default(),
+        per: Vec::new(),
+        actions: vec!["greet".into()],
+    }];
     let manifest = generate_manifest(options, limits)?;
     let tools = json!({"tools":[{
         "name":"greet", "description":"Return a greeting for a name.",
@@ -73,7 +85,10 @@ mkdir -p bundle/runtime
 node packages/app-sdk-tools/build-node.mjs app.ts bundle/runtime/index.mjs
 ```
 
-`bundle/ui/index.html` is the view. `app.json` is a contract-2 manifest
+`agentActions` in `app.json` tells people what your App lets agents do. Put every
+function of `tools.json` into one group; its `name` becomes a switch: Allow, Ask, Off.
+
+`bundle/ui/index.html` is the view. `app.json` is a contract-3 manifest
 targeting the contained Node.js LTS runtime (`runtime.engine: "node"`,
 `brokerContract: "1.0.0"`, `requiredFeatures: ["node-v8"]`); `publisher.json`
 holds only the public identity.

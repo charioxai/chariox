@@ -31,6 +31,29 @@ pub struct PollCloudRelayLoginRequest {
     pub supports_access_denied: Option<bool>,
 }
 
+/// Row 1628 (tracker #388): approve a waiting Cloud device sign-in on this account without a
+/// browser page. Open to the owner's terminal and Assistants; refused to ordinary Room agents and
+/// external agents.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApproveCloudRelayLoginRequest {
+    pub user_code: String,
+}
+
+/// Row 1628 (tracker #388): list Cloud device sign-ins approved through this kernel, including the
+/// Assistant origin when an Assistant approved one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListCloudRelayLoginApprovalsRequest {}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloudRelayLoginApproval {
+    pub user_code: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approved_by: Option<String>,
+    pub approved_at_ms: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LogoutCloudRelayRequest {
     #[serde(default)]
@@ -211,10 +234,6 @@ pub const SKILLS_V2_RUNTIME_CAPABILITY: &str = "skills_v2_runtime";
 /// advertise `skills_v2_runtime` and still reject that request, so clients gate on this one.
 pub const SKILLS_REPOSITORY_UPDATE_CAPABILITY: &str = "skills_repository_update_v581";
 
-/// Row 582: the kernel can export and import a managed-context plan whose provider accounts are
-/// `all`. Cloud checks it on the source and the target before it accepts such a plan.
-pub const MANAGED_CONTEXT_ALL_PROVIDERS_CAPABILITY: &str = "managed_context_all_providers_v1";
-
 /// Shared by direct kernel status and relay discovery. These advertise support,
 /// not authorization; every operation still checks its caller and home binding.
 pub const RUNTIME_CONTROL_CAPABILITIES: &[&str] = &[
@@ -228,6 +247,7 @@ pub const RUNTIME_CONTROL_CAPABILITIES: &[&str] = &[
     "agent_deadline_v1",
     "outside_steer_events_v1",
     "framed_plaintext_v1",
+    super::PERSON_ASKED_CAPABILITY,
     crate::provider_account_copy::PROVIDER_ACCOUNT_COPY_CAPABILITY,
     crate::provider_account_copy::PROVIDER_ACCOUNT_COPY_PULL_CAPABILITY,
     crate::provider_account_copy::PROVIDER_ACCOUNT_COPY_OPENCODE_CAPABILITY,
@@ -235,7 +255,7 @@ pub const RUNTIME_CONTROL_CAPABILITIES: &[&str] = &[
     crate::vault_entry_copy::VAULT_ENTRY_COPY_CAPABILITY,
     VIEWER_DENSITY_STILLS_CAPABILITY,
     DISPLAY_RESIZE_REBIND_CAPABILITY,
-    MANAGED_CONTEXT_ALL_PROVIDERS_CAPABILITY,
+    DISPLAY_FILM_CAPABILITY,
     crate::runtime::agent_machine_install::AGENT_MACHINE_INSTALL_CAPABILITY,
 ];
 
@@ -246,3 +266,6 @@ pub const VIEWER_DENSITY_STILLS_CAPABILITY: &str = "viewer_density_stills_v1";
 /// Row 487: `display_subscribe` accepts `resize_rebind` (a visible-page video keeps its subscription across a resize of the
 /// Browser window). Viewers ask for it only of a kernel that advertises this, as for `viewer_density_stills`.
 pub const DISPLAY_RESIZE_REBIND_CAPABILITY: &str = "display_resize_rebind_v1";
+
+/// Row 1363: `display_film` is understood. Whether a film can lie below the page is answered per request.
+pub const DISPLAY_FILM_CAPABILITY: &str = "display_film_v1";

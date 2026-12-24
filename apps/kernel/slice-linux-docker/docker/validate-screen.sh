@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-FileCopyrightText: Chariox contributors
+# SPDX-License-Identifier: AGPL-3.0-only
 set -Eeuo pipefail
 
 SCREEN="${CHARIOX_SLICE_ROOT:-/opt/chariox-slice}/slice-screen.sh"
@@ -6,18 +8,25 @@ CDP="${CHARIOX_SLICE_ROOT:-/opt/chariox-slice}/browser-cdp.mjs"
 TEST_PAGE="/tmp/chariox-slice-screen-test.html"
 SHOT="/tmp/chariox-slice-screen-test.png"
 PROFILE="/tmp/chariox-slice-chromium-validation"
+# Keep slice-screen.sh subcommands (screenshot, find-text, ocr, dialog, clipboard, status)
+# pointed at the validation Chromium profile started by prepare().
+export CHARIOX_SLICE_CHROME_PROFILE="$PROFILE"
 
 find_or_retry() {
   local text="$1"
   local output="$2"
-  local attempt
+  local attempt shot_out
   for attempt in $(seq 1 10); do
-    "$SCREEN" screenshot "$SHOT" >/dev/null
+    if ! shot_out="$("$SCREEN" screenshot "$SHOT" 2>&1)"; then
+      printf 'validate-screen: screenshot failed on attempt %s:\n%s\n' "$attempt" "$shot_out" >&2
+      return 1
+    fi
     if "$SCREEN" find-text "$text" "$SHOT" >"$output"; then
       return
     fi
     sleep 0.5
   done
+  printf 'validate-screen: heading "%s" not found after 10 attempts; OCR saw:\n' "$text" >&2
   "$SCREEN" ocr "$SHOT" >&2 || true
   return 1
 }
@@ -57,11 +66,19 @@ HTML
 }
 
 prepare() {
+  # Retire any previous desktop/browser before wiping the validation profile;
+  # otherwise Browser.close during `start` recreates $PROFILE/Default and makes
+  # slice-screen.sh launch with --restore-last-session instead of $TEST_PAGE.
+  "$SCREEN" stop >/dev/null 2>&1 || true
   rm -rf "$PROFILE"
   write_page
-  CHARIOX_SLICE_CHROME_PROFILE="$PROFILE" \
-  CHARIOX_SLICE_CHROME_URL="file://$TEST_PAGE" \
-    "$SCREEN" start >/tmp/chariox-slice-screen-start.out
+  if ! CHARIOX_SLICE_CHROME_PROFILE="$PROFILE" \
+    CHARIOX_SLICE_CHROME_URL="file://$TEST_PAGE" \
+      "$SCREEN" start >/tmp/chariox-slice-screen-start.out 2>&1; then
+    printf 'validate-screen: slice-screen.sh start failed:\n' >&2
+    cat /tmp/chariox-slice-screen-start.out >&2 || true
+    return 1
+  fi
   sleep 3
   find_or_retry "CHARIOX SLICE OCR READY" /tmp/chariox-slice-find-heading.json
   printf 'ocr_heading=%s\n' "$(cat /tmp/chariox-slice-find-heading.json)"
@@ -69,26 +86,60 @@ prepare() {
 }
 
 interact() {
-"$CDP" click 117 170
-sleep 0.3
-"$CDP" type "sliceprobe"
-"$CDP" key Shift
-if ! "$CDP" text | grep -q "SLICEPROBE"; then
-  "$SCREEN" ocr "$SHOT" >&2 || true
-  exit 1
-fi
-printf 'browser_input=SLICEPROBE\n'
+  "$CDP" click 117 170
+  sleep 0.3
+  "$CDP" type "sliceprobe"
+  "$CDP" key Shift
+  local cdp_text
+  cdp_text="$("$CDP" text)"
+  if ! grep -q "SLICEPROBE" <<< "$cdp_text"; then
+    printf 'validate-screen: expected SLICEPROBE after typing; CDP text was:\n%s\n' "$cdp_text" >&2
+    "$SCREEN" ocr "$SHOT" >&2 || true
+    exit 1
+  fi
+  printf 'browser_input=SLICEPROBE\n'
 
   "$CDP" click-selector "#button" >/dev/null
-  "$CDP" cursor-status | grep -q '"visible":true'
-  printf 'agent_cursor=visible\n'
-  "$SCREEN" browser-dialog accept | grep -q '"ok":true'
-  "$CDP" wait-text "DIALOG ACCEPTED" 5000 | grep -q '"ok":true'
+  local cursor_out dialog_out wait_out clip_set_out
+  if ! dialog_out="$("$SCREEN" browser-dialog accept 2>&1)"; then
+    printf 'validate-screen: browser-dialog accept failed:\n%s\n' "$dialog_out" >&2
+    exit 1
+  fi
+  if ! grep -q '"ok":true' <<< "$dialog_out"; then
+    printf 'validate-screen: browser-dialog accept unexpected output: %s\n' "$dialog_out" >&2
+    exit 1
+  fi
   printf 'browser_dialog=accepted\n'
+  if ! cursor_out="$("$CDP" cursor-status 2>&1)"; then
+    printf 'validate-screen: cursor-status failed:\n%s\n' "$cursor_out" >&2
+    exit 1
+  fi
+  if ! grep -q '"visible":true' <<< "$cursor_out"; then
+    printf 'validate-screen: agent cursor was not visible: %s\n' "$cursor_out" >&2
+    exit 1
+  fi
+  printf 'agent_cursor=visible\n'
+  if ! wait_out="$("$CDP" wait-text "DIALOG ACCEPTED" 5000 2>&1)"; then
+    printf 'validate-screen: DIALOG ACCEPTED wait failed:\n%s\n' "$wait_out" >&2
+    exit 1
+  fi
+  if ! grep -q '"ok":true' <<< "$wait_out"; then
+    printf 'validate-screen: DIALOG ACCEPTED not observed: %s\n' "$wait_out" >&2
+    exit 1
+  fi
 
-  "$SCREEN" clipboard-set "slice clipboard ok"
-  clipboard="$("$SCREEN" clipboard-get)"
-  [[ "$clipboard" == "slice clipboard ok" ]]
+  if ! clip_set_out="$("$SCREEN" clipboard-set "slice clipboard ok" 2>&1)"; then
+    printf 'validate-screen: clipboard-set failed:\n%s\n' "$clip_set_out" >&2
+    exit 1
+  fi
+  if ! clipboard="$("$SCREEN" clipboard-get 2>&1)"; then
+    printf 'validate-screen: clipboard-get failed:\n%s\n' "$clipboard" >&2
+    exit 1
+  fi
+  if [[ "$clipboard" != "slice clipboard ok" ]]; then
+    printf 'validate-screen: clipboard mismatch: got %q, expected "slice clipboard ok"\n' "$clipboard" >&2
+    exit 1
+  fi
   printf 'clipboard=%s\n' "$clipboard"
 
   "$SCREEN" status | sed -n '1,12p'

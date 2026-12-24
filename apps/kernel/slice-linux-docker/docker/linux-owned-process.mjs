@@ -1,19 +1,21 @@
 // MP-11: signal only unreaped children and verified descendants, never a group/name.
+import { readFileSync } from 'node:fs';
 import { readFile, readdir } from 'node:fs/promises';
 import { setTimeout as delay } from 'node:timers/promises';
 export const validOwnedPid = pid => Number.isSafeInteger(pid) && pid > 1 && pid <= 2147483647;
+function parsed(pid, stat) {
+  const close = stat.lastIndexOf(')');
+  if (close < 0) return null;
+  const fields = stat.slice(close + 2).split(' ');
+  const parent = Number(fields[1]);
+  const started = fields[19];
+  if (!Number.isSafeInteger(parent) || !started || !/^\d+$/.test(started)) return null;
+  return { pid, parent, started, state: fields[0] };
+}
+const gone = error => { if (error.code === 'ENOENT' || error.code === 'ESRCH') return null; throw error; };
 async function identity(pid, read = readFile) {
   if (!validOwnedPid(pid)) return null;
-  try {
-    const stat = await read(`/proc/${pid}/stat`, 'utf8');
-    const close = stat.lastIndexOf(')');
-    if (close < 0) return null;
-    const fields = stat.slice(close + 2).split(' ');
-    const parent = Number(fields[1]);
-    const started = fields[19];
-    if (!Number.isSafeInteger(parent) || !started || !/^\d+$/.test(started)) return null;
-    return { pid, parent, started, state: fields[0] };
-  } catch (error) { if (error.code === 'ENOENT' || error.code === 'ESRCH') return null; throw error; }
+  try { return parsed(pid, await read(`/proc/${pid}/stat`, 'utf8')); } catch (error) { return gone(error); }
 }
 export async function processIdentity(pid, parent = process.pid) {
   const item = await identity(pid);
@@ -53,9 +55,11 @@ export async function settleOwned(children, known = []) {
   }
 }
 
-export async function isOwnedAlive(item) {
-  if (!item || typeof item.started !== 'string' || !item.started) return false;
-  const current=await identity(item.pid);
+// The kernel answers this read from memory, so it is made here and not by Node's helper threads, of which each read wakes several.
+export function isOwnedAlive(item) {
+  if (!item || typeof item.started !== 'string' || !item.started || !validOwnedPid(item.pid)) return false;
+  let current;
+  try { current = parsed(item.pid, readFileSync(`/proc/${item.pid}/stat`, 'utf8')); } catch (error) { current = gone(error); }
   return Boolean(current && current.started===item.started && current.state!=='Z');
 }
 

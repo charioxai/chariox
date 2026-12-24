@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 use super::*;
 use crate::slice::{CreateSliceInput, SliceOperationStatus, SliceStore};
 
@@ -12,7 +14,7 @@ fn provider_auth_inspection_paths_follow_verified_layout_and_account() {
         provider_auth_paths(Some(&account), true),
         ProviderAuthPaths {
             codex: "/var/lib/chariox/slice-private/provider-accounts/owner-synthetic/codex/profile-synthetic/codex/auth.json".to_string(),
-            opencode: "/var/lib/chariox/slice-private/provider-accounts/owner-synthetic/opencode/profile-synthetic/data/opencode/auth.json".to_string(),
+            opencode: "/var/lib/chariox/slice-private/provider-accounts/owner-synthetic/opencode/profile-synthetic/data/opencode/credentials.json".to_string(),
             antigravity: "/var/lib/chariox/slice-private/provider-accounts/owner-synthetic/antigravity/profile-synthetic/antigravity/antigravity-acp/antigravity-oauth-token".to_string(),
         }
     );
@@ -36,7 +38,7 @@ fn provider_auth_inspection_paths_follow_verified_layout_and_account() {
         provider_auth_paths(None, false),
         ProviderAuthPaths {
             codex: "/home/slice/.codex/auth.json".to_string(),
-            opencode: "/home/slice/.local/share/opencode/auth.json".to_string(),
+            opencode: "/home/slice/.local/share/opencode/credentials.json".to_string(),
             antigravity: "/home/slice/.gemini/antigravity-acp/antigravity-oauth-token".to_string(),
         }
     );
@@ -152,7 +154,7 @@ fn optional_provider_credential_path_ignores_missing_parents_but_rejects_symlink
     let root = test_root("missing-provider-credential-parent");
     std::fs::create_dir_all(&root).expect("fixture root should create");
     let root = std::fs::canonicalize(root).expect("fixture root should canonicalize");
-    let missing = root.join(".local/share/opencode/auth.json");
+    let missing = root.join(".local/share/opencode/credentials.json");
 
     assert_eq!(
         read_provider_credential_no_symlinks(&missing)
@@ -1590,7 +1592,7 @@ fn linux_docker_slice_auto_build_refreshes_protocol_or_runtime_incompatible_work
     assert!(script.contains("io.chariox.runtime-source-revision"));
     assert!(script.contains("CHARIOX_SLICE_BUILD_CONTEXT_DIGEST"));
     assert!(script.contains("^sha256:[a-f0-9]{64}$"));
-    assert!(script.contains("refresh_saved_state_runtime"));
+    assert!(script.contains("renew_chariox_folders"));
     assert!(script.contains("preserving saved state image"));
     assert!(script.contains(
         "saved state image $SLICE_IMAGE is missing; restoring the saved home archive on $SLICE_BASE_IMAGE"
@@ -1600,6 +1602,7 @@ fn linux_docker_slice_auto_build_refreshes_protocol_or_runtime_incompatible_work
     for root in [
         "Cargo.toml",
         "Cargo.lock",
+        ".cargo",
         "adapters/rust",
         "apps/aegs-dummy",
         "apps/kernel",
@@ -1619,6 +1622,8 @@ fn linux_docker_slice_auto_build_refreshes_protocol_or_runtime_incompatible_work
     }
     assert!(!dockerfile.contains("chariox-app-storage.service"));
     assert!(dockerfile.contains("COPY Cargo.toml Cargo.lock ./"));
+    // The processor settings of the speech library; without them the kernel does not link.
+    assert!(dockerfile.contains("COPY .cargo .cargo"));
     assert!(dockerfile.contains("cargo build --locked --release"));
     assert!(dockerfile.contains("npm ci --omit=dev"));
     assert!(dockerfile.contains("snapshot.debian.org/archive/debian/20260701T000000Z"));
@@ -1700,7 +1705,8 @@ fn linux_docker_slice_auto_build_refreshes_protocol_or_runtime_incompatible_work
         "the release artifact stage must export only the six signed runtime binaries, the CLI, and the pinned LGPL FFmpeg and MIT VAAPI/DRM libraries with their licenses and notice"
     );
     assert!(script.contains("runtime image $SLICE_IMAGE is stale and build policy is never"));
-    assert!(script.contains("because its worker image is stale"));
+    // Row 2218: a newer image never replaces the container a person installed programs in.
+    assert!(!script.contains("because its worker image is stale"));
     assert!(dockerfile.contains("io.chariox.relay-peer-protocol-version"));
     assert!(dockerfile.contains("io.chariox.runtime-source-revision"));
 }
@@ -2156,7 +2162,8 @@ exit 0
 #[cfg(unix)]
 #[test]
 fn backup_restore_replaces_the_slice_in_order_and_leaves_it_stopped() {
-    crate::test_support::isolated_env_test!();
+    // Two whole restores: hundreds of guarded Docker calls, and each reads the process list.
+    crate::test_support::isolated_env_test!(std::time::Duration::from_secs(600));
     use std::os::unix::fs::PermissionsExt;
 
     let root = test_root("backup-restore-order");
@@ -3919,4 +3926,77 @@ exit 0
     .expect("started slice with an existing container should invoke the provisioner");
     let invocations = std::fs::read_to_string(&provisioner_log).expect("provisioner log written");
     assert_eq!(invocations.trim(), "import-provider-auth");
+
+    // The image step ends with a sentence for the person, who gets it without the log around it.
+    let failure = |last_line: &str| {
+        std::fs::write(
+            &provisioner,
+            format!("#!/bin/sh\necho '[slice-linux] progress: 0 MB' >&2\necho \"{last_line}\" >&2\nexit 1\n"),
+        )
+        .expect("failing provisioner should write");
+        match run_local_docker_slice_action(
+            &record,
+            LocalDockerSliceAction::ImportProviderAuth,
+            None,
+            Some("antigravity"),
+            None,
+            &options,
+        ) {
+            Err(DaemonError::LocalTransport { message, .. }) => message,
+            other => panic!("the provisioner failed, got {other:?}"),
+        }
+    };
+    assert_eq!(
+        failure("[slice-image] error: The runtime image could not be downloaded."),
+        "The runtime image could not be downloaded."
+    );
+    let other = failure("[slice-linux] error: Docker is away");
+    assert!(
+        other.contains("failed with status") && other.contains("progress: 0 MB"),
+        "other failures keep their log: {other}"
+    );
+}
+
+/// Row 2218: the line the provisioner ends an update with is what the person's notice comes from.
+#[test]
+fn a_slice_update_is_read_from_the_provisioners_own_line() {
+    let script = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("slice-linux-docker/provision-linux-docker-slice.sh"),
+    )
+    .unwrap();
+    assert!(
+        script.contains("log \"updated Chariox in $SLICE_NAME; its programs and files stayed\"")
+    );
+    let root = tempfile::tempdir().unwrap();
+    let record = test_record();
+    let updated = || super::local_docker_slice_was_updated(root.path(), &record);
+    assert!(!updated());
+    let log =
+        local_docker_slice_action_log_path(root.path(), &record, LocalDockerSliceAction::Provision);
+    std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+    let started = "[slice-linux] updating Chariox in work; its programs and files stay\n";
+    std::fs::write(&log, started).unwrap();
+    assert!(!updated());
+    std::fs::write(
+        &log,
+        format!("{started}[slice-linux] updated Chariox in work; its programs and files stayed\nready\n"),
+    )
+    .unwrap();
+    assert!(updated());
+
+    // A start that is refused before the provisioner runs tells nothing about an update.
+    let mut options = test_options();
+    options.root = root.path().to_path_buf();
+    options.disk_layer_mb = Some(0);
+    run_local_docker_slice_action(
+        &record,
+        LocalDockerSliceAction::Provision,
+        None,
+        None,
+        None,
+        &options,
+    )
+    .unwrap_err();
+    assert!(!updated());
 }

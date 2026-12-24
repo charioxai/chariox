@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
@@ -270,6 +272,7 @@ test('App components workflow runs on pushes to main as well as pull requests', 
     'docker/publication/Dockerfile',
     'fixtures/**',
     'patches/**',
+    '.cargo/**',
     'rust-toolchain.toml',
     'scripts/ci/delegated.sh',
     'scripts/generate-protocol-versions.mjs',

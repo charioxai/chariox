@@ -4,6 +4,13 @@ import WebSocket, { WebSocketServer } from "ws"
 import { LocalIpcClient, RelayClientIdentity } from "./ipc.js"
 import { createRelayKeypair } from "./relay-crypto.js"
 
+// Keep stand-in retained-renewal tests on the relay carrier even when a chariox-kernel binary is available on the host.
+class RelayOnlyIpcClient extends LocalIpcClient {
+  protected override remoteDirectEligible(): boolean {
+    return false
+  }
+}
+
 test("MP-08/MP-11 combined relay refusal cannot reopen retained terminal authority", async () => {
   const server = new WebSocketServer({ host: "127.0.0.1", port: 0 })
   await new Promise<void>(resolve => server.once("listening", resolve))
@@ -19,7 +26,7 @@ test("MP-08/MP-11 combined relay refusal cannot reopen retained terminal authori
       if (frame.kind === "client_request") socket.send(JSON.stringify({ kind: "client_response", request_id: frame.request_id, encrypted_response: daemon.encrypt(frame.encrypted_request.sender_public_key, JSON.stringify({ accepted: true })), error: null }))
     })
   })
-  const client = new LocalIpcClient(`ws://127.0.0.1:${address.port}`, { relayAuthToken: "synthetic-grant", targetDaemonId: "remote", relayIdentity: identity })
+  const client = new RelayOnlyIpcClient(`ws://127.0.0.1:${address.port}`, { relayAuthToken: "synthetic-grant", targetDaemonId: "remote", relayIdentity: identity })
   try {
     client.startRelayAuthRenewal(Date.now()+300_000, async () => ({ token: "synthetic-renewed", expiresAtMs: Date.now()+300_000 }))
     await client.send({ GetDaemonHealth: null })
@@ -72,9 +79,9 @@ test("active remote terminal crosses repeated grant expiries without reconnectin
   })
   const grant = () => { const expiresAtMs = Date.now()+1_500; return { token: `fixture:${expiresAtMs}`, expiresAtMs } }
   const first = grant()
-  const source = new LocalIpcClient(`ws://127.0.0.1:${address.port}`, { relayAuthToken: first.token, targetDaemonId: "home", relayIdentity: identity })
+  const source = new RelayOnlyIpcClient(`ws://127.0.0.1:${address.port}`, { relayAuthToken: first.token, targetDaemonId: "home", relayIdentity: identity })
   const release = source.retainForRelayRenewal()
-  const target = new LocalIpcClient(`ws://127.0.0.1:${address.port}`, { relayAuthToken: first.token, targetDaemonId: "remote", relayIdentity: identity })
+  const target = new RelayOnlyIpcClient(`ws://127.0.0.1:${address.port}`, { relayAuthToken: first.token, targetDaemonId: "remote", relayIdentity: identity })
   source.startRelayAuthRenewal(first.expiresAtMs, async () => grant())
   target.startRelayAuthRenewal(first.expiresAtMs, async () => {
     // Renewal stays with the issuing kernel after the visible terminal pivots.
@@ -122,7 +129,7 @@ test("background renewal cannot block active commands and revocation cannot reop
       if (frame.kind === "client_request") socket.send(JSON.stringify({ kind: "client_response", request_id: frame.request_id, encrypted_response: daemon.encrypt(frame.encrypted_request.sender_public_key, JSON.stringify({ accepted: true })), error: null }))
     })
   })
-  const client = new LocalIpcClient(`ws://127.0.0.1:${address.port}`, { relayAuthToken: "synthetic-valid-grant", targetDaemonId: "remote", relayIdentity: identity })
+  const client = new RelayOnlyIpcClient(`ws://127.0.0.1:${address.port}`, { relayAuthToken: "synthetic-valid-grant", targetDaemonId: "remote", relayIdentity: identity })
   const notices: string[] = []
   client.onKernelEvent(event => { if (event.event === "transport_closed") notices.push(event.message) })
   let release!: () => void, renewing!: () => void
@@ -175,7 +182,7 @@ test("MP-08/MP-10/MP-11 explicit client-family invalidation closes the visible s
       if (frame.kind === "client_subscribe") socket.send(JSON.stringify({ kind: "client_response", request_id: frame.request_id, encrypted_response: daemon.encrypt(frame.client_public_key, "null"), error: null }))
     })
   })
-  const client = new LocalIpcClient(`ws://127.0.0.1:${address.port}`, { relayAuthToken: "synthetic-valid-grant", targetDaemonId: "remote", relayIdentity: identity })
+  const client = new RelayOnlyIpcClient(`ws://127.0.0.1:${address.port}`, { relayAuthToken: "synthetic-valid-grant", targetDaemonId: "remote", relayIdentity: identity })
   const notices: string[] = []
   client.onKernelEvent(event => { if (event.event === "transport_closed") notices.push(event.message) })
   try {
@@ -233,7 +240,7 @@ test("retained renewal reauthenticates an event lane whose initial handshake is 
       }
     })
   })
-  const client = new LocalIpcClient(`ws://127.0.0.1:${address.port}`, { relayAuthToken: initialToken, targetDaemonId: "remote", relayIdentity: identity })
+  const client = new RelayOnlyIpcClient(`ws://127.0.0.1:${address.port}`, { relayAuthToken: initialToken, targetDaemonId: "remote", relayIdentity: identity })
   try {
     await client.send({ GetDaemonHealth: null })
     const subscribed = client.subscribeToKernelEvents("session", "attachment")
@@ -282,7 +289,7 @@ test("MP-11 renewal accepts the relay's chunks-v2 framed acknowledgement and set
       if (frame.kind === "client_request") send({ kind: "client_response", request_id: frame.request_id, encrypted_response: daemon.encrypt(frame.encrypted_request.sender_public_key, JSON.stringify({ accepted: true })), error: null })
     })
   })
-  const client = new LocalIpcClient(`ws://127.0.0.1:${address.port}`, { relayAuthToken: "synthetic-grant", targetDaemonId: "remote", relayIdentity: identity })
+  const client = new RelayOnlyIpcClient(`ws://127.0.0.1:${address.port}`, { relayAuthToken: "synthetic-grant", targetDaemonId: "remote", relayIdentity: identity })
   let issued = 0
   try {
     await client.send({ GetDaemonHealth: null })

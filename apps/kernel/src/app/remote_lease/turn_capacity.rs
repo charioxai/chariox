@@ -11,7 +11,6 @@ use crate::error::DaemonError;
 use crate::session::{PromptAttachment, PromptCancellation, PromptStatus};
 use crate::transport::relay_peer::RemoteGitTurnContext;
 
-use super::prompt_lifecycle::join_hidden_context;
 use super::RemoteLeaseRuntime;
 
 // A hot reload hands the held turns over in their order, with the steers they took.
@@ -166,8 +165,10 @@ impl<'a> RemoteLeaseRuntime<'a> {
         };
         let dispatch = &mut waiting.dispatch;
         dispatch.prompt = format!("{}\n\n{prompt}", dispatch.prompt.trim_end());
-        dispatch.hidden_system_context =
-            join_hidden_context(&dispatch.hidden_system_context, hidden_system_context);
+        dispatch.hidden_system_context = crate::agent::join_steered_context(
+            &dispatch.hidden_system_context,
+            hidden_system_context,
+        );
         dispatch.attachments.extend(attachments);
     }
 

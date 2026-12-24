@@ -89,7 +89,7 @@ export function createAgentPaneTranscriptRenderController<
 
   const rebuildPane = (agentId: string) => {
     const scrollbox = deps.scrollboxes.get(agentId)
-    if (!scrollbox) {
+    if (!scrollbox || (scrollbox as { isDestroyed?: boolean }).isDestroyed) {
       return
     }
 
@@ -123,7 +123,7 @@ export function createAgentPaneTranscriptRenderController<
 
   const mountEntry = (agentId: string, entry: TranscriptEntry, requestRender = true) => {
     const scrollbox = deps.scrollboxes.get(agentId)
-    if (!scrollbox) {
+    if (!scrollbox || (scrollbox as { isDestroyed?: boolean }).isDestroyed) {
       return
     }
 

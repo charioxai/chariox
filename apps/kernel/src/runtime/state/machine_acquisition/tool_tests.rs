@@ -1283,6 +1283,7 @@ fn choose_big(state: &KernelRuntimeState, agent: &str, request_id: &str, at_ms: 
             agent,
             request_id,
             crate::durable_state::acquire_choices::AcquireChoiceWrite::Choose {
+                logins: Vec::new(),
                 option: AcquireOption::Named {
                     class_id: "big".into(),
                     region: Some("south".into()),
@@ -1669,6 +1670,7 @@ async fn a_try_that_loses_the_choice_sends_the_winners_option() {
             &agent_of(&state, &token),
             "r1",
             crate::durable_state::acquire_choices::AcquireChoiceWrite::Choose {
+                logins: Vec::new(),
                 option: AcquireOption::Named {
                     class_id: "big".into(),
                     region: Some("south".into()),

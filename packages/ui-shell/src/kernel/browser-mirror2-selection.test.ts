@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
-import { selectionOverlaps } from './browser-mirror2-selection.js'
+import { restoreMirror2Range, selectionOverlaps, type Mirror2Range } from './browser-mirror2-selection.js'
 
 type FakeNode = {
   nodeType: number
@@ -70,4 +70,34 @@ test('selectionOverlaps discovers shadow roots through nested slotted ancestors 
 
   // 3. Disjoint sibling host does not overlap
   assert.equal(selectionOverlaps(makeSelection(preText, preText), otherHost as unknown as Element), false)
+})
+
+test('restoreMirror2Range refuses a range that lies wholly inside a masked element', () => {
+  const html = makeNode(1, null as unknown as FakeNode)
+  const span = makeNode(1, html, html)
+  const text = Object.assign(makeNode(3, html, span), { textContent: 'secret' })
+  const restore = (masked: FakeNode | null) => {
+    let selected = false
+    const range = { commonAncestorContainer: text, setStart() {}, setEnd() {}, toString: () => 'sec', intersectsNode: () => true }
+    const doc = {
+      documentElement: html,
+      createRange: () => range,
+      createTreeWalker: (root: FakeNode) => ({ currentNode: root, nextNode: () => null }),
+      getSelection: () => ({ setBaseAndExtent() { selected = true } }),
+    } as unknown as Document
+    const end = { path: [0, 0], text: 'secret' }
+    const saved: Mirror2Range = { anchor: { ...end, offset: 0 }, focus: { ...end, offset: 3 }, text: 'sec' }
+    const restored = restoreMirror2Range(doc, saved, () => true, node => node === (masked as unknown as Node))
+    assert.equal(selected, restored)
+    return restored
+  }
+  // Node has no browser constants.
+  const globals = globalThis as { NodeFilter?: unknown }
+  const before = globals.NodeFilter
+  globals.NodeFilter = { SHOW_ELEMENT: 1 }
+  try {
+    assert.equal(restore(null), true)
+    assert.equal(restore(span), false, 'masked parent')
+    assert.equal(restore(html), false, 'masked grandparent')
+  } finally { globals.NodeFilter = before }
 })

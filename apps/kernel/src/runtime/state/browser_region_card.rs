@@ -763,6 +763,7 @@ impl KernelRuntimeOwnedState {
             drop(pending);
             if let Some(owner) = owner {
                 self.app_control.user_views().record_change(&owner);
+                self.person_inbox_changes.record_change();
             }
             return Ok(());
         }

@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import assert from "node:assert/strict"
 import test from "node:test"
-import { emptyPromptDraft, holdUnsentPrompt, markUnsentPromptDispatched, promptDraftId, readPromptDraft, recoverUnsentPrompts, refuseUnsentPrompt, releaseUnsentPrompt, savePromptDraft, type PromptDraft } from "./drafts.js"
+import { emptyPromptDraft, holdUnsentPrompt, markUnsentPromptDispatched, promptDraftId, readPromptDraft, readUnacceptedPrompt, recoverUnsentPrompts, refuseUnsentPrompt, releaseUnsentPrompt, savePromptDraft, type PromptDraft } from "./drafts.js"
 import type { ClientStorage } from "../platform/client-storage.js"
 import type { KernelId } from "../platform/kernel-link.js"
 
@@ -48,6 +48,19 @@ const transitions = [
   ["quota failure", "keep every pre-existing durable byte"],
   ["dispatch", "reserve refusal bytes before admission"],
 ] as const
+
+test("the machine's copy of a draft holds the words on their way, and their files as long as they fit", () => {
+  const { storage } = memory()
+  const sent = { text: "sent", attachments: [file("a")] }, since = { text: "since", attachments: [] }, large = { text: "large", attachments: [file("b")] }
+  holdUnsentPrompt(storage, "person", { sendId: "1", draftId: "d", draft: sent })
+  assert.deepEqual(readUnacceptedPrompt(storage, "person", "d"), sent)
+  savePromptDraft(storage, "person", "d", since)
+  assert.deepEqual(readUnacceptedPrompt(storage, "person", "d"), join(sent, since))
+  savePromptDraft(storage, "person", "d", large)
+  assert.deepEqual(readUnacceptedPrompt(storage, "person", "d"), { ...join(sent, large), attachments: large.attachments })
+  releaseUnsentPrompt(storage, "person", "1")
+  assert.deepEqual(readUnacceptedPrompt(storage, "person", "d"), large)
+})
 
 test("MP-08/09/10/11 draft state machine transition contract", () => {
   assert.equal(transitions.length, 11)

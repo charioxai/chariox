@@ -35,24 +35,6 @@ test("shell-app-command guards non-finite timestamps, prototype-chain codes, uns
   assert.match(logs.message!, /unknown-time WARN\s+nan-ts/)
   assert.match(logs.message!, /unknown-time INFO\s+huge-ts/)
 
-  const standing = await executeAppCommand(["standing", "list", "todo"], {
-    send: async () => ({
-      AppStanding: {
-        installation_id: "todo",
-        standing: [{
-          standing_id: "st-1",
-          repo: "org/repo",
-          class: "review",
-          account: "acct",
-          expires_at_ms: Number.POSITIVE_INFINITY,
-          uses: 0,
-        }],
-      },
-    }),
-  })
-  assert.equal(standing.ok, true)
-  assert.match(standing.message!, /until unknown-time/)
-
   const protoErr = await executeAppCommand(["status", "todo"], {
     send: async () => ({ AppRequestFailed: { code: "toString" } }),
   })

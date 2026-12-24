@@ -682,10 +682,19 @@ impl Run {
             .await;
         match &outcome {
             // A link that stayed down leaves the staged files, so the same transfer continues.
-            Err(reason) if reason.contains("stayed unreachable") => {}
+            Err(reason) if link_stayed_down(reason) => {}
             Err(_) => {
-                let stage = stage.clone();
-                let _ = tokio::task::spawn_blocking(move || stage.cleanup()).await;
+                let (stage, target) = (stage.clone(), destination.to_owned());
+                let cleaned = tokio::task::spawn_blocking(move || clean_up(&stage, &target))
+                    .await
+                    .unwrap_or_else(|error| Err(error.to_string()));
+                if let Err(error) = cleaned {
+                    crate::logging::warn_with_fields(
+                        "machine_files",
+                        "the staging folder of a failed transfer stayed on the disk",
+                        serde_json::json!({ "error": error }),
+                    );
+                }
             }
             Ok(()) => {}
         }
@@ -711,20 +720,11 @@ impl Run {
             .map_err(|_| "The transfer stopped unexpectedly; nothing was published".to_owned())??;
         self.update(|job| job.state = FileTransferState::Copying);
         let done = Arc::new(AtomicU64::new(0));
-        let copied: Vec<(String, Copied)> = {
-            let results = futures_util::stream::iter(files.to_vec())
-                .map(|item| {
-                    let done = done.clone();
-                    async move { self.copy_item(source_path, stage, &item, &done).await }
-                })
-                .buffer_unordered(FILES_IN_FLIGHT);
-            tokio::pin!(results);
-            let mut copied = Vec::new();
-            while let Some(result) = results.next().await {
-                copied.push(result?);
-            }
-            copied
-        };
+        let copied = copy_each(&self.token, files.to_vec(), |item, stop| {
+            let done = done.clone();
+            async move { self.copy_item(source_path, stage, &item, &done, stop).await }
+        })
+        .await?;
         if self.token.is_raised() {
             return Err(CANCELED.to_owned());
         }
@@ -774,6 +774,7 @@ impl Run {
         stage: &Stage,
         item: &Item,
         done: &Arc<AtomicU64>,
+        stop: CancelToken,
     ) -> Result<(String, Copied), String> {
         stage.check()?;
         let source = format!("{source_path}/{}", item.relative);
@@ -789,7 +790,10 @@ impl Run {
         });
         let mut options = CopyOptions {
             overwrite: false,
-            control: self.control(progress),
+            control: Control {
+                cancel: stop,
+                ..self.control(progress)
+            },
             ..Default::default()
         };
         // A staged folder left by an earlier try may hold the file already; a different one is replaced.
@@ -1001,6 +1005,15 @@ fn publish_folder(
     Ok(())
 }
 
+/// Removes what a failed transfer staged. A move can also fail once its folder is published, when
+/// the source cannot be deleted: nothing is staged then.
+fn clean_up(stage: &Stage, destination: &Path) -> Result<(), String> {
+    if stage.is_published_at(destination) {
+        return Ok(());
+    }
+    stage.cleanup()
+}
+
 fn remove_any(path: &Path) -> std::io::Result<()> {
     if std::fs::symlink_metadata(path)?.is_dir() {
         std::fs::remove_dir_all(path)
@@ -1094,6 +1107,60 @@ fn resolved(path: &Path) -> PathBuf {
     }
 }
 
+/// Whether a copy ended because the link stayed down, which the same transfer can continue.
+fn link_stayed_down(reason: &str) -> bool {
+    reason.contains("stayed unreachable")
+}
+
+/// Copies every item, a few at a time. `copy` is handed the token that stops it: when one item
+/// fails or the job is canceled, the others stop at their next slice, and this ends only after
+/// them. A write that is under way cannot be taken back; one that outlived the copy would put its
+/// file into a staging folder that is being removed.
+async fn copy_each<I, T, F, Fut>(
+    cancel: &CancelToken,
+    items: Vec<I>,
+    copy: F,
+) -> Result<Vec<T>, String>
+where
+    F: Fn(I, CancelToken) -> Fut,
+    Fut: std::future::Future<Output = Result<T, String>>,
+{
+    let (stop_all, stop) = CancelToken::new();
+    let results = futures_util::stream::iter(items)
+        .take_while(|_| std::future::ready(!stop.is_raised()))
+        .map(|item| copy(item, stop.clone()))
+        .buffer_unordered(FILES_IN_FLIGHT);
+    tokio::pin!(results);
+    let mut copied = Vec::new();
+    let mut failure = None;
+    loop {
+        let result = tokio::select! {
+            () = cancel.raised(), if !stop.is_raised() => {
+                let _ = stop_all.send(true);
+                continue;
+            }
+            result = results.next() => result,
+        };
+        match result {
+            Some(Ok(done)) => copied.push(done),
+            // The staged bytes stay for a later resume; stopping the others would remove theirs.
+            Some(Err(reason)) if failure.is_none() && link_stayed_down(&reason) => {
+                return Err(reason);
+            }
+            Some(Err(reason)) => {
+                let _ = stop_all.send(true);
+                failure.get_or_insert(reason);
+            }
+            None => break,
+        }
+    }
+    match failure {
+        Some(reason) => Err(reason),
+        None if cancel.is_raised() => Err(CANCELED.to_owned()),
+        None => Ok(copied),
+    }
+}
+
 #[cfg(test)]
 mod staging_publication_tests {
     use super::*;
@@ -1123,5 +1190,130 @@ mod staging_publication_tests {
             b"untouched bytes"
         );
         assert_eq!(std::fs::read(held.join("new")).unwrap(), b"copied bytes");
+    }
+}
+
+#[cfg(test)]
+mod copy_each_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+    /// One item fails while another is being written: nothing may still write once the copy has
+    /// ended, or its file lands in a staging folder that is being removed.
+    #[tokio::test]
+    async fn a_failed_copy_ends_only_after_the_files_being_written() {
+        let writing = Arc::new(tokio::sync::Notify::new());
+        let written = Arc::new(AtomicBool::new(false));
+        let outcome = copy_each(
+            &CancelToken::default(),
+            vec!["fails", "writes"],
+            |item, _| {
+                let (writing, written) = (writing.clone(), written.clone());
+                async move {
+                    if item == "fails" {
+                        writing.notified().await;
+                        return Err("this file failed".to_owned());
+                    }
+                    let write = tokio::task::spawn_blocking(move || {
+                        writing.notify_one();
+                        std::thread::sleep(Duration::from_millis(300));
+                        written.store(true, Ordering::SeqCst);
+                    });
+                    write.await.map_err(|error| error.to_string())
+                }
+            },
+        )
+        .await;
+        assert_eq!(outcome, Err("this file failed".to_owned()));
+        assert!(
+            written.load(Ordering::SeqCst),
+            "a file is still being written"
+        );
+    }
+
+    /// The others stop at once instead of being copied to their end, and no further one starts.
+    #[tokio::test]
+    async fn a_failed_copy_stops_the_others_and_starts_no_more() {
+        let started = Arc::new(AtomicUsize::new(0));
+        let items: Vec<usize> = (0..50).collect();
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(10),
+            copy_each(&CancelToken::default(), items, |item, stop| {
+                started.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    if item == 0 {
+                        return Err::<(), _>("this file failed".to_owned());
+                    }
+                    stop.raised().await;
+                    Err(CANCELED.to_owned())
+                }
+            }),
+        )
+        .await
+        .expect("the others are stopped");
+        assert_eq!(outcome, Err("this file failed".to_owned()));
+        assert!(started.load(Ordering::SeqCst) <= FILES_IN_FLIGHT);
+    }
+
+    #[tokio::test]
+    async fn a_canceled_copy_waits_for_its_files_too() {
+        let (raise, cancel) = CancelToken::new();
+        let ended = Arc::new(AtomicUsize::new(0));
+        let copying = copy_each(&cancel, vec![0, 1, 2], |_, stop| {
+            let ended = ended.clone();
+            async move {
+                stop.raised().await;
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                ended.fetch_add(1, Ordering::SeqCst);
+                Err::<(), _>(CANCELED.to_owned())
+            }
+        });
+        let (outcome, _) = tokio::join!(copying, async { raise.send(true) });
+        assert_eq!(outcome, Err(CANCELED.to_owned()));
+        assert_eq!(ended.load(Ordering::SeqCst), 3);
+    }
+
+    /// The staged bytes of a link that stayed down are kept, so its files are not stopped, which
+    /// would remove them.
+    #[tokio::test]
+    async fn a_link_that_stayed_down_stops_no_other_file() {
+        let stopped = Arc::new(AtomicBool::new(false));
+        let outcome = copy_each(&CancelToken::default(), vec![0, 1], |item, stop| {
+            let stopped = stopped.clone();
+            async move {
+                if item == 0 {
+                    return Err::<(), _>("The machine stayed unreachable for 3 s".to_owned());
+                }
+                stop.raised().await;
+                stopped.store(true, Ordering::SeqCst);
+                Err(CANCELED.to_owned())
+            }
+        })
+        .await;
+        assert!(outcome.unwrap_err().contains("stayed unreachable"));
+        assert!(!stopped.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn a_failure_after_publication_finds_nothing_staged_to_remove() {
+        let base = tempfile::tempdir().unwrap();
+        let (staged, target) = (base.path().join(".staged"), base.path().join("copy"));
+        let stage = Stage::open(staged.clone()).unwrap();
+        std::fs::write(staged.join("file"), "text").unwrap();
+        publish_folder(&stage, &target, false, None).unwrap();
+        assert_eq!(clean_up(&stage, &target), Ok(()));
+        assert_eq!(std::fs::read(target.join("file")).unwrap(), b"text");
+    }
+
+    #[test]
+    fn a_failure_before_publication_removes_what_was_staged() {
+        let base = tempfile::tempdir().unwrap();
+        let (staged, target) = (base.path().join(".staged"), base.path().join("copy"));
+        std::fs::create_dir(&target).unwrap();
+        let stage = Stage::open(staged.clone()).unwrap();
+        std::fs::write(staged.join("file"), "text").unwrap();
+        assert_eq!(clean_up(&stage, &target), Ok(()));
+        assert!(!staged.exists());
+        assert!(target.exists(), "another folder of that name is left alone");
     }
 }

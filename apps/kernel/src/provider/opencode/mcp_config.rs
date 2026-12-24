@@ -14,6 +14,7 @@ pub(super) fn runtime_mcp_env(
     let Some(request) = request else {
         return Ok(env);
     };
+    // `codemode: false`: an agent sees each tool by its name instead of one tool that runs code.
     let mut config = serde_json::Map::new();
     let mut mcp = serde_json::Map::new();
     let provider_mcp_servers = super::super::mcp_proxy::provider_facing_mcp_proxy_configs(
@@ -36,9 +37,9 @@ pub(super) fn runtime_mcp_env(
             serde_json::json!({
                 "type": "remote",
                 "url": binding.server_url,
-                "enabled": true,
                 "oauth": false,
-                "timeout": 300_000,
+                "codemode": false,
+                "timeout": {"execution": 300_000},
                 "headers": {
                     "Authorization": format!("Bearer {}", binding.auth_token),
                 }
@@ -46,7 +47,7 @@ pub(super) fn runtime_mcp_env(
         );
     }
     if !mcp.is_empty() {
-        config.insert("mcp".to_string(), serde_json::Value::Object(mcp));
+        config.insert("mcp".to_string(), serde_json::json!({ "servers": mcp }));
     }
     if !config.is_empty() {
         env.insert(
@@ -79,7 +80,9 @@ fn opencode_mcp_config(server: &CharioxMcpServerConfig) -> serde_json::Value {
             let mut config = serde_json::json!({
                 "type": "local",
                 "command": command_parts,
-                "enabled": server.enabled,
+                "disabled": !server.enabled,
+                "codemode": false,
+                "timeout": opencode_mcp_timeout(server),
                 "environment": environment,
             });
             if let Some(cwd) = cwd {
@@ -109,21 +112,28 @@ fn opencode_mcp_config(server: &CharioxMcpServerConfig) -> serde_json::Value {
             serde_json::json!({
                 "type": "remote",
                 "url": url,
-                "enabled": server.enabled,
+                "disabled": !server.enabled,
+                "codemode": false,
                 "oauth": false,
-                "timeout": opencode_mcp_timeout_ms(server),
+                "timeout": opencode_mcp_timeout(server),
                 "headers": headers,
             })
         }
     }
 }
 
-fn opencode_mcp_timeout_ms(server: &CharioxMcpServerConfig) -> u64 {
-    server
-        .tool_timeout_sec
-        .or(server.startup_timeout_sec)
-        .unwrap_or(45)
-        .saturating_mul(1_000)
+fn opencode_mcp_timeout(server: &CharioxMcpServerConfig) -> serde_json::Value {
+    let mut timeout = serde_json::json!({
+        "execution": server
+            .tool_timeout_sec
+            .or(server.startup_timeout_sec)
+            .unwrap_or(45)
+            .saturating_mul(1_000),
+    });
+    if let Some(startup) = server.startup_timeout_sec {
+        timeout["startup"] = startup.saturating_mul(1_000).into();
+    }
+    timeout
 }
 
 #[cfg(test)]
@@ -142,11 +152,12 @@ mod tests {
         let env = super::runtime_mcp_env(Some(&request)).expect("config");
         let config: serde_json::Value =
             serde_json::from_str(&env[super::OPENCODE_CONFIG_CONTENT_ENV]).expect("json");
-        let servers: Vec<_> = config["mcp"]
+        let servers: Vec<_> = config["mcp"]["servers"]
             .as_object()
             .expect("mcp servers")
             .keys()
             .collect();
         assert_eq!(servers, ["chariox"]);
+        assert_eq!(config["mcp"]["servers"]["chariox"]["codemode"], false);
     }
 }

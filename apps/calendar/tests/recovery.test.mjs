@@ -7,6 +7,7 @@ import { EventEmitter } from 'node:events';
 import { createCalendar } from '../runtime/calendar.mjs';
 import { remoteCalendars } from '../runtime/sync.mjs';
 import { calendarRequest } from '../runtime/transport.mjs';
+import { groupOf } from './groups.mjs';
 
 const day = 86400000;
 const startMs = Math.floor(Date.now() / day) * day + day + 12 * 3600000;
@@ -284,8 +285,7 @@ for (const kind of ['Google', 'Graph', 'CalDAV']) {
       const guests = name === 'calendar_invite' ? [guest] : [];
       const input = { ...f.draft, guests };
       if (guests.length) {
-        const action = f.tools().view_actions().find((a) => a.name === name);
-        assert.equal(action.effect, 'person_confirmed');
+        assert.equal(groupOf(name), 'invite');
         f.tools().calendar_invite_preview(input);
         assert.equal(f.writes.length, 0);
       }

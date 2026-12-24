@@ -24,6 +24,7 @@ mod totp;
 mod vault_activity;
 pub(crate) use http_boundary::HttpSecretBoundary;
 use http_boundary::{decode_http_response, http_error};
+pub(crate) mod private_text;
 mod vault;
 pub(crate) use vault::chariox_encrypted_vault_unlock_snapshot;
 pub(crate) use vault::chariox_vault_held_for_another;
@@ -49,7 +50,8 @@ pub use vault::{
     change_chariox_encrypted_vault_passphrase, chariox_encrypted_vault_status,
     chariox_vault_single_use_unlocked, clear_all_chariox_encrypted_vault_unlocks,
     clear_vault_unlock_at_start, create_or_reopen_vault_from_key_seed_marked,
-    create_vault_from_key_seed, export_transferred_vault_snapshot, export_vault_key_seed,
+    create_vault_from_key_seed, export_transferred_vault_snapshot,
+    export_transferred_vault_snapshot_filtered, export_vault_key_seed,
     extend_chariox_encrypted_vault, finish_seed_vault_ownership, init_vault_process_started_at_ms,
     install_transferred_vault_snapshot, is_chariox_vault_locked_error,
     lock_chariox_encrypted_vault, process_memory_vault_status, restore_transferred_vault_unlock,

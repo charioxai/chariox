@@ -306,6 +306,150 @@ async fn remote_queue_advance_returns_successor_and_records_once() {
     assert_busy_activity_is_durable(&fixture.runtime);
 }
 
+/// Row 1894: the turn before failed and holds the queue. The person's next message lets it go on:
+/// the one that waited goes first.
+#[tokio::test]
+async fn a_new_message_releases_the_queue_of_an_agent_on_another_machine() {
+    let fixture = queue_fixture(true, false).await;
+    submit_prompt(&fixture, "failed remote prompt");
+    let waiting = submit_prompt(&fixture, "waiting remote prompt");
+    cancel_active(&fixture);
+    let queued = || {
+        let session = fixture
+            .runtime
+            .owned
+            .session_store
+            .get_session(&fixture.session_id)
+            .unwrap();
+        let (_, queued) = fixture
+            .runtime
+            .owned
+            .prompt_state_owner
+            .state_parts(&session, &fixture.agent_id);
+        queued
+            .iter()
+            .map(|prompt| prompt.prompt().to_string())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(queued(), [waiting.prompt()]);
+
+    let submission = fixture
+        .runtime
+        .submit_prepared_prompt(KernelPreparedPromptSubmission {
+            session_id: fixture.session_id.clone(),
+            prompt: PromptQueueItem::new(
+                "queue-advance-next",
+                &fixture.attachment_id,
+                &fixture.agent_id,
+                "next remote prompt",
+                PromptStatus::Queued,
+            ),
+            force_queue: false,
+            refresh_projection: true,
+        })
+        .await
+        .expect("the next message is taken");
+    assert!(matches!(
+        submission.outcome,
+        PromptSubmissionOutcome::Queued { .. }
+    ));
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while queued() != ["next remote prompt"] {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("the waiting message was not started: {:?}", queued()));
+}
+
+/// Row 1894: a restarting machine makes the message and the two behind it wait. Its answer to the
+/// first ends that wait for all: a refusal holds the two again, and nothing starts them by itself.
+#[tokio::test]
+async fn the_machines_answer_ends_the_wait_of_the_messages_behind_the_first() {
+    for refused in [false, true] {
+        let fixture = queue_fixture(true, false).await;
+        submit_prompt(&fixture, "before");
+        for text in ["one", "two", "three"] {
+            submit_prompt(&fixture, text);
+        }
+        cancel_active(&fixture);
+        let owned = &fixture.runtime.owned;
+        let start_first = || {
+            owned
+                .advance_next_queued_remote_prompt_dispatch(&fixture.session_id, &fixture.agent_id)
+                .unwrap()
+                .and_then(|submission| submission.remote_dispatch)
+                .expect("the first message is sent")
+        };
+        let queued = || {
+            let session = owned
+                .session_store
+                .get_session(&fixture.session_id)
+                .unwrap();
+            let (_, queued) = owned
+                .prompt_state_owner
+                .state_parts(&session, &fixture.agent_id);
+            queued
+                .iter()
+                .map(|prompt| {
+                    (
+                        prompt.prompt().to_string(),
+                        prompt.launch_wait().map(str::to_string),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let waits = |text: &str| (text.to_string(), Some("Waiting for builder".to_string()));
+
+        let first = start_first();
+        owned
+            .defer_remote_dispatch_for_memory(&first, "Waiting for builder")
+            .unwrap();
+        assert_eq!(queued(), [waits("one"), waits("two"), waits("three")]);
+        assert_eq!(
+            owned.prompt_state_owner.provider_launch_waiters(),
+            [(fixture.session_id.clone(), fixture.agent_id.clone())]
+        );
+
+        let again = start_first();
+        assert_eq!(again.prompt_id, first.prompt_id);
+        let error = crate::error::DaemonError::RemotePromptRejected {
+            reason: crate::transport::relay_peer::LeasedPromptRejection::ExecutableMissing,
+        };
+        owned
+            .settle_remote_dispatch_if_current(
+                &again,
+                if refused {
+                    Err(&error)
+                } else {
+                    Ok("worker-run-after-restart")
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            queued(),
+            [("two".to_string(), None), ("three".to_string(), None)],
+            "refused: {refused}"
+        );
+        assert!(
+            owned
+                .prompt_state_owner
+                .provider_launch_waiters()
+                .is_empty(),
+            "nothing is left that the machine's return would start; refused: {refused}"
+        );
+        assert_eq!(
+            owned
+                .agent_store
+                .get_agent(&fixture.agent_id)
+                .unwrap()
+                .state()
+                == crate::agent::AgentState::Error,
+            refused
+        );
+    }
+}
+
 #[tokio::test]
 async fn local_queue_activation_and_dispatch_transfer_the_activity_guard_once() {
     let fixture = queue_fixture(false, true).await;

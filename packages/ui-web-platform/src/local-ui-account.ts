@@ -7,6 +7,7 @@ import {
 } from "@chariox/kernel-client/ipc-relay-control-requests"
 import type { CloudRelayLoginPoll, CloudRelayLoginStart, CloudRelayProfile } from "@chariox/kernel-client/kernel-types"
 import { createStore, type Store } from "@chariox/terminal-domain"
+import { localUiAccountJoin, type LocalUiAccountJoin } from "./local-ui-account-join.js"
 
 export type LocalUiAccountState =
   | { readonly phase: "checking" | "starting" | "signing-out" | "finished" }
@@ -20,9 +21,12 @@ export interface LocalUiAccount {
   readonly state: Pick<Store<LocalUiAccountState>, "get" | "subscribe">
   /** Asks the kernel which account is linked, as soon as it can be reached. */
   read(): Promise<void>
-  signIn(): Promise<void>
+  /** `bringAlong`: what other accounts have on this device is offered to the new one afterwards. */
+  signIn(bringAlong?: boolean): Promise<void>
   cancel(): void
   signOut(): Promise<void>
+  /** What other accounts have on this device. */
+  readonly others: LocalUiAccountJoin
 }
 
 // Once an account is linked, a page opened before is refused everything; one opened after may only not sign in a second time.
@@ -41,7 +45,9 @@ export function localUiAccount(deps: {
    * The account changed: opens the page, and every other open one, anew. A connection keeps the identity it was opened with, so an
    * account counts from the next one, and a page that stayed would keep its connections to the account's other machines.
    */
-  readonly changed: (account: "signed-in" | "signed-out") => void
+  readonly changed: (account: "signed-in" | "signed-out", bringAlong: boolean) => void
+  /** Whether the sign-in that opened this page was to bring everything along. */
+  readonly bringAlong?: boolean
   readonly now?: () => number
   readonly wait?: (ms: number) => Promise<void>
 }): LocalUiAccount {
@@ -51,7 +57,9 @@ export function localUiAccount(deps: {
   const set = (next: LocalUiAccountState) => state.update(() => next)
   // Counts up when a sign-in starts or ends, so an older one's late answers change nothing.
   let attempt = 0
-  const finish = (account: "signed-in" | "signed-out") => { attempt++; set({ phase: "finished" }); deps.changed(account) }
+  let bringAlong = false
+  const others = localUiAccountJoin({ request: deps.request, linkUp: deps.linkUp, bringAlong: deps.bringAlong ?? false, wait })
+  const finish = (account: "signed-in" | "signed-out") => { attempt++; set({ phase: "finished" }); deps.changed(account, account === "signed-in" && bringAlong) }
   const answer = async <T>(request: Record<string, unknown>, variant: string): Promise<T> => {
     const response = await deps.request(request) as Record<string, T> | null
     const value = response?.[variant]
@@ -83,6 +91,7 @@ export function localUiAccount(deps: {
 
   return {
     state,
+    others,
     async read() {
       const mine = attempt
       await deps.linkUp()
@@ -91,11 +100,13 @@ export function localUiAccount(deps: {
       try { profile = (await answer<{ profile?: CloudRelayProfile | null }>(cloudRelayStatusRequest(), "CloudRelayStatus")).profile ?? null } catch { /* no account */ }
       if (attempt !== mine || state.get().phase !== "checking") return
       set(profile ? { phase: "signed-in", email: profile.email } : { phase: "signed-out" })
+      void others.look()
       // The kernel connects by itself after an approval; asking once more finishes a first connection that failed.
       if (profile && profile.token_expires_at_ms == null) await deps.request(connectCloudRelayRequest()).catch(() => {})
     },
-    async signIn() {
+    async signIn(bringEverythingAlong = false) {
       if (state.get().phase !== "signed-out") return
+      bringAlong = bringEverythingAlong
       const mine = ++attempt
       set({ phase: "starting" })
       try { await deps.ready() } catch (error) {

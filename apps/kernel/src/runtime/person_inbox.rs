@@ -19,6 +19,7 @@ use crate::runtime::state::calls_runtime::CALL_CARD_TYPE;
 use crate::runtime::state::KernelRuntimeState;
 use crate::session::{unix_epoch_ms, RuntimeInteraction, RuntimeSession, DEFAULT_LOCAL_USER_ID};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 pub(crate) mod app;
 pub(crate) mod cloud_machine;
@@ -27,8 +28,14 @@ mod device;
 pub(crate) mod kernel_presence;
 pub(crate) mod listing;
 pub(crate) mod phone;
+pub(crate) mod phone_sign_in;
 mod provider_account;
+#[cfg(test)]
+pub(crate) use provider_account::reconcile_claude_setup_token_expiry_notices;
+pub(crate) mod saving_stopped;
+mod slice_updated;
 mod sms;
+pub(crate) use sms::text_link_for_thread;
 
 /// What an agent sends with `chariox.notify_person`.
 pub(crate) struct PersonNotice {
@@ -213,6 +220,28 @@ pub(crate) fn locked_incoming_call_inbox_response(
             interaction.retain_choices(|choice| {
                 matches!(choice.id(), "answer" | "decline" | "agent_answers")
             });
+            // The reason may name the person's account, and its settings page needs the unlocked phone.
+            if let Some(call) = interaction.call().cloned() {
+                if let Some(unavailable) = &call.agent_unavailable {
+                    let reason = if unavailable.remedy == Some(crate::local::CallAgentRemedy::Wifi)
+                    {
+                        unavailable.reason.clone()
+                    } else {
+                        crate::runtime::state::calls_runtime::card_copy(
+                            CALL_CARD_TYPE,
+                            "agent_unavailable",
+                            &[],
+                        )
+                    };
+                    interaction = interaction.with_call(crate::local::CallCard {
+                        agent_unavailable: Some(crate::local::CallAgentUnavailable {
+                            reason,
+                            remedy: None,
+                        }),
+                        ..call
+                    });
+                }
+            }
             let card_id = interaction.id().to_owned();
             let origin = inbox.interaction_origin(None, &interaction);
             PersonInboxCard {
@@ -278,7 +307,10 @@ pub(crate) fn execute_set_inbox_card_state(
                 dismiss_interactions.push((session_id, card_id));
                 continue;
             }
-            (Some((_, CardKind::NeedsYou { .. })), InboxCardChange::Dismiss {}) => {
+            (
+                Some((_, CardKind::NeedsYou { .. })),
+                InboxCardChange::Dismiss {} | InboxCardChange::SignOut {},
+            ) => {
                 return Err(refused(
                     "A needs-you card leaves when it is answered or dismissed in its decision.",
                 ))
@@ -289,6 +321,9 @@ pub(crate) fn execute_set_inbox_card_state(
                 )))
             }
         };
+        if runtime_state.change_saving_stopped_card(&card_id, &request.change, now) {
+            continue;
+        }
         by_owner.entry(owner).or_default().push(card_id);
     }
     for (session_id, interaction_id) in dismiss_interactions {
@@ -370,6 +405,45 @@ pub(crate) fn notify_person(
     agent_owner_user_id: &str,
     notice: PersonNotice,
 ) -> Result<String, DaemonError> {
+    store_notice(
+        runtime_state,
+        session,
+        agent_id,
+        agent_owner_user_id,
+        notice,
+        "notice_",
+    )
+}
+
+pub(crate) use crate::durable_state::CALL_SUMMARY_NOTICE_PREFIX;
+
+/// Tells the person how an agent's call went. The card's id names the call, so that it goes with the call.
+pub(crate) fn notify_person_of_call(
+    runtime_state: &KernelRuntimeState,
+    session: &RuntimeSession,
+    agent_id: &str,
+    agent_owner_user_id: &str,
+    call_id: &str,
+    notice: PersonNotice,
+) -> Result<String, DaemonError> {
+    store_notice(
+        runtime_state,
+        session,
+        agent_id,
+        agent_owner_user_id,
+        notice,
+        &format!("{CALL_SUMMARY_NOTICE_PREFIX}{call_id}:"),
+    )
+}
+
+fn store_notice(
+    runtime_state: &KernelRuntimeState,
+    session: &RuntimeSession,
+    agent_id: &str,
+    agent_owner_user_id: &str,
+    notice: PersonNotice,
+    card_id_prefix: &str,
+) -> Result<String, DaemonError> {
     if !runtime_state.acts_for_room_owner(session, agent_owner_user_id) {
         return Err(refused(
             "chariox.notify_person notifies the Room's owner; a guest's agent cannot use it. Ask in the Room instead.",
@@ -385,7 +459,10 @@ pub(crate) fn notify_person(
     let stored = runtime_state
         .durable_state_store()
         .record_person_notice(StoredNotice {
-            card_id: format!("notice_{created_at_ms}_{:016x}", rand::random::<u64>()),
+            card_id: format!(
+                "{card_id_prefix}{created_at_ms}_{:016x}",
+                rand::random::<u64>()
+            ),
             owner_user_id: session.owner_user_id().to_owned(),
             session_id: session.id().to_owned(),
             agent_id: agent_id.to_owned(),
@@ -484,19 +561,28 @@ impl OwnedInbox {
                 }
             }
         }
+        let config_snapshot = runtime_state.config_projection_snapshot();
+        provider_account::reconcile_claude_setup_token_expiry_notices(
+            runtime_state,
+            &config_snapshot,
+            &account_owner,
+            now_ms,
+        );
         let mut state = PersonInboxState::default();
         let mut cleared_stale = false;
         let mut authority_app_rules = BTreeMap::<String, AppNotificationRule>::new();
         for owner in owners {
-            let owned = store.person_inbox_state(&owner, now_ms)?;
-            for notice in owned.notices {
+            // A dismissed one too: when the account breaks again, that is news.
+            for notice in store.person_inbox_all_notices(&owner, now_ms)? {
                 if provider_account::is_sign_in_notice(&notice)
                     && !provider_account::notice_still_applies(runtime_state, &notice)
                 {
                     let _ = store.remove_person_notice(&notice.owner_user_id, &notice.card_id);
                     cleared_stale = true;
-                    continue;
                 }
+            }
+            let owned = store.person_inbox_state(&owner, now_ms)?;
+            for notice in owned.notices {
                 let room_owner = room_owners.get(notice.session_id.as_str());
                 let keep = room_owner == Some(&owner)
                     || ((owner == user || owner == account_owner)
@@ -531,6 +617,9 @@ impl OwnedInbox {
             }
         }
         state.app_rules.extend(authority_app_rules);
+        if let Some(notice) = runtime_state.saving_stopped_notice(&account_owner) {
+            state.notices.push(notice);
+        }
         if cleared_stale {
             runtime_state.record_person_inbox_change();
         }
@@ -1242,7 +1331,9 @@ impl OwnedInbox {
             let action = provider_account::action(notice)
                 .or_else(|| sms::action(notice))
                 .or_else(|| phone::action(notice))
-                .or_else(|| app::action(notice));
+                .or_else(|| app::action(notice))
+                .or_else(|| device_action(notice, &self.kernel_id))
+                .or_else(|| phone_sign_in::action(notice));
             let room = self
                 .sessions
                 .iter()
@@ -1365,6 +1456,14 @@ fn interaction_agent_is_live(session: &RuntimeSession, interaction: &RuntimeInte
         .agents()
         .iter()
         .any(|agent| agent.id() == agent_id && !agent.archived())
+}
+
+/// What a card about this machine's own device offers. Off Linux nothing raises one.
+#[cfg(any(all(target_os = "linux", not(chariox_device_unsupported)), test))]
+use device::action as device_action;
+#[cfg(not(any(all(target_os = "linux", not(chariox_device_unsupported)), test)))]
+fn device_action(_notice: &StoredNotice, _kernel_id: &str) -> Option<PersonInboxNoticeAction> {
+    None
 }
 
 fn notice_card_type(notice: &StoredNotice) -> Option<&'static str> {

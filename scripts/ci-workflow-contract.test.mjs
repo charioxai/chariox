@@ -1,5 +1,8 @@
 import assert from "node:assert/strict"
-import { readFile } from "node:fs/promises"
+import { spawnSync } from "node:child_process"
+import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 import test from "node:test"
 
 const workflow = await readFile(new URL("../.github/workflows/ci.yml", import.meta.url), "utf8")
@@ -74,4 +77,37 @@ test("removing, weakening, or masking the non-test kernel binary gate is detecte
     assert.notEqual(mutated, workflow, `mutation ${label} must change workflow`)
     assert.throws(() => assertNonTestKernelBinaryGate(mutated), label)
   }
+})
+
+test("row 2177: the newest Node.js release reaches the kernel's compiler tests through sudo", async t => {
+  const start = workflow.indexOf("      - name: Test the workflow compiler with the newest Node.js release\n")
+  assert.ok(start >= 0)
+  const script = workflow
+    .slice(start, workflow.indexOf("\n        env:\n", start))
+    .split("        run: |\n")[1]
+    .split("\n")
+    .map(line => line.slice(10))
+    .join("\n")
+  const root = await mkdtemp(join(tmpdir(), "newest-node-"))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const bins = join(root, "kernel-lib-bins")
+  const tools = join(root, "tools")
+  const program = async (path, text) => writeFile(path, `#!/bin/bash\n${text}\n`, { mode: 0o755 })
+  await Promise.all([mkdir(bins), mkdir(tools), mkdir(join(root, "apps/kernel"), { recursive: true }), mkdir(join(root, "scripts/ci"), { recursive: true })])
+  await Promise.all([
+    copyFile(new URL("ci/delegated.sh", import.meta.url), join(root, "scripts/ci/delegated.sh")),
+    writeFile(join(bins, "manifest.json"), JSON.stringify({ test_binary: "kernel-tests" })),
+    program(join(bins, "kernel-tests"), 'echo "tests=$1 node=$NODE"'),
+    program(join(tools, "node"), "echo v99.0.0"),
+    // sudo and systemd-run hand on only what they are told to, as the real ones do.
+    program(join(tools, "sudo"), `exec env -i PATH="${tools}:/usr/bin:/bin" "$@"`),
+    program(join(tools, "systemd-run"), 'keep=(); while [ "$1" != -- ]; do case "$1" in --setenv=*) keep+=("${1#--setenv=}");; esac; shift; done; shift; exec env -i "${keep[@]}" "$@"'),
+  ])
+  const run = spawnSync("bash", ["-e", "-o", "pipefail", "-c", script], {
+    cwd: root,
+    encoding: "utf8",
+    env: { PATH: `${tools}:/usr/bin:/bin`, HOME: root, RUNNER_TEMP: root },
+  })
+  assert.equal(run.status, 0, run.stderr)
+  assert.equal(run.stdout, `v99.0.0\ntests=workflow_code node=${join(tools, "node")}\n`)
 })

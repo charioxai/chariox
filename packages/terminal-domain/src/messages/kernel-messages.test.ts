@@ -3,7 +3,7 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 import type { KernelId, KernelRequest } from "../platform/kernel-link.js"
-import { createKernelMessagesClient, isSmsCapableKernel } from "./messages-client.js"
+import { createKernelMessagesClient, isSmsCapableKernel, smsMessageOf, smsThreadOf } from "./messages-client.js"
 import {
   kernelSupportsMessages,
   messagesStatusOf,
@@ -140,10 +140,32 @@ test("createKernelMessagesClient sends typed commands and parses replies", async
 })
 
 
+test("a refusal of the machine keeps its own code and sentence", async () => {
+  const client = createKernelMessagesClient("phone-1" as KernelId, {
+    send: async () => {
+      throw Object.assign(new Error("kernel transport `messages` failed: relay transport `messages` failed with code `messages_thread_not_found` (retryable=false): That message thread was not found."), { code: "local_transport_error" })
+    },
+  })
+  await assert.rejects(client.getThread("sms-thread-abc"), { code: "messages_thread_not_found", message: "That message thread was not found." })
+})
+
 test("Messages is available to connected personal kernels from local protocol 1040", () => {
   const connectivity = { state: "connected" as const, protocol: 1040 }
   assert.equal(kernelSupportsMessages({ connectivity: { ...connectivity, protocol: 1039 } }), false)
   assert.equal(kernelSupportsMessages({ connectivity }), true)
   assert.equal(kernelSupportsMessages({ connectivity, shared: true }), false)
   assert.equal(kernelSupportsMessages({ connectivity: { state: "offline" } }), false)
+})
+
+test("row 1968: a text says why its words are missing, also for a reason a later machine adds", () => {
+  const message = {
+    seq: 1, message_id: "m1", thread_id: "t1", peer: "+15550000100", direction: "inbound", state: "received", body: "", timestamp_ms: 1, sent_by: "peer",
+  }
+  const thread = {
+    thread_id: "t1", peer: "+15550000100", can_reply: true, last_message_preview: "", last_message_at_ms: 1, unread_count: 0, last_message_direction: "inbound",
+  }
+  for (const [sent, read] of [[undefined, undefined], [null, undefined], ["vault", "vault"], ["other_vault", "other_vault"], ["later", "vault"]] as const) {
+    assert.equal(smsMessageOf({ ...message, text_locked: sent })?.text_locked, read)
+    assert.equal(smsThreadOf({ ...thread, text_locked: sent })?.text_locked, read)
+  }
 })

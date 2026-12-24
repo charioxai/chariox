@@ -549,6 +549,40 @@ fn settle_source(
     }
 }
 
+/// On a watched process's `detail`: the agent asked for this cancel from one of its own turns, so
+/// its exit is no news to the agent (row 1738).
+const CANCEL_ASKED_BY_AGENT: &str = "cancel_asked_by_agent";
+
+/// A turn that waits on a watched process after the agent cancelled it wants to hear that the
+/// process is gone: its exit is told again.
+pub(super) fn tell_cancelled_exits(
+    tx: &Transaction<'_>,
+    waited: &[&Registration],
+) -> Result<(), DaemonError> {
+    for reg in waited {
+        let payload: Option<String> = tx
+            .query_row(
+                "SELECT payload FROM agent_wakes WHERE id=?1",
+                [&reg.source_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(sql)?;
+        let Some(payload) = payload else {
+            continue;
+        };
+        let mut wake: AgentWake = decode(&payload)?;
+        if wake
+            .detail
+            .as_object_mut()
+            .is_some_and(|detail| detail.remove(CANCEL_ASKED_BY_AGENT).is_some())
+        {
+            save_wake(tx, &wake)?;
+        }
+    }
+    Ok(())
+}
+
 fn handle_cancel_receipt(tx: &Transaction<'_>, wake: &AgentWake) -> Result<(), DaemonError> {
     tx.execute("UPDATE agent_inbox SET payload=json_set(payload,'$.state','handled') WHERE room_id=?1 AND agent_id=?2 AND source_id=?3 AND occurrence_id=?4 AND json_extract(payload,'$.state') NOT IN ('handled','expired','failed')",params![wake.room_id,wake.agent_id,wake.id,format!("{}-cancelled",wake.id)]).map_err(sql)?;
     Ok(())
@@ -680,7 +714,10 @@ fn fire_one(
     }
     // A blocked task takes no further paid check-in until its owner decides. Its timer
     // ends here with that reason; left scheduled it would sit past due with no outcome.
-    if t.state == ExecutionState::Blocked {
+    // A one-shot timer still fires, once, when only the end of its turn blocked the task: it may be
+    // the agent's second wake for work it watches (row 2129).
+    let last_wake = wake.interval_ms.is_none() && super::transitions::blocked_by_its_turn_end(&t);
+    if t.state == ExecutionState::Blocked && !last_wake {
         let reason = format!("the agent is waiting: {}", t.reason);
         cancel_settle_because(tx, &mut wake, now, Some(&reason))?;
         return Ok(Some(wake));
@@ -1125,6 +1162,7 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
             payload["end"] = match end {
                 WakeEnd::Succeeded => "succeeded",
                 WakeEnd::Failed => "failed",
+                WakeEnd::Unknown => "unknown",
                 WakeEnd::Lost => "lost",
             }
             .into();
@@ -1255,6 +1293,12 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
                 }
                 // A stop request cannot settle an executing resource.
                 wake.state = "cancelling".into();
+                if prompt.is_some()
+                    && wake.kind == "process"
+                    && (wake.detail.is_null() || wake.detail.is_object())
+                {
+                    wake.detail[CANCEL_ASKED_BY_AGENT] = true.into();
+                }
                 if let Some(o) = t.obligations.iter_mut().find(|o| o.id == id) {
                     o.dispatch_state = "cancel_requested".into();
                 }
@@ -1513,7 +1557,7 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
                     };
                     super::supervision::cancel_intent(tx, &mut t, reason)?;
                     if !deadline {
-                        t.reason = "Room ended or agent removed".into();
+                        t.reason = super::ROOM_ENDED_OR_AGENT_REMOVED_REASON.into();
                     }
                     t.revision += 1;
                     save(tx, &t)?;
@@ -1606,8 +1650,9 @@ fn settle_process_exit(
         wake.exit_code = exit_code;
         cancel_settle(tx, &mut wake, now)?;
         // Row 868: a stop someone asked for ends the wait; its exit starts no turn unless a
-        // yield still waits on it (that task must learn its source is gone).
-        if t.state != ExecutionState::Waiting {
+        // yield still waits on it (that task must learn its source is gone). The agent's own stop
+        // is no news to any of its tasks, as with a timer it cancels (row 1738).
+        if t.state != ExecutionState::Waiting || wake.detail[CANCEL_ASKED_BY_AGENT] == true {
             handle_cancel_receipt(tx, &wake)?;
         }
         return Ok(Outcome::Wakes(vec![wake]));

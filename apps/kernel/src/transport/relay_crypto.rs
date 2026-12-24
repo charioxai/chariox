@@ -114,6 +114,14 @@ pub(crate) fn encrypt_payload_for_peer_bound(
     })
 }
 
+/// How long the text in it is, which a payload does not hide.
+pub(crate) fn plaintext_length(payload: &EncryptedRelayPayload) -> Option<usize> {
+    decode_bytes(&payload.ciphertext, "decode peer ciphertext")
+        .ok()?
+        .len()
+        .checked_sub(TAG_LEN)
+}
+
 pub(crate) fn decrypt_payload_for_private_key_bound(
     private_key_base64: &str,
     payload: &EncryptedRelayPayload,

@@ -1,5 +1,8 @@
 //! MP-08 / MP-09 / MP-10 / MP-11 A02: home-owned task/inbox transactions.
 //! No provider I/O occurs here. Intent commits precede every dispatch.
+pub(crate) const ROOM_ENDED_OR_AGENT_REMOVED_REASON: &str = "Room ended or agent removed";
+
+pub(crate) mod answer_excerpt;
 #[cfg(test)]
 mod batch_task_tests;
 #[cfg(test)]
@@ -61,6 +64,7 @@ mod message_reply_tests;
 pub(crate) mod outside;
 #[cfg(test)]
 mod outside_tests;
+pub(in crate::durable_state) mod owner_enrollment;
 pub(crate) mod peer_follows;
 #[cfg(test)]
 mod peer_room_reply_tests;
@@ -71,7 +75,7 @@ mod plain_tests;
 mod quarantine;
 #[cfg(test)]
 mod queued_message_tests;
-mod replies;
+pub(crate) mod replies;
 #[cfg(test)]
 mod reply_terminal_tests;
 mod settled_waits;
@@ -84,6 +88,7 @@ pub(in crate::durable_state) use supervision::HANDING_OVER_REASON;
 mod sweep_set_retirement_tests;
 #[cfg(test)]
 mod tests;
+mod told_answers;
 mod transition_log;
 mod transitions;
 mod types;
@@ -91,6 +96,7 @@ pub(crate) use delivery::batch_woken_task;
 pub(crate) use types::{DelegateGoneReason, ReplyOutcome};
 #[cfg(test)]
 mod wait_recheck_tests;
+mod wait_takeovers;
 #[cfg(test)]
 mod wake_tests;
 mod wakeable;
@@ -123,6 +129,8 @@ pub(crate) use types::{
 };
 pub(crate) const SWEEP_MS: u64 = 30_000;
 pub(crate) const DELIVERY_TIMEOUT_MS: u64 = 120_000;
+/// Bytes of an event's payload as JSON: a message between agents is carried whole up to here.
+pub(crate) const MESSAGE_LIMIT: usize = 32_768;
 /// Every wait ends: one without its own deadline times out after 30 minutes, so an agent whose
 /// sources never report still wakes and can tell it is stuck.
 pub(crate) const DEFAULT_WAIT_TIMEOUT_MS: u64 = 30 * 60 * 1_000;
@@ -171,6 +179,10 @@ pub(super) fn initialize(db: &mut Connection) -> Result<(), DaemonError> {
     CREATE TABLE IF NOT EXISTS agent_reply_turn_outcomes(sequence INTEGER PRIMARY KEY,success INTEGER NOT NULL,public_answer TEXT NOT NULL,seen INTEGER NOT NULL,reread INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS agent_held_turn_ends(task_id TEXT PRIMARY KEY,prompt_id TEXT NOT NULL,through_sequence INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS agent_registrations(id TEXT PRIMARY KEY,task_id TEXT NOT NULL,payload TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS agent_wait_takeovers(task_id TEXT NOT NULL,registration_id TEXT NOT NULL,PRIMARY KEY(task_id,registration_id)) WITHOUT ROWID;
+    CREATE INDEX IF NOT EXISTS agent_wait_takeovers_registration ON agent_wait_takeovers(registration_id);
+    CREATE TABLE IF NOT EXISTS agent_wait_takeover_ends(registration_id TEXT PRIMARY KEY,task_id TEXT NOT NULL) WITHOUT ROWID;
+    CREATE INDEX IF NOT EXISTS agent_wait_takeover_ends_task ON agent_wait_takeover_ends(task_id);
     CREATE TABLE IF NOT EXISTS agent_moved_delegates(delegate_id TEXT PRIMARY KEY) WITHOUT ROWID;
     CREATE TABLE IF NOT EXISTS agent_interrupted_blocks(task_id TEXT PRIMARY KEY,blocked_revision INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS agent_working_questions(task_id TEXT PRIMARY KEY,reason TEXT NOT NULL,reply TEXT NOT NULL);
@@ -627,13 +639,15 @@ impl DurableKernelStateStore {
     }
     /// Row 1256: tasks in `room` (waiting or settled) holding a cancelled `"delegate"` obligation,
     /// so `agent_liveness` keeps suppressing that cancelled delegation after the parent settles.
-    pub(crate) fn agent_tasks_with_cancelled_delegate_waits(
+    /// Row 777: and done tasks with an open one, whose sub-agent may have left work running.
+    pub(crate) fn agent_tasks_with_cancelled_or_left_delegates(
         &self,
         room: &str,
     ) -> Result<Vec<AgentTaskExecution>, DaemonError> {
         self.read_tasks(
             "agent.lifecycle.cancelled_delegate_waits",
-            "room_id=?1 AND obligated=1 AND payload LIKE '%\"delegate\"%' AND payload LIKE '%\"cancelled\"%'",
+            "room_id=?1 AND obligated=1 AND payload LIKE '%\"delegate\"%' \
+             AND (payload LIKE '%\"cancelled\"%' OR (state='done' AND payload LIKE '%\"open\"%'))",
             [room],
         )
     }
@@ -759,6 +773,37 @@ impl DurableKernelStateStore {
             terminal: terminal.map(Box::new),
         })?;
         Ok(())
+    }
+
+    /// Whether telling the task's parent was claimed, told or not.
+    pub(crate) fn agent_task_publication_claimed(
+        &self,
+        task: &AgentTaskExecution,
+    ) -> Result<bool, DaemonError> {
+        Ok(self.agent_task_publication(task)?.is_some())
+    }
+
+    /// Whether the task's parent was told of its finish.
+    pub(crate) fn agent_task_publication_told(
+        &self,
+        task: &AgentTaskExecution,
+    ) -> Result<bool, DaemonError> {
+        Ok(self.agent_task_publication(task)? == Some(true))
+    }
+
+    fn agent_task_publication(
+        &self,
+        task: &AgentTaskExecution,
+    ) -> Result<Option<bool>, DaemonError> {
+        self.lock_connection("agent.lifecycle.publication")?
+            .query_row(
+                "SELECT success FROM agent_source_occurrences \
+                 WHERE room_id=?1 AND source_id=?2 AND occurrence_id='published'",
+                params![task.room_id, publication_source(&task.task_id)],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(sql)
     }
 
     /// What a claimed publication still has to tell the task's parent; none once it was told,
@@ -1444,6 +1489,18 @@ impl DurableKernelStateStore {
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
             .map_err(sql)?;
         rows.collect::<Result<_, _>>().map_err(sql)
+    }
+    /// Whether everything this prompt delivered from the inbox is for `task`. True for a prompt
+    /// that delivered nothing from there.
+    pub(crate) fn prompt_delivers_only_for_task(
+        &self,
+        prompt: &str,
+        task: &AgentTaskExecution,
+    ) -> Result<bool, DaemonError> {
+        Ok(self
+            .agent_events_for_prompt(&task.room_id, &task.agent_id, prompt)?
+            .iter()
+            .all(|event| delivery::names_task(event, task)))
     }
     /// The batch a prompt delivered, in sequence order.
     pub(crate) fn agent_events_for_prompt(
@@ -2738,6 +2795,7 @@ fn new_task(
         last_progress_at_ms: now,
         correction_used: false,
         pending_prompt_id: None,
+        for_a_guest: false,
     }
 }
 /// The source of a task's publication claim (`ClaimTaskPublication`).
@@ -2817,14 +2875,19 @@ fn event(tx: &Transaction<'_>, mut e: InboxEvent) -> Result<InboxEvent, DaemonEr
         deadlines::ensure_before_deadline(tx, room, agent)?;
     }
     let job: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM agent_wakes WHERE id=?1 AND room_id=?2 AND json_extract(payload,'$.kind')='job')", params![e.source_id, e.room_id], |row| row.get(0)).map_err(sql)?;
-    if encode(&e.payload)?.len()
-        > if job || e.kind == "notification" {
-            256 * 1024
-        } else {
-            32_768
-        }
-    {
-        return Err(error("event payload limit"));
+    let limit = if job || e.kind == "notification" {
+        256 * 1024
+    } else if replies::is_reply_outcome(&e.occurrence_id) {
+        replies::OUTCOME_LIMIT
+    } else {
+        MESSAGE_LIMIT
+    };
+    let size = encode(&e.payload)?.len();
+    if size > limit {
+        // Refused, not cut: the sender reads that its message did not go out, and why.
+        return Err(error(format!(
+            "event payload limit: {size} of at most {limit} bytes; send a shorter text or attach a file"
+        )));
     }
     let count: i64 = tx
         .query_row(
@@ -2858,7 +2921,8 @@ fn event(tx: &Transaction<'_>, mut e: InboxEvent) -> Result<InboxEvent, DaemonEr
     }
     Ok(e)
 }
-/// The receipt `e` of a task's end whose `child_finished` the recipient has already handled.
+/// The receipt `e` of a task's end whose `child_finished` the recipient has already handled, or
+/// whose result its blocking call returned.
 fn folded_into_handled_child_end(
     tx: &Transaction<'_>,
     e: &InboxEvent,
@@ -2866,7 +2930,7 @@ fn folded_into_handled_child_end(
     let Some(task) = e.occurrence_id.strip_prefix("task-terminal-") else {
         return Ok(false);
     };
-    tx.query_row("SELECT EXISTS(SELECT 1 FROM agent_inbox WHERE room_id=?1 AND agent_id=?2 AND occurrence_id=?3 AND json_extract(payload,'$.kind')='child_finished' AND json_extract(payload,'$.state')='handled')", params![e.room_id, e.agent_id, format!("child-finished-{task}")], |r| r.get(0)).map_err(sql)
+    tx.query_row("SELECT EXISTS(SELECT 1 FROM agent_inbox WHERE room_id=?1 AND agent_id=?2 AND occurrence_id=?3 AND json_extract(payload,'$.kind')='child_finished' AND json_extract(payload,'$.state')='handled') OR EXISTS(SELECT 1 FROM agent_source_occurrences WHERE room_id=?1 AND source_id=?4 AND occurrence_id=?2)", params![e.room_id, e.agent_id, format!("child-finished-{task}"), format!("worker-result-returned:{task}")], |r| r.get(0)).map_err(sql)
 }
 /// Prefix of the occurrence id of a workflow run's end: `<prefix><run id>-<completed at ms>`.
 pub(crate) const RUN_END_OCCURRENCE: &str = "source-terminal-";
@@ -2899,7 +2963,8 @@ fn receipt_folded(tx: &Transaction<'_>, e: &InboxEvent) -> Result<bool, DaemonEr
     if !matches!(e.kind.as_str(), "source_completed" | "source_lost") {
         return Ok(false);
     }
-    tx.query_row("SELECT EXISTS(SELECT 1 FROM agent_inbox WHERE room_id=?1 AND agent_id=?2 AND occurrence_id=?3 AND json_extract(payload,'$.kind')='child_finished')", params![e.room_id, e.agent_id, format!("child-finished-{task}")], |r| r.get(0)).map_err(sql)
+    // A blocking call that returned the worker's result told that end too.
+    tx.query_row("SELECT EXISTS(SELECT 1 FROM agent_inbox WHERE room_id=?1 AND agent_id=?2 AND occurrence_id=?3 AND json_extract(payload,'$.kind')='child_finished') OR EXISTS(SELECT 1 FROM agent_source_occurrences WHERE room_id=?1 AND source_id=?4 AND occurrence_id=?2)", params![e.room_id, e.agent_id, format!("child-finished-{task}"), format!("worker-result-returned:{task}")], |r| r.get(0)).map_err(sql)
 }
 // Retain occurrence identity for replay dedup; age the delivered message window.
 // Source outcomes and unresolved reply links keep their handling authority.

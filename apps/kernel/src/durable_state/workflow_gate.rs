@@ -173,10 +173,6 @@ pub(crate) enum Operation {
         id: String,
         reason: String,
     },
-    EnrollOwner {
-        old: String,
-        session: Box<RuntimeSession>,
-    },
 }
 #[allow(
     clippy::large_enum_variant,
@@ -332,14 +328,6 @@ impl DurableKernelStateStore {
         let db = self.lock_connection("workflow.gate.run")?;
         let row:Option<String>=db.query_row("SELECT r.payload_json FROM workflow_gate_entries e JOIN durable_workflow_runs r ON r.owner_id=?1 AND r.session_id=e.session_id AND json_extract(r.payload_json,'$.queue_item_id')=json_extract(coalesce(e.summary_json,json_extract(nullif(e.body_json,''),'$.entry')),'$.queued_prompt_id') WHERE e.session_id=?2 AND e.entry_id=?3",params![kernel,session,id],|r|r.get(0)).optional().map_err(sql)?;
         row.map(|json| decode(&json)).transpose()
-    }
-    /// Re-own an enrolled Room's gate work and persist its enrolled workflows.
-    pub(crate) fn enroll_gate_owner(&self, old: &str, session: &RuntimeSession) -> Result<()> {
-        self.gate(Operation::EnrollOwner {
-            old: old.into(),
-            session: Box::new(session.clone()),
-        })
-        .map(|_| ())
     }
     pub(crate) fn gate_module(&self, owner: &str, digest: &str) -> Result<Vec<u8>> {
         let db = self.lock_connection("workflow.gate.module")?;
@@ -531,21 +519,6 @@ pub(super) fn execute(
                 decisions::release(&tx, &id, &before, &after)?;
                 Outcome::Unit
             }
-            Operation::EnrollOwner { old, session } => {
-                // The enrolled endpoint owners and the gate rows they admit move
-                // together. Rows move first: the workflow write cancels every
-                // entry whose owner no longer matches its endpoint.
-                enrollment::enroll_owner_in(&tx, session.id(), &old, session.owner_user_id())?;
-                let encoded = super::workflow_runtime::encode_workflow_session(&session)?;
-                let now = crate::session::unix_epoch_ms();
-                super::workflow_runtime::write_workflow_runtime_transition(&tx,super::workflow_runtime::WorkflowRuntimeTransitionWrite {
-                    event_id:&format!("state_evt_{now}_{}",super::rand_suffix()),event_kind:"workflow.runtime.updated",timestamp_ms:now,
-                    payload_json:&serde_json::json!({"reason":"workflow_gate_owner_enrolled","owner_id":session.owner_user_id()}).to_string(),
-                    owner_id:session.host_daemon_id(),source_owner_id:session.owner_user_id(),session_id:session.id(),hot_entities:&encoded.hot_entities,
-                    workflow_runs:&encoded.workflow_runs,delivery_receipts:&encoded.delivery_receipts,prompt_state_jsons:&[],invocation_creator:None,peer_workflow_start:None,
-                }).map_err(sql)?;
-                Outcome::Unit
-            }
             Operation::Cancel { owner, id, reason } => {
                 if entry(&tx, &id)?.is_some_and(|e| e.disposition.is_terminal()) {
                     return Err(error("gate entry already handed or terminal"));
@@ -579,6 +552,44 @@ pub(super) fn execute(
     }
     let _ = request.response.send(result);
     uncertain
+}
+
+/// Re-owns an enrolled Room's gate work and stores its enrolled workflows. The
+/// enrolled endpoint owners and the gate rows they admit move together. Rows move
+/// first: the workflow write cancels every entry whose owner no longer matches its
+/// endpoint.
+pub(super) fn enroll_room_in(
+    tx: &Transaction<'_>,
+    old: &str,
+    session: &RuntimeSession,
+) -> Result<()> {
+    enrollment::enroll_owner_in(tx, session.id(), old, session.owner_user_id())?;
+    let encoded = super::workflow_runtime::encode_workflow_session(session)?;
+    let now = crate::session::unix_epoch_ms();
+    super::workflow_runtime::write_workflow_runtime_transition(
+        tx,
+        super::workflow_runtime::WorkflowRuntimeTransitionWrite {
+            event_id: &format!("state_evt_{now}_{}", super::rand_suffix()),
+            event_kind: "workflow.runtime.updated",
+            timestamp_ms: now,
+            payload_json: &serde_json::json!({
+                "reason": "workflow_gate_owner_enrolled",
+                "owner_id": session.owner_user_id(),
+            })
+            .to_string(),
+            owner_id: session.host_daemon_id(),
+            source_owner_id: session.owner_user_id(),
+            session_id: session.id(),
+            hot_entities: &encoded.hot_entities,
+            workflow_runs: &encoded.workflow_runs,
+            delivery_receipts: &encoded.delivery_receipts,
+            prompt_state_jsons: &[],
+            invocation_creator: None,
+            peer_workflow_start: None,
+        },
+    )
+    .map_err(sql)?;
+    Ok(())
 }
 
 pub(super) fn require_queue_pass_in(

@@ -9,6 +9,9 @@ export const viewerDensityStillsCapability = 'viewer_density_stills_v1';
 // Row 487: a visible page follows a resize of the Browser window in the same subscription. Asked for only of a kernel that
 // advertises this capability in its RelayStatus (like viewer-density stills).
 export const resizeRebindCapability = 'display_resize_rebind_v1';
+// Row 1363: on the phone's own screen the kernel can put a region's film below the page. Asked for only of a kernel that
+// advertises this capability; whether this page is on that screen the kernel answers per request.
+export const filmCapability = 'display_film_v1';
 /** The binding a resize_rebind frame names: the same crop binding at a later window epoch and its new size, or null. */
 export function reboundBinding(binding,frame) {
  if(binding.resize_rebind!==true||binding.source_kind!=='region'||!Number.isSafeInteger(frame.binding_sequence)||frame.binding_sequence<=binding.sequence||

@@ -42,6 +42,7 @@ pub(crate) use observation_environment::fresh_local_docker_observation_environme
 mod log_output;
 mod provider_inputs;
 mod snapshot_pause;
+mod start_progress;
 mod state;
 #[cfg(test)]
 mod tests;
@@ -52,6 +53,7 @@ use broker::docker_command;
 pub(crate) use capture_preflight::require_verified_layout as require_supported_slice_capture_layout;
 use provider_inputs::home_provider_credential_sources;
 pub(crate) use snapshot_pause::recover as recover_local_docker_snapshot_pause;
+pub(crate) use start_progress::slice_start_progress;
 pub(crate) use state::{
     acknowledge_protected_home_restore, cleanup_replaced_saved_state_generation,
     reconcile_local_docker_restore_acknowledgements,
@@ -229,6 +231,19 @@ pub fn run_local_docker_slice_action(
             ),
         });
     }
+    // The log tells of this run only: a run refused before the provisioner starts must not leave the one before it.
+    let log_path = local_docker_slice_action_log_path(&options.root, record, action);
+    if let Err(error) = std::fs::remove_file(&log_path) {
+        if error.kind() != std::io::ErrorKind::NotFound {
+            return Err(DaemonError::LocalTransport {
+                operation: "slice.local_docker",
+                message: format!(
+                    "failed to clear slice provisioner log {}: {error}",
+                    log_path.display()
+                ),
+            });
+        }
+    }
     let disk_quota_limits = if matches!(
         action,
         LocalDockerSliceAction::Provision
@@ -341,7 +356,6 @@ pub fn run_local_docker_slice_action(
         }
     }
 
-    let log_path = local_docker_slice_action_log_path(&options.root, record, action);
     if let Some(parent) = log_path.parent() {
         std::fs::create_dir_all(parent).map_err(|error| DaemonError::LocalTransport {
             operation: "slice.local_docker",
@@ -443,16 +457,19 @@ pub fn run_local_docker_slice_action(
         }
         return Ok(());
     }
-    Err(DaemonError::LocalTransport {
-        operation: "slice.local_docker",
-        message: format!(
-            "{} {} failed with status {} (log: {}): {}",
+    let log = command_log_preview(&log_path);
+    let message = provisioner_reason(&log).unwrap_or_else(|| {
+        format!(
+            "{} {} failed with status {} (log: {}): {log}",
             script.display(),
             action.as_str(),
             status,
             log_path.display(),
-            command_log_preview(&log_path)
-        ),
+        )
+    });
+    Err(DaemonError::LocalTransport {
+        operation: "slice.local_docker",
+        message,
     })
 }
 
@@ -479,7 +496,7 @@ fn stage_account_provider_inputs(
         )?;
     }
     if let Some(data_home) = account.environment.get("XDG_DATA_HOME") {
-        let source = Path::new(data_home).join("opencode").join("auth.json");
+        let source = Path::new(data_home).join(crate::provider::OPENCODE_SIGN_INS_FILE);
         configure_provider_input(
             command,
             broker_inputs,
@@ -833,7 +850,7 @@ fn provider_auth_paths(
     if protected || account.is_some() {
         ProviderAuthPaths {
             codex: format!("{root}/{owner}/codex/{profile}/codex/auth.json"),
-            opencode: format!("{root}/{owner}/opencode/{profile}/data/opencode/auth.json"),
+            opencode: format!("{root}/{owner}/opencode/{profile}/data/opencode/credentials.json"),
             antigravity: format!(
                 "{root}/{owner}/antigravity/{profile}/antigravity/antigravity-acp/antigravity-oauth-token"
             ),
@@ -841,7 +858,7 @@ fn provider_auth_paths(
     } else {
         ProviderAuthPaths {
             codex: "/home/slice/.codex/auth.json".to_string(),
-            opencode: "/home/slice/.local/share/opencode/auth.json".to_string(),
+            opencode: "/home/slice/.local/share/opencode/credentials.json".to_string(),
             antigravity: "/home/slice/.gemini/antigravity-acp/antigravity-oauth-token".to_string(),
         }
     }
@@ -983,6 +1000,7 @@ pub fn collect_local_docker_slice_logs(
     let tail_lines = tail_lines.unwrap_or(200).clamp(1, 2_000);
     let mut entries = Vec::new();
     for action in [
+        LocalDockerSliceAction::BuildImage,
         LocalDockerSliceAction::Provision,
         LocalDockerSliceAction::RestoreState,
         LocalDockerSliceAction::Recover,
@@ -1730,6 +1748,16 @@ pub(super) fn run_local_docker_slice_screen(
     }
 }
 
+/// Whether the last provision brought a new Chariox into the slice's container, by the provisioner's own line.
+pub(crate) fn local_docker_slice_was_updated(root: &Path, record: &SliceRecord) -> bool {
+    let log = local_docker_slice_action_log_path(root, record, LocalDockerSliceAction::Provision);
+    std::fs::read(log).is_ok_and(|log| {
+        String::from_utf8_lossy(&log)
+            .lines()
+            .any(|line| line.ends_with("; its programs and files stayed"))
+    })
+}
+
 pub(super) fn local_docker_slice_action_log_path(
     root: &Path,
     record: &SliceRecord,
@@ -1930,6 +1958,17 @@ fn command_exists(command: &str) -> bool {
         .stderr(Stdio::null())
         .bounded_status()
         .is_ok_and(|status| status.success())
+}
+
+/// The sentence the provisioner's image step ended with. It says what to do, so a person reads it as it is; the whole
+/// log stays with the slice.
+fn provisioner_reason(log: &str) -> Option<String> {
+    let reason = log
+        .lines()
+        .last()?
+        .trim()
+        .strip_prefix("[slice-image] error: ")?;
+    Some(reason.to_string())
 }
 
 fn command_log_preview(path: &Path) -> String {

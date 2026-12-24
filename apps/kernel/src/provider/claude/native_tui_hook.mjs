@@ -174,9 +174,10 @@ async function freshContext() {
 
 // Row 1274: the kernel answered this turn's context itself (an adopted notification turn), so
 // the kernel's submit never wrote its ids. The compaction hook must name this turn's ids, never
-// the previous turn's: keep exactly the blocks this answer carries, or none.
+// the previous turn's: keep exactly the blocks this answer carries, or none. The agent's own
+// instructions come back the same way (row 1710).
 function rememberTurnIds(context) {
-  const blocks = ["chariox-work-context", "chariox-agent-message-origin"].map(tag => {
+  const blocks = ["chariox-work-context", "chariox-agent-message-origin", "chariox-agent-instructions"].map(tag => {
     const open = `<${tag}>`
     const close = `</${tag}>`
     const start = context.indexOf(open)

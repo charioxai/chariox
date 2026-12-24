@@ -191,7 +191,7 @@ impl KernelRuntimeState {
                     crate::runtime::client_app_view_handoff::UnkeyedCallGuard,
                 > = None;
                 // Bypass durable receipt persistence ONLY for tools verified as BOTH
-                // `idempotentTools` AND `UiActionEffect::Read` in the signed release (never for
+                // `idempotentTools` AND part of a group that only reads in the signed release (never for
                 // idempotent writes). Validate operation/scope bounds identically, then route
                 // verified pure reads through `admit_unkeyed_call` so `PreparingUpdate` barriers
                 // still drain and fence them cleanly.
@@ -368,6 +368,10 @@ impl KernelRuntimeState {
                     {
                         lease.touch();
                     }
+                }
+                // An open page asks for news all the time, on every screen: only the rest is a press.
+                if !matches!(request.method.as_str(), "view_state" | "view_changes") {
+                    tracked.pressed_on(self.sound_place(&command.caller, command.same_computer));
                 }
                 let origin_client = crate::runtime::ui_surface::person_client(&command.caller);
                 let result = self
@@ -836,18 +840,11 @@ impl KernelRuntimeState {
         #[derive(serde::Deserialize)]
         #[serde(deny_unknown_fields)]
         struct ViewStartOAuthInput {
-            provider_id: String,
-            vault_credential_id: String,
-            #[serde(default)]
-            scopes: Vec<String>,
-            #[serde(default)]
-            tcp_endpoints: Vec<crate::local::AppAccountEndpoint>,
-            #[serde(default)]
-            login_hint: Option<String>,
+            sign_in: String,
+            account: String,
+            email: String,
             #[serde(default)]
             session_id: Option<String>,
-            #[serde(default)]
-            bind_on_complete: Option<crate::local::AppOAuthBindOnComplete>,
         }
         #[derive(serde::Deserialize)]
         #[serde(deny_unknown_fields)]
@@ -863,21 +860,20 @@ impl KernelRuntimeState {
                         "Invalid OAuth start parameters",
                     )
                 })?;
-                let session_id = parsed
-                    .session_id
-                    .unwrap_or_else(|| self.oauth_presentation_session(owner));
                 let request = crate::local::StartAppOAuthRequest {
                     installation_id: installation_id.to_owned(),
-                    provider_id: parsed.provider_id,
-                    vault_credential_id: parsed.vault_credential_id,
-                    scopes: parsed.scopes,
-                    tcp_endpoints: parsed.tcp_endpoints,
-                    login_hint: parsed.login_hint,
-                    present_in_session_id: Some(session_id),
-                    bind_on_complete: parsed.bind_on_complete,
+                    sign_in: parsed.sign_in,
+                    account: parsed.account,
+                    email: parsed.email,
+                    present_in_session_id: parsed.session_id,
                 };
                 match self
-                    .start_app_oauth_flow(owner.to_owned(), origin_client, &request)
+                    .start_app_oauth_flow(
+                        owner.to_owned(),
+                        origin_client,
+                        super::app_oauth_presentation::SignInAsker::Person,
+                        &request,
+                    )
                     .await
                 {
                     LocalDaemonResponse::AppOAuthFlow(summary) => serde_json::to_value(summary)
@@ -1322,6 +1318,22 @@ impl KernelRuntimeState {
         self.owned
             .is_assistant_agent(&agent)
             .then_some((reach, agent))
+    }
+
+    /// Names the Assistant that originated `command`, or `None` when the person acted directly.
+    pub(crate) fn assistant_approval_origin(&self, command: &KernelCommand) -> Option<String> {
+        if let Some((_, agent)) = self.assistant_caller(command) {
+            if let Ok(session) = self.owned.session_store.get_session(agent.session_id()) {
+                if let Some(assistant) = session.assistant() {
+                    return Some(format!(
+                        "Assistant {} ({})",
+                        assistant.name, assistant.assistant_id
+                    ));
+                }
+            }
+            return Some(format!("Assistant ({})", agent.id()));
+        }
+        command.forwarded_assistant_origin.clone()
     }
 }
 

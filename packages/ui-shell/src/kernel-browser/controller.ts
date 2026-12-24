@@ -1,18 +1,20 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
+import { isTypingLinkFailure } from "../kernel/mirror-typing-hold.js"
 import { BrowserKernelRequestError, isRetiredBrowserLifecycleFailure } from "@chariox/kernel-transport/browser-kernel-errors"
 import { claimForeground } from "./foreground-claim.js"
 import type { KernelBrowserAgentActivity, KernelBrowserDialog } from "@chariox/kernel-client/kernel-browser"
 import { browserDialogMinimumProtocol, browserRoomOwnershipMinimumProtocol, kernelSpeaksRoomBrowserDownloads, browserHeaderMinimumProtocol, browserShowTabMinimumProtocol, browserStateWaitMinimumProtocol, multidomainMinimumProtocol } from "@chariox/kernel-transport/multidomain-protocol"
+import { browserChildSpliceProtocolVersion } from "@chariox/kernel-transport/web-feature-protocol"
 import type { UserAppKernelClient } from "../user-app-views/contract.js"
 import { Mirror2Retention } from "../kernel/browser-mirror2-retention.js"
 import type { BrowserResizeCache } from "./browser-resize.js"
-import { browserDeviceScaleFactor, browserMuteMinimumProtocol, supportsBrowserMirror, supportsBrowserMirror2, supportsBrowserMute } from "./mirror-policy.js"
+import { browserDeviceScaleFactor, browserMuteMinimumProtocol, supportsBrowserMirror2, supportsBrowserMute } from "./mirror-policy.js"
 import { browserHomeUrl } from "./omnibox.js"
 import { browserBeingRestarted, browserFailureReason } from "./diagnostics.js"
 import type { DisplayReadiness } from "./display-readiness.js"
 import { keepWarm, warmBudget } from "./warm-tabs.js"
-import { browserActionFailure, browserExitPhrase } from "./failure-wording.js"
+import { browserActionFailure, browserExitPhrase, browserCannotStart } from "./failure-wording.js"
 
 type BrowserActor = { actor_id: string; kind: "agent" | "human"; display_label: string }
 export type Tab = { can_go_back?: boolean | null; can_go_forward?: boolean | null; back_url?: string | null; forward_url?: string | null; favicon_hash?: string | null; favicon_png_base64?: string | null; muted?: boolean; audible?: boolean; tab_id: string; document_id?: string; url: string; title: string; opened_by?: BrowserActor | null; owner_room_id?: string | null; opener_tab_id?: string; taken_over?: boolean }
@@ -24,7 +26,7 @@ type AgentActivity = KernelBrowserAgentActivity
 const DIVERGENCE_MS = 2500
 export type ChromePopup = { auxiliary_id: number; x: number; y: number; width: number; height: number }
 export type ChromeWindow = { window_generation: number; active_tab_id: string | null; auxiliary?: ChromePopup[] }
-type Result = { revision?: string; unchanged?: true; dialogs?: KernelBrowserDialog[]; active_tab_id?: string | null; generation: number; tabs: Tab[]; tab_id?: string; agent_activity?: AgentActivity | null; chrome_window?: ChromeWindow | null; browser_lockdown?: "managed" | "unavailable" | null; mirror_subscription?: Record<string, unknown> }
+type Result = { revision?: string; /** A navigation whose server has not answered yet. */ still_loading?: true; unchanged?: true; dialogs?: KernelBrowserDialog[]; active_tab_id?: string | null; generation: number; tabs: Tab[]; tab_id?: string; agent_activity?: AgentActivity | null; chrome_window?: ChromeWindow | null; browser_lockdown?: "managed" | "unavailable" | null; mirror_subscription?: Record<string, unknown> }
 export type BrowserView = { tab: Tab; generation: number; client: UserAppKernelClient; deviceScaleFactor: 1 | 2; attachmentRevision?: number; /** Row 486 / 1066: warmed in the background: fetches while hidden. */ warming?: true; /** Protocol 1024: inline Mirror2 subscription returned by foreground `open`. */ initialMirrorSubscription?: Record<string, unknown> }
 
 /** Validate new metadata once; legacy kernels never select a Tab by an unknown field. */
@@ -147,7 +149,7 @@ export class KernelBrowserController {
     if (retained.some(view => view.tab.tab_id === tabId && view.generation === this.generation)) return
     this.clearWarmRetryTimer()
     const view: BrowserView = { tab, generation: this.generation, client: this.guarded(client, this.binding), warming: true,
-      deviceScaleFactor: supportsBrowserMirror(client.localDaemonProtocolVersion) ? browserDeviceScaleFactor() : 1, attachmentRevision: ++this.revision }
+      deviceScaleFactor: browserDeviceScaleFactor(), attachmentRevision: ++this.revision }
     this.recent = this.warm([view, ...retained.filter(other => other.tab.tab_id !== tabId)], this.current.deviceScaleFactor)
     this.publish()
   }
@@ -199,6 +201,8 @@ export class KernelBrowserController {
   error: string | null = null
   /** Last failure caused by a direct user action (open, navigate, close, history, mute), distinct from background polls. */
   actionError: { readonly id: number; readonly message: string } | null = null
+  /** The latest navigation left for a document that is not there yet: Chrome keeps loading and the page appears by itself. */
+  stillLoading = false
   private actionErrorSeq = 0
   private deliveredActionErrorSeq = 0
   private failAction(message: string): void {
@@ -238,11 +242,15 @@ export class KernelBrowserController {
   stateLoaded = false
   /** The fresh-browser home Tab is opened at most once per kernel binding (no retry loop). */
   homeOpened = false // the initial open settled: opened, or skipped for a viewer that had Tabs
+  /** True while this controller is waiting on or running the initial home-tab open. */
+  homeOpening = false
   private homeRetry = false // the initial open found nothing out about the browser's Tabs: the next read that does decides it
   /** This viewer listed Tabs before: an empty list on a new connection is a restarting kernel restoring them, not a fresh browser. */
   private tabsSeen = false
   /** The last state read was answered "stopped": the browser may hold Tabs it restores once started. */
   private browserStopped = false
+  /** Why this machine cannot start its browser, until it does: the empty window says it, also where failures are only logged. */
+  cannotStart: string | null = null
   /** Tabs being closed: hidden from the strip while the neighbour takes over the view. */
   closing = new Set<string>()
   private revision = 0
@@ -255,7 +263,9 @@ export class KernelBrowserController {
   private busyToken = 0
   private idle: Promise<void> = Promise.resolve()
   private accessPoll = false
+  private accessPollPromise: Promise<void> | null = null
   private accessAgain = false
+  private disposeWaiters = new Set<() => void>()
   private stateRevision = ""
   /** The state the last read applied; an unchanged wait answers with this content. */
   private lastState: Result | null = null
@@ -499,7 +509,9 @@ export class KernelBrowserController {
   /** `withoutBand`: the host draws its own tab row, so Chrome's native window (its strip and omnibox) is never offered or followed. */
   private viewFocused: boolean
   private activeDisplays = new Map<string, number>()
-  constructor(private readonly deps: { client(): UserAppKernelClient | null; bindingKey(): string; now?(): number; withoutBand?: true; roomId?: string; ownerScope?: "person"; focused?: boolean }) {
+  private disposed = false
+  private pendingHomeOpen: Promise<void> | null = null
+  constructor(private readonly deps: { client(): UserAppKernelClient | null; bindingKey(): string; now?(): number; withoutBand?: true; roomId?: string; ownerScope?: "person"; focused?: boolean; coordinateHomeOpen?: (run: () => Promise<void>) => Promise<boolean> }) {
     this.viewFocused = deps.focused ?? true
   }
   get withoutBand(): boolean { return this.deps.withoutBand === true }
@@ -567,13 +579,34 @@ export class KernelBrowserController {
     this.pages.add(close)
     return close
   }
+  /** Marks the controller permanently disposed when its Browser view leaves the kernel; keeps BFCache stream teardown separate. */
+  dispose(): void {
+    if (this.disposed) return
+    this.disposed = true
+    this.accessWait?.abort()
+    for (const wake of this.disposeWaiters) wake()
+    this.disposeWaiters.clear()
+  }
   /** Releases the kernel streams of every shown page, so the view's link can go: the kernel stops them at once instead of after its idle wait. */
   async closePages(): Promise<void> {
+    this.accessWait?.abort()
+    ++this.revision
     this.detachTransport()
     this.clearPageCaches()
     let timer: ReturnType<typeof setTimeout> | undefined
     const bound = new Promise<void>(resolve => { timer = setTimeout(resolve, pageCloseWaitMs) })
     try { await Promise.race([Promise.all([...this.pages].map(close => close())), bound]) } finally { clearTimeout(timer); this.activeDisplays.clear() }
+  }
+  /** Waits for an already-sent initial home-tab open RPC to settle before tearing down the transport, so a fast reopen sees the created tab instead of opening a second one. */
+  async awaitInFlightHomeOpen(maxWaitMs = 10_000): Promise<void> {
+    const pending = this.pendingHomeOpen
+    if (!pending) return
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const bound = new Promise<void>(resolve => {
+      timer = setTimeout(resolve, maxWaitMs)
+      ;(timer as { unref?: () => void }).unref?.()
+    })
+    try { await Promise.race([pending.catch(() => {}), bound]) } finally { clearTimeout(timer) }
   }
   /** A tab list that was showing tabs goes empty: say why in the console (the view itself stays quiet), so an empty strip is explainable afterwards. */
   private tabsCleared(reason: string): void {
@@ -591,7 +624,7 @@ export class KernelBrowserController {
       this.actingAgents.clear(); this.tabOrder = []; this.activeTabId = null; this.nativeSelection = null; this.restoreFence = null; this.openFocusFence = null
       this.releaseUnusedSubscription(this.current)
       this.clearPageCaches()
-      ++this.revision; this.current = null; this.chromeWindow = null; this.tabs = []; this.dialogs = []; this.generation = 0; this.busy = false; this.error = null; this.actionError = null; this.restarting = false; this.restartReason = null; this.stoppedNotice = false; this.targetDisconnected = false; this.forgetKernelProcess(); this.binding = ""; this.stateLoaded = false; this.homeOpened = false; this.homeRetry = false; this.readFailures = 0; this.nextReadAt = 0; this.closing.clear(); this.publish()
+      ++this.revision; this.current = null; this.chromeWindow = null; this.tabs = []; this.dialogs = []; this.generation = 0; this.busy = false; this.cannotStart = this.error = null; this.actionError = null; this.restarting = false; this.restartReason = null; this.stoppedNotice = false; this.targetDisconnected = false; this.forgetKernelProcess(); this.binding = ""; this.stateLoaded = false; this.homeOpened = false; this.homeOpening = false; this.homeRetry = false; this.readFailures = 0; this.nextReadAt = 0; this.closing.clear(); this.publish()
     }
     this.startRecovery()
   }
@@ -617,6 +650,9 @@ export class KernelBrowserController {
     if (!deliberate && (this.busy || this.current?.tab.tab_id !== tabId)) return
     if (!this.tabs.some(tab => tab.tab_id === tabId)) return
     if (!deliberate) this.noteForegroundInput()
+    // A single-tab browser whose only tab is already active never needs a passive pointerdown show_tab refresh
+    // that races ahead of the user's click on the same kernel link.
+    if (!deliberate && this.activeTabId === tabId && this.tabs.length <= 1) return
     void claimForeground(this.bandClient(), tabId, this.generation, deliberate)
   }
   /** The Tab this Browser shows now, as claimTab. Ignored while an open/close is in flight so the outgoing tab cannot reclaim foreground. */
@@ -655,7 +691,7 @@ export class KernelBrowserController {
     this.error = null; this.actionError = null
     const previous = this.current, retain = supportsBrowserMirror2(client.localDaemonProtocolVersion)
     this.releaseUnusedSubscription(previous)
-    const deviceScaleFactor: 1 | 2 = supportsBrowserMirror(client.localDaemonProtocolVersion) ? browserDeviceScaleFactor() : 1
+    const deviceScaleFactor: 1 | 2 = retain ? browserDeviceScaleFactor() : 1
     const retained = retain ? this.retained : []
     const kept = retain && !force ? retained.find(view => view.tab.tab_id === tab.tab_id && view.generation === generation && view.deviceScaleFactor === deviceScaleFactor) : undefined
     this.recent = retain ? this.warm([...(previous && !force ? [previous] : []), ...retained].filter(view => view !== kept && view.tab.tab_id !== tab.tab_id), kept?.deviceScaleFactor ?? deviceScaleFactor) : []
@@ -666,7 +702,7 @@ export class KernelBrowserController {
   syncDeviceScaleFactor(next?: 1 | 2): boolean {
     this.sync()
     const current = this.current
-    if (!current || !supportsBrowserMirror(current.client.localDaemonProtocolVersion)) return false
+    if (!current || !supportsBrowserMirror2(current.client.localDaemonProtocolVersion)) return false
     const scale: 1 | 2 = next ?? browserDeviceScaleFactor()
     const filtered = this.recent.filter(view => view.deviceScaleFactor === scale)
     if (current.deviceScaleFactor === scale) {
@@ -728,7 +764,7 @@ export class KernelBrowserController {
             ? { ...command, focused: this.viewFocused }
             : command
         const roomOps = speaksOwnership
-          ? ["open", "navigate", "input", "mirror_input", "display_input", "state", "state_wait", "show_tab", "close", "display_subscribe", "display_focus", "display_park", "display_suspend", "display_resume", "unsubscribe", "mirror_subscribe"]
+          ? ["open", "navigate", "input", "mirror_input", "display_input", "state", "state_wait", "show_tab", "close", "display_subscribe", "display_focus", "display_park", "display_film", "display_suspend", "display_resume", "unsubscribe", "mirror_subscribe"]
           : ["open", "navigate", "input", "mirror_input", "display_input"]
         const scoped = roomId && op && roomOps.includes(op)
           ? { KernelBrowser: { command: { op: "room", session_id: roomId, command: decoratedCommand } } }
@@ -802,6 +838,9 @@ export class KernelBrowserController {
     this.binding = binding; this.client = client
     const revision = this.revision, mutations = this.mutations, nativeSelection = this.nativeSelection
     this.accessPoll = true
+    let finishPoll!: () => void
+    const pollDone = new Promise<void>(resolve => { finishPoll = resolve })
+    this.accessPollPromise = pollDone
     const issued = ++this.accessIssued
     // Every read parks when it can: only a state wait leaves out the icons this view holds.
     const parked = (client.localDaemonProtocolVersion ?? 0) >= browserStateWaitMinimumProtocol
@@ -848,6 +887,7 @@ export class KernelBrowserController {
       this.targetDisconnected = false
       this.stateLoaded = true; this.browserStopped = false; this.stateApplied = issued; this.readFailures = 0; this.nextReadAt = 0
       if (this.stoppedNotice) { this.stoppedNotice = false; this.error = null }
+      if (this.cannotStart) this.cannotStart = this.error = null // it runs now, whoever started it
       const selected = this.tabs.find(tab => tab.tab_id === this.current?.tab.tab_id)
       const retired = !!this.current && (changedGeneration || !selected)
       // A popup closing hands the view back to the page that opened it, not to whatever Tab the browser makes active.
@@ -948,7 +988,10 @@ export class KernelBrowserController {
         }
         // A stopped browser is an answer; only reads that got none wait for the back-off.
         if (!refused) this.nextReadAt = (this.deps.now?.() ?? Date.now()) + this.pollDelayMs()
-        if (this.failed && !this.current) { this.error = this.failureMessage(error, "The browser didn't open. Try again."); this.publish() }
+        // Row 2089: another screen, or this one opened again, reads why the browser cannot start. It counts as stopped: Try again starts it.
+        const why = this.current || this.reconnectView ? null : browserCannotStart(reason)
+        if (why) { this.stateLoaded = this.browserStopped = true; this.restarting = false; this.restartReason = null; this.cannotStart = this.error = why; this.publish() }
+        else if (this.failed && !this.current) { this.error = this.failureMessage(error, "The browser didn't open. Try again."); this.publish() }
         // A shown page whose state reads keep failing (a popup or a navigation left the browser unable to answer) is never a silent watch-only view.
         else if (this.current && !this.restarting && !this.reconnectView && this.readFailures >= readFailuresBeforeFailed && !this.error) { this.error = this.failureMessage(error, "The page view stopped. Choose Try again to reload it."); this.stoppedNotice = true; this.publish() }
       }
@@ -976,7 +1019,13 @@ export class KernelBrowserController {
         this.tabsCleared("state refused: browser stopped or unavailable");++this.revision;this.current=null;this.chromeWindow=null;this.tabs=[];this.tabOrder=[];this.stateLoaded=true;this.browserStopped=true;this.publish();this.settleHomeRetry()
       }
     }
-    finally { this.accessWait = null; this.accessPoll = false; if (this.accessAgain) { this.accessAgain = false; void this.refreshWindowAccess() } }
+    finally {
+      this.accessWait = null
+      this.accessPoll = false
+      if (this.accessPollPromise === pollDone) this.accessPollPromise = null
+      finishPoll()
+      if (this.accessAgain) { this.accessAgain = false; void this.refreshWindowAccess() }
+    }
   }
   /** Remembers the kernel process a state read was answered from (once per connection; a kernel that names none is not asked again). */
   private async rememberKernelProcess(client: UserAppKernelClient, binding: string): Promise<void> {
@@ -1047,43 +1096,106 @@ export class KernelBrowserController {
   /** A fresh, empty browser shows the home page once, like a new browser window. */
   /** The person asked again after the browser failed to open. */
   async retry(): Promise<void> {
-    this.readFailures = 0; this.nextReadAt = 0; this.error = null; this.homeOpened = false; this.homeRetry = false; this.publish()
+    this.readFailures = 0; this.nextReadAt = 0; this.cannotStart = this.error = null; this.homeOpened = false; this.homeRetry = false; this.publish()
     await this.refreshWindowAccess()
     await this.openHome()
   }
-  async openHome(): Promise<void> {
-    if (this.recovering || this.reconnectView || this.homeOpened || !this.stateLoaded || this.current || this.tabs.length || this.busy) return
-    this.homeOpened = true // the initial open is settled, also when a viewer that had Tabs leaves the restoring kernel to open its own
-    if (this.tabsSeen) { this.publish(); return }
-    // A stopped browser reads as empty, but starting it restores the Tabs it had: the home page opens only once the
-    // started browser is confirmed empty. When that could not be read, the next trigger tries again.
-    if (this.browserStopped) {
-      const restored = await this.startRestoring()
-      if (restored === "empty") { await this.open(); return }
-      if (restored === "unsettled" && this.binding === this.deps.bindingKey()) { this.homeOpened = false; this.homeRetry = true }
-      this.publish(); return
+  /** Waits out any parked or in-flight state read, then ensures a fresh non-parked read completes after this call began. */
+  private async readFreshStateAfterWait(): Promise<void> {
+    const before = this.accessIssued
+    for (let attempt = 0; attempt < 3 && !this.disposed; attempt++) {
+      if (this.accessPoll) {
+        this.accessAgain = false
+        this.accessWait?.abort()
+        await this.accessPollPromise
+        continue
+      }
+      if (this.accessIssued > before && this.stateApplied >= this.accessIssued) return
+      await this.refreshWindowAccess(true)
+      if (this.accessIssued > before) return
     }
-    await this.open()
+  }
+  async openHome(): Promise<void> {
+    if (this.disposed || this.recovering || this.reconnectView || this.homeOpened || this.homeOpening || !this.stateLoaded || this.current || this.tabs.length || this.busy) return
+    if (this.tabsSeen) { this.homeOpened = true; this.publish(); return }
+    this.homeOpening = true
+    let settle = true
+    this.publish()
+    try {
+      const openHomeTab = async () => {
+        if (this.disposed) return
+        const pending = this.open()
+        this.pendingHomeOpen = pending
+        try { await pending } finally { if (this.pendingHomeOpen === pending) this.pendingHomeOpen = null }
+      }
+      const runHome = async () => {
+        if (this.disposed) return
+        // A stopped browser reads as empty, but starting it restores the Tabs it had: the home page opens only once the
+        // started browser is confirmed empty. When that could not be read, the next trigger tries again.
+        if (this.browserStopped) {
+          const restored = await this.startRestoring()
+          if (this.disposed) return
+          if (restored === "empty") { await openHomeTab(); return }
+          if (restored === "failed") return
+          if (restored === "unsettled" && this.binding === this.deps.bindingKey()) { settle = false; this.homeRetry = true }
+          return
+        }
+        await openHomeTab()
+      }
+      if (this.deps.coordinateHomeOpen) {
+        for (let attempt = 0; attempt < 2; attempt++) {
+          const waited = await this.deps.coordinateHomeOpen(runHome)
+          if (!waited || this.disposed) return
+          await this.readFreshStateAfterWait()
+          if (this.disposed || this.tabs.length || this.current || this.tabsSeen) return
+        }
+        return
+      }
+      await runHome()
+    } finally {
+      this.homeOpening = false
+      if (settle) this.homeOpened = true
+      this.publish()
+    }
   }
   /** A read after an unsettled initial open: Tabs mean the browser restored its own; none opens the home page now. */
   private settleHomeRetry(): void {
     if (!this.homeRetry) return
     this.homeRetry = false
+    if (this.error) { this.error = null; this.publish() } // the machine is back
     if (this.tabs.length) this.homeOpened = true
     else void this.openHome()
   }
-  /** Starts the stopped browser and reads its Tabs. "unsettled": Start or the reads after it failed, or the view
-   * moved to another kernel meanwhile; nothing is known about this browser's Tabs. */
-  private async startRestoring(): Promise<"restored" | "empty" | "unsettled"> {
+  /** Starts the stopped browser and reads its Tabs. "unsettled": the machine was away, the reads after Start did not settle
+   * or the view moved to another kernel meanwhile. "failed": Start itself was refused, so the reason is shown at once. */
+  private async startRestoring(): Promise<"restored" | "empty" | "unsettled" | "failed"> {
     const client = this.deps.client(), binding = this.deps.bindingKey()
-    const current = () => binding === this.deps.bindingKey() && client === this.deps.client()
-    if (!client) return "unsettled"
-    try { await this.guarded(client, binding).send({ KernelBrowser: { command: { op: "start" } } }) } catch { return "unsettled" }
+    const current = () => !this.disposed && binding === this.deps.bindingKey() && client === this.deps.client()
+    if (!client || this.disposed) return "unsettled"
+    try { await this.guarded(client, binding).send({ KernelBrowser: { command: { op: "start" } } }) }
+    catch (error) {
+      if (!current()) return "unsettled"
+      // Row 2089: a machine that cannot start its browser says why, until it does.
+      this.cannotStart = browserCannotStart(browserFailureReason(error))
+      if (this.cannotStart) { this.restarting = false; this.restartReason = null }
+      this.error = this.cannotStart ?? this.failureMessage(error, "The browser could not start on this machine.")
+      this.publish()
+      // A machine that is only away says so meanwhile; the next read it answers opens the browser.
+      return !this.cannotStart && isTypingLinkFailure(error) ? "unsettled" : "failed"
+    }
+    if (current() && this.cannotStart) this.cannotStart = this.error = null
     const startedAfter = this.accessIssued
     for (let wait = 0; wait < 20 && this.stateApplied <= startedAfter; wait++) {
       if (!current()) return "unsettled"
       await this.refreshWindowAccess()
-      if (this.stateApplied <= startedAfter) await new Promise(resolve => setTimeout(resolve, 250))
+      if (this.stateApplied <= startedAfter) {
+        if (!current()) return "unsettled"
+        await new Promise<void>(resolve => {
+          const done = () => { clearTimeout(timer); this.disposeWaiters.delete(done); resolve() }
+          const timer = setTimeout(done, 250)
+          this.disposeWaiters.add(done)
+        })
+      }
     }
     if (!current() || this.stateApplied <= startedAfter) return "unsettled"
     return this.tabs.length > 0 ? "restored" : "empty"
@@ -1119,6 +1231,8 @@ export class KernelBrowserController {
     return !this.error
   }
   async navigate(url: string): Promise<void> { await this.run("navigate", url) }
+  /** The last address got no answer in time. Its page may still open: a slow server answers after the machine's own limit. */
+  addressUnanswered = false
   async reload(): Promise<void> { if (this.current) await this.run("navigate", this.current.tab.url) }
   /** Row 1264: Tabs Chromium currently reports as outputting unmuted sound. */
   get audibleTabs(): Tab[] {
@@ -1170,6 +1284,7 @@ export class KernelBrowserController {
     if ((view.client.localDaemonProtocolVersion ?? 0) < browserHeaderMinimumProtocol) {
       this.error = "Update the connected machine to use browser history (protocol 577)."; this.publish(); return
     }
+    this.stillLoading = false
     const key = direction === "back" ? "BrowserBack" : "BrowserForward"
     const attempt = ++this.historyAttempt
     const previewer = this.historyPreviewers.get(view.tab.tab_id)
@@ -1180,10 +1295,12 @@ export class KernelBrowserController {
     const previewed = typeof predictedUrl === "string" && predictedUrl.length > 0 ? Boolean(previewer?.preview(predictedUrl, expectedEpoch)) : false
     const previewEpoch = previewed ? previewer?.epoch() : expectedEpoch
     try {
-      const reply = await view.client.send<{ KernelBrowser?: { result?: { history_url?: string } } }>({ KernelBrowser: { command: { op: "input", tab_id: view.tab.tab_id, generation: view.generation, input: { kind: "key", key } } } })
+      const reply = await view.client.send<{ KernelBrowser?: { result?: { history_url?: string; still_loading?: true } } }>({ KernelBrowser: { command: { op: "input", tab_id: view.tab.tab_id, generation: view.generation, input: { kind: "key", key } } } })
       const historyUrl = reply?.KernelBrowser?.result?.history_url
       if (this.current === view && this.historyAttempt === attempt) {
         const activePreviewer = this.historyPreviewers.get(view.tab.tab_id)
+        // The kernel names the URL only of an entry in another document, and before that document is there.
+        this.stillLoading = reply?.KernelBrowser?.result?.still_loading === true || typeof historyUrl === "string" && historyUrl.length > 0
         if (typeof historyUrl === "string" && historyUrl) {
           if (!previewed || historyUrl !== predictedUrl) {
             if (!activePreviewer?.preview(historyUrl, previewEpoch) && previewed) activePreviewer?.cancel?.(previewEpoch)
@@ -1239,7 +1356,7 @@ export class KernelBrowserController {
     const navigation = op === "navigate" ? ++this.navigations : this.navigations
     const current = () => revision === this.revision && navigation === this.navigations
     ++this.mutations
-    this.binding = binding; this.client = client; this.error = null; this.actionError = null
+    this.binding = binding; this.client = client; this.error = null; this.actionError = null; this.stillLoading = false; this.addressUnanswered = false
     if (op === "open" || op === "close") { this.accessWait?.abort(); this.stateRevision = ""; this.lastState = null }
     const busy = op !== "navigate" ? ++this.busyToken : 0
     let idle = () => {}
@@ -1247,52 +1364,37 @@ export class KernelBrowserController {
     this.publish()
     const guarded = this.guarded(client, binding, op === "open" ? undefined : target!.tab_id)
     try {
-      const mirror = supportsBrowserMirror(client.localDaemonProtocolVersion)
       // Without geometry negotiation the native host retains its default grid.
-      let deviceScaleFactor = old?.deviceScaleFactor ?? (mirror ? browserDeviceScaleFactor() : 1)
+      const deviceScaleFactor = old?.deviceScaleFactor ?? (v2 ? browserDeviceScaleFactor() : 1)
       // Protocol 1024: attach Mirror2 options inline on foreground desktop open so the kernel returns
       // the subscription and initial snapshot in one round trip (narrow mobile panes still negotiate layout).
       const mobileLayout = typeof window !== "undefined" && window.innerWidth < 1280
       const inlineMirror = op === "open" && v2 && !mobileLayout && (client.localDaemonProtocolVersion ?? 0) >= 1024
-        ? { device_scale_factor: deviceScaleFactor, wire: 2 as const, navigation_preview: true as const, font_requirements: true as const, font_absent: true as const, viewport_first: true as const, visited_links: true as const, layout_delta: true as const, inline_initial_packet: true as const }
+        ? { device_scale_factor: deviceScaleFactor, wire: 2 as const, navigation_preview: true as const, font_requirements: true as const, font_absent: true as const, viewport_first: true as const, visited_links: true as const, layout_delta: true as const, ...((client.localDaemonProtocolVersion ?? 0) >= browserChildSpliceProtocolVersion ? { child_splice: true as const } : {}), inline_initial_packet: true as const }
         : undefined
-      let response = await guarded.send<{ KernelBrowser: { result: Result } }>({ KernelBrowser: { command: {
-        op, ...(op === "open" ? {} : { tab_id: target!.tab_id, generation: op === "close" ? this.generation : old!.generation }), ...(url !== undefined ? { url: op === "open" && mirror && !v2 ? "about:blank" : url } : {}), ...(inlineMirror ? { mirror_subscribe: inlineMirror } : {}),
+      const response = await guarded.send<{ KernelBrowser: { result: Result } }>({ KernelBrowser: { command: {
+        op, ...(op === "open" ? {} : { tab_id: target!.tab_id, generation: op === "close" ? this.generation : old!.generation }), ...(url !== undefined ? { url } : {}), ...(inlineMirror ? { mirror_subscribe: inlineMirror } : {}),
       } } })
       // A v2 Tab opens on its page in one round trip; the view attaches while it loads.
-      if (op === "open" && mirror && !v2) {
-        // Before v2 the viewer's density was selected on the blank page before navigation.
-        const opened = response.KernelBrowser?.result
-        if (!opened?.tab_id || !Number.isSafeInteger(opened.generation)) throw new Error("Browser tab unavailable.")
-        const target = { tab_id: opened.tab_id, generation: opened.generation }
-        let subscription: string | undefined, negotiatedDisplay = false
-        try {
-          try {
-            const prepared = await guarded.send<{KernelBrowser:{result:{subscription_id:string}}}>({KernelBrowser:{command:{op:"mirror_subscribe",...target,device_scale_factor:deviceScaleFactor}}})
-            subscription = prepared.KernelBrowser.result.subscription_id
-          } catch {
-            // A protocol-capable kernel can have mirroring disabled. The shared
-            // display path also selects geometry before navigation.
-            negotiatedDisplay = true
-            const prepared = await guarded.send<{KernelBrowser:{result:{subscription_id:string}}}>({KernelBrowser:{command:{op:"display_subscribe",...target,device_scale_factor:deviceScaleFactor,codecs:["png"],bitrate:4_000_000}}}).catch(() => null)
-            subscription = prepared?.KernelBrowser.result.subscription_id
-            if(!prepared)deviceScaleFactor=1 // no negotiation: native host keeps its default pixel grid
-          }
-          response = await guarded.send({KernelBrowser:{command:{op:"navigate",...target,url}}})
-          response.KernelBrowser.result.tab_id = opened.tab_id
-        } finally {
-          if (subscription) await guarded.send({KernelBrowser:{command:{op:negotiatedDisplay ? "unsubscribe" : "mirror_close",subscription_id:subscription,generation:target.generation}}}).catch(() => {})
-        }
-      }
       const result = response.KernelBrowser?.result
       const inlineSubscription = op === "open" && result?.mirror_subscription && typeof result.mirror_subscription === "object" ? result.mirror_subscription : undefined
-      const closeInlineSubscription = () => {
+      const closeInlineSubscription = async () => {
         const subId = inlineSubscription?.subscription_id
         if (typeof subId === "string" && subId.length > 0 && Number.isSafeInteger(result?.generation) && result!.generation > 0) {
-          void guarded.send({ KernelBrowser: { command: { op: "mirror_close", subscription_id: subId, generation: result!.generation } } }, { timeoutMs: 8000, retryOnTimeout: false }).catch(() => {})
+          let timer: ReturnType<typeof setTimeout> | undefined
+          const bound = new Promise<void>(resolve => {
+            timer = setTimeout(resolve, pageCloseWaitMs)
+            ;(timer as { unref?: () => void }).unref?.()
+          })
+          try {
+            await Promise.race([
+              guarded.send({ KernelBrowser: { command: { op: "mirror_close", subscription_id: subId, generation: result!.generation } } }, { timeoutMs: 8000, retryOnTimeout: false }).catch(() => {}),
+              bound,
+            ])
+          } finally { clearTimeout(timer) }
         }
       }
-      if (!current()) { closeInlineSubscription(); return }
+      if (!current()) { await closeInlineSubscription(); return }
       const scopedTabs = this.filterScopedTabs(result?.tabs ?? [], client.localDaemonProtocolVersion)
       this.icons = tabIcons(scopedTabs, this.icons); this.tabs = this.orderedTabs(headerTabs(scopedTabs, client.localDaemonProtocolVersion, this.icons)); this.generation = result?.generation ?? 0; this.stateLoaded = true; if (this.tabs.length) this.tabsSeen = true
       if (op === "close") {
@@ -1305,7 +1407,10 @@ export class KernelBrowserController {
         const priorActive = this.activeTabId
         if (op === "open") { this.stateRevision = ""; this.lastState = null }
         const tab = op === "open" ? this.tabs.find(tab => tab.tab_id === result?.tab_id) : this.tabs.find(tab => tab.tab_id === old!.tab.tab_id)
-        if (!tab || !Number.isSafeInteger(result?.generation) || result!.generation <= 0) { closeInlineSubscription(); throw new Error("Browser tab unavailable.") }
+        if (!tab || !Number.isSafeInteger(result?.generation) || result!.generation <= 0) { await closeInlineSubscription(); throw new Error("Browser tab unavailable.") }
+        this.stillLoading = result?.still_loading === true
+        // A slow server: the answer came before its page, which can still open.
+        this.addressUnanswered = op === "navigate" && this.stillLoading
         if (op === "navigate" && v2 && this.current === old && old) { old.tab = tab }
         else {
           // Opening a Tab must retain the page it leaves, just like selecting another Tab.
@@ -1337,7 +1442,10 @@ export class KernelBrowserController {
         }
       }
     } catch (error) {
-      if (current()) this.failAction(this.failureMessage(error, "The browser action failed. Try again, or close and reopen Browser."))
+      if (current()) {
+        this.addressUnanswered = op === "navigate" && (isTypingLinkFailure(error) || (error as { code?: unknown } | null)?.code === "local_transport_error")
+        this.failAction(this.failureMessage(error, "The browser action failed. Try again, or close and reopen Browser."))
+      }
     } finally {
       // Whoever set busy clears it, even when a newer view superseded this action.
       if (busy && busy === this.busyToken) this.busy = false

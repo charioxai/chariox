@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
+import { NavRowButton } from "../design-system/NavRowButton.js"
 import { memo, useLayoutEffect, useRef, type KeyboardEvent } from "react"
 import { ActionControl } from "./action-control.js"
 import { deferredChunk, useDeferredChunk } from "./deferred-chunk.js"
@@ -41,7 +42,7 @@ const SheetControls = memo(function SheetControls(props: SheetProps) {
     if (overlay) delete overlay.dataset.hasPhoneSheet
   }, [])
   if (chunk === "loading") return <span ref={placeholder} hidden />
-  if (chunk === "failed") return props.back ? <ActionControl action="window.focus_previous"><button type="button" className="nav-row" data-sheet-back onClick={props.back}>Back</button></ActionControl> : null
+  if (chunk === "failed") return props.back ? <ActionControl action="window.focus_previous"><NavRowButton data-sheet-back onClick={props.back}>Back</NavRowButton></ActionControl> : null
   return <chunk.default {...props} />
 })
 

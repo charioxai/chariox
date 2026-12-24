@@ -816,6 +816,18 @@ fn every_peer_request(a: &Kernel, b: &Kernel) -> Vec<RelayPeerRequest> {
             reply_requested: false,
             caller_authority: authority,
         },
+        RelayPeerRequest::PeerAppMessage {
+            protocol_version: v,
+            request_id: "fence-app".into(),
+            sender: crate::transport::relay_peer::PeerAppStamp {
+                kernel_id: a.id.clone(),
+                installation_id: "app-fence".into(),
+                app_id: "com.example.fence".into(),
+                app_display_name: "Fence".into(),
+            },
+            target: target.clone(),
+            message: "allow".into(),
+        },
         RelayPeerRequest::SubscribePeerAgent {
             protocol_version: v,
             request_id: "fence-follow".into(),

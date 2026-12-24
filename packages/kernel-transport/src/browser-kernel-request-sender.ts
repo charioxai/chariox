@@ -9,6 +9,7 @@ import {
   type EncryptedRelayPayload,
   type RelayKeypair,
 } from "./relay-crypto.js"
+import { BrowserKernelStreamReads } from "./browser-kernel-stream-reads.js"
 import type { RelayTarget } from "./browser-kernel-transport.js"
 import type { InitialRelayBinding } from "./browser-kernel-initial-request.js"
 import {
@@ -37,7 +38,7 @@ const utf8Encoder = new TextEncoder()
 
 const displayControlOps = new Set([
   "display_subscribe", "display_next", "display_ack", "display_attach",
-  "display_park", "display_suspend", "display_resume", "display_input", "unsubscribe",
+  "display_park", "display_film", "display_suspend", "display_resume", "display_input", "unsubscribe",
 ])
 
 function kernelBrowserRequestIdPrefix(request: unknown): string {
@@ -119,6 +120,7 @@ export class BrowserKernelRequestSender {
   private readonly writeOrder = new Map<string, number>()
   private readonly writtenSocket = new Map<string, WebSocket>()
   private nextWriteOrder = 0
+  private readonly streamReads = new BrowserKernelStreamReads(commandId => (this.writtenSocket.get(commandId)?.readyState ?? WebSocket.OPEN) !== WebSocket.OPEN)
 
   private get lane(): Extract<KernelSocketLane, "control" | "inventory_event"> { return this.dependencies.lane ?? "control" }
 
@@ -191,6 +193,14 @@ export class BrowserKernelRequestSender {
     request: unknown,
     options: BrowserKernelRequestOptions = {},
     identity: BrowserKernelRequestIdentity = this.createCommandIdentity(),
+  ): Promise<TResponse> {
+    return this.streamReads.run(request, identity.commandId, options.signal, () => this.sendNow<TResponse>(request, options, identity))
+  }
+
+  private async sendNow<TResponse>(
+    request: unknown,
+    options: BrowserKernelRequestOptions,
+    identity: BrowserKernelRequestIdentity,
   ): Promise<TResponse> {
     if (options.signal?.aborted) {
       throw requestAbortError()

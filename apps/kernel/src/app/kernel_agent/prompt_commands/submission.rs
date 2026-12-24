@@ -368,6 +368,11 @@ impl<'a> KernelAgentService<'a> {
         if let Some(hook) = BEFORE_QUEUE_COMMIT.with(|hook| hook.borrow_mut().take()) {
             hook(admission.provider_run_id.as_deref().unwrap_or_default());
         }
+
+        self.prune_non_runnable_queued_workflow_prompts(
+            &admission.session_id,
+            &admission.target_agent_id,
+        )?;
         let outcome = self.app.prompt_owner_submit_prepared_prompt(
             &admission.session_id,
             admission.prompt.clone(),

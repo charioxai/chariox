@@ -3,6 +3,11 @@
 // Settings > Appearance: the theme cards; the one last-change row; Customize (with the number of
 // changes), Export (one click, its status in the row), Import, Reset look and Keyboard shortcuts; then the layout of this device kind, each
 // field with its "this device only" toggle. Customize, Export and Import load their code on their first click.
+import { OpenArea } from "../../design-system/OpenArea.js"
+import { ToolbarButton } from "../../design-system/ToolbarButton.js"
+import { NavRowButton } from "../../design-system/NavRowButton.js"
+import { TextField } from "../../design-system/TextField.js"
+import { ActionButton } from "../../design-system/ActionButton.js"
 import { memo, useLayoutEffect, useMemo, useRef, useState, type ComponentType, type KeyboardEvent } from "react"
 import { personDocResource, type PersonDocRecord, type PersonDocDevice } from "@chariox/terminal-domain"
 import { agentsPanelOf, defaultThemeId, formatShortcut, lookKit, themeColour, themes, type ThemeDocument } from "@chariox/terminal-os-model"
@@ -166,10 +171,10 @@ export const AppearancePage = memo(function AppearancePage({ services, onCustomi
           )
           if (!isOwn) {
             return (
-              <ActionControl key={theme.id} action="settings.theme"><button type="button" className={`theme-card${active === theme.id ? " selected" : ""}`} role="radio" aria-checked={active === theme.id} data-theme-card={theme.id} onClick={() => chooseTheme(theme.id)}>
+              <ActionControl key={theme.id} action="settings.theme"><OpenArea className={`theme-card${active === theme.id ? " selected" : ""}`} role="radio" aria-checked={active === theme.id} data-theme-card={theme.id} onClick={() => chooseTheme(theme.id)}>
                 {preview}
                 <span className="theme-card-name" data-owner-view-row>{theme.name}</span>
-              </button></ActionControl>
+              </OpenArea></ActionControl>
             )
           }
           return (
@@ -185,17 +190,17 @@ export const AppearancePage = memo(function AppearancePage({ services, onCustomi
         })}
         {creating
           ? <InlineThemeCard initial="" placeholder="New theme name" inputAttr="data-new-theme-name" cancelAttr="cancel-new-theme" saveAttr="save-new-theme" onCancel={() => setCreating(false)} onSave={createOwn} />
-          : <ActionControl action="settings.theme"><button type="button" className="theme-card theme-card-new" data-action="new-theme" disabled={!record} onClick={() => { setRenaming(null); setCreating(true) }}>
+          : <ActionControl action="settings.theme"><OpenArea className="theme-card theme-card-new" data-action="new-theme" disabled={!record} onClick={() => { setRenaming(null); setCreating(true) }}>
             <span className="theme-card-new-preview" aria-hidden="true">+</span>
             <span className="theme-card-name">New theme</span>
-          </button></ActionControl>}
+          </OpenArea></ActionControl>}
       </div>
       {ownMenu ? <ownMenu.module.OwnThemeMenu anchor={ownMenu.anchor} themeName={ownMenu.name} phone={phone} PhoneBack={PhoneBack} onClose={() => setOwnMenu(null)} onAction={action => runOwnAction(ownMenu.id, ownMenu.name, action)} /> : null}
       <LastChangeRow last={last} look={look} />
       <hr className="settings-window-rule" />
-      <ActionControl action="settings.theme"><button type="button" className="nav-row nav-row-primary" data-action="customize" disabled={!record} onClick={onCustomize}><AppearanceIcon name="sliders" /><span data-owner-view-row>Customize</span>{changes > 0 ? <small className="nav-row-count">{changes}</small> : null}<Icon name="chevron" /></button></ActionControl>
-      <ActionControl action="settings.theme"><button type="button" className="nav-row nav-row-primary" data-action="export-theme" disabled={!record} data-tooltip={`Export ${cards.find(theme => theme.id === active)?.name ?? "the theme"} with your changes: colours, type, sizes and fonts`} onClick={exportTheme}><Icon name="upload" /><span data-owner-view-row>Export</span><small className="nav-row-count">{exported ? `Exported ${exported.name} · ${exported.at}` : file}</small></button></ActionControl>
-      <ActionControl action="settings.theme"><button type="button" className="nav-row nav-row-primary" data-action="import-theme" aria-haspopup="menu" aria-expanded={importing !== null} data-tooltip="Import a theme" onClick={event => openImport(event.currentTarget)}><Icon name="download" /><span data-owner-view-row>Import</span><Icon name="chevron" /></button></ActionControl>
+      <ActionControl action="settings.theme"><NavRowButton className="nav-row-primary" data-action="customize" disabled={!record} onClick={onCustomize}><AppearanceIcon name="sliders" /><span data-owner-view-row>Customize</span>{changes > 0 ? <small className="nav-row-count">{changes}</small> : null}<Icon name="chevron" /></NavRowButton></ActionControl>
+      <ActionControl action="settings.theme"><NavRowButton className="nav-row-primary" data-action="export-theme" disabled={!record} data-tooltip={`Export ${cards.find(theme => theme.id === active)?.name ?? "the theme"} with your changes: colours, type, sizes and fonts`} onClick={exportTheme}><Icon name="upload" /><span data-owner-view-row>Export</span><small className="nav-row-count">{exported ? `Exported ${exported.name} · ${exported.at}` : file}</small></NavRowButton></ActionControl>
+      <ActionControl action="settings.theme"><NavRowButton className="nav-row-primary" data-action="import-theme" aria-haspopup="menu" aria-expanded={importing !== null} data-tooltip="Import a theme" onClick={event => openImport(event.currentTarget)}><Icon name="download" /><span data-owner-view-row>Import</span><Icon name="chevron" /></NavRowButton></ActionControl>
       {importing ? <importing.module.ImportMenu anchor={importing.anchor} look={look} phone={phone} PhoneBack={PhoneBack} onClose={() => setImporting(null)} onOutcome={outcome => setRefused(outcome.taken ? null : outcome)} /> : null}
       {refused ? <>
         <div className="settings-kernel-inventory" data-import-refused>
@@ -203,8 +208,8 @@ export const AppearancePage = memo(function AppearancePage({ services, onCustomi
         </div>
         <div>{refused.problems.map(problem => <p key={problem} className="workflow-settings-notice error">{problem}</p>)}</div>
       </> : null}
-      <ActionControl action="settings.theme"><button type="button" className="nav-row nav-row-primary" data-action="reset-look" disabled={!record} data-tooltip={`Reset the look to ${defaultLightThemeName}`} onClick={event => resetLook(event.currentTarget)}><AppearanceIcon name="reset" /><span data-owner-view-row>Reset</span><small className="nav-row-count">{keys}</small></button></ActionControl>
-      <ActionControl action="shortcuts.open"><button type="button" className="nav-row nav-row-primary" data-action="shortcuts" onClick={services.onShortcuts}><Icon name="keyboard" /><span data-owner-view-row>Keyboard shortcuts</span><Icon name="chevron" /></button></ActionControl>
+      <ActionControl action="settings.theme"><NavRowButton className="nav-row-primary" data-action="reset-look" disabled={!record} data-tooltip={`Reset the look to ${defaultLightThemeName}`} onClick={event => resetLook(event.currentTarget)}><AppearanceIcon name="reset" /><span data-owner-view-row>Reset</span><small className="nav-row-count">{keys}</small></NavRowButton></ActionControl>
+      <ActionControl action="shortcuts.open"><NavRowButton className="nav-row-primary" data-action="shortcuts" onClick={services.onShortcuts}><Icon name="keyboard" /><span data-owner-view-row>Keyboard shortcuts</span><Icon name="chevron" /></NavRowButton></ActionControl>
       <hr className="settings-window-rule" />
       <LayoutRows record={record} device={device} look={look} />
     </div>
@@ -243,10 +248,10 @@ const InlineThemeCard = memo(function InlineThemeCard({
   const inputProps = { [inputAttr]: "" }
   return (
     <div className="theme-card-inline" onKeyDown={onWrapperKey}>
-      <input autoFocus className="ui-input" {...inputProps} aria-label={placeholder} placeholder={placeholder} value={draft} onChange={event => setDraft(event.target.value)} onKeyDown={keys} />
+      <TextField autoFocus {...inputProps} aria-label={placeholder} placeholder={placeholder} value={draft} onChange={event => setDraft(event.target.value)} onKeyDown={keys} />
       <div className="dialog-actions">
-        <button type="button" className="button-secondary" data-action={cancelAttr} onClick={onCancel}>Cancel</button>
-        <button type="button" className="button-inverted" data-action={saveAttr} disabled={!draft.trim()} onClick={submit}>Save</button>
+        <ActionButton kind="secondary" data-action={cancelAttr} onClick={onCancel}>Cancel</ActionButton>
+        <ActionButton kind="inverted" data-action={saveAttr} disabled={!draft.trim()} onClick={submit}>Save</ActionButton>
       </div>
     </div>
   )
@@ -276,7 +281,7 @@ const LayoutRows = memo(function LayoutRows({ record, device, look }: { readonly
   const deviceOnlySet = useMemo(() => new Set(record?.deviceOnly ?? []), [record?.deviceOnly])
   const openRow = open ? layoutRows.find(row => row.field === open.field) ?? null : null
   const keepHere = (path: string, on: boolean) => { look.document().then(document => document.deviceOnly(path, on)).catch(error => reportUiError("appearance.device-only", error)) }
-  const deviceOnlyToggle = (path: string, here: boolean) => <button type="button" className={`agents-tool${here ? " on" : ""}`} data-device-only aria-pressed={here} aria-label="This device only" data-tooltip="This device only" disabled={!record} onClick={() => keepHere(path, !here)}><Icon name="desktop" /></button>
+  const deviceOnlyToggle = (path: string, here: boolean) => <ToolbarButton className={`agents-tool${here ? " on" : ""}`} data-device-only aria-pressed={here} label="This device only" data-tooltip="This device only" disabled={!record} onClick={() => keepHere(path, !here)}><Icon name="desktop" /></ToolbarButton>
   if (device === "phone") {
     const here = record?.deviceOnly.includes(phoneDock) ?? false
     const apps = shownDock(section).kept.length

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // The options of one account, opened from its ⋮ and placed beside it: Use by default, Sign in, Usage alert, Copy to another machine, Rename and Remove.
 // Renaming, Usage alert and Copy to another machine turn the menu in place, as the Room's "Edit name" does.
+import { NavRowButton } from "../design-system/NavRowButton.js"
 import { memo, useEffect, useRef, useState } from "react"
 import { createPortal } from "react-dom"
 import type { UsageAlertRule, UsageAlertUnit } from "@chariox/terminal-domain"
@@ -146,19 +147,19 @@ export const AccountMenu = memo(function AccountMenu({ trigger, name, chosen, us
       ) : shown === "copy" ? (
         <>
           {copyTargets.map(target => (
-            <button key={target.id} type="button" className="nav-row nav-row-primary" role="menuitem" data-account-copy-target={target.id} onClick={() => onCopyTo?.(target.id)}>
+            <NavRowButton key={target.id} className="nav-row-primary" role="menuitem" data-account-copy-target={target.id} onClick={() => onCopyTo?.(target.id)}>
               <Icon name="desktop" /><span>{target.name}</span>
-            </button>
+            </NavRowButton>
           ))}
         </>
       ) : (
         <>
-          <button type="button" className="nav-row nav-row-primary" role="menuitem" data-account-action="default" disabled={chosen || !usable} data-tooltip={!usable ? "Sign in before using this account by default" : undefined} onClick={() => onChoose("default")}><Icon name="star" /><span>Use by default</span></button>
-          <button type="button" className="nav-row nav-row-primary" role="menuitem" data-account-action="sign-in" onClick={() => onChoose("sign-in")}><Icon name="popout" /><span>Sign in</span></button>
-          {onSetAlert ? <button type="button" className="nav-row nav-row-primary" role="menuitem" data-account-action="usage-alert" onClick={() => { setDraft(alert ? String(alert.threshold) : ""); setError(null); setSubview("alert") }}><Icon name="bell" /><span>{alert ? "Edit usage alert" : "Usage alert"}</span></button> : null}
-          {onCopyTo && copyTargets.length > 0 ? <button type="button" className="nav-row nav-row-primary" role="menuitem" data-account-action="copy" disabled={!canCopy} data-tooltip={!usable ? "Sign in before copying this account" : undefined} onClick={() => setSubview("copy")}><Icon name="copy" /><span>Copy to another machine</span></button> : null}
-          <button type="button" className="nav-row nav-row-primary" role="menuitem" data-account-action="rename" onClick={() => setSubview("rename")}><Icon name="edit" /><span>Rename</span></button>
-          <button type="button" className="nav-row nav-row-primary danger" role="menuitem" data-account-action="remove" onClick={() => onChoose("remove")}><Icon name="trash" /><span>Remove account</span></button>
+          <NavRowButton className="nav-row-primary" role="menuitem" data-account-action="default" disabled={chosen || !usable} data-tooltip={!usable ? "Sign in before using this account by default" : undefined} onClick={() => onChoose("default")}><Icon name="star" /><span>Use by default</span></NavRowButton>
+          <NavRowButton className="nav-row-primary" role="menuitem" data-account-action="sign-in" onClick={() => onChoose("sign-in")}><Icon name="popout" /><span>Sign in</span></NavRowButton>
+          {onSetAlert ? <NavRowButton className="nav-row-primary" role="menuitem" data-account-action="usage-alert" onClick={() => { setDraft(alert ? String(alert.threshold) : ""); setError(null); setSubview("alert") }}><Icon name="bell" /><span>{alert ? "Edit usage alert" : "Usage alert"}</span></NavRowButton> : null}
+          {onCopyTo && copyTargets.length > 0 ? <NavRowButton className="nav-row-primary" role="menuitem" data-account-action="copy" disabled={!canCopy} data-tooltip={!usable ? "Sign in before copying this account" : undefined} onClick={() => setSubview("copy")}><Icon name="copy" /><span>Copy to another machine</span></NavRowButton> : null}
+          <NavRowButton className="nav-row-primary" role="menuitem" data-account-action="rename" onClick={() => setSubview("rename")}><Icon name="edit" /><span>Rename</span></NavRowButton>
+          <NavRowButton className="nav-row-primary danger" role="menuitem" data-account-action="remove" onClick={() => onChoose("remove")}><Icon name="trash" /><span>Remove account</span></NavRowButton>
         </>
       )}
     </div>,

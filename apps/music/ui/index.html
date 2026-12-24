@@ -1,0 +1,44 @@
+<!doctype html>
+<!-- SPDX-FileCopyrightText: Chariox contributors -->
+<!-- SPDX-License-Identifier: AGPL-3.0-only -->
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Music</title>
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+  <main>
+    <header>
+      <nav aria-label="Music">
+        <button id="songsTab" aria-pressed="true">Songs</button><button id="radioTab" aria-pressed="false">Radio</button>
+      </nav>
+      <label id="find"><svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="6"/><path d="M20 20l-4.5-4.5"/></svg><input id="search" type="search" maxlength="80" autocomplete="off"><button id="clear" type="button" aria-label="Clear search" hidden><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg></button></label>
+      <button id="folder" class="framed" hidden><svg viewBox="0 0 24 24"><path d="M3 6h6l2 2h10v11H3z"/></svg>Folder</button>
+    </header>
+    <section id="list" aria-live="off"></section>
+    <section id="empty" hidden>
+      <svg viewBox="0 0 24 24"><path d="M9 18V5l11-2v13"/><circle cx="6.5" cy="18" r="2.5"/><circle cx="17.5" cy="16" r="2.5"/></svg>
+      <h1 id="emptyTitle"></h1>
+      <p id="emptyText"></p>
+      <button id="choose" class="main"><svg viewBox="0 0 24 24"><path d="M3 6h6l2 2h10v11H3z"/></svg>Choose a folder</button>
+      <button id="station" class="framed"><svg viewBox="0 0 24 24"><rect x="3" y="8" width="18" height="12" rx="2"/><path d="M7 8l10-5"/><circle cx="8" cy="14" r="2.5"/><path d="M14 12h4M14 16h4"/></svg>Find a station</button>
+    </section>
+    <div id="status"><p id="said" role="status"></p><button id="again" class="framed" hidden>Try again</button><button id="other" class="framed" hidden></button></div>
+    <footer id="bar" hidden>
+      <div class="what"><strong id="title"></strong><small id="line"></small></div>
+      <div class="middle">
+        <div class="keys">
+          <button id="previous" aria-label="Previous"><svg viewBox="0 0 24 24"><path d="M19 4L8 12l11 8zM5 5v14"/></svg></button>
+          <button id="play" class="main" aria-label="Play"><svg viewBox="0 0 24 24"><path id="playShape" d=""/></svg></button>
+          <button id="next" aria-label="Next"><svg viewBox="0 0 24 24"><path d="M5 4l11 8-11 8zM19 5v14"/></svg></button>
+        </div>
+        <div id="time" class="time"><span id="at"></span><progress id="progress" max="1" value="0" aria-label="Position"></progress><span id="length"></span></div>
+      </div>
+      <label class="volume"><svg viewBox="0 0 24 24"><path d="M4 9v6h4l5 4V5L8 9zM16.5 9a4 4 0 010 6M19 6.5a8 8 0 010 11"/></svg><input id="volume" type="range" min="0" max="100" aria-label="Volume"></label>
+    </footer>
+  </main>
+  <script type="module" src="./app.mjs"></script>
+</body>
+</html>

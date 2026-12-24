@@ -60,7 +60,10 @@ impl KernelRuntimeState {
                         message: error.to_string(),
                     })?,
             );
-            manifest.tools.extend(Self::remote_app_view_tools(agent));
+            let off = self.app_control().turned_off_for(agent);
+            manifest
+                .tools
+                .extend(Self::remote_app_view_tools(agent, &off));
         }
         Ok(manifest)
     }

@@ -1,15 +1,16 @@
 //! Runtime wiring for cellular SMS Messages (row 1039): request handling, memory-only contact
 //! name enrichment via `Device.Contacts` (o#2105), `PersonInbox` notification sync, and the
 //! `sms_reply_approval` send-preview card every agent text waits on (row 1336).
+use super::agent_texts::{SaidBefore, Text};
 use super::*;
-use crate::local::{
-    ContactsCommand, DeviceCommand, DeviceResult, MessagesCommand, MessagesResult, SmsSenderKind,
-    SmsThreadSummary, CONTACTS_LIST_LIMIT_MAX,
-};
+use crate::local::{MessagesCommand, MessagesResult, SmsSenderKind, SmsThreadSummary};
 #[cfg(test)]
 use crate::messages::sms_backend::SmsBackend;
-use crate::messages::{IncomingSmsEvent, MessagesService};
-use std::collections::BTreeMap;
+use crate::messages::sms_backend::{ModemSmsItem, SmsSignal, SMS_TIME_UNKNOWN};
+use crate::messages::{modem_was_silent, IncomingSmsEvent, MessagesService, ModemAnswer};
+
+/// A modem that hung up or did not answer is asked again after this pause.
+const SMS_MODEM_RETRY: std::time::Duration = std::time::Duration::from_secs(5);
 
 pub(super) const SMS_ASK_PROMPT_PREFIX: &str = "sms-ask-";
 pub(crate) const SMS_APPROVAL_CARD_TYPE: &str = "sms_reply_approval";
@@ -47,7 +48,7 @@ impl KernelRuntimeState {
         Arc::clone(&self.owned.messages_changes)
     }
 
-    fn notify_messages_changed(&self) {
+    pub(super) fn notify_messages_changed(&self) {
         self.owned.messages_changes.record_change();
     }
 
@@ -65,35 +66,105 @@ impl KernelRuntimeState {
         self.notify_messages_changed();
     }
 
-    /// Runs for as long as the kernel does on a cellular machine with ModemManager SMS support,
-    /// and returns immediately on machines without one (zero polling).
+    /// Follows this machine's modem for as long as the kernel runs, also one that is not there or
+    /// not ready yet. Returns at once on a machine without anything to follow (zero polling).
     pub(crate) async fn run_messages_watcher(&self) {
         let service = self.messages_service();
-        let Ok(maybe_rx) = service.subscribe_modem_incoming().await else {
-            return;
-        };
-        let owner = self.kernel_owner_user_id();
-        if let Ok(events) = service.sync_modem_once(&owner).await {
-            for event in events {
-                self.handle_incoming_sms_event(event).await;
+        let mut answers = service.modem_answers();
+        let mut followed = false;
+        loop {
+            match service.subscribe_modem().await {
+                Ok(Some(signals)) => {
+                    followed = true;
+                    self.follow_sms_modem(&service, signals, &mut answers).await;
+                }
+                Ok(None) if !followed => return,
+                Ok(None) | Err(_) => {}
+            }
+            tokio::time::sleep(SMS_MODEM_RETRY).await;
+        }
+    }
+
+    /// Until the modem's signals end: takes in each text, and after every other signal asks the
+    /// modem what it can do and which texts it holds. A restart that is over before anybody could
+    /// ask is one of those signals too. A modem that did not answer, whoever asked, is asked again
+    /// after a pause; pages only wait for the word that it answered.
+    async fn follow_sms_modem(
+        &self,
+        service: &MessagesService,
+        mut signals: tokio::sync::mpsc::Receiver<SmsSignal>,
+        answers: &mut tokio::sync::watch::Receiver<ModemAnswer>,
+    ) {
+        let mut ask = true;
+        loop {
+            let mut unanswered = false;
+            if std::mem::take(&mut ask) {
+                let modem = service.read_modem().await;
+                // Before the texts: reading those can take long.
+                self.pass_on_modem_answer(answers);
+                unanswered = match modem {
+                    Ok(modem) if modem.sms_capable => !self.take_in_waiting_texts(service).await,
+                    Ok(_) => false,
+                    Err(_) => true,
+                };
+            }
+            unanswered |= answers.borrow().silent;
+            tokio::select! {
+                signal = signals.recv() => match signal {
+                    Some(SmsSignal::Received(item)) => {
+                        self.take_in_text(service, item).await;
+                        ask = unanswered;
+                    }
+                    Some(SmsSignal::Modem) => ask = true,
+                    None => break,
+                },
+                // Another reader of the modem was the first to see it change.
+                Ok(()) = answers.changed() => {
+                    if !answers.borrow().silent {
+                        self.notify_messages_changed();
+                        ask = true;
+                    }
+                }
+                () = tokio::time::sleep(SMS_MODEM_RETRY), if unanswered => ask = true,
             }
         }
-        let Some(mut rx) = maybe_rx else {
-            return;
-        };
-        while let Some(item) = rx.recv().await {
-            let owner = self.kernel_owner_user_id();
-            match service.ingest_modem_sms(&owner, item).await {
-                Ok(Some(event)) => self.handle_incoming_sms_event(event).await,
-                Ok(None) => {}
-                Err(error) => {
-                    let code = crate::transport::kernel_protocol::map_kernel_error(&error).code;
-                    crate::logging::warn_with_fields(
-                        "daemon.messages",
-                        "failed to ingest incoming SMS",
-                        serde_json::json!({ "error": code }),
-                    );
+        let _ = service.read_modem().await;
+        self.pass_on_modem_answer(answers);
+    }
+
+    /// A silent modem is no news: reading it again would only make the pages wait too.
+    fn pass_on_modem_answer(&self, answers: &mut tokio::sync::watch::Receiver<ModemAnswer>) {
+        if answers.has_changed().unwrap_or(false) && !answers.borrow_and_update().silent {
+            self.notify_messages_changed();
+        }
+    }
+
+    /// Whether the modem answered. One that is not enabled yet refuses, and says when it is.
+    async fn take_in_waiting_texts(&self, service: &MessagesService) -> bool {
+        let owner = self.kernel_owner_user_id();
+        match service.sync_modem_once(&owner).await {
+            Ok(events) => {
+                for event in events {
+                    self.handle_incoming_sms_event(event).await;
                 }
+                true
+            }
+            Err(error) => !modem_was_silent(&error),
+        }
+    }
+
+    async fn take_in_text(&self, service: &MessagesService, item: ModemSmsItem) {
+        let owner = self.kernel_owner_user_id();
+        match service.ingest_modem_sms(&owner, item).await {
+            Ok(Some(event)) => self.handle_incoming_sms_event(event).await,
+            Ok(None) => {}
+            Err(error) => {
+                let code = crate::transport::kernel_protocol::map_kernel_error(&error).code;
+                crate::logging::warn_with_fields(
+                    "daemon.messages",
+                    "failed to ingest incoming SMS",
+                    serde_json::json!({ "error": code }),
+                );
             }
         }
     }
@@ -128,8 +199,8 @@ impl KernelRuntimeState {
         self.messages_agent_request(&session, &agent, command).await
     }
 
-    /// Messages under authority the person already gave: a /sudo window acts as its agent, an
-    /// approved external agent as itself. Neither needs a Send card (row 1336).
+    /// Messages under a grant: a /sudo window acts as its agent, an approved external agent as
+    /// itself. The grant lets it ask to text; the person's switch says whether it may (row 1628).
     async fn messages_for_grant(
         &self,
         user: &str,
@@ -157,7 +228,9 @@ impl KernelRuntimeState {
             return Err(not_granted);
         }
         let MessagesCommand::Send { to, body } = &command else {
-            return self.messages_for_approved_agent(user, command).await;
+            return self
+                .messages_for_approved_agent(user, grant_id, command)
+                .await;
         };
         let send =
             self.messages_service()
@@ -166,17 +239,22 @@ impl KernelRuntimeState {
         if let Some(result) = sent.as_ref() {
             return Ok(result.clone());
         }
-        let result = self.messages_for_approved_agent(user, command).await?;
+        let result = self
+            .messages_for_approved_agent(user, grant_id, command)
+            .await?;
         *sent = Some(result.clone());
         Ok(result)
     }
 
     /// An agent the person approved, here or on the kernel that forwarded its request, which has
     /// already been admitted (`authorize_external_request`, `authorize_on_behalf_of_request`).
-    /// Its texts are recorded as an agent's, never as the person's.
+    /// Its texts are recorded as an agent's, never as the person's, and go through the person's
+    /// switch like every agent's. `grant_id` says how it was admitted: under a live /sudo window
+    /// of its own kernel, or as the owner's agent there without one.
     pub(crate) async fn messages_for_approved_agent(
         &self,
         user: &str,
+        grant_id: &str,
         command: MessagesCommand,
     ) -> Result<MessagesResult, DaemonError> {
         // The phone and its texts are the kernel owner's.
@@ -186,6 +264,22 @@ impl KernelRuntimeState {
                 "Only the phone owner's agents can access cellular SMS messages.",
                 false,
             ));
+        }
+        if let MessagesCommand::Send { to, body } = &command {
+            let target = self.messages_service().outbound_target(user, to)?;
+            let said = SaidBefore {
+                sudo: grant_id.starts_with("sudo:"),
+                standing: self.messages_service().standing_send(user, &target)?,
+                ..Default::default()
+            };
+            if self.agent_text(&target, said)? == Text::Ask {
+                if grant_id.starts_with(super::reach::REACH_PREFIX) {
+                    return Err(crate::runtime::kernel_access::Refusal::TextNeedsApproval.error());
+                }
+                return self
+                    .request_sms_send_preview(user, target, body, None, None)
+                    .await;
+            }
         }
         self.messages_request(user, command, SmsSenderKind::Agent, None, None)
             .await
@@ -231,26 +325,30 @@ impl KernelRuntimeState {
         let session_id = Some(session.id().to_string());
         match &command {
             MessagesCommand::Send { to, body } => {
-                // Every agent text waits for the person's Send unless the turn is inside a live
-                // owner-authorized /sudo window or the person granted standing send (auto_reply)
-                // for that contact. An Ask me prompt keeps the owner's choice at its delivery.
+                // An Ask me prompt keeps the owner's choice at its delivery.
                 let ask_me = self
                     .owned
                     .prompt_state_owner
                     .active_prompt_for_agent(session, agent.id())
                     .is_some_and(|prompt| prompt.id().starts_with(SMS_ASK_PROMPT_PREFIX));
-                let sudo_authorized = self
+                let sudo = self
                     .sudo_task_authorizes_agent(session.id(), agent.id())
                     .await;
                 let service = self.messages_service();
                 let target = service.outbound_target(owner, to)?;
-                if !sudo_authorized && (ask_me || !service.has_standing_send(owner, &target)?) {
+                let said = SaidBefore {
+                    sudo,
+                    ask_me,
+                    standing: service.standing_send(owner, &target)?,
+                };
+                if self.agent_text(&target, said)? == Text::Ask {
                     return self
                         .request_sms_send_preview(owner, target, body, agent_id, session_id)
                         .await;
                 }
             }
             MessagesCommand::ProposeAgentReply { thread_id, body } => {
+                self.refuse_agent_texts_when_off()?;
                 let target = self.messages_service().outbound_target(owner, thread_id)?;
                 return self
                     .request_sms_send_preview(owner, target, body, agent_id, session_id)
@@ -269,6 +367,20 @@ impl KernelRuntimeState {
                         false,
                     ));
                 }
+            }
+            // The person taps a text they see; an agent names one, so a wrong id must not
+            // read as "deleted".
+            MessagesCommand::DeleteMessage { message_id }
+                if self
+                    .durable_state_store()
+                    .get_sms_message(owner, message_id)?
+                    .is_none() =>
+            {
+                return Err(crate::messages::refuse(
+                    "messages_message_not_found",
+                    "No text has that message_id. Take it from chariox.messages.read_thread.",
+                    false,
+                ));
             }
             _ => {}
         }
@@ -311,6 +423,7 @@ impl KernelRuntimeState {
                 Ok(MessagesResult::Thread { thread, messages })
             }
             MessagesCommand::Send { to, body } => {
+                self.prepare_call_texts_logged();
                 let before = service.current_revision();
                 let result = service
                     .send_message(owner_user_id, &to, &body, sent_by, agent_id, session_id)
@@ -329,6 +442,7 @@ impl KernelRuntimeState {
                 thread_id,
                 up_to_seq,
             } => {
+                self.prepare_call_texts_logged();
                 let unread_count = service.mark_read(owner_user_id, &thread_id, up_to_seq)?;
                 let _ = self.clear_thread_sms_notice(owner_user_id, &thread_id);
                 self.notify_messages_changed();
@@ -338,7 +452,14 @@ impl KernelRuntimeState {
                 })
             }
             MessagesCommand::DeleteMessage { message_id } => {
+                let thread_id = self
+                    .durable_state_store()
+                    .get_sms_message(owner_user_id, &message_id)?
+                    .map(|message| message.thread_id);
                 let unread_count = service.delete_message(owner_user_id, &message_id)?;
+                if let Some(thread_id) = thread_id {
+                    let _ = self.forget_message_in_sms_notice(owner_user_id, &thread_id);
+                }
                 self.notify_messages_changed();
                 Ok(MessagesResult::Deleted {
                     id: message_id,
@@ -372,6 +493,11 @@ impl KernelRuntimeState {
     }
 
     pub(crate) async fn handle_incoming_sms_event(&self, event: IncomingSmsEvent) {
+        // Nobody knows when it came: it counts as unread, but is not announced or answered as new.
+        if event.message.timestamp_ms == SMS_TIME_UNKNOWN {
+            self.notify_messages_changed();
+            return;
+        }
         let mut thread = event.thread;
         self.enrich_threads_with_contacts(std::slice::from_mut(&mut thread))
             .await;
@@ -385,7 +511,6 @@ impl KernelRuntimeState {
                 &thread.thread_id,
                 &event.message.message_id,
                 &sender_label,
-                &thread.last_message_preview,
             )
             .await;
         self.notify_messages_changed();
@@ -413,6 +538,10 @@ impl KernelRuntimeState {
         message: &crate::local::SmsMessageRecord,
         rule: &crate::local::SmsRule,
     ) {
+        // The rule asks an agent for an answer, and agents may not send one.
+        if self.agent_texts_are_off() {
+            return;
+        }
         let Ok(rules) = self.messages_service().get_rules(owner_user_id) else {
             return;
         };
@@ -520,7 +649,7 @@ impl KernelRuntimeState {
         let copy = |key: &str, values: &[(&str, &str)]| {
             super::calls_runtime::card_copy(SMS_APPROVAL_CARD_TYPE, key, values)
         };
-        let recipient = match self.contact_names().await.remove(&target.peer) {
+        let recipient = match self.contact_name(&target.peer).await {
             Some(name) => format!("{name} ({})", target.peer),
             None => target.peer.clone(),
         };
@@ -531,19 +660,27 @@ impl KernelRuntimeState {
         };
         let title = copy(title_key, &[("recipient", &recipient)]);
 
+        // Without a Room of its own: the one of the person's agent for texts while it is open, else any open one.
+        let shows_cards = |room: &crate::session::RuntimeSession| {
+            room.status() != crate::session::SessionStatus::Ended
+                && self.acts_for_room_owner(room, owner_user_id)
+        };
         let target_session_id = session_id
             .clone()
             .or_else(|| {
-                service
-                    .get_rules(owner_user_id)
+                let agent = service.get_rules(owner_user_id).ok()?.default_agent?;
+                self.owned
+                    .session_store
+                    .get_session(&agent.session_id)
                     .ok()
-                    .and_then(|r| r.default_agent.map(|a| a.session_id))
+                    .filter(|room| shows_cards(room))
+                    .map(|room| room.id().to_string())
             })
             .or_else(|| {
                 self.list_session_health_snapshots()
                     .into_iter()
-                    .find(|s| self.acts_for_room_owner(s, owner_user_id))
-                    .map(|s| s.id().to_string())
+                    .find(|room| shows_cards(room))
+                    .map(|room| room.id().to_string())
             })
             .ok_or_else(|| {
                 crate::messages::refuse(
@@ -707,41 +844,20 @@ impl KernelRuntimeState {
         }
     }
 
-    /// Contact names by E.164 number, held in memory only.
-    async fn contact_names(&self) -> BTreeMap<String, String> {
-        let mut by_number = BTreeMap::<String, String>::new();
-        let Ok(DeviceResult::Contacts {
-            contacts: crate::local::ContactsResult::List { contacts, .. },
-        }) = self
-            .device_request(DeviceCommand::Contacts(ContactsCommand::List {
-                query: None,
-                limit: Some(CONTACTS_LIST_LIMIT_MAX),
-                offset: None,
-            }))
-            .await
-        else {
-            return by_number;
-        };
-        for contact in contacts {
-            for phone in contact.phones {
-                if let Ok(norm) = crate::messages::normalize::normalize_e164(&phone.number) {
-                    by_number
-                        .entry(norm)
-                        .or_insert_with(|| contact.name.clone());
-                }
-            }
-        }
-        by_number
+    async fn contact_name(&self, number: &str) -> Option<String> {
+        self.contacts_for_names().await?.name_of_number(number)
     }
 
     async fn enrich_threads_with_contacts(&self, threads: &mut [SmsThreadSummary]) {
         if threads.is_empty() {
             return;
         }
-        let by_number = self.contact_names().await;
+        let Some(contacts) = self.contacts_for_names().await else {
+            return;
+        };
         for thread in threads {
-            if let Some(name) = by_number.get(&thread.peer) {
-                thread.contact_name = Some(name.clone());
+            if let Some(name) = contacts.name_of_number(&thread.peer) {
+                thread.contact_name = Some(name);
             }
         }
     }

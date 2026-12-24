@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Row 1473: what the person kept on an App's first-use card for one of their agents, listed and ended
 //! from Settings > Apps.
 use crate::local::*;
@@ -13,6 +15,8 @@ fn app_agent_permissions_contract_snapshot() {
     let requests = [
         json!({"ListAppAgentPermissions":{"installation_id":"todo"}}),
         json!({"RevokeAppAgentPermission":{"installation_id":"todo","agent_id":"agent-planner"}}),
+        json!({"SetAppAgentPermission":{"installation_id":"todo","agent_id":"agent-planner","decision":"always"}}),
+        json!({"SetAppAgentPermission":{"installation_id":"todo","agent_id":"agent-deployer","decision":"deny","machine":{"machine_id":"kernel-server","agent_label":"Deployer in Infra on Server"}}}),
     ];
     for value in &requests {
         let request: LocalDaemonRequest = serde_json::from_value(value.clone()).unwrap();
@@ -36,13 +40,16 @@ fn app_agent_permissions_contract_snapshot() {
             "{:x}",
             Sha256::digest(serde_json::to_vec(&snapshot).unwrap())
         ),
-        "b188ba06983c7fe9f814c314f7cefaa8318bdf483ec4e295f22109379cfd012f"
+        "624440646cbc9d360f5c1817334247b2bfeff538a34409bdb3e1ec190633f246"
     );
-    // Only the person ends a kept answer, and only by agent: no field names a decision or an owner.
+    // Only the person ends or gives a kept answer, and only by agent: no field names an owner.
     for forged in [
         json!({"RevokeAppAgentPermission":{"installation_id":"todo","agent_id":"a","decision":"always"}}),
         json!({"RevokeAppAgentPermission":{"installation_id":"todo","agent_id":"a","owner":"someone-else"}}),
         json!({"ListAppAgentPermissions":{"installation_id":"todo","agent_id":"a"}}),
+        json!({"SetAppAgentPermission":{"installation_id":"todo","agent_id":"a","decision":"allow_once"}}),
+        json!({"SetAppAgentPermission":{"installation_id":"todo","agent_id":"a","decision":"always","owner":"someone-else"}}),
+        json!({"SetAppAgentPermission":{"installation_id":"todo","agent_id":"a","decision":"always","machine":{"machine_id":"kernel-server"}}}),
     ] {
         assert!(serde_json::from_value::<LocalDaemonRequest>(forged).is_err());
     }

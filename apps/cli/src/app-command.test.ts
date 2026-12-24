@@ -13,8 +13,8 @@ function harness(response: Record<string, unknown> = {
     connections, requests, output,
     get closed() { return closed },
     deps: {
-      createClient: (endpoint: string, options: unknown) => {
-        connections.push({ endpoint, options })
+      createClient: (target: unknown) => {
+        connections.push(target)
         return {
           send: async (request: Record<string, unknown>) => { requests.push(request); return response },
           close: async () => { closed += 1 },
@@ -25,10 +25,10 @@ function harness(response: Record<string, unknown> = {
   }
 }
 
-test("standalone App list uses ordinary direct kernel transport without a session", async () => {
+test("standalone App list asks this computer's kernel the way chariox request does, without a session", async () => {
   const h = harness()
-  assert.equal(await runAppCommand(["app", "list", "--limit", "10", "--after", "install-1", "--kernel-url", "ws://localhost:43118/kernel"], h.deps), true)
-  assert.deepEqual(h.connections, [{ endpoint: "ws://localhost:43118/kernel", options: {} }])
+  assert.equal(await runAppCommand(["app", "list", "--limit", "10", "--after", "install-1"], h.deps), true)
+  assert.deepEqual(h.connections, [{ socket: undefined }])
   assert.deepEqual(h.requests, [{ ListAppInstallations: { after: "install-1", limit: 10 } }])
   assert.deepEqual(h.output, ["No App installations.\n"])
   assert.equal(h.closed, 1)
@@ -48,8 +48,8 @@ test("standalone App command rejects unsupported actions and invalid flags befor
     ["list", "--limit", "101"], ["status"], ["journal", "one", "two"],
     ["list", "--session", "session-1"], ["list", "--kernel-url"],
     ["list", "--relay-url", "wss://relay.example.test"],
-    ["list", "--kernel-url", "ws://one", "--kernel-url", "ws://two"],
-    ["list", "--socket", "/tmp/kernel", "--kernel-url", "ws://one"],
+    ["list", "--socket", "/tmp/one", "--socket", "/tmp/two"], ["list", "--kernel-url", "ws://localhost:43118/kernel"],
+    ["list", "--socket", "/tmp/kernel", "--relay-url", "wss://relay.example.test", "--target-daemon-id", "kernel-1"],
     ["list", "--relay-token", "fixture-token"], ["list", "--target-daemon-id", "kernel-1"],
     ["list", "--pairing-link", "one", "--terminal-pairing-link", "two"],
     ["list", "--pairing-link", "one", "--target-daemon-id", "kernel-2"],

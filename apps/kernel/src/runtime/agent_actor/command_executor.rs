@@ -36,6 +36,16 @@ impl AgentRuntimeCommandExecutor {
         }
     }
 
+    pub(super) fn with_agent_user(mut self, agent_user: Option<String>) -> Self {
+        self.prompt_commands = self.prompt_commands.with_agent_user(agent_user);
+        self
+    }
+
+    pub(super) fn sent_by(mut self, from_an_agent: bool, from_a_guest: bool) -> Self {
+        self.prompt_commands = self.prompt_commands.sent_by(from_an_agent, from_a_guest);
+        self
+    }
+
     pub(super) fn with_external_authority(
         &self,
         grant_id: String,
@@ -76,6 +86,8 @@ impl AgentRuntimeCommandExecutor {
                     crate::session::SkillIntent {
                         selections: skill_selections,
                         user_syntax: user_skill_syntax,
+                        // `submit_prompt` asks who sent it.
+                        by_a_guest: false,
                     },
                     trace_id,
                     operation_id,
@@ -129,6 +141,7 @@ impl AgentRuntimeCommandExecutor {
         let crate::session::SkillIntent {
             selections: skill_selections,
             user_syntax: user_skill_syntax,
+            by_a_guest: _,
         } = skill_intent;
         let mut timing = crate::runtime::perf_timing::Phases::new();
         let target_agent_id =
@@ -169,6 +182,7 @@ impl AgentRuntimeCommandExecutor {
                     crate::session::SkillIntent {
                         selections: skill_selections,
                         user_syntax: user_skill_syntax,
+                        by_a_guest: self.prompt_commands.is_a_guests(&request.attachment_id),
                     },
                 )?;
                 let queued_prompt = PromptQueueItem::new(

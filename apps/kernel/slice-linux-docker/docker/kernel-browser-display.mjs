@@ -103,7 +103,8 @@ export class PortableEncoder {
           if(!rekeyed){raw.nativeRetireState?.(this.nativeSession);return this.nativeEncode(raw,bitrate,true,stripes,true);}
           throw Object.assign(Error('MD-DISPLAY: native chain gap'),{busy:true});}
         this.chainSequence=row.sequence;
-        if(unprotected&&raw.nativeArm){const now=performance.timeOrigin+performance.now();if(fromAuto||!record||record.encoder!==this.nativeSession||record.bitrate!==bitrate||record.reduced!==reduced||record.until_ms-now<125)raw.nativeArm({encoder:this.nativeSession,bitrate,reduced,until_ms:now+250});}this.nativeRevision=reply.revision;return {key:reply.stripes[0].key,packet:reply.packet,...(fromAuto&&unprotected&&raw.nativeGrant?{lease:this.leaseOffer(raw,row.sequence,bitrate,reduced)}:{}),native_revision:reply.revision,native_deliver:raw.nativeDelivered,reduced:reply.reduced===true};}
+        // The worker reads the wall clock; performance.now() stands still while a phone sleeps, and every record would come expired.
+        if(unprotected&&raw.nativeArm&&!this.aheadPaused?.()){const now=Date.now();if(fromAuto||!record||record.encoder!==this.nativeSession||record.bitrate!==bitrate||record.reduced!==reduced||record.until_ms-now<125)raw.nativeArm({encoder:this.nativeSession,bitrate,reduced,until_ms:now+250});}this.nativeRevision=reply.revision;return {key:reply.stripes[0].key,packet:reply.packet,...(fromAuto&&unprotected&&raw.nativeGrant?{lease:this.leaseOffer(raw,row.sequence,bitrate,reduced)}:{}),native_revision:reply.revision,native_deliver:raw.nativeDelivered,reduced:reply.reduced===true};}
       this.nativeRevision=reply.revision;return {stripes:reply.stripes,native_revision:reply.revision,native_deliver:raw.nativeDelivered,...(reply.packet?{packet:reply.packet}:{})};
     }
   async hash(png) { return this.exchange({png,operation:'fingerprint'}); }
@@ -195,7 +196,7 @@ export class PortableEncoder {
               // an unmasked capture lease. The helper closes its mmap before
               // replying; only then can the next exchange overwrite this file.
               const at=timestamp();
-              if(!Buffer.isBuffer(pixels)||pixels.length!==raw.length||pixels.length>2560*1600*4)throw Error('MP-11: encoder raster bound');
+              if(!Buffer.isBuffer(pixels)||pixels.length!==raw.length||pixels.length>2560*2816*4)throw Error('MP-11: encoder raster bound');
               if(!this.raster){
                 const directory=mkdtempSync(path.join(root,'encoder-')),file=path.join(directory,'raster');
                 this.raster={directory,file,fd:openSync(file,'wx',0o600)};
@@ -228,7 +229,7 @@ export class PortableEncoder {
     const generation=raw.auto.generation,encoder=this.nativeSession;
     return {generation,chain,grant:lease=>raw.nativeGrant(lease),
       current:()=>raw.nativeAutoCurrent?.()?.generation===generation&&raw.nativeUntargeted?.()===true,
-      renew:()=>raw.nativeArm({encoder,bitrate,reduced,until_ms:performance.timeOrigin+performance.now()+250})};
+      renew:()=>raw.nativeArm({encoder,bitrate,reduced,until_ms:Date.now()+250})};
   }
   retire(){this.nativeRetireState?.(this.nativeSession);this.chainSequence=undefined;this.nativeRetire?.(this.nativeSession);this.nativeRevision=undefined;this.nativeDeliveredRevision=undefined;}
   handedOff(encoded){if(encoded?.packet)this.packets.delete(encoded.packet.name);if(Number.isSafeInteger(encoded?.native_revision)){encoded.native_deliver?.(this.nativeSession,encoded.native_revision);this.nativeDeliveredRevision=encoded.native_revision;}}
@@ -255,6 +256,12 @@ export { losslessRegion } from './kernel-browser-pixels.mjs';
 export const exactPatchLimit=bitrate=>Math.floor(Math.min(192_000,Math.max(24_000,bitrate/8*.5*.75-4096)));
 
 const LEASE_GAP_MS = 110, LEASE_STREAK = 12;
+// Row 1448: upkeep of a parked Tab display's copy at the viewer (requestStandby).
+// Row 1448: how long a switch to video waits for the page's change before it sends the unchanged picture after all.
+const STANDBY_SKIPPED_MS = 100;
+const STANDBY_DELAY_MS = 150, STANDBY_INTERVAL_MS = 1000, STANDBY_LIMIT_MS = 1000, STANDBY_ARMED_MS = 400, STANDBY_CATCH_UP = 5, STANDBY_CHANGED = 2;
+// A picture this small only confirms what the viewer has.
+const STANDBY_CURRENT_BYTES = 3000;
 export class DisplayStream {
   // L3 stage 2b: a lease takes Node off the frame path, but its end costs a key frame
   // (adoptLease invalidates the codec chain). It is offered only to sustained motion
@@ -268,6 +275,7 @@ export class DisplayStream {
     this.expires = Date.now() + 60_000;
     this.timing = timing;
     this.encoder.timing = timing;
+    this.encoder.aheadPaused = () => this.parked;
   }
   canPatchNative(sample) {
     // Row 341 (A): page-density patches never land on a viewer-density canvas; the next video frame restores it.
@@ -337,6 +345,9 @@ export class DisplayStream {
       }
       if(checkRegion&&this.now()-lastVerified>=400){this.endLease();return;}
       offer.renew();
+      // Its frames bypass Node, so no credit renews the display itself: the kernel holds a lease only while a viewer
+      // acknowledges it, and the display lasts as long as that and 60 s more.
+      this.lastCreditAt=Date.now();this.expires=this.lastCreditAt+60_000;
     },100);
     this.leaseTimer.unref?.();
   }
@@ -346,7 +357,17 @@ export class DisplayStream {
     if(!this.leased)return 0;
     this.endLease();this.leased=false;this.streak=0;
     if(!Number.isSafeInteger(afterSequence)||afterSequence<=this.sequence)return 0;
-    const frames=afterSequence-this.sequence;this.sequence=afterSequence;this.invalidate(true,'lease');return frames;
+    const frames=afterSequence-this.sequence;this.sequence=afterSequence;
+    if(!this.producer?.holdsVideo)this.regionSource?.dropStale?.();
+    // Keep the continuous H.264 reference chain across a clean direct-lease end on an unprotected Tab display;
+    // worker.rs automatically forces an IDR if any leased frame was discarded or stalled.
+    if(this.tabDisplay&&this.dependencies&&this.previous&&this.compositorMasks==='[]'&&this.producer){
+      if(Number.isSafeInteger(this.encoder?.chainSequence))this.encoder.chainSequence+=frames;
+      this.keyReason=undefined;
+      this.refiner?.invalidate();
+      this.exact=false;this.compositorSerial=null;this.compositorCommittedSerial=null;this.repair=null;this.repairSerial=null;
+    }else this.invalidate(true,'lease');
+    return frames;
   }
   endLease(){if(this.leased||this.leaseTimer)this.keyReason='lease_end';clearInterval(this.leaseTimer);this.leaseTimer=null;this.encoder?.nativeRetireState?.(this.encoder.nativeSession);}
   // `reencode` false: the frame in hand is itself an independent key, so the producer's chain already restarts with it.
@@ -469,7 +490,10 @@ export class DisplayStream {
       width: source.motion ? (this.css_width??1280)*this.device_scale_factor : current.width, height: source.motion ? (this.css_height??800)*this.device_scale_factor : current.height, css_width: this.css_width??1280, css_height: this.css_height??800,
       device_scale_factor: source.motion ? this.device_scale_factor : density, colour: 'srgb',
       // Row 487: the window epoch input must name; a resize rebind raises it.
-      ...(this.resizeRebind === true && this.regionLease ? { binding_sequence: this.regionLease.sequence } : {}) });
+      ...(this.resizeRebind === true && this.regionLease ? { binding_sequence: this.regionLease.sequence } : {}),
+      // Row 1448: the kernel itself switched this page to video. The viewer may show this picture at once, ahead of the
+      // message that ends its page copy.
+      ...(this.revealNext === true && payload.kind === 'video' ? { reveal: true } : {}) });
     let packet = envelope(payload);
     if (payload.kind === 'png' && egressBytes(packet,this.relay_binary) > egressLimit) {
       // Existing repair certificates belong to the replaced video canvas,
@@ -539,12 +563,13 @@ export class DisplayStream {
     // the untouched raster before the whole frame becomes exact.
     this.exact = source.native_tiles ? wasExact : !['video','stripes'].includes(payload.kind) && !this.repair; this.sequence++;
     if(this.exact&&!wasExact)this.shiftHold=false;
+    if(packet.reveal===true)this.revealNext=false;
     if(!['video','stripes'].includes(payload.kind))this.producer?.retireUnsent(source.refinement_serial??source.serial,'exact_frame');
     // L3 stage 2b: only a push-delivered whole video frame from the worker's
     // unprotected auto packet, with references on and no repair owed.
     if(payload.kind==='video'){const at=this.now();this.streak=at-this.streakAt<=LEASE_GAP_MS?this.streak+1:1;this.streakAt=at;}
     if(this.leases&&this.streak>=this.leaseStreak&&offer&&payload.kind==='video'&&payload.native_packet&&source.push_delivery===true&&this.dependencies&&!this.repair&&(!this.regionTarget||['visible_page','browser_chrome','browser_window','region'].includes(this.regionTarget.kind))){
-      const {key,sequence,native_packet,...template}=packet;
+      const {key,sequence,native_packet,reveal,...template}=packet;
       packet[directLease]=()=>{
         if(!offer.current()||!leaseCurrent())return null;
         const lease=offer.grant({generation:offer.generation,sequence,chain:offer.chain,template});
@@ -558,20 +583,121 @@ export class DisplayStream {
   // the viewer kept no reference it can trust. Two holders park it, each cleared only by its own owner: the viewer
   // painting the DOM mirror (a Tab's next commit clears it) and the kernel pump while nobody watches (`watch`).
   get parked() { return Boolean(this.viewParked || this.watchParked); }
+  // Row 1363: a stream also rests while its film lies below the page; it is watched all the same.
+  get silent() { return this.parked || Boolean(this.filmResting); }
+  rest(resting) { const was = this.silent; this.filmResting = Boolean(resting); this.settle(was); }
   park(parked, watch = false) {
-    const was = this.parked;
+    const was = this.silent, standby = this.standbyOpen === true, armed = standby && this.standbyArmed();
     this[watch ? 'watchParked' : 'viewParked'] = Boolean(parked);
-    if (this.parked === was) return;
+    if (this.parked) this.film?.end('parked');
+    if (watch && parked) this.endStandby(); // nobody watches: nothing is kept current
+    this.settle(was, watch, standby, armed);
+  }
+  settle(was, watch = false, standby = false, armed = false) {
+    if (this.silent === was) return;
+    this.standbyOpen = false; this.standbyDueAt = undefined;
+    if (this.parked) this.revealNext = false;
+    // A parked stream takes single pictures and leaves others out. The worker must not encode one ahead then: the picture
+    // after an unused one refers to it, and the switch back to video would need a key.
+    if (this.parked) this.encoder?.nativeRetireState?.(this.encoder.nativeSession);
     // Keep the continuous H.264 reference chain across viewer park/unpark on an unprotected Tab display
     // when no encoded frame is discarded (same DPB as the live viewer VideoDecoder).
-    if (this.tabDisplay && !watch && this.dependencies && this.previous && this.compositorMasks === '[]' && this.producer && !this.producer.holdsVideo) {
-      this.producer.dropPending(); this.refiner?.invalidate();
+    if (this.keepsChain && !watch && (!this.producer.holdsVideo || standby)) {
+      // A running standby source may already hold what the page changed to: offer it instead of dropping it. An armed one
+      // has offered every sample but an unchanged one, which waits a little longer: the page's change is on its way.
+      if (armed) { this.timing?.('standby_ready', timestamp()); if (this.standbySkipped) this.offerSkippedLater(); }
+      else if (standby) { this.producer.lastSerial = -1; this.producer.offer(this.producer.source.sample()); }
+      else this.producer.dropPending();
+      this.refiner?.invalidate();
+      this.exact = false; this.compositorSerial = null; this.compositorCommittedSerial = null;
     } else this.invalidate(true,'park');
-    this.regionSource?.park?.(this.parked);
-    if (!this.parked) { for (const wake of this.unparkWaiters ?? []) wake(); this.unparkWaiters = null; }
+    this.regionSource?.park?.(this.silent);
+    if (this.parked && !watch && this.keepsChain) this.requestStandby(STANDBY_CATCH_UP, STANDBY_DELAY_MS);
+    if (!this.silent) {
+      if (this.tabDisplay) this.keyAt = performance.now();
+      for (const wake of this.unparkWaiters ?? []) wake(); this.unparkWaiters = null;
+    }
+  }
+  get keepsChain() {
+    return Boolean(this.tabDisplay && this.dependencies && this.previous && this.compositorMasks === '[]' && this.producer);
+  }
+  // Row 1448: the viewer keeps decoding its parked Tab display unseen. Without upkeep that copy is seconds old, or only
+  // the coarse key a new stream starts with, and the switch to video has to carry the difference (10-30 KB instead of
+  // one packet a picture). So while the line has nothing to do with this page, a few pictures bring it up to date:
+  // after parking, and after the page changed, at most once a second.
+  requestStandby(pictures = STANDBY_CHANGED, delay = STANDBY_DELAY_MS) {
+    if (!this.viewParked || this.watchParked || this.standbyOpen) return;
+    const now = this.now();
+    this.standbyLeft = Math.max(this.standbyDueAt === undefined ? 0 : this.standbyLeft, pictures);
+    this.standbyDueAt ??= Math.max(now + delay, (this.standbyEndedAt ?? -Infinity) + STANDBY_INTERVAL_MS);
+  }
+  // Row 1448: a click may turn this page into one that needs video. The kernel learns that only after the page has
+  // changed and was read; waking, capturing and encoding came on top of it. So capture and encode from the click on, but
+  // send nothing: the page copy has the line until the switch, or until this short time is over.
+  armForInput() {
+    if (!this.viewParked || this.watchParked || !this.keepsChain) return;
+    const before = this.standbyOpen;
+    this.openStandby(this.now() + STANDBY_ARMED_MS);
+    if (before) this.standbyChanged = false; // a picture left out after the click before stays owed: the running capture brings no other one
+    this.standbyUntil = this.standbyArmedUntil + STANDBY_LIMIT_MS;
+    this.standbyLeft = STANDBY_CHANGED;
+  }
+  // Row 1448: a click wakes the capture, and its first picture is the page as it was. Encoding that keeps the encoder and a
+  // processor busy just when the page reacts, and it goes out ahead of the change. So right after a click an unchanged
+  // picture is left out. It is made up for if no change follows.
+  standbySkips(sample) {
+    if (!this.standbyArmed()) return false;
+    const unchanged = sample?.raw?.identical === true;
+    if (!unchanged) this.standbyChanged = true;
+    this.standbySkipped = unchanged && !this.standbyChanged ? sample.serial : 0;
+    return unchanged;
+  }
+  offerSkipped() {
+    const skipped = this.standbySkipped, sample = skipped ? this.producer?.source.sample() : null;
+    this.standbySkipped = 0;
+    if (sample?.serial === skipped) this.producer.retry(sample); // anything newer has been encoded by now
+  }
+  offerSkippedLater() {
+    setTimeout(() => { if (!this.parked) this.offerSkipped(); }, STANDBY_SKIPPED_MS).unref?.();
+  }
+  standbyArmed() { return this.standbyOpen === true && this.now() < this.standbyArmedUntil; }
+  // Parked, and no upkeep may send now: nothing leaves, not even for a credit that was already waiting.
+  get standbyHeld() { return this.parked && (!this.standbyOpen || this.standbyArmed()); }
+  standbyDue(command) {
+    if (this.keepsChain && this.standbyArmed()) return false;
+    if (this.standbyOpen) this.offerSkipped();
+    if (!this.standbyOpen && (this.standbyDueAt === undefined || this.now() < this.standbyDueAt)) return false;
+    if (this.keepsChain && this.viewParked && !this.watchParked && (this.standbyOpen ? this.now() < this.standbyUntil : !command.push?.congested)) return true;
+    this.endStandby();
+    return false;
+  }
+  openStandby(armedUntil = -Infinity) {
+    if (this.standbyOpen) { if (armedUntil > 0) this.standbyArmedUntil = armedUntil; return; }
+    this.standbyOpen = true; this.standbyDueAt = undefined; this.standbySkipped = 0; this.standbyChanged = false; this.standbyArmedUntil = armedUntil; this.standbyUntil = this.now() + STANDBY_LIMIT_MS;
+    this.regionSource?.park?.(false);
+  }
+  // One picture at a time, so the end of the upkeep never holds an encoded picture (retiring one costs a key).
+  standbyHolds(producer) { return this.standbyOpen === true && !this.standbyArmed() && (this.standbyLeft <= 0 || Boolean(producer?.holdsVideo)); }
+  standbySent(bytes) {
+    if (!this.standbyOpen) return;
+    this.standbyLeft = bytes <= STANDBY_CURRENT_BYTES ? 0 : this.standbyLeft - 1;
+    if (this.standbyLeft <= 0) {
+      this.producer.dropPending();
+      if (!this.producer.holdsVideo) this.endStandby();
+    } else if (!this.producer.pending && !this.producer.holdsVideo) { this.producer.lastSerial = -1; this.producer.offer(this.producer.source.sample()); }
+  }
+  endStandby() {
+    this.standbyDueAt = undefined;
+    if (!this.standbyOpen) return;
+    this.standbyOpen = false; this.standbySkipped = 0; this.standbyEndedAt = this.now();
+    // Nobody gets a picture that is still in hand: it goes, with whatever is being encoded, and the next one is a key.
+    if (this.producer?.holdsVideo) { this.invalidate(false, 'standby'); this.producer.invalidate(false, 'standby'); this.keyReason = 'standby'; }
+    else this.producer?.dropPending();
+    this.refiner?.invalidate();
+    if (this.parked) this.regionSource?.park?.(true);
   }
   waitUnparked(ms, signal) {
-    if (!this.parked || signal?.aborted) return Promise.resolve();
+    if (!this.silent || signal?.aborted) return Promise.resolve();
     return new Promise(resolve => {
       const waiters = this.unparkWaiters ??= new Set();
       const done = () => { clearTimeout(timer); signal?.removeEventListener('abort', done); waiters.delete(done); resolve(); };
@@ -581,7 +707,7 @@ export class DisplayStream {
   }
   close() {
     if(this.closing)return this.closing;
-    clearTimeout(this.timer);this.endLease();this.park(false);this.park(false,true);this.invalidate();
+    this.film?.end('closed');clearTimeout(this.timer);this.endLease();this.park(false);this.park(false,true);this.invalidate();
     // Stop offering work before closing the encoder that releases active work.
     this.closing=Promise.allSettled([this.producer?.close(),this.refiner?.close(),this.pixels.close(),this.encoder.close()]).then(results=>{
       const errors=results.filter(result=>result.status==='rejected').map(result=>result.reason);

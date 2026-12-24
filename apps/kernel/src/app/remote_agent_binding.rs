@@ -299,7 +299,10 @@ impl DaemonApp {
                         message: error.to_string(),
                     })?,
             );
-            tools.extend(crate::runtime::state::KernelRuntimeState::remote_app_view_tools(agent));
+            let off = self.app_control_service().turned_off_for(agent);
+            tools.extend(
+                crate::runtime::state::KernelRuntimeState::remote_app_view_tools(agent, &off),
+            );
         }
         Ok(crate::extension::RemoteExtensionManifest {
             tools,
@@ -527,24 +530,6 @@ impl DaemonApp {
             config.apply_remote_relay_override(relay_url, relay_token);
         }
         config
-    }
-
-    pub(crate) fn ensure_remote_agent_binding_protocol(
-        &self,
-        remote_execution: &RemoteAgentBinding,
-    ) -> Result<(), DaemonError> {
-        if remote_execution.relay_peer_protocol_compatible() {
-            return Ok(());
-        }
-        Err(DaemonError::LocalTransport {
-            operation: "dispatch remote agent prompt",
-            message: format!(
-                "remote worker `{}` has an incompatible or legacy relay peer protocol {:?}; rebind the remote agent before dispatch (current protocol {})",
-                remote_execution.worker_kernel_id,
-                remote_execution.relay_peer_protocol_version,
-                crate::transport::relay_peer::RELAY_PEER_PROTOCOL_VERSION,
-            ),
-        })
     }
 }
 

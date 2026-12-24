@@ -1,10 +1,12 @@
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// A hybrid logical clock value: wall milliseconds, a counter for writes in
 /// the same millisecond or after a clock that ran ahead, and the replica id
 /// of the copy that wrote it. The replica only breaks ties; it names no
 /// device. The derived order is (ms, n, r).
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Stamp {
     pub ms: u64,
     pub n: u64,

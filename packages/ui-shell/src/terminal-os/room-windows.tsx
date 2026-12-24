@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // The Rooms overview the Rooms tile shows: every open Room window as a small picture (using the
 // Workflows list's window cards), followed by existing Rooms not yet open in a window, and a New Room card.
+import { OpenArea } from "../design-system/OpenArea.js"
 import { memo, useCallback, useMemo, useRef, useSyncExternalStore } from "react"
 
 import type { Navigator, OutlineKernel } from "@chariox/terminal-domain"
@@ -102,7 +103,7 @@ export const RoomWindows = memo(function RoomWindows({ state, navigator, outline
           <small>{subtitle}</small>
         </div>
       })}
-      <ActionControl action="room.new"><button type="button" className="window-card new-window-card" data-action="open-new-room" onClick={newRoom}><Icon name="plus" /><strong>New Room</strong></button></ActionControl>
+      <ActionControl action="room.new"><OpenArea className="window-card new-window-card" data-action="open-new-room" onClick={newRoom}><Icon name="plus" /><strong>New Room</strong></OpenArea></ActionControl>
     </div>
   </Overlay>
 })

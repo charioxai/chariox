@@ -1898,6 +1898,112 @@ async fn leased_output_usage_does_not_require_a_worker_account_registration() {
     }
 }
 
+/// A fresh process names its native session only after it took the first turn: the turn's delivery
+/// record then takes that session, so a restart knows which conversation holds the request.
+#[tokio::test]
+async fn a_first_turn_takes_the_session_its_provider_confirms() {
+    let worktree = crate::test_support::TestWorktree::new("first-turn-session");
+    let mut app = DaemonApp::bootstrap(crate::config::DaemonConfig::for_tests()).unwrap();
+    let (session, agent) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(worktree.session_request())
+        .unwrap();
+    let attachment = crate::app::KernelSessionService::new(&mut app)
+        .attach(crate::attachment::AttachRequest::new(
+            session.id(),
+            "first-turn-client",
+            crate::attachment::ClientCapabilityLevel::FullTerminal,
+        ))
+        .unwrap();
+    let prompt = crate::session::PromptQueueItem::new(
+        app.sessions_mut().reserve_prompt_id(),
+        attachment.id(),
+        agent.id(),
+        "fix the bug",
+        crate::session::PromptStatus::Queued,
+    );
+    let crate::session::PromptSubmissionOutcome::Started { prompt } = app
+        .prompt_owner_submit_prepared_prompt(session.id(), prompt, false)
+        .unwrap()
+    else {
+        panic!("prompt must start")
+    };
+    let request = crate::provider::LaunchProviderRequest::new(
+        session.id(),
+        "claude",
+        "claude",
+        "default",
+        "sonnet",
+    )
+    .with_agent_id(agent.id());
+    let mut run = crate::provider::RuntimeProviderRun::new(
+        "first-turn-run",
+        &request,
+        crate::provider::ProviderLaunchResult {
+            endpoint_mode: crate::provider::AgentEndpointMode::External,
+            process_label: "first-turn".into(),
+            pty_target: None,
+            pty_program: None,
+            pty_args: Vec::new(),
+            pty_env: Default::default(),
+            pty_env_remove: Vec::new(),
+            working_directory: None,
+            structured_endpoint: Some("stdio://claude".into()),
+        },
+    );
+    run.mark_running();
+    app.providers_mut().insert_run_for_test(run.clone());
+    app.update_provider_run_projection(run.clone());
+    app.mark_active_prompt_delivery(
+        session.id(),
+        agent.id(),
+        prompt.id(),
+        crate::session::DurablePromptDeliveryPhase::Delivered,
+        Some(run.id().into()),
+        None,
+    )
+    .unwrap();
+    let app = Arc::new(Mutex::new(app));
+    let runtime = owned_runtime_state(&app).await;
+    let recorded = || {
+        let session = runtime
+            .owned
+            .session_store
+            .get_session(session.id())
+            .unwrap();
+        runtime
+            .owned
+            .prompt_state_owner
+            .active_prompt_for_agent(&session, agent.id())
+            .expect("the turn stays active")
+    };
+    // A later answer of the same run does not move the record again.
+    for named in ["native-first", "native-later"] {
+        runtime
+            .apply_owned_structured_output_batch(
+                session.id(),
+                run.id(),
+                Vec::new(),
+                crate::provider::ProviderPromptSignalBatch {
+                    resolved_resume_state: Some(
+                        crate::provider::ProviderResumeState::from_claude_session_id(named),
+                    ),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let turn = recorded();
+        assert_eq!(
+            turn.durable_delivery_provider_session_id(),
+            Some("native-first")
+        );
+        assert_eq!(
+            turn.durable_delivery_phase(),
+            Some(crate::session::DurablePromptDeliveryPhase::Delivered)
+        );
+    }
+}
+
 #[tokio::test]
 async fn panes_stream_maintenance_cannot_strand_a_ready_sibling() {
     // MP-08 / MP-10: A waits for its lane while B has one finished poll and
@@ -2788,7 +2894,7 @@ fn submit_opencode_stall_test_prompt(
 }
 
 #[tokio::test]
-async fn repeated_stalled_opencode_session_status_settles_as_retryable_provider_crashed() {
+async fn repeated_stalled_opencode_session_status_settles_as_an_unresponsive_provider() {
     let worktree = crate::test_support::TestWorktree::new("opencode-stall-poll-settle");
     let mut app = DaemonApp::bootstrap(crate::config::DaemonConfig::for_tests())
         .expect("daemon bootstrap should succeed");
@@ -2877,8 +2983,12 @@ async fn repeated_stalled_opencode_session_status_settles_as_retryable_provider_
         .expect("stalled turn should record a typed failure outcome");
     assert_eq!(
         (failure.kind, failure.retryable),
-        (crate::provider::TurnOutcomeKind::ProviderCrashed, true),
-        "stalled OpenCode poll must settle as retryable provider_crashed, got: {failure:?}"
+        (crate::provider::TurnOutcomeKind::StreamEnded, true),
+        "stalled OpenCode poll must settle as retryable stream_ended, got: {failure:?}"
+    );
+    assert!(
+        failure.notice() == "OpenCode stopped responding, so Chariox stopped this reply. Send the request again.",
+        "stalled OpenCode poll must tell the conversation in plain words with next step, got: {failure:?}"
     );
     let run_after = runtime
         .owned
@@ -2893,7 +3003,7 @@ async fn repeated_stalled_opencode_session_status_settles_as_retryable_provider_
 }
 
 #[tokio::test]
-async fn stalled_opencode_prompt_dispatch_settles_as_provider_crashed_not_cancelled() {
+async fn stalled_opencode_prompt_dispatch_settles_as_an_unresponsive_provider_not_cancelled() {
     let worktree = crate::test_support::TestWorktree::new("opencode-stall-dispatch-settle");
     let mut app = DaemonApp::bootstrap(crate::config::DaemonConfig::for_tests())
         .expect("daemon bootstrap should succeed");
@@ -2979,11 +3089,15 @@ async fn stalled_opencode_prompt_dispatch_settles_as_provider_crashed_not_cancel
         .provider_termination
         .as_ref()
         .and_then(|termination| termination.failure.as_ref())
-        .expect("stalled dispatch must record provider_crashed failure outcome");
+        .expect("stalled dispatch must record its failure outcome");
     assert_eq!(
         (failure.kind, failure.retryable),
-        (crate::provider::TurnOutcomeKind::ProviderCrashed, true),
-        "stalled OpenCode dispatch must classify as retryable provider_crashed, got: {failure:?}"
+        (crate::provider::TurnOutcomeKind::StreamEnded, true),
+        "stalled OpenCode dispatch must classify as retryable stream_ended, got: {failure:?}"
+    );
+    assert!(
+        failure.notice() == "OpenCode stopped responding, so Chariox stopped this reply. Send the request again.",
+        "stalled OpenCode dispatch must tell the conversation in plain words with next step, got: {failure:?}"
     );
     let run_after = runtime
         .owned
@@ -3256,6 +3370,154 @@ async fn fail_prompt_dispatch_with_opencode_stall_retires_running_provider_run()
         .expect("stalled dispatch must record unresponsive_provider termination");
     assert_eq!(
         (failure.kind, failure.retryable),
-        (crate::provider::TurnOutcomeKind::ProviderCrashed, true)
+        (crate::provider::TurnOutcomeKind::StreamEnded, true)
     );
+    assert!(
+        failure.reason.contains("OpenCode stopped responding"),
+        "expected plain-language unresponsive notice, got {:?}",
+        failure.reason
+    );
+}
+
+#[tokio::test]
+async fn row_1513_failed_usage_write_retries_and_late_usage_after_settlement_is_recorded() {
+    let worktree = crate::test_support::TestWorktree::new("row1513-reliable-model-usage");
+    let mut app = DaemonApp::bootstrap(crate::config::DaemonConfig::for_tests())
+        .expect("daemon bootstrap should succeed");
+    let (session, agent) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(worktree.session_request())
+        .expect("session should be created");
+    let attachment = crate::app::KernelSessionService::new(&mut app)
+        .attach(crate::attachment::AttachRequest::new(
+            session.id(),
+            "client-row1513-usage",
+            crate::attachment::ClientCapabilityLevel::FullTerminal,
+        ))
+        .expect("attachment should attach");
+    let run = insert_opencode_stall_test_run(
+        &mut app,
+        session.id(),
+        agent.id(),
+        "provider-run-row1513-usage",
+    );
+    let prompt_id = submit_opencode_stall_test_prompt(
+        &mut app,
+        session.id(),
+        attachment.id(),
+        agent.id(),
+        "explain usage",
+    );
+    app.mark_active_prompt_delivery(
+        session.id(),
+        agent.id(),
+        &prompt_id,
+        crate::session::DurablePromptDeliveryPhase::Delivered,
+        Some(run.id().to_string()),
+        None,
+    )
+    .expect("prompt delivery should be marked delivered");
+
+    let app = Arc::new(Mutex::new(app));
+    let runtime = owned_runtime_state(&app).await;
+
+    // 1. A failed usage write during an active turn is queued and retried on the next batch.
+    runtime
+        .owned
+        .operational_history_store
+        .fail_next_model_usage_writes(1);
+    let first_batch = crate::provider::ProviderPromptSignalBatch {
+        model_usage: vec![crate::provider::ModelTurnUsage {
+            model: "gpt-5.4".into(),
+            tokens: crate::provider::ModelTokenCounts {
+                input_tokens: 300,
+                output_tokens: 30,
+                cached_input_tokens: 0,
+                cache_write_input_tokens: 0,
+            },
+        }],
+        ..Default::default()
+    };
+    runtime
+        .prepare_owned_structured_output_batch(session.id(), run.id(), first_batch)
+        .expect("failed usage write must not fail structured output preparation");
+    assert_eq!(
+        runtime
+            .owned
+            .operational_history_store
+            .pending_model_usage_count(),
+        1,
+        "failed model usage write must remain queued for retry"
+    );
+
+    // Next empty batch flushes the queued write cleanly.
+    runtime
+        .prepare_owned_structured_output_batch(
+            session.id(),
+            run.id(),
+            crate::provider::ProviderPromptSignalBatch::default(),
+        )
+        .expect("subsequent empty batch should succeed and retry queued usage");
+    assert_eq!(
+        runtime
+            .owned
+            .operational_history_store
+            .pending_model_usage_count(),
+        0
+    );
+    let stored = runtime
+        .owned
+        .operational_history_store
+        .turn_model_usage(session.id(), agent.id(), &prompt_id, run.id())
+        .expect("stored usage should be readable");
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].tokens.input_tokens, 300);
+    assert_eq!(stored[0].tokens.output_tokens, 30);
+
+    // 2. Settle the active prompt so no prompt is active anymore.
+    let session_before = runtime
+        .owned
+        .session_snapshot(session.id())
+        .expect("session snapshot before settlement");
+    runtime
+        .owned
+        .prompt_state_owner
+        .complete_active_prompt_only(&session_before, agent.id())
+        .expect("prompt settlement should succeed");
+    let session_after = runtime
+        .owned
+        .session_snapshot(session.id())
+        .expect("session snapshot");
+    assert!(
+        runtime
+            .owned
+            .prompt_state_owner
+            .active_prompt_for_agent_snapshot(&session_after, agent.id())
+            .is_none(),
+        "precondition: prompt must already be settled"
+    );
+
+    // Late usage arriving after the turn settled is still attributed to the finished prompt.
+    let late_batch = crate::provider::ProviderPromptSignalBatch {
+        model_usage: vec![crate::provider::ModelTurnUsage {
+            model: "gpt-5.4".into(),
+            tokens: crate::provider::ModelTokenCounts {
+                input_tokens: 750,
+                output_tokens: 85,
+                cached_input_tokens: 0,
+                cache_write_input_tokens: 0,
+            },
+        }],
+        ..Default::default()
+    };
+    runtime
+        .prepare_owned_structured_output_batch(session.id(), run.id(), late_batch)
+        .expect("late usage batch after settlement should succeed");
+    let updated = runtime
+        .owned
+        .operational_history_store
+        .turn_model_usage(session.id(), agent.id(), &prompt_id, run.id())
+        .expect("updated usage should be readable");
+    assert_eq!(updated.len(), 1);
+    assert_eq!(updated[0].tokens.input_tokens, 750);
+    assert_eq!(updated[0].tokens.output_tokens, 85);
 }

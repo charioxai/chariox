@@ -81,6 +81,8 @@ pub(crate) struct AppControlService {
     user_views: super::user_app_views::UserAppViews,
     client_views: super::client_app_views::ClientAppViews,
     client_view_vault: super::client_app_view_vault::ClientAppViewVaultRegistry,
+    /// By owner: what to say about built-in Apps this start could not add.
+    builtin_apps_missing: Arc<std::sync::Mutex<std::collections::BTreeMap<String, String>>>,
     #[cfg(test)]
     vault_config: crate::config::UserCredentialVaultConfig,
     validation_pump: super::app_wake_pump::AppWakePump,
@@ -92,6 +94,8 @@ pub(crate) struct AppControlService {
     approved_operations: super::app_approved_operations::ApprovedOperations,
     confirmation_inputs: super::app_tcp::fence::AppConfirmationInputStore,
     oauth_flows: super::app_oauth::AppOAuthFlowRegistry,
+    /// Running Store installs, for the pages that show their progress.
+    store_installs: super::store::progress::StoreInstalls,
     /// Agents with a delayed App catalog refresh pending (at most one each).
     catalog_refreshes: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
     #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
@@ -207,6 +211,7 @@ impl AppControlService {
             user_views,
             client_views,
             client_view_vault,
+            builtin_apps_missing: Default::default(),
             #[cfg(test)]
             vault_config,
             validation_pump: Default::default(),
@@ -216,6 +221,7 @@ impl AppControlService {
             approved_operations: Default::default(),
             confirmation_inputs,
             oauth_flows,
+            store_installs: Default::default(),
             catalog_refreshes: Default::default(),
             #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
             workers,
@@ -282,8 +288,32 @@ impl AppControlService {
         self.uploads.schedule_maintenance(&self.admission);
     }
 
+    pub(crate) fn store_installs(&self) -> &super::store::progress::StoreInstalls {
+        &self.store_installs
+    }
+
     pub(crate) fn publishers(&self) -> &super::app_publisher_control::AppPublisherControl {
         &self.publishers
+    }
+
+    pub(crate) fn builtin_apps_missing(&self, owner: &str) -> Option<String> {
+        self.builtin_apps_missing
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(owner)
+            .cloned()
+    }
+
+    #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
+    pub(crate) fn set_builtin_apps_missing(&self, owner: &str, notice: Option<String>) {
+        let mut missing = self
+            .builtin_apps_missing
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match notice {
+            Some(notice) => missing.insert(owner.to_owned(), notice),
+            None => missing.remove(owner),
+        };
     }
 
     pub(crate) fn event_pump(&self) -> &super::app_event_pump::AppEventPump {
@@ -609,11 +639,12 @@ impl AppControlService {
         }
         let store = self.store.clone();
         let request = request.clone();
+        let builtin_apps_missing = self.builtin_apps_missing(&owner);
         Some(
             match tokio::task::spawn_blocking(move || {
                 // Kept by the task even if the client disconnects or cancels await.
                 let _permit = permit;
-                read(&store, &owner, request).unwrap_or_else(failed)
+                read(&store, &owner, request, builtin_apps_missing).unwrap_or_else(failed)
             })
             .await
             {
@@ -654,6 +685,7 @@ fn read(
     store: &DurableKernelStateStore,
     owner: &str,
     request: LocalDaemonRequest,
+    builtin_apps_missing: Option<String>,
 ) -> Result<LocalDaemonResponse, AppRequestErrorCode> {
     match request {
         LocalDaemonRequest::ListAppInstallations(request) => {
@@ -679,6 +711,7 @@ fn read(
                     })
                     .collect(),
                 next_cursor: page.next_cursor,
+                builtin_apps_missing,
             })
         }
         LocalDaemonRequest::GetAppInstallation(request) => {

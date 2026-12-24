@@ -1,0 +1,117 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+import assert from "node:assert/strict"
+import test, { type TestContext } from "node:test"
+import { act } from "react"
+import { createRoot } from "react-dom/client"
+import { JSDOM } from "jsdom"
+import { createDataStore, type KernelId, type Navigator, type SliceRecord } from "@chariox/terminal-domain"
+
+import { ActionNoticeProvider, DataProvider } from "../data/data-context.js"
+import { sliceStartFailure, sliceStartSentence } from "./slice-start-progress.js"
+import { SlicesWindow } from "./slices-window.js"
+
+const slice = (change: Partial<SliceRecord> = {}): SliceRecord =>
+  ({ id: "slice-1", name: "qa", backend: "local_docker", os: "linux", status: "stopped", worker_kernel_ref: "", ...change })
+const building = { slice_id: "slice-1", step: "building_image", running_ms: 4_330_000, activity: "Compiling chrono v0.4.45" }
+
+test("a start says how long it has run, and a failed one says why", () => {
+  const start = { step: "starting", sinceMs: 1_000, activity: null } as const
+  assert.equal(sliceStartSentence({ ...start, step: "loading", activity: "Verifying the runtime image 40 MB of 1500 MB (2%)" }, 41_000), "The machine is loading the slice’s system first. 40s so far. Now: Verifying the runtime image 40 MB of 1500 MB (2%)")
+  assert.equal(sliceStartSentence(start, 41_000), "The machine is starting it. 40s so far.")
+  assert.equal(sliceStartSentence({ ...start, step: "building", activity: "Compiling chrono v0.4.45" }, 4_321_000), "The machine is building the slice’s system first. This can take hours. 1h 12m so far. Now: Compiling chrono v0.4.45")
+  assert.equal(sliceStartSentence(undefined, 41_000), "The machine is starting it.", "no time before the machine has named one")
+  assert.equal(sliceStartFailure(slice({ status: "unhealthy", last_operation: "start", last_error: "local transport `slice.start` failed: the disk is full" })), "The last start failed: The disk is full.")
+  assert.equal(sliceStartFailure(slice({ status: "unhealthy", last_operation: "start", last_error: "write /var/lib/docker/tmp: no space left on device" }), "builder"), "The last start failed: the disk of builder is full.")
+  assert.equal(sliceStartFailure(slice({ status: "unhealthy", last_operation: "start", last_error: "exit status 1" })), "The last start failed. Open the slice to read its log.")
+  assert.equal(sliceStartFailure(slice({ status: "unhealthy", last_operation: "restart_reconcile", last_error: "x y" })), null)
+})
+
+async function openWindow(t: TestContext, machine: { slice: SliceRecord; starts?: readonly unknown[]; slow?: number; start: () => Promise<unknown> }) {
+  const dom = new JSDOM(`<!doctype html><div id="root"></div>`, { url: "https://chariox.test/" })
+  const globals = { window: dom.window, document: dom.window.document, HTMLElement: dom.window.HTMLElement, Element: dom.window.Element, Node: dom.window.Node, IS_REACT_ACT_ENVIRONMENT: true }
+  const before = Object.fromEntries(Object.keys(globals).map(key => [key, (globalThis as Record<string, unknown>)[key]]))
+  Object.assign(globalThis, globals)
+  t.mock.method(console, "error", () => {})
+  t.mock.method(console, "debug", () => {})
+  const root = createRoot(dom.window.document.getElementById("root")!)
+  t.after(async () => { await act(async () => root.unmount()); dom.window.close(); Object.assign(globalThis, before) })
+  const notices: string[] = []
+  const navigator = {
+    requestKernel: async (_kernel: KernelId, request: Record<string, unknown>) => {
+      if ("ListSlices" in request) return { SlicesListed: { slices: [machine.slice], starts: machine.starts ?? [] } }
+      if ("GetSliceLogs" in request) return { SliceLogs: { entries: [] } }
+      if ("StartSlice" in request) return machine.start()
+      if (machine.slow) await new Promise(resolve => setTimeout(resolve, machine.slow))
+      return { Slice: { slice: machine.slice } }
+    },
+  } as unknown as Navigator
+  await act(async () => {
+    root.render(
+      <DataProvider store={createDataStore({ principal: "person-1", persistence: null })}>
+        <ActionNoticeProvider notify={notice => { notices.push(notice) }}>
+          <SlicesWindow navigator={navigator} kernelId={"kernel-1" as KernelId} title="Slices" current />
+        </ActionNoticeProvider>
+      </DataProvider>,
+    )
+  })
+  const settle = () => act(async () => { await new Promise(resolve => setTimeout(resolve, 25)) })
+  await settle()
+  const row = () => dom.window.document.querySelector<HTMLElement>("[data-slice-row='slice-1']")!
+  return {
+    notices, settle, row,
+    start: async () => { await act(async () => { row().querySelector<HTMLButtonElement>("[data-slice-action='start']")!.click() }); await settle() },
+  }
+}
+
+test("a start that outlasts the wait for an answer keeps saying it runs", async t => {
+  const machine = { slice: slice(), starts: [] as unknown[], start: async (): Promise<unknown> => {
+    machine.slice = slice({ status: "starting", last_operation: "start" })
+    machine.starts = [building]
+    throw new Error("The machine did not answer in time.")
+  } }
+  const view = await openWindow(t, machine)
+  await view.start()
+  assert.deepEqual(view.notices, [], "the work goes on, so nothing failed")
+  assert.equal(view.row().dataset.sliceStatus, "starting")
+  assert.match(view.row().querySelector("[data-slice-progress]")!.textContent!, /building the slice’s system first.* 1h 12m so far\. Now: Compiling chrono/)
+  assert.equal(view.row().querySelector<HTMLButtonElement>("[data-slice-action]")!.textContent, "Starting…")
+})
+
+test("a refused start says why and what the machine shows now", async t => {
+  const machine = { slice: slice(), start: async (): Promise<unknown> => { throw new Error("The disk is full.") } }
+  const view = await openWindow(t, machine)
+  await view.start()
+  assert.deepEqual(view.notices, ["Couldn’t start qa: The disk is full. It’s back to Stopped."])
+  assert.equal(view.row().dataset.sliceStatus, "stopped")
+})
+
+test("a start without an answer that the machine does not show yet is not called back to Stopped", async t => {
+  const view = await openWindow(t, { slice: slice(), start: async () => { throw new Error("The machine did not answer in time.") } })
+  await view.start()
+  assert.deepEqual(view.notices, ["Couldn’t start qa: The machine did not answer in time."])
+})
+
+test("a machine busy with the build may take longer than a refusal's limit to say that the start goes on", async t => {
+  const machine = { slice: slice(), starts: [] as unknown[], slow: 1_700, start: async (): Promise<unknown> => {
+    machine.slice = slice({ status: "starting", last_operation: "start" })
+    machine.starts = [building]
+    throw new Error("The machine did not answer in time.")
+  } }
+  const view = await openWindow(t, machine)
+  await view.start()
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 1_800)) })
+  assert.deepEqual(view.notices, [])
+  assert.equal(view.row().dataset.sliceStatus, "starting")
+})
+
+test("a slice another client started shows its progress", async t => {
+  const machine = { slice: slice({ status: "starting", last_operation: "start" }), starts: [{ slice_id: "slice-1", step: "starting", running_ms: 3_000 }], start: async (): Promise<unknown> => ({}) }
+  const view = await openWindow(t, machine)
+  assert.match(view.row().querySelector("[data-slice-progress]")!.textContent!, /^The machine is starting it\. \ds so far\.$/)
+})
+
+test("the reason of a failed start stays on the row", async t => {
+  const view = await openWindow(t, { slice: slice({ status: "unhealthy", last_operation: "start", last_error: "the disk is full" }), start: async () => ({}) })
+  assert.match(view.row().querySelector("[data-slice-start-failure]")!.textContent!, /the disk is full/)
+})

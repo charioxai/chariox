@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
+import { ToolbarButton } from "../design-system/ToolbarButton.js"
 import { memo, useLayoutEffect, useRef, useState, type PointerEvent, type ReactNode } from "react"
 import { clientStorageChoiceKey, type ClientStorage } from "@chariox/terminal-domain"
 import { ensureHeadStyle, warmHeadStyle } from "./head-style.js"
@@ -197,13 +198,13 @@ const PhoneFloatingWindow = memo(function PhoneFloatingWindow({ name, storage, c
         }}>
         {tab ? <>
           {title(controls)}
-          <button type="button" aria-label={labels.show} onClick={restore}><Icon name="chevron" /></button>
+          <ToolbarButton label={labels.show} onClick={restore}><Icon name="chevron" /></ToolbarButton>
         </> : <>
-          <button type="button" aria-label={labels.close} onClick={onClose}><Icon name="close" /></button>
+          <ToolbarButton label={labels.close} onClick={onClose}><Icon name="close" /></ToolbarButton>
           {title(controls)}
-          <button type="button" aria-label={full ? labels.shrink : labels.maximize} onClick={() => setMode(full ? "mini" : "full")}>
+          <ToolbarButton label={full ? labels.shrink : labels.maximize} onClick={() => setMode(full ? "mini" : "full")}>
             <Icon name={full ? "fullscreen-exit" : "maximize"} />
-          </button>
+          </ToolbarButton>
         </>}
       </header>
       <div className={"floating-content " + contentClassName} key={contentKey} data-pane-size={mode === "mini" ? "mini" : undefined} hidden={tab}>{children(!tab)}</div>

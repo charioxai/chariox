@@ -22,7 +22,7 @@ use chariox_app_runtime::{
     wire::{Message, Outcome, RemoteError},
     worker_peer::{Broker, BrokerFuture, BrokerRequest, PeerLimits, WorkerPeer},
     worker_process::{
-        node::{NodeCandidateSource, NodeRuntime},
+        node::{NodeCandidateSource, NodeRuntime, NodeUnavailable},
         PreparedWorker, WorkerLimits, WorkerProcess,
     },
 };
@@ -183,6 +183,14 @@ impl InstalledNodeApp {
             events: None,
             actions: None,
             ui_actions: None,
+            agent_actions: vec![serde_json::from_value(json!({
+                "id": "all", "name": "Everything", "does": "change",
+                "actions": tools_json["tools"].as_array().unwrap().iter()
+                    .map(|tool| tool["name"].clone())
+                    .filter(|name| !v2::VIEW_TOOLS.contains(&name.as_str().unwrap()))
+                    .collect::<Vec<_>>()
+            }))
+            .unwrap()],
             capabilities,
             migrations: None,
         };
@@ -528,9 +536,11 @@ impl Broker for MockBroker {
             "workspace.changes" => Ok(json!({ "files": ["README.md"] })),
             "workspace.commit" => Ok(json!({ "sha": "abc1234" })),
             "workspace.push" => Ok(json!({ "pushed": true })),
-            // Row 1473: the kernel holds a prompt for the person's first-use answer.
-            "agents.prompt" if params["text"] == "held" => {
-                Ok(json!({ "ok": true, "promptId": null, "awaiting": "person" }))
+            "agents.prompt" if params["machineId"] == "kernel-server" => Ok(
+                json!({ "ok": true, "promptId": format!("there-in-{}", params["roomId"].as_str().unwrap_or("?")) }),
+            ),
+            "agents.prompt" if params["idempotencyKey"] == "todo-1:1" => {
+                Ok(json!({ "ok": true, "promptId": "prompt-of-todo-1" }))
             }
             "agents.prompt" => Ok(json!({ "ok": true, "promptId": "prompt-7" })),
             other => Err(RemoteError {
@@ -1134,22 +1144,23 @@ export default {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn agents_prompt_tells_the_app_when_the_person_is_asked_first() {
+async fn agents_prompt_forwards_local_keyed_and_remote_prompts() {
     let guest = r#"
 import { prompt } from 'chariox:app/agents@1.2.0';
 
 export default {
   tools: {
-    prompt_twice: async () => ({
+    send_prompts: async () => ({
       sent: await prompt({ targetId: 'agent-1', text: 'sent' }),
-      held: await prompt({ targetId: 'agent-1', text: 'held' }),
+      keyed: await prompt({ targetId: 'agent-1', text: 'sent', idempotencyKey: 'todo-1:1' }),
+      there: await prompt({ targetId: 'agent-9', text: 'sent', roomId: 'room-9', machineId: 'kernel-server' }),
     }),
   },
 };
 "#;
     let tools_json = json!({
         "tools": [
-            { "name": "prompt_twice", "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false } }
+            { "name": "send_prompts", "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false } }
         ]
     });
     let app = InstalledNodeApp::new(
@@ -1189,11 +1200,12 @@ export default {
         );
     }
 
-    let res = invoke_tool(&peer, "prompt_twice", json!({}), Duration::from_secs(5)).await;
+    let res = invoke_tool(&peer, "send_prompts", json!({}), Duration::from_secs(5)).await;
     assert!(
         matches!(res, Outcome::Success(ref s) if s.result == json!({
             "sent": { "ok": true, "promptId": "prompt-7" },
-            "held": { "ok": true, "promptId": "", "awaiting": "person" }
+            "keyed": { "ok": true, "promptId": "prompt-of-todo-1" },
+            "there": { "ok": true, "promptId": "there-in-room-9" }
         })),
         "unexpected agents.prompt results: {res:?}"
     );
@@ -1951,6 +1963,21 @@ fn release_layout_discovers_supported_node_lts_and_rejects_old_versions() {
     assert!(
         !sentinel.exists(),
         "explicit CHARIOX_NODE_BIN must never execute inside a world-writable directory"
+    );
+
+    // What the person has to repair: the named Node.js, any Node.js, or Chariox itself.
+    let worker = bin_dir.join("chariox-app-node-worker");
+    assert_eq!(
+        NodeRuntime::unavailable(&worker, true),
+        NodeUnavailable::Configured
+    );
+    assert_eq!(
+        NodeRuntime::unavailable(&worker, false),
+        NodeUnavailable::NotFound
+    );
+    assert_eq!(
+        NodeRuntime::unavailable(&unsafe_dir.join("chariox-app-node-worker"), true),
+        NodeUnavailable::Worker
     );
 
     // When only an unsupported Node (< v22) is on PATH, discovery fails closed.

@@ -310,6 +310,51 @@ test("readiness waits for protocol discovery again after reconnect", async () =>
   } finally { await link.close() }
 })
 
+test("a machine updated and restarted behind a relay that stayed up is ready with its new protocol", async () => {
+  const transport = new FakeClient()
+  const { link, states } = open({ clients: [transport] })
+  const resumed = (scope: KernelEventContext["scope"]) => transport.emit({ event: "transport_resumed" }, { scope } as KernelEventContext)
+  let reads = 0
+  let installed = webMinimumKernelProtocol
+  transport.readProtocol = async () => { reads++; transport.localDaemonProtocolVersion = installed }
+  try {
+    await link.client; await settle()
+    reads = 0
+    resumed("room_list"); resumed("kernel_resources"); await settle()
+    assert.equal(reads, 1, "subscriptions that resume together ask once")
+    assert.deepEqual(states, ["ready"], "the same protocol is no news")
+    installed = webMinimumKernelProtocol + 1
+    resumed("session"); await settle()
+    assert.equal(reads, 1, "a Room's own resume asks nothing")
+    resumed("room_list"); await settle()
+    assert.deepEqual(link.status(), { state: "ready", protocol: webMinimumKernelProtocol + 1 })
+    assert.deepEqual(states, ["ready", "ready"])
+  } finally { await link.close() }
+})
+
+test("a machine slow to say its version keeps its working link and is asked again; only a lost connection reads as reconnecting", async () => {
+  const transport = new FakeClient()
+  const { link, states } = open({ clients: [transport] })
+  const resumed = () => transport.emit({ event: "transport_resumed" }, { scope: "room_list" } as KernelEventContext)
+  try {
+    await link.client; await settle()
+    const read = transport.readProtocol.bind(transport)
+    let answers = 0
+    transport.readProtocol = async () => { if (answers++ === 0) throw new Error("RelayStatus timed out"); transport.localDaemonProtocolVersion = webMinimumKernelProtocol + 1; await read() }
+    resumed(); await settle()
+    assert.deepEqual(link.status(), { state: "ready", protocol: webMinimumKernelProtocol + 1 })
+    assert.deepEqual(states, ["ready", "ready"], "the open views keep their attachments")
+    let refuse!: (error: Error) => void
+    transport.readProtocol = () => new Promise((_resolve, reject) => { refuse = reject })
+    resumed(); await settle()
+    transport.lose()
+    assert.equal(link.status().state, "reconnecting", "a connection lost while the machine is asked is said at once")
+    transport.readProtocol = read
+    refuse(new Error("relay connection closed")); await settle()
+    assert.deepEqual(states, ["ready", "ready", "reconnecting", "reconnecting", "ready"])
+  } finally { await link.close() }
+})
+
 /** The device's network as the browser reports it (`navigator.onLine` and its online/offline events). */
 function fakeNetwork() {
   let online = true

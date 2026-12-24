@@ -138,6 +138,14 @@ CREATE TABLE IF NOT EXISTS drafts (
   updated_at_ms INTEGER NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS discarded_drafts (
+  id TEXT PRIMARY KEY,
+  account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+  undo_token TEXT NOT NULL,
+  draft_json TEXT NOT NULL,
+  discarded_at_ms INTEGER NOT NULL
+);
+
 CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
   message_pk UNINDEXED,
   subject,
@@ -190,6 +198,15 @@ CREATE TABLE IF NOT EXISTS remote_image_allowlist (
   PRIMARY KEY (account_id, sender_address)
 );
 
+-- The last sign-ins an agent asked for, so one under way outlives a restart. Holds no secret.
+CREATE TABLE IF NOT EXISTS sign_ins (
+  flow_id TEXT PRIMARY KEY,
+  email TEXT NOT NULL,
+  status TEXT NOT NULL,
+  error_code TEXT,
+  account_json TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS preferences (
   key TEXT PRIMARY KEY,
   value_json TEXT NOT NULL
@@ -207,8 +224,9 @@ export const DEFAULT_PREFERENCES = {
   confirmDelete: false,
   undoSendDelaySeconds: 0,
   theme: 'system',
-  disabledAgentActions: [],
 };
+
+const DISCARDED_DRAFT_DAYS = 30;
 
 export class MailDatabase {
   constructor(dataDir) {
@@ -227,6 +245,7 @@ export class MailDatabase {
     if (current < SCHEMA_VERSION) {
       this.db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
     }
+    this.#forgetOldDiscardedDrafts();
     this.#sanitizeLegacySenderNames();
     this.#sanitizeLegacyInternalLabels();
   }
@@ -285,6 +304,34 @@ export class MailDatabase {
     this.db.close();
   }
 
+  /** Keeps a started sign-in in place of an earlier one for this address, and the newest `keep` in all. */
+  addSignIn({ flowId, email, account }, keep) {
+    this.db.prepare('DELETE FROM sign_ins WHERE email = ? COLLATE NOCASE').run(email);
+    this.db
+      .prepare("INSERT INTO sign_ins (flow_id, email, status, account_json) VALUES (?, ?, 'waiting_for_person', ?)")
+      .run(flowId, email, JSON.stringify(account));
+    this.db
+      .prepare('DELETE FROM sign_ins WHERE rowid NOT IN (SELECT rowid FROM sign_ins ORDER BY rowid DESC LIMIT ?)')
+      .run(keep);
+  }
+
+  endSignIn(flowId, status, errorCode = null) {
+    this.db.prepare('UPDATE sign_ins SET status = ?, error_code = ? WHERE flow_id = ?').run(status, errorCode, flowId);
+  }
+
+  listSignIns() {
+    return this.db
+      .prepare('SELECT * FROM sign_ins ORDER BY rowid')
+      .all()
+      .map((row) => ({
+        flowId: row.flow_id,
+        email: row.email,
+        status: row.status,
+        errorCode: row.error_code,
+        account: JSON.parse(row.account_json),
+      }));
+  }
+
   getPreferences() {
     const row = this.db.prepare("SELECT value_json FROM preferences WHERE key = 'global'").get();
     if (!row) return { ...DEFAULT_PREFERENCES };
@@ -297,11 +344,6 @@ export class MailDatabase {
 
   updatePreferences(patch) {
     const merged = { ...this.getPreferences(), ...patch };
-    if (Array.isArray(merged.disabledAgentActions)) {
-      merged.disabledAgentActions = [...new Set(merged.disabledAgentActions.map((s) => String(s).trim()).filter(Boolean))].sort();
-    } else {
-      merged.disabledAgentActions = [];
-    }
     this.db
       .prepare("INSERT OR REPLACE INTO preferences (key, value_json) VALUES ('global', ?)")
       .run(JSON.stringify(merged));
@@ -903,6 +945,10 @@ export class MailDatabase {
              WHERE m.thread_id = ? ORDER BY m.date_ms ASC`,
           )
           .all(threadId);
+    return this.#oncePerMessage(rows).map((r) => this.#hydrateMessage(r));
+  }
+
+  #oncePerMessage(rows) {
     // Gmail exposes one RFC 5322 message in multiple IMAP folders (e.g. INBOX, Sent Mail,
     // All Mail). Deduplicate by (account_id, message_id) so a single email does not render
     // as 2-3 identical stacked cards in thread view, preferring INBOX over Sent/All Mail.
@@ -932,11 +978,22 @@ export class MailDatabase {
         deduped[existingIdx] = row;
       }
     }
-    return deduped.map((r) => this.#hydrateMessage(r));
+    return deduped;
   }
 
   getMessageBody(messageId) {
     return this.db.prepare('SELECT * FROM message_bodies WHERE message_id = ?').get(messageId) ?? null;
+  }
+
+  /** The files a draft or a mail that is not sent yet still needs. */
+  stagedPartIdsInUse() {
+    const kept = [
+      ...this.db.prepare('SELECT parts_json AS json FROM drafts').all(),
+      // Undo can still bring these back, with their files.
+      ...this.db.prepare("SELECT json_extract(draft_json, '$.parts_json') AS json FROM discarded_drafts").all(),
+      ...this.db.prepare("SELECT json_extract(snapshot_json, '$.parts') AS json FROM outbox WHERE status NOT IN ('sent', 'drafted')").all(),
+    ];
+    return new Set(kept.flatMap(({ json }) => JSON.parse(json || '[]').map((part) => part.id)));
   }
 
   getMessageAttachments(messageId) {
@@ -983,6 +1040,7 @@ export class MailDatabase {
       where.push('(f.path = ? OR f.special_use = ?)');
       params.push(filters.folder, filters.folder.toLowerCase());
     }
+    if (filters.everywhere) where.push("COALESCE(f.special_use, '') NOT IN ('trash', 'spam')");
     if (filters.from) {
       where.push('LOWER(m.from_json) LIKE ?');
       params.push(`%${filters.from.toLowerCase()}%`);
@@ -1017,10 +1075,21 @@ export class MailDatabase {
       JOIN folders f ON f.id = m.folder_id
       ${joinFts ? 'JOIN messages_fts ON messages_fts.message_pk = m.id' : ''}
       ${where.length ? `WHERE ${where.join(' AND ')}` : ''}
-      ORDER BY m.date_ms DESC
-      LIMIT ?
+      ORDER BY m.date_ms DESC, m.id
+      LIMIT ? OFFSET ?
     `;
-    return this.db.prepare(sql).all(...params).map((r) => this.#hydrateMessage(r));
+    const page = this.db.prepare(sql);
+    let rows = page.all(...params, 0);
+    if (filters.everywhere) {
+      // The limit counts mails, not their copies in several folders.
+      let mails = this.#oncePerMessage(rows);
+      for (let more = rows; more.length === limit && mails.length < limit; mails = this.#oncePerMessage(rows)) {
+        more = page.all(...params, rows.length);
+        rows = rows.concat(more);
+      }
+      rows = mails.slice(0, limit);
+    }
+    return rows.map((r) => this.#hydrateMessage(r));
   }
 
   #hydrateMessage(r) {
@@ -1219,10 +1288,55 @@ export class MailDatabase {
     return results;
   }
 
-  deleteDraft(draftId) {
-    if (!draftId) return false;
-    const res = this.db.prepare('DELETE FROM drafts WHERE id = ?').run(draftId);
-    return Number(res.changes ?? 0) > 0;
+  #atOnce(work) {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const result = work();
+      this.db.exec('COMMIT');
+      return result;
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+  }
+
+  /** Takes a draft away but keeps it for DISCARDED_DRAFT_DAYS, so that `undoToken` can bring it back. */
+  discardDraft(draftId, undoToken) {
+    const row = draftId ? this.db.prepare('SELECT * FROM drafts WHERE id = ?').get(draftId) : null;
+    if (!row) return false;
+    this.#atOnce(() => {
+      this.db
+        .prepare(
+          `INSERT OR REPLACE INTO discarded_drafts (id, account_id, undo_token, draft_json, discarded_at_ms)
+           VALUES (?, ?, ?, ?, ?)`,
+        )
+        .run(row.id, row.account_id, undoToken, JSON.stringify(row), Date.now());
+      this.db.prepare('DELETE FROM drafts WHERE id = ?').run(row.id);
+    });
+    this.#forgetOldDiscardedDrafts();
+    return true;
+  }
+
+  /** Puts back what one undo token discarded. A draft that exists again under the same id stays as it is. */
+  restoreDiscardedDrafts(undoToken) {
+    const rows = this.db.prepare('SELECT id, draft_json FROM discarded_drafts WHERE undo_token = ?').all(undoToken);
+    return rows.flatMap(({ id, draft_json }) => {
+      const row = JSON.parse(draft_json);
+      const columns = Object.keys(row);
+      const { changes } = this.#atOnce(() => {
+        this.db.prepare('DELETE FROM discarded_drafts WHERE id = ?').run(id);
+        return this.db
+          .prepare(`INSERT OR IGNORE INTO drafts (${columns.join(', ')}) VALUES (${columns.map(() => '?').join(', ')})`)
+          .run(...Object.values(row));
+      });
+      return Number(changes) > 0 ? [id] : [];
+    });
+  }
+
+  #forgetOldDiscardedDrafts() {
+    this.db
+      .prepare('DELETE FROM discarded_drafts WHERE discarded_at_ms < ?')
+      .run(Date.now() - DISCARDED_DRAFT_DAYS * 86_400_000);
   }
 
   deleteDraftIfVersion(draftId, draftVersion) {
@@ -1280,6 +1394,10 @@ export class MailDatabase {
           .all(...statuses)
       : this.db.prepare('SELECT * FROM outbox ORDER BY created_at_ms DESC LIMIT 100').all();
     return rows.map((r) => this.#hydrateOutbox(r));
+  }
+
+  settleFailedOutboxOf(draftId) {
+    this.db.prepare("UPDATE outbox SET status = 'drafted' WHERE draft_id = ? AND status = 'failed'").run(draftId);
   }
 
   updateOutboxStatus(

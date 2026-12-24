@@ -108,6 +108,8 @@ pub enum LocalDaemonResponse {
     KernelBrowser { result: serde_json::Value, },
     /// Row 551: the hot reload was prepared; the kernel stops and its program starts again with the same PID.
     KernelRestarting { hot_reload: bool },
+    /// Local 1085 (row 1900): the accounts with something on this kernel, their approvals and the latest join.
+    AccountJoin { view: AccountJoinView },
     Notes { result: NoteResult, },
     Dictation { result: DictationResult, },
     Device { result: DeviceResult, },
@@ -117,10 +119,11 @@ pub enum LocalDaemonResponse {
     VoiceConversation { result: VoiceConversationResult, },
     VisibleRegionCaptured { capture: VisibleRegionCapture },
     RoomTerminal { result: RoomTerminalResult },
+    NativeProviderServer { result: NativeServerResult },
     AppPublisherEnrollmentStatus { operation: AppPublisherEnrollmentSummary, },
     AppInstallOperationStatus { operation: AppInstallOperationSummary, },
     AppPackageUploadStatus { upload: AppPackageUploadSummary, },
-    AppInstallationsListed { installations: Vec<AppInstallationSummary>, next_cursor: Option<String>, },
+    AppInstallationsListed { installations: Vec<AppInstallationSummary>, next_cursor: Option<String>, /** Protocol 1086: which built-in Apps this machine could not add, why, and what to do; one sentence for the person and for agents. */ #[serde(default, skip_serializing_if = "Option::is_none")] builtin_apps_missing: Option<String>, },
     AppInstallation { installation: AppInstallationSummary, },
     AppInstallationJournal { installation_id: String, updates: Vec<AppUpdateSummary>, },
     AppDataSnapshotRestored { installation_id: String, generation: String, snapshot_id: String, },
@@ -151,7 +154,7 @@ pub enum LocalDaemonResponse {
     AppInboxRoutes { installation_id: String, routes: Vec<AppInboxRouteSummary>, },
     AppConnections { installation_id: String, connections: Vec<AppConnectionSummary>, },
     AppAccounts { installation_id: String, credentials: Vec<AppCredentialSummary>, accounts: Vec<AppAccountSummary>, },
-    AppStanding { installation_id: String, standing: Vec<AppStandingSummary>, },
+    AppAgentRules { installation_id: String, groups: Vec<AppAgentGroup>, exceptions: Vec<AppAgentException>, },
     AppAgentPermissions { installation_id: String, permissions: Vec<AppAgentPermissionSummary>, },
     /// Protocol 361: the caller's active installations and their configuration.
     AppSet { schema: String, installations: Vec<AppSetInstallation>, },
@@ -227,7 +230,7 @@ pub enum LocalDaemonResponse {
         room_workflows: crate::runtime::projection::RoomWorkflowInventory,
         session: RuntimeSession,
         /// Whether the caller this reply is for owns the Room, set for each caller by
-        /// `redact_response_for_user`. Clients offer the owner's views (Browser, Terminal, Files,
+        /// `redact_response_for_caller`. Clients offer the owner's views (Browser, Terminal, Files,
         /// Extensions) by this alone; they never compare user ids themselves.
         #[serde(default)]
         viewer_owns_room: bool,
@@ -332,6 +335,14 @@ pub enum LocalDaemonResponse {
     CloudRelayStatus { profile: Option<CloudRelayProfile>, },
     CloudRelayLoginStarted { login: CloudRelayLoginStart, },
     CloudRelayLoginPolled { result: CloudRelayLoginPoll, },
+    CloudRelayLoginApproved {
+        user_code: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        machine_name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        approved_by: Option<String>,
+    },
+    CloudRelayLoginApprovalsListed { approvals: Vec<CloudRelayLoginApproval>, },
     CloudRelayLoggedOut,
     CloudRelayConnected { status: RelayStatus, profile: CloudRelayProfile, },
     CloudRelayClientTokenIssued { profile: CloudRelayProfile, token: CloudRelayRuntimeToken, },
@@ -364,7 +375,12 @@ pub enum LocalDaemonResponse {
     ManagedContextTransferStarted { status: crate::managed_context::outbound_service::ManagedContextOutboundOperationStatus, },
     ManagedContextTransferStatus { status: crate::managed_context::outbound_service::ManagedContextOutboundOperationStatus, },
     ManagedContextLaunchTarget { target: ManagedContextLaunchTarget, },
-    SlicesListed { slices: Vec<SliceRecord>, },
+    SlicesListed {
+        slices: Vec<SliceRecord>,
+        /// One entry for each slice this machine is starting.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        starts: Vec<crate::slice::SliceStartProgress>,
+    },
     SliceCreated { slice: SliceRecord, },
     Slice { slice: SliceRecord, },
     SliceStarted { slice: SliceRecord, },
@@ -419,6 +435,10 @@ pub enum LocalDaemonResponse {
         entries: Vec<InboxCardEntry>,
         /// The agents whose notices arrive read on this kernel, so an agent can unmute them.
         mutes: Vec<PersonInboxOrigin>,
+    },
+    /// Local 1052: what a contacts command found or left.
+    PersonContacts {
+        contacts: PersonContactsResult,
     },
     /// The kernel's person document entries after the request's `after`, less the ones it brought, and
     /// the kernel's newest sequence: the caller's next `after`. Local 1031: `missing` lists, sorted, the
@@ -560,7 +580,9 @@ pub enum LocalDaemonResponse {
     PromptSetting { setting: crate::prompt_assembly::PromptSettingRecord, },
     PromptSettingPreview { id: String, markdown: String, variables: BTreeMap<String, String>, },
     PromptSettingsReset { settings: Vec<crate::prompt_assembly::PromptSettingRecord>, },
-    AgentTriggerTranscript { trigger: crate::session::AgentTrigger, agent_alias: String, online: bool, busy: bool, history: Box<LocalDaemonResponse>, deliveries: Vec<crate::session::TriggerDelivery>, },
+    AgentVisitorAccessRead { refused: Option<String>, },
+    AgentTriggerVisitorOpened { visitor: String, },
+    AgentTriggerTranscript { page: AgentTriggerVisitorPage, },
     AgentTriggerInvoked { invocation: AgentTriggerInvocation, },
     AgentTriggerReplyRead { reply: AgentTriggerReply, },
     AgentTriggerHttpOptionsRead { enabled: bool, options: crate::session::AgentHttpOptions, },

@@ -84,26 +84,29 @@ impl KernelRuntimeState {
             &self.owned.provider_store,
             &self.owned.room_terminals,
         );
-        let mut jobs = Vec::new();
-        for (owner, key) in keys {
-            match &target {
-                ProcessControlTarget::Agent { agent_id }
-                    if owner == SessionProcessOwner::Agent(agent_id.clone()) =>
-                {
-                    if crate::runtime::process_resources::has_key(&key) {
-                        jobs.push((key, None, owner));
-                    }
-                }
-                ProcessControlTarget::Process { process_id }
-                    if crate::runtime::process_resources::samples_for_key(&key)
-                        .iter()
-                        .any(|row| row.process_id == *process_id) =>
-                {
-                    jobs.push((key, Some(process_id.clone()), owner))
-                }
-                _ => {}
+        let jobs: Vec<_> = match target {
+            ProcessControlTarget::Agent { agent_id } => keys
+                .into_iter()
+                .filter(|(owner, _)| *owner == SessionProcessOwner::Agent(agent_id.clone()))
+                .filter(|(_, key)| crate::runtime::process_resources::has_key(key))
+                .map(|(owner, key)| (key, None, owner))
+                .collect(),
+            ProcessControlTarget::Process { process_id } => {
+                tokio::task::spawn_blocking(move || {
+                    keys.into_iter()
+                        .filter(|(_, key)| {
+                            crate::runtime::process_resources::lists_process(key, &process_id)
+                        })
+                        .map(|(owner, key)| (key, Some(process_id.clone()), owner))
+                        .collect()
+                })
+                .await
+                .map_err(|error| DaemonError::LocalTransport {
+                    operation: "stop session process",
+                    message: error.to_string(),
+                })?
             }
-        }
+        };
         if jobs.is_empty() {
             return Err(DaemonError::LocalTransport {
                 operation: "stop session process",

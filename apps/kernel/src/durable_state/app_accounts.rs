@@ -329,7 +329,7 @@ fn apply(connection: &mut Connection, command: AccountCommand) -> Result<(), &'s
                  WHERE owner_id=?4 AND installation_id=?5 AND account=?6",
                 params![credential,serde_json::to_string(&endpoints).map_err(storage)?,revision,owner,installation,account]
             ).map_err(storage)?;
-            super::app_standing::forget_account(&transaction, &owner, &installation, &account)
+            super::app_agent_rules::forget_account(&transaction, &owner, &installation, &account)
                 .map_err(storage)?;
         }
         AccountCommand::Bind {
@@ -363,7 +363,7 @@ fn apply(connection: &mut Connection, command: AccountCommand) -> Result<(), &'s
             if let Some((prev_binding_id, prev_cred_id, prev_tcp)) = prev {
                 let changed = prev_cred_id != binding.vault_credential_id || prev_tcp != tcp_json;
                 if changed {
-                    super::app_standing::forget_account(
+                    super::app_agent_rules::forget_account(
                         &transaction,
                         &owner,
                         &installation,
@@ -419,7 +419,7 @@ fn apply(connection: &mut Connection, command: AccountCommand) -> Result<(), &'s
             if removed == 0 {
                 return Err("NOT_FOUND");
             }
-            super::app_standing::forget_account(&transaction, &owner, &installation, &account)
+            super::app_agent_rules::forget_account(&transaction, &owner, &installation, &account)
                 .map_err(storage)?;
         }
     }
@@ -444,7 +444,7 @@ mod tests {
     fn calendar_share_cannot_restore_revoked_or_replaced_password() {
         let mut db = Connection::open_in_memory().unwrap();
         initialize(&db).unwrap();
-        super::super::app_standing::initialize(&db).unwrap();
+        super::super::app_agent_rules::initialize(&db).unwrap();
         let mut grant = binding("work", RouteSafety::Write);
         grant.auth_kind = AccountAuthKind::Secret;
         let expected = grant.vault_binding_id.clone();

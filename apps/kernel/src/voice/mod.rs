@@ -5,11 +5,17 @@
 //! via an optional cloud voice service using the authenticated user's Vault key.
 //! Synthesized PCM lives only in bounded in-memory buffers until read, cancelled,
 //! or expired.
+// Only a phone has a locked screen that answers.
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+pub(crate) mod answer_voice;
 pub mod catalog;
 pub mod conversation;
 pub mod download;
 pub mod engine;
 pub mod pipewire;
+// A phone alone has the power key, and only the Linux device services know it.
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+pub(crate) mod press_to_talk;
 pub mod remote;
 pub mod replies;
 pub mod spoken;
@@ -26,7 +32,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use self::catalog::{RuntimeSpec, VoiceCatalog, VoiceSpec};
-use self::engine::{PiperEngine, TtsEngine};
+use self::engine::TtsEngine;
 use self::remote::CloudVoiceServices;
 use crate::config::UserCredentialVaultConfig;
 use crate::error::DaemonError;
@@ -38,8 +44,6 @@ pub const VOICE_MAX_CHUNK_BYTES: usize = 128 * 1024;
 pub const VOICE_UTTERANCE_TTL: Duration = Duration::from_secs(120);
 /// Maximum concurrent buffered utterances held by the kernel across all owners.
 pub const VOICE_MAX_CONCURRENT_UTTERANCES: usize = 4;
-/// Idle duration after which local engine resources are released.
-pub const RELEASE_MODEL_AFTER: Duration = Duration::from_secs(300);
 /// Maximum character count accepted when `raw` bypasses spoken-text summarization.
 pub const MAX_RAW_SPEAK_CHARS: usize = 4_096;
 
@@ -106,6 +110,17 @@ pub struct VoiceStatus {
     pub local_supported: bool,
     /// The person's live voice choice for calls and conversations.
     pub live_voice: LiveVoiceSettings,
+    /// The person's own voice on calls from their number; `None` on a machine that cannot check it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_voice: Option<OwnerVoiceStatus>,
+}
+
+/// Whether this machine knows how the person sounds. The voice print itself is never sent anywhere.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OwnerVoiceStatus {
+    /// `None` until the person records their voice: the check is off.
+    pub recorded_at_ms: Option<u64>,
 }
 
 /// Metadata returned once an utterance has been synthesized and buffered for chunked reading.
@@ -135,6 +150,8 @@ struct Settings {
     voices: HashMap<String, BTreeMap<VoiceProvider, String>>,
     languages: HashMap<String, String>,
     live_voices: HashMap<String, LiveVoiceSettings>,
+    /// The live voice services that already talked on a call of each owner (row 1965).
+    live_voices_used: HashMap<String, std::collections::BTreeSet<String>>,
 }
 
 impl Settings {
@@ -274,6 +291,9 @@ struct Inner {
     settings: Settings,
     utterances: UtteranceStore,
     cancel_generations: HashMap<String, u64>,
+    /// Why the locked phone spoke with its own voice, once the person was told.
+    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+    own_voice_told: Option<String>,
 }
 
 /// Kernel-owned text-to-speech service for local Piper and optional cloud voice providers.
@@ -285,8 +305,18 @@ pub struct VoiceService {
     inner: Mutex<Inner>,
     synthesizing: tokio::sync::Semaphore,
     model_use: Arc<AtomicU64>,
+    rest: Arc<crate::speech_rest::ModelRest>,
     app_bindings: Arc<crate::voice_capabilities::AppVoiceBindings>,
     replies: replies::ReplyListeners,
+}
+
+/// Which voice says a text.
+enum Speaks {
+    /// The active service. It tells when its first sound is there.
+    Chosen(Option<tokio::sync::oneshot::Sender<()>>),
+    /// Another one in its place.
+    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+    InPlaceOfChosen,
 }
 
 pub(crate) fn refuse(code: &str, message: &str, retryable: bool) -> DaemonError {
@@ -303,7 +333,7 @@ impl VoiceService {
         Self::with_parts(
             dir,
             VoiceCatalog::pinned(),
-            Arc::new(PiperEngine),
+            Arc::new(crate::calls::PersistentPiperEngine::new()),
             CloudVoiceServices::default(),
         )
     }
@@ -329,9 +359,12 @@ impl VoiceService {
                 settings,
                 utterances: UtteranceStore::default(),
                 cancel_generations: HashMap::new(),
+                #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+                own_voice_told: None,
             }),
             synthesizing: tokio::sync::Semaphore::new(1),
             model_use: Arc::new(AtomicU64::new(0)),
+            rest: Arc::default(),
             app_bindings,
             replies: replies::ReplyListeners::default(),
         })
@@ -352,6 +385,11 @@ impl VoiceService {
             self.status_without_vault(owner).model,
             VoiceModelState::Ready
         )
+    }
+
+    /// How long the local voice stays loaded.
+    pub(crate) fn rest(&self) -> &crate::speech_rest::ModelRest {
+        &self.rest
     }
 
     /// Where this kernel keeps its voices and voice settings.
@@ -442,6 +480,7 @@ impl VoiceService {
                 .get(owner)
                 .cloned()
                 .unwrap_or_default(),
+            owner_voice: None,
         }
     }
 
@@ -606,6 +645,27 @@ impl VoiceService {
             .unwrap_or_default()
     }
 
+    /// A live voice talked on a call of this owner before.
+    pub fn live_voice_was_used(&self, owner: &str) -> bool {
+        self.lock().settings.live_voices_used.contains_key(owner)
+    }
+
+    /// Remembers that `service` talks on a call of this owner; true the first time.
+    pub fn note_live_voice_used(&self, owner: &str, service: &str) -> Result<bool, DaemonError> {
+        let mut inner = self.lock();
+        let mut next = inner.settings.clone();
+        let first = next
+            .live_voices_used
+            .entry(owner.to_string())
+            .or_default()
+            .insert(service.to_string());
+        if first {
+            self.save_settings(&next)?;
+            inner.settings = next;
+        }
+        Ok(first)
+    }
+
     pub fn set_live_voice(
         &self,
         owner: &str,
@@ -672,6 +732,34 @@ impl VoiceService {
             .await
     }
 
+    /// Loads the local voice while the person still talks, so that the answer starts at once. Also with a cloud voice: the
+    /// local one speaks when that fails.
+    pub fn prepare_to_speak(self: &Arc<Self>, owner: &str) {
+        let voice = {
+            let inner = self.lock();
+            if inner.settings.configured == Some(false) {
+                return;
+            }
+            let chosen = inner.settings.voice_for(owner, VoiceProvider::Local);
+            let language = inner.settings.languages.get(owner).cloned();
+            self.catalog
+                .resolve_voice(chosen.as_deref(), language.as_deref())
+        };
+        if !self.model_ready_for(&voice) {
+            return;
+        }
+        self.model_use.fetch_add(1, Ordering::SeqCst);
+        let service = self.clone();
+        tokio::spawn(async move {
+            let speaker = service.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                speaker.engine.prepare(&speaker.dir, &voice);
+            })
+            .await;
+            service.release_model_when_idle();
+        });
+    }
+
     /// Synthesizes text with a pre-selected provider, refusing cleanly if the active
     /// service changed while waiting for Vault unlock.
     pub async fn speak_text_with_provider(
@@ -682,6 +770,24 @@ impl VoiceService {
         vault: Option<UserCredentialVaultConfig>,
         provider: VoiceProvider,
     ) -> Result<UtteranceReady, DaemonError> {
+        self.synthesize(owner, text, raw, vault, provider, Speaks::Chosen(None))
+            .await
+    }
+
+    async fn synthesize(
+        self: &Arc<Self>,
+        owner: &str,
+        text: &str,
+        raw: bool,
+        vault: Option<UserCredentialVaultConfig>,
+        provider: VoiceProvider,
+        speaks: Speaks,
+    ) -> Result<UtteranceReady, DaemonError> {
+        let (instead, first_sound) = match speaks {
+            Speaks::Chosen(first_sound) => (false, first_sound),
+            #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+            Speaks::InPlaceOfChosen => (true, None),
+        };
         {
             let inner = self.lock();
             if inner.settings.configured == Some(false) {
@@ -691,7 +797,7 @@ impl VoiceService {
                     false,
                 ));
             }
-            if inner.settings.service != provider {
+            if !instead && inner.settings.service != provider {
                 return Err(refuse(
                     "voice_service_changed",
                     "The voice service changed while waiting for the Vault. Try speaking again.",
@@ -761,7 +867,9 @@ impl VoiceService {
                     false,
                 ));
             }
-            if inner.settings.service != provider || inner.settings.configured == Some(false) {
+            if (!instead && inner.settings.service != provider)
+                || inner.settings.configured == Some(false)
+            {
                 return Err(refuse(
                     "voice_service_changed",
                     "The voice service changed while speech synthesis was queued. Try speaking again.",
@@ -794,6 +902,12 @@ impl VoiceService {
                 &key,
                 &spoken_for_engine,
                 voice_override.as_deref(),
+                || {
+                    if let Some(first_sound) = first_sound {
+                        // Nobody waits for it any more.
+                        let _ = first_sound.send(());
+                    }
+                },
             )
         })
         .await;
@@ -899,10 +1013,12 @@ impl VoiceService {
         let latest = self.model_use.fetch_add(1, Ordering::SeqCst) + 1;
         let engine = self.engine.clone();
         let model_use = self.model_use.clone();
+        let rest = Arc::clone(&self.rest);
         tokio::spawn(async move {
-            tokio::time::sleep(RELEASE_MODEL_AFTER).await;
-            if model_use.load(Ordering::SeqCst) == latest {
-                engine.release();
+            let unused = || model_use.load(Ordering::SeqCst) == latest;
+            if rest.is_over(unused).await {
+                // Stopping the voice waits for its process, so it never holds up other work.
+                let _ = tokio::task::spawn_blocking(move || engine.release()).await;
             }
         });
     }

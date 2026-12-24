@@ -29,6 +29,11 @@ export const FilesPathBar = memo(function FilesPathBar({ folder, go, drag, typin
   </nav>
 })
 
+/** The bar's place while the folder is still being asked for, so what is under it does not move when the path comes. */
+export const FilesPathPlace = memo(function FilesPathPlace() {
+  return <div className="files-path" aria-hidden="true" data-files-path-place><span><span className="files-path-segment">/</span></span></div>
+})
+
 const PathField = memo(function PathField({ folder, goTo, cancel }: { readonly folder: string; readonly goTo: (typed: string) => void; readonly cancel: (refocus: boolean) => void }) {
   const [text, setText] = useState(folder)
   const field = useRef<HTMLInputElement>(null)

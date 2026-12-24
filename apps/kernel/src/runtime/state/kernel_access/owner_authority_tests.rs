@@ -49,6 +49,31 @@ fn owner_requests() -> Vec<LocalDaemonRequest> {
         }),
         LocalDaemonRequest::ForgetGatewayKernel(ForgetGatewayKernelRequest { name: "k".into() }),
         LocalDaemonRequest::CloudRelayStatus(CloudRelayStatusRequest),
+        // Row #456: an owner's agent may start/poll/connect Cloud device sign-in and sign the
+        // device out; approval stays a separate step in the person's browser session.
+        LocalDaemonRequest::StartCloudRelayLogin(StartCloudRelayLoginRequest {
+            api_url: "https://cloud.example.test".into(),
+            client_id: None,
+            client_alias: None,
+            machine_id: None,
+        }),
+        LocalDaemonRequest::PollCloudRelayLogin(PollCloudRelayLoginRequest {
+            api_url: "https://cloud.example.test".into(),
+            device_code: "device-1".into(),
+            supports_access_denied: Some(true),
+        }),
+        LocalDaemonRequest::LogoutCloudRelay(LogoutCloudRelayRequest {
+            revoke_client: false,
+            revoke_machine: false,
+        }),
+        LocalDaemonRequest::ConnectCloudRelay(ConnectCloudRelayRequest),
+        LocalDaemonRequest::CloudAccountKernels(AccountKernelsRequest::List {}),
+        LocalDaemonRequest::CloudAccountKernels(AccountKernelsRequest::Unlink {
+            target_id: "target-1".into(),
+        }),
+        LocalDaemonRequest::CloudAccountKernels(AccountKernelsRequest::UndoUnlink {
+            target_id: "target-1".into(),
+        }),
         serde_json::from_value(serde_json::json!({"GetProviderAccountProfile": {
             "provider": "codex", "account_profile": "default"}}))
         .expect("provider profile read shape"),

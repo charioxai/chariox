@@ -468,6 +468,13 @@ export type PersonInboxNoticeAction =
       item_data?: unknown
       label: string
     }
+  | {
+      kind: "turn_on_battery_saving"
+      kernel_id: string
+      label: string
+      dismiss_label: string
+    }
+  | { kind: "sign_out_device"; label: string }
 
 // MP-08 / MP-10 / MP-11, allocated local448 / peer91.
 export type ProviderTokenAccounting = {

@@ -71,6 +71,17 @@ test('public upload failures expose only fixed reasons', () => {
     { code: 'browser_upload_invalid', message: 'upload target must allow multiple files' });
 });
 
+test('a machine too busy to hand the booked files over says so, and nothing reaches the page', () => fixture(async f => {
+  const busy = Object.assign(new Error('the machine is too busy to take the file; try again'), { code: 'browser_upload_staging_unavailable' });
+  let discarded = 0;
+  for (const discard of [async () => { discarded++; }, async () => { discarded++; throw busy; }]) {
+    const error = await f.upload({}, { stageUploads: async ({ files }) => ({ files, async markExposed() { throw busy; }, discard }) }).then(() => null, value => value);
+    assert.deepEqual(publicUploadFailure(error), { code: busy.code, message: busy.message });
+  }
+  assert.equal(discarded, 2);
+  assert.equal(f.calls.filter(c => c.method === 'DOM.setFileInputFiles').length, 0);
+}));
+
 test('non-file controls never click a chooser and stale nodes never dispatch', () => fixture(async f => {
   f.setInspected('invalid');
   await assert.rejects(f.upload(), /input type=file/);

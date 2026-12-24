@@ -4,6 +4,7 @@ use super::*;
 use crate::local::AppConfirmationFrame;
 use crate::runtime::state::room_cards::AgentInteractionAnswer;
 use crate::runtime::state::tool_dispatch::app::view_agent::confirmation::checked_preview;
+use crate::runtime::state::tool_dispatch::app::view_agent::gate::Call;
 
 fn frame() -> AppConfirmationFrame {
     AppConfirmationFrame {
@@ -13,6 +14,8 @@ fn frame() -> AppConfirmationFrame {
         publisher_id: "com.chariox".into(),
         publisher_name: "Chariox".into(),
         action_name: "pay".into(),
+        group_name: "Pay".into(),
+        labels: Default::default(),
         input: String::new(),
         preview: None,
     }
@@ -39,6 +42,10 @@ fn frame_with_rows() -> AppConfirmationFrame {
     let mut with_rows = frame();
     with_rows.preview = Some(rows());
     with_rows
+}
+
+fn pay_group() -> AgentActionGroup {
+    groups(&[action("pay")]).remove(0)
 }
 
 fn backend_context(rig: &Rig) -> ViewContext {
@@ -71,12 +78,15 @@ async fn cancel_stops_the_action_and_says_nothing_ran() {
     rig.grant().await;
     let context = backend_context(&rig);
     let input = json!({"amount": 1200});
-    let ask = rig.runtime.ask_person_to_confirm(
+    let group = pay_group();
+    let call = Call::from(input.clone());
+    let ask = rig.runtime.wait_for_answer(
         rig.run.id(),
         &rig.agent,
         &context,
+        &group,
         frame_with_rows(),
-        &input,
+        &call,
     );
     let (outcome, ()) = tokio::join!(ask, async {
         let card = pending_confirmation(&rig).await;
@@ -86,9 +96,9 @@ async fn cancel_stops_the_action_and_says_nothing_ran() {
             .unwrap();
     });
     let declined = outcome.unwrap_err();
-    assert_eq!(declined.code, "confirmation_declined");
+    assert_eq!(declined.code, "DECLINED");
     assert!(
-        declined.message.contains("Nothing ran"),
+        declined.message.contains("Nothing was done"),
         "{}",
         declined.message
     );
@@ -100,12 +110,15 @@ async fn timeout_expires_confirmation_instead_of_declining() {
     rig.grant().await;
     let context = backend_context(&rig);
     let input = json!({"amount": 1200});
-    let ask = rig.runtime.ask_person_to_confirm(
+    let group = pay_group();
+    let call = Call::from(input.clone());
+    let ask = rig.runtime.wait_for_answer(
         rig.run.id(),
         &rig.agent,
         &context,
+        &group,
         frame_with_rows(),
-        &input,
+        &call,
     );
     let (outcome, ()) = tokio::join!(ask, async {
         let card = pending_confirmation(&rig).await;
@@ -115,8 +128,12 @@ async fn timeout_expires_confirmation_instead_of_declining() {
             .unwrap();
     });
     let expired = outcome.unwrap_err();
-    assert_eq!(expired.code, "confirmation_expired");
-    assert!(expired.message.contains("in time"), "{}", expired.message);
+    assert_eq!(expired.code, "NOT_ANSWERED");
+    assert!(
+        expired.message.contains("Nobody answered in 5 minutes"),
+        "{}",
+        expired.message
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -125,12 +142,15 @@ async fn neither_an_agent_nor_sudo_can_answer_the_card() {
     rig.grant().await;
     let context = backend_context(&rig);
     let input = json!({"amount": 1200});
-    let ask = rig.runtime.ask_person_to_confirm(
+    let group = pay_group();
+    let call = Call::from(input.clone());
+    let ask = rig.runtime.wait_for_answer(
         rig.run.id(),
         &rig.agent,
         &context,
+        &group,
         frame_with_rows(),
-        &input,
+        &call,
     );
     let (outcome, ()) = tokio::join!(ask, async {
         let card = pending_confirmation(&rig).await;
@@ -165,7 +185,7 @@ async fn neither_an_agent_nor_sudo_can_answer_the_card() {
             .await
             .unwrap();
     });
-    assert_eq!(outcome.unwrap_err().code, "confirmation_declined");
+    assert_eq!(outcome.unwrap_err().code, "DECLINED");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -174,12 +194,15 @@ async fn simultaneous_confirm_and_cancel_settle_once() {
     rig.grant().await;
     let context = backend_context(&rig);
     let input = json!({"amount": 1200});
-    let ask = rig.runtime.ask_person_to_confirm(
+    let group = pay_group();
+    let call = Call::from(input.clone());
+    let ask = rig.runtime.wait_for_answer(
         rig.run.id(),
         &rig.agent,
         &context,
+        &group,
         frame_with_rows(),
-        &input,
+        &call,
     );
     let (outcome, ()) = tokio::join!(ask, async {
         let card = pending_confirmation(&rig).await;
@@ -207,41 +230,31 @@ async fn simultaneous_confirm_and_cancel_settle_once() {
     // Whichever answer won, the action ran at most once: a confirm is Ok, a cancel is declined.
     assert!(matches!(
         outcome.as_ref().map_err(|e| e.code.as_str()),
-        Ok(()) | Err("confirmation_declined")
+        Ok(false) | Err("DECLINED")
     ));
 }
 
-#[tokio::test]
-async fn an_action_without_a_preview_refuses_confirmation() {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_action_the_app_shows_no_preview_for_is_asked_with_its_input() {
     let mut rig = rig();
     rig.grant().await;
     let context = backend_context(&rig);
-    let refused = rig
-        .runtime
-        .ask_person_to_confirm(
-            rig.run.id(),
-            &rig.agent,
-            &context,
-            frame(),
-            &json!({"text": "1200"}),
-        )
-        .await
-        .unwrap_err();
-    assert_eq!(
-        refused.code, "confirmation_unavailable",
-        "{}",
-        refused.message
-    );
-    let session = rig
-        .runtime
-        .owned
-        .session_store
-        .get_session(&rig.session)
-        .unwrap();
-    assert!(session
-        .active_interactions()
-        .iter()
-        .all(|i| !i.id().starts_with("app-confirm-")));
+    let input = json!({"text": "1200"});
+    let group = pay_group();
+    let call = Call::from(input.clone());
+    let ask =
+        rig.runtime
+            .wait_for_answer(rig.run.id(), &rig.agent, &context, &group, frame(), &call);
+    let (outcome, ()) = tokio::join!(ask, async {
+        let card = pending_confirmation(&rig).await;
+        assert!(card.app_confirmation().unwrap().preview.is_none());
+        assert!(card.message().contains("1200"), "{}", card.message());
+        rig.runtime
+            .resolve_runtime_interaction(&rig.session, card.id(), "confirm", None)
+            .await
+            .unwrap();
+    });
+    outcome.expect("the person said yes to what the card shows");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -251,12 +264,15 @@ async fn a_backend_served_view_asks_on_a_card_with_the_apps_rows_and_no_app_tab(
     let context = backend_context(&rig);
     let input = json!({"repo": "charioxai/drill", "number": 7});
     let with_rows = frame_with_rows();
-    let ask = rig.runtime.ask_person_to_confirm(
+    let group = pay_group();
+    let call = Call::from(input.clone());
+    let ask = rig.runtime.wait_for_answer(
         rig.run.id(),
         &rig.agent,
         &context,
+        &group,
         with_rows.clone(),
-        &input,
+        &call,
     );
     let (outcome, ()) = tokio::join!(ask, async {
         let card = pending_confirmation(&rig).await;
@@ -270,9 +286,13 @@ async fn a_backend_served_view_asks_on_a_card_with_the_apps_rows_and_no_app_tab(
         assert!(card.view().is_none(), "no App Tab, no protected region");
         assert_eq!(
             card.choices().iter().map(|c| c.id()).collect::<Vec<_>>(),
-            ["confirm", "cancel"]
+            ["confirm", "always", "cancel"]
         );
-        assert!(card.message().contains("Input:\n"), "{}", card.message());
+        assert_eq!(
+            card.message(),
+            "Repository: charioxai/drill\nPull request: #7 Add a README\nMethod: squash",
+            "the App's rows say what happens; the exact input stays one click away"
+        );
         rig.runtime
             .resolve_runtime_interaction(&rig.session, card.id(), "confirm", None)
             .await
@@ -288,9 +308,11 @@ async fn a_backend_card_is_cancelled_like_any_other_and_an_agent_cannot_answer_i
     let context = backend_context(&rig);
     let with_rows = frame_with_rows();
     let input = json!({});
+    let group = pay_group();
+    let call = Call::from(input.clone());
     let ask =
         rig.runtime
-            .ask_person_to_confirm(rig.run.id(), &rig.agent, &context, with_rows, &input);
+            .wait_for_answer(rig.run.id(), &rig.agent, &context, &group, with_rows, &call);
     let (outcome, ()) = tokio::join!(ask, async {
         let card = pending_confirmation(&rig).await;
         let refused = rig.runtime.owned.resolve_runtime_interaction_routed(
@@ -312,7 +334,7 @@ async fn a_backend_card_is_cancelled_like_any_other_and_an_agent_cannot_answer_i
             .await
             .unwrap();
     });
-    assert_eq!(outcome.unwrap_err().code, "confirmation_declined");
+    assert_eq!(outcome.unwrap_err().code, "DECLINED");
 }
 
 #[tokio::test]
@@ -320,7 +342,10 @@ async fn a_backend_served_view_that_cannot_show_its_rows_never_raises_a_card() {
     let mut rig = rig();
     rig.grant().await;
     let mut declared = declared();
-    declared.push(action("pay", UiActionEffect::PersonConfirmed));
+    declared.push(UiActionDeclaration {
+        confirmation_view: Some("review_payment".into()),
+        ..action("pay")
+    });
     let context = rig.context(declared);
     let refused = rig
         .runtime
@@ -346,7 +371,7 @@ async fn a_backend_served_view_that_cannot_show_its_rows_never_raises_a_card() {
 }
 
 /// A live `/sudo` task for the rig agent's current turn, as the owner's `/sudo` prompt opens it.
-fn sudo_task(rig: &Rig) {
+pub(super) fn sudo_task(rig: &Rig) {
     let session = rig
         .runtime
         .owned
@@ -419,12 +444,14 @@ async fn confirmed_call_ends_with(rig: &Rig, context: &ViewContext) -> (String, 
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_sudo_task_that_authorizes_the_work_needs_no_confirmation_card() {
-    let mut rig = rig();
-    rig.grant().await;
+    let mut rig = rig_with(false, false);
     let mut declared = declared();
-    declared.push(action("pay", UiActionEffect::PersonConfirmed));
-    let context = rig.context(declared);
-    let (without, _) = confirmed_call_ends_with(&rig, &context).await;
+    declared.push(action("pay"));
+    let generation = rig.install_signed_v2_actions("1.0.0", &declared, false);
+    rig.grant().await;
+    let context = rig.context_at(generation, declared);
+    let (without, asked) = confirmed_call_ends_with(&rig, &context).await;
+    assert!(asked);
     sudo_task(&rig);
     let (with, asked) = confirmed_call_ends_with(&rig, &context).await;
     assert!(!asked, "the task already authorizes the action: no card");
@@ -462,15 +489,16 @@ fn a_backend_preview_is_bounded_plain_rows_and_nothing_else() {
     }
 }
 
-/// The input the card states for `input`, asked in a backend-served view, then cancelled.
+/// The input the card states for `input` when the App shows no rows of its own, then cancelled.
 async fn card_input_for(input: Value) -> (String, String) {
     let mut rig = rig();
     rig.grant().await;
     let context = backend_context(&rig);
-    let with_rows = frame_with_rows();
+    let group = pay_group();
+    let call = Call::from(input.clone());
     let ask =
         rig.runtime
-            .ask_person_to_confirm(rig.run.id(), &rig.agent, &context, with_rows, &input);
+            .wait_for_answer(rig.run.id(), &rig.agent, &context, &group, frame(), &call);
     let (_declined, shown) = tokio::join!(ask, async {
         let card = pending_confirmation(&rig).await;
         rig.runtime
@@ -494,7 +522,7 @@ async fn the_card_states_the_exact_input_in_stable_pretty_json() {
         shown.starts_with("{\n  \"a\": \"é\",\n  \"amount\": 1200,\n  \"b\": ["),
         "sorted keys, two-space indent: {shown}"
     );
-    assert!(message.ends_with(&format!("Input:\n{shown}")), "{message}");
+    assert_eq!(message, format!("pay\n{shown}"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -579,7 +607,7 @@ fn install_signed_desktop_confirm_app(rig: &Rig, installation_id: &str) {
         "appId": "com.desktop.confirm.billing",
         "version": "1.0.0",
         "publisher": {"id": "com.desktop.confirm", "keyId": "confirm-key", "name": "Desktop Billing"},
-        "appContractVersion": 2,
+        "appContractVersion": 3,
         "resourcePolicy": "chariox.app.resources.v1",
         "world": APP_WORLD,
         "requiredFeatures": ["wasm-component", "ui-actions"],
@@ -587,6 +615,10 @@ fn install_signed_desktop_confirm_app(rig: &Rig, installation_id: &str) {
         "build": {"language": "fixture", "toolchain": "wit-component 0.262.0", "sdkVersion": "1.0.0"},
         "ui": {"entry": "ui/index.html"},
         "tools": "schemas/tools.json",
+        "agentActions": [
+            {"id": "check", "name": "Check a PIN", "does": "read", "actions": ["verify_pin"]},
+            {"id": "pay", "name": "Send wire transfers", "does": "change", "labels": ["spends"], "actions": ["pay"]}
+        ],
         "uiActions": "schemas/ui-actions.json",
         "capabilities": {}
     }))
@@ -662,14 +694,12 @@ fn install_signed_desktop_confirm_app(rig: &Rig, installation_id: &str) {
                         "name": "pay",
                         "description": "Send wire transfer",
                         "inputSchema": pay_input,
-                        "effect": "person_confirmed",
                         "confirmationView": "preview_pay"
                     },
                     {
                         "name": "verify_pin",
                         "description": "Verify PIN or order",
-                        "inputSchema": verify_pin_input,
-                        "effect": "read"
+                        "inputSchema": verify_pin_input
                     }
                 ]
             }))
@@ -914,7 +944,7 @@ async fn desktop_person_confirmed_action_routes_confirmation_view_through_real_c
     backend::test_backend::serve(
         &rig.session,
         "view_actions",
-        serde_json::to_value(&context.declared).unwrap(),
+        serde_json::to_value(&context.facts.declared).unwrap(),
     );
     backend::test_backend::serve(
         &rig.session,
@@ -1070,7 +1100,7 @@ async fn tabless_desktop_user_view_routes_app_view_invoke_to_signed_confirmation
     backend::test_backend::serve(
         &rig.session,
         "view_actions",
-        serde_json::to_value(&resolved_context.declared).unwrap(),
+        serde_json::to_value(&resolved_context.facts.declared).unwrap(),
     );
     backend::test_backend::serve(
         &rig.session,
@@ -1416,6 +1446,7 @@ async fn tabless_desktop_view_enforces_vault_masking_contract_for_short_pins_and
         .view_context(&rig.agent, &filled_view.view_id)
         .await
         .unwrap()
+        .facts
         .declared;
     backend::test_backend::serve(
         &rig.session,
@@ -1930,12 +1961,15 @@ async fn a_call_waiting_on_the_persons_card_keeps_its_view_open() {
         retained: Box::new((context.binding.clone(), view.clone())),
     });
     let input = json!({"amount": 1200});
-    let ask = rig.runtime.ask_person_to_confirm(
+    let group = pay_group();
+    let call = Call::from(input.clone());
+    let ask = rig.runtime.wait_for_answer(
         rig.run.id(),
         &rig.agent,
         &context,
+        &group,
         frame_with_rows(),
-        &input,
+        &call,
     );
     let (outcome, ()) = tokio::join!(ask, async {
         let card = pending_confirmation(&rig).await;
@@ -1954,8 +1988,75 @@ async fn a_call_waiting_on_the_persons_card_keeps_its_view_open() {
             .await
             .unwrap();
     });
-    assert_eq!(outcome.unwrap_err().code, "confirmation_declined");
+    assert_eq!(outcome.unwrap_err().code, "DECLINED");
     assert!(views.get("alice", &view.view_id).is_some());
+}
+
+/// What the agent's inbox says about a call the person answered after its turn.
+async fn late_outcome(rig: &Rig, action: &str) -> Value {
+    for _ in 0..200 {
+        let found = rig
+            .runtime
+            .durable_state_store()
+            .agent_inbox(&rig.session, rig.agent.id(), 0)
+            .unwrap()
+            .into_iter()
+            .find(|event| event.payload["public_answer"]["action"] == action);
+        if let Some(event) = found {
+            return event.payload;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    panic!("the late answer's outcome reaches the agent's inbox");
+}
+
+/// The App was updated while the card waited. A yes to the old release runs nothing, makes no
+/// exception, and leaves what the person set on a group only the new release has.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_late_yes_after_an_update_leaves_the_persons_switches() {
+    let mut rig = rig_in_room_work();
+    let before = vec![action("add_todo")];
+    let generation = rig.install_signed_v2_actions("1.0.0", &before, false);
+    rig.grant().await;
+    let context = rig.context_at(generation, before.clone());
+    let store = rig.runtime.owned.durable_state_store.clone();
+    let old = groups(&before);
+    store.app_agent_rules("alice", APP, &old).unwrap();
+    let call = Call::from(json!({"text": "milk"}));
+    let ask =
+        rig.runtime
+            .wait_for_answer(rig.run.id(), &rig.agent, &context, &old[0], frame(), &call);
+    let card = tokio::select! {
+        _ = ask => panic!("the call waits for the person"),
+        card = pending_confirmation(&rig) => card,
+    };
+    rig.runtime
+        .end_agent_turn_for_tests(&rig.session, rig.agent.id(), false)
+        .await
+        .unwrap();
+    rig.install_signed_v2_actions("1.1.0", &declared(), true);
+    let new = groups(&declared());
+    let clear = new.iter().find(|group| group.id == "clear").unwrap();
+    store.app_agent_rules("alice", APP, &new).unwrap();
+    store
+        .app_agent_rule_command(
+            "alice",
+            APP,
+            crate::durable_state::app_agent_rules::AgentRuleCommand::SetSwitch {
+                group: "clear".into(),
+                value: AgentSwitch::Off,
+            },
+        )
+        .unwrap();
+    rig.runtime
+        .resolve_runtime_interaction(&rig.session, card.id(), "always", None)
+        .await
+        .unwrap();
+    let outcome = late_outcome(&rig, &frame().action_name).await;
+    assert_eq!(outcome["public_answer"]["status"], "refused", "{outcome}");
+    let rules = store.app_agent_rules("alice", APP, &new).unwrap();
+    assert_eq!(rules.switch(clear), AgentSwitch::Off);
+    assert!(rules.exceptions.is_empty(), "{:?}", rules.exceptions);
 }
 
 /// Row 1216: the agent's turn ended before the person answered. The card stays; a later Confirm
@@ -1965,17 +2066,20 @@ async fn a_call_waiting_on_the_persons_card_keeps_its_view_open() {
 async fn row1216_a_confirmation_outlives_its_turn_and_a_late_confirm_runs_the_action() {
     let mut rig = rig_in_room_work();
     let mut actions = declared();
-    actions.push(action("pay", UiActionEffect::PersonConfirmed));
+    actions.push(action("pay"));
     let generation = rig.install_signed_v2_actions("1.0.0", &actions, false);
     rig.grant().await;
     let context = rig.context_at(generation, actions);
     let input = json!({"amount": 1200});
-    let ask = rig.runtime.ask_person_to_confirm(
+    let group = pay_group();
+    let call = Call::from(input.clone());
+    let ask = rig.runtime.wait_for_answer(
         rig.run.id(),
         &rig.agent,
         &context,
+        &group,
         frame_with_rows(),
-        &input,
+        &call,
     );
     // The provider gives up on the call, then the turn ends, before the person answers.
     let card = tokio::select! {
@@ -2014,21 +2118,7 @@ async fn row1216_a_confirmation_outlives_its_turn_and_a_late_confirm_runs_the_ac
         .resolve_runtime_interaction(&rig.session, card.id(), "confirm", None)
         .await
         .unwrap();
-    let mut outcome = None;
-    for _ in 0..200 {
-        outcome = rig
-            .runtime
-            .durable_state_store()
-            .agent_inbox(&rig.session, rig.agent.id(), 0)
-            .unwrap()
-            .into_iter()
-            .find(|event| event.payload["public_answer"]["action"] == "pay");
-        if outcome.is_some() {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-    }
-    let outcome = outcome.expect("the late Confirm's outcome reaches the agent's inbox");
+    let outcome = late_outcome(&rig, "pay").await;
     assert!(
         rig.runtime
             .app_control()
@@ -2037,19 +2127,19 @@ async fn row1216_a_confirmation_outlives_its_turn_and_a_late_confirm_runs_the_ac
             .is_none(),
         "the input leaves with the closed card"
     );
-    let answer = &outcome.payload["public_answer"];
+    let answer = &outcome["public_answer"];
     assert_eq!(answer["status"], "refused", "{answer}");
     let message = answer["message"].as_str().unwrap();
     assert!(
         message.contains("APP_UNAVAILABLE"),
         "the confirmed run passed every check and reached the App's backend: {message}"
     );
-    assert_eq!(outcome.payload["after_turn"], true, "it wakes the agent");
+    assert_eq!(outcome["after_turn"], true, "it wakes the agent");
     assert!(rig
         .runtime
         .session_notices_for_test(&rig.session)
         .iter()
-        .any(|notice| notice.contains("The person confirmed pay")));
+        .any(|notice| notice.contains("The person said yes to Clear lists")));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2080,6 +2170,8 @@ async fn mail_send_app_view_confirmation_uses_plain_words_keeps_person_only_and_
         publisher_id: "com.chariox".into(),
         publisher_name: "Chariox".into(),
         action_name: "mail_send".into(),
+        group_name: "Send mail".into(),
+        labels: [chariox_app_package::v2::ActionLabel::ReachesPeople].into(),
         input: String::new(),
         preview: Some(preview.clone()),
     };
@@ -2091,15 +2183,22 @@ async fn mail_send_app_view_confirmation_uses_plain_words_keeps_person_only_and_
         "messageDigest": "sha256:0123456789abcdef"
     });
     // Hold an in-flight runtime tool call guard just as `dispatch_authenticated_runtime_tool_call`
-    // does while `chariox.app_view_invoke` blocks inside `ask_person_to_confirm`.
+    // does while `chariox.app_view_invoke` blocks inside `ask_person`.
     let _in_flight_tool = rig.runtime.owned.runtime_tool_call_activity.begin_named(
         "chariox.app_view_invoke",
         [rig.run.id().to_owned()],
         rig.runtime.owned.provider_output_deadlines.clone(),
     );
-    let ask =
-        rig.runtime
-            .ask_person_to_confirm(rig.run.id(), &rig.agent, &context, mail_frame, &input);
+    let group = pay_group();
+    let call = Call::from(input.clone());
+    let ask = rig.runtime.wait_for_answer(
+        rig.run.id(),
+        &rig.agent,
+        &context,
+        &group,
+        mail_frame,
+        &call,
+    );
     let (outcome, ()) = tokio::join!(ask, async {
         let card = pending_confirmation(&rig).await;
         assert_eq!(card.card_type(), "app_view_confirmation");
@@ -2113,7 +2212,11 @@ async fn mail_send_app_view_confirmation_uses_plain_words_keeps_person_only_and_
                 .iter()
                 .map(|c| (c.id(), c.label()))
                 .collect::<Vec<_>>(),
-            vec![("confirm", "Send"), ("cancel", "Cancel")]
+            vec![
+                ("confirm", "Send"),
+                ("always", "Always for this agent"),
+                ("cancel", "No")
+            ]
         );
         let frame = card
             .app_confirmation()

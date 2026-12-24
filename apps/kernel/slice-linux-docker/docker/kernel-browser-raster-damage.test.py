@@ -26,8 +26,12 @@ class DamageTest(unittest.TestCase):
     def test_mp10_native_geometry_is_bounded_to_supported_pairs(self):
         for pair in [(1280,800),(2560,1600),(1920,1080)]:
             self.assertTrue(module.capture_geometry_allowed(*pair))
-        for pair in [(1920,800),(1280,1080),(3840,2160),(1920.0,1080),(True,1080)]:
+        for pair in [(1920,800),(1280,1080),(3840,2160),(1920.0,1080),(True,1080),(2560,2646)]:
             self.assertFalse(module.capture_geometry_allowed(*pair))
+        for pair in [(1280,800),(2560,1600),(2560,2646),(2560,2816)]:
+            self.assertTrue(module.capture_geometry_allowed(*pair, desktop=True))
+        for pair in [(2560,2647),(2561,2646),(2562,2646),(2560,2818),(0,800),(True,800)]:
+            self.assertFalse(module.capture_geometry_allowed(*pair, desktop=True))
 
     def test_disjoint_paint_after_damage_drain_is_in_the_readback_packet(self):
         width, height = 128, 80
@@ -101,6 +105,24 @@ class FingerprintTest(unittest.TestCase):
         self.assertEqual(cache.update(raw),initial)
         self.assertNotEqual(initial,module.RasterFingerprint(256,80).update(raw),'geometry binds band interpretation')
         with self.assertRaises(ValueError):cache.update(raw[:-4])
+        with self.assertRaises(ValueError):cache.update(bytearray(raw))
+        for bad_w, bad_h in [(0, 10), (10, 0), (-4, 10), (True, 10), (10.0, 10)]:
+            with self.assertRaises(ValueError):
+                module.RasterFingerprint(bad_w, bad_h)
+            with self.assertRaises(ValueError):
+                module.raster_payload(bytes(40), bytes(40), bad_w, bad_h, [])
+        # Short equal-length buffers must raise ValueError before C memcmp reads past buffer end.
+        with self.assertRaises(ValueError):
+            module.raster_payload(bytes(4), bytes(4), 128, 80, [])
+        with self.assertRaises(ValueError):
+            module.raster_payload(bytes(4), bytearray(128*80*4), 128, 80, [])
+        cmp_obj = module.RasterComparison(bytes(16), bytes(16))
+        with self.assertRaises(ValueError):
+            cmp_obj.equal(0, 20)
+        with self.assertRaises(ValueError):
+            cmp_obj.equal(-1, 4)
+        with self.assertRaises(ValueError):
+            module.RasterComparison(bytes(16), bytes(8))
 
 class CollisionTest(unittest.TestCase):
     def test_mp11_hash_collision_still_exposes_changed_bands(self):
@@ -124,6 +146,17 @@ class InputWakeTest(unittest.TestCase):
         self.assertEqual(module.capture_wait(10,False,10.001,10.1),1)
         self.assertEqual(module.capture_wait(10,True,10.001,10.1),0)
         self.assertAlmostEqual(module.capture_wait(10,True,10.001,0),.015)
+
+class DesktopMaskClipTest(unittest.TestCase):
+    def test_row_1517_clips_root_masks_to_even_desktop_capture(self):
+        self.assertEqual(
+            module.clip_desktop_masks([[10, 2640, 100, 7], [0, 2646, 50, 1], [5, 10, 20, 30]], 2560, 2646, 2560, 2647),
+            [[10, 2640, 100, 6], [5, 10, 20, 30]],
+        )
+        with self.assertRaises(ValueError):
+            module.clip_desktop_masks([[10, 2642, 100, 7]], 2560, 2646, 2560, 2647)
+        with self.assertRaises(ValueError):
+            module.clip_desktop_masks([[-1, 10, 20, 20]], 2560, 2646, 2560, 2647)
 
 if __name__ == '__main__':
     unittest.main()

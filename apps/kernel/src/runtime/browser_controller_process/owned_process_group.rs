@@ -1,13 +1,11 @@
 //! MD-2: verify membership before signaling a controller's private Unix group.
+use crate::runtime::bounded_process::BoundedChildExt as _;
 #[cfg(target_os = "macos")]
 use crate::runtime::bounded_process::BoundedCommandExt as _;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    Arc, Mutex,
-};
-use std::thread::JoinHandle;
-use std::time::Duration;
+use std::process::{Child, Command, ExitStatus};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 struct Process {
     parent: u32,
@@ -15,10 +13,28 @@ struct Process {
     started: String,
 }
 
+/// Starts `command` as the leader of a session of its own. A process joins a group only from inside the group's own
+/// session, and a session is only inherited: every member of the child's group is then its descendant, whenever it
+/// started and whoever its parent is by now. The leader itself can leave neither.
+pub(super) fn lead_session(command: &mut Command) {
+    use std::os::unix::process::CommandExt;
+    // SAFETY: setsid is async-signal-safe; a refusal fails the spawn.
+    unsafe {
+        command.pre_exec(|| match libc::setsid() {
+            -1 => Err(std::io::Error::last_os_error()),
+            _ => Ok(()),
+        });
+    }
+}
+
 pub(super) struct OwnedProcessGroup {
     root: u32,
     known: Arc<Mutex<BTreeMap<u32, String>>>,
-    tracker: Option<(Arc<AtomicBool>, JoinHandle<()>)>,
+    /// Row 2071: whether the child leads a session of its own (`lead_session`). Until it is reaped its number, the
+    /// group's, belongs to nobody else, and then the group itself proves every member.
+    leads_session: bool,
+    /// Whether the child was reaped. Held while the group is signaled on its own proof, and set before the reap.
+    reaped: Arc<Mutex<bool>>,
     /// The last PID allocated before the previous scan: every process started since has a PID after it.
     #[cfg(target_os = "linux")]
     covered: Arc<Mutex<Option<u32>>>,
@@ -28,10 +44,20 @@ impl OwnedProcessGroup {
     /// `root` must be a child that is still unreaped, so its PID cannot belong
     /// to anyone else yet; its start identity is the group's anchor.
     pub(super) fn new(root: u32) -> Self {
+        Self::anchored(root, false)
+    }
+
+    /// The group of a child that `lead_session` started.
+    pub(super) fn of_session(root: u32) -> Self {
+        Self::anchored(root, true)
+    }
+
+    fn anchored(root: u32, leads_session: bool) -> Self {
         let group = Self {
             root,
             known: Arc::new(Mutex::new(BTreeMap::new())),
-            tracker: None,
+            leads_session,
+            reaped: Arc::default(),
             #[cfg(target_os = "linux")]
             covered: Arc::default(),
         };
@@ -40,8 +66,8 @@ impl OwnedProcessGroup {
     }
 
     fn scan(&self, anchor: bool) {
-        // The tracker and frame reader must finish recording a scan before
-        // either can use its PID range. Signalling still takes a full snapshot.
+        // Two witnesses must finish recording a scan before either can use
+        // its PID range. Signalling still takes a full snapshot.
         #[cfg(target_os = "linux")]
         let mut covered = self
             .covered
@@ -115,61 +141,68 @@ impl OwnedProcessGroup {
         false
     }
 
-    // MD-DISPLAY-04: record descendant start identities independently of the
-    // frame/input RPC path. Signaling still verifies EVERY live group member.
+    /// The same ownership for another thread.
     pub(super) fn witness(&self) -> Self {
         Self {
             root: self.root,
             known: self.known.clone(),
-            tracker: None,
+            leads_session: self.leads_session,
+            reaped: self.reaped.clone(),
             #[cfg(target_os = "linux")]
             covered: self.covered.clone(),
         }
     }
-    pub(super) fn start_tracking(&mut self) -> std::io::Result<()> {
-        if self.tracker.is_some() {
-            return Ok(());
-        }
-        let stopped = Arc::new(AtomicBool::new(false));
-        let stop = stopped.clone();
-        let mut observer = self.witness();
-        let worker = std::thread::Builder::new()
-            .name("chariox-browser-owned-identities".into())
-            .spawn(move || {
-                #[cfg(target_os = "linux")]
-                let mut allocated = None;
-                while !stop.load(Ordering::Acquire) {
-                    // MP-08/MP-11: a new descendant needs a newly allocated PID.
-                    // Skip the scan when none was allocated since the value
-                    // read before the previous one.
-                    #[cfg(target_os = "linux")]
-                    {
-                        let current = last_allocated_pid();
-                        if current.is_none() || current != allocated {
-                            observer.refresh();
-                            allocated = current;
-                        }
-                    }
-                    #[cfg(not(target_os = "linux"))]
-                    observer.refresh();
-                    std::thread::park_timeout(Duration::from_millis(
-                        if cfg!(target_os = "linux") { 25 } else { 250 },
-                    ));
-                }
-            })?;
-        self.tracker = Some((stopped, worker));
-        Ok(())
+
+    /// Whether the child has ended, without reaping it: its number stays its own, and with it its group's.
+    pub(super) fn exited(&self) -> bool {
+        *self.lock_reaped() || child_exited(self.root).unwrap_or(true)
     }
-    fn stop_tracking(&mut self) {
-        if let Some((stop, worker)) = self.tracker.take() {
-            stop.store(true, Ordering::Release);
-            worker.thread().unpark();
-            let _ = worker.join();
+
+    /// Waits until the child has ended, at most `limit`, and leaves it unreaped.
+    pub(super) fn wait_exited(&self, limit: Duration) {
+        let deadline = Instant::now() + limit;
+        while !self.exited() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
         }
     }
+
+    /// Reaps the child. Its number may belong to anyone afterwards, so from here on only recorded identities prove a
+    /// member. Signal the group first: a member that nobody recorded is out of reach after this.
+    pub(super) fn reap(&self, child: &mut Child) -> std::io::Result<ExitStatus> {
+        *self.lock_reaped() = true;
+        child.bounded_wait()
+    }
+
+    fn lock_reaped(&self) -> std::sync::MutexGuard<'_, bool> {
+        self.reaped
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+    }
+
+    /// Ends the whole group on the group's own proof; false when it has none and the members must prove themselves.
+    fn signal_session(&self) -> bool {
+        let reaped = self.lock_reaped();
+        // The system is asked too: a child that was reaped elsewhere holds no number.
+        if !self.leads_session || *reaped || child_exited(self.root).is_err() {
+            return false;
+        }
+        self.kill_group();
+        true
+    }
+
+    /// Only for a group that is proven ours: by its session, or member by member.
+    fn kill_group(&self) {
+        // SAFETY: `signal` admits only a `root` that is above 1 and fits.
+        unsafe {
+            libc::kill(-(self.root as i32), libc::SIGKILL);
+        }
+    }
+
     pub(super) fn signal(&mut self) {
-        self.stop_tracking();
         if self.root <= 1 || self.root > i32::MAX as u32 {
+            return;
+        }
+        if self.signal_session() {
             return;
         }
         let Some(processes) = snapshot(self.root) else {
@@ -179,11 +212,8 @@ impl OwnedProcessGroup {
         if owned.is_empty() && unproven == 0 {
             return;
         }
-        #[cfg(unix)]
         if unproven == 0 {
-            unsafe {
-                libc::kill(-(self.root as i32), libc::SIGKILL);
-            }
+            self.kill_group();
         } else {
             // A member we cannot prove is ours may be a foreign process in a
             // reused group, so no group signal; end every proven member
@@ -289,9 +319,22 @@ fn still_member(root: u32, pid: u32, started: &str) -> bool {
     }
 }
 
-impl Drop for OwnedProcessGroup {
-    fn drop(&mut self) {
-        self.stop_tracking()
+/// Whether our child `pid` has exited, without reaping it. An error means that it is not our unreaped child.
+fn child_exited(pid: u32) -> std::io::Result<bool> {
+    if pid <= 1 || pid > i32::MAX as u32 {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    loop {
+        // SAFETY: siginfo_t is plain data the system fills; WNOWAIT leaves the child unreaped.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        let options = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
+        if unsafe { libc::waitid(libc::P_PID, pid as libc::id_t, &mut info, options) } == 0 {
+            return Ok(info.si_signo != 0);
+        }
+        let error = std::io::Error::last_os_error();
+        if error.kind() != std::io::ErrorKind::Interrupted {
+            return Err(error);
+        }
     }
 }
 
@@ -357,7 +400,7 @@ fn linux_refresh(
 /// Whether `pid` is a process rather than one of its threads.
 #[cfg(target_os = "linux")]
 fn thread_group_leader(pid: u32) -> bool {
-    std::fs::read_to_string(format!("/proc/{pid}/status")).is_ok_and(|status| {
+    crate::runtime::proc_file::text(format!("/proc/{pid}/status")).is_ok_and(|status| {
         status
             .lines()
             .find_map(|line| line.strip_prefix("Tgid:"))
@@ -506,12 +549,20 @@ fn linux_identity(stat: &str) -> Option<Process> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn row1979_a_process_whose_name_is_no_text_is_told_from_a_thread() {
+        let odd = crate::runtime::proc_file::OddlyNamed::start(|_| {});
+        assert!(thread_group_leader(odd.pid()));
+    }
+
     #[test]
     fn md2_group_membership_rejects_foreign_reused_and_unsafe_ids() {
         let mut group = OwnedProcessGroup {
             root: 42,
             known: Arc::new(Mutex::new(BTreeMap::new())),
-            tracker: None,
+            leads_session: false,
+            reaped: Arc::default(),
             #[cfg(target_os = "linux")]
             covered: Arc::default(),
         };
@@ -555,13 +606,70 @@ mod tests {
         assert!(!group.owns(1, &processes));
     }
     #[test]
+    fn a_session_group_proves_its_members_only_until_its_leader_is_reaped() {
+        // The leader ends at once and leaves one process behind, which nobody recorded.
+        for reaped in [false, true] {
+            let mut command = Command::new("sh");
+            command
+                .args(["-c", "sleep 30 >/dev/null 2>&1 & echo $!; read _"])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped());
+            lead_session(&mut command);
+            let mut child = command.spawn().unwrap();
+            let mut group = OwnedProcessGroup::of_session(child.id());
+            group.known.lock().unwrap().clear();
+            let mut line = String::new();
+            std::io::BufRead::read_line(
+                &mut std::io::BufReader::new(child.stdout.take().unwrap()),
+                &mut line,
+            )
+            .unwrap();
+            let left: i32 = line.trim().parse().unwrap();
+            assert!(!group.exited());
+            drop(child.stdin.take());
+            group.wait_exited(Duration::from_secs(5));
+            assert!(group.exited());
+            if reaped {
+                assert!(group.reap(&mut child).is_ok());
+            }
+            assert!(left > 1);
+            group.signal();
+            std::thread::sleep(Duration::from_millis(200));
+            // SAFETY: signal 0 only asks; the test's own process ends below.
+            let survived = unsafe { libc::kill(left, 0) } == 0
+                && snapshot(child.id()).is_some_and(|members| {
+                    members.contains_key(&(left as u32)) && !zombie(left as u32)
+                });
+            if survived {
+                unsafe { libc::kill(left, libc::SIGKILL) };
+            }
+            assert!(group.reap(&mut child).is_ok());
+            assert_eq!(
+                survived, reaped,
+                "a group whose number is no longer ours is not signaled"
+            );
+        }
+    }
+
+    fn zombie(pid: u32) -> bool {
+        let output = Command::new("ps")
+            .args(["-o", "stat=", "-p", &pid.to_string()])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&output.stdout)
+            .trim_start()
+            .starts_with('Z')
+    }
+
+    #[test]
     fn an_unrecorded_root_pid_is_not_owned() {
         // After the controller is reaped its PID can belong to a foreign group
         // leader; only a start identity recorded while it was our child counts.
         let group = OwnedProcessGroup {
             root: 42,
             known: Arc::new(Mutex::new(BTreeMap::new())),
-            tracker: None,
+            leads_session: false,
+            reaped: Arc::default(),
             #[cfg(target_os = "linux")]
             covered: Arc::default(),
         };
@@ -584,7 +692,8 @@ mod tests {
                 (42, "root".to_string()),
                 (43, "child".to_string()),
             ]))),
-            tracker: None,
+            leads_session: false,
+            reaped: Arc::default(),
             #[cfg(target_os = "linux")]
             covered: Arc::default(),
         };
@@ -786,11 +895,12 @@ mod tests {
     }
     #[test]
     #[cfg(target_os = "linux")]
-    fn frame_reader_continues_the_trackers_last_complete_scan() {
+    fn a_witness_continues_the_last_complete_scan() {
         let tracker = OwnedProcessGroup {
             root: 42,
             known: Arc::new(Mutex::new(BTreeMap::from([(42, "7".to_string())]))),
-            tracker: None,
+            leads_session: false,
+            reaped: Arc::default(),
             covered: Arc::new(Mutex::new(Some(100))),
         };
         let reader = tracker.witness();

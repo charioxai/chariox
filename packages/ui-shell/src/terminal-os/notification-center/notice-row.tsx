@@ -31,7 +31,7 @@ function stripRedundantNotifiedPrefix(title: string, agentName: string | null): 
   return title
 }
 
-export const NoticeRow = memo(function NoticeRow({ cardId, notice, origin, originBadge, kindLabel, held, menu, onOpenLink, onDismiss, onMarkRead, onAction, onOpenTarget }: {
+export const NoticeRow = memo(function NoticeRow({ cardId, notice, origin, originBadge, kindLabel, held, menu, standingAction, onOpenLink, onDismiss, onMarkRead, onAction, onOpenTarget }: {
   readonly cardId: string
   readonly notice: PersonInboxNotice
   /** Where it comes from, in the center; null for the card in its own agent pane. */
@@ -42,6 +42,8 @@ export const NoticeRow = memo(function NoticeRow({ cardId, notice, origin, origi
   readonly kindLabel?: string
   readonly held: boolean
   readonly menu?: ReactNode
+  /** The one press of a state that lasts; such a notice cannot be read away or dismissed, so it offers nothing else. */
+  readonly standingAction?: string
   /** Dismisses the notice across clients (or marks read in the agent pane). */
   readonly onDismiss?: () => void
   /** Marks an unread notice read in the center. */
@@ -80,16 +82,30 @@ export const NoticeRow = memo(function NoticeRow({ cardId, notice, origin, origi
     : notice.action?.kind === "open_phone" ? "Missed call"
       : notice.action?.kind === "open_messages" ? "Message"
         : notice.action?.kind === "open_app" ? (kindLabel ?? "App")
-          : notice.action ? "Sign in"
+          : notice.action?.kind === "turn_on_battery_saving" ? "Battery"
+          : notice.action?.kind === "provider_sign_in" ? "Sign in"
             : "Notice"
-  const actionLabel = notice.action?.kind === "open_phone"
+  const standing = standingAction !== undefined
+  const actionLabel = standingAction ?? (notice.action?.kind === "open_phone"
     ? runtimeCardCopy.missed_call_notice_origin_app.call_back_label
-    : notice.action?.label
+    : notice.action?.label)
+  // The page behind is dimmed and on the phone covered, so the opened notice says itself who sent it and when.
+  const inCenter = origin !== null || Boolean(originBadge)
+  const source = originBadge ?? (origin || (fromKernel ? null : notice.agentName))
+  const dismissLabel = notice.action?.kind === "turn_on_battery_saving" ? notice.action.dismissLabel : "Dismiss"
   const detail = reading && notice.body ? <Overlay label={notice.title} className="app-popup work-editor-popup" layer="app-popup-layer" deferFocus={compact ? "after-transition" : false} onClose={() => setReading(false)}>
-    <div data-notice-detail={cardId}><div className="app-popup-body"><p className="interaction-message">{notice.body}</p></div></div>
+    <div data-notice-detail={cardId}><div className="app-popup-body">
+      <div className="notice-detail-head">
+        {source ? <span className="notice-detail-source">{source}</span> : null}
+        {time ? <time className="work-countdown notice-detail-time" title={sentTitle}>{time}</time> : null}
+      </div>
+      <h2 className="notice-detail-title">{inCenter ? centerWords : notice.title}</h2>
+      <p className="interaction-message">{notice.body}</p>
+      {compact ? null : <div className="dialog-actions"><button type="button" className="button-secondary" data-action="close-notice" onClick={() => setReading(false)}>Close</button></div>}
+    </div></div>
   </Overlay> : null
 
-  if (origin === null && !originBadge) {
+  if (!inCenter) {
     return <article ref={root} className={`agent-work-item${notice.read ? "" : " unread"}`} data-notice-card={noisy ? "noisy" : ""} data-notice-card-id={cardId} aria-label={paneWords}>
       <span className="work-kind">{paneKind}</span>
       {notice.body ? <ActionControl action="notifications.card"><button type="button" className="work-copy" data-action="read-notice" data-tooltip={paneWords} data-tooltip-overflow="span" aria-label={`${paneWords}. Read it`} onClick={() => setReading(true)}><span>{paneWords}</span></button></ActionControl>
@@ -98,19 +114,19 @@ export const NoticeRow = memo(function NoticeRow({ cardId, notice, origin, origi
         {time ? <time className="work-countdown" title={sentTitle}>{time}</time> : null}
         {link && !held ? <ShellLink className="button-secondary button-compact" data-action="open-link" href={link} target="_blank" rel="noopener noreferrer" onClick={onOpenLink}>Open link</ShellLink> : null}
         {notice.action && onAction ? <ActionControl action="settings.open"><button type="button" className="button-inverted button-compact" data-action="notice-action" disabled={held} onClick={onAction}>{actionLabel}</button></ActionControl> : null}
-        {onDismiss ? <ActionControl action="notifications.card"><button type="button" className="button-secondary button-compact" data-action="dismiss-notice" disabled={held} onClick={onDismiss}>Dismiss</button></ActionControl> : null}
+        {onDismiss ? <ActionControl action="notifications.card"><button type="button" className="button-secondary button-compact" data-action="dismiss-notice" disabled={held} onClick={onDismiss}>{dismissLabel}</button></ActionControl> : null}
         {menu}
       </span>
       {detail}
     </article>
   }
 
-  const showAction = Boolean(notice.action && onAction)
+  const showAction = Boolean((standing || notice.action) && onAction)
   const showOpenLink = Boolean(link && !held)
-  const showReadIt = Boolean(!showOpenLink && !showAction && notice.body)
-  const showMarkRead = Boolean(!notice.read && !notice.action && onMarkRead)
+  const showReadIt = Boolean(!standing && !showOpenLink && !showAction && notice.body)
+  const showMarkRead = Boolean(!standing && !notice.read && (!notice.action || notice.action.kind === "sign_out_device") && onMarkRead)
   const hasFooter = showAction || showOpenLink || showReadIt || showMarkRead || Boolean(onDismiss)
-  const tapOpensAction = Boolean((onOpenTarget || (showAction && notice.action?.kind !== "provider_sign_in")) && !held)
+  const tapOpensAction = Boolean((onOpenTarget || (showAction && notice.action?.kind !== "provider_sign_in" && notice.action?.kind !== "turn_on_battery_saving" && notice.action?.kind !== "sign_out_device")) && !held)
   const onTapBody = onOpenTarget ?? onAction
 
   return <article ref={root} className={`center-card${notice.read ? " is-read" : " unread"}`} data-notice-card={noisy ? "noisy" : ""} data-card-id={cardId} data-notice-card-id={cardId} aria-label={centerWords}>
@@ -143,7 +159,7 @@ export const NoticeRow = memo(function NoticeRow({ cardId, notice, origin, origi
         {showOpenLink ? <ShellLink className="work-icon-action work-choice" data-action="open-link" href={link!} target="_blank" rel="noopener noreferrer" onClick={onOpenLink}>Open link</ShellLink> : null}
         {showReadIt ? <ActionControl action="notifications.card"><button type="button" className="work-icon-action work-choice" data-action="read-notice-action" onClick={() => setReading(true)}>Read it</button></ActionControl> : null}
         {showMarkRead ? <ActionControl action="notifications.card"><button type="button" className="work-icon-action work-choice" data-action="mark-read" disabled={held} onClick={onMarkRead}>Mark read</button></ActionControl> : null}
-        {onDismiss ? <ActionControl action="notifications.card"><button type="button" className="work-icon-action work-choice" data-action="dismiss-notice" disabled={held} onClick={onDismiss}>Dismiss</button></ActionControl> : null}
+        {onDismiss ? <ActionControl action="notifications.card"><button type="button" className="work-icon-action work-choice" data-action="dismiss-notice" disabled={held} onClick={onDismiss}>{dismissLabel}</button></ActionControl> : null}
       </div> : null}
     </div>
     {detail}

@@ -43,6 +43,7 @@ mod codex_client;
 mod codex_runtime;
 mod command_catalog;
 mod descriptors;
+pub(crate) mod endpoint_holder;
 pub(crate) use descriptors::{
     deserialize_optional_provider_harness, deserialize_provider_harness,
     lease_account_uses_tracked_copy, provider_default_rank, provider_descriptor,
@@ -93,15 +94,17 @@ pub(crate) mod state_confinement;
 mod termination;
 mod types;
 mod usage_read_error;
+pub(crate) mod visitor_place;
 mod workspace_live_sync_policy;
 mod workspace_write_fence;
 
 pub(crate) use account_credential::{
-    launch_uses_vault_credential, provider_account_credential_id,
-    provider_account_credential_registered, remove_provider_account_credential,
-    resolve_provider_account_credentials, resolve_provider_account_credentials_for_launch,
-    store_provider_account_credential, validate_provider_account_credential_input,
-    verify_account_login, CLAUDE_OAUTH_TOKEN_ENV,
+    claude_setup_token_expiry_status, launch_uses_vault_credential, provider_account_credential_id,
+    provider_account_credential_issued_at_ms, provider_account_credential_registered,
+    remove_provider_account_credential, resolve_provider_account_credentials,
+    resolve_provider_account_credentials_for_launch, store_provider_account_credential,
+    store_provider_account_credential_with_issued_at, validate_provider_account_credential_input,
+    verify_account_login, ClaudeSetupTokenExpiryStatus, CLAUDE_OAUTH_TOKEN_ENV,
 };
 pub(crate) use antigravity::{
     antigravity_acp_login_args, antigravity_acp_profile_env, antigravity_provider_catalog_cached,
@@ -221,15 +224,26 @@ pub(crate) use mcp_proxy::{
     dispatch_provider_mcp_proxy_request, dispatch_provider_mcp_proxy_request_with_environment,
     shutdown_provider_mcp_proxy_session,
 };
+pub(crate) use opencode::window::{
+    ask_opencode_server, REQUEST_LIMIT as OPENCODE_WINDOW_REQUEST_LIMIT,
+};
 pub(crate) use opencode::OPENCODE_CATALOG_START;
 pub(crate) use opencode::{
-    apply_opencode_discovery_environment, ensure_opencode_account_endpoint,
-    get_cached_opencode_skills, invalidate_opencode_account_endpoint,
+    add_opencode_key, apply_opencode_discovery_environment, ensure_opencode_account_endpoint,
+    get_cached_opencode_skills, hand_over_opencode_sign_ins, hold_opencode_settings_folders,
+    installed_opencode_version, invalidate_opencode_account_endpoint,
     isolate_opencode_discovery_configuration, load_or_fetch_opencode_catalog,
-    opencode_cache_profile_generation, shutdown_opencode_account_endpoints,
+    opencode_cache_profile_generation, opencode_install_pending, opencode_install_running,
+    opencode_names_no_sign_in, opencode_sign_in_ids, opencode_sign_ins, opencode_sign_ins_of_home,
+    opencode_tools_name_their_missing_package, refresh_opencode_sign_ins,
+    refresh_used_opencode_sign_ins, shutdown_opencode_account_endpoints,
     store_cached_opencode_skills, CachedOpenCodeSkills, OpenCodeDiscoveryConfigDirectory,
+    OpenCodeSignInIds, SettingsFolderNotes, OPENCODE_SIGN_INS_FILE,
 };
-pub use opencode::{opencode_catalog_endpoint, plan_opencode_launch, resolve_opencode_executable};
+pub use opencode::{
+    opencode_catalog_endpoint, plan_opencode_launch, resolve_opencode_executable,
+    take_back_left_opencode_notes,
+};
 #[cfg(test)]
 pub(crate) use opencode_client::fake_server::{FakeOpenCodeServer, PromptReply};
 pub(crate) use opencode_client::opencode_listing_is_stale;
@@ -272,6 +286,7 @@ pub(crate) use runtime_run::{
     worker_provider_run_id_from_projected_leased_id, ProcessStart,
 };
 pub use runtime_run::{ProviderRunTokenUsage, RuntimeProviderRun};
+pub(crate) use service::ProviderStartCancellation;
 pub use service::{ProviderProcessService, ProviderProcessServiceStore};
 pub(crate) use service::{ProviderRunLivenessReconciliation, ProviderRuntimeBinding};
 #[doc(hidden)]
@@ -283,7 +298,7 @@ pub(crate) use termination::{
 };
 pub use termination::{ProviderRunTermination, ProviderRunTerminationCategory};
 pub(crate) use turn_outcome::{
-    is_opencode_idle_prewrite_transport_error, is_opencode_server_stall_error,
+    is_opencode_idle_prewrite_transport_error, is_unresponsive_provider_error,
 };
 pub use turn_outcome::{AnsweredTurnReceipt, TurnOutcome, TurnOutcomeKind};
 pub(crate) use types::provider_workspace_live_sync_mode_for_session;
@@ -304,7 +319,7 @@ pub(crate) fn adapter_key_for_provider(provider: &str) -> &str {
         "claude-headless" | "claude-p" => "claude",
         // Deferred queue promotion may relaunch these structured fixtures.
         #[cfg(test)]
-        "slow-structured" | "lost-ack-structured" => "dev-stub",
+        "slow-structured" | "lost-ack-structured" | "unresponsive-structured" => "dev-stub",
         value => value,
     }
 }
@@ -445,7 +460,10 @@ pub(crate) fn provider_run_uses_structured_prompt_io(run: &RuntimeProviderRun) -
             && !provider_run_uses_claude_native_bridge(run))
         || provider_run_uses_opencode_io(run)
         || (run.adapter_key() == "dev-stub"
-            && matches!(run.provider(), "slow-structured" | "lost-ack-structured"))
+            && matches!(
+                run.provider(),
+                "slow-structured" | "lost-ack-structured" | "unresponsive-structured"
+            ))
 }
 
 pub(crate) fn provider_run_requires_authoritative_turn_completion(

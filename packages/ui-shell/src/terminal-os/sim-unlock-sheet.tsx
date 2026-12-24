@@ -5,6 +5,9 @@
 // Security invariant: PIN and PUK digits live strictly in uncontrolled <input> DOM values (refs)
 // and are cleared immediately on submit, mode transition, dismiss, or unmount — never placed in
 // React state, DataStore, localStorage, sessionStorage, or logs.
+import { PhoneKey } from "../design-system/PhoneKey.js"
+import { TextField } from "../design-system/TextField.js"
+import { ActionButton } from "../design-system/ActionButton.js"
 import { memo, useCallback, useEffect, useRef, useState, type FormEvent, type RefObject } from "react"
 import { useHeadStyle, warmHeadStyle } from "./head-style.js"
 import type { SimState } from "@chariox/kernel-client/device"
@@ -31,8 +34,8 @@ const simUnlockStyles = `
 .terminal-os .shell .shell-overlay > .sim-unlock-popup[data-phone-sheet] {
   background: var(--lens);
   opacity: 1;
-  animation: none;
 }
+.terminal-os .shell .shell-overlay > .sim-unlock-popup:not([data-phone-sheet]) { animation: none; }
 .sim-unlock-sheet { display: grid; gap: calc(var(--density-gap) * 1.5); }
 .sim-unlock-sheet .ui-input { background: var(--paper); }
 .terminal-os .shell .sim-unlock-popup .dialog-actions > button { flex: 1; min-height: var(--touch-target); justify-content: center; }
@@ -234,12 +237,11 @@ export const SimUnlockSheet = memo(function SimUnlockSheet({
             <label className="work-editor-field">
               <span data-sim-tries-left={sim.retries_left !== undefined ? String(sim.retries_left) : undefined}>{tries ? `SIM PIN (${tries})` : "SIM PIN"}</span>
               <span className="device-secret-field-row">
-                <input
+                <TextField
                   ref={pinRef}
                   type={showSecrets ? "text" : "password"}
                   inputMode={showKeypad ? "none" : "numeric"}
                   pattern="[0-9]*"
-                  className="ui-input"
                   autoComplete="off"
                   maxLength={8}
                   data-autofocus
@@ -249,9 +251,8 @@ export const SimUnlockSheet = memo(function SimUnlockSheet({
                   onFocus={() => { activeFieldRef.current = "pin" }}
                   onInput={() => { setError(null); revalidate() }}
                 />
-                <button
-                  type="button"
-                  className="button-secondary"
+                <ActionButton
+                  kind="secondary"
                   data-action="sim-toggle-pin-visibility"
                   aria-label={showSecrets ? "Hide PIN" : "Show PIN"}
                   aria-pressed={showSecrets}
@@ -259,7 +260,7 @@ export const SimUnlockSheet = memo(function SimUnlockSheet({
                   onClick={() => setShowSecrets(current => !current)}
                 >
                   <Icon name={showSecrets ? "eye-closed" : "eye"} />
-                </button>
+                </ActionButton>
               </span>
             </label>
           ) : (
@@ -267,12 +268,11 @@ export const SimUnlockSheet = memo(function SimUnlockSheet({
               <label className="work-editor-field">
                 <span data-sim-tries-left={sim.retries_left !== undefined ? String(sim.retries_left) : undefined}>{tries ? `SIM PUK (${tries})` : "SIM PUK"}</span>
                 <span className="device-secret-field-row">
-                  <input
+                  <TextField
                     ref={pukRef}
                     type={showSecrets ? "text" : "password"}
                     inputMode={showKeypad ? "none" : "numeric"}
                     pattern="[0-9]*"
-                    className="ui-input"
                     autoComplete="off"
                     maxLength={8}
                     data-autofocus
@@ -282,9 +282,8 @@ export const SimUnlockSheet = memo(function SimUnlockSheet({
                     onFocus={() => { activeFieldRef.current = "puk" }}
                     onInput={() => { setError(null); revalidate() }}
                   />
-                  <button
-                    type="button"
-                    className="button-secondary"
+                  <ActionButton
+                    kind="secondary"
                     data-action="sim-toggle-pin-visibility"
                     aria-label={showSecrets ? "Hide codes" : "Show codes"}
                     aria-pressed={showSecrets}
@@ -292,18 +291,17 @@ export const SimUnlockSheet = memo(function SimUnlockSheet({
                     onClick={() => setShowSecrets(current => !current)}
                   >
                     <Icon name={showSecrets ? "eye-closed" : "eye"} />
-                  </button>
+                  </ActionButton>
                 </span>
               </label>
 
               <label className="work-editor-field">
                 <span>New SIM PIN (4–8 digits)</span>
-                <input
+                <TextField
                   ref={newPinRef}
                   type={showSecrets ? "text" : "password"}
                   inputMode={showKeypad ? "none" : "numeric"}
                   pattern="[0-9]*"
-                  className="ui-input"
                   autoComplete="off"
                   maxLength={8}
                   data-sim-new-pin-input
@@ -316,12 +314,11 @@ export const SimUnlockSheet = memo(function SimUnlockSheet({
 
               <label className="work-editor-field">
                 <span>Confirm new PIN</span>
-                <input
+                <TextField
                   ref={confirmPinRef}
                   type={showSecrets ? "text" : "password"}
                   inputMode={showKeypad ? "none" : "numeric"}
                   pattern="[0-9]*"
-                  className="ui-input"
                   autoComplete="off"
                   maxLength={8}
                   data-sim-confirm-pin-input
@@ -336,10 +333,10 @@ export const SimUnlockSheet = memo(function SimUnlockSheet({
 
           {showKeypad && !pukBlocked ? (
             <PhoneKeypad mode="sim" disabled={busy} press={pressDigit}
-              clear={<button key="clear" type="button" className="phone-key" data-action="sim-keypad-clear"
-                disabled={busy} onClick={pressClear}>Clear</button>}
-              backspace={<button key="backspace" type="button" className="phone-key" aria-label="Delete digit"
-                data-action="sim-keypad-backspace" disabled={busy} onClick={pressBackspace}><Icon name="backspace" /></button>}
+              clear={<PhoneKey key="clear" data-action="sim-keypad-clear"
+                disabled={busy} onClick={pressClear}>Clear</PhoneKey>}
+              backspace={<PhoneKey key="backspace" aria-label="Delete digit"
+                data-action="sim-keypad-backspace" disabled={busy} onClick={pressBackspace}><Icon name="backspace" /></PhoneKey>}
             />
           ) : null}
 
@@ -351,10 +348,10 @@ export const SimUnlockSheet = memo(function SimUnlockSheet({
           ) : null}
 
           <footer className="dialog-actions">
-            <button type="button" className="button-secondary" data-action="sim-cancel-unlock" disabled={busy} onClick={handleClose}>{dismissLabel}</button>
-            <button type="submit" className="button-inverted" data-action="sim-submit-pin" disabled={busy || pukBlocked || !canSubmit}>
+            <ActionButton kind="secondary" data-action="sim-cancel-unlock" disabled={busy} onClick={handleClose}>{dismissLabel}</ActionButton>
+            <ActionButton kind="inverted" type="submit" data-action="sim-submit-pin" disabled={busy || pukBlocked || !canSubmit}>
               {busy ? "Unlocking…" : isPuk ? "Unlock with PUK" : "Unlock"}
-            </button>
+            </ActionButton>
           </footer>
         </form>
       </div>

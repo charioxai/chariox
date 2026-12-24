@@ -6,6 +6,7 @@
 pub mod bindings;
 pub mod duplex;
 pub mod gemini_live;
+mod held_reply;
 pub mod live_setting;
 pub mod manager;
 
@@ -15,7 +16,9 @@ mod manager_tests;
 mod tests;
 
 pub use bindings::AppVoiceBindings;
-pub use duplex::{DuplexAction, DuplexGuidance, DuplexMark, MAX_GUIDANCE_CHARS};
+pub use duplex::{
+    DuplexAction, DuplexGuidance, DuplexMark, ReplyUsage, TurnEnd, MAX_GUIDANCE_CHARS,
+};
 pub use gemini_live::{
     GeminiLiveCodec, GeminiLiveTransport, GEMINI_LIVE_DEFAULT_MODEL, GEMINI_LIVE_DEFAULT_VOICE,
     GEMINI_LIVE_INPUT_SAMPLE_RATE_HZ, GEMINI_LIVE_OUTPUT_SAMPLE_RATE_HZ, GEMINI_LIVE_URL,

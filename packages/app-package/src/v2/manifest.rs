@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use super::{display, world::WorldId, AppId, APP_SCHEMA_V2};
+use super::{agent_actions, display, world::WorldId, AgentActionGroup, AppId, APP_SCHEMA_V2};
 use crate::{
     archive::validate_path, Capabilities, ErrorCode, Limits, Migrations, PackageError, Publisher,
     Result, Ui,
@@ -132,6 +132,9 @@ pub struct ManifestV2 {
     /// The signed UI action manifest agents run through the view.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ui_actions: Option<String>,
+    /// What the actions agents can use do, in groups a person can switch.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub agent_actions: Vec<AgentActionGroup>,
     #[serde(default)]
     pub capabilities: Capabilities,
     /// Compiled migration components (WASM) or migration modules (Node).
@@ -323,6 +326,7 @@ impl ManifestV2 {
                 "build needs a language, a toolchain and a SemVer sdkVersion",
             ));
         }
+        agent_actions::validate_groups(&self.agent_actions, limits)?;
         for path in self.declaration_paths() {
             validate_path(path, limits)?;
             if !path.starts_with("schemas/") || !path.ends_with(".json") {

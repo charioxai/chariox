@@ -18,7 +18,7 @@ struct KernelCloudState {
     cloud_store_url: Option<String>,
 }
 impl DaemonConfig {
-    fn kernel_cloud_state_path(&self) -> std::path::PathBuf {
+    pub(crate) fn kernel_cloud_state_path(&self) -> std::path::PathBuf {
         self.private_runtime_state_root().join("cloud-relay.json")
     }
     pub(super) fn kernel_cloud_state_exists(&self) -> bool {

@@ -1,20 +1,29 @@
 # Phone and machine settings
 
 Use this when the person asks you to change a setting on the machine a kernel runs on: Wi-Fi,
-Bluetooth, mobile data, the SIM, the sound volume or the screen brightness, to read its battery,
-to check recent calls or notifications, or to look up, add or change a contact in its address
-book. The kernel controls each one through the same Linux service the phone's own shell and apps
-use, so what you change shows up in the shell's quick settings and in the phone's contacts app
-too, and the other way around.
+Bluetooth, mobile data, the SIM, the sound volume, the screen brightness or battery saving, to read its battery,
+to check recent calls or notifications, or to look up, add or change a contact. The kernel controls each one through the same Linux service the phone's own shell and apps
+use, so what you change shows up in the shell's quick settings too, and the other way around.
 
 For quick access through `chariox.room.run_command` (see `chariox.commands.docs`), use the
 contained commands `calls` (`calls history`, `calls read <id>`, `calls status`), `contacts`
 (`contacts search <query>`, `contacts list`, `contacts get <id>`, `contacts create`,
-`contacts update`, `contacts delete`), `notifications` (`notifications list`,
+`contacts update`, `contacts delete`, `contacts number <number>`, `contacts duplicates`), `notifications` (`notifications list`,
 `notifications mark_read '{"card_ids":["<id>"]}'`, `notifications dismiss '{"card_ids":["<id>"]}'`, `notifications snooze '{"card_ids":["<id>"]}'`,
 `notifications mute`), and `settings` (`settings areas`, `settings power`, `settings sound`,
 `settings display`, `settings dnd`). For installed Apps such as Camera, discover and request the
 App with `chariox.list_extensions` and `chariox.request_extension`.
+
+What was said in a call is private. Read it only when the person asks about that call. On the phone
+itself use the tool `chariox.call.read`: without arguments it reads the last call, or give `who` (a
+name or a number) or `day`; when several calls fit you get a list, so ask which one they mean. From
+another machine find the call with `calls history '{"kernel":"<phone>"}'` and read it with
+`calls read <id> '{"kernel":"<phone>"}'`. A call that you asked for yourself (`chariox.call.request`) you may read
+once it ended, without a question of the person: the message about its end names the call. The Room then shows the person "Read the call with …". When no message of theirs started your turn or came into it, the kernel refuses with
+`call_text_not_asked`, and `calls history` and `notifications list` show the calls without what was
+said. While the phone is locked `calls read` and `calls history` are refused with
+`call_text_locked`; tell the person to unlock it. An agent that runs outside Chariox is always refused
+with `call_text_only_in_chariox`.
 
 Send one kernel request with `chariox_kernel_request`. The request is `Device`, with a `command`
 naming the area in `op` and the step in `action`:
@@ -41,9 +50,8 @@ person which service is missing and do not retry. Off Linux every area is absent
 | `modem` | ModemManager | `op: "mobile"` |
 | `sound` | PipeWire, with its tools `pw-dump` and `wpctl` | `op: "sound"` |
 | `display` | the kernel backlight, through logind | `op: "display"` |
-| `power` | UPower | `op: "power"`, read only |
+| `power` | UPower | `op: "power"`: read the battery, turn battery saving on or off |
 | `camera` | PipeWire / libcamera (and flash LEDs) | `op: "camera"` or `camera` room command (`chariox.commands.docs`) |
-| `contacts` | the phone's address book (evolution-data-server) | `op: "contacts"` |
 | `airplane` | NetworkManager and BlueZ | `op: "airplane"` |
 | `notifications` | Chariox | `op: "notifications"` |
 | `lock` | Chariox PIN & shell lock | `op: "lock"` (`status` and `lock` only for agents) |
@@ -162,54 +170,59 @@ and over.
 - `{"op": "power", "action": "status"}`: `battery_percent`, `state` (`charging`, `discharging`,
   `full`, `not_charging` or `unknown`), `on_external_power`, `warning` (`none`, `low`, `critical`
   or `shutdown_imminent`) and, when the machine can estimate them, `seconds_to_empty` while it
-  discharges and `seconds_to_full` while it charges.
+  discharges and `seconds_to_full` while it charges. `battery_saving` tells whether battery
+  saving is on.
+- `{"op": "power", "action": "set_battery_saving", "enabled": true}`: movement on the screen gets
+  simpler, so the battery lasts longer; `false` ends it. It ends by itself when the battery
+  charges to 80 percent. Turned on at 80 percent or more, it stays until the next charge passes
+  80 percent. At 20 percent the machine asks its person once.
 
-The battery is read only. `not_charging` on external power is normal, for example at a charge
+`not_charging` on external power is normal, for example at a charge
 limit. A machine with several batteries reports them as one. A desktop or a server answers
 `power_no_battery`: that is normal, so say so and do not retry.
 
-## Contacts (`op: "contacts"`)
+## Contacts (`PersonContacts`)
 
-The address book is the one the phone's own apps use: a contact you add shows up in the phone's
-contacts app, in its call list and in its messages, and you see every contact the person saved
-there. Each contact has an `id`, a `name`, `phones` (each a `number` and, when it has one, a
-`label`: `mobile`, `home`, `work` or `other`) and `emails` (each an `address` and, when it has one,
-a `label`: `home`, `work` or `other`).
+The person's contacts are on each of their machines, with or without a phone's address book. On a phone they are the
+same ones its own contacts app, call list and messages show, so a contact you add shows up there too. The request is
+`PersonContacts`, with the step in `action`:
 
-- `{"op": "contacts", "action": "list"}`: the contacts sorted by name, 50 at most. `total` says how
-  many there are: when `next_offset` is present, send `"offset": <next_offset>` for the next page,
-  narrow the list with a `query`, or raise `limit` (1 to 2000).
-- `{"op": "contacts", "action": "list", "query": "García"}` keeps the contacts whose name,
-  organization or email address contains the text, whatever its capitals. A `query` that is a phone
-  number, or a part of one, finds the contacts with that number however it was saved: spaces, dashes
-  and brackets do not count, and `5550101` finds `+1 555 0101`. To learn who called or wrote,
-  send the number exactly as you got it.
-- `{"op": "contacts", "action": "get", "id": "..."}`: one contact, with its `note`, `organization`,
-  `favorite`, `is_me` and inline `photo_data_url` when it has them.
-- `{"op": "contacts", "action": "create", "name": "Ana García", "phones": [{"number": "+34 612 345
-  678", "label": "mobile"}], "emails": []}` adds a contact and answers with it and its new `id`.
-  `phones` and `emails` are always sent, empty when there are none; `note`, `organization`,
-  `favorite` and `is_me` are optional. A contact needs a name, a phone number or an email address.
-- `{"op": "contacts", "action": "update", "id": "...", "name": ..., "phones": [...], "emails":
-  [...]}` replaces all of these fields at once: a phone, an email, the `note` or the `organization`
-  you leave out is removed. So `get` the contact first, change what the person asked for, and send
-  everything else back as you read it. The contact's photo, addresses, birthday and whatever else
-  the phone's apps keep about it stay untouched.
-- `{"op": "contacts", "action": "delete", "id": "..."}` removes the contact for good, from the
-  phone's own apps too. Delete only what the person asked you to delete, and say which contact it
-  was.
-- `{"op": "contacts", "action": "preview_import", "path": "/path/to/contacts.vcf"}` (or
-  `"vcard_text": "..."`): dry-run preview of importing a vCard 2.1/3.0/4.0 file without changing the
-  address book.
-- `{"op": "contacts", "action": "import_vcard", "path": "/path/to/contacts.vcf"}` (or
-  `"vcard_text": "..."`): imports vCard contacts, merging duplicates by phone or email, and returns
-  a `batch_id` that `{"op": "contacts", "action": "undo_import", "batch_id": "..."}` can revert once.
-- `{"op": "contacts", "action": "export_vcard"}` (or with `"ids": [...]`): exports contacts as vCard
-  text.
+```json
+{"request": {"PersonContacts": {"command": {"action": "list", "query": "García"}}}}
+```
+
+A contact has an `id` and `details`: a `name`, `phones` (each a `number` and, when it has one, a `label` of `mobile`,
+`home`, `work` or `other`), `emails` (each an `address` and a `label` of `home`, `work` or `other`), `aliases` (other
+names of the person), `note`, `organization`, `photo`, `favorite` and `is_me` for the person's own card. What a
+contact does not have is left out.
+
+- `list`: the contacts by name, 50 at most. `total` says how many there are; `limit` (1 to 2000) and `offset` with the
+  answer's `next_offset` lead through the rest. `query` keeps the contacts with it in a name, the organization or an
+  address, and those whose number it is or is a part of, however it is written.
+- `by_number` with `number`: everyone who has this number. Several people can share one.
+- `get` with `id`: one contact.
+- `create` with `contact`: the details. A contact needs a name, a number or an address.
+- `update` with `id`, `was` and `now`: `get` the contact first, send its `details` back as `was`, and the same with
+  your change as `now`. Only what differs is changed, so an edit made on another machine meanwhile stays. Without
+  `was`, whatever you leave out of `now` is removed.
+- `delete` with `id`: removes the contact on every machine and in the phone's own apps. Delete only what the person
+  asked you to delete, and say which contact it was.
+- `maybe_one`: the pairs that may be the same person. Ask the person about a pair and pass the answer on with
+  `answer_maybe_one`, `one`, `other` and `same`; never decide it yourself.
+- `preview_import` with `path` or `vcard_text`: what an import of a vCard file would do. `import_vcard` does it and
+  returns a `batch_id`; `undo_import` with it takes the import back. A card joins a contact only when both are the
+  same person for sure.
+- `export_vcard`, for all or with `ids`: the contacts as vCard text. Read on with `offset` while the answer has a
+  `next_offset`.
+
+- `book_status`: on a phone, how it stands with the phone's own address book. `take_book_over`
+  makes a private copy of it and adds its contacts here, and from then on both are the same. `put_book_back` makes the
+  phone's address book as it was before and ends the exchange, and `answer_book_gone` with `deleted` answers
+  `many_gone`: many contacts were gone from it at once. Send these three only when the person asks for it.
 
 Contacts are the person's own data. Read and change them for what the person asked, and do not
-copy the address book anywhere else. Write a number the way the person gave it, with its country
-code when they gave one. Ids come from the address book: take them from `list` or `create`, never
+copy them anywhere else. Write a number the way the person gave it, with its country
+code when they gave one. Take ids from `list` or `create`, never
 make one up.
 
 ## Events (battery, SIM, network, Bluetooth)
@@ -246,10 +259,10 @@ show the person the code alone.
 
 | Code | Meaning and next step |
 |---|---|
-| `device_bus_unavailable`, `device_unsupported` | This machine has no system bus (for contacts: no session bus), or is not Linux. Not a phone: say so, do not retry. |
-| `device_permission_denied` | The machine's setup does not let the kernel's user change this area. The message says what to allow. Tell the person; do not work around it. |
+| `device_bus_unavailable`, `device_unsupported` | This machine has no system bus, or is not Linux. Not a phone: say so, do not retry. |
+| `device_permission_denied` | The machine's setup does not let the kernel's user change this area: NetworkManager and ModemManager need a polkit rule, Bluetooth needs the user in the group BlueZ lets on the system bus (usually `bluetooth`), and brightness needs the user signed in on the screen. Tell the person; do not work around it. |
 | `wifi_absent`, `bluetooth_absent`, `mobile_absent` | The machine has no such radio or modem. |
-| `sound_absent`, `display_absent` | The machine has no PipeWire sound (or lacks its tools `pw-dump` and `wpctl`), or no screen backlight. The message says which. Normal for a server: say so, do not retry. |
+| `sound_absent`, `display_absent` | The machine has no PipeWire sound (or lacks its tools `pw-dump` and `wpctl`, on Debian `pipewire-bin` and `wireplumber`), or no screen backlight. The area's `reason` says which. Normal for a server: say so, do not retry. |
 | `power_no_battery` | The machine has no battery, which is normal for a desktop or a server. Say so, do not retry. |
 | `wifi_off`, `bluetooth_off` | Turn it on with `set_enabled`, then repeat the command. |
 | `wifi_network_not_in_range` | `scan`, read `status`, and ask the person to move closer if it is still missing. |
@@ -283,9 +296,12 @@ show the person the code alone.
 | `sound_target_unsupported` | Ringer volume has no selectable device (choose `output` or `input` for `set_default`), or this machine has no ringtone service. |
 | `display_screen_off` | The screen is off, and this screen takes no brightness while off. Ask the person to turn the screen on, then repeat the command. |
 | `display_no_session` | The kernel's user is not signed in on the machine's screen. Ask the person to sign in on the phone screen, then repeat the command. |
-| `contacts_absent` | The machine has no address book: evolution-data-server is not installed, or has no address book of its own yet. The message says which. Normal for a server: say so, do not retry. |
-| `contacts_not_found` | No contact has that `id`; it may have been deleted on the phone. Read `list` again and use an `id` it shows. |
+| `contacts_not_found` | No contact has that `id`; it may have been deleted on another machine. Read `list` again and use an `id` it shows. |
 | `contacts_invalid` | The contact has no name, phone number or email address, or an entry is blank. The message says which. Send the missing part. |
 | `contacts_limit_invalid` | Send a `limit` from 1 to 2000, and a `query` or `offset` to narrow or page the list. |
-| `wifi_refused`, `bluetooth_refused`, `mobile_refused`, `sound_refused`, `display_refused`, `contacts_refused` | The service refused for a reason of its own, which is in the kernel's log. Try once more, then tell the person. |
+| `contacts_import_not_found` | Only the latest imports since this machine started can be taken back. Tell the person; delete a contact only if they ask for it. |
+| `contacts_absent` | This machine has no phone's address book to add or put back. Contacts work here without one. |
+| `contacts_book_not_taken_over` | The phone's address book is by itself already, so there is nothing to put back. |
+| `contacts_book_copy_failed`, `contacts_photos_failed`, `contacts_refused` | The phone's address book could not be copied or changed; no contact is lost. Try once more, then tell the person what the message says. |
+| `wifi_refused`, `bluetooth_refused`, `mobile_refused`, `sound_refused`, `display_refused` | The service refused for a reason of its own, which is in the kernel's log. Try once more, then tell the person. |
 | `wifi_unavailable`, `bluetooth_unavailable`, `mobile_unavailable`, `sound_unavailable`, `display_unavailable`, `power_unavailable`, `contacts_unavailable` | The service does not answer. Try once more, then tell the person. After a `create` that ended this way, read `list` before you add the contact again. |

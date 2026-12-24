@@ -97,9 +97,21 @@ impl AgentServiceStore {
         )
     }
 
-    /// `hidden_system_context` plus the one-time note about the agent's failed
-    /// requests, for the next turn delivered to its provider.
-    pub(crate) fn hidden_context_with_failed_requests(
+    /// The hidden context of the next turn delivered to the agent's provider: its lasting
+    /// instructions, `hidden_system_context` and the one-time note about its failed requests.
+    pub(crate) fn delivered_hidden_context(
+        &self,
+        durable_state_store: &DurableKernelStateStore,
+        agent_id: &str,
+        hidden_system_context: &str,
+    ) -> Result<String, DaemonError> {
+        Ok(super::with_agent_instructions(
+            durable_state_store.agent_instructions(agent_id)?.as_ref(),
+            &self.hidden_context_with_failed_requests(agent_id, hidden_system_context),
+        ))
+    }
+
+    fn hidden_context_with_failed_requests(
         &self,
         agent_id: &str,
         hidden_system_context: &str,
@@ -130,6 +142,23 @@ impl AgentServiceStore {
             agent_id,
             "failed_request_note_delivered",
             |pending| pending.retain(|pending| pending.prompt_id == delivered_prompt_id),
+        )
+    }
+
+    /// The home sends the failed request `prompt` again: the note would tell the agent not to act
+    /// on what it is asked to do now.
+    pub(crate) fn forget_repeated_request_durably(
+        &self,
+        durable_state_store: &DurableKernelStateStore,
+        agent_id: &str,
+        prompt: &str,
+    ) -> Result<(), DaemonError> {
+        let excerpt = bounded_single_line(prompt, EXCERPT_CHARS);
+        self.update_failed_requests_durably(
+            durable_state_store,
+            agent_id,
+            "failed_request_repeated",
+            |pending| pending.retain(|pending| pending.excerpt != excerpt),
         )
     }
 

@@ -5,7 +5,8 @@
 import {
   ACCOUNT_AVATAR_ICONS,
   buildFolderTree,
-  colorForString,
+  accountColor,
+  accountTrouble,
   getMonogram,
   summarizeOutboxCounts,
 } from './utils.mjs';
@@ -21,10 +22,9 @@ const UNIFIED_FOLDERS = Object.freeze([
 
 function renderAvatarEl(account) {
   const avatar = account.avatar || {};
-  const color = account.color || colorForString(account.email || account.id);
   const el = document.createElement('span');
-  el.className = 'account-avatar';
-  el.style.borderColor = color;
+  el.className = 'account-avatar ring';
+  el.style.borderColor = accountColor(account);
   if (avatar.mode === 'image' && avatar.imageUrl) {
     const img = document.createElement('img');
     img.src = avatar.imageUrl;
@@ -81,7 +81,7 @@ export function createRailView({
     dot.className = `rail-dot${
       acc.lastErrorCode ? ' danger' : acc.status === 'syncing' ? ' warn' : acc.status === 'offline' ? ' muted' : ''
     }`;
-    dot.title = acc.lastErrorCode ? `Attention: ${acc.lastErrorCode}` : `Status: ${acc.status || 'ready'}`;
+    dot.title = accountTrouble(acc)?.text || (acc.status === 'syncing' ? 'Fetching mail' : 'Connected');
     meta.append(dot);
 
     if (acc.unreadCount > 0) {
@@ -138,7 +138,7 @@ export function createRailView({
       const push = document.createElement('span');
       push.className = 'folder-indicator push-on';
       push.textContent = '⚡';
-      push.title = 'IMAP IDLE push enabled';
+      push.title = 'New mail arrives at once';
       meta.append(push);
     }
     if (node.notifyEnabled) {
@@ -228,7 +228,7 @@ export function createRailView({
         if (tree.length === 0) {
           const empty = document.createElement('li');
           empty.className = 'rail-item';
-          empty.textContent = folderFilterText ? 'No matching folders' : 'No folders synced';
+          empty.textContent = folderFilterText ? 'No matching folders' : 'No folders yet';
           folderListEl.replaceChildren(empty);
         } else {
           folderListEl.replaceChildren(...tree.map((n) => renderFolderNode(n, state, 0)));
@@ -240,11 +240,11 @@ export function createRailView({
     const outboxCounts = summarizeOutboxCounts(state.outboxPending ?? []);
     if (outboxBtnEl && outboxSummaryEl) {
       const parts = [];
-      if (outboxCounts.queued > 0) parts.push(`${outboxCounts.queued} queued`);
-      if (outboxCounts.partial_failure > 0) parts.push(`${outboxCounts.partial_failure} partial`);
+      if (outboxCounts.queued > 0) parts.push(`${outboxCounts.queued} waiting`);
+      if (outboxCounts.partial_failure > 0) parts.push(`${outboxCounts.partial_failure} partly sent`);
       if (outboxCounts.paused_rebind > 0) parts.push(`${outboxCounts.paused_rebind} paused`);
-      if (outboxCounts.uncertain > 0) parts.push(`${outboxCounts.uncertain} uncertain`);
-      if (outboxCounts.failed > 0) parts.push(`${outboxCounts.failed} failed`);
+      if (outboxCounts.uncertain > 0) parts.push(`${outboxCounts.uncertain} not certain`);
+      if (outboxCounts.failed > 0) parts.push(`${outboxCounts.failed} not sent`);
 
       outboxSummaryEl.textContent = outboxCounts.total > 0 ? String(outboxCounts.total) : '0';
       outboxSummaryEl.className = `rail-pill${

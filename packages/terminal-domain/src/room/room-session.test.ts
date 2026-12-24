@@ -278,6 +278,26 @@ test("Room activity reads the kernel's status enum, including an error without a
   await h.room.close()
 })
 
+test("a fresh answer that says the same leaves the Room's agents and lists the same objects, so nothing shown from them is drawn again", async () => {
+  const h = harness(); await settle()
+  const before = h.room.state.get()
+  let working = false
+  h.link.answer = request => {
+    if (!("GetSessionState" in request)) return outline()
+    const snapshot = state()
+    if (working) Object.assign(snapshot.SessionState.agent_activity.a1, { working: true })
+    return snapshot
+  }
+  await h.room.refresh()
+  const same = h.room.state.get()
+  for (const part of ["agents", "interactions", "decisions", "sudoWindows", "setup"] as const) assert.equal(same[part], before[part], part)
+  working = true
+  await h.room.refresh()
+  assert.notEqual(h.room.state.get().agents[0], before.agents[0], "an agent that changed is a new one")
+  assert.equal(h.room.state.get().decisions, before.decisions)
+  await h.room.close()
+})
+
 test("a Room opened while its kernel is offline retries the link and loads when it returns", async () => {
   const offline = new FakeLink(kernelId("k1")), online = new FakeLink(kernelId("k1"))
   offline.statusValue = { state: "unreachable", reason: "kernel offline" }
@@ -3474,4 +3494,23 @@ test("row 1428: consecutive attachment_not_found watch failures still invalidate
   assert.equal(room.attachment(), "att-3")
   assert.equal(room.state.get().phase, "ready")
   await room.close()
+})
+
+test("row 2255: a completed agent_work_updated event notifies room.state subscribers even when agent banners are unchanged", async () => {
+  const h = embedded(596); await settle()
+  let notifications = 0
+  const stop = h.room.state.subscribe(() => { notifications += 1 })
+  try {
+    h.link.emit(
+      { event: "agent_work_updated", session_id: "r1", work: { work_id: "w-hist-1", revision: 2, agent_id: "a1", state: "completed", completed_at_ms: 1234 } } as unknown as KernelEventRecord,
+      { attachmentId: "attachment" },
+    )
+    await settle()
+    assert.ok(notifications > 0, "room.state must notify subscribers so useRoomTaskHistory refreshes")
+    const work = (h.room.knownSessionState() as { SessionState?: { session?: { agent_work?: Array<{ work_id: string; state: string }> } } } | null)?.SessionState?.session?.agent_work ?? []
+    assert.ok(work.some(item => item.work_id === "w-hist-1" && item.state === "completed"))
+  } finally {
+    stop()
+    await h.room.close()
+  }
 })

@@ -1,11 +1,14 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 // MP-08/MP-10/MP-11: DOM mirror v2 service (local protocol 489). One snapshot
 // per document, then pushed deltas: each `mirror_next` credit with `wait_ms`
 // is answered when the page changes (credit-gated long poll, at most a few in
 // flight per viewer). Resources are hash-addressed and follow the packet.
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { createDeflateRaw, constants as zlib } from 'node:zlib';
 import { mirrorExceptionReason } from './kernel-browser-error-label.mjs';
 import { timestamp } from './kernel-browser-timing.mjs';
+import { shortenChildList } from './kernel-browser-mirror2-child-lists.mjs';
 import { mirror2ObserverExpression, sanitizeMirrorCss, densityMediaCss, imageSetSpans } from './kernel-browser-mirror2-observer.mjs';
 import {captureDocumentOwner} from './browser-controller-frames.mjs';
 import { assertCurrentDocument, assertNotCancelled, BrowserActionError } from './browser-controller-actions.mjs';
@@ -15,23 +18,57 @@ import { worldContext } from './browser-focus-world.mjs';
 // mask inputs change; staleness still follows the live protection policy's identity.
 const OWNER_VIEW = Object.freeze({ unknown: false, values: Object.freeze([]), targets: Object.freeze([]) });
 export const maskPolicy = (stream, policy) => stream.audience === 'owner' ? OWNER_VIEW : policy;
-import { decodePng, encodePng, halvePixels, maskPixels, regionPixels } from './kernel-browser-pixels.mjs';
+import { decodePng, encodePng, halvePixels, maskPixels, regionPixels, withoutLayers } from './kernel-browser-pixels.mjs';
 // YM-C1: one transparent pixel, stretched over a canvas whose own pixels read clear.
 const CLEAR_STILL = encodePng(1, 1, Buffer.alloc(4));
 import { MirrorFrames, slotOf, localId, rebaseId } from './kernel-browser-mirror2-frames.mjs';
 import { MirrorCssEvents } from './kernel-browser-mirror2-css.mjs';
-import { discoverClosedHosts } from './kernel-browser-mirror2-closed.mjs';
+import { askClosedCandidates, discoverClosedHosts, releaseClosedCandidates } from './kernel-browser-mirror2-closed.mjs';
 // Protocol 530: mirrored undo/redo as named mirror keys (the renderer never sends raw modifiers here).
 const LAYOUT_MOVED = /mirror layout changed during observation/;
 const MIRROR_CHORDS = new Map([
-  ['Ctrl+Z', { key: 'z', modifiers: 2 }],
-  ['Ctrl+Shift+Z', { key: 'z', modifiers: 10 }],
-  ['Ctrl+K', { key: 'k', modifiers: 2 }],
+  // Unshifted Linux Chromium page shortcuts (Control=2).
+  ...['B', 'D', 'E', 'I', 'K', 'M', 'S', 'U', 'Z'].map(letter => [`Ctrl+${letter}`, { key: letter.toLowerCase(), modifiers: 2 }]),
   ['Ctrl+Enter', { key: 'Enter', modifiers: 2 }],
+  ...['/', '\\', '[', ']', '.', ',', '`', "'", ';'].map(punct => [`Ctrl+${punct}`, { key: punct, modifiers: 2 }]),
+  // Shifted Linux Chromium page shortcuts (Control=2 | Shift=8 = 10).
+  ...['E', 'K', 'L', 'U', 'X', 'Z'].map(letter => [`Ctrl+Shift+${letter}`, { key: letter.toLowerCase(), modifiers: 10 }]),
+  ['Ctrl+Shift+Enter', { key: 'Enter', modifiers: 10 }],
+  ...['7', '8', '9', ',', '.'].map(token => [`Ctrl+Shift+${token}`, { key: token, modifiers: 10 }]),
 ]);
 import { Mirror2Regions, packetAffectsRegionLayout } from './kernel-browser-mirror2-regions.mjs';
 import { FontSubsets } from './kernel-browser-font-subset.mjs';
 
+// Row 1870: what a viewer read in each list of a page. A choice travels as a place in its list, so one kept while the page was
+// busy must find the same words there.
+const noteLists = (lists, packet, sequence) => {
+  const add = record => {
+    const list = lists.get(record.parent);
+    if (record.tag !== 'select' && !list) return;
+    lists.set(record.id, { tag: record.tag, text: record.text ?? '', label: record.attrs?.label ?? '', children: [], at: sequence });
+    list?.children.push(record.id);
+  };
+  for (const record of packet.nodes ?? []) add(record);
+  for (const op of packet.ops ?? []) {
+    if (op.op === 'children') for (const record of op.nodes ?? []) add(record);
+    const list = lists.get(op.id);
+    if (!list) continue;
+    if (op.op === 'children') list.children = op.children;
+    else if (op.op === 'text') list.text = op.text;
+    else if (op.op === 'attr' && op.name === 'label') list.label = op.value ?? '';
+    else continue;
+    list.at = sequence;
+  }
+};
+/** The labels of a list, or of one option of it, at `sequence`; null for another control, undefined when it changed since. */
+const listLabels = (lists, id, sequence) => {
+  if (!lists?.has(id)) return null;
+  let changed = false;
+  const walk = at => { const entry = lists.get(at); if (!entry || entry.at > sequence) { changed = true; return []; } return [entry, ...entry.children.flatMap(walk)]; };
+  const textOf = entry => entry.text + entry.children.map(child => textOf(lists.get(child))).join('');
+  const all = walk(id);
+  return changed ? undefined : all.filter(entry => entry.tag === 'option').map(entry => (entry.label || textOf(entry)).replace(/\s+/g, ' ').trim());
+};
 const TARGET_ATTRIBUTES = new Set(['type', 'contenteditable']);
 // Hover/tooltip/presentation attributes mutated by page scripts on pointermove/mouseenter
 // (e.g. Wikipedia PagePreviews clearing `title`, Radix/MUI toggling `aria-*`/`data-*`/`class`/`style`,
@@ -67,7 +104,7 @@ const sameIdSet = (a, b) => a.size === b.size && [...a].every(id => b.has(id));
 // viewer forwards wheel only over those subtrees while keeping local 60fps scroll on the rest of the page.
 async function pageWheelTargets(world) {
   const send = (method, params) => world.connection.send(method, params, world.sessionId, { timeoutMs: world.patience?.() });
-  const objectGroup = 'chariox-mirror-wheel';
+  const objectGroup = `chariox-mirror-wheel:${randomUUID()}`; // a second question may start before the first has its answer
   try {
     // Check globalThis first so pages with window-level wheel listeners (e.g. Lenis/smooth-scroll
     // on dropbox.com) short-circuit before running the expensive depth:-1 full-DOM walk.
@@ -138,11 +175,14 @@ const CREDIT_PATIENCE_MS = 6_500;
 // One credit as a whole ends this long after its long poll and its busy-renderer wait: calls that make their own
 // default waits (resource bytes, frames, sheets) cannot stack past the controller's 20 s.
 const CREDIT_SLACK_MS = 3_000;
+const QUEUED_CREDIT_MS = 250; // a page that answers has ended every queued wait long before
 // A hung renderer still ends: the one snapshot in flight is abandoned after this.
 const SNAPSHOT_MS = 120_000;
 export const paintHoldExpression = ms => `new Promise(done => { const end = Date.now() + ${ms}; let po; const finish = () => { try { po?.disconnect(); } catch {} done(true); }; const ready = () => document.readyState === 'complete' || performance.getEntriesByType('paint').some(entry => entry.name === 'first-contentful-paint') || Date.now() >= end; if (ready()) return finish(); try { po = new PerformanceObserver(list => { if (list.getEntries().some(entry => entry.name === 'first-contentful-paint')) finish(); }); po.observe({ type: 'paint', buffered: true }); } catch {} const check = () => ready() ? finish() : setTimeout(check, 20); setTimeout(check, Math.min(20, Math.max(0, end - Date.now()))); })`;
 const NEAR_PX = 800, SETTLE_MS = 150, QUIET_MS = 1000, PREVIEW_MIN_BASE64 = 256 * 1024, PREVIEW_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/avif']);
 // Trusted admission error: never constructed from page/CDP error strings.
+/** Row 1448: false for the packet a quiet page sends about once a second, which carries nothing. */
+export const packetChangesPage = packet => Boolean(packet.ops?.length) || Object.keys(packet).some(name => !['wire', 'sequence', 'ops'].includes(name));
 export class MirrorInputEpochRefusal extends Error { constructor() { super('MP-11: stale mirror input epoch'); } }
 
 const isAvif = bytes => {
@@ -675,6 +715,8 @@ export class Mirror2 {
   // `json`: the page returns the value as one JSON string. A large snapshot or drain crosses CDP several times faster
   // that way than as a by-value object (the inspector's object serialization runs on the renderer's main thread).
   async evaluate(world, expression, awaitPromise = false, timeoutMs, json = false) {
+    const asked = world.asked?.answers.get(expression);
+    if (asked) return asked;
     const reply = await world.connection.send('Runtime.evaluate', { expression: json ? `JSON.stringify(${expression})` : expression, ...worldContext(world), returnByValue: true, awaitPromise }, world.sessionId, { timeoutMs: timeoutMs ?? world.patience?.() });
     if (reply.exceptionDetails) {
       const label = /mirror2:([a-z_]+)/.exec(reply.exceptionDetails.exception?.description ?? '')?.[1];
@@ -683,6 +725,35 @@ export class Mirror2 {
     if (!Object.hasOwn(reply.result ?? {}, 'value')) throw new Error('MP-11: mirror observation unavailable');
     return unpackObserverSheets(json ? JSON.parse(reply.result.value) : reply.result.value);
   }
+  // A page that is loading works for a second or more at a stretch, and every question waits for the next gap. Until its
+  // visible part has gone out, what a message asks after reading the page is asked right behind that read: one gap answers
+  // all of it. Answers older than the last read are never used.
+  askBehindRead(stream, world) {
+    this.forgetAsked(world);
+    const bodies = this.host.browser?.responseBodies;
+    if (stream.header?.snapshot_viewport_complete !== 'false') { if (stream.askedFonts) { stream.askedFonts = false; bodies?.forgetFonts(world); } return; }
+    const late = world.patience ? world.patience() + 1000 : undefined; // the read itself may be answered just before its limit
+    const ask = name => this.evaluate(world, `${world.ref}.${name}()`, false, late);
+    const answers = new Map(['activeFontKeys', 'loaded', 'textCodePoints'].map(name => [`${world.ref}.${name}()`, ask(name)]));
+    const asked = { answers, closed: askClosedCandidates(world, late), tree: this.resourceTree(world, late), full: Array.from({ length: stream.fullPending ?? 0 }, () => ask('fullSheet')) };
+    if (bodies) { stream.askedFonts = true; bodies.askFonts(world); }
+    for (const answer of [...answers.values(), asked.closed.reply, asked.tree, ...asked.full]) answer.catch(() => {}); // reported where it is used
+    world.asked = asked;
+  }
+  // The page hands each full sheet out once, so after every read the ones asked for behind it are kept for the packet that
+  // takes them.
+  async keepFullSheets(stream, world, delta) {
+    if (Number.isInteger(delta.full_pending)) stream.fullPending = delta.full_pending;
+    for (const full of await Promise.all(world.asked?.full ?? [])) {
+      stream.fullPending = full ? Math.max(0, stream.fullPending - 1) : 0;
+      if (full) (stream.deferredSheets ??= []).push({ op: 'css', id: full.id, css: full.css, prunedFull: true });
+    }
+  }
+  forgetAsked(world) {
+    if (world.asked?.closed) releaseClosedCandidates(world, world.asked.closed);
+    world.asked = null;
+  }
+  resourceTree(world, timeoutMs = world.patience?.()) { return world.asked?.tree ?? world.connection.send('Page.getResourceTree', {}, world.sessionId, { timeoutMs }); }
   // A closed subscription's observers stop (best effort: a gone world has none).
   // MP-11: nothing built under the old protection (early packet, cached replies, resend history) reaches the viewer.
   // Protocol 560/168: the page size a packet describes (and the layout changes seen, so A->B->A differs); a stream whose last packet described another one resets.
@@ -698,7 +769,10 @@ export class Mirror2 {
   mediaPlaying(stream, source) { return source?.media_playing === true || [...(stream.frames?.values() ?? [])].some(entry => entry.playing === true); }
   invalidate(stream) { stream.policy = null; stream.early = null; stream.replies = null; stream.history = null; stream.historyBytes = 0; stream.resources.clear(); }
   dispose(stream) {
+    stream.disposed = true;
+    stream.staleFallbackWake?.(); stream.staleFallbackWake = null;
     if (stream.inputTileWakeTimer) { clearTimeout(stream.inputTileWakeTimer); stream.inputTileWakeTimer = null; }
+    if (stream.askedFonts) this.host.browser?.responseBodies?.forgetFonts(stream.world);
     this.regions.retireStream(stream);
     stream.deflate?.close(); stream.deflate = null; this.css.release(stream.id);
     const drop = `globalThis.__charioxMirror2?.drop(${JSON.stringify(String(stream.id))})`;
@@ -738,6 +812,19 @@ export class Mirror2 {
       }
     }
   }
+  // A size refusal sends the viewer to its parked Tab display: unpark it now, so its first frame captures,
+  // encodes and crosses the relay alongside the fallback packet, not a viewer display_park round trip later.
+  unparkForFallback(tabId, scope) {
+    for (const display of this.host.displays?.values?.() ?? []) {
+      if (!display.tabDisplay || display.tab_id !== tabId || display.observed_by !== scope || !display.viewParked) continue;
+      display.revealNext = true; display.revealedAt = performance.now(); // before the first picture is made
+      display.park(false);
+      this.host.cpuGovernor?.setParked?.(display.subscription_id, Boolean(display.parked));
+      display.lastCreditAt = Date.now(); display.expires = Date.now() + 60_000;
+      this.host.armDisplayExpiry?.(display);
+      this.host.timing?.('mirror2_fallback_unpark', timestamp());
+    }
+  }
   /** BROWSER-UX-05: the first (reset) packet is built at registration, overlapping the viewer's round trip
    * for its first credit; that credit takes the packet in flight instead of starting one. */
   begin(stream, scope, generation, { known_sheets, known_fonts, await_navigation = false } = {}) {
@@ -764,6 +851,8 @@ export class Mirror2 {
     stream.early = early; stream.earlyPolicy = this.host.protection; stream.earlyLayout = this.layoutKey(stream.tab_id);
     early.catch(() => { if (stream.early === early) stream.early = null; });
   }
+  // The copy built at registration names its own size: a page that grew since is followed by the next delta, not read again.
+  earlyHolds(stream) { return stream.earlyPolicy === this.host.protection && (stream.earlyLayout === this.layoutKey(stream.tab_id) || this.followsLayout(stream, undefined, stream.earlyLayout)); }
   async next(stream, command, scope, { signal } = {}) {
     if (command.known_sheets !== undefined && (!Array.isArray(command.known_sheets) || command.known_sheets.length > 128 || command.known_sheets.some(digest => typeof digest !== 'string' || !/^[a-f0-9]{24}$/.test(digest)))) throw new Error('MP-11: invalid mirror sheet dictionary');
     // A viewer lists its retained sheets with a reset credit and again only when the list changes: a reset the kernel starts itself uses the last list.
@@ -792,7 +881,7 @@ export class Mirror2 {
     const lost = this.lost(stream, command, scope, resend);
     if (lost) return lost;
     // MP-11: a packet built before a protection change never reaches the viewer.
-    if (stream.early && (stream.earlyPolicy !== this.host.protection || stream.earlyLayout !== this.layoutKey(stream.tab_id))) stream.early = null;
+    if (stream.early && !this.earlyHolds(stream)) stream.early = null;
     if (!command._early && stream.early && command.after_sequence === 0 && command.resend === undefined) {
       const run = stream.early; stream.early = null;
       if (replayKey) { const entry = { run, done: false }; run.finally(() => { entry.done = true; }).catch(() => {}); (stream.replies ??= new Map()).set(replayKey, entry); }
@@ -809,6 +898,7 @@ export class Mirror2 {
     }
     // A reset credit (lost base) must not queue behind a waiting long poll.
     if (command.after_sequence === 0 || resend || command.flush) this.hurry(stream);
+    if (command.flush) { this.endQueued(stream); this.noteHidden(stream); }
     const hurry = stream.hurry;
     // The credit's own clock starts here: waiting behind an earlier credit of the subscription spends it too.
     const hard = arrival + Math.min(wait + (this.busyMs ?? BUSY_RENDERER_MS) + (this.creditSlackMs ?? CREDIT_SLACK_MS), KERNEL_CONTROLLER_DEADLINE_MS - 1000);
@@ -827,9 +917,22 @@ export class Mirror2 {
     // to send steps aside for it (no packet, no sequence spent) and queues again behind it; the viewer's own urgent credits
     // (reset, resend, flush) are answered as before.
     const plain = command.after_sequence > 0 && !resend && !command.flush;
-    const step = () => plain && stream.regionWaiting > 0 && Date.now() < arrival + wait ? Promise.reject(MIRROR_YIELD) : observe();
+    const place = { queued: true, givenBack: false, end: null };
+    const step = () => {
+      if (place.givenBack) return null;
+      if (plain && stream.regionWaiting > 0 && Date.now() < arrival + wait) return Promise.reject(MIRROR_YIELD);
+      place.queued = false;
+      return observe();
+    };
     const once = () => { const segment = stream.chain.then(step); stream.chain = segment.catch(() => {}); return segment; };
-    const run = (async () => { for (;;) { try { return await once(); } catch (error) { if (error !== MIRROR_YIELD) throw error; } } })();
+    const answered = (async () => { for (;;) { try { return await once(); } catch (error) { if (error !== MIRROR_YIELD) throw error; } } })();
+    let run = answered;
+    if (plain) {
+      const queue = stream.queued ??= new Set(); queue.add(place);
+      const settled = this.noteAsked(stream, place);
+      const own = { wire: 2, sequence: command.after_sequence }; // the packet this viewer already has: nothing new, and no sequence spent
+      run = Promise.race([answered, new Promise(resolve => { place.end = () => { place.givenBack = true; resolve(own); }; })]).finally(() => { queue.delete(place); settled(); });
+    }
     if (replayKey) { const entry = { run, done: false }; run.finally(() => { entry.done = true; }).catch(() => {}); (stream.replies ??= new Map()).set(replayKey, entry); if (stream.replies.size > 8) stream.replies.delete(stream.replies.keys().next().value); }
     return run;
   }
@@ -838,6 +941,25 @@ export class Mirror2 {
     if (!stored || !world || generation !== this.host.generation || world.connection !== browser.connection || !world.connection.isOpen()) return null;
     const document = browser.documentIdsByTarget?.get(stored.target_id);
     return document === stored.document_id && world.frame?.loaderId === document && browser.sessionsByTarget?.get(stored.target_id) === world.sessionId ? { tab: { ...stored }, world } : null;
+  }
+  // Row 1905: a flush ends the waits of the credits before it, but a page that hangs answers none of them, and each keeps one
+  // of the viewer connection's few places for up to 20 s. Those still queued behind the stuck one shortly after are given
+  // back. That is an answer, not an error: an error would make the viewer give its copy up or ask again at once.
+  endQueued(stream) {
+    const before = [...stream.queued ?? []];
+    if (!before.length) return;
+    setTimeout(() => {
+      for (const place of before) if (place.queued && stream.queued.has(place)) place.end();
+    }, QUEUED_CREDIT_MS).unref?.();
+  }
+  // Row 1905: which copies a person sees, for the choice of the one that gives its place up. A viewer sends a flush when it
+  // hides a page and then keeps to one question; a page that is seen has several open, also after any other flush. So a flush
+  // counts as a hide until two questions that came after it are open together.
+  noteHidden(stream) { stream.hiddenAt = this.hides = (this.hides ?? 0) + 1; stream.asked = new Set(); }
+  noteAsked(stream, place) {
+    const asked = stream.asked ??= new Set(); asked.add(place);
+    if (asked.size > 1) { stream.seen = true; stream.hiddenAt = undefined; }
+    return () => { asked.delete(place); };
   }
   // Credits that arrived before this point stop waiting (their hurry count is older).
   hurry(stream) { stream.hurry = (stream.hurry ?? 0) + 1; this.wake(stream); }
@@ -981,21 +1103,25 @@ export class Mirror2 {
     // Row 527: credits can arrive out of order (one sent before others reaches the kernel after them), so a viewer is
     // behind only when the newest base it acknowledged in any credit is: a late credit's older base resets nothing.
     const layoutKey = this.layoutKey(tab.tab_id), base = Math.max(after, stream.acked ?? 0);
+    // Pipelined credits sent before the viewer saw a size-budget fallback must not trigger
+    // mirror2_reset fallback storms (re-snapshotting and blasting tile PNGs onto the shared socket).
+    const staleBudgetFallback = (stream.fallback === 'byte_budget' || stream.fallback === 'node_budget')
+      && after > 0 && after < stream.issued && stream.document_id === tab.document_id && stream.policy === policy;
     // Protocol 1015 (`layout_delta`): the viewer re-lays out its own copy at the new size at once, so a complete snapshot
     // follows a new page size by an ordinary delta (the size in its header, the page's own reaction as ops), not a reset.
-    const resetReason = after === 0 ? 'client' : after > stream.issued ? 'ahead' : base < (command[ARRIVAL_ISSUED] ?? stream.issued) - 8 && base >= stream.resetAt ? 'behind' : stream.document_id !== tab.document_id ? 'document' : stream.policy !== policy ? 'policy' : (stream.layoutKey ?? layoutKey) !== layoutKey && !this.followsLayout(stream) ? 'layout' : stream.resetAt > stream.issued ? 'snapshot' : stream.fallback !== null ? 'fallback' : null;
-    let reset = resetReason !== null;
+    const resetReason = staleBudgetFallback ? null : after === 0 ? 'client' : after > stream.issued ? 'ahead' : base < (command[ARRIVAL_ISSUED] ?? stream.issued) - 8 && base >= stream.resetAt ? 'behind' : stream.document_id !== tab.document_id ? 'document' : stream.policy !== policy ? 'policy' : (stream.layoutKey ?? layoutKey) !== layoutKey && !this.followsLayout(stream) ? 'layout' : stream.resetAt > stream.issued ? 'snapshot' : stream.fallback !== null ? 'fallback' : null;
+    let reset = staleBudgetFallback || resetReason !== null;
     // A snapshot waits for a busy renderer in every call it makes (the viewer's reset has 30 s). Any other credit waits
     // somewhat longer than the default, but answers before the viewer's own 8 s request timeout.
     world.patience = reset ? patience : delta;
-    if (reset) this.host.timing?.(`mirror2_reset ${resetReason}`, started);
+    if (resetReason !== null) this.host.timing?.(`mirror2_reset ${resetReason}`, started);
     // The hold follows the document transition itself: a credit that also resets (a resynchronizing viewer)
     // still keeps the previous page. A new subscription has no previous page to keep.
     // When a live native preview covers this document, yield briefly until FCP so snapshot() does not block
     // Chrome's first paint on the renderer main thread or contend with the preview's initial keyframe.
     const hasPreview = this.host.compositors?.has?.(tab.tab_id) || [...(this.host.displays?.values?.() ?? [])].some(d => d.tab_id === tab.tab_id && d.tabDisplay);
     const previewHold = stream.previewDocument === tab.document_id && stream.document_id && stream.document_id !== tab.document_id && hasPreview;
-    if (previewHold || stream.previewDocument !== tab.document_id && (stream.document_id && stream.document_id !== tab.document_id || !stream.document_id && world.holdInitialPaint)) {
+    if (!staleBudgetFallback && (previewHold || stream.previewDocument !== tab.document_id && (stream.document_id && stream.document_id !== tab.document_id || !stream.document_id && world.holdInitialPaint))) {
       const budget = previewHold ? PREVIEW_PAINT_HOLD_MS : PAINT_HOLD_MS;
       await this.evaluate(world, paintHoldExpression(Math.max(0, budget - (world.navigatedAt ? timestamp() - world.navigatedAt : 0))), true).catch(() => {});
       mark('paint_hold');
@@ -1004,8 +1130,8 @@ export class Mirror2 {
     // Recent input guards its echo in the document it targeted: a followed link's click must not hold the new page's bytes.
     if (stream.document_id !== tab.document_id) {
       if (stream.inputTileWakeTimer) { clearTimeout(stream.inputTileWakeTimer); stream.inputTileWakeTimer = null; }
-      stream.acked = 0; stream.prunedAt = 0; stream.bulkSeq = 0; stream.resources.clear(); stream.attrSequence.clear(); stream.shadowHostAttrSequence?.clear(); stream.clickSequence?.clear(); stream.ownScrolls.clear(); stream.ownRootTarget = null; stream.reconciledScrolls?.clear(); stream.tilesAt = 0; stream.tilesInputAt = 0; stream.tilesDirtyAt = 0; stream.loadedCount = -1; stream.inputAt = 0; stream.scrollInputAt = 0;
-      stream.wheelNodes = new Set(); stream.sentWheelNodes = new Set(); stream.wheelEligible = new Set();
+      stream.copies = []; stream.acked = 0; stream.prunedAt = 0; stream.bulkSeq = 0; stream.resources.clear(); stream.attrSequence.clear(); stream.shadowHostAttrSequence?.clear(); stream.clickSequence?.clear(); stream.ownScrolls.clear(); stream.ownRootTarget = null; stream.reconciledScrolls?.clear(); stream.tilesAt = 0; stream.tilesInputAt = 0; stream.tilesDirtyAt = 0; stream.loadedCount = -1; stream.inputAt = 0; stream.scrollInputAt = 0;
+      stream.pageWheel = false; stream.wheelNodes = new Set(); stream.sentWheelNodes = new Set(); stream.wheelEligible = new Set();
       stream.scrollEpoch = 0; stream.nearStamp = null; stream.shownStamp = null; stream.pageScroll = undefined;
       stream.hasOpaque = false; stream.scrollTilesPending = false;
     }
@@ -1025,10 +1151,17 @@ export class Mirror2 {
           browser.sessionsByTarget && browser.sessionsByTarget.get(tab.target_id) !== world.sessionId || moved())
         throw new BrowserActionError('stale_document_reference', 'browser mirror document retired');
     };
+    const drain = () => {
+      const holdContinuation = !this.bulkReady(stream) || this.sheetsDue(stream) || this.inputBurst(stream);
+      const delta = this.evaluate(world, holdContinuation ? `${world.ref}.drain(true)` : `${world.ref}.drain()`, false, undefined, true);
+      this.askBehindRead(stream, world);
+      return delta;
+    };
     const read = async () => {
       assertDocument();
       await this.syncScriptFonts(world, tab);
       if (reset) {
+        this.forgetAsked(world);
         // A snapshot may reuse local ids. Refuse old inputs/region leases
         // before touching the observer, including resyncs found during drain.
         // If cancelled, resetAt > issued forces the next credit to rebuild.
@@ -1042,6 +1175,9 @@ export class Mirror2 {
         const snap = await this.snapshotOnce(world, policy, patience, stream.knownSheets ?? [], this.snapshotOptions(stream, world));
         this.host.timing?.('mirror2_snapshot', snapshotAt);
         if (snap.resync) return snap;
+        stream.snapshotCopy = snap.copy;
+        // Who takes the wheel is asked now and reaches the viewer with this copy or right after it: the copy does not wait for it.
+        this.askWheelBackground(stream, world, true);
         // The sheets and the closed roots with the child frames do not depend on each other: they overlap, as they cost the page's
         // main thread and the CDP round trips in turn (a page full of custom elements took 0.5 s to inspect before its sheets began).
         const sheetsAt = timestamp();
@@ -1068,18 +1204,18 @@ export class Mirror2 {
         this.opaque(snap.nodes, frames.opaque);
         return this.frames.project(stream, { ...snap, sheets: [], nodes: [...snap.nodes, ...frames.records], ops: this.viewerOps(stream, [...(snap.ops ?? []), ...frames.ops, ...(frames.sheetOps ?? []), ...sheetOps]), resources: [...snap.resources, ...(frames.resources ?? [])] });
       }
-      const holdContinuation = !this.bulkReady(stream) || this.sheetsDue(stream) || this.inputBurst(stream);
-      return processDelta(await this.evaluate(world, holdContinuation ? `${world.ref}.drain(true)` : `${world.ref}.drain()`, false, undefined, true));
+      return processDelta(await drain());
     };
     const processDelta = async delta => {
       assertDocument();
       // T1: Chrome reports no target change when a page retitles itself; the drain sees it, so a parked state read wakes.
       if (typeof delta.title === 'string') { if (stream.title !== undefined && delta.title !== stream.title) this.host.stateSignal?.notify(); stream.title = delta.title; }
-      if (Number.isInteger(delta.full_pending)) stream.fullPending = delta.full_pending;
+      await this.keepFullSheets(stream, world, delta);
       // New/upgraded custom hosts trigger trusted discovery before their final projection. Steady-state credits add no round trip.
       if (delta.closed_candidates && await this.markClosedHosts(world, delta)) {
-        const holdContinuation = !this.bulkReady(stream) || this.sheetsDue(stream) || this.inputBurst(stream);
-        delta = this.merge(delta, await this.evaluate(world, holdContinuation ? `${world.ref}.drain(true)` : `${world.ref}.drain()`, false, undefined, true));
+        const more = await drain();
+        await this.keepFullSheets(stream, world, more);
+        delta = this.merge(delta, more);
       }
       if (delta.resync) { this.host.timing?.(`mirror2_reset drain_${delta.resync}`, started); return delta; }
       const holdBulk = !this.bulkReady(stream) || this.sheetsDue(stream) || this.inputBurst(stream);
@@ -1117,6 +1253,30 @@ export class Mirror2 {
       return this.frames.project(stream, { ...delta, ops: this.viewerOps(stream, [...ops, ...childOps]), childSheets: [...childSheets, ...(children.sheetOps ?? [])], resources: [...resources, ...children.resources], changed: [...delta.changed, ...children.changed] });
     };
     let resources = [], prunedOnly = false;
+    if (staleBudgetFallback) {
+      // Keep stale pipelined credits off the shared socket while the viewer switches to its
+      // unparked Tab display; mirror_close disposes the stream and cancels them cleanly.
+      const holdMs = Number.isFinite(deadline) ? Math.min(this.staleFallbackHoldMs ?? 500, Math.max(0, deadline - Date.now())) : 0;
+      if (holdMs > 0 && !stream.disposed && !signal?.aborted) {
+        await new Promise(resolve => {
+          let done = false;
+          const finish = () => {
+            if (done) return;
+            done = true; clearTimeout(timer);
+            signal?.removeEventListener('abort', finish);
+            if (stream.staleFallbackWake === finish) stream.staleFallbackWake = null;
+            resolve();
+          };
+          const timer = setTimeout(finish, holdMs); timer.unref?.();
+          signal?.addEventListener('abort', finish, { once: true });
+          stream.staleFallbackWake = finish;
+        });
+      }
+      assertNotCancelled(signal);
+      if (this.service.require(command.subscription_id, scope, command.generation) !== stream || this.host.generation !== command.generation) throw new Error('MP-11: stale or foreign mirror');
+      assertDocument();
+      fallback = stream.fallback; source = null; reset = true;
+    } else {
     const moveWatch = this.host.browser.whenDocumentMoves?.(tab.target_id, tab.document_id);
     try {
       source = await read();
@@ -1132,6 +1292,7 @@ export class Mirror2 {
           const polled = this.evaluate(world, holdContinuation ? `${world.ref}.waitDrain(${remaining},true)` : `${world.ref}.waitDrain(${remaining})`, true);
           const drained = moveWatch ? await Promise.race([polled, moveWatch.promise.then(() => MOVED)]) : await polled;
           if (drained === MOVED) { polled.catch(() => {}); assertDocument(); }
+          this.askBehindRead(stream, world);
           const more = await processDelta(drained);
           assertNotCancelled(signal);
           if (more.resync) { reset = true; source = await read(); this.register(stream, source); break; }
@@ -1167,6 +1328,7 @@ export class Mirror2 {
         const drained = moveWatch ? await Promise.race([polled, moveWatch.promise.then(() => MOVED)]) : await polled;
         // The old document's poll may answer late (its page outlives the commit): the commit ends this credit now.
         if (drained === MOVED) { polled.catch(() => {}); assertDocument(); }
+        this.askBehindRead(stream, world);
         const more = await processDelta(drained);
         assertNotCancelled(signal);
         if (more.resync) { reset = true; source = await read(); this.register(stream, source); break; }
@@ -1175,7 +1337,7 @@ export class Mirror2 {
           await this.refreshFonts(stream, world);
           resources = this.bulkReady(stream) ? await this.materialize(world, stream, null, more.loaded) : [];
         }
-        if (this.empty(stream, source)) await this.askWheel(stream, world, false);
+        if (this.empty(stream, source)) await this.askWheel(stream, world);
       }
       // If a long-poll woke with a focus/selection-only change during an active click hold, finish the hold.
       if (!this.empty(stream, source)) await holdPressed();
@@ -1190,16 +1352,17 @@ export class Mirror2 {
       // Over-budget/unavailable DOM: the client shows the protected video path.
       fallback = error.mirrorReason ?? 'observer_unavailable';
       this.host.timing?.(`mirror2_fallback_${fallback}${error.mirrorDetail ? ' ' + error.mirrorDetail : ''}`, timestamp());
+      if (fallback === 'byte_budget' || fallback === 'node_budget') this.unparkForFallback(tab.tab_id, scope);
       source = null; reset = true;
     } finally { moveWatch?.cancel(); }
+    }
     if (yielded && !fallback) throw MIRROR_YIELD;
     if (fallback) resources = [];
     mark('observe_resources');
     assertDocument();
     if (source?.ops?.length) stream.wheelDirty = true;
     if (!fallback) {
-      if (reset) { if (await this.askWheel(stream, world, true)) { mark('wheel'); assertDocument(); } }
-      else this.askWheelBackground(stream, world);
+      if (!reset) this.askWheelBackground(stream, world);
     }
     let sheets = [];
     try {
@@ -1249,12 +1412,13 @@ export class Mirror2 {
       this.host.timing?.(`mirror2_fallback_${fallback}`, timestamp());
     }
     let tiles = [];
-    // Protocol 1015: a page size the viewer has not been told yet travels in this delta; region stills were taken at the
-    // old size, so they are taken again now. The delta names the size (and layout key) the stills are taken at: a resize
-    // during the capture stays due for the next delta, which takes them again.
-    const follows = !reset && !fallback && this.followsLayout(stream);
+    // Protocol 1015: a page size the viewer has not been told yet travels in this packet; region stills were taken at the
+    // old size, so they are taken again now. The packet names the size (and layout key) the stills are taken at: a resize
+    // during the capture stays due for the next delta, which takes them again. A first copy follows like a delta: the
+    // viewer's own size reaches the page while that copy is read, and a busy page would take seconds to be read again.
+    const follows = !fallback && (reset ? this.followsLayout(stream, source.snapshot_complete === true, layoutKey) : this.followsLayout(stream));
     const capturedKey = follows ? this.layoutKey(tab.tab_id) : layoutKey, capturedSize = follows ? this.host.pageSize(tab.tab_id) : null;
-    const sized = follows && stream.layoutKey !== undefined && stream.layoutKey !== capturedKey;
+    const sized = !reset && follows && stream.layoutKey !== undefined && stream.layoutKey !== capturedKey;
     // Stills, like image bytes, never ride on a DOM change during recent viewer input:
     // an interactive echo must not queue behind a lossless region. When no viewer input
     // is recent, overdue tile refreshes (tilesDue / settled scrollTilesDue) still capture
@@ -1281,7 +1445,7 @@ export class Mirror2 {
     if (this.host.protection !== policy || this.host.generation !== command.generation || this.service.streams.get(command.subscription_id) !== stream) {
       stream.policy = null; throw new Error('MP-11: stale mirror protection policy or subscription');
     }
-    // Another viewer's layout change during the observation: this packet describes the old page size. A delta that
+    // Another viewer's layout change during the observation: this packet describes the old page size. A packet that
     // follows the layout (protocol 1015) names the size its stills were taken at instead; a later change goes in the next one.
     if (!follows) this.layoutMoved(stream, tab, layoutKey);
     const packetKey = capturedKey, size = capturedSize ?? this.host.pageSize(tab.tab_id);
@@ -1326,6 +1490,8 @@ export class Mirror2 {
     if (reset) { stream.introduced = new Map(); stream.identity = new Map(); }
     for (const record of [...(packet.nodes ?? []), ...(packet.ops ?? []).flatMap(op => op.op === 'children' ? op.nodes : [])]) if (!stream.introduced.has(record.id)) stream.introduced.set(record.id, sequence);
     for (const id of [...(packet.ops ?? []).filter(op => op.op === 'attr' && TARGET_ATTRIBUTES.has(op.name)).map(op => op.id), ...(reset ? [] : source?.changed ?? [])]) stream.identity.set(id, sequence);
+    if (reset) stream.lists = new Map();
+    noteLists(stream.lists ??= new Map(), packet, sequence);
     // Row 1106: attach trusted `chariox-wheel="1"` annotations after attrSequence/identity tracking so background wheel-listener
     // discovery never causes false MP-11 changed-target refusals, and before encodeMirrorRecords packs node records for the wire.
     if (!fallback) {
@@ -1337,8 +1503,13 @@ export class Mirror2 {
     if (reset) stream.sheetRefs = new Set(stream.knownSheets ?? []);
     dedupeMirrorSheets(packet, stream.sheetRefs ??= new Set());
     if (packet.nodes) packet.nodes = encodeMirrorRecords(packet.nodes, null);
-    if (packet.ops) packet.ops = packet.ops.map(op => op.op === 'children' ? { ...op, nodes: encodeMirrorRecords(op.nodes, op.id) } : op);
+    if (reset) stream.childLists?.clear();
+    if (packet.ops) packet.ops = packet.ops.map(op => op.op === 'children' ? { ...(stream.childSplice === true ? shortenChildList(stream.childLists ??= new Map(), op) : op), nodes: encodeMirrorRecords(op.nodes, op.id) } : op);
+    // Row 1448: what changed here is missing in the viewer's parked video copy too.
+    if (packetChangesPage(packet)) for (const display of this.host.displays?.values?.() ?? []) if (display.tab_id === tab.tab_id) display.requestStandby?.();
     stream.issued = sequence; stream.document_id = tab.document_id; stream.policy = policy; stream.layoutKey = packetKey; stream.fallback = fallback;
+    // Row 1870: which copy of the page the viewer saw at which sequence, and what changed in it since.
+    if (reset && stream.snapshotCopy !== undefined) stream.copies = [...(stream.copies ?? []), { sequence, copy: stream.snapshotCopy, introduced: stream.introduced, identity: stream.identity, lists: stream.lists }].slice(-3);
     if (reset) { stream.resetAt = sequence; stream.bulkSeq = 0; stream.attrSequence.clear(); stream.shadowHostAttrSequence?.clear(); stream.clickSequence?.clear(); }
     stream.header = sent; stream.sentScroll = header.scroll;
     if (reset) stream.pageScroll = JSON.stringify(header.scroll);
@@ -1406,32 +1577,29 @@ export class Mirror2 {
   // The viewer's own scroll position coming back is not news to that viewer.
   // Y3-C1a: whether the page takes the wheel is asked on a snapshot, after the page's script changed its DOM (a library sets
   // itself up) at most once a second, and otherwise every WHEEL_RECHECK_MS (a listener added or removed by a timer).
-  async askWheel(stream, world, reset) {
+  async askWheel(stream, world) {
     const since = Date.now() - (stream.wheelAt ?? 0);
-    if (!reset && (this.wheelRefreshDeferred(stream) || !(stream.wheelDirty && since >= WHEEL_REFRESH_MS) && since < WHEEL_RECHECK_MS)) return false;
+    if (this.wheelRefreshDeferred(stream) || !(stream.wheelDirty && since >= WHEEL_REFRESH_MS) && since < WHEEL_RECHECK_MS) return;
     stream.wheelAt = Date.now(); stream.wheelDirty = false;
-    // A busy renderer that does not answer keeps the last answer (a snapshot: the viewer scrolls).
-    const fallback = { page: !reset && stream.pageWheel === true, nodes: reset ? new Set() : (stream.wheelNodes ?? new Set()) };
-    const next = await pageWheelTargets(world).catch(() => fallback);
-    stream.pageWheel = next.page;
-    stream.wheelNodes = next.nodes;
-    return true;
+    // A busy renderer that does not answer keeps the last answer.
+    const next = await pageWheelTargets(world).catch(() => null);
+    if (next) { stream.pageWheel = next.page; stream.wheelNodes = next.nodes; }
   }
-  // On delta packets, refresh pageWheelTargets off the critical echo path so DOMDebugger.getEventListeners never stalls clicks/keys.
-  askWheelBackground(stream, world) {
-    if (stream.wheelPending || this.wheelRefreshDeferred(stream)) return;
+  // Off the critical path, so DOMDebugger.getEventListeners stalls neither clicks and keys nor a first copy.
+  // A new copy (`reset`) numbers its nodes again: the last answer's nodes no longer hold.
+  askWheelBackground(stream, world, reset = false) {
     const since = Date.now() - (stream.wheelAt ?? 0);
-    if (!(stream.wheelDirty && since >= WHEEL_REFRESH_MS) && since < WHEEL_RECHECK_MS) return;
+    if (reset) stream.wheelNodes = new Set();
+    else if (stream.wheelPending || this.wheelRefreshDeferred(stream) || !(stream.wheelDirty && since >= WHEEL_REFRESH_MS) && since < WHEEL_RECHECK_MS) return;
     stream.wheelAt = Date.now(); stream.wheelDirty = false;
-    stream.wheelPending = true;
     const prevPage = stream.pageWheel === true;
     const prevNodes = stream.wheelNodes ?? new Set();
-    void pageWheelTargets(world).then(next => {
-      if (stream.world !== world) return;
+    const asked = stream.wheelPending = pageWheelTargets(world).then(next => {
+      if (stream.world !== world || stream.wheelPending !== asked) return;
       stream.pageWheel = next.page;
       stream.wheelNodes = next.nodes;
       if (next.page !== prevPage || !sameIdSet(next.nodes, prevNodes)) this.evaluate(world, `${world.ref}.wake()`).catch(() => {});
-    }, () => {}).finally(() => { stream.wheelPending = false; });
+    }, () => {}).finally(() => { if (stream.wheelPending === asked) stream.wheelPending = null; });
   }
   wheelNodeOpsDue(stream) {
     const eligible = stream.wheelEligible ?? new Set();
@@ -1480,9 +1648,13 @@ export class Mirror2 {
     return delta;
   }
   empty(stream, source) { return this.emptyDom(stream, source) && !this.tilesDue(stream) && !this.inputTilesDue(stream) && !(this.followsLayout(stream) && this.sizeDue(stream)); }
-  // Protocol 1015: a stream whose viewer asked for `layout_delta` and holds the whole document (no deferred boxes, which
-  // keep the old layout's geometry) follows page size changes by delta. A packet's size and layout key are read together.
-  followsLayout(stream) { return stream.layoutDelta === true && stream.header?.snapshot_complete === 'true'; }
+  // Protocol 1015: a stream whose viewer asked for `layout_delta` follows page size changes by delta: the viewer lays its
+  // copy out itself. Deferred boxes (an incomplete copy) keep the old layout's geometry. Another width moves nearly every
+  // box, so such a copy is read again; another height moves only what is sized or placed by the window's height, and the
+  // viewer waits for the whole copy where its visible part then does not match. A packet's size and layout key are read together.
+  followsLayout(stream, complete = stream.header?.snapshot_complete === 'true', layoutKey = stream.layoutKey) {
+    return stream.layoutDelta === true && (complete || Number.parseInt(layoutKey) === this.host.pageSize?.(stream.tab_id)?.width);
+  }
   sizeDue(stream) { return stream.layoutKey !== undefined && stream.layoutKey !== this.layoutKey(stream.tab_id); }
   // The page was laid out at another size: the credit waiting for the page wakes and sends that size (its wait loop
   // sees sizeDue). Credits queued behind it keep their own wait: `hurry` would answer each of them with an empty packet.
@@ -1782,7 +1954,7 @@ export class Mirror2 {
     let tree = null;
     const frames = async () => {
       if (tree) return tree;
-      const { frameTree } = await world.connection.send('Page.getResourceTree', {}, world.sessionId);
+      const { frameTree } = await this.resourceTree(world);
       tree = new Map(); const collect = node => { for (const r of node.resources ?? []) tree.set(r.url, node.frame.id); for (const child of node.childFrames ?? []) collect(child); }; collect(frameTree);
       return tree;
     };
@@ -1928,8 +2100,8 @@ export class Mirror2 {
     // A page may link one sheet several times (github.com: a 330 KB sheet six times). A first paint prunes it against its
     // root, so only links of the top document share a read; a later change carries the full text, the same for every root.
     const read = sheet => {
-      const key = firstPaint && !sheet.top ? sheet.id : sheet.url;
-      if (!reads.has(key)) reads.set(key, this.crossOriginSheet(world, sheet.url, firstPaint ? sheet.id : null, reuseSource));
+      const key = firstPaint && !sheet.top ? sheet.id : `${sheet.url}\0${sheet.text ?? ''}`;
+      if (!reads.has(key)) reads.set(key, this.crossOriginSheet(world, sheet.url, firstPaint ? sheet.id : null, reuseSource, sheet.text));
       return reads.get(key);
     };
     for (let at = 0; at < sheets.length; at += 4) {
@@ -1949,11 +2121,12 @@ export class Mirror2 {
   // A constructed sheet drops @import: imports the page already loaded are read
   // the same way (depth-first, bounded), each under its conditions and sanitized
   // against its own URL, after the importing sheet's leading layer statements.
-  async crossOriginSheet(world, url, usedBy = null, reuseSource = usedBy !== null) {
+  // `inline`: an inline sheet's own text, whose imports are read here; `url` is then what its addresses are relative to.
+  async crossOriginSheet(world, url, usedBy = null, reuseSource = usedBy !== null, inline = null) {
     let frameOf;
     const frames = async () => {
       if (!frameOf) {
-        const { frameTree } = await world.connection.send('Page.getResourceTree', {}, world.sessionId);
+        const { frameTree } = await this.resourceTree(world);
         frameOf = new Map(); const collect = node => { for (const r of node.resources ?? []) frameOf.set(r.url, node.frame.id); for (const child of node.childFrames ?? []) collect(child); }; collect(frameTree);
       }
       return frameOf;
@@ -1981,8 +2154,12 @@ export class Mirror2 {
         const reply = await world.connection.send('Page.getResourceContent', { frameId, url: requested }, world.sessionId);
         text = reply.base64Encoded ? Buffer.from(reply.content, 'base64').toString('utf8') : reply.content;
       }
-      if (typeof text !== 'string' || (bytes += text.length) > 16 * 1024 * 1024) return false;
+      if (typeof text !== 'string') return false;
       if (reads.has(requested) || reads.size < 64) reads.set(requested, text);
+      return expand(text, href, open, close, depth);
+    };
+    const expand = async (text, href, open, close, depth) => {
+      if ((bytes += text.length) > 16 * 1024 * 1024) return false;
       const { layers, imports } = cssImports(text);
       // In source order: the sheet's leading layer statements, its imports, then its own rules.
       if (layers) sheets.push({ text: layers, url: href, open, close });
@@ -1993,7 +2170,7 @@ export class Mirror2 {
       sheets.push({ text, url: href, open, close });
       return true;
     };
-    if (!await read(url, '', '', 0)) return null;
+    if (!await (inline === null ? read(url, '', '', 0) : expand(inline, url, '', '', 0))) return null;
     // A same-site navigation reads the same sheets again. Their normalized text (a lossy sheet's chunk-by-chunk
     // re-parse is most of a large sheet's cost) comes from the last document that parsed the same source under the
     // same wrapper, origin and compatibility mode; only a part not seen before parses in the page.
@@ -2014,15 +2191,21 @@ export class Mirror2 {
     // last pass requires) until its key is known.
     const drafts = sheets.map((sheet, i) => { const urls = []; return { urls, css: sanitizeMirrorCss(bodies[i], sheet.url, (value, base, kind, face) => { urls.push(face ? [value, base, kind, face] : [value, base, kind]); return `r${urls.length}`; }) }; });
     const parts = drafts.map(({ urls, css }) => { const densityMedia = densityMediaCss(css); return { urls, imageSets: imageSetSpans(css).map(({ start, end }) => css.slice(start, end)).join(' '), ...(densityMedia ? { densityMedia } : {}), values: ['href', 'src'].filter(name => VALUE_SELECTOR[name].test(css)) }; });
+    // The selectors are the same with and without the resource keys, so both questions go out together. A viewer may
+    // retain a sheet that was prepared before and need no pruning: only the finished text tells, so there the question waits.
+    const draft = drafts.map(({ css }) => css).join('');
+    const askUsed = async text => { const selectors = [...ruleSelectors(cssRules(text))]; return selectors.length ? { selectors, flags: await this.evaluate(world, `${world.ref}.usedSelectors(${JSON.stringify(usedBy)},${JSON.stringify(selectors)})`) } : null; };
+    const mayBeRetained = world.retainedSheets?.size && (!misses.length || world.retainedSheets.has(sheetDigest(draft)));
+    const prunes = usedBy !== null && draft.length >= FIRST_PAINT_SHEET, early = prunes && !mayBeRetained ? askUsed(draft) : null;
+    early?.catch(() => {}); // reported where it is used
     const resourceKeys = await this.evaluate(world, `${world.ref}.sheetKeys(${JSON.stringify(parts)})`);
     const css = drafts.map(({ css }, i) => css.replace(/url\("mr:r(\d+)"\)/g, (_, n) => resourceKeys[i][n - 1] ? `url("mr:${resourceKeys[i][n - 1]}")` : 'none')).join('');
     // A first paint prunes the rules no element uses. The page answers only which selectors are in use (usedSelectors, the
     // same matcher as usedCss); the kernel keeps the rules, so the page never re-parses the sheet behind its own work.
     let used = null;
-    if (usedBy !== null && css.length >= FIRST_PAINT_SHEET && !world.retainedSheets?.has(sheetDigest(css))) {
-      const rules = cssRules(css), selectors = [...ruleSelectors(rules)];
-      const flags = selectors.length ? await this.evaluate(world, `${world.ref}.usedSelectors(${JSON.stringify(usedBy)},${JSON.stringify(selectors)})`) : null;
-      if (typeof flags === 'string' && flags.length === selectors.length) { const keep = new Map(selectors.map((selector, n) => [selector, flags[n] === '1'])); used = prunedCss(rules, selector => keep.get(selector)); }
+    if (prunes && !world.retainedSheets?.has(sheetDigest(css))) {
+      const { selectors, flags } = await (early ?? askUsed(css)) ?? {};
+      if (typeof flags === 'string' && flags.length === selectors.length) { const keep = new Map(selectors.map((selector, n) => [selector, flags[n] === '1'])); used = prunedCss(cssRules(css), selector => keep.get(selector)); }
     }
     return used === null ? css : [css, used];
   }
@@ -2173,27 +2356,36 @@ export class Mirror2 {
       const w = Math.min(frame.width, Math.ceil((right - x0) * scale)) - x, h = Math.min(frame.height, Math.ceil((bottom - y0) * scale)) - y;
       if (w <= 0 || h <= 0) continue;
       let still = regionPixels(frame, x, y, w, h), data;
+      if (b.layers) still = withoutLayers(still, b.layers);
       while ((data = encodePng(still.width, still.height, still.pixels)).length > budget && (still.width > 1 || still.height > 1)) still = halvePixels(still);
       if (data.length <= budget) send(id, { x: x / scale + x0 - box[0], y: y / scale + y0 - box[1], width: w / scale, height: h / scale, data_base64: data });
     }
     return out;
   }
-  async resolveInput(stream, tab, input, scope, signal) {
+  async resolveInput(stream, tab, input, scope, signal, { late = false } = {}) {
     this.service.require(input.subscription_id, scope, this.host.generation);
     if (stream.tab_id !== tab.tab_id || stream.document_id !== tab.document_id) throw new Error('MP-11: stale mirror input document');
     if (stream.policy !== this.host.protection) throw new Error('MP-11: stale mirror protection policy');
     // Epochs are sequences of this document's current snapshot, never a wall clock.
-    const action = input.action, generation = this.host.generation;
+    let action = input.action; const generation = this.host.generation;
     // Keys already in flight follow native focus on this same document. A
     // reconstructed observation does not cancel them or let Enter overtake a
     // refused letter's retry. Addressed input still needs its observed base.
     const nativeFocus = action?.kind === 'key' || action?.kind === 'text' && action.node_id === undefined;
-    if (stream.fallback || !Number.isSafeInteger(input.sequence) || input.sequence < 1 || input.sequence > stream.issued || !nativeFocus && input.sequence < stream.resetAt) throw new MirrorInputEpochRefusal();
+    // Row 1835: where the page itself stands depends on no node of a copy, so a copy rebuilt meanwhile does not cancel it.
     const validId = id => typeof id === 'string' && /^n[1-9][0-9]{0,15}$/.test(id);
+    // Row 1870: a scroller's place and a control's state name an element of the copy the viewer saw. The page still knows that
+    // element after a rebuild. An element of a cross-origin frame is not looked up.
+    const earlier = ['scroll_to', 'set'].includes(action?.kind) && input.sequence < stream.resetAt && validId(action.node_id) && !slotOf(action.node_id)
+      ? stream.copies?.findLast(entry => entry.sequence <= input.sequence) : undefined;
+    const wholePage = action?.kind === 'scroll_to' && (action.node_id ?? null) === null;
+    if (stream.fallback || !Number.isSafeInteger(input.sequence) || input.sequence < 1 || input.sequence > stream.issued || !nativeFocus && !wholePage && !earlier && input.sequence < stream.resetAt) throw new MirrorInputEpochRefusal();
     if (!action || typeof action.kind !== 'string') throw new Error('MP-11: invalid mirror input');
     if (['click', 'move', 'focus', 'scroll', 'blur', 'set'].includes(action.kind) && !validId(action.node_id) || action.kind === 'selection' && (!validId(action.anchor_id) || !validId(action.focus_id))) throw new Error('MP-11: invalid mirror input');
     if (action.kind === 'move' && (!Number.isFinite(action.x) || !Number.isFinite(action.y)) || action.kind === 'click' && action.button !== undefined && !['middle', 'right'].includes(action.button)) throw new Error('MP-11: invalid mirror input');
     if (action.kind === 'text' && (typeof action.text !== 'string' || action.text.length > 16384 || action.node_id !== undefined && !validId(action.node_id))) throw new Error('MP-11: invalid mirror input');
+    if (action.kind === 'click' && action.button !== 'right' || action.kind === 'key' && action.key === 'Enter')
+      for (const display of this.host.displays?.values?.() ?? []) if (display.tab_id === tab.tab_id && display.observed_by === scope) display.armForInput?.();
     // A click target whose semantic attributes or node identity changed after the viewer's view is
     // refused (re-sync); cosmetic hover/tooltip churn is excluded because live point() + hitCheck()
     // still fence visibility, geometry, and occlusion. Scroll, focus, range, and control state refuse
@@ -2202,7 +2394,7 @@ export class Mirror2 {
       ? (stream.clickSequence ?? stream.attrSequence)
       : stream.identity ?? new Map();
     // Row 1106: a hover move is never refused here; the move branch skips it only on a changed identity.
-    if (action.kind !== 'move') for (const id of [action.node_id, action.anchor_id, action.focus_id]) if (id && (changed.get(id) ?? 0) > input.sequence) throw new Error('MP-11: changed mirror input target');
+    if (action.kind !== 'move' && !earlier) for (const id of [action.node_id, action.anchor_id, action.focus_id]) if (id && (changed.get(id) ?? 0) > input.sequence) throw new Error('MP-11: changed mirror input target');
     const inputNow = Date.now();
     // Only interactive echo inputs (click/key/text/focus/set/selection) throttle background bytes;
     // scroll, scroll_to, move, and leave must never starve newly-visible images, stylesheets, or continuation.
@@ -2238,6 +2430,18 @@ export class Mirror2 {
     };
     const call = async expression => { assertNotCancelled(signal); assertEpoch(); await assertDoc(); assertEpoch(); const value = await this.evaluate(world, expression).catch(translateStale); assertEpoch(); return value; };
     const m = world.ref;
+    // The target (or live focused leaf) and its ancestry must be part of the viewer's applied epoch.
+    const seen = (ids, { introduced, identity } = stream) => { for (const id of ids) { const at = introduced?.get(id); if (!at || at > input.sequence || (identity.get(id) ?? 0) > input.sequence) throw new Error('MP-11: changed mirror input target'); } };
+    // An earlier copy's element is named by that copy, not by its number of now: a long page is numbered step by step.
+    let asSeen = '', shownId = action.node_id ?? null;
+    if (earlier) {
+      const labels = action.kind === 'set' ? listLabels(earlier.lists, action.node_id, input.sequence) : null;
+      const now = labels === undefined ? null : await call(`${m}.asSeen(${earlier.copy}, ${JSON.stringify(action.node_id)}, ${JSON.stringify(labels)})`);
+      if (!now) throw new MirrorInputEpochRefusal();
+      seen(now.seen, earlier);
+      asSeen = `${m}.requireSeen(${earlier.copy}, ${JSON.stringify(action.node_id)}, ${JSON.stringify(labels)}) && `; shownId = now.id;
+      action = { ...action, copy: earlier.copy };
+    }
     // Nodes of a mirrored cross-origin frame live in that frame's own world.
     const frameOf = id => { const slot = id ? slotOf(id) : 0; if (!slot) return null; const entry = stream.frameSlots.get(slot); if (!entry) throw new Error('MP-11: changed mirror input target'); return entry; };
     const inFrame = async (entry, expression) => { assertNotCancelled(signal); assertEpoch(); await assertDoc(); const value = await this.evaluate(entry.child, expression).catch(translateStale); assertEpoch(); return value; };
@@ -2274,6 +2478,26 @@ export class Mirror2 {
     }
     if (action.kind === 'click' || action.kind === 'scroll') {
       const entry = frameOf(action.node_id);
+      const askPage = async () => {
+        const pointAt = () => call(`${m}.point(${JSON.stringify({ node_id: action.node_id, x: action.x, y: action.y, ...(action.kind === 'scroll' ? { wheel: true } : {}) })})`);
+        try { return await retryOffscreen(pointAt); } catch (error) {
+          // Still outside the native viewport: scroll the native page to the node the viewer showed (the echo is this viewer's own).
+          if (error?.mirrorReason !== 'offscreen_node') throw error;
+          stream.ownScrolls.set(null, JSON.stringify(await call(`${m}.reveal(${JSON.stringify({ node_id: action.node_id })})`))); stream.ownRootTarget = null; stream.movedAt = Date.now(); this.regions?.endDirectLeases?.(stream, null);
+          return await pointAt();
+        }
+      };
+      // Row 1448: a left click on the page itself asks the page once, as the last step before the press. Asking for the point
+      // here and checking it again after the capture made each press wait for two answers. The capture must be held already:
+      // else its own question about the page's visibility comes in between.
+      if (late && !entry && action.kind === 'click' && action.button === undefined && this.host.browser.inputCapture?.displayLeases?.has(world.sessionId)) {
+        let pt, recheck = true;
+        return {
+          input: { kind: 'click' }, fenced: true,
+          aim: async again => { assertEpoch(); assertNotCancelled(signal); const at = await askPage(); recheck = again; return pt = { x: at.x, y: at.y }; },
+          guard: async () => { assertEpoch(); assertNotCancelled(signal); if (recheck) await call(`${m}.hitCheck(${JSON.stringify(pt)},${JSON.stringify(action.node_id)})`); recheck = false; },
+        };
+      }
       let at, local = null;
       const chain = entry ? hosts(entry) : [], hostPoints = [];
       if (entry) {
@@ -2306,13 +2530,7 @@ export class Mirror2 {
         const {width,height} = this.host.pageSize(tab.tab_id);
         if (at.x < 0 || at.y < 0 || at.x >= width || at.y >= height) throw new Error('MP-11: changed mirror input target');
       } else {
-        const pointAt = () => call(`${m}.point(${JSON.stringify({ node_id: action.node_id, x: action.x, y: action.y, ...(action.kind === 'scroll' ? { wheel: true } : {}) })})`);
-        try { at = await retryOffscreen(pointAt); } catch (error) {
-          // Still outside the native viewport: scroll the native page to the node the viewer showed (the echo is this viewer's own).
-          if (error?.mirrorReason !== 'offscreen_node') throw error;
-          stream.ownScrolls.set(null, JSON.stringify(await call(`${m}.reveal(${JSON.stringify({ node_id: action.node_id })})`))); stream.ownRootTarget = null; stream.movedAt = Date.now(); this.regions?.endDirectLeases?.(stream, null);
-          at = await pointAt();
-        }
+        at = await askPage();
       }
       const pt = { x: at.x, y: at.y };
       const visible = !entry && at.visible === true;
@@ -2361,18 +2579,21 @@ export class Mirror2 {
           wakeTiles();
           return;
         }
-        const watch = this.regions?.prepareScroll?.(stream, action.node_id ?? null) ?? [];
-        const payload = watch.length ? { node_id: action.node_id ?? null, x: action.x, y: action.y, watch } : { node_id: action.node_id ?? null, x: action.x, y: action.y };
+        // An element the rebuilt copy has not reached yet has no regions in it.
+        const watch = action.node_id && !shownId ? [] : this.regions?.prepareScroll?.(stream, shownId) ?? [];
+        const payload = { node_id: action.node_id ?? null, x: action.x, y: action.y, ...(earlier ? { copy: earlier.copy } : {}), ...(watch.length ? { watch } : {}) };
         stream.scrollToInFlight = (stream.scrollToInFlight ?? 0) + 1;
         let out;
-        try { out = await call(`${m}.scrollTo(${JSON.stringify(payload)})`); }
+        try { out = await call(`${asSeen}${m}.scrollTo(${JSON.stringify(payload)})`); }
         finally { stream.scrollToInFlight = Math.max(0, (stream.scrollToInFlight ?? 1) - 1); }
         const pos = Array.isArray(out) ? out : out.pos;
         const movedAt = Math.max((stream.movedAt ?? 0) + 1, Date.now());
         stream.movedAt = movedAt;
         const posKey = JSON.stringify(pos);
-        stream.ownScrolls.set(action.node_id ?? null, posKey);
-        if (!action.node_id) {
+        // The copy the viewer shows by now was built before this scroll: it still has to hear of it.
+        const shown = input.sequence >= stream.resetAt;
+        if (shown) stream.ownScrolls.set(action.node_id ?? null, posKey);
+        if (!action.node_id && shown) {
           const clamped = Array.isArray(out?.clamped) ? out.clamped : null;
           const target = clamped && (clamped[0] || clamped[1])
             ? [clamped[0] ? action.x : pos[0], clamped[1] ? action.y : pos[1]]
@@ -2382,17 +2603,15 @@ export class Mirror2 {
           recent.set(posKey, Date.now());
           if (recent.size > 16) recent.delete(recent.keys().next().value);
         }
-        if (watch.length) this.regions?.reconcileScroll?.(stream, Array.isArray(out?.regions) ? out.regions : [], movedAt, action.node_id ?? null);
+        if (watch.length) this.regions?.reconcileScroll?.(stream, Array.isArray(out?.regions) ? out.regions : [], movedAt, shownId);
         wakeTiles();
       } };
     }
-    // The target (or live focused leaf) and its ancestry must be part of the viewer's applied epoch.
-    const seen = ids => { for (const id of ids) { const at = stream.introduced?.get(id); if (!at || at > input.sequence || (stream.identity.get(id) ?? 0) > input.sequence) throw new Error('MP-11: changed mirror input target'); } };
     if (['focus', 'blur', 'set'].includes(action.kind)) {
-      const entry = frameOf(action.node_id), request = { ...action, node_id: entry ? localId(action.node_id) : action.node_id }, expression = `${m}.${action.kind}(${JSON.stringify(request)})`;
+      const entry = frameOf(action.node_id), request = { ...action, node_id: entry ? localId(action.node_id) : action.node_id }, expression = `${asSeen}${m}.${action.kind}(${JSON.stringify(request)})`;
       return { perform: async () => {
         // Protocol 492: a committed control state names a control the viewer saw, inside a document it saw.
-        if (action.kind === 'set') { if (entry) { seen((await inFrame(entry, `${m}.ancestry(${JSON.stringify(request.node_id)})`)).map(id => rebaseId(id, entry.slot))); for (const level of hosts(entry)) seen((await onHost(level, `${m}.ancestry(${JSON.stringify(ownerOf(level))})`)).map(id => rebaseId(id, level.hostSlot))); } else seen(await call(`${m}.ancestry(${JSON.stringify(action.node_id)})`)); }
+        if (action.kind === 'set' && !earlier) { if (entry) { seen((await inFrame(entry, `${m}.ancestry(${JSON.stringify(request.node_id)})`)).map(id => rebaseId(id, entry.slot))); for (const level of hosts(entry)) seen((await onHost(level, `${m}.ancestry(${JSON.stringify(ownerOf(level))})`)).map(id => rebaseId(id, level.hostSlot))); } else seen(await call(`${m}.ancestry(${JSON.stringify(action.node_id)})`)); }
         await (entry ? inFrame(entry, expression) : call(expression));
       } };
     }

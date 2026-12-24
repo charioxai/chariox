@@ -21,7 +21,7 @@ use crate::local::{
     VOICE_CONVERSATION_INPUT_RATE_HZ, VOICE_CONVERSATION_MAX_FRAME_BYTES,
 };
 use crate::voice_capabilities::duplex::{AgentToolInvoker, DuplexAction};
-use crate::voice_capabilities::{DuplexSessionManager, StartDuplexSessionRequest};
+use crate::voice_capabilities::{DuplexSessionManager, StartDuplexSessionRequest, TurnEnd};
 
 const FEED_BUFFER: usize = 512;
 /// A conversation nobody watches ends after this long, so a closed tab never leaves a paid live session open.
@@ -53,7 +53,7 @@ pub(crate) fn conversation_error(code: &str, message: impl Into<String>) -> Daem
 /// The open conversations of this kernel; at most one per person.
 pub struct VoiceConversations {
     sessions: Arc<DuplexSessionManager>,
-    lock_changes: tokio::sync::watch::Receiver<bool>,
+    device: Arc<crate::device::DeviceServices>,
     open: Mutex<HashMap<String, Arc<Conversation>>>,
     me: Weak<VoiceConversations>,
 }
@@ -179,11 +179,11 @@ pub struct NewConversation {
 impl VoiceConversations {
     pub fn new(
         sessions: Arc<DuplexSessionManager>,
-        lock_changes: tokio::sync::watch::Receiver<bool>,
+        device: Arc<crate::device::DeviceServices>,
     ) -> Arc<Self> {
         Arc::new_cyclic(|me| Self {
             sessions,
-            lock_changes,
+            device,
             open: Mutex::new(HashMap::new()),
             me: me.clone(),
         })
@@ -193,10 +193,10 @@ impl VoiceConversations {
         &self.sessions
     }
 
-    fn device_locked_error() -> DaemonError {
+    fn device_locked_error(&self) -> DaemonError {
         DaemonError::MachineRequest {
             code: "device_locked".into(),
-            message: "This device is locked. Enter your PIN to unlock.".into(),
+            message: self.device.locked_message().into(),
         }
     }
 
@@ -229,7 +229,7 @@ impl VoiceConversations {
                 self.me.clone(),
                 conversation.owner_id.clone(),
                 conversation_id,
-                self.lock_changes.clone(),
+                self.device.subscribe_lock_changes(),
             );
             *conversation
                 .lock_guard
@@ -296,6 +296,7 @@ impl VoiceConversations {
                     inner: new.invoker,
                     shared: Arc::clone(&shared),
                 }),
+                turn_end: TurnEnd::Certain,
             })
             .await?;
         if started.summary.endpoint_overridden {
@@ -303,12 +304,12 @@ impl VoiceConversations {
                 *stand_in = true;
             }
         }
-        if new.from_device_screen && *self.lock_changes.borrow() {
+        if new.from_device_screen && self.device.is_locked() {
             let _ = self
                 .sessions
                 .stop_session(&new.owner_id, &started.summary.session_id)
                 .await;
-            return Err(Self::device_locked_error());
+            return Err(self.device_locked_error());
         }
         let conversation = Arc::new(Conversation {
             owner_id: new.owner_id,
@@ -339,8 +340,8 @@ impl VoiceConversations {
         transcriber: Arc<dyn crate::calls::CallTranscriber>,
         voice: Arc<crate::voice::VoiceService>,
     ) -> Result<VoiceConversationView, DaemonError> {
-        if new.from_device_screen && *self.lock_changes.borrow() {
-            return Err(Self::device_locked_error());
+        if new.from_device_screen && self.device.is_locked() {
+            return Err(self.device_locked_error());
         }
         self.make_room_for_talk(&new.owner_id).await?;
         let conversation_id = format!("voice-{}", uuid::Uuid::new_v4().simple());
@@ -435,8 +436,8 @@ impl VoiceConversations {
             vault,
             vault_open,
         } = new;
-        if from_device_screen && *self.lock_changes.borrow() {
-            return Err(Self::device_locked_error());
+        if from_device_screen && self.device.is_locked() {
+            return Err(self.device_locked_error());
         }
         let open: Vec<_> = self
             .open()

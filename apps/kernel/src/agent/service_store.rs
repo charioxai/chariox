@@ -132,6 +132,30 @@ impl AgentServiceStore {
         self.write().restore_agent(agent)
     }
 
+    /// Gives an agent of `old` the owner that `stored` already has in the durable state. An
+    /// agent that changed since it was read for that, a new name for instance, is stored
+    /// once more, so a restart keeps the change too.
+    pub(crate) fn enroll_agent_owner(
+        &self,
+        durable_state_store: &DurableKernelStateStore,
+        old: &str,
+        stored: &AgentInstance,
+    ) -> Result<(), DaemonError> {
+        let mut agents = self.write();
+        agents.enroll_agent_owner(stored.id(), old, stored.owner_user_id());
+        match agents.get_agent(stored.id()) {
+            Ok(current) if current != *stored => durable_state_store
+                .append_event(
+                    "agent.updated",
+                    Some(stored.id().to_owned()),
+                    serde_json::json!({ "agent": &current }),
+                )
+                .map(|_| ()),
+            // The same, or removed meanwhile.
+            _ => Ok(()),
+        }
+    }
+
     pub(crate) fn assign_missing_default_aliases(&self) -> usize {
         self.write().assign_missing_default_aliases()
     }
@@ -424,7 +448,10 @@ impl AgentServiceStore {
                 {
                     return Ok(previous);
                 }
-                agents.set_agent_provider_resume_state(agent_id, run.resume_state().clone())?
+                let merged_resume = run
+                    .resume_state()
+                    .with_preserved_remembered_sessions(previous.provider_resume_state());
+                agents.set_agent_provider_resume_state(agent_id, merged_resume)?
             } else {
                 let same_provider_family =
                     crate::provider::canonical_provider_family(run.provider())
@@ -441,13 +468,24 @@ impl AgentServiceStore {
                         .then(|| previous.effort().map(str::to_string))
                         .flatten()
                 });
+                let transitioned = previous.provider_resume_state().after_profile_change(
+                    previous.provider(),
+                    previous.provider_account_profile(),
+                    previous.model(),
+                    run.provider(),
+                    &account_selection,
+                    model.as_deref(),
+                );
+                let merged_resume = run
+                    .resume_state()
+                    .with_preserved_remembered_sessions(&transitioned);
                 agents.set_agent_runtime_profile_with_account_profile(
                     agent_id,
                     run.provider(),
                     model,
                     effort,
                     Some(account_selection),
-                    run.resume_state().clone(),
+                    merged_resume,
                 )?
             };
             drop(providers);
@@ -523,7 +561,9 @@ impl AgentServiceStore {
         if (previous.provider(), previous.provider_account_profile()) != run_selection {
             return Ok(previous);
         }
-        let updated = agents.set_agent_provider_resume_state(agent_id, resume_state)?;
+        let merged_resume =
+            resume_state.with_preserved_remembered_sessions(previous.provider_resume_state());
+        let updated = agents.set_agent_provider_resume_state(agent_id, merged_resume)?;
         if updated == previous {
             return Ok(updated);
         }
@@ -561,7 +601,9 @@ impl AgentServiceStore {
                 message: format!("provider `{adapter_key}` has no resumable session identity"),
             });
         }
-        let updated = agents.set_agent_provider_resume_state(agent_id, resume_state)?;
+        let merged_resume =
+            resume_state.with_preserved_remembered_sessions(previous.provider_resume_state());
+        let updated = agents.set_agent_provider_resume_state(agent_id, merged_resume)?;
         if updated == previous {
             return Ok(updated);
         }
@@ -805,6 +847,16 @@ impl AgentServiceStore {
     ) -> Result<AgentInstance, DaemonError> {
         self.write()
             .set_remote_execution_active_worker_provider_run_id(agent_id, provider_run_id)
+    }
+
+    pub(crate) fn set_remote_worker_format(
+        &self,
+        agent_id: &str,
+        leased_agent_id: &str,
+        format: u32,
+    ) -> Result<bool, DaemonError> {
+        self.write()
+            .set_remote_worker_format(agent_id, leased_agent_id, format)
     }
 
     pub(crate) fn apply_committed_agent_fields(

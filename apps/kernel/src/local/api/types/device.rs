@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Phone and machine device services: the Linux services a phone's system controls run on.
 use super::*;
 use std::fmt;
@@ -21,8 +23,6 @@ pub enum DeviceArea {
     Display,
     /// Battery and charging (UPower).
     Power,
-    /// The address book shared with the phone's own apps (evolution-data-server).
-    Contacts,
     /// Screen lock (Chariox PIN lock and the desktop shell's lock state).
     Lock,
     Airplane,
@@ -33,14 +33,13 @@ pub enum DeviceArea {
 }
 
 impl DeviceArea {
-    pub const ALL: [DeviceArea; 12] = [
+    pub const ALL: [DeviceArea; 11] = [
         DeviceArea::Network,
         DeviceArea::Bluetooth,
         DeviceArea::Modem,
         DeviceArea::Sound,
         DeviceArea::Display,
         DeviceArea::Power,
-        DeviceArea::Contacts,
         DeviceArea::Lock,
         DeviceArea::Airplane,
         DeviceArea::Notifications,
@@ -64,10 +63,8 @@ pub enum DeviceCommand {
     Sound(SoundCommand),
     /// Screen brightness: read from the kernel backlight, set through logind.
     Display(DisplayCommand),
-    /// Battery and charging through UPower; read only.
+    /// Battery and charging through UPower, and battery saving.
     Power(PowerCommand),
-    /// The person's address book through evolution-data-server, the one the phone's own apps use.
-    Contacts(ContactsCommand),
     /// Screen lock on this device: Chariox PIN lock and shell lock state.
     Lock(LockCommand),
     Airplane(AirplaneCommand),
@@ -75,8 +72,12 @@ pub enum DeviceCommand {
     /// Camera listing, settings, viewfinder, photo/video capture, gallery and agent rules.
     Camera(CameraCommand),
     Location(LocationCommand),
+    /// The person's other devices that this phone signs in. Only from this device's own screen.
+    SignIns(SignInsCommand),
 }
 
+/// How long the person has to answer the card of an agent's camera call.
+pub const CAMERA_CARD_WAIT: Duration = Duration::from_secs(120);
 /// Capturing a photo or short video may wait for sensor warm-up, countdown timer, and encoding.
 pub const CAMERA_CAPTURE_WAIT: Duration = Duration::from_secs(45);
 
@@ -107,13 +108,8 @@ impl DeviceCommand {
                 | Self::Power(PowerCommand::Status)
                 | Self::Airplane(AirplaneCommand::Status)
                 | Self::Notifications(NotificationsCommand::Status)
-                | Self::Contacts(
-                    ContactsCommand::List { .. }
-                        | ContactsCommand::Get { .. }
-                        | ContactsCommand::PreviewImport { .. }
-                        | ContactsCommand::ExportVcard { .. },
-                )
                 | Self::Lock(LockCommand::Status)
+                | Self::SignIns(SignInsCommand::Status {} | SignInsCommand::ShowCode { .. })
                 | Self::Location(
                     LocationCommand::Status {}
                         | LocationCommand::Summary {}
@@ -128,17 +124,17 @@ impl DeviceCommand {
         )
     }
 
-    /// The area whose state the command reads or changes; listing the areas belongs to none.
+    /// The area whose state the command reads or changes; listing the areas and signing in other
+    /// devices belong to none.
     pub fn area(&self) -> Option<DeviceArea> {
         Some(match self {
-            Self::Areas => return None,
+            Self::Areas | Self::SignIns(_) => return None,
             Self::Wifi(_) => DeviceArea::Network,
             Self::Bluetooth(_) => DeviceArea::Bluetooth,
             Self::Mobile(_) => DeviceArea::Modem,
             Self::Sound(_) => DeviceArea::Sound,
             Self::Display(_) => DeviceArea::Display,
             Self::Power(_) => DeviceArea::Power,
-            Self::Contacts(_) => DeviceArea::Contacts,
             Self::Lock(_) => DeviceArea::Lock,
             Self::Airplane(_) => DeviceArea::Airplane,
             Self::Notifications(_) => DeviceArea::Notifications,
@@ -147,23 +143,21 @@ impl DeviceCommand {
         })
     }
 
-    /// The read that answers everything the settings panel of `area` shows. The address book
-    /// has none: its list depends on what the person searches for.
-    pub fn status_of(area: DeviceArea) -> Option<Self> {
-        Some(match area {
+    /// The read that answers everything the settings panel of `area` shows.
+    pub fn status_of(area: DeviceArea) -> Self {
+        match area {
             DeviceArea::Network => Self::Wifi(WifiCommand::Status {}),
             DeviceArea::Bluetooth => Self::Bluetooth(BluetoothCommand::Status),
             DeviceArea::Modem => Self::Mobile(MobileCommand::Status),
             DeviceArea::Sound => Self::Sound(SoundCommand::Status),
             DeviceArea::Display => Self::Display(DisplayCommand::Status),
             DeviceArea::Power => Self::Power(PowerCommand::Status),
-            DeviceArea::Contacts => return None,
             DeviceArea::Lock => Self::Lock(LockCommand::Status),
             DeviceArea::Airplane => Self::Airplane(AirplaneCommand::Status),
             DeviceArea::Notifications => Self::Notifications(NotificationsCommand::Status),
             DeviceArea::Location => Self::Location(LocationCommand::Status {}),
             DeviceArea::Camera => Self::Camera(CameraCommand::Status {}),
-        })
+        }
     }
 
     /// How long the command may wait for a network or another device before it answers; zero
@@ -175,9 +169,14 @@ impl DeviceCommand {
                 BLUETOOTH_LINK_WAIT + BLUETOOTH_PAIR_ANSWER_WAIT
             }
             Self::Bluetooth(BluetoothCommand::Connect { .. }) => BLUETOOTH_LINK_WAIT,
+            // Looking at what cameras and files there are asks nobody; everything else may ask.
+            Self::Camera(
+                CameraCommand::Status {} | CameraCommand::List {} | CameraCommand::Gallery { .. },
+            ) => Duration::ZERO,
             Self::Camera(
                 CameraCommand::CapturePhoto { .. } | CameraCommand::CaptureVideo { .. },
-            ) => CAMERA_CAPTURE_WAIT,
+            ) => CAMERA_CARD_WAIT + CAMERA_CAPTURE_WAIT,
+            Self::Camera(_) => CAMERA_CARD_WAIT,
             Self::Location(LocationCommand::Current {} | LocationCommand::Start { .. }) => {
                 Duration::from_secs(240)
             }
@@ -292,201 +291,8 @@ pub enum DisplayCommand {
 pub enum PowerCommand {
     /// The battery's charge, whether it charges, and whether the machine is on external power.
     Status,
-}
-
-/// How many contacts `list` answers with when the request names no `limit`.
-pub const CONTACTS_LIST_LIMIT: u16 = 50;
-/// The most contacts one `list` answers with.
-pub const CONTACTS_LIST_LIMIT_MAX: u16 = 2000;
-
-/// Contact data is the person's: `Debug` tells the step, the contact's id and counts only.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
-pub enum ContactsCommand {
-    /// The contacts sorted by name. `query` keeps those whose name, organization or an email
-    /// address contains it, or one of whose phone numbers it is: spaces, dashes and brackets do
-    /// not count, and a national number finds its `+` country-code form. `limit` is 1 to 2000,
-    /// 50 when absent.
-    List {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        query: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        limit: Option<u16>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        offset: Option<u32>,
-    },
-    /// One contact with its note, organization, favorite/My Card flags and photo.
-    Get { id: String },
-    /// Adds a contact; it needs a name, a phone number or an email address.
-    Create {
-        name: String,
-        phones: Vec<ContactPhone>,
-        emails: Vec<ContactEmail>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        note: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        organization: Option<String>,
-        #[serde(default)]
-        favorite: bool,
-        #[serde(default)]
-        is_me: bool,
-    },
-    /// Replaces these fields of a contact: a phone, an email, the note or the organization left
-    /// out is removed. Everything else the address book holds about the contact, such as its
-    /// photo and addresses, stays as it is.
-    Update {
-        id: String,
-        name: String,
-        phones: Vec<ContactPhone>,
-        emails: Vec<ContactEmail>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        note: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        organization: Option<String>,
-        #[serde(default)]
-        favorite: bool,
-        #[serde(default)]
-        is_me: bool,
-    },
-    /// Removes a contact from the address book, for the phone's own apps too.
-    Delete { id: String },
-    /// Dry-run preview of importing a vCard 2.1/3.0/4.0 file or inline text; mutates nothing.
-    PreviewImport {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        vcard_text: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        path: Option<String>,
-    },
-    /// Imports a vCard 2.1/3.0/4.0 file or inline text, merging duplicates and recording an
-    /// in-memory undo batch.
-    ImportVcard {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        vcard_text: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        path: Option<String>,
-    },
-    /// Reverts a recent `import_vcard` batch, removing created contacts and restoring merged ones.
-    UndoImport { batch_id: String },
-    /// Exports all contacts (when `ids` is absent or empty) or the named contacts as vCard text.
-    ExportVcard {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        ids: Option<Vec<String>>,
-    },
-}
-
-impl fmt::Debug for ContactsCommand {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::List {
-                query,
-                limit,
-                offset,
-            } => formatter
-                .debug_struct("List")
-                .field("query", &query.as_ref().map(|_| "[REDACTED]"))
-                .field("limit", limit)
-                .field("offset", offset)
-                .finish(),
-            Self::Get { id } => formatter.debug_struct("Get").field("id", id).finish(),
-            Self::Create {
-                phones,
-                emails,
-                favorite,
-                is_me,
-                ..
-            } => formatter
-                .debug_struct("Create")
-                .field("phones", &phones.len())
-                .field("emails", &emails.len())
-                .field("favorite", favorite)
-                .field("is_me", is_me)
-                .finish_non_exhaustive(),
-            Self::Update {
-                id,
-                phones,
-                emails,
-                favorite,
-                is_me,
-                ..
-            } => formatter
-                .debug_struct("Update")
-                .field("id", id)
-                .field("phones", &phones.len())
-                .field("emails", &emails.len())
-                .field("favorite", favorite)
-                .field("is_me", is_me)
-                .finish_non_exhaustive(),
-            Self::Delete { id } => formatter.debug_struct("Delete").field("id", id).finish(),
-            Self::PreviewImport { vcard_text, path } => formatter
-                .debug_struct("PreviewImport")
-                .field("has_vcard_text", &vcard_text.is_some())
-                .field("has_path", &path.is_some())
-                .finish(),
-            Self::ImportVcard { vcard_text, path } => formatter
-                .debug_struct("ImportVcard")
-                .field("has_vcard_text", &vcard_text.is_some())
-                .field("has_path", &path.is_some())
-                .finish(),
-            Self::UndoImport { batch_id } => formatter
-                .debug_struct("UndoImport")
-                .field("batch_id", batch_id)
-                .finish(),
-            Self::ExportVcard { ids } => formatter
-                .debug_struct("ExportVcard")
-                .field("ids_count", &ids.as_ref().map(Vec::len))
-                .finish(),
-        }
-    }
-}
-
-/// One phone number of a contact, written as the person wrote it.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ContactPhone {
-    pub number: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub label: Option<ContactPhoneLabel>,
-}
-
-impl fmt::Debug for ContactPhone {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("ContactPhone([REDACTED])")
-    }
-}
-
-/// The labels the phone's contacts app shows for a number.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ContactPhoneLabel {
-    Mobile,
-    Home,
-    Work,
-    /// Another kind of number, such as a fax.
-    Other,
-}
-
-/// One email address of a contact.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ContactEmail {
-    pub address: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub label: Option<ContactEmailLabel>,
-}
-
-impl fmt::Debug for ContactEmail {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("ContactEmail([REDACTED])")
-    }
-}
-
-/// The labels the phone's contacts app shows for an email address.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ContactEmailLabel {
-    Home,
-    Work,
-    Other,
+    /// Turns battery saving on or off on a machine with a battery.
+    SetBatterySaving { enabled: bool },
 }
 
 /// A SIM PIN the person typed. Redacted in `Debug`, request logs and replays; zeroed on drop.
@@ -561,11 +367,107 @@ pub enum LockCommand {
     },
     /// Clears the Chariox screen-lock PIN after verifying `current_pin`.
     ClearPin { current_pin: DevicePin },
+    /// Starts or stops listening on this device's own locked screen, as a double press of its power key does.
+    Talk { on: bool },
+    /// Which agent the person sees on this device's own screen, so that a double press of the power key talks to it.
+    /// `None`: the default Assistant.
+    TalkTo {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent: Option<LockTalkAgent>,
+    },
+    /// Whether a double press of the power key talks to an agent, also while the device is locked.
+    SetTalkWhileLocked { on: bool },
     /// Sets the idle/screen-off auto-lock delay in seconds (`None` = manual lock only).
     SetAutoLock {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         seconds: Option<u64>,
     },
+    /// Pauses what `LockState.sound` shows. From this device's own screen only, also while locked.
+    PauseSound,
+    /// Goes on with it, on this device's own speaker.
+    ResumeSound,
+}
+
+/// Signing in the person's other devices with this phone (row 1926). The connected service decides;
+/// the PIN is checked on this device and never leaves it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum SignInsCommand {
+    /// Whether this phone may sign in other devices, and the devices that are signed in.
+    Status {},
+    /// The device that waits with this code. Approves nothing.
+    ShowCode { code: String },
+    /// Signs in the device that waits with this code.
+    Approve { code: String, pin: DevicePin },
+    /// Turns the device that waits with this code away.
+    Refuse { code: String },
+    /// Confirms the permission that the person turned on in a browser.
+    Allow { pin: DevicePin },
+    /// Takes this phone's permission away.
+    Disallow {},
+    /// Signs one device out.
+    SignOut { id: String },
+}
+
+/// Whether this phone may sign in other devices.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SignInsPermission {
+    Off,
+    /// Turned on in a browser; the person has not confirmed it on this phone yet.
+    Waiting,
+    On,
+}
+
+/// One device that a phone of the person signed in.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignedInDevice {
+    pub id: String,
+    /// What the device says it is, for example "Firefox on Windows".
+    pub device: String,
+    /// The town of its internet address; absent when it is not known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub place: Option<String>,
+    pub phone_name: String,
+    pub signed_in_at: String,
+    pub expires_at: String,
+}
+
+/// The device that waits with a code.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WaitingDevice {
+    pub code: String,
+    pub device: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub place: Option<String>,
+    pub requested_at: String,
+    pub expires_at: String,
+    pub signed_in_for_days: u32,
+    /// This phone approved it already; the device collects the sign-in by itself.
+    pub approved: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SignInsResult {
+    /// The state after the command.
+    State {
+        permission: SignInsPermission,
+        /// Without a PIN this phone can approve nothing.
+        pin_configured: bool,
+        devices: Vec<SignedInDevice>,
+    },
+    Waiting {
+        waiting: WaitingDevice,
+    },
+    Approved {
+        device: String,
+    },
+    Refused {
+        device: String,
+    },
+    /// The permission was changed, or the device was signed out.
+    Done {},
 }
 
 /// A device screen-lock PIN the person typed. Redacted in `Debug`, request logs and replays;
@@ -649,10 +551,6 @@ pub enum DeviceResult {
     Power {
         power: PowerState,
     },
-    /// What the contacts command found or left in the address book.
-    Contacts {
-        contacts: ContactsResult,
-    },
     /// The device screen-lock state after the command.
     Lock {
         lock: LockState,
@@ -665,6 +563,9 @@ pub enum DeviceResult {
     },
     Location {
         location: Box<LocationResult>,
+    },
+    SignIns {
+        sign_ins: SignInsResult,
     },
     /// The camera state, capture result, preview frame or gallery output.
     Camera {
@@ -876,6 +777,9 @@ pub struct PowerState {
     /// Why a plugged-in battery is not actively charging; omitted while charging or unplugged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub not_charging_reason: Option<NotChargingReason>,
+    /// Whether battery saving is on; absent from a kernel that does not know it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub battery_saving: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -912,225 +816,6 @@ pub enum BatteryWarning {
     Critical,
     /// So low that the machine is about to shut down or hibernate by itself.
     ShutdownImminent,
-}
-
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-pub enum ContactsResult {
-    /// The answer to `list`: the first `limit` matching contacts by name, then by id. `total`
-    /// counts every match, so it is larger than the list when the limit cut it.
-    List {
-        contacts: Vec<ContactSummary>,
-        total: u32,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        next_offset: Option<u32>,
-    },
-    /// The answer to `get`, `create` and `update`: the contact as the address book holds it now.
-    Contact { contact: Contact },
-    /// The answer to `delete`: the contact with this id is gone.
-    Deleted { id: String },
-    /// The answer to `preview_import`: what importing this vCard payload would create or merge.
-    ImportPreview {
-        total_in_file: u32,
-        new_count: u32,
-        merge_count: u32,
-        unchanged_count: u32,
-        skipped_count: u32,
-        items: Vec<ContactImportPreviewItem>,
-    },
-    /// The answer to `import_vcard`: what was created or merged and the batch id for undo.
-    Imported {
-        batch_id: String,
-        total_in_file: u32,
-        created: u32,
-        merged: u32,
-        unchanged: u32,
-        skipped: u32,
-    },
-    /// The answer to `undo_import`: how many contacts were removed and restored.
-    ImportUndone {
-        batch_id: String,
-        removed: u32,
-        restored: u32,
-    },
-    /// The answer to `export_vcard`: vCard text for the exported contacts.
-    Exported { vcard_text: String, count: u32 },
-}
-
-impl fmt::Debug for ContactsResult {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::List {
-                contacts,
-                total,
-                next_offset,
-            } => formatter
-                .debug_struct("List")
-                .field("contacts", contacts)
-                .field("total", total)
-                .field("next_offset", next_offset)
-                .finish(),
-            Self::Contact { contact } => formatter
-                .debug_struct("Contact")
-                .field("contact", contact)
-                .finish(),
-            Self::Deleted { id } => formatter.debug_struct("Deleted").field("id", id).finish(),
-            Self::ImportPreview {
-                total_in_file,
-                new_count,
-                merge_count,
-                unchanged_count,
-                skipped_count,
-                items,
-            } => formatter
-                .debug_struct("ImportPreview")
-                .field("total_in_file", total_in_file)
-                .field("new_count", new_count)
-                .field("merge_count", merge_count)
-                .field("unchanged_count", unchanged_count)
-                .field("skipped_count", skipped_count)
-                .field("items", &items.len())
-                .finish(),
-            Self::Imported {
-                batch_id,
-                total_in_file,
-                created,
-                merged,
-                unchanged,
-                skipped,
-            } => formatter
-                .debug_struct("Imported")
-                .field("batch_id", batch_id)
-                .field("total_in_file", total_in_file)
-                .field("created", created)
-                .field("merged", merged)
-                .field("unchanged", unchanged)
-                .field("skipped", skipped)
-                .finish(),
-            Self::ImportUndone {
-                batch_id,
-                removed,
-                restored,
-            } => formatter
-                .debug_struct("ImportUndone")
-                .field("batch_id", batch_id)
-                .field("removed", removed)
-                .field("restored", restored)
-                .finish(),
-            Self::Exported { vcard_text, count } => formatter
-                .debug_struct("Exported")
-                .field("bytes", &vcard_text.len())
-                .field("count", count)
-                .finish(),
-        }
-    }
-}
-
-/// What importing one vCard entry would do to the address book.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ContactImportAction {
-    Create,
-    Merge,
-    Unchanged,
-}
-
-/// One non-skipped contact in a vCard import preview. `Debug` tells the action, target id and counts only.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ContactImportPreviewItem {
-    pub action: ContactImportAction,
-    pub name: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub existing_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub existing_name: Option<String>,
-    pub phones: Vec<ContactPhone>,
-    pub emails: Vec<ContactEmail>,
-    pub has_photo: bool,
-}
-
-impl fmt::Debug for ContactImportPreviewItem {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("ContactImportPreviewItem")
-            .field("action", &self.action)
-            .field("existing_id", &self.existing_id)
-            .field("phones", &self.phones.len())
-            .field("emails", &self.emails.len())
-            .field("has_photo", &self.has_photo)
-            .finish_non_exhaustive()
-    }
-}
-
-/// A contact as a list shows it. `Debug` tells its id and counts only.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ContactSummary {
-    /// The address book's own id of the contact; `get`, `update` and `delete` name it by this.
-    pub id: String,
-    /// The name the phone's apps show; empty for a contact saved with a number or address only.
-    pub name: String,
-    pub phones: Vec<ContactPhone>,
-    pub emails: Vec<ContactEmail>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub organization: Option<String>,
-    #[serde(default)]
-    pub favorite: bool,
-    #[serde(default)]
-    pub is_me: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub photo_data_url: Option<String>,
-}
-
-impl fmt::Debug for ContactSummary {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("ContactSummary")
-            .field("id", &self.id)
-            .field("phones", &self.phones.len())
-            .field("emails", &self.emails.len())
-            .field("favorite", &self.favorite)
-            .field("is_me", &self.is_me)
-            .field("has_photo", &self.photo_data_url.is_some())
-            .finish_non_exhaustive()
-    }
-}
-
-/// A contact with everything Chariox reads of it. `Debug` tells its id and counts only.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Contact {
-    /// The address book's own id of the contact; `get`, `update` and `delete` name it by this.
-    pub id: String,
-    /// The name the phone's apps show; empty for a contact saved with a number or address only.
-    pub name: String,
-    pub phones: Vec<ContactPhone>,
-    pub emails: Vec<ContactEmail>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub note: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub organization: Option<String>,
-    #[serde(default)]
-    pub favorite: bool,
-    #[serde(default)]
-    pub is_me: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub photo_data_url: Option<String>,
-}
-
-impl fmt::Debug for Contact {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("Contact")
-            .field("id", &self.id)
-            .field("phones", &self.phones.len())
-            .field("emails", &self.emails.len())
-            .field("favorite", &self.favorite)
-            .field("is_me", &self.is_me)
-            .field("has_photo", &self.photo_data_url.is_some())
-            .finish_non_exhaustive()
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -1180,6 +865,19 @@ pub struct LockScreenCard {
     pub created_at_ms: u64,
 }
 
+/// What an App plays on this device's own speaker, as the App names it for the person. Unlike a card
+/// it is shown with its words: the person started it, and it is heard in the room anyway.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LockScreenSound {
+    pub title: String,
+    /// The artist, the album or the station's own words.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub line: String,
+    /// False while it is paused.
+    pub playing: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LockState {
@@ -1220,6 +918,82 @@ pub struct LockState {
     /// owner terminals while `locked && !do_not_disturb`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cards: Vec<LockScreenCard>,
+    /// What plays here. Only for this device's own screen, and only while `locked`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sound: Option<LockScreenSound>,
+    /// What the phone hears after a double press of its power key. Only for this device's own locked screen.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub talk: Option<LockTalk>,
+    /// Whether a double press of the power key talks to an agent. `None`: the person was not asked yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub talk_while_locked: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LockTalkAgent {
+    pub session_id: String,
+    pub agent_id: String,
+}
+
+/// Talking to the locked phone, from the double press until the screen goes dark or the phone is unlocked.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LockTalk {
+    pub state: LockTalkState,
+    /// The words understood so far.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub words: String,
+    /// How loud it was, 0 to 100, the newest last. Empty in silence, and when the microphone is off.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub levels: Vec<u8>,
+    /// The name of the agent that listens and answers.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub agent: String,
+    /// What it has answered so far, as it is said.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub answer: String,
+}
+
+impl LockTalk {
+    pub fn new(state: LockTalkState) -> Self {
+        Self {
+            state,
+            words: String::new(),
+            levels: Vec::new(),
+            agent: String::new(),
+            answer: String::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LockTalkState {
+    /// The microphone records.
+    Listening,
+    /// The person stopped; the last words are being worked out. The microphone is off, as in every later state.
+    Understanding,
+    Heard,
+    /// The agent has the words; its answer has not begun.
+    Thinking,
+    Answering,
+    Answered,
+    /// The agent wants to do something that waits for the unlock.
+    WaitsForUnlock,
+    NothingHeard,
+    NoMicrophone,
+    /// The speech recognition model is not on this device.
+    NoSpeechModel,
+    /// There is no agent to talk to.
+    NoAgent,
+    /// The person has not turned talking while locked on.
+    TurnedOff,
+    /// The person has not recorded their voice, so nobody can be told from them.
+    VoiceNotRecorded,
+    /// It did not sound like the person; no agent gets the words.
+    AnotherVoice,
+    Failed,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1276,15 +1050,6 @@ pub enum CameraCaptureMode {
     #[default]
     Photo,
     Video,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CameraAgentPolicy {
-    #[default]
-    Allow,
-    Ask,
-    Deny,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -1365,10 +1130,15 @@ pub struct CameraMediaItem {
     pub facing: Option<CameraFacing>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+/// A deleted photo or video that can still be brought back.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct CameraPolicy {
-    pub allow_agents: CameraAgentPolicy,
+pub struct CameraDeletedItem {
+    /// Where it was, and where it comes back.
+    pub path: String,
+    pub name: String,
+    pub kind: CameraMediaKind,
+    pub deleted_at_ms: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1378,9 +1148,10 @@ pub struct CameraState {
     pub cameras: Vec<CameraDevice>,
     pub settings: CameraSettings,
     pub active: CameraActivity,
-    pub policy: CameraPolicy,
     pub save_dir: String,
     pub gallery: Vec<CameraMediaItem>,
+    /// Deleted photos and videos that can still be brought back, newest deletion first.
+    pub deleted: Vec<CameraDeletedItem>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1398,7 +1169,7 @@ pub struct CameraPreviewFrame {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum CameraCommand {
-    /// Full camera state: available lenses, current settings, live in-use indicator, policy and gallery.
+    /// Full camera state: available lenses, current settings, live in-use indicator and gallery.
     Status {},
     /// List available cameras on this machine.
     List {},
@@ -1467,10 +1238,10 @@ pub enum CameraCommand {
     },
     /// Read one captured file from the camera folder as base64 for previewing in the gallery.
     ReadMedia { path: String },
-    /// Remove one captured file from the camera folder.
+    /// Delete one captured file. It can be brought back for a day.
     DeleteMedia { path: String },
-    /// Owner-only: update the person's rule for agent camera access.
-    SetPolicy { allow_agents: CameraAgentPolicy },
+    /// Bring a deleted file back to where it was.
+    UndoDelete { path: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1492,6 +1263,7 @@ pub enum CameraResult {
     },
     Gallery {
         items: Vec<CameraMediaItem>,
+        deleted: Vec<CameraDeletedItem>,
         save_dir: String,
         revision: u64,
     },
@@ -1500,6 +1272,10 @@ pub enum CameraResult {
         data_base64: String,
     },
     Deleted {
+        path: String,
+        state: CameraState,
+    },
+    Restored {
         path: String,
         state: CameraState,
     },

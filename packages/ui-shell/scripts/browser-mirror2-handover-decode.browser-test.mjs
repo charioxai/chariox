@@ -337,3 +337,57 @@ test('Row 1449: readyForHandover propagates clipped image rect across partially 
   assert.equal(out.visibleDecodeCalls, 1, `expected visible child-iframe <img> decode() awaited, got ${out.visibleDecodeCalls}`)
   assert.equal(out.visibleDecoded, true, `expected visible child-iframe <img> decode() to finish before handover`)
 })
+
+test('Row 1449: the picture on screen waits for what the page shows, not for a file in slices nothing on screen uses, and never for long', async t => {
+  const browser = await launchChrome()
+  t.after(() => browser.close())
+  const page = await openHarness(browser)
+
+  const out = await page.evaluate(async () => {
+    const pngBytes = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPj/HwADBwIAMCbHYQAAAABJRU5ErkJggg=='
+    const raw = Uint8Array.from(atob(pngBytes), ch => ch.charCodeAt(0))
+    const digest = [...new Uint8Array(await crypto.subtle.digest('SHA-256', raw))].map(b => b.toString(16).padStart(2, '0')).join('')
+    const whole = key => ({ key, resource_id: digest, mime_type: 'image/png', data_base64: pngBytes })
+    const head = { wire: 2, subscription_id: 's1', tab_id: 't1', generation: 1, css_width: 800, css_height: 600, device_scale_factor: 1, scroll: [0, 0], focused: null, selection: null, tiles: [] }
+    const open = async (document_id, top, resources) => {
+      const renderer = new Mirror2.BrowserMirror2Renderer(document.getElementById('host'), async () => ({ accepted: true }))
+      await renderer.ready()
+      renderer.requireNativeFonts(true)
+      await renderer.apply({
+        ...head, document_id, reset: true, snapshot_complete: true, root: 'n1', page_wheel: false, sequence: 1, base_sequence: null, resources,
+        ops: [{ op: 'fonts', id: 'n1', required: [] }],
+        nodes: [
+          { id: 'n1', parent: null, kind: 'document' },
+          { id: 'n2', parent: 'n1', kind: 'element', tag: 'html' },
+          { id: 'n3', parent: 'n2', kind: 'element', tag: 'head' },
+          { id: 'n4', parent: 'n2', kind: 'element', tag: 'body', attrs: { style: 'margin:0' } },
+          { id: 'n5', parent: 'n4', kind: 'element', tag: 'p' },
+          { id: 'n6', parent: 'n5', kind: 'text', text: 'the page' },
+          { id: 'n7', parent: 'n4', kind: 'element', tag: 'img', attrs: { style: `position:absolute;top:${top}px;width:100px;height:100px` }, res: 'r1' },
+        ],
+      })
+      return renderer
+    }
+    const cut = 40
+    const below = await open('doc-below', 9000, [{ ...whole('r1'), data_base64: pngBytes.slice(0, cut), offset: 0, total: pngBytes.length }])
+    const offScreen = await below.readyForHandover()
+    below.close()
+
+    // The picture on screen never comes, while others keep coming.
+    const missing = await open('doc-missing', 100, []), start = performance.now()
+    let sequence = 1, waited = null
+    const first = await missing.readyForHandover()
+    while (performance.now() - start < 8000) {
+      await new Promise(resolve => setTimeout(resolve, 250))
+      sequence++
+      await missing.apply({ ...head, document_id: 'doc-missing', reset: false, sequence, base_sequence: sequence - 1, resources: [whole(`r${sequence}0`)], ops: [] })
+      if (await missing.readyForHandover()) { waited = performance.now() - start; break }
+    }
+    missing.close()
+    return { offScreen, first, waited }
+  })
+
+  assert.equal(out.offScreen, true, 'a file that nothing on screen uses holds the page')
+  assert.equal(out.first, false, 'a missing picture on screen holds the page at first')
+  assert.ok(out.waited !== null && out.waited < 4000, `the page was held for ${out.waited} ms`)
+})

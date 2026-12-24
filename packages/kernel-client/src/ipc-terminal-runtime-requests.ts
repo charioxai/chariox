@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
 import type { NativeInteractionOrigin } from "./kernel-types-runtime.js"
 
 import type { PromptAttachmentPart } from "./kernel-types.js"
@@ -187,7 +189,7 @@ export function createAgentNotificationTriggerRequest(options: {
 export function updateAgentTriggerRequest(
   sessionId: string,
   triggerId: string,
-  changes: { busyPolicy?: AgentTriggerBusyPolicy; prompt?: string; enabled?: boolean },
+  changes: { busyPolicy?: AgentTriggerBusyPolicy; prompt?: string; enabled?: boolean; /** The address of an HTTP trigger gets a new key; the old address is refused. */ newKey?: true },
 ) {
   return {
     UpdateAgentTrigger: {
@@ -196,6 +198,7 @@ export function updateAgentTriggerRequest(
       ...(changes.busyPolicy ? { busy_policy: changes.busyPolicy } : {}),
       ...(changes.prompt !== undefined ? { prompt: changes.prompt } : {}),
       ...(changes.enabled !== undefined ? { enabled: changes.enabled } : {}),
+      ...(changes.newKey ? { new_key: true } : {}),
     },
   }
 }
@@ -494,6 +497,7 @@ export function invokeAgentTriggerRequest(sessionId: string, triggerId: string, 
   return { InvokeAgentTrigger: { session_id: sessionId, trigger_id: triggerId, input, ...(http ? { http } : {}) } }
 }
 
-export function readAgentTriggerTranscriptRequest(sessionId: string, triggerId: string, cursor: { before_sequence: number } | null = null) {
-  return { ReadAgentTriggerTranscript: { session_id: sessionId, trigger_id: triggerId, cursor } }
+/** Protocol 1070: what one visitor of the trigger's page may read; `before` pages back through their own requests. */
+export function readAgentTriggerTranscriptRequest(sessionId: string, triggerId: string, visitor: string, before: number | null = null) {
+  return { ReadAgentTriggerTranscript: { session_id: sessionId, trigger_id: triggerId, visitor, before } }
 }

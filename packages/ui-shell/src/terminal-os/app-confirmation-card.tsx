@@ -1,45 +1,32 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-// What a person confirms for an App action, as the kernel's own card states it: the App and publisher it verified and the action's name.
-// The App's own preview of the exact input sits directly on the card when its backend serves structured rows and no browser region is
-// required; raw JSON input stays tucked under Technical details by default while remaining inspectable.
+// What a person answers when an agent wants to use an App: the App and the group of actions in the title, what the App says such an
+// action does to the world, and the App's own rows for this call (or the call's input when it has none). The rest sits under
+// Technical details.
 import { memo, useState } from "react"
 import { runtimeCardCopy } from "@chariox/kernel-client/runtime-card-copy"
-import { hasInlineAppConfirmationPreview, type AppConfirmation, type RoomInteraction, type RoomInteractionChoice } from "@chariox/terminal-domain"
+import { appConfirmationRows, type AppConfirmation } from "@chariox/terminal-domain"
 import { ActionControl } from "./action-control.js"
 
 const isTruncatedInput = (input: string) => /\n… \d+ more bytes$/.test(input)
 
-export { hasInlineAppConfirmationPreview }
+/** "Someone else will receive or see it. It cannot be undone." in the words the kernel's own message uses; empty when the App says neither. */
+export const appConfirmationFacts = (confirmation: AppConfirmation): string =>
+  confirmation.labels.map(label => runtimeCardCopy.app_view_confirmation[`fact_${label}`]).join(" ")
 
-/** Whether a choice cancels an `app_view_confirmation` card (kept visible/enabled even when styled secondary). */
-export function isAppConfirmationCancelChoice(choice: Pick<RoomInteractionChoice, "id" | "style">): boolean {
-  return choice.id === "cancel" || choice.style === "danger"
-}
-
-/** Plain-words heading for an `app_view_confirmation` card: prefers the kernel's plain title over raw `Confirm <action>` jargon. */
-export function appConfirmationTitle(interaction: RoomInteraction, asker: string): string {
-  const confirming = interaction.appConfirmation
-  if (!confirming) return interaction.title
-  const raw = interaction.title.trim()
-  if (raw && raw !== `Confirm ${confirming.actionName}`) return raw
-  if (hasInlineAppConfirmationPreview(interaction)) {
-    const words = confirming.actionName.replace(/_/g, " ").trim()
-    return words ? `${words.charAt(0).toUpperCase()}${words.slice(1)}?` : `${asker} asks you to confirm`
-  }
-  return `${asker} asks you to confirm ${confirming.actionName}`
-}
-
-/** Structured preview rows (`To`, `Subject`, `Text`, etc.) rendered inline on the card with zero raw JSON. */
-export const AppConfirmationPreviewRows = memo(function AppConfirmationPreviewRows({ preview, className = "work-preview-rows" }: { readonly preview: NonNullable<AppConfirmation["preview"]>; readonly className?: string }) {
+/** What the action does and what it is about, on the card itself. */
+export const AppConfirmationSummary = memo(function AppConfirmationSummary({ confirmation, className = "work-preview-rows" }: { readonly confirmation: AppConfirmation; readonly className?: string }) {
+  const facts = appConfirmationFacts(confirmation), rows = appConfirmationRows(confirmation)
+  if (!facts && rows.length === 0) return null
   return (
     <dl className={className} data-app-inline-preview>
-      {preview.map((row, index) => <div key={index}><dt>{row.label}</dt><dd>{row.value}</dd></div>)}
+      {rows.map((row, index) => <div key={index}><dt>{row.label}</dt><dd>{row.value}</dd></div>)}
+      {facts ? <div data-app-facts><dt>Note</dt><dd>{facts}</dd></div> : null}
     </dl>
   )
 })
 
-export const AppConfirmationDetail = memo(function AppConfirmationDetail({ confirmation, asker, title, onInspectFullInput }: { readonly confirmation: AppConfirmation; readonly asker: string; readonly title?: string; readonly onInspectFullInput?: () => Promise<string> }) {
+export const AppConfirmationDetail = memo(function AppConfirmationDetail({ confirmation, asker, title, onInspectFullInput }: { readonly confirmation: AppConfirmation; readonly asker: string; readonly title: string; readonly onInspectFullInput?: () => Promise<string> }) {
   const [fullInput, setFullInput] = useState<string | null>(null)
   const [loading, setLoading] = useState(false)
   const [inspectError, setInspectError] = useState<string | null>(null)
@@ -60,6 +47,7 @@ export const AppConfirmationDetail = memo(function AppConfirmationDetail({ confi
 
   const frameRows = (
     <dl className="pay-rows ap-ask-copy">
+      <div><dt>Agent</dt><dd>{asker}</dd></div>
       <div><dt>App</dt><dd>{confirmation.appName}</dd></div>
       <div><dt>Publisher</dt><dd>{confirmation.publisherName}</dd></div>
       <div><dt>Action</dt><dd>{confirmation.actionName}</dd></div>
@@ -82,23 +70,13 @@ export const AppConfirmationDetail = memo(function AppConfirmationDetail({ confi
     </>
   )
 
-  if (confirmation.preview?.length) {
-    return <>
-      <p className="ap-ask-text"><strong>{title || `${asker} asks you to confirm ${confirmation.actionName}`}</strong></p>
-      <dl className="pay-rows ap-ask-copy" data-app-preview>
-        {confirmation.preview.map((row, index) => <div key={index}><dt>{row.label}</dt><dd>{row.value}</dd></div>)}
-      </dl>
-      <details className="app-confirm-technical" data-app-technical-details>
-        <summary>Technical details</summary>
-        {frameRows}
-        {rawInput}
-      </details>
-    </>
-  }
-
   return <>
-    <p className="ap-ask-text"><strong>{asker} asks you to confirm {confirmation.actionName}</strong></p>
-    {frameRows}
-    {rawInput}
+    <p className="ap-ask-text"><strong>{title}</strong></p>
+    <AppConfirmationSummary confirmation={confirmation} className="pay-rows ap-ask-copy" />
+    <details className="app-confirm-technical" data-app-technical-details>
+      <summary>Technical details</summary>
+      {frameRows}
+      {rawInput}
+    </details>
   </>
 })

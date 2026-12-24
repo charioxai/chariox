@@ -620,6 +620,7 @@ fn leased_agent(id: &str, mode: Mode, level: Level) -> crate::execution_lease::L
         projected_provider_run: None,
         active_home_prompt_id: None,
         active_home_prompt_started_at_ms: None,
+        active_home_prompt_promoted_at_ms: None,
         applied_home_steer_ids: Vec::new(),
         home_steer_receipts: Vec::new(),
         replayable_completion: None,

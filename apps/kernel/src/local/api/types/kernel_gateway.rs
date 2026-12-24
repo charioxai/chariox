@@ -19,7 +19,15 @@ pub struct OnBehalfOf {
     /// forwarding agent's (row 1177).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub assistant: bool,
+    /// Local 1075 (row 1936): the origin kernel vouches, from its own record, that the agent works on a message the
+    /// person wrote. Sent with call and Inbox requests only, to a kernel that says it reads it; without it the
+    /// phone gives an agent of another kernel no words of a call.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub person_asked: bool,
 }
+
+/// A kernel that reads `OnBehalfOf.person_asked`; an older one refuses a request that carries it.
+pub const PERSON_ASKED_CAPABILITY: &str = "person_asked_v1";
 
 /// Protocol 568: the kernels this kernel's gateway can forward to.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -146,6 +154,9 @@ pub struct GatewayKernel {
     pub protocol: Option<u32>,
     /// Computed by this kernel from `protocol`; see [`GatewayKernelUpdate`].
     pub update: GatewayKernelUpdate,
+    /// Origin when an Assistant paired this kernel (`None` when the person did).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approved_by: Option<String>,
 }
 
 /// The word that names every kernel of the owner. A kernel really named `all` is addressed by

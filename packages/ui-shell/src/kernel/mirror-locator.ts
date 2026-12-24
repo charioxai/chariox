@@ -107,10 +107,11 @@ export function locateNode(doc: Node, at: Node, depth = 0): NodeLocator | null {
   path.reverse()
   return describe(at, path)
 }
-export function findNode(doc: Node, locator: NodeLocator): Node | null {
+export function findNode(doc: Node, locator: NodeLocator, depth = 0): Node | null {
+  if (depth > MAX_SCOPE_DEPTH) return null
   let root: Node | null | undefined = doc
   if (locator.root) {
-    const host = findNode(doc, locator.root)
+    const host = findNode(doc, locator.root, depth + 1)
     root = locator.scope === 'shadow' ? (host as Element | null)?.shadowRoot : (host as HTMLIFrameElement | null)?.contentDocument
   }
   if (!root) return null

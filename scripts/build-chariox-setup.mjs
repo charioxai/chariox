@@ -1,10 +1,13 @@
 #!/usr/bin/env node
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 // MP-07 / MP-08 / MP-11: generic unsigned Setup plus versioned bootstrap; no private keys.
 import { spawnSync } from "node:child_process"
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { dirname, join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
+import { BROWSER_FILES } from "../apps/setup/machine/host.mjs"
 import { defaultControlPlaneUrl } from "./lib/default-control-plane-url.mjs"
 const LINUX_SETUP_PLATFORMS = { "linux-x64": "Linux x86_64", "linux-arm64": "Linux arm64" }
 const ALL_SETUP_PLATFORMS = { ...LINUX_SETUP_PLATFORMS, "darwin-arm64": "Signed macOS" }
@@ -51,7 +54,7 @@ export async function linuxProviderArtifacts(repository) {
   const names = {
     claude: "@anthropic-ai/claude-code-linux-x64",
     codex: "@openai/codex-linux-x64",
-    opencode: "opencode-linux-x64-baseline",
+    opencode: "@opencode/cli-linux-x64-baseline",
   }
   return Object.fromEntries(Object.entries(names).map(([cli, pkg]) => {
     const version = versions[`CHARIOX_${cli.toUpperCase()}_VERSION`]
@@ -64,6 +67,16 @@ export async function linuxProviderArtifacts(repository) {
     }
     return [cli, { version, url: artifact.resolved, integrity: artifact.integrity }]
   }))
+}
+/** The official Node.js build one Linux Setup brings where the machine has none the kernel accepts (apps/setup/node.mjs). */
+export async function linuxNodeArtifact(repository, target) {
+  const lock = JSON.parse(await readFile(join(repository, "apps/setup/node-linux.lock.json"), "utf8")), pin = lock[target]
+  if (lock.schema !== "chariox.setup-node.v1" || !/^(?:2[2-9]|[3-9]\d)\.\d+\.\d+$/.test(lock.version) || !LINUX_SETUP_PLATFORMS[target]
+    || pin?.url !== `https://nodejs.org/dist/v${lock.version}/node-v${lock.version}-${target}.tar.gz`
+    || !/^[a-f0-9]{64}$/.test(pin.sha256) || !Number.isSafeInteger(pin.size) || pin.size < 1 || pin.size > 256 * 1024 ** 2) {
+    throw new Error(`apps/setup/node-linux.lock.json must pin the official Node.js build for ${target}`)
+  }
+  return { version: lock.version, ...pin }
 }
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const args = process.argv.slice(2), options = {}
@@ -78,12 +91,17 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   try {
     const source = await readFile(join(repository, "deploy/runtime-release/extract-release.py"), "utf8")
     const providerArtifacts = options.target === "linux-x64" ? await linuxProviderArtifacts(repository) : undefined
+    if (LINUX_SETUP_PLATFORMS[options.target]) build.nodeArtifact = await linuxNodeArtifact(repository, options.target)
     const buildToolchainLock = options.target === "linux-x64"
       ? await readFile(join(repository, "apps/setup/build-toolchain-linux-x64.lock"), "utf8")
       : undefined
+    const browserFiles = options.target.startsWith("linux-")
+      ? Object.fromEntries(await Promise.all(BROWSER_FILES.map(async name => [name, await readFile(join(repository, "deploy/local-linux", name), "utf8")])))
+      : undefined
     const entry = join(scratch, "entry.mjs")
-    await writeFile(entry, `import { runSetup } from ${JSON.stringify(join(repository, "apps/setup/main.mjs"))};\nrunSetup(${JSON.stringify({ ...build, extractorSource: source, providerArtifacts, buildToolchainLock })}).catch(error => {process.stderr.write("MP-07/MP-08/MP-11: Setup failed: " + (error instanceof Error ? error.message : "unknown installation failure") + "\\n");process.exitCode=1});\n`)
-    const result = spawnSync("bun", ["build", "--compile", `--target=bun-${options.target}`, entry, "--outfile", join(output, "chariox-setup")], { stdio: "inherit" })
+    await writeFile(entry, `import { runSetup } from ${JSON.stringify(join(repository, "apps/setup/main.mjs"))};\nrunSetup(${JSON.stringify({ ...build, extractorSource: source, providerArtifacts, buildToolchainLock, browserFiles })}).catch(error => {process.stderr.write("Setup failed: " + (error instanceof Error ? error.message : "unknown installation failure") + "\\n");process.exitCode=1});\n`)
+    const bunTarget = options.target === "linux-x64" ? "bun-linux-x64-baseline" : `bun-${options.target}`
+    const result = spawnSync("bun", ["build", "--compile", `--target=${bunTarget}`, entry, "--outfile", join(output, "chariox-setup")], { stdio: "inherit" })
     if (result.status !== 0) throw new Error("unsigned Setup compilation failed")
     await writeFile(join(output, "install.sh"), script, { mode: 0o755 })
     await writeFile(join(output, "build.json"), JSON.stringify({ schema: "chariox.setup-build.v1", sourceCommit: spawnSync("git", ["rev-parse", "HEAD"], { cwd: repository, encoding: "utf8" }).stdout.trim(), ...build, target: options.target, signed: false }) + "\n")

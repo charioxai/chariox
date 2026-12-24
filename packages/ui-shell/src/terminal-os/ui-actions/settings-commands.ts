@@ -9,7 +9,8 @@ export const SETTINGS_COMMAND_EVENT = "chariox-settings-command"
 export type SettingsCommand =
   | { readonly kind: "setTheme"; readonly theme: string }
   | { readonly kind: "addMachine"; readonly open: boolean }
-  | { readonly kind: "kernel"; readonly action: "remove" | "confirm_remove" | "cancel_remove" | "undo_remove" | "retry"; readonly kernelId?: string }
+  | { readonly kind: "kernel"; readonly action: "remove" | "confirm_remove" | "cancel_remove" | "undo_remove" | "retry"; readonly kernelId?: string; readonly confirm?: boolean }
+  | { readonly kind: "cloudAccount"; readonly action: "sign_in" | "cancel_sign_in" | "sign_out" }
   | { readonly kind: "restartBrowser"; readonly kernelId: string }
   | { readonly kind: "dictation"; readonly action: "set_service" | "download_model"; readonly kernelId: string; readonly service?: "local" | "openai" | "elevenlabs" | null }
   | { readonly kind: "notificationsView"; readonly tab?: "inbox" | "subscriptions" | "sources"; readonly grouped?: boolean; readonly retry?: boolean }

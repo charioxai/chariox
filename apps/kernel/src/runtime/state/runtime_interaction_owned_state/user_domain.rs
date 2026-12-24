@@ -24,11 +24,14 @@ impl KernelRuntimeOwnedState {
                 .timeout_sec()
                 .is_some_and(|seconds| (1..=3600).contains(&seconds))
         };
+        // The one question with a typed answer: the folder an App asks for. Its path is taken by
+        // `GrantAppFolder`, so a reply here still names one of the card's own choices.
+        let is_folder_request = interaction.folder_request().is_some();
         if interaction.agent_id().is_some()
             || interaction.kernel_operation_id().is_none()
-            || interaction.kind() != RuntimeInteractionKind::Permission
+            || (interaction.kind() != RuntimeInteractionKind::Permission && !is_folder_request)
             || interaction.default_on_timeout().is_some()
-            || interaction.custom_choice().is_some()
+            || (interaction.custom_choice().is_some() && !is_folder_request)
             || !valid_timeout
         {
             return Err(interaction_error("Invalid unattached kernel decision"));
@@ -84,6 +87,7 @@ impl KernelRuntimeOwnedState {
             self.passkey_prompts.record_change();
         }
         self.app_control.user_views().record_change(owner);
+        self.person_inbox_changes.record_change();
         Ok(())
     }
 
@@ -194,6 +198,7 @@ impl KernelRuntimeOwnedState {
         if let Some(owner) = &pending.kernel_operation_owner {
             self.app_control.user_views().record_change(owner);
         }
+        self.person_inbox_changes.record_change();
         if let Some(sender) = pending
             .responder
             .lock()

@@ -33,7 +33,8 @@ impl CommandRouter {
         // A client tries every kernel it is linked to and stops at this answer.
         if matches!(
             request,
-            LocalDaemonRequest::SyncPersonDoc(_)
+            LocalDaemonRequest::PersonContacts(_)
+                | LocalDaemonRequest::SyncPersonDoc(_)
                 | LocalDaemonRequest::ReadPersonAsset(_)
                 | LocalDaemonRequest::WritePersonAsset(_)
                 | LocalDaemonRequest::ReadLocalUiState(_)

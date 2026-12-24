@@ -178,6 +178,15 @@ pub(crate) async fn refresh_remote_inventory_projection(
             if verdict != LivePassVerdict::Publish {
                 return verdict;
             }
+            if directory.is_some() {
+                let current_directory = crate::runtime::cloud_relay_control::active_cloud_profile(
+                    &config_projection.snapshot(),
+                )
+                .map(relay_discovery::authorization::cloud_directory_key);
+                if current_directory != directory {
+                    return LivePassVerdict::Superseded;
+                }
+            }
             let mut fresh_linked_kernels = None;
             // Membership is the directory's: a machine Cloud no longer links (Remove unlinks it)
             // is forgotten by every kernel that remembers it through that directory, not only

@@ -4,6 +4,7 @@
 // for them.
 import { assertNotCancelled } from './browser-controller-actions.mjs';
 import { redactObservation, redactSnapshot } from './browser-controller-snapshot.mjs';
+import { setTimeout as setTimer } from 'node:timers';
 import { setTimeout as delay } from 'node:timers/promises';
 import { AgentToolRefusal } from './kernel-browser-refusal.mjs';
 import { topLevelNodeId } from './kernel-browser-node-ref.mjs';
@@ -33,8 +34,12 @@ function snapshotMatches(snapshot, { kind, value }) {
 }
 
 // The target's own URL follows same-document changes (pushState, hash) that the stored Tab list learns later.
+// The target's own URL follows same-document changes (pushState, hash) that the stored Tab list learns later. Chrome
+// already names the next address there while its page is on the way; until then the shown page's own address counts.
 async function liveUrl(host, tab) {
-  try { return (await host.browser.connection.send('Target.getTargetInfo', { targetId: tab.target_id }))?.targetInfo?.url ?? tab.url; }
+  const { browser } = host, target = tab.target_id;
+  if (arriving(host, tab)) return (browser.suspendedPageFrames.get(target) ?? browser.pageFramesByTarget.get(target))?.frame.url ?? '';
+  try { return (await browser.connection.send('Target.getTargetInfo', { targetId: target }))?.targetInfo?.url ?? tab.url; }
   catch { return tab.url; }
 }
 
@@ -42,8 +47,32 @@ async function liveUrl(host, tab) {
 // the next look reads the new one. A closed Tab, a restarted browser and a cancelled wait still end the wait, through
 // their own errors and the checks at the top of the loop.
 const replaced = error => error?.code === 'stale_document_reference';
+// A page whose server has not answered yet answers no reads either: the condition is not met, and the next look asks
+// again. Such a look ends with its slice, so other calls do not queue behind it.
+const loading = error => error?.code === 'browser_cdp_timeout';
+const arriving = (host, tab) => host.browser.arrivingTargets?.has(tab?.target_id) === true;
+function withinSlice(look, ms) {
+  let timer;
+  const over = new Promise((_, reject) => { timer = setTimer(() => reject(Object.assign(new Error('the page has not arrived'), { code: 'browser_cdp_timeout' })), ms); });
+  return Promise.race([look, over]).finally(() => clearTimeout(timer));
+}
 // Past the deadline the wait still needs a Tab to report; a few more tries ride out a navigation, not a storm of them.
 const LATE_TARGET_ATTEMPTS = 3;
+
+async function lookOnce(host, command, wanted) {
+  const tab = await host.displayTarget({ generation: command.generation, tab_id: command.tab_id });
+  const seen = wanted.kind === 'url_contains'
+    ? await liveUrl(host, tab)
+    : await host.browser.snapshot({ target_id: tab.target_id, document_id: tab.document_id });
+  if (host.protection.unknown) throw new Error('MD-5: observation registry unavailable');
+  const { values } = host.protection;
+  return {
+    tab,
+    matched: wanted.kind === 'url_contains'
+      ? mentions(redactObservation(seen, values), wanted.value.toLowerCase())
+      : snapshotMatches(redactSnapshot(seen, values), wanted),
+  };
+}
 
 export async function waitForPage(host, command, scope, signal) {
   const wanted = condition(command);
@@ -52,20 +81,14 @@ export async function waitForPage(host, command, scope, signal) {
   for (;;) {
     assertNotCancelled(signal);
     if (host.protection.unknown) throw new Error('MD-5: observation registry unavailable');
+    const stored = host.tabs?.get(command.tab_id);
     let tab, matched = false;
     try {
-      tab = await host.displayTarget({ generation: command.generation, tab_id: command.tab_id });
-      if (wanted.kind === 'url_contains') {
-        const url = await liveUrl(host, tab);
-        if (host.protection.unknown) throw new Error('MD-5: observation registry unavailable');
-        matched = mentions(redactObservation(url, host.protection.values), wanted.value.toLowerCase());
-      } else {
-        const snapshot = await host.browser.snapshot({ target_id: tab.target_id, document_id: tab.document_id });
-        if (host.protection.unknown) throw new Error('MD-5: observation registry unavailable');
-        matched = snapshotMatches(redactSnapshot(snapshot, host.protection.values), wanted);
-      }
+      const look = lookOnce(host, command, wanted);
+      ({ tab, matched } = await (arriving(host, stored) ? withinSlice(look, Math.max(SNAPSHOT_GAP_MS, deadline - Date.now())) : look));
     } catch (error) {
-      if (!replaced(error)) throw error;
+      if (loading(error)) tab = stored;
+      else if (!replaced(error)) throw error;
       if (!tab && Date.now() >= deadline && ++late > LATE_TARGET_ATTEMPTS) throw error;
     }
     const last = Date.now() >= deadline;

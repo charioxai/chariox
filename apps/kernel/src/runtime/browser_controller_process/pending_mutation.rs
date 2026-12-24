@@ -4,9 +4,10 @@ use std::sync::{mpsc, Arc, Mutex, TryLockError, Weak};
 use std::time::{Duration, Instant};
 
 use super::{
-    cancellation, kill_child, pending_responses, request_wire, BrowserControllerProcessOwnership,
-    BrowserControllerProcessStdioBackend, BrowserControllerProcessStore, BrowserControllerRpcError,
-    BrowserControllerRpcRequest, BrowserControllerRpcResponse,
+    cancellation, kill_owned_child, owned_process_group, pending_responses, request_wire,
+    BrowserControllerProcessOwnership, BrowserControllerProcessStdioBackend,
+    BrowserControllerProcessStore, BrowserControllerRpcError, BrowserControllerRpcRequest,
+    BrowserControllerRpcResponse,
 };
 
 pub(crate) struct PendingBrowserMutation {
@@ -16,6 +17,7 @@ pub(crate) struct PendingBrowserMutation {
     cancellation_response: pending_responses::PendingResponse<BrowserControllerRpcResponse>,
     stdin: Arc<Mutex<ChildStdin>>,
     child: Arc<Mutex<Child>>,
+    owned_group: owned_process_group::OwnedProcessGroup,
     method: String,
     timeout: Duration,
 }
@@ -93,6 +95,7 @@ impl BrowserControllerProcessStdioBackend {
             cancellation_response,
             stdin: Arc::clone(&process.stdin),
             child: Arc::clone(&process.child),
+            owned_group: process.owned_group.witness(),
             method: method.to_string(),
             timeout: self.timeout,
         })
@@ -101,7 +104,7 @@ impl BrowserControllerProcessStdioBackend {
 
 impl PendingBrowserMutation {
     pub(crate) fn wait(
-        self,
+        mut self,
         signal: &cancellation::CancellationSignal,
     ) -> Result<BrowserControllerRpcResponse, String> {
         let started = Instant::now();
@@ -155,7 +158,10 @@ impl PendingBrowserMutation {
                 if signal.requested() {
                     // Fence the exact child that received this request before
                     // confirming a cancellation whose terminal reply is absent.
-                    kill_child(&mut self.child.lock().unwrap_or_else(|error| error.into_inner()));
+                    kill_owned_child(
+                        &mut self.child.lock().unwrap_or_else(|error| error.into_inner()),
+                        &mut self.owned_group,
+                    );
                     signal.confirm_fence();
                     return Ok(BrowserControllerRpcResponse {
                         id: Some(self.request_id),

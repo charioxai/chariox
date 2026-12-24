@@ -11,6 +11,7 @@ import pathlib
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 SCRIPT = pathlib.Path(__file__).resolve().parents[1] / "bundle" / "network" / "chariox-cellular-failsafe"
 loader = importlib.machinery.SourceFileLoader("chariox_cellular_failsafe", str(SCRIPT))
@@ -54,6 +55,101 @@ class FakeSystem:
 
     def sleep(self, seconds):
         self.clock += seconds
+
+
+class FakeGLib:
+    """GLib's main loop: each iteration delivers the next change of the watched value, or else lets the timer expire."""
+
+    def __init__(self, watch, changes):
+        self.watch, self.changes, self.timers, self.removed = watch, list(changes), [], []
+        self.MainContext = self
+
+    def default(self):
+        return self
+
+    def timeout_add(self, milliseconds, callback):
+        self.timers.append((milliseconds, callback))
+        return len(self.timers)
+
+    def source_remove(self, timer):
+        self.removed.append(timer)
+
+    def iteration(self, may_block):
+        assert may_block, "a loop that does not block would spin"
+        if self.changes:
+            self.watch.value = self.changes.pop(0)
+        elif self.timers:
+            self.timers[-1][1]()
+        else:
+            raise AssertionError("waits for ever: no change and no timer")
+
+
+class FakeWatch(mod.ConnectivityWatch):
+    def __init__(self, value, changes=()):
+        self.value, self._glib = value, FakeGLib(self, changes)
+
+    def current(self):
+        return self.value
+
+
+class ConnectivityWatchTest(unittest.TestCase):
+    def test_full_waits_for_a_change_without_a_timer(self):
+        watch = FakeWatch("full", ["full", "limited"])
+        watch.wait("full")
+        self.assertEqual((watch.value, watch._glib.timers), ("limited", []))
+
+    def test_networkmanager_leaving_the_bus_ends_the_wait(self):
+        watch = FakeWatch("full", ["unknown"])
+        watch.wait("full")
+        self.assertEqual(watch.value, "unknown")
+
+    def test_an_outage_is_timed_and_other_changes_do_not_end_the_wait(self):
+        watch = FakeWatch("limited", ["none", "unknown"])
+        watch.wait("limited")
+        self.assertEqual([timer[0] for timer in watch._glib.timers], [mod.POLL_SECS * 1000])
+        self.assertEqual((watch._glib.changes, watch._glib.removed), ([], []))
+
+    def test_the_return_of_the_internet_ends_the_wait_and_its_timer(self):
+        watch = FakeWatch("none", ["full"])
+        watch.wait("none")
+        self.assertEqual(watch._glib.removed, [1])
+
+    def test_a_change_during_the_look_is_not_missed(self):
+        watch = FakeWatch("limited")
+        watch.wait("full")  # the look saw full, the value changed while it ran
+        self.assertEqual(watch._glib.timers, [])
+
+    def test_the_watched_value_needs_no_program(self):
+        system = mod.NmFailsafeSystem(FakeWatch("full"))
+        system._run = lambda *argv, **_: self.fail(f"started {argv}")
+        self.assertTrue(system.observe().healthy)
+
+
+class StartTest(unittest.TestCase):
+    def start(self, gi):
+        names = ("gi", "gi.repository")
+        saved = {name: sys.modules.get(name) for name in names}
+
+        def restore():
+            for name, module in saved.items():
+                sys.modules.pop(name, None)
+                if module is not None:
+                    sys.modules[name] = module
+
+        self.addCleanup(restore)
+        sys.modules["gi"], sys.modules["gi.repository"] = gi, gi
+        with self.assertLogs(level=logging.ERROR) as logs:
+            self.assertEqual(mod.main(), 1)
+        return logs.output[-1]
+
+    def test_a_missing_bus_library_ends_the_program_with_the_reason(self):
+        self.assertRegex(self.start(None), "cannot listen to NetworkManager.*gi")
+
+    def test_a_missing_system_bus_ends_the_program_with_the_reason(self):
+        gi = mock.MagicMock()
+        gi.repository = gi
+        gi.Gio.DBusProxy.new_for_bus_sync.side_effect = RuntimeError("Could not connect: No such file or directory")
+        self.assertIn("Could not connect: No such file or directory", self.start(gi))
 
 
 class CellularFailsafeTest(unittest.TestCase):
@@ -130,19 +226,6 @@ class CellularFailsafeTest(unittest.TestCase):
             ["wwan_and_modem", "wifi_on", "wait_gsm", ("mobile_up", "Mobile data", True)],
         )
 
-    def test_healthy_connectivity_skips_curl_and_radio_forks(self):
-        log_file = tempfile.NamedTemporaryFile(mode="w+", delete=False)
-        log_file.close()
-        self.addCleanup(lambda: os.path.exists(log_file.name) and os.unlink(log_file.name))
-        self._fake_bins({
-            "nmcli": f'echo "nmcli $*" >> {log_file.name}; printf "full\\n"',
-            "curl": f'echo "curl $*" >> {log_file.name}; exit 0',
-        })
-        seen = mod.NmFailsafeSystem().observe()
-        self.assertTrue(seen.healthy)
-        logged = pathlib.Path(log_file.name).read_text().splitlines()
-        self.assertEqual(logged, ["nmcli networking connectivity"])
-
     def test_nm_failsafe_system_enables_wwan_modem_and_retries_mobile_up(self):
         log_file = tempfile.NamedTemporaryFile(mode="w+", delete=False)
         log_file.close()
@@ -165,7 +248,7 @@ exit 0
 """,
             "mmcli": f'echo "mmcli $*" >> {log_file.name}; exit 0',
         })
-        nm = mod.NmFailsafeSystem()
+        nm = mod.NmFailsafeSystem(FakeWatch("limited"))
         self.assertTrue(nm.bring_up_mobile("Mobile data", ensure_autoconnect=True))
         lines = pathlib.Path(log_file.name).read_text().splitlines()
         self.assertIn("nmcli connection modify id Mobile data connection.autoconnect yes", lines)

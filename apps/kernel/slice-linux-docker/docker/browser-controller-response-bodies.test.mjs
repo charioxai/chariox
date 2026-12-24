@@ -143,3 +143,17 @@ test('MP-10/MP-11 Row 1449: seedFrameTree seeds an already-loaded document witho
  assert.equal(await c.read(w1,'https://site.example/late.css'),null,'stale top seed must not restore D1');
  assert.equal(await c.read(w2,'https://site.example/late.css'),null,'D2 must remain isolated from D1 child frames');
 });
+
+test('the fonts a loading document has finished are asked for ahead, and a read takes that answer',async()=>{
+ const c=new BrowserResponseBodies(),asked=[],at=n=>`https://public.example/${n}.woff2`;let refuse=true;
+ const connection={async send(_method,{requestId}){asked.push(requestId);if(requestId==='evicted'&&refuse){refuse=false;throw new Error('evicted');}return{body:Buffer.from(requestId).toString('base64'),base64Encoded:true};}};
+ const finish=(requestId,type='Font',frameId='F',sessionId='S')=>{const obs=(method,params)=>c.observe({method,sessionId,params:{requestId,...params}});
+  obs('Network.requestWillBeSent',{frameId,loaderId:'D',type,request:{url:at(requestId)}});obs('Network.loadingFinished',{});};
+ finish('a');finish('evicted');finish('sheet','Stylesheet');finish('child','Font','other');finish('elsewhere','Font','F','T');
+ const w=world(connection);c.askFonts(w);c.askFonts(w);
+ assert.deepEqual(asked,['a','evicted'],'only fonts of this document, each once');
+ assert.equal((await c.read(w,at('a'))).toString(),'a');assert.deepEqual(asked,['a','evicted'],'the read asks nothing more');
+ assert.equal((await c.read(w,at('evicted'))).toString(),'evicted','a refused early answer is asked for again');
+ c.forgetFonts(w);await c.read(w,at('a'));assert.deepEqual(asked,['a','evicted','evicted','a'],'the bytes are not kept once the page is shown');
+ for(let i=0;i<40;i++)finish(`f${i}`);asked.length=0;c.askFonts(w);assert.equal(asked.length,16,'at most 16 at a time');
+});

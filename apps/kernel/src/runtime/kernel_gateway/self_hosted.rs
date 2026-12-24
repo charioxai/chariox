@@ -137,6 +137,7 @@ impl KernelGateway {
     /// Asks one paired kernel for its status over its own link and keeps what it says.
     async fn probe(&self, target: PairedKernel) -> Probed {
         let mut presence = target.presence;
+        let approved_by = target.approved_by;
         let answer = match self.link_for(&presence.kernel_id, &presence).await {
             Ok(link) => status_of(&link)
                 .await
@@ -157,6 +158,7 @@ impl KernelGateway {
                     presence: presence.clone(),
                     relay_token: target.relay_token,
                     paired_at_ms: target.paired_at_ms,
+                    approved_by: approved_by.clone(),
                 });
             }
         }
@@ -171,6 +173,7 @@ impl KernelGateway {
             presence,
             status,
             last_seen_ms,
+            approved_by,
         }
     }
 }
@@ -189,6 +192,7 @@ fn listed(probed: &Probed) -> GatewayKernel {
         via: GatewayKernelVia::SelfHosted,
         protocol: probed.presence.local_protocol,
         update: super::update_needed::update_state(probed.presence.local_protocol),
+        approved_by: probed.approved_by.clone(),
     }
 }
 
@@ -196,6 +200,7 @@ struct Probed {
     presence: RelayKernelPresence,
     status: GatewayKernelStatus,
     last_seen_ms: u64,
+    approved_by: Option<String>,
 }
 
 /// A kernel that answered is online; one that refused this gateway is unpaired, not offline.
@@ -232,6 +237,7 @@ mod tests {
             },
             relay_token: None,
             paired_at_ms: 1,
+            approved_by: None,
         }
     }
 
@@ -271,6 +277,7 @@ mod tests {
                 presence,
                 status,
                 last_seen_ms: 5,
+                approved_by: None,
             })
         };
         let new = entry(Some(current), GatewayKernelStatus::Online);

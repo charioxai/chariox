@@ -14,6 +14,10 @@ mod catalog_endpoint;
 mod discovery;
 mod mcp_config;
 mod ports;
+pub(crate) mod server_access;
+mod settings_folder;
+mod sign_ins;
+pub(crate) mod window;
 
 pub(crate) use catalog_cache::{
     get_cached_opencode_skills, load_or_fetch_opencode_catalog, opencode_cache_profile_generation,
@@ -30,6 +34,16 @@ pub(crate) use discovery::{
     apply_opencode_discovery_environment, isolate_opencode_discovery_configuration,
     OpenCodeDiscoveryConfigDirectory,
 };
+pub use settings_folder::take_back_left_opencode_notes;
+pub(crate) use settings_folder::{
+    hold_opencode_settings_folders, opencode_install_pending, opencode_install_running,
+    opencode_tools_name_their_missing_package, SettingsFolderNotes,
+};
+pub(crate) use sign_ins::{
+    add_opencode_key, hand_over_opencode_sign_ins, names_no_sign_in as opencode_names_no_sign_in,
+    opencode_sign_in_ids, opencode_sign_ins, opencode_sign_ins_of_home, refresh_opencode_sign_ins,
+    refresh_used_opencode_sign_ins, OpenCodeSignInIds, SIGN_INS_FILE as OPENCODE_SIGN_INS_FILE,
+};
 
 const OPENCODE_ENV_OVERRIDE: &str = "CHARIOX_OPENCODE_BIN";
 static OPENCODE_EXECUTABLE_RESOLUTION: ExecutableResolutionState =
@@ -40,6 +54,65 @@ pub fn resolve_opencode_executable() -> Result<PathBuf, DaemonError> {
     #[cfg(test)]
     let _guard = crate::env_lock::lock();
     resolve_opencode_executable_unlocked()
+}
+
+/// What `opencode --version` of this program prints, asked once per installed file.
+pub(crate) fn installed_opencode_version(executable: &Path) -> Option<String> {
+    crate::provider::cached_provider_version_probe(
+        "opencode:version",
+        executable,
+        || {
+            let command = crate::provider::managed_isolated_utility_command(
+                executable.display().to_string(),
+                vec!["--version".into()],
+                BTreeMap::new(),
+                None,
+                "opencode:version",
+            )
+            .map_err(|error| error.to_string())?;
+            let output = crate::runtime::bounded_process::capture::capture(
+                command,
+                std::time::Duration::from_secs(5),
+            )
+            .map_err(|error| format!("{error:?}"))?;
+            std::str::from_utf8(&output.stdout)
+                .ok()
+                .filter(|_| output.status.success())
+                .and_then(opencode_version_number)
+                .map(str::to_string)
+                .ok_or_else(|| "OpenCode printed no version".to_string())
+        },
+        std::convert::identity,
+    )
+    .ok()
+}
+
+/// Says how to update an OpenCode this kernel cannot talk to, before an agent waits for it.
+fn require_opencode_2(executable: &Path) -> Result<(), DaemonError> {
+    let Some(version) = installed_opencode_version(executable) else {
+        return Ok(());
+    };
+    if version.split('.').next() != Some("1") && !version.starts_with("0.") {
+        return Ok(());
+    }
+    let command = crate::provider_updates::opencode_2_command(executable);
+    Err(DaemonError::LocalTransport {
+        operation: OPENCODE_CATALOG_START,
+        message: format!(
+            "Chariox needs OpenCode 2, and this machine has OpenCode {version}. Update it with `{command}`, then try again."
+        ),
+    })
+}
+
+/// The number in `opencode v2.6.7`; version 1 prints the number alone.
+fn opencode_version_number(printed: &str) -> Option<&str> {
+    let number = printed.split_whitespace().last()?.trim_start_matches('v');
+    (number.len() <= 32
+        && number.split('.').count() == 3
+        && number
+            .split('.')
+            .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit())))
+    .then_some(number)
 }
 
 pub(super) fn peek_opencode_executable() -> Option<PathBuf> {
@@ -144,7 +217,11 @@ pub(super) fn plan_opencode_catalog_launch_unlocked(
     request: &LaunchProviderRequest,
 ) -> Result<ProviderLaunchResult, DaemonError> {
     let port = resolve_opencode_port_range_override()?.unwrap_or(0);
-    plan_opencode_request_with_port(request, port)
+    let mut launch = plan_opencode_request_with_port(request, port)?;
+    if settings_folder::install_pending(&request.provider_account_env, None) {
+        settings_folder::list_without_installing(&mut launch.pty_env);
+    }
+    Ok(launch)
 }
 
 fn plan_opencode_request_with_port(
@@ -152,6 +229,8 @@ fn plan_opencode_request_with_port(
     port: u16,
 ) -> Result<ProviderLaunchResult, DaemonError> {
     let executable = resolve_opencode_executable_for_launch(Some(request))?;
+    require_opencode_2(&executable)?;
+    sign_ins::hand_over_opencode_sign_ins_to(&executable, &request.provider_account_env)?;
     let base_url = (port > 0).then(|| format!("http://127.0.0.1:{port}"));
     let mut environment = runtime_mcp_env(Some(request))?;
     environment.extend(request.provider_account_env.clone());
@@ -239,6 +318,11 @@ fn managed_launch(
         OPENCODE_DISABLE_AUTOUPDATE.0.into(),
         OPENCODE_DISABLE_AUTOUPDATE.1.into(),
     );
+    let password = server_access::new_password();
+    if let Some(base_url) = base_url.as_deref() {
+        server_access::remember_password(base_url, &password);
+    }
+    pty_env.insert(server_access::PASSWORD_ENV.into(), password);
     ProviderLaunchResult {
         endpoint_mode: AgentEndpointMode::Managed,
         process_label: "opencode:serve".to_string(),
@@ -300,6 +384,42 @@ mod tests {
             .local_addr()
             .expect("listener should expose a local address")
             .port()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_old_opencode_is_refused_with_the_way_to_update() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _guard = env_guard();
+        let folder = crate::test_support::TestTempDir::new("opencode-1-sentence");
+        for (printed, refused) in [("1.19.6", true), ("opencode v2.6.7", false), ("x", false)] {
+            let program = folder.path().join(format!("opencode-{}", printed.len()));
+            fs::write(&program, format!("#!/bin/sh\necho {printed}\n")).unwrap();
+            fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+            let told = super::require_opencode_2(&program).map_err(|error| error.to_string());
+            assert_eq!(told.is_err(), refused, "{printed}: {told:?}");
+            if let Err(told) = told {
+                assert!(
+                    told.contains("needs OpenCode 2, and this machine has OpenCode 1.19.6")
+                        && told.contains("`curl -fsSL https://opencode.ai/install | bash`"),
+                    "{told}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_version_number_is_read_from_both_forms() {
+        for (printed, number) in [
+            ("1.19.0\n", Some("1.19.0")),
+            ("opencode v2.6.7\n", Some("2.6.7")),
+            ("v2.6.7", Some("2.6.7")),
+            ("opencode 2.6", None),
+            ("2.6.7-beta", None),
+            ("", None),
+        ] {
+            assert_eq!(super::opencode_version_number(printed), number, "{printed}");
+        }
     }
 
     #[test]
@@ -494,7 +614,7 @@ mod tests {
         assert!(config.contains("http://127.0.0.1:43120/mcp"));
         assert!(config.contains("Bearer token-123"));
         assert!(config.contains("\"oauth\":false"));
-        assert!(config.contains("\"timeout\":300000"));
+        assert!(config.contains("\"timeout\":{\"execution\":300000}"));
     }
 
     #[test]
@@ -660,7 +780,7 @@ mod tests {
         assert!(config.contains("http://127.0.0.1:43120/mcp/proxy/browser"));
         assert!(config.contains("Bearer token-123"));
         assert!(config.contains("\"oauth\":false"));
-        assert!(config.contains("\"timeout\":45000"));
+        assert!(config.contains("\"timeout\":{\"execution\":45000}"));
         assert!(!config.contains("@playwright/mcp@latest"));
     }
 

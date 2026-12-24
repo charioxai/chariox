@@ -4,9 +4,14 @@
  * is directly unit-testable in Node.
  */
 
+import { LINK_REPORTER, LINK_REPORTER_HASH } from '../../../../packages/app-view-host/link-reporter.mjs';
+import { readLink } from './link-address.mjs';
+
 export const SUPPORTED_MAIL_PORTS = Object.freeze([143, 465, 587, 993, 2525]);
 export const MAX_ATTACHMENT_CHUNK_BYTES = 256 * 1024;
 export const MAX_DRAFT_SNAPSHOT_BYTES = 192 * 1024;
+/** Written as text and as HTML, a quote of this size still fits a draft with room to write. */
+export const MAX_QUOTED_BYTES = 72 * 1024;
 
 export const ACTOR_COLORS = Object.freeze([
   { id: 'blue', label: 'Blue', hex: '#3b6fb6', token: 'var(--actor-blue)' },
@@ -86,6 +91,19 @@ export function normalizeSenderEmail(from) {
   return (match ? match[1] : raw).trim().toLowerCase();
 }
 
+/** The addresses in what a person types or pastes: apart by comma, semicolon, line or space, with or without a name. */
+export function readAddresses(text) {
+  const entries = String(text ?? '').match(/(?:"[^"]*"|<[^>]*>|[^,;\n"<])+/g) ?? [];
+  return entries.flatMap((entry) => {
+    const named = /<([^>]*)>/.exec(entry);
+    return named ? [named[1].trim()] : entry.trim().split(/\s+/);
+  }).filter(Boolean);
+}
+
+export function isEmailAddress(address) {
+  return /^[^\s@<>()[\],;:\\"]+@[^\s@<>()[\],;:\\".]+(?:\.[^\s@<>()[\],;:\\".]+)+$/.test(address) && !/^\.|\.\.|\.@/.test(address);
+}
+
 export function getMonogram(label) {
   const clean = String(label || '?').replace(/<[^>]*>/g, '').trim();
   if (!clean) return '?';
@@ -93,6 +111,9 @@ export function getMonogram(label) {
   if (parts.length >= 2) return (parts[0][0] + parts[1][0]).toUpperCase();
   return clean.slice(0, 2).toUpperCase();
 }
+
+/** The colour of an account, the same everywhere it is shown. */
+export const accountColor = (account) => account.color || colorForString(account.email || account.id);
 
 export function colorForString(seed) {
   const s = String(seed || '');
@@ -150,6 +171,12 @@ export function validateMailPort(port, role = 'mail') {
  * `is:unread`, `is:starred`, `before:YYYY-MM-DD`, `after:YYYY-MM-DD`, `in:`, `account:`)
  * alongside free-text FTS5 terms.
  */
+/** A search looks in all folders, like the person expects. In Trash and Spam, or with `in:`, it stays in that folder. */
+export function searchesEverywhere({ searchFilters: f, selectedFolder }) {
+  const searching = Boolean(f?.query || f?.from || f?.to || f?.sinceMs || f?.beforeMs || f?.unreadOnly || f?.starredOnly || f?.hasAttachment);
+  return searching && !f.folder && !['trash', 'spam'].includes(selectedFolder);
+}
+
 export function parseSearchQuery(rawQuery = '') {
   const result = {
     query: '',
@@ -196,13 +223,13 @@ export function parseSearchQuery(rawQuery = '') {
 }
 
 /**
- * Builds strict CSP + sanitized `<iframe sandbox="" referrerpolicy="no-referrer" srcdoc="...">`
- * document for HTML emails.
+ * Builds strict CSP + sanitized `<iframe sandbox="allow-scripts" referrerpolicy="no-referrer" srcdoc="...">`
+ * document for HTML emails. The one script the CSP lets run is Chariox's own link reporter, by its fingerprint.
  */
 export function buildSafeHtmlCsp() {
   // Remote images never load in the frame itself: the kernel fetches them on the
   // person's click and they arrive as data: URLs (chariox.images.load).
-  return "default-src 'none'; style-src data:; img-src data: cid:; font-src data:;";
+  return `default-src 'none'; script-src ${LINK_REPORTER_HASH}; style-src data:; img-src data: cid:; font-src data:;`;
 }
 
 /** The distinct remote image addresses a message keeps blocked, in document order. */
@@ -389,61 +416,14 @@ function splitInlineStyleDeclarations(declText) {
   return { normal, important };
 }
 
-export function extractLinksFromHtml(rawHtml) {
-  const html = String(rawHtml || '');
-  const links = [];
-  const seen = new Set();
-  const re = /<a\b([^>]*)>([\s\S]*?)<\/a>/gi;
-  let match;
-  while ((match = re.exec(html)) !== null) {
-    const attrs = match[1] || '';
-    const hrefMatch = attrs.match(/\b(?:href|data-external-href)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i);
-    const rawHref = (hrefMatch?.[1] || hrefMatch?.[2] || hrefMatch?.[3] || '').trim();
-    if (!rawHref || !/^https?:\/\//i.test(rawHref)) continue;
-    let parsed;
-    try {
-      parsed = new URL(rawHref);
-    } catch {
-      continue;
-    }
-    const text = String(match[2] || '').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
-    const key = `${parsed.href}|${text}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    links.push({
-      href: parsed.href,
-      host: parsed.hostname.toLowerCase(),
-      text: text || parsed.hostname,
-      deceptive: isDeceptiveLink(text, parsed.href),
-    });
-  }
-  return links;
-}
-
-export function isDeceptiveLink(visibleText, href) {
-  const text = String(visibleText || '').trim();
-  if (!text || !href) return false;
-  let actualHost = '';
-  try {
-    actualHost = new URL(href).hostname.toLowerCase();
-  } catch {
-    return false;
-  }
-  const urlInText = text.match(/https?:\/\/([a-z0-9.-]+\.[a-z]{2,})/i)
-    || text.match(/\b([a-z0-9-]+(?:\.[a-z0-9-]+)*\.(?:com|org|net|io|gov|edu|co|ai|app|dev|uk|de|es|fr))\b/i);
-  if (!urlInText) return false;
-  const claimedHost = urlInText[1].toLowerCase();
-  if (claimedHost === actualHost || actualHost.endsWith(`.${claimedHost}`)) {
-    return false;
-  }
-  return true;
-}
-
 export function sanitizeEmailHtmlForFrame(rawHtml, { loadedImages = null } = {}) {
   const styleBlockCssParts = [];
   const inlineNormalRules = [];
   const inlineImportantRules = [];
+  const hrefs = new Map();
   let html = withRawTextEscaped(String(rawHtml || ''))
+    // Where a script may run a browser hides what an email shows without one.
+    .replace(/<(\/?)noscript(?=[\s/>])[^>]*>/gi, '<$1span>')
     .replace(/<script\b[\s\S]*?<\/script>/gi, '')
     .replace(/<iframe\b[\s\S]*?<\/iframe>/gi, '')
     .replace(/<object\b[\s\S]*?<\/object>/gi, '')
@@ -464,11 +444,16 @@ export function sanitizeEmailHtmlForFrame(rawHtml, { loadedImages = null } = {})
     })
     .replace(/\son[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '')
     .replace(/href\s*=\s*(["'])\s*javascript:[^"']*\1/gi, 'data-blocked-href="#"')
-    // Prevent navigation inside the sandboxed email iframe: links open exclusively via
-    // parent-frame `chariox.host.openLink` from the extracted links bar (RD-01).
-    .replace(/(<a\b[^>]*?)\shref\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/gi, (_m, prefix, q1, q2, q3) => {
-      const val = q1 ?? q2 ?? q3 ?? '';
-      return `${prefix} data-external-href="${escapeHtml(val)}"`;
+    // No link navigates the frame. Mail gives each one it can open a number nobody can guess, so no email can point its
+    // text at another link's number, and opens it when the frame reports that number. In front of everything the sender
+    // wrote on the tag, because of two attributes with one name a browser reads the first.
+    .replace(/<a\b([^>]*?)\shref\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/gi, (_m, before, q1, q2, q3) => {
+      const href = decodeHtmlAttrEntities(q1 ?? q2 ?? q3 ?? '').trim();
+      const link = readLink(href);
+      if (!link) return `<a${before}`;
+      const number = linkNumber(hrefs);
+      hrefs.set(number, href);
+      return `<a data-chx-link="${number}" title="${escapeHtml(link.shown)}" role="link" tabindex="0"${before}`;
     });
 
   // Every remote image is blocked in the frame; the ones the kernel loaded come back as data: URLs.
@@ -568,7 +553,14 @@ export function sanitizeEmailHtmlForFrame(rawHtml, { loadedImages = null } = {})
     layeredCssParts.push(`@layer email-inline {\n${inlineNormalRules.join('\n')}\n}`);
   }
 
-  return { html: withoutNavigationAttributeNames(html), blockedCount, extractedCss: layeredCssParts.join('\n') };
+  return { html: withoutNavigationAttributeNames(html), blockedCount, extractedCss: layeredCssParts.join('\n'), hrefs };
+}
+
+function linkNumber(taken) {
+  for (;;) {
+    const [number] = crypto.getRandomValues(new Uint32Array(1));
+    if (number > 0 && !taken.has(number)) return number;
+  }
 }
 
 // Any element can carry a link (`<area>`, SVG `xlink:href`), a browser reads an attribute after `/` or a closing
@@ -579,7 +571,7 @@ export function sanitizeEmailHtmlForFrame(rawHtml, { loadedImages = null } = {})
 // section is a comment that ends at its first `>`, so up to there nothing in it can be an attribute and it stays as
 // written (SVG and MathML CDATA is already escaped text, see `withRawTextEscaped`).
 function withoutNavigationAttributeNames(html) {
-  return html.replace(/<!\[CDATA\[[^>]*|(data-(?:external|blocked)-)?(href|http-equiv|attributename)/gi, (match, ownMarker, name) =>
+  return html.replace(/<!\[CDATA\[[^>]*|(data-blocked-)?(href|http-equiv|attributename)/gi, (match, ownMarker, name) =>
     !name || ownMarker ? match : `${name.slice(0, -1)}&#${name.charCodeAt(name.length - 1)};`);
 }
 
@@ -649,7 +641,7 @@ export function buildReaderIframeSpec(rawHtml, {
   baseFontSizePx = 14,
 } = {}) {
   const csp = buildSafeHtmlCsp();
-  const { html, blockedCount, extractedCss } = sanitizeEmailHtmlForFrame(rawHtml, { loadedImages });
+  const { html, blockedCount, extractedCss, hrefs } = sanitizeEmailHtmlForFrame(rawHtml, { loadedImages });
   const isDark = readerTheme === 'dark';
   const bg = safeReaderColor(palette?.bg, isDark ? '#121212' : '#ffffff');
   const fg = safeReaderColor(palette?.fg, isDark ? '#f2f2f2' : '#111111');
@@ -667,7 +659,7 @@ export function buildReaderIframeSpec(rawHtml, {
     '@layer reader-base, email-inline-important, email-style, email-inline;',
     '@layer reader-base {',
     `html,body{margin:0;padding:0;color-scheme:${scheme};background:${bg};color:${fg};font-family:${fontFamily};font-size:${fontSizePx}px;line-height:1.58;word-break:break-word;overflow-wrap:anywhere;}`,
-    `a{color:${link};} img{max-width:100%;height:auto;} table{max-width:100%;border-collapse:collapse;}`,
+    `a{color:${link};} [data-chx-link]{cursor:pointer;} @media (pointer:coarse){[data-chx-link]{-webkit-user-select:none;user-select:none;-webkit-touch-callout:none;}} img{max-width:100%;height:auto;} table{max-width:100%;border-collapse:collapse;}`,
     `.chx-blocked-img{display:inline-block;max-width:100%;vertical-align:middle;background:${border};border-radius:4px;overflow:hidden;} .chx-blocked-img-unsized{min-width:16px;min-height:16px;} .chx-blocked-img-note{display:block;padding:4px 6px;font-size:${noteFontSizePx}px;line-height:1.3;opacity:0.8;}`,
     `blockquote{margin:8px 0;padding-left:12px;border-left:2px solid ${border};opacity:0.85;}`,
     `pre,code{font-family:"Bitstream Vera Sans Mono","SFMono-Regular",ui-monospace,monospace;white-space:pre-wrap;}`,
@@ -680,17 +672,20 @@ export function buildReaderIframeSpec(rawHtml, {
     '<html><head><meta charset="utf-8">',
     `<meta http-equiv="Content-Security-Policy" content="${escapeHtml(csp)}">`,
     '<meta name="referrer" content="no-referrer">',
+    `<script>${LINK_REPORTER}</script>`,
     `<link rel="stylesheet" href="${stylesheetHref}">`,
     '</head>',
     `<body>${html}</body></html>`,
   ].join('');
 
   return {
-    sandbox: '',
+    sandbox: 'allow-scripts',
     referrerPolicy: 'no-referrer',
     csp,
     srcdoc,
     blockedCount,
+    html,
+    hrefs,
   };
 }
 
@@ -756,6 +751,17 @@ export function createRemoteImagePolicy(initialAllowed = []) {
     clearTransient() {
       loadOnceMessageIds.clear();
     },
+  };
+}
+
+/** What `mail_draft` takes, from what `mail_draft_get` answered. */
+export function draftInput({ draftId, accountId, identityId, to, cc, bcc, subject, replyTo, inReplyTo, references, textBody, htmlBody, stagedParts }) {
+  return {
+    draftId, accountId, identityId, openCompose: false, to, cc, bcc, subject, references, textBody,
+    ...(replyTo ? { replyTo } : {}),
+    ...(inReplyTo ? { inReplyTo } : {}),
+    ...(htmlBody ? { htmlBody } : {}),
+    parts: stagedParts.map(({ stagedPartId, filename, contentType, disposition, contentId }) => ({ stagedPartId, filename, contentType, disposition, ...(contentId ? { contentId } : {}) })),
   };
 }
 
@@ -826,34 +832,28 @@ export async function stageAttachmentChunks(callBackend, bytes, meta) {
 /**
  * Outbox status classification, counts, and recovery action mapping.
  */
+const EDIT = { id: 'edit', label: 'Edit', resolution: 'to_draft', variant: 'secondary' };
+const TO_DRAFTS = { id: 'to_drafts', label: 'Move to Drafts', resolution: 'to_draft', variant: 'secondary' };
+
 export const OUTBOX_ACTION_MAP = Object.freeze({
-  paused_rebind: Object.freeze([
-    { id: 'send_new_account', label: 'Send with new account', resolution: 'send_again', variant: 'primary' },
-    { id: 'discard', label: 'Discard', resolution: 'discard', variant: 'danger' },
-  ]),
-  partial_failure: Object.freeze([
-    { id: 'retry_failed', label: 'Retry failed', resolution: 'retry_rejected', variant: 'primary' },
-    { id: 'discard', label: 'Discard', resolution: 'discard', variant: 'danger' },
-  ]),
+  paused_rebind: Object.freeze([{ id: 'send_new_account', label: 'Send', resolution: 'send_again', variant: 'primary' }, EDIT, TO_DRAFTS]),
+  partial_failure: Object.freeze([{ id: 'retry_failed', label: 'Try again', resolution: 'retry_rejected', variant: 'primary' }, TO_DRAFTS]),
   uncertain: Object.freeze([
-    { id: 'mark_sent', label: 'Mark as sent', resolution: 'mark_sent', variant: 'secondary' },
+    { id: 'mark_sent', label: 'It was sent', resolution: 'mark_sent', variant: 'secondary' },
     { id: 'send_again', label: 'Send again', resolution: 'send_again', variant: 'primary' },
-    { id: 'discard', label: 'Discard', resolution: 'discard', variant: 'danger' },
+    TO_DRAFTS,
   ]),
-  queued: Object.freeze([
-    { id: 'send_now', label: 'Send now', resolution: 'send_again', variant: 'primary' },
-    { id: 'discard', label: 'Discard', resolution: 'discard', variant: 'danger' },
-  ]),
-  failed: Object.freeze([
-    { id: 'send_again', label: 'Send again', resolution: 'send_again', variant: 'primary' },
-    { id: 'discard', label: 'Discard', resolution: 'discard', variant: 'danger' },
-  ]),
+  queued: Object.freeze([{ id: 'send_now', label: 'Send now', resolution: 'send_again', variant: 'primary' }, EDIT, TO_DRAFTS]),
+  failed: Object.freeze([{ id: 'send_again', label: 'Send again', resolution: 'send_again', variant: 'secondary' }, { ...EDIT, variant: 'primary' }, TO_DRAFTS]),
   sending: Object.freeze([]),
 });
 
 export function getOutboxActionsForRow(row) {
   const status = row?.status || 'queued';
-  return OUTBOX_ACTION_MAP[status] ?? [];
+  const outcomes = Object.values(row?.recipientOutcomes ?? {});
+  // Who was refused for good is not asked again.
+  const nobodyLeft = outcomes.length > 0 && !outcomes.some((outcome) => outcome.status === 'rejected_retryable');
+  return (OUTBOX_ACTION_MAP[status] ?? []).filter((action) => !(action.id === 'retry_failed' && nobodyLeft));
 }
 
 export function buildOutboxReconcileInput(outboxId, actionId, status) {
@@ -986,6 +986,16 @@ export function parseAuthResultsSummary(rawHeaders = '') {
 /**
  * Formats a quoted reply / forward block and inserts per-identity signature above or below quote.
  */
+/** The text as a message can carry it. What does not fit is named in the text, so that nobody misses it unknowingly. */
+export function quotable(text) {
+  const size = (part) => new TextEncoder().encode(JSON.stringify(part)).length;
+  if (size(text) <= MAX_QUOTED_BYTES) return text;
+  let end = MAX_QUOTED_BYTES;
+  while (size(text.slice(0, end)) > MAX_QUOTED_BYTES) end = Math.floor(end * 0.9);
+  const lineEnd = text.lastIndexOf('\n', end);
+  return `${text.slice(0, lineEnd > end / 2 ? lineEnd : end)}\n[The email is longer. The rest is missing here.]`;
+}
+
 export function composeBodyWithSignatureAndQuote({
   replyMode = 'new',
   originalMessage = null,
@@ -1001,8 +1011,8 @@ export function composeBodyWithSignatureAndQuote({
   }
 
   const fromLabel = formatAddress(originalMessage.from);
-  const dateLabel = originalMessage.dateMs ? new Date(originalMessage.dateMs).toLocaleString() : '';
-  const origText = String(originalMessage.textBody || '');
+  const dateLabel = formatTimestamp(originalMessage.dateMs, 'full');
+  const origText = quotable(String(originalMessage.textBody || ''));
 
   let quoteBlock = '';
   if (replyMode === 'forward') {
@@ -1050,21 +1060,58 @@ export function applyFlagPatchToSelection(state, messageIds, flagPatch = {}) {
 /**
  * Translates backend error codes into clean human-friendly guidance (zero raw IMAP/OAuth dumps).
  */
-export function describeAccountError(errorCode) {
+function describeAccountError(errorCode) {
   switch (errorCode) {
     case 'reauth_required':
-      return 'Sign-in expired. Open Account Settings to reconnect this account.';
+      return 'The sign-in is no longer valid. Sign in again in Settings.';
+    case 'app_password_required':
+      return 'The mail server did not accept the password. Some providers want an app password: create one there and save it in Vault.';
     case 'imap_disabled_by_tenant':
-      return 'IMAP access is disabled by your organization admin. Ask your admin to enable IMAP or use another account.';
+      return 'Your organization does not let mail apps read this mailbox. Ask its administrator to allow IMAP.';
+    case 'vault_locked':
+      return 'Vault is locked. Unlock it, then sync again.';
     case 'cert_untrusted':
-      return 'Server TLS certificate could not be verified. Check server hostname and certificate trust in Account Settings.';
+    case 'TLS_HANDSHAKE_FAILED':
+      return 'The mail server could not prove that it is the right one. Check its name in Settings.';
+    case 'CONNECT_FAILED':
+    case 'TLS_HANDSHAKE_TIMEOUT':
+      return 'The mail server does not answer. Check its name and port in Settings.';
+    case 'ACCOUNT_UNKNOWN':
+    case 'ACCOUNT_UNAVAILABLE':
+    case 'ENDPOINT_NOT_BOUND':
+      return 'Mail has no password for this server. Save it in Vault, or sign in again in Settings.';
     case 'ACCOUNT_REBOUND':
-      return 'Account credentials changed. Review paused Outbox messages before sending.';
+      return 'The account was signed in again. Look at the paused messages in the Outbox before you send them.';
     case 'UNSUPPORTED_PORT':
-      return 'Selected port is not supported. Use 143, 465, 587, 993, or 2525.';
+      return 'This port does not work. Use 143, 465, 587, 993 or 2525.';
     default:
-      return errorCode ? 'Connection or sync issue detected. Try syncing again or check Account Settings.' : '';
+      return errorCode ? 'The mail could not be fetched. Sync again, or check the account in Settings.' : '';
   }
+}
+
+/** What Mail's top bar says when mail does not come to an account, and what its button opens. */
+export function accountTrouble(account) {
+  const { email, server, trouble, lastErrorCode } = account;
+  if (!lastErrorCode) return null;
+  if (trouble === 'server_unreachable') {
+    return {
+      text: `Mail cannot reach ${server} for ${email}. Check the server in Account settings.`,
+      action: 'Account settings',
+      opens: 'accounts',
+    };
+  }
+  if (trouble === 'server_refused') {
+    return {
+      text: `${server} did not accept the sign-in for ${email}. Sign in again with that address.`,
+      action: 'Sign in again',
+      opens: 'setup',
+    };
+  }
+  return {
+    text: `${account.displayName || email}: ${describeAccountError(lastErrorCode)}`,
+    action: 'Account settings',
+    opens: 'accounts',
+  };
 }
 
 const INTERNAL_IMAP_KEYWORDS_UI = new Set([

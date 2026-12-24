@@ -529,7 +529,10 @@ import http.server, json, os, sys
 
 args = sys.argv[1:]
 if "--version" in args:
-    print("1.19.0")
+    print("opencode v2.6.7")
+    sys.exit(0)
+if args[:1] == ["auth"]:
+    print("[]")
     sys.exit(0)
 host = "127.0.0.1"
 port = 0
@@ -556,42 +559,35 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.wfile.write(body)
     def do_GET(self):
         path = self.path.split("?", 1)[0]
-        if path == "/global/health":
-            self.send_json({{"healthy": True, "version": "1.19.0"}})
-        elif path == "/doc":
-            self.send_json({{"paths": {{
-                "/skill": {{"get": {{"operationId": "app.skills"}}}},
-                "/agent": {{"get": {{"operationId": "app.agents"}}}},
-            }}}})
-        elif path == "/skill":
+        if path == "/api/info":
+            self.send_json({{"version": "2.6.7", "pid": 1}})
+        elif path == "/api/skill":
             raw = open(skill_path, "r", encoding="utf-8").read()
             body = raw.split("\n---\n", 1)[1] if "\n---\n" in raw else raw
-            self.send_json([{{
+            self.send_json({{"data": [{{
+                "id": "opencode-helper",
                 "name": "opencode-helper",
                 "description": "OpenCode helper",
-                "location": skill_path,
+                "path": skill_path,
                 "content": body.strip(),
-            }}])
-        elif path == "/agent":
-            self.send_json([{{"name": "build", "permission": []}}])
-        elif path == "/provider":
-            self.send_json({{
-                "all": [{{
-                    "id": "opencode",
-                    "name": "OpenCode",
-                    "models": {{
-                        "free-model": {{"id": "free-model", "name": "Free Model"}}
-                    }}
-                }}],
-                "default": {{"opencode": "free-model"}},
-                "connected": ["opencode"],
-            }})
+            }}]}})
+        elif path == "/api/agent":
+            self.send_json({{"data": [{{"id": "build", "mode": "primary", "permissions": []}}]}})
+        elif path == "/api/session/active":
+            self.send_json({{"data": {{}}}})
+        elif path == "/api/provider":
+            self.send_json({{"data": [{{"id": "opencode", "name": "OpenCode"}}]}})
+        elif path == "/api/model/default":
+            self.send_json({{"data": {{"id": "free-model", "providerID": "opencode"}}}})
+        elif path == "/api/model":
+            self.send_json({{"data": [{{"id": "free-model", "providerID": "opencode", "name": "Free Model",
+                "status": "active", "enabled": True, "variants": []}}]}})
         else:
             self.send_response(404)
             self.end_headers()
 
 server = http.server.HTTPServer((host, port), Handler)
-print(f"opencode server listening on http://{{host}}:{{server.server_port}}", flush=True)
+print(f"server listening on http://{{host}}:{{server.server_port}}", flush=True)
 server.serve_forever()
 "#,
         spawn_log = spawn_log.display().to_string(),

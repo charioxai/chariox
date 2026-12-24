@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The prototype's Workflows list, using the shared window cards.
+import { OpenArea } from "../../design-system/OpenArea.js"
 import { memo, useCallback, useEffect, useMemo, useRef, useSyncExternalStore } from "react"
 import type { Navigator } from "@chariox/terminal-domain"
 import { deskName, type ShellState } from "@chariox/terminal-os-model"
@@ -64,7 +65,7 @@ export const WorkflowWindows = memo(function WorkflowWindows({ state, navigator,
           <small>{deskName(state, desk)} · {String(kernelNames[String(tab.kernel)] ?? tab.kernelName ?? tab.kernel ?? "")}</small>
         </div>
       }) : <div className="overview-empty">No workflow windows.</div>}
-      <ActionControl action="workflow.new"><button type="button" className="window-card new-window-card" data-overview-new="workflow" onClick={newWorkflow}><Icon name="plus" /><strong>New workflow</strong></button></ActionControl>
+      <ActionControl action="workflow.new"><OpenArea className="window-card new-window-card" data-overview-new="workflow" onClick={newWorkflow}><Icon name="plus" /><strong>New workflow</strong></OpenArea></ActionControl>
     </div>
   </Overlay>
 })

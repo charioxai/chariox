@@ -92,6 +92,7 @@ struct Fixture {
     read_delay_ms: Arc<AtomicU64>,
     running: Arc<AtomicBool>,
     prompting: Arc<AtomicBool>,
+    waiting: Arc<AtomicBool>,
     _root: crate::test_support::TestWorktree,
 }
 
@@ -123,6 +124,7 @@ impl Fixture {
         let read_delay_ms = Arc::new(AtomicU64::new(0));
         let running = Arc::new(AtomicBool::new(false));
         let prompting = Arc::new(AtomicBool::new(false));
+        let waiting = Arc::new(AtomicBool::new(false));
         let reader = ScriptedReader {
             answers: Mutex::new(answers.into()),
             clock: Arc::clone(&clock),
@@ -133,6 +135,8 @@ impl Fixture {
         let prompting_flag = Arc::clone(&prompting);
         let account = (provider.to_string(), profile.profile_id.clone());
         let running_key = account.clone();
+        let waiting_flag = Arc::clone(&waiting);
+        let waiting_key = account.clone();
         let mut refresher = ProviderUsageRefresher::new(
             registry.clone(),
             Box::new(reader),
@@ -146,6 +150,13 @@ impl Fixture {
             Box::new(move || {
                 if prompting_flag.load(Ordering::SeqCst) {
                     HashSet::from([account.clone()])
+                } else {
+                    HashSet::new()
+                }
+            }),
+            Box::new(move || {
+                if waiting_flag.load(Ordering::SeqCst) {
+                    HashSet::from([waiting_key.clone()])
                 } else {
                     HashSet::new()
                 }
@@ -168,6 +179,7 @@ impl Fixture {
             read_delay_ms,
             running,
             prompting,
+            waiting,
             _root: root,
         }
     }
@@ -235,6 +247,95 @@ fn an_exhausted_account_is_read_again_within_the_normal_interval() {
     assert!(f.refresher.due_accounts(f.at(2.0)).is_empty());
     assert!(f.refresher.due_accounts(f.at(12.0)).is_empty());
     assert_eq!(f.refresher.due_accounts(f.at(14.02)), vec![f.key.clone()]);
+}
+
+#[test]
+fn a_used_up_account_that_stopped_agents_wait_for_is_read_every_minute() {
+    crate::test_support::isolated_env_test!();
+    let f = Fixture::new(vec![Ok(5.0)]);
+    let waiting = Arc::new(AtomicBool::new(true));
+    let refresher = kernel_refresher(&f, Arc::clone(&waiting));
+    f.refresher.refresh_account(&f.key, f.at(0.0));
+    assert!(
+        refresher.due_accounts(f.at(1.0)).is_empty(),
+        "an account with room is read at the normal pace, whoever waits for it"
+    );
+    crate::test_support::exhaust_provider_account(
+        &f.registry,
+        "local",
+        "codex",
+        &f.key.profile_id,
+        f.t0 + 6 * 24 * 60 * MINUTE_MS,
+    )
+    .unwrap();
+    assert!(refresher.due_accounts(f.at(0.5)).is_empty());
+    assert_eq!(refresher.due_accounts(f.at(1.1)), vec![f.key.clone()]);
+
+    waiting.store(false, Ordering::SeqCst);
+    assert!(
+        refresher.due_accounts(f.at(1.1)).is_empty(),
+        "nobody waits for it any more"
+    );
+}
+
+/// The refresher the kernel runs, with the account waited for while `waiting`.
+fn kernel_refresher(f: &Fixture, waiting: Arc<AtomicBool>) -> Arc<ProviderUsageRefresher> {
+    let key = f.key.clone();
+    ProviderUsageRefresher::for_kernel(
+        f.registry.clone(),
+        crate::runtime::projection::ProviderRunProjectionStore::default(),
+        crate::runtime::projection::SessionStateProjectionStore::default(),
+        crate::runtime::projection::DaemonConfigProjectionStore::new(
+            crate::config::DaemonConfig::for_tests(),
+        ),
+        Box::new(move || {
+            if waiting.load(Ordering::SeqCst) {
+                AccountSet::from([(key.provider.clone(), key.profile_id.clone())])
+            } else {
+                AccountSet::new()
+            }
+        }),
+    )
+}
+
+/// The mark of one model's refusal says nothing of the model a Claude read uses: that read would
+/// be paid every minute.
+#[test]
+fn a_refused_model_on_an_account_with_room_is_not_read_every_minute() {
+    crate::test_support::isolated_env_test!();
+    let f = Fixture::for_provider("claude", vec![Ok(5.0)]);
+    f.waiting.store(true, Ordering::SeqCst);
+    f.prompting.store(true, Ordering::SeqCst);
+    f.refresher.refresh_account(&f.key, f.at(0.0));
+    f.registry
+        .mark_usage_refused(
+            "local",
+            "claude",
+            &f.key.profile_id,
+            "claude-opus-5-6",
+            Some(f.t0 + 6 * 24 * 60 * MINUTE_MS),
+        )
+        .unwrap();
+    assert!(f.refresher.due_accounts(f.at(2.0)).is_empty());
+    assert_eq!(f.refresher.due_accounts(f.at(5.5)), vec![f.key.clone()]);
+}
+
+#[test]
+fn failed_reads_of_an_account_that_stopped_agents_wait_for_back_off_five_minutes_at_most() {
+    crate::test_support::isolated_env_test!();
+    let failure = || Err(ProviderUsageReadError::new("offline"));
+    let f = Fixture::new((0..6).map(|_| failure()).collect());
+    f.waiting.store(true, Ordering::SeqCst);
+    let mut minute = 0.0;
+    for _ in 0..6 {
+        assert_eq!(
+            f.refresher.refresh_account(&f.key, f.at(minute)),
+            UsageRefreshOutcome::Failed
+        );
+        // Five minutes and the added tenth.
+        minute += 5.6;
+        assert_eq!(f.refresher.due_accounts(f.at(minute)), vec![f.key.clone()]);
+    }
 }
 
 #[test]
@@ -464,7 +565,7 @@ fn a_wait_the_provider_names_is_honored_and_the_wait_is_capped_at_one_hour_witho
     assert!(f.refresher.due_accounts(f.at(59.0)).is_empty());
     assert_eq!(f.refresher.due_accounts(f.at(66.0)), vec![f.key.clone()]);
     // Without a named wait the doubling stops at an hour (plus up to 10% spread).
-    assert!((60..=66).contains(&(failure_wait(40, None).as_secs() / 60)));
+    assert!((60..=66).contains(&(failure_wait(40, None, FAILURE_BACKOFF_CAP).as_secs() / 60)));
 }
 
 #[test]
@@ -497,6 +598,7 @@ fn only_one_read_runs_per_account_at_a_time() {
             release: Mutex::new(release_rx),
             reads: Arc::clone(&reads),
         }),
+        Box::new(HashSet::new),
         Box::new(HashSet::new),
         Box::new(HashSet::new),
     );
@@ -747,23 +849,7 @@ fn usage_limit_waiting_accounts_are_refreshed_without_a_running_provider() {
     crate::test_support::isolated_env_test!();
     let f = Fixture::for_provider("claude", vec![]);
     let waiting = Arc::new(AtomicBool::new(true));
-    let flag = waiting.clone();
-    let key = f.key.clone();
-    let refresher = ProviderUsageRefresher::for_kernel(
-        f.registry.clone(),
-        crate::runtime::projection::ProviderRunProjectionStore::default(),
-        crate::runtime::projection::SessionStateProjectionStore::default(),
-        crate::runtime::projection::DaemonConfigProjectionStore::new(
-            crate::config::DaemonConfig::for_tests(),
-        ),
-        Box::new(move || {
-            if flag.load(Ordering::SeqCst) {
-                AccountSet::from([(key.provider.clone(), key.profile_id.clone())])
-            } else {
-                AccountSet::new()
-            }
-        }),
-    );
+    let refresher = kernel_refresher(&f, Arc::clone(&waiting));
     assert_eq!(refresher.due_accounts(f.at(5.0)), vec![f.key.clone()]);
     waiting.store(false, Ordering::SeqCst);
     assert!(
@@ -809,6 +895,7 @@ fn opencode_accounts_schedule_free_usage_refresh_and_accept_zen_only_observation
         }),
         Box::new(AccountSet::new),
         Box::new(AccountSet::new),
+        Box::new(AccountSet::new),
     );
     assert_eq!(
         zen_refresher.refresh_account(&f.key, f.t0 + 60_000),
@@ -827,27 +914,30 @@ fn opencode_scheduled_usage_refresh_preserves_last_go_meters_on_unavailable_prob
         .unwrap();
     let auth_path = std::path::PathBuf::from(env_map.get("XDG_DATA_HOME").unwrap())
         .join("opencode")
-        .join("auth.json");
+        .join("credentials.json");
     std::fs::create_dir_all(auth_path.parent().unwrap()).unwrap();
     std::fs::write(
         &auth_path,
-        serde_json::json!({
-            "opencode": { "type": "api", "key": "sk-test-go-preserve" },
-            "opencode-go": { "type": "api", "key": "sk-test-go-preserve" }
-        })
+        serde_json::json!([
+            {"id": "cred_1", "integrationID": "opencode", "active": true,
+             "value": {"type": "key", "key": "sk-test-go-preserve"}},
+            {"id": "cred_2", "integrationID": "opencode-go", "active": true,
+             "value": {"type": "key", "key": "sk-test-go-preserve"}}
+        ])
         .to_string(),
     )
     .unwrap();
 
-    // Fake official opencode CLI that succeeds for `auth list` and returns local
+    // Fake official opencode CLI that gives its sign-ins and returns local
     // stats (`Partial`) so we prove even local stats cannot erase saved Go meters.
     let bin_temp = crate::test_support::TestTempDir::new("opencode-usage-preserve");
     let fake_bin = bin_temp.path().join("bin");
     std::fs::create_dir_all(&fake_bin).unwrap();
+    crate::test_support::opencode_2::write_program(&fake_bin);
     let opencode_bin = fake_bin.join("opencode");
     std::fs::write(
         &opencode_bin,
-        "#!/bin/sh\nif [ \"$1\" = \"stats\" ]; then\n  printf '{\"tokens\":1234,\"cost\":0.42}\\n'\n  exit 0\nfi\nif [ \"$1\" = \"--version\" ]; then\n  printf '1.19.0\\n'\n  exit 0\nfi\nprintf 'Credentials\\n  OpenCode\\n  OpenCode Go\\n'\nexit 0\n",
+        "#!/bin/sh\nif [ \"$1\" = \"stats\" ]; then\n  printf '{\"tokens\":{\"input\":1200,\"output\":34,\"reasoning\":0,\"cache\":{\"read\":9000}},\"cost\":0.42}\\n'\n  exit 0\nfi\nexec \"$(dirname \"$0\")/opencode-2-stand-in\" \"$@\"\n",
     )
     .unwrap();
     #[cfg(unix)]

@@ -15,16 +15,16 @@ use crate::local::{
 };
 use crate::test_temp_dir::TestTempDir;
 
-struct Phone {
+pub(super) struct Phone {
     dir: TestTempDir,
-    service: Arc<CallService>,
+    pub(super) service: Arc<CallService>,
     modem: Arc<MockModemBackend>,
     bridge: Arc<LoopbackCallBridge>,
-    voice: Arc<ScriptedVoiceKit>,
+    pub(super) voice: Arc<ScriptedVoiceKit>,
 }
 
 impl Phone {
-    async fn new(name: &str) -> Self {
+    pub(super) async fn new(name: &str) -> Self {
         let dir = TestTempDir::new(name);
         let service = CallService::with_test_modem(dir.path().join("calls"));
         let (modem, bridge) = service.test_parts();
@@ -39,7 +39,7 @@ impl Phone {
         }
     }
 
-    async fn ring(&self, number: &str) -> (crate::local::CallSnapshot, String) {
+    pub(super) async fn ring(&self, number: &str) -> (crate::local::CallSnapshot, String) {
         let incoming = self.modem.simulate_incoming_call("0", number).unwrap();
         let ringing = self.service.reconcile(12 * 60).await.unwrap().remove(0);
         (ringing, incoming.id)
@@ -62,7 +62,7 @@ impl Phone {
     }
 
     /// Waits until the agent's voice has said `text` (its TTS got it).
-    async fn until_spoken(&self, text: &str) {
+    pub(super) async fn until_spoken(&self, text: &str) {
         let deadline = Instant::now() + Duration::from_secs(10);
         while !self.voice.spoken().iter().any(|said| said.contains(text)) {
             assert!(
@@ -102,7 +102,7 @@ impl Phone {
         );
     }
 
-    async fn until_quiet(&self, conversation: &AgentConversation) {
+    pub(super) async fn until_quiet(&self, conversation: &AgentConversation) {
         let deadline = Instant::now() + Duration::from_secs(10);
         while conversation.is_agent_speaking() {
             assert!(
@@ -114,7 +114,7 @@ impl Phone {
     }
 }
 
-fn binding(instruction: &str, opening: Option<&str>) -> AgentBinding {
+pub(super) fn binding(instruction: &str, opening: Option<&str>) -> AgentBinding {
     AgentBinding {
         owner_id: "owner-1".into(),
         live_voice: Default::default(),
@@ -127,7 +127,7 @@ fn binding(instruction: &str, opening: Option<&str>) -> AgentBinding {
     }
 }
 
-fn person() -> CallActor {
+pub(super) fn person() -> CallActor {
     CallActor::Person {
         client: "phone".into(),
     }
@@ -273,6 +273,24 @@ async fn cell_4_the_person_steers_a_screening_agent() {
         .speak("They will call you back at 5.", false)
         .await;
     phone.until_spoken("call you back at 5").await;
+}
+
+#[tokio::test]
+async fn row_1409_a_call_loads_the_voice_for_its_greeting_before_the_recogniser() {
+    let phone = Phone::new("call-loads").await;
+    let (_, _, conversation) = phone
+        .agent_answers("+34600000001", "Take the call.", None)
+        .await;
+    phone.caller_starts(&conversation).await;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while phone.voice.tts.loads.lock().unwrap().len() < 2 {
+        assert!(Instant::now() < deadline, "it never loaded both");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(
+        *phone.voice.tts.loads.lock().unwrap(),
+        ["voice", "recogniser"]
+    );
 }
 
 #[tokio::test]
@@ -1192,7 +1210,7 @@ async fn row_1425_hand_to_agent_cuts_handset_mic_switches_handler_and_round_trip
         "I'm taking over from here.",
         "First segment note: caller asked for callback.",
         "The person took over the call.",
-        "The person handed the call to the assistant.",
+        "The person let the agent take over.",
         "I'm back on the line.",
         "Second segment note: confirmed callback number.",
     ] {
@@ -1222,6 +1240,146 @@ async fn row_1425_hand_to_agent_cuts_handset_mic_switches_handler_and_round_trip
             .any(|tool| tool == "chariox.call.note"),
         "tools recorded in segment 1 must be preserved across repeated handoffs"
     );
+    phone.service.hangup(&call_id, person()).await.unwrap();
+}
+
+/// The person's muted microphone and the muted agent are two things: neither carries over at the hand-over (row 1845).
+#[tokio::test]
+async fn row_1845_each_part_of_the_call_has_its_own_mute() {
+    let phone = Phone::new("calls-1845-mutes").await;
+    let (ringing, modem_call_id) = phone.ring("+491701234567").await;
+    let call_id = ringing.call_id;
+    phone.service.answer(&call_id, person()).await.unwrap();
+    phone.service.audio_settled().await;
+    for (own, agent) in [(false, true), (true, false), (true, true), (false, false)] {
+        phone
+            .service
+            .set_audio_route(&call_id, own, true)
+            .await
+            .unwrap();
+        let (handed, conversation) = phone
+            .service
+            .hand_to_agent(&call_id, binding("Help the caller.", None), person())
+            .await
+            .unwrap();
+        assert!(!handed.audio.muted, "the agent starts heard: {own}");
+        assert!(handed.audio.speaker, "the loudspeaker stays");
+        assert!(!conversation.is_muted());
+        assert_eq!(
+            phone.bridge.audio_route(&modem_call_id),
+            Some((false, true))
+        );
+        phone
+            .service
+            .set_audio_route(&call_id, agent, true)
+            .await
+            .unwrap();
+        assert_eq!(conversation.is_muted(), agent);
+        let taken = phone.service.take_over(&call_id, person()).await.unwrap();
+        assert_eq!(taken.audio.muted, own, "own {own}, agent {agent}");
+        assert_eq!(phone.bridge.audio_route(&modem_call_id), Some((own, true)));
+    }
+    phone.service.hangup(&call_id, person()).await.unwrap();
+}
+
+/// What the agent says goes to the caller and to the person's phone, the same sound once each; a take-over stops both.
+#[tokio::test]
+async fn row_1845_the_person_hears_what_the_agent_tells_the_caller() {
+    let phone = Phone::new("calls-1845-hears").await;
+    let ear = Arc::new(BufferCallAudioSink::new());
+    *phone.voice.person.lock().unwrap() = Some(ear.clone());
+    let (call_id, _, conversation) = phone
+        .agent_answers("+491701234567", "Take a message.", None)
+        .await;
+    phone.until_quiet(&conversation).await;
+    assert!(ear.total_bytes_written() > 0);
+    phone.service.take_over(&call_id, person()).await.unwrap();
+    assert_eq!(ear.pcm_bytes(), phone.voice.sink.pcm_bytes());
+    assert_eq!(ear.stop_count(), phone.voice.sink.stop_count());
+}
+
+/// The caller's side of the line with the time of its last sound and of the stop that cut it.
+#[derive(Default)]
+struct TimedLine {
+    frames: std::sync::atomic::AtomicUsize,
+    last: std::sync::Mutex<(Option<Instant>, Option<Instant>)>,
+}
+
+impl CallAudioSink for TimedLine {
+    fn write_16khz_pcm(&self, _pcm: &[u8]) -> Result<(), crate::DaemonError> {
+        self.frames
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.last.lock().unwrap().0 = Some(Instant::now());
+        Ok(())
+    }
+
+    fn stop_playback(&self) -> Result<(), crate::DaemonError> {
+        self.last.lock().unwrap().1 = Some(Instant::now());
+        Ok(())
+    }
+}
+
+/// "Mute agent" in the middle of a sentence: the caller hears nothing more within 0.2 s of the press, while the person
+/// hears the sentence to its end; what the agent says next waits for the unmute (row 1845).
+#[tokio::test]
+async fn row_1845_a_muted_agent_is_silent_for_the_caller_at_once() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let phone = Phone::new("calls-1845-mute-time").await;
+    let line = Arc::new(TimedLine::default());
+    let ear = Arc::new(BufferCallAudioSink::new());
+    phone.voice.set_sink_override(line.clone());
+    *phone.voice.person.lock().unwrap() = Some(ear.clone());
+    let (call_id, _, conversation) = phone
+        .agent_answers("+491701234567", "Take a message.", None)
+        .await;
+    let mut taken = Vec::new();
+    for turn in 0..5 {
+        // The agent speaks once the caller has answered what it said before.
+        phone.caller_starts(&conversation).await;
+        let (sent, heard) = (line.frames.load(SeqCst), ear.total_bytes_written());
+        conversation
+            .speak(&format!("Sentence number {turn}."), false)
+            .await;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while line.frames.load(SeqCst) < sent + 3 {
+            assert!(Instant::now() < deadline, "the agent never spoke");
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let pressed = Instant::now();
+        phone
+            .service
+            .set_audio_route(&call_id, true, false)
+            .await
+            .unwrap();
+        let silent_at = line.frames.load(SeqCst);
+        while ear.total_bytes_written() < heard + SENTENCE_BYTES {
+            assert!(Instant::now() < deadline, "the person lost the sentence");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(
+            line.frames.load(SeqCst),
+            silent_at,
+            "no sound reaches the caller after the mute"
+        );
+        let (last, stop) = *line.last.lock().unwrap();
+        let (last, stop) = (last.unwrap(), stop.unwrap());
+        assert!(stop >= last, "the cut comes after the last sound");
+        taken.push(stop.duration_since(pressed));
+        assert_eq!(
+            ear.total_bytes_written() - heard,
+            SENTENCE_BYTES,
+            "the person hears the sentence out"
+        );
+        phone
+            .service
+            .set_audio_route(&call_id, false, false)
+            .await
+            .unwrap();
+    }
+    taken.sort();
+    println!("press to silence on the line: {taken:?}");
+    assert!(taken[2] < Duration::from_millis(200), "{taken:?}");
     phone.service.hangup(&call_id, person()).await.unwrap();
 }
 
@@ -1317,5 +1475,49 @@ async fn row_1245_cascade_wakes_immediately_on_speak_and_flushes_first_audio_wit
     assert!(
         synth_to_out <= 8,
         "first synthesized cascade audio must flush without waiting for a 20 ms tick: p95={synth_to_out}ms ({timing:?})"
+    );
+}
+
+/// Row 1981: who waits for the agent. The cascade needs it for every answer; a live voice answers the caller itself
+/// and needs the agent only for its own open question.
+#[tokio::test]
+async fn row_1981_a_caller_waits_for_the_agent_only_while_no_answer_is_on_its_way() {
+    let phone = Phone::new("call-agent-1981-waits").await;
+    let (_, _, conversation) = phone
+        .agent_answers("+12025550184", "Take a message.", None)
+        .await;
+    conversation.set_speaking(false, Some(false));
+    assert!(!conversation.caller_waits_for_the_agent());
+
+    conversation.caller_said("Hello?".into());
+    assert!(conversation.caller_waits_for_the_agent());
+    conversation.set_speaking(false, Some(true));
+    assert!(
+        !conversation.caller_waits_for_the_agent(),
+        "a caller who still talks is not waiting"
+    );
+    conversation.set_speaking(false, Some(false));
+
+    conversation.set_live(true);
+    assert!(
+        !conversation.caller_waits_for_the_agent(),
+        "the live voice answers the caller itself"
+    );
+    let asking = {
+        let conversation = Arc::clone(&conversation);
+        tokio::spawn(async move { conversation.ask("Is Friday free?").await })
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !conversation.caller_waits_for_the_agent() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("an open question waits for the agent");
+    asking.abort();
+    let _ = asking.await;
+    assert!(
+        !conversation.caller_waits_for_the_agent(),
+        "nobody waits for the answer any more"
     );
 }

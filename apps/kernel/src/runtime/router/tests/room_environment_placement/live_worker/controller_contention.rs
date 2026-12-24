@@ -120,6 +120,9 @@ async fn contended_input(outcome: WaitingInput) {
                                 )
                                 .unwrap();
                         } else if matches!(outcome, WaitingInput::ChangeViewport) {
+                            // The ledger shows the click before it waits for the route, and a
+                            // change in between is refused by the check before the wait.
+                            tokio::time::sleep(Duration::from_millis(250)).await;
                             let mut viewport = environment.viewport.clone();
                             viewport.css_width += 1;
                             runtime

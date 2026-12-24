@@ -60,6 +60,7 @@ impl CloudVoiceServices {
         key: &str,
         text: &str,
         voice: Option<&str>,
+        first_sound: impl FnOnce(),
     ) -> Result<SynthesizedAudio, DaemonError> {
         let key = key.trim();
         if key.is_empty() || !key.bytes().all(|byte| byte.is_ascii_graphic()) {
@@ -102,7 +103,7 @@ impl CloudVoiceServices {
                 });
                 (url, body)
             }
-            VoiceProvider::Local => unreachable!("local voice synthesis uses PiperEngine"),
+            VoiceProvider::Local => unreachable!("local voice synthesis uses the local engine"),
         };
 
         let body_bytes = serde_json::to_vec(&payload).map_err(|_| failed())?;
@@ -163,12 +164,16 @@ impl CloudVoiceServices {
             Err(ureq::Error::Transport(_)) => return Err(network()),
         };
 
-        let mut pcm = Vec::new();
-        response
+        let mut sound = response
             .into_reader()
-            .take(CLOUD_TTS_MAX_AUDIO_BYTES as u64 + 1)
-            .read_to_end(&mut pcm)
-            .map_err(|_| network())?;
+            .take(CLOUD_TTS_MAX_AUDIO_BYTES as u64 + 1);
+        let mut pcm = vec![0; 4_096];
+        let first = sound.read(&mut pcm).map_err(|_| network())?;
+        pcm.truncate(first);
+        if first > 0 {
+            first_sound();
+            sound.read_to_end(&mut pcm).map_err(|_| network())?;
+        }
         if pcm.len() > CLOUD_TTS_MAX_AUDIO_BYTES {
             return Err(refuse(
                 "voice_output_too_long",

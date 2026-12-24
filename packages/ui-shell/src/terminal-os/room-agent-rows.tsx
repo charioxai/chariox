@@ -44,7 +44,7 @@ const RoomAgentRow = memo(function RoomAgentRow({
   readonly onToggleMenu: (agentId: string, anchor: HTMLElement) => void
 }) {
   return (
-    <div className={`room-agent-item${menuOpen ? " menu-open" : ""}`}>
+    <div className={`room-agent-item${name !== "" ? " has-agent-menu" : ""}${menuOpen ? " menu-open" : ""}`}>
       <ActionControl action="room.agent_select"><button type="button" className={`inner-list-row nav-row nav-row-compact room-agent-row${selected ? " active" : ""}`} data-room-agent={id} data-status={status} aria-pressed={selected} title={collapsed ? name : undefined} aria-label={collapsed ? name : undefined} onClick={() => onReveal(id)}>
         <span className="compact-item-initial" aria-hidden="true">{(name[0] ?? "?").toUpperCase()}</span>
         <span className="room-agent-content">

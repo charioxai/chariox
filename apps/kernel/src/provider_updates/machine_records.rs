@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::error::DaemonError;
-use crate::local::ComponentId;
+use crate::local::{ComponentId, InstallMethod};
 
 pub(super) const RECORDS_DIR: &str = ".config/chariox";
 pub(super) const RECORDS_FILE_NAME: &str = "provider-updates.json";
@@ -19,6 +19,8 @@ const LOCK_FILE: &str = ".config/chariox/provider-updates.lock";
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct InstallRecord {
     pub(super) component_id: ComponentId,
+    #[serde(default)]
+    pub(super) install_method: Option<InstallMethod>,
     pub(super) installed_version: Option<String>,
     /// The newest release of the install's channel at the last successful check.
     pub(super) latest_version: Option<String>,
@@ -29,7 +31,8 @@ pub(super) struct InstallRecord {
     pub(super) applying: Option<Applying>,
     /// Why the last update did not install its release, until the installed version changes.
     pub(super) failure: Option<String>,
-    /// Rises with every change of this record, so clients keep the newest across kernels.
+    /// Rises with every change of this record, so clients keep the newest across kernels. A new
+    /// record starts at the current time: above every revision of one that was here before.
     pub(super) revision: u64,
 }
 
@@ -37,6 +40,7 @@ impl InstallRecord {
     pub(super) fn new(component_id: ComponentId) -> Self {
         Self {
             component_id,
+            install_method: None,
             installed_version: None,
             latest_version: None,
             skipped_version: None,
@@ -66,6 +70,7 @@ struct RecordsFile {
 
 #[derive(Clone)]
 pub(super) struct MachineRecords {
+    /// The OS user's home, or a protected slice's private folder.
     home: PathBuf,
 }
 
@@ -73,6 +78,45 @@ impl MachineRecords {
     pub(super) fn new(home: &Path) -> Self {
         Self {
             home: home.to_path_buf(),
+        }
+    }
+
+    /// The records inside a protected slice. They stay out of the slice's home: saving and
+    /// backing up refuse a home that holds this folder.
+    pub(super) fn in_slice(private_root: &Path) -> Self {
+        Self::new(&private_root.join("kernel"))
+    }
+
+    pub(super) fn dir(&self) -> PathBuf {
+        self.home.join(RECORDS_DIR)
+    }
+
+    /// Removes these records and their lock, and the folder once it is empty; whatever else is
+    /// in it stays.
+    pub(super) fn remove(&self) -> Result<(), DaemonError> {
+        let left: Vec<_> = [RECORDS_FILE, LOCK_FILE]
+            .map(|file| self.home.join(file))
+            .into_iter()
+            .filter(|path| std::fs::symlink_metadata(path).is_ok_and(|entry| entry.is_file()))
+            .collect();
+        if !left.is_empty() {
+            let _lock = self.lock()?;
+            for path in left {
+                remove_file(&path)?;
+            }
+        }
+        match std::fs::remove_dir(self.dir()) {
+            Err(error)
+                if !matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound
+                        | std::io::ErrorKind::NotADirectory
+                        | std::io::ErrorKind::DirectoryNotEmpty
+                ) =>
+            {
+                Err(records_error(error.to_string()))
+            }
+            _ => Ok(()),
         }
     }
 
@@ -94,7 +138,9 @@ impl MachineRecords {
                 continue;
             }
             changed = true;
-            record.revision = previous.map_or(0, |previous| previous.revision) + 1;
+            record.revision = previous.map_or_else(crate::session::unix_epoch_ms, |previous| {
+                previous.revision + 1
+            });
         }
         if changed {
             let bytes = serde_json::to_vec_pretty(&RecordsFile {
@@ -157,6 +203,15 @@ impl MachineRecords {
             .map_err(|error| records_error(error.to_string()))?;
         fs2::FileExt::lock_exclusive(&file).map_err(|error| records_error(error.to_string()))?;
         Ok(file)
+    }
+}
+
+fn remove_file(path: &Path) -> Result<(), DaemonError> {
+    match std::fs::remove_file(path) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            Err(records_error(error.to_string()))
+        }
+        _ => Ok(()),
     }
 }
 

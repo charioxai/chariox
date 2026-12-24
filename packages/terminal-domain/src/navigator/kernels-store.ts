@@ -7,7 +7,7 @@ import type { KernelEntry, KernelPresence } from "../control-plane/control-plane
 import type { KernelId, KernelLinkStatus, RelayTokenIssuer } from "../platform/kernel-link.js"
 import { webMinimumKernelProtocol } from "@chariox/kernel-transport/kernel-protocol-minimum"
 import { connectionGraceMs, connectionOfflineAttempts, connectionOfflineMs, lastKnownKernelMs } from "../platform/kernel-health-policy.js"
-import { machineKernelMembership, machinePresence, onlineMachineIds, type ListedMachinePresence, type MachinesState } from "./machines-store.js"
+import { machineDisplayName, machineKernelMembership, machinePresence, machineTransitionedFrom, onlineMachineIds, type ListedMachinePresence, type MachinesState } from "./machines-store.js"
 export { connectionGraceMs, connectionOfflineAttempts, connectionOfflineMs, lastKnownKernelMs } from "../platform/kernel-health-policy.js"
 
 /**
@@ -32,8 +32,8 @@ export type KernelConnectivity =
 export interface KernelItem {
   readonly id: KernelId
   readonly name: string
-  /** The person renamed this machine (row 1032): the name shows at once, and until the directory says it too, the directory's older name is not shown again. */
-  readonly renamed?: { readonly to: string; readonly from: string }
+  /** The person renamed this machine (rows 1032 / 1625): the name shows at once, and until the directory says it too, older names are not shown again. */
+  readonly renamed?: { readonly to: string; readonly from: readonly string[]; readonly fromMachine?: readonly string[] }
   readonly shared?: true
   readonly stale?: true
   readonly machineId?: string | null
@@ -84,7 +84,11 @@ export function kernelPresenceValue(kernel: DerivableKernel & Pick<KernelItem, "
     case "reconnecting": return { kernelId: kernel.id, state: "degraded", since: since(connectivity.since ?? null, kernel.failedSince, kernel.droppedAt) }
     case "unknown": case "connecting": return { kernelId: kernel.id, state: "checking", since: null }
     // The kernel answered, or the person must act on it (sign in, update): none of these is a machine that is down.
-    case "connected": case "access-expired": case "needs-update": return { kernelId: kernel.id, state: "online", since: kernel.lastSeenAt }
+    // A local-UI session whose Chariox restarted can no longer observe live agents, so it reports offline to clear stale Working state.
+    case "access-expired": return connectivity.issuer === "local"
+      ? { kernelId: kernel.id, state: "offline", since: since(kernel.failedSince, kernel.droppedAt, kernel.lastSeenAt) }
+      : { kernelId: kernel.id, state: "online", since: kernel.lastSeenAt }
+    case "connected": case "needs-update": return { kernelId: kernel.id, state: "online", since: kernel.lastSeenAt }
   }
 }
 
@@ -123,11 +127,122 @@ export function withRememberedStops(state: KernelsState, stops: ReadonlyMap<Kern
   return { ...state, byId }
 }
 
+function nextSuperseded(previous: readonly string[] | undefined, current: string | null, to: string): readonly string[] {
+  const seen = new Set<string>(previous ?? [])
+  if (current && current !== to) seen.add(current)
+  seen.delete(to)
+  return [...seen]
+}
+
 /** The kernel took a new name for its machine: every list shows it now, ahead of the directory's own check-in. */
 export function applyKernelRenamed(state: KernelsState, id: KernelId, to: string): KernelsState {
+  const trimmed = to.trim()
+  if (!trimmed) return state
   const kernel = state.byId[id]
-  if (!kernel || kernel.name === to) return state
-  return { ...state, byId: { ...state.byId, [id]: { ...kernel, name: to, renamed: { to, from: kernel.renamed?.from ?? kernel.name } } } }
+  if (!kernel) return state
+  const nextMachineName = kernel.machineName !== null || kernel.machineId ? trimmed : null
+  const oldName = kernel.name
+  const oldMachineName = kernel.machineName
+  let changed = kernel.name !== trimmed || kernel.machineName !== nextMachineName
+  const byId: Record<string, KernelItem> = { ...state.byId }
+  if (changed) {
+    const from = nextSuperseded(kernel.renamed?.from, kernel.name, trimmed)
+    const fromMachine = nextSuperseded(kernel.renamed?.fromMachine, kernel.machineName, trimmed)
+    byId[id] = {
+      ...kernel,
+      name: trimmed,
+      machineName: nextMachineName,
+      renamed: { to: trimmed, from, ...(fromMachine.length ? { fromMachine } : {}) },
+    }
+  }
+  if (kernel.machineId) {
+    for (const siblingId of state.order) {
+      if (siblingId === id) continue
+      const sibling = byId[siblingId]
+      if (!sibling || sibling.machineId !== kernel.machineId) continue
+      const tracksMachine = sibling.machineName === null || sibling.name === sibling.machineName || sibling.name === oldMachineName || sibling.name === oldName
+      const siblingName = tracksMachine ? trimmed : sibling.name
+      const siblingMachineName = trimmed
+      if (sibling.name === siblingName && sibling.machineName === siblingMachineName) continue
+      changed = true
+      const from = tracksMachine ? nextSuperseded(sibling.renamed?.from, sibling.name, trimmed) : (sibling.renamed?.from ?? [])
+      const fromMachine = nextSuperseded(sibling.renamed?.fromMachine, sibling.machineName, trimmed)
+      byId[siblingId] = {
+        ...sibling,
+        name: siblingName,
+        machineName: siblingMachineName,
+        renamed: { to: siblingName, from, ...(fromMachine.length ? { fromMachine } : {}) },
+      }
+    }
+  }
+  return changed ? { ...state, byId } : state
+}
+
+/** Applies a machine name reported by a kernel's own status or machine list without overwriting distinct per-kernel display names. */
+export function applyObservedMachineName(
+  state: KernelsState,
+  id: KernelId,
+  reported: string,
+  priorMachineNames: readonly string[] = [],
+): KernelsState {
+  const trimmed = reported.trim()
+  if (!trimmed) return state
+  const item = state.byId[id]
+  if (!item) return state
+  const hadPriorRename = priorMachineNames.length > 0
+  const machineNameKnown = item.machineName !== null
+  if (!hadPriorRename && !machineNameKnown) {
+    // Initial report for a kernel whose directory entry omitted machineName: do not clobber a distinct kernel display name.
+    return state
+  }
+  const tracksMachine = (machineNameKnown && item.name === item.machineName)
+    || priorMachineNames.includes(item.name)
+    || item.name === trimmed
+  if (tracksMachine) {
+    if (item.name === trimmed && item.machineName === (item.machineName !== null || item.machineId ? trimmed : null)) return state
+    return applyKernelRenamed(state, id, trimmed)
+  }
+  if (item.machineName === trimmed) return state
+  const fromMachine = nextSuperseded(item.renamed?.fromMachine, item.machineName, trimmed)
+  return {
+    ...state,
+    byId: {
+      ...state.byId,
+      [id]: {
+        ...item,
+        machineName: trimmed,
+        renamed: { to: item.name, from: item.renamed?.from ?? [], ...(fromMachine.length ? { fromMachine } : {}) },
+      },
+    },
+  }
+}
+
+/** Applies machine names reported by another connected kernel's `remote_machines_changed` / `ListRemoteMachines` without letting a stale list revert a newer rename. */
+export function applyMachineNames(state: KernelsState, machines: MachinesState, acceptTransitions = false): KernelsState {
+  if (machines.phase !== "known") return state
+  let next = state
+  for (const id of state.order) {
+    const item = next.byId[id]
+    if (!item) continue
+    const reported = machineDisplayName(machines, id, item.machineId)
+    if (!reported) continue
+    const transitionedFrom = acceptTransitions ? machineTransitionedFrom(machines, id, item.machineId) : null
+    const freshTransition = transitionedFrom !== null
+      && transitionedFrom !== reported
+      && (transitionedFrom === item.name || transitionedFrom === item.machineName)
+    // Cloud disambiguates offline machines that share a hostname (e.g. "mac (A1B2)" vs "mac (C3D4)");
+    // ListRemoteMachines.offline_machines only carries the raw hostname, so never clobber an offline Cloud machineName without a live rename transition.
+    const fromOfflineOnly = !machines.kernelNames.has(id) && (!item.machineId || !(item.machineId in machines.listed))
+    if (!freshTransition && fromOfflineOnly && item.issuer === "cloud" && item.presence === "offline" && item.machineName !== null) continue
+    if (
+      !freshTransition
+      && item.renamed
+      && (item.renamed.from.includes(reported) || item.renamed.fromMachine?.includes(reported))
+    ) continue
+    const priorNames = item.machineId ? machines.renamedFrom[item.machineId] ?? [] : []
+    next = applyObservedMachineName(next, id, reported, priorNames)
+  }
+  return next
 }
 
 /** Keep existing rows in place; append new identities in name order, independent of heartbeat arrival. */
@@ -144,14 +259,20 @@ export function applyDirectory(state: KernelsState, entries: readonly KernelEntr
     // machine, and kept it would turn Offline back into Reconnecting (advanceConnectivity).
     const directoryOffline = !kept && entry.presence === "offline"
     const freshHeartbeat = entry.presence !== "offline" && reported !== null && reported > (previous?.heartbeatAt ?? 0)
+    const staleName = Boolean(previous?.renamed && previous.renamed.from.includes(entry.displayName))
+    const staleMachine = Boolean(
+      previous?.renamed
+      && entry.machineName != null
+      && (previous.renamed.fromMachine?.includes(entry.machineName) || previous.renamed.from.includes(entry.machineName)),
+    )
     byId[entry.kernelId] = {
       id: entry.kernelId,
-      name: previous?.renamed && entry.displayName === previous.renamed.from ? previous.renamed.to : entry.displayName,
-      ...(previous?.renamed && entry.displayName === previous.renamed.from ? { renamed: previous.renamed } : {}),
+      name: staleName ? previous!.renamed!.to : entry.displayName,
+      ...(staleName || staleMachine ? { renamed: previous!.renamed } : {}),
       ...(entry.shared ? { shared: true } : {}),
       ...(entry.stale ? { stale: true } : {}),
       machineId: entry.machineId ?? null,
-      machineName: entry.machineName ?? null,
+      machineName: staleMachine ? (previous!.machineName ?? previous!.renamed!.to) : (entry.machineName ?? null),
       issuer: entry.issuer,
       heartbeatAt: reported,
       heardAt: freshHeartbeat ? now : previous?.heardAt ?? null,
@@ -190,7 +311,11 @@ export function applyLinkStatus(state: KernelsState, kernelId: KernelId, status:
     connectivity: ready ? { state: "connected", protocol: status.protocol } : status?.state === "access-expired" ? { state: "access-expired", issuer: status.issuer } : status?.state === "needs-update" ? { state: "needs-update", protocol: status.protocol } : status !== null && item.connectivity.state === "unknown" ? { state: "connecting" } : item.connectivity,
     ...(ready ? { lastProtocol: status.protocol } : item.lastProtocol !== undefined ? { lastProtocol: item.lastProtocol } : {}),
   }
-  return advanceConnectivity({ ...state, byId: { ...state.byId, [kernelId]: next } }, now)
+  let updated: KernelsState = { ...state, byId: { ...state.byId, [kernelId]: next } }
+  if (ready && typeof status.machineName === "string" && status.machineName.trim()) {
+    updated = applyObservedMachineName(updated, kernelId, status.machineName.trim())
+  }
+  return advanceConnectivity(updated, now)
 }
 
 /** A kernel that was reached a moment ago is a slow one until proven otherwise, so it is not given up yet. */
@@ -199,6 +324,11 @@ export const lostRecently = (item: Pick<KernelItem, "droppedAt">, now: number) =
 /** The person's Cloud sign-in has ended: the kernels it reached say so, and none of them is disconnected. */
 export function cloudSignedOut(kernels: readonly { readonly connectivity: KernelConnectivity }[]): boolean {
   return kernels.some(kernel => kernel.connectivity.state === "access-expired" && kernel.connectivity.issuer === "cloud")
+}
+
+/** This device's own local Chariox session ended because Chariox was restarted. */
+export function localSessionRestarted(kernels: readonly { readonly connectivity: KernelConnectivity }[]): boolean {
+  return kernels.some(kernel => kernel.connectivity.state === "access-expired" && kernel.connectivity.issuer === "local")
 }
 
 /** Called on the central clock, including while the network is completely silent. */
@@ -406,6 +536,7 @@ export function connectivityLabel(connectivity: KernelConnectivity): string {
 const accessExpiredAdvice: Readonly<Record<RelayTokenIssuer, string>> = {
   cloud: "Signed out",
   kernel: "Access ended. Pair with the machine again.",
+  local: "Chariox was restarted. Open it again to go on.",
   pasted: "Connection token expired. Paste a new one.",
 }
 

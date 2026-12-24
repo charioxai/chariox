@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 use crate::durable_state::agent_lifecycle::AgentWork;
 use crate::error::DaemonError;
 use crate::local::{
@@ -60,7 +62,7 @@ pub(crate) fn projected_session_state_response(
     )?;
     session.apply_projected_agent_activity(&agent_activity);
     // Return unredacted session state here; `dispatch_pre_lane` applies the single
-    // authoritative `redact_response_for_user` pass so sub-agent processes and jobs
+    // authoritative `redact_response_for_caller` pass so sub-agent processes and jobs
     // are filtered against the full agent roster before sub-agents are stripped. It also
     // says whether the caller owns the Room.
     let processes = runtime_state.session_agent_processes(&session);

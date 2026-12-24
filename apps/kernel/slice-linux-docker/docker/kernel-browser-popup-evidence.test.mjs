@@ -170,3 +170,19 @@ test('Row 1449: browser disconnect clears popup evidence state and unsubscribes 
   assert.equal(evidence.targets.size, 0);
   assert.equal(handlers.size, 0);
 });
+
+test("MP-08 a prepared source sends the first input without another page round trip; a failed preparation is made up for", async () => {
+  const {evidence,browser,create} = fixture();
+  const connection = await browser.ensureConnection(), send = connection.send, sent = [];
+  let fail = true;
+  connection.send = async (method, ...rest) => { sent.push(method); if (fail && method === "Page.createIsolatedWorld") throw new Error("navigated"); return send(method, ...rest); };
+  await evidence.prepare(browser, {target_id:"source"});
+  assert.ok(sent.includes("Page.createIsolatedWorld"), "the preparation reached the page");
+  fail = false; sent.length = 0;
+  await evidence.prepare(browser, {target_id:"source"});
+  assert.ok(sent.includes("Runtime.evaluate"), "a failed preparation is repeated");
+  sent.length = 0;
+  await evidence.capture(browser, {target_id:"source"}, "first-action", async dispatch => { const end = dispatch(); create("popup", "source"); end(); });
+  assert.deepEqual(sent, [], "the first input waits for no page round trip");
+  assert.deepEqual(evidence.inventory([{target_id:"popup",tab_id:"popup"}]), {popup:"first-action"});
+});

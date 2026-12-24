@@ -4,6 +4,8 @@ use tokio::sync::Mutex;
 mod archive_delete;
 #[path = "dispatch_recovery_tests.rs"]
 mod dispatch_recovery_tests;
+#[path = "ended_room_tests.rs"]
+mod ended_room_tests;
 #[path = "pump_integration_tests.rs"]
 mod pump_integration_tests;
 

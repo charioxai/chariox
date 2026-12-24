@@ -105,6 +105,15 @@ impl KernelRuntimeState {
         Ok(())
     }
 
+    /// The cards that tell of this missed call, for every owner id this kernel writes them under.
+    pub(crate) fn missed_call_notice_ids(&self, call_id: &str) -> Vec<String> {
+        let owner = self.kernel_owner_user_id();
+        let authority_owner = self.provider_account_authority_owner_user_id(&owner);
+        BTreeSet::from([card_id(&owner, call_id), card_id(&authority_owner, call_id)])
+            .into_iter()
+            .collect()
+    }
+
     pub(crate) fn clear_missed_call_notices(&self) -> Result<(), DaemonError> {
         let owner = self.kernel_owner_user_id();
         let authority_owner = self.provider_account_authority_owner_user_id(&owner);

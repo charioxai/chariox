@@ -8,6 +8,7 @@ import { setTimeout as sleep } from "node:timers/promises"
 import { finalizeDrillArtifacts, prepareDrillArtifacts } from "./lib/drill-artifacts.mjs"
 import { resolveBuiltBinarySync } from "./lib/drill-runtime-helpers.mjs"
 import { historyOutlineText } from "./lib/drill-history-outline.mjs"
+import { runOpenCodeCommand } from "./lib/native-tui-opencode-client.mjs"
 
 import WebSocket from "ws"
 
@@ -236,45 +237,6 @@ async function codexRpc(proxyUrl, messages, timeoutMs = 30_000) {
   })
 }
 
-async function runNativeOpenCodeCommand(proxyUrl, providerSessionId, worktree, command, args) {
-  const executable = process.env.CHARIOX_OPENCODE_BIN?.trim() || "opencode"
-  await new Promise((resolve, reject) => {
-    const child = spawn(executable, [
-      "run",
-      "--attach",
-      proxyUrl,
-      "--session",
-      providerSessionId,
-      "--dir",
-      worktree,
-      "--command",
-      command,
-      args,
-    ], {
-      cwd: worktree,
-      env: process.env,
-      stdio: ["ignore", "pipe", "pipe"],
-    })
-    let stdout = ""
-    let stderr = ""
-    const timer = setTimeout(() => {
-      child.kill("SIGTERM")
-      reject(new Error(`opencode provider command timed out\n${stdout}\n${stderr}`))
-    }, 240_000)
-    child.stdout?.on("data", (chunk) => { stdout += chunk.toString("utf8") })
-    child.stderr?.on("data", (chunk) => { stderr += chunk.toString("utf8") })
-    child.once("error", (error) => {
-      clearTimeout(timer)
-      reject(error)
-    })
-    child.once("exit", (code, signal) => {
-      clearTimeout(timer)
-      if (code === 0) resolve()
-      else reject(new Error(`opencode run --command exited with ${signal ?? code}\n${stdout}\n${stderr}`))
-    })
-  })
-}
-
 async function runCodex(options) {
   const provider = "codex"
   const root = path.join("/tmp", `arb-native-command-${provider}-${process.pid}-${Date.now()}`)
@@ -405,7 +367,7 @@ async function runOpenCode(options) {
     await mkdir(logs.nativeDir, { recursive: true })
     await mkdir(worktree, { recursive: true })
     await writeFile(path.join(worktree, "opencode.json"), JSON.stringify({
-      command: {
+      commands: {
         [commandName]: {
           template: `Reply with exactly ${commandMarker} and nothing else. Arguments: $ARGUMENTS`,
           description: "Chariox native TUI provider command drill",
@@ -460,7 +422,7 @@ async function runOpenCode(options) {
     ).attachment
     const agent = await waitForNamedAgent(client, sessionId, alias)
 
-    await runNativeOpenCodeCommand(proxyUrl, providerSessionId, worktree, commandName, "from-native-provider-command-drill")
+    await runOpenCodeCommand({ proxyUrl, providerSessionId, name: commandName, text: "from-native-provider-command-drill" })
     const proxyLog = await readFile(logs.proxy, "utf8")
     if (!proxyLog.includes(`/session/${providerSessionId}/command`)) {
       throw new Error("OpenCode provider command did not pass through native proxy")

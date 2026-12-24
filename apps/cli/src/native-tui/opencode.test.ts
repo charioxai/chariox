@@ -11,19 +11,17 @@ test("native OpenCode accepts an exact model override", () => {
   const options = parseNativeOpenCodeArgs([
     "--model",
     "opencode/kimi-k2.7-code",
-    "--server-in-kernel",
   ])
 
   assert.equal(options.model, "opencode/kimi-k2.7-code")
-  assert.equal(options.serverInKernel, true)
 })
 
-test("native OpenCode defaults to the kernel server that installs runtime MCP", () => {
-  // An externally started bare `opencode serve` has no Chariox MCP binding.
-  // The kernel waits for that absent server and the native launcher stays Starting.
-  const options = parseNativeOpenCodeArgs(["--model", "opencode-go/deepseek-v4.1-flash"])
-
-  assert.equal(options.serverInKernel, true)
+test("the client gets a password for the proxy, and neither its command line nor the kernel sees it", async (t) => {
+  const h = nativeLaunchHarness(t)
+  await runOpenCodeNativeTui(h.args)
+  assert.equal(h.passwords.length, 1)
+  assert.match(h.passwords[0]!, /^[A-Za-z0-9_-]{43}$/)
+  assert(!h.sent().includes(h.passwords[0]!))
 })
 
 for (const [placement, flags] of [
@@ -65,7 +63,7 @@ test("MP-08/MP-10 OpenCode attach retains the worktree fallback for older run pr
 
 test("MP-08/MP-10 OpenCode remote attach fails when the projected run ends before readiness", async (t) => {
   const h = nativeLaunchHarness(t, "ended")
-  await assert.rejects(runOpenCodeNativeTui([...h.args, "--machine", "selected-worker"]), /ended before attach was ready/)
+  await assert.rejects(runOpenCodeNativeTui([...h.args, "--machine", "selected-worker"]), /ended before it was ready/)
   assert.deepEqual(h.attachedSessions, [])
   assert.equal(h.closes(), 1)
 })
@@ -89,14 +87,17 @@ function nativeLaunchHarness(t: TestContext, outcome: "ready" | "ended" | "timeo
   const attachedDirectories: string[] = []
   const createdSessions: Record<string, unknown>[] = []
   const launchedModels: unknown[] = []
+  const passwords: (string | undefined)[] = []
+  let sent = ""
   const agent = { id: "agent-1", session_id: "home-session", provider: "opencode", alias: "A1", model: "opencode/big-pickle", extension_grants: [] }
   const run = {
     id: "home-projected-run", session_id: "home-session", agent_instance_id: agent.id,
     provider: "opencode", adapter_key: "opencode", client_interface: "native_tui",
     working_directory: workingDirectory,
-    state: "Running", structured_endpoint: "http://127.0.0.1:1", provider_session_id: null,
+    state: "Running", provider_session_id: null,
   }
   t.mock.method(LocalIpcClient.prototype, "send", async (request: Record<string, unknown>) => {
+    sent += JSON.stringify(request)
     if ("CreateSession" in request) {
       const created = request.CreateSession as Record<string, unknown>
       createdSessions.push(created)
@@ -127,15 +128,19 @@ function nativeLaunchHarness(t: TestContext, outcome: "ready" | "ended" | "timeo
         provider_session_id: outcome === "ready" && reads >= 2 ? "official-session" : null,
       } } }
     }
+    if ("ListAgents" in request) return { AgentsListed: { agents: [agent] } }
+    if ("ListProviderAccountProfiles" in request) return { ProviderAccountProfilesListed: { profiles: [] } }
     if ("PollRuntimeNotices" in request) return { RuntimeNotices: { notices: [] } }
     throw new Error(`unexpected kernel request: ${Object.keys(request).join(",")}`)
   })
   t.mock.method(LocalIpcClient.prototype, "close", async () => { closes += 1 })
-  t.mock.method(childProcess, "spawn", (_command: string, args: string[]) => {
-    assert.equal(args[0], "attach")
-    assert.equal(reads, 3, "provider attach must follow kernel readiness")
+  t.mock.method(childProcess, "spawn", (_command: string, args: string[], spawned: { env: Record<string, string> }) => {
+    assert.equal(args[0], "--server")
+    assert.equal(reads, 3, "the client must follow kernel readiness")
     attachedSessions.push(args[args.indexOf("--session") + 1]!)
-    attachedDirectories.push(args[args.indexOf("--dir") + 1]!)
+    attachedDirectories.push(args.at(-1)!)
+    passwords.push(spawned.env.OPENCODE_PASSWORD)
+    assert(!args.some((arg) => arg.includes(spawned.env.OPENCODE_PASSWORD!)))
     const child = new EventEmitter()
     setImmediate(() => child.emit("exit", 0, null))
     return child
@@ -145,6 +150,6 @@ function nativeLaunchHarness(t: TestContext, outcome: "ready" | "ended" | "timeo
   t.mock.method(process.stderr, "write", () => true)
   return {
     args: ["--kernel-url", "ws://127.0.0.1:1/kernel", "--workspace", "/fixture", "--worktree", "/fixture"],
-    attachedSessions, attachedDirectories, createdSessions, launchedModels, reads: () => reads, launches: () => launches, closes: () => closes,
+    attachedSessions, attachedDirectories, createdSessions, launchedModels, passwords, sent: () => sent, reads: () => reads, launches: () => launches, closes: () => closes,
   }
 }

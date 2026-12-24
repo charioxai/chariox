@@ -271,3 +271,78 @@ fn only_a_higher_dotted_release_is_newer() {
     assert!(!newer("0.178.0-alpha.1", "0.170.0"));
     assert!(!newer("1.0.0", "unknown"));
 }
+
+#[test]
+fn row_1519_provider_stays_applying_in_updates_list_while_npm_swaps_install_folder() {
+    crate::test_support::isolated_env_test!();
+    let home = home();
+    install_providers(&home);
+    let registry = Registry::start();
+    publish_releases(&registry);
+    let first = ServingKernel::new(&home, MACHINE, "kernel-a");
+    let second = ServingKernel::new(&home, MACHINE, "kernel-b");
+
+    let checked = first.check(&registry.registries(), 60_000).unwrap();
+    second.list().unwrap();
+    let codex = row(&checked.entries, ComponentId::Codex).clone();
+    assert_eq!(codex.install_method, InstallMethod::Npm);
+    assert_eq!(codex.status, ComponentUpdateStatus::Available);
+
+    let (applied, update) = first.apply(&codex.install_id, "0.177.1").unwrap();
+    assert!(update.is_some(), "first apply starts the update");
+    assert_eq!(
+        row(&applied.entries, ComponentId::Codex).status,
+        ComponentUpdateStatus::Applying
+    );
+
+    // Simulate npm moving the provider package folder aside while installing the new version.
+    let codex_dir = home.join("npm/lib/node_modules/@openai/codex");
+    let staging_dir = home.join("npm/lib/node_modules/@openai/.codex-swapping");
+    std::fs::rename(&codex_dir, &staging_dir).unwrap();
+
+    for (label, outcome) in [
+        ("first.list", first.list().unwrap()),
+        ("second.list", second.list().unwrap()),
+        (
+            "first.check",
+            first.check(&registry.registries(), 0).unwrap(),
+        ),
+    ] {
+        let entry = row(&outcome.entries, ComponentId::Codex);
+        assert_eq!(
+            entry.install_id, codex.install_id,
+            "{label}: install_id must stay stable during npm swap"
+        );
+        assert_eq!(
+            entry.status,
+            ComponentUpdateStatus::Applying,
+            "{label}: provider must stay in updates list as Applying during npm swap"
+        );
+        assert_eq!(entry.available_version.as_deref(), Some("0.177.1"));
+        assert_eq!(entry.installed_version.as_deref(), Some("0.170.0"));
+        assert_eq!(entry.install_method, InstallMethod::Npm);
+        assert_eq!(entry.serving_kernel_ids, ["kernel-a", "kernel-b"]);
+    }
+
+    // Re-applying while npm is mid-swap must be a no-op returning the Applying entry, not not-served.
+    let (again, second_update) = first.apply(&codex.install_id, "0.177.1").unwrap();
+    assert!(second_update.is_none());
+    assert_eq!(
+        row(&again.entries, ComponentId::Codex).status,
+        ComponentUpdateStatus::Applying
+    );
+
+    // Restore the folder with the updated release version and verify it settles to Current.
+    std::fs::rename(&staging_dir, &codex_dir).unwrap();
+    std::fs::write(
+        codex_dir.join("package.json"),
+        r#"{"name":"@openai/codex","version":"0.177.1"}"#,
+    )
+    .unwrap();
+    let settled = first.list().unwrap();
+    let final_entry = row(&settled.entries, ComponentId::Codex);
+    assert_eq!(final_entry.install_id, codex.install_id);
+    assert_eq!(final_entry.status, ComponentUpdateStatus::Current);
+    assert_eq!(final_entry.installed_version.as_deref(), Some("0.177.1"));
+    assert_eq!(final_entry.available_version, None);
+}

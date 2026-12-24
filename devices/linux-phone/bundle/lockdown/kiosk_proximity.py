@@ -8,8 +8,9 @@ from gi.repository import Gdk, Gio, GLib, Gtk, GtkLayerShell as Layer
 MM = "org.freedesktop.ModemManager1"
 VOICE = MM + ".Modem.Voice"
 SENSOR = "net.hadess.SensorProxy"
-# MMCallState: dialing, ringing out, active. Keep an unanswered incoming ring usable.
-AT_EAR = {1, 2, 4}
+# MMCallState: dialing, ringing out, active, held. Keep an unanswered incoming ring usable.
+# The locked screen stays lit during a held call too (kiosk_screen.py), so the ear must not reach it.
+AT_EAR = {1, 2, 4, 5}
 
 
 def cover():

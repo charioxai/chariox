@@ -86,6 +86,7 @@ impl Directory {
                     via,
                     protocol: seen.kernel.local_protocol,
                     update: super::update_needed::update_state(seen.kernel.local_protocol),
+                    approved_by: None,
                 })
                 .collect(),
         ))
@@ -299,6 +300,10 @@ pub(super) fn is_gateway_ready(kernel: &RelayKernelPresence) -> bool {
 /// reads only JSON, so a request to it keeps its bytes in base64.
 pub(super) fn reads_framed_plaintext(kernel: &RelayKernelPresence) -> bool {
     advertises(kernel, crate::transport::framed_plaintext::CAPABILITY)
+}
+
+pub(super) fn reads_person_asked(kernel: &RelayKernelPresence) -> bool {
+    advertises(kernel, crate::local::PERSON_ASKED_CAPABILITY)
 }
 
 /// A kernel that runs the Room terminal service says so; an older one would only answer

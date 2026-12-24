@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 use crate::config::{DaemonConfig, EventGeneratorManagementTarget};
 use crate::error::DaemonError;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
+use tokio::sync::Notify;
 
 #[derive(Clone)]
 pub(crate) struct DaemonConfigProjectionStore {
@@ -11,6 +13,8 @@ pub(crate) struct DaemonConfigProjectionStore {
     /// meanwhile still carries the previous token: it must not take the renewal back.
     renewal: Arc<StdMutex<Option<PendingRenewal>>>,
     observers: Arc<StdMutex<Vec<ConfigObserver>>>,
+    change_sequence: Arc<AtomicU64>,
+    notify: Arc<Notify>,
 }
 
 struct PendingRenewal {
@@ -58,6 +62,22 @@ impl DaemonConfigProjectionStore {
             config: Arc::new(StdMutex::new(config)),
             renewal: Arc::new(StdMutex::new(None)),
             observers: Arc::new(StdMutex::new(Vec::new())),
+            change_sequence: Arc::new(AtomicU64::new(0)),
+            notify: Arc::new(Notify::new()),
+        }
+    }
+
+    pub(crate) fn change_sequence(&self) -> u64 {
+        self.change_sequence.load(Ordering::SeqCst)
+    }
+
+    pub(crate) async fn wait_for_change_after(&self, sequence: u64) {
+        loop {
+            let notified = self.notify.notified();
+            if self.change_sequence() != sequence {
+                return;
+            }
+            notified.await;
         }
     }
 
@@ -95,6 +115,12 @@ impl DaemonConfigProjectionStore {
             room_owner,
             user_id,
         )
+    }
+
+    /// Whether this login is the person's whose kernel this is, not a guest's.
+    pub(crate) fn is_the_kernel_owners_login(&self, user_id: &str) -> bool {
+        let owner = crate::session::DEFAULT_LOCAL_USER_ID;
+        self.room_member_user_id_in(owner, user_id) == owner
     }
 
     pub(crate) fn workflow_invoker_matches(
@@ -218,6 +244,8 @@ impl DaemonConfigProjectionStore {
     }
 
     fn notify_observers(&self, config: &DaemonConfig) {
+        self.change_sequence.fetch_add(1, Ordering::SeqCst);
+        self.notify.notify_waiters();
         let observers = self
             .observers
             .lock()

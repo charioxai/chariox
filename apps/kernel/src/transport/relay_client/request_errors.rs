@@ -28,6 +28,9 @@ pub(super) fn map_relay_error(error: &DaemonError) -> RelayError {
             &error.to_string(),
             false,
         ),
+        DaemonError::WorkflowCodeCompilerStopped { .. } => {
+            relay_error("workflow_code_compiler_stopped", &error.to_string(), false)
+        }
         DaemonError::ExternalRequestFailed {
             code,
             message,
@@ -36,6 +39,14 @@ pub(super) fn map_relay_error(error: &DaemonError) -> RelayError {
         DaemonError::SteerDeliveredEventUnrecorded { .. } => {
             relay_error("prompt_steer_event_unrecorded", &error.to_string(), false)
         }
+        DaemonError::ProviderAccountInUse { message } => {
+            relay_error("provider_account_in_use", message, false)
+        }
+        DaemonError::RemoteQueuedSteerUnconfirmed { held, .. } => relay_error(
+            crate::error::remote_steer_code(*held),
+            &error.to_string(),
+            false,
+        ),
         DaemonError::ProviderAccountNameTaken { .. }
         | DaemonError::DuplicateProviderAccount { .. }
         | DaemonError::ProviderLoginCodeIncomplete
@@ -48,6 +59,7 @@ pub(super) fn map_relay_error(error: &DaemonError) -> RelayError {
         | DaemonError::NoActivePrompt { .. }
         | DaemonError::ProviderPromptSteerRejected { .. }
         | DaemonError::OpenCodeSteerConflict
+        | DaemonError::LostTurnEnding
         | DaemonError::LocalTransport {
             operation: "steer active prompt" | "resolve account profile",
             ..
@@ -116,6 +128,15 @@ pub(super) fn map_relay_error(error: &DaemonError) -> RelayError {
                 crate::transport::relay_peer::REMOTE_PROVIDER_ACCOUNT_UNUSABLE_CODE,
                 &error.to_string(),
                 false,
+            )
+        }
+        DaemonError::LocalTransport { operation, .. }
+            if *operation == crate::transport::relay_peer::LEASED_TURN_STILL_RUNNING_OPERATION =>
+        {
+            relay_error(
+                crate::transport::relay_peer::LEASED_TURN_STILL_RUNNING_CODE,
+                &error.to_string(),
+                true,
             )
         }
         // The worker answered: the folder is not there, so a retry gets the same answer.
@@ -271,6 +292,7 @@ pub(super) fn relay_request_kind(request: &LocalDaemonRequest) -> &'static str {
             "terminal.room.snapshot"
         }
         LocalDaemonRequest::RoomTerminal(_) => "terminal.room",
+        LocalDaemonRequest::NativeProviderServer(_) => "native_provider.server",
         LocalDaemonRequest::KernelTerminal(_) => "terminal.kernel",
         LocalDaemonRequest::RunCommand(_) => "command.run",
         LocalDaemonRequest::CaptureVisibleRegion(_) => "screenshot.capture",
@@ -347,6 +369,19 @@ mod tests {
     }
 
     #[test]
+    fn a_worker_still_finishing_a_turn_answers_with_its_own_retryable_code() {
+        let mapped = map_relay_error(&DaemonError::LocalTransport {
+            operation: crate::transport::relay_peer::LEASED_TURN_STILL_RUNNING_OPERATION,
+            message: "the last turn still runs".into(),
+        });
+        assert_eq!(
+            mapped.code,
+            crate::transport::relay_peer::LEASED_TURN_STILL_RUNNING_CODE
+        );
+        assert!(mapped.retryable);
+    }
+
+    #[test]
     fn queued_steer_admission_refusal_is_distinct_from_worker_uncertainty() {
         let refused = DaemonError::LocalTransport {
             operation: "steer queued prompt",
@@ -357,12 +392,25 @@ mod tests {
         assert_eq!(projected.code, "prompt_steer_rejected");
         assert!(!projected.retryable);
 
-        let uncertain = map_relay_error(&DaemonError::LocalTransport {
-            operation: "steer remote queued prompt",
-            message: "worker acknowledgement lost; exact queued item held".into(),
-        });
-        assert_eq!(uncertain.code, "transport_error");
-        assert!(uncertain.retryable);
+        for (held, code, words) in [
+            (true, "prompt_steer_waiting", "goes out by itself"),
+            (false, "prompt_steer_unconfirmed", "could not save"),
+        ] {
+            let uncertain = map_relay_error(&DaemonError::RemoteQueuedSteerUnconfirmed {
+                held,
+                cause: Box::new(DaemonError::LocalTransport {
+                    operation: "steer remote queued prompt",
+                    message: "worker acknowledgement lost for run `run-7`".into(),
+                }),
+            });
+            assert_eq!(uncertain.code, code);
+            assert!(uncertain.message.contains(words), "{}", uncertain.message);
+            assert!(!uncertain.message.contains("run-7"));
+            assert!(
+                !uncertain.retryable,
+                "a second send could reach the agent twice"
+            );
+        }
     }
 
     #[test]

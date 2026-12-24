@@ -480,7 +480,7 @@ impl Refusal {
             Self::EndedRevoked => "Access was revoked. Run `chariox access request --no-wait` if you still need access.",
             Self::EndedPasskeyChanged => "Access ended because the passkey changed. Run `chariox access request --no-wait` to continue.",
             Self::EndedKernelStopped => "Access ended when the kernel stopped. Run `chariox access request --no-wait` to continue.",
-            Self::Unconfirmed => "The kernel could not confirm this process or its host ancestry (for example, an ancestor process could not be inspected due to sandbox confinement, non-dumpable or hidden process visibility, or kernel shutdown); access has not changed. Run this command from an ordinary host shell outside that confinement, pass --holder-pid with a visible host ancestor PID, or connect through an authenticated kernel endpoint.",
+            Self::Unconfirmed => "The kernel could not confirm this process or its host ancestry (for example, an ancestor process could not be inspected due to sandbox confinement, non-dumpable or hidden process visibility, or kernel shutdown); access has not changed. Try again, or run this command from an ordinary host shell outside that confinement, pass --holder-pid with a visible host ancestor PID, or connect through an authenticated kernel endpoint.",
             Self::AlreadyGranted => "This process already has access covering this kernel and its reachable owner kernels; run `chariox access status` to see them.",
             Self::CoverGone => "That process is not running. Only a running process can be covered.",
             Self::CoverIdentityChanged => "That pid now belongs to a different process than the one you named.",

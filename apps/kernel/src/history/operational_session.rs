@@ -7,11 +7,11 @@ use crate::error::DaemonError;
 use crate::session::PromptOrigin;
 
 use super::session_log::external_provider_observed_merge_key_with_prefix_is_state_signal;
-use super::STEERING_PROMPT_MERGE_KEY_PREFIX;
 use super::{
     HistoryEvent, HistoryEventTurnContext, OperationalHistoryStore, SessionHistoryEntry,
     SessionHistoryEntryKind, SessionHistoryEntrySource,
 };
+use super::{STARTED_PROMPT_MERGE_KEY_PREFIX, STEERING_PROMPT_MERGE_KEY_PREFIX};
 
 /// A prompt the kernel sent, with the local files it attached: the provider may echo it behind an
 /// `@path` mention of each of them.
@@ -36,6 +36,13 @@ pub struct ExternalImportHistoryEntry {
     pub external_provider_turn_id: Option<String>,
     pub observed_at_ms: Option<u64>,
     pub external_observation: Option<super::SessionHistoryExternalObservation>,
+}
+
+/// How a prompt ended, as history stores it.
+pub(crate) struct PromptEnding {
+    pub(crate) ended_at_ms: u64,
+    pub(crate) status: crate::git_observer::CompletedTurnSettlementStatus,
+    pub(crate) outcome: crate::provider::TurnOutcome,
 }
 
 impl OperationalHistoryStore {
@@ -146,6 +153,8 @@ impl OperationalHistoryStore {
             })
     }
 
+    /// The newest prompts of an agent, oldest first. A prompt its worker put back before anything
+    /// ran writes its row again when it starts again: only the newest one counts.
     pub fn load_latest_user_prompt_events(
         &self,
         session_id: &str,
@@ -162,6 +171,17 @@ impl OperationalHistoryStore {
                  WHERE session_id = ?1 AND agent_id = ?2 AND kind = 'user_prompt'
                    AND (?3 IS NULL OR sequence < ?3)
                    AND (metadata_text IS NULL OR metadata_text NOT LIKE ?4)
+                   AND NOT (
+                     merge_key IS NOT NULL
+                     AND substr(merge_key, 1, length(?6)) = ?6
+                     AND EXISTS (
+                       SELECT 1 FROM history_events AS later
+                       WHERE later.session_id = ?1 AND later.agent_id = ?2
+                         AND later.merge_key = history_events.merge_key
+                         AND later.sequence > history_events.sequence
+                         AND later.kind = 'user_prompt'
+                     )
+                   )
                  ORDER BY sequence DESC
                  LIMIT ?5",
             )
@@ -177,6 +197,7 @@ impl OperationalHistoryStore {
                 before_sequence.map(|sequence| sequence as i64),
                 format!("%{STEERING_PROMPT_MERGE_KEY_PREFIX}%"),
                 limit.max(1) as i64,
+                STARTED_PROMPT_MERGE_KEY_PREFIX,
             ])
             .map_err(|error| DaemonError::SessionHistoryFailed {
                 session_id: Some(session_id.to_string()),
@@ -186,6 +207,37 @@ impl OperationalHistoryStore {
         let mut events = read_history_events_from_rows(session_id, &mut rows)?;
         events.reverse();
         Ok(events)
+    }
+
+    /// Whether `event` is the row of an earlier start of a prompt that started again later
+    /// (`load_latest_user_prompt_events`).
+    pub(crate) fn prompt_started_again_later(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        event: &HistoryEvent,
+    ) -> Result<bool, DaemonError> {
+        let Some(merge_key) = super::history_event_merge_key(event).filter(|key| {
+            event.kind == super::HistoryEventKind::UserPrompt
+                && key.starts_with(STARTED_PROMPT_MERGE_KEY_PREFIX)
+        }) else {
+            return Ok(false);
+        };
+        self.lock_read_connection(Some(session_id))?
+            .query_row(
+                "SELECT EXISTS (
+                   SELECT 1 FROM history_events
+                   WHERE session_id = ?1 AND agent_id = ?2 AND merge_key = ?3
+                     AND sequence > ?4 AND kind = 'user_prompt'
+                 )",
+                params![session_id, agent_id, merge_key, event.sequence as i64],
+                |row| row.get::<_, bool>(0),
+            )
+            .map_err(|error| DaemonError::SessionHistoryFailed {
+                session_id: Some(session_id.to_string()),
+                operation: "read whether a prompt started again",
+                message: error.to_string(),
+            })
     }
 
     pub(crate) fn load_agent_notice_events_before(
@@ -533,6 +585,98 @@ impl OperationalHistoryStore {
         Ok(events)
     }
 
+    /// One prompt's own turns: its boundaries, what was steered into them and what the agent
+    /// answered, up to the next prompt. Rows of any other prompt are left out. A recovery command
+    /// the provider's transcript echoes continues the turn, as it does for the agent's task.
+    pub(crate) fn prompt_turn_events(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        prompt_id: &str,
+    ) -> Result<Vec<HistoryEvent>, DaemonError> {
+        self.delay_read_if_configured();
+        let connection = self.lock_read_connection(Some(session_id))?;
+        let read_error = |error: rusqlite::Error| DaemonError::SessionHistoryFailed {
+            session_id: Some(session_id.to_string()),
+            operation: "load prompt turn",
+            message: error.to_string(),
+        };
+        let boundaries = connection
+            .prepare_cached(
+                "SELECT sequence FROM history_events
+                 WHERE session_id = ?1 AND agent_id = ?2 AND merge_key IN (?3, ?4)
+                   AND kind = 'user_prompt'
+                 ORDER BY sequence",
+            )
+            .map_err(read_error)?
+            .query_map(
+                params![
+                    session_id,
+                    agent_id,
+                    format!("prompt:{prompt_id}"),
+                    super::resumed_prompt_merge_key(prompt_id),
+                ],
+                |row| row.get::<_, i64>(0),
+            )
+            .map_err(read_error)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(read_error)?;
+        let mut next_prompt = connection
+            .prepare_cached(
+                "SELECT event_json, sequence FROM history_events
+                 WHERE session_id = ?1 AND agent_id = ?2 AND sequence > ?3
+                   AND kind = 'user_prompt'
+                   AND (merge_key IS NULL OR merge_key NOT LIKE ?4)
+                 ORDER BY sequence LIMIT 1",
+            )
+            .map_err(read_error)?;
+        let mut turn = connection
+            .prepare_cached(
+                "SELECT event_json FROM history_events
+                 WHERE session_id = ?1 AND agent_id = ?2 AND prompt_id = ?3
+                   AND sequence >= ?4 AND sequence < ?5
+                   AND kind IN ('user_prompt', 'provider_output')
+                 ORDER BY sequence",
+            )
+            .map_err(read_error)?;
+        let steering = format!("{STEERING_PROMPT_MERGE_KEY_PREFIX}%");
+        let mut events = Vec::new();
+        for first in boundaries {
+            let mut past = first;
+            loop {
+                let next = next_prompt
+                    .query_row(params![session_id, agent_id, past, steering], |row| {
+                        Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+                    })
+                    .optional()
+                    .map_err(read_error)?;
+                let Some((event, sequence)) = next else {
+                    past = i64::MAX;
+                    break;
+                };
+                past = sequence;
+                let event = serde_json::from_str::<HistoryEvent>(&event).map_err(|error| {
+                    DaemonError::SessionHistoryFailed {
+                        session_id: Some(session_id.to_string()),
+                        operation: "decode the next prompt of a turn",
+                        message: error.to_string(),
+                    }
+                })?;
+                if !event
+                    .to_session_history_entry()
+                    .is_some_and(|entry| entry.is_external_recovery_envelope())
+                {
+                    break;
+                }
+            }
+            let mut rows = turn
+                .query(params![session_id, agent_id, prompt_id, first, past])
+                .map_err(read_error)?;
+            events.extend(read_history_events_from_rows(session_id, &mut rows)?);
+        }
+        Ok(events)
+    }
+
     pub(crate) fn load_prompt_settlement_event(
         &self,
         session_id: &str,
@@ -542,12 +686,82 @@ impl OperationalHistoryStore {
         self.load_settlement_event(session_id, agent_id, Some(prompt_id))
     }
 
+    /// How the last kernel follow-up turn of the task that prompt `prompt_id` began ended, when it
+    /// ended after `after_sequence`.
+    pub(crate) fn load_follow_up_settlement_event(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        prompt_id: &str,
+        after_sequence: u64,
+    ) -> Result<Option<HistoryEvent>, DaemonError> {
+        self.delay_read_if_configured();
+        let connection = self.lock_read_connection(Some(session_id))?;
+        let read_error = |error: rusqlite::Error| DaemonError::SessionHistoryFailed {
+            session_id: Some(session_id.to_string()),
+            operation: "load follow-up settlement history event",
+            message: error.to_string(),
+        };
+        // A follow-up's id is the correction's, or one of the prefixes and a number, so a task whose
+        // own id starts with this one's is not taken for it.
+        let mut statement = connection
+            .prepare(
+                "SELECT event_json FROM history_events
+                 WHERE session_id = ?1 AND agent_id = ?2 AND sequence > ?3
+                   AND kind = 'provider_status'
+                   AND (prompt_id = ?6
+                        OR EXISTS(SELECT 1 FROM json_each(?4) AS prefix
+                                  WHERE substr(prompt_id, 1, length(prefix.value)) = prefix.value
+                                    AND substr(prompt_id, length(prefix.value) + 1) GLOB '[0-9]*'
+                                    AND substr(prompt_id, length(prefix.value) + 1) NOT GLOB '*[^0-9]*'))
+                   AND json_extract(event_json, ?5) IS NOT NULL
+                 ORDER BY sequence DESC LIMIT 1",
+            )
+            .map_err(read_error)?;
+        let (numbered, correction) =
+            crate::durable_state::agent_lifecycle::goals::follow_up_prompt_ids(prompt_id);
+        let mut rows = statement
+            .query(params![
+                session_id,
+                agent_id,
+                i64::try_from(after_sequence).unwrap_or(i64::MAX),
+                serde_json::json!(numbered).to_string(),
+                format!("$.metadata.{}", super::PROMPT_SETTLED_AT_MS_METADATA_KEY),
+                correction,
+            ])
+            .map_err(read_error)?;
+        Ok(read_history_events_from_rows(session_id, &mut rows)?
+            .into_iter()
+            .next())
+    }
+
     pub(crate) fn load_latest_agent_settlement_event(
         &self,
         session_id: &str,
         agent_id: &str,
     ) -> Result<Option<HistoryEvent>, DaemonError> {
         self.load_settlement_event(session_id, agent_id, None)
+    }
+
+    /// When and how the prompt ended, if its end is stored.
+    pub(crate) fn prompt_ending(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        prompt_id: &str,
+    ) -> Result<Option<PromptEnding>, DaemonError> {
+        let event = self.load_prompt_settlement_event(session_id, agent_id, prompt_id)?;
+        Ok(event.and_then(|event| {
+            let field = |key: &str| event.metadata.get(key).cloned();
+            Some(PromptEnding {
+                ended_at_ms: field(super::PROMPT_SETTLED_AT_MS_METADATA_KEY)?.as_u64()?,
+                status: serde_json::from_value(field(
+                    super::PROMPT_SETTLEMENT_STATUS_METADATA_KEY,
+                )?)
+                .ok()?,
+                outcome: serde_json::from_value(field(super::TURN_OUTCOME_METADATA_KEY)?).ok()?,
+            })
+        }))
     }
 
     fn load_settlement_event(

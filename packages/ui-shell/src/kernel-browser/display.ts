@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { browserDisplayTiming } from "@chariox/kernel-transport/browser-room-display-timing"
+import type { FilmAnswer, FilmSpot } from '../kernel/browser-mirror2-film-below.js'
 import type {Mirror2RegionPresentation} from '../kernel/browser-mirror2-regions.js'
 import { pageRegionMinimumProtocolVersion, type Mirror2RegionBinding } from '../kernel/browser-mirror2-regions.js'
 import type { Watched } from './watched.js'
@@ -114,7 +115,9 @@ interface PipelinedDisplay {
  readonly binding?:Mirror2RegionBinding; readonly error:unknown; readonly running:boolean
  /** Pushed displays only (protocol 720 Tab display). */
  park?(parked:boolean):Promise<unknown>
- readonly presenter?:{videoSink:{snapshot(context:CanvasRenderingContext2D):boolean|void;last?:VideoFrame|null;writeExternalFrame?(frame:VideoFrame):void}}
+ /** Row 1363: pushed page regions of a kernel that can put their film below the page. */
+ film?(spot?:FilmSpot):Promise<FilmAnswer>
+ readonly presenter?:{videoSink:{snapshot(context:CanvasRenderingContext2D):boolean|void;last?:VideoFrame|null;writeExternalFrame?(frame:VideoFrame):void;armFront?():void;front?:{hidden:boolean}|null}}
 }
 type PresenterModule={attachBrowserDisplay(canvas:HTMLCanvasElement,transport:object,tab:object,options:object):Promise<PipelinedDisplay>}
 let nextTimingStream=0
@@ -129,7 +132,7 @@ const blankProbeCache = new WeakMap<Document, { readonly context: CanvasRenderin
 export type BrowserDisplayResume = { hint: unknown }
 /** use the shared worker video sink and atomic repair overlay.
  * Native capture, masking, codec dependencies and exact repairs stay in kernel. */
-export async function attachBrowserDisplay(client:UserAppKernelClient,binding:BrowserBinding,canvas:HTMLCanvasElement,loadPresenter?:()=>Promise<PresenterModule>,callbacks?:{watched?:Watched;presented?(binding?:Mirror2RegionBinding,presentation?:Mirror2RegionPresentation):void;presentedSize?(viewport:BrowserViewport):void;resume?:BrowserDisplayResume;tabDisplay?:boolean;sinkFactory?:()=>WritableStream<VideoFrame>;beforeAck?:()=>Promise<void>|void}){
+export async function attachBrowserDisplay(client:UserAppKernelClient,binding:BrowserBinding,canvas:HTMLCanvasElement,loadPresenter?:()=>Promise<PresenterModule>,callbacks?:{watched?:Watched;presented?(binding?:Mirror2RegionBinding,presentation?:Mirror2RegionPresentation):void;presentedSize?(viewport:BrowserViewport):void;resume?:BrowserDisplayResume;keptInDark?():boolean;tabDisplay?:boolean;sinkFactory?:()=>WritableStream<VideoFrame>;beforeAck?:()=>Promise<void>|void}){
  if(binding.target?.kind==='region'&&(client.localDaemonProtocolVersion??0)<pageRegionMinimumProtocolVersion)throw Error(`Page display regions require machine protocol ${pageRegionMinimumProtocolVersion}`)
  if(binding.target?.kind==="browser_window"&&(client.localDaemonProtocolVersion??0)<browserWindowDisplayMinimumProtocol)throw Error(`Browser window display requires machine protocol ${browserWindowDisplayMinimumProtocol}`)
  if(binding.target&&(client.localDaemonProtocolVersion??0)<519)throw Error("Browser display regions require machine protocol 519")
@@ -138,6 +141,9 @@ export async function attachBrowserDisplay(client:UserAppKernelClient,binding:Br
  const module=loadPresenter?await loadPresenter():await loadModule<PresenterModule>(new URL(__CHARIOX_BROWSER_DISPLAY_PRESENTER_URL__,canvas.ownerDocument.location.href).href)
  const document=canvas.ownerDocument,abort=new AbortController()
  let documentId: string | undefined
+ let unsaidPause:{op?:string;paused?:boolean}|undefined
+ // The kernel marks the first picture after its own switch to video. A later one may be painted in its place.
+ let switchReceived=false,switchShown=false,switchPainted:(()=>void)|undefined
  let closed=false,skipRemoteClose=false,remoteRetired=false,paint=0,acknowledged=0,viewport: BrowserViewport | null = null,closing: Promise<void> | undefined
  // A paint wakes a waiting next() at once; the short poll only notices errors and the deadline.
  let painted:(()=>void)|undefined
@@ -176,13 +182,14 @@ export async function attachBrowserDisplay(client:UserAppKernelClient,binding:Br
   ...(callbacks?.tabDisplay?{tabDisplay:true}:{}),
   // a validated hidden key can establish or change the viewport
   // while the source is quiet. Geometry does not count as a visible paint.
-  onAccepted:(frame:{css_width:number;css_height:number})=>{
+  onAccepted:(frame:{css_width:number;css_height:number;reveal?:boolean})=>{
+   if(frame.reveal===true)switchReceived=true
    viewport={width:frame.css_width,height:frame.css_height}
   },
   onPresented:(frame:{document_id:string;css_width:number;css_height:number;sequence:number;kind:string;codec?:string;stripes?:Array<{codec:string}>},timing?:{decodedAt:number;committedAt?:number;writtenAt?:number;mediaTimestamp?:number})=>{
    // A canvas projected later than its paint shows a new-size frame stretched for a frame (live resize).
    callbacks?.presentedSize?.({width:frame.css_width,height:frame.css_height})
-   documentId=frame.document_id
+   documentId=frame.document_id;switchShown=switchReceived;if(switchShown)switchPainted?.()
    const presentedSubId=(Reflect.get(frame,displaySubscriptionIdSymbol) as string|undefined)??negotiatedId
    if(presentedSubId&&canvas.dataset.displaySubId!==presentedSubId)canvas.dataset.displaySubId=presentedSubId
    const received=Reflect.get(frame,displayReceivedAtSymbol)
@@ -204,19 +211,32 @@ export async function attachBrowserDisplay(client:UserAppKernelClient,binding:Br
   kernelProtocolVersion:client.localDaemonProtocolVersion,
   kernelCapabilities:client.localDaemonCapabilities??[],
   displayEventEncoding:"CXD1",
-  request:async(request:{KernelBrowser?:{command?:{op?:string}}})=>{
+  request:async(request:{KernelBrowser?:{command?:{op?:string;paused?:boolean}}})=>{
+   // Row 2033: a paused display counts as unwatched, and the machine then stops the page's sound. Without the word the kernel
+   // hears of no presented picture and falls back to a short burst about every four seconds, which nobody decodes.
+   const command=request.KernelBrowser?.command
+   let unsaid: typeof command
+   if(command?.op==="display_ack"){
+    if(command.paused&&callbacks?.keptInDark?.()){const {paused:_paused,...listening}=command;unsaidPause=command;request={KernelBrowser:{command:listening}}}
+    else if(command.paused)unsaidPause=undefined
+    // Still dark: the late acknowledgement of a picture that was being drawn as the screen went dark.
+    else if(!callbacks?.keptInDark?.()){unsaid=unsaidPause;unsaidPause=undefined}
+   }
    // legacy credits pause while hidden. The shared presenter
    // bounds ACK requests and keeps the pushed relay lease alive.
    if(request.KernelBrowser?.command?.op==="display_next")await visible()
    const op=request.KernelBrowser?.command?.op
    if(closed&&(skipRemoteClose||remoteRetired)&&(op==="unsubscribe"||op==="display_suspend"))return {KernelBrowser:{result:{}}}
    if(closed&&op!=="unsubscribe"&&op!=="display_suspend")throw Error("Browser display closed")
-   const lifecycle=op==="display_subscribe"||op==="display_resume"||op==="display_suspend"||op==="display_park"||op==="unsubscribe"
+   const lifecycle=op==="display_subscribe"||op==="display_resume"||op==="display_suspend"||op==="display_park"||op==="display_film"||op==="unsubscribe"
    let response: unknown
    try {
+    // Watched again: said now, the pause makes the kernel forget the bursts nobody took. Otherwise it waits for them, up to four
+    // seconds, before it sends the picture this acknowledgement asks for.
+    if(unsaid)await client.send({KernelBrowser:{command:unsaid}},{timeoutMs:30_000,retryOnTimeout:false})
     response=await client.send(request,{timeoutMs:30_000,retryOnTimeout:false,...(lifecycle?{expectedFailure:isRetiredBrowserLifecycleFailure}:{})})
    } catch (error) {
-    if ((op==="display_next"||op==="display_ack"||op==="display_park"||op==="display_focus"||op==="display_input")&&isRetiredDisplayReference(error)) {
+    if ((op==="display_next"||op==="display_ack"||op==="display_park"||op==="display_film"||op==="display_focus")&&isRetiredDisplayReference(error)) {
      remoteRetired=true
     }
     throw error
@@ -272,7 +292,23 @@ export async function attachBrowserDisplay(client:UserAppKernelClient,binding:Br
   input:(input:KernelBrowserInput)=>display.input(input),
   // The kernel unparks a Tab display at the Tab's next commit; its first frame then needs no request.
   tabDisplay:(display.binding as {tab_display?:unknown}|undefined)?.tab_display===true&&typeof display.park==='function',
-  park:(parked:boolean)=>display.park?display.park(parked):Promise.reject(Error('Browser display cannot park')),
+  switched:()=>switchShown,
+  park:(parked:boolean)=>{if(parked)switchReceived=switchShown=false;return display.park?display.park(parked):Promise.reject(Error('Browser display cannot park'))},
+  armReveal:()=>{if(!closed)display.presenter?.videoSink.armFront?.()},
+  // Every change of this page is a drawing of the whole screen, and a picture that arrives meanwhile waits for the next
+  // one. While the front canvas is up, the page has nothing to do until the kernel's first picture is on the screen there.
+  revealed:async(ms=120)=>{
+   const view=canvas.ownerDocument.defaultView
+   if(closed||!view?.requestAnimationFrame||canvas.ownerDocument.hidden||display.presenter?.videoSink.front?.hidden!==false)return
+   await new Promise<void>(resolve=>{
+    const done=()=>{clearTimeout(timer);if(switchPainted===painted)switchPainted=undefined;resolve()}
+    const timer=setTimeout(done,ms)
+    const painted=()=>view.requestAnimationFrame(()=>view.requestAnimationFrame(done))
+    if(switchShown)painted();else switchPainted=painted
+    abort.signal.addEventListener('abort',done,{once:true})
+   })
+  },
+  ...(display.film?{film:(spot?:FilmSpot)=>display.film!(spot)}:{}),
   blank:()=>{const sink=display.presenter?.videoSink;return !!sink&&canvasIsBlank(canvas,context=>sink.snapshot(context))},
   close(options?:{preserveFrame?:boolean;suspend?:boolean;skipRemote?:boolean}){
    return closing ??= (async()=>{

@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! A kernel that requires its host's token (managed and hosted workers) still
 //! starts the local HTTP gateway of an agent trigger: the gateway reads the
 //! credential the way its real client does and the kernel admits it.
@@ -99,6 +101,11 @@ fn a_kernel_that_requires_a_host_token_starts_the_http_trigger_gateway() {
                 .as_str()
                 .unwrap_or_else(|| panic!("{trigger}"))
                 .to_string();
+            // Row 2000: the owner is told an address whose key is not the trigger's id.
+            let key = trigger["AgentTriggerCreated"]["trigger"]["source"]["ingress_id"]
+                .as_str()
+                .unwrap_or_else(|| panic!("{trigger}"));
+            assert!(key.len() == 43 && !key.contains(&trigger_id), "{trigger}");
 
             // What the gateway forwards from a POST.
             let deadline = Instant::now() + Duration::from_secs(60);

@@ -3,9 +3,8 @@
 use super::camera_linux::parse_pipewire_camera_nodes;
 use super::{DeviceEnvironment, DeviceServices, Followed};
 use crate::local::{
-    CameraAgentPolicy, CameraCaptureMode, CameraCommand, CameraFacing, CameraFlashMode,
-    CameraMediaKind, CameraResolution, CameraResult, DeviceArea, DeviceAvailability, DeviceCommand,
-    DeviceResult,
+    CameraCaptureMode, CameraCommand, CameraFacing, CameraFlashMode, CameraMediaKind,
+    CameraResolution, CameraResult, DeviceArea, DeviceAvailability, DeviceCommand, DeviceResult,
 };
 use crate::test_temp_dir::TestTempDir;
 use base64::Engine;
@@ -264,47 +263,6 @@ async fn camera_capture_photo_video_gallery_and_path_confinement() {
     assert_eq!(after_del.gallery.len(), 1);
 }
 
-#[tokio::test]
-async fn camera_policy_persists_and_wait_change_wakes_on_update() {
-    let temp = TestTempDir::new("camera-policy");
-    let (services, save_dir) = test_services(&temp);
-
-    let rev0 = match services
-        .handle_camera_for_actor(CameraCommand::Status {}, "ui")
-        .await
-        .unwrap()
-    {
-        CameraResult::State { state } => state.revision,
-        _ => panic!("expected State"),
-    };
-    let services = std::sync::Arc::new(services);
-    let waiter = {
-        let s = services.clone();
-        tokio::spawn(async move { s.wait_camera_change(rev0, Duration::from_secs(2)).await })
-    };
-    tokio::time::sleep(Duration::from_millis(20)).await;
-    services
-        .handle_camera_for_actor(
-            CameraCommand::SetPolicy {
-                allow_agents: CameraAgentPolicy::Deny,
-            },
-            "ui",
-        )
-        .await
-        .unwrap();
-    let (changed, rev1) = waiter.await.unwrap();
-    assert!(changed);
-    assert!(rev1 > rev0);
-
-    // Reloading controller from the same settings dir preserves policy.
-    let reloaded =
-        DeviceServices::with_mock_camera(DeviceEnvironment::without_buses(temp.path()), save_dir);
-    assert_eq!(
-        reloaded.camera_policy().allow_agents,
-        CameraAgentPolicy::Deny
-    );
-}
-
 #[test]
 fn pipewire_parser_recognizes_oneplus6_sensors() {
     let dump = json!([
@@ -401,7 +359,7 @@ fn camera_approval_card_copy_is_registered_on_card_action() {
         "camera_access_action_capture_video",
         "camera_access_action_read_media",
         "camera_access_action_delete_media",
-        "camera_access_action_set_policy",
+        "camera_access_action_undo_delete",
         "camera_access_action_status",
     ] {
         let value = crate::session::runtime_card_copy("card_action", key)
@@ -631,6 +589,85 @@ fn flash_on_fires_the_torch_during_the_capture_and_puts_it_out_after() {
             "the torch is out after the capture"
         );
     }
+}
+
+/// The whole way of the Camera App: its button saves the flash mode, its shutter names none, and the viewfinder is open.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn flash_mode_saved_by_the_app_lights_the_led_for_a_photo_taken_from_the_open_viewfinder() {
+    use super::camera::CameraController;
+    use super::camera_linux::LinuxCameraBackend;
+    use super::panel::Panels;
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::Arc;
+
+    let temp = TestTempDir::new("camera-flash-from-the-app");
+    let led = temp.path().join("white-flash-brightness");
+    std::fs::write(&led, "0").unwrap();
+    let (tools, _) = fake_camera_tools(temp.path(), &led);
+    let bin = std::path::PathBuf::from(&tools);
+    let log = temp.path().join("events.log");
+    let write_tool = |name: &str, body: String| {
+        let path = bin.join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    write_tool("gst-inspect-1.0", "exit 0".into());
+    // The viewfinder streams small pictures until it is stopped; a photo notes the LED at its beginning and its end.
+    write_tool(
+        "gst-launch-1.0",
+        format!(
+            "PATH=\"$PATH:/usr/bin:/bin\"\nLOG='{log}'; LED='{led}'; out=; stream=0\n\
+             for a in \"$@\"; do case \"$a\" in location=*) out=\"${{a#location=}}\";; fdsink) stream=1;; esac; done\n\
+             if [ $stream = 0 ]; then\n\
+               first=$(cat \"$LED\"); sleep 0.1; echo \"photo $first $(cat \"$LED\")\" >> \"$LOG\"\n\
+               printf '\\377\\330\\377\\376\\000\\007photo\\377\\331' > \"$out\"; exit 0\n\
+             fi\n\
+             trap 'exit 0' INT TERM; echo \"viewfinder $(cat \"$LED\")\" >> \"$LOG\"\n\
+             while :; do printf '\\377\\330\\377\\300\\000\\013\\010\\002\\200\\001\\150\\001\\001\\021\\000\\377\\331'; sleep 0.02; done",
+            log = log.display(),
+            led = led.display()
+        ),
+    );
+    let backend = LinuxCameraBackend::new(
+        Some(temp.path().to_path_buf()),
+        Some(tools),
+        Duration::from_secs(10),
+    )
+    .with_quirks(reference_pack_quirks())
+    .with_flash_leds(vec![led.clone()])
+    .with_viewfinder_idle(Duration::from_secs(10));
+    let controller = Arc::new(CameraController::with_backend(
+        Arc::new(backend),
+        temp.path().join("camera.json"),
+        temp.path().join("Pictures/Camera"),
+    ));
+    let panels = Panels::new();
+    let events = || std::fs::read_to_string(&log).unwrap_or_default();
+
+    for (mode, during) in [("on", "180"), ("auto", "180"), ("off", "0")] {
+        std::fs::write(&log, "").unwrap();
+        for request in [
+            serde_json::json!({"action": "start_viewfinder", "lens": "back"}),
+            serde_json::json!({"action": "preview_frame"}),
+            serde_json::json!({"action": "set_settings", "flash": mode}),
+            serde_json::json!({"action": "capture_photo"}),
+        ] {
+            let command: CameraCommand = serde_json::from_value(request.clone()).unwrap();
+            controller
+                .run(command, "ui", &panels)
+                .await
+                .unwrap_or_else(|error| panic!("{mode}: {request}: {error}"));
+        }
+        assert!(
+            events().contains(&format!("photo {during} {during}\n")),
+            "flash {mode}: {}",
+            events()
+        );
+        assert_eq!(std::fs::read_to_string(&led).unwrap().trim(), "0");
+    }
+    // The last photo opened the viewfinder again; nothing of it may outlive the test.
+    let stop = serde_json::from_value(serde_json::json!({"action": "stop_viewfinder"})).unwrap();
+    controller.run(stop, "ui", &panels).await.unwrap();
 }
 
 #[test]
@@ -1574,15 +1611,21 @@ async fn viewfinder_idle_watchdog_clears_in_use_and_notifies_panel_without_stop_
         settings_dir: temp.path().join("settings"),
         system_bus: super::BusAddress::At("unix:path=/nonexistent".into()),
         session_bus: super::BusAddress::At("unix:path=/nonexistent".into()),
+        session_programs: Vec::new(),
         backlight_dir: temp.path().join("backlight"),
+        drm_dir: temp.path().join("no-display-output"),
+        input_class_dir: temp.path().join("no-input-class"),
+        input_dir: temp.path().join("no-input"),
         power_supply_dir: temp.path().join("no-power-supply"),
         runtime_dir: Some(temp.path().join("runtime")),
         tool_path: None,
         rfkill: temp.path().join("rfkill"),
         rfkill_dir: temp.path().join("rfkill_dir"),
+        modem_guard_state: temp.path().join("no-modem-guard"),
         lock_state_path: temp.path().join("device-lock.json"),
         devices: Default::default(),
         ringer_volume_path: Some(temp.path().join("call-volume.json")),
+        battery_mode_path: None,
         waits: super::DeviceWaits::default(),
     };
     let services =
@@ -2980,7 +3023,7 @@ fn single_stream_viewfinder_caps_size_fps_single_scaler_and_threads_without_tran
 
 #[test]
 fn efficiency_cpu_detection_selects_little_cores_on_asymmetric_socs_and_none_on_symmetric() {
-    use super::camera_viewfinder::detect_efficiency_cpus_from_sysfs;
+    use crate::phone_cores::small_cores;
 
     // 1. Asymmetric Snapdragon 845 layout via `cpu_capacity` (cpu0..3 = 407, cpu4..7 = 1024).
     let asym = TestTempDir::new("camera-cpu-asym-cap");
@@ -2990,17 +3033,11 @@ fn efficiency_cpu_detection_selects_little_cores_on_asymmetric_socs_and_none_on_
         let cap = if idx < 4 { "407\n" } else { "1024\n" };
         std::fs::write(dir.join("cpu_capacity"), cap).unwrap();
     }
-    assert_eq!(
-        detect_efficiency_cpus_from_sysfs(asym.path()),
-        Some(vec![0, 1, 2, 3])
-    );
+    assert_eq!(small_cores(asym.path()), Some(vec![0, 1, 2, 3]));
 
     // Offline efficiency core is skipped rather than pinned.
     std::fs::write(asym.path().join("cpu3/online"), "0\n").unwrap();
-    assert_eq!(
-        detect_efficiency_cpus_from_sysfs(asym.path()),
-        Some(vec![0, 1, 2])
-    );
+    assert_eq!(small_cores(asym.path()), Some(vec![0, 1, 2]));
 
     // 2. Fallback to `cpufreq/cpuinfo_max_freq` when `cpu_capacity` is absent.
     let freq = TestTempDir::new("camera-cpu-asym-freq");
@@ -3010,10 +3047,7 @@ fn efficiency_cpu_detection_selects_little_cores_on_asymmetric_socs_and_none_on_
         let khz = if idx < 4 { "1766400\n" } else { "2649600\n" };
         std::fs::write(dir.join("cpuinfo_max_freq"), khz).unwrap();
     }
-    assert_eq!(
-        detect_efficiency_cpus_from_sysfs(freq.path()),
-        Some(vec![0, 1, 2, 3])
-    );
+    assert_eq!(small_cores(freq.path()), Some(vec![0, 1, 2, 3]));
 
     // 3. Symmetric machine: all cores equal -> None (no affinity restriction).
     let sym = TestTempDir::new("camera-cpu-sym");
@@ -3022,7 +3056,7 @@ fn efficiency_cpu_detection_selects_little_cores_on_asymmetric_socs_and_none_on_
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("cpu_capacity"), "1024\n").unwrap();
     }
-    assert_eq!(detect_efficiency_cpus_from_sysfs(sym.path()), None);
+    assert_eq!(small_cores(sym.path()), None);
 }
 
 #[cfg(target_os = "linux")]
@@ -3534,4 +3568,37 @@ async fn thermal_guard_downshifts_live_viewfinder_to_640x360_10fps_and_stops_wit
         .run(CameraCommand::StopViewfinder {}, "ui", &panels)
         .await
         .unwrap();
+}
+
+/// The Camera App waits for the next state instead of asking again and again.
+#[tokio::test]
+async fn a_changed_setting_wakes_who_waits_for_the_camera() {
+    let temp = TestTempDir::new("camera-wait");
+    let (services, _save_dir) = test_services(&temp);
+    let before = match services
+        .handle_camera_for_actor(CameraCommand::Status {}, "ui")
+        .await
+        .unwrap()
+    {
+        CameraResult::State { state } => state.revision,
+        _ => panic!("expected State"),
+    };
+    let settings = CameraCommand::SetSettings {
+        camera_id: None,
+        lens: None,
+        resolution: None,
+        flash: None,
+        timer_seconds: Some(3),
+        zoom_tenths: None,
+        mode: None,
+    };
+    let (woken, changed) = tokio::join!(
+        services.wait_camera_change(before, Duration::from_secs(2)),
+        async {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            services.handle_camera_for_actor(settings, "ui").await
+        }
+    );
+    changed.unwrap();
+    assert!(woken.0 && woken.1 > before, "{woken:?}");
 }

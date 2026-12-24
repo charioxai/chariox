@@ -148,6 +148,59 @@ pub(crate) fn ancestry(peer: &ProcessIdentity) -> io::Result<Vec<ProcessIdentity
     Ok(chain)
 }
 
+/// Whether `ancestor` started `peer`, itself or through other programs. Unlike `ancestry`, this
+/// goes on past a process that hides its program from its own user, as another kernel does: the
+/// OS still says who started it.
+pub(crate) fn descends_from(
+    peer: &ProcessIdentity,
+    ancestor: &ProcessIdentity,
+) -> io::Result<bool> {
+    let mut links: Vec<(u32, u32, u64)> = Vec::new();
+    let mut pid = peer.pid;
+    let found = loop {
+        let (parent, start) = match parent_and_start(pid) {
+            // On macOS another user's process does not say: this user's processes end below it.
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied && !links.is_empty() => {
+                break false;
+            }
+            link => link?,
+        };
+        if links.is_empty() && start != peer.start
+            || links.len() == 128
+            || links.iter().any(|&(known, ..)| known == pid)
+        {
+            return Err(invalid());
+        }
+        links.push((pid, parent, start));
+        if pid == ancestor.pid {
+            break start == ancestor.start;
+        }
+        if parent <= 1 {
+            break false;
+        }
+        pid = parent;
+    };
+    // A pid reused or a parent replaced during the walk proves nothing.
+    for (pid, parent, start) in links {
+        if parent_and_start(pid)? != (parent, start) {
+            return Err(invalid());
+        }
+    }
+    Ok(found)
+}
+
+#[cfg(target_os = "linux")]
+fn parent_and_start(pid: u32) -> io::Result<(u32, u64)> {
+    #[cfg(test)]
+    fault::check(pid)?;
+    parse_stat(&std::fs::read_to_string(format!("/proc/{pid}/stat")).map_err(classify)?)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn parent_and_start(pid: u32) -> io::Result<(u32, u64)> {
+    inspect(pid).map(|(identity, parent)| (parent, identity.start))
+}
+
 #[cfg(not(target_os = "linux"))]
 fn inspect_parent(parent: u32) -> io::Result<Option<ProcessIdentity>> {
     match inspect(parent) {
@@ -304,12 +357,24 @@ fn all_pids() -> Vec<u32> {
     Vec::new()
 }
 
-pub(crate) fn holder(peer: &ProcessIdentity, pid: u32) -> io::Result<ProcessIdentity> {
-    let result = ancestry(peer)?
+/// Why resolving a requested `--holder-pid` against the requester's ancestry failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HolderLookupError {
+    /// Ancestry was confirmed, and `pid` is not the requester or one of its OS ancestors.
+    NotAncestor,
+    /// The OS process check failed transiently or could not confirm ancestry.
+    Unconfirmed,
+}
+
+pub(crate) fn holder(
+    peer: &ProcessIdentity,
+    pid: u32,
+) -> Result<ProcessIdentity, HolderLookupError> {
+    let chain = ancestry(peer).map_err(|_| HolderLookupError::Unconfirmed)?;
+    chain
         .into_iter()
         .find(|p| p.pid == pid && p.uid == peer.uid)
-        .ok_or_else(|| io::Error::other("holder-pid must name the requester or an OS ancestor"))?;
-    Ok(result)
+        .ok_or(HolderLookupError::NotAncestor)
 }
 
 #[cfg(target_os = "linux")]
@@ -355,7 +420,7 @@ fn inspect_linux(pid: u32) -> io::Result<Inspected> {
     #[cfg(test)]
     fault::check(pid)?;
     let path = format!("/proc/{pid}");
-    let stat = std::fs::read_to_string(format!("{path}/stat")).map_err(classify)?;
+    let stat = crate::runtime::proc_file::text(format!("{path}/stat")).map_err(classify)?;
     let (parent, start) = parse_stat(&stat)?;
     let uid = std::fs::metadata(&path).map_err(classify)?.uid();
     let exe_result = {
@@ -377,7 +442,8 @@ fn inspect_linux(pid: u32) -> io::Result<Inspected> {
     let executable = match exe_result.map_err(classify) {
         Ok(target) => Ok(Some(target.to_string_lossy().into_owned())),
         Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
-            let status = std::fs::read_to_string(format!("{path}/status")).map_err(classify)?;
+            let status =
+                crate::runtime::proc_file::text(format!("{path}/status")).map_err(classify)?;
             let owner = status
                 .lines()
                 .find_map(|line| line.strip_prefix("Uid:"))
@@ -393,7 +459,7 @@ fn inspect_linux(pid: u32) -> io::Result<Inspected> {
         Err(error) => return Err(error),
     };
     // Count the refusal only after confirming the process is still there.
-    let after = std::fs::read_to_string(format!("{path}/stat")).map_err(classify)?;
+    let after = crate::runtime::proc_file::text(format!("{path}/stat")).map_err(classify)?;
     if parse_stat(&after)?.1 != start {
         return Err(gone());
     }
@@ -588,7 +654,8 @@ pub(crate) fn peer(_: &tokio::net::UnixStream) -> Result<ProcessIdentity, PeerId
 /// level from the kernel's view down to the process's own.
 #[cfg(target_os = "linux")]
 pub(crate) fn in_nested_pid_namespace(pid: u32) -> io::Result<bool> {
-    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).map_err(classify)?;
+    let status =
+        crate::runtime::proc_file::text(format!("/proc/{pid}/status")).map_err(classify)?;
     let levels = status
         .lines()
         .find_map(|line| line.strip_prefix("NSpid:"))
@@ -657,33 +724,38 @@ pub(crate) fn born_after(_: &ProcessIdentity, _: u64) -> bool {
 #[cfg(test)]
 pub(crate) mod fault {
     use super::*;
-    static FAULTS: std::sync::Mutex<Vec<(u32, i32)>> = std::sync::Mutex::new(Vec::new());
+    static FAULTS: std::sync::Mutex<Vec<(u32, i32, usize)>> = std::sync::Mutex::new(Vec::new());
     #[cfg(target_os = "linux")]
     static EXE_FAULTS: std::sync::Mutex<Vec<(u32, i32)>> = std::sync::Mutex::new(Vec::new());
 
     pub(crate) struct Fault(u32);
 
     pub(crate) fn inject(pid: u32, errno: i32) -> Fault {
-        FAULTS.lock().unwrap().push((pid, errno));
+        inject_after(pid, 0, errno)
+    }
+
+    pub(crate) fn inject_after(pid: u32, skip: usize, errno: i32) -> Fault {
+        FAULTS.lock().unwrap().push((pid, errno, skip));
         Fault(pid)
     }
 
     impl Drop for Fault {
         fn drop(&mut self) {
-            FAULTS.lock().unwrap().retain(|(pid, _)| *pid != self.0);
+            FAULTS.lock().unwrap().retain(|(pid, _, _)| *pid != self.0);
         }
     }
 
     pub(super) fn check(pid: u32) -> io::Result<()> {
-        match FAULTS
-            .lock()
-            .unwrap()
-            .iter()
-            .find(|(faulted, _)| *faulted == pid)
-        {
-            Some((_, errno)) => Err(classify(io::Error::from_raw_os_error(*errno))),
-            None => Ok(()),
+        let mut faults = FAULTS.lock().unwrap();
+        let Some((_, errno, remaining)) = faults.iter_mut().find(|(faulted, _, _)| *faulted == pid)
+        else {
+            return Ok(());
+        };
+        if *remaining > 0 {
+            *remaining -= 1;
+            return Ok(());
         }
+        Err(classify(io::Error::from_raw_os_error(*errno)))
     }
 
     #[cfg(target_os = "linux")]
@@ -736,6 +808,16 @@ mod tests {
         different_exec.version = different_exec.version.wrapping_add(1);
         assert!(!different_exec.alive());
         assert!(holder(&identity, u32::MAX).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn row1979_a_process_whose_name_is_no_text_has_an_identity() {
+        let odd = crate::runtime::proc_file::OddlyNamed::start(|_| {});
+        let (identity, parent) = inspect(odd.pid()).unwrap();
+        assert_eq!((identity.pid, parent), (odd.pid(), std::process::id()));
+        assert!(identity.alive());
+        assert!(!in_nested_pid_namespace(odd.pid()).unwrap());
     }
 
     #[test]
@@ -925,6 +1007,23 @@ mod tests {
             ancestry(&child).is_err(),
             "a non-dumpable process with an inspectable user ancestor above it must fail closed"
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn descent_is_known_across_a_process_that_hides_itself() {
+        // As a provider of another kernel of the same user: that kernel hides itself.
+        let tree = NonDumpableTree::start("descent");
+        let _exe_guard = tree.ensure_unreadable_exe();
+        let provider = inspect(tree.child).unwrap().0;
+        assert!(ancestry(&provider).is_err());
+        let me = inspect(std::process::id()).unwrap().0;
+        assert!(descends_from(&provider, &me).unwrap());
+        assert!(!descends_from(&me, &provider).unwrap());
+        let mut reused = me.clone();
+        reused.start += 1;
+        assert!(!descends_from(&provider, &reused).unwrap());
+        assert!(descends_from(&reused, &me).is_err());
     }
 
     #[cfg(target_os = "linux")]

@@ -1,3 +1,5 @@
+# SPDX-FileCopyrightText: Chariox contributors
+# SPDX-License-Identifier: AGPL-3.0-only
 name: CI
 
 # A newer head of the same pull request replaces the run still going for the older head; runs on
@@ -302,12 +304,13 @@ jobs:
         run: |
           if [ "$(claude --version 2>/dev/null || true)" != "2.1.296 (Claude Code)" ] || \
              [ "$(codex --version 2>/dev/null || true)" != "codex-cli 0.159.3" ] || \
-             [ "$(opencode --version 2>/dev/null || true)" != "1.18.23" ]; then
-            npm install --global @anthropic-ai/claude-code@2.1.296 @openai/codex@0.159.3 opencode-ai@1.18.23
+             [ "$(opencode --version 2>/dev/null || true)" != "opencode v2.6.7" ]; then
+            npm uninstall --global opencode-ai # version 1 has the same command
+            npm install --global @anthropic-ai/claude-code@2.1.296 @openai/codex@0.159.3 @opencode/cli@2.6.7
           fi
           test "$(claude --version)" = "2.1.296 (Claude Code)"
           test "$(codex --version)" = "codex-cli 0.159.3"
-          test "$(opencode --version)" = "1.18.23"
+          test "$(opencode --version)" = "opencode v2.6.7"
 
       - name: Download kernel library test binaries
         uses: actions/download-artifact@v4
@@ -324,6 +327,26 @@ jobs:
         env:
           TEST_SHARD: ${{ matrix.shard }}
           RUST_MIN_STACK: 16777216
+
+      # Each Node release reserves memory in its own way, and people run the newest one (row 2177).
+      - name: Set up the newest Node.js release
+        if: matrix.shard == 0
+        uses: actions/setup-node@v4
+        with:
+          node-version: latest
+
+      - name: Test the workflow compiler with the newest Node.js release
+        if: matrix.shard == 0
+        run: |
+          bins="$RUNNER_TEMP/kernel-lib-bins"
+          test_bin="$bins/$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["test_binary"])' "$bins/manifest.json")"
+          export NODE="$(command -v node)"
+          "$NODE" --version
+          cd apps/kernel
+          ../../scripts/ci/delegated.sh env NODE="$NODE" "$test_bin" workflow_code
+        env:
+          RUST_MIN_STACK: 16777216
+          RUST_TEST_THREADS: 1
 
   rust:
     name: Rust (${{ matrix.label }})
@@ -431,12 +454,14 @@ jobs:
 
       - name: Install native display build dependencies
         # Clippy builds --all-features, which compiles the native-display C sources.
-        run: sudo apt-get install -y xvfb libx11-dev libxext-dev libxdamage-dev libxcomposite-dev libxtst-dev libx264-dev libyuv-dev libwebp-dev nasm pkg-config xz-utils
+        run: sudo apt-get install -y xvfb libx11-dev libxext-dev libxdamage-dev libxcomposite-dev libxtst-dev libx264-dev libwebp-dev nasm pkg-config xz-utils
 
       - name: Build pinned LGPL FFmpeg display codec libraries
         run: |
           bash apps/kernel/slice-linux-docker/display-codecs/build-ffmpeg.sh --output "$RUNNER_TEMP/display-codecs"
+          bash apps/kernel/slice-linux-docker/display-codecs/build-libyuv.sh --output "$RUNNER_TEMP/display-codecs"
           echo "CHARIOX_NATIVE_DISPLAY_INCLUDE=$RUNNER_TEMP/display-codecs/include:/usr/include" >> "$GITHUB_ENV"
+          echo "CHARIOX_NATIVE_DISPLAY_LIB=$RUNNER_TEMP/display-codecs/lib:/usr/lib/x86_64-linux-gnu" >> "$GITHUB_ENV"
           echo "CHARIOX_BROWSER_DISPLAY_CODEC_DIR=$RUNNER_TEMP/display-codecs/lib" >> "$GITHUB_ENV"
 
       - name: Allow unprivileged user namespaces for Bubblewrap
@@ -476,8 +501,6 @@ jobs:
         run: |
           node --test scripts/clippy-changed-lines-gate.test.mjs
           node scripts/clippy-changed-lines-gate.mjs
-        env:
-          CHARIOX_NATIVE_DISPLAY_LIB: /usr/lib/x86_64-linux-gnu
 
       - name: Kernel library with the off-Linux device module
         if: matrix.suite == 'workspace' && matrix.part == 'checks'
@@ -486,8 +509,9 @@ jobs:
         # calls but only the Linux module has fails here, not first on a Mac.
         # -D warnings also holds that module free of code only Linux uses; the
         # rest of the kernel's off-Linux warnings need a real Mac to see.
+        # The tests are checked too, so they still compile on a Mac.
         # Its own target dir keeps the different RUSTFLAGS out of the cached one.
-        run: cargo check --locked -p chariox-kernel --lib
+        run: cargo check --locked -p chariox-kernel --lib --tests
         env:
           RUSTFLAGS: --cfg chariox_device_unsupported -D warnings
           CARGO_TARGET_DIR: ${{ runner.temp }}/device-unsupported-target
@@ -496,12 +520,13 @@ jobs:
         run: |
           if [ "$(claude --version 2>/dev/null || true)" != "2.1.296 (Claude Code)" ] || \
              [ "$(codex --version 2>/dev/null || true)" != "codex-cli 0.159.3" ] || \
-             [ "$(opencode --version 2>/dev/null || true)" != "1.18.23" ]; then
-            npm install --global @anthropic-ai/claude-code@2.1.296 @openai/codex@0.159.3 opencode-ai@1.18.23
+             [ "$(opencode --version 2>/dev/null || true)" != "opencode v2.6.7" ]; then
+            npm uninstall --global opencode-ai # version 1 has the same command
+            npm install --global @anthropic-ai/claude-code@2.1.296 @openai/codex@0.159.3 @opencode/cli@2.6.7
           fi
           test "$(claude --version)" = "2.1.296 (Claude Code)"
           test "$(codex --version)" = "codex-cli 0.159.3"
-          test "$(opencode --version)" = "1.18.23"
+          test "$(opencode --version)" = "opencode v2.6.7"
 
       - name: Test workspace packages and kernel integration
         if: matrix.suite == 'workspace' && matrix.part == 'tests'
@@ -522,4 +547,9 @@ jobs:
         env:
           CHARIOX_BROWSER_DISPLAY_SOFTWARE: '1'
           CHARIOX_BROWSER_DISPLAY_SOFTWARE_ENCODER: libx264
-          CHARIOX_NATIVE_DISPLAY_LIB: /usr/lib/x86_64-linux-gnu
+
+      - name: Kernel Browser controller tests
+        if: ${{ !cancelled() && matrix.suite == 'display' }}
+        # Row 1664: the controller's own tests need no browser, but no job ran them, so 15 of them stayed red
+        # through several landings. They run here for the codec libraries and the user namespaces of this job.
+        run: node --test --test-concurrency=4 --test-timeout=120000 apps/kernel/slice-linux-docker/docker/kernel-browser*.test.mjs

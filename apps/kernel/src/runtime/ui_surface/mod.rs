@@ -30,6 +30,8 @@ pub(crate) const UI_SURFACE_SUBSCRIPTION_SCOPE: &str = "ui_surface";
 pub(crate) const UI_SURFACE_SENTINEL_ID: &str = "__ui_surface__";
 /// As for App views: the client's handler gets this long from the push.
 pub(crate) const CALL_DEADLINE: Duration = Duration::from_secs(20);
+/// How long a surface and its open calls survive a dropped link so a link switch can resume them.
+pub(crate) const DETACH_GRACE: Duration = Duration::from_secs(3);
 /// The reserved actions every surface answers: show the agent's pointer, ring a control.
 pub(crate) const POINT: &str = "ui.point";
 pub(crate) const HIGHLIGHT: &str = "ui.highlight";
@@ -40,6 +42,31 @@ const NAME_LIMIT: usize = 200;
 const ORIGIN_LIMIT: usize = 4096;
 /// Turns of the Assistant whose Browser outcome is remembered; the oldest go first.
 const BROWSER_SHOWN_LIMIT: usize = 256;
+
+/// Rule of 12-22 (row #456): only payments, accepting external agents/approvals, and
+/// unlocking/reading the Vault stay person-only (plus raw prompt input and embedded App views,
+/// which have their own agent tools). Cloud account sign-in/out, deleting a Room, and removing a
+/// machine are open to agents.
+pub(crate) const PERSON_ONLY_UI_ACTION_PREFIXES: &[&str] = &[
+    "prompt.",
+    "vault.unlock",
+    "vault.reveal",
+    "vault.copy",
+    "vault.fill",
+    "passkey.",
+    "payment.",
+    // A click counts as the person's own order: the machine is paid for without the owner's card. An agent asks with
+    // chariox.machines.acquire or a job, where that card or the owner's no-ask limits decide.
+    "machine.acquire",
+    "card.",
+    "app_view.",
+];
+
+pub(crate) fn is_person_only_ui_action(name: &str) -> bool {
+    PERSON_ONLY_UI_ACTION_PREFIXES
+        .iter()
+        .any(|prefix| name.starts_with(prefix))
+}
 
 /// The shell actions agents may run, compiled in. Clients register a subset; the kernel refuses any other.
 pub(crate) fn catalogue() -> &'static [UiActionDeclaration] {
@@ -83,9 +110,19 @@ pub(crate) struct UiClient {
     pub(crate) person: String,
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub(crate) struct UiSurfaces {
     inner: Arc<Mutex<Registry>>,
+    detach_grace: Duration,
+}
+
+impl Default for UiSurfaces {
+    fn default() -> Self {
+        Self {
+            inner: Arc::default(),
+            detach_grace: DETACH_GRACE,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -93,12 +130,30 @@ struct Registry {
     next_generation: u64,
     /// By relay subscription id.
     streams: BTreeMap<String, Stream>,
+    /// Surfaces whose link dropped; held for `detach_grace` so a link switch can resume them.
+    detached: BTreeMap<String, DetachedSurface>,
     calls: BTreeMap<String, PendingCall>,
     origins: BTreeMap<String, UiClient>,
     origin_order: VecDeque<String>,
     /// Whether the Assistant's first page of a turn brought the Browser on screen, by prompt id.
     browser_shown: BTreeMap<String, bool>,
     browser_shown_order: VecDeque<String>,
+}
+
+struct DetachedSurface {
+    generation: u64,
+    surface: Surface,
+    reattached: watch::Sender<ReattachState>,
+    timer: Option<tokio::task::JoinHandle<()>>,
+    /// Cancellations (`call_id`, `code`) that fired while the link was away, delivered when the surface resumes.
+    pending_cancels: Vec<(String, String)>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReattachState {
+    Waiting,
+    Attached,
+    Ended,
 }
 
 struct Stream {
@@ -152,7 +207,41 @@ impl Drop for UiSurfaceStream {
             .is_some_and(|stream| stream.generation == self.generation)
         {
             if let Some(stream) = registry.streams.remove(&self.subscription_id) {
-                registry.end_surface(stream.surface);
+                if let Some(surface) = stream.surface {
+                    let grace = self.surfaces.detach_grace;
+                    if grace.is_zero() {
+                        registry.end_surface(Some(surface));
+                    } else if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                        registry.next_generation += 1;
+                        let detach_generation = registry.next_generation;
+                        let surface_id = surface.id.clone();
+                        let (reattached, _) = watch::channel(ReattachState::Waiting);
+                        let surfaces = self.surfaces.clone();
+                        let expiring_id = surface_id.clone();
+                        let timer = handle.spawn(async move {
+                            tokio::time::sleep(grace).await;
+                            surfaces.expire_detached(&expiring_id, detach_generation);
+                        });
+                        if let Some(previous) = registry.detached.insert(
+                            surface_id,
+                            DetachedSurface {
+                                generation: detach_generation,
+                                surface,
+                                reattached,
+                                timer: Some(timer),
+                                pending_cancels: Vec::new(),
+                            },
+                        ) {
+                            if let Some(old_timer) = previous.timer {
+                                old_timer.abort();
+                            }
+                            let _ = previous.reattached.send(ReattachState::Ended);
+                            registry.end_surface(Some(previous.surface));
+                        }
+                    } else {
+                        registry.end_surface(Some(surface));
+                    }
+                }
             }
         }
     }
@@ -185,17 +274,31 @@ impl Registry {
         })
     }
 
-    fn surface_mut(&mut self, surface_id: &str) -> Option<&mut Surface> {
-        self.streams
+    pub(super) fn surface_any(&self, surface_id: &str) -> Option<&Surface> {
+        self.surface(surface_id)
+            .map(|(_, surface)| surface)
+            .or_else(|| self.detached.get(surface_id).map(|entry| &entry.surface))
+    }
+
+    fn surface_any_mut(&mut self, surface_id: &str) -> Option<&mut Surface> {
+        if let Some(surface) = self
+            .streams
             .values_mut()
             .filter_map(|stream| stream.surface.as_mut())
             .find(|surface| surface.id == surface_id)
+        {
+            return Some(surface);
+        }
+        self.detached
+            .get_mut(surface_id)
+            .map(|entry| &mut entry.surface)
     }
 
     fn live(&self) -> impl Iterator<Item = &Surface> {
         self.streams
             .values()
             .filter_map(|stream| stream.surface.as_ref())
+            .chain(self.detached.values().map(|entry| &entry.surface))
     }
 }
 
@@ -247,10 +350,40 @@ fn checked_registrations(registrations: &[UiActionDeclaration]) -> Result<(), Ui
 }
 
 impl UiSurfaces {
+    #[cfg(test)]
+    pub(crate) fn with_detach_grace(detach_grace: Duration) -> Self {
+        Self {
+            inner: Arc::default(),
+            detach_grace,
+        }
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, Registry> {
         self.inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Explicit client unsubscribe ends the stream's surface immediately without waiting for the detach grace.
+    pub(crate) fn end_subscription(&self, subscription_id: &str) {
+        let mut registry = self.lock();
+        if let Some(stream) = registry.streams.remove(subscription_id) {
+            registry.end_surface(stream.surface);
+        }
+    }
+
+    fn expire_detached(&self, surface_id: &str, generation: u64) {
+        let mut registry = self.lock();
+        if registry
+            .detached
+            .get(surface_id)
+            .is_some_and(|entry| entry.generation == generation)
+        {
+            if let Some(entry) = registry.detached.remove(surface_id) {
+                let _ = entry.reattached.send(ReattachState::Ended);
+                registry.end_surface(Some(entry.surface));
+            }
+        }
     }
 
     /// Opens the stream of one `ui_surface` subscription. A subscribe again with the same id replaces it, and the
@@ -317,28 +450,114 @@ impl UiSurfaces {
             .map_err(|mismatch| refusal("ui_action_mismatch", mismatch.to_string()))?;
         let id = format!("uis-{:032x}", rand::random::<u128>());
         let mut registry = self.lock();
-        let Some(stream) = registry.streams.get_mut(&request.subscription_request_id) else {
+        let Some(stream_owner) = registry
+            .streams
+            .get(&request.subscription_request_id)
+            .map(|stream| stream.owner.clone())
+        else {
             return Err(refusal(
                 "ui_surface_subscription_required",
                 "open a ui_surface subscription on this kernel link, then register with its relay subscription id",
             ));
         };
-        if stream.owner != *client {
+        if stream_owner != *client {
             return Err(not_yours());
         }
-        let previous = stream.surface.replace(Surface {
-            id: id.clone(),
-            client: client.clone(),
-            name: name.to_owned(),
-            kind: request.kind,
-            registrations: request.registrations,
-            state: request.state,
-            revision: 0,
-            focused_at_ms,
-            queue: Arc::default(),
-            changes: changes::ChangeLog::default(),
-            changed: watch::Sender::new(()),
-        });
+        if let Some(resume_id) = request.resume_surface_id.as_deref() {
+            type Resumed = (
+                Surface,
+                Option<watch::Sender<ReattachState>>,
+                Vec<(String, String)>,
+            );
+            let mut resumed: Option<Resumed> = None;
+            if let Some(entry) = registry.detached.get(resume_id) {
+                if entry.surface.client != *client {
+                    return Err(not_yours());
+                }
+                if let Some(entry) = registry.detached.remove(resume_id) {
+                    if let Some(timer) = entry.timer {
+                        timer.abort();
+                    }
+                    resumed = Some((entry.surface, Some(entry.reattached), entry.pending_cancels));
+                }
+            } else if let Some(other_sub_id) = registry.streams.iter().find_map(|(sub_id, s)| {
+                s.surface
+                    .as_ref()
+                    .filter(|surface| surface.id == resume_id)
+                    .map(|_| sub_id.clone())
+            }) {
+                let owner_matches = registry
+                    .streams
+                    .get(&other_sub_id)
+                    .and_then(|s| s.surface.as_ref())
+                    .is_some_and(|surface| surface.client == *client);
+                if !owner_matches {
+                    return Err(not_yours());
+                }
+                if let Some(surface) = registry
+                    .streams
+                    .get_mut(&other_sub_id)
+                    .and_then(|s| s.surface.take())
+                {
+                    resumed = Some((surface, None, Vec::new()));
+                }
+            }
+            if let Some((mut surface, reattached, pending_cancels)) = resumed {
+                surface.name = name.to_owned();
+                surface.kind = request.kind;
+                surface.registrations = request.registrations;
+                surface.focused_at_ms = focused_at_ms;
+                let next_rev = surface.revision + 1;
+                if surface.state != request.state {
+                    if surface
+                        .changes
+                        .record(next_rev, &surface.state, &request.state)
+                    {
+                        surface.changed.send_replace(());
+                    }
+                    surface.state = request.state;
+                }
+                surface.revision = next_rev;
+                let resumed_id = surface.id.clone();
+                let stream = registry
+                    .streams
+                    .get_mut(&request.subscription_request_id)
+                    .expect("validated stream");
+                let previous = stream.surface.replace(surface);
+                for (call_id, code) in pending_cancels {
+                    let _ = stream.push.send(KernelEvent::UiActionCancelled {
+                        surface_id: resumed_id.clone(),
+                        call_id,
+                        code,
+                    });
+                }
+                if previous.as_ref().is_some_and(|old| old.id != resumed_id) {
+                    registry.end_surface(previous);
+                }
+                if let Some(notify) = reattached {
+                    let _ = notify.send(ReattachState::Attached);
+                }
+                return Ok(resumed_id);
+            }
+        }
+        let previous = registry
+            .streams
+            .get_mut(&request.subscription_request_id)
+            .expect("validated stream")
+            .surface
+            .replace(Surface {
+                id: id.clone(),
+                client: client.clone(),
+                name: name.to_owned(),
+                kind: request.kind,
+                registrations: request.registrations,
+                state: request.state,
+                revision: 0,
+                focused_at_ms,
+                queue: Arc::default(),
+                changes: changes::ChangeLog::default(),
+                changed: watch::Sender::new(()),
+            });
         registry.end_surface(previous);
         Ok(id)
     }
@@ -352,7 +571,7 @@ impl UiSurfaces {
         let focused_at_ms = checked_state(&request.state)?;
         let mut registry = self.lock();
         let surface = registry
-            .surface_mut(&request.surface_id)
+            .surface_any_mut(&request.surface_id)
             .ok_or_else(unknown_surface)?;
         if surface.client != *client {
             return Err(not_yours());
@@ -377,16 +596,26 @@ impl UiSurfaces {
         surface_id: &str,
     ) -> Result<(), UiSurfaceError> {
         let mut registry = self.lock();
-        let (_, surface) = registry.surface(surface_id).ok_or_else(unknown_surface)?;
+        let surface = registry
+            .surface_any(surface_id)
+            .ok_or_else(unknown_surface)?;
         if surface.client != *client {
             return Err(not_yours());
         }
-        let surface = registry
-            .streams
-            .values_mut()
-            .find(|stream| stream.surface.as_ref().is_some_and(|s| s.id == surface_id))
-            .and_then(|stream| stream.surface.take())
-            .ok_or_else(unknown_surface)?;
+        let removed = if let Some(entry) = registry.detached.remove(surface_id) {
+            if let Some(timer) = entry.timer {
+                timer.abort();
+            }
+            let _ = entry.reattached.send(ReattachState::Ended);
+            Some(entry.surface)
+        } else {
+            registry
+                .streams
+                .values_mut()
+                .find(|stream| stream.surface.as_ref().is_some_and(|s| s.id == surface_id))
+                .and_then(|stream| stream.surface.take())
+        };
+        let surface = removed.ok_or_else(unknown_surface)?;
         registry.end_surface(Some(surface));
         Ok(())
     }
@@ -415,8 +644,8 @@ impl UiSurfaces {
                 )
             })?;
         if registry
-            .surface(&surface_id)
-            .is_none_or(|(_, surface)| surface.client != *client)
+            .surface_any(&surface_id)
+            .is_none_or(|surface| surface.client != *client)
         {
             return Err(not_yours());
         }
@@ -471,7 +700,7 @@ impl UiSurfaces {
 
     pub(crate) fn state(&self, surface_id: &str) -> Result<Value, UiSurfaceError> {
         let registry = self.lock();
-        let (_, surface) = registry.surface(surface_id).ok_or_else(gone)?;
+        let surface = registry.surface_any(surface_id).ok_or_else(gone)?;
         Ok(json!({
             "client": surface.client.id,
             "name": surface.name,
@@ -486,7 +715,7 @@ impl UiSurfaces {
         surface_id: &str,
     ) -> Result<Vec<UiActionDeclaration>, UiSurfaceError> {
         let registry = self.lock();
-        let (_, surface) = registry.surface(surface_id).ok_or_else(gone)?;
+        let surface = registry.surface_any(surface_id).ok_or_else(gone)?;
         Ok(surface.registrations.clone())
     }
 
@@ -506,7 +735,7 @@ impl UiSurfaces {
         let until = tokio::time::Instant::now() + deadline;
         let queue = {
             let registry = self.lock();
-            let (_, surface) = registry.surface(surface_id).ok_or_else(gone)?;
+            let surface = registry.surface_any(surface_id).ok_or_else(gone)?;
             Arc::clone(&surface.queue)
         };
         let not_sent = || {
@@ -532,32 +761,74 @@ impl UiSurfaces {
         }
         let call_id = format!("uic-{:032x}", rand::random::<u128>());
         let (settle, settled) = oneshot::channel();
-        {
-            let mut registry = self.lock();
-            let (stream, _) = registry.surface(surface_id).ok_or_else(gone)?;
-            let pushed = stream.push.send(KernelEvent::UiActionRequested {
-                surface_id: surface_id.to_owned(),
-                call_id: call_id.clone(),
-                agent,
-                action: action.to_owned(),
-                input,
-                deadline_ms: u64::try_from(
-                    until
-                        .saturating_duration_since(tokio::time::Instant::now())
-                        .as_millis(),
-                )
-                .unwrap_or(u64::MAX),
-            });
-            if pushed.is_err() {
-                return Err(gone());
+        let mut settle = Some(settle);
+        loop {
+            if futures_util::FutureExt::now_or_never(stopped.as_mut()).is_some() {
+                return Err(cancelled());
             }
-            registry.calls.insert(
-                call_id.clone(),
-                PendingCall {
-                    surface_id: surface_id.to_owned(),
-                    settle,
-                },
-            );
+            if tokio::time::Instant::now() >= until {
+                return Err(not_sent());
+            }
+            let wait_reattach = {
+                let mut registry = self.lock();
+                if let Some((stream, _)) = registry.surface(surface_id) {
+                    let pushed = stream.push.send(KernelEvent::UiActionRequested {
+                        surface_id: surface_id.to_owned(),
+                        call_id: call_id.clone(),
+                        agent: agent.clone(),
+                        action: action.to_owned(),
+                        input: input.clone(),
+                        deadline_ms: u64::try_from(
+                            until
+                                .saturating_duration_since(tokio::time::Instant::now())
+                                .as_millis(),
+                        )
+                        .unwrap_or(u64::MAX),
+                    });
+                    if pushed.is_ok() {
+                        registry.calls.insert(
+                            call_id.clone(),
+                            PendingCall {
+                                surface_id: surface_id.to_owned(),
+                                settle: settle.take().expect("call pushed once"),
+                            },
+                        );
+                        break;
+                    }
+                    // The stream receiver dropped right before UiSurfaceStream::drop acquired the lock.
+                    None
+                } else if let Some(detached) = registry.detached.get(surface_id) {
+                    Some(detached.reattached.subscribe())
+                } else {
+                    return Err(gone());
+                }
+            };
+            match wait_reattach {
+                Some(mut rx) => {
+                    if *rx.borrow() == ReattachState::Ended {
+                        return Err(gone());
+                    }
+                    if *rx.borrow() == ReattachState::Attached {
+                        continue;
+                    }
+                    tokio::select! {
+                        changed = rx.changed() => {
+                            if changed.is_err() || *rx.borrow() == ReattachState::Ended {
+                                return Err(gone());
+                            }
+                        }
+                        () = &mut stopped => return Err(cancelled()),
+                        () = tokio::time::sleep_until(until) => return Err(not_sent()),
+                    }
+                }
+                None => {
+                    tokio::select! {
+                        () = tokio::time::sleep(Duration::from_millis(5)) => {}
+                        () = &mut stopped => return Err(cancelled()),
+                        () = tokio::time::sleep_until(until) => return Err(not_sent()),
+                    }
+                }
+            }
         }
         let mut withdrawal = Withdrawal {
             surfaces: self,
@@ -613,6 +884,10 @@ impl Drop for Withdrawal<'_> {
                 call_id: self.call_id.clone(),
                 code: self.code.to_owned(),
             });
+        } else if let Some(detached) = registry.detached.get_mut(&call.surface_id) {
+            detached
+                .pending_cancels
+                .push((self.call_id.clone(), self.code.to_owned()));
         }
     }
 }

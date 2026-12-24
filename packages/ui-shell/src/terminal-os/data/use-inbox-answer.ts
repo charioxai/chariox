@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-import { personInboxResource, respondToInteractionRequest, setInboxMuteRequest, type Navigator, type PersonInbox } from "@chariox/terminal-domain"
+import { grantAppFolder, personInboxResource, respondToInteractionRequest, setInboxMuteRequest, type Navigator, type PersonInbox } from "@chariox/terminal-domain"
 
 import { useOptimisticMultiResourceAction } from "./use-action.js"
 import type { InboxEntry } from "./use-person-inbox.js"
@@ -8,6 +8,18 @@ import type { InboxEntry } from "./use-person-inbox.js"
 /** An unlock stays visible until the machine removes it or asks for another attempt. */
 export async function answerInboxCard(navigator: Navigator, entry: InboxEntry, choiceId: string, reply?: string) {
   if (entry.card.kind !== "needs_you") throw new Error("Only a card that needs you takes an answer.")
+  const { roomId, interaction } = entry.card
+  // What an App asks while the person has it open belongs to no Room, and the machine takes its answer apart from a Room's.
+  if (roomId === "" && reply === undefined) {
+    const answered = await navigator.requestKernel(entry.kernel.id, { AnswerUserDomainInteraction: { interaction_id: interaction.id, choice_id: choiceId, passkey: null, passkey_remember_minutes: null } })
+    if (!answered || typeof answered !== "object" || !("UserDomainInteractionAnswered" in answered)) throw new Error("The machine did not confirm the answer.")
+    return
+  }
+  const { folderPick } = interaction
+  if (roomId === "" && reply !== undefined && folderPick?.installationId) {
+    await grantAppFolder(request => navigator.requestKernel(entry.kernel.id, request as Parameters<typeof navigator.requestKernel>[1]), { operationId: folderPick.operationId, installationId: folderPick.installationId, mode: folderPick.requestedMode ?? "read_only" }, reply)
+    return
+  }
   const response = await navigator.requestKernel(entry.kernel.id, respondToInteractionRequest(entry.card.roomId, entry.card.interaction.id, choiceId, reply ?? null))
   const acknowledgement = entry.card.roomId === "kernel-access" ? "KernelAccessDecisionResponded" : "InteractionResponded"
   if (!response || typeof response !== "object" || !(acknowledgement in response)) throw new Error("The machine did not confirm the answer.")
@@ -18,8 +30,20 @@ const sameQuestion = (card: PersonInbox["cards"][number], entry: InboxEntry) =>
   card.kind === "needs_you" && entry.card.kind === "needs_you" && card.cardId === entry.card.cardId
   && card.interaction.requestedAtMs === entry.card.interaction.requestedAtMs && card.interaction.message === entry.card.interaction.message
 
+function inboxAnswerFailureMessage(entry: InboxEntry, choiceId: string): string {
+  if (entry.card.kind === "needs_you" && entry.card.interaction.cardType === "incoming_call") {
+    if (choiceId === "answer") return "Couldn’t answer the call"
+    if (choiceId === "decline") return "Couldn’t decline the call"
+    if (choiceId === "agent_answers") return "Couldn’t hand the call to your agent"
+  }
+  return "Couldn’t send your answer"
+}
+
 /** Answers a card on its own machine: leaves the center at once and rolls back visibly if the machine refuses. */
-export function useInboxAnswer(navigator: Navigator) {
+export function useInboxAnswer(
+  navigator: Navigator,
+  options?: { readonly onFailure?: (message: string, entry: InboxEntry, choiceId: string, reply?: string) => void },
+) {
   return useOptimisticMultiResourceAction<PersonInbox, undefined, [InboxEntry, string, string?]>("inbox.answer", {
     resource: personInboxResource,
     target: entry => ({ kernel: entry.kernel.id, params: undefined }),
@@ -30,8 +54,9 @@ export function useInboxAnswer(navigator: Navigator) {
     // A card that only got a new title at the tap (a caller's name) is still the answered one.
     reflected: (confirmed, entry) => !confirmed?.cards.some(card => sameQuestion(card, entry)),
     send: (entry, choiceId, reply) => answerInboxCard(navigator, entry, choiceId, reply),
-    failureMessage: "Couldn’t send your answer",
+    failureMessage: inboxAnswerFailureMessage,
     failureDetails: (_previous, entry) => ({ machineName: entry.kernel.name }),
+    ...(options?.onFailure ? { onFailure: options.onFailure } : {}),
   })
 }
 

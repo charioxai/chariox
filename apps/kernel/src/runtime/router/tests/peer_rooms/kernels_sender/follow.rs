@@ -222,8 +222,10 @@ fn a_followed_peer_turn_end_on_another_kernel_reaches_the_follower_as_one_stampe
 
 /// Runs a turn of `peer` on `b` that answers, and ends it as a provider settlement does.
 async fn end_peer_turn_with_answer(b: &Kernel, peer: &str) {
-    end_turn_with_answer(&b.app, &b.router, &b.room, peer).await;
+    end_turn_with_answer(&b.app, &b.router, &b.room, peer, SHORT_ANSWER).await;
 }
+
+const SHORT_ANSWER: &str = "Installed google-chrome-stable 158; the installer exited 0.";
 
 /// Runs a turn of `peer` in `room` that answers, and ends it as a provider settlement does.
 async fn end_turn_with_answer(
@@ -231,6 +233,7 @@ async fn end_turn_with_answer(
     router: &CommandRouter,
     room: &str,
     peer: &str,
+    answer: &str,
 ) {
     let (_, prompt_id) = running_turn(&mut *app.lock().await, room, peer);
     let run = router
@@ -246,7 +249,7 @@ async fn end_turn_with_answer(
         Some(peer),
         crate::terminal::TerminalOutputKind::ProviderOutput,
         None,
-        "Installed google-chrome-stable 158; the installer exited 0.",
+        answer,
     );
     for entry in [prompt, output] {
         router
@@ -311,6 +314,43 @@ fn a_peer_created_on_another_kernel_ends_with_its_answer_for_its_creator() {
             .unwrap();
         assert_eq!(Some(answer), own.as_ref(), "the same answer as on B");
         drop(store);
+        unlink(&[&a, &b]);
+    });
+}
+
+/// Row 2044: a long answer from another machine arrives as its beginning, and says what is missing.
+#[test]
+fn row2044_a_long_answer_from_another_kernel_begins_with_its_beginning() {
+    run_peer_test("row2044-peer-answer", || async {
+        let (a, b) = two_kernels(
+            "row2044-peer-answer",
+            AgentPermissionLevel::Yolo,
+            AgentPermissionLevel::Yolo,
+        );
+        with_task(&a).await;
+        let spawned = a
+            .command(format!(
+                "agent spawn installer --room {} --kernel {}",
+                b.room, b.name
+            ))
+            .await
+            .expect("a followed peer spawns on the other kernel");
+        let peer = spawned["response"]["spawned"]["agent"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{spawned}"))
+            .to_owned();
+        let answer = format!("The number is 4711. {}", "word ".repeat(2_000));
+        end_turn_with_answer(&b.app, &b.router, &b.room, &peer, &answer).await;
+        let events = a.peer_events_after_delivery(1).await;
+        assert_eq!(events.len(), 1, "{events:?}");
+        let told = &events[0].payload["public_answer"];
+        let excerpt = told["excerpt"].as_str().unwrap();
+        let (shown, line) = excerpt.split_once("\n\n[").unwrap();
+        assert!(shown.starts_with("The number is 4711. word"), "{shown}");
+        let missing = answer.trim().chars().count() - shown.chars().count();
+        assert_eq!(told["missing_chars"], missing);
+        assert!(line.starts_with(&format!("{missing} more characters. ")));
+        assert!(line.contains(&peer) && line.contains("on another machine, ask it"));
         unlink(&[&a, &b]);
     });
 }

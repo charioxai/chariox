@@ -4,6 +4,8 @@ import { mkdtemp, writeFile, rm, rename, symlink, open } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import test from "node:test"
+import { LocalIpcError } from "@chariox/kernel-client/ipc"
+import { CommandFailure } from "./agent-command-table.js"
 import { AppFileInstaller, FollowLostContact, formatInstallFailure, formatInstallOperation, KernelFailure } from "./app-install-file.js"
 import { AppFileSource, chunkBytes, maxArchiveBytes, InstallFileChanged } from "./app-install-file/source.js"
 import { handleAppSlashCommand } from "./app-command-handler.js"
@@ -522,6 +524,45 @@ test("chariox app install that outlasts its wait says only an approval needs the
       return true
     })
   }
+})
+
+test("chariox app install and update show the kernel's own refusal at once, and only a lost connection as one", async t => {
+  const f = await sourceFixture(t)
+  const access = new LocalIpcError("connect kernel websocket", "No access. Run `chariox access request`.", "kernel_access_not_covered")
+  const several = new CommandFailure("kernel_ambiguous", "Several Chariox kernels are running here; pick one")
+  // Never a retry: an install asks for its upload and once more to clean that up, an update stops at its first question.
+  for (const [args, asks] of [[["install", f.path], 2], [["update", "install-1", f.path], 1]] as const) {
+    for (const refusal of [access, several]) {
+      let asked = 0
+      await assert.rejects(runAppCommand(["app", ...args, "--session", "s1"], {
+        createClient: () => ({ send: async () => { asked++; throw refusal }, close: async () => {} }),
+        write: () => assert.fail("a refused command must not report progress"),
+      }), (error: Error) => error === refusal)
+      assert.equal(asked, asks, args[0])
+    }
+  }
+  const lost = { createClient: () => ({ send: async () => { throw new LocalIpcError("send", "closed") }, close: async () => {} }), write: () => {} }
+  await assert.rejects(runAppCommand(["app", "install", f.path, "--session", "s1"], lost), /Connection interrupted/)
+
+  const unsure = new LocalIpcError("BeginAppPackageUpload", "The kernel could not check this process just now. Try once more.", "kernel_access_unconfirmed")
+  let asked = 0
+  await assert.rejects(runAppCommand(["app", "update", "install-1", f.path, "--session", "s1"], {
+    createClient: () => ({ send: async () => { asked++; throw unsure }, close: async () => {} }), write: () => {},
+  }), (error: Error) => error === unsure)
+  assert.equal(asked, 3, "a check the kernel could not make just now is asked again, then told in the kernel's words")
+
+  const k = kernel()
+  const ended = new LocalIpcError("GetAppInstallOperation", "Access ended.", "kernel_access_ended")
+  let begun = false
+  await assert.rejects(runAppCommand(["app", "install", f.path, "--session", "s1"], {
+    createClient: () => ({ send: async (request: Message) => {
+      if (begun) throw ended
+      const reply = await k.send(request)
+      if (request.BeginAppInstall) { k.status!.phase = "queued"; begun = true }
+      return reply
+    }, close: async () => {} }),
+    write: () => {}, installPollMs: 1, installWaitMs: 5_000,
+  }), (error: Error) => error === ended)
 })
 
 test("each stable package error code renders its own message (V-PKG-03)", () => {

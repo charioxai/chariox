@@ -2355,6 +2355,157 @@ async fn revoked_remote_workflow_interrupt(discovery: bool, pause: bool) {
     ));
 }
 
+/// Row 1915: while the stop of a run still waits for one agent's worker, the turn of the run's
+/// other agent ends by itself and that agent goes on with a message that is not the run's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_stop_never_stops_the_turn_that_follows_one_of_its_own() {
+    use crate::runtime::state::kernel_access::test_support::worker_spy::WorkerSpy;
+    let worker = WorkerSpy::new(true);
+    let mut config = crate::config::DaemonConfig::for_tests();
+    config.relay_url = Some(worker.url.clone());
+    config.relay_token = Some("workflow-successor-fixture".into());
+    let fixture = interrupt_fixture_with_config(
+        crate::test_support::TestWorktree::new("workflow-stop-successor"),
+        config,
+    );
+    let owned = &fixture.runtime.owned;
+    let session = owned
+        .session_store
+        .get_session(&fixture.session_id)
+        .unwrap();
+    // The second agent works on the run as well.
+    // Messages that are not a run's go first, so both of those end before its turn of the run.
+    for _ in 0..2 {
+        owned
+            .prompt_state_owner
+            .complete_active_prompt_only(&session, &fixture.second_target_agent_id)
+            .expect("its unrelated turn should end");
+        owned
+            .prompt_state_owner
+            .activate_next_queued_prompt_for_dispatch(
+                &session,
+                &fixture.second_target_agent_id,
+                None,
+            )
+            .unwrap()
+            .expect("its next turn should start");
+    }
+    // A message that is not the run's waits behind that turn.
+    owned
+        .prompt_state_owner
+        .submit_prepared_prompt_with_queue_policy(
+            &session,
+            crate::session::PromptQueueItem::new(
+                "interrupt-second-target-later",
+                crate::scheduler::runtime::workflow_prompt_source_attachment_id("a-later-run"),
+                &fixture.second_target_agent_id,
+                "second target's later unrelated prompt",
+                crate::session::PromptStatus::Queued,
+            ),
+            true,
+            true,
+        )
+        .expect("a later message should wait");
+    owned
+        .mirror_prompt_owner_agent_state(&fixture.session_id, &fixture.second_target_agent_id)
+        .unwrap();
+    // The run's agents are stopped one after the other: the first one waits for its worker.
+    let mut agents = owned
+        .agent_store
+        .get_session_agents(&fixture.session_id)
+        .into_iter()
+        .map(|agent| agent.id().to_string())
+        .filter(|agent| {
+            [&fixture.target_agent_id, &fixture.second_target_agent_id].contains(&agent)
+        });
+    let (first, other) = (agents.next().unwrap(), agents.next().unwrap());
+    let turn_of = |agent: &str| {
+        let session = owned
+            .session_store
+            .get_session(&fixture.session_id)
+            .unwrap();
+        owned
+            .prompt_state_owner
+            .active_prompt_for_agent(&session, agent)
+            .expect("the agent should have a turn")
+    };
+    for agent in [&first, &other] {
+        assert_eq!(
+            turn_of(agent).workflow_run_id(),
+            Some(fixture.workflow_run_id.as_str())
+        );
+    }
+    owned
+        .agent_store
+        .bind_remote_execution(
+            &first,
+            crate::agent::RemoteAgentBinding {
+                worker_kernel_id: worker.id.clone(),
+                worker_machine_id: "fixture-machine".into(),
+                execution_lease_id: "lease".into(),
+                leased_agent_id: "leased-agent".into(),
+                active_worker_provider_run_id: Some("worker-run".into()),
+                relay_url: None,
+                relay_token: None,
+                relay_peer_protocol_version: Some(
+                    crate::transport::relay_peer::RELAY_PEER_PROTOCOL_VERSION,
+                ),
+                worker_worktree_id: None,
+            },
+        )
+        .unwrap();
+    owned
+        .mark_active_prompt_delivery(
+            &fixture.session_id,
+            &first,
+            turn_of(&first).id(),
+            crate::session::DurablePromptDeliveryPhase::Delivered,
+            Some("worker-run".into()),
+            None,
+        )
+        .unwrap();
+    let (runtime, request) = (
+        fixture.runtime.clone(),
+        crate::local::CancelWorkflowRunRequest {
+            session_id: fixture.session_id.clone(),
+            workflow_run_ref: fixture.workflow_run_id.clone(),
+        },
+    );
+    let stop =
+        tokio::spawn(async move { runtime.execute_workflow_cancel_run_request(request).await.0 });
+    tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        worker.discovery_started.notified(),
+    )
+    .await
+    .expect("the first agent's stop should be on its way");
+
+    let session = owned
+        .session_store
+        .get_session(&fixture.session_id)
+        .unwrap();
+    owned
+        .prompt_state_owner
+        .complete_active_prompt_only(&session, &other)
+        .expect("the other turn of the run should end by itself");
+    let following = owned
+        .prompt_state_owner
+        .activate_next_queued_prompt_for_dispatch(&session, &other, None)
+        .unwrap()
+        .expect("a message that is not the run's should start");
+    assert_eq!(following.workflow_run_id(), None);
+    worker.release_discovery.notify_one();
+    tokio::time::timeout(std::time::Duration::from_secs(10), stop)
+        .await
+        .expect("the stop should end")
+        .unwrap()
+        .expect("the stop should be taken");
+
+    let after = turn_of(&other);
+    assert_eq!(after.id(), following.id());
+    assert_ne!(after.status(), crate::session::PromptStatus::Cancelling);
+}
+
 // MP-08 / MP-09 / MP-10 / MP-11 R1: canonical spelling retains the creator fence.
 #[tokio::test]
 async fn a03_creator_task_rejects_foreign_canonical_workflow_cancellation() {
@@ -3760,4 +3911,207 @@ async fn stopping_a_turn_without_a_provider_cancels_its_workflow_run_outside_the
     .expect("the turn is stopped");
     drop(room_lane);
     assert_workflow_run_stops(&fixture, &session).await;
+}
+
+#[tokio::test]
+async fn workflow_entry_submission_after_concurrent_cancel_does_not_enqueue_dead_prompt() {
+    let fixture = interrupt_fixture();
+    let owned = &fixture.runtime.owned;
+    let stale_run = owned
+        .session_store
+        .read()
+        .resolve_workflow_run_ref(&fixture.session_id, &fixture.workflow_run_id)
+        .expect("workflow run should resolve before cancel");
+
+    let (result, _) = fixture
+        .runtime
+        .execute_workflow_cancel_run_request(crate::local::CancelWorkflowRunRequest {
+            session_id: fixture.session_id.clone(),
+            workflow_run_ref: fixture.workflow_run_id.clone(),
+        })
+        .await;
+    result.expect("workflow cancel should succeed");
+
+    // Simulate an in-flight entry submission whose snapshot predates the cancellation.
+    let dispatches = owned
+        .workflow_schedule_entry_node(&fixture.session_id, &stale_run)
+        .expect("late entry scheduling for a cancelled run must settle cleanly");
+    assert!(
+        !dispatches.admitted_workflow_prompt,
+        "late entry scheduling must not admit a prompt for a cancelled run"
+    );
+    let session = owned
+        .session_store
+        .get_session(&fixture.session_id)
+        .expect("session should exist");
+    let (_, queued) = owned
+        .prompt_state_owner
+        .state_parts(&session, &fixture.target_agent_id);
+    assert!(
+        queued
+            .iter()
+            .all(|prompt| prompt.workflow_run_id() != Some(fixture.workflow_run_id.as_str())),
+        "cancelled run must never enqueue a dead prompt onto the agent queue: {queued:?}"
+    );
+}
+
+#[test]
+fn restart_reconciliation_drops_queued_prompts_of_cancelled_or_archived_workflow_runs() {
+    let executor = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("test tokio runtime should build");
+    let restart = executor.block_on(commit_interrupt_for_restart(false));
+    drop(executor);
+
+    // Boot once, inject a stranded queued prompt for the already-cancelled/archived workflow run
+    // into durable state, then boot again to verify restart reconciliation prunes it.
+    let first_boot = DaemonApp::bootstrap(restart.config.clone())
+        .expect("kernel should restore committed interrupt");
+    let stranded = crate::session::PromptQueueItem::new(
+        "stranded-archived-workflow-queued-prompt",
+        crate::scheduler::runtime::workflow_prompt_source_attachment_id(&restart.workflow_run_id),
+        &restart.target_agent_id,
+        "stranded prompt for archived cancelled run",
+        crate::session::PromptStatus::Queued,
+    )
+    .with_workflow_context(&restart.workflow_run_id, "stranded-node-run");
+    let mut first_boot = first_boot;
+    first_boot
+        .prompt_owner_submit_prepared_prompt(&restart.session_id, stranded, true)
+        .expect("stranded prompt should queue");
+    first_boot
+        .mirror_prompt_owner_agent_state(&restart.session_id, &restart.target_agent_id)
+        .expect("stranded prompt should persist to durable state");
+    drop(first_boot);
+
+    let second_boot =
+        DaemonApp::bootstrap(restart.config.clone()).expect("kernel restart should succeed");
+    let restored_session = second_boot
+        .sessions()
+        .get_session(&restart.session_id)
+        .expect("session should restore");
+    let (_, queued) = second_boot
+        .prompt_state_owner()
+        .state_parts(&restored_session, &restart.target_agent_id);
+    assert!(
+        queued
+            .iter()
+            .all(|prompt| prompt.workflow_run_id() != Some(restart.workflow_run_id.as_str())),
+        "restart reconciliation must prune queued prompts whose workflow run is cancelled or archived: {queued:?}"
+    );
+}
+
+#[tokio::test]
+async fn workflow_reconcile_live_orphans_prunes_stale_queued_prompt_without_self_deadlock() {
+    let fixture = interrupt_fixture_with_creator(
+        crate::test_support::TestWorktree::new("orphan-prune-no-deadlock"),
+        crate::config::DaemonConfig::for_tests(),
+        false,
+    );
+    let owned = &fixture.runtime.owned;
+    let session = owned
+        .session_store
+        .get_session(&fixture.session_id)
+        .expect("session should exist");
+    // Drop the active prompt so the workflow run looks orphaned once its timestamps are old.
+    owned
+        .prompt_state_owner
+        .remove_queued_prompts_by_workflow_run(&session, &fixture.workflow_run_id);
+    owned
+        .prompt_state_owner
+        .cancel_active_prompt_only(&session, &fixture.target_agent_id)
+        .expect("active workflow prompt should be cleared");
+    for agent in owned.agent_store.get_session_agents(session.id()) {
+        let (active, queued) = owned.prompt_state_owner.state_parts(&session, agent.id());
+        owned
+            .session_store
+            .mirror_agent_prompt_state(session.id(), agent.id(), active, queued)
+            .expect("agent prompt state should mirror");
+    }
+
+    // Age the orphaned run beyond LIVE_WORKFLOW_ORPHAN_GRACE_PERIOD_MS so
+    // workflow_reconcile_live_orphans transitions it and runs the prune loop.
+    let session = owned
+        .session_store
+        .get_session(session.id())
+        .expect("session should exist");
+    let mut snapshot = serde_json::to_value(&session).expect("session should serialize");
+    for run in snapshot["workflow_runs"].as_array_mut().unwrap() {
+        for node in run["node_runs"].as_array_mut().unwrap() {
+            node["created_at_ms"] = serde_json::json!(1);
+            node["started_at_ms"] = serde_json::json!(1);
+        }
+    }
+    owned
+        .session_store
+        .write()
+        .restore_session(serde_json::from_value(snapshot).expect("snapshot should deserialize"));
+
+    // Queue a stale workflow prompt referencing a non-existent/stopped run on the same agent.
+    // On the old lock ordering (pruning while managed_activity_mutation_lock is held),
+    // prune_non_runnable_queued_workflow_prompts calls mirror_prompt_owner_agent_state and
+    // self-deadlocks on the same thread.
+    let stale_prompt = crate::session::PromptQueueItem::new(
+        "stale-orphan-prune-prompt",
+        crate::scheduler::runtime::workflow_prompt_source_attachment_id("nonexistent-stopped-run"),
+        &fixture.target_agent_id,
+        "stale queued prompt from dead workflow run",
+        crate::session::PromptStatus::Queued,
+    )
+    .with_workflow_context("nonexistent-stopped-run", "dead-node-run");
+    let session = owned
+        .session_store
+        .get_session(&fixture.session_id)
+        .expect("session should exist");
+    owned
+        .prompt_state_owner
+        .submit_prepared_prompt(&session, stale_prompt, true)
+        .expect("stale prompt should queue");
+
+    let owned_for_task = owned.clone();
+    let session_id = fixture.session_id.clone();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        tokio::task::spawn_blocking(move || {
+            let _ = owned_for_task.workflow_maybe_start_next_queued_prompt(&session_id);
+        }),
+    )
+    .await
+    .expect("workflow_reconcile_live_orphans must not self-deadlock while pruning queued prompts")
+    .expect("orphan reconciliation task should not panic");
+
+    let current = owned
+        .session_store
+        .get_session(&fixture.session_id)
+        .expect("session should exist");
+    let (_, queued) = owned
+        .prompt_state_owner
+        .state_parts(&current, &fixture.target_agent_id);
+    assert!(
+        queued
+            .iter()
+            .all(|prompt| prompt.id() != "stale-orphan-prune-prompt"),
+        "stale queued prompt must be pruned after orphan reconciliation: {queued:?}"
+    );
+    let reconciled = owned
+        .session_store
+        .read()
+        .resolve_workflow_run_ref(&fixture.session_id, &fixture.workflow_run_id)
+        .ok()
+        .or_else(|| {
+            owned
+                .durable_state_store
+                .resolve_workflow_run(
+                    current.host_daemon_id(),
+                    &fixture.session_id,
+                    &fixture.workflow_run_id,
+                )
+                .expect("durable workflow run lookup should succeed")
+        })
+        .expect("orphaned run should still resolve in live or archived durable state");
+    assert_eq!(
+        reconciled.status(),
+        crate::session::WorkflowRunStatus::Stopped
+    );
 }

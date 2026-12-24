@@ -11,16 +11,17 @@ export type KernelId = string & { readonly __brand: "KernelId" }
 /**
  * Who issued the relay token this client holds for one kernel. Chariox Cloud
  * issues it after hosted sign-in; a kernel issues it to a client it paired
- * with; or the person pasted the token of a self-hosted relay. All give the
+ * with; `"local"` is this device's own local Chariox session (ends when Chariox
+ * restarts); or the person pasted the token of a self-hosted relay. All give the
  * same relay access, so nothing above the transport depends on the issuer
  * except the advice shown when access expires.
  */
-export type RelayTokenIssuer = "cloud" | "kernel" | "pasted"
+export type RelayTokenIssuer = "cloud" | "kernel" | "local" | "pasted"
 
 export type KernelLinkStatus =
   | { readonly state: "connecting" }
   /** `protocol` is null when nothing reported it (a self-hosted relay); features then ask the kernel. */
-  | { readonly state: "ready"; readonly protocol: number | null }
+  | { readonly state: "ready"; readonly protocol: number | null; readonly machineName?: string | null }
   /**
    * `since` is the last known good time. `transportReady` marks a late health probe on an unchanged transport.
    * `networkOffline`: this device itself reports no network, so the link is certainly down but the kernel is not known to be gone.
@@ -107,6 +108,23 @@ export function announcesMissedEvents(event: KernelEventRecord): boolean {
   const resume = event as { readonly source?: unknown; readonly resumed_from_event_id?: unknown }
   return !(resume.source === "carrier_switch" && resume.resumed_from_event_id !== null && resume.resumed_from_event_id !== undefined)
 }
+
+/** Whether the event is the shared link's word that this device's own screen was unlocked, so its kernel answers and sends again. */
+export const announcesUnlock = (event: KernelEventRecord): boolean =>
+  event.event === "transport_resumed" && (event as { readonly source?: unknown }).source === "device_unlocked"
+
+/** The state of a device's own screen lock that a `kernel_resource_changed` event carries; null for every other event. */
+export function deviceLockedIn(event: KernelEventRecord): boolean | null {
+  const change = event as { readonly resource?: unknown; readonly body?: { readonly snapshot?: { readonly data?: { readonly result?: { readonly op?: unknown; readonly lock?: { readonly locked?: unknown; readonly enforced_for_client?: unknown } } } } } }
+  if (event.event !== "kernel_resource_changed" || change.resource !== "device_area") return null
+  const result = change.body?.snapshot?.data?.result
+  // A viewer on another machine is told of the lock as well, but the kernel withholds nothing from it.
+  if (result?.op !== "lock" || result.lock?.enforced_for_client !== true || typeof result.lock.locked !== "boolean") return null
+  return result.lock.locked
+}
+
+/** Whether the kernel withheld the answer only because the device's screen is locked: the same question is answered after the unlock. */
+export const withheldByDeviceLock = (refusal: unknown): boolean => (refusal as { readonly code?: unknown } | null | undefined)?.code === "device_locked"
 
 /** What a link rejects with when the kernel itself answered a request with a refusal, so it certainly did not apply it. */
 export class KernelRefusal extends Error {

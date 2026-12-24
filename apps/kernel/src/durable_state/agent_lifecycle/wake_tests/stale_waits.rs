@@ -161,6 +161,84 @@ fn c3_a_wait_the_agent_cancels_itself_starts_no_turn() {
     assert!(open.is_empty(), "{open:?}");
 }
 
+fn watch_process(f: &Fixture, prompt: &str, id: &str) {
+    f.create_in(prompt, id, "process", None, None);
+    f.apply(Operation::ProcessStarted {
+        id: id.into(),
+        pid: 42,
+        now: 20,
+    });
+}
+
+fn cancel_in(f: &Fixture, prompt: &str, id: &str) {
+    f.apply(Operation::CancelWake {
+        id: id.into(),
+        task: prompt.into(),
+        prompt: Some(prompt.into()),
+        pending: true,
+    });
+    assert_eq!(f.wake(id).state, "cancelling");
+}
+
+fn exit(f: &Fixture, id: &str) {
+    f.apply(Operation::ProcessExited {
+        id: id.into(),
+        exit_code: Some(143),
+        tail: String::new(),
+        now: 65,
+    });
+    assert_eq!(f.wake(id).state, "cancelled");
+}
+
+/// Row 1738: the same for watched processes, which end only when they exit: the agent cancels an
+/// earlier wait's watches in the call that waits on another one. Their exits start no turn and
+/// leave nothing to acknowledge.
+#[test]
+fn watched_processes_the_agent_cancels_itself_start_no_turn_when_they_exit() {
+    let f = Fixture::new();
+    watch_process(&f, "p", "one");
+    watch_process(&f, "p", "two");
+    f.wait_on(&["one", "two"]);
+    begin(&f, "q");
+    watch_process(&f, "q", "new");
+    cancel_in(&f, "q", "one");
+    cancel_in(&f, "q", "two");
+    yield_in(&f, "q", &["new"], 40_000_000);
+    exit(&f, "one");
+    settle_in(&f, "q");
+    exit(&f, "two");
+    assert!(woken_tasks(&f).is_empty(), "{:?}", f.inbox());
+    assert!(waiting(&f).contains(&"q".to_owned()));
+    // The earlier wait has nothing left: it closes without a turn at its deadline.
+    sweep(&f, 10_000_001);
+    assert!(woken_tasks(&f).is_empty(), "{:?}", f.inbox());
+    assert_eq!(waiting(&f), ["q"]);
+}
+
+/// Row 1738: the same when one turn started both watches and waits on the other.
+#[test]
+fn a_watched_process_cancelled_beside_the_turns_own_wait_starts_no_turn() {
+    let f = Fixture::new();
+    watch_process(&f, "p", "unneeded");
+    watch_process(&f, "p", "needed");
+    cancel_in(&f, "p", "unneeded");
+    f.wait_on(&["needed"]);
+    exit(&f, "unneeded");
+    assert!(woken_tasks(&f).is_empty(), "{:?}", f.inbox());
+    assert_eq!(waiting(&f), ["p"], "the other watch still holds the wait");
+}
+
+/// Row 1738: a turn that cancels a process and then waits for it to be gone still hears its exit.
+#[test]
+fn a_wait_on_a_process_the_agent_just_cancelled_hears_its_exit() {
+    let f = Fixture::new();
+    watch_process(&f, "p", "proc");
+    cancel_in(&f, "p", "proc");
+    f.wait_on(&["proc"]);
+    exit(&f, "proc");
+    assert_eq!(woken_tasks(&f).len(), 1, "{:?}", f.inbox());
+}
+
 /// C6: an earlier task whose wait source ended and was handled, or that a newer task adopted,
 /// starts no turn when its deadline passes.
 #[test]

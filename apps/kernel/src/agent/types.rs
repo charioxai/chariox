@@ -281,6 +281,14 @@ impl AgentRef {
     }
 }
 
+/// Where an agent named an account that is gone.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct AccountFallback {
+    pub(crate) current: bool,
+    pub(crate) planned: bool,
+    pub(crate) substitute: bool,
+}
+
 /// A validated provider profile waiting for the agent's turn to settle.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingAgentProfile {
@@ -314,6 +322,13 @@ pub struct AgentInstance {
     spawn_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     peer_spawn_limit: Option<crate::session::EffectiveAgentExecutionConfig>,
+    /// Protocol 1079: it answers one visitor of a trigger's page and has a visitor's limits for life.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    answers_visitor: bool,
+    /// An agent started it in a turn that a guest of the Room wrote in. It stays the guest's for its whole life: it gets
+    /// no words of the owner's calls, and what it sends counts as the guest's (decision 221).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    works_for_a_guest: bool,
     #[serde(default)]
     role: AgentRole,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -346,7 +361,10 @@ pub struct AgentInstance {
     remote_execution: Option<RemoteAgentBinding>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     agent_move: Option<crate::agent_move::AgentMoveStatus>,
-    #[serde(default, skip_serializing_if = "ProviderResumeState::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "ProviderResumeState::is_serialization_empty"
+    )]
     provider_resume_state: ProviderResumeState,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     failed_requests: Vec<super::FailedRequest>,
@@ -414,6 +432,8 @@ impl AgentInstance {
             parent_agent_id: None,
             spawn_key: None,
             peer_spawn_limit: None,
+            answers_visitor: false,
+            works_for_a_guest: false,
             role: AgentRole::Standard,
             meta_mode: None,
             alias,
@@ -500,6 +520,37 @@ impl AgentInstance {
 
     pub(crate) fn peer_spawn_limit(&self) -> Option<crate::session::EffectiveAgentExecutionConfig> {
         self.peer_spawn_limit
+    }
+
+    pub fn answers_visitor(&self) -> bool {
+        self.answers_visitor
+    }
+
+    /// What a stranger asked this agent stays in this agent: another one that got its request or
+    /// its conversation would not be kept to a visitor's place.
+    pub(crate) fn refuse_copy_of_visitors_agent(
+        &self,
+        operation: &'static str,
+    ) -> Result<(), crate::error::DaemonError> {
+        if !self.answers_visitor {
+            return Ok(());
+        }
+        Err(crate::error::DaemonError::LocalTransport {
+            operation,
+            message: "This agent answers a visitor of a page, so its work cannot go on in another agent or on another computer. Resume or cancel it; when it is deleted, the visitor's next request starts a new one.".into(),
+        })
+    }
+
+    pub(crate) fn set_answers_visitor(&mut self, answers_visitor: bool) {
+        self.answers_visitor = answers_visitor;
+    }
+
+    pub(crate) fn works_for_a_guest(&self) -> bool {
+        self.works_for_a_guest
+    }
+
+    pub(crate) fn set_works_for_a_guest(&mut self, works: bool) {
+        self.works_for_a_guest = works;
     }
 
     pub(crate) fn set_peer_spawn_limit(
@@ -898,6 +949,60 @@ impl AgentInstance {
         self.account_profile = normalized_agent_account_profile(account_profile);
     }
 
+    /// Puts the default account of that provider in the place of the matching one, wherever this
+    /// agent names it, and says where that was.
+    pub(crate) fn fallback_account_profile_to_default(
+        &mut self,
+        provider_family: Option<&str>,
+        mut matches_profile: impl FnMut(&str) -> bool,
+    ) -> AccountFallback {
+        let mut fallback = AccountFallback::default();
+        if crate::provider::canonical_provider_family(&self.provider) == provider_family
+            && matches_profile(self.provider_account_profile())
+        {
+            // A native session belongs to the account it began on.
+            self.provider_resume_state = self.provider_resume_state.after_profile_change(
+                &self.provider,
+                self.provider_account_profile(),
+                self.model.as_deref(),
+                &self.provider,
+                "default",
+                self.model.as_deref(),
+            );
+            self.set_account_profile(None);
+            fallback.current = true;
+        }
+        // Another account chosen for after the turn stays chosen; the other settings chosen
+        // together with this one stay too.
+        if let Some(mut pending) = self.pending_profile.take_if(|pending| {
+            crate::provider::canonical_provider_family(&pending.provider) == provider_family
+                && matches_profile(&pending.account_profile)
+        }) {
+            let same_family =
+                crate::provider::canonical_provider_family(&self.provider) == provider_family;
+            pending.account_profile = if same_family {
+                self.provider_account_profile().to_string()
+            } else {
+                "default".to_string()
+            };
+            let changes_nothing = pending.provider == self.provider
+                && pending.model == self.model
+                && pending.effort == self.effort
+                && pending.service_tier == self.service_tier;
+            self.pending_profile = (!changes_nothing).then_some(pending);
+            fallback.planned = true;
+        }
+        for substitute in &mut self.substitutes {
+            if crate::provider::canonical_provider_family(&substitute.provider) == provider_family
+                && matches_profile(substitute.account_profile.as_deref().unwrap_or("default"))
+            {
+                substitute.account_profile = None;
+                fallback.substitute = true;
+            }
+        }
+        fallback
+    }
+
     pub fn set_execution_mode_override(&mut self, execution_mode: Option<AgentExecutionMode>) {
         self.execution_mode_override = execution_mode;
     }
@@ -1210,7 +1315,12 @@ pub struct CreateAgentRequest {
     pub spawn_key: Option<String>,
     #[serde(skip)]
     pub(crate) peer_spawn_limit: Option<crate::session::EffectiveAgentExecutionConfig>,
-    /// A kernel recovery can keep the parent edge while the parent has no creating turn.
+    /// Set by the kernel alone: a client cannot ask for it.
+    #[serde(skip)]
+    pub(crate) answers_visitor: bool,
+    #[serde(skip)]
+    pub(crate) works_for_a_guest: bool,
+    /// A kernel recovery and a visitor's agent have a parent but no turn of it that created them.
     #[serde(skip)]
     pub(crate) stall_recovery: bool,
     #[serde(default)]
@@ -1242,7 +1352,9 @@ impl CreateAgentRequest {
             parent_agent_id: None,
             spawn_key: None,
             peer_spawn_limit: None,
+            works_for_a_guest: false,
             stall_recovery: false,
+            answers_visitor: false,
             role: AgentRole::Standard,
             alias: None,
             provider: provider.into(),
@@ -1286,6 +1398,16 @@ impl CreateAgentRequest {
         } else {
             AgentRef::in_room(parent)
         });
+        self
+    }
+
+    /// How `agent` works: its model, effort, mode, permission level and folder. Never its tools.
+    pub(crate) fn with_settings_of(mut self, agent: &AgentInstance) -> Self {
+        self.model = agent.model().map(str::to_owned);
+        self.effort = agent.effort().map(str::to_owned);
+        self.execution_mode_override = agent.execution_mode_override();
+        self.permission_level_override = agent.permission_level_override();
+        self.worktree_id = agent.worktree_id().map(str::to_owned);
         self
     }
 

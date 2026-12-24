@@ -1873,6 +1873,7 @@ async fn resume_in_other_room() {
     let router = CommandRouter::with_interactive_capacity(Arc::new(Mutex::new(app)), 4);
     let change = |usage_limit, permission_level| {
         LocalDaemonRequest::UpdateAgentConfig(crate::local::UpdateAgentConfigRequest {
+            instructions: None,
             session_id: other.id().to_string(),
             agent_id: stopped.id().to_string(),
             execution_mode: None,

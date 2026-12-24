@@ -566,6 +566,8 @@ input[type="checkbox"]:checked {
   color: var(--color-danger);
 }
 .global-banner-actions {
+  flex-shrink: 0;
+  white-space: nowrap;
   display: flex;
   align-items: center;
   gap: var(--space-2);
@@ -789,6 +791,7 @@ input[type="checkbox"]:checked {
   overflow: hidden;
   border: 1px solid rgb(255 255 255 / 12%);
 }
+.account-avatar.ring { border-width: 2px; }
 .account-avatar img {
   width: 100%;
   height: 100%;
@@ -936,10 +939,9 @@ input[type="checkbox"]:checked {
 }
 .pill-btn:hover { color: var(--text); border-color: var(--line-strong); }
 .pill-btn.active {
-  background: var(--button-bg);
-  color: var(--button-text);
-  border-color: var(--button-bg);
-  font-weight: 600;
+  background: var(--surface-selected);
+  color: var(--text);
+  border-color: var(--line-strong);
 }
 
 .list-more-btn {
@@ -1102,14 +1104,6 @@ input[type="checkbox"]:checked {
   flex-shrink: 0;
 }
 
-.account-chip {
-  display: inline-block;
-  width: 8px;
-  height: 8px;
-  border-radius: var(--radius-full);
-  flex-shrink: 0;
-}
-
 .star-btn {
   min-width: 22px;
   min-height: 22px;
@@ -1131,6 +1125,7 @@ input[type="checkbox"]:checked {
   word-break: break-word;
 }
 :root[data-preview-lines="0"] .msg-snippet { display: none; }
+.msg-not-opened { font-size: var(--text-xs); color: var(--text); }
 
 .msg-labels {
   display: flex;
@@ -1155,7 +1150,8 @@ input[type="checkbox"]:checked {
   font-size: var(--text-sm);
 }
 
-.list-empty-no-account {
+.list-empty-no-account,
+.list-empty-syncing {
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -1397,13 +1393,30 @@ input[type="checkbox"]:checked {
   padding: var(--space-4);
   background: var(--surface);
 }
+/* A background the person chose for the message may be the opposite of the theme: then everything on it takes the colours that belong to it. */
 .thread-msg-body-wrap.reader-light {
-  background: #ffffff;
-  color: #111111;
+  --text: #111111;
+  --muted: #5f5f5f;
+  --surface: #ffffff;
+  --surface-raised: #f1f1f1;
+  --surface-hover: #f3f3f3;
+  --line: #dedede;
+  --line-strong: #b2b2b2;
+  --color-danger: #b42318;
+  background: var(--surface);
+  color: var(--text);
 }
 .thread-msg-body-wrap.reader-dark {
-  background: #121212;
-  color: #f2f2f2;
+  --text: #f2f2f2;
+  --muted: #a6a6a6;
+  --surface: #121212;
+  --surface-raised: #1f1f1f;
+  --surface-hover: #222222;
+  --line: #292929;
+  --line-strong: #616161;
+  --color-danger: #ff8a8a;
+  background: var(--surface);
+  color: var(--text);
 }
 
 .reader-html-frame {
@@ -1427,6 +1440,9 @@ input[type="checkbox"]:checked {
   font-size: calc(var(--text-sm) * var(--mail-font-scale));
 }
 
+.reader-more { margin-top: var(--space-3); }
+.reader-rest-error { margin: var(--space-3) 0 0; overflow-wrap: anywhere; }
+.reader-rest-error + .reader-more { margin-top: var(--space-2); }
 .reader-attachments {
   display: flex;
   flex-wrap: wrap;
@@ -1446,6 +1462,12 @@ input[type="checkbox"]:checked {
   background: var(--surface);
   font-size: var(--text-xs);
   color: var(--text);
+}
+button.att-chip {
+  cursor: pointer;
+}
+button.att-chip:hover:not(:disabled) {
+  background: var(--surface-hover);
 }
 .att-size {
   font-family: var(--font-display);
@@ -1490,6 +1512,10 @@ input[type="checkbox"]:checked {
   background: var(--surface-raised);
 }
 .modal-header h2 {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   margin: 0;
   font-size: var(--text-lg);
   font-weight: 700;
@@ -1504,6 +1530,10 @@ input[type="checkbox"]:checked {
   flex-direction: column;
   gap: var(--space-3);
 }
+
+#btn-action-confirm { margin-left: auto; }
+.reader-text-link { text-decoration: underline; cursor: pointer; }
+.action-modal-text { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
 
 .modal-footer {
   display: flex;
@@ -1622,6 +1652,14 @@ input[type="checkbox"]:checked {
   font-size: 12px;
 }
 .addr-chip button:hover { color: var(--color-danger); }
+.addr-chip.invalid {
+  border-color: var(--color-danger-border);
+  background: var(--color-danger-bg);
+}
+.addr-chip.invalid button:first-child {
+  color: var(--color-danger);
+  font-size: inherit;
+}
 
 .compose-format-bar {
   display: flex;
@@ -1686,8 +1724,10 @@ input[type="checkbox"]:checked {
   padding: 2px 7px;
   border-radius: var(--radius-full);
   border: 1px solid var(--line);
-  text-transform: uppercase;
+  white-space: nowrap;
 }
+.outbox-item-meta { font-size: var(--text-xs); color: var(--muted); overflow-wrap: anywhere; }
+.outbox-item-note { font-size: var(--text-sm); overflow-wrap: anywhere; }
 .outbox-status-badge.queued { color: var(--color-info); border-color: var(--color-done-border); background: var(--color-done-bg); }
 .outbox-status-badge.paused_rebind,
 .outbox-status-badge.uncertain,
@@ -1772,6 +1812,14 @@ input[type="checkbox"]:checked {
   font-size: var(--text-xs);
   line-height: 1.45;
   color: var(--muted);
+  background: var(--surface);
+}
+/* "Save account" is far below: the answer stays in view. */
+.setup-status,
+.setup-error {
+  position: sticky;
+  top: 0;
+  z-index: 1;
 }
 .setup-status:empty,
 .setup-error:empty {
@@ -1781,7 +1829,7 @@ input[type="checkbox"]:checked {
   padding: 8px 10px;
   border-radius: var(--radius-sm);
   border: 1px solid var(--color-danger-border);
-  background: var(--color-danger-bg);
+  background: linear-gradient(var(--color-danger-bg), var(--color-danger-bg)), var(--surface);
   color: var(--color-danger);
   font-size: var(--text-xs);
   line-height: 1.45;
@@ -1907,13 +1955,30 @@ input[type="checkbox"]:checked {
   display: flex;
   align-items: center;
   gap: var(--space-3);
-  padding: 8px var(--space-4);
-  border-radius: var(--radius-md);
-  border: 1px solid var(--line-strong);
-  background: var(--surface-card);
+  max-width: min(400px, calc(100vw - 32px));
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--chariox-pane-curve, var(--radius-md));
+  corner-shape: var(--chariox-cut, round);
+  border: 1px solid var(--line);
+  background: var(--surface-selected);
   color: var(--text);
   box-shadow: var(--shadow-md);
-  font-size: var(--text-sm);
+  font-size: var(--text-xs);
+}
+.toast-bar.tone-danger {
+  border-color: var(--color-danger-border);
+  background: color-mix(in srgb, var(--color-danger) 8%, var(--surface-selected));
+  color: var(--color-danger);
+}
+#toast-text { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.toast-bar button { flex-shrink: 0; white-space: nowrap; }
+.modal-card > .toast-bar {
+  position: static;
+  flex-shrink: 0;
+  max-width: none;
+  margin: var(--space-2) var(--space-4);
+  box-shadow: none;
+  transform: none;
 }
 
 /* Mobile Compose FAB */
@@ -2034,15 +2099,6 @@ input[type="checkbox"]:checked {
   color: var(--color-danger);
   border-color: var(--color-danger-border);
 }
-.triage-cmd {
-  display: block;
-  margin-top: 4px;
-  padding: 4px 6px;
-  border-radius: var(--radius-sm);
-  background: var(--surface-raised);
-  font-size: 11px;
-  overflow-x: auto;
-}
 
 /* ========== RESPONSIVE: MEDIUM (768px - 1023px) — 2-pane + collapsible rail ========== */
 @media (max-width: 1023px) and (min-width: 768px) {
@@ -2111,11 +2167,12 @@ input[type="checkbox"]:checked {
     min-width: 52px;
     min-height: 52px;
     padding: 0 var(--space-4);
-    border-radius: var(--radius-full);
+    border-radius: var(--chariox-button-curve, var(--radius-sm));
+    corner-shape: var(--chariox-cut, round);
     background: var(--button-bg);
     color: var(--button-text);
     box-shadow: var(--shadow-md);
-    font-weight: 700;
+    font-weight: 600;
   }
 }
 
@@ -2130,12 +2187,6 @@ input[type="checkbox"]:checked {
   color: var(--subtle);
 }
 
-.search-advanced label.search-remote-toggle {
-  flex-direction: row;
-  align-items: center;
-  gap: 6px;
-  cursor: pointer;
-}
 
 .reader-empty-hints {
   font-size: var(--text-xs);
@@ -2148,9 +2199,26 @@ input[type="checkbox"]:checked {
 }
 
 .compose-autosave {
+  flex: 1 1 0;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: right;
   font-size: var(--text-xs);
   color: var(--muted);
 }
+.modal-header .compose-autosave + .reader-toolbar-group { flex-shrink: 0; white-space: nowrap; }
+.field-error,
+.compose-problem { font-size: var(--text-xs); color: var(--color-danger); }
+.compose-problem {
+  flex-shrink: 0;
+  padding: var(--space-2) var(--space-4);
+  border-top: 1px solid var(--color-danger-border);
+  background: var(--color-danger-bg);
+  overflow-wrap: anywhere;
+}
+.compose-problem:empty { display: none; }
 
 .compose-plain-body {
   width: 100%;
@@ -2286,11 +2354,9 @@ input[type="checkbox"]:checked {
 /* CSP-safe styles moved out of inline style attributes in index.html */
 .outbox-sub { display: block; font-size: 10px; color: var(--subtle); }
 .search-box-icon { color: var(--subtle); }
-.search-remote-toggle { flex-direction: row; align-items: center; gap: 6px; cursor: pointer; }
 .folder-menu-wrap { position: relative; }
 .reader-shortcuts-hint { font-size: var(--text-xs); }
 .reader-thread-list { display: flex; flex-direction: column; gap: 12px; }
-.compose-autosave { font-size: var(--text-xs); color: var(--muted); }
 .compose-plain-body { width: 100%; padding: 10px; border: 1px solid var(--line); border-radius: var(--radius-sm); background: var(--page-soft); color: var(--text); resize: vertical; }
 .compose-attach-label { cursor: pointer; }
 .compose-attachments { display: flex; flex-wrap: wrap; gap: 6px; }

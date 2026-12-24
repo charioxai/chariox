@@ -404,9 +404,9 @@ impl<'a> RemoteLeaseRuntime<'a> {
     /// An admission still open here was interrupted, by a restart or a hot reload that kept the
     /// lease: the reconciliation holds the admission lock, so none is still running. Its receipt
     /// tells how far it got. Before the provider run was bound the prompt never reached the
-    /// provider; after, the turn may have started and nothing will finish it. One whose worker
-    /// prompt exists is Accepted already. One that waits for memory was answered, not
-    /// interrupted: while the lease is held the home sends it again.
+    /// provider: while the lease is held it waits, and the home sends it again. After, the turn
+    /// may have started and nothing will finish it. One whose worker prompt exists is Accepted
+    /// already. One that waits was answered, not interrupted.
     fn settle_interrupted_leased_prompt_admission(
         &mut self,
         leased_agent_id: &str,
@@ -431,6 +431,13 @@ impl<'a> RemoteLeaseRuntime<'a> {
             WorkerPromptReceiptPhase::Dispatching => {
                 if record.receipt.worker_provider_run_id.is_some() {
                     crate::transport::relay_peer::LeasedPromptRejection::Interrupted
+                } else if lease_held {
+                    return self.update_leased_prompt_receipt(
+                        leased_agent_id,
+                        home_prompt_id,
+                        WorkerPromptReceiptPhase::WaitingForMemory,
+                        None,
+                    );
                 } else {
                     crate::transport::relay_peer::LeasedPromptRejection::NotReceived
                 }
@@ -647,16 +654,40 @@ impl<'a> RemoteLeaseRuntime<'a> {
                 worker_provider_run_id,
                 execution_lease_id,
             )?;
-            return Ok(leased_prompt_steer_receipt_projection(&record.receipt));
+            let mut answer = leased_prompt_steer_receipt_projection(&record.receipt);
+            if record.receipt.phase == LeasedPromptSteerReceiptPhase::Dispatching
+                && !self.app.leased_agents.contains_key(leased_agent_id)
+            {
+                // The worker lost the leased agent (a restart or a dropped lease) inside the
+                // delivery: nobody can finish it, and nobody knows whether the provider has it.
+                answer.phase = LeasedPromptReceiptPhase::AdmissionRejected(
+                    crate::transport::relay_peer::LeasedPromptRejection::Interrupted,
+                );
+            }
+            return Ok(answer);
         }
-        let leased_agent = self
-            .app
-            .leased_agents
-            .get(leased_agent_id)
-            .cloned()
-            .ok_or_else(|| DaemonError::LeasedAgentNotFound {
-                leased_agent_id: leased_agent_id.to_string(),
-            })?;
+        let Some(leased_agent) = self.app.leased_agents.get(leased_agent_id).cloned() else {
+            // The receipt is stored before the provider gets the steer, and leased agent ids are
+            // never reused: without a receipt this steer never reached the provider, and a late
+            // request for it finds no agent. The retained lease proves whose question this is.
+            let retained_lease = self
+                .retained_leased_agent_caller(leased_agent_id)?
+                .map(|retained| retained.execution_lease_id);
+            if retained_lease.as_deref() != Some(execution_lease_id) {
+                return Err(DaemonError::LeasedAgentNotFound {
+                    leased_agent_id: leased_agent_id.to_string(),
+                });
+            }
+            return Ok(leased_prompt_steer_receipt_projection(
+                &LeasedPromptSteerReceipt {
+                    steer_id: steer_id.to_string(),
+                    target_home_prompt_id: target_home_prompt_id.to_string(),
+                    worker_provider_run_id: worker_provider_run_id.to_string(),
+                    execution_lease_id: execution_lease_id.to_string(),
+                    phase: LeasedPromptSteerReceiptPhase::Rejected,
+                },
+            ));
+        };
         if leased_agent.lease_id != execution_lease_id {
             return Err(DaemonError::LocalTransport {
                 operation: "reconcile leased prompt steer receipt",
@@ -933,8 +964,6 @@ impl<'a> RemoteLeaseRuntime<'a> {
             .ok_or_else(|| DaemonError::LeasedAgentNotFound {
                 leased_agent_id: leased_agent_id.to_string(),
             })?;
-        let materialized_attachments =
-            self.materialize_leased_prompt_attachments(&leased_agent, attachments)?;
         let hidden_system_context = hidden_system_context.to_string();
         self.ensure_required_remote_mcps_available(&leased_agent, &required_mcps)?;
         if let Some(mode) = git_context
@@ -965,6 +994,9 @@ impl<'a> RemoteLeaseRuntime<'a> {
                 PreparedLeasedProviderRun::LaunchRequired(request)
             }
         };
+        // Only for a prompt this worker takes: the home sends a refused one again.
+        let materialized_attachments =
+            self.materialize_leased_prompt_attachments(&leased_agent, attachments)?;
         Ok(PreparedLeasedPromptSubmission {
             leased_agent,
             prompt: prompt.to_string(),
@@ -1046,6 +1078,25 @@ impl<'a> RemoteLeaseRuntime<'a> {
                 native_skill_selections,
                 skill_context,
             )?;
+        if home_prompt_id
+            .as_deref()
+            .is_some_and(|id| id.starts_with(super::TURN_REPEAT_PREFIX))
+        {
+            if let Err(error) = self.app.agents.forget_repeated_request_durably(
+                &self.app.durable_state_store(),
+                &leased_agent.backing_agent_id,
+                &prompt,
+            ) {
+                crate::logging::warn_with_fields(
+                    "daemon.prompt_delivery",
+                    "failed to clear the note of a request its home sends again",
+                    serde_json::json!({
+                        "leased_agent_id": leased_agent.id,
+                        "error": error.to_string(),
+                    }),
+                );
+            }
+        }
         let held_for_capacity = must_wait_for_capacity && dispatch.is_some();
         let dispatch = match dispatch {
             Some(dispatch) if held_for_capacity => {
@@ -1104,6 +1155,7 @@ impl<'a> RemoteLeaseRuntime<'a> {
                 }
                 agent.active_home_prompt_id = home_prompt_id.clone();
                 agent.active_home_prompt_started_at_ms = Some(accepted_prompt.created_at_ms());
+                agent.active_home_prompt_promoted_at_ms = None;
             }
         }
         // The home kernel binds this provider run only when it processes the
@@ -1860,15 +1912,6 @@ impl<'a> RemoteLeaseRuntime<'a> {
     }
 }
 
-pub(super) fn join_hidden_context(first: &str, second: &str) -> String {
-    match (first.trim(), second.trim()) {
-        ("", "") => String::new(),
-        ("", second) => second.to_string(),
-        (first, "") => first.to_string(),
-        (first, second) => format!("{first}\n\n{second}"),
-    }
-}
-
 #[cfg(test)]
 mod receipt_tests {
     use super::*;
@@ -2027,10 +2070,7 @@ mod receipt_tests {
             )
             .unwrap();
         for (home_prompt, phase) in [
-            (
-                "before-the-run",
-                LeasedPromptReceiptPhase::AdmissionRejected(LeasedPromptRejection::NotReceived),
-            ),
+            ("before-the-run", LeasedPromptReceiptPhase::WaitingForMemory),
             (
                 "after-the-run",
                 LeasedPromptReceiptPhase::AdmissionRejected(LeasedPromptRejection::Interrupted),

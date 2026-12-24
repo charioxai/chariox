@@ -81,6 +81,7 @@ impl KernelRuntimeState {
         &self,
         request: crate::local::ForkAgentRequest,
         caller_user_id: String,
+        caller_agent_id: Option<&str>,
     ) -> Result<
         (
             String,
@@ -96,6 +97,7 @@ impl KernelRuntimeState {
             "agent fork",
         )?;
         self.ensure_action_agent_owner(&source_agent, &caller_user_id, "agent fork")?;
+        source_agent.refuse_copy_of_visitors_agent("agent fork")?;
         if source_agent.is_metaagent() {
             return Err(DaemonError::LocalTransport {
                 operation: "agent fork",
@@ -131,22 +133,13 @@ impl KernelRuntimeState {
         }) {
             create_request = create_request.with_alias(alias);
         }
-        if let Some(model) = source_agent.model() {
-            create_request = create_request.with_model(model);
-        }
-        if let Some(effort) = source_agent.effort() {
-            create_request = create_request.with_effort(effort);
-        }
-        if let Some(mode) = source_agent.execution_mode_override() {
-            create_request = create_request.with_execution_mode_override(mode);
-        }
-        if let Some(permission) = source_agent.permission_level_override() {
-            create_request = create_request.with_permission_level_override(permission);
-        }
-        if let Some(worktree_id) = source_agent.worktree_id() {
-            create_request = create_request.with_worktree(worktree_id);
-        }
+        create_request = create_request.with_settings_of(&source_agent);
+        // A fork goes on with the guest's work, and what a guest's agent forks is the guest's as what it starts.
+        create_request.works_for_a_guest = source_agent.works_for_a_guest()
+            || caller_agent_id.is_some_and(|caller| self.agent_sends_for_a_guest(caller));
         let mut forked_agent = self.spawn_agent(create_request).await?;
+        self.owned
+            .copy_agent_instructions(source_agent.id(), &forked_agent)?;
         for grant in source_agent.extension_grants() {
             // App bindings take the checked, audited binding path.
             if grant.kind == crate::extension::ExtensionKind::App {

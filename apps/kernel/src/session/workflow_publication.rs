@@ -384,8 +384,8 @@ impl WorkflowPublicationDefinition {
     }
 
     /// Cloud enrollment: a publication the local owner made is the enrolled owner's.
-    pub(crate) fn enroll_local_owner(&mut self, owner: &str) {
-        if self.created_by_user_id == super::DEFAULT_LOCAL_USER_ID {
+    pub(crate) fn change_owner(&mut self, old: &str, owner: &str) {
+        if self.created_by_user_id == old {
             self.created_by_user_id = owner.into();
         }
     }

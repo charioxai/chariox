@@ -1,0 +1,54 @@
+{
+  "items": [
+    "MP-08",
+    "MP-10"
+  ],
+  "local_protocol": 1100,
+  "peer_protocol": 481,
+  "allocation": "Local 1092 (relay peer unchanged): additive child_splice (a changed long list of children travels as the changed stretch)",
+  "subscribe": {
+    "KernelBrowser": {
+      "command": {
+        "op": "mirror_subscribe",
+        "tab_id": "t",
+        "generation": 1,
+        "device_scale_factor": 1,
+        "wire": 2,
+        "child_splice": true
+      }
+    }
+  },
+  "subscribed": {
+    "subscription_id": "s",
+    "generation": 1,
+    "tab_id": "t",
+    "device_scale_factor": 1,
+    "wire": 2,
+    "child_splice": true
+  },
+  "spliced_delta": {
+    "wire": 2,
+    "sequence": 8,
+    "ops": [
+      {
+        "op": "children",
+        "id": "n7",
+        "children": [
+          "n900"
+        ],
+        "nodes": [
+          [
+            900,
+            1,
+            0,
+            "li"
+          ]
+        ],
+        "splice": [
+          120,
+          1
+        ]
+      }
+    ]
+  }
+}

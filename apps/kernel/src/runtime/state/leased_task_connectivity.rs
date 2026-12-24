@@ -79,12 +79,19 @@ impl KernelRuntimeState {
             .collect();
         let mut lost = Vec::new();
         let mut connectivity_changed = false;
-        {
+        let notices = {
             let mut uncertain = self
                 .owned
                 .uncertain_leased_tasks
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
+            // An agent can have several open tasks on one worker (a running turn and a waiting
+            // message); the person hears of its connection once.
+            let were_uncertain: BTreeSet<_> = uncertain
+                .values()
+                .map(|entry| entry.agent.clone())
+                .collect();
+            let mut reached = BTreeSet::new();
             let before_len = uncertain.len();
             uncertain.retain(|key, _| keys.contains(key));
             if uncertain.len() != before_len {
@@ -101,35 +108,32 @@ impl KernelRuntimeState {
                     binding.worker_kernel_id.clone(),
                     binding.execution_lease_id.clone(),
                 );
-                let message = match observe(&mut uncertain, &key, *probe, now) {
-                    Verdict::Restored => {
-                        connectivity_changed = true;
-                        Some("Worker connection restored.")
-                    }
-                    Verdict::BecameUncertain => {
-                        connectivity_changed = true;
-                        Some(
-                            "Worker connection uncertain. The kernel is checking for reconnection.",
-                        )
-                    }
-                    Verdict::Lost { offline_ms } => {
-                        lost.push((task.clone(), binding, offline_ms));
-                        None
-                    }
-                    Verdict::Unchanged => None,
-                };
-                if let Some(message) = message {
-                    self.owned.record_notice_for_agent(
-                        &task.room_id,
-                        task.provider_run_id.as_deref(),
-                        Some(&task.agent_id),
-                        self.owned
-                            .attachment_store
-                            .list_session_attachment_ids(&task.room_id),
-                        format!("{}: {message}", self.agent_notice_name(&task.agent_id)),
-                    );
+                let agent = (task.room_id.clone(), task.agent_id.clone());
+                match observe(&mut uncertain, &key, &agent, *probe, now) {
+                    Verdict::Restored | Verdict::BecameUncertain => connectivity_changed = true,
+                    Verdict::Lost { offline_ms } => lost.push((task.clone(), binding, offline_ms)),
+                    Verdict::Unchanged => {}
+                }
+                if *probe == Probe::Connected {
+                    reached.insert(agent);
                 }
             }
+            changed_agents(&were_uncertain, &uncertain, &reached)
+        };
+        for ((room_id, agent_id), message) in notices {
+            let provider_run_id = current
+                .iter()
+                .filter(|task| task.room_id == room_id && task.agent_id == agent_id)
+                .find_map(|task| task.provider_run_id.as_deref());
+            self.owned.record_notice_for_agent(
+                &room_id,
+                provider_run_id,
+                Some(&agent_id),
+                self.owned
+                    .attachment_store
+                    .list_session_attachment_ids(&room_id),
+                format!("{}: {message}", self.agent_notice_name(&agent_id)),
+            );
         }
         if connectivity_changed {
             self.publish_changed_agent_trees();
@@ -261,13 +265,36 @@ impl KernelRuntimeState {
 }
 
 /// How a task's worker connection stands while it is not answering.
-#[derive(Default)]
 pub(super) struct Uncertainty {
+    agent: AgentKey,
     /// The relay reported the worker offline in every probe since this time.
     offline_since_ms: Option<u64>,
 }
 
 type TaskKey = (String, String, String);
+/// Room and agent.
+type AgentKey = (String, String);
+
+const UNCERTAIN: &str = "Worker connection uncertain. Chariox is checking for reconnection.";
+const RESTORED: &str = "Worker connection restored.";
+
+/// The agents whose connection a sweep found changed, each with the one line that says so.
+fn changed_agents(
+    were_uncertain: &BTreeSet<AgentKey>,
+    uncertain: &BTreeMap<TaskKey, Uncertainty>,
+    reached: &BTreeSet<AgentKey>,
+) -> Vec<(AgentKey, &'static str)> {
+    let are_uncertain: BTreeSet<_> = uncertain.values().map(|entry| &entry.agent).collect();
+    let lost = are_uncertain
+        .iter()
+        .filter(|agent| !were_uncertain.contains(**agent))
+        .map(|agent| ((*agent).clone(), UNCERTAIN));
+    let restored = were_uncertain
+        .iter()
+        .filter(|agent| !are_uncertain.contains(agent) && reached.contains(*agent))
+        .map(|agent| (agent.clone(), RESTORED));
+    lost.chain(restored).collect()
+}
 
 #[derive(Debug, PartialEq, Eq)]
 enum Verdict {
@@ -286,6 +313,7 @@ enum Verdict {
 fn observe(
     uncertain: &mut BTreeMap<TaskKey, Uncertainty>,
     key: &TaskKey,
+    agent: &AgentKey,
     probe: Probe,
     now: u64,
 ) -> Verdict {
@@ -297,7 +325,10 @@ fn observe(
         };
     }
     let newly_uncertain = !uncertain.contains_key(key);
-    let entry = uncertain.entry(key.clone()).or_default();
+    let entry = uncertain.entry(key.clone()).or_insert_with(|| Uncertainty {
+        agent: agent.clone(),
+        offline_since_ms: None,
+    });
     // Only the relay's own offline reports count towards the grace period: an
     // earlier stretch of unanswered probes says nothing about the worker.
     entry.offline_since_ms = match probe {
@@ -435,29 +466,76 @@ mod tests {
             "worker".to_string(),
             "lease".to_string(),
         );
+        let agent = ("room".to_string(), "agent".to_string());
         let mut uncertain = BTreeMap::new();
         let at = |seconds: u64| seconds * 1_000;
         assert_eq!(
-            observe(&mut uncertain, &key, Probe::Unreachable, at(0)),
+            observe(&mut uncertain, &key, &agent, Probe::Unreachable, at(0)),
             Verdict::BecameUncertain
         );
         assert_eq!(
-            observe(&mut uncertain, &key, Probe::Unreachable, at(25)),
+            observe(&mut uncertain, &key, &agent, Probe::Unreachable, at(25)),
             Verdict::Unchanged
         );
         assert_eq!(
-            observe(&mut uncertain, &key, Probe::WorkerOffline, at(30)),
+            observe(&mut uncertain, &key, &agent, Probe::WorkerOffline, at(30)),
             Verdict::Unchanged,
             "the first offline report after a long uncertainty starts the grace period"
         );
         assert_eq!(
-            observe(&mut uncertain, &key, Probe::WorkerOffline, at(49)),
+            observe(&mut uncertain, &key, &agent, Probe::WorkerOffline, at(49)),
             Verdict::Unchanged
         );
         assert_eq!(
-            observe(&mut uncertain, &key, Probe::WorkerOffline, at(50)),
+            observe(&mut uncertain, &key, &agent, Probe::WorkerOffline, at(50)),
             Verdict::Lost { offline_ms: 20_000 }
         );
+    }
+
+    /// One sweep over an agent's open tasks, and the lines the person gets.
+    fn sweep(
+        uncertain: &mut BTreeMap<TaskKey, Uncertainty>,
+        tasks: &[&str],
+        probe: Probe,
+    ) -> Vec<&'static str> {
+        let agent = ("room".to_string(), "agent".to_string());
+        let key = |task: &str| (task.to_string(), "worker".to_string(), "lease".to_string());
+        let were_uncertain = uncertain
+            .values()
+            .map(|entry| entry.agent.clone())
+            .collect();
+        uncertain.retain(|(task, _, _), _| tasks.contains(&task.as_str()));
+        let mut reached = BTreeSet::new();
+        for task in tasks {
+            observe(uncertain, &key(task), &agent, probe, 0);
+            if probe == Probe::Connected {
+                reached.insert(agent.clone());
+            }
+        }
+        changed_agents(&were_uncertain, uncertain, &reached)
+            .into_iter()
+            .map(|(_, line)| line)
+            .collect()
+    }
+
+    #[test]
+    fn an_agent_with_several_open_tasks_reports_its_connection_once() {
+        let mut uncertain = BTreeMap::new();
+        let turn_and_message = ["turn", "message"];
+        assert!(sweep(&mut uncertain, &turn_and_message, Probe::Connected).is_empty());
+        assert_eq!(
+            sweep(&mut uncertain, &turn_and_message, Probe::Unreachable),
+            [UNCERTAIN]
+        );
+        assert!(sweep(&mut uncertain, &turn_and_message, Probe::WorkerOffline).is_empty());
+        // The turn ends and a new message is sent while the worker is still away.
+        assert!(sweep(&mut uncertain, &["message", "next"], Probe::Unreachable).is_empty());
+        assert!(sweep(&mut uncertain, &["later"], Probe::Unreachable).is_empty());
+        assert_eq!(
+            sweep(&mut uncertain, &["later", "last"], Probe::Connected),
+            [RESTORED]
+        );
+        assert!(sweep(&mut uncertain, &["later", "last"], Probe::Connected).is_empty());
     }
 
     #[test]

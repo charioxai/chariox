@@ -53,6 +53,10 @@ impl KernelRuntimeState {
             return Err(error);
         }
         if resume && task.goal.is_some() {
+            if let Err(error) = self.owned.ensure_goal_first_message_arrived(task) {
+                self.record_agent_task_owner_failure(task, &error);
+                return Err(error);
+            }
             if let Ok(session) = self.owned.session_store.get_session(&task.room_id) {
                 if self
                     .owned
@@ -171,6 +175,7 @@ impl KernelRuntimeState {
             ));
         }
         let source = self.owned.agent_store.get_agent(&task.agent_id)?;
+        source.refuse_copy_of_visitors_agent("start a fresh agent")?;
         let brief = self.owned.fresh_agent_switch_brief(task)?;
         let spawn_key = format!("switch-recovery:{}:{}", task.task_id, task.blocked_revision);
         let agent = match self
@@ -190,6 +195,7 @@ impl KernelRuntimeState {
                     execution_mode_override: source.execution_mode_override(),
                     permission_level_override: source.permission_level_override(),
                     worktree_id: source.worktree_id().map(str::to_string),
+                    works_for_a_guest: source.works_for_a_guest(),
                     ..crate::agent::CreateAgentRequest::new(&task.room_id, source.provider())
                         .with_owner_user_id(source.owner_user_id())
                         .with_spawn_key(&spawn_key)
@@ -197,11 +203,14 @@ impl KernelRuntimeState {
                 if let Some(parent) = source.parent_agent_id() {
                     request = request.with_parent(&self.owned.agent_store.get_agent(parent)?);
                 }
-                self.spawn_agent(request).await?
+                let replacement = self.spawn_agent(request).await?;
+                self.owned
+                    .copy_agent_instructions(source.id(), &replacement)?;
+                replacement
             }
         };
         let attachment = self.ensure_agent_message_attachment(&task.room_id, &agent)?;
-        let prompt = crate::session::PromptQueueItem::new(
+        let mut prompt = crate::session::PromptQueueItem::new(
             self.owned.session_store.reserve_prompt_id(),
             &attachment,
             agent.id(),
@@ -209,6 +218,10 @@ impl KernelRuntimeState {
             crate::session::PromptStatus::Queued,
         )
         .with_durable_operation(&spawn_key, &spawn_key);
+        if task.for_a_guest {
+            let guest = crate::session::PromptWriter::Guest;
+            prompt.mark_written_by(guest, crate::session::unix_epoch_ms());
+        }
         Box::pin(
             self.submit_prepared_prompt(crate::app::KernelPreparedPromptSubmission {
                 session_id: task.room_id.clone(),

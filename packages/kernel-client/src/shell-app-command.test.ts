@@ -16,6 +16,12 @@ test("App list preserves large generations and pages without unbounded collectio
   assert.match(result.message!, /Next page: app list --after "todo"/)
 })
 
+test("row 1867: the App list says which built-in Apps the machine could not add", async () => {
+  const notice = "Mail could not be added: this machine has no Node.js that Chariox can use."
+  const result = await executeAppCommand(["list"], { send: async () => ({ AppInstallationsListed: { installations: [], next_cursor: null, builtin_apps_missing: notice } }) })
+  assert.equal(result.message, notice)
+})
+
 test("App command rejects unsupported or malformed arguments before sending", async () => {
   for (const args of [["list", "--limit", "101"], ["list", "--limit", "1e2"], ["list", "--after"], ["list", "--limit", "1", "--limit", "2"], ["status"], ["status", "todo", "extra"], ["install", "/host/file"], ["update", "todo", "/host/file"]]) {
     const result = await executeAppCommand(args, { send: async () => { throw new Error("unexpected request") } })

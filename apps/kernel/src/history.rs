@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -15,11 +15,12 @@ use serde::{Deserialize, Serialize};
 use crate::error::DaemonError;
 
 pub(crate) use handoff_brief::AgentHandoffBrief;
+mod call_turns;
 mod compaction_boundary;
 pub(crate) use compaction_boundary::AgentCompactionOrigin;
 mod handoff_brief;
 pub(crate) mod leased_projection;
-mod model_usage;
+pub(crate) mod model_usage;
 mod operational_archive;
 mod operational_legacy_import;
 mod operational_query;
@@ -33,6 +34,8 @@ mod session_log;
 pub(crate) mod usage_rates;
 
 pub use operational_archive::HistoryArchiveOutboxItem;
+#[cfg(unix)]
+pub(crate) use operational_session::PromptEnding;
 pub use operational_session::{
     CharioxOwnedPrompt, ExternalImportHistoryEntry, ExternalImportHistoryIndex,
 };
@@ -62,6 +65,9 @@ const OPERATIONAL_HISTORY_SIZE_BUDGET_CHECK_BYTES: u64 = 1024 * 1024;
 const OPERATIONAL_HISTORY_READ_CONNECTIONS: usize = 4;
 const OPERATIONAL_HISTORY_WRITE_QUEUE_LIMIT: usize = 4096;
 const OPERATIONAL_HISTORY_WRITE_BATCH_LIMIT: usize = 256;
+
+/// The prefix of the row a prompt's own start writes.
+pub(crate) const STARTED_PROMPT_MERGE_KEY_PREFIX: &str = "prompt:";
 
 pub fn steering_prompt_merge_key(prompt_id: &str) -> String {
     format!("{STEERING_PROMPT_MERGE_KEY_PREFIX}{prompt_id}")
@@ -414,10 +420,8 @@ impl HistoryEvent {
     }
 
     /// The id of the prompt a steering row carries into a running turn.
-    fn steering_prompt_id(&self) -> Option<&str> {
-        self.metadata
-            .get("merge_key")
-            .and_then(serde_json::Value::as_str)?
+    pub(crate) fn steering_prompt_id(&self) -> Option<&str> {
+        self.merge_key()?
             .strip_prefix(STEERING_PROMPT_MERGE_KEY_PREFIX)
     }
 
@@ -451,6 +455,12 @@ impl HistoryEvent {
     pub fn session_history_entry_text(&self) -> Option<&str> {
         self.session_history_entry_kind()?;
         Some(self.content.as_deref().unwrap_or_default())
+    }
+
+    pub(crate) fn merge_key(&self) -> Option<&str> {
+        self.metadata
+            .get("merge_key")
+            .and_then(serde_json::Value::as_str)
     }
 
     pub fn is_external_provider_observed(&self) -> bool {
@@ -762,6 +772,10 @@ pub struct OperationalHistoryStore {
     max_size_bytes: u64,
     capture_enabled: Arc<AtomicBool>,
     writer: Arc<OperationalHistoryWriter>,
+    pending_model_usage: Arc<Mutex<VecDeque<model_usage::PendingModelUsageWrite>>>,
+    flushed_model_usage_alerts: Arc<Mutex<VecDeque<model_usage::PendingModelUsageWrite>>>,
+    #[cfg(test)]
+    fail_next_model_usage_writes: Arc<AtomicU64>,
 }
 
 #[cfg(test)]
@@ -917,6 +931,10 @@ impl OperationalHistoryStore {
             agent_history_loads: Arc::default(),
             max_size_bytes: max_size_bytes.clamp(1, OPERATIONAL_HISTORY_HARD_MAX_BYTES),
             capture_enabled: Arc::new(AtomicBool::new(true)),
+            pending_model_usage: Arc::default(),
+            flushed_model_usage_alerts: Arc::default(),
+            #[cfg(test)]
+            fail_next_model_usage_writes: Arc::default(),
             writer: Arc::new(OperationalHistoryWriter {
                 sender: Mutex::new(Some(writer_sender)),
                 worker: Mutex::new(Some(writer_worker)),

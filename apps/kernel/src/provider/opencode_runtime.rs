@@ -16,10 +16,7 @@ mod snapshot;
 mod stall_tests;
 mod state;
 #[cfg(test)]
-mod stopped_command_tests;
-#[cfg(test)]
 mod streaming_latency_tests;
-mod stuck_tool;
 mod transcript;
 
 pub(in crate::provider) use drain::drain_opencode_events;
@@ -31,7 +28,7 @@ pub(crate) use handover::{hand_over_opencode_turn, OpenCodeHandover};
 pub(crate) use state::OpenCodeRuntimeState;
 pub use state::{OpenCodeAssistantCompletion, OpenCodeOutputChunk};
 
-pub(super) const NATIVE_PERMISSION_DENIED: &str =
+pub(in crate::provider) const NATIVE_PERMISSION_DENIED: &str =
     "The user rejected permission to use this specific tool call.";
 
 #[cfg(test)]
@@ -110,11 +107,12 @@ mod tests {
                         let mut request = [0; 2048];
                         let count = stream.read(&mut request).unwrap();
                         let path = String::from_utf8_lossy(&request[..count]);
-                        let body = if path.starts_with("GET /session/status ") {
-                            r#"{"session-1":{"type":"busy"}}"#
-                        } else {
-                            "[]"
-                        };
+                        let body = crate::provider::opencode_client::wire_fixture::answer(
+                            &path,
+                            &json!({"session-1": {"type": "busy"}}),
+                            &json!([]),
+                        )
+                        .unwrap_or_else(|| "{}".to_string());
                         write!(
                             stream,
                             "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",

@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 use super::*;
 
 /// Protocol 402: how the kernel identified a connection, from the fixed
@@ -24,6 +26,11 @@ pub enum KernelConnectionClass {
 }
 
 impl KernelConnectionClass {
+    /// An agent, inside or outside a Room, not a person's terminal.
+    pub(crate) fn is_agent(self) -> bool {
+        matches!(self, Self::KernelAgent | Self::ExternalAgent)
+    }
+
     /// Whether a `passkey` from this class may reach verification. Only
     /// terminals may submit one.
     pub fn may_submit_passkey(self) -> bool {
@@ -76,6 +83,11 @@ pub struct AppConfirmationFrame {
     pub publisher_id: String,
     pub publisher_name: String,
     pub action_name: String,
+    /// What the App calls this kind of action; the switch in Settings has the same name.
+    pub group_name: String,
+    /// What the App says such an action does to the world. The card puts it into words.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub labels: std::collections::BTreeSet<chariox_app_package::v2::ActionLabel>,
     /// The exact input the kernel runs when the person confirms, formatted by the kernel:
     /// stable pretty JSON, as the agent supplied it, cut with a "N more bytes" note when large.
     /// Shown next to the App's preview; a client never rebuilds it.

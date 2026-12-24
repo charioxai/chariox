@@ -21,8 +21,12 @@ struct Room {
 impl Room {
     /// `count` idle agents, none of which has a provider process.
     fn new(count: usize) -> Self {
+        Self::with_config(count, crate::config::DaemonConfig::for_tests())
+    }
+
+    fn with_config(count: usize, config: crate::config::DaemonConfig) -> Self {
         let workspace = crate::test_support::TestWorktree::new("start-without-app-lock");
-        let mut app = DaemonApp::bootstrap(crate::config::DaemonConfig::for_tests()).unwrap();
+        let mut app = DaemonApp::bootstrap(config).unwrap();
         let (session, first) = crate::app::KernelSessionService::new(&mut app)
             .create_session(workspace.session_request().with_agent_defaults(
                 crate::session::SessionAgentDefaults {
@@ -61,17 +65,16 @@ impl Room {
         }
     }
 
-    fn submit(
+    fn prepared(
         &self,
         agent: &str,
         text: &str,
         force_queue: bool,
-    ) -> tokio::task::JoinHandle<Result<crate::app::KernelPromptSubmission, DaemonError>> {
-        let runtime = self.runtime.clone();
-        let prepared = crate::app::KernelPreparedPromptSubmission {
+    ) -> crate::app::KernelPreparedPromptSubmission {
+        crate::app::KernelPreparedPromptSubmission {
             session_id: self.session.clone(),
             prompt: crate::session::PromptQueueItem::new(
-                text,
+                text.replace(' ', "-"),
                 &self.attachment,
                 agent,
                 text,
@@ -79,8 +82,56 @@ impl Room {
             ),
             force_queue,
             refresh_projection: true,
-        };
+        }
+    }
+
+    fn submit(
+        &self,
+        agent: &str,
+        text: &str,
+        force_queue: bool,
+    ) -> tokio::task::JoinHandle<Result<crate::app::KernelPromptSubmission, DaemonError>> {
+        let runtime = self.runtime.clone();
+        let prepared = self.prepared(agent, text, force_queue);
         tokio::spawn(async move { runtime.submit_prepared_prompt(prepared).await })
+    }
+
+    /// Stops the agent while its start is held; the id of the run that was starting.
+    async fn stop_held_start(&self, agent: &str, hold: ProviderInitializationHold) -> String {
+        until("the provider start is held", || hold.holding()).await;
+        let run_id = self
+            .runtime
+            .starting_run_id_without_active_prompt(&self.session, agent)
+            .expect("the held start is Starting");
+        assert!(self
+            .runtime
+            .end_starting_provider_run_for_stop(&self.session, agent, &self.attachment, &run_id)
+            .await
+            .unwrap());
+        hold.release();
+        run_id
+    }
+
+    /// The submission of a stopped start is an ordinary turn that ended as cancelled.
+    async fn ended_as_stopped(
+        &self,
+        agent: &str,
+        submission: tokio::task::JoinHandle<
+            Result<crate::app::KernelPromptSubmission, DaemonError>,
+        >,
+    ) {
+        let submitted = tokio::time::timeout(PROMPT_ANSWER, submission)
+            .await
+            .expect("the sender is answered at once")
+            .unwrap()
+            .expect("a stopped start is no error for its sender");
+        let PromptSubmissionOutcome::Started { prompt } = &submitted.outcome else {
+            panic!("a stopped start reads as a turn: {:?}", submitted.outcome);
+        };
+        assert_eq!(
+            settled_as(&self.runtime, &self.session, agent, prompt.id()).await,
+            "cancelled"
+        );
     }
 
     fn active(&self, agent: &str) -> Option<String> {
@@ -110,6 +161,34 @@ impl Room {
             .filter(|run| run.agent_instance_id() == Some(agent))
             .map(|run| run.state())
             .collect()
+    }
+
+    fn goal(
+        &self,
+        agent: &str,
+    ) -> Option<crate::durable_state::agent_lifecycle::AgentTaskExecution> {
+        let store = &self.runtime.owned.durable_state_store;
+        let tasks = store.agent_tasks(Some(&self.session), Some(agent)).unwrap();
+        tasks.into_iter().find(|task| task.goal.is_some())
+    }
+
+    /// The owner's button on the goal as the page shows it now.
+    async fn press(&self, agent: &str, action: &str) -> Result<(), String> {
+        let task = self.goal(agent).unwrap();
+        let request = crate::local::SubmitPromptRequest {
+            session_id: self.session.clone(),
+            attachment_id: self.attachment.clone(),
+            target_agent_id: Some(agent.into()),
+            prompt: format!("/goal {action} {} {}", task.goal.unwrap().id, task.revision),
+            attachments: vec![],
+        };
+        let owner = crate::session::DEFAULT_LOCAL_USER_ID;
+        let answer = self.runtime.control_goal_prompt(&request, owner);
+        tokio::time::timeout(PROMPT_ANSWER, answer)
+            .await
+            .map_err(|_| format!("{action} waited for the held start"))?
+            .map(drop)
+            .map_err(|error| error.to_string())
     }
 
     async fn app_answers(&self) -> bool {
@@ -218,6 +297,553 @@ async fn row1514_a_stop_during_the_start_ends_the_run_and_its_prompt_never_runs(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn row_419_stop_command_during_provider_start_does_not_wait_behind_submit() {
+    stop_command_during_provider_start(false).await;
+}
+
+/// With Room agent tools the prompt being started already has its task.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn row_419_stop_command_with_room_agent_tools_ends_the_start_and_its_task() {
+    stop_command_during_provider_start(true).await;
+}
+
+async fn stop_command_during_provider_start(room_agent_tools: bool) {
+    let workspace = crate::test_support::TestWorktree::new("row-419-stop-during-start");
+    let mut config = crate::config::DaemonConfig::for_tests();
+    config.room_agent_tools = room_agent_tools;
+    let mut app = DaemonApp::bootstrap(config).unwrap();
+    let (session, agent) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(workspace.session_request().with_agent_defaults(
+            crate::session::SessionAgentDefaults {
+                provider: "dev-stub".into(),
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+    let attachment = crate::app::KernelSessionService::new(&mut app)
+        .attach(crate::attachment::AttachRequest::new(
+            session.id(),
+            "row-419-stop-client",
+            crate::attachment::ClientCapabilityLevel::FullTerminal,
+        ))
+        .unwrap();
+    let router = crate::runtime::router::CommandRouter::with_interactive_capacity_from_app(
+        Arc::new(Mutex::new(app)),
+        crate::runtime::router::INTERACTIVE_COMMAND_QUEUE_LIMIT,
+    );
+    let session_id = session.id().to_string();
+    let agent_id = agent.id().to_string();
+    let attachment_id = attachment.id().to_string();
+
+    let hold = ProviderInitializationHold::install(&agent_id, HOLD_LIMIT);
+    let submit_router = router.clone();
+    let submit_req =
+        crate::local::LocalDaemonRequest::SubmitPrompt(crate::local::SubmitPromptRequest {
+            session_id: session_id.clone(),
+            attachment_id: attachment_id.clone(),
+            target_agent_id: Some(agent_id.clone()),
+            prompt: "waiting for opencode start".into(),
+            attachments: Vec::new(),
+        });
+    let submit = tokio::spawn(async move {
+        let cmd = crate::runtime::command::KernelCommand::from_local_request(
+            "row-419-submit",
+            None,
+            None,
+            &submit_req,
+        );
+        submit_router.dispatch(cmd, submit_req).await
+    });
+    until("the provider start is held", || hold.holding()).await;
+
+    let stop_req = crate::local::LocalDaemonRequest::CancelActivePrompt(
+        crate::local::CancelActivePromptRequest {
+            session_id: session_id.clone(),
+            attachment_id: attachment_id.clone(),
+            target_agent_id: Some(agent_id.clone()),
+            expected_prompt_id: None,
+            expected_stop_ends: None,
+        },
+    );
+    let stop_cmd = crate::runtime::command::KernelCommand::from_local_request(
+        "row-419-stop",
+        None,
+        None,
+        &stop_req,
+    );
+    let stop_response =
+        tokio::time::timeout(Duration::from_secs(2), router.dispatch(stop_cmd, stop_req))
+            .await
+            .expect("Stop must not wait behind the starting provider handshake")
+            .expect("Stop during provider start must succeed");
+    let answered = match &stop_response {
+        crate::local::LocalDaemonResponse::NothingToStop { .. } => !room_agent_tools,
+        crate::local::LocalDaemonResponse::AgentTaskUpdated { task, .. } => {
+            room_agent_tools
+                && task.state == crate::durable_state::agent_lifecycle::ExecutionState::Cancelled
+        }
+        _ => false,
+    };
+    assert!(answered, "unexpected Stop response: {stop_response:?}");
+
+    let submit_result = tokio::time::timeout(Duration::from_secs(2), submit)
+        .await
+        .expect("SubmitPrompt must unblock promptly when its starting run is stopped")
+        .unwrap();
+    let Ok(crate::local::LocalDaemonResponse::PromptSubmitted {
+        outcome: PromptSubmissionOutcome::Started { prompt },
+        ..
+    }) = &submit_result
+    else {
+        panic!("a stopped start must read as a stopped turn: {submit_result:?}");
+    };
+    assert_eq!(prompt.target_agent_id(), agent_id);
+    let stopped_prompt_id = prompt.id().to_string();
+
+    hold.release();
+
+    let runtime = router.runtime_state();
+    let states: Vec<_> = runtime
+        .owned
+        .provider_store
+        .list_runs()
+        .into_iter()
+        .filter(|run| run.agent_instance_id() == Some(agent_id.as_str()))
+        .map(|run| run.state())
+        .collect();
+    assert_eq!(states, [ProviderRunState::Ended]);
+    let snapshot = runtime
+        .owned
+        .session_store
+        .get_session(&session_id)
+        .unwrap();
+    assert!(runtime
+        .owned
+        .prompt_state_owner
+        .active_prompt_for_agent(&snapshot, &agent_id)
+        .is_none());
+    assert_eq!(
+        settled_as(&runtime, &session_id, &agent_id, &stopped_prompt_id).await,
+        "cancelled"
+    );
+    drop(hold);
+
+    // The next message starts the agent again and runs.
+    let next = crate::local::LocalDaemonRequest::SubmitPrompt(crate::local::SubmitPromptRequest {
+        session_id: session_id.clone(),
+        attachment_id,
+        target_agent_id: Some(agent_id.clone()),
+        prompt: "the next message".into(),
+        attachments: Vec::new(),
+    });
+    let command = crate::runtime::command::KernelCommand::from_local_request(
+        "row-419-next",
+        None,
+        None,
+        &next,
+    );
+    let answer = tokio::time::timeout(PROMPT_ANSWER, router.dispatch(command, next))
+        .await
+        .expect("the next message is answered")
+        .expect("the next message runs");
+    assert!(
+        matches!(
+            &answer,
+            crate::local::LocalDaemonResponse::PromptSubmitted {
+                outcome: PromptSubmissionOutcome::Started { prompt },
+                ..
+            } if prompt.id() != stopped_prompt_id
+        ),
+        "{answer:?}"
+    );
+}
+
+/// How the stored history says the turn of `prompt_id` ended.
+async fn settled_as(
+    runtime: &KernelRuntimeState,
+    session_id: &str,
+    agent_id: &str,
+    prompt_id: &str,
+) -> String {
+    let load = || {
+        runtime
+            .owned
+            .operational_history_store
+            .load_prompt_settlement_event(session_id, agent_id, prompt_id)
+            .unwrap()
+    };
+    until("the turn's end is in the history", || load().is_some()).await;
+    load().unwrap().metadata[crate::history::PROMPT_SETTLEMENT_STATUS_METADATA_KEY]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+/// A queued message whose agent is stopped while it starts ends as a stopped turn too; the one
+/// behind it runs, and nobody reads the kernel's own words for the ended run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn row_419_a_stop_during_a_queued_prompts_start_ends_that_turn_and_the_next_one_runs() {
+    let room = Room::new(1);
+    let agent = room.agents[0].as_str();
+    room.submit(agent, "first", true).await.unwrap().unwrap();
+    room.submit(agent, "second", true).await.unwrap().unwrap();
+    let hold = ProviderInitializationHold::install(agent, HOLD_LIMIT);
+    let promotion = {
+        let (runtime, session) = (room.runtime.clone(), room.session.clone());
+        let agent = agent.to_string();
+        tokio::spawn(async move {
+            runtime
+                .advance_project_queued_prompt_after_settlement(&session, &agent)
+                .await
+        })
+    };
+    until("the queued prompt's start is held", || hold.holding()).await;
+    let run_id = room
+        .runtime
+        .starting_run_id_without_active_prompt(&room.session, agent)
+        .expect("the held start is Starting");
+    assert!(room
+        .runtime
+        .end_starting_provider_run_for_stop(&room.session, agent, &room.attachment, &run_id)
+        .await
+        .unwrap());
+    hold.release();
+    drop(hold);
+
+    let started = tokio::time::timeout(HOLD_LIMIT, promotion)
+        .await
+        .expect("the queue moves on after the Stop")
+        .unwrap();
+    assert_eq!(
+        started.map(|prompt| prompt.prompt().to_string()).as_deref(),
+        Some("second")
+    );
+    assert_eq!(room.active(agent).as_deref(), Some("second"));
+    assert!(room.queued(agent).is_empty());
+    assert_eq!(
+        room.run_states(agent),
+        [ProviderRunState::Ended, ProviderRunState::Running]
+    );
+    let entries = room
+        .runtime
+        .owned
+        .operational_history_store
+        .load_session_history_entries(&room.session, None)
+        .unwrap();
+    let texts: Vec<_> = entries.into_iter().map(|entry| entry.text).collect();
+    let notices = texts.join("\n");
+    assert!(
+        texts.iter().any(|text| text.trim_end() == "first"),
+        "the stopped message stays in the conversation: {notices}"
+    );
+    assert!(
+        !notices.contains("finish prompt provider start"),
+        "{notices}"
+    );
+}
+
+/// Between the moment a stopped message becomes the turn and the moment its Stop ends it, the
+/// watcher for ended provider runs may look: it must not report that turn as a crash.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn row_419_the_watcher_leaves_the_turn_of_a_stopped_start_to_its_stop() {
+    let room = Room::new(1);
+    let agent = room.agents[0].as_str();
+    let hold = ProviderInitializationHold::install(agent, HOLD_LIMIT);
+    let submission = room.submit(agent, "stopped", false);
+    let run_id = room.stop_held_start(agent, hold).await;
+    room.ended_as_stopped(agent, submission).await;
+    assert_eq!(room.active(agent), None);
+    let runtime = &room.runtime;
+    let stopped_by = runtime.start_stopped_by(&run_id).expect("who stopped it");
+
+    let admitted = runtime
+        .owned
+        .admit_prompt_of_stopped_start(&room.prepared(agent, "looked at", false))
+        .unwrap();
+    let PromptSubmissionOutcome::Started { prompt } = &admitted.outcome else {
+        panic!("the message is the agent's turn: {:?}", admitted.outcome);
+    };
+    runtime
+        .reconcile_provider_run_exit(&room.session, &run_id)
+        .await
+        .unwrap();
+    assert_eq!(room.active(agent).as_deref(), Some("looked at"));
+
+    let end = || runtime.end_turn_of_stopped_start(&room.session, agent, prompt.id(), stopped_by);
+    end().unwrap();
+    assert_eq!(room.active(agent), None);
+    assert_eq!(
+        settled_as(runtime, &room.session, agent, prompt.id()).await,
+        "cancelled"
+    );
+    end().expect("a turn another Stop has ended is over, not an error");
+}
+
+/// A message that arrives during the start waits behind it. A Stop ends only the message being
+/// started, and the waiting one runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn row_419_a_message_queued_during_the_stopped_start_runs_next() {
+    let room = Room::new(1);
+    let agent = room.agents[0].as_str();
+    let hold = ProviderInitializationHold::install(agent, HOLD_LIMIT);
+    let stopped = room.submit(agent, "stopped", false);
+    until("the provider start is held", || hold.holding()).await;
+    let waiting = room.submit(agent, "waiting", false).await.unwrap().unwrap();
+    assert!(matches!(
+        waiting.outcome,
+        PromptSubmissionOutcome::Queued { .. }
+    ));
+    room.stop_held_start(agent, hold).await;
+    room.ended_as_stopped(agent, stopped).await;
+
+    until("the waiting message runs", || {
+        room.active(agent).as_deref() == Some("waiting")
+    })
+    .await;
+    assert!(room.queued(agent).is_empty());
+    assert_eq!(
+        room.run_states(agent),
+        [ProviderRunState::Ended, ProviderRunState::Running]
+    );
+}
+
+/// The Project's Environment changed since the agent's run started, so its next message starts a
+/// new run: a Stop during that start ends the message like any other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn row_419_a_stop_during_the_start_after_an_environment_change_ends_the_turn() {
+    use crate::project_environment::*;
+    let room = Room::new(1);
+    let agent = room.agents[0].as_str();
+    room.submit(agent, "first", false).await.unwrap().unwrap();
+    let owned = &room.runtime.owned;
+    let run = owned
+        .provider_store
+        .get_run_for_agent(&room.session, agent)
+        .unwrap();
+    room.runtime
+        .settle_owned_provider_prompt(&room.session, run.id(), true, false, true)
+        .await
+        .unwrap();
+    assert_eq!(room.active(agent), None);
+    assert_eq!(room.run_states(agent), [ProviderRunState::Running]);
+    let session = owned.session_store.get_session(&room.session).unwrap();
+    ProjectEnvironmentStore::new(
+        &owned
+            .config_projection
+            .snapshot()
+            .private_runtime_state_root(),
+    )
+    .save(
+        session.project_id(),
+        0,
+        ProjectEnvironmentRecord {
+            schema: PROJECT_ENVIRONMENT_SCHEMA,
+            variables: "APP_LABEL=changed".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let hold = ProviderInitializationHold::install(agent, HOLD_LIMIT);
+    let stopped = room.submit(agent, "stopped", false);
+    room.stop_held_start(agent, hold).await;
+    room.ended_as_stopped(agent, stopped).await;
+    assert_eq!(room.active(agent), None);
+    assert_eq!(
+        room.run_states(agent),
+        [ProviderRunState::Ended, ProviderRunState::Ended]
+    );
+    room.submit(agent, "next", false).await.unwrap().unwrap();
+    assert_eq!(room.active(agent).as_deref(), Some("next"));
+}
+
+/// After a failed turn the next queued message starts a new run: a Stop during that start ends
+/// this message, and the one behind it runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn row_419_a_stop_during_the_start_after_a_failed_turn_moves_the_queue_on() {
+    let room = Room::new(1);
+    let agent = room.agents[0].as_str();
+    room.submit(agent, "fails", false).await.unwrap().unwrap();
+    room.submit(agent, "stopped", false).await.unwrap().unwrap();
+    room.submit(agent, "behind", false).await.unwrap().unwrap();
+    assert_eq!(room.queued(agent), ["stopped", "behind"]);
+    let run = room
+        .runtime
+        .owned
+        .provider_store
+        .get_run_for_agent(&room.session, agent)
+        .unwrap();
+    room.runtime
+        .with_app_side_effect(|app| app.end_agent_provider_run(&room.session, agent))
+        .await
+        .unwrap();
+    let hold = ProviderInitializationHold::install(agent, HOLD_LIMIT);
+    let failing = {
+        let (runtime, session) = (room.runtime.clone(), room.session.clone());
+        tokio::spawn(async move {
+            let failure = crate::provider::ProviderRunTermination::explicit_provider_error(
+                "dev-stub",
+                "a made-up failure",
+                crate::session::unix_epoch_ms(),
+            );
+            runtime
+                .fail_provider_run_for_test(&session, run.id(), failure)
+                .await
+        })
+    };
+    room.stop_held_start(agent, hold).await;
+    tokio::time::timeout(PROMPT_ANSWER, failing)
+        .await
+        .expect("the failure settles after the Stop")
+        .unwrap()
+        .expect("a Stop is no error of the failed turn's settlement");
+
+    until("the message behind it runs", || {
+        room.active(agent).as_deref() == Some("behind")
+    })
+    .await;
+    assert!(room.queued(agent).is_empty());
+    let entries = room
+        .runtime
+        .owned
+        .operational_history_store
+        .load_session_history_entries(&room.session, None)
+        .unwrap();
+    let texts: Vec<_> = entries.into_iter().map(|entry| entry.text).collect();
+    assert!(
+        texts.iter().any(|text| text.trim_end() == "stopped"),
+        "{texts:?}"
+    );
+    assert!(
+        !texts.join("\n").contains("finish prompt provider start"),
+        "{texts:?}"
+    );
+}
+
+/// A Stop that could not end the start leaves an ordinary run: the message runs on it, and a
+/// message whose start was stopped then has no place as the turn and says so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn row_419_a_stop_that_fails_leaves_an_ordinary_run() {
+    let room = Room::new(1);
+    let agent = room.agents[0].as_str();
+    let hold = ProviderInitializationHold::install(agent, HOLD_LIMIT);
+    let submission = room.submit(agent, "runs", false);
+    until("the provider start is held", || hold.holding()).await;
+    let runtime = &room.runtime;
+    let run_id = runtime
+        .starting_run_id_without_active_prompt(&room.session, agent)
+        .expect("the held start is Starting");
+    {
+        let _failure = crate::provider::ProviderLifecycleFailureInjection::install(
+            &run_id,
+            crate::provider::ProviderLifecycleFailureStage::End,
+        );
+        runtime
+            .end_starting_provider_run_for_stop(&room.session, agent, &room.attachment, &run_id)
+            .await
+            .expect_err("the injected failure");
+    }
+    assert!(runtime.start_stopped_by(&run_id).is_none());
+    hold.release();
+    submission.await.unwrap().unwrap();
+    assert_eq!(room.active(agent).as_deref(), Some("runs"));
+
+    let late = runtime
+        .owned
+        .admit_prompt_of_stopped_start(&room.prepared(agent, "late", false));
+    let refused = late.err().expect("another turn runs").to_string();
+    assert!(
+        refused.contains("stopped before its agent was ready"),
+        "{refused}"
+    );
+    assert_eq!(room.active(agent).as_deref(), Some("runs"));
+}
+
+/// The cleanup of a failed start ends its run too: that is no Stop, and the sender reads the
+/// provider's own error once the cleanup is done.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn row_419_a_failed_start_tells_its_sender_the_provider_error() {
+    let room = Room::new(1);
+    let agent = room.agents[0].as_str();
+    let hold = ProviderInitializationHold::install(agent, HOLD_LIMIT);
+    let submission = room.submit(agent, "provider fails", false);
+    until("the provider start is held", || hold.holding()).await;
+    let run_id = room
+        .runtime
+        .starting_run_id_without_active_prompt(&room.session, agent)
+        .expect("the held start is Starting");
+    let _failure = crate::provider::ProviderLifecycleFailureInjection::install(
+        &run_id,
+        crate::provider::ProviderLifecycleFailureStage::Bind,
+    );
+    hold.release();
+
+    let refused = tokio::time::timeout(PROMPT_ANSWER, submission)
+        .await
+        .expect("a failed start must answer its sender")
+        .unwrap()
+        .map(|submission| submission.outcome);
+    assert!(
+        matches!(
+            &refused,
+            Err(DaemonError::ProviderProtocol { operation, .. })
+                if *operation == "injected_provider_restart_binding"
+        ),
+        "the sender must read the provider's error: {refused:?}"
+    );
+    assert_eq!(room.run_states(agent), [ProviderRunState::Ended]);
+    assert_eq!(room.active(agent), None);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn row_419_stop_rechecks_starting_run_at_app_lock_after_handshake_completes() {
+    let room = Room::new(1);
+    let agent = room.agents[0].as_str();
+    let hold = ProviderInitializationHold::install(agent, HOLD_LIMIT);
+    let submission = room.submit(agent, "hello after handshake", false);
+    until("the provider start is held", || hold.holding()).await;
+
+    // Initial check observes the Starting run before handshake completion.
+    let observed_run_id = room
+        .runtime
+        .starting_run_id_without_active_prompt(&room.session, agent)
+        .expect("Starting run with no active prompt must be observed");
+
+    // Handshake completes between the initial check and the app-lock mutation boundary.
+    hold.release();
+    let submitted = tokio::time::timeout(PROMPT_ANSWER, submission)
+        .await
+        .expect("submit must finish after handshake")
+        .unwrap()
+        .expect("submit must succeed");
+    assert!(matches!(
+        submitted.outcome,
+        PromptSubmissionOutcome::Started { .. }
+    ));
+    assert_eq!(room.run_states(agent), [ProviderRunState::Running]);
+    assert_eq!(room.active(agent).as_deref(), Some("hello after handshake"));
+
+    // The starting-only retirement must refuse to end the now-Running run so Stop falls through
+    // to the ordinary active-prompt cancellation path.
+    let ended_starting = room
+        .runtime
+        .end_starting_provider_run_for_stop(
+            &room.session,
+            agent,
+            &room.attachment,
+            &observed_run_id,
+        )
+        .await
+        .expect("rechecking starting run at app-lock boundary must not fail");
+    assert!(
+        !ended_starting,
+        "completed handshake must prevent starting-only teardown from ending a Running run"
+    );
+    assert_eq!(room.run_states(agent), [ProviderRunState::Running]);
+    assert_eq!(room.active(agent).as_deref(), Some("hello after handshake"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn row1514_a_start_whose_sender_went_away_still_ends_starting() {
     let room = Room::new(1);
     let agent = room.agents[0].as_str();
@@ -276,4 +902,55 @@ async fn row1514_a_queued_prompt_starts_its_provider_once_and_holds_back_no_othe
     assert_eq!(room.active(agent).as_deref(), Some("queued"));
     assert!(room.queued(agent).is_empty());
     assert_eq!(room.run_states(agent), [ProviderRunState::Running]);
+}
+
+/// Row 1649: Pause and Resume while the goal's first message still waits for its agent to start.
+/// A Resume let through there sent the work a second time beside that message, and the goal
+/// blocked for good.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn row1649_resume_is_refused_until_the_goals_first_message_arrived() {
+    use crate::durable_state::agent_lifecycle::ExecutionState;
+    let mut config = crate::config::DaemonConfig::for_tests();
+    config.room_agent_tools = true;
+    let room = Room::with_config(1, config);
+    let agent = room.agents[0].as_str();
+    let hold = ProviderInitializationHold::install(agent, HOLD_LIMIT);
+    let submission = room.submit(agent, "/goal write the report", false);
+    until("the start is held", || hold.holding()).await;
+
+    let paused = room.press(agent, "pause").await;
+    let early = room.press(agent, "resume").await;
+    let after_early = room.goal(agent).unwrap();
+    let still_held = hold.holding();
+    hold.release();
+    let first = submission.await.unwrap().unwrap();
+
+    assert_eq!(paused, Ok(()));
+    assert!(still_held, "both were pressed while the agent was starting");
+    let refused = early.expect_err("Resume was let through before the first message arrived");
+    assert!(
+        refused.contains("Wait until it has started, then press Resume again"),
+        "the refusal says what to do: {refused}"
+    );
+    assert_eq!(after_early.state, ExecutionState::Blocked);
+    assert!(after_early.goal.unwrap().paused, "the goal stays paused");
+
+    let lanes = room.runtime.provider_runtime_lanes.clone();
+    let dispatch = first.dispatch.expect("the first message has its turn");
+    room.runtime.spawn_prompt_dispatch(dispatch, lanes);
+
+    until("the paused goal's first message is stopped", || {
+        room.active(agent).is_none() && room.queued(agent).is_empty()
+    })
+    .await;
+    assert_eq!(room.press(agent, "resume").await, Ok(()));
+    let resumed = room.goal(agent).unwrap();
+    assert_eq!(resumed.state, ExecutionState::Working);
+    until("the resumed goal runs", || room.active(agent).is_some()).await;
+    assert_ne!(
+        room.active(agent).as_deref(),
+        Some("write the report"),
+        "the first message does not run beside the resumed goal"
+    );
+    assert!(room.queued(agent).is_empty(), "the work is sent once");
 }

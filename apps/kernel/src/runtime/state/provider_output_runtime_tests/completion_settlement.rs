@@ -3517,7 +3517,13 @@ async fn a02_r6_interrupted_delivery_retries_without_an_owner_interaction() {
     config.room_agent_tools = true;
     let mut app = DaemonApp::bootstrap(config).unwrap();
     let (session, agent) = crate::app::KernelSessionService::new(&mut app)
-        .create_session(worktree.session_request())
+        // A start with this account is refused at once, whatever programs this machine has.
+        .create_session(
+            worktree.session_request().with_agent_defaults(
+                crate::session::SessionAgentDefaults::new("codex")
+                    .with_account_profile("am2-r6-unlinked"),
+            ),
+        )
         .unwrap();
     let app = Arc::new(Mutex::new(app));
     let runtime = owned_runtime_state(&app).await;
@@ -3549,17 +3555,23 @@ async fn a02_r6_interrupted_delivery_retries_without_an_owner_interaction() {
             through: 0,
         })
         .unwrap();
+    // The start that a sweep tries can still run after the sweep's own work has ended; it hands the
+    // message back when it fails, on a busy machine only later.
+    let pending_again = || async {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            runtime.task_work_settled().await;
+            let inbox = store.agent_inbox(session.id(), agent.id(), 0).unwrap();
+            if inbox.iter().all(|event| event.state == "pending")
+                || std::time::Instant::now() > until
+            {
+                return inbox;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    };
     runtime.sweep_agent_lifecycle().await.unwrap();
-    eprintln!(
-        "SWEEP689-DEBUG after pass: row={:?}",
-        store.agent_inbox(session.id(), agent.id(), 0).unwrap()
-    );
-    runtime.task_work_settled().await;
-    eprintln!(
-        "SWEEP689-DEBUG after settled: row={:?}",
-        store.agent_inbox(session.id(), agent.id(), 0).unwrap()
-    );
-    let retry = store.agent_inbox(session.id(), agent.id(), 0).unwrap();
+    let retry = pending_again().await;
     assert_eq!(retry.len(), 1, "recovery must retain the same inbox event");
     assert_eq!(retry[0].sequence, e.sequence);
     assert_eq!(retry[0].state, "pending");
@@ -3579,17 +3591,14 @@ async fn a02_r6_interrupted_delivery_retries_without_an_owner_interaction() {
         "a receipt for the interrupted attempt must not settle its pending retry"
     );
     runtime.sweep_agent_lifecycle().await.unwrap();
-    runtime.task_work_settled().await;
+    let after_another_sweep = pending_again().await;
     // Row 554: the agent is idle with nothing armed, so the message starts its turn and every
     // sweep tries again until the provider takes it: only the time of the last try moves.
     let untimed = |mut events: Vec<InboxEvent>| {
         events.iter_mut().for_each(|e| e.attempted_at_ms = None);
         events
     };
-    assert_eq!(
-        untimed(store.agent_inbox(session.id(), agent.id(), 0).unwrap()),
-        untimed(retry.clone())
-    );
+    assert_eq!(untimed(after_another_sweep), untimed(retry.clone()));
     assert!(
         store
             .agent_tasks(Some(session.id()), Some(agent.id()))
@@ -4228,6 +4237,11 @@ async fn row1477_steer_active_metaagent_prompt_stays_inline_in_open_turn() {
         .expect("should produce a steering dispatch");
     assert_eq!(dispatches.local.len(), 1);
     assert!(dispatches.local[0].steering);
+    // The turn takes it (row 2157): only then does the history show it there.
+    runtime
+        .owned
+        .record_spawned_steer(&dispatches.local[0])
+        .unwrap();
 
     let outline = crate::runtime::history_requests::execute_session_history_outline_request(
         runtime.owned.operational_history_store.clone(),
@@ -4262,5 +4276,165 @@ async fn row1477_steer_active_metaagent_prompt_stays_inline_in_open_turn() {
             entry.entry.merge_key.as_deref() == Some("steering-prompt:steer-1477")
         }),
         "inline steer entry must carry merge_key steering-prompt:steer-1477: {entries:?}"
+    );
+}
+
+/// Archiving a Room while a turn is running and then restoring it must leave the
+/// interrupted turn closed (`Cancelled` with `completed_at_ms`) and the agent idle, never
+/// reopening a ticking "Working" clock alongside the stopped task.
+#[tokio::test]
+async fn archiving_and_restoring_a_room_mid_turn_ends_the_turn_and_leaves_its_agent_idle() {
+    let worktree = crate::test_support::TestWorktree::new("archive-turn-clock");
+    let mut config = crate::config::DaemonConfig::for_tests();
+    config.room_agent_tools = true;
+    let mut app = DaemonApp::bootstrap(config).expect("daemon bootstrap should succeed");
+    let (session, agent) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(worktree.session_request())
+        .unwrap();
+    let owner_user_id = session.owner_user_id().to_string();
+    let attachment = crate::app::KernelSessionService::new(&mut app)
+        .attach(crate::attachment::AttachRequest::new(
+            session.id(),
+            "archive-client",
+            crate::attachment::ClientCapabilityLevel::FullTerminal,
+        ))
+        .unwrap();
+    let run = app
+        .launch_provider(
+            crate::provider::LaunchProviderRequest::new(
+                session.id(),
+                "dev-stub",
+                "claude-code",
+                "default",
+                "sonnet",
+            )
+            .with_agent_id(agent.id()),
+        )
+        .unwrap();
+    app.update_provider_run_projection(run.clone());
+    app.submit_prompt(
+        session.id(),
+        attachment.id(),
+        Some(agent.id()),
+        "Turn running when Room is archived\n",
+        Vec::new(),
+    )
+    .unwrap();
+    app.submit_prompt(
+        session.id(),
+        attachment.id(),
+        Some(agent.id()),
+        "Queued behind running turn\n",
+        Vec::new(),
+    )
+    .unwrap();
+    let app = Arc::new(Mutex::new(app));
+    let runtime = owned_runtime_state(&app).await;
+
+    let outline_before = crate::runtime::history_requests::execute_session_history_outline_request(
+        runtime.owned.operational_history_store.clone(),
+        crate::local::GetSessionHistoryOutlineRequest {
+            session_id: session.id().to_string(),
+            agent_ids: Some(vec![agent.id().to_string()]),
+            latest_prompt_count: Some(5),
+            cursor: None,
+            after_sequence: None,
+            include_prefetched_content: false,
+        },
+    )
+    .await
+    .expect("outline before archive should load");
+    let crate::local::LocalDaemonResponse::SessionHistoryOutline {
+        agents: before_agents,
+        ..
+    } = outline_before
+    else {
+        panic!("expected SessionHistoryOutline before archive");
+    };
+    assert_eq!(before_agents.len(), 1);
+    assert_eq!(before_agents[0].turns.len(), 1);
+    assert_eq!(
+        before_agents[0].turns[0].lifecycle,
+        crate::local::SessionHistoryOutlineTurnLifecycle::Open,
+        "precondition: turn must be open before archiving the Room"
+    );
+    assert!(before_agents[0].turns[0].completed_at_ms.is_none());
+
+    runtime
+        .end_session(session.id())
+        .await
+        .expect("end_session should archive the Room mid-turn");
+    let stored_end = runtime
+        .owned
+        .durable_state_store
+        .load_events_by_kind("session.ended")
+        .unwrap()
+        .pop()
+        .expect("the Room's end is stored");
+    let stored_room: crate::session::RuntimeSession =
+        serde_json::from_value(stored_end.payload["session"].clone()).unwrap();
+    assert!(
+        stored_room
+            .agents()
+            .iter()
+            .all(|agent| agent.state() != crate::agent::AgentState::Working),
+        "a restart must not bring the archived Room's agent back as Working"
+    );
+    let restored = runtime
+        .restore_session(session.id(), &owner_user_id)
+        .await
+        .expect("restore_session should restore the archived Room");
+
+    let outline_after = crate::runtime::history_requests::execute_session_history_outline_request(
+        runtime.owned.operational_history_store.clone(),
+        crate::local::GetSessionHistoryOutlineRequest {
+            session_id: session.id().to_string(),
+            agent_ids: Some(vec![agent.id().to_string()]),
+            latest_prompt_count: Some(5),
+            cursor: None,
+            after_sequence: None,
+            include_prefetched_content: false,
+        },
+    )
+    .await
+    .expect("outline after restore should load");
+    let crate::local::LocalDaemonResponse::SessionHistoryOutline {
+        agents: after_agents,
+        ..
+    } = outline_after
+    else {
+        panic!("expected SessionHistoryOutline after restore");
+    };
+    assert_eq!(after_agents.len(), 1);
+    assert_eq!(after_agents[0].turns.len(), 1);
+    assert_eq!(
+        after_agents[0].turns[0].lifecycle,
+        crate::local::SessionHistoryOutlineTurnLifecycle::Cancelled,
+        "archived-then-restored mid-turn Room must close the interrupted turn as Cancelled instead of leaving it Open"
+    );
+    assert!(
+        after_agents[0].turns[0].completed_at_ms.is_some(),
+        "closed turn must carry completed_at_ms so the Working clock stops"
+    );
+
+    let restored_agent = runtime
+        .owned
+        .agent_store
+        .get_agent(agent.id())
+        .expect("restored agent should exist");
+    assert_ne!(
+        restored_agent.state(),
+        crate::agent::AgentState::Working,
+        "restored agent must not remain in Working state"
+    );
+    assert!(
+        restored.active_prompt_for_agent(agent.id()).is_none(),
+        "restored session must not keep a stale active prompt"
+    );
+    assert!(
+        restored
+            .queued_prompts_for_agent(agent.id())
+            .is_none_or(|queued| queued.is_empty()),
+        "restored session must not keep stale queued prompts"
     );
 }

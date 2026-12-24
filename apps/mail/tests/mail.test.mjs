@@ -1385,17 +1385,6 @@ describe('SQLite WAL, FTS5, expunge reconciliation & broker transport factories'
       assert.ok(names.has(required), `Missing UI action ${required}`);
     }
 
-    // Disabling specific actions in Settings hides them from agent view_actions immediately.
-    actions.mailPreferences({ update: { disabledAgentActions: ['mail_delete', 'mail_account_remove'] } });
-    const filteredNames = new Set(actions.viewActions().map((a) => a.name));
-    assert.equal(filteredNames.has('mail_delete'), false);
-    assert.equal(filteredNames.has('mail_account_remove'), false);
-    assert.equal(filteredNames.has('mail_read'), true);
-    assert.deepEqual(actions.viewState().disabledAgentActions, ['mail_account_remove', 'mail_delete']);
-    // Re-enabling restores them cleanly.
-    actions.mailPreferences({ update: { disabledAgentActions: [] } });
-    assert.equal(actions.viewActions().length, exposed.length);
-
     const wrappedUnbound = Object.assign(new Error('Peer localhost:2525 is not bound for account `restricted-ep`'), {
       code: 'ESOCKET',
     });
@@ -2211,7 +2200,7 @@ describe('SQLite WAL, FTS5, expunge reconciliation & broker transport factories'
     fs.rmSync(dir, { recursive: true, force: true });
   });
 
-  it('R5 P2 #9 & #10: mail_label replays via IMAP with working undo, and mailRead(markRead) returns unread=false', async () => {
+  it('R5 P2 #9 & #10: mail_label replays via IMAP with working undo, and a message opened and flagged as read says so', async () => {
     const dir = makeTempDir();
     const db = new MailDatabase(dir);
     db.upsertAccount({
@@ -2242,9 +2231,10 @@ describe('SQLite WAL, FTS5, expunge reconciliation & broker transport factories'
 
     const actions = new MailActions({ db, sync: null, outbox: null, uiActions: [] });
 
-    // P2 #10: mailRead with markRead: true must return unread: false immediately.
-    const readRes = actions.mailRead({ messageId: 'lbl-msg', markRead: true });
-    assert.equal(readRes.messages[0].unread, false, 'mailRead(markRead: true) must return updated unread=false');
+    // P2 #10: reading alone changes nothing; after mail_flag the message says unread: false at once.
+    assert.equal(actions.mailRead({ messageId: 'lbl-msg' }).messages[0].unread, true);
+    actions.mailFlag({ messageIds: ['lbl-msg'], read: true });
+    assert.equal(actions.mailRead({ messageId: 'lbl-msg' }).messages[0].unread, false);
 
     // P2 #9: mailLabel queues pending op, replays to IMAP, and mailUndo reverts + queues inverse IMAP removal.
     const added = [];
@@ -3409,7 +3399,13 @@ describe('SQLite WAL, FTS5, expunge reconciliation & broker transport factories'
     fs.rmSync(dir, { recursive: true, force: true });
   });
 
-  it('row 962: repeated full syncs without LIST-STATUS resume deferred folders instead of starving later folders', async () => {
+  it('row 962: repeated full syncs without LIST-STATUS resume deferred folders instead of starving later folders', async (ctx) => {
+    // The test's own clock: only the server's answers take time, so a busy machine changes nothing.
+    let now = Date.now();
+    ctx.mock.method(Date, 'now', () => now);
+    const take = (ms) => {
+      if (slowMode) now += ms;
+    };
     const dir = makeTempDir();
     const db = new MailDatabase(dir);
     db.upsertAccount({
@@ -3435,12 +3431,12 @@ describe('SQLite WAL, FTS5, expunge reconciliation & broker transport factories'
         capabilities: new Set(),
         mailbox: null,
         async connect() {
-          if (slowMode) await new Promise((r) => setTimeout(r, 15));
+          take(15);
         },
         async logout() {},
         close() {},
         async list() {
-          if (slowMode) await new Promise((r) => setTimeout(r, 20));
+          take(20);
           return [
             { path: 'INBOX', delimiter: '/', specialUse: '\\Inbox', flags: new Set() },
             { path: 'Sent', delimiter: '/', specialUse: '\\Sent', flags: new Set() },
@@ -3448,7 +3444,7 @@ describe('SQLite WAL, FTS5, expunge reconciliation & broker transport factories'
           ];
         },
         async getMailboxLock(folderPath) {
-          if (slowMode) await new Promise((r) => setTimeout(r, 25));
+          take(25);
           this.mailbox = { path: folderPath, uidValidity: 10, uidNext: 2, exists: 0, noModseq: true };
           syncedOrder.push(folderPath);
           return { release() {} };

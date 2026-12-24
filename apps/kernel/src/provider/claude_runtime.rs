@@ -200,6 +200,7 @@ pub(crate) fn initialize_claude_runtime_with_credentials(
             active_turn_id: None,
             active_prompt_message: None,
             own_turn: false,
+            steers_own_turn: false,
             background_notification_pending: false,
             turn_watchdog: Default::default(),
             cancelled_turn_pending_settlement: false,
@@ -280,6 +281,15 @@ pub(crate) fn submit_claude_prompt(
     envelope: &PromptEnvelope,
 ) -> Result<(), DaemonError> {
     state.run_context = run.clone();
+    // Row 1788: a steer can wait for the runtime while its turn ends. Claude would answer it in a
+    // turn Chariox does not know, whose tools have no turn to act for.
+    if envelope.steering && state.active_turn_id.is_none() {
+        return Err(DaemonError::SteeredTurnEnded {
+            provider_run_id: run.id().to_string(),
+            provider: "Claude",
+        }
+        .steer_not_submitted(true));
+    }
     if let Some(adopted) = state.adopted_turn.take() {
         // The process already runs this prompt's turn: a hot reload handed it
         // over. Continue reading it instead of sending the prompt again.
@@ -328,6 +338,9 @@ pub(crate) fn submit_claude_prompt(
     state.cancelled_turn_pending_settlement = false;
     state.last_context_tokens = None;
     state.active_turn_id = Some(turn_id);
+    state.steers_own_turn = envelope.steering
+        && state.own_turn
+        && (state.steers_own_turn || state.active_prompt_message.is_none());
     state.active_prompt_message = Some(message);
     state.turn_watchdog.begin(Instant::now());
     // Steering and notification turns keep the stream that can still deliver tool results.
@@ -753,10 +766,12 @@ fn retry_stalled_claude_turn(
 }
 
 fn clear_active_claude_turn(state: &mut ClaudeRuntimeState) {
+    state.adopted_turn = None;
     state.tool_transcript.clear();
     state.active_turn_id = None;
     state.active_prompt_message = None;
     state.own_turn = false;
+    state.steers_own_turn = false;
     state.background_notification_pending = false;
     state.turn_watchdog.settle();
 }
@@ -987,6 +1002,7 @@ fn restart_claude_runtime(
     state.active_turn_id = None;
     state.active_prompt_message = None;
     state.own_turn = false;
+    state.steers_own_turn = false;
     state.background_notification_pending = false;
     state.turn_watchdog.settle();
     state.emitted_text_by_block.clear();
@@ -1071,19 +1087,30 @@ fn write_claude_hidden_context(
     state.delivered_hidden_base =
         (!envelope.hidden_base.is_empty()).then(|| envelope.hidden_base.clone());
     // Row 1274: Claude's compaction can drop the prompt hook's context that named this turn's
-    // ids; its SessionStart hook (source "compact") adds them back from this file. A steer
-    // continues the same turn and keeps the ids a new turn wrote.
-    if !envelope.steering {
-        let ids = claude_turn_id_blocks(&envelope.hidden_system_context);
-        std::fs::write(claude_turn_ids_path(path), ids).map_err(|error| {
-            DaemonError::ProviderProtocol {
-                provider_run_id: provider_run_id.to_string(),
-                operation: "claude_turn_ids_write",
-                message: error.to_string(),
-            }
-        })?;
-    }
-    Ok(())
+    // ids; its SessionStart hook (source "compact") adds them back from this file, with the
+    // agent's own instructions (row 1710). A steer continues the same turn: it keeps the ids a
+    // new turn wrote and brings the current instructions.
+    let ids_path = claude_turn_ids_path(path);
+    let failed = |error: std::io::Error| DaemonError::ProviderProtocol {
+        provider_run_id: provider_run_id.to_string(),
+        operation: "claude_turn_ids_write",
+        message: error.to_string(),
+    };
+    let ids = if envelope.steering && ids_path.exists() {
+        claude_context_blocks(
+            &std::fs::read_to_string(&ids_path).map_err(failed)?,
+            &CLAUDE_TURN_ID_TAGS,
+        )
+    } else if envelope.steering {
+        String::new()
+    } else {
+        claude_context_blocks(&envelope.hidden_system_context, &CLAUDE_TURN_ID_TAGS)
+    };
+    let instructions = claude_context_blocks(
+        &envelope.hidden_system_context,
+        &["chariox-agent-instructions"],
+    );
+    std::fs::write(&ids_path, format!("{ids}\n{instructions}").trim()).map_err(failed)
 }
 
 fn claude_turn_ids_path(context_file: &std::path::Path) -> std::path::PathBuf {
@@ -1093,9 +1120,10 @@ fn claude_turn_ids_path(context_file: &std::path::Path) -> std::path::PathBuf {
 }
 
 /// The blocks of a turn's hidden context that name its work_id and origin_prompt_id.
-fn claude_turn_id_blocks(context: &str) -> String {
-    ["chariox-work-context", "chariox-agent-message-origin"]
-        .iter()
+const CLAUDE_TURN_ID_TAGS: [&str; 2] = ["chariox-work-context", "chariox-agent-message-origin"];
+
+fn claude_context_blocks(context: &str, tags: &[&str]) -> String {
+    tags.iter()
         .filter_map(|tag| {
             let open = format!("<{tag}>");
             let close = format!("</{tag}>");
@@ -1205,6 +1233,7 @@ mod tests {
                 active_turn_id: Some("turn-1".to_string()),
                 active_prompt_message: None,
                 own_turn: false,
+                steers_own_turn: false,
                 background_notification_pending: false,
                 turn_watchdog: Default::default(),
                 cancelled_turn_pending_settlement: false,
@@ -3317,6 +3346,33 @@ done
         );
         let _ = std::fs::remove_file(&file);
         let _ = std::fs::remove_file(format!("{}.turn-ids", file.display()));
+    }
+
+    /// Row 1710: a compaction in the middle of a turn gives the agent its instructions back, in
+    /// the version the last steer of the turn brought.
+    #[test]
+    fn row_1710_the_compaction_hook_gets_the_current_instructions() {
+        let (mut state, _) = parser_state();
+        let dir = crate::test_support::TestTempDir::new("row-1710-compaction");
+        let file = dir.join("context");
+        state.context_file = Some(file.clone());
+        let kept = || std::fs::read_to_string(format!("{}.turn-ids", file.display())).unwrap();
+        let base = |text: &str| {
+            format!("BASE\n\n<chariox-agent-instructions>\n{text}\n</chariox-agent-instructions>")
+        };
+        let turn = "<chariox-work-context>work_id `work-1`</chariox-work-context>";
+        write_claude_hidden_context(
+            "run-1",
+            &mut state,
+            &envelope_with(&base("Say Kestrel."), turn),
+        )
+        .unwrap();
+        assert!(kept().contains("work_id `work-1`") && kept().contains("Say Kestrel."));
+
+        let steer = envelope_with(&base("Say Heron."), "steer note").with_steering(true);
+        write_claude_hidden_context("run-1", &mut state, &steer).unwrap();
+        assert!(kept().contains("work_id `work-1`") && kept().contains("Say Heron."));
+        assert!(!kept().contains("Kestrel"));
     }
 
     /// The prompt hook adds the file to Claude's history on every prompt, so the

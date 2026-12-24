@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 // MP-07 / MP-11: capture the generated entry, then execute real Setup argument admission.
 import assert from "node:assert/strict"
 import { execFile } from "node:child_process"
@@ -20,7 +22,7 @@ test("MP-07 / MP-11 generated Setup entry retains the actionable failure without
   const result = await execute(process.execPath, [join(output, "chariox-setup"), "--invalid-option"]).catch(error => error)
   assert.equal(result.code, 1)
   assert.equal(result.stdout, "")
-  assert.equal(result.stderr, "MP-07/MP-08/MP-11: Setup failed: invalid Setup arguments; enrollment codes belong on stdin\n")
+  assert.equal(result.stderr, "Setup failed: invalid Setup arguments; enrollment codes belong on stdin\n")
   assert.doesNotMatch(result.stderr, /at runSetup|entry\.mjs/)
 })
 
@@ -29,4 +31,24 @@ test("OSS boundary: Setup's default connected service is the kernel client's one
   const repository = resolve(dirname(fileURLToPath(import.meta.url)), "..")
   const { DEFAULT_CONTROL_PLANE_URL } = await import(join(repository, "packages/kernel-client/dist/default-control-plane.js"))
   assert.equal(await defaultControlPlaneUrl(repository), DEFAULT_CONTROL_PLANE_URL)
+})
+
+test("linux-x64 Setup compiles against Bun's baseline target so non-AVX2 processors can start it", async t => {
+  const root = await mkdtemp(join(tmpdir(), "setup-target-test-"))
+  t.after(() => rm(root, {recursive: true, force: true}))
+  const bin = join(root, "bin")
+  await mkdir(bin)
+  const record = join(root, "args.txt")
+  await writeFile(join(bin, "bun"), `#!/bin/sh\nprintf '%s\\n' "$@" > "${record}"\nfor arg do output=$arg; done\n: > "$output"\n`, {mode: 0o755})
+  for (const [target, expected] of [
+    ["linux-x64", "--target=bun-linux-x64-baseline"],
+    ["linux-arm64", "--target=bun-linux-arm64"],
+    ["darwin-arm64", "--target=bun-darwin-arm64"],
+  ]) {
+    const output = join(root, target)
+    await execute(process.execPath, [resolve("scripts/build-chariox-setup.mjs"), "--version", "0.1.0", "--public-key", "a".repeat(64), "--target", target, "--output", output], {env: {...process.env, PATH: `${bin}:${process.env.PATH}`}})
+    const { readFile } = await import("node:fs/promises")
+    const args = (await readFile(record, "utf8")).trim().split("\n")
+    assert.ok(args.includes(expected), `${target}: expected ${expected} in ${JSON.stringify(args)}`)
+  }
 })

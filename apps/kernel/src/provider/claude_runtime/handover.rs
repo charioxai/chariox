@@ -274,6 +274,8 @@ struct ClaudeTurn {
     #[serde(default)]
     own_turn: bool,
     #[serde(default)]
+    steers_own_turn: bool,
+    #[serde(default)]
     background_notification_pending: bool,
     active_stream_message_id: Option<String>,
     next_turn_number: u64,
@@ -308,6 +310,7 @@ impl ClaudeTurn {
             active_turn_id: state.active_turn_id.clone(),
             active_prompt_message: state.active_prompt_message.clone(),
             own_turn: state.own_turn,
+            steers_own_turn: state.steers_own_turn,
             background_notification_pending: state.background_notification_pending,
             active_stream_message_id: state.active_stream_message_id.clone(),
             next_turn_number: state.next_turn_number,
@@ -506,6 +509,7 @@ impl Adopted {
         let turn = self.turn;
         state.session_id = turn.session_id;
         state.own_turn = turn.own_turn;
+        state.steers_own_turn = turn.steers_own_turn;
         state.background_notification_pending = turn.background_notification_pending;
         state.active_stream_message_id = turn.active_stream_message_id;
         state.next_turn_number = turn.next_turn_number;

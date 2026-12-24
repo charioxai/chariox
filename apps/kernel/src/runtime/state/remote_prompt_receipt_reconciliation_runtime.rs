@@ -106,6 +106,16 @@ pub(super) fn remote_prompt_receipt_is_rejected(error: &DaemonError) -> bool {
     matches!(error, DaemonError::RemotePromptRejected { .. })
 }
 
+/// What a person reads while the other machine has not confirmed a message; the technical
+/// reason goes to the log. Stop ends the turn at home without the other machine's answer.
+pub(super) const REMOTE_PROMPT_UNCONFIRMED: &str = "The other machine has not confirmed this message yet. Chariox keeps asking it and will not send the message twice. If that machine is off or not connected, start it again. To end this turn without its answer, press Stop.";
+
+/// The connection the message went out on was replaced, so its answer can no longer arrive.
+pub(super) const REMOTE_PROMPT_UNCONFIRMED_CONNECTION_REPLACED: &str = "The connection to the other machine was replaced before that machine confirmed this message. Chariox does not send the message again, because the agent may already be working on it. To end this turn, press Stop. Then check what the agent has done before you send the message again.";
+
+/// The other machine confirmed, but this one could not save it.
+pub(super) const REMOTE_PROMPT_CONFIRMATION_UNSAVED: &str = "The other machine has this message, but this machine could not save that yet. Chariox keeps trying and will not send the message twice. To end this turn now, press Stop.";
+
 impl KernelRuntimeState {
     pub(super) async fn reconcile_remote_prompt_worker_receipt(
         &self,
@@ -190,7 +200,7 @@ impl KernelRuntimeState {
         }
         if action == RemotePromptReceiptAction::WaitForMemory {
             return Err(super::provider_turn_admission::provider_memory_wait_error(
-                "Waiting for memory on the worker".into(),
+                "Waiting for the other machine".into(),
             ));
         }
         let completed = remote_prompt_receipt_action_requires_projection(&action);
@@ -221,14 +231,54 @@ impl KernelRuntimeState {
         }
 
         if completed {
+            // Row 1925: Stop was pressed while the home knew no run, so no stop named one, and a
+            // turn that is over can have left a command running. The next message waits for this.
+            let stop_owed = binding_before.active_worker_provider_run_id.is_none()
+                && self.remote_prompt_is_being_stopped(dispatch);
+            if stop_owed {
+                if let Err(error) = self.open_worker_stop_obligation(
+                    &dispatch.session_id,
+                    &dispatch.agent_id,
+                    &binding_after,
+                    &dispatch.prompt_id,
+                    &worker_provider_run_id,
+                ) {
+                    return Err(self.hold_remote_prompt_receipt_reconciliation(
+                        dispatch,
+                        format!("could not store the stop of the verified worker run: {error}"),
+                    ));
+                }
+            }
             if let Err(detail) = self
                 .drain_completed_remote_prompt_receipt_projection(dispatch, &worker_provider_run_id)
                 .await
             {
                 return Err(self.hold_remote_prompt_receipt_reconciliation(dispatch, detail));
             }
+            if stop_owed {
+                self.schedule_agent_lifecycle_sweep();
+            }
         }
         Ok(worker_provider_run_id)
+    }
+
+    fn remote_prompt_is_being_stopped(
+        &self,
+        dispatch: &crate::app::KernelRemotePromptDispatch,
+    ) -> bool {
+        self.owned
+            .session_store
+            .get_session(&dispatch.session_id)
+            .ok()
+            .and_then(|session| {
+                self.owned
+                    .prompt_state_owner
+                    .active_prompt_for_agent(&session, &dispatch.agent_id)
+            })
+            .is_some_and(|prompt| {
+                prompt.id() == dispatch.prompt_id
+                    && prompt.status() == crate::session::PromptStatus::Cancelling
+            })
     }
 
     /// Reconciles the run the prompt's durable delivery names now, so a successor run a drain
@@ -484,6 +534,38 @@ impl KernelRuntimeState {
         remote_prompt_reconciliation_pending_error(dispatch, &detail)
     }
 
+    /// Shows `sentence` in the prompt's turn, once however often it is reported. The provider error
+    /// reported beside it stays folded away while the turn is open. The page knows the sentence by its
+    /// first words (`terminal-runtime-notice.ts`).
+    pub(super) fn show_unconfirmed_remote_prompt(
+        &self,
+        dispatch: &crate::app::KernelRemotePromptDispatch,
+        sentence: &'static str,
+    ) {
+        let shown = (dispatch.prompt_id.clone(), sentence);
+        let before = self
+            .owned
+            .unconfirmed_prompts_shown
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(dispatch.agent_id.clone(), shown.clone());
+        if before.as_ref() == Some(&shown) {
+            return;
+        }
+        self.owned.record_notice_entry_in_turn(
+            SessionHistoryEntry::notice(
+                &dispatch.session_id,
+                None,
+                Some(&dispatch.agent_id),
+                sentence,
+            ),
+            self.owned
+                .attachment_store
+                .list_session_attachment_ids(&dispatch.session_id),
+            Some(&dispatch.prompt_id),
+        );
+    }
+
     pub(super) fn report_remote_prompt_reconciliation_pending(
         &self,
         dispatch: &crate::app::KernelRemotePromptDispatch,
@@ -513,8 +595,9 @@ impl KernelRuntimeState {
             dispatch,
             &provider_run_id,
             merge_key.clone(),
-            &message,
+            REMOTE_PROMPT_UNCONFIRMED,
         );
+        self.show_unconfirmed_remote_prompt(dispatch, REMOTE_PROMPT_UNCONFIRMED);
         let workflow_run_id = self
             .owned
             .session_store
@@ -545,7 +628,7 @@ impl KernelRuntimeState {
                 Some(&dispatch.agent_id),
                 crate::terminal::TerminalOutputKind::ProviderError,
                 merge_key,
-                message,
+                REMOTE_PROMPT_UNCONFIRMED,
             )
             .with_prompt_origin(dispatch.prompt_origin)
             .with_source_attachment_id(Some(dispatch.source_attachment_id.clone())),

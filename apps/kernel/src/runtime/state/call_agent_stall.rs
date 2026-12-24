@@ -2,6 +2,9 @@
 //! own for minutes and writes nothing, so its turn never ends and the call never reaches the person. While the agent
 //! is on a call, a turn that waits on its provider for [`CALL_AGENT_STALL`], or a provider that reports an API retry,
 //! ends as a lost connection: [`KernelRuntimeState::call_agent_turn_failed`] then hands the call to the person.
+//!
+//! Row 1981: an agent can also end its turn normally while the call goes on. Nothing gives it a new one, so a caller who
+//! then waits for its answer goes to the person too, within about two looks of the watchdog.
 use std::time::Duration;
 
 use super::KernelRuntimeState;
@@ -30,21 +33,32 @@ impl KernelRuntimeState {
             conversation.agent_id.clone(),
             call_id.to_string(),
         );
+        // An agent that places a call does it in a turn it already has, which can end before the first look.
+        let turn_started = self.call_agent_has_a_turn(&session_id, &agent_id);
         tokio::spawn(async move {
             state
-                .watch_call_agent_turns(&session_id, &agent_id, &call_id)
+                .watch_call_agent_turns(&session_id, &agent_id, &call_id, turn_started)
                 .await;
         });
     }
 
-    async fn watch_call_agent_turns(&self, session_id: &str, agent_id: &str, call_id: &str) {
+    async fn watch_call_agent_turns(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        call_id: &str,
+        mut turn_started: bool,
+    ) {
         // Waiting on a tool or on nothing is not waiting on the provider: the clock starts again when that ends.
         let mut not_waiting_at_ms = crate::session::unix_epoch_ms();
+        // Row 1981: how often in a row the caller waited while the agent, whose turn had started, had none.
+        let mut left_waiting = 0u8;
         loop {
             tokio::time::sleep(CHECK_EVERY).await;
             if self.owned.calls.open_call(call_id).is_none() {
                 return;
             }
+            self.tell_the_person_about_the_voice(call_id);
             let now_ms = crate::session::unix_epoch_ms();
             let on_this_call = self
                 .owned
@@ -57,6 +71,18 @@ impl KernelRuntimeState {
             };
             if conversation.has_agent_failed() {
                 return;
+            }
+            if self.call_agent_has_a_turn(session_id, agent_id) {
+                (turn_started, left_waiting) = (true, 0);
+            } else if turn_started && conversation.caller_waits_for_the_agent() {
+                left_waiting += 1;
+                // The second look keeps a turn that is just about to start from being taken for none.
+                if left_waiting >= 2 {
+                    self.call_agent_left_the_call(session_id, agent_id, call_id, conversation);
+                    return;
+                }
+            } else {
+                left_waiting = 0;
             }
             let Some((run, quiet_since_ms)) = self.call_agent_provider_wait(session_id, agent_id)
             else {
@@ -71,6 +97,26 @@ impl KernelRuntimeState {
                 return;
             }
         }
+    }
+
+    /// The agent works on something: a turn that runs or waits to start, or one of its tools.
+    fn call_agent_has_a_turn(&self, session_id: &str, agent_id: &str) -> bool {
+        let tool_runs = self
+            .owned
+            .provider_store
+            .get_run_for_agent(session_id, agent_id)
+            .is_some_and(|run| self.owned.runtime_tool_call_activity.active_count(run.id()) > 0);
+        tool_runs
+            || self
+                .owned
+                .session_store
+                .get_session(session_id)
+                .is_ok_and(|session| {
+                    session.active_prompt_for_agent(agent_id).is_some()
+                        || session
+                            .queued_prompts_for_agent(agent_id)
+                            .is_some_and(|queued| !queued.is_empty())
+                })
     }
 
     /// The agent's run and since when its turn has waited on the provider; `None` while it has no turn or runs a tool.

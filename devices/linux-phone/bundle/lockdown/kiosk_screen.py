@@ -32,12 +32,17 @@ NEUTRAL_AFTER_SECS = 1.0
 # From the page's word that a frame is out until the compositor has it on the glass.
 GLASS_SETTLE_SECS = 0.05
 LOCK_POWER_WAKE_COOLDOWN_SECS = 0.25
+# A second press of the power key within this time after the first one was let go asks the phone to listen.
+TALK_SECOND_PRESS_SECS = 0.35
 TOUCH_ACTIVITY_COALESCE_SECS = 0.25
 
 MM = "org.freedesktop.ModemManager1"
 VOICE = MM + ".Modem.Voice"
-# MMCallState: RINGING_IN = 3. Wake on incoming call and keep lit while ringing.
+# MMCallState: DIALING=1, RINGING_OUT=2, RINGING_IN=3, ACTIVE=4, HELD=5, WAITING=6.
+# Wake on incoming ringing call; keep lit while ringing or while any call is active so
+# Hang up and Mute stay reachable on the lock screen (proximity still darkens at the ear).
 MM_CALL_RINGING_IN = 3
+MM_CALL_ACTIVE_STATES = frozenset({1, 2, 4, 5, 6})
 
 WLR_OUTPUT_POWER_MANAGER = "zwlr_output_power_manager_v1"
 WLR_OUTPUT_POWER_OFF = 0
@@ -402,12 +407,14 @@ def parse_lock_state_file(path):
     return chariox_locked, pin_configured
 
 
-def write_screen_state_file(path, blanked, pid=None, use=None):
+def write_screen_state_file(path, blanked, pid=None, use=None, talk_pressed_ms=None):
     """Atomically write kiosk screen state JSON for the kernel to observe."""
     target = Path(path)
     payload = {"screen_blanked": bool(blanked), **(use or {})}
     if pid is not None:
         payload["pid"] = int(pid)
+    if talk_pressed_ms is not None:
+        payload["talk_pressed_ms"] = int(talk_pressed_ms)
     data = (json.dumps(payload) + "\n").encode("utf-8")
     try:
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -436,6 +443,7 @@ class ScreenController:
         schedule_cover_release,
         cancel_cover_release,
         show_neutral=lambda ringing: None,
+        talk=lambda on: None,
         idle_secs=LOCK_IDLE_OFF_SECS,
         short_press_max_secs=SHORT_PRESS_MAX_SECS,
         wake_absorb_secs=WAKE_ABSORB_SECS,
@@ -451,6 +459,7 @@ class ScreenController:
         self._schedule_cover_release = schedule_cover_release
         self._cancel_cover_release = cancel_cover_release
         self._show_neutral = show_neutral
+        self._talk = talk
         self.idle_secs = float(idle_secs)
         self.short_press_max_secs = float(short_press_max_secs)
         self.wake_absorb_secs = float(wake_absorb_secs)
@@ -464,10 +473,13 @@ class ScreenController:
         self.cover_visible = False
         self.cover_committed = False
         self.ringing_in = False
+        self.call_active = False
         # What the page says it has drawn. A page that never reports leaves the cover to the clock, as before row 1617.
         self.page_reports = False
         self.page_lock = False
         self.page_call = False
+        self.page_listens = False
+        self.talking = False
         # The page still said "lock screen" when the phone was unlocked: it has yet to draw the unlocked screen.
         self._page_lock_is_old = False
         self.cover_neutral = False
@@ -478,11 +490,16 @@ class ScreenController:
         self._lock_paint_confirmed = False
         self._power_down_at = None
         self._power_down_screen_off = None
+        self._short_press_ended_at = None
         self._blanked_by_lock_at = None
         self._idle_deadline = None
         self._cover_release_deadline = None
         self._absorb_until = 0.0
         self._last_touch_reset = -1e9
+
+    @property
+    def in_call(self):
+        return self.ringing_in or self.call_active
 
     def _waits_for_page(self):
         """Whether what lies under the cover may still be the unlocked screen."""
@@ -492,6 +509,7 @@ class ScreenController:
             return not self._lock_paint_confirmed and not self.ringing_in
         if self.page_call:
             return False
+        # Only a ringing call needs its own screen. A running one may be on the lock screen or behind it.
         return self.ringing_in or not self._lock_paint_confirmed
 
     def _hold_for_page(self, now):
@@ -520,7 +538,9 @@ class ScreenController:
 
     def _may_go_dark(self):
         uncovered = not self.cover_visible or self.cover_neutral
-        return self.locked and not self.screen_off and uncovered and not self.ringing_in
+        # A page that says the phone listens keeps the screen lit. Without its word the screen goes dark in time, which
+        # ends the listening: nobody would see that the phone records.
+        return self.locked and not self.screen_off and uncovered and not self.in_call and not self.page_listens
 
     def _disarm_idle(self):
         self._idle_deadline = None
@@ -546,7 +566,13 @@ class ScreenController:
             self.cover_neutral = False
             self._hide_cover()
 
+    def _end_talk(self):
+        if self.talking:
+            self.talking = False
+            self._talk(False)
+
     def _request_blank(self, now):
+        self._end_talk()
         self._disarm_idle()
         self._cancel_release()
         self.screen_off = True
@@ -657,6 +683,8 @@ class ScreenController:
         self.page_reports = report is not None
         self.page_lock, self.page_call = report or (False, False)
         self._page_lock_is_old = self._page_lock_is_old and self.page_lock
+        if self.page_call:
+            self._end_talk()
         if not self.locked:
             return None
         if self.page_lock and not self._page_lock_is_old:
@@ -686,13 +714,21 @@ class ScreenController:
         self._release_when_drawn(now)
         return "drawn"
 
+    def on_page_listens(self, listens, now):
+        """The page's word that its lock screen shows "Listening"."""
+        if listens == self.page_listens:
+            return
+        self.page_listens = listens
+        if self.locked and not self.screen_off:
+            self._arm_idle(now)
+
     def set_initial_lock(self, locked, pin_configured, now):
         self.locked = bool(locked)
         self.pin_configured = bool(pin_configured)
         self._lock_pending = False
         self._locked_at = now if self.locked else None
         self._lock_paint_confirmed = False
-        if self.locked and not self.screen_off and not self.ringing_in:
+        if self.locked and not self.screen_off and not self.in_call:
             self._arm_idle(now)
 
     def on_lock_changed(self, locked, pin_configured, now):
@@ -706,18 +742,30 @@ class ScreenController:
                 self._locked_at = now
             # The page can be quicker than the lock file.
             self._lock_paint_confirmed = self.page_lock and not self._page_lock_is_old
-            if not self.ringing_in and not (was_pending and not self.screen_off):
+            if not self.in_call and not (was_pending and not self.screen_off):
                 if not self.screen_off:
                     self._blanked_by_lock_at = now
                 self._request_blank(now)
-            elif not self.ringing_in and not self.screen_off and not self.cover_visible:
-                self._arm_idle(now)
+            elif not self.screen_off and not self.cover_visible:
+                if self._waits_for_page():
+                    # Locked during a call, while one rings or right after it, with something else on the glass: stay
+                    # lit, but hide it.
+                    self.cover_visible = True
+                    self.cover_committed = False
+                    self._show_cover()
+                    self._cover_release_deadline = now + self.lock_cover_min_age_secs
+                    self._schedule_cover_release(self.lock_cover_min_age_secs)
+                elif self.in_call:
+                    self._uncovered_for_call = not self._lock_paint_confirmed
+                else:
+                    self._arm_idle(now)
             if self.page_reports and self.cover_visible and not self.screen_off:
                 if self._waits_for_page():
                     self._hold_for_page(now)
                 else:
                     self._release_when_drawn(now)
         elif not self.locked and prev_locked:
+            self._end_talk()
             self._lock_pending = False
             self._locked_at = None
             self._lock_paint_confirmed = False
@@ -735,6 +783,12 @@ class ScreenController:
 
     def on_power_key(self, value, now):
         if value == 1:
+            first_ended_at, self._short_press_ended_at = self._short_press_ended_at, None
+            if first_ended_at is not None and now - first_ended_at <= TALK_SECOND_PRESS_SECS and self._may_talk():
+                self._power_down_at = None
+                self._power_down_screen_off = None
+                self._start_talk(now)
+                return "talk"
             self._power_down_at = now
             self._power_down_screen_off = self.screen_off
             return None
@@ -748,6 +802,7 @@ class ScreenController:
             return None
         if (now - down_at) >= self.short_press_max_secs:
             return "long_press_ignored"
+        self._short_press_ended_at = now
         if not started_off:
             # Press began while awake: even if the kernel persisted device-lock.json and
             # on_lock_changed already started blanking before this release reached kiosk,
@@ -773,6 +828,26 @@ class ScreenController:
             return "wake"
         return "already_awake"
 
+    def _may_talk(self):
+        """During a call the power key keeps its one meaning."""
+        return not self.ringing_in and not self.page_call
+
+    def _start_talk(self, now):
+        """The second press: the phone listens, with the screen lit, whatever the first press did to it."""
+        self.talking = True
+        self._talk(True)
+        locks_now = not self.locked and not self._lock_pending
+        if locks_now:
+            # The machine locks the phone on one of the two presses, with or without a PIN. Its word must not darken the
+            # screen again, and the unlocked screen goes under the cover until the lock screen is drawn.
+            self._lock_pending = True
+            self._locked_at = now
+            self._lock_paint_confirmed = False
+        if self.screen_off or locks_now:
+            self._wake(now, absorb_touch=True)
+        else:
+            self._arm_idle(now)
+
     def on_touch(self, is_down, now):
         if self.screen_off:
             if is_down:
@@ -782,7 +857,7 @@ class ScreenController:
             return None
         if self.cover_visible:
             return None
-        if self.locked and not self.ringing_in:
+        if self.locked and not self.in_call:
             if (now - self._last_touch_reset) >= TOUCH_ACTIVITY_COALESCE_SECS:
                 self._last_touch_reset = now
                 self._arm_idle(now)
@@ -797,11 +872,17 @@ class ScreenController:
         return None
 
     def on_call_ringing(self, ringing_in, now):
+        return self.on_call_state(ringing_in, self.call_active, now)
+
+    def on_call_state(self, ringing_in, call_active, now):
         ringing_in = bool(ringing_in)
-        if ringing_in == self.ringing_in:
+        call_active = bool(call_active)
+        if ringing_in == self.ringing_in and call_active == self.call_active:
             return None
         self.ringing_in = ringing_in
+        self.call_active = call_active
         if ringing_in:
+            self._end_talk()
             self._disarm_idle()
             if self.screen_off:
                 self._wake(now, absorb_touch=False)
@@ -814,6 +895,14 @@ class ScreenController:
                 return "hold_cover"
             if self.cover_visible:
                 self._hide_cover_now()
+            return "hold_awake"
+        if call_active:
+            self._disarm_idle()
+            if self.cover_neutral:
+                self._show_neutral(False)
+            if self.cover_visible and not self.screen_off and self.page_reports and not self._waits_for_page():
+                self._release_when_drawn(now)
+                return "drawn"
             return "hold_awake"
         if self.cover_neutral:
             self._show_neutral(False)
@@ -917,6 +1006,7 @@ class ScreenGuard:
     _page = None
     _page_source = None
     _neutral = None
+    _talk_pressed_ms = None
 
     def __init__(self, *, lock_state_path=None, screen_state_path=None):
         from gi.repository import Gdk, Gio, GLib, Gtk, GtkLayerShell as Layer
@@ -954,6 +1044,7 @@ class ScreenGuard:
             schedule_cover_release=self._schedule_cover_release,
             cancel_cover_release=self._cancel_cover_release,
             show_neutral=self._show_neutral,
+            talk=self._talk,
         )
         self.use = ScreenUse(self._write_state)
         self._write_state()
@@ -973,6 +1064,7 @@ class ScreenGuard:
         report = self._page.glass_report()
         fd = self._page.fileno()
         self.controller.on_page_shows(report, time.monotonic())
+        self.controller.on_page_listens(self._page.page_listens(), time.monotonic())
         if fd is None:
             self._page_source = GLib.timeout_add_seconds(2, self._watch_page)
         else:
@@ -989,13 +1081,20 @@ class ScreenGuard:
             self._watch_page()
             return False
         self.controller.on_page_shows(report, time.monotonic())
+        self.controller.on_page_listens(self._page.page_listens(), time.monotonic())
         return True
 
     def _write_state(self, blanked=None):
         if blanked is not None:
             self._blanked = blanked
         use = self.use.state() if self.use else None
-        write_screen_state_file(self.screen_state_path, self._blanked, pid=os.getpid(), use=use)
+        write_screen_state_file(
+            self.screen_state_path, self._blanked, pid=os.getpid(), use=use, talk_pressed_ms=self._talk_pressed_ms
+        )
+
+    def _talk(self, on):
+        self._talk_pressed_ms = time.clock_gettime_ns(time.CLOCK_BOOTTIME) // 1_000_000 if on else None
+        self._write_state()
 
     def _make_cover(self):
         Gtk = self._Gtk
@@ -1343,12 +1442,14 @@ class ScreenGuard:
             self._update_calls()
 
     def _update_calls(self, *_):
-        ringing = any(
-            self._cached(proxy, "State") == MM_CALL_RINGING_IN
+        states = [
+            self._cached(proxy, "State")
             for proxy in self._calls.values()
             if proxy
-        )
-        self.controller.on_call_ringing(ringing, time.monotonic())
+        ]
+        ringing = MM_CALL_RINGING_IN in states
+        active = any(state in MM_CALL_ACTIVE_STATES for state in states)
+        self.controller.on_call_state(ringing, active, time.monotonic())
 
     def dispose(self):
         self._cancel_idle()

@@ -111,6 +111,7 @@ impl KernelRuntimeOwnedState {
             };
             task
         };
+        self.keep_guest_mark(&task, prompt)?;
         // A workflow node turn dispatched before an upgrade keeps its live node, so
         // the run stays supervised and its continuation stays in the invocation.
         let live_run = prompt.workflow_run_id().is_some_and(|run| {
@@ -1282,6 +1283,9 @@ impl KernelRuntimeState {
                 "cross_room_child": session.id() != target_room && target.parent_agent_id() == Some(sender.id()),
                 "no_reply":!reply_requested,"attachments":attachments}),
         );
+        if self.sends_for_a_guest(session, sender) {
+            event.payload["for_a_guest"] = true.into();
+        }
         event.urgent = urgent;
         event.reply_requested = reply_requested;
         self.owned
@@ -1343,7 +1347,7 @@ impl KernelRuntimeState {
                 if urgent { "urgent" } else { "next turn" }
             ),
         );
-        if waiting_for_usage {
+        if waiting_for_usage && !(event.urgent && self.resume_for_urgent_message(target).await?) {
             self.publish_task_change(target_room);
             let name = target.alias().unwrap_or(target.agent_ref());
             let (status, note) = if event.urgent {
@@ -1449,7 +1453,11 @@ impl KernelRuntimeState {
     ) -> tokio::task::JoinHandle<Result<super::agent_inbox_delivery::InboxDeliveryOutcome, String>>
     {
         let state = self.as_kernel();
+        #[cfg(test)]
+        let delivery_guard = self.in_flight_inbox_deliveries.track();
         tokio::spawn(async move {
+            #[cfg(test)]
+            let _delivery_guard = delivery_guard;
             match Box::pin(state.deliver_agent_inbox_with_outcome(&room, &agent)).await {
                 Ok(outcome) => Ok(outcome),
                 Err(error) => {
@@ -1648,10 +1656,20 @@ impl KernelRuntimeState {
         }
     }
     /// Settles a task held for background calls, now that they ended, the notification turn
-    /// passed or the hold ran out. A turn that never answered is left to the ordinary sweep.
+    /// passed or the hold ran out. One that never answered finishes as a silent turn, or fails if
+    /// the provider's program ended first.
     pub(super) async fn release_held_task(
         &self,
         task: &AgentTaskExecution,
+    ) -> Result<(), DaemonError> {
+        self.release_held_task_after(task, None).await
+    }
+    /// `failure` is how the follow-up turn failed that releases the task. The run can still look
+    /// alive then: its end is handled after the batch that reported it.
+    pub(super) async fn release_held_task_after(
+        &self,
+        task: &AgentTaskExecution,
+        failure: Option<&crate::provider::TurnOutcome>,
     ) -> Result<(), DaemonError> {
         let source = crate::session::PromptQueueItem::new(
             task.prompt_id.clone(),
@@ -1660,8 +1678,25 @@ impl KernelRuntimeState {
             "",
             crate::session::PromptStatus::Completed,
         );
-        let settlement = self.owned.settle_answered_unsettled_turn(task)?;
+        let mut settlement = self.owned.settle_answered_unsettled_turn(task)?;
+        if settlement.is_none() && self.owned.held_turn_answered_elsewhere(task)? {
+            // The turn that took in the call's end still runs: its own end finishes this task.
+            return Ok(());
+        }
         if settlement.is_none() {
+            let failed = failure
+                .filter(|outcome| outcome.is_error())
+                .and_then(|outcome| {
+                    let held = self.owned.background_holds.get(&task.task_id)?;
+                    Some((held, outcome.clone()))
+                })
+                .or_else(|| self.owned.held_task_of_ended_run(task));
+            if let Some((held, outcome)) = failed {
+                return self.fail_held_task(&task.task_id, held, &outcome).await;
+            }
+            // Row 1899: a task is held only after its turn ended in order. One that said nothing
+            // finishes like any silent turn; without its hold the sweep takes it for interrupted.
+            settlement = self.owned.settle_silent_held_turn(task, &source)?;
             self.owned.background_holds.release(&task.task_id);
         }
         self.finish_agent_task_settlement(settlement, &source).await
@@ -1747,7 +1782,7 @@ impl KernelRuntimeState {
     /// A prompt steered into a running turn has no turn of its own: its task settles with the
     /// task of the turn it was steered into, and its answer is that turn's reply after the steer.
     /// Left Working, the sweep would find it without an executor and block it as interrupted.
-    async fn settle_prompts_steered_into(
+    pub(super) async fn settle_prompts_steered_into(
         &self,
         task: &AgentTaskExecution,
     ) -> Result<(), DaemonError> {
@@ -1883,10 +1918,16 @@ impl KernelRuntimeState {
             .await?;
         }
         let resources_unsettled = self.owned.agent_task_resources_unsettled(&task)?;
+        // Row 777: a done turn that only left work running is over for its parent.
+        let left_work = resources_unsettled && self.owned.finished_task_left_work(&task)?;
         let publishes_own = !correction
             && matches!(task.state, ExecutionState::Done | ExecutionState::Cancelled)
-            && !resources_unsettled;
+            && (!resources_unsettled || left_work);
         let mut turn_ended = !correction && task.state != ExecutionState::Working;
+        if correction && task.goal.is_some() {
+            // The goal goes on in its next prompt. A wait this turn ended is told before that.
+            self.publish_other_finished_tasks(&task).await?;
+        }
         if correction {
             let mut text = self.owned.task_correction_text(&task)?;
             if let Some(goal) = self.owned.goal_continuation_context(&task)? {
@@ -1977,8 +2018,13 @@ impl KernelRuntimeState {
             }
         }
         if publishes_own {
-            self.publish_agent_task_completion(&task, failure, public_answer)
-                .await?;
+            if left_work {
+                self.tell_parent_of_finish(&task, failure, public_answer)
+                    .await?;
+            } else {
+                self.publish_agent_task_completion(&task, failure, public_answer)
+                    .await?;
+            }
             if let Some(run) = task.provider_run_id.as_deref() {
                 for (held_id, _) in
                     self.owned
@@ -2011,6 +2057,16 @@ impl KernelRuntimeState {
         }
         // A followed agent's end is owed to its followers on other kernels now.
         self.spawn_peer_agent_outcome_delivery();
+        // A task the usage limit leaves blocked is not finished, and the stop has its own status:
+        // without this the agent above would hear nothing until something else ends the task.
+        if changed && self.owned.fresh_usage_stop(&task).is_some() {
+            // A parent that cannot start now must not cut short this agent's own settlement: the
+            // stored notice is delivered by the sweep.
+            if let Err(error) = Box::pin(self.announce_blocked_task(&task)).await {
+                tracing::warn!(%error, agent_id=%task.agent_id,
+                    "child_blocked not delivered yet; the sweep delivers it");
+            }
+        }
         if let Some((failure, reason)) = &failed {
             Box::pin(self.tell_failed_turn(&task, source, failure, reason, changed)).await?;
         }
@@ -2184,6 +2240,7 @@ impl KernelRuntimeState {
         if self.owned.agent_store.get_agent(&task.agent_id)?.archived() {
             return Ok(());
         }
+        self.owned.device.spoken_turns().hand_on(&task.task_id, &id);
         let workflow = self.owned.agent_workflow_task_context(task)?;
         let workflow_attachment = workflow
             .as_ref()
@@ -2248,11 +2305,15 @@ impl KernelRuntimeState {
             Some((run, node)) => prompt.with_workflow_context(run, node),
             None => prompt,
         };
-        let prompt = if is_check {
+        let mut prompt = if is_check {
             prompt.with_prompt_origin(crate::session::PromptOrigin::CompletionCheck)
         } else {
             prompt
         };
+        if task.for_a_guest {
+            let guest = crate::session::PromptWriter::Guest;
+            prompt.mark_written_by(guest, crate::session::unix_epoch_ms());
+        }
         self.log_task_continuation_decision(task);
         let mut submission = self
             .submit_prepared_prompt_with_queue_policy(
@@ -2290,6 +2351,10 @@ impl KernelRuntimeState {
         step.enter("provider stall notices");
         if let Err(error) = self.reconcile_provider_stalls(now).await {
             tracing::warn!(%error, "provider stall notices will be reconciled in the next pass");
+        }
+        step.enter("the agents of deleted addresses");
+        if let Err(error) = Box::pin(self.end_agents_of_gone_triggers()).await {
+            tracing::warn!(%error, "agents of deleted triggers' visitors are put away in the next pass");
         }
         step.enter("the lost-workspace check");
         Box::pin(self.end_turns_on_lost_workspace()).await;
@@ -2708,6 +2773,11 @@ impl KernelRuntimeState {
             let terminal_task = child_task
                 .as_ref()
                 .filter(|t| matches!(t.state, ExecutionState::Done | ExecutionState::Cancelled));
+            if let Some(child) = terminal_task {
+                if !self.child_end_published(child).await? {
+                    continue;
+                }
+            }
             // The child's recorded terminal is its result: a receipt turn that finished an older
             // wait recorded its own answer there, which the older prompt's history does not hold.
             let recorded = terminal_task
@@ -2895,7 +2965,19 @@ impl KernelRuntimeState {
                         turn.session_id == task.room_id
                             && turn.agent_id == task.agent_id
                             && turn.prompt_id == task.prompt_id
-                    }));
+                    }))
+            // The prompt waits for a provider that is still starting. OpenCode may install what
+            // the person's own tools need first, which takes minutes (row 2144). The prompt goes out
+            // a moment after the provider is ready, so its time to get there counts from then.
+            || self
+                .owned
+                .provider_store
+                .get_run_for_agent(&task.room_id, &task.agent_id)
+                .is_some_and(|run| {
+                    run.state() == crate::provider::ProviderRunState::Starting
+                        || (task.provider_run_id.is_none()
+                            && now.saturating_sub(run.ready_at_ms()) < ledger::DELIVERY_TIMEOUT_MS)
+                });
         let queued = session
             .queued_prompts_for_agent(&task.agent_id)
             .is_some_and(|q| {

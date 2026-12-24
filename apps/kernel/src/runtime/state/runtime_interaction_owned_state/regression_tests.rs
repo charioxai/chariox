@@ -1557,7 +1557,7 @@ async fn a12_native_approval_blocks_goal_and_answer_resumes_same_turn() {
     assert!(later.goal.as_ref().unwrap().paused);
     assert_eq!(
         later.reason,
-        "Goal paused by owner; obligations remain supervised"
+        "Paused. Work already running continues until you resume."
     );
 }
 

@@ -1,7 +1,7 @@
 //! Kernel-enforced phone call policy owned by the person.
 //!
-//! Defaults: an inbound call rings for the person (only blocked numbers are declined), nothing is
-//! auto-answered, and outbound calls an agent asks for need the person's confirmation.
+//! Defaults: an inbound call rings for the person (only blocked numbers are declined) and nothing
+//! is auto-answered.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -194,13 +194,11 @@ impl QuietHours {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct CallPolicy {
     pub inbound_mode: InboundCallMode,
     pub allowed_numbers: Vec<String>,
     pub blocked_numbers: Vec<String>,
-    pub outbound_requires_confirmation: bool,
-    pub outbound_allowed_numbers: Vec<String>,
     pub max_call_duration_secs: u32,
     pub quiet_hours: Option<QuietHours>,
     /// Optional home country calling code (e.g. `"+44"`) used to map national trunk-`0`
@@ -278,8 +276,6 @@ impl Default for CallPolicy {
             inbound_mode: InboundCallMode::AskOwner,
             allowed_numbers: Vec::new(),
             blocked_numbers: Vec::new(),
-            outbound_requires_confirmation: true,
-            outbound_allowed_numbers: Vec::new(),
             max_call_duration_secs: DEFAULT_MAX_CALL_DURATION_SECS,
             quiet_hours: None,
             default_country_code: None,
@@ -295,14 +291,6 @@ pub enum InboundDecision {
     AutoAnswer,
     AskOwner { reason: String },
     Decline { reason: String },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "decision", rename_all = "snake_case")]
-pub enum OutboundDecision {
-    Allow,
-    RequireOwnerConfirmation { number: String },
-    Deny { reason: String },
 }
 
 impl CallPolicy {
@@ -345,11 +333,6 @@ impl CallPolicy {
             inbound_mode: self.inbound_mode,
             allowed_numbers: normalize_number_list(&self.allowed_numbers, "allowed_numbers")?,
             blocked_numbers: normalize_number_list(&self.blocked_numbers, "blocked_numbers")?,
-            outbound_requires_confirmation: self.outbound_requires_confirmation,
-            outbound_allowed_numbers: normalize_number_list(
-                &self.outbound_allowed_numbers,
-                "outbound_allowed_numbers",
-            )?,
             max_call_duration_secs: self.max_call_duration_secs,
             quiet_hours: self.quiet_hours,
             default_country_code,
@@ -423,39 +406,6 @@ impl CallPolicy {
                     };
                 }
                 InboundDecision::AutoAnswer
-            }
-        }
-    }
-
-    pub fn evaluate_outbound(&self, raw_number: &str) -> OutboundDecision {
-        let number = match normalize_phone_number(raw_number) {
-            Ok(number) => number,
-            Err(error) => {
-                return OutboundDecision::Deny {
-                    reason: format!("invalid destination number: {error}"),
-                };
-            }
-        };
-
-        if list_contains_number(&self.blocked_numbers, &number) {
-            return OutboundDecision::Deny {
-                reason: format!("destination {number} is blocked by call policy"),
-            };
-        }
-
-        let in_outbound_allowlist = list_contains_number(&self.outbound_allowed_numbers, &number);
-
-        if self.outbound_requires_confirmation {
-            if in_outbound_allowlist {
-                OutboundDecision::Allow
-            } else {
-                OutboundDecision::RequireOwnerConfirmation { number }
-            }
-        } else if self.outbound_allowed_numbers.is_empty() || in_outbound_allowlist {
-            OutboundDecision::Allow
-        } else {
-            OutboundDecision::Deny {
-                reason: format!("destination {number} is not on the outbound allowlist"),
             }
         }
     }

@@ -8,9 +8,15 @@ pub(super) enum RecoveryAction {
     Resume,
     Cancel,
     StartFresh,
+    EndCommand,
+    KeepWaiting,
 }
 
 impl RecoveryAction {
+    const COMMAND_CHOICES: [(Self, &'static str, &'static str); 2] = [
+        (Self::EndCommand, "end_command", "End command"),
+        (Self::KeepWaiting, "keep_waiting", "Keep waiting"),
+    ];
     const CHOICES: [(Self, &'static str, &'static str); 3] = [
         (Self::Resume, "resume", "Resume"),
         (Self::Cancel, "cancel", "Cancel"),
@@ -18,11 +24,20 @@ impl RecoveryAction {
     ];
 
     /// A workflow step is recovered only inside its run: a fresh agent would not carry the
-    /// step's node binding or completion authority, so that choice is not offered for it.
-    pub(super) fn choices(workflow_node: bool) -> Vec<RuntimeInteractionChoice> {
+    /// step's node binding or completion authority, so that choice is not offered for it. A
+    /// visitor's agent stays in its place: a fresh one would run a stranger's text as the owner's.
+    pub(super) fn choices(same_agent_only: bool) -> Vec<RuntimeInteractionChoice> {
         Self::CHOICES
             .into_iter()
-            .filter(|(action, _, _)| !(workflow_node && *action == Self::StartFresh))
+            .filter(|(action, _, _)| !(same_agent_only && *action == Self::StartFresh))
+            .map(|(_, key, label)| RuntimeInteractionChoice::new(key, label, key, None))
+            .collect()
+    }
+
+    /// For a command that stands still: only the command ends, never the turn.
+    pub(super) fn command_choices() -> Vec<RuntimeInteractionChoice> {
+        Self::COMMAND_CHOICES
+            .into_iter()
             .map(|(_, key, label)| RuntimeInteractionChoice::new(key, label, key, None))
             .collect()
     }
@@ -30,6 +45,7 @@ impl RecoveryAction {
     pub(super) fn from_choice(choice: &str) -> Option<Self> {
         Self::CHOICES
             .into_iter()
+            .chain(Self::COMMAND_CHOICES)
             .find_map(|(action, key, _)| (key == choice).then_some(action))
     }
 }
@@ -40,11 +56,24 @@ impl KernelRuntimeState {
         notice: &StallNotice,
         action: RecoveryAction,
     ) -> Result<(), DaemonError> {
+        self.apply_stall_action_at(notice, action, crate::session::unix_epoch_ms())
+            .await
+    }
+
+    pub(super) async fn apply_stall_action_at(
+        &self,
+        notice: &StallNotice,
+        action: RecoveryAction,
+        now: u64,
+    ) -> Result<(), DaemonError> {
+        if let Some(still) = &notice.still {
+            return self.end_still_command(notice, still, action).await;
+        }
         let room = self.stall_room(&notice.room)?;
-        let activity = self.agent_activity_for_session(&room);
+        let activity = self.agent_activity_for_session_at(&room, None, now);
         if activity
             .get(&notice.agent)
-            .and_then(|activity| stall_notice(&room, &notice.agent, activity))
+            .and_then(|activity| stall_notice(&room, &notice.agent, activity, now))
             .as_ref()
             != Some(notice)
         {
@@ -72,6 +101,48 @@ impl KernelRuntimeState {
         }
         self.recover_stalled_turn(notice, &agent, &prompt, action)
             .await
+    }
+
+    /// Ends the command the decision named, as long as it is there. A moment in which it ran since
+    /// the question changes nothing: the person or the agent above meant this command. The tool
+    /// call returns with the command's end and the turn goes on.
+    /// A command the last look no longer found has ended by itself; one that ended since that look
+    /// is reported by the stop, which looks again.
+    async fn end_still_command(
+        &self,
+        notice: &StallNotice,
+        still: &StillCommand,
+        action: RecoveryAction,
+    ) -> Result<(), DaemonError> {
+        let Some(run) = notice
+            .run
+            .clone()
+            .filter(|_| action == RecoveryAction::EndCommand)
+        else {
+            return Ok(());
+        };
+        let process_id = still.process_id.clone();
+        let there = tokio::task::spawn_blocking(move || {
+            crate::runtime::process_resources::lists_process(&run, &process_id)
+        })
+        .await
+        .map_err(|error| DaemonError::LocalTransport {
+            operation: "end a standing command",
+            message: error.to_string(),
+        })?;
+        if !there {
+            return Ok(());
+        }
+        let agent = self.owned.agent_store.get_agent(&notice.agent)?;
+        self.stop_session_processes(
+            &notice.room,
+            agent.owner_user_id(),
+            crate::runtime::process_resources::ProcessControlTarget::Process {
+                process_id: still.process_id.clone(),
+            },
+        )
+        .await
+        .map(|_| ())
     }
 
     /// Re-checks live runtime activity so `Resume` never cancels or restarts a turn that is
@@ -176,6 +247,9 @@ impl KernelRuntimeState {
                         .into(),
             });
         }
+        if action == RecoveryAction::StartFresh {
+            agent.refuse_copy_of_visitors_agent("recover stalled turn")?;
+        }
         if action == RecoveryAction::Resume {
             if let Ok(room) = self.stall_room(&notice.room) {
                 if self.turn_has_active_work(&room, agent.id(), notice.run.as_deref()) {
@@ -258,6 +332,7 @@ impl KernelRuntimeState {
             .with_account_profile(agent.provider_account_profile())
             .with_spawn_key(id);
         request.stall_recovery = true;
+        request.works_for_a_guest = agent.works_for_a_guest();
         request.model = agent.model().map(str::to_owned);
         request.effort = agent.effort().map(str::to_owned);
         request.worktree_id = agent.worktree_id().map(str::to_owned);
@@ -270,7 +345,48 @@ impl KernelRuntimeState {
         if let Some(remote) = agent.remote_execution() {
             request.kernel_ref = Some(remote.worker_kernel_id.clone());
         }
-        self.spawn_agent(request).await
+        let replacement = self.spawn_agent(request).await?;
+        self.owned
+            .copy_agent_instructions(agent.id(), &replacement)?;
+        Ok(replacement)
+    }
+
+    /// `original` once more, as the prompt `id`, told to go on from what is already done.
+    pub(in crate::runtime::state) fn interrupted_request_again(
+        &self,
+        agent: &AgentInstance,
+        original: &PromptQueueItem,
+        id: String,
+        notes: Option<&str>,
+    ) -> Result<crate::app::KernelPreparedPromptSubmission, DaemonError> {
+        let room = agent.session_id();
+        let attachment = self.ensure_agent_message_attachment(room, agent)?;
+        let mut context = "Continue the interrupted request. Check the current state and pick up from the progress already made.".to_owned();
+        if let Some(notes) = notes {
+            context.push_str("\n\nNotes from the previous agent:\n");
+            context.push_str(notes);
+        }
+        let mut prompt = PromptQueueItem::new(
+            id,
+            attachment,
+            agent.id(),
+            original.prompt(),
+            PromptStatus::Queued,
+        )
+        .with_attachments(original.attachments().to_vec())
+        .with_hidden_system_context(context);
+        if original.a_guest_wrote() {
+            let guest = crate::session::PromptWriter::Guest;
+            prompt.mark_written_by(guest, crate::session::unix_epoch_ms());
+        }
+        let mut prepared = crate::app::KernelPreparedPromptSubmission {
+            session_id: room.into(),
+            prompt,
+            force_queue: false,
+            refresh_projection: true,
+        };
+        prepared.prepare_task_prompt_identity(|| self.owned.session_store.reserve_prompt_id())?;
+        Ok(prepared)
     }
 
     pub(in crate::runtime::state) async fn retry_stalled_prompt(
@@ -279,22 +395,63 @@ impl KernelRuntimeState {
         original: &PromptQueueItem,
         notes: Option<&str>,
     ) -> Result<(), DaemonError> {
+        let prepared = self.interrupted_request_again(
+            agent,
+            original,
+            self.owned.session_store.reserve_prompt_id(),
+            notes,
+        )?;
+        let submission = self.submit_prepared_prompt(prepared).await?;
+        if let Some(dispatch) = submission.dispatch {
+            self.spawn_prompt_dispatch(dispatch, self.provider_runtime_lanes.clone());
+        }
+        if let Some(dispatch) = submission.remote_dispatch {
+            self.spawn_remote_prompt_dispatch(dispatch);
+        }
+        Ok(())
+    }
+
+    /// Row 1601: continues once after a mid-turn provider process crash (`ProviderCrashed`).
+    /// When the provider preserves a resumable conversation session, send a continuation
+    /// instruction instead of re-sending the original prompt verbatim so already-executed
+    /// steps are not triggered a second time.
+    pub(in crate::runtime::state) async fn continue_crashed_prompt(
+        &self,
+        agent: &AgentInstance,
+        original: &PromptQueueItem,
+    ) -> Result<(), DaemonError> {
         let room = agent.session_id();
         let attachment = self.ensure_agent_message_attachment(room, agent)?;
-        let prompt = PromptQueueItem::new(
-            self.owned.session_store.reserve_prompt_id(),
-            attachment,
-            agent.id(),
-            original.prompt(),
-            PromptStatus::Queued,
-        )
-        .with_attachments(original.attachments().to_vec());
-        let mut context = "Continue the interrupted request. Check the current state and pick up from the progress already made.".to_owned();
-        if let Some(notes) = notes {
-            context.push_str("\n\nNotes from the previous agent:\n");
-            context.push_str(notes);
+        let has_resume_session = !agent.provider_resume_state().is_empty();
+        let mut prompt = if has_resume_session {
+            PromptQueueItem::new(
+                self.owned.session_store.reserve_prompt_id(),
+                attachment,
+                agent.id(),
+                "Continue from where the previous turn was interrupted. Do not repeat any steps, commands, or actions you already completed.",
+                PromptStatus::Queued,
+            )
+            .with_hidden_system_context(format!(
+                "The previous provider process stopped unexpectedly before finishing the reply. Your resumed conversation already contains the original request and any steps executed before the crash; check the current state and finish only the remaining work without repeating already executed steps.\n\nThe interrupted request was:\n{}",
+                original.prompt(),
+            ))
+        } else {
+            PromptQueueItem::new(
+                self.owned.session_store.reserve_prompt_id(),
+                attachment,
+                agent.id(),
+                original.prompt(),
+                PromptStatus::Queued,
+            )
+            .with_attachments(original.attachments().to_vec())
+            .with_hidden_system_context(
+                "Continue the interrupted request. The previous provider process stopped unexpectedly mid-turn; check the current state first and do not repeat any steps, commands, or actions already completed.",
+            )
+        };
+        if original.a_guest_wrote() {
+            let guest = crate::session::PromptWriter::Guest;
+            prompt.mark_written_by(guest, crate::session::unix_epoch_ms());
         }
-        let prompt = prompt.with_hidden_system_context(context);
         let mut prepared = crate::app::KernelPreparedPromptSubmission {
             session_id: room.into(),
             prompt,

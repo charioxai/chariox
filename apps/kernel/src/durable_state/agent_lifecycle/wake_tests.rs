@@ -1184,6 +1184,56 @@ fn a03_overdue_wake_cold_admission_has_a_bounded_clock_without_fake_progress() {
         .unwrap());
 }
 
+/// Row 1874: one wake carries several events. The task it resumes is starting, not abandoned, also
+/// when another event comes first in that wake.
+#[test]
+fn row1874_a_wake_whose_later_event_names_the_task_is_its_admission() {
+    let f = Fixture::new();
+    f.create("process", "process", None, None);
+    f.wait_on(&["process"]);
+    f.apply(Operation::Occur(occurrence(
+        "room",
+        "agent",
+        "peer",
+        "earlier-message",
+        "message",
+        serde_json::json!({"message": "read this too"}),
+    )));
+    f.apply(Operation::ProcessExited {
+        id: "process".into(),
+        exit_code: Some(0),
+        tail: "built".into(),
+        now: 300_000,
+    });
+    let events = f.inbox();
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0].kind, "message");
+    f.apply(Operation::Attempt {
+        room: "room".into(),
+        agent: "agent".into(),
+        sequence: events[0].sequence,
+        prompt: "bundled-wake".into(),
+        target: None,
+        run: None,
+        now: 300_001,
+        work: None,
+        through: events[1].sequence,
+    });
+    let task = f.task();
+    assert_eq!(task.pending_prompt_id.as_deref(), Some("bundled-wake"));
+    assert!(lacks_live_executor(&task, 300_002, false, false));
+    assert!(
+        f.store
+            .agent_has_live_wake_admission(&task, || 300_002)
+            .unwrap(),
+        "the regular check would end the task's old turn and tell its parent"
+    );
+    assert!(!f
+        .store
+        .agent_has_live_wake_admission(&task, || 300_001 + DELIVERY_TIMEOUT_MS)
+        .unwrap());
+}
+
 // MP-09/MP-11: a long-lived inbox must retain the exact new admission witness.
 #[test]
 fn a03_wake_admission_survives_more_than_one_page_of_handled_history() {

@@ -183,6 +183,79 @@ async fn the_battery_is_read_when_upower_says_it_changed_and_never_on_a_timer() 
     assert_eq!(upower.reads.load(Ordering::SeqCst), 1);
 }
 
+/// Battery saving on a machine whose watcher runs, with the file its own services read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn battery_saving_asks_at_twenty_percent_and_ends_at_eighty_on_the_charger() {
+    let temp = TestTempDir::new("device-battery-saving");
+    let bus = PrivateBus::start(temp.path(), "system");
+    let upower = UPowerWorld::charging_at(60.0);
+    upower.set(DISCHARGING, 60.0, LEVEL_NONE);
+    let service = upower.serve(&bus).await;
+    let mode = temp.path().join("battery-mode");
+    let mut environment = bus.environment(temp.path());
+    environment.waits.event_hold = Duration::from_millis(200);
+    environment.battery_mode_path = Some(mode.clone());
+    let services = Arc::new(DeviceServices::new(environment));
+    let mut question = services.battery_question();
+    let (signals, mut reported) = mpsc::channel(64);
+    let watcher = tokio::spawn({
+        let services = services.clone();
+        async move { services.watch_events(signals).await }
+    });
+    let ignored = tokio::spawn(async move { while reported.recv().await.is_some() {} });
+    let charge = |state: u32, percent: f64| {
+        upower.set(state, percent, LEVEL_NONE);
+        let service = &service;
+        async move {
+            let changed = vec![
+                ("State", Value::from(state)),
+                ("Percentage", Value::from(percent)),
+            ];
+            properties_changed(service, DISPLAY_DEVICE, UPOWER_DEVICE, changed).await;
+        }
+    };
+    let told = || std::fs::read_to_string(&mode).unwrap();
+    macro_rules! asks {
+        ($expected:expr) => {
+            tokio::time::timeout(
+                Duration::from_secs(20),
+                question.wait_for(|asks| *asks == Some($expected)),
+            )
+            .await
+            .expect("the question changes within 20 s")
+            .unwrap()
+        };
+    }
+    asks!(BatteryQuestion::No);
+    assert_eq!(told(), "normal\n");
+
+    // Only the charge moves, as while a phone lies on the table.
+    upower.set(DISCHARGING, 19.6, LEVEL_NONE);
+    let moved = vec![("Percentage", Value::from(19.6))];
+    properties_changed(&service, DISPLAY_DEVICE, UPOWER_DEVICE, moved).await;
+    asks!(BatteryQuestion::At { percent: 20 });
+
+    let turn_on = crate::local::PowerCommand::SetBatterySaving { enabled: true };
+    services
+        .handle(DeviceCommand::Power(turn_on))
+        .await
+        .unwrap();
+    asks!(BatteryQuestion::No);
+    assert_eq!(told(), "saving\n");
+
+    charge(CHARGING, 80.0).await;
+    for _ in 0..1000 {
+        if !services.battery_saving_on().await {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(!services.battery_saving_on().await);
+    assert_eq!(told(), "normal\n");
+    watcher.abort();
+    ignored.abort();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_sim_that_waits_for_its_pin_is_a_condition_until_it_is_unlocked() {
     let mut machine = machine();

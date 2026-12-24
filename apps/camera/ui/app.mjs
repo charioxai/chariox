@@ -6,6 +6,7 @@
 import { startCameraBoot } from './boot.mjs';
 import { createPreviewLoop, gallerySignature, zoomBarSignature } from './preview-loop.mjs';
 import { createThumbLoader } from './thumb-loader.mjs';
+import { createUndoBar } from './undo-bar.mjs';
 import { createViewRequestFollower } from './view-request.mjs';
 
 const el = (id) => document.getElementById(id);
@@ -145,7 +146,6 @@ function applyCameraState(camState) {
   const cam = activeCamera(camState);
   const settings = camState.settings || {};
   const active = camState.active || {};
-  const policy = camState.policy || { allow_agents: 'allow' };
 
   const mode = settings.mode || 'photo';
   app.dataset.mode = mode;
@@ -229,18 +229,39 @@ function applyCameraState(camState) {
   el('resolution-choice').textContent = resolutionLabel(settings.resolution);
   el('select-resolution').disabled = !cam?.resolutions?.length;
 
-  for (const btn of el('policy-choices').querySelectorAll('[data-policy]')) {
-    const selected = btn.dataset.policy === policy.allow_agents;
-    btn.classList.toggle('active', selected);
-    btn.setAttribute('role', 'radio');
-    btn.setAttribute('aria-checked', String(selected));
-  }
-
   const dir = folderLabel(camState.save_dir);
   el('save-dir-note').textContent = `Saved to ${dir}`;
   el('gallery-subtitle').textContent = dir;
 
   renderGallery(camState.gallery || []);
+
+  const deleted = camState.deleted || [];
+  if (deleted.some((item) => item.path === state.selectedMedia?.path)) closeLightbox();
+  undoBar.follow(deleted);
+}
+
+const undoBar = createUndoBar({
+  bar: el('undo-bar'),
+  text: el('undo-text'),
+  undo: el('btn-undo'),
+  dismiss: el('btn-undo-dismiss'),
+  isInView: () => !document.hidden && isGalleryGridVisible(),
+  onUndo: undoDelete,
+});
+
+/** Brings `item` back and tells whether it is back. */
+async function undoDelete(item) {
+  hideBanner();
+  try {
+    const res = await call('camera_undo_delete', { path: item.path });
+    applyCameraState(res.state);
+    const index = state.galleryItems.findIndex(({ name }) => name === item.name);
+    el('gallery-grid').children[index]?.focus();
+    return true;
+  } catch (err) {
+    showBanner(err?.message || 'Could not bring this item back. Try again.');
+    return false;
+  }
 }
 
 function makeCardPlaceholder(label) {
@@ -371,6 +392,17 @@ function renderGallery(items) {
   flushGalleryMedia(renderToken);
 }
 
+function makeLightboxNote(title, detail) {
+  const note = document.createElement('div');
+  note.className = 'lightbox-video-box';
+  const heading = document.createElement('strong');
+  heading.textContent = title;
+  const text = document.createElement('span');
+  text.textContent = detail;
+  note.append(heading, text);
+  return note;
+}
+
 async function openLightbox(item) {
   state.selectedMedia = item;
   el('lightbox-name').textContent = item.name;
@@ -404,21 +436,11 @@ async function openLightbox(item) {
       img.src = url;
       body.appendChild(img);
     } else {
-      const box = document.createElement('div');
-      box.className = 'lightbox-video-box';
-      const title = document.createElement('strong');
-      title.textContent = 'Photo saved to Files';
-      const sub = document.createElement('span');
-      sub.textContent = item.name;
-      box.append(title, sub);
-      body.appendChild(box);
+      body.appendChild(makeLightboxNote('Photo saved to Files', item.name));
     }
   } else {
-    const box = document.createElement('div');
-    box.className = 'lightbox-video-box';
     const secs = Math.max(1, Math.round((item.duration_ms || 3000) / 1000));
-    box.innerHTML = `<strong>Video clip (${secs}s)</strong><span>Saved to Files: ${item.name}</span>`;
-    body.appendChild(box);
+    body.appendChild(makeLightboxNote(`Video clip (${secs}s)`, `Saved to Files: ${item.name}`));
   }
 }
 
@@ -448,6 +470,7 @@ function showView(view) {
   if (view === 'album') {
     el('camera-app').dataset.view = 'gallery';
     flushGalleryMedia();
+    undoBar.run();
     ensureChangeFeedStarted();
     previewLoop.kick();
   } else {
@@ -551,6 +574,7 @@ async function handleShutter() {
   } finally {
     if (countdownInterval != null) window.clearInterval(countdownInterval);
     el('countdown-overlay').classList.add('hidden');
+    el('rec-badge').classList.toggle('hidden', !state.cameraState?.active?.recording);
     state.capturing = false;
     el('btn-shutter').disabled = false;
     previewLoop.resetPaintedFrame();
@@ -587,7 +611,9 @@ async function startChangeFeedLoop() {
     try {
       const feed = await window.chariox.changes(state.revision, 25000);
       if (feed?.latest) {
-        state.revision = Math.max(state.revision, Number(feed.latest));
+        const latest = Number(feed.latest);
+        // `dropped`: the revisions started again, so the page follows them from the new head.
+        state.revision = feed.dropped ? latest : Math.max(state.revision, latest);
       }
       if (feed?.dropped || (Array.isArray(feed?.changes) && feed.changes.length > 0)) {
         const res = await call('camera_status', {});
@@ -642,18 +668,6 @@ function wireEvents() {
     })));
   });
 
-  for (const btn of el('policy-choices').querySelectorAll('[data-policy]')) {
-    btn.addEventListener('click', async () => {
-      hideBanner();
-      try {
-        const res = await call('camera_set_policy', { allow_agents: btn.dataset.policy });
-        if (res?.state) applyCameraState(res.state);
-      } catch (err) {
-        showBanner(err?.message || 'Could not update camera access rule.');
-      }
-    });
-  }
-
   el('btn-mode-photo').addEventListener('click', () => updateSettings({ mode: 'photo' }));
   el('btn-mode-video').addEventListener('click', () => updateSettings({ mode: 'video' }));
   el('btn-shutter').addEventListener('click', handleShutter);
@@ -665,23 +679,14 @@ function wireEvents() {
 
   el('btn-lightbox-back').addEventListener('click', closeLightbox);
 
-  el('btn-lightbox-delete').addEventListener('click', () => {
-    if (!state.selectedMedia) return;
-    el('delete-question').textContent = state.selectedMedia.kind === 'video' ? 'Delete this video?' : 'Delete this photo?';
-    el('delete-sheet').showModal();
-  });
-  el('cancel-delete').addEventListener('click', () => el('delete-sheet').close());
-  el('confirm-delete').addEventListener('click', async () => {
+  el('btn-lightbox-delete').addEventListener('click', async () => {
     const item = state.selectedMedia;
     if (!item) return;
-    el('delete-sheet').close();
     el('btn-lightbox-delete').disabled = true;
     try {
-      const path = item.path;
-      const res = await call('camera_delete_media', { path });
-      thumbLoader.evict(path);
-      if (state.selectedMedia === item) closeLightbox();
-      if (res?.state) applyCameraState(res.state);
+      const res = await call('camera_delete_media', { path: item.path });
+      thumbLoader.evict(item.path);
+      applyCameraState(res.state);
     } catch {
       showBanner('Could not delete this item. Try again.');
     } finally {
@@ -702,6 +707,7 @@ function wireEvents() {
         .catch(() => {});
       return;
     }
+    undoBar.run();
     const wasPausedByHide = state.viewfinderPausedByHide === true;
     state.viewfinderPausedByHide = false;
     previewLoop.start();
@@ -721,6 +727,7 @@ function wireEvents() {
       if (state.firstFramePainted || el('camera-app').dataset.view === 'gallery') {
         flushGalleryMedia();
       }
+      undoBar.run();
     });
   }
 

@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 // MP-07 / MP-08 / MP-11: installer security/lifecycle regressions, not acceptance.
 import assert from "node:assert/strict"
 import { createServer } from "node:net"
@@ -6,7 +8,7 @@ import { join } from "node:path"
 import { tmpdir } from "node:os"
 import test from "node:test"
 import { createFixture } from "./fixture.mjs"
-import { runMachine, validateRequest, ensureSystemdUserPersistence, ensureBubblewrap, unitFor } from "./remote.mjs"
+import { runMachine, validateRequest, unitFor } from "./remote.mjs"
 
 const base = process.env.CHARIOX_BYOM_TEST_STATE ?? join(tmpdir(), "chariox-byom-tests")
 await mkdir(base, { recursive: true, mode: 0o700 })
@@ -17,7 +19,7 @@ async function harness(t, kernelBytes) {
   for (const [name, p] of [["release.tar.gz", f.archive], ["release-public-pin", f.releasePublicKey], ["builder-public-pin", f.builderPublicKey]]) await copyFile(p, join(stage, name))
   for (const [name, p] of [["extract-release.py", "../../../deploy/runtime-release/extract-release.py"], ["verify-rootfs.mjs", "../../../deploy/runtime-release/verify-rootfs.mjs"]]) await copyFile(new URL(p, import.meta.url), join(stage, name))
   const calls = [], request = { action: "install", installId: "byom-test", port: 55129, releaseDigest: f.releaseDigest }
-  const options = { home, stage, servicePersistence: async () => {}, agentConfinement: async () => {}, serviceManager: async args => { calls.push(args); return "LoadState=not-found\nFragmentPath=\nDropInPaths=\nActiveState=inactive\nUnitFileState=disabled\n" } }
+  const options = { home, stage, hostPreparation: async () => {}, serviceManager: async args => { calls.push(args); return "LoadState=not-found\nFragmentPath=\nDropInPaths=\nActiveState=inactive\nUnitFileState=disabled\n" } }
   const root = join(home, ".local/share/chariox/machines/byom-test")
   return { dir, home, stage, f, calls, request, options, root }
 }
@@ -31,57 +33,12 @@ test("MP-07/MP-08/MP-11 start refuses a session-bound user manager before consum
   let enrolled = false
   await assert.rejects(runMachine({ ...h.request, action: "start" }, {
     ...h.options,
-    servicePersistence: async () => { throw new Error("Enable lingering for this user") },
+    hostPreparation: async () => { throw new Error("Enable lingering for this user") },
     enrollKernel: async () => { enrolled = true; return { userId: "owner", kernelId: "kernel", machineId: "machine", publicKeyThumbprint: "pin" } },
     kernelCommand: async () => ({ connected: true, userId: "owner", kernelId: "kernel", machineId: "machine", publicKeyThumbprint: "pin" }),
   }), /Enable lingering/)
   assert.equal(enrolled, false, "a persistence prerequisite must not consume the one-use code")
   assert.ok(!h.calls.some(args => ["start", "enable"].includes(args[0])))
-})
-test("MP-07/MP-11 user persistence uses logind's owner operation and verifies its result", async () => {
-  for (const initial of [true, false]) {
-    let enabled = initial
-    const calls = []
-    await ensureSystemdUserPersistence(async (program, args) => {
-      calls.push([program, args])
-      if (args[0] === "show-user") return enabled ? "yes\n" : "no\n"
-      enabled = true
-    }, 1001)
-    assert.equal(calls.length, initial ? 1 : 3)
-    assert.ok(calls.every(([program]) => program === "loginctl"))
-    if (!initial) assert.deepEqual(calls[1], ["loginctl", ["enable-linger", "1001"]])
-  }
-  for (const mode of ["denied", "unchanged", "unknown"]) {
-    await assert.rejects(ensureSystemdUserPersistence(async (_program, args) => {
-      if (args[0] === "enable-linger" && mode === "denied") throw Error("private host diagnostic")
-      return mode === "unknown" ? "unknown" : "no"
-    }, 1001), /sudo loginctl enable-linger 1001, then retry Setup\. No enrollment code was consumed/)
-  }
-  await assert.rejects(ensureSystemdUserPersistence(undefined, -1), /cannot identify/)
-})
-test("Setup adds Bubblewrap as root and names the administrator command otherwise", async () => {
-  const host = installed => {
-    const calls = []
-    const invoke = async (program, args) => {
-      calls.push([program, ...args].join(" "))
-      if (program === "bwrap" && !installed) throw Error("missing")
-      if (program === "apt-get" && args[0] === "install") installed = true
-      if (program === "dnf") throw Error("missing")
-    }
-    return { calls, invoke }
-  }
-  const ready = host(true)
-  await ensureBubblewrap(ready.invoke, 1001)
-  assert.deepEqual(ready.calls, ["bwrap --dev-bind / / -- /bin/true"])
-  const root = host(false)
-  await ensureBubblewrap(root.invoke, 0)
-  assert.ok(root.calls.includes("apt-get install -y --no-install-recommends bubblewrap"), root.calls.join("\n"))
-  assert.equal(root.calls.at(-1), "bwrap --dev-bind / / -- /bin/true")
-  const user = host(false)
-  await assert.rejects(ensureBubblewrap(user.invoke, 1001), /sudo apt-get install -y bubblewrap .*No enrollment code was consumed/)
-  assert.ok(!user.calls.some(call => call.startsWith("apt-get") || call.startsWith("dnf")))
-  await assert.rejects(ensureBubblewrap(async () => { throw Error("refused") }, 0), /could not install it with apt-get or dnf/)
-  await assert.rejects(ensureBubblewrap(async (_program, args) => { if (args[0] !== "--version") throw Error("no namespace") }, 1001), /allow unprivileged user namespaces/)
 })
 test("MP-07 invalid roots/IDs/digests/default port are refused before target work", () => {
   const r = { action: "install", installId: "byom-test", port: 55129, releaseDigest: `sha256:${"a".repeat(64)}` }
@@ -290,15 +247,14 @@ test("MP-11 a missing unit without proven removal intent cannot be adopted", asy
   assert.ok((await readFile(join(h.root, "install.json"))).length)
 })
 
-test("MP-07 / MP-11 occupied install lock reports its path and guarded recovery without changing ownership", async t => {
+test("MP-07 / MP-11 an unmarked lock made just now is refused with its path and stays as it is", async t => {
   const h = await harness(t)
   const lock = join(h.home, ".local/share/chariox/machines/.byom-test.lock")
   await mkdir(lock, {recursive: true, mode: 0o700})
   await assert.rejects(runMachine(h.request, h.options), error => {
     assert.match(error.message, /another install operation owns this install ID/)
     assert.ok(error.message.includes(lock), "diagnostic identifies the exact lock")
-    assert.match(error.message, /no installer.*running/i)
-    assert.match(error.message, /empty lock directory.*retry/i)
+    assert.doesNotMatch(error.message, /remove/, "nobody is asked to delete a folder")
     return true
   })
   assert.deepEqual(await readdir(lock), [])
@@ -325,6 +281,11 @@ test("MP-07/MP-08/MP-11 repair restores the original service after PATH changes"
     assert.equal((await runMachine({ ...h.request, action: "repair" }, h.options)).status, "installed")
     assert.deepEqual(await readFile(unit), original)
   } finally { process.env.PATH = previousPath }
+})
+test("both kernel units stop the kernel alone, so that Apps are stopped by it and come back after a restart", async () => {
+  const machine = unitFor("/home/u", { installId: "byom-test", port: 55129 }, "/home/u/.local/share/chariox/machines/byom-test")
+  const local = await readFile(new URL("../../../deploy/local-linux/chariox-kernel.service", import.meta.url), "utf8")
+  for (const unit of [machine, local]) assert.match(unit, /^KillMode=mixed$/m)
 })
 test("a kernel killed outside a stop systemd asked for is restarted by both kernel units", async () => {
   const machine = unitFor("/home/u", { installId: "byom-test", port: 55129 }, "/home/u/.local/share/chariox/machines/byom-test")

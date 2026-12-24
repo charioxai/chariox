@@ -9,23 +9,8 @@ use crate::{
     validate_schema, ErrorCode, Limits, PackageError, Result,
 };
 
-/// What running an action costs the person: `read` and `write` never prompt;
-/// `approval` goes through the kernel's shared interaction unless a grant or
-/// `/sudo` already covers it. `person_confirmed` always asks the person for
-/// this invocation. An effect class grants no capability and does not bypass
-/// a backend action's protected effect routes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum UiActionEffect {
-    Read,
-    Write,
-    Approval,
-    /// Every invocation needs the person's decision, including under sudo.
-    PersonConfirmed,
-}
-
 /// One action an agent may run through the view's own function. The view
-/// registers the same name, schemas and effect at runtime; the kernel refuses
+/// registers the same name and schemas at runtime; the kernel refuses
 /// a registration that differs from this signed declaration.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -35,102 +20,10 @@ pub struct UiActionDeclaration {
     pub input_schema: Value,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_schema: Option<Value>,
-    pub effect: UiActionEffect,
-    /// Shown in the approval interaction; required for, and only for, `approval`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub approval_reason: Option<String>,
-    /// What shows the person the exact input, required only for `person_confirmed`: the App's
-    /// registered compact view (a page), or, for an App whose backend serves its view, the
-    /// backend tool that answers with the preview rows.
+    /// The backend tool that answers with rows showing the exact input to the person, for the
+    /// card of a call the person is asked about. Without one the card shows the input itself.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub confirmation_view: Option<String>,
-    /// What the owner may stand-grant for this action, so a repository they trust skips its
-    /// card. Only an action that asks (`approval`, `person_confirmed`) can carry it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub standing: Option<StandingDeclaration>,
-}
-
-/// The classes of action an owner may stand-grant. Closed on purpose: force pushes, deleting
-/// a default branch and every grant itself are not in it, so no standing permission names them.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum StandingClass {
-    Merge,
-    Close,
-    DeleteBranch,
-    Review,
-    SendMessage,
-}
-
-impl StandingClass {
-    pub fn word(self) -> &'static str {
-        match self {
-            Self::Merge => "merge",
-            Self::Close => "close",
-            Self::DeleteBranch => "delete_branch",
-            Self::Review => "review",
-            Self::SendMessage => "send_message",
-        }
-    }
-
-    pub fn from_word(word: &str) -> Option<Self> {
-        [
-            Self::Merge,
-            Self::Close,
-            Self::DeleteBranch,
-            Self::Review,
-            Self::SendMessage,
-        ]
-        .into_iter()
-        .find(|class| class.word() == word)
-    }
-
-    pub fn is_account_scoped(self) -> bool {
-        matches!(self, Self::SendMessage)
-    }
-}
-
-/// Which standing permission covers an action: its class, the input property that names the
-/// repository (`owner/name`, omitted for account-scoped classes such as `send_message`) and
-/// the one that names the account the call runs as. The kernel reads both from the validated
-/// input, never from anything the App says afterwards.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct StandingDeclaration {
-    pub class: StandingClass,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub repo: Option<String>,
-    pub account: String,
-}
-
-/// What a stand-grantable call is about: its class and repository (or `"*"` for account-scoped
-/// classes), and the account it names (`None` when the call leaves the account to the App's own
-/// choice).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StandingUse {
-    pub class: StandingClass,
-    pub repo: String,
-    pub account: Option<String>,
-}
-
-impl UiActionDeclaration {
-    /// The class, repository and account this call is about, when the action is stand-grantable.
-    pub fn standing_use(&self, input: &Value) -> Option<StandingUse> {
-        let standing = self.standing.as_ref()?;
-        let repo = match &standing.repo {
-            Some(field) => input.get(field)?.as_str()?.to_ascii_lowercase(),
-            None if standing.class.is_account_scoped() => "*".to_owned(),
-            None => return None,
-        };
-        Some(StandingUse {
-            class: standing.class,
-            repo,
-            account: input
-                .get(&standing.account)
-                .and_then(Value::as_str)
-                .map(str::to_owned),
-        })
-    }
 }
 
 #[derive(Deserialize)]
@@ -161,56 +54,14 @@ pub(crate) fn read_ui_actions(bytes: &[u8], limits: &Limits) -> Result<Vec<UiAct
         if action.description.trim().is_empty() || action.description.len() > 1024 {
             return invalid("UI actions need a description of at most 1024 bytes");
         }
-        let reason_ok = match (&action.effect, &action.approval_reason) {
-            (UiActionEffect::Approval, Some(reason)) => {
-                !reason.trim().is_empty() && reason.len() <= 1024
-            }
-            (UiActionEffect::Approval, None) => false,
-            (_, reason) => reason.is_none(),
-        };
-        if !reason_ok {
-            return invalid("approvalReason is required for, and only for, approval actions");
-        }
-        let confirmation_ok = match (&action.effect, &action.confirmation_view) {
-            (UiActionEffect::PersonConfirmed, Some(view)) => valid_function_name(view),
-            (UiActionEffect::PersonConfirmed, None) => false,
-            (_, view) => view.is_none(),
-        };
-        if !confirmation_ok {
-            return invalid(
-                "confirmationView must name a view for, and only for, person-confirmed actions",
-            );
+        if action
+            .confirmation_view
+            .as_ref()
+            .is_some_and(|view| !valid_function_name(view))
+        {
+            return invalid("confirmationView must name a function of tools.json");
         }
         validate_schema(&action.input_schema, true, limits)?;
-        if let Some(standing) = &action.standing {
-            let names_a_text_repo = match &standing.repo {
-                Some(repo_field) => {
-                    action.input_schema["properties"][repo_field]["type"] == "string"
-                        && action.input_schema["required"]
-                            .as_array()
-                            .is_some_and(|required| required.iter().any(|name| name == repo_field))
-                }
-                None => standing.class.is_account_scoped(),
-            };
-            let names_a_text_account = action.input_schema["properties"][&standing.account]["type"]
-                == "string"
-                && (!standing.class.is_account_scoped()
-                    || action.input_schema["required"]
-                        .as_array()
-                        .is_some_and(|required| {
-                            required.iter().any(|name| *name == standing.account)
-                        }));
-            if !matches!(
-                action.effect,
-                UiActionEffect::Approval | UiActionEffect::PersonConfirmed
-            ) || !names_a_text_repo
-                || !names_a_text_account
-            {
-                return invalid(
-                    "standing is for approval or person-confirmed actions whose required text input property names the scope and whose text input property names the account",
-                );
-            }
-        }
         if let Some(output) = &action.output_schema {
             validate_schema(output, false, limits)?;
         }
@@ -223,10 +74,7 @@ pub(crate) fn read_ui_actions(bytes: &[u8], limits: &Limits) -> Result<Vec<UiAct
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum UiActionField {
-    Effect,
-    ApprovalReason,
     ConfirmationView,
-    Standing,
     InputSchema,
     OutputSchema,
     Description,
@@ -235,10 +83,7 @@ pub enum UiActionField {
 impl fmt::Display for UiActionField {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
-            Self::Effect => "effect",
-            Self::ApprovalReason => "approval reason",
             Self::ConfirmationView => "confirmation view",
-            Self::Standing => "standing permission",
             Self::InputSchema => "input schema",
             Self::OutputSchema => "output schema",
             Self::Description => "description",
@@ -309,17 +154,8 @@ pub fn check_registration(
             field,
         })
     };
-    if signed.effect != registered.effect {
-        return differs(UiActionField::Effect);
-    }
-    if signed.approval_reason != registered.approval_reason {
-        return differs(UiActionField::ApprovalReason);
-    }
     if signed.confirmation_view != registered.confirmation_view {
         return differs(UiActionField::ConfirmationView);
-    }
-    if signed.standing != registered.standing {
-        return differs(UiActionField::Standing);
     }
     if !same_json(&signed.input_schema, &registered.input_schema) {
         return differs(UiActionField::InputSchema);

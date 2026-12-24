@@ -8,6 +8,7 @@ import { mergeValue } from "../data/merge.js"
 import { defineResource, noParams } from "../data/resource.js"
 import { flag, given, isRecord, listOf, nullable, oneOf, whole, words, type Read } from "../data/sanitize.js"
 import type { OutlineKernel } from "../navigator/outline.js"
+import type { CallTextLock } from "../phone/kernel-phone.js"
 
 /** Minimum protocol version where `Messages` (row 1039) is supported. */
 export const messagesMinimumProtocolVersion = 1040
@@ -47,6 +48,7 @@ export interface SmsMessageRecord {
   readonly direction: SmsDirection
   readonly state: SmsDeliveryState
   readonly body: string
+  /** 0 when the modem does not know when the text came. */
   readonly timestamp_ms: number
   readonly read_at_ms?: number
   readonly sent_by: SmsSenderKind
@@ -54,6 +56,8 @@ export interface SmsMessageRecord {
   readonly session_id?: string
   readonly error_code?: string
   readonly error_message?: string
+  /** Why `body` is empty (local 1081): a text that was read or sent opens only with the machine's Vault. */
+  readonly text_locked?: CallTextLock
 }
 
 export interface SmsThreadSummary {
@@ -62,9 +66,12 @@ export interface SmsThreadSummary {
   readonly contact_name?: string
   readonly can_reply: boolean
   readonly last_message_preview: string
+  /** 0 when the modem knows no time for any text of the thread. */
   readonly last_message_at_ms: number
   readonly unread_count: number
   readonly last_message_direction: SmsDirection
+  /** Why `last_message_preview` is empty. */
+  readonly text_locked?: CallTextLock
 }
 
 export interface MessagesStatus {

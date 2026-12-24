@@ -90,16 +90,62 @@ impl KernelRuntimeState {
             let agent_for_launch = attempt.agent_id.to_owned();
             let prompt_for_launch = active_prompt.clone();
             let tried_for_launch = tried.clone();
-            let launched = self
-                .retry_process_retirement(move |app| {
-                    app.launch_turn_substitute_run(
-                        &session_for_launch,
-                        &agent_for_launch,
-                        &prompt_for_launch,
-                        tried_for_launch.clone(),
+            let launched = async {
+                let (started, fresh_context) = self
+                    .retry_process_retirement(move |app| {
+                        app.start_turn_substitute_run(
+                            &session_for_launch,
+                            &agent_for_launch,
+                            &prompt_for_launch,
+                            tried_for_launch.clone(),
+                        )
+                    })
+                    .await?;
+                // The task moves to the substitute's run before its start, which can take minutes:
+                // a Stop during it ends the turn on that run.
+                let moved = if self.owned.config_projection.snapshot().room_agent_tools {
+                    self.owned.bind_agent_task_run(
+                        session_id,
+                        attempt.agent_id,
+                        active_prompt.id(),
+                        started.provider_run_id(),
+                    )
+                } else {
+                    Ok(())
+                };
+                let provider_run_id = self.await_prompt_provider_start(started).await?;
+                moved?;
+                self.with_app_side_effect(|app| {
+                    app.bind_turn_substitute_run(
+                        session_id,
+                        attempt.agent_id,
+                        active_prompt,
+                        fresh_context,
+                        provider_run_id,
                     )
                 })
-                .await;
+                .await
+            }
+            .await;
+            // The start can take minutes, and the person can stop the turn meanwhile.
+            let session = self.owned.session_store.get_session(session_id)?;
+            match self
+                .owned
+                .prompt_state_owner
+                .active_prompt_for_agent(&session, attempt.agent_id)
+                .filter(|current| current.id() == active_prompt.id())
+            {
+                Some(current) if current.status() != crate::session::PromptStatus::Cancelling => {}
+                stopped => {
+                    // The Stop ends the substitute's tracking only; the failed
+                    // attempt's would keep the agent working after its turn.
+                    let _ = self.owned.clear_prompt_activity(failed_run.id());
+                    if let Some(stopped) = stopped {
+                        self.finish_stop_on_latest_run(session_id, attempt.agent_id, &stopped);
+                    }
+                    return Ok(SubstituteRerun::Started);
+                }
+            }
             let error = match launched {
                 Ok(provider_run_id) => {
                     // The failed attempt's turn tracking ends here; the turn
@@ -145,6 +191,33 @@ impl KernelRuntimeState {
                 }
             }
         }
+    }
+
+    /// A Stop aimed at the failed run cannot end the turn once the substitute's
+    /// run took that run's place, so it is carried out on the substitute's.
+    fn finish_stop_on_latest_run(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        stopped: &crate::session::PromptQueueItem,
+    ) {
+        let Some(run) = self
+            .owned
+            .provider_store
+            .get_latest_run_for_agent(session_id, agent_id)
+        else {
+            return;
+        };
+        self.spawn_prompt_abort(
+            crate::app::KernelPromptAbortDispatch {
+                session_id: session_id.to_owned(),
+                provider_run_id: run.id().to_owned(),
+                prompt_id: stopped.id().to_owned(),
+                source_attachment_id: stopped.source_attachment_id().to_owned(),
+                pty_input: b"\x03",
+            },
+            self.provider_runtime_lanes.clone(),
+        );
     }
 
     fn record_turn_substitute_notice(

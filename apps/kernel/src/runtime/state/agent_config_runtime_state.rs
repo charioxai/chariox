@@ -1412,7 +1412,11 @@ impl KernelRuntimeState {
             } else {
                 selections
             };
-            if original.remote_execution().is_none() && !active_turn {
+            let own_window = self
+                .owned
+                .opencode_run_of_own_window(session_id, agent_id)
+                .is_some();
+            if original.remote_execution().is_none() && !active_turn && !own_window {
                 self.compact_before_window_downshift(
                     session_id,
                     &target.agent,

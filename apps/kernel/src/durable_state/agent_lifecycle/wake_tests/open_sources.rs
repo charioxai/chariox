@@ -216,3 +216,320 @@ fn a_process_output_match_after_the_turn_ended_reaches_the_agent() {
     assert_eq!(events[0].kind, "process_output_matched");
     assert_eq!(events[0].payload["after_turn"], true);
 }
+
+/// Row 2129: the kernel corrects a turn once; a watch set in the correction turn counts like any.
+struct Corrected {
+    f: Fixture,
+    correction: String,
+}
+
+impl Corrected {
+    /// `first` ends while the first turn runs unread, so that turn is corrected; the correction
+    /// turn reads it and then watches `build`.
+    fn new(owed: bool) -> Self {
+        Self::with_first(owed, true)
+    }
+
+    /// `read`: the correction turn reads the end of `first` that its prompt names.
+    fn with_first(owed: bool, read: bool) -> Self {
+        let f = Fixture::new();
+        f.create("first", "process", None, None);
+        started(&f, "first");
+        ended(&f, "first", Some(0));
+        if owed {
+            f.apply(Operation::RegisterObligation {
+                owner: "owner".into(),
+                room: "room".into(),
+                agent: "agent".into(),
+                prompt: "p".into(),
+                run: Some("run".into()),
+                id: "owed".into(),
+                kind: "hand_off".into(),
+                resource: None,
+                now: 5,
+            });
+        }
+        let Outcome::Settled { task, correction } = f.apply(turn_end("p")) else {
+            panic!("the turn did not settle")
+        };
+        assert!(correction, "{task:?}");
+        let correction = task.pending_prompt_id.unwrap();
+        f.apply(Operation::Begin {
+            owner: "owner".into(),
+            room: "room".into(),
+            agent: "agent".into(),
+            prompt: correction.clone(),
+            run: Some("run".into()),
+            now: 31,
+        });
+        if read {
+            f.apply(Operation::MarkShown {
+                room: "room".into(),
+                agent: "agent".into(),
+                sequences: vec![f.inbox()[0].sequence],
+                reader: None,
+            });
+        }
+        let wake = unused(&f, "build");
+        f.apply(Operation::CreateWake {
+            task: "p".into(),
+            prompt: correction.clone(),
+            wake,
+        });
+        started(&f, "build");
+        Self { f, correction }
+    }
+
+    fn end_turn(&self) -> AgentTaskExecution {
+        let Outcome::Settled { task, correction } = self.f.apply(turn_end(&self.correction)) else {
+            panic!("the correction turn did not settle")
+        };
+        assert!(!correction);
+        task
+    }
+
+    /// The one end of `build`, waiting to start a turn of its own.
+    fn told(&self) -> InboxEvent {
+        let events = self
+            .f
+            .inbox()
+            .into_iter()
+            .filter(|e| e.source_id == "build")
+            .collect::<Vec<_>>();
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0].state, "pending");
+        events.into_iter().next().unwrap()
+    }
+}
+
+/// The record of a new process watch `id` of the same task.
+fn unused(f: &Fixture, id: &str) -> AgentWake {
+    let mut wake = f.wake("first");
+    wake.id = id.into();
+    wake.registration_id = format!("completion-{id}");
+    wake.state = String::new();
+    wake.pid = None;
+    wake.exit_code = None;
+    wake.last_sequence = None;
+    wake.last_delivery = None;
+    wake.last_fired_at_ms = None;
+    wake.fire_count = 0;
+    wake
+}
+
+fn started(f: &Fixture, id: &str) {
+    f.apply(Operation::ProcessStarted {
+        id: id.into(),
+        pid: 42,
+        now: 20,
+    });
+}
+
+fn ended(f: &Fixture, id: &str, exit_code: Option<i32>) {
+    f.apply(Operation::ProcessExited {
+        id: id.into(),
+        exit_code,
+        tail: "over".into(),
+        now: 50,
+    });
+}
+
+fn turn_end(prompt: &str) -> Operation {
+    Operation::Settle {
+        room: "room".into(),
+        agent: "agent".into(),
+        prompt: prompt.into(),
+        run: "run".into(),
+        has_answer: true,
+        cancelled: false,
+        now: 30,
+    }
+}
+
+#[test]
+fn a_process_that_ends_unread_in_the_correction_turn_wakes_the_agent_after_it() {
+    let c = Corrected::new(false);
+    ended(&c.f, "build", Some(0));
+    assert_eq!(c.end_turn().state, ExecutionState::Done);
+    assert_eq!(c.told().payload["after_turn"], true, "{:?}", c.told());
+    let first =
+        c.f.inbox()
+            .into_iter()
+            .find(|e| e.source_id == "first")
+            .unwrap();
+    assert!(
+        first.payload["after_turn"].is_null(),
+        "an end a turn has read wakes nobody again: {first:?}"
+    );
+}
+
+#[test]
+fn a_process_from_a_correction_turn_that_ended_invalid_still_wakes_the_agent() {
+    for exit_code in [Some(0), Some(3), None] {
+        let c = Corrected::new(true);
+        let task = c.end_turn();
+        assert_eq!(task.state, ExecutionState::Blocked);
+        ended(&c.f, "build", exit_code);
+        assert_eq!(
+            c.told().payload["after_turn"],
+            true,
+            "{exit_code:?} {:?}",
+            c.told()
+        );
+        assert_eq!(
+            c.f.task().state,
+            ExecutionState::Blocked,
+            "what else is owed stays the owner's to decide"
+        );
+    }
+}
+
+#[test]
+fn a_process_that_ends_unread_before_an_invalid_correction_end_still_wakes_the_agent() {
+    let c = Corrected::new(true);
+    ended(&c.f, "build", Some(0));
+    assert_eq!(c.end_turn().state, ExecutionState::Blocked);
+    assert_eq!(c.told().payload["after_turn"], true, "{:?}", c.told());
+}
+
+/// Arms a timer due at 60 s in the correction turn.
+fn arm_timer(c: &Corrected, id: &str, interval: Option<u64>) {
+    let mut wake = unused(&c.f, id);
+    wake.kind = "timer".into();
+    wake.state = "scheduled".into();
+    wake.next_due_ms = Some(60_000);
+    wake.interval_ms = interval;
+    c.f.apply(Operation::CreateWake {
+        task: "p".into(),
+        prompt: c.correction.clone(),
+        wake,
+    });
+}
+
+fn events_of(c: &Corrected, id: &str) -> Vec<InboxEvent> {
+    let events = c.f.inbox().into_iter();
+    events.filter(|e| e.source_id == id).collect()
+}
+
+#[test]
+fn a_timer_that_fires_unread_in_the_correction_turn_wakes_the_agent_after_it() {
+    for owed in [false, true] {
+        let c = Corrected::new(owed);
+        ended(&c.f, "build", Some(0));
+        arm_timer(&c, "check", None);
+        c.f.wakes(Operation::FireWakes { now: 60_000 });
+        let expected = if owed {
+            ExecutionState::Blocked
+        } else {
+            ExecutionState::Done
+        };
+        assert_eq!(c.end_turn().state, expected);
+        let fired = events_of(&c, "check");
+        assert_eq!(fired.len(), 1, "{fired:?}");
+        assert_eq!(fired[0].payload["after_turn"], true, "{fired:?}");
+    }
+}
+
+#[test]
+fn a_one_shot_timer_from_a_correction_turn_that_ended_invalid_fires_once() {
+    let c = Corrected::new(true);
+    arm_timer(&c, "check", None);
+    assert_eq!(c.end_turn().state, ExecutionState::Blocked);
+    c.f.wakes(Operation::FireWakes { now: 60_000 });
+    c.f.wakes(Operation::FireWakes { now: 600_000 });
+    assert_eq!(c.f.wake("check").state, "fired");
+    let fired = events_of(&c, "check");
+    assert_eq!(fired.len(), 1, "{fired:?}");
+    assert_eq!(fired[0].kind, "source_completed");
+    assert_eq!(fired[0].payload["after_turn"], true, "{fired:?}");
+    assert_eq!(c.f.task().state, ExecutionState::Blocked);
+}
+
+#[test]
+fn a_recurring_timer_of_a_task_blocked_by_its_turn_end_stops_and_wakes_nobody() {
+    let c = Corrected::new(true);
+    arm_timer(&c, "check", Some(60_000));
+    assert_eq!(c.end_turn().state, ExecutionState::Blocked);
+    c.f.wakes(Operation::FireWakes { now: 60_000 });
+    assert_eq!(c.f.wake("check").state, "cancelled");
+    for event in events_of(&c, "check") {
+        assert!(event.payload["after_turn"].is_null(), "{event:?}");
+    }
+}
+
+#[test]
+fn work_the_person_cancels_after_an_invalid_correction_end_wakes_nobody() {
+    let c = Corrected::new(true);
+    assert_eq!(c.end_turn().state, ExecutionState::Blocked);
+    c.f.apply(Operation::CancelOwnerWake {
+        id: "build".into(),
+        room: "room".into(),
+        owner: "owner".into(),
+    });
+    ended(&c.f, "build", None);
+    for event in events_of(&c, "build") {
+        assert!(event.payload["after_turn"].is_null(), "{event:?}");
+    }
+}
+
+/// The correction prompt named the end of `first`: ignoring it costs no further turn.
+#[test]
+fn an_end_the_correction_prompt_named_starts_no_further_turn() {
+    for owed in [false, true] {
+        let c = Corrected::with_first(owed, false);
+        ended(&c.f, "build", Some(0));
+        c.end_turn();
+        let first = events_of(&c, "first");
+        assert_eq!(first.len(), 1, "{first:?}");
+        assert!(first[0].payload["after_turn"].is_null(), "{first:?}");
+        assert_eq!(c.told().payload["after_turn"], true, "{:?}", c.told());
+    }
+}
+
+/// The agent stops its own work in the correction turn, as the correction prompt tells it to, and
+/// the work ends while that turn runs: its end starts no further turn.
+#[test]
+fn work_the_agent_stops_in_the_correction_turn_wakes_nobody() {
+    for (kind, end) in [
+        ("job", WakeEnd::Failed),
+        ("job", WakeEnd::Lost),
+        ("process", WakeEnd::Failed),
+        ("process", WakeEnd::Lost),
+    ] {
+        let c = Corrected::new(true);
+        ended(&c.f, "build", Some(0));
+        let mut wake = unused(&c.f, "stopped");
+        wake.kind = kind.into();
+        wake.state = "starting".into();
+        c.f.apply(Operation::ArmWake {
+            task: "p".into(),
+            prompt: c.correction.clone(),
+            wake: Box::new(wake),
+        });
+        c.f.wakes(Operation::WakeVerified {
+            id: "stopped".into(),
+            now: 21,
+        });
+        c.f.apply(Operation::CancelWake {
+            id: "stopped".into(),
+            task: "p".into(),
+            prompt: Some(c.correction.clone()),
+            pending: true,
+        });
+        assert_eq!(c.f.wake("stopped").state, "cancelling");
+        c.f.wakes(Operation::WakeOccurred {
+            occurrence: "stopped-exit".into(),
+            id: "stopped".into(),
+            kind: "test_exited".into(),
+            payload: serde_json::json!({}),
+            summary: None,
+            end: Some(end),
+            now: 50,
+        });
+        assert_eq!(c.end_turn().state, ExecutionState::Blocked);
+        let events = events_of(&c, "stopped");
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert!(events[0].payload["after_turn"].is_null(), "{events:?}");
+        assert_eq!(c.told().payload["after_turn"], true, "{:?}", c.told());
+    }
+}

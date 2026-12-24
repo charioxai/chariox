@@ -3,6 +3,12 @@
 // Flat, high-contrast, GPU-composited in-app phone keyboard styles.
 // Strictly uses design-token registry tokens (0 design-tokens hits), zero font-size declarations
 // (inherits --ui-text and uses <small> for --ui-text-small), and zero backdrop-filter.
+// The sign-in page shows this keyboard without the shell's styles, so its movements name their length a second time.
+
+import { structure } from "@chariox/terminal-os-model"
+
+/** How long the keyboard moves where the shell names no movement time, and a change that waits for its end but takes no time itself. */
+const slide = structure["motion-260"], atOnce = structure["motion-0"]
 
 export const phoneKeyboardStyles = `
 .terminal-os .shell[data-inapp-keyboard="true"][data-inapp-keyboard-scope="window"] > .desktop > .window-layer,
@@ -61,14 +67,21 @@ dialog.ds-modal[data-phone-kbd-open="true"] > .ds-modal-inner[data-phone-sheet] 
   contain: layout paint style;
   will-change: transform, opacity;
   transform: translate3d(0, 0, 0);
+  transition: transform var(--move-duration, ${slide}) cubic-bezier(.22, 1, .36, 1);
 }
-/* Avoid toggling inherited pointer-events across all ~135 keyboard key nodes; transform + clip-path keep the hidden deck unclickable. */
+/* Avoid toggling inherited pointer-events across all ~135 keyboard key nodes; transform + clip-path keep the hidden deck unclickable.
+ * A clip that comes from none does not move over time: without allow-discrete it cuts the keys away at once and the way down is not seen. */
 .phone-inapp-kbd[hidden] {
   display: flex;
   opacity: 0;
   clip-path: inset(100% 0 0 0);
   transform: translate3d(0, 100%, 0);
+  transition: transform var(--move-duration, ${slide}) cubic-bezier(.22, 1, .36, 1), opacity ${atOnce} linear var(--move-duration, ${slide}), clip-path ${atOnce} linear var(--move-duration, ${slide}) allow-discrete;
 }
+@keyframes phone-kbd-leaves { from { transform: translate3d(0, 0, 0); } from, 99.9% { opacity: 1; clip-path: none; } }
+/* At the pace of the dialog, or a gap opens between the two. */
+dialog[data-leaving][data-phone-kbd-open] > .phone-inapp-kbd[hidden] { animation: phone-kbd-leaves var(--move-duration, ${slide}) cubic-bezier(0.3, 0.2, 0.6, 0.9); }
+@media (prefers-reduced-motion: reduce) { .phone-inapp-kbd, .phone-inapp-kbd[hidden] { transition: none; } }
 .phone-inapp-kbd-strip {
   display: flex;
   align-items: center;
@@ -109,6 +122,28 @@ dialog.ds-modal[data-phone-kbd-open="true"] > .ds-modal-inner[data-phone-sheet] 
   border-color: var(--accent);
   color: var(--ink);
   font-weight: 600;
+}
+.phone-inapp-kbd-paste {
+  flex: none;
+  min-width: calc(var(--px) * 68);
+  height: calc(var(--px) * 30);
+  padding: 0 var(--density-pad-inline);
+  border: var(--rule);
+  border-radius: var(--density-radius);
+  background: var(--panel);
+  color: var(--ink);
+  font-weight: 500;
+  white-space: nowrap;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: calc(var(--px) * 4);
+  cursor: var(--cursor-pointer);
+}
+.phone-inapp-kbd-paste .icon {
+  width: calc(var(--px) * 14);
+  height: calc(var(--px) * 14);
+  flex: none;
 }
 .phone-inapp-kbd-dismiss {
   flex: none;

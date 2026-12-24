@@ -306,20 +306,24 @@ fn log_ui_tool(turn: &UiTurn, tool: &str, action: &str, target: &str, outcome: &
     );
 }
 
+/// A click on "Run on a VM" is the person's own order: the machine is paid for without the owner's card.
+/// An agent orders with its own tool, where that card or the owner's limits for ordering without asking decide.
+const VM_FOR_A_WAITING_COMMAND: &str = "Only the person can move a waiting command to a paid VM with this button. To ask for a machine yourself, use chariox.machines.acquire; when you hold it, start the command there with chariox.jobs.run and its allocation_ref as machine. The command keeps waiting here until you cancel it.";
+
 /// The gates before the turn and the screen: the action is declared in the compiled catalogue,
-/// its effect needs no person approval card, and its input is one the declared schema takes.
+/// which holds none that is the person's alone, and its input is one the declared schema takes.
 fn declared_input(action: &str, input: &Value) -> Result<(), UiSurfaceError> {
-    let declared = declared_actions::find_declared(ui_surface::catalogue(), action)
-        .map_err(|error| refusal(error.code, error.message))?;
-    if !matches!(
-        declared.effect,
-        declared_actions::UiActionEffect::Read | declared_actions::UiActionEffect::Write
-    ) {
+    if ui_surface::is_person_only_ui_action(action) {
         return Err(refusal(
             "person_only",
             format!("action {action:?} requires the person's decision and cannot run as a shell UI action"),
         ));
     }
+    if action == "room.job" && input["action"] == "run_remotely" {
+        return Err(refusal("person_only", VM_FOR_A_WAITING_COMMAND));
+    }
+    let declared = declared_actions::find_declared(ui_surface::catalogue(), action)
+        .map_err(|error| refusal(error.code, error.message))?;
     declared_actions::check_input(declared, input)
         .map_err(|error| refusal(error.code, error.message))?;
     Ok(())

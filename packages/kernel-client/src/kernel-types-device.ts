@@ -4,10 +4,10 @@ import type { DeviceLockCommand } from "./kernel-types-lock.js"
 import type { WifiNetwork } from "./wifi-panel.js"
 
 // `Device`, the system controls of the machine a kernel runs on (a phone's Wi-Fi, Bluetooth, mobile data and SIM,
-// sound, screen brightness, battery and address book). Quick settings also watches the airplane and notifications areas.
+// sound, screen brightness and battery). Quick settings also watches the airplane and notifications areas.
 
 export const deviceAreas = [
-  "network", "bluetooth", "modem", "sound", "display", "power", "contacts", "lock", "airplane", "notifications", "camera", "location",
+  "network", "bluetooth", "modem", "sound", "display", "power", "lock", "airplane", "notifications", "camera", "location",
 ] as const
 export type DeviceArea = typeof deviceAreas[number]
 /** `service` names what runs the area on this machine; `reason` says in plain words what is missing. */
@@ -62,74 +62,9 @@ export interface PowerState {
   readonly on_external_power: boolean
   readonly warning: BatteryWarning
   readonly not_charging_reason?: NotChargingReason
+  /** Absent from a machine that does not know battery saving. */
+  readonly battery_saving?: boolean
 }
-
-export type ContactPhoneLabel = "mobile" | "home" | "work" | "other"
-export type ContactEmailLabel = "home" | "work" | "other"
-export interface ContactPhone { readonly number: string; readonly label?: ContactPhoneLabel }
-export interface ContactEmail { readonly address: string; readonly label?: ContactEmailLabel }
-interface ContactInfo {
-  readonly name: string
-  readonly phones: readonly ContactPhone[]
-  readonly emails: readonly ContactEmail[]
-  readonly organization?: string
-}
-
-interface ContactFlags {
-  readonly favorite: boolean
-  readonly is_me: boolean
-}
-
-export interface ContactSummary extends ContactInfo, ContactFlags {
-  readonly id: string
-  readonly photo_data_url?: string
-}
-export interface Contact extends ContactSummary { readonly note?: string }
-export interface ContactFields extends ContactInfo, ContactFlags { readonly note?: string }
-export interface ContactList {
-  readonly contacts: readonly ContactSummary[]
-  readonly total: number
-  readonly next_offset?: number
-}
-
-export type ContactImportSource =
-  | { readonly vcard_text: string; readonly path?: never }
-  | { readonly path: string; readonly vcard_text?: never }
-
-export interface ContactImportPreviewItem {
-  readonly action: "create" | "merge" | "unchanged"
-  readonly name: string
-  readonly existing_id?: string
-  readonly existing_name?: string
-  readonly phones: readonly ContactPhone[]
-  readonly emails: readonly ContactEmail[]
-  readonly has_photo: boolean
-}
-
-export type ContactsResult =
-  | ({ readonly kind: "list" } & ContactList)
-  | { readonly kind: "contact"; readonly contact: Contact }
-  | { readonly kind: "deleted"; readonly id: string }
-  | {
-      readonly kind: "import_preview"
-      readonly total_in_file: number
-      readonly new_count: number
-      readonly merge_count: number
-      readonly unchanged_count: number
-      readonly skipped_count: number
-      readonly items: readonly ContactImportPreviewItem[]
-    }
-  | {
-      readonly kind: "imported"
-      readonly batch_id: string
-      readonly total_in_file: number
-      readonly created: number
-      readonly merged: number
-      readonly unchanged: number
-      readonly skipped: number
-    }
-  | { readonly kind: "import_undone"; readonly batch_id: string; readonly removed: number; readonly restored: number }
-  | { readonly kind: "exported"; readonly vcard_text: string; readonly count: number }
 
 export type WifiJoinChoice =
   | { readonly password_ref: string; readonly request_password?: true }
@@ -157,33 +92,13 @@ export type SoundCommand =
   | { readonly action: "set_muted"; readonly target: SoundTarget; readonly muted: boolean }
   | { readonly action: "set_default"; readonly target: SoundTarget; readonly id: number }
 export type DisplayCommand = { readonly action: "status" } | { readonly action: "set_brightness"; readonly percent: number }
-export type PowerCommand = { readonly action: "status" }
-export type ContactsCommand =
-  | { readonly action: "list"; readonly query?: string; readonly limit?: number; readonly offset?: number }
-  | { readonly action: "get" | "delete"; readonly id: string }
-  | ({ readonly action: "create" } & Omit<ContactFields, keyof ContactFlags> & Partial<ContactFlags>)
-  | ({ readonly action: "update"; readonly id: string } & ContactFields)
-  | ({ readonly action: "preview_import" | "import_vcard" } & ContactImportSource)
-  | { readonly action: "undo_import"; readonly batch_id: string }
-  | { readonly action: "export_vcard"; readonly ids?: readonly string[] }
-
-/** An update replaces the editable fields. Never forward a read-only photo or default a missing flag. */
-export function contactUpdateRequest(id: string, fields: ContactFields) {
-  const { name, phones, emails, organization, note, favorite, is_me } = fields
-  return { Device: { command: {
-    op: "contacts", action: "update", id, name, phones, emails, favorite, is_me,
-    ...(organization !== undefined ? { organization } : {}),
-    ...(note !== undefined ? { note } : {}),
-  } } } satisfies DeviceRequest
-}
-
+export type PowerCommand = { readonly action: "status" } | { readonly action: "set_battery_saving"; readonly enabled: boolean }
 export interface AirplaneState { readonly enabled: boolean; readonly wifi: boolean; readonly mobile: boolean; readonly bluetooth: boolean }
 export interface DeviceNotificationsState { readonly do_not_disturb: boolean }
 
 export type CameraFacing = "back" | "front" | "external"
 export type CameraFlashMode = "off" | "auto" | "on" | "torch"
 export type CameraCaptureMode = "photo" | "video"
-export type CameraAgentPolicy = "allow" | "ask" | "deny"
 export interface CameraResolution { readonly width: number; readonly height: number }
 export interface CameraDevice {
   readonly id: string
@@ -225,15 +140,21 @@ export interface CameraMediaItem {
   readonly camera_id?: string
   readonly facing?: CameraFacing
 }
-export interface CameraPolicy { readonly allow_agents: CameraAgentPolicy }
+/** A deleted photo or video that can still be brought back to `path`. */
+export interface CameraDeletedItem {
+  readonly path: string
+  readonly name: string
+  readonly kind: CameraMediaKind
+  readonly deleted_at_ms: number
+}
 export interface CameraState {
   readonly revision: number
   readonly cameras: readonly CameraDevice[]
   readonly settings: CameraSettings
   readonly active: CameraActivity
-  readonly policy: CameraPolicy
   readonly save_dir: string
   readonly gallery: readonly CameraMediaItem[]
+  readonly deleted: readonly CameraDeletedItem[]
 }
 export type CameraCommand =
   | { readonly action: "status" | "list" | "stop_viewfinder" | "preview_frame" }
@@ -267,8 +188,7 @@ export type CameraCommand =
       readonly zoom_tenths?: number
     }
   | { readonly action: "gallery"; readonly limit?: number }
-  | { readonly action: "read_media" | "delete_media"; readonly path: string }
-  | { readonly action: "set_policy"; readonly allow_agents: CameraAgentPolicy }
+  | { readonly action: "read_media" | "delete_media" | "undo_delete"; readonly path: string }
 
 export interface LocationState {
   readonly enabled: boolean
@@ -280,7 +200,46 @@ export interface LocationState {
   readonly issue: string | null
 }
 
+/** The person's other devices that this phone signs in; only from the phone's own screen. */
+export type SignInsCommand =
+  | { readonly action: "status" | "disallow" }
+  | { readonly action: "show_code" | "refuse"; readonly code: string }
+  | { readonly action: "approve"; readonly code: string; readonly pin: string }
+  | { readonly action: "allow"; readonly pin: string }
+  | { readonly action: "sign_out"; readonly id: string }
+
+/** `waiting`: turned on in a browser, not yet confirmed on this phone. */
+export type SignInsPermission = "off" | "waiting" | "on"
+
+export interface SignedInDevice {
+  readonly id: string
+  readonly device: string
+  /** Absent when it is not known. */
+  readonly place?: string
+  readonly phone_name: string
+  readonly signed_in_at: string
+  readonly expires_at: string
+}
+
+export interface WaitingDevice {
+  readonly code: string
+  readonly device: string
+  readonly place?: string
+  readonly requested_at: string
+  readonly expires_at: string
+  readonly signed_in_for_days: number
+  /** This phone approved it already; the device collects the sign-in by itself. */
+  readonly approved: boolean
+}
+
+export type SignInsResult =
+  | { readonly kind: "state"; readonly permission: SignInsPermission; readonly pin_configured: boolean; readonly devices: readonly SignedInDevice[] }
+  | { readonly kind: "waiting"; readonly waiting: WaitingDevice }
+  | { readonly kind: "approved" | "refused"; readonly device: string }
+  | { readonly kind: "done" }
+
 export type DeviceCommand =
+  | ({ readonly op: "sign_ins" } & SignInsCommand)
   | { readonly op: "location"; readonly action: "status" | "stop" }
   | { readonly op: "location"; readonly action: "set_enabled"; readonly enabled: boolean }
   | { readonly op: "location"; readonly action: "set_agents"; readonly allowed: boolean }
@@ -295,7 +254,6 @@ export type DeviceCommand =
   | ({ readonly op: "display" } & DisplayCommand)
   | ({ readonly op: "power" } & PowerCommand)
   | ({ readonly op: "lock" } & DeviceLockCommand)
-  | ({ readonly op: "contacts" } & ContactsCommand)
   | ({ readonly op: "camera" } & CameraCommand)
 /** A type alias, so it is a kernel request (`{ [method]: unknown }`) as it stands. */
 export type DeviceRequest = { readonly Device: { readonly command: DeviceCommand } }

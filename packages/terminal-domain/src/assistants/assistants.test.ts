@@ -146,3 +146,7 @@ test("row 1135: defaultAssistantOf picks the newest default_since_ms across mach
   const newer = row({ id: "a2", kernel_id: "k-b3" as KernelId, machine: "b3", is_default: true, default_since_ms: 5000 })
   assert.equal(defaultAssistantOf([older, newer])?.id, "a2")
 })
+
+test("an assistant without the default mark is never taken for the person's default: the machine is asked for one", () => {
+  assert.equal(defaultAssistantOf([row({ id: "a1", is_default: false, default_since_ms: null })]), null)
+})

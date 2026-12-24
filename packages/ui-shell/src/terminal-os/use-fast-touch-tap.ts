@@ -22,6 +22,12 @@ export function prewarmHiddenPhoneFeature(desktop: HTMLElement | null, feature: 
   return () => { delete match.dataset.phonePrewarm }
 }
 
+/** For `onTouchStartTarget`: marks the touched target until its tap is done or called off. The browser's own `:active` waits longer than a tap lasts. */
+export function markPressed(target: HTMLElement): () => void {
+  target.dataset.pressed = "true"
+  return () => { delete target.dataset.pressed }
+}
+
 function findTouch(list: TouchList, id: number): Touch | undefined {
   for (let i = 0; i < list.length; i++) {
     const touch = list[i]

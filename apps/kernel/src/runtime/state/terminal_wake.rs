@@ -72,8 +72,12 @@ impl WakeDriver for TerminalWakeDriver {
     fn arm(&self, wake: &AgentWake) -> Result<(), DaemonError> {
         let detail = Self::detail(wake)?;
         if detail.host_agent.is_some() {
+            // Row 2019: supervised before it is confirmed, because the dead-man check may come
+            // right after and takes a running wake nobody supervises for a lost one.
+            let (confirmed, start) = tokio::sync::oneshot::channel();
+            self.watch_on_worker(wake.clone(), detail, start);
             self.sink.verified(&wake.id)?;
-            self.watch_on_worker(wake.clone(), detail);
+            let _ = confirmed.send(());
             return Ok(());
         }
         if !self.terminal_is_running(wake, &detail.terminal_id) {
@@ -182,11 +186,20 @@ fn retry_until_committed(sink: WakeSink, occurrence: WakeOccurrence) {
 
 impl TerminalWakeDriver {
     /// Watches a terminal on the agent's leased machine: the worker waits,
-    /// the home reports what fired (or that the worker was lost).
-    fn watch_on_worker(&self, wake: AgentWake, detail: TerminalWakeDetail) {
+    /// the home reports what fired (or that the worker was lost). It asks the worker from
+    /// `start` on; a wake that is never confirmed drops `start`, which ends the watch.
+    fn watch_on_worker(
+        &self,
+        wake: AgentWake,
+        detail: TerminalWakeDetail,
+        start: tokio::sync::oneshot::Receiver<()>,
+    ) {
         let state = self.state.clone();
         let sink = self.sink.clone();
         self.workers.spawn(wake.id.clone(), async move {
+            if start.await.is_err() {
+                return;
+            }
             let first_offset = detail.after_offset.or(detail.armed_at_offset);
             let overlap = worker::Overlap::for_texts(
                 first_offset.unwrap_or(0),

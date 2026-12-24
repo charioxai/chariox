@@ -62,6 +62,9 @@ pub(crate) enum DeviceCondition {
     SimPinRequired,
     /// The device pack tried to repair lost incoming calls and gave up.
     IncomingCallsFailed,
+    /// The web issues relay tokens in a form from before this kernel's version, so the device has
+    /// no remote connection until the web is updated.
+    WebOlder,
 }
 
 /// What the watcher of a machine's device services reports.
@@ -75,4 +78,17 @@ pub(crate) enum DeviceSignal {
         condition: DeviceCondition,
         holds: bool,
     },
+}
+
+/// Whether the person is being asked to turn battery saving on, and about which charge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BatteryQuestion {
+    No,
+    At { percent: u8 },
+}
+
+impl From<Option<u8>> for BatteryQuestion {
+    fn from(question: Option<u8>) -> Self {
+        question.map_or(Self::No, |percent| Self::At { percent })
+    }
 }

@@ -11,7 +11,7 @@ async fn runtime_for_new_room(
     runtime_for_new_room_with_config(name, DaemonConfig::for_tests()).await
 }
 
-async fn runtime_for_new_room_with_config(
+pub(super) async fn runtime_for_new_room_with_config(
     name: &str,
     config: DaemonConfig,
 ) -> (
@@ -43,7 +43,7 @@ async fn runtime_for_new_room_with_config(
 }
 
 /// Lets go of a kernel so the next `bootstrap` can take over its durable state.
-async fn release(runtime: SessionRuntime, app: Arc<Mutex<DaemonApp>>) {
+pub(super) async fn release(runtime: SessionRuntime, app: Arc<Mutex<DaemonApp>>) {
     let released = Arc::downgrade(&app);
     drop(runtime);
     drop(app);
@@ -64,6 +64,7 @@ async fn spawn(
     max_context_tokens: Option<u64>,
 ) -> Result<crate::agent::AgentInstance, DaemonError> {
     let request = LocalDaemonRequest::SpawnAgent(crate::local::SpawnAgentRequest {
+        instructions: None,
         initial_task: None,
         peer_spawn: None,
         max_context_tokens,
@@ -117,6 +118,7 @@ async fn configure_with_mode(
     execution_mode: Option<crate::provider::AgentExecutionMode>,
 ) -> Result<crate::agent::AgentInstance, DaemonError> {
     let request = LocalDaemonRequest::UpdateAgentConfig(UpdateAgentConfigRequest {
+        instructions: None,
         max_context_tokens,
         clear_max_context_tokens: clear,
         session_id: session_id.to_string(),

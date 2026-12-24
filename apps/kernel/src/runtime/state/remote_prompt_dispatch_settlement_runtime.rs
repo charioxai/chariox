@@ -120,7 +120,21 @@ impl KernelRuntimeState {
                 // The refusal stays this dispatch's result.
                 return result.map(|_| ());
             }
+            // The person's Stop came first: the turn ends stopped, and what waits goes on. A card
+            // about the failed start would hold the queue for an answer already given.
             (RemotePromptDispatchSettlement::Stopping, result) => {
+                self.record_leased_event_receipt(&dispatch, None, "rejected");
+                if let Err(error) = &result {
+                    self.owned
+                        .update_metaagent_event_prompt_delivery_for_prompt(
+                        &dispatch.prompt_id,
+                        crate::runtime::metaagent_event::MetaagentEventPromptDeliveryStatus::Failed,
+                        Some(
+                            remote_dispatch_failure_outcome(error, &dispatch.worker_kernel_id)
+                                .reason,
+                        ),
+                    );
+                }
                 self.end_stopped_remote_prompt(
                     &dispatch.session_id,
                     &dispatch.agent_id,
@@ -234,12 +248,14 @@ impl KernelRuntimeState {
         );
         let provider_run_id = format!("remote-dispatch:{}", dispatch.prompt_id);
         let merge_key = Some(format!("remote-dispatch-uncertain:{}", dispatch.prompt_id));
+        let notice = super::remote_prompt_receipt_reconciliation_runtime::REMOTE_PROMPT_UNCONFIRMED_CONNECTION_REPLACED;
         self.owned.fan_out_remote_dispatch_error(
             dispatch,
             &provider_run_id,
             merge_key.clone(),
-            &message,
+            notice,
         );
+        self.show_unconfirmed_remote_prompt(dispatch, notice);
         self.owned.append_operational_history_entry_with_context(
             &SessionHistoryEntry::provider_output(
                 &dispatch.session_id,
@@ -247,7 +263,7 @@ impl KernelRuntimeState {
                 Some(&dispatch.agent_id),
                 crate::terminal::TerminalOutputKind::ProviderError,
                 merge_key,
-                message,
+                notice,
             )
             .with_prompt_origin(dispatch.prompt_origin)
             .with_source_attachment_id(Some(dispatch.source_attachment_id.clone())),
@@ -321,8 +337,8 @@ pub(super) fn remote_dispatch_failure_outcome(
 ) -> crate::provider::TurnOutcome {
     use crate::provider::TurnOutcomeKind;
     use crate::transport::relay_peer::{
-        LeasedPromptRejection, REMOTE_PROVIDER_ACCOUNT_MISSING_CODE,
-        REMOTE_PROVIDER_ACCOUNT_UNUSABLE_CODE,
+        LeasedPromptRejection, LEASED_TURN_STILL_RUNNING_CODE,
+        REMOTE_PROVIDER_ACCOUNT_MISSING_CODE, REMOTE_PROVIDER_ACCOUNT_UNUSABLE_CODE,
     };
     let cause = match error {
         DaemonError::LocalTransport { operation, message }
@@ -330,6 +346,16 @@ pub(super) fn remote_dispatch_failure_outcome(
                 == super::remote_prompt_worker_submission_runtime::UNAVAILABLE_SLICE_OPERATION =>
         {
             return crate::provider::TurnOutcome::new(TurnOutcomeKind::Other, false, message);
+        }
+        DaemonError::LocalTransport { operation, .. }
+            if *operation
+                == super::remote_prompt_worker_submission_runtime::UNREACHED_BEFORE_SEND_OPERATION =>
+        {
+            return crate::provider::TurnOutcome::new(
+                TurnOutcomeKind::Network,
+                true,
+                "The other machine could not be reached in time, so the message was not sent. Send it again.",
+            );
         }
         DaemonError::LocalTransport { operation, message }
             if *operation
@@ -347,6 +373,13 @@ pub(super) fn remote_dispatch_failure_outcome(
             | "provider_profile_unauthenticated"
             | "provider_profile_usage_exhausted" => LeasedPromptRejection::AccountUnusable,
             "vault_locked" | "target_vault_locked" => LeasedPromptRejection::VaultLocked,
+            LEASED_TURN_STILL_RUNNING_CODE => {
+                return crate::provider::TurnOutcome::new(
+                    TurnOutcomeKind::Other,
+                    true,
+                    &format!("Worker kernel {worker_kernel_id} was still finishing the agent's last turn, so this turn did not start."),
+                );
+            }
             "target_not_connected" => {
                 return crate::provider::TurnOutcome::new(
                     TurnOutcomeKind::Network,

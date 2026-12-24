@@ -4,7 +4,7 @@ use super::*;
 use crate::durable_state::agent_lifecycle::InboxEvent;
 
 /// A parent parked on its sub-agent `agent`, which has a running turn and no task yet.
-async fn child_fixture(name: &str) -> Fixture {
+pub(super) async fn child_fixture(name: &str) -> Fixture {
     let worktree = crate::test_support::TestWorktree::new(name);
     let mut config = crate::config::DaemonConfig::for_tests();
     config.room_agent_tools = true;
@@ -94,7 +94,7 @@ async fn child_fixture(name: &str) -> Fixture {
 }
 
 impl Fixture {
-    fn child_finished(&self) -> Vec<InboxEvent> {
+    pub(super) fn child_finished(&self) -> Vec<InboxEvent> {
         self.store()
             .agent_inbox(&self.room, self.parent.as_ref().unwrap(), 0)
             .unwrap()
@@ -103,9 +103,44 @@ impl Fixture {
             .collect()
     }
 
+    /// Row 777: the parent heard of `task` once, at its turn's end, with what still ran then.
+    fn assert_told_once(&self, task: &AgentTaskExecution, still_running: &[&str]) {
+        let told: Vec<_> = self
+            .child_finished()
+            .into_iter()
+            .map(|event| {
+                (
+                    event.payload["child_task_id"].clone(),
+                    event.payload["background_work_still_running"].clone(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            told,
+            [(
+                serde_json::json!(task.task_id),
+                serde_json::json!(still_running)
+            )]
+        );
+    }
+
+    fn published(&self, task: &AgentTaskExecution) -> bool {
+        self.store().agent_task_terminal_recorded(task).unwrap()
+    }
+
+    async fn publishes(&self, task: &AgentTaskExecution) -> bool {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while !self.published(task) {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .is_ok()
+    }
+
     /// Ends the child's running turn on `prompt` the way the output pump does: the ledger
     /// settles it, the prompt completes, and the task's end is published.
-    async fn end_turn(&self, prompt: &str) -> AgentTaskExecution {
+    pub(super) async fn end_turn(&self, prompt: &str) -> AgentTaskExecution {
         let Outcome::Settled { task, correction } = self
             .store()
             .agent_lifecycle(Operation::Settle {
@@ -121,10 +156,18 @@ impl Fixture {
         else {
             panic!("settled")
         };
-        self.runtime
-            .owned
-            .complete_local_prompt_without_advance(&self.room, &self.agent, Some(&self.run))
-            .unwrap();
+        let owned = &self.runtime.owned;
+        let session = owned.session_store.get_session(&self.room).unwrap();
+        // A turn that a test only began in the ledger has no prompt to complete.
+        if owned
+            .prompt_state_owner
+            .active_prompt_for_agent(&session, &self.agent)
+            .is_some()
+        {
+            owned
+                .complete_local_prompt_without_advance(&self.room, &self.agent, Some(&self.run))
+                .unwrap();
+        }
         let source = crate::session::PromptQueueItem::new(
             prompt,
             "client-watch-open",
@@ -148,7 +191,7 @@ impl Fixture {
         self.next_turn_of(task).await
     }
 
-    async fn next_turn_of(&self, task: &AgentTaskExecution) -> AgentTaskExecution {
+    pub(super) async fn next_turn_of(&self, task: &AgentTaskExecution) -> AgentTaskExecution {
         tokio::time::timeout(std::time::Duration::from_secs(10), async {
             loop {
                 let woken = self.task(&task.task_id);
@@ -172,7 +215,7 @@ impl Fixture {
     }
 
     /// The agent reads and handles every event its turn was woken for.
-    fn handle_inbox(&self) {
+    pub(super) fn handle_inbox(&self) {
         for event in self
             .store()
             .agent_inbox(&self.room, &self.agent, 0)
@@ -195,11 +238,17 @@ impl Fixture {
 }
 
 /// The incident of 2026-11-14: the child's second task waited on a wake whose end the agent read
-/// and handled while its first task waited on a live wake. The second task's wait is settled,
-/// but the child still holds a live wake: its parent hears both ends once the child holds none.
+/// and handled while its first task waited on a live wake, and its parent took the child for
+/// finished. Row 1854: the second task ends with its own wait, and its parent hears at once that
+/// this task ended and that the child still has another one open.
 #[tokio::test]
-async fn a_task_whose_wait_the_agent_settled_is_not_finished_while_it_holds_another_live_wake() {
+async fn row1854_a_settled_task_ends_and_its_parent_hears_that_another_one_is_open() {
     let f = child_fixture("watch-open-sibling").await;
+    // The end of a last wait is told by the kernel's publisher, which always runs.
+    let publisher = {
+        let runtime = f.runtime.clone();
+        tokio::spawn(async move { runtime.run_finished_task_publisher().await })
+    };
     let first = f.begin(&f.prompt_id);
     let first_wake = f.arm(&first, "wake-first").unwrap();
     f.wait_on(&first, &first_wake.registration_id);
@@ -244,11 +293,21 @@ async fn a_task_whose_wait_the_agent_settled_is_not_finished_while_it_holds_anot
         })
         .unwrap();
     f.runtime.sweep_agent_lifecycle().await.unwrap();
-    assert_eq!(f.task(&second.task_id).state, ExecutionState::Waiting);
-    assert!(
-        f.child_finished().is_empty(),
-        "the child still waits on wake-first: {:?}",
-        f.child_finished()
+    assert_eq!(f.task(&second.task_id).state, ExecutionState::Done);
+    assert_eq!(f.task(&first.task_id).state, ExecutionState::Waiting);
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while f.child_finished().is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the parent hears the second task's end");
+    let told = f.child_finished();
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert_eq!(told[0].payload["child_task_id"], second.task_id.as_str());
+    assert_eq!(
+        told[0].payload["other_tasks_unfinished"], true,
+        "the child still waits on wake-first"
     );
 
     let next = f.wake_ends(&first_wake.id, &first).await;
@@ -263,7 +322,14 @@ async fn a_task_whose_wait_the_agent_settled_is_not_finished_while_it_holds_anot
     ended.sort();
     let mut expected = vec![first.task_id.clone(), second.task_id.clone()];
     expected.sort();
-    assert_eq!(ended, expected, "one end for each task, none earlier");
+    assert_eq!(ended, expected, "one end for each task");
+    let last = f
+        .child_finished()
+        .into_iter()
+        .find(|event| event.payload["child_task_id"] == first.task_id.as_str())
+        .unwrap();
+    assert_eq!(last.payload["other_tasks_unfinished"], false);
+    publisher.abort();
 }
 
 /// The child's tasks a supervision pass would visit.
@@ -346,7 +412,7 @@ async fn a_turn_end_publishes_every_finished_task_of_its_agent_without_a_sweep()
 /// Row 816: a finished task whose turn ended while its timer was armed publishes the moment the
 /// owner ends that timer, while its agent is idle: no sweep and no later turn carries it.
 #[tokio::test]
-async fn a_finished_task_publishes_when_its_last_wait_ends_while_its_agent_is_idle() {
+async fn a_finished_task_is_told_at_its_end_and_publishes_when_its_last_wait_ends() {
     let f = child_fixture("watch-open-idle-wait-end").await;
     let publisher = {
         let runtime = f.runtime.clone();
@@ -377,10 +443,10 @@ async fn a_finished_task_publishes_when_its_last_wait_ends_while_its_agent_is_id
     assert_eq!(ended.state, ExecutionState::Done, "{ended:?}");
     // Work the turn end started (a sweep it asked for) runs out before the wait ends.
     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    f.assert_told_once(&task, &["check in"]);
     assert!(
-        f.child_finished().is_empty(),
-        "the armed timer keeps the task open: {:?}",
-        f.child_finished()
+        !f.published(&task),
+        "the armed timer keeps the task's sources open"
     );
 
     f.store()
@@ -390,24 +456,10 @@ async fn a_finished_task_publishes_when_its_last_wait_ends_while_its_agent_is_id
             owner: f.task(&task.task_id).owner_user_id,
         })
         .unwrap();
-    let heard = tokio::time::timeout(std::time::Duration::from_secs(10), async {
-        loop {
-            if !f.child_finished().is_empty() {
-                return;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-    })
-    .await;
+    let published = f.publishes(&task).await;
     publisher.abort();
-    assert!(
-        heard.is_ok(),
-        "the parent hears the task's end when its last wait ends"
-    );
-    assert_eq!(
-        f.child_finished()[0].payload["child_task_id"],
-        task.task_id.as_str()
-    );
+    assert!(published, "the task publishes when its last wait ends");
+    f.assert_told_once(&task, &["check in"]);
     assert_eq!(
         swept_tasks_of(&f),
         Vec::<String>::new(),
@@ -479,11 +531,8 @@ async fn a_task_whose_wait_ends_during_a_turn_whose_correction_cannot_start_stil
         })
         .unwrap();
     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-    assert!(
-        f.child_finished().is_empty(),
-        "the agent is in a turn: {:?}",
-        f.child_finished()
-    );
+    f.assert_told_once(&task, &["check in"]);
+    assert!(!f.published(&task), "the agent is in a turn");
 
     // The newer turn ends needing a correction, which cannot start.
     let Outcome::Settled {
@@ -523,26 +572,13 @@ async fn a_task_whose_wait_ends_during_a_turn_whose_correction_cannot_start_stil
         .unwrap();
     assert_eq!(f.task(&newer.task_id).state, ExecutionState::Blocked);
 
-    let heard = tokio::time::timeout(std::time::Duration::from_secs(10), async {
-        loop {
-            if !f.child_finished().is_empty() {
-                return;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-    })
-    .await;
+    let published = f.publishes(&task).await;
     publisher.abort();
     assert!(
-        heard.is_ok(),
+        published,
         "the older task is published once its agent is idle"
     );
-    let ended: Vec<_> = f
-        .child_finished()
-        .iter()
-        .map(|event| event.payload["child_task_id"].clone())
-        .collect();
-    assert_eq!(ended, vec![serde_json::json!(task.task_id)]);
+    f.assert_told_once(&task, &["check in"]);
 }
 
 /// Row 1389 helper: a `dev-stub` child whose agent profile stays `"dev-stub"` so retiring its

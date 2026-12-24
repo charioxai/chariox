@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Phone Settings > Bluetooth (GNOME Mobile structure in Chariox patterns, row 1041).
+import { Switch } from "../../design-system/Switch.js"
+import { ActionButton } from "../../design-system/ActionButton.js"
 import { memo, useState } from "react"
 import type { BluetoothDevice } from "@chariox/kernel-client/device"
 import type { KernelId, Navigator } from "@chariox/terminal-domain"
@@ -56,7 +58,7 @@ export const BluetoothPanel = memo(function BluetoothPanel({
       {!state ? (
         <div className="status-row settings-kernel">
           <span className="settings-kernel-name">Loading Bluetooth state…</span>
-          <button type="button" className="button-secondary" data-action="bluetooth-refresh" disabled={bt.busy} onClick={() => { void bt.refresh() }}>Try again</button>
+          <ActionButton kind="secondary" data-action="bluetooth-refresh" disabled={bt.busy} onClick={() => { void bt.refresh() }}>Try again</ActionButton>
         </div>
       ) : (
         <>
@@ -64,10 +66,8 @@ export const BluetoothPanel = memo(function BluetoothPanel({
             <div className="notification-exit-switch device-switch-row">
               <label htmlFor="device-bluetooth-enabled">
                 <span className="settings-kernel-name">Bluetooth</span>
-                <input
+                <Switch
                   id="device-bluetooth-enabled"
-                  type="checkbox"
-                  role="switch"
                   className="device-switch"
                   checked={state.enabled}
                   disabled={bt.busy}
@@ -98,14 +98,14 @@ export const BluetoothPanel = memo(function BluetoothPanel({
                     </span>
                     <div className="device-settings-row-actions">
                       {!device.paired ? (
-                        <button type="button" className="button-secondary" data-action="bluetooth-pair" disabled={bt.busy} onClick={() => { void bt.pair(device.address) }}>Pair</button>
+                        <ActionButton kind="secondary" data-action="bluetooth-pair" disabled={bt.busy} onClick={() => { void bt.pair(device.address) }}>Pair</ActionButton>
                       ) : device.connected ? (
-                        <button type="button" className="button-secondary" data-action="bluetooth-disconnect" disabled={bt.busy} onClick={() => { void bt.disconnect(device.address) }}>Disconnect</button>
+                        <ActionButton kind="secondary" data-action="bluetooth-disconnect" disabled={bt.busy} onClick={() => { void bt.disconnect(device.address) }}>Disconnect</ActionButton>
                       ) : (
-                        <button type="button" className="button-secondary" data-action="bluetooth-connect" disabled={bt.busy} onClick={() => { void bt.connect(device.address) }}>Connect</button>
+                        <ActionButton kind="secondary" data-action="bluetooth-connect" disabled={bt.busy} onClick={() => { void bt.connect(device.address) }}>Connect</ActionButton>
                       )}
                       {device.paired ? (
-                        <button type="button" className="button-secondary" data-action="bluetooth-forget" disabled={bt.busy} onClick={() => setForgetting(device)}>Forget</button>
+                        <ActionButton kind="secondary" data-action="bluetooth-forget" disabled={bt.busy} onClick={() => setForgetting(device)}>Forget</ActionButton>
                       ) : null}
                     </div>
                   </div>
@@ -123,8 +123,8 @@ export const BluetoothPanel = memo(function BluetoothPanel({
           <div className="app-popup-body" data-bluetooth-forget-sheet>
             <p>Forget &ldquo;{forgetting.name}&rdquo;? You will need to pair it again to reconnect.</p>
             <footer className="dialog-actions">
-              <button type="button" className="button-secondary" data-action="bluetooth-cancel-forget" disabled={bt.busy} onClick={() => setForgetting(null)}>Cancel</button>
-              <button type="button" className="button-danger" data-solid="true" data-action="bluetooth-confirm-forget" disabled={bt.busy} onClick={() => { void confirmForget() }}>Forget</button>
+              <ActionButton kind="secondary" data-action="bluetooth-cancel-forget" disabled={bt.busy} onClick={() => setForgetting(null)}>Cancel</ActionButton>
+              <ActionButton kind="danger" data-solid="true" data-action="bluetooth-confirm-forget" disabled={bt.busy} onClick={() => { void confirmForget() }}>Forget</ActionButton>
             </footer>
           </div>
         </Overlay>

@@ -15,9 +15,9 @@ pub(crate) const CLIENT_LEASE: Duration = Duration::from_secs(60);
 
 #[derive(Default)]
 struct ToolReadClassification {
-    /// Verified `idempotentTools` ∩ `UiActionEffect::Read`.
+    /// Verified `idempotentTools` that belong to a group that only reads.
     read_only_idempotent: HashSet<String>,
-    /// Verified `UiActionEffect::Read` (even when not declared idempotent).
+    /// Tools of a signed group that only reads (even when not declared idempotent).
     read_only: HashSet<String>,
 }
 
@@ -27,7 +27,7 @@ struct Registry {
     cursors: HashMap<String, u64>,
     /// View id to the instant its client lease lapses.
     leases: HashMap<String, Instant>,
-    /// Signed manifest read-effect tool sets keyed by `(owner, installation, generation)`.
+    /// The tools of the signed groups that only read, keyed by `(owner, installation, generation)`.
     tool_reads: HashMap<(String, String, u64), Arc<ToolReadClassification>>,
     stopped: bool,
 }
@@ -122,7 +122,7 @@ impl UserAppViews {
     }
 
     /// Returns `true` only when `method` is verified as BOTH `idempotentTools` AND
-    /// `UiActionEffect::Read` in the signed release.
+    /// part of a group that only reads in the signed release.
     pub(crate) fn is_verified_read_only_idempotent(
         &self,
         owner: &str,
@@ -137,7 +137,7 @@ impl UserAppViews {
             .is_some_and(|class| class.read_only_idempotent.contains(method))
     }
 
-    /// Returns `true` when `method` is verified as `UiActionEffect::Read` in the signed release.
+    /// Returns `true` when `method` is in a group that only reads in the signed release.
     pub(crate) fn is_verified_read_only(
         &self,
         owner: &str,

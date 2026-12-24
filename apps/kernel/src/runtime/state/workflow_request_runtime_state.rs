@@ -233,9 +233,18 @@ impl KernelRuntimeState {
                 (result, session)
             }
             LocalDaemonRequest::RebuildWorkflowCodeSource(request) => {
+                let session_id = request.session_id.clone();
                 let result = self
                     .execute_workflow_code_source_rebuild_request(request)
                     .await;
+                if matches!(
+                    result,
+                    Ok(LocalDaemonResponse::WorkflowCodeSourceRebuilt { .. })
+                ) {
+                    self.spawn_workflow_prompt_dispatches(
+                        owned.workflow_maybe_start_next_queued_prompt(&session_id),
+                    );
+                }
                 let session = result.as_ref().ok().and_then(workflow_response_session);
                 (result, session)
             }
@@ -303,6 +312,15 @@ impl KernelRuntimeState {
                 let op_id = request.op_id.clone();
                 let session_id = request.session_id.clone();
                 let op = request.op.clone();
+                let wakes_queue = matches!(
+                    op,
+                    crate::local::WorkflowDesignOp::EndpointUpdate { .. }
+                        | crate::local::WorkflowDesignOp::WorkflowUpdate { .. }
+                        | crate::local::WorkflowDesignOp::WorkflowArchive {
+                            archived: false,
+                            ..
+                        }
+                );
                 let event_store = owned.workflow_design_events.clone();
                 let result = owned
                     .workflow_apply_design_op(
@@ -311,9 +329,15 @@ impl KernelRuntimeState {
                         caller_metaagent_id.as_deref(),
                     )
                     .map(|session| {
-                        let event = event_store.append(session_id, origin_client_id, op_id, op);
+                        let event =
+                            event_store.append(session_id.clone(), origin_client_id, op_id, op);
                         LocalDaemonResponse::WorkflowDesignOpAccepted { session, event }
                     });
+                if result.is_ok() && wakes_queue {
+                    self.spawn_workflow_prompt_dispatches(
+                        owned.workflow_maybe_start_next_queued_prompt(&session_id),
+                    );
+                }
                 let session = result.as_ref().ok().and_then(workflow_response_session);
                 (result, session)
             }

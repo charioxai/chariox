@@ -4,6 +4,7 @@ import { realpath } from 'node:fs/promises';
 import { uploadBrowserFiles, BrowserFileTransferError } from './browser-controller-files.mjs';
 import { assertCurrentDocument, assertNotCancelled } from './browser-controller-actions.mjs';
 import { UserDomainRefusal } from './kernel-browser-refusal.mjs';
+import { UPLOAD_BUSY } from './browser-controller-upload-staging.mjs';
 
 const within = (root, file) => { const relative = path.relative(root, file); return !path.isAbsolute(relative) && relative !== '..' && !relative.startsWith('..' + path.sep); };
 const invalid = message => new BrowserFileTransferError('browser_upload_invalid', message);
@@ -20,6 +21,7 @@ const publicReasons = new Set([
 export function publicUploadFailure(error) {
   if (!(error instanceof BrowserFileTransferError)) return null;
   if (error.code === 'browser_upload_invalid' && publicReasons.has(error.message)) return { code: error.code, message: error.message };
+  if (error.code === 'browser_upload_staging_unavailable' && error.message === UPLOAD_BUSY) return { code: error.code, message: UPLOAD_BUSY };
   if (error.code === 'browser_upload_staging_unavailable') return { code: error.code, message: 'upload staging is unavailable; check host storage and retry with a fresh snapshot' };
   return null;
 }

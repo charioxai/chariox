@@ -217,17 +217,14 @@ impl KernelRuntimeState {
 }
 
 pub(crate) fn sudo_request_forbidden(request: &LocalDaemonRequest) -> bool {
-    matches!(
-        request,
-        LocalDaemonRequest::RequestKernelSudo(_)
-        | LocalDaemonRequest::ExtendKernelSudo(_)
-        | LocalDaemonRequest::RenewKernelSudoRequester(_)
-        // Approvals belong to the user, including for elevated agents.
-        | LocalDaemonRequest::RespondToInteraction(_)
-        | LocalDaemonRequest::RequestKernelAccess(_)
-        | LocalDaemonRequest::GetKernelAccessStatus(_)
-        | LocalDaemonRequest::CoverKernelAccessProcess(_)
-        | LocalDaemonRequest::CoverKernelAccessJob(_)
+    crate::runtime::state::kernel_access::policy::restricted_request(request)
+        || matches!(
+            request,
+            LocalDaemonRequest::RequestKernelSudo(_)
+            | LocalDaemonRequest::ExtendKernelSudo(_)
+            | LocalDaemonRequest::RenewKernelSudoRequester(_)
+            // Approvals belong to the user, including for elevated agents.
+            | LocalDaemonRequest::RespondToInteraction(_)
             | LocalDaemonRequest::SubscribeEvents(_)
             | LocalDaemonRequest::UnsubscribeEvents(_)
             | LocalDaemonRequest::GetEventSubscription(_)
@@ -235,55 +232,11 @@ pub(crate) fn sudo_request_forbidden(request: &LocalDaemonRequest) -> bool {
             | LocalDaemonRequest::ListEvents(_)
             | LocalDaemonRequest::WaitEvents(_)
             | LocalDaemonRequest::AckEvents(_)
-            | LocalDaemonRequest::ManageCredentialVault(_)
-            | LocalDaemonRequest::OwnerVault(_)
             | LocalDaemonRequest::CopyVaultEntryToKernel(_)
-            | LocalDaemonRequest::SetProjectEnvironmentSecret(_)
-            | LocalDaemonRequest::UnlockCredentialVault(_)
-            | LocalDaemonRequest::CreateCredentialVault(_)
-            | LocalDaemonRequest::SealCredentialVaultKey(_)
-            | LocalDaemonRequest::Device(crate::local::DeviceRequest {
-                command: crate::local::DeviceCommand::Lock(
-                    crate::local::LockCommand::Unlock { .. }
-                        | crate::local::LockCommand::SetPin { .. }
-                        | crate::local::LockCommand::ClearPin { .. }
-                )
-                    | crate::local::DeviceCommand::Location(
-                        crate::local::LocationCommand::SetEnabled { .. }
-                        | crate::local::LocationCommand::SetAgents { .. }
-                    )
-                    | crate::local::DeviceCommand::Camera(
-                        crate::local::CameraCommand::SetPolicy { .. }
-                    )
-            })
-            | LocalDaemonRequest::SetCredentialVaultUnlockAtStart(_)
-            | LocalDaemonRequest::GetCredential(_)
             | LocalDaemonRequest::SetCredentialSecret(_)
-            // Sudo must not serialize literal MCP env/header credentials either.
-            | LocalDaemonRequest::GetMcpServer(_)
-            | LocalDaemonRequest::ListMcpServers(_)
-            | LocalDaemonRequest::ImportMcpServers(_)
-            // Pairing and Cloud identity can outlive the authorizing turn or
-            // return relay credentials. They remain host-terminal operations.
-            | LocalDaemonRequest::CreatePairingInvite(_)
-            | LocalDaemonRequest::JoinPairingInvite(_)
-            | LocalDaemonRequest::CreateTerminalPairingLink(_)
-            | LocalDaemonRequest::JoinTerminalPairingLink(_)
-            | LocalDaemonRequest::JoinKernelLink(_)
-            | LocalDaemonRequest::RecordPairedClient(_)
-            | LocalDaemonRequest::ConfigureRelayIssuer(_)
-            | LocalDaemonRequest::IssueRelayClientToken(_)
             | LocalDaemonRequest::CreateSessionInvite(_)
-            | LocalDaemonRequest::JoinSessionInvite(_)
-            | LocalDaemonRequest::ConfigureRelay(_)
-            | LocalDaemonRequest::StartCloudRelayLogin(_)
-            | LocalDaemonRequest::PollCloudRelayLogin(_)
-            | LocalDaemonRequest::LogoutCloudRelay(_)
-            | LocalDaemonRequest::ConnectCloudRelay(_)
-            | LocalDaemonRequest::IssueCloudRelayClientToken(_)
-            | LocalDaemonRequest::ResolveKernelClientConnection(_)
             | LocalDaemonRequest::ExportDebugBundle(_)
-            // MP-08/MP-10/MP-11 F6: credential enrollment remains owner input.
+            // MP-08/MP-10/MP-11 F6: raw credential enrollment remains owner input.
             | LocalDaemonRequest::StartProviderLogin(_)
             | LocalDaemonRequest::SendProviderLoginInput(_)
             | LocalDaemonRequest::SendProviderLoginVaultEntry(_)
@@ -293,13 +246,12 @@ pub(crate) fn sudo_request_forbidden(request: &LocalDaemonRequest) -> bool {
             | LocalDaemonRequest::ArmDeploymentCredentialEnrollment(_)
             | LocalDaemonRequest::SetProviderAccountCredential(_)
             | LocalDaemonRequest::ImportNativeProviderAccountProfile(_)
-    ) || matches!(request, LocalDaemonRequest::SetUserConfigValue(config) if sudo_config_forbidden(&config.path))
-        || matches!(request, LocalDaemonRequest::UnsetUserConfigValue(config) if sudo_config_forbidden(&config.path))
+        )
         || matches!(request, LocalDaemonRequest::SubmitPrompt(prompt) if is_sudo_prompt(&prompt.prompt) || is_sudo_control(&prompt.prompt))
         || matches!(request, LocalDaemonRequest::SubmitPrompts(prompts) if prompts.prompts.iter().any(|prompt| is_sudo_prompt(&prompt.prompt) || is_sudo_control(&prompt.prompt)))
 }
 
-fn sudo_arguments(prompt: &str) -> Option<&str> {
+pub(crate) fn sudo_arguments(prompt: &str) -> Option<&str> {
     prompt
         .trim_start()
         .strip_prefix("/sudo")
@@ -335,22 +287,6 @@ pub(super) fn parse_sudo_prompt(prompt: &str) -> Option<&str> {
     sudo_arguments(prompt)
         .filter(|_| !is_sudo_control(prompt))
         .map(str::trim)
-}
-
-fn sudo_config_forbidden(path: &str) -> bool {
-    let path = path.trim().to_ascii_lowercase();
-    [
-        "kernel_access",
-        "credential_vault",
-        "relay",
-        "secret_link",
-    ]
-    .iter()
-    .any(|prefix| path == *prefix || path.starts_with(&format!("{prefix}.")))
-        // Acquiring machines without asking spends the owner's money: only the owner turns it on and
-        // sets its daily budget (row 405).
-        || path == "agents"
-        || path.starts_with("agents.offload_")
 }
 
 pub(super) fn requester_grant_live(

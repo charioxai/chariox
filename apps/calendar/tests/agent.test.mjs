@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createCalendar } from '../runtime/calendar.mjs';
 import { remoteCalendars } from '../runtime/sync.mjs';
+import { groupOf } from './groups.mjs';
 
 const startMs = Date.UTC(2030, 3, 5, 12);
 const endMs = startMs + 3600000;
@@ -49,7 +50,7 @@ async function connected(t, invitation = false) {
   const [event] = (await tools.calendar_events({ startMs, endMs })).events;
   function preview(name, input) {
     const action = tools.view_actions().find((a) => a.name === name);
-    assert.equal(action.effect, 'person_confirmed');
+    assert.equal(groupOf(name), 'invite');
     const before = writes.length;
     const { rows } = tools[action.confirmationView](input);
     assert.equal(writes.length, before);

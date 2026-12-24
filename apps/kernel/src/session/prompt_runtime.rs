@@ -211,6 +211,29 @@ impl PromptRuntimeState {
         removed
     }
 
+    pub(in crate::session) fn remove_non_runnable_queued_workflow_prompts(
+        &mut self,
+        runnable_workflow_run_ids: &std::collections::BTreeSet<String>,
+        focused_agent_id: Option<&str>,
+    ) -> usize {
+        let mut removed = 0;
+        let agent_ids: Vec<String> = self.prompt_states.keys().cloned().collect();
+        for agent_id in agent_ids {
+            if let Some(prompt_state) = self.prompt_states.get_mut(&agent_id) {
+                let original_len = prompt_state.queued_prompts.len();
+                prompt_state.queued_prompts.retain(|prompt| {
+                    prompt
+                        .workflow_run_id()
+                        .is_none_or(|run_id| runnable_workflow_run_ids.contains(run_id))
+                });
+                removed += original_len - prompt_state.queued_prompts.len();
+            }
+            self.drop_empty_prompt_state(&agent_id);
+        }
+        self.refresh_after_mutation(focused_agent_id);
+        removed
+    }
+
     pub(in crate::session) fn remove_active_prompts_by_workflow_runs(
         &mut self,
         workflow_run_ids: &std::collections::BTreeSet<String>,

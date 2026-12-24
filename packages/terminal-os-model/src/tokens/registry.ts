@@ -158,9 +158,18 @@ export const phoneMediaQuery = "(max-width: 700px)"
 /** Fixed non-themeable structural constants: base geometry/motion units, the phone touch target, monospace stack, interactive cursors, and background grid opacity. */
 export const structure = {
   "px": "1px",
+  // Laid over whatever a control already shows while it is held down.
+  "press-shade": "color-mix(in srgb, currentColor 14%, transparent)",
+  // The same shade over a field, whose background may hold the arrow of a select.
+  "press-shade-inset": "inset 0 0 0 100vmax var(--press-shade)",
   // A phone control is at least 44 CSS px; rem is 14 px here (html font), so this is not a rem.
   "touch-target": "44px",
   "ms": "1ms",
+  // The scales: lengths, corners, line widths and times the shell uses again and again. The number is the value.
+  "size-1": "1px", "size-2": "2px", "size-3": "3px", "size-4": "4px", "size-5": "5px", "size-6": "6px", "size-7": "7px", "size-8": "8px", "size-9": "9px", "size-10": "10px", "size-12": "12px", "size-13": "13px", "size-14": "14px", "size-16": "16px", "size-18": "18px", "size-20": "20px", "size-22": "22px", "size-24": "24px", "size-26": "26px", "size-28": "28px", "size-30": "30px", "size-32": "32px", "size-48": "48px", "size-200": "200px",
+  "radius-4": "4px", "radius-5": "5px", "radius-6": "6px", "radius-7": "7px", "radius-8": "8px", "radius-10": "10px", "radius-12": "12px", "radius-999": "999px",
+  "line-1": "1px", "line-2": "2px",
+  "motion-0": "0s", "motion-100": "100ms", "motion-120": "120ms", "motion-140": "140ms", "motion-160": "160ms", "motion-200": "200ms", "motion-260": "260ms",
   "caller-scale": "2",
   "font-mono": "\"SFMono-Regular\", \"JetBrains Mono\", ui-monospace, monospace",
   "phone-dock-height": "4rem",
@@ -178,6 +187,7 @@ export const structure = {
   "glass-pane-curve": "12px",
   "glass-frost": "blur(12px)",
   "glass-shine": "light-dark(#ffffffde, #ffffff35)",
+  "glass-sheet-shade": "light-dark(#00000047, #0000008f)",
   "glass-lift-shadow-base": "#12092966",
   "glass-card-shadow-base": "#10101e12",
   "glass-tile-shadow-base": "#16112944",
@@ -200,7 +210,7 @@ export const structure = {
   "opal-tile-corner": "initial",
   "tile-cut": "initial",
   "tile-radius": "initial",
-  "sheet-shade": "initial",
+  "sheet-shade": "var(--glass-sheet-shade)",
   "mist": "initial",
   "card-glass": "initial",
   "body-glass": "initial",
@@ -244,6 +254,17 @@ export const structure = {
   "call-dock-h": "initial",
   "ui-text-user": "initial",
   "ui-text-small-user": "initial",
+  "band-toolbar-bg": "initial",
+  "center-value-gap": "initial",
+  "landscape-frosted": "initial",
+  "move-duration": "initial",
+  "page-soft": "initial",
+  "panel-compact": "initial",
+  "prompt-desk-place": "initial",
+  "sheet-way": "initial",
+  "surface-raised": "initial",
+  "wall-frosted": "initial",
+  "wash": "initial",
 } as const
 
 const byName = new Map(tokens.map(token => [token.name, token]))

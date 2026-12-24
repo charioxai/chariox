@@ -570,36 +570,6 @@ async fn sudo_operations_never_authorize_new_origin_or_arbitrary_approval() {
 }
 
 #[tokio::test]
-async fn sudo_operations_answer_the_approval_of_an_app_view_action() {
-    let f = fixture();
-    let turn = running(&f);
-    let interaction = RuntimeInteraction::new(
-        "app-view-action-1",
-        &turn.agent_id,
-        RuntimeInteractionKind::Permission,
-        RuntimeInteractionLevel::Warning,
-        Some("Approve wipe in an App view?".into()),
-        "an agent asks to run wipe",
-        vec![
-            RuntimeInteractionChoice::new("allow_once", "Allow once", "allow", None),
-            RuntimeInteractionChoice::new("deny", "Deny", "deny", None),
-        ],
-        None,
-        Some(300),
-        None,
-    )
-    .with_native_origin(Some(NativeInteractionOrigin::Prompt {
-        provider_run_id: f.run.id().into(),
-        prompt_id: turn.prompt_id.clone().unwrap(),
-    }));
-    let resolution = f
-        .state
-        .sudo_native_permission_resolution(&turn.session_id, &interaction, None)
-        .expect("a sudo turn covers its own agent's App action approvals");
-    assert_eq!(resolution.choice_id.as_deref(), Some("allow_once"));
-}
-
-#[tokio::test]
 async fn sudo_operations_new_extension_source_and_no_sudo_write_still_ask() {
     let f = fixture();
     let turn = running(&f);
@@ -883,6 +853,22 @@ async fn sudo_operations_sms_send_skips_approval_while_live_and_restores_gate_af
         "nothing sent without /sudo or standing grant"
     );
 
+    // A text to another kernel's phone still leaves this machine without /sudo, under the agent's
+    // own identity: the kernel with the phone decides there by the person's switch.
+    let reach = format!(
+        "{}{}",
+        crate::runtime::state::reach::REACH_PREFIX,
+        f.run.id()
+    );
+    let text = LocalDaemonRequest::Messages(crate::local::MessagesRequest {
+        command: crate::local::MessagesCommand::Send {
+            to: "+15550000424".into(),
+            body: "Through another kernel".into(),
+        },
+    });
+    assert_eq!(f.state.forwarding_grant_id(&reach, &text), reach);
+    f.state.authorize_gateway_request(&reach, &text).unwrap();
+
     // Inside a live /sudo turn, chariox.messages.send skips sms_reply_approval and sends at once.
     let turn = running(&f);
     let sent = f
@@ -901,20 +887,20 @@ async fn sudo_operations_sms_send_skips_approval_while_live_and_restores_gate_af
 
     // A text to another kernel's phone leaves under the window, so that kernel knows the person
     // approved it; any other request keeps the agent's own identity.
-    let reach = format!(
-        "{}{}",
-        crate::runtime::state::reach::REACH_PREFIX,
-        f.run.id()
-    );
-    let text = LocalDaemonRequest::Messages(crate::local::MessagesRequest {
-        command: crate::local::MessagesCommand::Send {
-            to: "+15550000424".into(),
-            body: "Through another kernel".into(),
-        },
-    });
     let list = LocalDaemonRequest::ListSessions(crate::local::ListSessionsRequest);
     assert_eq!(f.state.forwarding_grant_id(&reach, &text), turn.entry_id);
     assert_eq!(f.state.forwarding_grant_id(&reach, &list), reach);
+    let photo: LocalDaemonRequest = serde_json::from_value(serde_json::json!({
+        "Device": {"command": {"op": "camera", "action": "capture_photo"}}
+    }))
+    .unwrap();
+    assert_eq!(f.state.forwarding_grant_id(&reach, &photo), turn.entry_id);
+    // The same window is the person's yes to a camera call on this machine (row 1769).
+    let here = f.state.reach_caller_for_run(f.run.id()).unwrap();
+    let mut call =
+        crate::runtime::command::KernelCommand::from_local_request("photo", None, None, &photo);
+    f.state.act_as_owner_agent(&here, &mut call, &photo);
+    assert!(f.state.sudo_covers_call(&call, &here.agent_id).await);
 
     // Once /sudo ends, the sms_reply_approval gate returns immediately.
     f.state
@@ -937,6 +923,8 @@ async fn sudo_operations_sms_send_skips_approval_while_live_and_restores_gate_af
         "post-sudo send must not bypass approval"
     );
     assert_eq!(f.state.forwarding_grant_id(&reach, &text), reach);
+    assert_eq!(f.state.forwarding_grant_id(&reach, &photo), reach);
+    assert!(!f.state.sudo_covers_call(&call, &here.agent_id).await);
 }
 
 /// Row 1336: the other kernel keeps a text's receipt under the window it was sent under. The agent

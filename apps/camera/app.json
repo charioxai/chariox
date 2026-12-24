@@ -1,7 +1,7 @@
 {
   "schema": "chariox.app.v2",
   "appId": "com.chariox.camera",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "displayName": "Camera",
   "icon": "ui/icon.svg",
   "publisher": {
@@ -9,7 +9,7 @@
     "keyId": "builtin-1",
     "name": "Chariox"
   },
-  "appContractVersion": 2,
+  "appContractVersion": 3,
   "resourcePolicy": "chariox.app.resources.v1",
   "brokerContract": "1.2.0",
   "requiredFeatures": [
@@ -32,6 +32,13 @@
   "tools": "schemas/tools.json",
   "events": "schemas/events.json",
   "uiActions": "schemas/ui-actions.json",
+  "agentActions": [
+    {"id": "look", "name": "Look through the camera", "does": "read", "labels": ["private"], "actions": ["camera_preview_frame", "camera_status", "camera_list"]},
+    {"id": "gallery", "name": "See photos and videos", "does": "read", "labels": ["private"], "actions": ["camera_gallery", "camera_read_media"]},
+    {"id": "capture", "name": "Take photos and videos", "does": "change", "actions": ["camera_capture_photo", "camera_capture_video", "camera_viewfinder_start", "camera_viewfinder_stop", "camera_set_settings", "camera_open_view"]},
+    {"id": "delete", "name": "Delete photos and videos", "does": "change", "labels": ["private"], "actions": ["camera_delete_media"]},
+    {"id": "bring_back", "name": "Bring back deleted photos and videos", "does": "change", "actions": ["camera_undo_delete"]}
+  ],
   "capabilities": {
     "deviceCamera": true
   },

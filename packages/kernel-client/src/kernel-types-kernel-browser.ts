@@ -16,13 +16,15 @@ export type KernelBrowserDisplayTarget =
   // Protocol 530: a popup of the band's window, by its id in the state's chrome_window.auxiliary.
   | { kind: "browser_auxiliary"; window_generation: number; auxiliary_id: number }
   | { kind: "browser_window"; window_generation: number }
+/** Row 1363: the hole's left, top, width and height in a page of `view` size. */
+export type KernelBrowserFilmSpot = { place: [number, number, number, number]; view: [number, number] }
 export type KernelBrowserOpenMirror = {
   device_scale_factor: 1 | 2
   wire?: 2
   navigation_preview?: true
   viewport_first?: true
   visited_links?: true
-  layout_delta?: true
+  layout_delta?: true; child_splice?: true
   font_requirements?: true
   font_absent?: true
   inline_initial_packet?: true
@@ -39,7 +41,7 @@ export type KernelBrowserPlainCommand =
   | { op: "computer"; command: KernelComputerCommand }
   // Protocol 556: `state` that waits (<= 2000 ms) until it differs from the `revision` the caller holds ("" reads at once).
   | { op: "state_wait"; after: string; wait_ms: number; known_favicons?: string[]; owner_scope?: "person" }
-  | { op: "mirror_subscribe"; tab_id: string; generation: number; device_scale_factor: 1 | 2; wire?: 2; navigation_preview?: true; viewport_first?: true; visited_links?: true; layout_delta?: true; font_requirements?: true; font_absent?: true; layout_width?: number; layout_height?: number }
+  | { op: "mirror_subscribe"; tab_id: string; generation: number; device_scale_factor: 1 | 2; wire?: 2; navigation_preview?: true; viewport_first?: true; visited_links?: true; layout_delta?: true; child_splice?: true; font_requirements?: true; font_absent?: true; layout_width?: number; layout_height?: number }
   | { op: "mirror_next"; subscription_id: string; generation: number; after_sequence: number; drift_nodes: string[]; known_sheets?: string[]; known_fonts?: string[]; wait_ms?: number; resend?: true; flush?: true }
   | { op: "mirror_close"; subscription_id: string; generation: number }
   | { op: "mirror_input"; tab_id: string; generation: number; document_id: string; subscription_id: string; sequence: number; action: KernelBrowserMirrorAction }
@@ -51,6 +53,8 @@ export type KernelBrowserPlainCommand =
   | { op: "display_suspend" | "display_resume"; subscription_id: string; generation: number }
   // MP-08/MP-10 (protocol 720): park a Tab display while the DOM mirror paints; the Tab's next commit unparks it.
   | { op: "display_park"; subscription_id: string; generation: number; parked: boolean }
+  // Row 1363: on this device's own screen, put a region's film below the page's hole at `spot`, or take its pictures back.
+  | { op: "display_film"; subscription_id: string; generation: number; spot?: KernelBrowserFilmSpot }
   // Row 871 (protocol 1040): update whether a watched Browser display's view is focused for CPU-bound fallback.
   | { op: "display_focus"; subscription_id: string; generation: number; focused: boolean }
   // MP-08/MP-10: protocol 491 push acknowledgement on a relay display subscription.
@@ -89,6 +93,7 @@ export type KernelBrowserRoomCommand = Extract<
       | "display_subscribe"
       | "display_focus"
       | "display_park"
+      | "display_film"
       | "display_suspend"
       | "display_resume"
       | "unsubscribe"

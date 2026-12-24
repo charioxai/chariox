@@ -4,7 +4,7 @@ import { KioskLinkContext } from "./shell-link.js"
 import { useAction } from "./data/use-action.js"
 import { OperationStatusLines } from "./operation-status-lines.js"
 // The same live agent pane renders on a Room canvas and in the carried portal.
-import { memo, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type PointerEventHandler, type ReactNode } from "react"
+import { memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type PointerEventHandler, type ReactNode } from "react"
 import { reportUiError } from "./ui-error.js"
 import { type KernelId, type Navigator, type PendingUserPrompt, type RoomAgent, type RoomBanner, type RoomDecision, type RoomInteraction, type RoomLiveness, type RoomSession, type RoomTranscript as Transcript, type SessionHistoryOutlineTurn, decisionAsRequest } from "@chariox/terminal-domain"
 import type { WindowTab } from "@chariox/terminal-os-model"
@@ -17,7 +17,7 @@ import type { AgentPathStep } from "./sub-agent-path.js"
 import { SettingRefusal, type ReportedSettings } from "./agent-settings.js"
 import { Icon } from "./icon.js"
 import { useCarryAgent } from "./carry-state.js"
-import { fullReplyPending, hasInlineAppConfirmationPreview, livenessWithoutShownCards, longMessages, stopTurnOf, turnOutcomeFailed, waitReasonText } from "@chariox/terminal-domain"
+import { fullReplyPending, livenessWithoutShownCards, longMessages, savingStopped, savingStoppedAdvice, savingStoppedForGuest, stopTurnOf, turnOutcomeFailed, waitReasonText, withRunningTurn } from "@chariox/terminal-domain"
 import { RoomTranscript } from "./room-transcript.js"
 import { PaneFind, PromptFailures, RoomWork } from "./lazy-surfaces.js"
 import { useAgentNotices } from "./data/person-notices.js"
@@ -31,17 +31,20 @@ import { usePaneScroll } from "./use-pane-scroll.js"
 import { RoomSetupRows } from "./room-setup.js"
 import { usePanePlace } from "./use-pane-place.js"
 import { useOutputPresentation } from "./use-output-presentation.js"
-import { useFilteredStore, useStore } from "./use-store.js"
+import type { Mentioned } from "./pane-references.js"
+import { useRoomState, type RoomState } from "./use-room-state.js"
+import { useFilteredStore } from "./use-store.js"
 import { createStore } from "@chariox/terminal-domain"
 import { usePasskeyHub } from "./passkey-context.js"
 import { useCancelCreatingMachine } from "./creating-machine-context.js"
 import { MachineContributionsContext } from "./machine-contributions.js"
 import type { InteractionActions } from "./interaction-stripes.js"
 import { InteractionCards } from "./lazy-surfaces.js"
-import type { OfferNotice, OfferTab } from "./app-offers.js"
+import type { OfferNotice } from "./app-offers.js"
+import { keepNotice, offerActions } from "./offer-actions.js"
 import { OfferNotices, UsageLimitStripe } from "./lazy-surfaces.js"
 import type { PasskeyPopupState } from "@chariox/terminal-domain"
-import { unreachableNotice } from "./kernel-unreachable.js"
+import { unreachableNotice, useKernelRestarted } from "./kernel-unreachable.js"
 
 const idlePasskeys = createStore<PasskeyPopupState>({ entries: [], focus: null })
 const EMPTY_PASSKEYS: readonly PasskeyPopupState["entries"][number][] = []
@@ -84,6 +87,30 @@ function useOutputRevision(latestTurn: SessionHistoryOutlineTurn | undefined, mi
   return String(nextRevision)
 }
 
+/** How long a followed turn may run on after its work ended, while the kernel's history still names the end it had before. */
+const FOLLOWED_END_MS = 2_000
+
+/**
+ * The prompt whose turn the agent goes on with. The Room says that this work is over a moment before the history says how it ended,
+ * so the turn runs until it does and never shows its earlier end in between. A goal that was paused or stopped ends at once.
+ */
+function useFollowedPrompt(agent: RoomAgent, history: Transcript | undefined): string | undefined {
+  const last = useRef<string | undefined>(undefined)
+  const [over, setOver] = useState<string | undefined>(undefined)
+  const now = agent.followsPromptId
+  const goal = agent.banners.find(banner => banner.goal?.id === `goal:${last.current}`)?.goal
+  const settling = now === undefined && last.current !== undefined && over !== last.current
+    && goal !== undefined && !goal.paused && goal.state !== "blocked" && goal.state !== "cancelled"
+    && history?.turns.find(turn => (turn.prompt_id ?? turn.turn_id) === last.current)?.lifecycle !== "completed"
+  useLayoutEffect(() => {
+    if (now !== undefined) { last.current = now; setOver(undefined); return }
+    if (!settling) { last.current = undefined; return }
+    const timer = setTimeout(() => setOver(last.current), FOLLOWED_END_MS)
+    return () => clearTimeout(timer)
+  }, [now, settling])
+  return now ?? (settling ? last.current : undefined)
+}
+
 export interface CarriedPaneView {
   readonly style: CSSProperties
   readonly className: string
@@ -96,10 +123,19 @@ export { AgentDot }
 /** A sub-agent's pane is read: its transcript and header, with the path down from the Room agent. The person steers it through its parent, so nothing here sends to it. */
 export interface SubAgentView { readonly path: readonly AgentPathStep[]; readonly open: (agentId: string) => void; readonly settings: ReportedSettings; /** What the child waits on, from its node of the kernel's tree. */ readonly liveness?: RoomLiveness | undefined; /** Public failure reason from the agent tree when the sub-agent failed before or without a failed turn in its transcript. */ readonly reason?: string | undefined }
 
-export const AgentPane = memo(function AgentPane({ subAgent, interactionBrowser, creation, floating, tab, navigator, kernelId, roomId, agent, mentions = [agent], onMention, decisions = [], subAgents, showPage, transcript, session, audit, active, focused, refreshing, ready, deskActive = true, initialTranscriptParts, onHide, holdDone = false, onFocus, canControlGoal = false }: { readonly openWorkflowRun?: (workflowId: string, runId: string) => void; readonly subAgent?: SubAgentView; readonly deskActive?: boolean; readonly initialTranscriptParts?: number | undefined; readonly onHide?: () => void; readonly holdDone?: boolean; readonly canControlGoal?: boolean; readonly creation?: import("@chariox/terminal-os-model").CreatingRoom | null; readonly mentions?: readonly RoomAgent[]; readonly onMention?: (id: string) => void; readonly decisions?: readonly RoomDecision[]; readonly subAgents?: { readonly tree: AgentTree; readonly open: (agentId: string) => void }; readonly showPage?: InteractionActions["showPage"]; readonly interactionBrowser?: InteractionActions["browser"]; readonly floating?: CarriedPaneView; readonly tab: WindowTab;
+/** The parts of a Room that its agents' panes show: a pane is drawn again when one of these changes, not with every change of the Room. */
+const paneRoom = ({ interactions, sudoWindows, operationStatuses, setup, connectionLost, manualRetry, roomNotices, title, error, agents }: RoomState, agentId: string) => ({
+  interactions, sudoWindows, operationStatuses, setup, connectionLost, manualRetry, roomNotices, title, error,
+  firstAgentId: agents[0]?.id, own: agents.find(agent => agent.id === agentId),
+})
+
+export const AgentPane = memo(function AgentPane({ subAgent, interactionBrowser, creation, floating, windowTab, navigator, kernelId, roomId, agent, mentions = [agent], onMention, decisions = [], subAgents, showPage, transcript: history, session, audit, active, focused, ready, deskActive = true, initialTranscriptParts, onHide, holdDone = false, onFocus, canControlGoal = false }: { readonly subAgent?: SubAgentView; readonly deskActive?: boolean; readonly initialTranscriptParts?: number | undefined; readonly onHide?: (agent: RoomAgent) => void; readonly holdDone?: boolean; readonly canControlGoal?: boolean; readonly creation?: import("@chariox/terminal-os-model").CreatingRoom | null; readonly mentions?: readonly Mentioned[]; readonly onMention?: (id: string) => void; readonly decisions?: readonly RoomDecision[]; readonly subAgents?: { readonly tree: AgentTree; readonly open: (agentId: string) => void }; readonly showPage?: InteractionActions["showPage"]; readonly interactionBrowser?: InteractionActions["browser"]; readonly floating?: CarriedPaneView; /** The tab this pane belongs to, asked for when the agent is taken along from it. */ readonly windowTab: () => WindowTab;
   readonly navigator: Navigator; readonly kernelId: KernelId; readonly roomId: string; readonly agent: RoomAgent; readonly transcript: Transcript | undefined
-  readonly session: RoomSession; readonly audit: readonly RoomBanner[]; readonly active: boolean; readonly focused: boolean; readonly refreshing: boolean; readonly ready: boolean; readonly onFocus?: () => void
+  readonly session: RoomSession; readonly audit: readonly RoomBanner[]; readonly active: boolean; readonly focused: boolean; readonly ready: boolean; readonly onFocus?: (agentId: string) => void
 }) {
+  // Work that goes on under an earlier message (a resumed goal) makes that message's turn run again, everywhere in this pane.
+  const followed = useFollowedPrompt(agent, history)
+  const transcript = useMemo(() => history && withRunningTurn(history, followed), [history, followed])
   const kioskLink = useContext(KioskLinkContext)
   const carry = useCarryAgent()
   const cancelCreatingMachine = useCancelCreatingMachine()
@@ -130,7 +166,8 @@ export const AgentPane = memo(function AgentPane({ subAgent, interactionBrowser,
     },
   }), [navigator, kernelId, roomId, agent.id, agent.mode])
   const closeFind = () => { setFinding(0); const back = findFrom.current?.isConnected ? findFrom.current : scroll.current; back?.focus({ preventScroll: true }) }
-  const room = useStore(session.state)
+  const room = useRoomState(session, useCallback((state: RoomState) => paneRoom(state, agent.id), [agent.id]))
+  const focus = onFocus && (() => onFocus(agent.id))
   const retryRoom = useAction("room.retry", () => session.refresh())
   // A sub-agent's card shows in its room agent's pane and in its own read-only pane; the first answer in either closes it.
   const subAgentPane = subAgent !== undefined
@@ -144,20 +181,22 @@ export const AgentPane = memo(function AgentPane({ subAgent, interactionBrowser,
   // The kernel keeps sub-agents out of the Room's agent list, so a child's stop comes with its node of the tree.
   const limited = useMemo(() => {
     if (subAgent) return []
-    const own = room.agents.find(entry => entry.id === agent.id)
+    const own = room.own
     return [
       ...(own?.usageLimit ? [{ id: own.id, sessionId: roomId, name: undefined, model: own.model, limit: own.usageLimit }] : []),
       ...(subAgents?.tree.nodes ?? []).flatMap(node => node.usageLimit ? [{ id: node.agent_id, sessionId: node.room_id ?? roomId, name: node.alias, model: node.model, limit: node.usageLimit }] : []),
     ]
-  }, [subAgent, room.agents, roomId, agent.id, subAgents?.tree.nodes])
+  }, [subAgent, room.own, roomId, agent.id, subAgents?.tree.nodes])
+  // While this agent's own limit line stands it is the one place for that stop: its receipt and its notice stay away.
+  const limitedPrompt = limited.find(entry => entry.id === agent.id)?.limit.promptId
   // Inline preview confirmations (e.g. mail_send) already state what waits with direct Send/Cancel right below the transcript; skip the extra "Waiting for your answer" clock row.
-  const inlineConfirmOnly = mine.length > 0 && mine.every(hasInlineAppConfirmationPreview)
+  const inlineConfirmOnly = mine.length > 0 && mine.every(interaction => interaction.appConfirmation)
   // The running turn names what its card below waits on, so the work and the decision read as one.
   const awaiting = inlineConfirmOnly ? undefined : mine.some(interaction => interaction.kind === "permission") ? "Waiting for your approval" : mine.length > 0 ? "Waiting for your answer" : undefined
   // The wait counts from the first card that holds the turn, not from the turn's start.
   const awaitingSince = !inlineConfirmOnly && mine.length > 0 ? Math.min(...mine.map(interaction => interaction.requestedAtMs)) : undefined
   // A Stop in progress is said by the turn it stops, in its status, from the click until the turn has ended: no row comes and goes.
-  const stopping = useSyncExternalStore(
+  const stopOpen = useSyncExternalStore(
     navigator.stops.turns.subscribe,
     () => stopTurnOf(navigator.stops.turns.get(), { kernelId, sessionId: roomId, agentId: agent.id }) !== undefined,
   )
@@ -165,7 +204,7 @@ export const AgentPane = memo(function AgentPane({ subAgent, interactionBrowser,
   const passkeyStore = hub?.state ?? idlePasskeys
   // A critical choice of a request card opens its own prompt; the rest (sudo, access) would otherwise have no way back once closed.
   // A kernel-scoped access request (routing id "kernel-access") or a detached user-domain one (no session) belongs to no Room, so each Room of that kernel holds a stripe for it.
-  const isPrimaryAgent = agent.id === room.agents[0]?.id
+  const isPrimaryAgent = agent.id === room.firstAgentId
   const passkeyScope = `${isPrimaryAgent ? "1" : "0"}\0${kernelId}\0${roomId}`
   const passkeyCache = useRef<{ source: PasskeyPopupState | null; scope: string; result: PasskeyPopupState["entries"] }>({ source: null, scope: passkeyScope, result: EMPTY_PASSKEYS })
   const roomPasskeys = useSyncExternalStore(passkeyStore.subscribe, () => {
@@ -208,39 +247,15 @@ export const AgentPane = memo(function AgentPane({ subAgent, interactionBrowser,
       if (decisions.some(decision => decision.id === interaction.id) || room.operationStatuses?.some(status => status.id === interaction.id)) { await session.respondToInteraction(interaction.id, interaction.customChoice?.id === choiceId ? { choiceId, reply: reply ?? "" } : { choiceId }); return }
       const result = await session.answerInteraction(interaction.id, choiceId, reply); if (!result.answered && !result.closed) throw new Error(result.reason)
     },
-    grantFiles: async (interaction, files) => {
-      const operationId = interaction.filePick?.operationId
-      if (!operationId) throw new Error("This request is not for files. Refresh the Room before trying again.")
-      await session.grantAppFile(operationId, files)
-    },
-    acceptHostAction: async interaction => {
-      const operationId = interaction.hostAction?.operationId
-      if (!operationId) throw new Error("This offer is not an App action. Refresh the Room before trying again.")
-      // A link opens in a tab the click itself reserves (this runs before any await), so the browser still counts the gesture.
-      const reserved = !kioskLink && interaction.message.includes("Exact URL:") ? window.open("", "_blank") as unknown as OfferTab | null : null
-      let offer, offers
-      // The chunk that carries the offer out loads first: the kernel's offer is taken once, so a chunk that fails to load leaves it to accept again.
-      try { offers = await import("./app-offers.js"); offer = await session.acceptAppHostAction(operationId) } catch (error) { reserved?.close(); throw error }
-      // `navigator` here is the Room navigator service: the browser's own is on `window`.
-      const notice = await offers.carryOutHostOffer(operationId, offer, { kioskLink, clipboard: window.navigator.clipboard, open: url => window.open(url, "_blank") as unknown as OfferTab | null }, reserved)
-      if (notice) setOfferNotices(current => [...current.filter(item => item.id !== notice.id), notice])
-      await session.refresh()
-    },
+    ...offerActions({
+      kioskLink,
+      grant: (operationId, files) => session.grantAppFile(operationId, files),
+      take: operationId => session.acceptAppHostAction(operationId),
+      takeFile: operationId => session.saveAppFileExport(operationId),
+      keep: notice => setOfferNotices(keepNotice(notice)),
+      done: async () => { await session.refresh() },
+    }),
     inspectConfirmationInput: interaction => session.inspectAppConfirmationInput(interaction.id),
-    saveFile: async interaction => {
-      const operationId = interaction.fileExport?.operationId
-      if (!operationId) throw new Error("This offer is not a file. Refresh the Room before trying again.")
-      const file = await session.saveAppFileExport(operationId)
-      try {
-        const bytes = Uint8Array.from(atob(file.contentsBase64), char => char.charCodeAt(0))
-        const link = document.createElement("a")
-        link.href = URL.createObjectURL(new Blob([bytes]))
-        link.download = file.name
-        link.click()
-        URL.revokeObjectURL(link.href)
-      } catch { setOfferNotices(current => [...current.filter(item => item.id !== operationId), { id: operationId, kind: "file", name: file.name, contentsBase64: file.contentsBase64 }]) }
-      await session.refresh()
-    },
     sudo: async (entryId, action) => { const result = await session.controlSudo(entryId, action); if (!result.done) throw new Error(result.reason) },
     passkey: (sessionId, interactionId) => hub?.show(sessionId, interactionId, kernelId) ?? false,
     ...(showPage ? { showPage } : {}),
@@ -248,6 +263,11 @@ export const AgentPane = memo(function AgentPane({ subAgent, interactionBrowser,
   // Tail following is local to each pane. Paging and scrolling never pull a
   // person away from the earlier output they chose to read.
   const latestTurn = transcript?.turns.at(-1)
+  const runningTurn = latestTurn?.lifecycle === "open" ? latestTurn : undefined
+  // The Stop is for the turn that ran at the click: a queued prompt's turn that starts right after it is not the one stopping.
+  const stoppedTurn = useRef<string | undefined>(undefined)
+  if (!stopOpen) stoppedTurn.current = runningTurn?.turn_id
+  const stopping = stopOpen && (stoppedTurn.current === undefined || stoppedTurn.current === latestTurn?.turn_id)
   const output = useOutputRevision(latestTurn, mine)
   const turnIdsKey = useMemo(() => transcript?.turns.map(turn => turn.turn_id).join() ?? "", [transcript])
   const follow = usePaneScroll(scroll, transcript?.revision ?? "", latestTurn?.turn_id, latestTurn?.lifecycle === "open", output, transcript?.turns.length === 1 && !transcript.cursor, pageAtBoundary, !floating)
@@ -288,14 +308,21 @@ export const AgentPane = memo(function AgentPane({ subAgent, interactionBrowser,
   }, [acceptedHere, session])
   // The person's pending prompts show where the kernel will put them, from the first frame: the turn they start, or the queue.
   const shownTurns = useMemo(() => transcript?.turns.map(turn => ({ id: turn.turn_id, promptId: turn.prompt_id ?? undefined, text: shownPromptText(turn) })) ?? [], [transcript])
+  // The transcript can show a queued prompt's turn before the Room's list lets go of its queue entry: a prompt that runs is no longer queued.
+  const runningIds = runningTurn ? `${runningTurn.turn_id}\0${runningTurn.prompt_id ?? ""}` : ""
+  const agentBanners = useMemo(() => {
+    const ids = runningIds.split("\0")
+    const started = (banner: RoomBanner) => banner.queuedPromptId !== undefined && ids.includes(banner.queuedPromptId)
+    return agent.banners.some(started) ? agent.banners.filter(banner => !started(banner)) : agent.banners
+  }, [agent.banners, runningIds])
   const queuedBanners = useMemo(() => {
-    if (agent.banners.length === 0) return EMPTY_QUEUED_BANNERS
+    if (agentBanners.length === 0) return EMPTY_QUEUED_BANNERS
     const queued: { readonly id: string; readonly text: string }[] = []
-    for (const banner of agent.banners) if (banner.queuedPromptId) queued.push({ id: banner.queuedPromptId, text: banner.text })
+    for (const banner of agentBanners) if (banner.queuedPromptId) queued.push({ id: banner.queuedPromptId, text: banner.text })
     return queued.length > 0 ? queued : EMPTY_QUEUED_BANNERS
-  }, [agent.banners])
+  }, [agentBanners])
   const pendingSeen = useRef(new Map<string, PendingSeen>())
-  const placed = placePendingPrompts(agentPending, shownTurns, queuedBanners, agent.status === "working" || latestTurn?.lifecycle === "open", pendingSeen.current, Date.now())
+  const placed = placePendingPrompts(agentPending, shownTurns, queuedBanners, (agent.status === "working" && !agent.starting) || latestTurn?.lifecycle === "open", pendingSeen.current, Date.now())
   const handedOff = placed.shown.join()
   // A held hand-off happens on its own once the hold is over.
   const [, release] = useState(0)
@@ -310,11 +337,12 @@ export const AgentPane = memo(function AgentPane({ subAgent, interactionBrowser,
   // A queue entry keeps the key it had while it was only the person's, so it does not leave and enter again when the Room lists it.
   const queueKeys = useRef(new Map<string, string>())
   for (const row of placed.queue) if (row.promptId) queueKeys.current.set(row.promptId, `queue:local:${row.id}`)
-  const banners = [...agent.banners.map(banner => banner.queuedPromptId && queueKeys.current.has(banner.queuedPromptId) ? { ...banner, id: queueKeys.current.get(banner.queuedPromptId)! } : banner), ...placed.queue.map(row => ({ id: `queue:local:${row.id}`, label: "Queued prompt", text: row.text })), ...agent.status === "unreachable" ? [{ id: "kernel-unreachable", label: "Not reachable", text: unreachableNotice }] : []]
-  const agentNotices = useAgentNotices(kernelId, roomId, agent.id)
+  const kernelRestarted = useKernelRestarted(navigator, kernelId)
+  const banners = [...agentBanners.filter(banner => !limitedPrompt || banner.stoppedPromptId !== limitedPrompt).map(banner => banner.queuedPromptId && queueKeys.current.has(banner.queuedPromptId) ? { ...banner, id: queueKeys.current.get(banner.queuedPromptId)! } : banner), ...placed.queue.map(row => ({ id: `queue:local:${row.id}`, label: "Queued prompt", text: row.text })), ...agent.status === "unreachable" && !kernelRestarted ? [{ id: "kernel-unreachable", label: "Not reachable", text: unreachableNotice }] : []]
+  const agentNotices = useAgentNotices(kernelId, roomId, agent.id, limitedPrompt)
   const hasVisibleSubAgents = subAgents !== undefined && subAgents.tree.nodes.some(node => node.hidden !== true)
   const hasRoomWork = banners.length > 0 || audit.length > 0 || requests.length > 0 || offerNotices.length > 0 || limited.length > 0 || sudo.length > 0 || passkeyStripes.length > 0 || hasVisibleSubAgents || agentNotices.entries.length > 0
-  useOutputPresentation({ session, agentId: agent.id, revision: transcript?.revision ?? "", unread: agent.unread, focused: focused && !holdDone && (!agent.unread || !fullReplyPending(transcript)), refreshing, tail })
+  useOutputPresentation({ session, agentId: agent.id, revision: transcript?.revision ?? "", unread: agent.unread, focused: focused && !holdDone && (!agent.unread || !fullReplyPending(transcript)), tail })
   // Older turns load as the person reads back to the top of the pane.
   const olderAt = transcript?.cursor && !transcript.paging
   const page = () => { const element = scroll.current; if (olderAt && element && element.scrollTop < 40) void session.pageOlder(agent.id) }
@@ -413,25 +441,27 @@ export const AgentPane = memo(function AgentPane({ subAgent, interactionBrowser,
         {finding ? <PaneFind scroll={scroll} request={finding} initialQuery={findQuery.text} querySeq={findQuery.seq} stepRequest={findStep} close={closeFind} /> : null}
         {subAgent
           ? <SubAgentConfig deskActive={deskActive} name={agent.name} settings={subAgent.settings} idle={agent.status === "idle"} status={<AgentDot status={agent.status} />} />
-          : <AgentConfig ready={ready} deskActive={deskActive} navigator={navigator} target={{ kernelId, sessionId: roomId, agentId: agent.id }} agent={agent} transcripts={room.transcripts} idle={!(requestFailed && agent.status !== "unreachable") && agent.status === "idle"} status={<AgentDot status={requestFailed && agent.status !== "unreachable" ? "error" : agent.status} />} />}
+          : <AgentConfig ready={ready} deskActive={deskActive} navigator={navigator} target={{ kernelId, sessionId: roomId, agentId: agent.id }} agent={agent} session={session} idle={!(requestFailed && agent.status !== "unreachable") && agent.status === "idle"} status={<AgentDot status={requestFailed && agent.status !== "unreachable" ? "error" : agent.status} />} />}
         <span className="pane-actions">
           {floating ? floating.actions : subAgent ? null : <>
-          <ActionControl action="agent.carry"><button type="button" className={`pane-action carry-agent-action${carry?.carried?.target.agentId === agent.id && carry.carried.target.sessionId === roomId && carry.carried.target.kernelId === kernelId ? " active" : ""}`} data-pane-action="carry" data-tooltip-shortcut="carryAgent" data-tooltip="Carry agent with you" aria-label={`Carry ${agent.name} with you`} onClick={() => carry?.start({ kernelId, sessionId: roomId, agentId: agent.id }, tab, session, interactionBrowser, canControlGoal)}><Icon name="carry" /></button></ActionControl>
-          {onHide ? <ActionControl action="room.pane_hide"><button type="button" className="pane-action" data-pane-action="hide" data-tooltip-shortcut="hidePane" data-tooltip="Hide" aria-label={`Hide ${agent.name}`} onClick={onHide}><Icon name="minus" /></button></ActionControl> : null}
+          <ActionControl action="agent.carry"><button type="button" className={`pane-action carry-agent-action${carry?.carried?.target.agentId === agent.id && carry.carried.target.sessionId === roomId && carry.carried.target.kernelId === kernelId ? " active" : ""}`} data-pane-action="carry" data-tooltip-shortcut="carryAgent" data-tooltip="Carry agent with you" aria-label={`Carry ${agent.name} with you`} onClick={() => carry?.start({ kernelId, sessionId: roomId, agentId: agent.id }, windowTab(), session, interactionBrowser, canControlGoal)}><Icon name="carry" /></button></ActionControl>
+          {onHide ? <ActionControl action="room.pane_hide"><button type="button" className="pane-action" data-pane-action="hide" data-tooltip-shortcut="hidePane" data-tooltip="Hide" aria-label={`Hide ${agent.name}`} onClick={() => onHide(agent)}><Icon name="minus" /></button></ActionControl> : null}
           </>}
         </span>
       </header>
+      {/* Above the conversation, not in it: a question that waits stays in sight wherever the person reads. */}
+      <OperationStatusLines statuses={operationStatuses} actions={interactionActions} disabled={!ready} />
       <div ref={scroll} className={`agent-terminal ap ap-column${filling || (restoring && !showRememberedStripe) ? " filling" : ""}${waitShown ? " ap-waiting" : ""}`} role="log" aria-live="off" tabIndex={0} aria-label={`${agent.name} transcript`} {...follow.events} onScroll={() => { follow.events.onScroll(); page() }}>
-        {agent.id === room.agents[0]?.id ? <RoomSetupRows steps={room.setup} retry={() => { void session.retrySetup().catch(error => reportUiError("room-setup.retry", error)) }} dismiss={() => { void session.dismissSetup().catch(error => reportUiError("room-setup.dismiss", error)) }} /> : null}
-        {room.connectionLost ? <p className="pane-transcript-progress" role="status" data-connection-lost>Connection lost{room.manualRetry ? <> <ActionControl action="room.retry"><button type="button" className="button-secondary button-compact" disabled={retryRoom.busy} onClick={() => { void retryRoom.run() }}>Retry</button></ActionControl></> : null}</p> : null}
+        {agent.id === room.firstAgentId ? <RoomSetupRows steps={room.setup} retry={() => { void session.retrySetup().catch(error => reportUiError("room-setup.retry", error)) }} dismiss={() => { void session.dismissSetup().catch(error => reportUiError("room-setup.dismiss", error)) }} /> : null}
+        {room.connectionLost && !kernelRestarted ? <p className="pane-transcript-progress" role="status" data-connection-lost>Connection lost{room.manualRetry ? <> <ActionControl action="room.retry"><button type="button" className="button-secondary button-compact" disabled={retryRoom.busy} onClick={() => { void retryRoom.run() }}>Retry</button></ActionControl></> : null}</p> : null}
         {agent.subscriptionErrors?.map(id => <p key={id} className="pane-transcript-progress" role="alert" data-subscription-error={id}>Subscription stopped</p>)}
-        <OperationStatusLines statuses={operationStatuses} actions={interactionActions} disabled={!ready} />
         {creation?.machine ? machines?.renderProgress(creation.machine,
           cancelCreatingMachine ? () => { void cancelCreatingMachine(creation.id) } : undefined) : null}
         {creation?.progress ? <p className="pane-transcript-progress" role="status">{creation.progress}</p> : null}
-        {transcript ? <PaneWorkspaceContext.Provider value={agent.workspace?.id}><PaneWaitContext.Provider value={paneWait}><PanePlanContext.Provider value={plans}><RoomTranscript progressive={!restoring} initialParts={initialTranscriptParts} readOnly={subAgentPane} suppressLiveWait onContinue={continueTurn} status={stopping ? "Stopping…" : awaiting} statusSinceMs={stopping ? undefined : awaitingSince} liveness={liveness} hideClock={!stopping && inlineConfirmOnly} agentId={agent.id} transcript={shownTranscript!} roomNotices={agent.id === room.agents[0]?.id ? room.roomNotices : undefined} session={session} mentions={mentions} onMention={onMention} /></PanePlanContext.Provider></PaneWaitContext.Provider></PaneWorkspaceContext.Provider> : <div className="ap-skeleton" role="status" aria-label="Loading conversation"><i /><b /><b /></div>}
+        {transcript ? <PaneWorkspaceContext.Provider value={agent.workspace?.id}><PaneWaitContext.Provider value={paneWait}><PanePlanContext.Provider value={plans}><RoomTranscript progressive={!restoring} initialParts={initialTranscriptParts} readOnly={subAgentPane} suppressLiveWait onContinue={continueTurn} status={stopping ? "Stopping…" : awaiting} statusSinceMs={stopping ? undefined : awaitingSince} liveness={liveness} hideClock={agent.status === "unreachable" || (!stopping && inlineConfirmOnly)} agentId={agent.id} transcript={shownTranscript!} roomNotices={agent.id === room.firstAgentId ? room.roomNotices : undefined} session={session} mentions={mentions} onMention={onMention} /></PanePlanContext.Provider></PaneWaitContext.Provider></PaneWorkspaceContext.Provider> : savingStopped(room.error) ? <div className="ap-error-final" role="alert" data-saving-stopped><p>This machine can no longer save, so this Room cannot be opened.</p><p className="ap-why">{savingStoppedAdvice(savingStoppedForGuest(room.error))}</p></div>
+          : <div className="ap-skeleton" role="status" aria-label="Loading conversation"><i /><b /><b /></div>}
         {subAgent?.reason && !(shownTranscript?.turns.at(-1)?.outcome && turnOutcomeFailed(shownTranscript.turns.at(-1)!.outcome!)) ? <div className="ap-error-final" role="alert" data-sub-agent-failure-reason><p>{subAgent.reason}</p></div> : null}
-        <PendingPrompts rows={placed.turn} stopping={stopping} />
+        <PendingPrompts rows={placed.turn} starting={agent.starting === true} stopping={stopping} />
         <PromptFailures prompts={navigator.prompts} agent={{ kernelId, sessionId: roomId, agentId: agent.id }} />
         <SettingRefusal navigator={navigator} agent={{ kernelId, sessionId: roomId, agentId: agent.id }} />
         <div className="ap-reserve" aria-hidden="true" />
@@ -440,11 +470,11 @@ export const AgentPane = memo(function AgentPane({ subAgent, interactionBrowser,
         {follow.away ? <ActionControl action="agent.scroll"><button type="button" className={`ap-jump shown${follow.unread ? " fresh" : ""}`} aria-label="Jump to latest" data-tooltip="Jump to latest · End" onClick={follow.latest}><Icon name="down" /></button></ActionControl> : null}
         {follow.awayStart ? <ActionControl action="agent.scroll"><button type="button" className="ap-jump ap-jump-up shown" aria-label="Previous prompt" data-tooltip="Previous prompt · ⌥↑" onClick={follow.previousPrompt}><Icon name="down" /></button></ActionControl> : null}
       </div>
-      {hasRoomWork ? <RoomWork deskActive={deskActive} navigator={navigator} agent={{ kernelId, sessionId: roomId, agentId: agent.id }} name={agent.name} revokeSudo={id => session.revokeSudo(id)} banners={[...banners, ...audit]} requests={requests.length > 0 || offerNotices.length > 0 ? <>{offerNotices.length > 0 ? <OfferNotices notices={offerNotices} onDismiss={id => setOfferNotices(current => current.filter(item => item.id !== id))} copy={text => { void window.navigator.clipboard?.writeText(text) }} /> : null}{requests.length > 0 ? <InteractionCards roomId={roomId} interactions={requests} actions={interactionActions} askedBy={askedBy} agentName={agent.name} roomTitle={room.title} /> : null}</> : null} hasWorkChoice={offerNotices.length > 0 || requests.some(interaction => !interaction.appConfirmation || !hasInlineAppConfirmationPreview(interaction) || interaction.choices.length > 0 || Boolean(interaction.filePick && interactionActions.grantFiles) || Boolean(interaction.customChoice) || Boolean(interaction.kind === "choice" && (interaction.browserTabId ?? interaction.browserRegion?.tab_id) && interactionActions.showPage))} usageLimit={limited.length > 0 ? <>{limited.map(entry => <UsageLimitStripe key={entry.id} navigator={navigator} session={session} agent={{ kernelId, sessionId: entry.sessionId, agentId: entry.id }} model={entry.model} limit={entry.limit} askedBy={entry.name} />)}</> : null} sudoWindows={sudo} passkeys={passkeyStripes} interactionActions={interactionActions} subAgents={subAgents} readOnly={subAgent !== undefined} canControlGoal={canControlGoal && subAgent === undefined} /> : null}
+      {hasRoomWork ? <RoomWork deskActive={deskActive} navigator={navigator} agent={{ kernelId, sessionId: roomId, agentId: agent.id }} name={agent.name} revokeSudo={id => session.revokeSudo(id)} banners={[...banners, ...audit]} requests={requests.length > 0 || offerNotices.length > 0 ? <>{offerNotices.length > 0 ? <OfferNotices notices={offerNotices} onDismiss={id => setOfferNotices(current => current.filter(item => item.id !== id))} copy={text => { void window.navigator.clipboard?.writeText(text) }} /> : null}{requests.length > 0 ? <InteractionCards roomId={roomId} interactions={requests} actions={interactionActions} askedBy={askedBy} agentName={agent.name} roomTitle={room.title} /> : null}</> : null} hasWorkChoice={offerNotices.length > 0 || requests.some(interaction => !interaction.appConfirmation || interaction.choices.length > 0 || Boolean(interaction.filePick && interactionActions.grantFiles) || Boolean(interaction.customChoice) || Boolean(interaction.kind === "choice" && (interaction.browserTabId ?? interaction.browserRegion?.tab_id) && interactionActions.showPage))} usageLimit={limited.length > 0 ? <>{limited.map(entry => <UsageLimitStripe key={entry.id} navigator={navigator} session={session} agent={{ kernelId, sessionId: entry.sessionId, agentId: entry.id }} model={entry.model} limit={entry.limit} askedBy={entry.name} />)}</> : null} limitedPrompt={limitedPrompt} sudoWindows={sudo} passkeys={passkeyStripes} interactionActions={interactionActions} subAgents={subAgents} readOnly={subAgent !== undefined} disabled={kernelRestarted} canControlGoal={canControlGoal && subAgent === undefined} /> : null}
     </>
   )
   return (
-    <Frame style={floating?.style} className={floating ? floating.className : `agent-pane${active ? " pane-active" : ""}`} data-room-pane={floating || subAgent ? undefined : agent.id} data-sub-agent-pane={subAgent ? agent.id : undefined} tabIndex={subAgent ? 0 : undefined} data-carried-agent={floating ? agent.id : undefined} onPointerDown={onFocus} onFocus={onFocus} onKeyDown={find}>
+    <Frame style={floating?.style} className={floating ? floating.className : `agent-pane${active ? " pane-active" : ""}`} data-room-pane={floating || subAgent ? undefined : agent.id} data-sub-agent-pane={subAgent ? agent.id : undefined} tabIndex={subAgent ? 0 : undefined} data-carried-agent={floating ? agent.id : undefined} onPointerDown={focus} onFocus={focus} onKeyDown={find}>
       {floating ? <div className="carry-panel-content">{content}</div> : content}
       {floating?.handles}
     </Frame>

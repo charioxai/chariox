@@ -118,6 +118,7 @@ impl KernelRuntimeState {
         let caller_user_id = caller_user_id.to_string();
         let controlled_by_metaagent_id = caller_metaagent_id.map(str::to_string);
         let session_id = request.session_id.clone();
+        let wake_session_id = session_id.clone();
         let result = self
             .with_authorized_app_side_effect(move |app| {
                 let limits = app.config().workflow_code_limits();
@@ -193,6 +194,12 @@ impl KernelRuntimeState {
                 Ok(LocalDaemonResponse::WorkflowCodeApplied { result, session })
             })
             .await;
+        if result.is_ok() {
+            self.spawn_workflow_prompt_dispatches(
+                self.owned
+                    .workflow_maybe_start_next_queued_prompt(&wake_session_id),
+            );
+        }
         let session = result.as_ref().ok().and_then(workflow_response_session);
         (result, session)
     }
@@ -209,6 +216,7 @@ impl KernelRuntimeState {
         let caller_user_id = caller_user_id.to_string();
         let controlled_by_metaagent_id = caller_metaagent_id.map(str::to_string);
         let session_id = request.session_id.clone();
+        let wake_session_id = session_id.clone();
         let result = self
             .with_authorized_app_side_effect(move |app| {
                 let result = workflow_code_artifact_apply_result(
@@ -232,6 +240,12 @@ impl KernelRuntimeState {
                 Ok(LocalDaemonResponse::WorkflowCodeApplied { result, session })
             })
             .await;
+        if result.is_ok() {
+            self.spawn_workflow_prompt_dispatches(
+                self.owned
+                    .workflow_maybe_start_next_queued_prompt(&wake_session_id),
+            );
+        }
         let session = result.as_ref().ok().and_then(workflow_response_session);
         (result, session)
     }

@@ -285,6 +285,7 @@ async function main() {
   }
 
   const ports = makePorts()
+  testIssuer.useRelay(`ws://127.0.0.1:${ports.relayPort}`)
   const rootDir = path.join(repoRoot, '.artifacts', 'live-remote-machine-runtime-drill', nowStamp())
   const cliRuntimeDir = path.join(cliRoot, '.tmp-live-remote-machine-runtime-drill')
   await prepareDrillArtifacts(rootDir)

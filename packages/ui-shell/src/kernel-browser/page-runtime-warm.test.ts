@@ -5,6 +5,7 @@ import { startBrowserPage } from "./page-runtime.js"
 import { pageHoldsScreen } from "./screen-wake.js"
 import type { UserAppKernelClient } from "../user-app-views/contract.js"
 import type { Watched } from "./watched.js"
+import { setPageScreenBlanked } from "../terminal-os/page-screen-blank.js"
 
 function makeWatched(initial: boolean): Watched & { set(next: boolean): void } {
   let current = initial
@@ -89,7 +90,6 @@ test("Row 1449: hidden prefetched background tabs do not preload or open a parke
     onError() {},
     onMirror() {},
   }, {
-    mirror: async () => { throw Error("v1 unused") },
     mirror2: async (_client, _container, _binding, callbacks) => {
       const mirror = {
         renderer: { frame: fakeFrame, painted: true, documentId: "doc-1" },
@@ -148,7 +148,6 @@ test("Row 1449: hiding a foreground tab before the 200ms warm timer fires cancel
     onError() {},
     onMirror() {},
   }, {
-    mirror: async () => { throw Error("v1 unused") },
     mirror2: async (_client, _container, _binding, callbacks) => {
       const mirror = {
         renderer: { frame: fakeFrame, painted: true, documentId: "doc-1" },
@@ -185,6 +184,35 @@ test("Row 1449: hiding a foreground tab before the 200ms warm timer fires cancel
   assert.equal(displayCalls, 1, "returning to the tab should warm its display")
 })
 
+test("row 1905: a hidden page whose copy the kernel gave to another Tab waits, and asks for a new one when it is shown", async t => {
+  const watched = makeWatched(true), { container, canvas } = makeFakeDom()
+  let copies = 0, displays = 0, end: (error: Error) => void = () => {}
+  const errors: string[] = []
+  const page = startBrowserPage({
+    client: { localDaemonProtocolVersion: 1100, send: async () => ({ KernelBrowser: { result: {} } }) } as unknown as UserAppKernelClient,
+    binding: { tab_id: "t-bg", generation: 1, device_scale_factor: 1 },
+    container, canvas, watched, hideGraceMs: 5_000, mirrorRetryMs: 10, onMode() {}, onError: message => { if (message) errors.push(message) }, onMirror() {},
+  }, {
+    mirror2: async (_client, _container, _binding, callbacks) => {
+      copies++
+      end = error => callbacks.failure(error)
+      queueMicrotask(() => callbacks.packet?.(completePacket as never))
+      return { renderer: { frame: { inert: false, focus() {} }, painted: true, documentId: "doc-1" }, close: async () => {}, input: async () => {}, synchronize: async () => {}, wake() {}, rest() {} } as never
+    },
+    display: async () => { displays++; return { park: async () => {}, next: () => new Promise(() => {}), close: async () => {} } as never },
+    preloadDisplay: () => {},
+  })
+  t.after(async () => { await page.close() })
+  await new Promise(resolve => setTimeout(resolve, 40))
+  watched.set(false)
+  end(Error("kernel_browser_failed: MD-2: host browser operation failed; refresh state or check host browser readiness (Error mirror_subscription_retired kernel-browser-mirror.mjs:41)"))
+  await new Promise(resolve => setTimeout(resolve, 150))
+  assert.deepEqual([copies, displays, errors], [1, 0, []], "hidden: no new copy, no video, no message")
+  watched.set(true)
+  await new Promise(resolve => setTimeout(resolve, 80))
+  assert.equal(copies, 2, "shown: a new copy")
+})
+
 test("row 1524: only a video that moves in the shown page holds the screen, never its sound alone", async t => {
   t.mock.timers.enable({ apis: ["setInterval"] })
   let now = 1_000
@@ -199,7 +227,6 @@ test("row 1524: only a video that moves in the shown page holds the screen, neve
     container, canvas, watched: makeWatched(true), onMode() {}, onError() {}, onMirror() {},
     onMediaPlaying: value => { playing = value }, onVideoMoving: value => { moving = value },
   }, {
-    mirror: async () => { throw Error("v1 unused") },
     mirror2: async (_client, _container, _binding, callbacks) => {
       mirror = callbacks as Callbacks
       return { renderer: { frame: { inert: false, focus() {} }, painted: true, documentId: "doc-1" }, close: async () => {}, input: async () => {}, synchronize: async () => {}, wake() {} } as never
@@ -262,4 +289,111 @@ test("row 1524: only a video that moves in the shown page holds the screen, neve
   assert.equal(moving, true)
   await page.close()
   assert.equal(moving, false, "a page that ends holds nothing")
+})
+
+test("row 1826: music goes on while the screen is dark: the page that was seen keeps its stream, whatever says it plays", async t => {
+  t.after(() => setPageScreenBlanked(false))
+  t.mock.timers.enable({ apis: ["setTimeout"] })
+  const settle = async () => { for (let i = 0; i < 5; i++) await new Promise(resolve => setImmediate(resolve)) }
+  const minutes = async (count: number) => { for (let i = 0; i < count; i++) { t.mock.timers.tick(60_000); await settle() } }
+  const open = async () => {
+    const watched = makeWatched(true), { container, canvas } = makeFakeDom()
+    let packet!: (packet: unknown) => void, released = 0
+    const page = startBrowserPage({
+      client: { localDaemonProtocolVersion: 1100, send: async () => ({ KernelBrowser: { result: {} } }) } as unknown as UserAppKernelClient,
+      binding: { tab_id: "t-bg", generation: 1, device_scale_factor: 1 },
+      container, canvas, watched, onMode() {}, onError() {}, onMirror() {},
+    }, {
+      mirror2: async (_client, _container, _binding, callbacks) => {
+        packet = (callbacks as { packet: typeof packet }).packet
+        return { renderer: { frame: { inert: false, focus() {} }, painted: true, documentId: "doc-1" }, close: async () => { released++ }, input: async () => {}, synchronize: async () => {}, wake() {}, rest() {} } as never
+      },
+      display: async () => { throw Error("unused") },
+      preloadDisplay: () => {},
+    })
+    t.after(() => page.close())
+    await settle()
+    let sequence = 1
+    return { watched, close: () => page.close(), says: (media_playing: boolean) => packet({ ...completePacket, sequence: sequence++, media_playing }), released: () => released }
+  }
+
+  const playlist = await open(), uncounted = await open(), hiddenBefore = await open(), closed = await open()
+  playlist.says(true); uncounted.says(false); hiddenBefore.says(true)
+  hiddenBefore.watched.set(false)
+  t.mock.timers.tick(30_000)
+  setPageScreenBlanked(true)
+  for (const page of [playlist, uncounted, closed]) page.watched.set(false)
+  await minutes(2)
+  assert.equal(hiddenBefore.released(), 1, "hidden before the dark: released as before")
+  playlist.says(false); await minutes(2); playlist.says(true)
+  await minutes(5)
+  assert.equal(playlist.released(), 0, "the gap between two tracks releases nothing")
+  assert.equal(uncounted.released(), 0, "nor does a player the machine does not count")
+  await closed.close()
+  const afterClose = closed.released()
+
+  // The screen comes on: one page is seen again, the other was hidden meanwhile and never is.
+  setPageScreenBlanked(false)
+  playlist.watched.set(true)
+  await minutes(1)
+  assert.equal(playlist.released(), 0, "seen again")
+  assert.equal(uncounted.released(), 1, "still hidden with the screen on: released after the grace")
+  assert.equal(closed.released(), afterClose, "a closed page hears nothing more")
+  playlist.watched.set(false)
+  await minutes(1)
+  assert.equal(playlist.released(), 1, "hidden with the screen on: released as before")
+})
+
+test("row 2033: a page shown as one video tells its display when it was kept in the dark", async t => {
+  t.after(() => setPageScreenBlanked(false))
+  const settle = async () => { for (let i = 0; i < 20; i++) await new Promise(resolve => setImmediate(resolve)) }
+  const watched = makeWatched(true), { container, canvas } = makeFakeDom()
+  const halts: (boolean | undefined)[] = []
+  const page = startBrowserPage({
+    client: { localDaemonProtocolVersion: 1100, send: async () => ({ KernelBrowser: { result: {} } }) } as unknown as UserAppKernelClient,
+    binding: { tab_id: "t-video", generation: 1, device_scale_factor: 1 },
+    container, canvas, watched, onMode() {}, onError() {}, onMirror() {},
+  }, {
+    mirror2: async (_client, _container, _binding, callbacks) => {
+      queueMicrotask(() => callbacks.packet?.({ ...completePacket, fallback: "opaque_region" } as never))
+      return { renderer: { frame: { inert: false, focus() {} }, painted: false, documentId: "doc-1" }, close: async () => {}, input: async () => {}, synchronize: async () => {}, wake() {}, rest() {} } as never
+    },
+    display: async (_client, _binding, _canvas, _load, callbacks) => {
+      // As the presenter does: it pauses in the very moment the page is no longer watched.
+      if (!callbacks?.tabDisplay) callbacks?.watched?.subscribe(value => { if (!value) halts.push(callbacks.keptInDark?.()) })
+      let end!: () => void
+      const ended = new Promise<boolean>(resolve => { end = () => resolve(false) })
+      return { next: () => ended, close: async () => { end() }, viewport: null } as never
+    },
+    preloadDisplay: () => {},
+  })
+  t.after(() => page.close())
+  await settle()
+  watched.set(false)
+  assert.deepEqual(halts, [false], "hidden with the screen on")
+  watched.set(true)
+  setPageScreenBlanked(true); watched.set(false)
+  assert.deepEqual(halts, [false, true], "seen when the screen went dark")
+  setPageScreenBlanked(false); watched.set(true); watched.set(false)
+  assert.deepEqual(halts, [false, true, false], "the screen was on again")
+})
+
+test("row 1448 a press in the page copy lets the first video picture through, only with a parked stream", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] })
+  const { container, canvas } = makeFakeDom()
+  let armed = 0
+  const settle = async () => { for (let i = 0; i < 20; i++) await Promise.resolve() }
+  const page = startBrowserPage({
+    client: { localDaemonProtocolVersion: 1100, send: async () => ({ KernelBrowser: { result: {} } }) } as unknown as UserAppKernelClient,
+    binding: { tab_id: "t-bg", generation: 1, device_scale_factor: 1 }, container, canvas, watched: makeWatched(true), onMode() {}, onError() {}, onMirror() {},
+  }, {
+    mirror2: async (_client, _container, _binding, callbacks) => {
+      queueMicrotask(() => callbacks.packet?.(completePacket as never))
+      return { renderer: { frame: { inert: false, focus() {} }, painted: true, documentId: "doc-1" }, close: async () => {}, input: async () => {}, synchronize: async () => {}, wake() {} } as never
+    },
+    display: async () => ({ tabDisplay: true, armReveal: () => { armed++ }, park: async () => {}, next: () => new Promise(() => {}), close: async () => {} }) as never,
+  })
+  await settle(); page.pressed(); assert.equal(armed, 0)
+  t.mock.timers.tick(200); await settle(); page.pressed(); assert.equal(armed, 1)
+  await page.close(); page.pressed(); assert.equal(armed, 1)
 })

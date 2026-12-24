@@ -175,6 +175,21 @@ fn prompt_dispatch_guard_diagnostics(
 }
 
 impl KernelRuntimeOwnedState {
+    /// What the agent is sent for this prompt, which can be more than the Room keeps of it.
+    pub(super) fn text_for_provider(
+        &self,
+        dispatch: &crate::app::KernelPromptDispatch,
+    ) -> Result<String, DaemonError> {
+        let session = self.session_store.get_session(&dispatch.session_id)?;
+        let private = self
+            .prompt_state_owner
+            .active_prompt_for_agent(&session, &dispatch.agent_id)
+            .filter(|prompt| !dispatch.steering && prompt.id() == dispatch.prompt_id)
+            .filter(|prompt| prompt.text_for_provider() != prompt.prompt())
+            .map(|prompt| prompt.text_for_provider().to_owned());
+        Ok(private.unwrap_or_else(|| dispatch.prompt.clone()))
+    }
+
     pub(super) fn prompt_dispatch_matches_active_prompt(
         &self,
         dispatch: &crate::app::KernelPromptDispatch,
@@ -342,7 +357,18 @@ impl KernelRuntimeState {
                 }
             }
             let result = result.map(|acceptance| acceptance != PromptDispatchAcceptance::Dropped);
-            self.record_agent_event_dispatch_result(dispatch, &result)?;
+            if let Err(error) = self.record_agent_event_dispatch_result(dispatch, &result) {
+                let sent = dispatch.steering
+                    && receipt_policy.tells_unsent()
+                    && !super::structured_prompt_dispatch::steer_was_not_sent(&result);
+                return Err(if sent {
+                    DaemonError::ProviderPromptSteerUnconfirmed {
+                        provider_run_id: dispatch.provider_run_id.clone(),
+                    }
+                } else {
+                    error
+                });
+            }
             result
         }
     }
@@ -821,10 +847,7 @@ impl KernelRuntimeState {
             &dispatch.prompt_id,
             dispatch.prompt_origin,
             dispatch.steering,
-            owned.hidden_context_with_failed_requests(
-                &dispatch.agent_id,
-                &dispatch.hidden_system_context,
-            ),
+            owned.delivered_hidden_context(&dispatch.agent_id, &dispatch.hidden_system_context)?,
         );
         if owned.config_projection.snapshot().room_agent_tools
             && !owned
@@ -930,13 +953,14 @@ impl KernelRuntimeState {
             &dispatch.prompt_id,
             dispatch.steering,
         )?;
+        let prompt_text = owned.text_for_provider(dispatch)?;
         // Claude native turns carry the handoff as hidden context, sized to
         // the room the turn's other hidden context leaves.
         let prompt_with_handoff = match &context_handoff {
             Some(handoff) if !uses_claude_native_bridge => {
-                super::context_handoff::inject_context_handoff(&dispatch.prompt, handoff)
+                super::context_handoff::inject_context_handoff(&prompt_text, handoff)
             }
-            _ => dispatch.prompt.clone(),
+            _ => prompt_text.clone(),
         };
         let prompt_with_hidden_context =
             join_hidden_context(&hidden_system_context, &prompt_with_handoff);
@@ -948,8 +972,8 @@ impl KernelRuntimeState {
                 .await;
         }
         // The terminal shows what the provider is sent: recorded once the send boundary let
-        // this dispatch through, never for one it withdrew or cut (row 619).
-        let terminal_input = (!internal_recovery).then(|| {
+        // this dispatch through, never for one it withdrew or cut (row 619), nor the words of a call.
+        let terminal_input = (!internal_recovery && prompt_text == dispatch.prompt).then(|| {
             if uses_claude_native_bridge {
                 provider_prompt.as_bytes().to_vec()
             } else {
@@ -1036,7 +1060,7 @@ impl KernelRuntimeState {
                 prompt_id: dispatch.prompt_id.clone(),
                 target_active_prompt_id: dispatch.target_active_prompt_id.clone(),
                 source_attachment_id: dispatch.source_attachment_id.clone(),
-                prompt: dispatch.prompt.clone(),
+                prompt: prompt_text.clone(),
                 hidden_system_context: hidden_system_context.clone(),
                 attachments: dispatch.attachments.clone(),
                 prompt_origin: dispatch.prompt_origin,
@@ -1063,6 +1087,7 @@ impl KernelRuntimeState {
             // while an attempt only waits: until then it stays queued, whatever happens.
             let write_started = std::sync::atomic::AtomicBool::new(false);
             let from_queue = receipt_policy == SteerReceipt::AwaitedFromQueue;
+            let tells_unsent = receipt_policy.tells_unsent();
             let before_prompt_write = || {
                 if from_queue {
                     owned.hold_local_queued_prompt_steer(dispatch, true)?;
@@ -1071,7 +1096,7 @@ impl KernelRuntimeState {
                 Ok(())
             };
             let may_have_arrived =
-                || !from_queue || write_started.load(std::sync::atomic::Ordering::Relaxed);
+                || !tells_unsent || write_started.load(std::sync::atomic::Ordering::Relaxed);
             let unconfirmed = || DaemonError::ProviderPromptSteerUnconfirmed {
                 provider_run_id: dispatch.provider_run_id.clone(),
             };
@@ -1080,7 +1105,7 @@ impl KernelRuntimeState {
                 tokio::time::Instant::now() + prompt_timer(crate::provider::CLAUDE_START_BUDGET);
             loop {
                 if self.is_shutting_down() {
-                    if from_queue && may_have_arrived() {
+                    if tells_unsent && may_have_arrived() {
                         return Err(unconfirmed());
                     }
                     return Ok(PromptDispatchAcceptance::Dropped);
@@ -1092,7 +1117,7 @@ impl KernelRuntimeState {
                     .await;
                 // Text typed by an earlier attempt stays typed, whatever fails after it. The
                 // attempt that starts the write fails only when nothing went out.
-                let typed_before = from_queue && may_have_arrived();
+                let typed_before = tells_unsent && may_have_arrived();
                 let attempt = self
                     .with_app_side_effect(|app| {
                         match owned.ensure_prompt_dispatch_matches_active_prompt(dispatch) {
@@ -1182,7 +1207,7 @@ impl KernelRuntimeState {
                                 true,
                             ))
                             .await;
-                            if pumped.is_err() && from_queue && may_have_arrived() {
+                            if pumped.is_err() && tells_unsent && may_have_arrived() {
                                 return Err(unconfirmed());
                             }
                             pumped?;
@@ -1216,7 +1241,7 @@ impl KernelRuntimeState {
                             )
                         {
                             // Claude may still take what is written: it is not sent again.
-                            if from_queue && may_have_arrived() {
+                            if tells_unsent && may_have_arrived() {
                                 return Err(unconfirmed());
                             }
                             return Err(prompt_ack_timeout_error(
@@ -1299,7 +1324,7 @@ impl KernelRuntimeState {
                     message: error.to_string(),
                 })??,
                 // The blocked write may still go through: this message is not sent again.
-                Err(_) if receipt_policy == SteerReceipt::AwaitedFromQueue => {
+                Err(_) if receipt_policy.tells_unsent() => {
                     return Err(DaemonError::ProviderPromptSteerUnconfirmed { provider_run_id });
                 }
                 Err(_) => {
@@ -1424,7 +1449,7 @@ impl KernelRuntimeState {
             .flatten()
             .filter(|run| {
                 claude_headless_dispatch_failure_requires_provider_retirement(run, &error)
-                    || crate::provider::is_opencode_server_stall_error(run.adapter_key(), &error)
+                    || crate::provider::is_unresponsive_provider_error(&error)
             });
         let retire_failed_provider = failed_provider_run.is_some();
         let mut _delivery_settlement_claim = None;
@@ -1579,13 +1604,19 @@ impl KernelRuntimeState {
                 None
             };
             let shown_failure = crate::terminal::user_facing_dispatch_failure(&error);
-            let provider_termination =
-                crate::provider::is_opencode_server_stall_error(&adapter_key, &error).then(|| {
+            let provider_name = owned
+                .provider_store
+                .get_run(&dispatch.provider_run_id)
+                .map(|run| run.provider().to_string())
+                .unwrap_or_else(|_| adapter_key.clone());
+            let provider_termination = crate::provider::is_unresponsive_provider_error(&error)
+                .then(|| {
                     let reason = owned.scrub_room_provider_diagnostic(
                         &dispatch.session_id,
                         format!("Provider prompt dispatch failed: {error}"),
                     );
                     crate::provider::ProviderRunTermination::unresponsive_provider(
+                        &provider_name,
                         &reason,
                         crate::session::unix_epoch_ms(),
                     )
@@ -1883,7 +1914,7 @@ impl KernelRuntimeState {
         self.activate_meta_mode_for_prompt(&session_id, agent.id(), task.task_markdown())
             .await?;
         let task_attachment_id = self.ensure_metaagent_task_attachment(&session_id, &agent)?;
-        let prompt = crate::session::PromptQueueItem::new(
+        let mut prompt = crate::session::PromptQueueItem::new(
             format!("pending-draft:{}", task.id()),
             task_attachment_id,
             agent.id(),
@@ -1892,6 +1923,10 @@ impl KernelRuntimeState {
         )
         .with_hidden_system_context(Self::meta_mode_entered_hidden_context()?)
         .with_attachments(task.attachments().to_vec());
+        if task.for_a_guest() {
+            let guest = crate::session::PromptWriter::Guest;
+            prompt.mark_written_by(guest, crate::session::unix_epoch_ms());
+        }
         let mut submission = self
             .submit_prepared_prompt(crate::app::KernelPreparedPromptSubmission {
                 session_id: session_id.clone(),
@@ -2313,13 +2348,104 @@ impl KernelRuntimeState {
     ) {
         let state = self.clone();
         tokio::spawn(async move {
-            let _permit = provider_runtime_lanes
+            let permit = provider_runtime_lanes
                 .acquire(&dispatch.provider_run_id)
                 .await;
-            if let Err(error) = state.enqueue_prompt_dispatch(&dispatch).await {
+            let receipt = if dispatch.steering {
+                SteerReceipt::AwaitedForInstruction
+            } else {
+                SteerReceipt::Awaited
+            };
+            let sent = state
+                .enqueue_prompt_dispatch_with_receipt(&dispatch, receipt)
+                .await;
+            if dispatch.steering {
+                if super::structured_prompt_dispatch::steer_was_not_sent(&sent) {
+                    if let Err(error) = &sent {
+                        tracing::info!(%error, steer_id = dispatch.prompt_id, "instruction not sent into the running turn; it becomes the next one");
+                    }
+                    drop(permit);
+                    state.submit_refused_steer(dispatch).await;
+                    return;
+                }
+                if let Err(error) = state.owned.record_spawned_steer(&dispatch) {
+                    tracing::warn!(%error, steer_id = dispatch.prompt_id, "steer sent but not shown in the history");
+                }
+            }
+            if let Err(error) = sent {
                 let _ = state.fail_prompt_dispatch(dispatch, error).await;
             }
         });
+    }
+
+    /// Row 1788: the turn this instruction was to join did not take it (it is over, runs with
+    /// sudo, or the provider refused), and nobody waits for the answer to it. It runs as the
+    /// agent's next turn, as a person's refused steer does. It was allowed when it was given, so
+    /// the kernel submits it even if the giver's own turn is over by now.
+    fn submit_refused_steer(
+        &self,
+        dispatch: crate::app::KernelPromptDispatch,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
+        Box::pin(async move {
+            let prompt = crate::session::PromptQueueItem::new(
+                &dispatch.prompt_id,
+                &dispatch.source_attachment_id,
+                &dispatch.agent_id,
+                &dispatch.prompt,
+                crate::session::PromptStatus::Queued,
+            )
+            .with_hidden_system_context(&dispatch.hidden_system_context)
+            .with_attachments(dispatch.attachments.clone())
+            .with_prompt_origin(dispatch.prompt_origin);
+            let prepared = || crate::app::KernelPreparedPromptSubmission {
+                session_id: dispatch.session_id.clone(),
+                prompt: prompt.clone(),
+                force_queue: false,
+                refresh_projection: true,
+            };
+            let giver = self.delegated_prompt_parent().unwrap_or_default();
+            // Sent by the kernel too: the send checks once more who gives it.
+            let kernel = self.as_kernel();
+            let submitted = match self.outside_right_withdrawn() {
+                Some(error) => Err(error),
+                None => kernel.submit_prepared_prompt(prepared()).await,
+            };
+            let mut submission = match submitted {
+                Ok(submission) => {
+                    self.reconcile_delegated_prompt(giver, &prepared());
+                    submission
+                }
+                Err(error) => {
+                    let error = crate::terminal::user_facing_dispatch_failure(&error);
+                    self.owned.record_notice(
+                        &dispatch.session_id,
+                        Some(&dispatch.provider_run_id),
+                        self.owned
+                            .attachment_store
+                            .list_session_attachment_ids(&dispatch.session_id),
+                        format!("An instruction for this agent was not delivered: {error}"),
+                    );
+                    return;
+                }
+            };
+            if let (crate::session::PromptSubmissionOutcome::Started { prompt }, Some(started)) =
+                (&submission.outcome, submission.dispatch.as_ref())
+            {
+                self.start_active_turn_with_trace_id(
+                    &started.session_id,
+                    &started.agent_id,
+                    prompt.id(),
+                    &started.provider_run_id,
+                    "refused-steer",
+                );
+            }
+            if let Some(dispatch) = submission.dispatch.take() {
+                kernel.spawn_prompt_dispatch(dispatch, self.provider_runtime_lanes.clone());
+            }
+            if let Some(dispatch) = submission.remote_dispatch.take() {
+                kernel.spawn_remote_prompt_dispatch(dispatch);
+            }
+        })
     }
 
     fn spawn_prompt_dispatch_after_retiring(
@@ -2375,6 +2501,8 @@ use super::restart_recovery_runtime::is_internal_recovery_prompt_attachment;
 #[cfg(test)]
 pub(in crate::runtime::state) mod tests {
     mod brief_dispatch_review;
+    #[cfg(unix)]
+    mod ended_turn_steer;
     mod inbox_recovery;
     mod native_cancellation;
     mod native_origin_handoff_review;
@@ -5371,14 +5499,18 @@ pub(in crate::runtime::state) mod tests {
                 &agent_id
             )
             .is_none());
-        assert!(
-            runtime
-                .owned
-                .terminal_stream
-                .drain_output_records(&session_id, &observer_id)
-                .into_iter()
-                .all(|record| record.kind != crate::terminal::TerminalOutputKind::ProviderError),
-            "kernel dispatch diagnostics must not become agent output"
+        let told: Vec<_> = runtime
+            .owned
+            .terminal_stream
+            .drain_output_records(&session_id, &observer_id)
+            .into_iter()
+            .filter(|record| record.kind == crate::terminal::TerminalOutputKind::ProviderError)
+            .map(|record| String::from_utf8(record.bytes).unwrap())
+            .collect();
+        assert_eq!(
+            told,
+            ["The provider stopped responding, so Chariox stopped this reply. Send the request again."],
+            "the person reads one sentence and no kernel dispatch diagnostics"
         );
         let revision = task.revision;
         runtime
@@ -6407,7 +6539,8 @@ pub(in crate::runtime::state) mod tests {
         assert!(runtime
             .owned
             .agent_store
-            .hidden_context_with_failed_requests(agent.id(), "")
+            .delivered_hidden_context(&runtime.owned.durable_state_store, agent.id(), "")
+            .unwrap()
             .starts_with(&format!(
                 "Your previous request (\"record r372-mcp-1, then r372-mcp-2\") failed ({reason})"
             )));

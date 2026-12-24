@@ -905,6 +905,7 @@ workflow.endpoint(worker, { handle: "entry", alias: "entry" })
     let manual_agent = match harness
         .dispatch(LocalDaemonRequest::SpawnAgent(
             crate::local::SpawnAgentRequest {
+                instructions: None,
                 initial_task: None,
                 peer_spawn: None,
                 max_context_tokens: None,

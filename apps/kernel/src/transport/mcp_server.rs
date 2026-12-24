@@ -549,12 +549,16 @@ async fn handle_json_rpc_value_with_handover(
                     .revision(run.id())
                     .map(|revision| (run.id().to_owned(), revision))
             });
-            let tools = router
-                .runtime_tool_specs_for_auth_token_async(auth_token.to_owned())
+            let (tools, granted) = router
+                .runtime_tool_catalog_for_auth_token_async(auth_token.to_owned())
                 .await?;
             let tools = tool_loading::without_alias_twins(tools);
             let tools = match lean_tools::LeanListing::for_run(&router, auth_token) {
-                Some(lean) => lean.view(auth_token, with_on_demand_room_tools(&router, tools)),
+                Some(lean) => lean.view_with_granted(
+                    auth_token,
+                    with_on_demand_room_tools(&router, tools),
+                    &granted,
+                ),
                 None => tools,
             };
             router
@@ -638,12 +642,14 @@ async fn handle_json_rpc_value_with_handover(
                 .unwrap_or_else(|| serde_json::json!({}));
             let lean = lean_tools::LeanListing::for_run(&router, auth_token);
             let previous_catalog = match &lean {
-                Some(lean) => lean.view_listing(
+                Some(lean) => lean.view_listing_with_granted(
                     auth_token,
-                    with_on_demand_room_listing(
-                        &router,
-                        catalog::listing(&router, auth_token).await,
-                    ),
+                    catalog::listing_with_granted(&router, auth_token)
+                        .await
+                        .and_then(|(listing, granted)| {
+                            with_on_demand_room_listing(&router, Some(listing))
+                                .map(|listing| (listing, granted))
+                        }),
                 ),
                 None => catalog::listing(&router, auth_token).await,
             };
@@ -763,12 +769,14 @@ async fn handle_json_rpc_value_with_handover(
                             .is_some()) =>
                 {
                     let after = match &lean {
-                        Some(lean) => lean.view_listing(
+                        Some(lean) => lean.view_listing_with_granted(
                             auth_token,
-                            with_on_demand_room_listing(
-                                &router,
-                                catalog::listing(&router, auth_token).await,
-                            ),
+                            catalog::listing_with_granted(&router, auth_token)
+                                .await
+                                .and_then(|(listing, granted)| {
+                                    with_on_demand_room_listing(&router, Some(listing))
+                                        .map(|listing| (listing, granted))
+                                }),
                         ),
                         None => catalog::listing(&router, auth_token).await,
                     };
@@ -805,12 +813,14 @@ async fn handle_json_rpc_value_with_handover(
                     let (content, structured_content) =
                         tool_content::runtime_tool_content_ordered(result.payload, first_keys);
                     let after = match &lean {
-                        Some(lean) => lean.view_listing(
+                        Some(lean) => lean.view_listing_with_granted(
                             auth_token,
-                            with_on_demand_room_listing(
-                                &router,
-                                catalog::listing(&router, auth_token).await,
-                            ),
+                            catalog::listing_with_granted(&router, auth_token)
+                                .await
+                                .and_then(|(listing, granted)| {
+                                    with_on_demand_room_listing(&router, Some(listing))
+                                        .map(|listing| (listing, granted))
+                                }),
                         ),
                         None => catalog::listing(&router, auth_token).await,
                     };

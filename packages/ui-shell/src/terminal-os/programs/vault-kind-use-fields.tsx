@@ -1,5 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
+import { TextField } from "../../design-system/TextField.js"
+import { SelectField } from "../../design-system/SelectField.js"
 import { memo } from "react"
 import type { VaultUseError, VaultUseFields } from "@chariox/terminal-domain"
 
@@ -15,10 +17,10 @@ export const VaultKindUseFields = memo(function VaultKindUseFields({ kinds, kind
 }) {
   const refusal = (field: VaultUseError["field"]) => { const error = errors.find(candidate => candidate.field === field); return error ? <span className="vault-field-error" role="alert" data-vault-field-error={field}>{error.message}</span> : null }
   return <>
-    <label>Kind<select className="ui-select" aria-label="Kind" value={kind} disabled={disabled} autoFocus={autoFocus} onChange={event => onKind(event.currentTarget.value)}>{kinds.map(name => <option key={name}>{name}</option>)}</select></label>
+    <label>Kind<SelectField aria-label="Kind" value={kind} disabled={disabled} autoFocus={autoFocus} onChange={event => onKind(event.currentTarget.value)}>{kinds.map(name => <option key={name}>{name}</option>)}</SelectField></label>
     {kind === "Payment card" ? null : <>
-      {kind === "Command secret" ? <label>Variable name<input className="ui-input" aria-label="Variable name" placeholder="CLOUDFLARE_API_TOKEN, empty for stdin" maxLength={128} aria-invalid={errors.some(error => error.field === "variable")} value={use.variable} disabled={disabled} onChange={event => onUse({ ...use, variable: event.currentTarget.value })} />{refusal("variable")}</label> : null}
-      <label>{kind === "Command secret" ? "Service site" : kind === "File secret" ? "File path" : "Site"}<input className="ui-input" aria-label={kind === "Command secret" ? "Service site" : "Use"} required maxLength={2048} aria-invalid={errors.some(error => error.field === "usage")} value={use.usage} disabled={disabled} onChange={event => onUse({ ...use, usage: event.currentTarget.value })} />{refusal("usage")}</label>
+      {kind === "Command secret" ? <label>Variable name<TextField aria-label="Variable name" placeholder="CLOUDFLARE_API_TOKEN, empty for stdin" maxLength={128} aria-invalid={errors.some(error => error.field === "variable")} value={use.variable} disabled={disabled} onChange={event => onUse({ ...use, variable: event.currentTarget.value })} />{refusal("variable")}</label> : null}
+      <label>{kind === "Command secret" ? "Service site" : kind === "File secret" ? "File path" : "Site"}<TextField aria-label={kind === "Command secret" ? "Service site" : "Use"} required maxLength={2048} aria-invalid={errors.some(error => error.field === "usage")} value={use.usage} disabled={disabled} onChange={event => onUse({ ...use, usage: event.currentTarget.value })} />{refusal("usage")}</label>
     </>}
   </>
 })

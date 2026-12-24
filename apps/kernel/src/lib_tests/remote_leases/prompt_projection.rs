@@ -1,33 +1,5 @@
 use super::*;
 
-fn materialize_empty_codex_profile_for_test(app: &DaemonApp, owner_user_id: &str) {
-    app.provider_account_profile_registry()
-        .materialize_replica(
-            owner_user_id,
-            &crate::account_profile::ProviderAccountMaterialization {
-                profile: crate::account_profile::ProviderAccountReplicaMetadata {
-                    provider_account_id: None,
-                    owner_user_id: owner_user_id.to_string(),
-                    provider: "codex".to_string(),
-                    profile_id: "default".to_string(),
-                    label: "Default".to_string(),
-                    origin: crate::account_profile::ProviderAccountProfileOrigin::Default,
-                    is_default: true,
-                },
-                files: Vec::new(),
-                generated_at_ms: crate::session::unix_epoch_ms(),
-            },
-        )
-        .expect("test worker should materialize the selected Codex profile");
-    crate::test_support::authenticate_provider_account(
-        &app.provider_account_profile_registry(),
-        owner_user_id,
-        "codex",
-        "default",
-    )
-    .expect("synthetic worker account should be authenticated");
-}
-
 #[test]
 fn leased_agents_can_submit_and_complete_prompts_through_backing_session() {
     let mut config = DaemonConfig::for_tests();
@@ -632,6 +604,9 @@ fn queued_leased_workflow_context_rotates_by_backing_prompt_after_completion() {
         other => panic!("second workflow prompt should queue: {other:?}"),
     };
     assert_eq!(queued_provider_run_id, first_provider_run_id);
+    // The first step answers while the second one already waits.
+    let first_answered_at_ms = crate::session::unix_epoch_ms();
+    std::thread::sleep(std::time::Duration::from_millis(2));
 
     RemoteLeaseRuntime::new(&mut app)
         .complete_leased_workflow_prompt_for_provider_run(&first_provider_run_id)
@@ -669,10 +644,41 @@ fn queued_leased_workflow_context_rotates_by_backing_prompt_after_completion() {
     assert_eq!(
         RemoteLeaseRuntime::new(&mut app)
             .leased_workflow_turn_binding_for_test(second_home_prompt_id),
-        Some((second_backing_prompt_id, second_provider_run_id))
+        Some((second_backing_prompt_id, second_provider_run_id.clone()))
     );
     assert!(!RemoteLeaseRuntime::new(&mut app)
         .has_leased_workflow_turn_binding_for_test(first_home_prompt_id));
+
+    std::thread::sleep(std::time::Duration::from_millis(2));
+    for (message_id, completed_at_ms) in [
+        ("answer-of-the-first-step", first_answered_at_ms),
+        ("answer-of-the-second-step", crate::session::unix_epoch_ms()),
+    ] {
+        app.terminal_mut().record_assistant_message_completion(
+            &leased_agent.backing_session_id,
+            &second_provider_run_id,
+            Some(&leased_agent.backing_agent_id),
+            vec![leased_agent.backing_attachment_id.clone()],
+            message_id,
+            completed_at_ms,
+        );
+    }
+    let (_, event) = RemoteLeaseRuntime::new(&mut app)
+        .drain_leased_runtime_projection(&leased_agent.id, &second_provider_run_id, false)
+        .expect("the second step's answer should be read")
+        .expect("the second step's answer should reach the home");
+    let RelayPeerEvent::LeasedRuntimeProjection { completions, .. } = event;
+    assert_eq!(
+        completions
+            .iter()
+            .map(|completion| (
+                completion.message_id.as_str(),
+                completion.home_prompt_id.as_deref()
+            ))
+            .collect::<Vec<_>>(),
+        [("answer-of-the-second-step", Some(second_home_prompt_id))],
+        "a step carries its own answer, not the one before it"
+    );
 }
 
 #[test]

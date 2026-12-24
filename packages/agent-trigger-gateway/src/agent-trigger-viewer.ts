@@ -1,9 +1,10 @@
 import { renderTranscriptHtml, renderTerminalEntriesByTurn, renderFreeformTranscriptEntry, type TerminalOutputEntry, type TerminalTurnState } from "@chariox/transcript-view"
 import type { Conversation } from "./agent-trigger-client.js"
 import { unconfirmedHtml } from "./agent-trigger-unconfirmed.js"
-import { applyOutputRecords, reconcileSnapshot } from "./agent-trigger-live.js"
+import { orderedEntries, reconcileSnapshot } from "./agent-trigger-live.js"
 import { setMarkdownWorkspaceImageLoader } from "@chariox/transcript-view/markdown/markdown-images"
 import { AgentTriggerImages } from "./agent-trigger-images.js"
+import { pageHint, takesMessages } from "./agent-trigger-state.js"
 const main = document.querySelector<HTMLElement>("main[data-trigger-base]")!
 const base = main.dataset.triggerBase!
 const csrf = document.querySelector<HTMLMetaElement>('meta[name="csrf-token"]')?.content
@@ -17,15 +18,16 @@ const form = document.querySelector<HTMLFormElement>("form")!
 const input = document.querySelector<HTMLTextAreaElement>("#prompt")!
 const send = document.querySelector<HTMLButtonElement>("#send")!
 const more = document.querySelector<HTMLButtonElement>("#history-more")!
-const live = { entries: new Map<string, TerminalOutputEntry>(), turns: new Map<string, TerminalTurnState>(), decoders: new Map<string, TextDecoder>() }
-const { entries, turns } = live
+const live = { entries: new Map<string, TerminalOutputEntry>(), turns: new Map<string, TerminalTurnState>() }
+const { turns } = live
+const pictures = new Map<string, Conversation["pictures"][number]>()
 const expanded = new Set<string>()
-let nextCursor: Conversation["nextCursor"] = null
+let nextBefore: number | null = null, earlierShown = false
 const escapeHtml = (value: string) => value.replace(/[&<>"']/g, char => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[char]!)
 function render() {
   const atBottom = output.scrollHeight - output.scrollTop - output.clientHeight < 60
   const scrollTop = output.scrollTop
-  output.innerHTML = renderTerminalEntriesByTurn([...entries.values()].sort((a,b) => (a.createdAtMs ?? 0) - (b.createdAtMs ?? 0) || Number(a.key) - Number(b.key)), {
+  output.innerHTML = renderTerminalEntriesByTurn(orderedEntries(live), {
     turns, expandedEntryKeys: expanded, turnActions: false, escapeHtml, renderEntry: entry => renderFreeformTranscriptEntry(entry, { expandedEntryKeys: expanded }),
     renderTranscriptHtml,
   })
@@ -34,16 +36,23 @@ function render() {
 function apply(value: Conversation, older = false) {
   reconcileSnapshot(live, value)
   workspaceImages.refresh(turns.values())
-  if (older || turns.size === value.turns.length) nextCursor = value.nextCursor
-  more.hidden = !nextCursor
-  unconfirmed.innerHTML = unconfirmedHtml(value.unconfirmed)
-  status.textContent = !value.enabled ? "trigger disabled" : !value.online ? "agent offline" : value.busy ? "working" : "idle"
-  offlineHint.hidden = value.online
-  input.disabled = send.disabled = !value.online || !value.enabled
+  for (const picture of value.pictures) pictures.set(picture.reference, picture)
+  earlierShown ||= older
+  if (older || !earlierShown) nextBefore = value.nextBefore
+  more.hidden = nextBefore === null
+  if (!older) {
+    unconfirmed.innerHTML = unconfirmedHtml(value.unconfirmed)
+    status.textContent = !value.enabled ? "trigger disabled" : !value.online ? "agent offline" : value.activity
+  }
+  offlineHint.textContent = pageHint(value)
+  offlineHint.hidden = !offlineHint.textContent
+  input.disabled = send.disabled = !takesMessages(value)
   render()
 }
 const workspaceImages = new AgentTriggerImages(async reference => {
-  const response = await fetch(`${base}workspace-image?path=${encodeURIComponent(reference)}`, { headers: csrfHeaders })
+  const picture = pictures.get(reference)
+  if (!picture) return { kind: "unavailable", message: "image unavailable" }
+  const response = await fetch(`${base}workspace-image?prompt_id=${encodeURIComponent(picture.prompt_id)}&image=${picture.image}`, { headers: csrfHeaders })
   if (!response.ok) return { kind: "unavailable", message: "image unavailable" }
   const blob = await response.blob()
   return { kind: "loaded", src: URL.createObjectURL(blob), sizeBytes: blob.size }
@@ -75,9 +84,9 @@ unconfirmed.addEventListener("click", async event => {
   } catch (error) { notice.textContent = error instanceof Error ? error.message : String(error); button.disabled = false }
 })
 more.addEventListener("click", async () => {
-  if (!nextCursor) return
+  if (nextBefore === null) return
   more.disabled = true
-  try { const response = await fetch(`${base}history?before=${nextCursor.before_sequence}`); if (!response.ok) throw Error("History is unavailable; retry shortly."); apply(await response.json(), true) }
+  try { const response = await fetch(`${base}history?before=${nextBefore}`); if (!response.ok) throw Error("History is unavailable; retry shortly."); apply(await response.json(), true) }
   catch (error) { notice.textContent = String(error) }
   finally { more.disabled = false }
 })
@@ -95,10 +104,5 @@ form.addEventListener("submit", async event => {
 })
 const events = new EventSource(base + "events")
 events.addEventListener("conversation", event => apply(JSON.parse((event as MessageEvent).data)))
-events.addEventListener("output", event => {
-  applyOutputRecords(live, JSON.parse((event as MessageEvent).data) as Array<Record<string, unknown>>)
-  status.textContent = "working"
-  render()
-})
 events.addEventListener("offline", () => { status.textContent = "agent offline"; input.disabled = send.disabled = true })
 events.onerror = () => { status.textContent = "Reconnecting…" }

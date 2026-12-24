@@ -1,7 +1,7 @@
 //! Sound through the tools PipeWire's desktop ships: `pw-dump` lists the outputs and inputs,
 //! `wpctl` (WirePlumber) reads and changes volume, mute and the default device, so the phone
 //! shell's volume slider and this one are the same slider.
-use super::{log_warn, Tell};
+use super::{log_warn, refusals, Tell};
 use crate::error::DaemonError;
 use crate::local::{RingerState, SoundCommand, SoundDevice, SoundState, SoundTarget};
 use crate::runtime::bounded_process::AsyncBoundedCommandExt as _;
@@ -42,11 +42,13 @@ impl Missing {
     }
 
     pub(super) fn refusal(self) -> DaemonError {
-        let next = match self {
-            Self::PipeWire => "A machine without sound has nothing to set here.",
-            Self::Tools => "Install them (Debian: pipewire-bin and wireplumber), then try again.",
+        let says = match self {
+            Self::PipeWire => "This machine has no sound, so there is nothing to set here.",
+            Self::Tools => {
+                "This machine lacks the programs Chariox needs to change its sound. Ask an agent to install them, then try again."
+            }
         };
-        failure("sound_absent", format!("{} {next}", self.reason()))
+        failure("sound_absent", says.to_owned())
     }
 }
 
@@ -381,10 +383,7 @@ impl Sound {
             "wpctl refused a sound change",
             serde_json::json!({"said": said.trim()}),
         );
-        Err(failure(
-            "sound_refused",
-            "WirePlumber refused that; its reason is in the kernel's log. Try again.".to_owned(),
-        ))
+        Err(failure("sound_refused", refusals::SOUND.refused()))
     }
 
     /// Runs a tool against the kernel user's PipeWire until it ends, at most `call` long; a tool
@@ -406,10 +405,7 @@ impl Sound {
                 );
                 Err(unavailable())
             }
-            Err(_) => Err(failure(
-                "sound_unavailable",
-                "PipeWire did not answer in time. Try again.".to_owned(),
-            )),
+            Err(_) => Err(failure("sound_unavailable", refusals::SOUND.timed_out())),
         }
     }
 }
@@ -943,9 +939,5 @@ fn is_sound_unavailable(error: &DaemonError) -> bool {
 }
 
 fn unavailable() -> DaemonError {
-    failure(
-        "sound_unavailable",
-        "PipeWire does not answer. Check that PipeWire and WirePlumber run for this kernel's user, then try again."
-            .to_owned(),
-    )
+    failure("sound_unavailable", refusals::SOUND.unanswered())
 }

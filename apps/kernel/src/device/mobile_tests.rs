@@ -87,6 +87,8 @@ struct World {
     packet_service: u32,
     /// How NetworkManager reaches the internet.
     primary: &'static str,
+    /// NetworkManager's "Metered": 1 yes, 2 no, 3 probably, 4 probably not, 0 not known.
+    metered: u32,
     /// ModemManager does not answer in time.
     modem_busy: bool,
 }
@@ -275,6 +277,11 @@ impl Manager {
     #[zbus(property)]
     fn primary_connection_type(&self) -> String {
         self.0.get().primary.into()
+    }
+
+    #[zbus(property)]
+    fn metered(&self) -> u32 {
+        self.0.get().metered
     }
     #[zbus(property)]
     fn wwan_enabled(&self) -> bool {
@@ -520,6 +527,7 @@ async fn phone(setup: Setup) -> Phone {
         disconnects: 0,
         packet_service: 2,
         primary: "gsm",
+        metered: 0,
         modem_busy: false,
     })));
 
@@ -1078,7 +1086,7 @@ async fn a_puk_locked_sim_sends_the_person_to_their_carrier() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_refused_permission_says_how_to_grant_it() {
+async fn a_refused_permission_says_what_to_do() {
     let phone = phone(Setup {
         wwan_enabled: false,
         ..Setup::default()
@@ -1092,7 +1100,7 @@ async fn a_refused_permission_says_how_to_grant_it() {
         refusal,
         (
             "device_permission_denied".to_owned(),
-            "This machine does not let Chariox change mobile data or the SIM. Allow the kernel's user to manage ModemManager and NetworkManager (polkit).".to_owned()
+            "This machine does not let Chariox change mobile data or the SIM. Use the machine's own settings, or ask whoever set it up to allow this for Chariox.".to_owned()
         )
     );
 }
@@ -1204,6 +1212,7 @@ async fn modem_selection_prefers_a_modem_with_a_sim_over_a_stale_sim_missing_mod
         disconnects: 0,
         packet_service: 2,
         primary: "gsm",
+        metered: 0,
         modem_busy: false,
     })));
     phone
@@ -1287,6 +1296,36 @@ async fn row_1568_only_a_call_that_cuts_the_mobile_data_in_use_counts_as_data_cu
     }
 }
 
+/// Both kinds of call as the phone reported them in real calls: over 4G the network keeps the data all the time, on the
+/// old network it takes the data away before the first ring. A 4G call can also drop to the old network in the middle.
+#[tokio::test]
+async fn row_1801_only_a_call_that_really_cuts_the_internet_counts_also_when_it_drops_from_4g() {
+    const ATTACHED: u32 = 2;
+    const DETACHED: u32 = 1;
+    let phone = phone(Setup::default()).await;
+    let cut = |packet_service| {
+        phone.world().primary = "gsm";
+        phone.world().packet_service = packet_service;
+        phone.services.mobile_data_cut()
+    };
+    for (call, seen) in [
+        ("over 4G", [ATTACHED, ATTACHED, ATTACHED, ATTACHED]),
+        (
+            "on the old network",
+            [ATTACHED, DETACHED, DETACHED, ATTACHED],
+        ),
+        ("dropped from 4G", [ATTACHED, ATTACHED, DETACHED, ATTACHED]),
+    ] {
+        for (moment, packet_service) in ["before", "rings", "connected", "after"].iter().zip(seen) {
+            assert_eq!(
+                cut(packet_service).await,
+                packet_service == DETACHED,
+                "a call {call}: {moment}"
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn row_1568_a_machine_that_does_not_say_or_not_in_time_has_no_data_cut() {
     let slow = phone(Setup::default()).await;
@@ -1305,4 +1344,31 @@ async fn row_1568_a_machine_that_does_not_say_or_not_in_time_has_no_data_cut() {
     })
     .await;
     assert!(!no_modem.services.mobile_data_cut().await);
+}
+
+#[tokio::test]
+async fn row_1974_a_large_download_knows_when_it_would_cost_mobile_data() {
+    let phone = phone(Setup::default()).await;
+    // (how it reaches the internet, what NetworkManager says about it, costs mobile data)
+    for (primary, metered, costs) in [
+        ("gsm", 3, true),
+        ("gsm", 0, true),
+        ("802-11-wireless", 4, false),
+        ("802-11-wireless", 0, false),
+        ("802-11-wireless", 1, true), // the person marked it
+        ("802-11-wireless", 3, true), // the hotspot of another phone
+        ("wireguard", 3, true),       // a tunnel over one of these
+        ("802-3-ethernet", 4, false),
+    ] {
+        {
+            let mut world = phone.world();
+            world.primary = primary;
+            world.metered = metered;
+        }
+        assert_eq!(
+            phone.services.over_mobile_data().await,
+            Some(costs),
+            "{primary:?}, metered {metered}"
+        );
+    }
 }

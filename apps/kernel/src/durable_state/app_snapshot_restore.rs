@@ -163,12 +163,12 @@ impl DurableKernelStateStore {
 pub(super) fn execute(
     connection: &mut Connection,
     request: RestoreRequest,
-    fatal: &std::sync::atomic::AtomicBool,
+    health: &super::DurableWriterHealth,
 ) -> bool {
     let (result, uncertain) = apply(connection, &request);
     // The writer must be fenced before publishing an uncertain reply.
     if uncertain {
-        fatal.store(true, std::sync::atomic::Ordering::Release);
+        health.stop_uncertain("app_snapshot_restore");
     }
     if result.is_ok() {
         request.wake_changed.notify_one();

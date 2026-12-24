@@ -60,11 +60,11 @@ pub(crate) fn request(mut arguments: Value) -> Result<Value, DaemonError> {
         obj.insert("zoom_tenths".into(), json!(tenths));
     }
     let camera: CameraCommand = serde_json::from_value(arguments).map_err(|_| invalid())?;
-    // Agents may never alter the owner's camera policy or delete media through this tool.
+    // Agents may never delete media through this tool.
     if matches!(
         camera,
-        CameraCommand::SetPolicy { .. }
-            | CameraCommand::DeleteMedia { .. }
+        CameraCommand::DeleteMedia { .. }
+            | CameraCommand::UndoDelete { .. }
             | CameraCommand::ReadMedia { .. }
             | CameraCommand::StartViewfinder { .. }
             | CameraCommand::StopViewfinder {}
@@ -127,8 +127,8 @@ mod tests {
             })
         );
         for bad in [
-            json!({ "action": "set_policy", "allow_agents": "allow" }),
             json!({ "action": "delete_media", "path": "/tmp/a.jpg" }),
+            json!({ "action": "undo_delete", "path": "/tmp/a.jpg" }),
             json!({ "action": "capture_photo", "kernel": "all" }),
             json!({ "action": "status", "kernel": "   " }),
             json!({ "action": "capture_photo", "zoom": 1.5, "zoom_tenths": 15 }),

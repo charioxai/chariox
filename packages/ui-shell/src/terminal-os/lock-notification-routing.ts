@@ -30,7 +30,7 @@ export async function findLockCardInboxEntry(
   kernelId: KernelId,
   lockCardId: string,
 ): Promise<InboxEntry | null> {
-  const candidates = entries.filter(entry => entry.kernel.id === kernelId)
+  const candidates = entries.filter(entry => entry.kernel.id === kernelId || entry.alsoOn?.includes(kernelId))
   for (const entry of candidates) {
     if (entryCardIds(entry).includes(lockCardId)) return entry
   }

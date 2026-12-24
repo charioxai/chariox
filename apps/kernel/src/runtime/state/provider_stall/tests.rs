@@ -6,7 +6,7 @@ use std::sync::Arc;
 use tokio::sync::Mutex;
 
 #[test]
-fn a_workflow_step_is_not_offered_a_fresh_agent() {
+fn where_the_agent_must_stay_no_fresh_one_is_offered() {
     let ordinary = RecoveryAction::choices(false)
         .iter()
         .map(|choice| choice.id().to_owned())
@@ -163,6 +163,7 @@ impl Step {
             prompt: prompt.id().to_owned(),
             run: None,
             quiet_since_ms: 1,
+            still: None,
         }
     }
 }
@@ -307,5 +308,193 @@ async fn row818_resume_does_not_cancel_turn_with_active_tool_or_runtime_tool_cal
         step.prompts().first().map(|p| p.id().to_owned()),
         Some(original.id().to_owned()),
         "Resume must not cancel a turn during an in-flight runtime MCP tool call"
+    );
+}
+
+/// A real process under the agent's run, whose only command waits for an input nobody gives it.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn row1964_a_command_that_stands_still_is_told_and_only_it_is_ended() {
+    use std::process::Stdio;
+    let step = running_step("row1964-still-command").await;
+    let owned = &step.runtime.owned;
+    let run = owned
+        .provider_store
+        .get_run_for_agent(&step.room, &step.agent)
+        .expect("agent has a provider run")
+        .id()
+        .to_owned();
+    let folder = tempfile::tempdir().unwrap();
+    let went_on = folder.path().join("went-on");
+    let mut provider = crate::process_spawn::command("sh")
+        .args([
+            "-c",
+            "sh -c 'cat; true'; echo yes > \"$0\"; exec tail -f /dev/null",
+            went_on.to_str().unwrap(),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let domain = crate::runtime::process_resources::PreparedDomain::for_tests()
+        .start(provider.id())
+        .unwrap();
+    domain.bind_key(&run);
+    owned.note_prompt_started(&run);
+    owned.note_prompt_tool_output(
+        &run,
+        Some("toolu-search"),
+        br#"{"id":"toolu-search","tool":"Bash","status":"running","input":{"command":"cat"}}"#,
+    );
+    let later = crate::session::unix_epoch_ms() + STALLED_AFTER_MS + 60_000;
+    let cards = || {
+        owned
+            .session_store
+            .get_session(&step.room)
+            .unwrap()
+            .active_interactions()
+            .iter()
+            .filter(|card| is_provider_stall_decision(card))
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+
+    // Within its first minutes a waiting command is nobody's business.
+    step.runtime
+        .reconcile_provider_stalls(crate::session::unix_epoch_ms() + 60_000)
+        .await
+        .unwrap();
+    assert!(cards().is_empty());
+    for _ in 0..100 {
+        step.runtime.reconcile_provider_stalls(later).await.unwrap();
+        if !cards().is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    let raised = cards();
+    assert_eq!(raised.len(), 1, "one decision: {raised:?}");
+    assert_eq!(raised[0].title(), Some("Command stands still"));
+    assert!(raised[0].message().contains(": cat."), "{raised:?}");
+    let answers = raised[0]
+        .choices()
+        .iter()
+        .map(|choice| choice.id().to_owned())
+        .collect::<Vec<_>>();
+    assert_eq!(answers, ["end_command", "keep_waiting"]);
+
+    // Answered with Keep waiting it stays answered while the same command waits on.
+    owned
+        .timeout_runtime_interaction(&step.room, raised[0].id())
+        .unwrap();
+    step.runtime.reconcile_provider_stalls(later).await.unwrap();
+    assert!(cards().is_empty(), "asked twice about one wait");
+    let notice = owned.provider_stalls.lock().unwrap()[&step.agent]
+        .notice
+        .clone();
+    step.runtime
+        .apply_stall_action_at(&notice, RecoveryAction::KeepWaiting, later)
+        .await
+        .unwrap();
+    assert!(!went_on.exists());
+
+    // A quiet run is looked at less and less often. Between two looks its list is too old to be
+    // shown, and the command stands there as before: the answer comes in just then.
+    let mut quiet = false;
+    for _ in 0..50 {
+        crate::runtime::process_resources::age_samples_for_test(&run);
+        quiet = crate::runtime::process_resources::samples_for_key(&run).is_empty();
+        if quiet {
+            break;
+        }
+    }
+    assert!(quiet, "the last look is too old to be shown");
+
+    // The command ran for a moment after the question was asked: the answer still ends it.
+    let mut asked_before = notice.clone();
+    asked_before.quiet_since_ms -= 1;
+    asked_before.still.as_mut().unwrap().since_ms -= 1;
+    step.runtime
+        .apply_stall_action_at(&asked_before, RecoveryAction::EndCommand, later)
+        .await
+        .unwrap();
+    for _ in 0..100 {
+        if went_on.exists() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(went_on.exists(), "the program that waited for it goes on");
+    assert!(provider.try_wait().unwrap().is_none());
+    assert_eq!(
+        step.prompts().len(),
+        1,
+        "the turn is neither stopped nor repeated"
+    );
+    domain.unbind_key(&run);
+    drop(domain);
+    let _ = provider.kill();
+    let _ = provider.wait();
+}
+
+#[tokio::test]
+async fn a_visitors_stalled_agent_is_not_replaced_by_one_without_its_walls() {
+    use crate::runtime::state::agent_trigger_visitors::tests::Desk;
+    let desk = Desk::open(crate::session::AgentTriggerBusyPolicy::Queue).await;
+    let ada = desk.visitor(None);
+    let (request, ..) = desk.send(Some(&ada), "ada-one").await;
+    let owned = &desk.runtime.owned;
+    let agent = owned
+        .agent_store
+        .get_agent(&desk.agent_of(&request))
+        .unwrap();
+    let running = || {
+        let session = owned.session_store.get_session(&desk.session).unwrap();
+        owned
+            .prompt_state_owner
+            .active_prompt_for_agent(&session, agent.id())
+            .map(|prompt| prompt.id().to_owned())
+    };
+    assert_eq!(running(), Some(request.clone()));
+    let agents = owned.agent_store.get_session_agents(&desk.session).len();
+    let notice = StallNotice {
+        room: desk.session.clone(),
+        agent: agent.id().to_owned(),
+        prompt: request.clone(),
+        run: None,
+        quiet_since_ms: 1,
+        still: None,
+    };
+    desk.runtime
+        .raise_provider_stall(&notice, 600_001)
+        .await
+        .unwrap();
+    let room = owned.session_store.get_session(&desk.session).unwrap();
+    let card = room
+        .active_interactions()
+        .iter()
+        .find(|card| card.id() == notice.id())
+        .expect("the owner is told");
+    assert!(card.choice("resume").is_some() && card.choice("cancel").is_some());
+    assert!(card.choice("start_fresh").is_none());
+
+    let session = owned.session_store.get_session(&desk.session).unwrap();
+    let prompt = owned
+        .prompt_state_owner
+        .active_prompt_for_agent(&session, agent.id())
+        .unwrap();
+    let refused = desk
+        .runtime
+        .recover_stalled_turn(&notice, &agent, &prompt, RecoveryAction::StartFresh)
+        .await
+        .unwrap_err();
+    assert!(
+        refused.to_string().contains("answers a visitor"),
+        "{refused}"
+    );
+    assert_eq!(running(), Some(request), "its turn was not stopped");
+    assert_eq!(
+        owned.agent_store.get_session_agents(&desk.session).len(),
+        agents
     );
 }

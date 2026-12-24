@@ -957,7 +957,7 @@ The registry layout is intentionally ordinary markdown so later Chariox Cloud ed
 Provider adapters inject `hidden_system_context` through provider-native hidden/system surfaces on every turn:
 
 - Codex: `thread/start.developerInstructions` or `thread/resume.developerInstructions` when the thread is created or resumed. Because Codex does not accept this context through `turn/start`, kernel-managed Codex runs wait for the managed thread to become idle, unsubscribe, and resume the same thread before a turn when the assembled hidden-context fingerprint changes, preserving its conversation.
-- OpenCode: `POST /session/{id}/prompt_async` request body `system`
+- OpenCode: `PUT /api/experimental/session/{id}/instructions/entries/chariox`, set before the prompt
 - Claude Code: `UserPromptSubmit` hook response `hookSpecificOutput.additionalContext`
 
 Live drills against the installed provider harnesses confirmed OpenCode and Claude Code support turn-scoped hidden context. Current Codex app-server supports this context at thread creation/resume, so the kernel resumes the existing thread before a Codex turn when mid-session hidden-context changes must be reflected.
@@ -1387,7 +1387,7 @@ shared presenter before the desktop feature is user-visible.
 
 ## Apps v2 execution (MP-08 / MP-09 / MP-10 / MP-11)
 
-Installed App backends are contract-2 WASM components. The kernel verifies the
+Installed App backends are contract-3 WASM components. The kernel verifies the
 signed package, approves capabilities and owns generations, storage and Room
 App Tabs. `chariox-app-wasm-worker` ships beside the kernel, enters native OS
 containment, then instantiates the verified component in Wasmtime. The App's

@@ -87,12 +87,7 @@ impl KernelRuntimeState {
             .owned
             .ensure_attachment_in_session(session.id(), &request.attachment_id)?;
         if owner != session.owner_user_id()
-            || attachment.owner_user_id() != owner
-            || !matches!(
-                attachment.capability_level(),
-                crate::attachment::ClientCapabilityLevel::FullTerminal
-                    | crate::attachment::ClientCapabilityLevel::InteractiveStructured
-            )
+            || !super::agent_goal_runtime::may_control_goals(&attachment, owner)
         {
             return Err(ledger::error(
                 "only the room owner can adopt a legacy invocation",

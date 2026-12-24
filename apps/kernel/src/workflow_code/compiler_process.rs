@@ -74,16 +74,43 @@ fn read_output(mut stream: impl Read, maximum: u64) -> std::io::Result<Vec<u8>> 
     Ok(bytes)
 }
 
-/// Like Linux's address-space allowance, sampled memory gets headroom above the
-/// V8 heap cap for Node's resident baseline and native allocations.
-#[cfg(target_os = "macos")]
+/// Sampled memory gets headroom above the V8 heap cap for Node's resident
+/// baseline and native allocations. Linux and macOS share this one rule.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 const NATIVE_MEMORY_ALLOWANCE: u64 = 256 * 1024 * 1024;
+
+/// Memory really used by Bubblewrap and the compiler beneath it. Seccomp denies the compiler
+/// new processes, so this is a short chain. Where a host hides it, the sample is zero and the
+/// inherited hard limit on writable memory still bounds the compiler.
+#[cfg(target_os = "linux")]
+fn resident_bytes(leader: u32) -> u64 {
+    let mut pending = vec![leader];
+    let mut total = 0u64;
+    for _ in 0..16 {
+        let Some(pid) = pending.pop() else { break };
+        total = total.saturating_add(
+            crate::runtime::process_health::resident_set_bytes_for_pid(pid).unwrap_or(0),
+        );
+        if let Ok(children) = std::fs::read_to_string(format!("/proc/{pid}/task/{pid}/children")) {
+            pending.extend(
+                children
+                    .split_whitespace()
+                    .filter_map(|child| child.parse::<u32>().ok())
+                    .filter(|child| *child > 1),
+            );
+        }
+    }
+    total
+}
 
 #[cfg(target_os = "macos")]
 fn check_memory(
     child: &Child,
-    maximum: u64,
+    limits: &WorkflowCodeLimitsConfig,
 ) -> Result<Option<(ExitStatus, Option<Duration>)>, crate::DaemonError> {
+    let maximum = limits
+        .script_memory_bytes
+        .saturating_add(NATIVE_MEMORY_ALLOWANCE);
     let mut usage = std::mem::MaybeUninit::<libc::rusage_info_v0>::zeroed();
     let status = unsafe {
         libc::proc_pid_rusage(
@@ -106,9 +133,7 @@ fn check_memory(
     }
     let usage = unsafe { usage.assume_init() };
     if usage.ri_resident_size.max(usage.ri_phys_footprint) > maximum {
-        return Err(error(
-            "workflow-code script exceeded configured memory limit",
-        ));
+        return Err(super::compiler::memory_limit_error(limits));
     }
     Ok(None)
 }
@@ -136,7 +161,7 @@ pub(super) fn run(
     deadline: Instant,
 ) -> Result<CompilerProcessOutput, crate::DaemonError> {
     if Instant::now() >= deadline {
-        return Err(error("workflow-code script exceeded configured timeout"));
+        return Err(super::compiler::timeout_error());
     }
     let mut child = command
         .stdin(Stdio::piped())
@@ -158,12 +183,7 @@ pub(super) fn run(
         let error_reader = scope.spawn(move || read_output(stderr, 64 * 1024));
         let result = (|| loop {
             #[cfg(target_os = "macos")]
-            if let Some(exited) = check_memory(
-                &child,
-                limits
-                    .script_memory_bytes
-                    .saturating_add(NATIVE_MEMORY_ALLOWANCE),
-            )? {
+            if let Some(exited) = check_memory(&child, limits)? {
                 return Ok(exited);
             }
             #[cfg(unix)]
@@ -179,9 +199,17 @@ pub(super) fn run(
             {
                 return Ok((status, None));
             }
+            #[cfg(target_os = "linux")]
+            if resident_bytes(child.id())
+                > limits
+                    .script_memory_bytes
+                    .saturating_add(NATIVE_MEMORY_ALLOWANCE)
+            {
+                return Err(super::compiler::memory_limit_error(limits));
+            }
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                return Err(error("workflow-code script exceeded configured timeout"));
+                return Err(super::compiler::timeout_error());
             }
             #[cfg(unix)]
             std::thread::sleep(remaining.min(Duration::from_millis(5)));
@@ -255,7 +283,9 @@ mod tests {
             .unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
         let exited = loop {
-            if let Some(exited) = check_memory(&child, u64::MAX).unwrap() {
+            if let Some(exited) =
+                check_memory(&child, &WorkflowCodeLimitsConfig::default()).unwrap()
+            {
                 break exited;
             }
             assert!(Instant::now() < deadline, "child should exit");
@@ -316,5 +346,75 @@ mod spawn_error_tests {
         let not_found = std::io::Error::new(std::io::ErrorKind::NotFound, "missing binary");
         let other = format_compiler_spawn_error(&not_found);
         assert!(other.starts_with("failed to start isolated Node workflow-code compiler"));
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod linux_memory_tests {
+    use super::*;
+
+    fn run_script(script: &str) -> Result<CompilerProcessOutput, crate::DaemonError> {
+        let node = discover_workflow_code_node_path().expect("real Node required");
+        let limits = WorkflowCodeLimitsConfig::default();
+        let mut command =
+            super::super::compiler_isolation::compiler_command(&node, &limits).unwrap();
+        command.args(["--disable-wasm-trap-handler", "--input-type=module", "-e"]);
+        run(
+            command.arg(script),
+            Vec::new(),
+            &limits,
+            Instant::now() + Duration::from_secs(30),
+        )
+    }
+
+    // Row 2177: the heap flag does not see these two. The kernel stops them on every Node.
+    #[test]
+    fn row2177_linux_compiler_memory_outside_the_script_heap_is_stopped() {
+        if !crate::test_support::has_unshared_user_namespace() {
+            return;
+        }
+        for script in [
+            "const a = []; for (;;) a.push(Buffer.allocUnsafeSlow(1 << 20).fill(1))",
+            "const a = []; for (;;) { const m = new WebAssembly.Memory({initial: 1600, maximum: 1600}); new Uint8Array(m.buffer).fill(1); a.push(m) }",
+        ] {
+            let stopped = run_script(script).map(|output| output.status.to_string());
+            assert!(
+                matches!(&stopped, Err(error) if error.to_string().contains("memory limit")),
+                "{script}: {stopped:?}"
+            );
+        }
+    }
+
+    // Row 2177: what Node only reserves must not count, on any Node version.
+    #[test]
+    fn row2177_linux_compiler_limits_writable_memory_and_not_address_space() {
+        if !crate::test_support::has_unshared_user_namespace() {
+            return;
+        }
+        let node = discover_workflow_code_node_path().expect("real Node required");
+        let limits = WorkflowCodeLimitsConfig::default();
+        let mut child = super::super::compiler_isolation::compiler_command(&node, &limits)
+            .unwrap()
+            .args(["-e", "setTimeout(() => {}, 5000)"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        // Limits are set before Bubblewrap starts and every process beneath it inherits them.
+        let inherited = std::fs::read_to_string(format!("/proc/{}/limits", child.id()));
+        let _ = child.kill();
+        let _ = child.bounded_wait();
+        let inherited = inherited.unwrap();
+        let soft = |name: &str| {
+            inherited
+                .lines()
+                .find_map(|line| line.strip_prefix(name))
+                .and_then(|rest| rest.split_whitespace().next())
+                .map(str::to_owned)
+        };
+        let writable = limits.script_memory_bytes + 1024 * 1024 * 1024;
+        assert_eq!(soft("Max data size"), Some(writable.to_string()));
+        assert_eq!(soft("Max address space").as_deref(), Some("unlimited"));
     }
 }

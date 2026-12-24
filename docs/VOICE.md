@@ -124,7 +124,22 @@ Chariox separates **where intelligence and policy run** (always the kernel) from
 
 ## Phase 1: Speak
 
+### How long models stay loaded
+
+A model leaves memory five minutes after its last use. For a person who has turned on talking to the locked phone, the
+speech recognition model, the voice check and the local voice stay without a time limit, because loading them takes longer
+than a question; they are loaded a few seconds after the phone is locked. They go within seconds when less than an eighth
+of the memory is left, when the phone warns of a low battery, and above 75 °C, but not while somebody talks
+(`speech_rest.rs`).
+
+A phone loads one model at a time, on its small cores: first the one for the words, then the voice check, then the voice
+that answers. Unlocking the phone ends a load of the speech recognition model, and no further model begins to load.
+
 ### Local TTS engine
+
+On a phone with the speech library (see [dictation](DICTATION.md)), that library speaks the same Piper voices, and only the
+pronunciation comes from the small program in Piper's package, which stays a process of its own
+(`calls/piper_voice.py`). Everywhere else Piper's own program speaks.
 
 The kernel uses **Piper** (VITS ONNX) for local neural TTS—fast on both x86_64
 and ARM64 CPU (OnePlus 6 Snapdragon 845), self-contained with zero system
@@ -155,12 +170,15 @@ packages or C++ compile dependencies added to `chariox-kernel`:
   - `whisper-base-q5_1` (existing dictation model): **MIT** (`openai/whisper` /
     `ggerganov/whisper.cpp`).
 - **Lifecycle**: Runs via `bounded_process` with hard timeouts and output byte
-  caps; idle worker resources release after 5 minutes (matching Whisper's
-  `RELEASE_MODEL_AFTER = 300s`).
+  caps; idle worker resources release after 5 minutes, as with
+  the speech models. See [how long models stay](#how-long-models-stay-loaded).
 - **Optional cloud voices**: OpenAI (`POST https://api.openai.com/v1/audio/speech`,
   `gpt-4o-mini-tts`, `response_format: "pcm"`, 24 kHz) and ElevenLabs
   (`POST https://api.elevenlabs.io/v1/text-to-speech/<voice_id>?output_format=pcm_24000`,
-  `eleven_flash_v2_5`, 24 kHz).
+  `eleven_flash_v2_5`, 24 kHz). On the locked phone nobody can repair a cloud voice that fails, so the phone's own voice
+  says the rest of the answer when the Vault is locked, the service refuses, or its first sound does not come within 2 s.
+  A voice that has begun is heard to the end of its sentence, and without a voice of its own the phone waits for the
+  chosen one. The agent's Room says why, once for each reason until the chosen voice speaks again (`answer_voice.rs`).
 
 ### Spoken version of an agent's answer
 
@@ -236,7 +254,7 @@ after the endpoint):**
 | Parakeet TDT 0.6B v3 int8 | 3.2% | 5.8% | 2.6 / 3.1 s (0.31 x audio) |
 | Canary-180M-Flash int8 | 7.3% | 4.6% | 3.6 / 4.1 s |
 
-The phone uses [Parakeet](DICTATION.md) for both local dictation and cascade
+Once the person has [fetched it](DICTATION.md#the-better-model-of-a-phone), the phone uses Parakeet for both local dictation and cascade
 recognition. It recognizes its 25 supported languages jointly. It cannot force
 a decoder language or identify the language of a result. The phone checks the
 selected languages for support and leaves the transcript language tag empty.
@@ -311,11 +329,12 @@ microphone and speaker.
 - Device-specific call audio comes from the device pack (`docs/DEVICE_SERVICE_V1.md`): the OnePlus 6 device pack's
   manifest asks for the kernel's built-in q6 DSP bridge (`audio`: `builtin:qcom-q6-dsp`) and gives its card and
   mixer names; its call-audio kernel modules come from the public SDM845 BSP. Without a pack the call audio is generic.
-- **Person's rules (`CallPolicy`)**: Inbound and outbound calls are governed by
-  explicit kernel-enforced rules—allowed numbers/contacts, auto-answer vs ask
-  the owner first, quiet hours, maximum call duration, and outbound call
-  confirmation—tested deterministically against `MockModemBackend` and on the
-  Debian VM (`lima-phone1-vm`).
+- **Person's rules (`CallPolicy`)**: Inbound calls are governed by
+  explicit kernel-enforced rules—allowed and blocked numbers, auto-answer vs ask
+  the owner first, quiet hours, and maximum call duration—tested deterministically
+  against `MockModemBackend` and on the Debian VM (`lima-phone1-vm`). Outbound
+  calls an agent places dial when asked without a confirmation card and are not
+  checked against the inbound block list (only emergency numbers remain refused).
 - **Calls on the kernel (protocol 1026, row 1029)**: a `gdbus monitor` child follows ModemManager on the
   system bus (it moves to zbus with the device services); after each call or modem signal the kernel reads
   ModemManager's calls (`mmcli`) and brings its calls in line, so a call answered or ended in the phone shell shows
@@ -345,7 +364,11 @@ microphone and speaker.
   phone's call agent answers and places calls. Ask it with chariox.call.request (number and goal)."). Any agent of
   the owner asks it with `request_call {number, goal, requester?}` (the tool `chariox.call.request` on this kernel,
   the Call request through the owner's gateway from another kernel; the only Call op open to agents); the call
-  agent places the call and, when it hangs up, sends the asking agent one message with the outcome and the summary.
+  agent places the call and, when it hangs up, sends the asking agent one message that says how the call ended. That
+  agent reads what was said by itself, for this call only (`chariox.call.read` or `read` with its call id).
+  Any agent of the owner lets the call agent take over the call the person is talking on with
+  `chariox.call.let_agent_take_over {call_id, instruction}` (row 1802), only when the person asked it to during that
+  call (their own prompt; never a text message, a schedule, another agent or a guest) and never on an emergency call.
   No call agent: Agent answers and call requests are refused with "Choose a call agent in Phone settings."; the
   person's own calls work. `instruct` is the person's guidance from every client (typed or dictated): never said
   to the caller, kept on a ringing call for the agent that answers, and listed in the audit row (`guidance`) and the
@@ -384,6 +407,9 @@ microphone and speaker.
   setting in Settings → Voice (`VoiceStatus.live_voice`, set with `VoiceCommand::SetLiveVoice { live_voice: {mode,
   provider, voice} }`) serves calls and any other live conversation. Its key is in the Vault (the per-owner voice
   entry; the voice `capabilities` reply names each provider's `vault_key` and whether it is `configured`).
+  On the page it is the row **Agent voice in calls** under Call agent: "Live" (`auto`) or "Standard" (`off`). It says when
+  Live cannot talk because the key is missing or the Vault is locked, and, after a call whose live voice failed, what the
+  machine said about it: whether an account has credit is only known from a call. A call that runs keeps its voice.
   - **Which voice a call uses** (`LiveVoiceSettings::pick`, through `CallService::plan_call_voice` before the call
     is answered or placed, for the owner of the call agent's Room): `auto` (default) uses the chosen live provider,
     or with none chosen the first one whose key is saved; without that key, or with the Vault locked, the call talks
@@ -394,9 +420,27 @@ microphone and speaker.
     agent keeps its `chariox.call.*` tools: `speak` returns what the caller said (`heard`) with what the voice
     answered (`voice`), its text becomes guidance the voice says next, `question` delivers the voice's
     `ask_chariox_agent` question and the agent's next words are the answer. Both sides are transcript lines.
+  - **Early replies** (row 1334, OpenAI on calls only): the service ends the caller's turn after 0.3 s of silence and
+    starts its reply, which nobody hears yet. `calls/turn_end.rs` decides when the caller has finished: after 1.0 s of
+    silence, or 2.0 s when their words lead on to more (English and Spanish) or are not written down yet. Until then
+    the reply's audio, its questions to the call agent and the caller's words all wait, so the agent acts on nothing.
+    When the caller goes on, the reply is stopped and removed from the service's conversation. Each call logs
+    `calls.voice` "replies started early" with the number of dropped replies and their tokens, and each turn
+    `calls.voice.turn` "the caller has finished". `CHARIOX_CALL_EARLY_REPLIES=off` brings back the service's own turn
+    end. In the timing below, `endpoint` is the call's decision, not the service's.
+  - **Hand-over (row 1845)**: what the agent says first when the person hands it an open call is the same on every
+    call, so its sound is made once per voice and wording and kept (`calls/opening.rs`, `<calls>/openings`, 8 files at
+    most, owner only). It is made while the person talks on a call, in a session of its own that gets the words and
+    nothing about the call. At the hand-over the phone plays it at once and the call's voice connects behind it; what
+    the caller says meanwhile (10 s at most) goes to that voice first. Without a kept sound the call waits for the
+    voice's own opening line as before. The phone's own voice keeps its first sentences in memory the same way.
   - **Fallback**: a live voice that cannot connect at answer time starts the cascade (`audit.voice_fallback` says
     why); one that fails mid-call hands the same streams to the cascade, which says a short apology, and the agent
     gets `voice_changed` and talks itself from then on. The caller is never hung up on for a voice failure.
+  - **What the person is told** (row 1965, `runtime/state/call_voice_notice.rs`): one inbox notice per call when the
+    live voice could not start, stopped during the call or was not used (Vault locked, key missing), with the true
+    reason. A person who chose no live voice and never had one on a call is not told about a missing key or a locked
+    Vault. The first call on which `auto` uses a saved key says so once for each service.
   - **Timing**: every reply is marked `speech_end`, `endpoint`, `response_start`, `first_audio`, `line_audio`
     (`calls/turn_timing.rs`, see Response latency); the call audit's `voice_timing` holds each interval's p50/p95
     and count, plus greetings, interruptions and unanswered turns, and each reply logs one `calls.voice.turn` line
@@ -413,7 +457,7 @@ A turn of the call agent that ends in failure while it is on a call — includin
 usage limit, mid-call auth failure (without waiting for interactive sign-in
 recovery), prompt dispatch runtime error, provider error or missing model — goes to
 `call_agent_turn_failed` (`runtime/state/call_agent_failure.rs`). A completed,
-answered-elsewhere or cancelled turn does not count. `AgentConversation::agent_failed`
+answered-elsewhere or cancelled turn does not count here (see row 1981 below). `AgentConversation::agent_failed`
 clears any queued agent speech, makes the voice say "One moment, please." at once,
 notes the reason in the transcript, and stops late agent speech/DTMF/hang-up/hand-over
 tool calls from talking over the hand-over. The kernel then raises the same
@@ -427,6 +471,12 @@ The call agent is Ready only while its account is signed in and not at its usage
 limit; otherwise it is `unavailable` with the account (and reset time for a limit),
 and incoming calls ring the person. Once the account recovers, resets, or is switched
 in Phone settings, Voice is Ready again.
+
+The agent can also end its turn normally while the call goes on (row 1981). Nothing gives it a new turn, so
+nobody would answer the caller. When a caller then waits for an answer, the watchdog of
+`runtime/state/call_agent_stall.rs` sees it within about 2 s and the same steps follow: "One moment, please.",
+the card, the hold line, the inbox notice and the goodbye. With a live voice, which answers the caller itself,
+this happens only when that voice waits for the agent's answer to its question.
 
 ## Protocol shapes (proposed; awaiting allocated local version > 1032)
 
@@ -505,7 +555,30 @@ it back with Whisper (no human ears required):
 | `VO-05` | P2 | Streaming dictation of recorded speech sample yields progressive partial transcripts while speaking and accurate final text on stop. |
 | `VO-06` | P2 | Conversation mode barge-in: speaking while TTS plays stops playback within measured latency budget (< 150 ms) and captures the interruption. |
 | `VO-07` | P3 | Provider registry tags (`listen` / `speak` / `duplex`), App declaring `duplex` filters setup to only duplex providers; duplex voice front calls Chariox agent as a tool. |
-| `VO-08` | P4 | Mocked ModemManager + `CallPolicy` rules: inbound allowed call answered & bridged, disallowed caller declined/gated, outbound call obeys owner rules. |
+| `VO-08` | P4 | Mocked ModemManager + `CallPolicy` rules: inbound allowed call answered & bridged, disallowed/blocked caller declined or gated, agent outbound call dials without confirmation card (refusing emergency numbers). |
 | `AP-11` | P4 | Call audio + VoLTE on O2 and Vodafone — `BLOCKED: device` (awaiting OnePlus 6). |
 | `AP-12` | P4 | On-device TTS speed on Snapdragon 845 — `BLOCKED: device` (awaiting OnePlus 6). |
 | `AP-13` | P4 | Kiosk mic under phoc + PipeWire — `BLOCKED: device` (awaiting OnePlus 6). |
+
+## The owner's voice on calls (row 1409)
+
+A phone number can be faked. When a call comes from the owner's number, the machine compares the caller's voice with the
+owner's and gives the call agent a hint if it is another voice. **The hint only makes the agent more careful. A voice that
+fits gives no right and changes no answer:** a recording or a copy of the owner's voice often fits too.
+
+- **Off until the owner records their voice** in Settings > Voice (20 s of speech). Only calls from the owner's number are
+  compared; other people's voices never are. It needs the phone's speech runtime (`CHARIOX_PHONE_STT_RUNTIME`).
+- **When:** after a pause, once the caller has said 5 s, on the last 5 to 10 s of speech. Two results in a row must say
+  "another voice". A voice that fits later in the call takes the hint back. A failed or unsure check changes nothing.
+- **What happens:** the agent treats the caller as unknown and takes a message, and never mentions the voice to them. The
+  call's transcript gets a note for the owner (`calls/caller_voice.rs`).
+- **The voice print is personal data.** It is one private file (`0600`) under `<private runtime state>/owner-voice/`,
+  outside the database. No answer, log, diagnostic file or copy to another machine contains it, and recordings are never
+  stored. Deleting it removes the file and, with the last one, the model. A backup program that reads the whole disk
+  would copy the file; Chariox cannot prevent that.
+- **Model:** 3D-Speaker CAM++ zh-en for sherpa-onnx (Apache-2.0), 28,281,165 bytes, checked against its SHA-256, fetched
+  with the first recording. It runs in its own process with low priority and leaves memory when it is
+  idle ([how long models stay](#how-long-models-stay-loaded)).
+- **Measured on open recordings over a simulated phone line, 10 s of speech:** another voice was noticed in 83 of 100
+  tries; the owner was called another voice in 1 of 879. A 5 minute call used 13 s of processor time on an arm64 server.
+  Not measured: real calls, the phone's own speed, heat and battery, a voice with a cold, children, siblings.

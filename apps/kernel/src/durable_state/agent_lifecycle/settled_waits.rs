@@ -39,29 +39,120 @@ pub(super) fn sources_settled(
 }
 
 /// `closing_turn` is the turn whose handling or end makes this call, if any.
+///
+/// The turn that handled the newest outcome keeps the wait open until it ends
+/// (`finish_agent_waits`), however long it takes. Any other turn of the agent may still be
+/// handling an outcome it read without being named, so it holds the wait too, but only up to the
+/// wait's time limit: a task can stay Working after its turn ended. What the agent's other tasks
+/// wait for is theirs, and what this task still waits for keeps it unsettled.
 pub(super) fn finish(
     tx: &Transaction<'_>,
     task: &mut AgentTaskExecution,
     now: u64,
     closing_turn: Option<&str>,
 ) -> Result<bool, DaemonError> {
-    if !is_settled(tx, task)? {
+    if !is_settled(tx, task)? || handler_goes_on(tx, task, None)? {
         return Ok(false);
     }
-    // A declared wait window can let a receipt turn finish before the parent
-    // hears the outcome. Once the window ends, sibling work cannot hold it open.
-    if task
+    let in_time = task
         .wait
         .as_ref()
         .and_then(|wait| wait.deadline_ms)
-        .is_some_and(|deadline| now < deadline)
+        .is_some_and(|deadline| now < deadline);
+    if in_time
+        && live_tasks(tx, &task.room_id, &task.agent_id)?
+            .iter()
+            .any(|other| other.task_id != task.task_id && other.state == ExecutionState::Working)
     {
-        for other in live_tasks(tx, &task.room_id, &task.agent_id)? {
-            if other.task_id != task.task_id && !is_settled(tx, &other)? {
-                return Ok(false);
-            }
-        }
+        return Ok(false);
     }
+    end(tx, task, closing_turn)?;
+    Ok(true)
+}
+
+/// `finish` at the end of `turn`, whether its own task ends with it or goes on (a goal, a
+/// background command): a turn that is only queued behind it holds nothing, unless it is the
+/// correction of the turn that handled the wait's newest outcome.
+pub(super) fn finish_at_turn_end(
+    tx: &Transaction<'_>,
+    task: &mut AgentTaskExecution,
+    turn: &str,
+) -> Result<bool, DaemonError> {
+    if !is_settled(tx, task)? || handler_goes_on(tx, task, Some(turn))? {
+        return Ok(false);
+    }
+    end(tx, task, Some(turn))?;
+    Ok(true)
+}
+
+/// The turn `event` was delivered to, as the one that handles it, or none once that turn is over. A
+/// turn that ended with a background command running leaves its task Working under the same prompt,
+/// and the command's notification turn uses that prompt again: what was already there when the turn
+/// ended is handled late, unless `reader` is that notification turn.
+pub(super) fn handling_turn(
+    tx: &Transaction<'_>,
+    event: &InboxEvent,
+    reader: Option<&InboxReader>,
+) -> Result<Option<String>, DaemonError> {
+    let Some(turn) = event
+        .target_prompt_id
+        .as_deref()
+        .or(event.prompt_id.as_deref())
+    else {
+        return Ok(None);
+    };
+    let over = reader.is_none_or(|reader| reader.prompt != turn)
+        && tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM agent_tasks t JOIN agent_held_turn_ends h
+                 ON h.task_id=t.task_id AND h.prompt_id=?3
+                 WHERE t.room_id=?1 AND t.agent_id=?2 AND t.prompt_id=?3 AND h.through_sequence>=?4)",
+                params![
+                    event.room_id,
+                    event.agent_id,
+                    turn,
+                    sql_integer(event.sequence)?
+                ],
+                |row| row.get::<_, bool>(0),
+            )
+            .map_err(sql)?;
+    Ok((!over).then(|| turn.to_owned()))
+}
+
+/// Whether the turn that handled the newest outcome of `task` still runs or is to be corrected.
+/// `ended` is the turn that ends now, if any: it is over although its task may stay Working.
+fn handler_goes_on(
+    tx: &Transaction<'_>,
+    task: &AgentTaskExecution,
+    ended: Option<&str>,
+) -> Result<bool, DaemonError> {
+    let handler: Option<String> = tx
+        .query_row(
+            "SELECT outcome_turn_prompt_id FROM agent_tasks WHERE task_id=?1",
+            [&task.task_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(sql)?
+        .flatten();
+    let Some(handler) = handler.filter(|handler| ended != Some(handler.as_str())) else {
+        return Ok(false);
+    };
+    Ok(live_tasks(tx, &task.room_id, &task.agent_id)?
+        .iter()
+        .any(|other| {
+            other.task_id != task.task_id
+                && other.state == ExecutionState::Working
+                && (other.prompt_id == handler
+                    || other.pending_prompt_id.as_deref() == Some(handler.as_str()))
+        }))
+}
+
+fn end(
+    tx: &Transaction<'_>,
+    task: &mut AgentTaskExecution,
+    closing_turn: Option<&str>,
+) -> Result<(), DaemonError> {
     close(tx, task, RESOLVED_WAIT_REASON.into())?;
     // The turn that handled the newest outcome answers for the wait only when its own handling or
     // end closes it. A sweep, or another turn's end, closes it later: the wait answers for itself.
@@ -71,7 +162,7 @@ pub(super) fn finish(
         params![task.task_id, closing_turn],
     )
     .map_err(sql)?;
-    Ok(true)
+    Ok(())
 }
 
 pub(super) fn close(
@@ -115,27 +206,54 @@ pub(super) fn close(
     Ok(())
 }
 
-/// A turn that ends may have been the work that held back another task's finished wait.
+/// The turn that ended is corrected once: that correction finishes what the turn handled, so the
+/// waits whose outcomes it handled stay open for it and take its answer.
+pub(super) fn handling_goes_on(
+    tx: &Transaction<'_>,
+    turn: &AgentTaskExecution,
+) -> Result<(), DaemonError> {
+    tx.execute(
+        "UPDATE agent_tasks SET outcome_turn_prompt_id=?4 \
+         WHERE room_id=?1 AND agent_id=?2 AND outcome_turn_prompt_id=?3",
+        params![
+            turn.room_id,
+            turn.agent_id,
+            turn.prompt_id,
+            turn.pending_prompt_id
+        ],
+    )
+    .map_err(sql)?;
+    Ok(())
+}
+
+/// A turn that ends may have been the one that handled another task's outcomes.
 pub(super) fn finish_agent_waits(
     tx: &Transaction<'_>,
     room: &str,
     agent: &str,
-    now: u64,
     ended_turn: &str,
 ) -> Result<(), DaemonError> {
     loop {
         let mut finished = false;
         for mut task in live_tasks(tx, room, agent)? {
-            if finish(tx, &mut task, now, Some(ended_turn))? {
+            if finish_at_turn_end(tx, &mut task, ended_turn)? {
                 task.revision += 1;
                 save(tx, &task)?;
                 finished = true;
             }
         }
         if !finished {
-            return Ok(());
+            break;
         }
     }
+    // What still waits is not answered by this turn any more, and is not held by its task.
+    tx.execute(
+        "UPDATE agent_tasks SET outcome_turn_prompt_id=NULL WHERE room_id=?1 AND agent_id=?2 \
+         AND outcome_turn_prompt_id=?3 AND (state IS NULL OR state NOT IN ('done','cancelled'))",
+        params![room, agent, ended_turn],
+    )
+    .map_err(sql)?;
+    Ok(())
 }
 
 /// Whether an outcome of the wait's task or sources is still to be handled by the agent. A source

@@ -447,6 +447,7 @@ fn publication_export_captures_exact_grants_and_rejects_missing_definitions() {
     harness
         .dispatch(LocalDaemonRequest::UpdateAgentConfig(
             UpdateAgentConfigRequest {
+                instructions: None,
                 max_context_tokens: None,
                 clear_max_context_tokens: false,
                 session_id: graph.session_id.clone(),
@@ -717,6 +718,7 @@ fn local_request_api_exports_agent_app_publication_package() {
     };
     let agent = match harness
         .dispatch(LocalDaemonRequest::SpawnAgent(SpawnAgentRequest {
+            instructions: None,
             initial_task: None,
             peer_spawn: None,
             max_context_tokens: None,

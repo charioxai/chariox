@@ -354,6 +354,32 @@ impl KernelRuntimeState {
         Some(format!("{room}/{name} (Chariox agent)"))
     }
 
+    /// What the person calls the agent behind `caller`: "Room/agent" for one of theirs, as its own
+    /// machine names it when it acts from another one, else the program that was let in.
+    pub(crate) fn agent_named(
+        &self,
+        caller: &crate::runtime::command::KernelCaller,
+    ) -> Option<String> {
+        let name = if let Some(reach) = self.reach_for_id(&caller.caller_id) {
+            reach.harness
+        } else if let Some(grant) = self.access_grant_summary(&caller.caller_id) {
+            grant.holder_harness?
+        } else if caller.connection_class
+            == Some(crate::local::KernelConnectionClass::ExternalAgent)
+        {
+            caller.caller_id.clone()
+        } else {
+            let agent = self
+                .owned
+                .agent_store
+                .get_agent(caller.metaagent_id.as_deref()?)
+                .ok()?;
+            self.agent_harness_name(agent.session_id(), agent.id())?
+        };
+        let name = name.trim_end_matches(" (Chariox agent)").trim();
+        (!name.is_empty()).then(|| name.to_owned())
+    }
+
     /// Who owns an event inbox: the access grant or the live reach caller that subscribed.
     pub(crate) fn event_source_owner(&self, id: &str) -> Option<String> {
         if id.starts_with(REACH_PREFIX) {

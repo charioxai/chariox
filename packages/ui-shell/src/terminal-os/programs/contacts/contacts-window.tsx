@@ -1,7 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-// Standalone Contacts app window (row 1145): opens the shared iOS Contacts view on the kernel
-// Contacts service (`Device.Contacts`) — works on any machine with Contacts, even without a modem.
+// Standalone Contacts app window (rows 1145, 1482): the shared iOS Contacts view over the person's contacts, on any of their machines.
 import { memo, useContext } from "react"
 import { useHeadStyle, warmHeadStyle } from "../../head-style.js"
 import type { KernelContactsClient, KernelId, Navigator, OutlineKernel } from "@chariox/terminal-domain"
@@ -35,7 +34,7 @@ export const ContactsWindow = memo(function ContactsWindow({
   const openPhone = useContext(OpenPhoneContext)
   const openMessages = useContext(OpenMessagesContext)
 
-  if (!data.client && data.contacts.length === 0) {
+  if (!data.client && !data.unavailable && data.contacts.length === 0) {
     return (
       <div className="contacts-window" data-contacts-window>
         <PlaceholderView

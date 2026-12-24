@@ -248,6 +248,7 @@ pub(in crate::runtime) struct ProviderLoginProcessRecord {
     /// so duplicate-account rejection can delete it instead of leaving a broken profile.
     pub cleanup_profile_on_duplicate: bool,
     pub opencode_console_before: Option<OpenCodeConsoleKeyFingerprints>,
+    pub opencode_services_before: Option<crate::provider::OpenCodeSignInIds>,
     pub opencode_companion_synced: bool,
     pub setup_token: Option<ClaudeSetupTokenLogin>,
     /// The origin a Vault entry must be bound to for this login to take its
@@ -976,6 +977,7 @@ mod tests {
             login_method: None,
             cleanup_profile_on_duplicate: false,
             opencode_console_before: None,
+            opencode_services_before: None,
             opencode_companion_synced: false,
             setup_token: None,
             vault_origin: None,

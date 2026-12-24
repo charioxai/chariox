@@ -331,14 +331,18 @@ pub(super) fn opencode_tool_text(part: &Value) -> String {
     let status = string_field(state, &["status"]).unwrap_or_else(|| "updated".to_string());
     compact_json_text(serde_json::json!({
         "id": string_field(part, &["id"]),
-        "tool": string_field(part, &["tool"]).unwrap_or_else(|| "tool".to_string()),
+        "tool": string_field(part, &["name", "tool"]).unwrap_or_else(|| "tool".to_string()),
         "status": status,
         "title": string_field(state, &["title"]),
         "text": string_field(part, &["text"]),
         "input": state.get("input").cloned().unwrap_or(Value::Null),
-        "output": string_field(state, &["output"])
+        "output": state
+            .get("content")
+            .and_then(text_from_content)
+            .or_else(|| string_field(state, &["output"]))
             .or_else(|| state.get("metadata").and_then(|metadata| string_field(metadata, &["output", "stdout"]))),
-        "error": string_field(state, &["error"]),
+        "error": string_field(state, &["error"])
+            .or_else(|| state.get("error").and_then(|error| string_field(error, &["message"]))),
         "raw": string_field(state, &["raw"]),
     }))
 }
@@ -445,15 +449,12 @@ pub(super) fn discover_opencode_sqlite_sessions(root: &Path) -> Vec<ExternalProv
     };
     let mut statement = match connection.prepare(
         "select s.id, s.title, s.directory, s.time_created, s.time_updated, \
-            (select p.data \
-               from message m \
-               join part p on p.message_id = m.id \
-              where m.session_id = s.id \
-                and json_extract(m.data, '$.role') = 'user' \
-                and json_extract(p.data, '$.type') = 'text' \
-              order by m.time_created asc, m.id asc, p.time_created asc, p.id asc \
-              limit 1) as first_user_part \
-           from session s \
+            (select json_extract(m.data, '$.text') \
+               from session_message m \
+              where m.session_id = s.id and m.type = 'user' \
+              order by m.seq asc \
+              limit 1) as first_user_text \
+           from session_v2 s \
           order by s.time_updated desc, s.id asc \
           limit ?1",
     ) {
@@ -466,14 +467,14 @@ pub(super) fn discover_opencode_sqlite_sessions(root: &Path) -> Vec<ExternalProv
         let directory: Option<String> = row.get(2)?;
         let created_at_ms: Option<i64> = row.get(3)?;
         let updated_at_ms: Option<i64> = row.get(4)?;
-        let first_user_part: Option<String> = row.get(5)?;
+        let first_user_text: Option<String> = row.get(5)?;
         Ok((
             provider_session_id,
             title,
             directory,
             created_at_ms.and_then(signed_millis_to_u64),
             updated_at_ms.and_then(signed_millis_to_u64),
-            first_user_part,
+            first_user_text,
         ))
     }) {
         Ok(rows) => rows,
@@ -487,11 +488,10 @@ pub(super) fn discover_opencode_sqlite_sessions(root: &Path) -> Vec<ExternalProv
                 directory,
                 created_at_ms,
                 updated_at_ms,
-                first_user_part,
+                first_user_text,
             )| {
-                let first_prompt = first_user_part
-                    .as_deref()
-                    .and_then(opencode_text_from_sqlite_part_data)
+                let first_prompt = first_user_text
+                    .filter(|text| !text.trim().is_empty())
                     .or(title);
                 record_from_parts(
                     "opencode",
@@ -524,19 +524,18 @@ pub(super) fn read_opencode_sqlite_observed_turns(
         return cached;
     }
     let mut statement = match connection.prepare(
-        "select message_id, role, message_data, part_id, part_type, part_data, time_created, time_updated \
+        "select message_id, role, message_data, ordinal, part_data, observed_at \
            from ( \
-                select m.id as message_id, json_extract(m.data, '$.role') as role, \
-                       m.data as message_data, \
-                       p.id as part_id, json_extract(p.data, '$.type') as part_type, \
-                       p.data as part_data, p.time_created as time_created, p.time_updated as time_updated \
-                  from message m \
-                  join part p on p.message_id = m.id \
-                 where m.session_id = ?1 \
-                 order by p.time_created desc, p.id desc \
+                select m.id as message_id, m.type as role, m.data as message_data, m.seq as seq, \
+                       p.ordinal as ordinal, p.data as part_data, \
+                       coalesce(p.time_updated, m.time_updated) as observed_at \
+                  from session_message m \
+                  left join session_part p on p.message_id = m.id \
+                 where m.session_id = ?1 and m.type in ('user', 'assistant') \
+                 order by m.seq desc, p.ordinal desc \
                  limit ?2 \
            ) \
-          order by time_created asc, part_id asc",
+          order by seq asc, ordinal asc",
     ) {
         Ok(statement) => statement,
         Err(_) => return Vec::new(),
@@ -545,22 +544,18 @@ pub(super) fn read_opencode_sqlite_observed_turns(
         rusqlite::params![provider_session_id, MAX_OBSERVED_TURNS as i64],
         |row| {
             let message_id: String = row.get(0)?;
-            let role: Option<String> = row.get(1)?;
+            let role: String = row.get(1)?;
             let message_data: String = row.get(2)?;
-            let part_id: String = row.get(3)?;
-            let part_type: Option<String> = row.get(4)?;
-            let part_data: String = row.get(5)?;
-            let created_at_ms: Option<i64> = row.get(6)?;
-            let updated_at_ms: Option<i64> = row.get(7)?;
+            let ordinal: Option<i64> = row.get(3)?;
+            let part_data: Option<String> = row.get(4)?;
+            let observed_at_ms: Option<i64> = row.get(5)?;
             Ok((
                 message_id,
                 role,
                 message_data,
-                part_id,
-                part_type,
+                ordinal,
                 part_data,
-                created_at_ms.and_then(signed_millis_to_u64),
-                updated_at_ms.and_then(signed_millis_to_u64),
+                observed_at_ms.and_then(signed_millis_to_u64),
             ))
         },
     ) {
@@ -570,36 +565,35 @@ pub(super) fn read_opencode_sqlite_observed_turns(
     let mut turns = Vec::new();
     let mut status_message_ids = BTreeSet::new();
     let mut status_turns = Vec::new();
-    for (
-        message_id,
-        role,
-        message_data,
-        part_id,
-        part_type,
-        part_data,
-        created_at_ms,
-        updated_at_ms,
-    ) in rows.filter_map(Result::ok)
+    for (message_id, role, message_data, ordinal, part_data, observed_at_ms) in
+        rows.filter_map(Result::ok)
     {
-        let observed_at_ms = updated_at_ms.or(created_at_ms);
-        if let Some(turn) = opencode_sqlite_part_observed_turn(
-            role.as_deref(),
-            &message_id,
-            &part_id,
-            part_type.as_deref(),
-            &part_data,
-            observed_at_ms,
-        ) {
-            turns.push(turn);
-        }
+        let message = serde_json::from_str::<Value>(&message_data).unwrap_or(Value::Null);
+        // A person's message is one text; an answer is made of parts.
+        let turn = if role == "user" {
+            string_field(&message, &["text"]).and_then(|text| {
+                opencode_sqlite_part_observed_turn(
+                    &role,
+                    &message_id,
+                    &serde_json::json!({ "type": "text", "text": text }),
+                    observed_at_ms,
+                )
+            })
+        } else {
+            part_data
+                .and_then(|data| serde_json::from_str::<Value>(&data).ok())
+                .and_then(|part| {
+                    let turn_id = format!("{message_id}:{}", ordinal.unwrap_or_default());
+                    opencode_sqlite_part_observed_turn(&role, &turn_id, &part, observed_at_ms)
+                })
+        };
+        turns.extend(turn);
         if status_message_ids.insert(message_id.clone()) {
-            if let Ok(message_info) = serde_json::from_str::<Value>(&message_data) {
-                if let Some(status) =
-                    opencode_message_status_turn(&message_info, Some(&message_id), observed_at_ms)
-                {
-                    status_turns.push(status);
-                }
-            }
+            status_turns.extend(opencode_message_status_turn(
+                &message,
+                Some(&message_id),
+                observed_at_ms,
+            ));
         }
     }
     turns.extend(status_turns);
@@ -630,11 +624,11 @@ fn opencode_sqlite_session_fingerprint_with_connection(
     connection
         .query_row(
             "select s.time_updated, \
-                    (select count(*) from message m where m.session_id = s.id), \
-                    (select max(m.time_updated) from message m where m.session_id = s.id), \
-                    (select count(*) from part p where p.session_id = s.id), \
-                    (select max(p.time_updated) from part p where p.session_id = s.id) \
-               from session s \
+                    (select count(*) from session_message m where m.session_id = s.id), \
+                    (select max(m.time_updated) from session_message m where m.session_id = s.id), \
+                    (select count(*) from session_part p where p.session_id = s.id), \
+                    (select max(p.time_updated) from session_part p where p.session_id = s.id) \
+               from session_v2 s \
               where s.id = ?1",
             [provider_session_id],
             |row| {
@@ -696,65 +690,35 @@ pub(super) fn is_opencode_sqlite_db(path: &Path) -> bool {
     path.file_name().and_then(|name| name.to_str()) == Some("opencode.db")
 }
 
-pub(super) fn opencode_text_from_sqlite_part_data(data: &str) -> Option<String> {
-    let value = serde_json::from_str::<Value>(data).ok()?;
-    text_from_content(&value)
-}
-
-pub(super) fn opencode_sqlite_part_observed_turn(
-    role: Option<&str>,
-    message_id: &str,
-    part_id: &str,
-    part_type: Option<&str>,
-    part_data: &str,
+fn opencode_sqlite_part_observed_turn(
+    role: &str,
+    turn_id: &str,
+    part: &Value,
     observed_at_ms: Option<u64>,
 ) -> Option<ObservedExternalProviderTurn> {
-    let part = serde_json::from_str::<Value>(part_data).ok()?;
-    let provider_turn_id = if part_id.trim().is_empty() {
-        message_id.to_string()
-    } else {
-        part_id.to_string()
+    let words = |role: &str| {
+        text_from_content(part).and_then(|text| clean_observed_turn_text(Some(role), text))
     };
-    match (
+    let (role, text) = match (role, part.get("type").and_then(Value::as_str)?) {
+        ("assistant", "reasoning") => (
+            ObservedExternalProviderTurnRole::Reasoning,
+            words("reasoning")?,
+        ),
+        ("assistant", "tool") => (
+            ObservedExternalProviderTurnRole::Tool,
+            opencode_tool_text(part),
+        ),
+        (role, "text") => (observed_role(Some(role))?, words(role)?),
+        ("assistant", kind) => (
+            ObservedExternalProviderTurnRole::Status,
+            opencode_metadata_text(&format!("opencode part {kind}"), part),
+        ),
+        _ => return None,
+    };
+    Some(ObservedExternalProviderTurn {
         role,
-        part_type.or_else(|| part.get("type").and_then(Value::as_str)),
-    ) {
-        (Some("assistant"), Some("reasoning")) => {
-            let text = part
-                .get("text")
-                .or_else(|| part.get("content"))
-                .and_then(Value::as_str)
-                .and_then(|text| clean_observed_turn_text(Some("reasoning"), text.to_string()))?;
-            Some(ObservedExternalProviderTurn {
-                role: ObservedExternalProviderTurnRole::Reasoning,
-                text,
-                provider_turn_id: Some(provider_turn_id),
-                observed_at_ms,
-            })
-        }
-        (Some("assistant"), Some("tool")) => Some(ObservedExternalProviderTurn {
-            role: ObservedExternalProviderTurnRole::Tool,
-            text: opencode_tool_text(&part),
-            provider_turn_id: Some(provider_turn_id),
-            observed_at_ms,
-        }),
-        (_, Some("text")) => {
-            let role = observed_role(role)?;
-            let text = text_from_content(&part)
-                .and_then(|text| clean_observed_turn_text(Some(role.as_str()), text))?;
-            Some(ObservedExternalProviderTurn {
-                role,
-                text,
-                provider_turn_id: Some(provider_turn_id),
-                observed_at_ms,
-            })
-        }
-        (Some("assistant"), Some(part_type)) => Some(ObservedExternalProviderTurn {
-            role: ObservedExternalProviderTurnRole::Status,
-            text: opencode_metadata_text(&format!("opencode part {part_type}"), &part),
-            provider_turn_id: Some(provider_turn_id),
-            observed_at_ms,
-        }),
-        _ => None,
-    }
+        text,
+        provider_turn_id: Some(turn_id.to_string()),
+        observed_at_ms,
+    })
 }

@@ -2,13 +2,17 @@
 //! switch, the same networks in range and the same saved networks.
 use super::signals::{Place, Watched};
 use super::{
-    error_name, log_debug, log_warn, properties, refusal_name, timed_out, uncached, vanished,
+    error_name, log_debug, log_warn, properties, refusal_name, refusals, timed_out, uncached,
+    vanished,
 };
 use crate::error::DaemonError;
 use crate::local::{WifiCommand, WifiNetwork, WifiSecurity, WifiState};
 use futures_util::StreamExt as _;
 use std::collections::HashMap;
-use std::time::Duration;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use zbus::zvariant::{ObjectPath, OwnedObjectPath, OwnedValue, Value};
 use zbus::Connection;
 
@@ -20,7 +24,12 @@ const SCAN_NOT_ALLOWED: &str = "org.freedesktop.NetworkManager.Device.NotAllowed
 const SECURITY: &str = "802-11-wireless-security";
 const DEVICE_TYPE_WIFI: u32 = 2;
 // NMDeviceState.
+const DEVICE_PREPARE: u32 = 40;
+const DEVICE_CONFIG: u32 = 50;
 const DEVICE_NEED_AUTH: u32 = 60;
+const DEVICE_IP_CONFIG: u32 = 70;
+const DEVICE_IP_CHECK: u32 = 80;
+const DEVICE_SECONDARIES: u32 = 90;
 const DEVICE_ACTIVATED: u32 = 100;
 const DEVICE_FAILED: u32 = 120;
 // NMDeviceStateReason.
@@ -39,6 +48,15 @@ const CONNECTIVITY_UNKNOWN: u32 = 0;
 const CONNECTIVITY_FULL: u32 = 4;
 // NMState.
 const STATE_CONNECTED_GLOBAL: u32 = 70;
+const KERNEL_LOG_PATH: &str = "/dev/kmsg";
+const LINK_HEALTH_PATH: &str = "/run/chariox/link-health.json";
+const SAVED_KEY_AUTH_ATTEMPTS: usize = 3;
+const LINK_HEALTH_SELF_DISCONNECT_POLLS: usize = 4;
+const LINK_HEALTH_SELF_DISCONNECT_STEP: Duration = Duration::from_millis(25);
+
+static KMSG_OPEN_WARNED: AtomicBool = AtomicBool::new(false);
+
+type SelfDisconnectHook = Arc<dyn Fn() -> Option<Option<String>> + Send + Sync>;
 
 type SettingsMap = HashMap<String, HashMap<String, OwnedValue>>;
 
@@ -58,7 +76,15 @@ pub(super) const PANEL: &[Watched] = &[Watched {
     service: super::NETWORK,
     objects: Place::Under(MANAGER),
     properties: &[
-        (SERVICE, &["WirelessEnabled", "WirelessHardwareEnabled"]),
+        (
+            SERVICE,
+            // The primary connection: whether a call may take the internet away (`mobile::data_cut`).
+            &[
+                "PrimaryConnectionType",
+                "WirelessEnabled",
+                "WirelessHardwareEnabled",
+            ],
+        ),
         (
             "org.freedesktop.NetworkManager.Device",
             &["ActiveConnection", "State"],
@@ -284,11 +310,13 @@ impl Security<'_> {
     }
 }
 
+#[derive(Clone)]
 struct InRange {
     path: OwnedObjectPath,
     ssid: String,
     strength: u8,
     key_management: KeyManagement,
+    hw_address: Option<String>,
 }
 
 /// One access point per network name: the strongest, which is the one a join uses, so its
@@ -354,6 +382,7 @@ fn select_network<'a>(
 /// a network name too, and is not one of these.
 struct Saved {
     path: OwnedObjectPath,
+    id: Option<String>,
     ssid: String,
     /// When the phone last joined it, in seconds since 1970; zero if it never has.
     last_used: u64,
@@ -398,6 +427,7 @@ impl Saved {
             .get("802-11-wireless")
             .and_then(|wifi| wifi.get("ssid"))
             .and_then(network_name)?;
+        let id = text("connection", "id").map(str::to_owned);
         let last_used = settings
             .get("connection")
             .and_then(|connection| connection.get("timestamp"))
@@ -405,6 +435,7 @@ impl Saved {
             .unwrap_or(0);
         Some(Self {
             path,
+            id,
             ssid,
             last_used,
             settings,
@@ -419,14 +450,254 @@ struct Join {
     created: Option<OwnedObjectPath>,
 }
 
+/// Failure reason while waiting for a Wi-Fi join to activate.
+enum JoinError {
+    /// NetworkManager entered `need-auth` (`supplicant-disconnect`) or `failed` (`no-secrets`).
+    AuthRejected,
+    Other(DaemonError),
+}
+
+/// Follows `/dev/kmsg` during a Wi-Fi join to tell apart a kernel self-disconnect
+/// (corrupt beacon / mode change, where no key was checked) from a real wrong password.
+struct KernelLogWatch {
+    #[cfg(target_os = "linux")]
+    file: Option<std::fs::File>,
+}
+
+impl KernelLogWatch {
+    fn open(path: &Path) -> Self {
+        #[cfg(target_os = "linux")]
+        {
+            use std::io::{Seek, SeekFrom};
+            use std::os::unix::fs::OpenOptionsExt as _;
+            let mut file = match std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
+                .open(path)
+            {
+                Ok(f) => Some(f),
+                Err(error) => {
+                    if !KMSG_OPEN_WARNED.swap(true, Ordering::Relaxed) {
+                        log_warn(
+                            "Cannot read kernel log for Wi-Fi self-disconnect checks; using link-health.json when available",
+                            serde_json::json!({"error": error.kind().to_string()}),
+                        );
+                    }
+                    None
+                }
+            };
+            if let Some(ref mut f) = file {
+                let _ = f.seek(SeekFrom::End(0));
+            }
+            Self { file }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = path;
+            Self {}
+        }
+    }
+
+    fn is_available(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            self.file.is_some()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
+    }
+
+    fn drain_self_disconnect(&mut self) -> Option<Option<String>> {
+        #[cfg(target_os = "linux")]
+        {
+            use std::io::Read as _;
+            let file = self.file.as_mut()?;
+            let mut records = Vec::new();
+            let mut buf = [0u8; 8192];
+            loop {
+                match file.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        let text = String::from_utf8_lossy(&buf[..n]);
+                        if let Some((_, msg)) = text.split_once(';') {
+                            records.push(msg.lines().next().unwrap_or("").to_owned());
+                        }
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe => continue,
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(_) => break,
+                }
+            }
+            let refs: Vec<&str> = records.iter().map(String::as_str).collect();
+            parse_kernel_self_disconnect(&refs)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            None
+        }
+    }
+}
+
+fn extract_bssid(line: &str) -> Option<String> {
+    const PREFIXES: &[&str] = &[
+        "associating to AP ",
+        "associate with ",
+        "authenticate with ",
+        "RX AssocResp from ",
+        "RX ReassocResp from ",
+    ];
+    for prefix in PREFIXES {
+        if let Some(rest) = line.split_once(prefix).map(|(_, tail)| tail) {
+            let token = rest.split_whitespace().next()?;
+            if token.len() == 17
+                && token.as_bytes().iter().enumerate().all(|(i, b)| {
+                    if i % 3 == 2 {
+                        *b == b':'
+                    } else {
+                        b.is_ascii_hexdigit()
+                    }
+                })
+            {
+                return Some(token.to_ascii_uppercase());
+            }
+        }
+    }
+    None
+}
+
+/// Returns `Some(bssid)` when mac80211 disconnected by itself after a damaged beacon (no key was checked).
+pub(super) fn parse_kernel_self_disconnect(lines: &[&str]) -> Option<Option<String>> {
+    let mut last_bssid: Option<String> = None;
+    let mut self_disconnect = false;
+    let mut self_disconnect_bssid: Option<String> = None;
+    for line in lines {
+        if let Some(bssid) = extract_bssid(line) {
+            last_bssid = Some(bssid);
+        }
+        if line.contains("appears to change mode") && line.contains("disconnect") {
+            self_disconnect = true;
+            self_disconnect_bssid = last_bssid.clone();
+        }
+    }
+    self_disconnect.then_some(self_disconnect_bssid)
+}
+
+fn epoch_ms_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn link_health_self_disconnect(path: &Path, since_ms: u64) -> Option<(u64, Option<String>)> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let at_ms = value.get("wifi_self_disconnect_at_ms")?.as_u64()?;
+    if at_ms < since_ms {
+        return None;
+    }
+    let bssid = value
+        .get("wifi_self_disconnect_bssid")
+        .and_then(|field| field.as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_uppercase);
+    Some((at_ms, bssid))
+}
+
+fn link_health_asks_password(path: &Path, ssid: &str, profile_id: Option<&str>) -> bool {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return false;
+    };
+    if !value
+        .get("wifi_auth_ask")
+        .and_then(|field| field.as_bool())
+        .unwrap_or(false)
+    {
+        return false;
+    }
+    match value
+        .get("wifi_auth_ask_connection")
+        .and_then(|field| field.as_str())
+    {
+        Some(conn) => conn == ssid || profile_id == Some(conn),
+        None => true,
+    }
+}
+
 pub(super) struct Wifi<'a> {
     bus: &'a Connection,
     join_wait: Duration,
+    kmsg_path: PathBuf,
+    link_health_path: PathBuf,
+    self_disconnect_hook: Option<SelfDisconnectHook>,
 }
 
 impl<'a> Wifi<'a> {
     pub(super) fn new(bus: &'a Connection, join_wait: Duration) -> Self {
-        Self { bus, join_wait }
+        Self {
+            bus,
+            join_wait,
+            kmsg_path: PathBuf::from(KERNEL_LOG_PATH),
+            link_health_path: PathBuf::from(LINK_HEALTH_PATH),
+            self_disconnect_hook: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_test_hooks(
+        mut self,
+        link_health_path: PathBuf,
+        self_disconnect_hook: Option<SelfDisconnectHook>,
+    ) -> Self {
+        self.link_health_path = link_health_path;
+        self.self_disconnect_hook = self_disconnect_hook;
+        self
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_kmsg_path(mut self, kmsg_path: PathBuf) -> Self {
+        self.kmsg_path = kmsg_path;
+        self
+    }
+
+    async fn check_self_disconnect(
+        &self,
+        watch: &mut KernelLogWatch,
+        since_ms: &mut u64,
+    ) -> Option<Option<String>> {
+        if let Some(hook) = &self.self_disconnect_hook {
+            return hook();
+        }
+        // Only consult link-health.json when /dev/kmsg cannot be opened (e.g. dmesg_restrict=1);
+        // otherwise an attempt-1 self-disconnect already drained from /dev/kmsg would be read a
+        // second time from link-health.json and mask a real wrong password on attempt 2.
+        if watch.is_available() {
+            return watch.drain_self_disconnect();
+        }
+        if let Some((at_ms, bssid)) = link_health_self_disconnect(&self.link_health_path, *since_ms)
+        {
+            *since_ms = at_ms.saturating_add(1);
+            return Some(bssid);
+        }
+        // Under kernel.dmesg_restrict=1, chariox-link-watch (root) publishes kernel self-disconnects
+        // into link-health.json on the same D-Bus signal; wait briefly for its atomic replace.
+        if self.link_health_path.exists() {
+            for _ in 0..LINK_HEALTH_SELF_DISCONNECT_POLLS {
+                tokio::time::sleep(LINK_HEALTH_SELF_DISCONNECT_STEP).await;
+                if let Some((at_ms, bssid)) =
+                    link_health_self_disconnect(&self.link_health_path, *since_ms)
+                {
+                    *since_ms = at_ms.saturating_add(1);
+                    return Some(bssid);
+                }
+            }
+        }
+        None
     }
 
     pub(super) async fn run<F>(
@@ -502,6 +773,7 @@ impl<'a> Wifi<'a> {
                                 ssid: profile.ssid.clone(),
                                 strength: 0,
                                 key_management: KeyManagement::of_profile(&profile.settings),
+                                hw_address: None,
                             });
                         }
                         Some(profile.ssid.clone())
@@ -586,9 +858,14 @@ impl<'a> Wifi<'a> {
             .iter()
             .find(|ap| ap.path == previous_ap)
             .map(|ap| ap.ssid.clone());
-        let networks = strongest(scanned);
+        let networks = strongest(scanned.clone());
         let ap = select_network(ssid, &networks, exact)?;
         let ssid = ap.ssid.as_str();
+        let mut same_ssid_aps: Vec<InRange> = scanned
+            .into_iter()
+            .filter(|candidate| candidate.ssid == ssid)
+            .collect();
+        same_ssid_aps.sort_by_key(|ap| std::cmp::Reverse(ap.strength));
         let mut profiles = self.saved().await?;
         let saved = Saved::latest(&profiles, ssid);
         // Only ask for a secret once we know the exact network and its security.
@@ -613,7 +890,8 @@ impl<'a> Wifi<'a> {
         // A shared card can remain open while the owner switches networks or
         // forgets a profile. Never use a stale D-Bus path for a fresh secret.
         if secret.is_some() {
-            let current = strongest(self.in_range(&wireless).await?);
+            let refreshed_scan = self.in_range(&wireless).await?;
+            let current = strongest(refreshed_scan.clone());
             let selected = select_network(ssid, &current, exact)?;
             let refreshed = self.saved().await?;
             if selected.ssid != ssid
@@ -627,11 +905,18 @@ impl<'a> Wifi<'a> {
                     "Wi-Fi changed while waiting for the password. Check the network and join again.".into(),
                 ));
             }
+            same_ssid_aps = refreshed_scan
+                .into_iter()
+                .filter(|candidate| candidate.ssid == ssid)
+                .collect();
+            same_ssid_aps.sort_by_key(|ap| std::cmp::Reverse(ap.strength));
             profiles = refreshed;
         }
         let saved = Saved::latest(&profiles, ssid);
         let password = secret.as_ref().map(|value| value.as_str());
         let root = ObjectPath::from_static_str_unchecked("/");
+        let mut self_disconnect_since_ms = epoch_ms_now();
+        let mut kmsg = KernelLogWatch::open(&self.kmsg_path);
         let (join, mut changes) = match saved {
             Some(profile) => {
                 // A password is for a network in range, whose security says how it is used.
@@ -675,10 +960,148 @@ impl<'a> Wifi<'a> {
                 (join, changes)
             }
         };
-        if let Err(not_joined) = self.joined(&device, &mut changes, &join.active, ssid).await {
+        let first = self.joined(&device, &mut changes, &join.active, ssid).await;
+        if let Err(err) = first {
+            let attempt1_ap = wireless.active_access_point().await.ok();
             self.end_attempt(&manager, join).await;
-            if matches!(&not_joined, DaemonError::MachineRequest { code, .. } if code == "wifi_password_wrong")
-            {
+            let mut tried_paths: Vec<OwnedObjectPath> = if saved.is_none() {
+                vec![ap.path.clone()]
+            } else {
+                Vec::new()
+            };
+            let mut failed_bssids: Vec<String> = Vec::new();
+            let mut non_self_failures: usize = 0;
+            let mut succeeded = false;
+            let use_saved_key = saved.is_some() && password.is_none();
+            let saved_worked_before = saved.is_some_and(|p| p.last_used > 0);
+
+            let mut current_err = err;
+            loop {
+                match current_err {
+                    JoinError::AuthRejected => {}
+                    JoinError::Other(other) => return Err(other),
+                }
+
+                if let Some(bad_bssid) = self
+                    .check_self_disconnect(&mut kmsg, &mut self_disconnect_since_ms)
+                    .await
+                {
+                    if let Some(bssid) = bad_bssid.filter(|b| !failed_bssids.contains(b)) {
+                        failed_bssids.push(bssid);
+                    }
+                    // Try the other half (another AP of the same SSID) first; never report wrong password.
+                    let next_ap = same_ssid_aps
+                        .iter()
+                        .find(|candidate| {
+                            !tried_paths.contains(&candidate.path)
+                                && !candidate
+                                    .hw_address
+                                    .as_ref()
+                                    .is_some_and(|hw| failed_bssids.contains(hw))
+                        })
+                        .cloned();
+                    let Some(candidate) = next_ap else {
+                        return Err(failure(
+                            "wifi_join_failed",
+                            format!(
+                                "The access point for {ssid} disconnected during setup. Try again."
+                            ),
+                        ));
+                    };
+                    tried_paths.push(candidate.path.clone());
+                    let (retry_join, mut retry_changes) = self
+                        .start_retry(&manager, &device, saved, &candidate, ssid, password)
+                        .await?;
+                    match self
+                        .joined(&device, &mut retry_changes, &retry_join.active, ssid)
+                        .await
+                    {
+                        Ok(()) => {
+                            succeeded = true;
+                            break;
+                        }
+                        Err(next_err) => {
+                            self.end_attempt(&manager, retry_join).await;
+                            current_err = next_err;
+                            continue;
+                        }
+                    }
+                }
+
+                // Not a kernel self-disconnect: for a saved key that has worked before, retry up to 3
+                // failed handshakes (other half first if available) before asking for a new password.
+                non_self_failures += 1;
+                let already_asked = link_health_asks_password(
+                    &self.link_health_path,
+                    ssid,
+                    saved.and_then(|p| p.id.as_deref()),
+                );
+                if use_saved_key
+                    && saved_worked_before
+                    && !already_asked
+                    && non_self_failures < SAVED_KEY_AUTH_ATTEMPTS
+                {
+                    let eligible = |candidate: &&InRange| {
+                        !tried_paths.contains(&candidate.path)
+                            && !candidate
+                                .hw_address
+                                .as_ref()
+                                .is_some_and(|hw| failed_bssids.contains(hw))
+                    };
+                    let prefer_other = if tried_paths.is_empty() {
+                        attempt1_ap.as_ref().and_then(|first_ap| {
+                            same_ssid_aps.iter().find(|candidate| {
+                                eligible(candidate) && candidate.path != *first_ap
+                            })
+                        })
+                    } else {
+                        None
+                    };
+                    let next_ap = prefer_other
+                        .or_else(|| same_ssid_aps.iter().find(eligible))
+                        .cloned();
+                    let target = if let Some(candidate) = next_ap {
+                        tried_paths.push(candidate.path.clone());
+                        Some(candidate)
+                    } else {
+                        None
+                    };
+                    let mut retry_changes = self.changes(&device).await?;
+                    let specific = target
+                        .as_ref()
+                        .map(|c| c.path.as_ref())
+                        .unwrap_or_else(|| root.clone());
+                    let active = manager
+                        .activate_connection(
+                            &saved.expect("use_saved_key implies saved").path,
+                            device.inner().path(),
+                            &specific,
+                        )
+                        .await
+                        .map_err(refused)?;
+                    let retry_join = Join {
+                        active,
+                        created: None,
+                    };
+                    match self
+                        .joined(&device, &mut retry_changes, &retry_join.active, ssid)
+                        .await
+                    {
+                        Ok(()) => {
+                            succeeded = true;
+                            break;
+                        }
+                        Err(next_err) => {
+                            self.end_attempt(&manager, retry_join).await;
+                            current_err = next_err;
+                            continue;
+                        }
+                    }
+                }
+                break;
+            }
+
+            if !succeeded {
                 if let Some(previous) = previous_name
                     .as_deref()
                     .filter(|name| *name != ssid)
@@ -694,14 +1117,69 @@ impl<'a> Wifi<'a> {
                                 "Could not reconnect to the previous Wi-Fi network",
                                 serde_json::json!({"error": error_name(&error)}),
                             );
-                            return Err(failure("wifi_password_wrong", format!("Wrong password for {ssid}. Reconnect to your previous network or try again.")));
+                            return Err(failure(
+                                "wifi_password_wrong",
+                                format!("Wrong password for {ssid}. Reconnect to your previous network or try again."),
+                            ));
                         }
                     }
                 }
+                return Err(failure(
+                    "wifi_password_wrong",
+                    format!("Wrong password for {ssid}. Try again."),
+                ));
             }
-            return Err(not_joined);
         }
         self.status().await
+    }
+
+    async fn start_retry(
+        &self,
+        manager: &NetworkManagerProxy<'a>,
+        device: &DeviceProxy<'a>,
+        saved: Option<&Saved>,
+        candidate: &InRange,
+        ssid: &str,
+        password: Option<&str>,
+    ) -> Result<(Join, StateChangedStream), DaemonError> {
+        let changes = self.changes(device).await?;
+        match saved {
+            Some(profile) => {
+                let active = manager
+                    .activate_connection(&profile.path, device.inner().path(), &candidate.path)
+                    .await
+                    .map_err(refused)?;
+                Ok((
+                    Join {
+                        active,
+                        created: None,
+                    },
+                    changes,
+                ))
+            }
+            None => {
+                let security = candidate.key_management.join_security(ssid, password)?;
+                let mut settings: HashMap<&str, HashMap<&str, Value<'_>>> = HashMap::new();
+                if let Some(security) = &security {
+                    let section = security
+                        .entries()
+                        .map(|(key, value)| (key, Value::from(value)))
+                        .collect();
+                    settings.insert(SECURITY, section);
+                }
+                let (created, active) = manager
+                    .add_and_activate_connection(settings, device.inner().path(), &candidate.path)
+                    .await
+                    .map_err(refused)?;
+                Ok((
+                    Join {
+                        active,
+                        created: Some(created),
+                    },
+                    changes,
+                ))
+            }
+        }
     }
 
     /// The device's state changes from now on. A join subscribes before it starts, so no step
@@ -717,51 +1195,72 @@ impl<'a> Wifi<'a> {
         changes: &mut StateChangedStream,
         active: &OwnedObjectPath,
         ssid: &str,
-    ) -> Result<(), DaemonError> {
+    ) -> Result<(), JoinError> {
         let deadline = tokio::time::Instant::now() + self.join_wait;
+        // Trailing teardown signals (need-auth/failed) from an earlier attempt can arrive before
+        // this attempt enters PREPARE/CONFIG; wait until this attempt makes progress before acting
+        // on failure states.
+        let mut saw_attempt = false;
         loop {
             let change = match tokio::time::timeout_at(deadline, changes.next()).await {
                 Ok(Some(change)) => change,
                 Ok(None) => {
-                    return Err(failure(
+                    log_warn(
+                        "NetworkManager stopped answering while joining",
+                        serde_json::json!({}),
+                    );
+                    return Err(JoinError::Other(failure(
                         "wifi_unavailable",
-                        "NetworkManager stopped answering while joining. Try again.".to_owned(),
-                    ))
+                        refusals::WIFI.unanswered(),
+                    )));
                 }
                 Err(_) => {
-                    return Err(failure(
+                    return Err(JoinError::Other(failure(
                         "wifi_join_timeout",
                         format!(
                             "{ssid} did not let the phone join in time. Move closer and try again."
                         ),
-                    ))
+                    )))
                 }
             };
-            let change = change.args().map_err(refused)?;
+            let change = change.args().map_err(|e| JoinError::Other(refused(e)))?;
             match (change.new_state, change.reason) {
+                (
+                    DEVICE_PREPARE | DEVICE_CONFIG | DEVICE_IP_CONFIG | DEVICE_IP_CHECK
+                    | DEVICE_SECONDARIES,
+                    _,
+                ) => {
+                    saw_attempt = true;
+                }
                 (DEVICE_ACTIVATED, _) => {
-                    if device.active_connection().await.map_err(refused)? == *active {
+                    if device
+                        .active_connection()
+                        .await
+                        .map_err(|e| JoinError::Other(refused(e)))?
+                        == *active
+                    {
                         return Ok(());
                     }
                 }
                 // NetworkManager is asking for another password, or found nobody to ask.
                 (DEVICE_NEED_AUTH, REASON_SUPPLICANT_DISCONNECT)
-                | (DEVICE_FAILED, REASON_NO_SECRETS) => {
-                    return Err(failure(
-                        "wifi_password_wrong",
-                        format!("Wrong password for {ssid}. Try again."),
-                    ))
+                | (DEVICE_FAILED, REASON_NO_SECRETS)
+                    if saw_attempt =>
+                {
+                    return Err(JoinError::AuthRejected)
                 }
-                (DEVICE_FAILED, REASON_SSID_NOT_FOUND) => return Err(not_in_range(ssid)),
-                (DEVICE_FAILED, reason) => {
+                (DEVICE_FAILED, REASON_SSID_NOT_FOUND) if saw_attempt => {
+                    return Err(JoinError::Other(not_in_range(ssid)))
+                }
+                (DEVICE_FAILED, reason) if saw_attempt => {
                     log_warn(
                         "NetworkManager could not join the Wi-Fi network",
                         serde_json::json!({"reason": reason}),
                     );
-                    return Err(failure(
+                    return Err(JoinError::Other(failure(
                         "wifi_join_failed",
                         format!("The phone could not join {ssid}. Move closer and try again."),
-                    ));
+                    )));
                 }
                 _ => {}
             }
@@ -949,6 +1448,10 @@ impl<'a> Wifi<'a> {
                 .get("Strength")
                 .and_then(|strength| strength.downcast_ref::<u8>().ok())
                 .unwrap_or(0),
+            hw_address: ap
+                .get("HwAddress")
+                .and_then(|hw| hw.downcast_ref::<&str>().ok())
+                .map(|hw| hw.to_ascii_uppercase()),
             ssid,
             path,
         }))
@@ -1001,45 +1504,30 @@ fn not_in_range(ssid: &str) -> DaemonError {
     )
 }
 
-/// NetworkManager's refusal in plain words: a permission refusal says how to grant it, and what
-/// NetworkManager itself said goes to the log.
+/// NetworkManager's refusal in plain words; what NetworkManager itself said goes to the log.
 fn refused(error: zbus::Error) -> DaemonError {
     if timed_out(&error) {
-        return failure(
-            "wifi_unavailable",
-            "NetworkManager did not answer in time. Try again.".to_owned(),
-        );
+        return failure("wifi_unavailable", refusals::WIFI.timed_out());
     }
     match refusal_name(&error).as_deref() {
         Some(
             "org.freedesktop.NetworkManager.PermissionDenied"
             | "org.freedesktop.NetworkManager.Settings.PermissionDenied"
             | "org.freedesktop.DBus.Error.AccessDenied",
-        ) => failure(
-            "device_permission_denied",
-            "This machine does not let Chariox change Wi-Fi. Allow the kernel's user to manage NetworkManager (polkit).".to_owned(),
-        ),
+        ) => refusals::WIFI.not_allowed("change Wi-Fi"),
         Some(name) if name.starts_with(SERVICE) => {
             log_warn(
                 "NetworkManager refused a Wi-Fi request",
                 serde_json::json!({"error": error_name(&error)}),
             );
-            failure(
-                "wifi_refused",
-                "NetworkManager refused that; its reason is in the kernel's log. Try again."
-                    .to_owned(),
-            )
+            failure("wifi_refused", refusals::WIFI.refused())
         }
         _ => {
             log_warn(
                 "NetworkManager does not answer a Wi-Fi request",
                 serde_json::json!({"error": error_name(&error)}),
             );
-            failure(
-                "wifi_unavailable",
-                "NetworkManager does not answer. Check that it runs on this machine, then try again."
-                    .to_owned(),
-            )
+            failure("wifi_unavailable", refusals::WIFI.unanswered())
         }
     }
 }

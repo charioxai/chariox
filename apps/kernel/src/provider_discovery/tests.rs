@@ -62,6 +62,30 @@ impl Machine {
         }
     }
 
+    /// An OpenCode 2 stand-in that writes down how it was called; the result reads those calls.
+    fn install_opencode(&self) -> impl Fn() -> Vec<String> {
+        let calls = self.home.join("opencode-calls");
+        let bin = self.home.join("fake-bin");
+        let real = crate::test_support::opencode_2::write_program(&bin);
+        let opencode = bin.join("opencode");
+        let script = r#"#!/bin/sh
+printf '%s\n' "$*" >> 'CALLS'
+exec 'REAL' "$@"
+"#
+        .replace("CALLS", &calls.display().to_string())
+        .replace("REAL", &real.display().to_string());
+        std::fs::write(&opencode, script).unwrap();
+        std::fs::set_permissions(&opencode, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::env::set_var("CHARIOX_OPENCODE_BIN", &opencode);
+        move || {
+            std::fs::read_to_string(&calls)
+                .unwrap_or_default()
+                .lines()
+                .map(str::to_owned)
+                .collect()
+        }
+    }
+
     /// What the CLI answers for `name` (`default` or a directory name such as `.claude-work`).
     fn cli_answers(&self, name: &str, reply: &str) {
         std::fs::write(
@@ -467,5 +491,132 @@ fn row1435_authenticated_login_recheck_uses_10_minute_cadence() {
     assert!(
         needs_validation(&profile, base_ms),
         "unknown login checks immediately"
+    );
+}
+
+/// Every start of OpenCode costs a phone seconds of full processor load, so the look for logins
+/// at a kernel start asks only what it needs. The token counts stay with a usage request.
+#[test]
+fn looking_for_logins_does_not_start_opencode_for_token_counts() {
+    crate::test_support::isolated_env_test!();
+    let machine = Machine::new("opencode-starts");
+    std::fs::create_dir_all(machine.home.join(".local/share")).unwrap();
+    let read_calls = machine.install_opencode();
+    let registry = machine.open_registry();
+    registry
+        .migrate_effective_defaults(OWNER, &machine.home)
+        .unwrap();
+    machine.discover(&registry);
+
+    assert_eq!(read_calls(), ["--version", "auth export --standalone"]);
+
+    let profile = registry.get(OWNER, "opencode", "default").unwrap();
+    assert_eq!(profile.detected_provider_version.as_deref(), Some("2.6.7"));
+    crate::local::provider_requests::refresh_provider_account_profile_with_config(
+        &registry,
+        OWNER,
+        "opencode",
+        &profile.profile_id,
+        &DaemonConfig::for_tests(),
+    )
+    .unwrap();
+    assert!(read_calls().contains(&"stats --all --json --standalone".to_owned()));
+    let usage = registry.get(OWNER, "opencode", "default").unwrap().usage;
+    assert!(usage
+        .meters
+        .iter()
+        .any(|meter| meter.meter_id == "local/tokens" && meter.used == Some(1234.0)));
+}
+
+/// A signed-out OpenCode is asked once. After a restart only a newer database or login file makes
+/// it worth asking again.
+#[test]
+fn a_signed_out_opencode_is_not_started_again_until_a_login_file_appears() {
+    crate::test_support::isolated_env_test!();
+    let machine = Machine::new("opencode-signed-out");
+    std::fs::create_dir_all(machine.home.join(".local/share")).unwrap();
+    let read_calls = machine.install_opencode();
+    let registry = machine.open_registry();
+    registry
+        .migrate_effective_defaults(OWNER, &machine.home)
+        .unwrap();
+    machine.discover(&registry);
+    assert_eq!(read_calls(), ["--version", "auth export --standalone"]);
+    let profile = registry.get(OWNER, "opencode", "default").unwrap();
+    assert_eq!(profile.auth_state, ProviderAccountAuthState::NotConfigured);
+    let environment = registry
+        .resolve_environment(OWNER, "opencode", &profile.profile_id)
+        .unwrap();
+    let opencode_dir = PathBuf::from(&environment["XDG_DATA_HOME"]).join("opencode");
+    assert!(
+        opencode_dir.join("opencode.db").is_file(),
+        "OpenCode 2 writes opencode.db on its first check"
+    );
+    drop(registry);
+
+    let later_ms = crate::session::unix_epoch_ms() + 24 * 3_600_000;
+    let restarted = machine.open_registry();
+    discover_at(
+        &restarted,
+        OWNER,
+        &machine.home,
+        &DaemonConfig::for_tests(),
+        later_ms,
+    );
+    assert_eq!(
+        read_calls().len(),
+        2,
+        "nothing changed since the last answer"
+    );
+
+    // Ensure the database modification time advances past last_validated_at_ms even on coarse
+    // filesystem clocks, then sign in through OpenCode 2's own store path.
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let stand_in = machine.home.join("fake-bin").join("opencode-2-stand-in");
+    let status = std::process::Command::new(&stand_in)
+        .args(["store", "anthropic", "test-key-for-discovery"])
+        .envs(&environment)
+        .status()
+        .unwrap();
+    assert!(status.success(), "stand-in sign-in should succeed");
+    discover_at(
+        &restarted,
+        OWNER,
+        &machine.home,
+        &DaemonConfig::for_tests(),
+        later_ms,
+    );
+    assert_eq!(
+        restarted
+            .get(OWNER, "opencode", "default")
+            .unwrap()
+            .auth_state,
+        ProviderAccountAuthState::Authenticated
+    );
+}
+
+#[test]
+fn a_signed_out_opencode_rechecks_when_wal_changes() {
+    crate::test_support::isolated_env_test!();
+    let machine = Machine::new("opencode-signed-out-wal");
+    std::fs::create_dir_all(machine.home.join(".local/share")).unwrap();
+    let _read_calls = machine.install_opencode();
+    let registry = machine.open_registry();
+    registry
+        .migrate_effective_defaults(OWNER, &machine.home)
+        .unwrap();
+    machine.discover(&registry);
+    let profile = registry.get(OWNER, "opencode", "default").unwrap();
+    assert!(still_signed_out_of_opencode(&registry, OWNER, &profile));
+
+    let environment = registry
+        .resolve_environment(OWNER, "opencode", &profile.profile_id)
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let wal = PathBuf::from(&environment["XDG_DATA_HOME"]).join("opencode/opencode.db-wal");
+    std::fs::write(&wal, b"wal-frame").unwrap();
+    assert!(
+        !still_signed_out_of_opencode(&registry, OWNER, &profile),
+        "a newer SQLite WAL file must trigger a re-check"
     );
 }

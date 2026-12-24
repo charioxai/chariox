@@ -282,6 +282,16 @@ impl KernelRuntimeOwnedState {
                     continue;
                 }
             }
+            // Row 1788: who steered was told of the refusal and still has the message. Sent from
+            // the queue, it can already run as the next turn under the same id: this result is
+            // not that turn's and must not end it.
+            if matches!(
+                &finished.result,
+                Err(DaemonError::ProviderPromptSteerRejected { .. }
+                    | DaemonError::OpenCodeSteerConflict)
+            ) {
+                continue;
+            }
             if let Err(error) = &finished.result {
                 if self
                     .provider_store
@@ -522,11 +532,16 @@ impl KernelRuntimeOwnedState {
                 &error,
             )
         };
+        let provider_name = provider_run
+            .as_ref()
+            .map(|run| run.provider())
+            .unwrap_or(adapter_key);
         let provider_termination =
-            crate::provider::is_opencode_server_stall_error(adapter_key, &error).then(|| {
+            crate::provider::is_unresponsive_provider_error(&error).then(|| {
                 let reason =
                     self.scrub_room_provider_diagnostic(&finished.session_id, diagnostic.clone());
                 crate::provider::ProviderRunTermination::unresponsive_provider(
+                    provider_name,
                     &reason,
                     crate::session::unix_epoch_ms(),
                 )

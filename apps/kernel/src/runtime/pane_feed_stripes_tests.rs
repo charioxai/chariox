@@ -383,3 +383,44 @@ fn yielded_owner_wait_task_adds_no_duplicate_waiting_stripe_while_card_is_active
         "mixed wait with a non-card registration must still show its Waiting stripe: {mixed_wait:?}"
     );
 }
+
+/// Row 1706: restoring a Room archived mid-turn must not leave a stale
+/// "Agent: Room ended or agent removed, Stopped" work strip once the Room and agent are back,
+/// while an explicit turn stop still displays its Stopped strip.
+#[test]
+fn restored_room_hides_room_ended_or_agent_removed_stopped_strip() {
+    let (mut session, agent) = room_with_a_task("cancelled", "Room ended or agent removed", None);
+    let shown = stripes(&session, &agent, &[]);
+    assert!(
+        shown
+            .iter()
+            .all(|stripe| stripe.text != "Room ended or agent removed"),
+        "a live restored Room with its agent present must not display a stale archive-cancellation strip: {shown:?}"
+    );
+
+    // An ordinary cancelled turn with a different reason still shows its Stopped strip.
+    let (manual_session, manual_agent) = room_with_a_task("cancelled", "Stopped by user", None);
+    let manual = stripes(&manual_session, &manual_agent, &[]);
+    assert_eq!(
+        manual
+            .iter()
+            .map(|stripe| (
+                stripe.kind.as_str(),
+                stripe.text.as_str(),
+                stripe.detail.as_deref()
+            ))
+            .collect::<Vec<_>>(),
+        vec![("Agent", "Stopped by user", Some("Stopped"))]
+    );
+
+    // If the Room itself is still Ended, the archive-cancellation reason remains accurate.
+    assert!(session.transition_to(crate::session::SessionStatus::Ended));
+    let ended = stripes(&session, &agent, &[]);
+    assert!(
+        ended
+            .iter()
+            .any(|stripe| stripe.text == "Room ended or agent removed"
+                && stripe.detail.as_deref() == Some("Stopped")),
+        "an Ended Room may still report the archive-cancellation strip: {ended:?}"
+    );
+}

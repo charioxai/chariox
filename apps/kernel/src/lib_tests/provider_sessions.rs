@@ -659,3 +659,77 @@ fn failed_provider_switch_resumes_previous_run_and_records_notice() {
         .message
         .contains("resumed the previous provider run"));
 }
+
+/// Row 1849: two starts can be given the same free port. The one that comes second must not
+/// send its agent's message to the server of the first.
+#[test]
+fn a_provider_start_sends_nothing_to_another_program_on_its_port() {
+    use std::io::{Read as _, Write as _};
+    use std::os::unix::fs::PermissionsExt as _;
+
+    crate::test_support::isolated_env_test!();
+    let worktree = crate::test_support::TestWorktree::new("provider-port-taken");
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    // This Codex starts and never gets to listen.
+    let codex = worktree.path().join("codex");
+    let started = worktree.path().join("started");
+    std::fs::write(
+        &codex,
+        format!(
+            "#!/bin/sh\n[ \"$1\" = --version ] && {{ echo fixture; exit; }}\n: > '{}'\nexec sleep 60\n",
+            started.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&codex, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::env::set_var("CHARIOX_CODEX_BIN", &codex);
+    std::env::set_var("CHARIOX_CODEX_PORT_RANGE", format!("{port}-{port}"));
+
+    let (sent, received) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        while !started.exists() {
+            thread::sleep(Duration::from_millis(5));
+        }
+        let listener = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
+        for connection in listener.incoming() {
+            let mut connection = connection.unwrap();
+            let mut request = [0; 1024];
+            let read = connection.read(&mut request).unwrap_or(0);
+            if request[..read].starts_with(b"GET /readyz") {
+                let _ = connection.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+            } else if sent.send(read).is_err() {
+                return;
+            }
+        }
+    });
+
+    let mut app = DaemonApp::bootstrap(DaemonConfig::for_tests()).unwrap();
+    materialize_empty_codex_profile_for_test(&app, crate::session::DEFAULT_LOCAL_USER_ID);
+    let (session, agent) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(worktree.session_request())
+        .unwrap();
+    let error = app
+        .launch_provider(
+            LaunchProviderRequest::new(session.id(), "codex", "codex", "default", "gpt-5.5")
+                .with_agent_id(agent.id()),
+        )
+        .expect_err("another program holds the port");
+
+    assert!(
+        matches!(
+            &error,
+            DaemonError::ProviderProtocol { operation, .. } if *operation == "provider_port_taken"
+        ),
+        "{error}"
+    );
+    assert!(
+        received.try_recv().is_err(),
+        "the other program was sent something beyond the readiness question"
+    );
+}

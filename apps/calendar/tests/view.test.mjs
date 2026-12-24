@@ -1163,3 +1163,75 @@ test('Year view highlights selected month, Agenda jumps to date with empty-state
     await context.close();
   }
 });
+
+test('a short timed entry shows its title and time on one line, never half a line', { skip: !stage }, async (t) => {
+  const browser = await chromium.launch({
+    executablePath: process.env.CHROME_BIN || '/usr/bin/google-chrome',
+    args: ['--no-sandbox'],
+  });
+  t.after(() => browser.close());
+  const html = readFileSync(stage + '/ui/index.html', 'utf8');
+  const source = JSON.parse(Buffer.from(html.slice(SOURCE_PREFIX.length, -SOURCE_SUFFIX.length), 'base64'));
+  const fixedNow = Date.UTC(2030, 0, 2, 9, 0);
+  const app = createCalendar({
+    file: ':memory:',
+    now: () => fixedNow,
+    schedule: { set() {}, cancel() {} },
+    notifications: { clear() {}, raise() {} },
+  });
+  t.after(() => app.lifecycle.shutdown());
+  const lengths = [10, 25, 30, 35, 40, 45, 50, 60, 90];
+  for (const [index, length] of lengths.entries()) {
+    const startMs = Date.UTC(2030, 0, 2, 2 + index * 2);
+    await app.tools.calendar_create({ calendarId: 'local', title: 'Entry ' + length, startMs, endMs: startMs + length * 60000 });
+  }
+  for (const [width, height] of [
+    [390, 844],
+    [1440, 900],
+  ]) {
+    const page = await browser.newPage({ timezoneId: 'UTC', locale: 'en-US', viewport: { width, height } });
+    await page.clock.setFixedTime(new Date(fixedNow));
+    page.setDefaultTimeout(2500);
+    await page.exposeFunction('invoke', (name, input) => app.tools[name](input));
+    await page.route('https://calendar.test/', (route) =>
+      route.fulfill({ contentType: 'text/html', body: '<!doctype html><meta name=viewport content="width=device-width"><div id="' + source.rootId + '"></div>' }),
+    );
+    await page.goto('https://calendar.test/');
+    await page.addStyleTag({ content: source.style });
+    await page.evaluate(() => {
+      window.chariox = { call: window.invoke };
+    });
+    await page.addScriptTag({ content: source.script });
+    await page.locator('#grid.month').waitFor();
+    await page.click(width < 700 ? '.date[aria-current]' : '[data-mode=day]');
+    await page.locator('#grid.day .slots .event').first().waitFor();
+    const entries = await page.locator('#grid.day .slots .event').evaluateAll((rows) =>
+      rows.map((row) => {
+        const range = document.createRange();
+        range.selectNodeContents(row.firstChild);
+        const box = row.getBoundingClientRect();
+        const title = range.getBoundingClientRect();
+        range.selectNodeContents(row.querySelector('small'));
+        const time = range.getBoundingClientRect();
+        return {
+          name: row.firstChild.textContent,
+          titleFits: title.top >= box.top - 1 && title.bottom <= box.bottom + 1,
+          timeFits: time.height > 0 && time.top >= box.top - 1 && time.bottom <= box.bottom + 1 && time.right <= box.right,
+          oneLine: Math.abs(time.bottom - title.bottom) <= 3,
+        };
+      }),
+    );
+    const expected = lengths.map((length) => ({
+      name: 'Entry ' + length,
+      titleFits: true,
+      timeFits: true,
+      oneLine: length < 45,
+    }));
+    assert.deepEqual(entries, expected, width + ' wide');
+    // The narrow columns of the week keep the title alone.
+    await page.click('[data-mode=week]');
+    await page.locator('#grid.week .slots .event').first().waitFor();
+    assert.equal(await page.locator('#grid.week .slots .event small:visible').count(), 0, width + ' wide, week');
+    await page.close();
+  }
+});

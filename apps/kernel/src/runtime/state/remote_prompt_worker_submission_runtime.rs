@@ -3,6 +3,9 @@
 //! Relay worker submission and stale remote-agent binding refresh for remote prompts.
 
 use super::agent_inbox_delivery::RelaySendBoundary;
+use super::remote_prompt_receipt_reconciliation_runtime::{
+    remote_prompt_receipt_action, RemotePromptReceiptAction,
+};
 use super::*;
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -24,6 +27,19 @@ enum RemotePromptSubmissionOutcome {
     DefinitelyPreSend(DaemonError),
     RejectedBeforeAdmission(DaemonError),
     Indeterminate(DaemonError),
+}
+
+/// What the worker says about a prompt whose direct request got no answer.
+#[derive(Debug)]
+enum UnansweredRemotePrompt {
+    /// The worker holds the leased agent and has no receipt for the prompt. Sending the same
+    /// prompt to the same leased agent runs it once: the worker's receipt answers a late copy.
+    NeverArrived,
+    /// The worker lost the leased agent and recorded that the prompt never arrived. A late copy
+    /// is refused there, so the prompt can go to a new leased agent.
+    NeverArrivedAndAgentGone,
+    /// The worker has the prompt, or did not say.
+    Unknown,
 }
 
 struct RemotePromptSubmissionAttempt {
@@ -67,13 +83,18 @@ pub(super) async fn submit_remote_prompt_to_worker_with_binding_refresh(
     let mut attempt = 0_u32;
     let mut account_reinstall_used = false;
     let mut binding_refresh_used = false;
-    let transport_retry_started_at = tokio::time::Instant::now();
+    let mut unanswered_resend_used = false;
+    let mut transport_retry_started_at = tokio::time::Instant::now();
     #[cfg(test)]
     super::remote_prompt_dispatch_execution_runtime::record_remote_prompt_dispatch_test_stage(
         &dispatch.prompt_id,
         "submission_account_resolution_started",
     );
-    remote_prompt_account_if_needed(state, dispatch).await?;
+    // Until the worker has named the current format, only the question for it may be sent there.
+    let mut account_waits_for_format = !remote_worker_format_current(state, dispatch)?;
+    if !account_waits_for_format {
+        remote_prompt_account_if_needed(state, dispatch).await?;
+    }
     #[cfg(test)]
     super::remote_prompt_dispatch_execution_runtime::record_remote_prompt_dispatch_test_stage(
         &dispatch.prompt_id,
@@ -93,14 +114,23 @@ pub(super) async fn submit_remote_prompt_to_worker_with_binding_refresh(
             &dispatch.prompt_id,
             "worker_attempt_started",
         );
-        let outcome = state
-            .submit_remote_prompt_attempt_with_outcome(
-                dispatch,
-                prompt.clone(),
-                attachments.clone(),
-                "unexpected remote prompt response",
-            )
-            .await;
+        let outcome = match state.confirm_remote_worker_format(&dispatch.agent_id).await {
+            Ok(()) => {
+                if account_waits_for_format && remote_worker_format_current(state, dispatch)? {
+                    account_waits_for_format = false;
+                    remote_prompt_account_if_needed(state, dispatch).await?;
+                }
+                state
+                    .submit_remote_prompt_attempt_with_outcome(
+                        dispatch,
+                        prompt.clone(),
+                        attachments.clone(),
+                        "unexpected remote prompt response",
+                    )
+                    .await
+            }
+            Err(error) => RemotePromptSubmissionOutcome::DefinitelyPreSend(error),
+        };
         #[cfg(test)]
         super::remote_prompt_dispatch_execution_runtime::record_remote_prompt_dispatch_test_stage(
             &dispatch.prompt_id,
@@ -211,9 +241,51 @@ pub(super) async fn submit_remote_prompt_to_worker_with_binding_refresh(
                 return Err(error);
             }
             RemotePromptSubmissionOutcome::Indeterminate(error) => {
-                let detail = if persist_remote_prompt_reconciliation_pending(state, dispatch, true)
-                    .is_ok()
+                let marked =
+                    persist_remote_prompt_reconciliation_pending(state, dispatch, true).is_ok();
+                // The direct connection broke before the answer and nothing repeated the request.
+                // Send the prompt once more, but only on the worker's word that it never arrived.
+                if marked
+                    && !unanswered_resend_used
+                    && remote_prompt_error_is_unanswered_direct_request(&error)
                 {
+                    unanswered_resend_used = true;
+                    let said = Box::pin(ask_about_unanswered_remote_prompt(state, dispatch)).await;
+                    crate::logging::warn_with_fields(
+                        "daemon.remote_prompt_dispatch",
+                        "asked the worker about a remote prompt without an answer",
+                        serde_json::json!({
+                            "session_id": dispatch.session_id,
+                            "agent_id": dispatch.agent_id,
+                            "worker_kernel_id": dispatch.worker_kernel_id,
+                            "leased_agent_id": dispatch.leased_agent_id,
+                            "prompt_id": dispatch.prompt_id,
+                            "worker_says": format!("{said:?}"),
+                            "transport_error": error.to_string(),
+                        }),
+                    );
+                    match said {
+                        UnansweredRemotePrompt::NeverArrived => {
+                            clear_reconciliation_pending_or_defer(state, dispatch)?;
+                            // Asking may have used up the retry window; the second try gets its own.
+                            transport_retry_started_at = tokio::time::Instant::now();
+                            continue;
+                        }
+                        UnansweredRemotePrompt::NeverArrivedAndAgentGone
+                            if !binding_refresh_used =>
+                        {
+                            clear_reconciliation_pending_or_defer(state, dispatch)?;
+                            binding_refresh_used = true;
+                            refresh_remote_prompt_binding(state, dispatch).await?;
+                            remote_prompt_account_if_needed(state, dispatch).await?;
+                            transport_retry_started_at = tokio::time::Instant::now();
+                            continue;
+                        }
+                        UnansweredRemotePrompt::NeverArrivedAndAgentGone
+                        | UnansweredRemotePrompt::Unknown => {}
+                    }
+                }
+                let detail = if marked {
                     format!(
                         "the request may have reached the worker, but no submission acknowledgement was recorded (submission result: {error})"
                     )
@@ -246,37 +318,120 @@ pub(super) async fn submit_remote_prompt_to_worker_with_binding_refresh(
     }
 }
 
+/// Asks the worker whether it ever saw the prompt, for as long as a prompt that was never sent is
+/// retried. The first question leaves nothing behind at the worker. Only a worker without the
+/// leased agent gets the final one, whose answer also fences off a late copy.
+async fn ask_about_unanswered_remote_prompt(
+    state: &KernelRuntimeState,
+    dispatch: &crate::app::KernelRemotePromptDispatch,
+) -> UnansweredRemotePrompt {
+    let asked_at = tokio::time::Instant::now();
+    let mut attempt = 0_u32;
+    while remote_prompt_dispatch_is_current(state, dispatch) {
+        let error = match query_remote_prompt_receipt(state, dispatch, false).await {
+            Ok(None) => return UnansweredRemotePrompt::NeverArrived,
+            Ok(Some(_)) => return UnansweredRemotePrompt::Unknown,
+            Err(error) if remote_prompt_error_should_refresh_binding(&error) => {
+                match query_remote_prompt_receipt(state, dispatch, true).await {
+                    Ok(receipt) => {
+                        return if remote_prompt_receipt_says_never_arrived(state, dispatch, receipt)
+                        {
+                            UnansweredRemotePrompt::NeverArrivedAndAgentGone
+                        } else {
+                            UnansweredRemotePrompt::Unknown
+                        };
+                    }
+                    Err(error) => error,
+                }
+            }
+            Err(error) => error,
+        };
+        attempt = attempt.saturating_add(1);
+        if remote_prompt_transport_retry_window_expired(asked_at.elapsed()) {
+            crate::logging::warn_with_fields(
+                "daemon.remote_prompt_dispatch",
+                "the worker did not say whether a remote prompt arrived",
+                serde_json::json!({
+                    "agent_id": dispatch.agent_id,
+                    "worker_kernel_id": dispatch.worker_kernel_id,
+                    "prompt_id": dispatch.prompt_id,
+                    "attempt": attempt,
+                    "error": error.to_string(),
+                }),
+            );
+            break;
+        }
+        tokio::time::sleep(remote_prompt_transport_retry_delay(attempt)).await;
+    }
+    UnansweredRemotePrompt::Unknown
+}
+
+fn remote_prompt_receipt_says_never_arrived(
+    state: &KernelRuntimeState,
+    dispatch: &crate::app::KernelRemotePromptDispatch,
+    receipt: Option<crate::transport::relay_peer::LeasedPromptReceipt>,
+) -> bool {
+    let Some(execution_lease_id) = state
+        .owned
+        .agent_store
+        .get_agent(&dispatch.agent_id)
+        .ok()
+        .and_then(|agent| {
+            agent
+                .remote_execution()
+                .map(|binding| binding.execution_lease_id.clone())
+        })
+    else {
+        return false;
+    };
+    matches!(
+        remote_prompt_receipt_action(&dispatch.prompt_id, &execution_lease_id, receipt),
+        Ok(RemotePromptReceiptAction::RejectUnadmitted(
+            crate::transport::relay_peer::LeasedPromptRejection::NotReceived
+        ))
+    )
+}
+
 pub(super) async fn query_remote_prompt_worker_receipt(
     state: &KernelRuntimeState,
     dispatch: &crate::app::KernelRemotePromptDispatch,
 ) -> Result<Option<crate::transport::relay_peer::LeasedPromptReceipt>, DaemonError> {
-    query_remote_prompt_worker_receipt_with_transport(state, dispatch, |config, target, request| {
-        async move {
-            let relay_state = state.transport_for_peer(&config, &target).await;
-            match relay_state {
-                Some(relay_state) => {
-                    crate::transport::relay_client::send_peer_request_via_connected_relay_with_timeout(
-                        &config,
-                        &relay_state,
-                        target,
-                        request,
-                        REMOTE_PROMPT_RECEIPT_QUERY_TIMEOUT,
-                    )
-                    .await
-                }
-                None => {
-                    crate::transport::relay_client::send_peer_request_via_temporary_connection_with_timeout(
-                        &config,
-                        target,
-                        request,
-                        REMOTE_PROMPT_RECEIPT_QUERY_TIMEOUT,
-                    )
-                    .await
-                }
+    query_remote_prompt_receipt(state, dispatch, true).await
+}
+
+async fn query_remote_prompt_receipt(
+    state: &KernelRuntimeState,
+    dispatch: &crate::app::KernelRemotePromptDispatch,
+    final_answer: bool,
+) -> Result<Option<crate::transport::relay_peer::LeasedPromptReceipt>, DaemonError> {
+    state
+        .confirm_remote_worker_format(&dispatch.agent_id)
+        .await?;
+    let send = |config, target, request| async move {
+        let relay_state = state.transport_for_peer(&config, &target).await;
+        match relay_state {
+            Some(relay_state) => {
+                crate::transport::relay_client::send_peer_request_via_connected_relay_with_timeout(
+                    &config,
+                    &relay_state,
+                    target,
+                    request,
+                    REMOTE_PROMPT_RECEIPT_QUERY_TIMEOUT,
+                )
+                .await
+            }
+            None => {
+                crate::transport::relay_client::send_peer_request_via_temporary_connection_with_timeout(
+                    &config,
+                    target,
+                    request,
+                    REMOTE_PROMPT_RECEIPT_QUERY_TIMEOUT,
+                )
+                .await
             }
         }
-    })
-    .await
+    };
+    query_remote_prompt_worker_receipt_with_transport(state, dispatch, final_answer, send).await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -291,6 +446,7 @@ pub(super) async fn query_remote_queued_steer_receipt(
     worker_provider_run_id: &str,
     execution_lease_id: &str,
 ) -> Result<Option<crate::transport::relay_peer::LeasedPromptReceipt>, DaemonError> {
+    state.confirm_remote_worker_format(agent_id).await?;
     query_remote_queued_steer_receipt_with_transport(
         state,
         agent_id,
@@ -339,13 +495,10 @@ where
         .filter(|binding| {
             binding.worker_kernel_id == worker_kernel_id
                 && binding.worker_machine_id == worker_machine_id
-                && binding.leased_agent_id == leased_agent_id
-                && binding.execution_lease_id == execution_lease_id
         })
         .ok_or_else(|| DaemonError::LocalTransport {
             operation: "query queued steer receipt",
-            message: "the current remote worker binding no longer matches the queued steer"
-                .to_string(),
+            message: "the agent is no longer on the worker that took the queued steer".to_string(),
         })?;
     if !remote_execution.relay_peer_protocol_compatible() {
         return Err(DaemonError::LocalTransport {
@@ -396,6 +549,7 @@ where
 pub(super) async fn query_remote_prompt_worker_receipt_with_transport<F, Fut>(
     state: &KernelRuntimeState,
     dispatch: &crate::app::KernelRemotePromptDispatch,
+    final_answer: bool,
     send_request: F,
 ) -> Result<Option<crate::transport::relay_peer::LeasedPromptReceipt>, DaemonError>
 where
@@ -425,10 +579,17 @@ where
     }
     // A final answer: a prompt the worker never received is recorded there as not received,
     // so it settles once instead of staying uncertain (row 787).
-    let request = RelayPeerRequest::ReconcileLeasedPromptReceipt {
-        leased_agent_id: dispatch.leased_agent_id.clone(),
-        home_prompt_id: dispatch.prompt_id.clone(),
-        execution_lease_id: remote_execution.execution_lease_id.clone(),
+    let request = if final_answer {
+        RelayPeerRequest::ReconcileLeasedPromptReceipt {
+            leased_agent_id: dispatch.leased_agent_id.clone(),
+            home_prompt_id: dispatch.prompt_id.clone(),
+            execution_lease_id: remote_execution.execution_lease_id.clone(),
+        }
+    } else {
+        RelayPeerRequest::GetLeasedPromptReceipt {
+            leased_agent_id: dispatch.leased_agent_id.clone(),
+            home_prompt_id: dispatch.prompt_id.clone(),
+        }
     };
     let relay_config = state
         .with_app_side_effect(move |app| app.relay_config_for_remote_execution(&remote_execution))
@@ -610,6 +771,16 @@ pub(super) fn remote_prompt_error_is_reconciliation_pending(error: &DaemonError)
     )
 }
 
+/// The request went out on the direct connection, which broke before the answer, and the relay
+/// did not repeat it.
+fn remote_prompt_error_is_unanswered_direct_request(error: &DaemonError) -> bool {
+    matches!(
+        error,
+        DaemonError::RelayTransport { code, .. }
+            if code == crate::transport::relay_client::PEER_DIRECT_DISCONNECTED_CODE
+    )
+}
+
 pub(super) fn remote_prompt_error_is_account_missing(error: &DaemonError) -> bool {
     matches!(
         error,
@@ -617,6 +788,16 @@ pub(super) fn remote_prompt_error_is_account_missing(error: &DaemonError) -> boo
             if matches!(*operation, "read relay peer response" | "read temporary relay peer response")
                 && code == crate::transport::relay_peer::REMOTE_PROVIDER_ACCOUNT_MISSING_CODE
     )
+}
+
+fn remote_worker_format_current(
+    state: &KernelRuntimeState,
+    dispatch: &crate::app::KernelRemotePromptDispatch,
+) -> Result<bool, DaemonError> {
+    let agent = state.owned.agent_store.get_agent(&dispatch.agent_id)?;
+    Ok(agent
+        .remote_execution()
+        .is_none_or(|binding| binding.relay_peer_protocol_compatible()))
 }
 
 /// Row 577: a cold launch needs the worker to hold its own tracked copy of the account;
@@ -660,7 +841,8 @@ async fn refresh_remote_prompt_binding(
     let agent_id = dispatch.agent_id.clone();
     let agent = state
         .refresh_remote_agent_binding_authorized(&agent_id)
-        .await?;
+        .await
+        .map_err(unreached_before_send)?;
     let Some(remote_execution) = agent.remote_execution().cloned() else {
         return Err(DaemonError::LocalTransport {
             operation: "refresh remote prompt binding",
@@ -745,6 +927,7 @@ pub(super) fn remote_prompt_error_is_known_pre_admission_rejection(error: &Daemo
             code.as_str(),
             crate::transport::relay_peer::REMOTE_PROVIDER_ACCOUNT_UNUSABLE_CODE
                 | crate::transport::relay_peer::REMOTE_PROVIDER_ACCOUNT_MISSING_CODE
+                | crate::transport::relay_peer::LEASED_TURN_STILL_RUNNING_CODE
                 | "leased_agent_not_found"
                 | "execution_lease_not_found"
                 | "target_not_connected"
@@ -787,6 +970,26 @@ pub(super) fn remote_prompt_error_is_definitely_pre_send_after_transport_start(
             | "read relay metadata response"
             | "decode relay metadata response"
     )
+}
+
+/// The other machine did not answer in time before anything of the message was sent.
+pub(super) const UNREACHED_BEFORE_SEND_OPERATION: &str = "reach the worker before sending";
+
+/// Renewing the lease asks for no message yet: a missing answer there means that the message never
+/// left this machine. Any other error of the worker keeps its own words.
+fn unreached_before_send(error: DaemonError) -> DaemonError {
+    match error {
+        DaemonError::LocalTransport {
+            operation: "read relay peer response" | "read temporary relay peer response",
+            message,
+        } if message.starts_with(crate::transport::relay_client::RELAY_PEER_RESPONSE_TIMED_OUT) => {
+            DaemonError::LocalTransport {
+                operation: UNREACHED_BEFORE_SEND_OPERATION,
+                message,
+            }
+        }
+        error => error,
+    }
 }
 
 pub(super) const UNAVAILABLE_SLICE_OPERATION: &str = "submit remote prompt to unavailable slice";
@@ -940,6 +1143,19 @@ impl KernelRuntimeState {
                 };
             }
         }
+        let hidden_system_context = match self
+            .owned
+            .hidden_context_with_instructions(&dispatch.agent_id, &hidden_system_context)
+        {
+            Ok(context) => context,
+            Err(error) => {
+                return RemotePromptSubmissionAttempt {
+                    result: Err(error),
+                    send_boundary: RelaySendBoundary::Send,
+                    request_transport_started: false,
+                };
+            }
+        };
         // A10: an elevated leased turn's worker fence lands before its prompt.
         if let Err(error) = self.fence_leased_turn(dispatch).await {
             return RemotePromptSubmissionAttempt {

@@ -5,7 +5,162 @@ use std::path::Path;
 #[cfg(target_os = "linux")]
 const LINUX_BROWSER_HOME_BASE: &str = "/var/lib/chariox-browser";
 
+/// The browsers taken out of the host, the gates of starts under way and the profile folders.
+type TakenBrowsers = (
+    BTreeMap<String, Arc<Mutex<BrowserControllerProcessStdioBackend>>>,
+    Vec<Arc<Mutex<()>>>,
+    BTreeSet<PathBuf>,
+);
+
 impl KernelBrowserHost {
+    /// Stop all running browser controllers cleanly without removing any profile files on disk
+    /// (Row 1547: signing out of Cloud on a device keeps the person's Browser website sign-ins).
+    pub(crate) fn retire_browsers_for_sign_out(&self) -> Result<(), String> {
+        let (browsers, gates, _roots) = self.take_active_controllers_under_fence(false)?;
+        let _fence = PurgeFence(&self.inner);
+        for gate in gates {
+            drop(gate.lock().unwrap_or_else(|e| e.into_inner()));
+        }
+        let mut errors = Vec::new();
+        for (_, browser) in browsers {
+            let mut backend = browser
+                .lock()
+                .map_err(|_| "MD-2: browser operation lock poisoned")?;
+            if let Err(error) = backend.retire() {
+                errors.push(error);
+            }
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors.join("; "))
+        }
+    }
+
+    /// Row 1547: align the owner Browser profile namespace with the linked Cloud account.
+    /// The first linked account claims `"local"` (keeping pre-link sign-ins). Any other account
+    /// gets its own isolated profile directory; switching accounts retires running browsers first
+    /// under the admission fence so no live Chromium crosses accounts. Signing out (`None`) keeps
+    /// the last active owner in place.
+    pub(crate) fn sync_cloud_owner(&self, user_id: Option<&str>) -> Result<(), String> {
+        let Some(user_id) = user_id.map(str::trim).filter(|id| !id.is_empty()) else {
+            return Ok(());
+        };
+        let (current, next, old_key, profile_changed) = {
+            let state = self
+                .inner
+                .lock()
+                .map_err(|_| "MD-2: browser host lock poisoned")?;
+            let current = state.account_owner.clone();
+            let next = account_owner::next_owner_for_cloud_user(&current, user_id);
+            let old_key =
+                account_owner::profile_user_key(crate::session::DEFAULT_LOCAL_USER_ID, &current);
+            let new_key =
+                account_owner::profile_user_key(crate::session::DEFAULT_LOCAL_USER_ID, &next);
+            let changed = old_key != new_key;
+            (current, next, old_key, changed)
+        };
+        if !profile_changed && current == next {
+            return Ok(());
+        }
+        let (browsers, gates, _roots) = if profile_changed {
+            self.take_active_controllers_under_fence(false)?
+        } else {
+            (BTreeMap::new(), Vec::new(), BTreeSet::new())
+        };
+        let _fence = profile_changed.then(|| PurgeFence(&self.inner));
+        for gate in gates {
+            drop(gate.lock().unwrap_or_else(|e| e.into_inner()));
+        }
+        let mut errors = Vec::new();
+        for (_, browser) in browsers {
+            let mut backend = browser
+                .lock()
+                .map_err(|_| "MD-2: browser operation lock poisoned")?;
+            if let Err(error) = backend.retire() {
+                errors.push(error);
+            }
+        }
+        let mut effective_next = next.clone();
+        if !next.corrupt {
+            if let Err(error) = account_owner::write_account_owner(&self.root, &next) {
+                errors.push(format!(
+                    "Row 1547: failed to persist browser account owner: {error}"
+                ));
+                if current.local_owner.is_none() && next.local_owner.is_some() {
+                    // Fail closed if the initial "local" claim could not be recorded durably so
+                    // this account uses its own isolated namespace instead of unclaimed "local".
+                    effective_next.local_owner = None;
+                    effective_next.corrupt = true;
+                }
+            }
+        }
+        let effective_key =
+            account_owner::profile_user_key(crate::session::DEFAULT_LOCAL_USER_ID, &effective_next);
+        let fallback_changed = !profile_changed && old_key != effective_key;
+        let _fallback_fence = if fallback_changed {
+            let (fallback_browsers, fallback_gates, _roots) =
+                self.take_active_controllers_under_fence(false)?;
+            let fence = PurgeFence(&self.inner);
+            for gate in fallback_gates {
+                drop(gate.lock().unwrap_or_else(|e| e.into_inner()));
+            }
+            for (_, browser) in fallback_browsers {
+                let mut backend = browser
+                    .lock()
+                    .map_err(|_| "MD-2: browser operation lock poisoned")?;
+                if let Err(error) = backend.retire() {
+                    errors.push(error);
+                }
+            }
+            Some(fence)
+        } else {
+            None
+        };
+        {
+            let mut state = self
+                .inner
+                .lock()
+                .map_err(|_| "MD-2: browser host lock poisoned")?;
+            state.account_owner = effective_next;
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors.join("; "))
+        }
+    }
+
+    fn take_active_controllers_under_fence(
+        &self,
+        reset_account_owner: bool,
+    ) -> Result<TakenBrowsers, String> {
+        let mut gates = Vec::new();
+        let mut state = self
+            .inner
+            .lock()
+            .map_err(|_| "MD-2: browser host lock poisoned")?;
+        for presence in std::mem::take(&mut state.presence).into_values() {
+            presence.fence.request_cancel();
+            gates.push(presence.gate);
+        }
+        state.purges += 1;
+        let mut roots = BTreeSet::new();
+        for user in state.browsers.keys().chain(state.actors.keys()) {
+            roots.insert(self.profile_root_with_owner(user, &state.account_owner));
+        }
+        state.loaded.clear();
+        state.retire_lanes.clear();
+        state.shutdown_handles.clear();
+        state.actors.clear();
+        state.stopped_by_request.clear();
+        state.download_sessions.clear();
+        if reset_account_owner {
+            state.account_owner = account_owner::BrowserAccountOwner::default();
+        }
+        Ok((std::mem::take(&mut state.browsers), gates, roots))
+    }
+
     /// Stop all running browser controllers and remove this kernel's browser profile directories
     /// (both under `<state_dir>/kernel-browser` and, on root Linux, matching verified entries under
     /// `/var/lib/chariox-browser/<sha256(profile_root)>`). Leaves the host usable if re-linked later.
@@ -27,29 +182,8 @@ impl KernelBrowserHost {
         linux_base: Option<&Path>,
         owner_uid: u32,
     ) -> Result<(), String> {
-        let mut gates = Vec::new();
-        let (browsers, mut profile_roots) = {
-            let mut state = self
-                .inner
-                .lock()
-                .map_err(|_| "MD-2: browser host lock poisoned")?;
-            for presence in std::mem::take(&mut state.presence).into_values() {
-                presence.fence.request_cancel();
-                gates.push(presence.gate);
-            }
-            state.purges += 1;
-            let mut roots = BTreeSet::new();
-            for user in state.browsers.keys().chain(state.actors.keys()) {
-                roots.insert(self.profile_root(user));
-            }
-            state.loaded.clear();
-            state.retire_lanes.clear();
-            state.shutdown_handles.clear();
-            state.actors.clear();
-            state.stopped_by_request.clear();
-            state.download_sessions.clear();
-            (std::mem::take(&mut state.browsers), roots)
-        };
+        let (browsers, gates, mut profile_roots) =
+            self.take_active_controllers_under_fence(true)?;
         // Admission stays closed until every old controller is retired and its files are gone:
         // a controller admitted in between would reopen the profile being removed.
         let _fence = PurgeFence(&self.inner);
@@ -636,5 +770,99 @@ done
             std::fs::read(outside.join("tree/keep.txt")).unwrap(),
             b"keep"
         );
+    }
+
+    #[test]
+    fn row_1547_owner_sync_write_failure_never_serves_previous_account_profile() {
+        let dir = TestTempDir::new("row1547-sync-write-failure");
+        let state_root = dir.join("state");
+        std::fs::create_dir_all(&state_root).unwrap();
+
+        // Account A links first and owns the pre-link "local" profile.
+        let host = KernelBrowserHost::new(state_root.clone());
+        host.sync_cloud_owner(Some("user-a")).unwrap();
+        let profile_a = host.profile_root("local");
+
+        // Block persisting account-owner.json by replacing it with a directory so atomic rename
+        // fails (EISDIR) even when tests run as root.
+        let owner_file = account_owner::owner_file_path(&host.root);
+        std::fs::remove_file(&owner_file).unwrap();
+        std::fs::create_dir(&owner_file).unwrap();
+
+        // Switching to Account B returns an error because persistence failed, yet MUST NOT leave
+        // the in-memory host bound to Account A's retained "local" profile.
+        let err = host.sync_cloud_owner(Some("user-b")).unwrap_err();
+        assert!(
+            err.contains("failed to persist browser account owner"),
+            "{err}"
+        );
+        let profile_b = host.profile_root("local");
+        assert_ne!(
+            profile_b, profile_a,
+            "Account B must get its isolated profile even when owner-record persistence fails"
+        );
+
+        // Likewise, if the initial owner claim on a fresh machine with a live Browser fails to
+        // persist, fail closed AND retire the live pre-link controller so subsequent Browser ops
+        // actually run on the isolated account profile instead of the cached "local" controller.
+        crate::test_support::isolated_env_test!();
+        let fresh_dir = TestTempDir::new("row1547-initial-claim-write-failure");
+        let fresh_root = fresh_dir.join("state");
+        std::fs::create_dir_all(&fresh_root).unwrap();
+        let controller = fresh_dir.join("controller.sh");
+        std::fs::write(&controller, CONTROLLER).unwrap();
+        let script = fresh_dir.join("host.sh");
+        std::fs::write(
+            &script,
+            format!(
+                "mkdir -p \"$2\"\nexec /bin/sh '{}' \"$2\"\n",
+                controller.display()
+            ),
+        )
+        .unwrap();
+        std::env::set_var("CHARIOX_KERNEL_BROWSER_SCRIPT", &script);
+        std::env::set_var("CHARIOX_BROWSER_CONTROLLER_NODE", "/bin/sh");
+        let fresh_host = KernelBrowserHost::new(fresh_root.clone());
+        let start_local = |host: &KernelBrowserHost| {
+            host.protected_request(
+                "local",
+                None,
+                "host.browser",
+                serde_json::json!({"op": "start"}),
+                serde_json::json!({"values":[],"targets":[],"unknown":false}),
+            )
+        };
+        start_local(&fresh_host).unwrap();
+        let pre_link_local = fresh_host.profile_root("local");
+        assert!(
+            pre_link_local.join("boots").exists(),
+            "pre-link controller must boot on local profile"
+        );
+        std::fs::create_dir_all(account_owner::owner_file_path(&fresh_host.root)).unwrap();
+        let err = fresh_host.sync_cloud_owner(Some("user-a")).unwrap_err();
+        assert!(
+            err.contains("failed to persist browser account owner"),
+            "{err}"
+        );
+        let isolated_profile = fresh_host.profile_root("local");
+        assert_ne!(
+            isolated_profile, pre_link_local,
+            "initial Cloud link must fail closed when owner record cannot be persisted"
+        );
+        assert!(
+            !fresh_host
+                .inner
+                .lock()
+                .unwrap()
+                .browsers
+                .contains_key("local"),
+            "failed initial claim must retire the live pre-link controller"
+        );
+        start_local(&fresh_host).unwrap();
+        assert!(
+            isolated_profile.join("boots").exists(),
+            "post-failure Browser operation must boot on the isolated profile, not the cached pre-link controller"
+        );
+        fresh_host.shutdown().unwrap();
     }
 }

@@ -137,7 +137,7 @@ impl KernelRuntimeState {
                     "remote lease lost before a profile change; refreshing binding",
                     serde_json::json!({ "agent_id": agent_id, "worker_kernel_id": remote.worker_kernel_id }),
                 );
-                self.refresh_remote_agent_binding_authorized(agent_id)
+                self.refresh_idle_remote_agent_binding_authorized(agent_id)
                     .await?;
                 // The runs of the lost lease can never end on their own: retire
                 // their home projection and session pointer so the agent does
@@ -204,7 +204,7 @@ impl KernelRuntimeState {
         }
     }
 
-    async fn send_remote_profile_request_once(
+    pub(super) async fn send_remote_profile_request_once(
         &self,
         config: &crate::config::DaemonConfig,
         worker_kernel_id: &str,
@@ -225,6 +225,7 @@ impl KernelRuntimeState {
                     RelayPeerRequest::EnsureRemoteProviderAccount { .. } => "ensure_account",
                     RelayPeerRequest::UpdateLeasedAgentProfile { .. } => "update_profile",
                     RelayPeerRequest::GetLeasedPromptReceipt { .. } => "lease_probe",
+                    RelayPeerRequest::Ping { .. } => "format_probe",
                     _ => "other",
                 },
             }),

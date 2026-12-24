@@ -7,8 +7,12 @@ Wants=NetworkManager.service
 ExecStart=/usr/local/libexec/chariox/chariox-link-watch
 Restart=always
 RestartSec=10s
+# Only the watch itself is told to stop: it then still runs wpa_cli to allow a left-out access point again.
+KillMode=mixed
 RuntimeDirectory=chariox
 RuntimeDirectoryPreserve=yes
+# Holds the note that a repair step has Wi-Fi switched off; it has to outlast a crash and a restart of the phone.
+StateDirectory=chariox-link-watch
 NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectHome=yes

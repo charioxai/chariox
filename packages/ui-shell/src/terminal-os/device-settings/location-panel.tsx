@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
+import { Switch } from "../../design-system/Switch.js"
+import { ActionButton } from "../../design-system/ActionButton.js"
 import { deviceLocationResource, type KernelId, type Navigator } from "@chariox/terminal-domain"
 import { useAction } from "../data/use-action.js"
 import { useDeviceFeed } from "../data/use-device-feed.js"
@@ -25,28 +27,28 @@ export function LocationPanel({ navigator, kernelId, unavailableReason }: {
       <label className="status-row settings-kernel">
         <span className="kernel-choice-name"><span>Location</span>
           <small>Turning this off stops tracking and clears the last run.</small></span>
-        <input type="checkbox" role="switch" aria-label="Location" checked={state.enabled}
+        <Switch aria-label="Location" checked={state.enabled}
           disabled={device.busy} onChange={() => void device.run(!state.enabled)} />
       </label>
       <label className="status-row settings-kernel">
         <span className="kernel-choice-name"><span>Allow agents to use location</span>
           <small>When Location is on, all agents and Assistants can get a fix, start or stop tracking and read the last run. They may share results with their providers.</small></span>
-        <input type="checkbox" role="switch" aria-label="Allow agents to use location" checked={state.allow_agents}
+        <Switch aria-label="Allow agents to use location" checked={state.allow_agents}
           disabled={agents.busy} onChange={() => void agents.run(!state.allow_agents)} />
       </label>
       {state.in_use && <div className="status-row settings-kernel">
         <span className="kernel-choice-name" role="status">Location in use · {state.actor}
           <small>{state.tracking ? `Tracking every ${state.interval_s} s` : "Getting a fix…"}</small></span>
-        <button type="button" className="button-secondary" disabled={stop.busy} onClick={() => void stop.run()}>Stop</button>
+        <ActionButton kind="secondary" disabled={stop.busy} onClick={() => void stop.run()}>Stop</ActionButton>
       </div>}
       {state.issue && <p role="alert">{state.issue}</p>}
       {/* Either Off command saves both switches. Never replay a grant from a stale view. */}
       {locationSaveFailed(state.issue) && (!state.enabled || !state.allow_agents) && (
-        <button type="button" className="button-secondary" data-retry-off
+        <ActionButton kind="secondary" data-retry-off
           disabled={device.busy || agents.busy}
           onClick={() => void (state.enabled ? agents : device).run(false)}>
           {state.enabled ? "Keep agent access off" : "Keep Location off"}
-        </button>
+        </ActionButton>
       )}
     </>}
   </div>

@@ -1,7 +1,7 @@
 //! Resumable, checksum-verified download of the speech model.
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -18,25 +18,19 @@ pub(crate) fn download_model(
     dir: &Path,
     received: &AtomicU64,
 ) -> Result<(), String> {
-    fs::create_dir_all(dir).map_err(|error| format!("cannot create the model folder: {error}"))?;
-    let partial = spec.partial_path(dir);
-    let mut have = fs::metadata(&partial).map(|meta| meta.len()).unwrap_or(0);
-    if have > spec.size_bytes {
-        let _ = fs::remove_file(&partial);
-        have = 0;
-    }
-    received.store(have, Ordering::Relaxed);
-    if have < spec.size_bytes {
-        fetch_remaining(spec, &partial, have, received)?;
-    }
-    let length = fs::metadata(&partial).map(|meta| meta.len()).unwrap_or(0);
-    if length != spec.size_bytes || file_sha256(&partial)? != spec.sha256 {
-        let _ = fs::remove_file(&partial);
-        return Err(
-            "The downloaded model did not match its checksum and was removed. Try again."
-                .to_string(),
-        );
-    }
+    download_with(spec, dir, received, 0, &|| Ok(()))
+}
+
+/// The same as one part of a larger download. `before`: what was received before this part. `go_on` is asked all the
+/// time; its error ends the download, and what was received stays for the next one.
+pub(super) fn download_with(
+    spec: &ModelSpec,
+    dir: &Path,
+    received: &AtomicU64,
+    before: u64,
+    go_on: &dyn Fn() -> Result<(), String>,
+) -> Result<(), String> {
+    let partial = fetch(spec, dir, received, before, go_on)?;
     if spec.id == super::parakeet::ID {
         super::parakeet::install(&partial, &spec.path(dir))?;
         return fs::remove_file(partial)
@@ -46,12 +40,45 @@ pub(crate) fn download_model(
         .map_err(|error| format!("cannot install the model: {error}"))
 }
 
+/// Returns the complete, checked `<file>.part`.
+pub(super) fn fetch(
+    spec: &ModelSpec,
+    dir: &Path,
+    received: &AtomicU64,
+    before: u64,
+    go_on: &dyn Fn() -> Result<(), String>,
+) -> Result<PathBuf, String> {
+    fs::create_dir_all(dir).map_err(|error| format!("cannot create the model folder: {error}"))?;
+    let partial = spec.partial_path(dir);
+    let mut have = fs::metadata(&partial).map(|meta| meta.len()).unwrap_or(0);
+    if have > spec.size_bytes {
+        let _ = fs::remove_file(&partial);
+        have = 0;
+    }
+    received.store(before + have, Ordering::Relaxed);
+    if have < spec.size_bytes {
+        fetch_remaining(spec, &partial, have, received, before, go_on)?;
+    }
+    let length = fs::metadata(&partial).map(|meta| meta.len()).unwrap_or(0);
+    if length != spec.size_bytes || file_sha256(&partial)? != spec.sha256 {
+        let _ = fs::remove_file(&partial);
+        return Err(
+            "The downloaded model did not match its checksum and was removed. Try again."
+                .to_string(),
+        );
+    }
+    Ok(partial)
+}
+
 fn fetch_remaining(
     spec: &ModelSpec,
     partial: &Path,
     have: u64,
     received: &AtomicU64,
+    before: u64,
+    go_on: &dyn Fn() -> Result<(), String>,
 ) -> Result<(), String> {
+    go_on()?;
     let agent = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(15))
         .timeout_read(Duration::from_secs(30))
@@ -71,13 +98,14 @@ fn fetch_remaining(
     let mut file = if resumed {
         OpenOptions::new().append(true).open(partial)
     } else {
-        received.store(0, Ordering::Relaxed);
+        received.store(before, Ordering::Relaxed);
         File::create(partial)
     }
     .map_err(|error| format!("cannot write the model: {error}"))?;
     let mut body = response.into_reader();
     let mut buffer = vec![0_u8; CHUNK_BYTES];
     loop {
+        go_on()?;
         let count = body.read(&mut buffer).map_err(|error| {
             format!("The model download was interrupted ({error}). Try again to resume it.")
         })?;

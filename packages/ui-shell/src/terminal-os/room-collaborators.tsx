@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // the Collaborators panel of a Room: who is in it, and Invite for the Room's owner.
+import { ActionButton } from "../design-system/ActionButton.js"
 import { memo, useState } from "react"
 import type { KernelId, Navigator } from "@chariox/terminal-domain"
 import { ActionControl } from "./action-control.js"
@@ -11,7 +12,7 @@ export const RoomCollaborators = memo(function RoomCollaborators({ navigator, ke
   const [inviting, setInviting] = useState(false)
   const offerInvite = canInvite && inviteAvailable
   return <div className="room-view-list room-collaborators">
-    {offerInvite ? <div className="room-collaborators-actions"><ActionControl action="room.invite"><button type="button" className="button-secondary" data-action="invite-collaborator" aria-haspopup="dialog" aria-expanded={inviting} onClick={() => setInviting(true)}>Invite</button></ActionControl></div> : null}
+    {offerInvite ? <div className="room-collaborators-actions"><ActionControl action="room.invite"><ActionButton kind="secondary" data-action="invite-collaborator" aria-haspopup="dialog" aria-expanded={inviting} onClick={() => setInviting(true)}>Invite</ActionButton></ActionControl></div> : null}
     {names?.map((name, index) => <div key={index} className="status-row"><span className="mini-avatar">{name[0]}</span><span>{name}</span></div>)}
     {inviting && offerInvite ? <RoomInvite navigator={navigator} kernelId={kernelId} roomId={roomId} title={title} close={() => setInviting(false)} /> : null}
   </div>

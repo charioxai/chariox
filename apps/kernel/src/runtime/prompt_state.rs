@@ -58,14 +58,17 @@ pub(crate) fn prompt_claims_provider_run(
 /// ended (and its end or a sweep cleared the selection) it still holds it
 /// while no later run of its agent started, so the run's end fails it with a
 /// reason instead of leaving it to a settlement that would close it as
-/// completed (m3h).
+/// completed (m3h). A run that was stopped before its start was through never had a turn: the
+/// Stop itself ends the prompt it was started for (row 1527).
 pub(crate) fn prompt_holds_provider_run(
     prompt: &PromptQueueItem,
     provider_run: &crate::provider::RuntimeProviderRun,
     session: &RuntimeSession,
     providers: &crate::provider::ProviderProcessServiceStore,
 ) -> bool {
-    if provider_run.unwritten_prompt_to_redispatch() == Some(prompt.id()) {
+    if provider_run.unwritten_prompt_to_redispatch() == Some(prompt.id())
+        || provider_run.start_stopped_by().is_some()
+    {
         return false;
     }
     let unbound_run_selected = session.active_provider_run_id() == Some(provider_run.id())
@@ -657,6 +660,13 @@ impl PromptStateOwner {
                 None
             }
         };
+        if !matches!(delivery, RemotePromptDelivery::WaitingForMemory(_)) {
+            // The worker answered: nothing behind this prompt waits for that machine any more. A
+            // mark left there would start the next one even after this one failed.
+            for prompt in &mut queued {
+                prompt.set_launch_wait(None);
+            }
+        }
         if !commit(current, &state.queued_prompts, next.clone(), queued.clone())? {
             return Ok(None);
         }
@@ -1014,9 +1024,30 @@ impl PromptStateOwner {
     pub(crate) fn submit_prepared_prompt_with_queue_policy(
         &self,
         session: &RuntimeSession,
+        prompt: PromptQueueItem,
+        force_queue: bool,
+        allow_queue: bool,
+    ) -> Result<PromptSubmissionOutcome, DaemonError> {
+        self.submit_prepared_prompt_inner(session, prompt, force_queue, allow_queue, false)
+    }
+
+    /// The prompt whose start was stopped becomes the turn that Stop ends (row 1527). No provider
+    /// runs it, so what was queued behind it during the start does not hold it back.
+    pub(crate) fn submit_prompt_of_stopped_start(
+        &self,
+        session: &RuntimeSession,
+        prompt: PromptQueueItem,
+    ) -> Result<PromptSubmissionOutcome, DaemonError> {
+        self.submit_prepared_prompt_inner(session, prompt, false, false, true)
+    }
+
+    fn submit_prepared_prompt_inner(
+        &self,
+        session: &RuntimeSession,
         mut prompt: PromptQueueItem,
         force_queue: bool,
         allow_queue: bool,
+        stopped_start: bool,
     ) -> Result<PromptSubmissionOutcome, DaemonError> {
         let agent_id = prompt.target_agent_id().to_string();
         let mut owner =
@@ -1054,11 +1085,16 @@ impl PromptStateOwner {
             .queued_prompts
             .iter()
             .find_map(PromptQueueItem::launch_wait)
-            .filter(|_| !backlog_parked)
+            .filter(|_| !backlog_parked && !stopped_start)
         {
             prompt.set_launch_wait(Some(reason.to_owned()));
         }
-        if self.admission_starts(&mut owner, session, &prompt, force_queue) {
+        let starts = if stopped_start {
+            state.active_prompt.is_none() && !self.holds_ended_turn(session.id(), &agent_id)
+        } else {
+            self.admission_starts(&mut owner, session, &prompt, force_queue)
+        };
+        if starts {
             let state = owner.ensure_agent_state(session, &agent_id);
             prompt.set_durable_initially_queued(false);
             prompt.set_durable_delivery(
@@ -1071,13 +1107,21 @@ impl PromptStateOwner {
             state.bind_sudo_work();
             Ok(PromptSubmissionOutcome::Started { prompt })
         } else {
+            if stopped_start {
+                return Err(DaemonError::LocalTransport {
+                    operation: "submit prompt",
+                    message: "It was stopped before its agent was ready, and another message runs there now."
+                        .into(),
+                });
+            }
             if !allow_queue {
                 return Err(DaemonError::LocalTransport {
                     operation: "send agent message",
                     message: TARGET_BUSY_MESSAGE.to_string(),
                 });
             }
-            let pending_prompt_id = if prompt.durable_operation_id().is_some() {
+            let keeps_id = prompt.durable_operation_id().is_some() || prompt.is_visitor_request();
+            let pending_prompt_id = if keeps_id {
                 prompt.id().to_string()
             } else {
                 owner.next_pending_prompt_id()
@@ -1561,6 +1605,29 @@ impl PromptStateOwner {
         state.sudo_process_cutoff = None;
         active.set_status(PromptStatus::Cancelling);
         Some(active.clone())
+    }
+
+    /// Takes back a stop that could not be stored: the turn, if it is still the agent's, has the
+    /// status it had `before`. Its sudo stays revoked.
+    pub(crate) fn take_back_cancellation(
+        &self,
+        session: &RuntimeSession,
+        agent_id: &str,
+        before: &PromptQueueItem,
+    ) {
+        let mut owner =
+            crate::runtime::checked_lock::lock_watched("prompt_state_owner", &self.state)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(active) = owner
+            .ensure_agent_state(session, agent_id)
+            .active_prompt
+            .as_mut()
+            .filter(|active| {
+                active.id() == before.id() && active.status() == PromptStatus::Cancelling
+            })
+        {
+            active.set_status(before.status());
+        }
     }
 
     /// Marks the agent's active turn as one whose question the kernel stopped under.
@@ -2503,6 +2570,84 @@ impl PromptStateOwner {
             self.mark_provider_launch_waiters();
         }
         queue.insert(position.min(queue.len()), prompt);
+    }
+
+    /// The person or a guest writes into the agent's running turn: `Ok` names that turn (`None`: whichever runs),
+    /// `Err` a waiting message sent into it, which counts for whoever wrote it.
+    pub(crate) fn mark_turn_written_by(
+        &self,
+        session: &RuntimeSession,
+        agent_id: &str,
+        turn_or_waiting: Result<(crate::session::PromptWriter, Option<&str>), &str>,
+        at_ms: u64,
+    ) -> Option<WroteInTurn> {
+        let mut owner =
+            crate::runtime::checked_lock::lock_watched("prompt_state_owner", &self.state)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let state = owner.ensure_agent_state(session, agent_id);
+        let (writer, turn) = match turn_or_waiting {
+            Ok(written) => written,
+            Err(waiting) => {
+                let queued = state
+                    .queued_prompts
+                    .iter()
+                    .find(|queued| queued.id() == waiting)?;
+                (queued.writer()?, None)
+            }
+        };
+        let active = state
+            .active_prompt
+            .as_mut()
+            .filter(|active| turn.is_none_or(|turn| active.id() == turn))?;
+        active.mark_written_by(writer, at_ms);
+        Some(WroteInTurn {
+            turn: active.id().to_owned(),
+            writer,
+            at_ms,
+        })
+    }
+
+    /// The message did not reach that turn. The other messages keep their marks.
+    pub(crate) fn take_back_written_by(
+        &self,
+        session: &RuntimeSession,
+        agent_id: &str,
+        wrote: &WroteInTurn,
+    ) {
+        let mut owner =
+            crate::runtime::checked_lock::lock_watched("prompt_state_owner", &self.state)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let state = owner.ensure_agent_state(session, agent_id);
+        if let Some(active) = state
+            .active_prompt
+            .as_mut()
+            .filter(|active| active.id() == wrote.turn)
+        {
+            active.take_back_written_by(wrote.writer, wrote.at_ms);
+        }
+    }
+
+    pub(crate) fn mark_queued_prompt_edited_by_another(
+        &self,
+        session: &RuntimeSession,
+        agent_id: &str,
+        prompt_id: &str,
+        guest_at_ms: Option<u64>,
+    ) {
+        let mut owner =
+            crate::runtime::checked_lock::lock_watched("prompt_state_owner", &self.state)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(queued) = owner
+            .ensure_agent_state(session, agent_id)
+            .queued_prompts
+            .iter_mut()
+            .find(|queued| queued.id() == prompt_id)
+        {
+            queued.mark_not_the_persons();
+            if let Some(at_ms) = guest_at_ms {
+                queued.mark_written_by(crate::session::PromptWriter::Guest, at_ms);
+            }
+        }
     }
 
     pub(crate) fn set_queued_prompt_local_steer_submitted(
@@ -4339,6 +4484,27 @@ mod tests {
                 .map(|prompt| prompt.id()),
             Some("prompt-active")
         );
+    }
+}
+
+/// A turn that the person or a guest wrote into, and the mark to take back if their message does not arrive there.
+#[derive(Debug)]
+pub(crate) struct WroteInTurn {
+    turn: String,
+    writer: crate::session::PromptWriter,
+    at_ms: u64,
+}
+
+impl WroteInTurn {
+    /// Whether the mark stays when the delivery ended so (`Ok`: whether the message is in the turn). In doubt the turn
+    /// gets no words of a call: the person's mark goes unless the message may be there, a guest's only when it surely
+    /// is not.
+    pub(crate) fn stays(&self, delivered: Result<bool, &DaemonError>) -> bool {
+        match (delivered, self.writer) {
+            (Ok(arrived), _) => arrived,
+            (Err(error), crate::session::PromptWriter::Person) => error.steer_may_have_arrived(),
+            (Err(error), crate::session::PromptWriter::Guest) => !error.steer_was_refused(),
+        }
     }
 }
 

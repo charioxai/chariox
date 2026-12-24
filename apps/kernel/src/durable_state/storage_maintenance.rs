@@ -4,8 +4,8 @@
 //! writes queued behind a batch commit before the next one starts.
 use super::{
     agent_lifecycle::{AgentObligation, AgentTaskExecution, HANDING_OVER_REASON},
-    reclaim_unused_pages_on_connection, storage_full, DurableIncrementalReclaimOutcome,
-    DurableKernelStateStore, DurableWriterRequest, FINISHED_RETENTION_MS,
+    messages, reclaim_unused_pages_on_connection, storage_full, DurableIncrementalReclaimOutcome,
+    DurableKernelStateStore, DurableWriterHealth, DurableWriterRequest, FINISHED_RETENTION_MS,
 };
 use crate::error::DaemonError;
 use rusqlite::{
@@ -16,7 +16,7 @@ use serde::Serialize;
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
-use std::sync::{mpsc, LazyLock};
+use std::sync::{mpsc, Arc, LazyLock};
 use std::time::Duration;
 
 /// Default retention window for settled tasks and closed obligations (24 hours).
@@ -135,6 +135,11 @@ pub(super) enum StorageMaintenanceRequest {
     Reclaim {
         max_pages: u32,
         response: mpsc::Sender<Result<DurableIncrementalReclaimOutcome, DaemonError>>,
+    },
+    /// Row 1935: writes the file anew, once, after texts were deleted under an older version.
+    RewriteFile {
+        give_way: bool,
+        response: mpsc::Sender<Result<bool, DaemonError>>,
     },
 }
 
@@ -309,7 +314,15 @@ static DELETE_CLOSED_REGISTRATION: LazyLock<String> = LazyLock::new(|| {
 
 const DELETE_TASK_REGISTRATIONS: &str = "DELETE FROM agent_registrations WHERE task_id = ?1";
 /// The other rows a pruned task leaves behind, each found through an index on the task.
-const TASK_ROW_DELETES: [(&str, &str); 5] = [
+const TASK_ROW_DELETES: [(&str, &str); 7] = [
+    (
+        "durable_state.maintenance.delete_wait_takeovers",
+        "DELETE FROM agent_wait_takeovers WHERE task_id = ?1",
+    ),
+    (
+        "durable_state.maintenance.delete_wait_takeover_ends",
+        "DELETE FROM agent_wait_takeover_ends WHERE task_id = ?1",
+    ),
     (
         "durable_state.maintenance.delete_progress",
         "DELETE FROM agent_progress_receipts WHERE task_id = ?1",
@@ -486,6 +499,16 @@ impl DurableKernelStateStore {
         await_maintenance(receiver)
     }
 
+    /// Writes the whole file anew on the writer. False: a waiting write went first.
+    pub(super) fn rewrite_state_file(&self, give_way: bool) -> Result<bool, DaemonError> {
+        let (response, receiver) = mpsc::channel();
+        self.writer
+            .enqueue(DurableWriterRequest::StorageMaintenance(Box::new(
+                StorageMaintenanceRequest::RewriteFile { give_way, response },
+            )))?;
+        await_maintenance(receiver)
+    }
+
     /// A pass reads on its own connection: a scan never holds the writer, and never holds
     /// the store's shared read connection that requests wait on.
     fn open_maintenance_reader(&self) -> Result<Connection, DaemonError> {
@@ -589,7 +612,11 @@ fn scan_closed_registrations(
     )
 }
 
-pub(super) fn execute(connection: &mut Connection, request: StorageMaintenanceRequest) {
+pub(super) fn execute(
+    connection: &mut Connection,
+    request: StorageMaintenanceRequest,
+    health: &Arc<DurableWriterHealth>,
+) {
     match request {
         StorageMaintenanceRequest::Batch { batch, response } => {
             let _ = response.send(run_batch(connection, &batch));
@@ -599,6 +626,14 @@ pub(super) fn execute(connection: &mut Connection, request: StorageMaintenanceRe
             response,
         } => {
             let _ = response.send(reclaim_pages(connection, max_pages));
+        }
+        StorageMaintenanceRequest::RewriteFile { give_way, response } => {
+            let health = Arc::clone(health);
+            let write_waits = give_way.then_some(move || health.write_waits());
+            let _ = response.send(
+                messages::forget::rewrite_file(connection, write_waits)
+                    .map_err(|error| sql_error("durable_state.maintenance.rewrite_file", error)),
+            );
         }
     }
 }

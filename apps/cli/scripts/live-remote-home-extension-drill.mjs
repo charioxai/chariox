@@ -344,6 +344,7 @@ async function main() {
   const homeConnectorMarker = path.join(rootDir, 'home-connector-marker.txt')
   const portsBase = 58100 + Math.floor(Math.random() * 500)
   const relayPort = portsBase
+  testIssuer.useRelay(`ws://127.0.0.1:${relayPort}`)
   const homeOnlyMcpPort = portsBase + 500
   const homeKernelPort = portsBase + 1000
   const workerKernelPort = portsBase + 1001

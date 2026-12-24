@@ -273,6 +273,24 @@ impl KernelRuntimeOwnedState {
         title: String,
         call: crate::local::CallCard,
     ) {
+        self.update_call_card(id, |card| {
+            // Whether the agent is offered is kept up to date on its own.
+            let agent_unavailable = card
+                .call()
+                .and_then(|shown| shown.agent_unavailable.clone());
+            card.with_title(title).with_call(crate::local::CallCard {
+                agent_unavailable,
+                ..call
+            })
+        });
+    }
+
+    /// Changes a call card that still waits for the person; an unchanged card is not shown again.
+    pub(in crate::runtime::state) fn update_call_card(
+        &self,
+        id: &str,
+        change: impl FnOnce(crate::session::RuntimeInteraction) -> crate::session::RuntimeInteraction,
+    ) {
         let Ok(_mutation) = self.pending_interactions.mutation.lock() else {
             return;
         };
@@ -281,11 +299,15 @@ impl KernelRuntimeOwnedState {
             .get_mut(id)
             .filter(|pending| pending.belongs_to(&self.session_store))
             .and_then(|pending| pending.kernel_wide_interaction.as_mut())
-            .filter(|card| card.call().is_some_and(|shown| *shown != call))
+            .filter(|card| card.call().is_some())
         else {
             return;
         };
-        *card = card.clone().with_title(title).with_call(call);
+        let changed = change(card.clone());
+        if *card == changed {
+            return;
+        }
+        *card = changed;
         drop(pending);
         self.person_inbox_changes.record_change();
     }
@@ -396,13 +418,8 @@ impl KernelRuntimeOwnedState {
         let owner = owner
             .filter(|owner| *owner == self.config_projection.local_owner_user_id())
             .ok_or_else(|| interaction_error("Only the local kernel owner decides App actions"))?;
-        let confirmation = interaction
-            .app_confirmation()
-            .is_some_and(|frame| frame.preview.is_some());
-        let shaped = match interaction.kind() {
-            RuntimeInteractionKind::Choice => confirmation,
-            RuntimeInteractionKind::Permission => interaction.app_confirmation().is_none(),
-        };
+        let shaped = interaction.kind() == RuntimeInteractionKind::Choice
+            && interaction.app_confirmation().is_some();
         if forwarding.is_some()
             || credential_owner.is_some()
             || interaction.agent_id().is_some()
@@ -534,6 +551,8 @@ impl KernelRuntimeOwnedState {
         Ok(())
     }
 
+    /// The open cards outside any Room: this machine's own, and the App requests raised while the person has
+    /// an App open. No Room pane shows either, so the Inbox is where every screen finds them.
     pub(in crate::runtime::state) fn open_kernel_wide_inbox_interactions(
         &self,
         caller_user: &str,
@@ -544,7 +563,9 @@ impl KernelRuntimeOwnedState {
             .write()
             .iter()
             .filter(|(_, pending)| {
-                pending.kernel_wide_interaction.is_some() && pending.belongs_to(&self.session_store)
+                (pending.kernel_wide_interaction.is_some()
+                    || pending.user_domain_interaction.is_some())
+                    && pending.belongs_to(&self.session_store)
             })
             .map(|(id, pending)| (id.clone(), pending.clone()))
             .collect::<Vec<_>>();

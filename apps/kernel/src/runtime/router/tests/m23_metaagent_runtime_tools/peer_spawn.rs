@@ -252,6 +252,7 @@ async fn other_owner() {
         .all(|agent| agent.alias() != Some("px")));
     // The admission itself refuses a room of another owner for a member (a guest of that room).
     let request = LocalDaemonRequest::SpawnAgent(crate::local::SpawnAgentRequest {
+        instructions: None,
         initial_task: None,
         peer_spawn: None,
         max_context_tokens: None,

@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
+import { exactDateTime } from "./clock-time.js"
 import { providerFamilyName } from "./launch/provider-catalog.js"
 // Presentation facts shared by every renderer of the kernel usage references.
 import type { AgentUsageSnapshot, UsageAccount, UsageMeter } from "./usage-reference.js"
@@ -13,10 +14,7 @@ export interface ProviderUsageView { readonly provider: string; readonly label: 
 export interface AgentContextView { readonly percent: string; readonly label: string; readonly title: string }
 export interface ExecutionRouteView { readonly target: string; readonly via?: string; readonly targetReachable: boolean | null; readonly viaReachable: boolean; readonly label: string }
 
-let localeDateTimeFormatter: Intl.DateTimeFormat | null = null
 let localeNumberFormatter: Intl.NumberFormat | null = null
-const formatLocaleDateTime = (ms: number) =>
-  (localeDateTimeFormatter ??= new Intl.DateTimeFormat(undefined, { year: "numeric", month: "numeric", day: "numeric", hour: "numeric", minute: "2-digit", second: "2-digit" })).format(ms)
 const formatLocaleNumber = (value: number) =>
   (localeNumberFormatter ??= new Intl.NumberFormat()).format(value)
 
@@ -41,7 +39,7 @@ export function providerUsageView(accounts: readonly NamedUsageAccount[]): reado
       status: accountStatus(signedIn ?? account),
       statusTitle: [...new Set(copies.flatMap(copy => copy.services.filter(service => service.auth_state === "authenticated").map(service => service.label)))].sort().join(", "),
       meters: [...meters.values()].sort((a, b) => (a.window_duration_minutes ?? Number.MAX_SAFE_INTEGER) - (b.window_duration_minutes ?? Number.MAX_SAFE_INTEGER) || a.meter_id.localeCompare(b.meter_id)).map(meter => ({
-        id: meter.meter_id, text: `${meter.label} ${meterText(meter)}`, title: [meter.resets_at_ms ? `Resets ${formatLocaleDateTime(meter.resets_at_ms)}` : "", `Observed ${formatLocaleDateTime(meter.observed_at_ms)}`].filter(Boolean).join(" · "), percent: typeof meter.used_percent === "number" ? Math.max(0, Math.min(100, meter.used_percent)) : null, observedAtMs: meter.observed_at_ms,
+        id: meter.meter_id, text: `${meter.label} ${meterText(meter)}`, title: [meter.resets_at_ms ? `Resets ${exactDateTime(meter.resets_at_ms)}` : "", `Observed ${exactDateTime(meter.observed_at_ms)}`].filter(Boolean).join(" · "), percent: typeof meter.used_percent === "number" ? Math.max(0, Math.min(100, meter.used_percent)) : null, observedAtMs: meter.observed_at_ms,
       })),
     }
   }).sort((a, b) => a.name.localeCompare(b.name) || a.key.localeCompare(b.key))

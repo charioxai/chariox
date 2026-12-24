@@ -943,6 +943,190 @@ async fn cloud_voice_uses_vault_key_isolates_owners_and_refuses_relocked_vault()
     }
 }
 
+/// A chosen cloud voice at `url`. `own_voice`: the phone's own voice is downloaded.
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+async fn phone_with_a_cloud_voice(
+    tmp: &TestTempDir,
+    url: String,
+    own_voice: bool,
+) -> (
+    Arc<VoiceService>,
+    Arc<ScriptedEngine>,
+    UserCredentialVaultConfig,
+) {
+    let files = [
+        build_valid_piper_tar_gz(),
+        b"model".to_vec(),
+        b"{}".to_vec(),
+    ];
+    let [runtime, model, config] = files
+        .each_ref()
+        .map(|file| serve_bytes(file.clone(), true, 1).0);
+    let engine = Arc::new(ScriptedEngine {
+        seen: Mutex::default(),
+        pcm: vec![1, 2, 3, 4],
+        fail: false,
+        released: AtomicUsize::new(0),
+    });
+    let service = VoiceService::with_parts(
+        tmp.path().to_path_buf(),
+        test_catalog(runtime, &files[0], model, &files[1], config, &files[2]),
+        engine.clone(),
+        CloudVoiceServices::for_test(url),
+    );
+    if own_voice {
+        service.download_model(OWNER, None).unwrap();
+        assert_eq!(
+            settle_download(&service).await.model,
+            VoiceModelState::Ready
+        );
+    }
+    let vault = setup_vault(tmp.path(), "locked-phone");
+    store_key(
+        &vault,
+        OWNER,
+        VoiceProvider::Openai,
+        "synthetic-voice-api-key",
+    );
+    service
+        .set_service(OWNER, VoiceProvider::Openai, Some(&vault))
+        .unwrap();
+    (service, engine, vault)
+}
+
+/// Two sentences of an answer: the phone's own voice says both, soon, and the Room says why, once.
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+async fn own_voice_speaks(url: String, locked: bool, reason: &str) {
+    use super::answer_voice::AnswerVoice;
+    let tmp = TestTempDir::new("voice-locked-phone");
+    let (service, engine, vault) = phone_with_a_cloud_voice(&tmp, url, true).await;
+    if locked {
+        crate::secret::lock_chariox_encrypted_vault(&vault.path).unwrap();
+    }
+    let started = Instant::now();
+    let mut voice = AnswerVoice::default();
+    for sentence in ["Milk is on your list.", "You have three things to do."] {
+        let ready = voice
+            .say(&service, OWNER, sentence, vault.clone())
+            .await
+            .unwrap();
+        assert_eq!(ready.sample_rate_hz, 22_050, "the phone's own voice");
+    }
+    assert!(started.elapsed() < Duration::from_millis(2_800));
+    assert_eq!(engine.seen.lock().unwrap().len(), 2);
+    let (title, body) = voice.notice(&service).unwrap();
+    assert_eq!(title, "The locked phone answered with its own voice");
+    assert!(body.contains(reason), "{body}");
+    assert_eq!(voice.notice(&service), None, "each reason is told once");
+    // The person's choice stays.
+    assert_eq!(service.selected_service(), VoiceProvider::Openai);
+}
+
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+#[tokio::test]
+async fn row_1409_the_locked_phone_speaks_with_its_own_voice_while_the_vault_is_locked() {
+    let nobody = "http://127.0.0.1:1/speech".to_owned();
+    own_voice_speaks(nobody, true, "The Vault is locked").await;
+}
+
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+#[tokio::test]
+async fn row_1409_the_locked_phone_speaks_with_its_own_voice_without_internet() {
+    let nobody = "http://127.0.0.1:1/speech".to_owned();
+    own_voice_speaks(nobody, false, "could not be reached").await;
+    // Connected, but nothing comes back.
+    let silent = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/speech", silent.local_addr().unwrap());
+    own_voice_speaks(url, false, "took too long").await;
+}
+
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+#[tokio::test]
+async fn row_1409_the_locked_phone_speaks_with_its_own_voice_without_credit() {
+    let refusal = br#"{"error":{"code":"insufficient_quota"}}"#.to_vec();
+    let (url, _) = fake_cloud_server(429, String::new(), refusal);
+    own_voice_speaks(url, false, "has no credit left").await;
+}
+
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+#[tokio::test]
+async fn row_1409_a_cloud_voice_that_works_says_the_answer_on_the_locked_phone() {
+    use super::answer_voice::AnswerVoice;
+    let tmp = TestTempDir::new("voice-locked-phone-cloud");
+    let (base, _) = fake_cloud_server_multi(2, vec![1, 0, 2, 0]);
+    let (service, engine, vault) = phone_with_a_cloud_voice(&tmp, base, true).await;
+    let mut voice = AnswerVoice::default();
+    for sentence in ["Milk is on your list.", "You have three things to do."] {
+        let ready = voice
+            .say(&service, OWNER, sentence, vault.clone())
+            .await
+            .unwrap();
+        assert_eq!(ready.sample_rate_hz, CLOUD_TTS_SAMPLE_RATE_HZ);
+    }
+    assert!(engine.seen.lock().unwrap().is_empty());
+    assert_eq!(voice.notice(&service), None);
+}
+
+/// Sends its first sound after `first` and the rest after `rest`.
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+fn slow_cloud_server(first: Duration, rest: Duration) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/speech", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let _ = stream.read(&mut [0; 4096]).unwrap();
+        std::thread::sleep(first);
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\n\x01\x00")
+            .unwrap();
+        std::thread::sleep(rest);
+        let _ = stream.write_all(&[2, 0]);
+    });
+    url
+}
+
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+#[tokio::test]
+async fn row_1409_a_slow_cloud_voice_is_heard_once_it_has_begun_or_when_no_other_can_speak() {
+    use super::answer_voice::AnswerVoice;
+    let ms = Duration::from_millis;
+    let cases = [(ms(300), ms(2_200), true), (ms(2_500), ms(0), false)];
+    let heard = cases.map(|(first, rest, own_voice)| async move {
+        let tmp = TestTempDir::new("voice-locked-phone-slow");
+        let url = slow_cloud_server(first, rest);
+        let (service, engine, vault) = phone_with_a_cloud_voice(&tmp, url, own_voice).await;
+        let mut voice = AnswerVoice::default();
+        let ready = voice
+            .say(&service, OWNER, "Milk is on your list.", vault)
+            .await
+            .unwrap();
+        assert_eq!(ready.sample_rate_hz, CLOUD_TTS_SAMPLE_RATE_HZ);
+        assert_eq!(ready.total_bytes, 4, "the whole sentence");
+        assert!(engine.seen.lock().unwrap().is_empty());
+        assert_eq!(voice.notice(&service), None);
+    });
+    let [begun, only] = heard;
+    tokio::join!(begun, only);
+}
+
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+#[tokio::test]
+async fn row_1409_the_room_says_when_the_locked_phone_has_no_voice_at_all() {
+    use super::answer_voice::AnswerVoice;
+    let tmp = TestTempDir::new("voice-locked-phone-none");
+    let nobody = "http://127.0.0.1:1/speech".to_owned();
+    let (service, _, vault) = phone_with_a_cloud_voice(&tmp, nobody, false).await;
+    let mut voice = AnswerVoice::default();
+    let error = voice
+        .say(&service, OWNER, "Milk is on your list.", vault)
+        .await
+        .unwrap_err();
+    assert_eq!(error_code(&error), "voice_model_missing");
+    let (title, body) = voice.notice(&service).unwrap();
+    assert_eq!(title, "The locked phone could only show its answer");
+    assert!(body.contains("could not be reached") && body.contains("Download it"));
+}
+
 #[tokio::test]
 async fn cloud_voice_never_follows_redirects_and_scrubs_provider_errors() {
     // 1. Redirect refusal (`redirects(0)`): target server must never receive a request.
@@ -953,7 +1137,13 @@ async fn cloud_voice_never_follows_redirects_and_scrubs_provider_errors() {
     let (redirect_url, _req) = fake_cloud_server(302, redirect_header, b"moved".to_vec());
     let adapter = CloudVoiceServices::for_test(redirect_url);
     let err = adapter
-        .synthesize(VoiceProvider::Openai, "synthetic-secret-key", "hello", None)
+        .synthesize(
+            VoiceProvider::Openai,
+            "synthetic-secret-key",
+            "hello",
+            None,
+            || {},
+        )
         .unwrap_err();
     assert_eq!(error_code(&err), "voice_synthesis_failed");
     assert!(!error_message(&err).contains("synthetic-secret-key"));
@@ -1002,7 +1192,7 @@ async fn cloud_voice_never_follows_redirects_and_scrubs_provider_errors() {
                 body.as_bytes().to_vec(),
             );
             let err = CloudVoiceServices::for_test(url)
-                .synthesize(provider, "synthetic-secret-echo", "hello", None)
+                .synthesize(provider, "synthetic-secret-echo", "hello", None, || {})
                 .unwrap_err();
             assert_eq!(error_code(&err), expected_code);
             assert!(
@@ -1014,7 +1204,7 @@ async fn cloud_voice_never_follows_redirects_and_scrubs_provider_errors() {
 
     // 3. Invalid characters in key refused before any network dial.
     let err = CloudVoiceServices::for_test("http://127.0.0.1:1/unused".into())
-        .synthesize(VoiceProvider::Openai, "bad\r\nheader", "hello", None)
+        .synthesize(VoiceProvider::Openai, "bad\r\nheader", "hello", None, || {})
         .unwrap_err();
     assert_eq!(error_code(&err), "voice_bad_key");
 }
@@ -1726,4 +1916,25 @@ async fn live_piper_to_whisper_roundtrip() {
             && normalized.contains("error"),
         "expected transcript matching {sentence:?}, got {transcript:?} (normalized: {normalized:?})"
     );
+}
+
+/// Row 1965: the first call on a live voice is told once, also after a restart, and for each owner separately.
+#[test]
+fn row_1965_the_first_use_of_a_live_voice_is_remembered_for_each_owner() {
+    let tmp = TestTempDir::new("voice-live-used");
+    let service = VoiceService::new(tmp.path().to_path_buf());
+    assert!(!service.live_voice_was_used(OWNER));
+    assert!(service
+        .note_live_voice_used(OWNER, "OpenAI live voice")
+        .unwrap());
+    assert!(!service
+        .note_live_voice_used(OWNER, "OpenAI live voice")
+        .unwrap());
+
+    let reloaded = VoiceService::new(tmp.path().to_path_buf());
+    assert!(reloaded.live_voice_was_used(OWNER));
+    assert!(!reloaded
+        .note_live_voice_used(OWNER, "OpenAI live voice")
+        .unwrap());
+    assert!(!reloaded.live_voice_was_used("another-owner"));
 }

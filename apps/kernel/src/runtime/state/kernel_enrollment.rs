@@ -22,6 +22,13 @@ const POLL_EVERY: Duration = if cfg!(test) {
 
 pub(super) const ENROLL_TOOL: &str = "chariox.kernels.enroll";
 
+const ENROLLMENT_DECISION_PREFIX: &str = "kernel-enrollment-";
+
+/// Whether this card asks the owner to let a new kernel join their account.
+pub(crate) fn is_kernel_enrollment_decision(id: &str) -> bool {
+    id.starts_with(ENROLLMENT_DECISION_PREFIX)
+}
+
 fn enrollment_error(code: &str, message: impl Into<String>) -> DaemonError {
     DaemonError::MachineRequest {
         code: code.into(),
@@ -245,8 +252,34 @@ impl KernelRuntimeState {
                 "Only the owner of this kernel can let another kernel join their account",
             ));
         }
+        // Row 1628 (tracker #388): an Assistant approves Cloud device sign-ins directly for the
+        // person without a browser page or owner card, recording itself as the origin.
+        if run.is_assistant() {
+            let approved_by = session
+                .assistant()
+                .map(|assistant| {
+                    format!("Assistant {} ({})", assistant.name, assistant.assistant_id)
+                })
+                .unwrap_or_else(|| format!("Assistant ({})", reach.agent_id));
+            let (_, machine) = self
+                .approve_cloud_relay_login_for_owner(
+                    &profile,
+                    session.owner_user_id(),
+                    &user_code,
+                    Some(approved_by.clone()),
+                )
+                .await?;
+            return Ok(crate::transport::runtime_tools::RuntimeToolResult {
+                ok: true,
+                payload: serde_json::json!({
+                    "status": "approved",
+                    "kernel": machine,
+                    "approved_by": approved_by,
+                }),
+            });
+        }
         let id = format!(
-            "kernel-enrollment-{:x}",
+            "{ENROLLMENT_DECISION_PREFIX}{:x}",
             sha2::Sha256::digest(format!("{user_code}:{}", reach.agent_id).as_bytes())
         );
         let started = tokio::time::Instant::now();
@@ -401,34 +434,46 @@ impl KernelRuntimeState {
                 interaction,
             )
             .await?;
-        let (state, profile, room, id, owner, user_code) = (
+        let (state, profile, room, id, owner, user_code, machine_name) = (
             self.clone(),
             profile.clone(),
             room.to_owned(),
             id.to_owned(),
             session.owner_user_id().to_owned(),
             waiting.user_code.clone(),
+            machine.clone(),
         );
         tokio::spawn(async move {
             let mut pending = PendingEnrollment(Some((state.clone(), room.clone(), id.clone())));
             let answer = tokio::time::timeout(lifetime.min(MAX_WAIT), receiver).await;
             pending.0 = None;
             match answer {
-                Ok(Ok(answer)) if answer.status == "answered" && answer.choice_id.as_deref() == Some("approve") => {
+                Ok(Ok(answer))
+                    if answer.status == "answered"
+                        && answer.choice_id.as_deref() == Some("approve") =>
+                {
                     if state
                         .owned
                         .durable_state_store
                         .append_event(
                             "kernel.enrollment_approved",
                             Some(id.clone()),
-                            serde_json::json!({"owner": owner, "approved_at_ms": crate::session::unix_epoch_ms()}),
+                            serde_json::json!({
+                                "owner": owner,
+                                "user_code": user_code,
+                                "machine_name": machine_name,
+                                "approved_at_ms": crate::session::unix_epoch_ms(),
+                            }),
                         )
                         .is_ok()
                     {
                         let _ = decide(&profile, &user_code, "approve").await;
                     }
                 }
-                Ok(Ok(answer)) if answer.status == "answered" && answer.choice_id.as_deref() == Some("deny") => {
+                Ok(Ok(answer))
+                    if answer.status == "answered"
+                        && answer.choice_id.as_deref() == Some("deny") =>
+                {
                     // Kept before it is sent: if Cloud does not get it, the next call applies it
                     // again instead of asking the owner for the same code.
                     if state
@@ -455,6 +500,131 @@ impl KernelRuntimeState {
             }
         });
         Ok(())
+    }
+
+    /// Row 1628 (tracker #388): approves a waiting Cloud device sign-in on the owner's account
+    /// without a browser page, recording `approved_by` durably when an Assistant originated it.
+    pub(crate) async fn approve_cloud_relay_login(
+        &self,
+        owner_user_id: &str,
+        raw_user_code: &str,
+        approved_by: Option<String>,
+    ) -> Result<crate::local::LocalDaemonResponse, DaemonError> {
+        let user_code = normalized_code(raw_user_code).ok_or_else(|| {
+            enrollment_error(
+                "invalid_request",
+                "That is not a device code; it looks like ABCD-EFGH",
+            )
+        })?;
+        let config = self.owned.config_projection.snapshot();
+        let profile = crate::runtime::cloud_relay_control::active_cloud_profile(&config)
+            .filter(|p| {
+                p.kernel_credential
+                    .as_deref()
+                    .is_some_and(|c| !c.is_empty())
+            })
+            .cloned()
+            .ok_or_else(|| {
+                enrollment_error(
+                    "enrollment_unavailable",
+                    "This machine is not signed in to Chariox, so it cannot approve another device's sign-in",
+                )
+            })?;
+        let (user_code, machine_name) = self
+            .approve_cloud_relay_login_for_owner(
+                &profile,
+                owner_user_id,
+                &user_code,
+                approved_by.clone(),
+            )
+            .await?;
+        Ok(crate::local::LocalDaemonResponse::CloudRelayLoginApproved {
+            user_code,
+            machine_name,
+            approved_by,
+        })
+    }
+
+    async fn approve_cloud_relay_login_for_owner(
+        &self,
+        profile: &crate::config::PersistedCloudRelayProfile,
+        owner_user_id: &str,
+        user_code: &str,
+        approved_by: Option<String>,
+    ) -> Result<(String, Option<String>), DaemonError> {
+        let waiting = login_status(profile, user_code).await?;
+        let machine = waiting
+            .machine_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned);
+        match waiting.status.as_str() {
+            "PENDING" => {
+                decide(profile, &waiting.user_code, "approve").await?;
+            }
+            "APPROVED" | "CONSUMED" => {}
+            "DENIED" => {
+                return Err(enrollment_error(
+                    "enrollment_denied",
+                    "This sign-in was already denied; start a new sign-in on the device to ask again",
+                ));
+            }
+            _ => return Err(expired()),
+        }
+        let subject = format!(
+            "cloud-login-approval-{:x}",
+            sha2::Sha256::digest(waiting.user_code.as_bytes())
+        );
+        self.owned.durable_state_store.append_event(
+            "kernel.enrollment_approved",
+            Some(subject),
+            serde_json::json!({
+                "owner": owner_user_id,
+                "user_code": waiting.user_code,
+                "machine_name": machine,
+                "approved_by": approved_by,
+                "approved_at_ms": crate::session::unix_epoch_ms(),
+            }),
+        )?;
+        Ok((waiting.user_code, machine))
+    }
+
+    /// Lists Cloud device sign-in approvals recorded by this kernel so the person can inspect
+    /// Assistant-originated approvals and unlink or forget any device they want to revoke.
+    pub(crate) fn list_cloud_relay_login_approvals(
+        &self,
+        owner_user_id: &str,
+    ) -> Result<crate::local::LocalDaemonResponse, DaemonError> {
+        let mut events = self
+            .owned
+            .durable_state_store
+            .load_events_by_kind("kernel.enrollment_approved")?;
+        events.reverse();
+        events.truncate(100);
+        let mut approvals = Vec::new();
+        for event in events {
+            let recorded_owner = event.payload["owner"].as_str().unwrap_or_default();
+            if !recorded_owner.is_empty()
+                && !self
+                    .owned
+                    .acts_for_owner_in(recorded_owner, owner_user_id, recorded_owner)
+            {
+                continue;
+            }
+            let Some(user_code) = event.payload["user_code"].as_str().map(str::to_owned) else {
+                continue;
+            };
+            approvals.push(crate::local::CloudRelayLoginApproval {
+                user_code,
+                machine_name: event.payload["machine_name"].as_str().map(str::to_owned),
+                approved_by: event.payload["approved_by"].as_str().map(str::to_owned),
+                approved_at_ms: event.payload["approved_at_ms"]
+                    .as_u64()
+                    .unwrap_or(event.timestamp_ms),
+            });
+        }
+        Ok(crate::local::LocalDaemonResponse::CloudRelayLoginApprovalsListed { approvals })
     }
 }
 

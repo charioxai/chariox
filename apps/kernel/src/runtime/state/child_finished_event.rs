@@ -57,6 +57,36 @@ impl KernelRuntimeState {
         Ok(())
     }
 
+    /// The delegate registration of a child placed in another Room belongs to the parent's Room.
+    /// Its original receipt stays with the child's task in its own Room.
+    pub(super) fn settle_in_parent_room(
+        &self,
+        task: &AgentTaskExecution,
+        public_answer: Option<&serde_json::Value>,
+    ) -> Result<(), DaemonError> {
+        let agents = &self.owned.agent_store;
+        let Some(room) = agents
+            .get_agent(&task.agent_id)
+            .ok()
+            .and_then(|child| agents.get_agent(child.parent_agent_id()?).ok())
+            .map(|parent| parent.session_id().to_owned())
+            .filter(|room| room != &task.room_id)
+        else {
+            return Ok(());
+        };
+        self.owned
+            .durable_state_store
+            .agent_lifecycle(Operation::SourceOutcome {
+                room,
+                source: task.task_id.clone(),
+                occurrence: format!("task-terminal-{}", task.task_id),
+                now: crate::session::unix_epoch_ms(),
+                public_answer: public_answer.cloned(),
+                success: task.state == ExecutionState::Done,
+            })?;
+        Ok(())
+    }
+
     async fn record_child_finished(
         &self,
         task: &AgentTaskExecution,
@@ -82,7 +112,8 @@ impl KernelRuntimeState {
             return Ok(None);
         };
         let parent = match self.owned.agent_store.get_agent(parent_id) {
-            Ok(parent) if !parent.archived() => parent,
+            // What a visitor's agent answers is for its visitor alone.
+            Ok(parent) if !parent.archived() && !child.answers_visitor() => parent,
             _ => {
                 self.child_end_told(task, told_claim, None)?;
                 return Ok(None);
@@ -129,6 +160,11 @@ impl KernelRuntimeState {
         let delivered_at_ms = crate::session::unix_epoch_ms();
         let finish_to_inbox_ms = delivered_at_ms.saturating_sub(finished_at_ms);
         let event_answer = child_finished_answer(task, &outcome, deadline_reached, public_answer);
+        // This task ended; the parent must not take the child for finished while another one is open.
+        let other_tasks_unfinished = self
+            .owned
+            .durable_state_store
+            .agent_has_other_unfinished_task(&task.room_id, &task.agent_id, &task.task_id)?;
         let mut event = ledger::occurrence(
             parent.session_id(),
             parent.id(),
@@ -148,6 +184,7 @@ impl KernelRuntimeState {
                 "delivered_at_ms": delivered_at_ms,
                 "finish_to_inbox_ms": finish_to_inbox_ms,
                 "deadline_reached": deadline_reached,
+                "other_tasks_unfinished": other_tasks_unfinished,
                 "resumes_at_ms": child.usage_limit_stop().and_then(|stop| match stop.state {
                     crate::agent::UsageLimitStopState::Armed { at_ms } => Some(at_ms),
                     _ => None,
@@ -155,6 +192,7 @@ impl KernelRuntimeState {
                 "public_answer": event_answer,
             }),
         );
+        self.owned.tell_work_going_on(task, &mut event.payload)?;
         event.urgent = true;
         self.child_end_told(task, told_claim, Some(event))?;
         crate::logging::info_with_fields(
@@ -172,19 +210,9 @@ impl KernelRuntimeState {
                 "remote_execution": child.remote_execution().is_some(),
             }),
         );
-        if parent.session_id() != task.room_id {
-            // The delegate registration belongs to the parent Room. Its original receipt stays
-            // with the child's task in its own Room.
-            self.owned
-                .durable_state_store
-                .agent_lifecycle(Operation::SourceOutcome {
-                    room: parent.session_id().into(),
-                    source: task.task_id.clone(),
-                    occurrence: format!("task-terminal-{}", task.task_id),
-                    now: crate::session::unix_epoch_ms(),
-                    public_answer: public_answer.cloned(),
-                    success: task.state == ExecutionState::Done,
-                })?;
+        // Work the finished turn left running keeps the delegation open: Stop reaches it there.
+        if !self.owned.finished_task_left_work(task)? {
+            self.settle_in_parent_room(task, public_answer)?;
         }
         Ok(Some((
             parent.session_id().to_owned(),

@@ -7,6 +7,13 @@ pub(crate) enum ProviderLaunchStartOutcome {
     Started(crate::app::StartedProviderLaunch, u64),
 }
 
+/// How the start of a run for a prompt came out.
+pub(crate) enum PromptProviderStart {
+    Live(String),
+    /// A Stop ended it: the prompt it was started for ends as a stopped turn.
+    Stopped(crate::durable_state::agent_lifecycle::CancelInitiator),
+}
+
 impl KernelRuntimeState {
     pub(crate) async fn launch_provider_for_remote_lease_detached(
         &self,
@@ -145,6 +152,16 @@ impl KernelRuntimeState {
         caller_user_id: &str,
         external_grant_id: Option<&str>,
     ) -> Result<Option<crate::local::LocalDaemonResponse>, DaemonError> {
+        // On the heap: its steps together are too large for the stack of a caller's task.
+        Box::pin(self.launch_remote_native_run(request, caller_user_id, external_grant_id)).await
+    }
+
+    async fn launch_remote_native_run(
+        &self,
+        request: &crate::local::LaunchProviderRunRequest,
+        caller_user_id: &str,
+        external_grant_id: Option<&str>,
+    ) -> Result<Option<crate::local::LocalDaemonResponse>, DaemonError> {
         self.authorize_provider_launch_grant(external_grant_id, request)?;
         if !request.native_tui {
             return Ok(None);
@@ -181,6 +198,11 @@ impl KernelRuntimeState {
                 operation: "launch provider run",
             });
         }
+        if agent.remote_execution().is_none() {
+            return Ok(None);
+        }
+        Box::pin(self.confirm_remote_worker_format(&agent_id)).await?;
+        let agent = self.owned.agent_store.get_agent(&agent_id)?;
         let Some(remote_execution) = agent.remote_execution().cloned() else {
             return Ok(None);
         };
@@ -233,7 +255,7 @@ impl KernelRuntimeState {
                     let session_id = refresh_session_id.clone();
                     let caller_user_id = refresh_caller_user_id.clone();
                     Box::pin(async move {
-                        let agent = state.refresh_remote_agent_binding_authorized(&agent_id).await?;
+                        let agent = state.refresh_idle_remote_agent_binding_authorized(&agent_id).await?;
                         if agent.session_id() != session_id {
                             return Err(DaemonError::AgentNotInSession {
                                 session_id,
@@ -577,8 +599,23 @@ impl KernelRuntimeState {
 
     /// Runs the provider handshake of a run started for a turn without the app, so a provider
     /// slow to answer holds back only that turn, then takes the run live under the app. It goes
-    /// on by itself when its caller goes away: a started run never stays Starting.
+    /// on by itself when its caller goes away: a started run never stays Starting. A Stop that ends
+    /// the start is no failure: the caller ends the prompt it started the run for (row 1527).
     pub(super) async fn finish_prompt_provider_start(
+        &self,
+        started: crate::app::PromptProviderRun,
+    ) -> Result<PromptProviderStart, DaemonError> {
+        let run_id = started.provider_run_id().to_string();
+        match self.await_prompt_provider_start(started).await {
+            Ok(provider_run_id) => Ok(PromptProviderStart::Live(provider_run_id)),
+            Err(error) => self
+                .start_stopped_by(&run_id)
+                .map(PromptProviderStart::Stopped)
+                .ok_or(error),
+        }
+    }
+
+    pub(super) async fn await_prompt_provider_start(
         &self,
         started: crate::app::PromptProviderRun,
     ) -> Result<String, DaemonError> {
@@ -589,22 +626,236 @@ impl KernelRuntimeState {
             operation: "initialize provider runtime",
             message: error.to_string(),
         };
+        let run_id = started.provider_run_id().to_string();
+        let start_cancel = self.owned.provider_store.start_cancellation(&run_id);
+        let task_cancel = start_cancel.clone();
         let state = self.clone();
-        tokio::spawn(async move {
+        let handle = tokio::spawn(async move {
             let _permit = state
                 .provider_runtime_lanes
                 .acquire(started.provider_run_id())
                 .await;
-            let handshake = started.handshake(state.owned.provider_store.spawn_gate());
+            if let Ok(run) = state
+                .owned
+                .provider_store
+                .get_run(started.provider_run_id())
+            {
+                state.owned.tell_opencode_is_being_prepared(&run);
+            }
+            let handshake = started.handshake(state.owned.provider_store.spawn_gate(), task_cancel);
             let binding = tokio::task::spawn_blocking(handshake)
                 .await
                 .unwrap_or_else(|error| Err(handshake_failed(error)));
+            // The handshake has answered: from here the caller gets this task's own result. The
+            // cleanup of a failed start ends the run, which must not read as a Stop.
+            state
+                .owned
+                .provider_store
+                .clear_start_cancellation(started.provider_run_id());
             state
                 .with_app_side_effect(|app| app.finish_prompt_provider_run(started, binding))
                 .await
+        });
+        tokio::select! {
+            result = handle => result.unwrap_or_else(|error| Err(handshake_failed(error))),
+            _ = start_cancel.cancelled() => Err(DaemonError::InvalidProviderRunState {
+                provider_run_id: run_id,
+                state: crate::provider::ProviderRunState::Ended,
+                operation: "finish prompt provider start",
+            }),
+        }
+    }
+
+    /// Who stopped `run_id` while it was still starting, once its start has failed.
+    pub(super) fn start_stopped_by(
+        &self,
+        run_id: &str,
+    ) -> Option<crate::durable_state::agent_lifecycle::CancelInitiator> {
+        self.owned
+            .provider_store
+            .get_run(run_id)
+            .ok()?
+            .start_stopped_by()
+    }
+
+    /// The prompt that was to run on a stopped start stays in the conversation as a stopped turn.
+    pub(super) fn settle_prompt_of_stopped_start(
+        &self,
+        prepared: &crate::app::KernelPreparedPromptSubmission,
+        stopped_by: crate::durable_state::agent_lifecycle::CancelInitiator,
+    ) -> Result<crate::app::KernelPromptSubmission, DaemonError> {
+        let mut submission = self.owned.admit_prompt_of_stopped_start(prepared)?;
+        if let crate::session::PromptSubmissionOutcome::Started { prompt } = &submission.outcome {
+            submission.session = self.end_turn_of_stopped_start(
+                &prepared.session_id,
+                prompt.target_agent_id(),
+                prompt.id(),
+                stopped_by,
+            )?;
+        }
+        Ok(submission)
+    }
+
+    /// The same for the queued prompt `queue_id`. Whether the queue has another prompt to go on
+    /// with, which is the caller's part: `false` when `queue_id` still heads it.
+    pub(super) fn settle_queued_prompt_of_stopped_start(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        queue_id: &str,
+        stopped_by: crate::durable_state::agent_lifecycle::CancelInitiator,
+    ) -> Result<bool, DaemonError> {
+        if let Some(prompt) = self
+            .owned
+            .activate_queued_prompt_of_stopped_start(session_id, agent_id, queue_id)?
+        {
+            match self.end_local_turn_without_provider(
+                session_id,
+                agent_id,
+                prompt.id(),
+                stopped_by,
+            ) {
+                Ok(_) | Err(DaemonError::NoActivePrompt { .. }) => {}
+                Err(error) => return Err(error),
+            }
+            self.owned.session_snapshot(session_id)?;
+            return Ok(true);
+        }
+        // It left the queue with its cancelled task, or another turn runs.
+        let session = self.owned.session_store.get_session(session_id)?;
+        Ok(self
+            .owned
+            .prompt_state_owner
+            .peek_next_queued_prompt(&session, agent_id)
+            .is_some_and(|head| head.id() != queue_id))
+    }
+
+    /// The turn of a prompt whose agent was stopped before its start was through (row 1527) ends
+    /// as any stopped turn. What waits behind it starts by itself and holds back no answer. A turn
+    /// that a second Stop has ended already is over: its own ending moves the queue on.
+    pub(super) fn end_turn_of_stopped_start(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        prompt_id: &str,
+        stopped_by: crate::durable_state::agent_lifecycle::CancelInitiator,
+    ) -> Result<crate::session::RuntimeSession, DaemonError> {
+        match self.end_local_turn_without_provider(session_id, agent_id, prompt_id, stopped_by) {
+            Ok(cancellation) => {
+                let state = self.clone();
+                let (session, agent) = (session_id.to_string(), agent_id.to_string());
+                tokio::spawn(async move {
+                    state
+                        .start_queue_head_after_cancellation(&session, &agent, cancellation)
+                        .await;
+                });
+            }
+            Err(DaemonError::NoActivePrompt { .. }) => {}
+            Err(error) => return Err(error),
+        }
+        self.owned.session_snapshot(session_id)
+    }
+
+    pub(crate) fn starting_run_id_without_active_prompt(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+    ) -> Option<String> {
+        let run = self
+            .owned
+            .provider_store
+            .get_run_for_agent(session_id, agent_id)?;
+        if run.state() != crate::provider::ProviderRunState::Starting {
+            return None;
+        }
+        let has_active_prompt = self.agent_has_active_prompt(session_id, agent_id).ok()?;
+        (!has_active_prompt).then(|| run.id().to_string())
+    }
+
+    pub(crate) fn agent_has_active_prompt(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+    ) -> Result<bool, DaemonError> {
+        let session = self.owned.session_store.get_session(session_id)?;
+        Ok(self
+            .owned
+            .prompt_state_owner
+            .active_prompt_for_agent(&session, agent_id)
+            .is_some())
+    }
+
+    /// Ends the observed `Starting` run for Stop only if, under the app lock at the mutation
+    /// boundary, that exact run is still `Starting` and the agent still has no active prompt.
+    /// Returns `Ok(false)` when startup already completed or a prompt started, so Stop continues
+    /// through the ordinary agent-actor cancellation path.
+    pub(crate) async fn end_starting_provider_run_for_stop(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        attachment_id: &str,
+        expected_run_id: &str,
+    ) -> Result<bool, DaemonError> {
+        let stopped_by = self.owned.cancel_initiator(attachment_id);
+        let session_id = session_id.to_string();
+        let agent_id = agent_id.to_string();
+        let expected_run_id = expected_run_id.to_string();
+        self.with_app_side_effect(move |app| {
+            let Some(run) = app.providers().get_run_for_agent(&session_id, &agent_id) else {
+                return Ok(false);
+            };
+            if run.id() != expected_run_id
+                || run.state() != crate::provider::ProviderRunState::Starting
+            {
+                return Ok(false);
+            }
+            if app
+                .prompt_owner_active_prompt_for_agent(&session_id, &agent_id)?
+                .is_some()
+            {
+                return Ok(false);
+            }
+            app.providers()
+                .note_start_stopped(&expected_run_id, stopped_by)?;
+            if let Err(error) = app.end_agent_provider_run(&session_id, &agent_id) {
+                app.providers().forget_start_stopped(&expected_run_id);
+                return Err(error);
+            }
+            Ok(true)
         })
         .await
-        .unwrap_or_else(|error| Err(handshake_failed(error)))
+    }
+
+    /// Whether another agent of the Room gets its provider while the handshake `hold` holds is
+    /// still waiting, as during OpenCode's install. Ends the hold.
+    #[cfg(test)]
+    pub(super) async fn another_agent_starts_during(
+        &self,
+        hold: &crate::provider::ProviderInitializationHold,
+        session_id: &str,
+    ) -> bool {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !hold.entered() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the first agent's start should reach its handshake");
+        let started = self
+            .with_app_side_effect(|app| {
+                let other = crate::app::KernelSessionService::new(app).spawn_agent(
+                    crate::agent::CreateAgentRequest::new(session_id, "dev-stub"),
+                )?;
+                app.start_prompt_provider_run_for_agent(session_id, other.id())
+            })
+            .await
+            .expect("the second agent's provider should start");
+        self.finish_prompt_provider_start(started)
+            .await
+            .expect("the second agent's provider should be ready");
+        let during = hold.holding();
+        hold.release();
+        during
     }
 
     /// Runs on a blocking thread; refused once the kernel stops (see the store's).
@@ -613,6 +864,7 @@ impl KernelRuntimeState {
         run: &crate::provider::RuntimeProviderRun,
         credentials: &crate::provider::ProviderCredentialEnvironment,
     ) -> Result<Option<crate::provider::ProviderRuntimeBinding>, DaemonError> {
+        self.owned.tell_opencode_is_being_prepared(run);
         self.owned
             .provider_store
             .initialize_runtime_binding_with_credentials(run, credentials)
@@ -668,6 +920,7 @@ impl KernelRuntimeState {
                         retry_metaagent_event_dispatches
                             .project_queue_promotions
                             .push((run.session_id().to_string(), agent_id.to_string()));
+                        owned.log_ready_run_queue_look(&run, agent_id);
                         let _ = owned.session_snapshot(run.session_id());
                     }
                 }

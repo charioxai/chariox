@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 // MP-08/MP-10/MP-11: cross-origin child frames (plan 2.4). The same v2 observer
 // runs in each child frame's own isolated world, reached through the page's
 // CDP session (in-process frames) or the frame's flat OOPIF session. Child ids
@@ -26,7 +28,7 @@ const OPS = {
   children: slot => ({ children: list => list.map(id(slot)), nodes: list => list.map(record => rebaseRecord(record, slot)) }),
   attr: slot => ({ name: same, value: same }), text: () => ({ text: same }), form: () => ({ form: same }), scroll: () => ({ scroll: same }), size: () => ({ size: same }), state: () => ({ state: same }),
   css: slot => ({ css: text => rebaseCss(text, slot) }), adopted: slot => ({ sheets: list => list.map(text => rebaseCss(text, slot)) }), res: slot => ({ res: key => key && rebaseKey(key, slot) }), fragment: () => ({ fragment: same }),
-  fonts: () => ({ required: same, absent: same }),
+  fonts: () => ({ required: same, absent: same }), gutter: () => ({ width: same, hidden: same }),
 };
 const DELTA = slot => ({ ops: list => list.map(op => rebaseOp(op, slot)), changed: list => list.map(id(slot)), resources: list => list.map(d => ({ ...d, key: rebaseKey(d.key, slot), slot })),
   focused: value => value ? rebaseId(value, slot) : null, selection: value => value ? { ...value, anchor_id: rebaseId(value.anchor_id, slot), focus_id: rebaseId(value.focus_id, slot) } : null,
@@ -128,21 +130,22 @@ export class MirrorFrames {
   // session; the CSS op is rebased into the frame slot like its records.
   async sheetOps(child, slot, sheets = []) {
     const ops = [], reads = new Map();
-    const read = url => {
-      if (!reads.has(url)) {
-        reads.set(url, this.mirror.crossOriginSheet(child, url).catch(error => {
+    const read = sheet => {
+      const key = `${sheet.url}\0${sheet.text ?? ''}`; // an inline sheet's address is its document's: its imports start there
+      if (!reads.has(key)) {
+        reads.set(key, this.mirror.crossOriginSheet(child, sheet.url, null, false, sheet.text).catch(error => {
           if (error?.mirrorReason === 'css_incomplete') throw error;
           this.failed('sheet', error);
           return null;
         }));
       }
-      return reads.get(url);
+      return reads.get(key);
     };
     for (let at = 0; at < sheets.length; at += 4) {
-      const batch = await Promise.all(sheets.slice(at, at + 4).map(async ({ id, url }) => {
+      const batch = await Promise.all(sheets.slice(at, at + 4).map(async sheet => {
         // An incomplete copy is never published: the verdict reaches the caller, which shows the frame as video.
-        const text = await read(url);
-        return text !== null ? [rebaseOp({ op: 'css', id, css: text }, slot)] : [];
+        const text = await read(sheet);
+        return text !== null ? [rebaseOp({ op: 'css', id: sheet.id, css: text }, slot)] : [];
       }));
       ops.push(...batch.flat());
     }

@@ -3,12 +3,13 @@
 // The provider icon in a pane header. Its menu lists the agent's settings and the Archive and Delete actions.
 import { memo, useCallback, useEffect, useRef, useState, type ReactNode } from "react"
 
-import type { AgentRef, Navigator, RoomAgent, RoomTranscript } from "@chariox/terminal-domain"
+import type { AgentRef, Navigator, RoomAgent, RoomSession, RoomTranscript } from "@chariox/terminal-domain"
 
 import type { ReportedSettings } from "./agent-settings.js"
 import { DismissWhileLoading, openedSurface } from "./lazy-surfaces.js"
 import { ActionControl } from "./action-control.js"
 import { ProviderIcon } from "./provider-icon.js"
+import { useRoomState, type RoomState } from "./use-room-state.js"
 
 type DeleteAgent = Pick<RoomAgent, "name" | "provider"> & Partial<RoomAgent>
 type AgentTranscripts = Readonly<Record<string, RoomTranscript>>
@@ -17,7 +18,13 @@ type SubAgentOptionsMenuProps = { readonly name: string; readonly settings: Repo
 const agentOptionsMenuSurface = openedSurface("agent-options-menu.load", () => import("./agent-options-menu.js"), (module, props: AgentOptionsMenuProps) => <module.AgentOptionsMenuBody {...props} />, () => null, props => <DismissWhileLoading anchor={props.trigger} onClose={props.onClose} />)
 const subAgentOptionsMenuSurface = openedSurface("sub-agent-options-menu.load", () => import("./agent-options-menu.js"), (module, props: SubAgentOptionsMenuProps) => <module.SubAgentOptionsMenuBody {...props} />, () => null, props => <DismissWhileLoading anchor={props.trigger} onClose={props.onClose} />)
 
-export const AgentConfig = memo(function AgentConfig({ ready = true, agent, transcripts, status, idle = false, deskActive = true, navigator, target }: { readonly ready?: boolean; readonly deskActive?: boolean; readonly navigator: Navigator; readonly target: AgentRef; readonly agent: DeleteAgent; readonly transcripts?: AgentTranscripts; readonly status: ReactNode; readonly idle?: boolean }) {
+const transcriptsOf = (state: RoomState) => state.transcripts
+/** The open menu says what a delete would stop, so it follows the Room's conversations; the pane it belongs to need not. */
+function OpenAgentMenu({ session, ...menu }: Omit<AgentOptionsMenuProps, "transcripts"> & { readonly session: RoomSession }) {
+  return <agentOptionsMenuSurface.Surface {...menu} transcripts={useRoomState(session, transcriptsOf)} />
+}
+
+export const AgentConfig = memo(function AgentConfig({ ready = true, agent, session, status, idle = false, deskActive = true, navigator, target }: { readonly ready?: boolean; readonly deskActive?: boolean; readonly navigator: Navigator; readonly target: AgentRef; readonly agent: DeleteAgent; readonly session: RoomSession; readonly status: ReactNode; readonly idle?: boolean }) {
   const trigger = useRef<HTMLButtonElement | null>(null)
   const [menu, setMenu] = useState(false)
   const close = useCallback(() => setMenu(false), [])
@@ -29,7 +36,7 @@ export const AgentConfig = memo(function AgentConfig({ ready = true, agent, tran
         <ActionControl action="agent.setting"><button ref={trigger} type="button" className="agent-config-menu-trigger" data-tooltip-shortcut="agentSettings" data-tooltip={`${agent.provider} options`} aria-label={`${agent.provider} options for ${agent.name}`} aria-haspopup="menu" aria-expanded={menu}
           onPointerDown={event => event.stopPropagation()} onClick={() => setMenu(open => !open)}><ProviderIcon provider={agent.provider} /></button></ActionControl>
       </span>
-      {menu && deskActive && trigger.current ? <agentOptionsMenuSurface.Surface agent={agent} ready={ready} navigator={navigator} target={target} transcripts={transcripts} trigger={trigger.current} onClose={close} /> : null}
+      {menu && deskActive && trigger.current ? <OpenAgentMenu session={session} agent={agent} ready={ready} navigator={navigator} target={target} trigger={trigger.current} onClose={close} /> : null}
     </span>
   )
 })

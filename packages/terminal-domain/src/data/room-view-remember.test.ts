@@ -22,7 +22,7 @@ test("MP-08 the remembered Room keeps its queued prompts and nothing that grants
 
 // A stop can be resumed or decided in another client while this one is away, so a reopened Room shows none until the kernel answers.
 test("the remembered Room keeps no usage-limit decision", () => {
-  const agent = { id: "a1", name: "agent-1", provider: "codex", model: "gpt-0-demo", unread: false, status: "idle", banners: [], interactions: [], decisions: [], usageLimit: { provider: "codex", accountProfile: "default", accountLabel: "codex-1", resumesAtMs: 1, decision: { state: "asking" } } }
+  const agent = { id: "a1", name: "agent-1", provider: "codex", model: "gpt-0-demo", unread: false, status: "idle", banners: [], interactions: [], decisions: [], usageLimit: { promptId: "p1", provider: "codex", accountProfile: "default", accountLabel: "codex-1", resumesAtMs: 1, decision: { state: "asking" } } }
   const kept = roomViewResource.sanitize({ title: "Room", agents: [agent], transcripts: {} })!
   assert.equal("usageLimit" in kept.agents[0]!, false)
 })

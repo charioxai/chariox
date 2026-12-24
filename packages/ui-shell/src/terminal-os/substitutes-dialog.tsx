@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Lazy-loaded fallback substitutes dialog opened from the prompt footer (Row 722).
 // Reuses Overlay, room-setup-row pickers, and standard dialog action buttons; no dialog header/X (UI Rule 2).
+import { SelectField } from "../design-system/SelectField.js"
+import { ActionButton } from "../design-system/ActionButton.js"
 import { memo, useEffect, useMemo, useState, useSyncExternalStore } from "react"
 import {
   formatBackendProviderLabel,
@@ -193,30 +195,27 @@ export const SubstitutesDialogContent = memo(function SubstitutesDialogContent({
                     </span>
                   </div>
                   <div style={{ display: "flex", alignItems: "center", gap: "var(--density-pad-block)", flexShrink: 0 }}>
-                    <button
-                      type="button"
-                      className="button-secondary button-compact"
+                    <ActionButton
+                      kind="secondary" compact
                       data-action="move-substitute-up"
                       aria-label={`Move substitute ${index + 1} up`}
                       disabled={busy || index === 0}
                       onClick={() => { void apply({ Move: { from_index: index, to_index: index - 1 } }) }}
-                    >Up</button>
-                    <button
-                      type="button"
-                      className="button-secondary button-compact"
+                    >Up</ActionButton>
+                    <ActionButton
+                      kind="secondary" compact
                       data-action="move-substitute-down"
                       aria-label={`Move substitute ${index + 1} down`}
                       disabled={busy || index === list.length - 1}
                       onClick={() => { void apply({ Move: { from_index: index, to_index: index + 1 } }) }}
-                    >Down</button>
-                    <button
-                      type="button"
-                      className="button-secondary button-compact"
+                    >Down</ActionButton>
+                    <ActionButton
+                      kind="secondary" compact
                       data-action="remove-substitute"
                       aria-label={`Remove substitute ${index + 1}`}
                       disabled={busy}
                       onClick={() => { void apply({ Remove: { index } }) }}
-                    ><Icon name="trash" /></button>
+                    ><Icon name="trash" /></ActionButton>
                   </div>
                 </div>
               )
@@ -227,8 +226,7 @@ export const SubstitutesDialogContent = memo(function SubstitutesDialogContent({
         <div className="room-setup-list">
           <label className="room-setup-row">
             <span className="room-setup-label">Provider</span>
-            <select
-              className="ui-select"
+            <SelectField
               aria-label="Substitute provider"
               data-substitute-field="provider"
               disabled={busy || providerChoices.length === 0}
@@ -237,14 +235,13 @@ export const SubstitutesDialogContent = memo(function SubstitutesDialogContent({
             >
               {providerChoices.length === 0 ? <option value={provider}>{formatBackendProviderLabel(provider)}</option> : null}
               {providerChoices.map(choice => <option key={choice.value} value={choice.value}>{choice.label}</option>)}
-            </select>
+            </SelectField>
           </label>
 
           {accountChoices.length > 0 ? (
             <label className="room-setup-row">
               <span className="room-setup-label">Account</span>
-              <select
-                className="ui-select"
+              <SelectField
                 aria-label="Substitute account"
                 data-substitute-field="account"
                 disabled={busy}
@@ -253,14 +250,13 @@ export const SubstitutesDialogContent = memo(function SubstitutesDialogContent({
               >
                 <option value="default">Default account</option>
                 {accountChoices.map(choice => <option key={choice.value} value={choice.value}>{choice.label}</option>)}
-              </select>
+              </SelectField>
             </label>
           ) : null}
 
           <label className="room-setup-row">
             <span className="room-setup-label">Model</span>
-            <select
-              className="ui-select"
+            <SelectField
               aria-label="Substitute model"
               data-substitute-field="model"
               disabled={busy || modelChoices.length === 0}
@@ -269,14 +265,13 @@ export const SubstitutesDialogContent = memo(function SubstitutesDialogContent({
             >
               {modelChoices.length === 0 ? <option value="">{modelCatalogLoaded ? "No models available" : "Loading models…"}</option> : null}
               {modelChoices.map(choice => <option key={choice.value} value={choice.value}>{choice.label}</option>)}
-            </select>
+            </SelectField>
           </label>
 
           {variantChoices.length > 0 ? (
             <label className="room-setup-row">
               <span className="room-setup-label">Variant</span>
-              <select
-                className="ui-select"
+              <SelectField
                 aria-label="Substitute variant"
                 data-substitute-field="variant"
                 disabled={busy}
@@ -285,7 +280,7 @@ export const SubstitutesDialogContent = memo(function SubstitutesDialogContent({
               >
                 <option value="">Default</option>
                 {variantChoices.map(choice => <option key={choice.value} value={choice.value}>{choice.label}</option>)}
-              </select>
+              </SelectField>
             </label>
           ) : null}
         </div>
@@ -294,7 +289,7 @@ export const SubstitutesDialogContent = memo(function SubstitutesDialogContent({
 
         <div className="work-editor-actions">
           {list.length > 0 ? (
-            <button type="button" className="button-secondary" data-action="clear-substitutes" disabled={busy} onClick={() => { void apply({ Clear: {} }) }}>Clear all</button>
+            <ActionButton kind="secondary" data-action="clear-substitutes" disabled={busy} onClick={() => { void apply({ Clear: {} }) }}>Clear all</ActionButton>
           ) : null}
           <button type="button" className="work-editor-save" data-action="add-substitute" disabled={busy || !canAdd} onClick={add}>Add substitute</button>
         </div>

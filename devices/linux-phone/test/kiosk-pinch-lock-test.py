@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-FileCopyrightText: Chariox contributors
+# SPDX-License-Identifier: AGPL-3.0-only
 """Verify OnePlus 6 kiosk Chromium launch disables pinch-zoom and overscroll navigation (Row 1432)."""
 from pathlib import Path
 import shlex

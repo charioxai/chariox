@@ -87,6 +87,10 @@
       "types": "./dist/watcher-sources.d.ts",
       "import": "./dist/watcher-sources.js"
     },
+    "./phone-sign-ins": {
+      "types": "./dist/device/phone-sign-ins.d.ts",
+      "import": "./dist/device/phone-sign-ins.js"
+    },
     "./device-lock-cards": {
       "types": "./dist/device/lock-screen-cards.d.ts",
       "import": "./dist/device/lock-screen-cards.js"

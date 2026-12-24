@@ -605,6 +605,11 @@ export interface DeploymentAudienceWebhookKeySummary {
   readonly updatedAt: string
 }
 
+export interface DeploymentAudienceWarning {
+  readonly code: "owner_claude_account_shared"
+  readonly message: string
+}
+
 export interface DeploymentAudiencePolicySummary {
   readonly id: string
   readonly accountId: string
@@ -623,6 +628,7 @@ export interface DeploymentAudiencePolicySummary {
 
 export interface DeploymentAudienceResult {
   readonly audience: DeploymentAudiencePolicySummary
+  readonly warnings?: readonly DeploymentAudienceWarning[]
 }
 
 export interface UpsertDeploymentAudienceGrantResult extends DeploymentAudienceResult {

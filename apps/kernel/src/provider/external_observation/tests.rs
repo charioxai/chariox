@@ -576,3 +576,113 @@ fn normalized_observed_prompt_text_strips_antigravity_system_context_prefix() {
         normalized_observed_prompt_text(prompt)
     );
 }
+
+#[test]
+fn only_an_answer_the_provider_ended_itself_is_final() {
+    use ObservedExternalProviderTurnRole::{Assistant, Status, Tool, User};
+    let turns = |rows: &[(ObservedExternalProviderTurnRole, &str)]| {
+        rows.iter()
+            .enumerate()
+            .map(|(index, (role, text))| ObservedExternalProviderTurn {
+                role: *role,
+                text: text.to_string(),
+                provider_turn_id: None,
+                observed_at_ms: Some(100 + index as u64),
+            })
+            .collect::<Vec<_>>()
+    };
+    let claude_end = "claude message completed\n{\"stop_reason\": \"end_turn\"}";
+    let codex_end = "codex task_complete\n{}";
+    type Case<'a> = (
+        &'a str,
+        &'a [(ObservedExternalProviderTurnRole, &'a str)],
+        Option<&'a str>,
+    );
+    let cases: [Case; 10] = [
+        (
+            "claude",
+            &[(User, "go"), (Assistant, "Done."), (Status, claude_end)],
+            Some("Done."),
+        ),
+        (
+            "claude",
+            &[
+                (Assistant, "Done."),
+                (Status, claude_end),
+                (Status, "claude last-prompt\n{}"),
+            ],
+            Some("Done."),
+        ),
+        (
+            "codex",
+            &[
+                (Assistant, "Done."),
+                (Status, "codex event item_completed\n{}"),
+                (Status, "codex token_count\n{}"),
+                (Status, codex_end),
+            ],
+            Some("Done."),
+        ),
+        // Still working, or a next request the provider already has.
+        ("claude", &[(Assistant, "First I look.")], None),
+        (
+            "codex",
+            &[(Assistant, "Done."), (Status, codex_end), (User, "next")],
+            None,
+        ),
+        // Ended without an answer, stopped, failed, or cut off.
+        (
+            "codex",
+            &[
+                (Assistant, "First I look."),
+                (Tool, "{}"),
+                (Status, codex_end),
+            ],
+            None,
+        ),
+        (
+            "codex",
+            &[
+                (Assistant, "Part"),
+                (Status, "codex event turn_aborted\n{}"),
+            ],
+            None,
+        ),
+        (
+            "codex",
+            &[
+                (Assistant, "Part"),
+                (Status, "codex event error\n{}"),
+                (Status, codex_end),
+            ],
+            None,
+        ),
+        (
+            "claude",
+            &[
+                (Assistant, "Part"),
+                (
+                    Status,
+                    "claude message completed\n{\"stop_reason\": \"max_tokens\"}",
+                ),
+            ],
+            None,
+        ),
+        (
+            "dev-stub",
+            &[(Assistant, "Done."), (Status, claude_end)],
+            None,
+        ),
+    ];
+    for (provider, rows, expected) in cases {
+        let rows = turns(rows);
+        let policy = ExternalProviderObservationPolicy::for_provider(provider);
+        assert_eq!(
+            policy.final_answer_since(&rows, 100),
+            expected,
+            "{provider}: {rows:?}"
+        );
+        // The answer of an earlier request is not this one's.
+        assert_eq!(policy.final_answer_since(&rows, 1_000), None, "{provider}");
+    }
+}

@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Person-only passkey stripes shown in an agent pane when no request card answers the prompt.
 // Kept separate from passkey-popup.tsx so the full passkey popup stays lazy-loaded.
+import { CardButton } from "../design-system/CardButton.js"
+import { ToolbarButton } from "../design-system/ToolbarButton.js"
 import { runtimeCardCopy } from "@chariox/kernel-client/runtime-card-copy"
 import type { PasskeyPopupEntry } from "@chariox/terminal-domain"
 
@@ -23,8 +25,8 @@ export function PasskeyStripes({ passkeys, onOpen }: { readonly passkeys: readon
       return (
         <article key={entry.key} className="agent-work-item" data-work-choice="true" data-passkey-stripe={entry.prompt.interactionId}>
           <span className="work-kind">Passkey</span>
-          <button type="button" className="work-copy" data-action="review-passkey" data-tooltip={label} data-tooltip-overflow="span" aria-label={`Passkey request: ${label}. Review it`} onClick={() => onOpen(entry.prompt.sessionId, entry.prompt.interactionId)}><span>{label}</span></button>
-          <span className="work-actions"><button type="button" className="work-icon-action work-choice" onClick={() => onOpen(entry.prompt.sessionId, entry.prompt.interactionId)}>Review</button></span>
+          <ToolbarButton className="work-copy" data-action="review-passkey" data-tooltip={label} data-tooltip-overflow="span" label={`Passkey request: ${label}. Review it`} onClick={() => onOpen(entry.prompt.sessionId, entry.prompt.interactionId)}><span>{label}</span></ToolbarButton>
+          <span className="work-actions"><CardButton onClick={() => onOpen(entry.prompt.sessionId, entry.prompt.interactionId)}>Review</CardButton></span>
         </article>
       )
     })}

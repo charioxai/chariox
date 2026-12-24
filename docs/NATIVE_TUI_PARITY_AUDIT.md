@@ -103,7 +103,7 @@ The launcher starts `codex --remote` against its own proxy in front of the kerne
 
 ### 3.5 OpenCode
 
-The launcher starts `opencode attach` against its own HTTP proxy in front of a kernel-managed `opencode serve`. The proxy sends prompts through the kernel, sends abort as a kernel cancel, routes permission replies to the kernel card, filters the event stream and applies a model or variant chosen in the terminal to the kernel run. It has no handling for questions or toasts. (**code**: `apps/cli/src/native-tui/opencode-proxy.ts`.)
+The launcher starts `opencode --server <proxy> --session <id>` against its own HTTP proxy in front of a kernel-managed `opencode serve`. It makes the password of that server itself and hands it to the kernel with the launch; the proxy turns away every request without it. The proxy sends prompts through the kernel, sends an interrupt as a kernel cancel, routes permission replies to the kernel card, filters the event stream and applies a model or variant chosen in the terminal to the kernel run. It has no handling for questions or toasts. (**code**: `apps/cli/src/native-tui/opencode-proxy.ts`.)
 
 | Behaviour | Result | Label |
 | --- | --- | --- |

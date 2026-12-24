@@ -699,7 +699,11 @@ export class InputArbiter {
       if (source.overPage && !await this.windows.inWindowCurrent(source, ['click', 'scroll'].includes(input.kind) ? {x: input.x, y: input.y} : null)) throw new UserDomainRefusal('stale_reference');
       return tab;
     };
-    const uiFocus = tab => ({tab_id:tab.tab_id, generation:this.host.generation, window_generation:stream.regionWindow?.window_generation});
+    const uiFocus = tab => {
+      // A click or shortcut into Chrome's own controls takes the window's keyboard from the page.
+      this.host.browser?.chariox_window_keys?.delete(tab.target_id);
+      return {tab_id:tab.tab_id, generation:this.host.generation, window_generation:stream.regionWindow?.window_generation};
+    };
     // MP-08/MP-10: these are the person's physical keys into their own
     // Chrome window. Navigation can replace the page after ledger admission;
     // it does not replace the omnibox. Input is not a model observation and

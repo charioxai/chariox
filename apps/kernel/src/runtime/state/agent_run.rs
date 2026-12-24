@@ -119,7 +119,8 @@ impl KernelRuntimeState {
         ends: impl IntoIterator<Item = &'a WorkerEnd>,
     ) -> Result<(), DaemonError> {
         let store = &self.owned.durable_state_store;
-        let tasks = ends.into_iter().map(|end| &end.task).collect::<Vec<_>>();
+        let ends = ends.into_iter().collect::<Vec<_>>();
+        let tasks = ends.iter().map(|end| &end.task).collect::<Vec<_>>();
         if tasks.is_empty() {
             return Ok(());
         }
@@ -133,7 +134,24 @@ impl KernelRuntimeState {
             }
             std::ops::ControlFlow::Continue(())
         })?;
-        store.record_agent_worker_results_returned(room, caller, tasks, handled)
+        store.record_agent_worker_results_returned(room, caller, tasks, handled)?;
+        // Row 777: work a worker left running can end while the call still holds its end. Nobody
+        // settled the delegation in the caller's Room then: the receipt above does.
+        // The caller has its answer by now, so a failure here never takes that back.
+        for end in ends {
+            let settled =
+                self.owned
+                    .finished_task_left_work(&end.task)
+                    .and_then(|left| match left {
+                        true => Ok(()),
+                        false => self.settle_in_parent_room(&end.task, end.public_answer.as_ref()),
+                    });
+            if let Err(error) = settled {
+                tracing::warn!(%error, agent_id=%end.task.agent_id,
+                    "the delegation of a returned worker was not settled in its caller's Room");
+            }
+        }
+        Ok(())
     }
 
     /// One worker of a finished call: its status and, for a worker that finished, its answer.
@@ -151,12 +169,12 @@ impl KernelRuntimeState {
         if task.state == ExecutionState::Done {
             let answer = self
                 .owned
-                .public_agent_task_answer_within(task, None, WORKER_ANSWER_CHARS)?
-                .and_then(|answer| answer["excerpt"].as_str().map(str::to_string))
+                .public_agent_task_answer_within(task, None, Some(WORKER_ANSWER_CHARS))?
                 .unwrap_or_default();
-            if answer.starts_with('…') {
+            if answer.get("missing_chars").is_some() {
                 result["answer_truncated"] = true.into();
             }
+            let answer = answer["excerpt"].as_str().unwrap_or_default();
             result["answer"] = answer.into();
         }
         if end.outcome.kind == crate::provider::TurnOutcomeKind::Completed {
@@ -174,6 +192,14 @@ impl KernelRuntimeState {
         if end.deadline_reached {
             result["deadline_reached"] = true.into();
         }
+        if self
+            .owned
+            .durable_state_store
+            .agent_has_other_unfinished_task(&task.room_id, &task.agent_id, &task.task_id)?
+        {
+            result["other_tasks_unfinished"] = true.into();
+        }
+        self.owned.tell_work_going_on(task, &mut result)?;
         crate::secret_redaction::redact_json_secrets(&mut result);
         Ok(result)
     }

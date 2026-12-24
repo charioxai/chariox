@@ -471,7 +471,7 @@ pub(super) fn cloud_status_error(status: u16, body: String) -> DaemonError {
     }
 }
 
-fn cloud_api_error_code(body: &str) -> Option<String> {
+pub(super) fn cloud_api_error_code(body: &str) -> Option<String> {
     serde_json::from_str::<serde_json::Value>(body)
         .ok()
         .and_then(|payload| {
@@ -492,7 +492,7 @@ fn cloud_api_request_closed(body: &str) -> bool {
 }
 
 /// Cloud's public error text, printable ASCII only and bounded.
-fn cloud_api_error_message(body: &str) -> Option<String> {
+pub(super) fn cloud_api_error_message(body: &str) -> Option<String> {
     let payload = serde_json::from_str::<serde_json::Value>(body).ok()?;
     let reason: String = payload
         .get("error")?

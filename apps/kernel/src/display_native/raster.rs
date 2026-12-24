@@ -84,6 +84,36 @@ impl Slot {
             }),
         })
     }
+    /// MP-08/MP-10: the first write to a slot takes a page fault per 4 KiB
+    /// (2,025 at 1080p, 3-9 ms). A page that turns into video leases slots a
+    /// still page never used, so its first pictures paid for that. Touch them
+    /// beforehand on a thread of its own: one slot at a time is unavailable
+    /// for those milliseconds, and the readback takes the next one. Skipped
+    /// where the pool's file system is short of space (a container's 64 MiB).
+    pub fn warm(slots: &[Slot]) {
+        let Some(first) = slots.first() else { return };
+        let mut space: libc::statvfs = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstatvfs(first.file.as_raw_fd(), &mut space) } != 0
+            || (space.f_bavail as u64).saturating_mul(space.f_frsize as u64)
+                < 8 * first.length as u64
+        {
+            return;
+        }
+        let mappings: Vec<_> = slots.iter().map(|s| Arc::downgrade(&s.mapping)).collect();
+        let _ = std::thread::Builder::new()
+            .name("raster-warm".into())
+            .spawn(move || {
+                for mapping in mappings.iter().filter_map(std::sync::Weak::upgrade) {
+                    unsafe {
+                        libc::madvise(
+                            mapping.address as *mut libc::c_void,
+                            mapping.length,
+                            libc::MADV_POPULATE_WRITE,
+                        );
+                    }
+                }
+            });
+    }
     pub fn bytes(&self) -> &[u8] {
         unsafe { std::slice::from_raw_parts(self.pixels, self.length) }
     }

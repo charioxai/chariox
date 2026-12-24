@@ -45,7 +45,7 @@ mod connector;
 pub(crate) use connector::relay_refusal;
 mod daemon_requests;
 #[cfg(test)]
-pub(crate) use daemon_requests::{forwarded_answer, MAX_REPLY_BYTES};
+pub(crate) use daemon_requests::{forwarded_answer, forwarded_answer_asked, MAX_REPLY_BYTES};
 mod direct_signal;
 mod display_admission;
 mod display_delivery;
@@ -76,7 +76,9 @@ pub mod rtc_dial;
 mod sender_identity;
 mod subscriptions;
 mod turn_client;
-pub(crate) use browser_input_order::release_input_turn;
+pub(crate) use browser_input_order::{
+    release_input_turn, send_now_key, serve_holding, BrowserInputOrder,
+};
 use cloud_presence::CloudPresencePublisher;
 #[cfg(test)]
 pub(crate) use connected_relays::ConnectedWorkerRig;
@@ -124,6 +126,7 @@ pub use peer_client::{
     send_peer_request_via_temporary_connection,
     send_peer_request_via_temporary_connection_with_timeout, LEASED_PROMPT_SUBMIT_RESPONSE_TIMEOUT,
 };
+pub(crate) use peer_direct::{PEER_DIRECT_AMBIGUOUS_CODE, PEER_DIRECT_DISCONNECTED_CODE};
 use peer_events::{handle_daemon_peer_event, pump_leased_projection_events};
 use peer_requests::handle_daemon_peer_request;
 #[cfg(test)]

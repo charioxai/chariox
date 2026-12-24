@@ -161,6 +161,40 @@ pub(crate) fn register_paused_process_for_test(
     }
 }
 
+/// Whether the last look at `key` found this process, however long ago that was: a quiet run is
+/// looked at every 15 seconds, so an old list says nothing against it. `stop_for_key` looks again
+/// itself.
+pub(crate) fn lists_process(key: &str, process_id: &str) -> bool {
+    let state = registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(key)
+        .and_then(std::sync::Weak::upgrade);
+    state.is_some_and(|state| {
+        state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .samples
+            .iter()
+            .any(|sample| sample.process_id == process_id)
+    })
+}
+
+/// Makes the last look at `key` older than what is still shown as current.
+#[cfg(test)]
+pub(crate) fn age_samples_for_test(key: &str) {
+    let state = registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(key)
+        .and_then(std::sync::Weak::upgrade)
+        .expect("the key is watched");
+    let mut observation = state.lock().unwrap_or_else(|e| e.into_inner());
+    for sample in &mut observation.samples {
+        sample.sampled_at_ms = sample.sampled_at_ms.saturating_sub(60_000);
+    }
+}
+
 pub(crate) fn stop_for_key(key: &str, process_id: Option<String>) -> Result<Vec<String>, String> {
     ask(key, |reply| WatchCommand::Stop { process_id, reply })
 }

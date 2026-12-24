@@ -7,7 +7,8 @@ import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExt
 import type { KernelId, Navigator, OutlineKernel, Store } from "@chariox/terminal-domain"
 import { activeDesk, activeTabForFrame, type ShellState } from "@chariox/terminal-os-model"
 // Imported from its own module, not the package index: only the UI surface's chunks load the hub.
-import { createUiSurfaceHub, uiSurfaceMinimumProtocolVersion } from "@chariox/terminal-domain/dist/ui-surface/ui-surface-hub.js"
+import { createUiSurfaceHub } from "@chariox/terminal-domain/dist/ui-surface/ui-surface-hub.js"
+import { uiSurfaceMinimumProtocolVersion } from "@chariox/terminal-domain/dist/ui-surface/ui-surface-minimum.js"
 
 import { reportBackgroundReadError } from "../ui-error.js"
 import { sendMachineCommand } from "../machines/machine-commands.js"

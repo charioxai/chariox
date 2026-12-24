@@ -117,7 +117,8 @@ impl KernelRuntimeState {
                 "codex",
                 checkpoint.provider_session_id(),
                 Some(checkpoint.binding().clone()),
-            );
+            )
+            .with_preserved_remembered_sessions(agent.provider_resume_state());
             agent.set_provider_resume_state(resume);
         }
         self.owned.agent_store.restore_agent(agent.clone());

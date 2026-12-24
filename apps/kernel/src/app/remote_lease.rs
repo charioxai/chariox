@@ -38,6 +38,10 @@ pub(crate) use projection_delivery::{DrainedLeasedProjection, LeasedProjectionDe
 pub(crate) use prompt_lifecycle::PreparedLeasedProviderRun;
 pub(crate) use turn_capacity::{HeldTurnRecovery, LeasedTurnWaitingForCapacity};
 
+/// Begins the id of a turn that is sent again because the provider stopped answering; the id of that
+/// turn follows. The worker of a leased turn recognizes its home's repeat by it.
+pub(crate) const TURN_REPEAT_PREFIX: &str = "repeat:";
+
 // Keep only small worker-generated IDs, not completed agents or prompt history.
 // Unknown IDs still return not-found; the home may reconcile only an authenticated
 // absence reply from the worker bound to its own retained execution lease.
@@ -1428,9 +1432,12 @@ impl<'a> RemoteLeaseRuntime<'a> {
         })
     }
 
+    /// `backing_prompt_created_at_ms` names the turn that now works: stopping and completing it
+    /// compare the same time of the active prompt, which keeps the time it was queued.
     pub(crate) fn activate_leased_workflow_prompt(
         &mut self,
         backing_prompt_id: &str,
+        backing_prompt_created_at_ms: u64,
         provider_run_id: &str,
     ) {
         // The backing queue is keyed by the worker prompt id, and the binding
@@ -1455,7 +1462,8 @@ impl<'a> RemoteLeaseRuntime<'a> {
                 agent.replayable_completion = None;
             }
             agent.active_home_prompt_id = Some(binding.home_prompt_id.clone());
-            agent.active_home_prompt_started_at_ms = Some(crate::session::unix_epoch_ms());
+            agent.active_home_prompt_started_at_ms = Some(backing_prompt_created_at_ms);
+            agent.active_home_prompt_promoted_at_ms = Some(crate::session::unix_epoch_ms());
         }
         if let Some(binding) = self.app.leased_workflow_turns.get_mut(&binding_key) {
             binding.provider_run_id = provider_run_id.to_string();

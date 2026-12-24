@@ -41,14 +41,17 @@ async fn a_leased_prompt_starts_when_its_run_became_ready_while_it_was_queued() 
     let runtime = router.runtime_state();
 
     // The run becomes ready now. Its look into the queue finds nothing: the prompt is not there.
-    let providers = runtime.owned.provider_store.clone();
+    let logs = crate::logging::capture::start();
+    let owned = runtime.owned.clone();
+    let agent_id = leased.backing_agent_id.clone();
     crate::app::BEFORE_QUEUE_COMMIT.with(|hook| {
         *hook.borrow_mut() = Some(Box::new(move |run_id| {
             assert_eq!(
-                providers.get_run(run_id).unwrap().state(),
+                owned.provider_store.get_run(run_id).unwrap().state(),
                 ProviderRunState::Starting
             );
-            providers.mark_run_running(run_id).unwrap();
+            let run = owned.provider_store.mark_run_running(run_id).unwrap();
+            owned.log_ready_run_queue_look(&run, &agent_id);
         }));
     });
     let (_, outcome) = runtime
@@ -100,5 +103,21 @@ async fn a_leased_prompt_starts_when_its_run_became_ready_while_it_was_queued() 
         started.map(|active| active.prompt().to_string()).as_deref(),
         Some(prompt.prompt()),
         "it starts as the agent's turn"
+    );
+
+    // The record alone tells this case from a prompt that was already waiting.
+    let records = logs.records();
+    let record = |message: &str| {
+        records
+            .iter()
+            .find(|record| record.contains(message) && record.contains(&leased.backing_agent_id))
+            .unwrap_or_else(|| panic!("no record says: {message}"))
+    };
+    assert!(
+        record("ready provider run looks into its agent's queue").contains("\"queued_prompts\":0")
+    );
+    assert!(
+        record("leased prompt was queued for a run that is ready already")
+            .contains(&format!("\"prompt_id\":\"{}\"", prompt.id()))
     );
 }

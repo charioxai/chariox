@@ -31,6 +31,7 @@ async function loadTypingHold() {
     mainFields: ["module", "main"],
     alias: {
       "@chariox/kernel-transport/errors": path.join(root, "packages/kernel-transport/src/errors.ts"),
+      "@chariox/kernel-transport/page-runtime-state": path.join(root, "packages/kernel-transport/src/page-runtime-state.ts"),
       "@chariox/kernel-transport/browser-kernel-errors": path.join(root, "packages/kernel-transport/src/browser-kernel-errors.ts"),
     },
   })

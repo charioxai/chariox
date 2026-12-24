@@ -153,6 +153,7 @@ mod agent_memory_limit;
 mod agent_peek;
 mod agent_tree_state;
 mod agent_wake_sources;
+mod answer_other_room;
 mod app_quiet_tool_guard;
 mod approval_lifetime;
 mod background_hold;
@@ -171,6 +172,7 @@ mod diagnostics_timeouts;
 mod ended_run_compaction;
 mod external_queue;
 mod failed_turn_told;
+mod finish_with_open_work;
 mod finished_child_cleanup;
 mod finished_publication;
 mod focus_recovery_tests;
@@ -206,6 +208,7 @@ mod subtree_cascade;
 mod vault_notice_join;
 #[cfg(unix)]
 mod visual_tools;
+mod whole_answer;
 
 #[test]
 fn dev_stub_runtime_mcp_fixture_keeps_its_turn_open_between_requests() {
@@ -302,6 +305,7 @@ fn native_client_codex_runs_keep_structured_output_authority() {
     assert!(!provider_run_allows_quiet_pty_settlement(&run));
 }
 
+mod app_card_places;
 mod file_pick_revocation;
 
 // MP-08/MP-10: capability continuations survive the requesting client's detach.

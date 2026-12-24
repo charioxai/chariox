@@ -4,6 +4,8 @@ mod cancelled_child_notice_tests;
 mod completed_cancellation_tests;
 #[path = "deadline_cancellation_tests.rs"]
 mod deadline_cancellation_tests;
+#[path = "stop_without_window_tests.rs"]
+mod stop_without_window_tests;
 #[path = "sweep_stall_tests.rs"]
 mod sweep_stall_tests;
 
@@ -1669,6 +1671,111 @@ async fn dispatching_cancellation_ends_at_home_and_stops_the_exact_receipts_run_
         peer_requests.try_recv().is_err(),
         "the home kernel must forward one cancellation request without replay"
     );
+}
+
+#[tokio::test]
+async fn stop_ends_a_turn_at_home_when_its_worker_runs_an_older_connection_format() {
+    // Row 1891: the home was updated while the turn ran, and its worker was not. Nothing can be sent
+    // to that worker, but the turn is over for the person, and the worker is still owed the stop.
+    let mut app =
+        crate::test_support::bootstrap_authenticated_app(crate::config::DaemonConfig::for_tests())
+            .expect("home app should bootstrap with an authenticated Codex test profile");
+    let (session, agent) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(
+            crate::session::CreateSessionRequest::new(
+                "older-format-workspace",
+                "older-format-worktree",
+            )
+            .with_agent_defaults(
+                crate::session::SessionAgentDefaults::new("codex").with_model("gpt-test"),
+            ),
+        )
+        .expect("home session should be created");
+    let attachment = crate::app::KernelSessionService::new(&mut app)
+        .attach(crate::attachment::AttachRequest::new(
+            session.id(),
+            "older-format-client",
+            crate::attachment::ClientCapabilityLevel::FullTerminal,
+        ))
+        .expect("home attachment should be created");
+    app.agents
+        .bind_remote_execution(
+            agent.id(),
+            crate::agent::RemoteAgentBinding {
+                worker_kernel_id: WORKER_ID.to_string(),
+                worker_machine_id: "worker-machine-older-format".to_string(),
+                execution_lease_id: "worker-lease-older-format".to_string(),
+                leased_agent_id: LEASED_AGENT_ID.to_string(),
+                active_worker_provider_run_id: Some(WORKER_RUN_ID.to_string()),
+                relay_url: None,
+                relay_token: None,
+                relay_peer_protocol_version: Some(
+                    crate::transport::relay_peer::MINIMUM_RELAY_PEER_RUNTIME_VERSION - 1,
+                ),
+                worker_worktree_id: None,
+            },
+        )
+        .expect("home agent should bind to the fake worker");
+    let crate::session::PromptSubmissionOutcome::Started {
+        prompt: active_prompt,
+    } = app
+        .prompt_owner_submit_prepared_prompt(
+            session.id(),
+            crate::session::PromptQueueItem::new(
+                "older-format-active-prompt",
+                attachment.id(),
+                agent.id(),
+                "work on the other machine",
+                crate::session::PromptStatus::Queued,
+            ),
+            false,
+        )
+        .expect("active remote prompt should be admitted")
+    else {
+        panic!("remote prompt should become active immediately");
+    };
+    app.mark_active_prompt_delivery(
+        session.id(),
+        agent.id(),
+        active_prompt.id(),
+        crate::session::DurablePromptDeliveryPhase::Delivered,
+        Some(WORKER_RUN_ID.to_string()),
+        None,
+    )
+    .expect("the turn should be bound to its run");
+    let session_id = session.id().to_string();
+    let agent_id = agent.id().to_string();
+    let attachment_id = attachment.id().to_string();
+    let app = Arc::new(Mutex::new(app));
+    let runtime = owned_runtime_state(&app).await;
+
+    let stopped = runtime
+        .cancel_remote_agent_prompt_if_remote(
+            &session_id,
+            &agent_id,
+            &attachment_id,
+            Some(active_prompt.id()),
+            None,
+        )
+        .await
+        .expect("Stop must not fail because the worker is older")
+        .expect("Stop must name the turn it ended");
+
+    assert_eq!(stopped.cancellation.prompt.id(), active_prompt.id());
+    let session = runtime
+        .owned
+        .session_store
+        .get_session(&session_id)
+        .expect("home session should remain available");
+    assert!(
+        runtime
+            .owned
+            .prompt_state_owner
+            .active_prompt_for_agent(&session, &agent_id)
+            .is_none(),
+        "the stopped turn must be over at home"
+    );
+    assert_eq!(runtime.unstopped_worker_runs_for_test(), 1);
 }
 
 #[tokio::test]

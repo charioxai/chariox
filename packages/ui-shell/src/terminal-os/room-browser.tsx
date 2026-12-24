@@ -12,7 +12,7 @@ import { roomAgentLine } from "./room-agent-line.js"
 import type { RoomBrowserClient, RoomBrowserHost } from "@chariox/ui-web-platform/room-browser-host"
 import { showListedTab } from "./room-browser-show.js"
 import type { ShowRequest } from "./programs/open-program.js"
-import { evictAllRoomBrowsers, evictRoomBrowser, holdRoomBrowserLink, parkRoomBrowser, peekParkedRoomBrowser, roomBrowserGiveUpAfter, syncParkedRoomBrowsers, takeParkedRoomBrowser } from "./room-browser-link.js"
+import { coordinateRoomBrowserHomeOpen, evictAllRoomBrowsers, evictRoomBrowser, holdRoomBrowserLink, parkRoomBrowser, peekParkedRoomBrowser, roomBrowserGiveUpAfter, syncParkedRoomBrowsers, takeParkedRoomBrowser } from "./room-browser-link.js"
 export { evictAllRoomBrowsers, evictRoomBrowser, syncParkedRoomBrowsers }
 import type { RoomBrowserPage } from "@chariox/terminal-os-model"
 import { RoomBoundBrowser } from "./room-bound-browser.js"
@@ -27,7 +27,7 @@ import { browserWindowIdOf, setBrowserChromeSnapshot, useBrowserCommands, type B
 // Stable, so the view reports a failure once, not on every render.
 const logFailure = (message: string) => reportUiError("room-browser", message)
 
-type Browser = { readonly controller: KernelBrowserController }
+type Browser = { readonly controller: KernelBrowserController; readonly scope: string }
 
 function browserSnapshot(controller: KernelBrowserController | null, element: Element | null, kernelId: KernelId, roomId: string | null, hasCardPage: boolean): BrowserChromeSnapshot {
   const visible = controller ? controller.tabs.filter(tab => !controller.closing.has(tab.tab_id)) : []
@@ -305,10 +305,12 @@ const KernelRoomBrowser = memo(function KernelRoomBrowser({ chooseRoom, selected
     return () => observer.disconnect()
   }, [selectedTab?.tabId, selectedTab?.interactionId])
   const parkKey = roomId ?? (ownerScope ? PERSON_BROWSER_KEY : "default")
+  const scope = `${kernelId}\0${parkKey}`
   const [browser, setBrowser] = useState<Browser | null>(() => {
     const parked = peekParkedRoomBrowser<KernelBrowserController>(host, kernelId, parkKey)
-    return parked ? { controller: parked.controller } : null
+    return parked ? { controller: parked.controller, scope } : null
   })
+  const activeBrowser = browser?.scope === scope ? browser : null
   const chromeToken = useRef(Symbol("room-browser")).current
   useEffect(() => {
     const publish = () => setBrowserChromeSnapshot(chromeToken, browserSnapshot(browser?.controller ?? null, section.current, kernelId, roomId, hasCardPage))
@@ -347,7 +349,7 @@ const KernelRoomBrowser = memo(function KernelRoomBrowser({ chooseRoom, selected
       } else {
         setFailures(0)
       }
-      setBrowser(previous => previous?.controller === controller ? previous : { controller: controller! })
+      setBrowser(previous => previous?.controller === controller && previous.scope === scope ? previous : { controller: controller!, scope })
     } else {
       setBrowser(null)
       // An editable address before the link is ready would lose the submitted navigation.
@@ -362,13 +364,14 @@ const KernelRoomBrowser = memo(function KernelRoomBrowser({ chooseRoom, selected
           ...(roomId ? { roomId } : {}),
           ...(ownerScope ? { ownerScope } : {}),
           focused,
+          coordinateHomeOpen: run => coordinateRoomBrowserHomeOpen(host, kernelId, parkKey, run),
         })
-        setBrowser({ controller })
+        setBrowser({ controller, scope })
       })
     }
     // A reload or closed tab ends the pages' streams in the kernel too, best effort: the kernel's idle wait is the safety net.
     // A BFCache pagehide (persisted=true) keeps parking enabled on return.
-    const release = (event: PageTransitionEvent) => { if (!event.persisted) evictRoomBrowser(host, kernelId, parkKey); void controller?.closePages() }
+    const release = (event: PageTransitionEvent) => { if (!event.persisted) { controller?.dispose(); evictRoomBrowser(host, kernelId, parkKey) } void controller?.closePages() }
     window.addEventListener("pagehide", release)
     return () => {
       window.removeEventListener("pagehide", release)
@@ -431,9 +434,11 @@ const KernelRoomBrowser = memo(function KernelRoomBrowser({ chooseRoom, selected
     reportUiError("room-browser", message)
     notifyFailure?.(message)
   }, [notifyFailure])
+  // A press or choice the page never got is gone for good, so the person is told (lost typing is drawn on the page); an interruption the view gets over by itself stays in the log.
+  const notifyInputLost = useCallback((message: string) => notifyFailure?.(message), [notifyFailure])
   const agentLine = useMemo(() => roomAgentLine(agents), [agents])
   return <section tabIndex={-1} data-room-browser className="room-browser" aria-label="Room browser" ref={section}>
     {/* Until the kernel's browser link is up the window shows the loading mark, never a blank body (docs/CLIENT_DATA_PLANE.md 11.4, W9). */}
-    {browser ? <KernelBrowserModal chooseRoom={chooseRoom} embedded open suspendSurfaces={suspended} controller={browser.controller} agentLine={agentLine} onFailure={logFailure} onActionFailure={notifyActionFailure} /> : <LoadingMark />}
+    {activeBrowser ? <KernelBrowserModal key={scope} chooseRoom={chooseRoom} embedded open suspendSurfaces={suspended} controller={activeBrowser.controller} agentLine={agentLine} onFailure={logFailure} onActionFailure={notifyActionFailure} onInputLost={notifyInputLost} /> : <LoadingMark />}
   </section>
 })

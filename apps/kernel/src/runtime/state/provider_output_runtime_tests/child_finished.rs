@@ -14,6 +14,7 @@ pub(super) struct Kid {
 pub(super) struct Family {
     pub(super) runtime: KernelRuntimeState,
     pub(super) room: String,
+    pub(super) child_room: String,
     pub(super) parent: String,
     pub(super) parent_run: String,
     pub(super) kids: Vec<Kid>,
@@ -22,7 +23,9 @@ pub(super) struct Family {
 
 pub(super) struct Team {
     pub(super) runtime: KernelRuntimeState,
+    /// The parent's Room, and the child's unless the team works apart.
     pub(super) room: String,
+    pub(super) child_room: String,
     pub(super) parent: String,
     pub(super) child: String,
     pub(super) child_prompt: crate::session::PromptQueueItem,
@@ -43,14 +46,25 @@ pub(super) async fn team_with(
     settle_cancelled: Option<bool>,
     parent_running: bool,
 ) -> Team {
+    team_of(family(label, 1, settle_cancelled, parent_running).await)
+}
+
+/// A parent and its working child in another Room.
+pub(super) async fn team_apart(label: &str) -> Team {
+    let config = crate::config::DaemonConfig::for_tests();
+    team_of(family_from_config(label, 1, None, true, true, true, config).await)
+}
+
+fn team_of(family: Family) -> Team {
     let Family {
         runtime,
         room,
+        child_room,
         parent,
         mut kids,
         _worktree,
         ..
-    } = family(label, 1, settle_cancelled, parent_running).await;
+    } = family;
     let Kid {
         child,
         child_prompt,
@@ -61,6 +75,7 @@ pub(super) async fn team_with(
     Team {
         runtime,
         room,
+        child_room,
         parent,
         child,
         child_prompt,
@@ -138,17 +153,20 @@ async fn family_in(
         settle_cancelled,
         parent_running,
         with_spawn_key,
+        false,
         config,
     )
     .await
 }
 
+/// `apart` puts the children in a Room of their own.
 async fn family_from_config(
     label: &str,
     children: usize,
     settle_cancelled: Option<bool>,
     parent_running: bool,
     with_spawn_key: bool,
+    apart: bool,
     mut config: crate::config::DaemonConfig,
 ) -> Family {
     let worktree = crate::test_support::TestWorktree::new(label);
@@ -159,22 +177,36 @@ async fn family_from_config(
         .unwrap();
     // Spawning a child needs the parent's live turn.
     crate::test_support::admit_room_test_turn(&mut app, session.id(), parent.id());
+    let child_room = if apart {
+        crate::app::KernelSessionService::new(&mut app)
+            .create_session(worktree.session_request().with_alias("apart"))
+            .unwrap()
+            .0
+    } else {
+        session.clone()
+    };
     let attachment = crate::app::KernelSessionService::new(&mut app)
         .attach(crate::attachment::AttachRequest::new(
-            session.id(),
+            child_room.id(),
             "team-client",
             crate::attachment::ClientCapabilityLevel::FullTerminal,
         ))
         .unwrap();
     let mut spawned = Vec::new();
     for index in 0..children {
-        let mut request = crate::agent::CreateAgentRequest::new(session.id(), "dev-stub")
+        let mut request = crate::agent::CreateAgentRequest::new(child_room.id(), "dev-stub")
             .with_alias(if index == 0 {
                 "child".to_owned()
             } else {
                 format!("child{}", index + 1)
-            })
-            .with_parent_agent_id(parent.id());
+            });
+        request = if apart {
+            // The delegate is registered below: this service only spawns into the parent's Room.
+            request.stall_recovery = true;
+            request.with_parent(&parent)
+        } else {
+            request.with_parent_agent_id(parent.id())
+        };
         if with_spawn_key {
             request = request.with_spawn_key(format!("spawn-{label}-{index}"));
         }
@@ -184,7 +216,7 @@ async fn family_from_config(
         let run = app
             .launch_provider(
                 crate::provider::LaunchProviderRequest::new(
-                    session.id(),
+                    child_room.id(),
                     "dev-stub",
                     "claude-code",
                     "default",
@@ -195,7 +227,7 @@ async fn family_from_config(
             .unwrap();
         let crate::session::PromptSubmissionOutcome::Started { prompt } = app
             .submit_prompt(
-                session.id(),
+                child_room.id(),
                 attachment.id(),
                 Some(child.id()),
                 "do the work",
@@ -216,10 +248,22 @@ async fn family_from_config(
     let store = &runtime.owned.durable_state_store;
     let mut kids = Vec::new();
     for (child, child_run, prompt) in spawned {
+        if apart {
+            let delegate = runtime
+                .owned
+                .register_room_dispatch_obligation(parent.id(), "delegate", None)
+                .unwrap();
+            crate::runtime::room_dispatch_registration::spawn_receipt(
+                store,
+                delegate.as_deref(),
+                &runtime.owned.agent_store.get_agent(&child).unwrap(),
+            )
+            .unwrap();
+        }
         let Outcome::Task(begun) = store
             .agent_lifecycle(Operation::Begin {
                 owner: "local".into(),
-                room: session.id().into(),
+                room: child_room.id().into(),
                 agent: child.clone(),
                 prompt: prompt.id().into(),
                 run: Some(child_run.clone()),
@@ -234,7 +278,7 @@ async fn family_from_config(
             Some(cancelled) => {
                 let Outcome::Settled { task, correction } = store
                     .agent_lifecycle(Operation::Settle {
-                        room: session.id().into(),
+                        room: child_room.id().into(),
                         agent: child.clone(),
                         prompt: prompt.id().into(),
                         run: child_run.clone(),
@@ -248,7 +292,11 @@ async fn family_from_config(
                 };
                 runtime
                     .owned
-                    .complete_local_prompt_without_advance(session.id(), &child, Some(&child_run))
+                    .complete_local_prompt_without_advance(
+                        child_room.id(),
+                        &child,
+                        Some(&child_run),
+                    )
                     .unwrap();
                 (task, correction)
             }
@@ -270,6 +318,7 @@ async fn family_from_config(
     }
     Family {
         room: session.id().into(),
+        child_room: child_room.id().into(),
         parent: parent.id().into(),
         parent_run: parent_run.id().into(),
         kids,
@@ -663,7 +712,17 @@ fn provider_failure_reason_survives_kernel_restart() {
             parent_run,
             kids,
             _worktree,
-        } = family_from_config("provider-failure-cold", 1, None, true, true, config.clone()).await;
+            ..
+        } = family_from_config(
+            "provider-failure-cold",
+            1,
+            None,
+            true,
+            true,
+            false,
+            config.clone(),
+        )
+        .await;
         let kid = &kids[0];
         runtime
             .fail_owned_provider_prompt(&room, &kid.child_run, reason, true)
@@ -1542,4 +1601,206 @@ async fn usage_limit_stop_is_readable_and_messages_wait_for_recovery() {
             Some(stop)
         );
     }
+}
+
+/// The child's stopped turn is due now, and the child runs on the one adapter these tests can start
+/// again: the name it was launched under belongs to no adapter, so its next turn would be refused.
+fn child_can_go_on(team: &Team, state: crate::agent::UsageLimitStopState) {
+    let agents = &team.runtime.owned.agent_store;
+    let stop = agents
+        .get_agent(&team.child)
+        .unwrap()
+        .usage_limit_stop()
+        .cloned()
+        .unwrap();
+    agents
+        .set_agent_runtime_profile_with_account_profile(
+            &team.child,
+            "dev-stub",
+            Some("sonnet".to_string()),
+            None,
+            None,
+            crate::provider::ProviderResumeState::default(),
+        )
+        .unwrap();
+    agents
+        .change_usage_limit_stop(&team.child, |_| {
+            Some(Some(crate::agent::UsageLimitStop {
+                provider: "dev-stub".into(),
+                account_profile: "default".into(),
+                state,
+                ..stop
+            }))
+        })
+        .unwrap();
+}
+
+/// The account has usage again, but another agent went on a moment ago and the queue holds this
+/// one back: an urgent message starts it at once, whether it comes now, already waits, or comes
+/// while the scheduler holds the resume. The sender is never told it was not delivered.
+#[tokio::test]
+async fn an_urgent_message_starts_a_stopped_agent_at_once_when_usage_is_back() {
+    for (waits_already, scheduler_holds_it) in [(false, false), (true, false), (false, true)] {
+        let team = team_with("usage-back-urgent", None, true).await;
+        let runtime = &team.runtime;
+        runtime
+            .fail_owned_provider_prompt(
+                &team.room,
+                &team.child_run,
+                "Claude StopFailure [rate_limit]: You've hit your weekly limit · resets 4pm (UTC)",
+                true,
+            )
+            .await
+            .unwrap();
+        let parent_run = runtime
+            .owned
+            .provider_store
+            .get_run_for_agent(&team.room, &team.parent)
+            .unwrap();
+        let room = runtime.owned.session_store.get_session(&team.room).unwrap();
+        let parent_prompt = runtime
+            .owned
+            .prompt_state_owner
+            .active_prompt_for_agent(&room, &team.parent)
+            .unwrap();
+        let send = || {
+            runtime.dispatch_authenticated_runtime_tool_call(
+                parent_run.runtime_mcp_auth_token().unwrap(),
+                crate::transport::runtime_tools::SEND_AGENT_MESSAGE_TOOL,
+                serde_json::json!({"agent":"@child","origin_prompt_id":parent_prompt.id(),
+                "message":"Look at this first", "urgent":true}),
+            )
+        };
+        let has_turn = || {
+            let room = runtime.owned.session_store.get_session(&team.room).unwrap();
+            runtime
+                .owned
+                .prompt_state_owner
+                .active_prompt_for_agent(&room, &team.child)
+                .is_some()
+        };
+        if waits_already {
+            let sent = send().await.unwrap();
+            assert_eq!(sent.payload["held"], true, "{:?}", sent.payload);
+            assert!(!has_turn());
+        }
+
+        let now = crate::session::unix_epoch_ms();
+        child_can_go_on(
+            &team,
+            crate::agent::UsageLimitStopState::Armed { at_ms: now },
+        );
+        let stopped = runtime.owned.agent_store.get_agent(&team.child).unwrap();
+        let account = &stopped.usage_limit_stop().unwrap().account_profile;
+        runtime.owned.resume_pace_for(
+            stopped.owner_user_id(),
+            stopped.provider(),
+            account,
+            |pace| pace.claimed(now),
+        );
+        if waits_already {
+            for send in runtime.tick_usage_limit_stops(now).await.unwrap() {
+                send.await.unwrap();
+            }
+        } else {
+            let sends = &runtime.owned.usage_limit_sends;
+            if scheduler_holds_it {
+                sends.lock().unwrap().insert(team.child.clone());
+            }
+            let child = runtime.owned.agent_store.get_agent(&team.child).unwrap();
+            let scheduler = async {
+                if scheduler_holds_it {
+                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                    runtime.end_resume_send(&child);
+                }
+            };
+            let (sent, ()) = tokio::join!(send(), scheduler);
+            let sent = sent.unwrap();
+            assert!(sent.ok, "{:?}", sent.payload);
+            assert_ne!(sent.payload["status"], "undelivered", "{:?}", sent.payload);
+            assert_ne!(sent.payload["held"], true, "{:?}", sent.payload);
+        }
+        assert!(
+            has_turn(),
+            "waits_already={waits_already} scheduler_holds_it={scheduler_holds_it}"
+        );
+        assert!(matches!(
+            runtime
+                .owned
+                .agent_store
+                .get_agent(&team.child)
+                .unwrap()
+                .usage_limit_stop()
+                .map(|stop| stop.state.clone()),
+            Some(crate::agent::UsageLimitStopState::Resuming { sent: true, .. })
+        ));
+    }
+}
+
+/// A resume can start a turn that is over before the sender of an urgent message looks. The agent no
+/// longer waits for usage then: the message starts its next turn, and the sender is not told it waits.
+#[tokio::test]
+async fn an_urgent_message_goes_to_an_agent_whose_resumed_turn_already_ended() {
+    let team = team_with("usage-back-turn-ended", None, true).await;
+    let runtime = &team.runtime;
+    runtime
+        .fail_owned_provider_prompt(
+            &team.room,
+            &team.child_run,
+            "Claude StopFailure [rate_limit]: You've hit your weekly limit · resets 4pm (UTC)",
+            true,
+        )
+        .await
+        .unwrap();
+    let parent_run = runtime
+        .owned
+        .provider_store
+        .get_run_for_agent(&team.room, &team.parent)
+        .unwrap();
+    let room = runtime.owned.session_store.get_session(&team.room).unwrap();
+    let parent_prompt = runtime
+        .owned
+        .prompt_state_owner
+        .active_prompt_for_agent(&room, &team.parent)
+        .unwrap();
+    let child = runtime.owned.agent_store.get_agent(&team.child).unwrap();
+    // The scheduler is sending the resume when the message arrives.
+    runtime
+        .owned
+        .usage_limit_sends
+        .lock()
+        .unwrap()
+        .insert(team.child.clone());
+    let began = crate::session::unix_epoch_ms();
+    let send = runtime.dispatch_authenticated_runtime_tool_call(
+        parent_run.runtime_mcp_auth_token().unwrap(),
+        crate::transport::runtime_tools::SEND_AGENT_MESSAGE_TOOL,
+        serde_json::json!({"agent":"@child","origin_prompt_id":parent_prompt.id(),
+        "message":"Look at this first", "urgent":true}),
+    );
+    let scheduler = async {
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let now = crate::session::unix_epoch_ms();
+        child_can_go_on(
+            &team,
+            crate::agent::UsageLimitStopState::Resuming {
+                since_ms: now,
+                sent: true,
+            },
+        );
+        runtime.end_resume_send(&child);
+    };
+    let (sent, ()) = tokio::join!(send, scheduler);
+    let sent = sent.unwrap();
+    assert!(sent.ok, "{:?}", sent.payload);
+    assert_ne!(sent.payload["status"], "undelivered", "{:?}", sent.payload);
+    assert_ne!(sent.payload["held"], true, "{:?}", sent.payload);
+    let child = runtime.owned.agent_store.get_agent(&team.child).unwrap();
+    assert!(
+        child
+            .last_prompt_sent_at_ms()
+            .is_some_and(|started_ms| started_ms >= began),
+        "{:?}",
+        sent.payload
+    );
 }

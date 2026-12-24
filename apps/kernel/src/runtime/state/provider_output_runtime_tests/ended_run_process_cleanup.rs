@@ -46,19 +46,23 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if length > 0:
             self.rfile.read(length)
     def do_GET(self):
-        if self.path == "/global/health":
-            self._send(200, json.dumps({"healthy": True}))
-        elif self.path == "/config":
-            self._send(200, json.dumps({"model": "opencode/test-model"}))
-        elif self.path == "/agent":
-            self._send(200, json.dumps([]))
-        elif self.path in ("/provider", "/config/providers"):
-            self._send(200, json.dumps({
-                "all": [{"id": "opencode", "name": "OpenCode", "models": {"test-model": {"id": "test-model", "name": "Test"}}}],
-                "connected": ["opencode"],
-                "default": {"opencode": "test-model"},
-            }))
-        elif self.path == "/event":
+        path = self.path.split("?")[0]
+        if path == "/api/info":
+            self._send(200, json.dumps({"version": "2.6.7", "pid": 1}))
+        elif path == "/api/config":
+            self._send(200, json.dumps([{"type": "document", "info": {"model": "opencode/test-model"}}]))
+        elif path == "/api/model":
+            self._send(200, json.dumps({"data": [{"id": "test-model", "providerID": "opencode", "name": "Test",
+                "status": "active", "enabled": True, "variants": []}]}))
+        elif path == "/api/model/default":
+            self._send(200, json.dumps({"data": {"id": "test-model", "providerID": "opencode"}}))
+        elif path == "/api/provider":
+            self._send(200, json.dumps({"data": [{"id": "opencode", "name": "OpenCode"}]}))
+        elif path == "/api/session/active":
+            self._send(200, json.dumps({"data": {}}))
+        elif path == "/api/agent" or path.endswith("/message"):
+            self._send(200, json.dumps({"data": []}))
+        elif path == "/api/event":
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.send_header("Connection", "close")
@@ -70,10 +74,6 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     threading.Event().wait(1.0)
             except Exception:
                 pass
-        elif self.path.endswith("/message?limit=100"):
-            self._send(200, json.dumps([]))
-        elif self.path == "/session/status":
-            self._send(200, json.dumps({}))
         else:
             self._send(404, json.dumps({"error": self.path}))
     def do_PATCH(self):
@@ -81,16 +81,23 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self._send(200, json.dumps({}))
     def do_POST(self):
         self._drain_body()
-        if self.path == "/session":
-            self._send(200, json.dumps({"id": "ses-unresponsive"}))
-        elif self.path.endswith("/abort"):
+        if self.path == "/api/session":
+            self._send(200, json.dumps({"data": {"id": "ses-unresponsive"}}))
+        elif self.path.endswith("/interrupt"):
             with open(abort_file, "w") as handle:
                 handle.write("abort-attempted\n")
             self._send(500, json.dumps({"error": "unresponsive abort"}))
-        elif self.path.endswith("/prompt_async"):
+        elif self.path.endswith("/prompt"):
             self._send(500, json.dumps({"error": "unresponsive prompt"}))
+        elif self.path.endswith(("/agent", "/model")):
+            self._send(200, json.dumps({}))
         else:
             self._send(404, json.dumps({"error": self.path}))
+    def do_DELETE(self):
+        self._send(200, json.dumps({}))
+    def do_PUT(self):
+        self._drain_body()
+        self._send(200, json.dumps({}))
 
 class Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
     daemon_threads = True
@@ -272,7 +279,7 @@ async fn failed_opencode_submit_and_abort_retires_unresponsive_server_process() 
 
     assert!(
         fixture.abort_marker.exists(),
-        "termination should have attempted OpenCode /abort before failing"
+        "termination should have attempted OpenCode's stop before failing"
     );
     assert!(
         app.lock()
@@ -298,7 +305,7 @@ fn ending_opencode_run_with_failed_abort_is_reaped_by_maintenance_even_if_caller
     assert_eq!(outcome.run().state(), ProviderRunState::Ended);
     assert!(
         fixture.abort_marker.exists(),
-        "termination should have attempted OpenCode /abort before failing"
+        "termination should have attempted OpenCode's stop before failing"
     );
 
     crate::test_support::finish_provider_retirements(&mut app);
@@ -333,7 +340,7 @@ fn shutdown_cleanup_reaps_already_ended_unresponsive_opencode_process() {
     assert_eq!(outcome.run().state(), ProviderRunState::Ended);
     assert!(
         fixture.abort_marker.exists(),
-        "termination should have attempted OpenCode /abort before failing"
+        "termination should have attempted OpenCode's stop before failing"
     );
 
     app.shutdown_cleanup()

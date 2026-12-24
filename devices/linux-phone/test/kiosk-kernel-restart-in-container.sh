@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-FileCopyrightText: Chariox contributors
+# SPDX-License-Identifier: AGPL-3.0-only
 # Rows 1128, 1478 and 1532: the installed kiosk finds a slow, late or restarted kernel (no network in the container;
 # "slow" has a stand-in for Cloud on app.example.test).
 # Usage: kiosk-kernel-restart-in-container.sh slow|late|restart

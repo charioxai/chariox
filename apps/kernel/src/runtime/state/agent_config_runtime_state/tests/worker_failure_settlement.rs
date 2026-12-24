@@ -581,3 +581,203 @@ async fn a_leased_cancellation_whose_history_event_failed_still_reaches_the_home
         format!("prompt-complete:{prompt_id}")
     );
 }
+
+/// Row 1930: the provider of a leased turn stops answering. The worker ends the turn and does not
+/// send the request again by itself: the home was told that the turn is over, and a stop for it
+/// finds nothing to stop. The person reads nothing from the worker: the home repeats the turn or
+/// says that it stopped. The agent is told to leave the failed request alone, but not when its home
+/// sends it again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_worker_never_repeats_a_leased_turn_by_itself() {
+    a_leased_turn_whose_provider_goes_quiet("repeat:home-prompt-1").await;
+    a_leased_turn_whose_provider_goes_quiet("home-prompt-2").await;
+}
+
+async fn a_leased_turn_whose_provider_goes_quiet(next_home_prompt: &str) {
+    const WORK: &str = "work whose provider goes quiet";
+    let home_turn = |home_prompt_id: &str| RemoteGitTurnContext {
+        home_session_id: "home-room".into(),
+        home_agent_id: "home-agent".into(),
+        home_prompt_id: home_prompt_id.into(),
+        home_turn_id: home_prompt_id.into(),
+        source_attachment_id: None,
+        workspace_live_sync_mode: None,
+        prompt_origin: Some(crate::session::PromptOrigin::Chariox),
+        external_provider: None,
+        external_provider_session_id: None,
+        external_provider_turn_id: None,
+        prompt_summary: WORK.into(),
+    };
+    let mut config = crate::config::DaemonConfig::for_tests();
+    config.accept_remote_leases = true;
+    config.room_agent_tools = true;
+    let (app, runtime, _, _) = agent_config_runtime_with_config(config).await;
+    runtime
+        .owned
+        .goal_continuation_retry_base_ms
+        .store(1, std::sync::atomic::Ordering::Relaxed);
+    let (leased, run_id) = {
+        let mut app = app.lock().await;
+        let lease = RemoteLeaseRuntime::new(&mut app)
+            .create_execution_lease(
+                "quiet-home",
+                "home-room",
+                "home-agent",
+                false,
+                crate::session::DEFAULT_LOCAL_USER_ID,
+            )
+            .unwrap();
+        let leased = RemoteLeaseRuntime::new(&mut app)
+            .create_leased_agent(
+                &lease.id,
+                "managed-dev-stub",
+                "default",
+                Some("default".into()),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        RemoteLeaseRuntime::new(&mut app)
+            .begin_leased_prompt_receipt(&leased.id, "home-prompt-1")
+            .unwrap();
+        let (run_id, outcome) = RemoteLeaseRuntime::new(&mut app)
+            .submit_leased_prompt_with_workflow_context(
+                &leased.id,
+                WORK,
+                Vec::new(),
+                None,
+                Some(home_turn("home-prompt-1")),
+                Vec::new(),
+                crate::extension::RemoteExtensionManifest::default(),
+            )
+            .unwrap();
+        assert!(matches!(
+            outcome,
+            crate::session::PromptSubmissionOutcome::Started { .. }
+        ));
+        (leased, run_id)
+    };
+    let (session_id, agent_id) = (&leased.backing_session_id, &leased.backing_agent_id);
+    let active = || {
+        let session = runtime.owned.session_store.get_session(session_id).unwrap();
+        runtime
+            .owned
+            .prompt_state_owner
+            .active_prompt_for_agent(&session, agent_id)
+    };
+    assert!(active().is_some(), "the leased turn runs");
+    let outcome = crate::provider::TurnOutcome::new(
+        crate::provider::TurnOutcomeKind::StreamEnded,
+        true,
+        "The provider stopped responding, so this request was stopped.",
+    );
+    // As the provider's adapter reports it.
+    runtime
+        .apply_owned_structured_output_batch(
+            session_id,
+            &run_id,
+            vec![leased.backing_attachment_id.clone()],
+            crate::provider::ProviderPromptSignalBatch {
+                terminal_failure: Some(outcome.reason.clone()),
+                turn_outcome: Some(outcome.clone()),
+                prompt_completed: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(active().is_none(), "the leased turn has ended");
+
+    assert!(
+        !runtime
+            .owned
+            .unresponsive_turn_retries
+            .lock()
+            .unwrap()
+            .contains_key(agent_id),
+        "the worker plans no repeat"
+    );
+    let repeated = tokio::time::timeout(std::time::Duration::from_millis(300), async {
+        while active().is_none() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    assert!(repeated.is_err(), "the request runs again: {:?}", active());
+
+    let mut app = app.lock().await;
+    let (_, event) = RemoteLeaseRuntime::new(&mut app)
+        .drain_leased_runtime_projection_with_recovery(&leased.id, &run_id, false, true)
+        .unwrap()
+        .expect("the failure is ready for the home");
+    let RelayPeerEvent::LeasedRuntimeProjection {
+        completions,
+        notices,
+        output_chunks,
+        ..
+    } = event;
+    assert!(
+        notices.iter().all(|notice| !notice.contains(" stopped: ")),
+        "the home tells it: {notices:?}"
+    );
+    assert!(
+        output_chunks
+            .iter()
+            .all(|chunk| chunk.kind != crate::terminal::TerminalOutputKind::ProviderError),
+        "the home tells it: {output_chunks:?}"
+    );
+    assert_eq!(completions.len(), 1, "{completions:?}");
+    assert_eq!(
+        completions[0].home_prompt_id.as_deref(),
+        Some("home-prompt-1")
+    );
+    assert_eq!(completions[0].failure, Some(outcome));
+    let stopped = RemoteLeaseRuntime::new(&mut app).cancel_leased_prompt(
+        &leased.id,
+        "home-prompt-1",
+        &run_id,
+    );
+    assert!(
+        matches!(stopped, Err(DaemonError::NoActivePrompt { .. })),
+        "the turn is over: {stopped:?}"
+    );
+
+    let note = |app: &crate::app::DaemonApp| {
+        app.agents()
+            .get_agent(agent_id)
+            .unwrap()
+            .failed_requests()
+            .len()
+    };
+    assert_eq!(note(&app), 1, "the agent's next turn is told");
+    let mut worker = RemoteLeaseRuntime::new(&mut app);
+    worker
+        .begin_leased_prompt_receipt(&leased.id, next_home_prompt)
+        .unwrap();
+    let prepared = worker
+        .prepare_leased_prompt_submission(
+            &leased.id,
+            WORK,
+            "",
+            Vec::new(),
+            None,
+            Some(home_turn(next_home_prompt)),
+            Vec::new(),
+            crate::extension::RemoteExtensionManifest::default(),
+            Default::default(),
+        )
+        .unwrap();
+    // Not handed to the provider yet: this is what it is going to be told.
+    worker
+        .finish_prepared_leased_prompt_submission_holding_dispatch(prepared, run_id)
+        .unwrap();
+    assert_eq!(
+        note(&app),
+        usize::from(!next_home_prompt.starts_with("repeat:")),
+        "{next_home_prompt}"
+    );
+}

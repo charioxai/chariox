@@ -1060,7 +1060,13 @@ impl RoomExecService {
         let sender = input.sender.as_ref().ok_or_else(|| {
             error(
                 "exec_stdin_closed",
-                "stdin is closed; start a new exec to send more input",
+                // Another machine writes to a job without input only when its version starts jobs
+                // differently, so this machine did not know it for a job of a machine.
+                if record.stdin_null {
+                    "this job takes no input; if another machine sent it, the two machines run different Chariox versions: update the older one, then send the job again"
+                } else {
+                    "stdin is closed; start a new exec to send more input"
+                },
             )
         })?;
         sender.try_send(Some(bytes)).map_err(input_error)?;

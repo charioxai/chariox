@@ -2505,6 +2505,7 @@ mod tests {
                 alias: Some("local".to_string()),
                 paired_at_ms: 7,
                 revoked: false,
+                approved_by: None,
             }],
             42,
             &local_caller(),

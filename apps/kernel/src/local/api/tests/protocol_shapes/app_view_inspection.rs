@@ -41,6 +41,7 @@ fn app_view_inspection_snapshot() {
         development: true,
         catalog_json: serde_json::to_string(&ViewCatalog {
             actions: vec![],
+            groups: vec![],
             registrations: vec![],
             state: json!({"ok":true,"value":{"count":1}}),
             warnings: vec![ViewWarning {
@@ -59,6 +60,6 @@ fn app_view_inspection_snapshot() {
             "{:x}",
             Sha256::digest(serde_json::to_vec(&snapshot).unwrap())
         ),
-        "c2ded334f73c385b91bd185b771aa3b5ebc6cb4e00d4d6dacc8bb72f6336b76d"
+        "5beb8c7ee9e9852fb5309e5db05b81adc1a14d333d61af6341a0c94137c78288"
     );
 }

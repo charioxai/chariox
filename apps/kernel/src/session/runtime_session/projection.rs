@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
@@ -123,6 +125,12 @@ pub(super) fn redacted_for_user(mut session: RuntimeSession, user_id: &str) -> R
     session
         .agent_triggers_mut()
         .retain(|trigger| visible_agent_ids.contains(trigger.agent_id()));
+    // Row 2000: whoever has the address may use it, so seeing an agent is not enough for its key.
+    for trigger in session.agent_triggers_mut() {
+        if !owned_agent_ids.contains(trigger.agent_id()) {
+            trigger.forget_address_key();
+        }
+    }
     session
         .trigger_deliveries
         .retain(|delivery| visible_agent_ids.contains(delivery.agent_id()));

@@ -88,6 +88,8 @@ impl ProviderUsageRefresher {
         config: DaemonConfigProjectionStore,
         waiting_accounts: Box<dyn Fn() -> AccountSet + Send + Sync>,
     ) -> Arc<Self> {
+        let waiting_accounts = Arc::new(waiting_accounts);
+        let waiting = Arc::clone(&waiting_accounts);
         let reader = KernelUsageSources {
             registry: registry.clone(),
             config,
@@ -132,6 +134,7 @@ impl ProviderUsageRefresher {
             Box::new(reader),
             Box::new(running),
             Box::new(prompting),
+            Box::new(move || waiting()),
         )
     }
 }

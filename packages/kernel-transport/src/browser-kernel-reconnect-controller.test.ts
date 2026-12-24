@@ -1262,3 +1262,34 @@ test("device_locked (retryable=false) also preserves session subscriptions inste
   await harness.controller.resumeKernelSubscriptions()
   assert.ok(session.relayKeypair !== null, "session subscription resumes once unlocked")
 })
+
+test("row 1622: permanently dropped kernel_resources subscription emits transport_subscription_dropped so the feed can reopen it", async () => {
+  const harness = reconnectHarness({
+    sendRelaySubscribe: async () => {
+      throw new BrowserKernelRequestError({
+        message: "storage full while resuming subscription",
+        code: "storage_full",
+        retryable: false,
+      })
+    },
+  })
+  harness.directory.set({
+    key: "kernel_resources",
+    sessionId: "__kernel_resources__",
+    attachmentId: "__kernel_resources__",
+    scope: "kernel_resources",
+    relaySubscriptionId: "sub-kr-1",
+    relayKeypair: null,
+    lastReceivedEventId: null,
+  })
+
+  await harness.controller.resumeKernelSubscriptions()
+
+  assert.equal(harness.directory.get("kernel_resources"), null, "dropped subscription is cleared from directory")
+  assert.equal(harness.events.some(entry => entry.event.event === "transport_closed"), false, "kernel-wide drop must not emit session transport_closed")
+  assert.deepEqual(harness.events.map(entry => entry.event), [{
+    event: "transport_subscription_dropped",
+    session_id: "__kernel_resources__",
+    message: "storage full while resuming subscription (code=storage_full retryable=false)",
+  }])
+})

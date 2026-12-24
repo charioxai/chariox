@@ -33,6 +33,55 @@ async fn huge_output_is_rejected_and_both_apps_remain_healthy() {
     println!("DRILL huge output: INVALID_OUTPUT; same and unrelated App valid calls recover: PASS");
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "source App build required; use scripts/drill.sh"]
+async fn real_worker_sleeps_while_idle_and_still_stops_an_app_that_computes_for_ever() {
+    let mut worker = Worker::start(vec![]).await;
+    worker.echo("warm").await;
+    // Idle, then with a call open that only waits for the kernel's answer.
+    for waiting in [false, true] {
+        let hold = if waiting {
+            worker.call("wait", "wait", 20_000).await;
+            let Message::Request { id, .. } = worker.next().await else {
+                panic!("the call's request to the kernel expected")
+            };
+            Some(id)
+        } else {
+            None
+        };
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let before = worker.sleeps();
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let woken = worker.sleeps() - before;
+        println!("DRILL wakes in 2 s, call waiting {waiting}: {woken}");
+        assert!(woken < 20, "{woken} wakes in 2 s, call waiting: {waiting}");
+        if let Some(id) = hold {
+            worker.answer(id, Value::Null).await;
+            assert!(matches!(worker.response("wait").await, Outcome::Success(_)));
+        }
+    }
+    // The clock that sleeps with the App must be awake as soon as it computes.
+    let started = std::time::Instant::now();
+    worker.call("spin", "spin", 20_000).await;
+    assert_eq!(code(worker.response("spin").await), "APP_CPU_SLICE");
+    println!("DRILL endless loop stopped after {:?}", started.elapsed());
+    assert!(started.elapsed() < Duration::from_secs(3));
+    let mut times = Vec::new();
+    for call in 0..200 {
+        // A pause lets the worker fall asleep, as between a person's calls.
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let started = std::time::Instant::now();
+        worker.echo(&format!("echo-{call}")).await;
+        times.push(started.elapsed());
+    }
+    times.sort();
+    println!(
+        "DRILL answer time of 200 calls: middle {:?}, 95 of 100 within {:?}",
+        times[100], times[190]
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "source App build required; use scripts/drill.sh"]
 async fn real_worker_process_concurrency_cancel_deadline_trap_oom_restart() {

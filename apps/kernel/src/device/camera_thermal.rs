@@ -193,6 +193,11 @@ pub(crate) fn thermal_stop_error() -> DaemonError {
     }
 }
 
+/// The hottest part of this machine now; `None` where it does not say.
+pub(crate) fn hottest_celsius() -> Option<f64> {
+    read_max_thermal_celsius(Path::new(DEFAULT_THERMAL_ROOT))
+}
+
 /// Read the highest valid thermal zone temperature (Celsius) from a Linux `/sys/class/thermal` tree.
 /// Unreadable zones and non-physical sentinel readings (`<= 0 C` or `>= 150 C`) are ignored; returns
 /// `None` on hosts without thermal sysfs zones so desktop/VM environments run unhindered.

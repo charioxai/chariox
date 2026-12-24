@@ -1135,7 +1135,7 @@ fn callable_readiness_refuses_terminal_start_failure() {
     control.lifecycle().shutdown_blocking().unwrap();
 }
 mod admission;
-mod node_v2;
+pub(crate) mod node_v2;
 mod snapshot_restore;
 
 #[test]

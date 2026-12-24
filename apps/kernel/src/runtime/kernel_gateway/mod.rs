@@ -348,6 +348,22 @@ impl KernelGateway {
         if grant_live {
             self.ensure_access_live(origin, target)?;
         }
+        if let Err(crate::error::DaemonError::RelayTransport {
+            code,
+            message,
+            retryable,
+            ..
+        }) = self
+            .runtime_state
+            .admit_forwarded_read(&origin.grant_id, request)
+        {
+            return Err(GatewayError::Remote {
+                name: target.into(),
+                code,
+                message,
+                retryable,
+            });
+        }
         let kernel = self.resolve(target).await?;
         if let Some(expected) = expected {
             validate_machine_target(expected, &kernel)?;
@@ -376,6 +392,13 @@ impl KernelGateway {
                 grant_id: origin.grant_id.clone(),
                 harness: origin.harness.clone(),
                 assistant: self.runtime_state.reach_is_assistant(&origin.grant_id),
+                person_asked: matches!(
+                    request,
+                    LocalDaemonRequest::Call(_)
+                        | LocalDaemonRequest::GetPersonInbox(_)
+                        | LocalDaemonRequest::ListInboxCards(_)
+                ) && directory::reads_person_asked(&kernel)
+                    && self.runtime_state.reach_person_asked(&origin.grant_id),
             })
             .expect("on_behalf_of serializes");
         }

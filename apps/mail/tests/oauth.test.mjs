@@ -14,6 +14,7 @@ import {
 import { MailDatabase } from '../runtime/db.mjs';
 import { MailSyncEngine } from '../runtime/sync-engine.mjs';
 import { MailActions } from '../runtime/actions.mjs';
+import { ISPDB_PROVIDERS } from '../runtime/ispdb-snapshot.mjs';
 import { discoverMailConfig } from '../runtime/autoconfig.mjs';
 
 function makeTempDir(prefix) {
@@ -28,35 +29,46 @@ import {
 } from '../ui/components/settings.mjs';
 
 describe('Mail Settings Host OAuth UI payload and typed error guidance', () => {
-  it('builds secret-free chariox.oauth.start payload with bind_on_complete', () => {
-    const payload = buildHostOAuthStartPayload({
-      providerId: 'google',
-      email: 'Alice.Test@gmail.com',
-      vaultAccountLabel: 'Work Gmail!',
-      imap: { host: 'imap.gmail.com', port: 993, starttls: false },
-      smtp: { host: 'smtp.gmail.com', port: 465, starttls: false },
-    });
-    assert.equal(payload.provider_id, 'google');
-    assert.equal(payload.vault_credential_id, 'mail-oauth-google-work-gmail');
-    assert.deepEqual(payload.scopes, ['https://mail.google.com/']);
-    assert.deepEqual(payload.tcp_endpoints, [
-      { host: 'imap.gmail.com', port: 993 },
-      { host: 'smtp.gmail.com', port: 465 },
-    ]);
-    assert.equal(payload.login_hint, 'Alice.Test@gmail.com');
-    assert.deepEqual(payload.bind_on_complete, {
-      account: 'work-gmail',
-      credential: 'mail-account',
-      allow: 'write',
+  it('starts a sign-in with only its id, the account name and the address', () => {
+    const input = { providerId: 'google', email: 'Alice.Test@gmail.com', vaultAccountLabel: 'Work Gmail!' };
+    const mail = { sign_in: 'google', account: 'work-gmail', email: 'Alice.Test@gmail.com' };
+    assert.deepEqual(buildHostOAuthStartPayload(input), mail);
+    assert.deepEqual(buildHostOAuthStartPayload({ ...input, calendar: true }), {
+      ...mail,
+      sign_in: 'google-calendar',
     });
     assert.equal(normalizeAccountLabel('  My_Mail@Home  '), 'my-mail-home');
+  });
+
+  it('offers in app.json the sign-ins of each provider with its own servers and rights', () => {
+    const { signIn } = JSON.parse(fs.readFileSync(path.join(import.meta.dirname, '../app.json'), 'utf8')).capabilities;
+    const calendar = {
+      google: [['https://www.googleapis.com/auth/calendar'], { host: 'www.googleapis.com', port: 443 }],
+      microsoft: [['https://graph.microsoft.com/Calendars.ReadWrite'], { host: 'graph.microsoft.com', port: 443 }],
+    };
+    const server = ({ host, port, starttls }) => ({ host, port, ...(starttls ? { starttls } : {}) });
+    const expected = Object.values(ISPDB_PROVIDERS)
+      .filter(({ providerId }) => OAUTH_PROVIDER_CONTRACTS[providerId]?.scopes)
+      .flatMap(({ providerId: provider, imap, smtp }) => {
+        const scopes = [...OAUTH_PROVIDER_CONTRACTS[provider].scopes];
+        const endpoints = [server(imap), server(smtp)];
+        const mail = { id: provider, provider, credential: 'mail-account', scopes, endpoints };
+        if (!calendar[provider]) return [mail];
+        const [more, host] = calendar[provider];
+        const id = `${provider}-calendar`;
+        return [
+          mail,
+          { id, provider, credential: 'mail-calendar', scopes: [...scopes, ...more], endpoints: [...endpoints, host] },
+        ];
+      });
+    assert.deepEqual(signIn, expected);
   });
 
   it('describes typed OAuth error codes without raw protocol dumps', () => {
     assert.match(describeOAuthErrorCode('cancelled', 'google'), /cancelled/i);
     assert.match(
       describeOAuthErrorCode('imap_disabled_by_tenant', 'microsoft'),
-      /Microsoft organization policy/i,
+      /Microsoft organization does not let mail apps/i,
     );
     assert.match(
       describeOAuthErrorCode('redirect_rejected', 'yahoo'),
@@ -256,7 +268,7 @@ describe('Mail Settings Host OAuth UI payload and typed error guidance', () => {
         await oauthBtn.click();
         await [...intervals.values()][0]();
         assert.equal(intervals.size, 0);
-        assert.equal(walk(setupPanel, (n) => n.className === 'setup-status')[0].textContent, 'Connected alice@gmail.com.');
+        assert.equal(walk(setupPanel, (n) => n.className === 'setup-status')[0].textContent, 'Connecting alice@gmail.com…', 'the mail server has not answered yet');
         assert.equal(walk(setupPanel, (n) => n.className === 'setup-error')[0].textContent, '');
         assert.equal(calls.filter((c) => c.method === 'mail_account_register').length, 1);
       },
@@ -266,7 +278,7 @@ describe('Mail Settings Host OAuth UI payload and typed error guidance', () => {
   });
 
   it('describes the kernel callback timeout code', () => {
-    assert.match(describeOAuthErrorCode('callback_timeout', 'google'), /Google timed out/);
+    assert.match(describeOAuthErrorCode('callback_timeout', 'google'), /Google took too long/);
   });
 });
 
@@ -340,10 +352,11 @@ async function withSettingsForm(backend, body, callbacks = {}) {
   try {
     const calls = [];
     const setupPanel = makeEl('div');
+    const accountsPanel = makeEl('div');
     const controller = createSettingsController({
       modalEl: makeEl('div'),
       tabsEl: makeEl('div'),
-      panelsByTab: { setup: setupPanel },
+      panelsByTab: { setup: setupPanel, accounts: accountsPanel },
       closeBtnEl: makeEl('button'),
       callBackend: async (method, input) => {
         calls.push({ method, input });
@@ -372,13 +385,49 @@ async function withSettingsForm(backend, body, callbacks = {}) {
     )[0];
     await discoverBtn.click();
     const oauthBtn = walk(setupPanel, (n) => n.tagName === 'BUTTON' && n.textContent.includes('Sign in with Google'))[0];
-    await body({ controller, oauthBtn, intervals, setupPanel, calls });
+    await body({ controller, oauthBtn, intervals, setupPanel, accountsPanel, calls });
   } finally {
     globalThis.document = origDocument;
     globalThis.setInterval = origSetInterval;
     globalThis.clearInterval = origClearInterval;
   }
 }
+
+describe('an account whose mail does not come', () => {
+  const servers = { imap: { host: 'imap.example.org', port: 993 }, smtp: { host: 'smtp.example.org', port: 465 } };
+  const google = { id: 'work', vaultAccountLabel: 'work', email: 'alice@example.org', displayName: 'Alice', provider: 'google', authKind: 'oauth2', imap: { host: 'imap.gmail.com', port: 993 }, smtp: { host: 'smtp.gmail.com', port: 465 } };
+  const own = { id: 'own', vaultAccountLabel: 'own', email: 'bob@example.org', displayName: 'Bob', provider: 'generic', authKind: 'app_password', ...servers };
+  const state = { accounts: [google, own], preferences: {}, availableActions: [] };
+  const button = (panel, text) => walk(panel, (n) => n.tagName === 'BUTTON' && n.textContent === text)[0];
+  const manual = (panel) => walk(panel, (n) => n.tagName === 'DETAILS')[0];
+
+  it('signs in again with the provider Mail knows, also for an address at a company', async () => {
+    await withSettingsForm(async () => undefined, async ({ controller, setupPanel, calls }) => {
+      calls.length = 0;
+      controller.open(state, 'setup', { account: google });
+      assert.equal(manual(setupPanel).open, false);
+      await button(setupPanel, 'Sign in with Google').click();
+      assert.deepEqual(calls.map(({ method }) => method), ['chariox.oauth.start']);
+      assert.equal(calls[0].input.email, 'alice@example.org');
+      assert.equal(calls[0].input.account, 'work');
+      controller.close();
+    });
+  });
+
+  it('shows its mail servers and opens the form with them', async () => {
+    await withSettingsForm(async () => undefined, async ({ controller, setupPanel, accountsPanel }) => {
+      controller.open(state, 'accounts', { account: own });
+      const shown = walk(accountsPanel, (n) => n.textContent.includes('imap.example.org'))[0];
+      assert.equal(shown?.textContent, 'Mail servers: imap.example.org (port 993) and smtp.example.org (port 465)');
+      await button(accountsPanel, 'Set up again').click();
+      assert.equal(manual(setupPanel).open, true);
+      const values = walk(setupPanel, (n) => n.tagName === 'INPUT').map((n) => n.value);
+      for (const value of ['bob@example.org', 'Bob', 'own', 'imap.example.org', 'smtp.example.org']) {
+        assert.ok(values.includes(value), `${value}: ${values}`);
+      }
+    });
+  });
+});
 
 describe('mail_setup_plan real entry point (MailActions.mailSetupPlan)', () => {
   it('routes email string and preferredRoute through MailActions.mailSetupPlan', async () => {
@@ -565,7 +614,7 @@ describe('classifyMailAuthError & MailSyncEngine error handling', () => {
         assert.equal(acct.lastErrorCode, nonAuth.code);
       }
 
-      // 2. OAuth2 account hitting AUTHENTICATIONFAILED / 535 gets reauth_required (NEVER app_password_required)
+      // 2. OAuth2 account hitting AUTHENTICATIONFAILED / 535 is a refused sign-in: not expired (NEVER app_password_required)
       const oauthAuthErr = Object.assign(new Error('AUTHENTICATIONFAILED 535 5.7.3'), {
         code: 'EAUTH',
         responseText: 'AUTHENTICATIONFAILED',
@@ -584,15 +633,15 @@ describe('classifyMailAuthError & MailSyncEngine error handling', () => {
       await assert.rejects(
         () => oauthEngine.syncAccount('acct-ms'),
         (err) => {
-          assert.equal(err.code, 'reauth_required');
+          assert.equal(err.code, 'sign_in_refused');
           assert.ok(err.guidance);
-          assert.equal(err.guidance.code, 'reauth_required');
+          assert.equal(err.guidance.code, 'sign_in_refused');
           assert.equal(err.agentCard.cardType, 'popup_browser_region');
           assert.doesNotMatch(err.message, /app password/i);
           return true;
         },
       );
-      assert.equal(db.getAccount('acct-ms').lastErrorCode, 'reauth_required');
+      assert.equal(db.getAccount('acct-ms').lastErrorCode, 'sign_in_refused');
 
       // 3. Password account hitting AUTHENTICATIONFAILED gets app_password_required
       db.upsertAccount({
@@ -732,7 +781,12 @@ describe('mail_open_add_account (agent asks Mail to show Add Account)', () => {
     const action = JSON.parse(fs.readFileSync(path.join(root, 'schemas/ui-actions.json'), 'utf8')).uiActions.find((a) => a.name === 'mail_open_add_account');
     assert.ok(tool && action, 'declared in tools.json and ui-actions.json');
     assert.deepEqual(action.inputSchema, tool.inputSchema);
-    assert.equal(action.effect, 'write');
+    const groupOf = (name) => JSON.parse(fs.readFileSync(path.join(root, 'app.json'), 'utf8')).agentActions.find((entry) => entry.actions.includes(name));
+    const group = groupOf('mail_open_add_account');
+    assert.equal(group.does, 'change');
+    // It only opens the form, and looking changes nothing: neither may raise a question of its own.
+    assert.deepEqual([group.labels, group.start], [undefined, undefined]);
+    for (const look of ['mail_sign_in_status', 'mail_setup_discover', 'mail_setup_plan']) assert.equal(groupOf(look).id, 'read', look);
     assert.match(fs.readFileSync(path.join(root, 'runtime/index.mjs'), 'utf8'), /mail_open_add_account: \(input\) => actions\.mailOpenAddAccount\(input\)/);
   });
 
@@ -813,7 +867,7 @@ describe('Add Account on a phone: what the screen shows', () => {
         assert.equal(
           registered[0].id,
           registered[0].vaultAccountLabel,
-          'UI-registered account id must match vaultAccountLabel so kernel GrantAppStanding matches mail_send(accountId)',
+          'UI-registered account id must match vaultAccountLabel so an exception for the account matches mail_send(accountId)',
         );
       },
     );
@@ -1009,12 +1063,7 @@ describe('Add Account on a phone: what the screen shows', () => {
       await googleBtn.click();
       const startCalls = calls.filter((c) => c.method === 'chariox.oauth.start');
       assert.equal(startCalls.length, 1);
-      assert.equal(startCalls[0].input.provider_id, 'google');
-      assert.equal(startCalls[0].input.login_hint, 'miguel@gmail.com');
-      assert.deepEqual(startCalls[0].input.tcp_endpoints, [
-        { host: 'imap.gmail.com', port: 993 },
-        { host: 'smtp.gmail.com', port: 465 },
-      ]);
+      assert.deepEqual(startCalls[0].input, { sign_in: 'google', account: 'miguel', email: 'miguel@gmail.com' });
       assert.equal(manual.open, false, 'Google OAuth keeps Manual setup collapsed');
       controller.close();
     } finally {

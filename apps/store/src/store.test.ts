@@ -280,3 +280,61 @@ test("summarizeManifestAccess names capabilities.tcp and capabilities.deviceCame
     ],
   );
 });
+
+test("row 1765: an App that can reach the internet must say what its actions do, and the reviewer is asked about each group", () => {
+  const root = mkdtempSync(path.join(tmpdir(), "chariox-store-actions-"));
+  try {
+    const packagesDir = path.join(root, "packages");
+    mkdirSync(packagesDir);
+    const build = (more: Record<string, unknown>, tools = ["send", "list"], uiActions: unknown[] = []) => {
+      const manifest = {
+        appId: "com.example.chat",
+        version: "1.0.0",
+        publisher: { id: "com.example", keyId: "k1" },
+        runtime: { engine: "node" },
+        tools: "schemas/tools.json",
+        ...more,
+      };
+      writeFileSync(
+        path.join(packagesDir, "chat.chariox-app"),
+        makeTar({
+          "manifest.json": JSON.stringify(manifest),
+          "schemas/tools.json": JSON.stringify({ tools: tools.map(name => ({ name })) }),
+          "schemas/ui-actions.json": JSON.stringify({ uiActions }),
+        }),
+      );
+      const staged = buildStoreCatalog({
+        packagesDir,
+        outDir: path.join(root, "out"),
+        unsignedForMacSign: true,
+        publisher: { id: "com.example", name: "Example", key_id: "k1" },
+      });
+      return readFileSync(staged.signRequestPath!, "utf8");
+    };
+    const waysOut = [
+      { network: [{ origin: "https://api.example.com" }] },
+      { tcp: { allowedPorts: [993] } },
+      { connections: [{ generator: "com.example" }] },
+      { workspace: { credential: "github" } },
+    ];
+    for (const capabilities of waysOut) {
+      assert.throws(() => build({ capabilities }), /com\.example\.chat 1\.0\.0 can reach the internet .*Add "agentActions" to app\.json/s);
+    }
+    assert.doesNotMatch(build({ capabilities: { externalFiles: ["read"] } }), /Questions before signing/);
+    assert.doesNotMatch(build({ capabilities: waysOut[0] }, ["view_state"]), /Questions before signing/);
+    const uiActions = "schemas/ui-actions.json";
+    assert.doesNotMatch(build({ capabilities: waysOut[0], uiActions }, ["view_state"]), /Questions before signing/);
+    assert.throws(() => build({ capabilities: waysOut[0], uiActions }, [], [{ name: "send" }]), /Add "agentActions"/);
+
+    const agentActions = [
+      { id: "read", name: "Read messages", does: "read", labels: ["private"], actions: ["list"] },
+      { id: "send", name: "Send messages", does: "change", labels: ["reaches_people"], actions: ["send"] },
+    ];
+    const request = build({ capabilities: waysOut[0], agentActions });
+    assert.match(request, /### `com\.example\.chat` v1\.0\.0\n- \[ \] "Read messages" \(`list`\) says: only reads; shows private things\. Is this all it does\?/);
+    assert.match(request, /- \[ \] "Send messages" \(`send`\) says: changes something; someone else receives or sees it\. Is this all it does\?/);
+    assert.ok(request.indexOf("Questions before signing") < request.indexOf("Mac Signing Steps"));
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

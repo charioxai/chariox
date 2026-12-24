@@ -71,3 +71,56 @@ fn caller_operation_collision_does_not_replay_a_private_workflow_entry() {
         .replay_durable_submission(&session, &wrong_fingerprint)
         .is_err());
 }
+
+/// Row 1936: in doubt a turn gets no words of a call. The agent may be working on the person's question already, so an
+/// unconfirmed one counts; a guest's counts until it is surely refused.
+#[test]
+fn row_1936_a_message_in_doubt_counts_for_a_guest_and_for_the_person_only_when_it_was_sent() {
+    use crate::session::PromptWriter::{Guest, Person};
+    fn stays(writer: crate::session::PromptWriter, delivered: Result<bool, &DaemonError>) -> bool {
+        let wrote = super::WroteInTurn {
+            turn: "turn".into(),
+            writer,
+            at_ms: 1,
+        };
+        wrote.stays(delivered)
+    }
+    let relay = |code: &str| DaemonError::RelayTransport {
+        operation: "steer",
+        code: code.into(),
+        message: "no answer".into(),
+        retryable: true,
+    };
+    let sent = [
+        DaemonError::ProviderPromptSteerUnconfirmed {
+            provider_run_id: "run".into(),
+        },
+        DaemonError::SteerDeliveredEventUnrecorded {
+            steer_id: "steer".into(),
+        },
+    ];
+    for error in &sent {
+        assert!(
+            stays(Person, Err(error)) && stays(Guest, Err(error)),
+            "{error:?}"
+        );
+    }
+    for refused in [
+        relay("no_active_prompt"),
+        relay("prompt_steer_rejected"),
+        DaemonError::ProviderPromptSteerRejected {
+            source: Box::new(relay("timeout")),
+        },
+        DaemonError::OpenCodeSteerConflict,
+    ] {
+        assert!(
+            !stays(Person, Err(&refused)) && !stays(Guest, Err(&refused)),
+            "{refused:?}"
+        );
+    }
+    let lost = relay("timeout");
+    assert!(!stays(Person, Err(&lost)) && stays(Guest, Err(&lost)));
+    for writer in [Person, Guest] {
+        assert!(stays(writer, Ok(true)) && !stays(writer, Ok(false)));
+    }
+}

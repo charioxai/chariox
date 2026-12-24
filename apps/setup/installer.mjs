@@ -1,11 +1,15 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 // MP-07 / MP-08 / MP-11: self-setup uses the machine installer's verified lifecycle.
 import { createHash, verify } from "node:crypto"
 import { spawn } from "node:child_process"
 import { copyFile, lstat, mkdir, mkdtemp, readFile, readlink, realpath, rename, rm, symlink, writeFile } from "node:fs/promises"
 import { join } from "node:path"
+import { prepareHost, withdrawHost } from "./machine/host.mjs"
 import { runMachine, command, regular, tree, validateRequest, requireUserManager } from "./machine/remote.mjs"
 import { download, publicUrl } from "./download.mjs"
 import { prepareProviders } from "./providers.mjs"
+import { prepareNode, removeNode, restoreNode } from "./node.mjs"
 import { launchdDefinition, launchdManager } from "./launchd.mjs"
 import { publicKeyFromHex, verifyBundle } from "../../scripts/release-bundle.mjs"
 
@@ -96,12 +100,20 @@ export async function deviceEnroll(binary, input, env, openBrowser, notice) {
     }
   })
   const timer = setTimeout(() => { failure = new Error("device enrollment timed out"); stop() }, 660_000)
+  // The person may stop here, or lose the connection. End the wait, so that Setup puts everything back in order.
+  const signals = ["SIGINT", "SIGTERM", "SIGHUP"]
+  const stopped = () => { failure = new Error("Setup was stopped before this machine was approved. Start it again at any time."); stop() }
+  for (const signal of signals) process.once(signal, stopped)
   try {
-    await new Promise((yes, no) => { child.once("error", () => no(new Error("kernel could not start enrollment"))); child.once("close", code => code === 0 ? yes() : no(new Error("kernel enrollment refused"))) })
+    await new Promise((yes, no) => { child.once("error", () => no(new Error("kernel could not start enrollment"))); child.once("close", code => code === 0 ? yes() : no(failure ?? new Error("kernel enrollment refused"))) })
     await pending
     if (failure || !identity || buffer.trim()) throw failure ?? new Error("kernel enrollment incomplete")
     return identity
-  } finally { clearTimeout(timer); if (child.exitCode === null && child.signalCode === null) stop() }
+  } finally {
+    clearTimeout(timer)
+    for (const signal of signals) process.off(signal, stopped)
+    if (child.exitCode === null && child.signalCode === null) stop()
+  }
 }
 function kernelHome(home, id) { return `${home}/.chariox/dev/machines/${id}` }
 function kernelEnv(home, id, port) {
@@ -133,10 +145,24 @@ async function writeStoreUrlConfig(home, id, storeUrl) {
 }
 // One exclusive link: refuse existing unowned CLI executables rather than replacing them.
 function cliNames(id) { return ["chariox", "chariox-setup"].map(name => ({ name, link: id === "local" ? name : `${name}-${id}` })) }
-// The full CLI path and the first agent steps, so a person or an agent opening a fresh shell can start from the Setup text alone.
-export function cliCompletionText(home, id) {
-  const bin = `${home}/.local/bin`, name = cliNames(id)[0].link
-  return `Chariox CLI: ${bin}/${name}\nIf \`${name}\` is not found, add ${bin} to PATH.\nAn agent starts with \`${name} guide\`, then \`${name} access request --no-wait\`.`
+/** The web app of the Cloud this machine signed in to; the kernel refuses to become ready with any other Cloud. */
+export function webAppUrl(apiUrl) { return new URL("/terminal", publicUrl(apiUrl)).href }
+/** What Setup says at the end: one sentence for the person, one line for an agent. */
+export function completionText({ status, installId }, { home, apiUrl, machine }) {
+  if (status === "removed") return `Chariox is removed from ${machine}. Its data is still in ${kernelHome(home, installId)}.`
+  const cli = `${home}/.local/bin/${cliNames(installId)[0].link}`
+  const person = status === "ready" ? `Chariox is ready on ${machine}. Open ${webAppUrl(apiUrl)} in your browser.` : `Chariox is installed on ${machine}.`
+  return `${person}\nAn agent starts with \`${cli} guide\`, then \`${cli} access request --no-wait\`.`
+}
+/** Opens a page where the person has a screen. Without one, or when that fails, the printed address is enough. */
+export function openPage(url, { platform = process.platform, env = process.env, start = spawn } = {}) {
+  const screen = !env.SSH_CONNECTION && !env.SSH_TTY && (platform === "darwin" || Boolean(env.DISPLAY || env.WAYLAND_DISPLAY))
+  if (!screen) return
+  try {
+    const child = start(platform === "darwin" ? "open" : "xdg-open", [url], { stdio: "ignore", detached: true })
+    child.once("error", () => {})
+    child.unref()
+  } catch { /* the printed address remains */ }
 }
 async function cliLink(home, root, id, remove = false) {
   const bin = await tree(home, ".local/bin")
@@ -149,7 +175,7 @@ async function cliLink(home, root, id, remove = false) {
   }
 }
 export async function installLocal(options) {
-  const { home = process.env.HOME, version, publicKeyHex, releaseBase = "https://github.com/charioxai/chariox/releases/download", apiUrl, storeUrl, installId = "local", port = 55139, action = "install", ticket, userId, extractorSource, openBrowser = async () => {}, notice = message => process.stdout.write(`${message}\n`), serviceManager, servicePersistence, agentConfinement, kernelCommand } = options
+  const { home = process.env.HOME, version, publicKeyHex, releaseBase = "https://github.com/charioxai/chariox/releases/download", apiUrl, storeUrl, installId = "local", port = 55139, action = "install", ticket, userId, extractorSource, openBrowser = async () => {}, notice = message => process.stdout.write(`${message}\n`), serviceManager, browser = { files: options.browserFiles, platform: targetPlatform(options.platform?.split("-")[0], options.platform?.split("-")[1]) }, hostPreparation = () => prepareHost({ notice, browser }), hostWithdrawal = () => withdrawHost(home, { notice, browser }), kernelCommand } = options
   if (!/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(version ?? "")) fail("a pinned release version is required")
   const platform = targetPlatform(options.platform?.split("-")[0], options.platform?.split("-")[1])
 
@@ -161,9 +187,14 @@ export async function installLocal(options) {
   // Linux services run in the user's systemd manager: prove it exists before creating or downloading anything.
   // An injected service manager is a test seam and brings its own answer.
   if (!platform.startsWith("darwin")) await (options.userManager ?? (serviceManager ? async () => {} : requireUserManager))()
+  // Everything the administrator must do comes first and once, before the download and before the enrollment code is used.
+  if (!platform.startsWith("darwin") && action !== "remove" && !options.installOnly) await hostPreparation()
   const parent = await tree(home, ".local/share/chariox/machines")
   const root = join(parent, installId)
   const stage = await mkdtemp(join(parent, ".setup-"))
+  // The kernel's folders start in this process, at the sign-in, and Apps refuse one that a group may write. install.sh
+  // sets the same umask, but Setup is also started from a shell, and there Ubuntu's own is 0002.
+  const umask = process.umask(0o077)
   try {
     // Preflight CLI ownership before changing any install/service state.
     const bin = await tree(home, ".local/bin")
@@ -178,14 +209,24 @@ export async function installLocal(options) {
     } else digest = await prepareRelease({ stage, version, platform, releaseBase, publicKeyHex })
     const request = { action: action === "start" ? "repair" : action, installId, port, releaseDigest: digest }
     const adapter = bundleAdapter({ version, platform, extractorSource })
-    const deps = { home, stage, releaseAdapter: adapter, ...(platform.startsWith("darwin") ? { serviceDefinition: launchdDefinition(installId), serviceManager: serviceManager ?? launchdManager(home, installId) } : serviceManager ? { serviceManager } : {}), ...(servicePersistence ? { servicePersistence } : {}), ...(agentConfinement ? { agentConfinement } : {}), ...(kernelCommand ? { kernelCommand } : {}) }
+    const deps = { home, stage, releaseAdapter: adapter, ...(platform.startsWith("darwin") ? { serviceDefinition: launchdDefinition(installId), serviceManager: serviceManager ?? launchdManager(home, installId) } : serviceManager ? { serviceManager } : {}), hostPreparation, ...(kernelCommand ? { kernelCommand } : {}), ...(options.control ? { control: options.control } : {}) }
     if (platform === "linux-x64" && options.providerArtifacts && action === "install") {
       deps.prepareServiceEnvironment = () => prepareProviders({
         home, artifacts: options.providerArtifacts, env: options.providerEnv ?? process.env, systemBins: options.providerSystemBins, notice,
       })
     }
+    if (platform.startsWith("linux") && options.nodeArtifact && action !== "remove") {
+      const node = { home, root, artifact: options.nodeArtifact, env: options.providerEnv ?? process.env, systemBins: options.nodeSystemBins, notice }
+      const providers = deps.prepareServiceEnvironment
+      deps.prepareServiceEnvironment = async () => ({ ...await providers?.(), ...await prepareNode(node) })
+      await restoreNode(node)
+    }
     const installed = await runMachine(request, { ...deps, enrollKernel: async () => { throw new Error("start requires enrollment") } })
-    if (action === "remove") { await cliLink(home, root, installId, true); return installed }
+    if (action === "remove") {
+      await cliLink(home, root, installId, true)
+      if (!platform.startsWith("darwin")) await hostWithdrawal()
+      return installed
+    }
     await cliLink(home, root, installId)
     if (normalizedStoreUrl) await writeStoreUrlConfig(home, installId, normalizedStoreUrl)
     if (options.installOnly || action === "upgrade") return installed
@@ -199,5 +240,10 @@ export async function installLocal(options) {
       return deviceEnroll(`${root}/current/bin/chariox-kernel`, { apiUrl, ...(userId ? { userId } : {}) }, env, openBrowser, notice)
     }
     return await runMachine({ ...request, releaseDigest: installed.releaseDigest ?? digest, action: "start" }, { ...deps, enrollKernel })
-  } finally { options.ticket = ""; await rm(stage, { recursive: true, force: true }) }
+  } finally {
+    process.umask(umask)
+    options.ticket = ""
+    await rm(stage, { recursive: true, force: true })
+    if (action === "remove") await removeNode(home)
+  }
 }

@@ -1,5 +1,7 @@
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
+use tokio::sync::Notify;
 
 use chariox_relay::protocol::RelayKernelPresence;
 
@@ -17,6 +19,8 @@ pub(crate) struct RemoteRelayInventoryProjectionStore {
     /// Row 682: what the kernel's presence source compares with what it last told: the lists
     /// this projection publishes, and what the kernel reports about itself.
     presence_feed: crate::runtime::kernel_presence::KernelPresenceFeed,
+    change_sequence: Arc<AtomicU64>,
+    notify: Arc<Notify>,
 }
 
 /// A live pass's place among passes: its number in start order, and the removal generation it
@@ -81,6 +85,25 @@ struct RemoteRelayInventoryProjectionState {
 }
 
 impl RemoteRelayInventoryProjectionStore {
+    pub(crate) fn change_sequence(&self) -> u64 {
+        self.change_sequence.load(Ordering::SeqCst)
+    }
+
+    pub(crate) async fn wait_for_change_after(&self, sequence: u64) {
+        loop {
+            let notified = self.notify.notified();
+            if self.change_sequence() != sequence {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    fn notify_inventory_changed(&self) {
+        self.change_sequence.fetch_add(1, Ordering::SeqCst);
+        self.notify.notify_waiters();
+    }
+
     pub(crate) fn snapshot(&self) -> (Vec<RemoteMachineRecord>, Vec<RelayKernelPresence>) {
         let state = self
             .state
@@ -237,6 +260,16 @@ impl RemoteRelayInventoryProjectionStore {
             .refreshed_at_ms
     }
 
+    /// Row 1582: tests with a static seeded inventory and no live relay must not
+    /// fail when a slow machine takes more than `LISTING_MAX_AGE_MS` to run.
+    #[cfg(test)]
+    pub(crate) fn pin_fresh_for_tests(&self) {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .refreshed_at_ms = u64::MAX;
+    }
+
     pub(crate) fn should_request_refresh(
         &self,
         now_ms: u64,
@@ -375,6 +408,8 @@ impl RemoteRelayInventoryProjectionStore {
                     .link_up_after_pass
                     .is_some_and(|before| pass.number > before),
             }]);
+        drop(state);
+        self.notify_inventory_changed();
         LivePassVerdict::Publish
     }
 
@@ -418,6 +453,8 @@ impl RemoteRelayInventoryProjectionStore {
             }
         };
         crate::local::provider_requests::sort_remote_machines(&mut state.remote_machines);
+        drop(state);
+        self.notify_inventory_changed();
         approved
     }
 
@@ -434,6 +471,8 @@ impl RemoteRelayInventoryProjectionStore {
                 machine_id: machine_id.into(),
             },
         ]);
+        drop(state);
+        self.notify_inventory_changed();
     }
 
     /// Restores a forgotten offline machine entry so `ListRemoteMachines` shows it again at once.
@@ -460,6 +499,8 @@ impl RemoteRelayInventoryProjectionStore {
                 machine.machine_id.clone(),
             )
         });
+        drop(state);
+        self.notify_inventory_changed();
     }
 
     /// Holds the projection so a test can stop a writer just before its write.
@@ -903,6 +944,17 @@ mod tests {
         let (machines, kernels) = projection.snapshot();
         assert!(machines.is_empty());
         assert!(kernels.is_empty());
+    }
+
+    // Row 1582: static seeded test inventories must stay fresh even when a slow host
+    // spends longer than the 1 s gateway listing TTL before reading the list.
+    #[test]
+    fn row_1582_pinned_inventory_stays_fresh_without_depending_on_real_time() {
+        let projection = RemoteRelayInventoryProjectionStore::default();
+        projection.update(super::RemoteMachineInventory::default(), Vec::new());
+        projection.pin_fresh_for_tests();
+        let much_later = super::unix_epoch_ms().saturating_add(60_000);
+        assert!(projection.is_fresh(much_later, 1_000));
     }
 
     // Row 436: one fresh Cloud directory pass records the linked kernel set for that directory,

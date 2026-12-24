@@ -2,6 +2,8 @@
 Description=Auto-restore cellular (WWAN + modem + Mobile data) and Wi-Fi after a 5-minute outage
 After=NetworkManager.service
 Wants=NetworkManager.service
+# The phone's safety net: start it again for ever, however often it ended.
+StartLimitIntervalSec=0
 
 [Service]
 Environment=CHARIOX_FAILSAFE_URL=http://network-test.debian.org/nm

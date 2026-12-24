@@ -463,6 +463,7 @@ impl SessionService {
             crate::session::SkillIntent {
                 selections: vec![],
                 user_syntax: false,
+                by_a_guest: false,
             },
         )
     }

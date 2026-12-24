@@ -1,9 +1,10 @@
 use std::ffi::{CStr, CString, OsStr};
 use std::fs::File;
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
-use std::path::{Component, Path};
+use std::os::unix::fs::MetadataExt;
+use std::path::{Component, Path, PathBuf};
 
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
@@ -103,6 +104,13 @@ pub(super) enum ExpectedBase {
     PresentHash([u8; 32]),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostFile {
+    pub path: PathBuf,
+    pub device: u64,
+    pub inode: u64,
+}
+
 /// A verified, pinned directory descriptor bound to a grant's `(st_dev, st_ino, stable_identity)`.
 /// All brokered operations anchor exclusively at `fd` via `openat`/`fstatat`/`renameat`/`unlinkat`.
 pub struct PinnedRootDir {
@@ -137,6 +145,47 @@ impl PinnedRootDir {
         let (parent_parts, leaf) = parse_file_components(rel_path)?;
         let parent_fd = self.open_subdir(&parent_parts)?;
         read_file_at(parent_fd.as_raw_fd(), &leaf, max_bytes)
+    }
+
+    fn open_regular(&self, rel_path: &str) -> Result<(File, u64, u64, u64)> {
+        let (parent_parts, leaf) = parse_file_components(rel_path)?;
+        let parent_fd = self.open_subdir(&parent_parts)?;
+        let leaf_c = cstring_name(&leaf)?;
+        let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
+        let raw = unsafe { libc::openat(parent_fd.as_raw_fd(), leaf_c.as_ptr(), flags) };
+        if raw < 0 {
+            return Err(map_open_nofollow_errno(std::io::Error::last_os_error()));
+        }
+        let file = File::from(unsafe { OwnedFd::from_raw_fd(raw) });
+        let there = file.metadata()?;
+        if !there.is_file() {
+            return Err(FolderGrantError::UnsafeEntry(
+                "target is not a regular file".to_string(),
+            ));
+        }
+        Ok((file, there.len(), there.dev(), there.ino()))
+    }
+
+    /// `length` bytes of a file from `offset` on, fewer at its end, and the size of the whole file.
+    pub fn read_range(&self, rel_path: &str, offset: u64, length: u64) -> Result<(Vec<u8>, u64)> {
+        let (mut file, size, ..) = self.open_regular(rel_path)?;
+        file.seek(SeekFrom::Start(offset))?;
+        let mut bytes = Vec::new();
+        file.take(length).read_to_end(&mut bytes)?;
+        Ok((bytes, size))
+    }
+
+    /// Where a regular file of this folder lies on the host and which file it is, for a part of Chariox that reads it
+    /// itself: whoever opens the path compares the identity. Never an answer to an App.
+    pub fn host_file(&self, rel_path: &str) -> Result<HostFile> {
+        let (_, _, device, inode) = self.open_regular(rel_path)?;
+        let mut path = self.record.root_path.clone();
+        path.extend(rel_path.split('/').filter(|part| !part.is_empty()));
+        Ok(HostFile {
+            path,
+            device,
+            inode,
+        })
     }
 
     /// Stages and `sync_all`s file bytes into a hidden temp file in the deepest existing

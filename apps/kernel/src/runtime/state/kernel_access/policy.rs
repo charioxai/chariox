@@ -52,7 +52,7 @@ impl KernelRuntimeState {
             return Err(Refusal::HumanOnly.error());
         }
         let owner = self.grant_owner(grant_id)?;
-        if restricted_request(request) || is_messages_rule_write(request) {
+        if grant_restricted_request(grant_id, request) || is_messages_rule_write(request) {
             self.audit_human_only_denial(grant_id, &owner);
             return Err(Refusal::HumanOnly.error());
         }
@@ -107,7 +107,7 @@ impl KernelRuntimeState {
         } else {
             self.grant_owner(grant_id)?
         };
-        if restricted_request(request) {
+        if grant_restricted_request(grant_id, request) {
             self.audit_human_only_denial(grant_id, &owner);
             return Err(Refusal::HumanOnly.error());
         }
@@ -125,13 +125,17 @@ impl KernelRuntimeState {
         let caller = self
             .reach_for_id(id)
             .ok_or_else(|| error("reach ended: the agent's run is no longer live"))?;
-        match super::reach::reach_need(request) {
-            super::reach::ReachNeed::Owner => {}
-            super::reach::ReachNeed::HumanOnly | super::reach::ReachNeed::Excluded => {
-                self.audit_human_only_denial(id, &caller.owner_user_id);
-                return Err(Refusal::HumanOnly.error());
+        let assistant_allowed = assistant_allowed_request(request) && self.reach_is_assistant(id);
+        if !assistant_allowed {
+            match super::reach::reach_need(request) {
+                super::reach::ReachNeed::Owner => {}
+                super::reach::ReachNeed::HumanOnly | super::reach::ReachNeed::Excluded => {
+                    self.audit_human_only_denial(id, &caller.owner_user_id);
+                    return Err(Refusal::HumanOnly.error());
+                }
             }
         }
+        self.refuse_request_while_locked(&caller.agent_id, request)?;
         if self.answers_a_person_only_card(request) {
             self.audit_human_only_denial(id, &caller.owner_user_id);
             return Err(Refusal::PersonCard.error());
@@ -210,12 +214,12 @@ impl KernelRuntimeState {
             .is_kernel_owner(&daemon_id, user_id)
     }
 
-    /// The identity a request leaves this kernel under. A text from an owner's agent inside a live
-    /// /sudo window carries that window, so the other kernel knows the person approved it
-    /// (row 1336). Everything else keeps the caller's own.
+    /// The identity a request leaves this kernel under. A text or a camera call from an owner's
+    /// agent inside a live /sudo window carries that window, so the other kernel knows the person
+    /// approved it (row 1336, row 1769). Everything else keeps the caller's own.
     pub(crate) fn forwarding_grant_id(&self, id: &str, request: &LocalDaemonRequest) -> String {
         id.strip_prefix(super::reach::REACH_PREFIX)
-            .filter(|_| is_sms_send(request))
+            .filter(|_| is_sms_send(request) || is_camera_request(request))
             .and_then(|run| self.sudo_for_run(run).ok())
             .map_or_else(|| id.to_owned(), |window| window.entry_id)
     }
@@ -287,8 +291,12 @@ impl KernelRuntimeState {
                 super::reach::reach_need(request),
                 super::reach::ReachNeed::HumanOnly | super::reach::ReachNeed::Excluded
             );
+        let assistant_allowed = on_behalf_of.assistant && assistant_allowed_request(request);
         let subject = format!("{}:{}", on_behalf_of.origin_kernel, on_behalf_of.grant_id);
-        if carries_passkey(request) || restricted_request(request) || kept_from_agents {
+        if carries_passkey(request)
+            || (!assistant_allowed
+                && (grant_restricted_request(&on_behalf_of.grant_id, request) || kept_from_agents))
+        {
             self.audit_human_only_denial(&subject, &on_behalf_of.harness);
             return Err(Refusal::HumanOnly.error());
         }
@@ -489,18 +497,13 @@ fn is_messages_rule_write(request: &LocalDaemonRequest) -> bool {
     is_agent_messages_write(request) && !is_sms_send(request)
 }
 
-/// Why a Messages write forwarded under `grant_id` is refused, if it is. An approved grant or a
-/// live /sudo window is the person's OK to text. An owner's agent without one still needs their
-/// Send card, which only its own Room on the sending kernel can show.
+/// Why a Messages write forwarded under `grant_id` is refused, if it is. A text itself is decided
+/// by the kernel with the phone, from the person's switch there (row 1628).
 fn messages_write_refusal(grant_id: &str, request: &LocalDaemonRequest) -> Option<Refusal> {
     if grant_id.starts_with(super::reach::OWNER_GRANT_PREFIX) {
         return None;
     }
-    if is_messages_rule_write(request) {
-        return Some(Refusal::HumanOnly);
-    }
-    (is_sms_send(request) && grant_id.starts_with(super::reach::REACH_PREFIX))
-        .then_some(Refusal::TextNeedsApproval)
+    is_messages_rule_write(request).then_some(Refusal::HumanOnly)
 }
 
 /// Messages requests that act rather than read: sending a text, proposing one, and changing the
@@ -516,9 +519,53 @@ pub(crate) fn is_agent_messages_write(request: &LocalDaemonRequest) -> bool {
     )
 }
 
-/// Request shapes a grant holder never sends, locally or through the gateway:
-/// credentials, pairing, relay and Cloud identity, remote admission, protected
-/// configuration. It reads no state, so the origin and the target call the same function.
+/// Requests the person's switches for agents decide: a change of a switch itself, the camera, which
+/// the Camera App's switches cover too, and Location with its own switch for agents. From an agent
+/// they never run as the person's own.
+pub(crate) fn is_decided_by_agent_switches(request: &LocalDaemonRequest) -> bool {
+    is_camera_request(request)
+        || matches!(
+            request,
+            LocalDaemonRequest::SetAppAgentRule(_)
+                | LocalDaemonRequest::Device(crate::local::DeviceRequest {
+                    command: crate::local::DeviceCommand::Location(_),
+                })
+        )
+}
+
+fn is_camera_request(request: &LocalDaemonRequest) -> bool {
+    matches!(
+        request,
+        LocalDaemonRequest::Device(crate::local::DeviceRequest {
+            command: crate::local::DeviceCommand::Camera(_),
+        })
+    )
+}
+
+/// `restricted_request` for the caller behind `grant_id`. Signing the device in to or out of Cloud
+/// is open to the owner's own agents (`reach:`, `sudo:`) only: an accepted external agent works on
+/// the kernel, it does not change whose account the kernel belongs to.
+fn grant_restricted_request(grant_id: &str, request: &LocalDaemonRequest) -> bool {
+    let owners_agent =
+        grant_id.starts_with(super::reach::REACH_PREFIX) || grant_id.starts_with("sudo:");
+    restricted_request(request) || (!owners_agent && changes_cloud_identity(request))
+}
+
+fn changes_cloud_identity(request: &LocalDaemonRequest) -> bool {
+    matches!(
+        request,
+        LocalDaemonRequest::StartCloudRelayLogin(_)
+            | LocalDaemonRequest::PollCloudRelayLogin(_)
+            | LocalDaemonRequest::LogoutCloudRelay(_)
+            | LocalDaemonRequest::ConnectCloudRelay(_)
+    )
+}
+
+/// Request shapes no grant holder or agent sends, locally or through the gateway: Vault
+/// unlock/secrets, passkeys, external-agent admission, pairing/relay-token issuance, and
+/// spend/protected configuration. Signing the device in to or out of Cloud is refused to external
+/// agents on top of this (`grant_restricted_request`); approving a sign-in stays in the person's
+/// browser session. It reads no state, so the origin, target, reach, and sudo paths share it.
 pub(crate) fn restricted_request(request: &LocalDaemonRequest) -> bool {
     carries_passkey(request)
         || matches!(
@@ -543,11 +590,11 @@ pub(crate) fn restricted_request(request: &LocalDaemonRequest) -> bool {
                             crate::local::LocationCommand::SetEnabled { .. }
                             | crate::local::LocationCommand::SetAgents { .. }
                         )
-                        | crate::local::DeviceCommand::Camera(
-                            crate::local::CameraCommand::SetPolicy { .. }
-                        )
+                        | crate::local::DeviceCommand::SignIns(_)
                 })
                 | LocalDaemonRequest::SetCredentialVaultUnlockAtStart(_)
+                // The person's own answer about an App, like the card it stands in for (`app_agent_prompt`).
+                | LocalDaemonRequest::SetAppAgentPermission(_)
                 // Single-entry credential fetches can carry literal injection headers; listing
                 // returns metadata only (and external_response redacts literal headers/keys).
                 | LocalDaemonRequest::GetCredential(_)
@@ -555,6 +602,7 @@ pub(crate) fn restricted_request(request: &LocalDaemonRequest) -> bool {
                 | LocalDaemonRequest::GetMcpServer(_)
                 | LocalDaemonRequest::ListMcpServers(_)
                 | LocalDaemonRequest::ImportMcpServers(_)
+                | LocalDaemonRequest::ApproveCloudRelayLogin(_)
                 // These expose remote admission credentials or connect to another kernel.
                 | LocalDaemonRequest::CreatePairingInvite(_)
                 | LocalDaemonRequest::JoinPairingInvite(_)
@@ -566,10 +614,6 @@ pub(crate) fn restricted_request(request: &LocalDaemonRequest) -> bool {
                 | LocalDaemonRequest::IssueRelayClientToken(_)
                 | LocalDaemonRequest::JoinSessionInvite(_)
                 | LocalDaemonRequest::ConfigureRelay(_)
-                | LocalDaemonRequest::StartCloudRelayLogin(_)
-                | LocalDaemonRequest::PollCloudRelayLogin(_)
-                | LocalDaemonRequest::LogoutCloudRelay(_)
-                | LocalDaemonRequest::ConnectCloudRelay(_)
                 | LocalDaemonRequest::IssueCloudRelayClientToken(_)
                 | LocalDaemonRequest::ResolveKernelClientConnection(_)
         )
@@ -577,6 +621,22 @@ pub(crate) fn restricted_request(request: &LocalDaemonRequest) -> bool {
             if protected_config(&config.path))
         || matches!(request, LocalDaemonRequest::UnsetUserConfigValue(config)
             if protected_config(&config.path))
+}
+
+/// Row 1628 (tracker #388): pairing and Cloud device sign-in approval are open to an Assistant
+/// acting for the person, while remaining refused to ordinary Room agents, `/sudo`, and external
+/// agents. Only payments, accepting an external agent, and unlocking the Vault stay person-only.
+pub(crate) fn assistant_allowed_request(request: &LocalDaemonRequest) -> bool {
+    matches!(
+        request,
+        LocalDaemonRequest::ApproveCloudRelayLogin(_)
+            | LocalDaemonRequest::CreatePairingInvite(_)
+            | LocalDaemonRequest::JoinPairingInvite(_)
+            | LocalDaemonRequest::CreateTerminalPairingLink(_)
+            | LocalDaemonRequest::JoinTerminalPairingLink(_)
+            | LocalDaemonRequest::JoinKernelLink(_)
+            | LocalDaemonRequest::RecordPairedClient(_)
+    )
 }
 
 #[cfg(test)]

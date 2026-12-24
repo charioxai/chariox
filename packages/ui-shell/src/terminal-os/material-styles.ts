@@ -4,6 +4,11 @@ import { materialThemes } from "@chariox/terminal-os-model"
 import { materialSurfaces } from "./material-surface-styles.js"
 
 const shell = ".terminal-os[data-look] .shell.variant-a"
+// With a still copy of the frosted wallpaper ready (landscape.ts).
+const frosted = ":root .terminal-os[data-look][data-frosted] .shell.variant-a"
+/** The wallpaper under its theme's own light, and the same with the frosted copy. */
+const wall = (light: string) => `--wall: ${light}var(--landscape, none) center / cover no-repeat;
+    --wall-frosted: ${light}var(--landscape-frosted, none) center / cover no-repeat;`
 
 export const materialStyles = materialThemes + materialSurfaces + `
 .terminal-os:where([data-look]) {
@@ -14,7 +19,7 @@ export const materialStyles = materialThemes + materialSurfaces + `
 /* Set defaults on the same element as paintLook. The active theme, a saved
    customization or an agent's temporary preview can then override them. */
 .terminal-os[data-look] {
-  --sheet-shade: color-mix(in srgb, var(--ink) 24%, transparent);
+  --sheet-shade: var(--glass-sheet-shade);
   --mist: color-mix(in srgb, var(--panel) 72%, transparent);
   --card-glass: color-mix(in srgb, var(--panel) 64%, transparent);
   --body-glass: color-mix(in srgb, var(--paper) 36%, transparent);
@@ -39,7 +44,7 @@ export const materialStyles = materialThemes + materialSurfaces + `
   --warm: color-mix(in srgb, var(--pane-ansi-magenta) 40%, var(--glass-warm-base));
   --sky: color-mix(in srgb, var(--pane-ansi-blue) 40%, var(--glass-sky-base));
   --sun: color-mix(in srgb, var(--pane-ansi-yellow) 38%, var(--glass-sun-base));
-  --wall: var(--landscape, none) center / cover no-repeat;
+  ${wall("")}
   --tile-radius: var(--opal-tile-corner, 29%);
   --frost: var(--glass-frost);
   --pane-active-surface: color-mix(in srgb, var(--panel) 46%, transparent);
@@ -88,7 +93,7 @@ export const materialStyles = materialThemes + materialSurfaces + `
 }
 .terminal-os .shell .prompt-bar .prompt-box:focus-within { border-color: var(--accent); }
 .terminal-os .shell .prompt-composer::placeholder { opacity: 1; color: var(--muted); }
-.terminal-os .shell :is(.nav-row.active,.window-tab.active) {
+.terminal-os .shell :is(.nav-row.active,.nav-row[data-pressed],.window-tab.active) {
   background: var(--surface-selected);
   box-shadow: var(--glass-accent-bar) !important;
 }
@@ -109,10 +114,10 @@ export const materialStyles = materialThemes + materialSurfaces + `
 .terminal-os .shell :is([data-tile="phone"],[data-tile="files"],[data-tile="browser"]) { --tone: var(--cool); }
 .terminal-os .shell :is([data-tile="workflows"],[data-tile="notifications"],.desktop-room-icon) { --tone: var(--warm); }
 .terminal-os .shell :is([data-tile="machines"],[data-tile="vault"],[data-tile="apps"]) { --tone: var(--sun); }
-.terminal-os .shell .desktop-icon-bubble > .icon { color: var(--tile-ink) !important; }
+.terminal-os .shell .desktop-icon-bubble > :is(.icon, .app-icon-monochrome, .app-icon-monochrome-raster) { color: var(--tile-ink) !important; }
 /* Signed icons can be transparent dark strokes. Outline their alpha, keeping
    the original artwork, dimensions and colours intact. */
-:root[data-theme="dark"] .terminal-os .desktop-app-icon > img {
+:root[data-theme="dark"] .terminal-os .desktop-app-icon > img:not(.app-icon-monochrome-raster) {
   filter: var(--icon-dark-outline);
 }
 /* The grid wraps over different parts of the landscape as tiles are added. */
@@ -182,8 +187,8 @@ ${shell} .agent-pane.pane-active {
 }
 @media (min-width: 701px) {
   /* Preserve the palette’s secondary text colour over darker areas of a light landscape. */
-  :root[data-theme="light"] ${shell} .agents-panel { background: color-mix(in srgb, var(--panel) 22%, var(--glass)); }
-  :root[data-theme="light"] ${shell} .prompt-bar .prompt-box { background: color-mix(in srgb, var(--panel) 58%, var(--glass)); }
+  :root[data-theme="light"] ${shell} .agents-panel { --wash: color-mix(in srgb, var(--panel) 22%, var(--glass)); background: var(--wash); }
+  :root[data-theme="light"] ${shell} .prompt-bar .prompt-box { --wash: color-mix(in srgb, var(--panel) 58%, var(--glass)); background: var(--wash); }
   ${shell} :is(.agents-panel,.window-frame) {
     border: var(--px) solid var(--panel-edge, var(--edge));
     border-radius: var(--frame-curve);
@@ -193,6 +198,19 @@ ${shell} .agent-pane.pane-active {
   ${shell} .inner-panel { margin: var(--density-pad-block); }
   ${shell} :is(.agents-panel,.prompt-box,.dock,.window-frame,.person-call-dock-layer),
   .terminal-os[data-look] .person-call-dock-layer { backdrop-filter: var(--frost); }
+  /* Only the wallpaper lies behind the pinned panel, the dock and the Prompt bar. A live blur
+     there runs again for every picture of a video beside it, so they show the still copy.
+     The filter changes no colour: like the blur, it keeps the smooth letters and holds fixed menus.
+     The colour under the copy is the live one, so nothing fades when they change places. */
+  ${frosted} .dock:not(.auto-hidden) { --wash: var(--chrome); }
+  ${frosted}.agents-panel-beside .agents-panel.pinned:not([data-width="expanded"]),
+  ${frosted} .dock:not(.auto-hidden),
+  ${frosted} .prompt-bar .prompt-box {
+    background: linear-gradient(var(--wash, var(--glass)), var(--wash, var(--glass))), var(--wall-frosted), var(--wash, var(--glass));
+    background-attachment: fixed;
+    backdrop-filter: none;
+    filter: opacity(1);
+  }
   /* Tiled windows share one stationary copy of the wallpaper so
      scrolling a transcript does not repaint the full blur on every frame. */
   ${shell} .desktop-home[inert] + .window-layer::before {
@@ -208,13 +226,10 @@ ${shell} .agent-pane.pane-active {
   }
   ${shell} .desktop-home[inert] + .window-layer > .window-frame:not([data-floating]) { backdrop-filter: none; }
   .terminal-os[data-look="original"] .shell {
-    --wall: radial-gradient(ellipse 32% 20% at 40% 34%, color-mix(in srgb, var(--tint) 48%, transparent) 35%, transparent),
-      var(--landscape, none) center / cover no-repeat;
+    ${wall("radial-gradient(ellipse 32% 20% at 40% 34%, color-mix(in srgb, var(--tint) 48%, transparent) 35%, transparent), ")}
   }
   :root[data-theme="dark"] .terminal-os[data-look] .shell {
-    --wall: linear-gradient(var(--glass-wall-dark-top), var(--glass-wall-dark-mid) 20%, transparent 33%),
-      radial-gradient(ellipse 29% 15% at 39% 34%, var(--glass-wall-dark-glow), transparent),
-      var(--landscape, none) center / cover no-repeat;
+    ${wall("linear-gradient(var(--glass-wall-dark-top), var(--glass-wall-dark-mid) 20%, transparent 33%), radial-gradient(ellipse 29% 15% at 39% 34%, var(--glass-wall-dark-glow), transparent), ")}
   }
 }
 `

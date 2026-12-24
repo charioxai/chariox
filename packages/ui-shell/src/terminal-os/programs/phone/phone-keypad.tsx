@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
+import { PhoneKey } from "../../../design-system/PhoneKey.js"
 import { memo, useRef, type ReactNode } from "react"
 import { useHeadStyle, warmHeadStyle } from "../../head-style.js"
 import { useFastTouchTap } from "../../use-fast-touch-tap.js"
@@ -52,7 +53,7 @@ export const PhoneKeypad = memo(function PhoneKeypad(props: KeypadMode & { reado
       if (props.mode === "sim" && digit === "*") return props.clear
       if (props.mode === "sim" && digit === "#") return props.backspace
       const hint = mode === "sim" && digit === "0" ? "" : letters
-      return <button key={digit} type="button" className="phone-key"
+      return <PhoneKey key={digit}
         data-dial-key={mode === "dial" ? digit : undefined}
         data-dtmf-key={mode === "dtmf" ? digit : undefined}
         data-sim-key={mode === "sim" ? digit : undefined}
@@ -61,7 +62,7 @@ export const PhoneKeypad = memo(function PhoneKeypad(props: KeypadMode & { reado
         onClick={() => press(digit)}>
         <span className="phone-key-digit">{digit}</span>
         {hint && <span className="phone-key-letters">{hint}</span>}
-      </button>
+      </PhoneKey>
     })}
   </div>
 })

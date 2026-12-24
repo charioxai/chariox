@@ -257,6 +257,112 @@ async fn a_direct_refusal_whose_task_block_failed_is_finished_without_a_restart(
     );
 }
 
+// Row 1894: the refused turn's blocked task holds the queue. The person's next message lets it go
+// on, oldest first, and the turn that starts replaces the refused one. A question the agent asked
+// is not replaced: the queue waits for its answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_persons_next_message_releases_the_queue_of_a_refused_turn() {
+    for asked in [false, true] {
+        the_next_message_after_a_refusal(asked).await;
+    }
+}
+
+async fn the_next_message_after_a_refusal(asked: bool) {
+    use crate::durable_state::agent_lifecycle::{ExecutionState, Operation};
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("fake relay listener should bind");
+    let relay_url = format!("ws://{}", listener.local_addr().unwrap());
+    let suffix = format!("refusal-next-message-{asked}");
+    let fixture = make_receipt_reconciliation_fixture(&relay_url, &suffix).await;
+    let (session_id, agent_id) = (fixture.session_id.clone(), fixture.agent_id.clone());
+    let prompt_id = fixture.dispatch.prompt_id.clone();
+    let owned = &fixture.runtime.owned;
+    begin_working_task(&fixture.runtime, &session_id, &agent_id, &prompt_id);
+    fixture
+        .runtime
+        .finish_remote_prompt_dispatch(fixture.dispatch.clone(), Err(rejection()))
+        .await
+        .expect_err("the refusal stays this dispatch's result");
+    let task = || {
+        owned
+            .durable_state_store
+            .agent_task(&prompt_id)
+            .unwrap()
+            .expect("the refused turn's task is kept")
+    };
+    assert_eq!(task().state, ExecutionState::Blocked);
+    if asked {
+        owned
+            .durable_state_store
+            .agent_lifecycle(Operation::BlockForQuestion {
+                task: prompt_id.clone(),
+                prompt: prompt_id.clone(),
+                reason: "Which branch?".into(),
+                reply: None,
+            })
+            .expect("the agent asks on its blocked task");
+    }
+    let parts = || {
+        let session = owned.session_store.get_session(&session_id).unwrap();
+        owned.prompt_state_owner.state_parts(&session, &agent_id)
+    };
+    assert_eq!(
+        parts().1.len(),
+        1,
+        "one message waits behind the refused turn"
+    );
+
+    fixture
+        .runtime
+        .submit_prepared_prompt(crate::app::KernelPreparedPromptSubmission {
+            session_id: session_id.clone(),
+            prompt: crate::session::PromptQueueItem::new(
+                "after-the-refusal",
+                &fixture.dispatch.source_attachment_id,
+                &agent_id,
+                "the person's next message",
+                crate::session::PromptStatus::Queued,
+            )
+            .with_source_attribution("the-persons-page", crate::session::DEFAULT_LOCAL_USER_ID),
+            force_queue: false,
+            refresh_projection: true,
+        })
+        .await
+        .expect("the next message is taken");
+    if asked {
+        // A start that the hold let through would run now.
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let (active, queued) = parts();
+        assert!(active.is_none(), "the question holds the queue: {active:?}");
+        assert_eq!(queued.len(), 2);
+        assert_eq!(task().state, ExecutionState::Blocked);
+        return;
+    }
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+    while task().state != ExecutionState::Cancelled {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the next message never replaced the refused turn: {:?}",
+            parts()
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let (active, queued) = parts();
+    assert_eq!(
+        active.map(|prompt| prompt.id().to_string()),
+        Some(fixture.successor_prompt_id.clone()),
+        "the message that waited goes first"
+    );
+    assert_eq!(
+        queued
+            .iter()
+            .map(|prompt| prompt.prompt())
+            .collect::<Vec<_>>(),
+        ["the person's next message"]
+    );
+}
+
 // The refusal's own run fails to write its workflow node's failure: the node stays as it was
 // with the record, and the receipt retry fails it once with the refusal.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -328,6 +434,70 @@ async fn a_rejection_whose_node_failure_write_failed_is_finished_by_the_receipt_
 }
 
 /// The retry's effects commit in separate writes; the record goes last.
+// Row 1766: the person pressed Stop while the message was still being sent, and then it turned out
+// that it never reached the worker. Stop already answered that: the turn ends stopped, no new
+// card holds the queue, and the message behind it goes on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stopped_message_that_never_started_lets_the_waiting_one_go() {
+    use crate::durable_state::agent_lifecycle::ExecutionState;
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("fake relay listener should bind");
+    let relay_url = format!("ws://{}", listener.local_addr().unwrap());
+    let fixture = make_receipt_reconciliation_fixture(&relay_url, "stopped-unsent").await;
+    let (session_id, agent_id) = (&fixture.session_id, &fixture.agent_id);
+    let prompt_id = fixture.dispatch.prompt_id.clone();
+    begin_working_task(&fixture.runtime, session_id, agent_id, &prompt_id);
+    let owned = &fixture.runtime.owned;
+    let session = owned
+        .session_store
+        .get_session(session_id)
+        .expect("home session should exist");
+    owned
+        .prompt_state_owner
+        .begin_cancelling_prompt_if_matches(&session, agent_id, Some(&prompt_id))
+        .expect("Stop should reach the message being sent");
+
+    fixture
+        .runtime
+        .settle_verified_remote_prompt_rejection(
+            &fixture.dispatch,
+            DaemonError::RemotePromptRejected {
+                reason: crate::transport::relay_peer::LeasedPromptRejection::NotReceived,
+            },
+        )
+        .await
+        .expect("the stopped turn should end");
+
+    let limit = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let session = owned
+            .session_store
+            .get_session(session_id)
+            .expect("home session should remain available");
+        let (active, queued) = owned.prompt_state_owner.state_parts(&session, agent_id);
+        let task = owned
+            .durable_state_store
+            .agent_task(&prompt_id)
+            .expect("the task should load")
+            .expect("the stopped turn keeps its task");
+        if task.state == ExecutionState::Cancelled
+            && active.is_some_and(|prompt| prompt.id() == fixture.successor_prompt_id)
+        {
+            assert!(queued.is_empty(), "nothing else waits: {queued:?}");
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < limit,
+            "Stop left the waiting message behind: task {:?} ({}), waiting {queued:?}",
+            task.state,
+            task.reason
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+}
+
 async fn wait_for_the_record_to_finish(
     runtime: &KernelRuntimeState,
     session_id: &str,

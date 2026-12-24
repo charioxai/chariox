@@ -32,12 +32,12 @@ async fn assert_cold_remote_model_refresh_responsive(remove_lease: bool) {
         format!(
             r#"#!/bin/sh
 set -eu
-if [ "$1" = "auth" ]; then printf '%s\n' '1 credential'; exit 0; fi
-if [ "$1" = "--version" ]; then printf '%s\n' 'opencode 1.2.3'; exit 0; fi
+if [ "$1" = "auth" ]; then exec "$(dirname "$0")/opencode-2-stand-in" "$@"; fi
+if [ "$1" = "--version" ]; then printf '%s\n' 'opencode v2.6.7'; exit 0; fi
 if [ "$1" = "models" ] && [ "${{2-}}" = "--refresh" ]; then
   touch '{}'
   while [ ! -f '{}' ]; do sleep 0.02; done
-  printf '%s\n' 'opencode-go/claude-haiku-5-5'
+  printf '%s\n' 'opencode-go/claude-haiku-5-5' 'opencode/claude-haiku-5-5'
   exit 0
 fi
 exit 2
@@ -47,6 +47,7 @@ exit 2
         ),
     )
     .unwrap();
+    crate::test_support::opencode_2::write_program(root);
     std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
     std::env::set_var("CHARIOX_OPENCODE_BIN", &executable);
     // The Go profile has a synthetic key. Keep its verification offline so the
@@ -83,10 +84,10 @@ exit 2
             is_default: false,
         },
         files: vec![crate::account_profile::ProviderAccountMaterializationFile {
-            relative_path: "data/opencode/auth.json".into(),
+            relative_path: "data/opencode/credentials.json".into(),
             contents_base64: base64::Engine::encode(
                 &base64::engine::general_purpose::STANDARD,
-                br#"{"opencode-go":{"type":"api","key":"synthetic-test-only"}}"#,
+                br#"[{"id":"cred_opencode-go","integrationID":"opencode-go","value":{"type":"key","key":"synthetic-test-only"}}]"#,
             ),
         }],
         generated_at_ms: 1,

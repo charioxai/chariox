@@ -196,6 +196,8 @@ impl AgentService {
             agent.set_parent_agent(request.parent_agent_id);
             agent.set_spawn_key(request.spawn_key);
             agent.set_peer_spawn_limit(request.peer_spawn_limit);
+            agent.set_answers_visitor(request.answers_visitor);
+            agent.set_works_for_a_guest(request.works_for_a_guest);
             agent.set_role(request.role);
             agent.set_service_tier(request.service_tier);
             agent.set_service_tier_inherited(request.service_tier_inherited);
@@ -316,6 +318,8 @@ impl AgentService {
         agent.set_parent_agent(request.parent_agent_id);
         agent.set_spawn_key(request.spawn_key);
         agent.set_peer_spawn_limit(request.peer_spawn_limit);
+        agent.set_answers_visitor(request.answers_visitor);
+        agent.set_works_for_a_guest(request.works_for_a_guest);
         if request.role == crate::agent::AgentRole::Meta {
             return Err(DaemonError::LocalTransport {
                 operation: "create agent",
@@ -352,6 +356,15 @@ impl AgentService {
 
     pub(crate) fn restore_agent(&mut self, agent: AgentInstance) -> AgentInstance {
         self.store.insert_restored(agent)
+    }
+
+    /// Changes the owner of an agent that still belongs to `old`, and nothing else.
+    pub(crate) fn enroll_agent_owner(&mut self, agent_id: &str, old: &str, owner: &str) {
+        if let Some(agent) = self.store.get_mut(agent_id) {
+            if agent.owner_user_id() == old {
+                agent.set_owner_user_id(owner);
+            }
+        }
     }
 
     pub(crate) fn materialize_publication_agent(
@@ -1217,6 +1230,44 @@ impl AgentService {
         Ok(agent.clone())
     }
 
+    /// Records the connection format the worker of this lease speaks now. False: the agent has
+    /// another lease by now, and nothing changed.
+    pub(crate) fn set_remote_worker_format(
+        &mut self,
+        agent_id: &str,
+        leased_agent_id: &str,
+        format: u32,
+    ) -> Result<bool, DaemonError> {
+        let agent = self
+            .store
+            .get_mut(agent_id)
+            .ok_or_else(|| DaemonError::AgentNotFound {
+                agent_id: agent_id.to_string(),
+            })?;
+        let Some(mut binding) = agent
+            .remote_execution()
+            .filter(|binding| binding.leased_agent_id == leased_agent_id)
+            .cloned()
+        else {
+            return Ok(false);
+        };
+        let previous = agent.clone();
+        binding.relay_peer_protocol_version = Some(format);
+        agent.set_remote_execution(Some(binding));
+        let updated = agent.clone();
+        if let Some(state) = self.durable_state.as_ref() {
+            if let Err(error) = state.append_event(
+                "agent.updated",
+                Some(updated.id().to_string()),
+                serde_json::json!({ "agent": &updated, "source": "remote_worker_format_changed" }),
+            ) {
+                self.store.insert_restored(previous);
+                return Err(error);
+            }
+        }
+        Ok(true)
+    }
+
     /// Records the worker run a native provider launch or a verified worker receipt found;
     /// replay takes only that run from the record.
     pub fn set_remote_execution_active_worker_provider_run_id(
@@ -1997,6 +2048,26 @@ mod default_agent_alias_tests {
         value["created_at_ms"] = created_at_ms.into();
         let agent = serde_json::from_value(value).expect("agent should deserialize");
         service.restore_agent(agent)
+    }
+
+    /// Row 1902: an agent renamed while its owner signs in keeps the new name, and another
+    /// person's agent keeps its owner.
+    #[test]
+    fn enrolling_an_agents_owner_changes_nothing_else() {
+        let mut service = AgentService::new();
+        let mut agent = restored(&mut service, "session-1", Some("before"), 1);
+        let id = agent.id().to_owned();
+        agent.set_owner_user_id("local");
+        service.restore_agent(agent);
+        service.alias_agent(&id, Some("after".into())).unwrap();
+        let renamed = service.get_agent(&id).unwrap();
+
+        service.enroll_agent_owner(&id, "someone-else", "person");
+        assert_eq!(service.get_agent(&id).unwrap(), renamed);
+        service.enroll_agent_owner(&id, "local", "person");
+        let mut expected = renamed;
+        expected.set_owner_user_id("person");
+        assert_eq!(service.get_agent(&id).unwrap(), expected);
     }
 
     #[test]

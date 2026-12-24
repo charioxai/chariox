@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Lazy-registered App Developer Mode resources (kept out of the cold Room bundle until Dev Mode loads).
+import type { AppAgentGroup } from "@chariox/kernel-client/kernel-types"
+import { readAppAgentGroups } from "./app-agent-rules-resource.js"
 import { mergeById, mergeValue } from "./merge.js"
 import { defineResource, noParams } from "./resource.js"
 import { appDisplayName, appLogoDataUrl, entryHasView, entryWindowMode, readAppWindowMode, type AppWindowMode } from "./resources.js"
@@ -26,6 +28,8 @@ export interface AppInstallationRecord {
   readonly generation?: string
   readonly hasActiveRelease: boolean
   readonly dataKept: boolean
+  /** What agents can do with the active release, and where each switch stands; empty when it says nothing. */
+  readonly agentGroups: readonly AppAgentGroup[]
 }
 
 /** Authoritative list of every App installation on a kernel, including headless/background Apps and kept-data uninstalled installations. */
@@ -47,6 +51,7 @@ export const appInstallationsResource = defineResource<readonly AppInstallationR
       rawGeneration: unknown,
       hasActiveRelease: boolean,
       dataKept: boolean,
+      agentGroups: readonly AppAgentGroup[],
     ): AppInstallationRecord => {
       const channel = readAppChannel(rawChannel)
       const devRoomId = text(rawDevRoomId)
@@ -68,6 +73,7 @@ export const appInstallationsResource = defineResource<readonly AppInstallationR
         ...(generation ? { generation } : {}),
         hasActiveRelease,
         dataKept,
+        agentGroups,
       }
     }
     if (Array.isArray(value)) {
@@ -92,6 +98,7 @@ export const appInstallationsResource = defineResource<readonly AppInstallationR
           item.generation,
           item.hasActiveRelease === true,
           item.dataKept === true,
+          readAppAgentGroups(item.agentGroups),
         ))
       }
       return out
@@ -119,11 +126,20 @@ export const appInstallationsResource = defineResource<readonly AppInstallationR
         entry.generation,
         release !== null,
         entry.data_kept === true,
+        readAppAgentGroups(entry.agent_groups),
       ))
     }
     return out
   },
   merge: mergeById(item => item.installationId),
+})
+
+/** The machine's own sentence about built-in Apps it could not add (which, why, what to do); empty when none is missing. It comes with the same answer as the installations. */
+export const builtinAppsMissingResource = defineResource<string, undefined>({
+  name: "kernel.builtin_apps_missing", scope: "kernel", params: noParams, cache: "memory", maxBytes: 4 * 1024, schema: 1, revision: "kernel-feed", feed: "app_installations",
+  owners: ["settings"],
+  sanitize: value => typeof value === "string" ? value : isRecord(value) ? text(value.builtin_apps_missing) ?? "" : undefined,
+  merge: mergeValue,
 })
 
 export interface AppDevToolDeclaration {
@@ -135,7 +151,6 @@ export interface AppDevToolDeclaration {
 
 export interface AppDevActionDeclaration {
   readonly name: string
-  readonly effect: "read" | "write" | "approval" | "person_confirmed"
   readonly description?: string
   readonly inputSchema?: unknown
 }
@@ -208,8 +223,6 @@ export interface AppDevModeState {
 }
 
 const validPushStatuses = new Set<AppDevPushStatus>(["idle", "building", "ready", "failed", "awaiting_approval"])
-const isActionEffect = (v: unknown): v is AppDevActionDeclaration["effect"] =>
-  v === "read" || v === "write" || v === "approval" || v === "person_confirmed"
 
 function sanitizeAppDevInspector(value: unknown): AppDevInspectorProjection | null {
   if (!isRecord(value)) return null
@@ -231,8 +244,8 @@ function sanitizeAppDevInspector(value: unknown): AppDevInspectorProjection | nu
     return name ? { name, ...(description ? { description } : {}), ...(e.inputSchema !== undefined ? { inputSchema: withoutSecretShapedFields(e.inputSchema) } : {}), ...(e.idempotent === true ? { idempotent: true } : {}) } : null
   })
   const uiActions = rows<AppDevActionDeclaration>(value.uiActions, e => {
-    const name = text(e.name), effect = text(e.effect), description = text(e.description)
-    return name && isActionEffect(effect) ? { name, effect, ...(description ? { description } : {}), ...(e.inputSchema !== undefined ? { inputSchema: withoutSecretShapedFields(e.inputSchema) } : {}) } : null
+    const name = text(e.name), description = text(e.description)
+    return name ? { name, ...(description ? { description } : {}), ...(e.inputSchema !== undefined ? { inputSchema: withoutSecretShapedFields(e.inputSchema) } : {}) } : null
   })
   const registrations = Array.isArray(value.registrations) ? rows<AppDevRegistration>(value.registrations, e => {
     const id = text(e.id), action = text(e.action), summary = text(e.summary)

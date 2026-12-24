@@ -72,19 +72,23 @@ impl KernelRuntimeState {
         actor_id: &str,
         request: &LocalDaemonRequest,
     ) -> Result<(), DaemonError> {
-        if self
-            .owned
-            .agent_store
-            .get_agent(actor_id)
-            .is_ok_and(|actor| self.owned.is_assistant_agent(&actor))
-        {
-            return Ok(());
+        let actor = self.owned.agent_store.get_agent(actor_id);
+        if let Ok(actor) = &actor {
+            // A visitor is a stranger, whether or not the owner's agents have Room tools.
+            if actor.answers_visitor() {
+                return Err(denied(
+                    "a visitor's agent reaches no Room and no other agent",
+                ));
+            }
+            if self.owned.is_assistant_agent(actor) {
+                return Ok(());
+            }
         }
         let rooms_made_by_agents = self.room_agent_tools_enabled();
         if !rooms_made_by_agents {
             return Ok(());
         }
-        let actor = self.owned.agent_store.get_agent(actor_id)?;
+        let actor = actor?;
         if actor.archived() {
             return Err(denied("unarchive this agent before using Room tools"));
         }
@@ -694,17 +698,23 @@ impl KernelRuntimeOwnedState {
 #[path = "room_agent_admission_tests.rs"]
 mod tests;
 
+impl crate::local::UpdateAgentConfigRequest {
+    /// Whether it changes a setting other than the instructions and the usage-limit stop.
+    pub(crate) fn changes_config(&self) -> bool {
+        self.execution_mode.is_some()
+            || self.clear_execution_mode
+            || self.permission_level.is_some()
+            || self.clear_permission_level
+            || self.max_context_tokens.is_some()
+            || self.clear_max_context_tokens
+            || self.workspace_id.is_some()
+            || self.clear_workspace_id
+            || self.worktree_id.is_some()
+            || self.clear_worktree_id
+    }
+}
+
 /// A config change that only takes back or re-arms the usage-limit resume.
 fn only_usage_limit(r: &crate::local::UpdateAgentConfigRequest) -> bool {
-    r.usage_limit.is_some()
-        && r.execution_mode.is_none()
-        && !r.clear_execution_mode
-        && r.permission_level.is_none()
-        && !r.clear_permission_level
-        && r.max_context_tokens.is_none()
-        && !r.clear_max_context_tokens
-        && r.workspace_id.is_none()
-        && !r.clear_workspace_id
-        && r.worktree_id.is_none()
-        && !r.clear_worktree_id
+    r.usage_limit.is_some() && r.instructions.is_none() && !r.changes_config()
 }

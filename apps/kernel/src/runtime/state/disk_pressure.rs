@@ -3,6 +3,7 @@
 //! own scratch, decides nothing about content and sends no agent a prompt about
 //! disk space: what fills a disk is often outside every agent.
 use super::*;
+use crate::durable_state::messages::forget::LeftWords;
 use crate::durable_state::storage_maintenance::StorageFingerprint;
 use crate::runtime::process_resources;
 use std::collections::BTreeMap;
@@ -19,6 +20,11 @@ const STORAGE_COMPACT_EVERY: Duration = Duration::from_secs(60);
 const PRESSURE_IDLE: Duration = Duration::from_secs(60);
 /// A volume that stays below its floor is logged at most this often.
 const LOG_EVERY: Duration = Duration::from_secs(60);
+/// Row 1935: the one rewrite of the state file gives way to a write that arrives while SQLite
+/// builds the copy, in this many passes, and then goes through; a failed one is tried again
+/// after the pause.
+const REWRITES_THAT_GIVE_WAY: u32 = 30;
+const REWRITE_AFTER_FAILURE: Duration = Duration::from_secs(60 * 60);
 
 #[derive(Default)]
 struct Pace {
@@ -28,6 +34,9 @@ struct Pace {
     storage_pressure_active: bool,
     storage_had_progress: bool,
     logged: Option<Instant>,
+    left_words_gone: bool,
+    left_words_tries: u32,
+    left_words_failed: Option<Instant>,
 }
 
 struct StorageMaintenanceRun {
@@ -81,6 +90,7 @@ impl KernelRuntimeState {
         let mut pace = Pace::default();
         loop {
             self.tend_disk(&mut pace).await;
+            self.remove_left_words(&mut pace).await;
             let wait = if pace.storage_pressure_active {
                 PRESSURE_CHECK_EVERY
             } else {
@@ -176,6 +186,44 @@ impl KernelRuntimeState {
                 tracing::warn!(%error, "disk maintenance scan failed; retrying next pass")
             }
         }
+    }
+
+    /// Row 1935: what an older version left of deleted texts goes with one rewrite of the state
+    /// file. It runs here, long after the kernel is ready, and gives way to other writes.
+    async fn remove_left_words(&self, pace: &mut Pace) {
+        let resting = pace
+            .left_words_failed
+            .is_some_and(|at| at.elapsed() < REWRITE_AFTER_FAILURE);
+        if pace.left_words_gone || resting {
+            return;
+        }
+        let state = self.clone();
+        let give_way = pace.left_words_tries < REWRITES_THAT_GIVE_WAY;
+        let tried = tokio::task::spawn_blocking(move || {
+            state
+                .owned
+                .durable_state_store
+                .finish_removing_left_words(give_way)
+        })
+        .await;
+        let reason = match tried {
+            Ok(Ok(LeftWords::Gone)) => {
+                pace.left_words_gone = true;
+                return;
+            }
+            Ok(Ok(LeftWords::GaveWay)) => {
+                pace.left_words_tries += 1;
+                return;
+            }
+            Ok(Err(error)) => error.to_string(),
+            Err(error) => error.to_string(),
+        };
+        pace.left_words_failed = Some(Instant::now());
+        crate::logging::warn_with_fields(
+            "daemon.messages",
+            "the state file could not be written anew after deleted texts; trying again later",
+            serde_json::json!({ "reason": reason }),
+        );
     }
 
     fn maintain_durable_storage(&self) -> StorageMaintenanceRun {

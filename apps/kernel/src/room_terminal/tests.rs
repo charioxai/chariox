@@ -3606,15 +3606,28 @@ async fn small_live_writes_share_one_terminal_reply() {
 
 #[tokio::test]
 async fn a_burst_shares_one_reply_for_up_to_four_frames() {
-    use base64::Engine as _;
     let root = TempDir::new();
     let service = Arc::new(service(root.path()));
-    // Twenty parts, one every 8 ms: one frame of gathering takes two or three of them.
-    let terminal = service.open(OpenRoomTerminal {
-        stdin: None,
-        project_environment: Default::default(), scope: TerminalScope::room("room-1"), working_directory: root.path().into(), cols: 100, rows: 30, title: None, opened_by: TerminalActor::User,
-        command: Some(vec!["python3".into(), "-c".into(), "import os,time\ntime.sleep(.15)\nfor n in range(20):\n os.write(1,b'p%02d' % n); time.sleep(.008)\ntime.sleep(1)".into()]),
-    }).unwrap();
+    // The program never stops writing, and the test takes in its output right before each look of
+    // the reader: every look finds more, so only the limit of 64 ms ends a reply. A busy machine
+    // makes a reply later, and one of ten in time is enough.
+    let terminal = service
+        .open(OpenRoomTerminal {
+            stdin: None,
+            project_environment: Default::default(),
+            scope: TerminalScope::room("room-1"),
+            working_directory: root.path().into(),
+            cols: 100,
+            rows: 30,
+            title: None,
+            opened_by: TerminalActor::User,
+            command: Some(vec![
+                "python3".into(),
+                "-c".into(),
+                "import os,time\nwhile True:\n os.write(1,b'x' * 16); time.sleep(.001)".into(),
+            ]),
+        })
+        .unwrap();
     let pumping = Arc::clone(&service);
     let pump = tokio::spawn(async move {
         loop {
@@ -3622,22 +3635,42 @@ async fn a_burst_shares_one_reply_for_up_to_four_frames() {
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
     });
-    let result = service
-        .read_output("room-1", &terminal.terminal_id, 0, Duration::from_secs(2))
-        .await;
+    let (mut offset, mut replies) = (0, Vec::new());
+    for _ in 0..10 {
+        let mut reply = Box::pin(service.read_output(
+            "room-1",
+            &terminal.terminal_id,
+            offset,
+            Duration::from_secs(2),
+        ));
+        let asked = Instant::now();
+        let output = std::future::poll_fn(|context| {
+            service.pump_once();
+            reply.as_mut().poll(context)
+        })
+        .await
+        .unwrap();
+        replies.push(asked.elapsed());
+        offset = output.next_offset;
+    }
     pump.abort();
     let _ = pump.await;
     service
         .close("room-1", &terminal.terminal_id, &TerminalActor::User)
         .unwrap();
-    let parts = base64::engine::general_purpose::STANDARD
-        .decode(result.unwrap().data_base64)
-        .unwrap()
-        .len()
-        / 3;
     assert!(
-        (6..20).contains(&parts),
-        "a burst that keeps writing is one reply for about four frames, not one frame or until it ends ({parts} parts)"
+        replies
+            .iter()
+            .any(|took| *took < Duration::from_millis(128)),
+        "a burst that keeps writing is answered after about four frames: {replies:?}"
+    );
+    assert!(
+        replies
+            .iter()
+            .filter(|took| **took >= Duration::from_millis(60))
+            .count()
+            > 5,
+        "a burst that keeps writing is not answered after one frame: {replies:?}"
     );
 }
 

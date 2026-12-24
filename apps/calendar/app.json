@@ -1,7 +1,7 @@
 {
   "schema": "chariox.app.v2",
   "appId": "com.chariox.calendar",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "displayName": "Calendar",
   "icon": "ui/icon.svg",
   "publisher": {
@@ -9,7 +9,7 @@
     "keyId": "builtin-1",
     "name": "Chariox"
   },
-  "appContractVersion": 2,
+  "appContractVersion": 3,
   "resourcePolicy": "chariox.app.resources.v1",
   "brokerContract": "1.2.0",
   "requiredFeatures": [
@@ -33,6 +33,11 @@
   "tools": "schemas/tools.json",
   "events": "schemas/events.json",
   "uiActions": "schemas/ui-actions.json",
+  "agentActions": [
+    {"id": "read", "name": "See the calendar", "does": "read", "actions": ["calendar_list", "calendar_events", "calendar_search", "calendar_availability", "calendar_inbox"]},
+    {"id": "change", "name": "Add and change own events", "does": "change", "actions": ["calendar_create", "calendar_edit", "calendar_delete", "calendar_undo", "calendar_sync", "calendar_set_visibility"]},
+    {"id": "invite", "name": "Invite and answer people", "does": "change", "labels": ["reaches_people"], "actions": ["calendar_invite", "calendar_update_meeting", "calendar_cancel_meeting", "calendar_respond"]}
+  ],
   "capabilities": {
     "tcp": {
       "allowedPorts": [

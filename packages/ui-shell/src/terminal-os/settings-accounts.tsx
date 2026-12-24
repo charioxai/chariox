@@ -5,7 +5,8 @@ import { useCompact } from "./use-compact.js"
 // Settings → Accounts: a kernel's provider accounts grouped by provider, with each one's sign-in state and Default.
 // The kernel owns the accounts; the domain's account model keeps one list per kernel, so the last list shows at once
 // when the section reopens or the kernel changes and the kernel's answer replaces it in place.
-import { lazy, memo, Suspense, useEffect, useMemo, useRef, useState, type FormEvent } from "react"
+import { memo, useEffect, useMemo, useRef, useState, type FormEvent } from "react"
+import { AccountMenu } from "./lazy-surfaces.js"
 import { reportBackgroundReadError, reportUiError } from "./ui-error.js"
 
 import {
@@ -14,7 +15,7 @@ import {
   providerFamilyName,
 } from "@chariox/terminal-domain"
 import {
-  copyWording, providerLoginMenuText, providerLoginVaultEntries, providerLoginVaultOrigin, providerAccountFailure, kernelSupportsProviderLoginMethod, providerAccountProviders, providerLoginMethodOptions, ProviderLoginSession,
+  copyWording, providerLoginMenuText, providerLoginVaultEntries, providerLoginVaultOrigin, providerAccountFailure, kernelSupportsProviderLoginMethod, providerAccountProviders, providerLoginMethodOptions, providerPreferredLoginMethod, ProviderLoginSession,
 } from "@chariox/terminal-domain/provider-accounts"
 import { accountTopAgentsView, accountUsageReadingView } from "@chariox/terminal-domain/dist/usage-consumption-view.js"
 import { ProviderAccountsModel } from "@chariox/terminal-domain/dist/provider-accounts/model.js"
@@ -30,7 +31,6 @@ import { sendUsageAlert, usageAlertLabel } from "./data/use-usage-alert.js"
 import { useProviderRegistry } from "./use-provider-registry.js"
 import { useStore } from "./use-store.js"
 
-const LazyAccountMenu = lazy(() => import("./settings-account-menu.js").then(m => ({ default: m.AccountMenu })))
 
 export type AccountsServices = {
   readonly registry: ProviderAccountsRegistry
@@ -74,7 +74,7 @@ type Dialog =
   | { readonly kind: "add"; readonly provider: string }
   | { readonly kind: "remove"; readonly account: ProviderAccountIdentity }
   /** `begin` starts a sign-in; `initialLogin` carries one that Add account already started so Retry starts a fresh one. */
-  | { readonly kind: "login"; readonly account: ProviderAccountIdentity; readonly method: string | null; readonly askMethod: boolean; readonly initialLogin?: ProviderLoginStart; readonly begin: (method: string | null) => Promise<ProviderLoginStart> }
+  | { readonly kind: "login"; readonly account: ProviderAccountIdentity; readonly method: string | null; readonly preferredMethod?: string | null; readonly askMethod: boolean; readonly initialLogin?: ProviderLoginStart; readonly begin: (method: string | null) => Promise<ProviderLoginStart> }
 
 /** A kernel older than the sign-in method choice, or one that reports no protocol, is not sent one. */
 const kernelProtocol = (kernel: OutlineKernel) => kernel.connectivity.state === "connected" ? kernel.connectivity.protocol : null
@@ -179,7 +179,7 @@ const KernelAccounts = memo(function KernelAccounts({ services, kernel, kernels,
     setMenu(null)
     if (choice === "default") void model.choose(account.identity).catch(error => reportUiError("accounts.default", error))
     else if (choice === "remove") setDialog({ kind: "remove", account: account.identity })
-    else setDialog({ kind: "login", account: account.identity, method: null, askMethod: providerLoginMethodOptions(account.identity.provider).length > 1, begin: method => model.signIn(account.identity, methodFor(kernel, method)) })
+    else setDialog({ kind: "login", account: account.identity, method: null, preferredMethod: account.preferredLoginMethod, askMethod: providerLoginMethodOptions(account.identity.provider, account.preferredLoginMethod).length > 1, begin: method => model.signIn(account.identity, methodFor(kernel, method)) })
   }
   const offers = <>
       <h3 className="settings-window-section">Copy login from another machine</h3>
@@ -230,9 +230,9 @@ const KernelAccounts = memo(function KernelAccounts({ services, kernel, kernels,
                   services.refreshUsageKernel?.(kernel.id)
                 }
               : undefined
-        return <Suspense fallback={null}><LazyAccountMenu trigger={menu.trigger} name={menu.account.identity.label} chosen={menu.account.chosen} usable={menu.account.authState === "authenticated" || menu.account.authState === "unknown"} alert={alert} alertUnit={alertUnit} copyTargets={copyTargets} onChoose={choice => choose(menu.account, choice)} onCopyTo={targetId => { const account = menu.account; setMenu(null); void copyAccountTo(account, targetId) }} onClose={() => setMenu(null)}
+        return <AccountMenu trigger={menu.trigger} name={menu.account.identity.label} chosen={menu.account.chosen} usable={menu.account.authState === "authenticated" || menu.account.authState === "unknown"} alert={alert} alertUnit={alertUnit} copyTargets={copyTargets} onChoose={choice => choose(menu.account, choice)} onCopyTo={targetId => { const account = menu.account; setMenu(null); void copyAccountTo(account, targetId) }} onClose={() => setMenu(null)}
           onSetAlert={saveAccountAlert}
-          onRename={label => { const account = menu.account; setMenu(null); void model.rename(account.identity, label).catch(error => reportUiError("accounts.rename", error)) }} /></Suspense>
+          onRename={label => { const account = menu.account; setMenu(null); void model.rename(account.identity, label).catch(error => reportUiError("accounts.rename", error)) }} />
       })() : null}
       {dialog?.kind === "add" ? <AddDialog model={model} kernel={kernel} provider={dialog.provider} onClose={() => setDialog(null)} onStarted={(account, login, method) => {
         let current = account
@@ -240,6 +240,7 @@ const KernelAccounts = memo(function KernelAccounts({ services, kernel, kernels,
           kind: "login",
           account,
           method,
+          preferredMethod: providerPreferredLoginMethod(model.state.get().providers, account.provider),
           askMethod: false,
           initialLogin: login,
           begin: next => {
@@ -252,7 +253,7 @@ const KernelAccounts = memo(function KernelAccounts({ services, kernel, kernels,
         })
       }} /> : null}
       {dialog?.kind === "remove" ? <RemoveDialog model={model} account={dialog.account} onClose={() => setDialog(null)} notify={notify} /> : null}
-      {dialog?.kind === "login" ? <LoginDialog model={model} account={dialog.account} method={dialog.method} askMethod={dialog.askMethod} initialLogin={dialog.initialLogin} vaultEntries={vaultEntries} begin={dialog.begin} onClose={() => setDialog(null)} notify={notify} /> : null}
+      {dialog?.kind === "login" ? <LoginDialog model={model} account={dialog.account} method={dialog.method} preferredMethod={dialog.preferredMethod ?? null} askMethod={dialog.askMethod} initialLogin={dialog.initialLogin} vaultEntries={vaultEntries} begin={dialog.begin} onClose={() => setDialog(null)} notify={notify} /> : null}
     </>
   )
 })
@@ -321,36 +322,40 @@ const AddDialog = memo(function AddDialog({ model, kernel, provider: initial, on
   const [label, setLabel] = useState("")
   const [method, setMethod] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
+  const [error, setError] = useState<string | null>(null)
   const supported = supportedProviders.some(entry => entry.id === provider)
   const options = supported ? supportedProviders : [...supportedProviders, ...providerAccountProviders().filter(entry => entry.id === provider)]
-  const methods = providerLoginMethodOptions(provider)
+  const accounts = useStore(model.state).providers
+  const methods = providerLoginMethodOptions(provider, providerPreferredLoginMethod(accounts, provider))
   const chosen = methods.find(entry => entry.value === method) ?? methods[0]!
   const canSubmit = connected && supported && Boolean(label.trim()) && !busy
   const submit = (event: FormEvent) => {
     event.preventDefault()
     const name = label.trim()
     if (!canSubmit || !name) return
+    setError(null)
     setBusy(true)
     model.add({ provider, label: name, method: methodFor(kernel, chosen.value) })
       .then(login => onStarted({ provider, profile_id: login.account_profile, label: name }, login, chosen.value))
-      .catch(failure => { reportUiError("accounts.add", failure); setBusy(false) })
+      .catch(failure => { reportUiError("accounts.add", failure); setError(reason(failure)); setBusy(false) })
   }
   return (
     <Overlay label="Add account" className="app-popup settings-account-popup" layer="app-popup-layer" onClose={() => { if (!busy) onClose() }}>
       <form data-add-account className="app-popup-body" onSubmit={submit}>
         <div className="room-setup-list">
           <label className="room-setup-row"><span className="room-setup-label">Provider</span>
-            <select className="ui-select" aria-label="Provider" disabled={busy} value={provider} onChange={event => { setProvider(event.target.value); setMethod(null) }}>{options.map(entry => <option key={entry.id} value={entry.id}>{entry.label}</option>)}</select></label>
+            <select className="ui-select" aria-label="Provider" disabled={busy} value={provider} onChange={event => { setProvider(event.target.value); setMethod(null); setError(null) }}>{options.map(entry => <option key={entry.id} value={entry.id}>{entry.label}</option>)}</select></label>
           <label className="room-setup-row"><span className="room-setup-label">Name</span>
-            <input className="ui-input" aria-label="Name" data-autofocus required disabled={busy} maxLength={80} autoComplete="off" value={label} onChange={event => setLabel(event.target.value)} /></label>
+            <input className="ui-input" aria-label="Name" data-autofocus required disabled={busy} maxLength={80} autoComplete="off" value={label} onChange={event => { setLabel(event.target.value); setError(null) }} /></label>
           <label className="room-setup-row"><span className="room-setup-label">Sign in with</span>
             {methods.length > 1
-              ? <select className="ui-select" aria-label="Sign in with" disabled={busy} value={chosen.value} onChange={event => setMethod(event.target.value)}>{methods.map(entry => <option key={entry.value} value={entry.value}>{entry.label}</option>)}</select>
+              ? <select className="ui-select" aria-label="Sign in with" disabled={busy} value={chosen.value} onChange={event => { setMethod(event.target.value); setError(null) }}>{methods.map(entry => <option key={entry.value} value={entry.value}>{entry.label}</option>)}</select>
               : <span className="settings-account-fixed">{chosen.label}</span>}</label>
         </div>
+        {error ? <p className="settings-account-error" role="alert" data-add-account-error>{error}</p> : null}
         <footer className="dialog-actions">
           <button type="button" className="button-secondary" disabled={busy} onClick={onClose}>Cancel</button>
-          <button type="submit" className="button-inverted" disabled={!canSubmit}>{busy ? "Adding…" : "Add & sign in"}</button>
+          <button type="submit" className="button-inverted" disabled={!canSubmit}>{busy ? "Adding…" : error ? "Try again" : "Add & sign in"}</button>
         </footer>
       </form>
     </Overlay>
@@ -359,15 +364,18 @@ const AddDialog = memo(function AddDialog({ model, kernel, provider: initial, on
 
 const RemoveDialog = memo(function RemoveDialog({ model, account, onClose, notify }: { readonly model: ProviderAccountsModel; readonly account: ProviderAccountIdentity; readonly onClose: () => void; readonly notify: (message: string) => void }) {
   const [busy, setBusy] = useState(false)
+  const [error, setError] = useState<string | null>(null)
   const remove = () => {
+    setError(null)
     setBusy(true)
-    model.remove(account).then(() => { notify(`Removed ${account.label}`); onClose() }).catch(failure => { reportUiError("accounts.remove", failure); setBusy(false) })
+    model.remove(account).then(() => { notify(`Removed ${account.label}`); onClose() }).catch(failure => { reportUiError("accounts.remove", failure); setError(reason(failure)); setBusy(false) })
   }
   return (
     <Overlay label={`Remove ${account.label}`} className="app-popup settings-account-popup" layer="app-popup-layer" onClose={() => { if (!busy) onClose() }}>
       <div className="app-popup-body" data-remove-account>
         <p>Remove this {providerLabel(account.provider)} account from this machine?</p>
         <p className="settings-account-hint">Its provider data stays on the machine.</p>
+        {error ? <p className="settings-account-error" role="alert" data-remove-account-error>{error}</p> : null}
         <footer className="dialog-actions">
           <button type="button" className="button-secondary" data-autofocus disabled={busy} onClick={onClose}>Cancel</button>
           <button type="button" className="button-danger settings-account-remove" data-solid="true" disabled={busy} onClick={remove}><Icon name="trash" /><span>Remove account</span></button>
@@ -377,8 +385,8 @@ const RemoveDialog = memo(function RemoveDialog({ model, account, onClose, notif
   )
 })
 
-const LoginDialog = memo(function LoginDialog({ model, account, method: initial, askMethod, initialLogin, vaultEntries, begin, onClose, notify }: { readonly model: ProviderAccountsModel; readonly account: ProviderAccountIdentity; readonly method: string | null; readonly askMethod: boolean; readonly initialLogin?: ProviderLoginStart | undefined; readonly vaultEntries: readonly VaultEntry[]; readonly begin: (method: string | null) => Promise<ProviderLoginStart>; readonly onClose: () => void; readonly notify: (message: string) => void }) {
-  const methods = providerLoginMethodOptions(account.provider)
+const LoginDialog = memo(function LoginDialog({ model, account, method: initial, preferredMethod, askMethod, initialLogin, vaultEntries, begin, onClose, notify }: { readonly model: ProviderAccountsModel; readonly account: ProviderAccountIdentity; readonly method: string | null; readonly preferredMethod: string | null; readonly askMethod: boolean; readonly initialLogin?: ProviderLoginStart | undefined; readonly vaultEntries: readonly VaultEntry[]; readonly begin: (method: string | null) => Promise<ProviderLoginStart>; readonly onClose: () => void; readonly notify: (message: string) => void }) {
+  const methods = providerLoginMethodOptions(account.provider, preferredMethod)
   const [method, setMethod] = useState(initial ?? methods[0]!.value)
   const [started, setStarted] = useState(!askMethod)
   const [attempt, setAttempt] = useState(0)

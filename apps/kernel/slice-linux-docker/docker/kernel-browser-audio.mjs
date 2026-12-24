@@ -65,7 +65,8 @@ export class BrowserAudioHub {
     return false;
   }
 
-  async subscribe({ tab_id, target_id, generation }) {
+  /** `speaker` false: the machine itself stays silent while this runs. `onEnded`: called when it ends by itself. */
+  async subscribe({ tab_id, target_id, generation, speaker = true, onEnded = null }) {
     if (typeof tab_id !== "string" || !tab_id || typeof target_id !== "string" || !target_id || !Number.isSafeInteger(generation) || generation < 1) {
       throw new BrowserActionError("invalid_request", "invalid browser audio subscription");
     }
@@ -94,6 +95,7 @@ export class BrowserAudioHub {
       ended: false,
       reason: null,
       waiters: new Set(),
+      onEnded,
       lastActivityAt: this.now(),
     };
     this.subscriptions.set(subscription_id, entry);
@@ -101,7 +103,7 @@ export class BrowserAudioHub {
 
     try {
       if (createdGroup) {
-        group.starting = Promise.resolve().then(() => this.startCapture(target_id));
+        group.starting = Promise.resolve().then(() => this.startCapture(target_id, { speaker }));
       }
       const starting = group.starting;
       let meta = group.meta;
@@ -246,6 +248,7 @@ export class BrowserAudioHub {
       entry.ended = true;
       entry.reason ??= reason;
       this.wake(entry);
+      entry.onEnded?.();
     }
     if (!notifyStop || !group.started) return Promise.resolve();
     group.started = false;
@@ -275,6 +278,7 @@ export class BrowserAudioHub {
       if (!entry || entry.ended || entry.waiters.size > 0) continue;
       entry.reason ??= "idle_timeout";
       await this.unsubscribe(id);
+      entry.onEnded?.();
     }
     return staleIds.length;
   }

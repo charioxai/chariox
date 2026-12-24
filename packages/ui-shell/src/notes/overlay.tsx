@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
+import { ToolbarButton } from "../design-system/ToolbarButton.js"
 import { overlayParent } from "./overlay-parent.js"
 import { excludeCaptureNode } from "../screenshot/capture-exclusions.js"
 import { isNoteResizeGesture, isSelectionGesture, type GestureEvent } from "./selection-gesture.js"
@@ -80,9 +81,9 @@ function NoteComposer({ request }: { request: NoteComposerRequest }) {
     <div className="notes-composer-field">
       <textarea ref={field} value={comment} rows={1} wrap="off" maxLength={16384} placeholder="Add a note for the agent" aria-label="Note" disabled={busy}
         onChange={event => setComment(event.target.value)} />
-      <button type="button" className="freeform-send-button notes-send" aria-label="Attach note" title="Attach note (Enter)" disabled={busy || !comment.trim()} onClick={() => void send()}>
+      <ToolbarButton className="freeform-send-button notes-send" label="Attach note" title="Attach note (Enter)" disabled={busy || !comment.trim()} onClick={() => void send()}>
         <IconArrowUp aria-hidden="true" />
-      </button>
+      </ToolbarButton>
     </div>
     {error ? <p className="notes-error" role="status">{error}</p> : null}
   </section>

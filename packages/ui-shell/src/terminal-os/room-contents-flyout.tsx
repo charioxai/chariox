@@ -47,7 +47,7 @@ export const RoomContentsFlyout = memo(function RoomContentsFlyout({ navigator, 
   const [branch, setBranch] = useState<{ readonly kind: Branch; readonly anchor: HTMLElement; readonly keyboard?: boolean } | null>(null)
   const [details, setDetails] = useState<{ readonly agent: AgentSummary; readonly anchor: HTMLElement } | null>(null)
   const members = useRoomCollaborators(navigator, kernel.id, entry.room.id, true)
-  const collaborators = members.phase === "ready" ? members.names : []
+  const collaborators = members ?? []
   const [action, setAction] = useState<{ readonly kind: RoomChange["kind"]; readonly anchor: HTMLElement } | null>(null)
   const [deletingAgent, setDeletingAgent] = useState<AgentSummary | null>(null)
   const [busy, setBusy] = useState(false)
@@ -132,7 +132,7 @@ export const RoomContentsFlyout = memo(function RoomContentsFlyout({ navigator, 
   return createPortal(<>
     <div ref={layer} className="sidebar-session-flyout" data-room={entry.room.id} onPointerEnter={keepOpen} onPointerLeave={scheduleClose} onFocus={keepOpen} onBlur={event => { if (!event.currentTarget.contains(event.relatedTarget as Node)) scheduleClose() }}>
       <section ref={primary} className="session-flyout-panel session-flyout-primary session-flyout-positioned" aria-label={`${entry.room.title} details`} onKeyDown={moveMenuFocus}>
-        <div className="session-flyout-details session-preview-metadata"><div className="session-detail-row"><span><KernelStatus connectivity={kernel.connectivity} name={kernel.name} />Machine</span><strong>{kernel.name}</strong></div></div>
+        <div className="session-flyout-details session-preview-metadata"><div className="session-detail-row"><span><KernelStatus connectivity={kernel.connectivity} name={kernel.name} kernelId={kernel.id} />Machine</span><strong>{kernel.name}</strong></div></div>
         <div className="session-flyout-groups" role="menu" aria-label="Session contents">
           {([{ kind: "agents", icon: "agent", label: "Agents", count: entry.agents.length }, { kind: "workflows", icon: "workflow", label: "Workflows", count: entry.workflows.length }, { kind: "collaborators", icon: "people", label: "Collaborators", count: collaborators.length }] as const).map(group => <ActionControl key={group.kind} action="room.open"><button type="button" className={`session-flyout-node${branch?.kind === group.kind ? " flyout-expanded" : ""}`} data-sidebar-flyout-group={group.kind} role="menuitem" aria-haspopup="true" aria-expanded={branch?.kind === group.kind} onPointerEnter={event => choose(group.kind, event.currentTarget)} onFocus={event => choose(group.kind, event.currentTarget)} onKeyDown={event => { if (event.key === "ArrowRight") { event.preventDefault(); event.stopPropagation(); setBranch({ kind: group.kind, anchor: event.currentTarget, keyboard: true }) } }} onClick={event => choose(group.kind, event.currentTarget)}><Icon name={group.icon} /><span>{group.label}</span><strong>{group.count}</strong><Icon name="chevron" /></button></ActionControl>)}
         </div>

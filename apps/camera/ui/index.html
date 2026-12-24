@@ -55,24 +55,9 @@
       <button id="select-resolution" class="sheet-choice" type="button" aria-haspopup="dialog" disabled>
         Resolution <span id="resolution-choice"></span>
       </button>
-      <div class="sheet-section">
-        <span class="sheet-label">Agent access</span>
-        <div id="policy-choices" class="segmented-row" role="radiogroup" aria-label="Agent camera access">
-          <button type="button" class="seg-btn" data-policy="allow">Allow</button>
-          <button type="button" class="seg-btn" data-policy="ask">Ask</button>
-          <button type="button" class="seg-btn" data-policy="deny">Off</button>
-        </div>
-      </div>
       <p id="save-dir-note" class="sheet-note"></p>
     </dialog>
     <dialog id="picker-sheet" class="camera-sheet" closedby="any"></dialog>
-    <dialog id="delete-sheet" class="camera-sheet" aria-labelledby="delete-question" closedby="any">
-      <p id="delete-question"></p>
-      <div class="sheet-actions">
-        <button id="cancel-delete" type="button" class="pill-btn">Cancel</button>
-        <button id="confirm-delete" type="button" class="pill-btn danger">Delete</button>
-      </div>
-    </dialog>
 
     <!-- Error / notice banner -->
     <div id="banner" class="banner hidden" role="alert">
@@ -161,7 +146,7 @@
           <div class="lightbox-bar">
             <button id="btn-lightbox-back" type="button" class="pill-btn">Back</button>
             <span id="lightbox-name" class="lightbox-name"></span>
-            <button id="btn-lightbox-delete" type="button" class="pill-btn icon-only" aria-label="Delete" aria-haspopup="dialog">
+            <button id="btn-lightbox-delete" type="button" class="pill-btn icon-only" aria-label="Delete">
               <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <path d="M3 6h18M9 6V3h6v3M5 6l1 15h12l1-15M10 10v7m4-7v7"/>
               </svg>
@@ -169,6 +154,12 @@
           </div>
           <div id="lightbox-body" class="lightbox-body"></div>
           <div id="lightbox-meta" class="lightbox-meta"></div>
+        </div>
+
+        <div id="undo-bar" class="undo-bar" role="status" hidden>
+          <span id="undo-text" class="undo-text"></span>
+          <button id="btn-undo" type="button" class="pill-btn">Undo</button>
+          <button id="btn-undo-dismiss" type="button" class="pill-btn icon-only" aria-label="Dismiss">×</button>
         </div>
       </aside>
     </main>

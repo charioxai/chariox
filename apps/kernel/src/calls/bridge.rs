@@ -68,6 +68,61 @@ pub trait CallAudioBridge: Send + Sync {
         let _ = call_id;
         Ok(())
     }
+    /// Moves the call between the person and the agent with the mute of the part that starts: the person's muted
+    /// microphone and a muted agent are two things, neither carries over to the other (row 1845). When the agent cannot
+    /// have the call's sound, the person keeps it as it was.
+    fn hand_over(&self, call_id: &str, to: CallAudioUse, muted: bool) -> Result<(), DaemonError> {
+        let route = self.audio_route(call_id);
+        let settle = |wanted: bool| match route {
+            Some(route) if route.muted != wanted => {
+                self.set_audio_route(call_id, wanted, route.speaker)
+            }
+            _ => Ok(()),
+        };
+        // Silence first, sound last: nobody is heard for a moment in between.
+        let moved = (|| {
+            if muted {
+                settle(true)?;
+            }
+            match to {
+                CallAudioUse::Person => self.hand_to_person(call_id)?,
+                CallAudioUse::KernelVoice => self.hand_to_kernel_voice(call_id)?,
+            }
+            if muted {
+                Ok(())
+            } else {
+                settle(false)
+            }
+        })();
+        if moved.is_err() && to == CallAudioUse::KernelVoice {
+            let back = self.hand_to_person(call_id).and_then(|()| {
+                match (route, self.audio_route(call_id)) {
+                    (Some(was), Some(now)) if was.muted != now.muted => {
+                        self.set_audio_route(call_id, was.muted, now.speaker)
+                    }
+                    _ => Ok(()),
+                }
+            });
+            if let Err(error) = back {
+                crate::logging::warn_with_fields(
+                    "calls.audio",
+                    "the person's microphone did not come back after a refused hand-over",
+                    serde_json::json!({ "modem_call_id": call_id, "error": error.to_string() }),
+                );
+            }
+        }
+        moved
+    }
+    /// The phone's own output during the agent's part: the person hears the agent there beside the caller, at the
+    /// ear or on the loudspeaker. `None` when this device cannot do it. It ends with [`Self::hand_to_person`] and
+    /// [`Self::stop_bridge`].
+    fn open_person_output(
+        &self,
+        handle: &BridgeHandle,
+    ) -> Option<std::sync::Arc<dyn super::CallAudioSink>> {
+        let _ = handle;
+        None
+    }
     /// Opens the kernel's own streams of a bridged call: what the caller says, and a sink into what the caller
     /// hears. The kernel's call voice (an agent on the call) and remote call audio use them. By default they are
     /// the ALSA PCMs the handle names, played and recorded with `aplay`/`arecord`.
@@ -105,6 +160,8 @@ pub struct LoopbackCallBridge {
     stop_delay: Mutex<std::time::Duration>,
     /// How long starting a call's audio takes (callaudiod's mode switch), for tests of what happens meanwhile.
     start_delay: Mutex<std::time::Duration>,
+    /// The code the next starts of a call's audio are refused with, for tests of what the person sees then.
+    start_refusal: Mutex<Option<&'static str>>,
 }
 
 impl LoopbackCallBridge {
@@ -155,6 +212,13 @@ impl LoopbackCallBridge {
             .start_delay
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = delay;
+    }
+
+    pub fn refuse_starts(&self, code: Option<&'static str>) {
+        *self
+            .start_refusal
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = code;
     }
 
     #[cfg(test)]
@@ -221,6 +285,13 @@ impl CallAudioBridge for LoopbackCallBridge {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         std::thread::sleep(delay);
+        let refusal = *self
+            .start_refusal
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(code) = refusal {
+            return Err(super::refuse(code, "The call audio did not start.", true));
+        }
         let mut state = self.lock();
         if state.active.contains_key(call_id) {
             return Err(super::refuse(
@@ -259,6 +330,11 @@ impl CallAudioBridge for LoopbackCallBridge {
         state.tx_pcm.remove(call_id);
         state.routes.remove(call_id);
         Ok(())
+    }
+
+    fn audio_route(&self, call_id: &str) -> Option<crate::local::CallAudioRoute> {
+        let (muted, speaker) = Self::audio_route(self, call_id)?;
+        Some(crate::local::CallAudioRoute { muted, speaker })
     }
 
     fn hand_to_person(&self, call_id: &str) -> Result<(), DaemonError> {

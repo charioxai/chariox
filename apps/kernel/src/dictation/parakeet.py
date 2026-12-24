@@ -6,15 +6,25 @@ import struct
 import sys
 
 
+def end_with_caller():
+    """An unpacking that outlived a killed kernel would write beside the next one. The thread that starts it waits for it."""
+    import ctypes
+
+    PR_SET_PDEATHSIG = 1
+    ctypes.CDLL(None).prctl(PR_SET_PDEATHSIG, signal.SIGKILL)
+
+
 def install(archive, directory):
     import shutil
     import tarfile
-    import tempfile
 
     names = {"encoder.int8.onnx", "decoder.int8.onnx", "joiner.int8.onnx", "tokens.txt"}
-    with tempfile.TemporaryDirectory(dir=directory.parent) as temp:
-        staging = Path(temp) / "model"
-        staging.mkdir()
+    staging = directory.with_name(directory.name + ".new")
+    end_with_caller()
+    # Left by an installation that was interrupted.
+    shutil.rmtree(staging, ignore_errors=True)
+    staging.mkdir()
+    try:
         with tarfile.open(archive, "r|bz2") as bundle:
             for member in bundle:
                 name = Path(member.name).name
@@ -24,14 +34,38 @@ def install(archive, directory):
                     names.remove(name)
         if names:
             raise ValueError("Incomplete Parakeet archive")
-        # A previous interrupted or damaged installation may have left an incomplete
-        # directory. Only replace it after all four files have been read from the pinned archive.
-        if directory.is_dir():
-            directory.rename(Path(temp) / "incomplete")
+        # A damaged installation may have left an incomplete directory. Only replace it after all four files have
+        # been read from the pinned archive.
+        shutil.rmtree(directory, ignore_errors=True)
         staging.rename(directory)
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
 
 
-def serve(directory, runtime):
+def library(directory, *wheels):
+    import shutil
+    import zipfile
+
+    end_with_caller()
+    # Left by an installation that was interrupted.
+    shutil.rmtree(directory, ignore_errors=True)
+    for wheel in wheels:
+        with zipfile.ZipFile(wheel) as package:
+            package.extractall(directory)
+
+
+def check(directory):
+    sys.path.insert(0, str(directory))
+    import numpy
+    import sherpa_onnx
+
+    # Taken from the folder itself and not from anywhere else on the machine.
+    for part in (numpy, sherpa_onnx):
+        Path(part.__file__).relative_to(directory)
+    sherpa_onnx.OfflineRecognizer.from_transducer
+
+
+def serve(directory, runtime, threads):
     sys.path.insert(0, str(runtime))
     import numpy as np
     import sherpa_onnx
@@ -41,9 +75,10 @@ def serve(directory, runtime):
         decoder=str(directory / "decoder.int8.onnx"),
         joiner=str(directory / "joiner.int8.onnx"),
         tokens=str(directory / "tokens.txt"),
-        model_type="nemo_transducer", num_threads=4, provider="cpu",
+        model_type="nemo_transducer", num_threads=int(threads.name), provider="cpu",
     )
     signal.alarm(0)
+    print("loaded", flush=True)
     source = sys.stdin.buffer
     while header := source.read(4):
         signal.alarm(120)
@@ -61,5 +96,5 @@ def serve(directory, runtime):
 
 
 if __name__ == "__main__":
-    signal.alarm(540 if sys.argv[1] == "install" else 120)
-    {"install": install, "serve": serve}[sys.argv[1]](*map(Path, sys.argv[2:]))
+    signal.alarm({"install": 1740, "library": 240}.get(sys.argv[1], 120))
+    {"install": install, "library": library, "check": check, "serve": serve}[sys.argv[1]](*map(Path, sys.argv[2:]))

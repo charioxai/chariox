@@ -559,7 +559,7 @@ async fn a_refused_permission_says_who_may_change_the_screen() {
         code(refused),
         refusal(
             "device_permission_denied",
-            "This machine does not let Chariox change the screen brightness. Run the kernel as the user who is signed in on the screen."
+            "This machine does not let Chariox change the screen brightness. Use the machine's own settings, or ask whoever set it up to allow this for Chariox."
         )
     );
 }
@@ -576,7 +576,7 @@ async fn a_refusal_keeps_what_logind_said_for_the_log() {
         code(refused),
         refusal(
             "display_refused",
-            "logind refused that; its reason is in the kernel's log. Try again."
+            "The screen service of this machine refused it. Try again."
         )
     );
     assert!(
@@ -651,7 +651,7 @@ async fn a_write_that_fails_with_the_screen_on_stays_a_refusal() {
         code(refused),
         refusal(
             "display_refused",
-            "logind refused that; its reason is in the kernel's log. Try again."
+            "The screen service of this machine refused it. Try again."
         )
     );
     assert_eq!(phone.value(PANEL), "314\n");
@@ -683,7 +683,7 @@ async fn a_logind_that_never_answers_ends_the_request() {
         code(refused),
         refusal(
             "display_unavailable",
-            "logind did not answer in time. Try again."
+            "The screen service of this machine did not answer in time. Try again."
         )
     );
 }
@@ -705,7 +705,7 @@ async fn a_machine_without_logind_reads_the_screen_and_says_why_it_cannot_set_it
         code(refused),
         refusal(
             "display_unavailable",
-            "logind does not answer. Check that it runs on this machine, then try again."
+            "The screen service of this machine does not answer. Try again, and restart the machine if it stays this way."
         )
     );
     assert_eq!(

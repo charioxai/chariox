@@ -26,19 +26,20 @@ impl ClaudeUsageCapture {
 }
 
 pub(super) fn claude_hook_node_command() -> String {
+    hook_node().map_or_else(|| "node".to_string(), |path| shell_quote_path(&path))
+}
+
+/// The Node program Claude's hooks run; none when only the PATH names one.
+pub(crate) fn hook_node() -> Option<PathBuf> {
     match chariox_app_runtime::worker_process::node::NodeRuntime::trusted_node_candidates_for_kernel(
     ) {
         Ok(chariox_app_runtime::worker_process::node::NodeCandidateSource::Explicit(path)) => {
-            shell_quote_path(&path)
+            Some(path)
         }
         Ok(chariox_app_runtime::worker_process::node::NodeCandidateSource::Discovered(
             candidates,
-        )) => candidates
-            .into_iter()
-            .next()
-            .map(|path| shell_quote_path(&path))
-            .unwrap_or_else(|| "node".to_string()),
-        Err(_) => "node".to_string(),
+        )) => candidates.into_iter().next(),
+        Err(_) => None,
     }
 }
 

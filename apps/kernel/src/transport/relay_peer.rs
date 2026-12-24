@@ -4,10 +4,11 @@ mod snapshot_wire;
 use serde::{Deserialize, Serialize};
 
 pub use super::relay_peer_agents::{
-    PeerAgentAddress, PeerAgentOutcome, PeerAgentRefusal, PeerAgentStamp, PeerCallerAuthority,
-    PeerFollow, PeerOutcomeAck,
+    PeerAgentAddress, PeerAgentOutcome, PeerAgentRefusal, PeerAgentStamp, PeerAppStamp,
+    PeerCallerAuthority, PeerFollow, PeerOutcomeAck,
 };
 use crate::agent::GitWorktreePlacement;
+use crate::durable_state::person_contacts::ReadUpTo;
 use crate::execution_lease::{ExecutionLease, LeasedAgent, RemoteWorkflowTurnContext};
 use crate::history::{HistoryAttributionConfidence, HistoryEventKind, HistoryEventTurnContext};
 use crate::io::WorkspaceIdentity;
@@ -283,7 +284,18 @@ impl std::fmt::Debug for RelayManagedSliceToken {
 /// one owner (`JoinFolderSyncPeer`, `GetFolderSyncManifest`, `FolderSyncNotify`).
 /// Peer 464 (local 1041, row 507): `VaultUseTarget::MachineLogin { kernel_id }` carried in home Vault workspace-secret requests.
 /// Peer 469 (L22 union, o#2918 MH-4): binds sealed direct WebRTC offers (466) and ICE gathering phase (468) to the peer version.
-pub const RELAY_PEER_PROTOCOL_VERSION: u32 = 469;
+/// Peer 481 (row 1596): a transferred Vault login and an account copy (`InstallProviderAccountCopy`) carry when the token was issued (`token_issued_at_ms`).
+/// Peer 475 (issue 467): `PeerAppMessage` -> `PeerAppMessageAccepted`, an App's prompt to an agent on another machine of its owner.
+/// Peer 477 (local 1063, row 1769): a leased agent's App card names the group of its action and what it does
+/// (`AppConfirmationFrame.group_name`, `.labels`), and the person's Allow, Ask or Off is decided at home.
+/// Peer 474 (local 1052, row 1482): the person's contacts between the kernels of one owner (`ReadContactChanges`,
+/// `ContactsChanged`, `ReadContactPhoto`), each of which keeps a full copy.
+pub const RELAY_PEER_PROTOCOL_VERSION: u32 = 481;
+/// Contacts on their way between the person's machines. `Debug` tells their ids only.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct PeerContacts(pub(crate) Vec<crate::person_contacts::ContactRecord>);
+
 /// Protocol 1041 / Peer 464: one file or tombstone entry exchanged in a generic folder-sync
 /// manifest between paired kernels of the same owner.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -323,6 +335,11 @@ pub const REMOTE_PROVIDER_ACCOUNT_MISSING_CODE: &str = "provider_account_missing
 pub(crate) const REMOTE_PROVIDER_ACCOUNT_MISSING_OPERATION: &str =
     "leased provider account missing";
 pub(crate) const ADMIT_LEASED_PROMPT_ACCOUNT_OPERATION: &str = "admit leased prompt account";
+/// The worker still finishes the leased agent's last turn, and the next prompt
+/// needs another provider run. Nothing was admitted: the home sends the same
+/// prompt again until that turn has ended.
+pub const LEASED_TURN_STILL_RUNNING_CODE: &str = "leased_turn_still_running";
+pub(crate) const LEASED_TURN_STILL_RUNNING_OPERATION: &str = "leased turn still running";
 pub(crate) const ENSURE_REMOTE_PROVIDER_ACCOUNT_OPERATION: &str = "ensure remote provider account";
 /// The worker refused a completion because the prompt it names is not the leased
 /// agent's current prompt (already finished, or replaced by a later one).
@@ -1089,6 +1106,15 @@ pub enum RelayPeerRequest {
         reply_requested: bool,
         caller_authority: PeerCallerAuthority,
     },
+    /// An App on the sending kernel prompts an ordinary agent of a room here. The person allowed
+    /// that App and agent on the sending kernel; one `request_id` is one prompt.
+    PeerAppMessage {
+        protocol_version: u32,
+        request_id: String,
+        sender: PeerAppStamp,
+        target: PeerAgentAddress,
+        message: String,
+    },
     PeerAgentCancel {
         protocol_version: u32,
         request_id: String,
@@ -1393,6 +1419,21 @@ pub enum RelayPeerRequest {
     FolderSyncNotify {
         sync_id: String,
     },
+    /// Peer 474: the contacts that changed on this machine after `after`, all of them when it is of another store;
+    /// the answer is `ContactChanges`.
+    ReadContactChanges {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        after: Option<ReadUpTo>,
+    },
+    /// Peer 474: the sender's contacts changed, up to `now`. The answer, `ContactsChangeNoted`, says nothing about
+    /// when they are read.
+    ContactsChanged {
+        now: ReadUpTo,
+    },
+    /// Peer 474: a photo that a contact here names; the answer is `ContactPhoto`.
+    ReadContactPhoto {
+        sha256: String,
+    },
     /// Drops what an unfinished `WriteLeasedAgentFile` staged for `path`.
     DiscardLeasedAgentFile {
         leased_agent_id: String,
@@ -1436,6 +1477,12 @@ pub enum RelayPeerRequest {
         leased_agent_id: String,
         actor: crate::room_terminal::TerminalActor,
         operation: crate::local::RoomTerminalOperation,
+    },
+    /// What OpenCode's own window asks of the server of this agent. The worker finds the agent's
+    /// run and adds the server's password.
+    LeasedNativeProviderServer {
+        leased_agent_id: String,
+        operation: crate::local::NativeServerOperation,
     },
     RunAgentCommand {
         leased_agent_id: String,
@@ -1663,6 +1710,9 @@ pub enum RelayPeerRequest {
     InstallProviderAccountCopy {
         binding: crate::provider_account_copy::ProviderAccountCopyBinding,
         credential: crate::provider_account_copy::ProviderAccountCopyCredential,
+        /// When a copied setup token was issued, so its one-year end stays right on the copy.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        token_issued_at_ms: Option<u64>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         resume_after_unlock: bool,
     },
@@ -1831,6 +1881,11 @@ pub enum RelayPeerResponse {
         duplicate: bool,
         target: PeerAgentStamp,
         delivery: Option<crate::transport::relay_peer_agents::AgentMessageDelivery>,
+    },
+    PeerAppMessageAccepted {
+        protocol_version: u32,
+        duplicate: bool,
+        prompt_id: String,
     },
     PeerAgentSubscribed {
         protocol_version: u32,
@@ -2016,6 +2071,24 @@ pub enum RelayPeerResponse {
     },
     /// Protocol 1040 / Peer 463: peer acknowledged a folder-sync wakeup.
     FolderSyncNotified,
+    /// Peer 474: contacts with their history, in the order of their changes, deleted ones too. With `more`, the next
+    /// request goes on after `read`.
+    ContactChanges {
+        contacts: PeerContacts,
+        read: ReadUpTo,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        more: bool,
+    },
+    ContactsChangeNoted,
+    ContactPhoto {
+        /// `None` when this machine does not hold it.
+        #[serde(
+            default,
+            rename = "data_base64",
+            skip_serializing_if = "Option::is_none"
+        )]
+        photo: Option<RemoteFileBytes>,
+    },
     /// The other kernel will not do that to that path; repeating the request cannot change it.
     FileRefused {
         reason: String,
@@ -2039,6 +2112,9 @@ pub enum RelayPeerResponse {
     },
     RoomTerminal {
         result: crate::local::RoomTerminalResult,
+    },
+    LeasedNativeProviderServer {
+        result: crate::local::NativeServerResult,
     },
     RunAgentCommand {
         result: crate::local::RunCommandResult,
@@ -2510,7 +2586,7 @@ mod tests {
         let hash = Sha256::digest(serialized.as_bytes());
         assert_eq!(
             format!("{hash:x}"),
-            "796b26bc4b9c755cbcf1b1366125c3a50f19fa95a4a9ec21d7a0e17413ff57aa",
+            "e725bfb4f89b8986d93820ab10c8233550a353a24226fb8d71d775439b96e4c2",
         );
     }
 

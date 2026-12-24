@@ -348,3 +348,66 @@ async fn outline_delta_includes_a_blob_whose_display_metadata_did_not_change() {
     assert_eq!(updated["total_chars"], original["total_chars"]);
     assert_ne!(updated["revision"], original["revision"]);
 }
+
+/// Row 1894: the other machine puts a notification back before anything ran, and a person's message
+/// overtakes it. The notification is written again where it really starts, with the text it has by
+/// then. Only that row counts: each answer stands under its own message, also on an older page.
+#[test]
+fn a_message_put_back_and_overtaken_keeps_its_answer_in_its_own_turn() {
+    let (_dir, path) = store_path();
+    let store = OperationalHistoryStore::open(path).expect("open history");
+    let of = |prompt_id: &str| HistoryEventTurnContext {
+        turn_id: Some(prompt_id.to_string()),
+        prompt_id: Some(prompt_id.to_string()),
+        ..context()
+    };
+    let started = |sequence: u64, prompt_id: &str, text: &str| {
+        let mut entry =
+            SessionHistoryEntry::user_prompt("session-1", "attachment-1", "agent-1", text);
+        entry.merge_key = Some(format!("prompt:{prompt_id}"));
+        HistoryEvent::transcript(sequence, &entry, of(prompt_id))
+    };
+    let answered = |sequence: u64, prompt_id: &str, text: &str| {
+        let mut entry = fragment_entry(text);
+        entry.merge_key = Some(format!("message:{prompt_id}"));
+        HistoryEvent::transcript(sequence, &entry, of(prompt_id))
+    };
+    store
+        .append_many(&[
+            started(10, "earlier", "an earlier question"),
+            answered(11, "earlier", "the earlier answer"),
+            started(20, "notification", "one new message"),
+            started(30, "person", "a question in between"),
+            answered(31, "person", "the answer in between"),
+            started(40, "notification", "two new messages"),
+            answered(41, "notification", "the messages are read"),
+        ])
+        .expect("append");
+    let turns = |before_sequence: Option<u64>| {
+        load_agent_outline(&store, "session-1", "agent-1", 10, before_sequence)
+            .expect("outline should load")
+            .turns
+            .iter()
+            .map(|turn| serde_json::to_string(turn).expect("turn should serialize"))
+            .collect::<Vec<_>>()
+    };
+
+    let expected = [
+        ("an earlier question", "the earlier answer"),
+        ("a question in between", "the answer in between"),
+        ("two new messages", "the messages are read"),
+    ];
+    let latest = turns(None);
+    assert_eq!(latest.len(), expected.len(), "{latest:#?}");
+    for (index, turn) in latest.iter().enumerate() {
+        assert!(!turn.contains("one new message"), "{turn}");
+        for (other, (question, answer)) in expected.iter().enumerate() {
+            assert_eq!(turn.contains(question), other == index, "{turn}");
+            assert_eq!(turn.contains(answer), other == index, "{turn}");
+        }
+    }
+    let older = turns(Some(30));
+    assert_eq!(older.len(), 1, "{older:#?}");
+    assert!(older[0].contains("the earlier answer"), "{older:#?}");
+    assert!(!older[0].contains("one new message"), "{older:#?}");
+}

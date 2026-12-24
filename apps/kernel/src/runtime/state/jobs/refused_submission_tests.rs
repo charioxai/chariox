@@ -124,19 +124,23 @@ async fn a_job_whose_turn_ends_before_its_wake_is_confirmed_ends_once() {
         task.prompt_id.clone(),
         run.id().to_owned(),
     );
-    super::super::wake_driver::before_verify::set(&task.room_id, move || {
-        store
-            .agent_lifecycle(ledger::Operation::Settle {
-                room,
-                agent,
-                prompt,
-                run: run_id,
-                has_answer: true,
-                cancelled: false,
-                now: crate::session::unix_epoch_ms(),
-            })
-            .unwrap();
-    });
+    super::super::wake_driver::verify_hook::set(
+        super::super::wake_driver::verify_hook::At::Before,
+        &task.room_id,
+        move || {
+            store
+                .agent_lifecycle(ledger::Operation::Settle {
+                    room,
+                    agent,
+                    prompt,
+                    run: run_id,
+                    has_answer: true,
+                    cancelled: false,
+                    now: crate::session::unix_epoch_ms(),
+                })
+                .unwrap();
+        },
+    );
     state
         .dispatch_job_tool(
             Some(&run),

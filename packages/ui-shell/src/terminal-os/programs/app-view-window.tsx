@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // An installed App's view, in a window of its own: the kernel's signed view, verified here and mounted in the trusted static host,
 // flanked by Chariox-owned chrome (declarative footer, isolated Agent Pane, and terminal recovery actions) strictly outside the opaque iframe.
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
+import { memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
 import { heldViewLink, type ClientStorage, type DictationRecorder, type KernelId, type Navigator, type RoomInteraction } from "@chariox/terminal-domain"
 import type { ShellState, WindowTab } from "@chariox/terminal-os-model"
 
@@ -28,8 +28,6 @@ import {
   type OpenWithDelivery,
 } from "../data/use-app-file-handoff.js"
 import type { InboxEntry } from "../data/use-person-inbox.js"
-import { InteractionCards } from "../interaction-cards.js"
-import type { InteractionActions } from "../interaction-stripes.js"
 import { AppDevModePanel, type RemoteDevFolderWatchHandle } from "./app-dev-mode-panel.js"
 import { AppConnectCard } from "./app-connect-card.js"
 import { AppFolderGrantsPanel } from "./app-folder-grants-panel.js"
@@ -54,12 +52,18 @@ import { emptyAppFooter, type AppFooterActionEvent, type AppFooterState } from "
 import { AppViewFooter } from "./app-view-footer-view.js"
 import { formatRecoveryExport, type AppViewHandoffPhase, type AppViewRecoveryState } from "./app-view-handoff.js"
 import { startAppViewSession, type AppViewFailure, type AppViewSession } from "./app-view-session.js"
+import { openAppLink } from "./app-view-link.js"
+import { createAppFileSaver } from "./app-view-save-file.js"
+import { saveBlob } from "./files/save-blob.js"
 import { ActionControl } from "../action-control.js"
+import { AppIconArtwork } from "../app-icon.js"
 import { InstalledAppIcon } from "../dock.js"
 import { useScreenBlanked, useScreenLocked } from "../screen-lock-context.js"
 import { useCompact } from "../use-compact.js"
+import { useAppAgentPick } from "./use-app-agent-pick.js"
 import { useDictation } from "../use-dictation.js"
 import { reportUiError } from "../ui-error.js"
+import { KioskLinkContext } from "../shell-link.js"
 import { ensureHeadStyle, useHeadStyle, warmHeadStyle } from "../head-style.js"
 import { appViewStyles } from "./app-view-styles.js"
 
@@ -70,6 +74,7 @@ const appViewPhoneStyles = `@media (max-width: 700px) {
 }`
 warmHeadStyle("app-view", appViewStyles)
 warmHeadStyle("app-view-phone", appViewPhoneStyles)
+import { AppRequestCards } from "./app-request-cards.js"
 import { CAMERA_APP_ID } from "./open-camera.js"
 import { PlaceholderView } from "./program-window.js"
 
@@ -168,7 +173,6 @@ export const AppViewWindow = memo(function AppViewWindow({
   readonly onOpenDictationSettings?: ((kernelId: KernelId | null) => void) | undefined
 }) {
   const effectiveRoomId = roomId ?? null
-  const pendingFilePickerInteraction = resolvePendingFilePickerInteraction(inbox, kernelId, effectiveRoomId, installationId)
   const surface = useRef<HTMLElement>(null)
   const phone = useCompact()
   const phoneRef = useRef(phone)
@@ -204,6 +208,8 @@ export const AppViewWindow = memo(function AppViewWindow({
   onPushToAppRef.current = onPushToApp
   const onOpenDictationSettingsRef = useRef(onOpenDictationSettings)
   onOpenDictationSettingsRef.current = onOpenDictationSettings
+  const kioskLinkRef = useRef<((href: string) => Promise<boolean>) | null>(null)
+  kioskLinkRef.current = useContext(KioskLinkContext)
   const dictationActionRef = useRef<(action: AppDictationAction) => void>(() => {})
 
   const dispatchTrustedDictation = (payload: Parameters<AppChromeBridge["dispatchDictation"]>[0]) => {
@@ -229,6 +235,10 @@ export const AppViewWindow = memo(function AppViewWindow({
     else if (action === "stop") void dictation.finish()
     else dictation.cancel()
   }
+  const { pickAgent, closeAgentPick, agentPicker } = useAppAgentPick({
+    navigator, kernelId, installationId, appName: title, phone,
+    onClosed: () => { if (foreground.current && surface.current) focusAppContent(surface.current) },
+  })
   const prevDictationRef = useRef({ phase: dictation.phase, partialText: dictation.partialText })
   useEffect(() => {
     const prev = prevDictationRef.current
@@ -355,6 +365,7 @@ export const AppViewWindow = memo(function AppViewWindow({
       void bootCall.finally(() => revealContent(token))
     }
     wasReadyRef.current = false
+    closeAgentPick()
     clearContentTimers()
     activeMountTokenRef.current += 1
     contentReadySignaledRef.current = false
@@ -404,6 +415,9 @@ export const AppViewWindow = memo(function AppViewWindow({
           onDictation: (action: AppDictationAction) => {
             if (isActive()) dictationActionRef.current(action)
           },
+          onOpenLink: (input: unknown) => openAppLink(input, slotContainer(0).ownerDocument, kioskLinkRef.current),
+          onSaveFile: createAppFileSaver(slotContainer(0).ownerDocument, saveBlob),
+          onPickAgent: known => isActive() ? pickAgent(known) : Promise.resolve(null),
         } : {}),
         onPrepareReady: input => {
           if (isActive()) sessionRef.current?.completePrepare(input)
@@ -601,6 +615,7 @@ export const AppViewWindow = memo(function AppViewWindow({
         setLoadProgress(null)
         const promoted = stagedBridgeRef.current
         if (promoted) {
+          closeAgentPick()
           stagedBridgeRef.current = null
           activeBridgeRef.current = promoted
           setActiveViewId(promoted.viewId ?? null)
@@ -795,22 +810,6 @@ export const AppViewWindow = memo(function AppViewWindow({
     targetBridge!.bridge.dispatchExternalFiles({ grantIds: result.grantIds, files: result.files })
     return true
   }, [fileHandoff])
-
-  // Registered Needs You card actions for this App installation's pending `app_file_pick` interaction (Grant + Decline).
-  const filePickerCardActions = useMemo<InteractionActions>(() => ({
-    passkey: () => false,
-    sudo: async () => {},
-    answer: async (interaction, choiceId, reply) => {
-      await fileHandoff.answerPickerInteraction(interaction.id, choiceId, reply)
-    },
-    grantFiles: async (interaction, files) => {
-      const operationId = interaction.filePick?.operationId
-      if (!operationId) return
-      const targetBridge = activeBridgeRef.current
-      const isMountLive = () => mountedRef.current && targetBridge !== null && activeBridgeRef.current === targetBridge
-      await fileHandoff.grantPickerFiles(operationId, files, isMountLive)
-    },
-  }), [fileHandoff])
 
   const submitFileGestureRef = useRef(submitFileGesture)
   submitFileGestureRef.current = submitFileGesture
@@ -1031,7 +1030,7 @@ export const AppViewWindow = memo(function AppViewWindow({
     ? formatAppViewUpdateNeededMessage(machineLabel, title)
     : `Could not open ${title}. Try again.`
   const appIconNode = appIcon
-    ? <span className="app-view-placeholder-icon" data-app-view-icon="image"><img src={appIcon} alt="" draggable={false} /></span>
+    ? <span className="app-view-placeholder-icon" data-app-view-icon="image"><AppIconArtwork src={appIcon} /></span>
     : <span className="app-view-placeholder-icon" data-app-view-icon="fallback"><InstalledAppIcon icon={null} /></span>
   return (
     <section
@@ -1080,18 +1079,6 @@ export const AppViewWindow = memo(function AppViewWindow({
           </div>
         </div>
       ) : null}
-      {pendingFilePickerInteraction && effectiveRoomId ? (
-        <div
-          className="app-view-file-picker"
-          data-app-pending-file-picker={pendingFilePickerInteraction.filePick?.operationId}
-        >
-          <InteractionCards
-            roomId={effectiveRoomId}
-            interactions={[pendingFilePickerInteraction]}
-            actions={filePickerCardActions}
-          />
-        </div>
-      ) : null}
       {recovery ? (
         <div className="app-view-recovery" role="region" aria-label="Draft recovery" data-app-view-recovery={recovery.reason}>
           <span className="app-view-recovery-text">{recovery.message}</span>
@@ -1112,9 +1099,10 @@ export const AppViewWindow = memo(function AppViewWindow({
           </div>
         </div>
       ) : null}
+      <AppRequestCards navigator={navigator} inbox={inbox} kernelId={kernelId} installationId={installationId} roomId={effectiveRoomId} visible={viewVisible} />
       <div className={`app-view-workspace placement-${agentPane.placement}`} data-app-view-workspace>
         {agentPane.placement === "left" ? agentPaneElement : null}
-        <div className="app-view-stage" inert={fenced || undefined}>
+        <div className="app-view-stage" inert={fenced || Boolean(agentPicker) || undefined}>
           <div
             ref={slot0Ref}
             className={activeSlot === 0 ? "app-view-frame" : "app-view-frame app-view-frame-staged"}
@@ -1239,6 +1227,7 @@ export const AppViewWindow = memo(function AppViewWindow({
           onClose={() => setFoldersOpen(false)}
         />
       ) : null}
+      {agentPicker}
       {agentPane.placement === "inline-prompt" ? agentPaneElement : null}
       {appId === CAMERA_APP_ID && phone && footer.items.length === 0 && !devModeOpen && !foldersOpen ? (
         <button
@@ -1269,24 +1258,6 @@ export const AppViewWindow = memo(function AppViewWindow({
     </section>
   )
 })
-
-function resolvePendingFilePickerInteraction(
-  inbox: readonly InboxEntry[] | undefined,
-  kernelId: KernelId,
-  roomId: string | null,
-  installationId: string,
-): RoomInteraction | null {
-  if (!inbox || !roomId) return null
-  const match = inbox.find(
-    entry =>
-      entry.answerable
-      && entry.kernel.id === kernelId
-      && entry.card.kind === "needs_you"
-      && entry.card.roomId === roomId
-      && entry.card.interaction.filePick?.installationId === installationId,
-  )
-  return match?.card.kind === "needs_you" ? match.card.interaction : null
-}
 
 function resolvePendingFolderInteractions(
   inbox: readonly InboxEntry[] | undefined,

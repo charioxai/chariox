@@ -15,10 +15,12 @@ APPARMOR_PROFILES=$R/sys/kernel/security/apparmor/profiles
 LINGER=$R/var/lib/systemd/linger
 # Lingering this script enabled, one file per uid, so uninstall reverts only that.
 STATE=$R/var/lib/chariox-local-install
+# The Browser's files came from Chariox Setup, so Setup may take them out again.
+SETUP_BROWSER=$STATE/setup-browser
 
 say() { printf '[chariox-install] %s\n' "$*"; }
 die() { printf '[chariox-install] error: %s\n' "$*" >&2; exit 1; }
-usage() { echo "usage: install-root.sh install --user NAME [--browser-archive FILE] [--dry-run] | uninstall --user NAME | uninstall --all"; }
+usage() { echo "usage: install-root.sh install --user NAME [--browser-archive FILE] [--dry-run] | uninstall --user NAME | uninstall --all | install-browser [--check] | uninstall-browser"; }
 
 dry_run=0
 # act DESCRIPTION COMMAND...: print a change, then make it unless --dry-run. A
@@ -33,21 +35,23 @@ act() {
 [[ $# -ge 1 ]] || { usage >&2; exit 2; }
 command=$1; shift
 case "$command" in
-  install|uninstall) ;;
+  # Chariox Setup uses these two: only what the Browser needs, for any user of this machine.
+  install|uninstall|install-browser|uninstall-browser) ;;
   -h|--help|help) usage; exit 0 ;;
   *) usage >&2; exit 2 ;;
 esac
-users=() browser_archive= all=0
+users=() browser_archive= all=0 check=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --user) users+=("${2:?--user needs a name}"); shift 2 ;;
     --browser-archive) browser_archive=${2:?--browser-archive needs a file}; shift 2 ;;
     --all) all=1; shift ;;
+    --check) [[ "$command" == install-browser ]] || { usage >&2; exit 2; }; check=1 dry_run=1; shift ;;
     --dry-run) dry_run=1; shift ;;
     *) usage >&2; die "unknown argument: $1" ;;
   esac
 done
-[[ "$(id -u)" == 0 ]] || die "run this as root (sudo): it is the only step that needs root"
+(( check )) || [[ "$(id -u)" == 0 ]] || die "run this as root (sudo): it is the only step that needs root"
 [[ "$(uname -s)" == Linux ]] || die "this installer is for Linux"
 command -v python3 >/dev/null || die "python3 is required"
 
@@ -129,8 +133,21 @@ if not archive:
         sys.exit(f"{lock_path}: the pinned Chromium URL must be https")
     archive = os.path.join(stage, "chromium.zip")
     say(f"download the pinned kernel Chromium {version} from {url}")
-    with urllib.request.urlopen(url, timeout=60) as response, open(archive, "wb") as out:
-        shutil.copyfileobj(response, out, 1 << 20)
+    # Setup keeps this script's own lines to itself and opens descriptor 3 for what a person should see.
+    show = os.fdopen(3, "w") if os.environ.get("CHARIOX_INSTALL_PROGRESS") == "3" else None
+    done, total, shown = 0, pin["size"], -1
+    try:
+        with urllib.request.urlopen(url, timeout=60) as response, open(archive, "wb") as out:
+            while chunk := response.read(1 << 20):
+                out.write(chunk); done += len(chunk)
+                if done > total:
+                    break
+                if show and done * 10 // total > shown:
+                    shown = done * 10 // total
+                    show.write(f"Chrome for the Browser: {done // 1000000} of {total // 1000000} MB\n"); show.flush()
+    except OSError as error:
+        reason = getattr(error, "reason", None) or error
+        sys.exit(f"Chrome could not be loaded from {url.split('/')[2] or url}: {getattr(reason, 'strerror', None) or reason}")
 digest, size = hashlib.sha256(), 0
 with open(archive, "rb") as source:
     for chunk in iter(lambda: source.read(1 << 20), b""):
@@ -168,13 +185,16 @@ profile_loaded() {
 }
 profile_any_loaded() { grep -Eq '^chariox-(browser-unshare|browser-chromium) ' "$APPARMOR_PROFILES" 2>/dev/null; }
 
-install_all() {
-  [[ ${#users[@]} -gt 0 ]] || die "name at least one --user"
+# The Browser's share of the installation, in two halves: first everything is fetched and verified, then
+# it is put in place. The caller declares needs_apparmor, browser_version and browser_status.
+apparmor_restricts() {
+  [[ -r $R/sys/module/apparmor/parameters/enabled && "$(cat "$R/sys/module/apparmor/parameters/enabled")" == Y &&
+     -e $R/proc/sys/kernel/apparmor_restrict_unprivileged_userns ]]
+}
+browser_fetch() {
   # Probe the parser, not just kernel support: a newer kernel can be paired
   # with older AppArmor userspace. Compile without loading or touching caches.
-  local needs_apparmor=0
-  if [[ -r $R/sys/module/apparmor/parameters/enabled && "$(cat "$R/sys/module/apparmor/parameters/enabled")" == Y &&
-        -e $R/proc/sys/kernel/apparmor_restrict_unprivileged_userns ]]; then
+  if apparmor_restricts; then
     needs_apparmor=1
     apparmor_parser -Q -K "$here/chariox-app-bwrap.apparmor" \
       || die "this kernel exposes AppArmor user namespace restrictions, but its parser cannot compile the required exception; install a compatible AppArmor 4 parser and ABI 4 policy, then re-run this installer"
@@ -182,7 +202,6 @@ install_all() {
 
   # Both binaries are used from a private root-owned copy from here on, so the
   # source directory cannot swap what is verified, compared or installed.
-  local before after status=0 restart=0 browser_version= browser_status=0
   stage=$(mktemp -d "${TMPDIR:-/var/tmp}/chariox-install.XXXXXX")
   trap 'rm -rf -- "$stage"' EXIT
   # The pinned kernel Chromium is verified before the first change.
@@ -195,6 +214,11 @@ install_all() {
     act "verify native display and system browser dependencies" \
       bash "$here/install-browser-dependencies.sh"
   fi
+}
+install_all() {
+  [[ ${#users[@]} -gt 0 ]] || die "name at least one --user"
+  local needs_apparmor=0 browser_version= browser_status=0
+  browser_fetch
 
   # The kernel's memory protection (`MemoryMin=2G` in its unit) holds only as far
   # as every cgroup above it carries it, and the owner's user manager is the
@@ -228,6 +252,25 @@ install_all() {
     say "staged Docker admission boot unit; host systemd unchanged"
   fi
 
+  browser_place
+  # This installation owns the Browser's files from now on; a Setup uninstall leaves them.
+  remove "$SETUP_BROWSER"
+
+  # 5. Lingering.
+  local index
+  for index in "${!users[@]}"; do
+    if [[ -e "$LINGER/${users[$index]}" ]]; then
+      say "unchanged lingering for ${users[$index]}"
+    else
+      act "enable lingering for ${users[$index]}" loginctl enable-linger "${users[$index]}"
+      (( dry_run )) || { install -d -m 0755 "$STATE" && : > "$STATE/linger-${uids[$index]}"; }
+    fi
+  done
+
+  say "done: ${users[*]} can run install-user.sh without root"
+}
+
+browser_place() {
   # 4. The kernel browser's policy namespace launcher (MP-11 lockdown). Only
   # kernels exposing the AppArmor userns restriction need the ABI 4
   # exception. Bookworm has neither that restriction nor an ABI 4 parser.
@@ -252,19 +295,24 @@ install_all() {
       remove "$PROFILE"
     fi
   fi
+}
 
-  # 5. Lingering.
-  local index
-  for index in "${!users[@]}"; do
-    if [[ -e "$LINGER/${users[$index]}" ]]; then
-      say "unchanged lingering for ${users[$index]}"
-    else
-      act "enable lingering for ${users[$index]}" loginctl enable-linger "${users[$index]}"
-      (( dry_run )) || { install -d -m 0755 "$STATE" && : > "$STATE/linger-${uids[$index]}"; }
-    fi
-  done
-
-  say "done: ${users[*]} can run install-user.sh without root"
+# Is everything the Browser needs in place? Changes nothing and needs no root.
+browser_check() {
+  local status=0
+  browser_prepare "" >/dev/null 2>&1 || status=$?
+  [[ "$status" == 10 && -x "$BROWSER_LAUNCHER" ]] || return 1
+  ! apparmor_restricts || cmp -s -- "$here/chariox-app-bwrap.apparmor" "$PROFILE" || return 1
+  bash "$here/install-browser-dependencies.sh" --check >/dev/null 2>&1
+}
+install_browser() {
+  local needs_apparmor=0 browser_version= browser_status=0 mine=0
+  [[ -e "$BROWSER_LAUNCHER" ]] || mine=1
+  browser_fetch
+  # Before the first file, so that an interrupted run can still be taken back.
+  if (( mine && ! dry_run )); then install -d -m 0755 "$STATE" && : > "$SETUP_BROWSER"; fi
+  browser_place
+  say "done: the Browser has what it needs"
 }
 
 uninstall_users() {
@@ -284,10 +332,15 @@ uninstall_all() {
   fi
   remove "$BROWSER_LAUNCHER"
   if [[ -d "$BROWSERS" ]]; then act "remove pinned Chromium" rm -rf -- "$BROWSERS"; fi
+  remove "$SETUP_BROWSER"
+  # Only when empty.
+  (( dry_run )) || rmdir -- "$R/usr/lib/chariox/browser" "$R/usr/lib/chariox" 2>/dev/null || true
 }
 
 case "$command" in
   install) install_all ;;
+  install-browser) if (( check )); then browser_check; else install_browser; fi ;;
+  uninstall-browser) [[ ! -e "$SETUP_BROWSER" ]] || uninstall_all ;;
   uninstall)
     if (( all )); then uninstall_all
     elif [[ ${#users[@]} -gt 0 ]]; then uninstall_users

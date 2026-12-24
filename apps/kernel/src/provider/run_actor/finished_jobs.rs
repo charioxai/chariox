@@ -16,6 +16,8 @@ pub(crate) struct ProviderPromptSubmitAcknowledgement {
 pub(crate) enum ProviderPromptSubmitReceipt {
     Accepted,
     Rejected,
+    /// Not taken either: the turn a steer was meant for had ended.
+    SteeredTurnEnded(&'static str),
     OpenCodeConflict,
     Uncertain,
 }
@@ -26,7 +28,10 @@ impl ProviderPromptSubmitReceipt {
     ) -> Self {
         match result {
             Ok(_) => Self::Accepted,
-            Err(DaemonError::ProviderPromptSteerRejected { .. }) => Self::Rejected,
+            Err(DaemonError::ProviderPromptSteerRejected { source }) => match **source {
+                DaemonError::SteeredTurnEnded { provider, .. } => Self::SteeredTurnEnded(provider),
+                _ => Self::Rejected,
+            },
             Err(DaemonError::OpenCodeSteerConflict) => Self::OpenCodeConflict,
             Err(_) => Self::Uncertain,
         }

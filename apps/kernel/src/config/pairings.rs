@@ -72,6 +72,24 @@ impl DaemonConfig {
         paired_at_ms: u64,
         terminal_type: impl Into<String>,
     ) -> Result<PersistedClientPairing, DaemonError> {
+        Self::record_paired_terminal_with_origin(
+            client_id,
+            public_key_thumbprint,
+            alias,
+            paired_at_ms,
+            terminal_type,
+            None,
+        )
+    }
+
+    pub fn record_paired_terminal_with_origin(
+        client_id: impl Into<String>,
+        public_key_thumbprint: impl Into<String>,
+        alias: Option<String>,
+        paired_at_ms: u64,
+        terminal_type: impl Into<String>,
+        approved_by: Option<String>,
+    ) -> Result<PersistedClientPairing, DaemonError> {
         let client_id = client_id.into();
         let public_key_thumbprint = public_key_thumbprint.into().trim().to_string();
         let terminal_type = normalized_terminal_type(&terminal_type.into());
@@ -84,6 +102,8 @@ impl DaemonConfig {
             entry.terminal_type = terminal_type;
             entry.paired_at_ms = paired_at_ms;
             entry.revoked = false;
+            entry.approved_by =
+                normalized_optional(approved_by).or_else(|| entry.approved_by.clone());
             Ok(entry.clone())
         })
     }

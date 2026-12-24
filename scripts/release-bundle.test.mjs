@@ -11,7 +11,8 @@ import { fileURLToPath } from 'node:url';
 
 import { createMinimalLinuxElfFixture } from './lib/linux-elf-fixture.mjs';
 import { SLICE_CONTEXT, SLICE_PROVISIONER, assemble, exportSliceBuildContext, parseArgs, signBundle, verifyBundle } from './release-bundle.mjs';
-import { SLICE_DOCKERFILE } from './slice-build-context.mjs';
+import { writeSliceImageFixture } from './lib/slice-image-fixture.mjs';
+import { SLICE_DOCKERFILE, sliceContextRevision } from './slice-build-context.mjs';
 
 const repository = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const commit = 'a'.repeat(40);
@@ -49,7 +50,8 @@ async function bundleInputs(root, target) {
   const releaseKey = generateKeyPairSync('ed25519').privateKey;
   const releaseKeyPath = join(root, 'bundle-release.pem');
   await put(releaseKeyPath, releaseKey.export({ type: 'pkcs8', format: 'pem' }), 0o600);
-  return { executables, sourceRoot: source, sliceBuildContext, releaseKeyPath, releasePublic: keyHex(releaseKey) };
+  const sliceImage = await writeSliceImageFixture(join(root, 'slice-image'), sliceBuildContext, target === 'linux-x64' ? 'amd64' : 'arm64');
+  return { executables, sourceRoot: source, sliceBuildContext, sliceImage, releaseKeyPath, releasePublic: keyHex(releaseKey) };
 }
 
 async function fixture(context, { target = 'linux-x64', runtimeCommit = commit } = {}) {
@@ -58,7 +60,7 @@ async function fixture(context, { target = 'linux-x64', runtimeCommit = commit }
   const inputs = await bundleInputs(root, target);
   const options = {
     platform: target, version: '0.2.0', sourceCommit: commit, executables: inputs.executables, sliceBuildContext: inputs.sliceBuildContext,
-    sourceRoot: inputs.sourceRoot, output: join(root, 'out', `chariox-0.2.0-${target}`),
+    sliceImage: inputs.sliceImage, releaseBase: 'https://github.com/charioxai/chariox/releases/download', sourceRoot: inputs.sourceRoot, output: join(root, 'out', `chariox-0.2.0-${target}`),
   };
   return { root, options, releaseKeyPath: inputs.releaseKeyPath, releasePublic: inputs.releasePublic };
 }
@@ -67,6 +69,20 @@ test('a bundle whose source states no kernel protocol is refused', async (contex
   const { options } = await fixture(context);
   await rm(join(options.sourceRoot, 'apps/kernel/src/local/api/types.rs'));
   await assert.rejects(assemble(options), /apps\/kernel\/src\/local\/api\/types\.rs/);
+});
+
+test('a bundle names the slice image of its release and refuses one it cannot use', async (context) => {
+  const { root, options } = await fixture(context, { target: 'linux-arm64' });
+  await assemble(options);
+  const named = JSON.parse(await readFile(join(options.output, SLICE_CONTEXT, 'slice-image.json'), 'utf8'));
+  assert.equal(named.archive.url, 'https://github.com/charioxai/chariox/releases/download/v0.2.0/chariox-0.2.0-slice-image-arm64.tar.gz');
+  assert.equal(named.runtimeSourceRevision, await sliceContextRevision(options.sliceBuildContext));
+  const refused = (change, pattern) => assert.rejects(assemble({ ...options, output: join(root, 'refused'), ...change }), pattern);
+  await refused({ sliceImage: undefined }, /--slice-image is required/);
+  await refused({ releaseBase: 'http://example.test/download' }, /--release-base must be the HTTPS URL/);
+  await refused({ sliceImage: await writeSliceImageFixture(join(root, 'amd64'), options.sliceBuildContext, 'amd64') }, /is a amd64 image, this bundle needs arm64/);
+  await writeFile(join(options.sliceBuildContext, 'apps/kernel/added.rs'), 'later source\n');
+  await refused({}, /the slice image was built from other sources/);
 });
 
 test('a Linux bundle is assembled, signed and verified, and any change is refused', async (context) => {

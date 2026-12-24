@@ -595,3 +595,57 @@ async fn hidepid2_non_dumpable_kernel_child_fails_closed_as_unconfirmed() {
         );
     }
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn row_1542_transient_process_check_failure_reports_unconfirmed_not_non_ancestor() {
+    crate::test_support::isolated_env_test!();
+    let root = crate::test_support::TestWorktree::new("access-row-1542-transient");
+    let holder = OrphanHolder::start(&root, "holder");
+    let unrelated = OrphanHolder::start(&root, "unrelated");
+    let router = reopen_kernel(&root);
+    let state = router.runtime_state();
+    let requester = process::inspect(holder.requester).unwrap().0;
+
+    // A genuinely unrelated PID still reports HolderOutside.
+    let unrelated_err = state
+        .request_kernel_access(
+            requester.clone(),
+            RequestKernelAccessRequest {
+                reason: None,
+                holder_pid: Some(unrelated.holder),
+                no_wait: true,
+                term: Some(KernelAccessTerm::UntilHolderExits),
+                durable: false,
+                reattach_only: false,
+            },
+        )
+        .await
+        .expect_err("unrelated holder pid must be denied");
+    assert_eq!(Refusal::exact(&unrelated_err), Some(Refusal::HolderOutside));
+
+    // A transient OS check failure during the holder lookup (after the initial ancestry check
+    // succeeds) must still deny the request, reporting Unconfirmed ("could not confirm" / "Try
+    // again") rather than falsely claiming the holder is not an ancestor.
+    let _transient = process::fault::inject_after(requester.pid, 2, libc::EIO);
+    let transient_err = state
+        .request_kernel_access(
+            requester,
+            RequestKernelAccessRequest {
+                reason: None,
+                holder_pid: Some(holder.holder),
+                no_wait: true,
+                term: Some(KernelAccessTerm::UntilHolderExits),
+                durable: false,
+                reattach_only: false,
+            },
+        )
+        .await
+        .expect_err("transient process check failure must still deny access");
+    assert_eq!(Refusal::exact(&transient_err), Some(Refusal::Unconfirmed));
+    let message = transient_err.to_string();
+    assert!(
+        message.contains("could not confirm") && message.contains("Try again"),
+        "expected unconfirmed retry guidance, got: {message}"
+    );
+}

@@ -176,6 +176,8 @@ export class NativeWindowRegionCapture extends LinuxCapture {
    next=windowRegionGeometry(this.surface,{...(wr.id===undefined?{}:{id:wr.id}),width:wr.width,height:wr.height},
     {left,top,width:this.region.width,height:this.region.height},this.region.contentHeight,this.scale,this.region.contentRect);
   }catch{return false;}
+  // Row 1363: the page moves; the film below it would lie in the wrong place.
+  this.nativeWorker.film?.end('moved');
   const epoch=(this.cropEpoch??0)+1;
   this.cropEpoch=epoch;
   this.retireFrames();

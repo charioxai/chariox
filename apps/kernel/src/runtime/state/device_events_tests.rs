@@ -85,6 +85,10 @@ impl Rig {
 
     /// The owner's Inbox notices the kernel raised about its own machine.
     fn device_notices(&self) -> Vec<PersonInboxNotice> {
+        self.notices("device:")
+    }
+
+    fn notices(&self, prefix: &str) -> Vec<PersonInboxNotice> {
         let inbox = crate::runtime::person_inbox::execute_person_inbox_request(
             &self.runtime,
             &crate::runtime::command::KernelCaller::default(),
@@ -95,7 +99,7 @@ impl Rig {
         };
         cards
             .into_iter()
-            .filter(|card| card.card_id.starts_with("device:"))
+            .filter(|card| card.card_id.starts_with(prefix))
             .map(|card| match card.body {
                 PersonInboxCardBody::Notice(notice) => notice,
                 other => panic!("expected a notice, got {other:?}"),
@@ -208,6 +212,77 @@ async fn a_low_battery_and_a_locked_sim_are_inbox_notices_for_as_long_as_they_la
 }
 
 #[tokio::test]
+async fn the_battery_saving_question_stands_alone_and_leaves_when_it_is_answered() {
+    let rig = rig().await;
+    let kernel_id = rig.runtime.owned.config_projection.snapshot().daemon_id;
+    let titles = || -> Vec<String> {
+        let notices = rig.device_notices();
+        notices.into_iter().map(|notice| notice.title).collect()
+    };
+    let low = |holds| {
+        rig.runtime
+            .take_device_signal(DeviceSignal::Condition {
+                condition: DeviceCondition::BatteryLow,
+                holds,
+            })
+            .unwrap();
+    };
+    let question = |asks| {
+        rig.runtime.device_services().ask_battery_saving(asks);
+        rig.runtime.reconcile_battery_question().unwrap();
+    };
+    low(true);
+    assert_eq!(titles(), ["Battery is low"]);
+
+    question(Some(20));
+    let notices = rig.device_notices();
+    assert_eq!(notices.len(), 1, "never two cards about one battery");
+    assert_eq!(notices[0].title, "Turn on battery saving?");
+    assert_eq!(
+        notices[0].body.as_deref(),
+        Some("The battery is at 20%. Movement on the screen gets simpler, so it lasts longer.")
+    );
+    assert_eq!(
+        notices[0].action,
+        Some(crate::local::PersonInboxNoticeAction::TurnOnBatterySaving {
+            kernel_id,
+            label: "Turn on".into(),
+            dismiss_label: "Not now".into(),
+        })
+    );
+
+    // Turned on: the low battery was said already.
+    question(None);
+    assert_eq!(titles(), Vec::<String>::new());
+    low(true);
+    assert_eq!(titles(), Vec::<String>::new());
+    low(false);
+
+    // Both at once, the low battery first: the question is the one card, and "Not now" ends both.
+    rig.runtime.device_services().ask_battery_saving(Some(15));
+    low(true);
+    assert_eq!(titles(), ["Turn on battery saving?"]);
+    rig.runtime
+        .durable_state_store()
+        .set_person_inbox_card_state(
+            &rig.runtime
+                .provider_account_authority_owner_user_id(&rig.runtime.kernel_owner_user_id()),
+            vec!["device:battery_saving_question".into()],
+            crate::local::InboxCardChange::Dismiss {},
+            crate::session::unix_epoch_ms(),
+        )
+        .unwrap();
+    rig.runtime.reconcile_battery_question().unwrap();
+    low(true);
+    assert_eq!(titles(), Vec::<String>::new());
+    // Charged and low again without a question, as with battery saving on.
+    question(None);
+    low(false);
+    low(true);
+    assert_eq!(titles(), ["Battery is low"]);
+}
+
+#[tokio::test]
 async fn a_failed_call_recovery_is_one_inbox_notice_and_a_recovery_is_none() {
     let rig = rig().await;
     let failed = |holds| {
@@ -309,4 +384,27 @@ async fn a_locked_sim_survives_inbox_retention_and_pruning_until_unlock() {
     assert!(stored().is_none());
     assert!(sim().is_none());
     assert!(rig.device_notices().is_empty());
+}
+
+/// Row 2218: an update leaves everything in a virtual computer, and the person reads that.
+#[tokio::test]
+async fn an_updated_virtual_computer_is_one_notice_in_registered_words() {
+    let rig = rig().await;
+    let raise = || {
+        rig.runtime
+            .raise_slice_updated_notice("slice-1", "work\n")
+            .unwrap()
+    };
+    raise();
+    let notices = rig.notices("slice-updated:");
+    assert_eq!(notices.len(), 1);
+    assert_eq!(notices[0].title, "Virtual computer work was updated");
+    assert_eq!(
+        notices[0].body.as_deref(),
+        Some("Chariox in this virtual computer is new. The programs you installed and your files are still there.")
+    );
+    assert_eq!(notices[0].origin, PersonInboxNoticeOrigin::Kernel);
+    assert_eq!(notices[0].card_type, "notify_person_notice_origin_agent");
+    raise();
+    assert_eq!(rig.notices("slice-updated:").len(), 1);
 }

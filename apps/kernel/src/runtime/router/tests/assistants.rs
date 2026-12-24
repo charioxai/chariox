@@ -285,6 +285,111 @@ async fn an_assistants_thread_room_is_in_no_rooms_list_and_hosts_nothing_else() 
     );
 }
 
+/// The machine's account changes from one person to the next, as signing out and in does.
+async fn sign_in(app: &Arc<Mutex<DaemonApp>>, person: &str) {
+    let mut app = app.lock().await;
+    app.persist_cloud_relay_profile(None).unwrap();
+    let kernel_id = Some(app.config().daemon_id.clone());
+    app.persist_cloud_relay_profile(Some(crate::config::PersistedCloudRelayProfile {
+        user_id: person.into(),
+        realm_id: "realm".into(),
+        kernel_id,
+        ..Default::default()
+    }))
+    .unwrap();
+}
+
+async fn ensured(router: &CommandRouter) -> (AssistantView, bool) {
+    let (provider, model) = CHOICES;
+    let request = serde_json::json!({
+        "action": "ensure_default", "provider": provider, "model": model,
+    });
+    match assistants(router, request).await {
+        AssistantsResult::Ensured { assistant, created } => (assistant, created),
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
+/// The default the caller's client reads from the list, which names every assistant here.
+async fn listed_default(router: &CommandRouter, of: usize) -> Option<String> {
+    let all = listed(router).await;
+    assert_eq!(all.len(), of, "every assistant stays listed");
+    let mut defaults = all.into_iter().filter(|a| a.is_default);
+    let default = defaults.next().map(|a| a.assistant_id);
+    assert!(defaults.next().is_none(), "one default at most");
+    default
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn each_person_on_the_machine_has_a_default_assistant_they_can_prompt() {
+    crate::test_support::isolated_env_test!();
+    let home = crate::test_support::TestWorktree::new("assistants_two_people");
+    let app = app_on(&home);
+    let router = CommandRouter::with_interactive_capacity(Arc::clone(&app), 4);
+    let opens = |assistant: &AssistantView| {
+        owner(
+            &router,
+            serde_json::json!({ "GetSessionState": { "session_id": assistant.thread.session_id } }),
+        )
+    };
+    // Made before the first sign-in, it goes with the first person.
+    let (first, created) = ensured(&router).await;
+    assert!(created);
+    sign_in(&app, "first-person").await;
+    assert_eq!(
+        listed_default(&router, 1).await.as_ref(),
+        Some(&first.assistant_id)
+    );
+
+    sign_in(&app, "second-person").await;
+    assert_eq!(listed_default(&router, 1).await, None);
+    let (second, created) = ensured(&router).await;
+    assert!(created, "the second person gets one of their own");
+    assert_ne!(second.assistant_id, first.assistant_id);
+    assert!(second.is_default);
+    opens(&second).await.expect("and can use its thread");
+    assert_eq!(
+        listed_default(&router, 2).await.as_ref(),
+        Some(&second.assistant_id)
+    );
+    let refused = owner(
+        &router,
+        serde_json::json!({ "Assistants": {
+            "action": "set_default", "assistant_id": first.assistant_id,
+        } }),
+    )
+    .await
+    .unwrap_err();
+    assert!(refused.to_string().contains("one of your own"), "{refused}");
+    let (again, created) = ensured(&router).await;
+    assert!(!created);
+    assert_eq!(again.assistant_id, second.assistant_id);
+
+    sign_in(&app, "first-person").await;
+    let (back, created) = ensured(&router).await;
+    assert!(!created, "the first person's default stayed theirs");
+    assert_eq!(back.assistant_id, first.assistant_id);
+    opens(&back).await.expect("and is still usable");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_person_whose_default_is_gone_gets_their_first_assistant_back_as_default() {
+    let home = crate::test_support::TestWorktree::new("assistants_default_gone");
+    let router = router_on(&home);
+    let (provider, model) = CHOICES;
+    let (first, _) = ensured(&router).await;
+    let create = serde_json::json!({ "action": "create", "provider": provider, "model": model });
+    let AssistantsResult::Created { assistant: second } = assistants(&router, create).await else {
+        panic!("a second assistant")
+    };
+    let delete = serde_json::json!({ "action": "delete", "assistant_id": first.assistant_id });
+    assistants(&router, delete).await;
+    let (next, created) = ensured(&router).await;
+    assert!(!created);
+    assert!(next.is_default);
+    assert_eq!(next.assistant_id, second.assistant_id);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn only_the_machines_owner_keeps_assistants() {
     let home = crate::test_support::TestWorktree::new("assistants_owner");
@@ -1148,6 +1253,79 @@ async fn hiding_default_assistant_preserves_default_across_ensure_default_create
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hiding_default_assistant_routes_to_first_visible_and_unhide_restores_it() {
+    let home = crate::test_support::TestWorktree::new("assistants_hide_default_visible_fallback");
+    let router = router_on(&home);
+    let (provider, model) = CHOICES;
+
+    let (first, _) = ensured(&router).await;
+    let AssistantsResult::Created { assistant: second } = assistants(
+        &router,
+        serde_json::json!({
+            "action": "create", "provider": provider, "model": model, "make_default": false,
+        }),
+    )
+    .await
+    else {
+        panic!("second assistant")
+    };
+    assert!(!second.is_default);
+
+    // Hide the default assistant while a second visible assistant exists.
+    owner(
+        &router,
+        serde_json::json!({
+            "HideAgent": {
+                "session_id": first.thread.session_id,
+                "agent_id": first.thread.agent_id,
+                "hidden": true,
+            }
+        }),
+    )
+    .await
+    .unwrap();
+
+    // The list marks the first visible assistant as default so the page routes home prompts to it
+    // instead of offering a new assistant.
+    let visible = listed(&router).await;
+    assert_eq!(visible.len(), 1);
+    assert_eq!(visible[0].assistant_id, second.assistant_id);
+    assert!(visible[0].is_default);
+    assert_eq!(visible[0].default_since_ms, Some(0));
+
+    // ensure_default also returns the first visible assistant rather than the hidden one.
+    let (ensured_while_hidden, created) = ensured(&router).await;
+    assert!(!created);
+    assert_eq!(ensured_while_hidden.assistant_id, second.assistant_id);
+    assert!(ensured_while_hidden.is_default);
+
+    // Unhiding restores the original stored default.
+    owner(
+        &router,
+        serde_json::json!({
+            "HideAgent": {
+                "session_id": first.thread.session_id,
+                "agent_id": first.thread.agent_id,
+                "hidden": false,
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    let after = listed(&router).await;
+    assert_eq!(
+        after
+            .iter()
+            .map(|a| (a.assistant_id.as_str(), a.is_default))
+            .collect::<Vec<_>>(),
+        vec![
+            (first.assistant_id.as_str(), true),
+            (second.assistant_id.as_str(), false),
+        ]
+    );
+}
+
 async fn session_runs(
     app: &Arc<Mutex<DaemonApp>>,
     session_id: &str,
@@ -1687,4 +1865,220 @@ async fn assistant_prewarm_revalidates_profile_after_credential_prep_and_does_no
         Some("updated-model"),
         "pre-warm completion must not revert the durable agent model"
     );
+}
+
+/// Gives every account of `provider` a model list with `models`, as a live read would, so a switch
+/// does not depend on what is installed or signed in on this machine.
+async fn offer_models(app: &Arc<Mutex<DaemonApp>>, provider: &str, models: &[&str]) {
+    let app = app.lock().await;
+    let family = crate::provider::canonical_provider_family(provider).unwrap();
+    let models: std::collections::BTreeMap<_, _> = models
+        .iter()
+        .map(|id| {
+            let model = crate::provider::OpenCodeProviderModel {
+                id: id.to_string(),
+                name: id.to_string(),
+                status: "active".to_string(),
+                aliases: Vec::new(),
+                limit: None,
+                variants: Default::default(),
+                service_tiers: Vec::new(),
+                default_service_tier: None,
+            };
+            (id.to_string(), model)
+        })
+        .collect();
+    let first = models.keys().next().unwrap().clone();
+    let catalog = crate::provider::OpenCodeProviderCatalog {
+        all: vec![crate::provider::OpenCodeProviderInfo {
+            id: provider.to_string(),
+            name: provider.to_string(),
+            remote_machine_aliases: Vec::new(),
+            models,
+        }],
+        default: std::collections::BTreeMap::from([(provider.to_string(), first)]),
+        connected: vec![provider.to_string()],
+    };
+    let accounts = app.provider_account_profile_registry().list_all().unwrap();
+    for account in accounts.iter().filter(|account| account.provider == family) {
+        let request = crate::local::GetProviderCatalogRequest {
+            provider: Some(provider.to_string()),
+            account_profiles: std::collections::BTreeMap::from([(
+                family.to_string(),
+                account.profile_id.clone(),
+            )]),
+            ..Default::default()
+        };
+        app.provider_catalog_projection_store().update_scoped(
+            &crate::runtime::provider_catalog_control::provider_catalog_cache_key(
+                &account.owner_user_id,
+                &request,
+            ),
+            catalog.clone(),
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn row_463_switching_assistant_provider_away_and_back_restores_conversation_link() {
+    let home = crate::test_support::TestWorktree::new("row_463_assistant_provider_roundtrip");
+    let mut config = DaemonConfig::for_tests();
+    config.user_config_path = home.path().join("config.toml");
+    let app = Arc::new(Mutex::new(DaemonApp::bootstrap(config.clone()).unwrap()));
+    let router = CommandRouter::with_interactive_capacity(Arc::clone(&app), 4);
+    let (provider, initial_model) = CHOICES;
+
+    let AssistantsResult::Ensured { assistant, .. } = assistants(
+        &router,
+        serde_json::json!({
+            "action": "ensure_default", "provider": provider, "model": initial_model,
+        }),
+    )
+    .await
+    else {
+        panic!("expected ensured default assistant")
+    };
+
+    offer_models(&app, "claude", &["opus", "sonnet"]).await;
+    offer_models(&app, "codex", &["gpt-5.5"]).await;
+
+    // Put the assistant on Claude with an established conversation link.
+    owner(
+        &router,
+        serde_json::json!({
+            "UpdateAgentProfile": {
+                "session_id": assistant.thread.session_id,
+                "agent_id": assistant.thread.agent_id,
+                "provider": "claude",
+                "model": "sonnet",
+            }
+        }),
+    )
+    .await
+    .expect("switching assistant to claude should succeed");
+    {
+        let guard = app.lock().await;
+        let durable = guard.durable_state_store();
+        let claude_account = guard
+            .agents()
+            .get_agent(&assistant.thread.agent_id)
+            .unwrap()
+            .provider_account_profile()
+            .to_string();
+        guard
+            .agents()
+            .set_agent_provider_resume_state_durably(
+                &durable,
+                &assistant.thread.agent_id,
+                crate::provider::ProviderResumeState::from_claude_session_id("claude-conv-463"),
+                "claude-run-463",
+                ("claude", claude_account.as_str()),
+            )
+            .unwrap();
+    }
+
+    // Switch away to Codex (for example an accidental tap or temporary switch).
+    owner(
+        &router,
+        serde_json::json!({
+            "UpdateAgentProfile": {
+                "session_id": assistant.thread.session_id,
+                "agent_id": assistant.thread.agent_id,
+                "provider": "codex",
+                "model": "gpt-5.5",
+            }
+        }),
+    )
+    .await
+    .expect("switching assistant to codex should succeed");
+
+    // Simulate a Codex turn establishing its own conversation link while Claude's is remembered.
+    {
+        let guard = app.lock().await;
+        let switched = guard
+            .agents()
+            .get_agent(&assistant.thread.agent_id)
+            .unwrap();
+        assert!(
+            switched.provider_resume_state().is_empty(),
+            "codex must not inherit claude's active session"
+        );
+        let durable = guard.durable_state_store();
+        let codex_account = switched.provider_account_profile().to_string();
+        guard
+            .agents()
+            .set_agent_provider_resume_state_durably(
+                &durable,
+                &assistant.thread.agent_id,
+                crate::provider::ProviderResumeState::from_codex_thread_id("codex-thread-463"),
+                "codex-run-463",
+                ("codex", codex_account.as_str()),
+            )
+            .unwrap();
+    }
+
+    // Restart the kernel from durable state before switching back.
+    drop(router);
+    drop(app);
+    let restarted = Arc::new(Mutex::new(
+        crate::test_support::bootstrap_after_test_owner_exit(config).await,
+    ));
+    let restarted_router = CommandRouter::with_interactive_capacity(Arc::clone(&restarted), 4);
+    offer_models(&restarted, "claude", &["opus", "sonnet"]).await;
+    offer_models(&restarted, "codex", &["gpt-5.5"]).await;
+
+    owner(
+        &restarted_router,
+        serde_json::json!({
+            "UpdateAgentProfile": {
+                "session_id": assistant.thread.session_id,
+                "agent_id": assistant.thread.agent_id,
+                "provider": "claude",
+                "model": "opus",
+            }
+        }),
+    )
+    .await
+    .expect("switching assistant back to claude should succeed");
+    {
+        let guard = restarted.lock().await;
+        let agent = guard
+            .agents()
+            .get_agent(&assistant.thread.agent_id)
+            .unwrap();
+        assert_eq!(
+            agent.provider_resume_state().claude_session_id(),
+            Some("claude-conv-463"),
+            "switching back to claude must restore its earlier conversation link even after restart"
+        );
+        assert_eq!(agent.provider_resume_state().codex_thread_id(), None);
+    }
+
+    // Switching back to Codex restores Codex's earlier link too.
+    owner(
+        &restarted_router,
+        serde_json::json!({
+            "UpdateAgentProfile": {
+                "session_id": assistant.thread.session_id,
+                "agent_id": assistant.thread.agent_id,
+                "provider": "codex",
+                "model": "gpt-5.5",
+            }
+        }),
+    )
+    .await
+    .expect("switching assistant back to codex should succeed");
+    {
+        let guard = restarted.lock().await;
+        let agent = guard
+            .agents()
+            .get_agent(&assistant.thread.agent_id)
+            .unwrap();
+        assert_eq!(
+            agent.provider_resume_state().codex_thread_id(),
+            Some("codex-thread-463"),
+            "switching back to codex must restore its earlier conversation link"
+        );
+        assert_eq!(agent.provider_resume_state().claude_session_id(), None);
+    }
 }

@@ -27,10 +27,28 @@ async function selectedCrop(path: string, signal: AbortSignal): Promise<Blob> {
   return blob
 }
 
-/** The wallpaper on screen, with its file when that is not at the URL. A region capture embeds it, and refuses every other image background. */
-export type ShownLandscape = { readonly url: string; readonly file: Blob | undefined }
+/** The wallpaper on screen, with its file when that is not at the URL. A region capture embeds it and its frosted copy, and refuses every other image background. */
+export type ShownLandscape = { readonly url: string; readonly file: Blob | undefined; readonly type: "image/webp" | "image/png" }
 let shown: ShownLandscape | undefined
-export const shownLandscape = () => shown
+let frosted: ShownLandscape | undefined
+export const shownLandscapes = () => [shown, frosted].filter(picture => picture !== undefined)
+
+/** The wallpaper as it lies behind glass, worked out once. A small picture is enough under a blur. Null where a canvas cannot blur. */
+async function blurred(view: Window, image: HTMLImageElement, radius: number): Promise<Blob | null> {
+  const canvas = view.document.createElement("canvas"), context = canvas.getContext("2d")
+  if (!context || !("filter" in context)) return null
+  const size = Math.min(1 / 2, 960 / view.innerWidth)
+  canvas.width = Math.ceil(view.innerWidth * size)
+  canvas.height = Math.ceil(view.innerHeight * size)
+  const cover = Math.max(canvas.width / image.naturalWidth, canvas.height / image.naturalHeight)
+  const width = image.naturalWidth * cover, height = image.naturalHeight * cover
+  // The second picture lies on the first, so the blur does not fade out along the edge of the screen.
+  for (const filter of ["none", `blur(${radius * size}px)`]) {
+    context.filter = filter
+    context.drawImage(image, (canvas.width - width) / 2, (canvas.height - height) / 2, width, height)
+  }
+  return new Promise(resolve => canvas.toBlob(resolve, "image/png"))
+}
 
 export function mountLandscape(host: HTMLElement) {
   const view = host.ownerDocument.defaultView
@@ -39,8 +57,53 @@ export function mountLandscape(host: HTMLElement) {
   const reduced = view.matchMedia("(prefers-reduced-transparency: reduce)")
   let pending: AbortController | undefined
   let current: string | undefined
+  let picture: HTMLImageElement | undefined
+  let frostOf = ""
+  let resized: number | undefined
+  function clearFrost() {
+    frostOf = ""
+    delete host.dataset.frosted
+    host.style.removeProperty("--landscape-frosted")
+    if (frosted) URL.revokeObjectURL(frosted.url)
+    frosted = undefined
+  }
+  /** Gives the glass that lies on nothing but the wallpaper a still copy, so a video beside it does not blur the wallpaper again for every picture. */
+  async function frost() {
+    // Only a plain blur has a copy; any other glass stays live.
+    const radius = Number(/^blur\(([\d.]+)px\)$/.exec(view!.getComputedStyle(host).getPropertyValue("--frost").trim())?.[1] ?? 0)
+    const wanted = picture && radius > 0 ? [picture.src, radius, view!.innerWidth, view!.innerHeight].join(" ") : ""
+    if (wanted === frostOf) return
+    clearFrost()
+    if (!picture || !wanted) return
+    frostOf = wanted
+    let url: string | undefined
+    try {
+      const file = await blurred(view!, picture, radius)
+      if (!file || frostOf !== wanted) return
+      url = URL.createObjectURL(file)
+      const copy = new Image()
+      copy.src = url
+      await copy.decode()
+      if (frostOf !== wanted) return URL.revokeObjectURL(url)
+      frosted = { url, file, type: "image/png" }
+      host.style.setProperty("--landscape-frosted", 'url("' + url + '")')
+      host.dataset.frosted = ""
+    } catch (error) {
+      if (url) URL.revokeObjectURL(url)
+      console.warn("Cannot prepare the frosted landscape", error)
+    }
+  }
+  function resize() {
+    if (!picture) return
+    // The copy fits one window size. Until the size stands still, the glass is live.
+    clearFrost()
+    view!.clearTimeout(resized)
+    resized = view!.setTimeout(() => void frost(), 200)
+  }
   function clear() {
     pending?.abort()
+    picture = undefined
+    clearFrost()
     host.style.removeProperty("--landscape")
     shown = undefined
     if (current) URL.revokeObjectURL(current)
@@ -63,9 +126,11 @@ export function mountLandscape(host: HTMLElement) {
         await image.decode()
         signal.throwIfAborted()
         host.style.setProperty("--landscape", 'url("' + url + '")')
-        shown = { url: image.src, file }
+        shown = { url: image.src, file, type: "image/webp" }
         if (current) URL.revokeObjectURL(current)
         current = url
+        picture = image
+        void frost()
       } catch (error) {
         if (url) URL.revokeObjectURL(url)
         // Keep the preview or theme colour until connectivity returns.
@@ -76,13 +141,22 @@ export function mountLandscape(host: HTMLElement) {
     if (preview) void show(preview, true).then(() => { if (!signal.aborted) void show(full, true) })
     else void show(full, false)
   }
-  const observer = new view.MutationObserver(update)
-  observer.observe(host, { attributes: true, attributeFilter: ["data-look"] })
+  let customFrost = ""
+  const observer = new view.MutationObserver(changes => {
+    const custom = host.style.getPropertyValue("--glass-frost") + host.style.getPropertyValue("--frost")
+    if (changes.some(change => change.attributeName === "data-look")) update()
+    else if (custom !== customFrost) void frost()
+    customFrost = custom
+  })
+  observer.observe(host, { attributes: true, attributeFilter: ["data-look", "style"] })
+  view.addEventListener("resize", resize)
   for (const media of [phone, reduced]) media.addEventListener("change", update)
   view.addEventListener("online", update)
   update()
   return () => {
     observer.disconnect()
+    view.removeEventListener("resize", resize)
+    view.clearTimeout(resized)
     for (const media of [phone, reduced]) media.removeEventListener("change", update)
     view.removeEventListener("online", update)
     clear()

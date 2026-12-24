@@ -2,7 +2,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { blockedUrl, extensionManagementUrl, managedPolicy, writePolicyLayer } from "./kernel-browser-policy.mjs";
@@ -18,6 +18,26 @@ test("MP-11 the policy layer carries every compiled Chromium policy root", async
     }
   } finally { await rm(root, { recursive: true, force: true }); }
   await assert.rejects(writePolicyLayer("/tmp/a,b"), /not mountable/);
+});
+
+test("Row 1558: writePolicyLayer sets 0755 directories and 0644 policy files even under umask 0077", async () => {
+  const previousUmask = process.umask(0o077);
+  const root = await mkdtemp(path.join(os.tmpdir(), "chariox-policy-umask-"));
+  try {
+    const layer = await writePolicyLayer(root);
+    assert.equal((await stat(layer)).mode & 0o777, 0o755, "overlay /etc root must be world-traversable");
+    for (const dir of ["chromium/policies/managed", "opt/chrome/policies/managed", "opt/chrome_for_testing/policies/managed"]) {
+      let current = layer;
+      for (const segment of dir.split("/")) {
+        current = path.join(current, segment);
+        assert.equal((await stat(current)).mode & 0o777, 0o755, `${current} must be 0755`);
+      }
+      assert.equal((await stat(path.join(current, "chariox.json"))).mode & 0o777, 0o644, `${current}/chariox.json must be 0644`);
+    }
+  } finally {
+    process.umask(previousUmask);
+    await rm(root, { recursive: true, force: true });
+  }
 });
 
 test("MP-11 the policy keeps the kernel's own CDP and the native browser UI usable", () => {
@@ -50,7 +70,7 @@ test("MP-11 the policy keeps the kernel's own CDP and the native browser UI usab
 });
 
 test("MP-11 Chromium runs in a private namespace with the caller's own uid", () => {
-  const launch = policyLaunch("/k/policy-etc", "/k/private", "/opt/chromium/chrome", ["--remote-debugging-pipe", "about:blank"], 1000, 1000, undefined, "/fixture/app-wasm-state-test");
+  const launch = policyLaunch("/k/policy-etc", "/k/private", "/opt/chromium/chrome", ["--remote-debugging-pipe", "about:blank"], 1000, 1000, "/usr/bin/unshare", "/fixture/app-wasm-state-test");
   assert.equal(launch.command, "/usr/bin/unshare");
   assert.deepEqual(launch.args.slice(0, 4), ["--user", "--map-root-user", "--mount", "--"]);
   assert.deepEqual(launch.args.slice(-10), ["/usr/bin/unshare", "/k/policy-etc", "/k/private", "1000", "1000", "/fixture/app-wasm-state-test", "/opt/chromium/chrome", "--disable-setuid-sandbox", "--remote-debugging-pipe", "about:blank"]);
@@ -104,6 +124,21 @@ test("MP-11 the kernel browser namespace never inherits App storage mounts", { s
     assert.match(run.stdout, /overlay.* \/etc|\/etc .*overlay/, "the policy overlay is on /etc");
     assert.match(run.stdout, /^CWD=\/$/m, "the old root is not pinned by the browser's working directory");
     assert.match(run.stdout, /wrote/);
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+// Row 1558: the folders above the App storage are made anew in the browser's view of the machine.
+test("MP-11 the browser can pass the folders of its namespace when the kernel runs under umask 0077", { skip: !policyNamespaceAvailable() && "private namespaces unavailable" }, async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "chariox-umask-"));
+  try {
+    const temporary = path.join(root, "private"), layer = path.join(root, "layer");
+    for (const dir of [temporary, layer]) await mkdir(dir);
+    await writeFile(path.join(temporary, "probe.sh"), "#!/bin/sh\nstat -c '%n %a' /var /var/lib; umask\n");
+    await chmod(path.join(temporary, "probe.sh"), 0o755);
+    const launch = policyLaunch(layer, temporary, "/tmp/probe.sh", [], 1000, 1000, namespaceLauncher(), "/var/lib/chariox-absent-app-storage/state");
+    const run = spawnSync("/bin/sh", ["-c", 'umask 077; exec "$@"', "sh", launch.command, ...launch.args], { encoding: "utf8", timeout: 30000, cwd: root });
+    assert.equal(run.status, 0, `${run.error ?? ""} ${run.signal ?? ""} ${run.stderr}`);
+    assert.deepEqual(run.stdout.trim().split("\n"), ["/var 755", "/var/lib 755", "0077"], "open folders, and the browser keeps the kernel's own umask");
   } finally { await rm(root, { recursive: true, force: true }); }
 });
 

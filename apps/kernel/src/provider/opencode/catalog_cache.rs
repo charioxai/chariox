@@ -51,6 +51,8 @@ struct OpenCodeAccountFingerprint {
     env_paths: BTreeMap<String, String>,
     config_content_digest: Option<String>,
     file_stamps: BTreeMap<String, Option<FileStamp>>,
+    /// The list was read without the person's own plugins.
+    install_pending: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -184,7 +186,10 @@ fn build_fingerprint(
 
     let mut watched_files: BTreeMap<String, PathBuf> = BTreeMap::new();
     if let Some(data_home) = xdg_data_home {
-        watched_files.insert("auth".into(), data_home.join("opencode/auth.json"));
+        watched_files.insert(
+            "auth".into(),
+            data_home.join(super::sign_ins::SIGN_INS_FILE),
+        );
     }
     if let Some(config_home) = xdg_config_home {
         watched_files.insert(
@@ -242,6 +247,7 @@ fn build_fingerprint(
         env_paths,
         config_content_digest,
         file_stamps,
+        install_pending: super::settings_folder::install_pending(environment, project_cwd),
     })
 }
 
@@ -638,7 +644,7 @@ mod tests {
         let prev_bin = std::env::var_os("CHARIOX_OPENCODE_BIN");
         let temp = crate::test_support::TestTempDir::new("opencode-catalog-cache");
         let state_root = temp.path().join("state");
-        let bin = fake_bin(temp.path(), "opencode", "#!/bin/sh\necho 1.19.0\n");
+        let bin = fake_bin(temp.path(), "opencode", "#!/bin/sh\necho opencode v2.6.7\n");
         std::env::set_var("CHARIOX_OPENCODE_BIN", &bin);
 
         let data_home = temp.path().join("xdg-data");
@@ -647,8 +653,8 @@ mod tests {
         std::fs::create_dir_all(data_home.join("opencode")).unwrap();
         std::fs::create_dir_all(config_home.join("opencode")).unwrap();
         std::fs::create_dir_all(cache_home.join("opencode")).unwrap();
-        let auth_path = data_home.join("opencode/auth.json");
-        std::fs::write(&auth_path, r#"{"opencode":{"type":"api","key":"k1"}}"#).unwrap();
+        let auth_path = data_home.join("opencode/credentials.json");
+        std::fs::write(&auth_path, r#"[{"id":"cred_opencode","integrationID":"opencode","value":{"type":"key","key":"k1"}}]"#).unwrap();
 
         let mut env = BTreeMap::new();
         env.insert("XDG_DATA_HOME".into(), data_home.display().to_string());
@@ -680,10 +686,10 @@ mod tests {
         assert_eq!(fetches.load(Ordering::SeqCst), 1);
         assert!(from_disk.all[0].models.contains_key("model-v1"));
 
-        // 4. Changing auth.json invalidates both memory and disk caches.
+        // 4. Changing the sign-ins invalidates both memory and disk caches.
         std::fs::write(
             &auth_path,
-            r#"{"opencode":{"type":"api","key":"k2-longer-credential"}}"#,
+            r#"[{"id":"cred_opencode","integrationID":"opencode","value":{"type":"key","key":"k2-longer-credential"}}]"#,
         )
         .unwrap();
         let after_auth = run_fetch("model-v2");
@@ -721,7 +727,7 @@ mod tests {
         let state_root = temp.path().join("state");
         let project_dir = temp.path().join("project");
         std::fs::create_dir_all(&project_dir).unwrap();
-        let bin = fake_bin(temp.path(), "opencode", "#!/bin/sh\necho 1.19.0\n");
+        let bin = fake_bin(temp.path(), "opencode", "#!/bin/sh\necho opencode v2.6.7\n");
         std::env::set_var("CHARIOX_OPENCODE_BIN", &bin);
 
         let config_home = temp.path().join("xdg-config");
@@ -730,7 +736,7 @@ mod tests {
         env.insert("XDG_CONFIG_HOME".into(), config_home.display().to_string());
 
         let snapshot = CachedOpenCodeSkills {
-            provider_version: "1.19.0".into(),
+            provider_version: "2.6.7".into(),
             candidates: vec![NativeSkillCandidate {
                 name: "demo".into(),
                 description: "Demo skill".into(),
@@ -843,7 +849,7 @@ mod tests {
         let prev_bin = std::env::var_os("CHARIOX_OPENCODE_BIN");
         let temp = crate::test_support::TestTempDir::new("opencode-catalog-race-ttl");
         let state_root = temp.path().join("state");
-        let bin = fake_bin(temp.path(), "opencode", "#!/bin/sh\necho 1.19.0\n");
+        let bin = fake_bin(temp.path(), "opencode", "#!/bin/sh\necho opencode v2.6.7\n");
         std::env::set_var("CHARIOX_OPENCODE_BIN", &bin);
 
         let config_home = temp.path().join("xdg-config");

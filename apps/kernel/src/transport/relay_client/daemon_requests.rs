@@ -4,7 +4,7 @@ use super::request_errors::map_relay_error;
 #[cfg(test)]
 mod app_tests;
 #[cfg(test)]
-pub(crate) use app_tests::forwarded_answer;
+pub(crate) use app_tests::{forwarded_answer, forwarded_answer_asked};
 #[cfg(test)]
 mod call_tests;
 #[cfg(test)]
@@ -28,7 +28,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::local::{LocalDaemonRequest, LocalDaemonResponse};
-use crate::runtime::command::{KernelCaller, KernelCommand, KernelCommandSource};
+use crate::runtime::command::{ForwardedAgent, KernelCaller, KernelCommand, KernelCommandSource};
 use crate::runtime::router::CommandRouter;
 use crate::runtime_transport::command_cache::{
     request_is_cacheable, CommandFingerprint, CommandReservation, CommandResultCache,
@@ -203,6 +203,19 @@ pub(super) async fn handle_prepared_daemon_request(
                 }) => Some(subscription_id.clone()),
                 _ => None,
             };
+            // Only another kernel's gateway speaks for an agent. A browser that a phone signed in
+            // must not hide its own name behind one (row 1926).
+            if request.on_behalf_of.is_some() && caller.let_in_by_phone() {
+                return RelayRequestOutcome {
+                    display_event: None,
+                    encrypted_response: None,
+                    error: Some(relay_error(
+                        "authorization_denied",
+                        "a browser that a phone signed in cannot act for an agent; send the request as the browser itself",
+                        false,
+                    )),
+                };
+            }
             // A gateway of another kernel is listed with the paired clients; once the owner
             // revoked it here, its key gets nothing, whether or not it names its origin.
             let origin = request.on_behalf_of.as_ref().map(|c| {
@@ -256,7 +269,7 @@ pub(super) async fn handle_prepared_daemon_request(
                 let outcome = if router.is_device_screen_locked(&caller, same_computer) {
                     Err(relay_error(
                         "device_locked",
-                        "This device is locked. Enter your PIN to unlock.",
+                        router.runtime_state().device_services().locked_message(),
                         false,
                     ))
                 } else {
@@ -620,10 +633,15 @@ pub(super) async fn handle_prepared_daemon_request(
 /// A reply is never bigger than this once serialized; one that is would hold the relay (and the
 /// client's link) for the whole answer, so the client is told to ask for it in pages.
 pub(crate) const MAX_REPLY_BYTES: usize = 1024 * 1024;
-/// The answers a caller cannot ask for in pages: a terminal snapshot and a captured image have
-/// no offset, length or cursor, so refusing them at the ceiling would leave no way to get them.
+/// The answers a caller cannot ask for in pages: a terminal snapshot, a captured image and an
+/// answer of OpenCode's server to its own window have no offset, length or cursor, so refusing
+/// them at the ceiling would leave no way to get them.
 /// They travel as bounded chunks like any bulk reply and stay below what one transfer carries.
-const UNPAGED_REPLY_KINDS: [&str; 2] = ["terminal.room.snapshot", "screenshot.capture"];
+const UNPAGED_REPLY_KINDS: [&str; 3] = [
+    "terminal.room.snapshot",
+    "screenshot.capture",
+    "native_provider.server",
+];
 const MAX_UNPAGED_REPLY_BYTES: usize = 24 * 1024 * 1024;
 const REPLY_TOO_LARGE: &str =
     "the answer is larger than one relay reply; ask for it in pages (offset/length or the list's cursor)";
@@ -1068,12 +1086,15 @@ async fn dispatch_on_behalf_of(
     on_behalf_of: &crate::local::OnBehalfOf,
     gateway_public_key: &str,
 ) -> RelayDispatchOutcome {
-    use crate::runtime::kernel_gateway::ledger::{self, is_repeatable, Failure, Settled};
+    use crate::runtime::kernel_gateway::ledger::{
+        self, is_repeatable, reads_calls, Failure, Settled,
+    };
     // A decision answered through the paired gateway is the external agent's, not a person's.
-    // So is any of the person's own frontend channels (their views, browser, notes, App views)
-    // or Messages requests that an agent forwards: only the person's own gateway grant sends those
-    // as the person, so the target judges an agent's as the agent's (row 1177, row 1336). Everything
-    // else keeps the paired gateway's terminal class, so its attachments can run shells.
+    // So is any of the person's own frontend channels (their views, browser, notes, App views),
+    // Messages requests or requests the person's switches for agents decide, when an agent forwards
+    // them: only the person's own gateway grant sends those as the person, so the target judges an
+    // agent's as the agent's (row 1177, row 1336, row 1769). Everything else keeps the paired
+    // gateway's terminal class, so its attachments can run shells.
     let from_the_person = on_behalf_of
         .grant_id
         .starts_with(crate::runtime::state::reach::OWNER_GRANT_PREFIX);
@@ -1083,9 +1104,22 @@ async fn dispatch_on_behalf_of(
             | LocalDaemonRequest::AnswerUserDomainInteraction(_)
     ) || (!from_the_person
         && (crate::runtime::router::is_human_frontend_request(&request)
-            || crate::runtime::state::is_agent_messages_write(&request)))
+            || crate::runtime::state::is_agent_messages_write(&request)
+            || crate::runtime::state::is_decided_by_agent_switches(&request)))
     {
         caller.connection_class = Some(crate::local::KernelConnectionClass::ExternalAgent);
+        // The origin vouches for the live window; `is_forwarded_sudo` reads it.
+        if on_behalf_of.grant_id.starts_with("sudo:")
+            && crate::runtime::state::is_decided_by_agent_switches(&request)
+        {
+            caller.caller_id.clone_from(&on_behalf_of.grant_id);
+        }
+    }
+    // The Inbox says which agent dismissed or snoozed a sign-in notice, by the name its own
+    // kernel gives it (row 1926).
+    if !from_the_person && matches!(request, LocalDaemonRequest::SetInboxCardState(_)) {
+        caller.connection_class = Some(crate::local::KernelConnectionClass::ExternalAgent);
+        caller.caller_id = on_behalf_of.harness.clone();
     }
     if let Err(error) = router
         .runtime_state()
@@ -1191,8 +1225,19 @@ async fn dispatch_on_behalf_of(
         );
         return remote_assistant_outcome(router, &command, &request, on_behalf_of).await;
     }
-    if is_repeatable(&request) {
-        let mut outcome = dispatch_relay_client_request(
+    let forwarded_assistant_origin = on_behalf_of.assistant.then(|| {
+        let origin_label = on_behalf_of
+            .origin_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .unwrap_or(on_behalf_of.origin_kernel.as_str());
+        format!("Assistant on {} ({})", origin_label, on_behalf_of.grant_id)
+    });
+    // Row 1936: what an agent of another machine asks for stays an agent's request on this kernel.
+    let forwarded_for_agent = (!from_the_person).then(|| ForwardedAgent::of(on_behalf_of));
+    if is_repeatable(&request) || reads_calls(&request) {
+        let mut outcome = dispatch_forwarded_request(
             router,
             command_sequence,
             caller,
@@ -1200,6 +1245,8 @@ async fn dispatch_on_behalf_of(
             command_id,
             command_result_cache,
             false,
+            forwarded_assistant_origin,
+            forwarded_for_agent,
         )
         .await;
         if let RelayDispatchOutcome::Response(ref mut value) = outcome {
@@ -1214,7 +1261,7 @@ async fn dispatch_on_behalf_of(
             false,
         ));
     };
-    let command = KernelCommand::from_local_request_with_caller(
+    let mut command = KernelCommand::from_local_request_with_caller(
         command_id.clone(),
         KernelCommandSource::RelayClient,
         caller.clone(),
@@ -1222,6 +1269,7 @@ async fn dispatch_on_behalf_of(
         None,
         &request,
     );
+    command.forwarded_for_agent = forwarded_for_agent.clone();
     let fingerprint = CommandFingerprint::for_app_control(&command, &request)
         .with_gateway_grant(&on_behalf_of.grant_id);
     let key = ledger::key(gateway_public_key, &command_id);
@@ -1239,9 +1287,9 @@ async fn dispatch_on_behalf_of(
                     Err(error) => RelayDispatchOutcome::RelayError(map_relay_error(&error)),
                 }
             } else if !from_the_person && crate::runtime::state::is_sms_send(&request) {
-                approved_agent_text_outcome(router, &command, request).await
+                approved_agent_text_outcome(router, &command, &on_behalf_of.grant_id, request).await
             } else {
-                dispatch_relay_client_request(
+                dispatch_forwarded_request(
                     router,
                     command_sequence,
                     caller,
@@ -1249,6 +1297,8 @@ async fn dispatch_on_behalf_of(
                     Some(command_id.clone()),
                     command_result_cache,
                     false,
+                    forwarded_assistant_origin.clone(),
+                    forwarded_for_agent,
                 )
                 .await
             };
@@ -1288,11 +1338,12 @@ async fn dispatch_on_behalf_of(
     }
 }
 
-/// A text an agent on another kernel sends under the person's approval there (row 1336):
-/// recorded as the agent's, with no Send card.
+/// A text an agent on another kernel sends (row 1336):
+/// recorded as the agent's. This phone's own switch for agents' texts decides (row 1628).
 async fn approved_agent_text_outcome(
     router: &CommandRouter,
     command: &KernelCommand,
+    grant_id: &str,
     request: LocalDaemonRequest,
 ) -> RelayDispatchOutcome {
     let LocalDaemonRequest::Messages(request) = request else {
@@ -1301,14 +1352,20 @@ async fn approved_agent_text_outcome(
     let owner = crate::runtime::command::command_caller_user_id(command);
     match router
         .runtime_state()
-        .messages_for_approved_agent(&owner, request.command)
+        .messages_for_approved_agent(&owner, grant_id, request.command)
         .await
     {
         Ok(result) => RelayDispatchOutcome::Response(
             serde_json::to_value(LocalDaemonResponse::Messages { result })
                 .expect("typed Messages response serializes"),
         ),
-        Err(error) => RelayDispatchOutcome::RelayError(map_relay_error(&error)),
+        // Refused for want of the person's yes: the same answer as every such refusal, no retry.
+        Err(error) => RelayDispatchOutcome::RelayError(
+            match crate::runtime::kernel_access::Refusal::exact(&error) {
+                Some(refusal) => relay_error(refusal.code(), refusal.message(), false),
+                None => map_relay_error(&error),
+            },
+        ),
     }
 }
 
@@ -1371,6 +1428,37 @@ async fn dispatch_relay_client_request(
     command_result_cache: &CommandResultCache,
     same_computer: bool,
 ) -> RelayDispatchOutcome {
+    dispatch_forwarded_request(
+        router,
+        command_sequence,
+        caller,
+        request,
+        command_id,
+        command_result_cache,
+        same_computer,
+        None,
+        None,
+    )
+    .await
+}
+
+/// `forwarded_assistant_origin`: how an approval names the Assistant that sent this.
+/// `forwarded_for_agent`: an agent of another machine sent this, and whether its kernel says that the person asked it.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "One dispatch seam shared with ordinary requests"
+)]
+async fn dispatch_forwarded_request(
+    router: &CommandRouter,
+    command_sequence: &AtomicU64,
+    caller: KernelCaller,
+    request: LocalDaemonRequest,
+    command_id: Option<String>,
+    command_result_cache: &CommandResultCache,
+    same_computer: bool,
+    forwarded_assistant_origin: Option<String>,
+    forwarded_for_agent: Option<ForwardedAgent>,
+) -> RelayDispatchOutcome {
     let sequence = command_sequence.fetch_add(1, Ordering::Relaxed);
     let command_id = command_id.unwrap_or_else(|| {
         format!(
@@ -1387,6 +1475,8 @@ async fn dispatch_relay_client_request(
         &request,
     );
     command.same_computer = same_computer;
+    command.forwarded_assistant_origin = forwarded_assistant_origin;
+    command.forwarded_for_agent = forwarded_for_agent;
     // MD-3: replay must not bypass current terminal admission. Caller identity
     // comes from relay authentication, never the request or command ID.
     if (matches!(

@@ -87,6 +87,27 @@ unavailable:
     fprintf(stderr,"MD-DISPLAY: native display unavailable: %s missing or incompatible; install libx11-6 libxext6 libxdamage1 libxcomposite1 libxtst6\n",missing);
     for(int i=4;i>=0;i--)if(libraries[i])dlclose(libraries[i]);
 }
+/* Row 1363: only a film below the page needs these; without them it is copied as before. */
+typedef struct {unsigned int sequence;} FilmCookie;
+static pthread_once_t film_once=PTHREAD_ONCE_INIT;
+static struct {
+    int (*version)(Display *,int *,int *,Bool *);
+    void *(*connection)(Display *);
+    uint32_t (*id)(void *);
+    void *(*check)(void *,FilmCookie);
+    FilmCookie (*attach)(void *,uint32_t,int32_t,uint8_t);
+} film_x;
+static void film_load(void) {
+    void *ext=dlopen("libXext.so.6",RTLD_NOW|RTLD_LOCAL),*bridge=dlopen("libX11-xcb.so.1",RTLD_NOW|RTLD_LOCAL),
+        *xcb=dlopen("libxcb.so.1",RTLD_NOW|RTLD_LOCAL),*shm=dlopen("libxcb-shm.so.0",RTLD_NOW|RTLD_LOCAL);
+    if(!ext||!bridge||!xcb||!shm)return;
+    *(void **)&film_x.version=dlsym(ext,"XShmQueryVersion");
+    *(void **)&film_x.connection=dlsym(bridge,"XGetXCBConnection");
+    *(void **)&film_x.id=dlsym(xcb,"xcb_generate_id");
+    *(void **)&film_x.check=dlsym(xcb,"xcb_request_check");
+    if(film_x.version&&film_x.connection&&film_x.id&&film_x.check)
+        *(void **)&film_x.attach=dlsym(shm,"xcb_shm_attach_fd_checked");
+}
 static Display *open_display(const char *name) {
     pthread_once(&x11_once,x11_load);
     return x11_ready?cx_XOpenDisplay(name):NULL;

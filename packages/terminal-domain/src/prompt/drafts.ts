@@ -48,6 +48,16 @@ function destinationKey(principal: string): ClientStorageKey<readonly string[]> 
     serialize: destinations => JSON.stringify({ principal, destinations }),
   }
 }
+/** Whether text of this destination is on its way, or came back from there: the kernel still has it as a draft, and this page has it already. */
+export const holdsUnsentPrompt = (storage: ClientStorage, principal: string, id: string): boolean => (storage.read(draftKey(principal, id))?.recovery.length ?? 0) > 0
+/** What a crash now must not lose: the text on its way to this destination, then the draft written since. */
+export function readUnacceptedPrompt(storage: ClientStorage, principal: string, id: string): PromptDraft {
+  const { draft, recovery } = storage.read(draftKey(principal, id)) ?? emptyStoredDraft
+  const all = [...recovery.map(part => part.draft), draft]
+  const joined: PromptDraft = { text: all.map(part => part.text).filter(Boolean).join("\n\n"), attachments: all.flatMap(part => part.attachments) }
+  // Files over the limit would make the kernel refuse the words as well.
+  return attachmentBytes(joined) > draftLimit ? { ...joined, attachments: draft.attachments } : joined
+}
 export const readPromptDraft = (storage: ClientStorage, principal: string, id: string): PromptDraft => storage.read(draftKey(principal, id))?.draft ?? emptyPromptDraft
 export function savePromptDraft(storage: ClientStorage, principal: string, id: string, draft: PromptDraft, restoredSendIds: readonly string[] = []): ClientStorageWrite {
   if (attachmentBytes(draft) > draftLimit) return { saved: false, reason: "Draft attachments exceed the 2 MB browser storage limit." }

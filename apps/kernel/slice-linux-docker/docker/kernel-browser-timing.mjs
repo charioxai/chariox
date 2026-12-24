@@ -20,6 +20,24 @@ export async function slowMark(timing, stage, operation) {
   try { return await operation; } finally { if (timestamp() - at > 250) timing?.(stage, at); }
 }
 
+// r55: a Node event loop that stalls delays every request behind it without any step to name: mark the stall itself.
+// Row 2073: only an open request can be delayed, so the timer runs only then, and only where a mark would be written.
+export function stallWatch(timing, { every = 100, late = 400 } = {}) {
+  let open = 0, timer = null, due = 0;
+  const look = () => { const now = timestamp(), by = now - due; due = now + every; if (by > late) timing('node_loop_stall', now - by); };
+  return {
+    begin() {
+      if (++open > 1 || process.env.CHARIOX_BROWSER_DISPLAY_TIMING !== '1') return;
+      due = timestamp() + every; timer = setInterval(look, every); timer.unref?.();
+    },
+    end() {
+      if (open === 0 || --open > 0 || !timer) return;
+      clearInterval(timer); timer = null; look();
+    },
+    active: () => timer !== null,
+  };
+}
+
 // MP-08/MP-10/MP-11: the host controller receives a private packet directory,
 // not CHARIOX_HOME. Keep the trace there without widening its environment.
 export function roomDisplayTiming(environment=process.env) {

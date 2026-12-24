@@ -25,7 +25,8 @@ use super::agent_loop::{
 use super::alsa_bridge::CallAudioCapture;
 use super::bridge::BridgeHandle;
 use super::bridge::CallAudioBridge;
-use super::live_voice::{run_live_voice, LiveCall, LiveEnd};
+use super::caller_voice::{CallerVoiceCheck, CallerVoiceWatch, VoiceMatch};
+use super::live_voice::{run_live_voice, FallbackLine, LiveEnd, LiveStart};
 use super::turn_timing::TurnTimer;
 
 /// What the kernel says before any agent word, on every agent call (design 1029, section 6).
@@ -34,8 +35,8 @@ pub const DISCLOSURE_INCOMING: &str =
 pub const DISCLOSURE_OUTGOING: &str =
     "Hello, this is an automated assistant, calling for the person I work for.";
 /// The services a cascade call uses on the phone itself.
-pub fn local_voice_services() -> [&'static str; 2] {
-    let recognizer = if crate::dictation::phone_runtime().is_some() {
+pub fn local_voice_services(better_model: bool) -> [&'static str; 2] {
+    let recognizer = if better_model {
         "Parakeet (on this phone)"
     } else {
         "whisper (on this phone)"
@@ -109,14 +110,23 @@ pub(crate) fn strip_spoken_summary_tail(text: &str) -> &str {
 pub struct CallVoiceParts {
     pub capture: Box<dyn CallAudioCapture>,
     pub sink: Arc<dyn CallAudioSink>,
+    /// The phone's own output, where the person hears the agent beside the caller.
+    pub person: Option<Arc<dyn CallAudioSink>>,
     pub transcriber: Arc<dyn CallTranscriber>,
     pub tts: Arc<dyn TtsEngine>,
     pub voice_dir: PathBuf,
+    /// Set when the owner switched on that calls from their own number are compared with their voice print.
+    pub voice_check: Option<Arc<dyn CallerVoiceCheck>>,
 }
 
 /// Opens the voice of a call whose audio path the bridge holds.
 pub trait CallVoiceKit: Send + Sync {
     fn open(&self, handle: &BridgeHandle, owner: &str) -> Result<CallVoiceParts, DaemonError>;
+    /// Makes what the phone's own voice will say first, so the call does not wait for it. It may take seconds.
+    fn prepare(&self, text: &str) -> Result<(), DaemonError> {
+        let _ = text;
+        Ok(())
+    }
 }
 
 /// A machine without call audio: an agent cannot talk on its calls.
@@ -137,7 +147,8 @@ pub struct PhoneVoiceKit {
     bridge: Arc<dyn CallAudioBridge>,
     dictation: Arc<crate::dictation::DictationService>,
     voice_dir: PathBuf,
-    tts: Arc<super::PersistentPiperEngine>,
+    tts: Arc<super::opening::ReadySentences<super::PersistentPiperEngine>>,
+    owner_voice: Option<Arc<super::owner_voice::OwnerVoice>>,
 }
 
 impl PhoneVoiceKit {
@@ -146,12 +157,16 @@ impl PhoneVoiceKit {
         state_root: &std::path::Path,
         dictation: Arc<crate::dictation::DictationService>,
         bridge: Arc<dyn CallAudioBridge>,
+        owner_voice: Option<Arc<super::owner_voice::OwnerVoice>>,
     ) -> Self {
         Self {
             bridge,
             dictation,
             voice_dir: state_root.join("voice"),
-            tts: Arc::new(super::PersistentPiperEngine::new()),
+            tts: Arc::new(super::opening::ReadySentences::new(
+                super::PersistentPiperEngine::new(),
+            )),
+            owner_voice,
         }
     }
 }
@@ -162,13 +177,26 @@ impl CallVoiceKit for PhoneVoiceKit {
         Ok(CallVoiceParts {
             capture,
             sink,
+            person: self.bridge.open_person_output(handle),
             transcriber: Arc::new(super::LocalCallTranscriber::for_phone_call(
                 self.dictation.clone(),
                 owner,
             )),
             tts: self.tts.clone(),
             voice_dir: self.voice_dir.clone(),
+            voice_check: self
+                .owner_voice
+                .as_ref()
+                .and_then(|voice| voice.check_for(owner)),
         })
+    }
+
+    fn prepare(&self, text: &str) -> Result<(), DaemonError> {
+        let voice = crate::voice::catalog::VoiceSpec::default_en();
+        for sentence in super::agent_loop::greeting_sentences(text) {
+            self.tts.prepare(&self.voice_dir, &voice, &sentence)?;
+        }
+        Ok(())
     }
 }
 
@@ -224,6 +252,8 @@ struct ConversationState {
     /// The queued words are waiting for the caller to pause.
     held_for_caller: bool,
     heard: VecDeque<Heard>,
+    /// The caller said something and no words of the agent followed yet (row 1981).
+    unanswered: bool,
     /// The caller talked over the agent since the last utterance.
     barged_in: bool,
     agent_speaking: bool,
@@ -241,11 +271,22 @@ struct ConversationState {
     voice_lines: Vec<String>,
     /// Where the answer to the live voice's open question goes.
     question: Option<tokio::sync::oneshot::Sender<String>>,
+    /// Compares the caller's voice on a call from the owner's number.
+    voice_watch: Option<CallerVoiceWatch>,
+    /// What the comparison means for the agent, until its next `speak` result.
+    voice_hint: Option<String>,
+    /// The same for the live voice, until it was sent.
+    quiet_guidance: Option<String>,
     timer: TurnTimer,
     /// The agent is hanging up: its last words are said without waiting for a pause and are never dropped.
     farewell: bool,
     /// Why the live voice could not start or stopped, as the person reads it.
     live_failure: Option<String>,
+    /// The live voice talked and then stopped during the call.
+    live_stopped: bool,
+    /// The person was told why this call has the phone's voice, and its live voice was counted (row 1965).
+    fallback_told: bool,
+    live_use_counted: bool,
     /// Why the agent cannot go on (its provider turn failed, row 1273); the kernel holds the line for the person.
     agent_failed: Option<String>,
     /// The kernel follows the agent's turns on this call (row 1273).
@@ -299,11 +340,11 @@ impl AgentConversation {
         })
     }
 
-    /// Carries accumulated final transcript lines, sequence counter, and recorded tools from an
-    /// earlier agent segment on the same call (e.g. `take_over` followed by `hand_to_agent`), so
+    /// Carries accumulated final transcript lines, sequence counter, recorded tools and what the person was told
+    /// about the voice from an earlier agent segment on the same call (e.g. `take_over` followed by `hand_to_agent`), so
     /// prior lines survive `read` and persisted history and `seq` stays strictly monotonic.
     pub(crate) fn carry_transcript_from(&self, prior: &AgentConversation) {
-        let (lines, next_seq, tools_used) = {
+        let (lines, next_seq, tools_used, fallback_told) = {
             let prior_state = prior.lock();
             let max_seq = prior_state
                 .lines
@@ -315,12 +356,14 @@ impl AgentConversation {
                 prior_state.lines.clone(),
                 prior_state.next_seq.max(max_seq),
                 prior_state.tools_used.clone(),
+                prior_state.fallback_told,
             )
         };
         let mut state = self.lock();
         state.lines = lines;
         state.next_seq = next_seq;
         state.tools_used = tools_used;
+        state.fallback_told = fallback_told;
     }
 
     pub fn is_muted(&self) -> bool {
@@ -334,7 +377,8 @@ impl AgentConversation {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = sink;
     }
 
-    /// Silences the agent's speech while muted and resumes when unmuted.
+    /// Silences the agent for the caller while muted and resumes when unmuted. The person hears the sentence out; what
+    /// the agent says next waits, so the caller misses none of it.
     pub fn set_muted(&self, muted: bool) {
         let was_muted = self.muted.swap(muted, Ordering::AcqRel);
         if muted {
@@ -344,7 +388,7 @@ impl AgentConversation {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clone();
             if let Some(sink) = sink {
-                let _ = sink.stop_playback();
+                let _ = sink.silence_line();
             }
             self.lock().agent_speaking = false;
         }
@@ -488,6 +532,9 @@ impl AgentConversation {
             if let Some(question) = question {
                 let _ = question.send(text.to_string());
             }
+            if !text.is_empty() && state.live {
+                state.unanswered = false;
+            }
             if state.live {
                 // The voice takes guidance at any time: it says it next, in its own words.
                 if !text.is_empty() && !answered {
@@ -520,6 +567,7 @@ impl AgentConversation {
                     }
                     state.timer.mark(CallVoiceStage::ModelFirstToken, now);
                     state.speech.push_back(text.to_string());
+                    state.unanswered = false;
                     state.reply = ReplyWindow::Playing;
                     self.speech_ready.notify_one();
                     text.chars().count()
@@ -646,6 +694,29 @@ impl AgentConversation {
         true
     }
 
+    /// The caller waits for something only the agent can give (row 1981): an answer to their words, or, while a live
+    /// voice talks with them, the answer to that voice's open question. Without a turn of the agent it never comes.
+    pub fn caller_waits_for_the_agent(&self) -> bool {
+        let state = self.lock();
+        if state.ended.is_some()
+            || state.agent_failed.is_some()
+            || state.retrying_turn
+            || state.farewell
+        {
+            return false;
+        }
+        if state.live {
+            return state
+                .question
+                .as_ref()
+                .is_some_and(|question| !question.is_closed());
+        }
+        state.unanswered
+            && !state.agent_speaking
+            && !state.caller_speaking
+            && state.speech.is_empty()
+    }
+
     /// The kernel's own words while it holds the line for the person, after the agent could not go on.
     pub fn say_for_kernel(&self, text: &str) {
         let mut state = self.lock();
@@ -728,6 +799,7 @@ impl AgentConversation {
             let mut state = self.lock();
             state.caller_speaking = false;
             let barged = std::mem::take(&mut state.barged_in);
+            state.unanswered = true;
             state.heard.push_back(if barged {
                 Heard::Interrupted(text)
             } else {
@@ -751,6 +823,21 @@ impl AgentConversation {
     /// Why the live voice could not start or stopped, when it did.
     pub fn live_voice_failure(&self) -> Option<String> {
         self.lock().live_failure.clone()
+    }
+
+    /// The live voice had started and stopped during the call.
+    pub fn live_voice_stopped(&self) -> bool {
+        self.lock().live_stopped
+    }
+
+    /// True once per call: the caller tells the person why the call has the phone's voice.
+    pub fn claim_voice_fallback_notice(&self) -> bool {
+        !std::mem::replace(&mut self.lock().fallback_told, true)
+    }
+
+    /// True once per call: the caller counts that a live voice talks on it.
+    pub fn claim_live_voice_use(&self) -> bool {
+        !std::mem::replace(&mut self.lock().live_use_counted, true)
     }
 
     /// The disclosure plays first: the agent's words wait for it, and an incoming caller's first words answer it.
@@ -853,8 +940,72 @@ impl AgentConversation {
         self.push_line(LineSpeaker::Agent, text);
         let text = crate::secret_redaction::redact_secrets(text.trim()).into_owned();
         if !text.is_empty() {
-            self.lock().voice_lines.push(text);
+            let mut state = self.lock();
+            state.unanswered = false;
+            state.voice_lines.push(text);
         }
+    }
+
+    /// Compares the caller's voice with the owner's from now on.
+    pub(super) fn watch_caller_voice(&self, check: Arc<dyn CallerVoiceCheck>, owner: &str) {
+        self.lock().voice_watch = Some(CallerVoiceWatch::new(check, owner.to_owned()));
+    }
+
+    /// One frame of the caller's side. A comparison runs beside the call; no reply waits for it.
+    pub(super) fn caller_sound(self: &Arc<Self>, frame: &[u8], voiced: bool) {
+        let compare = {
+            let mut state = self.lock();
+            // The agent's own words can come back on the caller's side.
+            if state.agent_speaking {
+                return;
+            }
+            let Some(watch) = state.voice_watch.as_mut() else {
+                return;
+            };
+            watch.frame(frame, voiced)
+        };
+        let Some(compare) = compare else {
+            return;
+        };
+        let conversation = Arc::clone(self);
+        tokio::spawn(async move {
+            let result = compare.await.unwrap_or_else(|error| {
+                crate::logging::warn_with_fields(
+                    "calls.voice",
+                    "the caller's voice could not be compared; the call goes on",
+                    serde_json::json!({ "call_id": conversation.call_id, "error": error.to_string() }),
+                );
+                VoiceMatch::NotSure
+            });
+            conversation.caller_compared(result);
+        });
+    }
+
+    fn caller_compared(&self, result: VoiceMatch) {
+        let change = {
+            let mut state = self.lock();
+            let change = state
+                .voice_watch
+                .as_mut()
+                .and_then(|watch| watch.compared(result));
+            if let Some(change) = &change {
+                state.voice_hint = Some(change.agent.clone());
+                state.quiet_guidance = Some(change.agent.clone());
+            }
+            change
+        };
+        if let Some(change) = change {
+            self.note(change.person);
+        }
+    }
+
+    /// What the agent has to know about the caller's voice since it last heard.
+    pub fn take_voice_hint(&self) -> Option<String> {
+        self.lock().voice_hint.take()
+    }
+
+    pub(super) fn take_quiet_guidance(&self) -> Option<String> {
+        self.lock().quiet_guidance.take()
     }
 
     /// What the live voice said since the agent last heard.
@@ -913,6 +1064,7 @@ impl AgentConversation {
     /// One line per reply with its stage times (no audio, text or numbers), as the reply reaches the line.
     pub(super) fn log_reply_timing(&self) {
         let Some(marks) = self.lock().timer.reply_marks() else {
+            super::log_step(&self.call_id, "first_sound");
             return;
         };
         let stages = marks
@@ -945,6 +1097,7 @@ impl CallAgentResponder for ToConversation {
         let now = Instant::now();
         self.0
             .time(|timer| timer.mark(CallVoiceStage::Delivered, now));
+        super::log_step(&self.0.call_id, "passed_to_agent");
         self.0.caller_said(turn.caller_transcript);
         Box::pin(async { Ok(String::new()) })
     }
@@ -977,6 +1130,10 @@ impl DuplexConversation for LoopHook {
         Some(Arc::clone(&self.0.speech_ready))
     }
 
+    fn on_caller_sound(&mut self, frame: &[u8], voiced: bool) {
+        self.0.caller_sound(frame, voiced);
+    }
+
     fn on_stage(&mut self, stage: LoopStage) {
         let now = Instant::now();
         match stage {
@@ -984,9 +1141,11 @@ impl DuplexConversation for LoopHook {
                 self.0.time(|timer| timer.caller_frame(voiced, now))
             }
             LoopStage::Endpoint => self.0.time(|timer| timer.endpoint(now)),
-            LoopStage::Recognized => self
-                .0
-                .time(|timer| timer.mark(CallVoiceStage::Recognized, now)),
+            LoopStage::Recognized => {
+                self.0
+                    .time(|timer| timer.mark(CallVoiceStage::Recognized, now));
+                super::log_step(&self.0.call_id, "understood");
+            }
             LoopStage::SynthFirstAudio => self
                 .0
                 .time(|timer| timer.mark(CallVoiceStage::SynthFirstAudio, now)),
@@ -1038,30 +1197,72 @@ impl DuplexConversation for LoopHook {
     }
 }
 
-/// Drops outbound agent audio while the call is muted so nothing reaches the caller.
-struct MutedCallAudioSink {
-    inner: Arc<dyn CallAudioSink>,
+/// Where the agent's voice goes, whichever engine makes it: to the caller, and to the person on the phone's own output
+/// (row 1845). A mute takes it from the caller only.
+struct AgentVoiceSink {
+    line: Arc<dyn CallAudioSink>,
+    person: Option<Arc<dyn CallAudioSink>>,
     muted: Arc<AtomicBool>,
 }
 
-impl CallAudioSink for MutedCallAudioSink {
+impl CallAudioSink for AgentVoiceSink {
     fn write_16khz_pcm(&self, pcm_16khz_s16le: &[u8]) -> Result<(), DaemonError> {
-        if self.muted.load(Ordering::Acquire) {
-            return Ok(());
+        let sent = if self.muted.load(Ordering::Acquire) {
+            Ok(())
+        } else {
+            let written = self.line.write_16khz_pcm(pcm_16khz_s16le);
+            // Muted meanwhile: these words may have reached the line after it was silenced.
+            if self.muted.load(Ordering::Acquire) {
+                let _ = self.line.stop_playback();
+            }
+            written
+        };
+        // The caller's side alone decides whether the call goes on.
+        if let Some(person) = &self.person {
+            let _ = person.write_16khz_pcm(pcm_16khz_s16le);
         }
-        self.inner.write_16khz_pcm(pcm_16khz_s16le)
+        sent
+    }
+
+    fn warm_playback(&self) -> Result<(), DaemonError> {
+        if let Some(person) = &self.person {
+            let _ = person.warm_playback();
+        }
+        self.line.warm_playback()
+    }
+
+    fn finish_turn_playback(&self) -> Result<(), DaemonError> {
+        if let Some(person) = &self.person {
+            let _ = person.finish_turn_playback();
+        }
+        self.line.finish_turn_playback()
+    }
+
+    fn reset_finished_playback(&self) -> Result<(), DaemonError> {
+        if let Some(person) = &self.person {
+            let _ = person.reset_finished_playback();
+        }
+        self.line.reset_finished_playback()
     }
 
     fn stop_playback(&self) -> Result<(), DaemonError> {
-        self.inner.stop_playback()
+        let stopped = self.line.stop_playback();
+        if let Some(person) = &self.person {
+            let _ = person.stop_playback();
+        }
+        stopped
+    }
+
+    fn silence_line(&self) -> Result<(), DaemonError> {
+        self.line.stop_playback()
     }
 
     fn underrun_count(&self) -> u64 {
-        self.inner.underrun_count()
+        self.line.underrun_count()
     }
 
     fn spawn_count(&self) -> u64 {
-        self.inner.spawn_count()
+        self.line.spawn_count()
     }
 }
 
@@ -1070,7 +1271,7 @@ pub enum CallVoiceEngine {
     /// Speech to text, the agent, text to speech on this phone.
     Cascade,
     /// A live voice model talks with the caller; the agent supervises (row 1053).
-    Live(LiveCall),
+    Live(LiveStart),
 }
 
 impl CallVoiceEngine {
@@ -1119,17 +1320,19 @@ pub fn start_voice(
             let CallVoiceParts {
                 capture,
                 sink,
+                person,
                 transcriber,
                 tts,
                 ..
             } = parts;
-            let sink: Arc<dyn CallAudioSink> = Arc::new(MutedCallAudioSink {
-                inner: sink,
+            let sink: Arc<dyn CallAudioSink> = Arc::new(AgentVoiceSink {
+                line: sink,
+                person,
                 muted: Arc::clone(&conversation.muted),
             });
             conversation.attach_sink(Some(Arc::clone(&sink)));
             let (capture, greeting) = match engine {
-                CallVoiceEngine::Cascade => (capture, greeting),
+                CallVoiceEngine::Cascade => (capture, Some(greeting)),
                 CallVoiceEngine::Live(live) => {
                     let started = tokio::time::Instant::now();
                     let deadline =
@@ -1151,7 +1354,7 @@ pub fn start_voice(
                         LiveEnd::Failed {
                             reason,
                             capture,
-                            spoke,
+                            say,
                         } => {
                             crate::logging::warn_with_fields(
                                 "calls.voice",
@@ -1163,15 +1366,29 @@ pub fn start_voice(
                                 config.max_call_duration_secs.saturating_sub(used).max(1);
                             let note = super::live_voice::fallback_mid_call_note(&reason);
                             // The record first: whoever the agent's event wakes reads the voice the call has now.
+                            conversation.lock().live_stopped = true;
                             on_fallback(note.clone());
                             conversation.live_voice_failed(&note, true);
-                            conversation.greeting_playing(config.direction);
-                            (capture, if spoke { VOICE_RESUMED.to_string() } else { greeting })
+                            let line = match say {
+                                FallbackLine::Greeting => Some(greeting),
+                                FallbackLine::Apology => Some(VOICE_RESUMED.to_string()),
+                                FallbackLine::Nothing => None,
+                            };
+                            if line.is_some() {
+                                conversation.greeting_playing(config.direction);
+                            }
+                            (capture, line)
                         }
                     }
                 }
             };
-            transcriber.warm();
+            // The greeting first: a phone loads one model at a time.
+            let (first, then) = (Arc::clone(&tts), Arc::clone(&transcriber));
+            let (voice_dir, voice) = (config.voice_dir.clone(), config.voice.clone());
+            std::thread::spawn(move || {
+                first.prepare(&voice_dir, &voice);
+                then.warm();
+            });
             let to_conversation = Arc::new(ToConversation(conversation.clone()));
             let session = CallAgentSession::new(
                 config,
@@ -1186,7 +1403,7 @@ pub fn start_voice(
                 capture,
                 conversation.cancel.clone(),
                 LoopHook(conversation.clone()),
-                Some(greeting),
+                greeting,
             ));
             if let Err(error) = result {
                 crate::logging::warn_with_fields(
@@ -1226,8 +1443,10 @@ mod mute_tests {
             Box::new(|| {}),
         );
         let raw_sink = Arc::new(BufferCallAudioSink::new());
-        let gated_sink = Arc::new(MutedCallAudioSink {
-            inner: raw_sink.clone(),
+        let person = Arc::new(BufferCallAudioSink::new());
+        let gated_sink = Arc::new(AgentVoiceSink {
+            line: raw_sink.clone(),
+            person: Some(person.clone()),
             muted: Arc::clone(&conv.muted),
         });
         conv.attach_sink(Some(gated_sink.clone()));
@@ -1246,6 +1465,12 @@ mod mute_tests {
             "muted sink must drop outbound agent audio"
         );
         assert_eq!(
+            person.pcm_bytes(),
+            [1_u8; 640],
+            "the person still hears the sentence the mute took from the caller"
+        );
+        assert_eq!(person.stop_count(), 0);
+        assert_eq!(
             conv.take_speech(),
             None,
             "queued agent speech stays held while muted"
@@ -1256,6 +1481,11 @@ mod mute_tests {
         conv.set_muted(false);
         assert_eq!(conv.take_speech().as_deref(), Some("Hello caller."));
         gated_sink.write_16khz_pcm(&[2_u8; 640]).unwrap();
-        assert_eq!(raw_sink.pcm_bytes().len(), 640);
+        assert_eq!(raw_sink.pcm_bytes(), [2_u8; 640]);
+        assert_eq!(person.pcm_bytes().len(), 1280);
+
+        // The caller interrupts, or the person takes over: both outputs stop.
+        gated_sink.stop_playback().unwrap();
+        assert_eq!((raw_sink.stop_count(), person.stop_count()), (2, 1));
     }
 }

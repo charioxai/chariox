@@ -141,7 +141,12 @@ export function agentsPanelView(agents: PersonAgents, filters: AgentsPanelFilter
   const keep = (key: string, of: "room" | "project") => !query && (of === "room" ? !roomSet || roomSet.has(key) : !roomSet && (!projectSet || projectSet.has(key)))
   if (group === "status") {
     const byStatus = new Map<PersonAgentStatus, AgentsPanelRow[]>()
+    const unreachableRows: AgentsPanelRow[] = []
     for (const entry of visible) {
+      if (entry.row.unreachable) {
+        unreachableRows.push(entry)
+        continue
+      }
       const bucket = byStatus.get(entry.row.status)
       if (bucket) bucket.push(entry)
       else byStatus.set(entry.row.status, [entry])
@@ -150,6 +155,7 @@ export function agentsPanelView(agents: PersonAgents, filters: AgentsPanelFilter
       const inSection = byStatus.get(status)
       if (inSection?.length) sections.push({ key: status, label: statusLabel[status], rows: inSection })
     }
+    if (unreachableRows.length) sections.push({ key: "unreachable", label: "Offline", rows: unreachableRows })
   } else {
     const headers: readonly { readonly key: string; readonly label: string; readonly kept: boolean; readonly room?: AgentsPanelRoomRef; readonly project?: AgentsPanelProjectRef }[] = group === "room"
       ? places.rooms.map(room => { const key = placeKey.room(room); return { key, label: room.name, kept: keep(key, "room"), room: { kernel_id: room.kernel_id, room_id: room.room_id, name: room.name } } })

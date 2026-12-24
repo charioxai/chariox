@@ -1,6 +1,7 @@
 //! Human-only clipboard/link offers projected through the file-export prompt
 //! slots. Taking an offer only returns its payload to the accepting terminal;
 //! the kernel never touches an OS clipboard or opens a URL.
+use super::app_request_card::AppRequestNames;
 use super::KernelRuntimeState;
 use crate::{
     durable_state::app_host_actions::{HostActionCommand, HostOffer},
@@ -33,7 +34,10 @@ impl KernelRuntimeState {
             };
             self.app_control()
                 .show_validation_prompt(&offer.operation_id, &session);
-            let interaction = host_interaction(&offer)
+            let names = self
+                .app_request_names(&offer.owner, &offer.installation)
+                .await;
+            let interaction = host_interaction(&offer, &names)
                 .with_timeout_sec((offer.expires_ms.saturating_sub(now_ms) / 1000).clamp(1, 300));
             let receiver = match self
                 .create_kernel_operation_interaction(
@@ -60,18 +64,22 @@ impl KernelRuntimeState {
             };
             let runtime = self.clone();
             tokio::spawn(async move {
-                let resolution = receiver.await.ok();
-                if resolution.as_ref().is_some_and(|reply| {
-                    reply.status == "answered"
-                        && reply.choice_id.as_deref() == Some("accept_host_action")
-                }) {
+                // Abandoned, not answered: a still pending request waits for the periodic pass.
+                let Ok(resolution) = receiver.await else {
+                    runtime
+                        .app_control()
+                        .end_validation_prompt(&offer.operation_id);
+                    return;
+                };
+                let answer = (resolution.status == "answered")
+                    .then_some(resolution.choice_id.as_deref())
+                    .flatten();
+                if answer == Some("accept_host_action") {
                     // The take path keeps the prompt slot until its durable
                     // transaction finishes, preventing a duplicate projection.
                     return;
                 }
-                if resolution.is_some_and(|reply| {
-                    reply.status == "answered" && reply.choice_id.as_deref() == Some("decline")
-                }) {
+                if answer == Some("decline") {
                     let store = runtime.owned.durable_state_store.clone();
                     let operation_id = offer.operation_id.clone();
                     let _ = tokio::task::spawn_blocking(move || {
@@ -83,9 +91,7 @@ impl KernelRuntimeState {
                     })
                     .await;
                 }
-                runtime
-                    .app_control()
-                    .end_validation_prompt(&offer.operation_id);
+                runtime.end_app_card(&offer.operation_id);
             });
         }
     }
@@ -122,8 +128,7 @@ impl KernelRuntimeState {
             })
         })
         .await;
-        self.app_control()
-            .end_validation_prompt(&request.operation_id);
+        self.end_app_card(&request.operation_id);
         match result {
             Ok(Ok(Some(offer))) => LocalDaemonResponse::AppHostActionAccepted {
                 operation_id: offer.operation_id,
@@ -135,40 +140,63 @@ impl KernelRuntimeState {
     }
 }
 
-fn host_interaction(offer: &HostOffer) -> RuntimeInteraction {
-    let (title, detail) = match &offer.action {
+fn host_card_type(action: &AppHostAction) -> &'static str {
+    match action {
+        AppHostAction::ClipboardWrite { .. } => "app_clipboard_write",
+        AppHostAction::OpenLink { .. } => "app_open_link",
+    }
+}
+
+fn host_interaction(offer: &HostOffer, names: &AppRequestNames) -> RuntimeInteraction {
+    let copy =
+        |key: &str, values: &[(&str, &str)]| names.copy(host_card_type(&offer.action), key, values);
+    let message = match &offer.action {
         // Quoting and escaping keep control/bidi/format characters visible and prevent
         // terminal escape injection while retaining the exact offered text.
-        AppHostAction::ClipboardWrite { text } => (
-            "Copy text from an App",
-            format!("Text ({} UTF-8 bytes): {}", text.len(), visible_text(text)),
-        ),
+        AppHostAction::ClipboardWrite { text } => {
+            copy("message", &[("text", visible_text(text).as_str())])
+        }
         AppHostAction::OpenLink { url } => {
             let parsed = url::Url::parse(url).expect("host broker validates URLs");
-            (
-                "Open a link from an App",
-                format!(
-                    "Exact URL: {url}\nDestination host (ASCII): {}",
-                    parsed.host_str().unwrap_or_default()
-                ),
-            )
+            let site = parsed.host_str().unwrap_or_default();
+            if names_its_site(url, site) {
+                copy("message", &[("url", url.as_str())])
+            } else {
+                copy("message_site", &[("url", url.as_str()), ("site", site)])
+            }
         }
     };
     RuntimeInteraction::for_kernel_operation(
-        format!("app_host_{}", offer.operation_id), format!("host_action:{}", offer.operation_id), title,
-        format!("An App asks you to accept this action in your terminal.\n\nInstallation: {}\n{detail}\n\nOnly {} (the App's owner) can answer. Accept in this terminal, or decline. In a text terminal: close this panel (Esc), then /app host accept\nIf several offers are pending: /app host accept {}\nNo clipboard contents are read. The action is taken once.", offer.installation, offer.owner, offer.operation_id),
+        format!("app_host_{}", offer.operation_id),
+        format!("host_action:{}", offer.operation_id),
+        copy("title", &[]),
+        message,
         // Accept is the dedicated terminal path (`AcceptAppHostAction`): the payload goes to the
         // client that takes it, so a client's Accept button sends that request, not a reply.
         vec![
             RuntimeInteractionChoice::new(
                 "accept_host_action",
-                "Accept",
+                copy("accept", &[]),
                 "accept_host_action",
                 Some(crate::session::RuntimeInteractionChoiceStyle::Primary),
             ),
-            RuntimeInteractionChoice::new("decline", "Decline", "deny", None),
+            RuntimeInteractionChoice::new("decline", copy("decline", &[]), "deny", None),
         ],
     )
+    .with_installation_id(offer.installation.clone())
+}
+
+/// Whether the address itself plainly starts with the site it leads to. Letters that look like others,
+/// a name before an `@` or another way to write a number do not; then the card says the real site too.
+fn names_its_site(url: &str, site: &str) -> bool {
+    let address = url.split_once("://").map_or(url, |(_, rest)| rest);
+    address.get(..site.len()).is_some_and(|start| {
+        start.eq_ignore_ascii_case(site)
+            && address[site.len()..]
+                .chars()
+                .next()
+                .is_none_or(|next| matches!(next, '/' | '?' | '#' | ':'))
+    })
 }
 
 fn visible_text(text: &str) -> String {
@@ -180,52 +208,101 @@ fn visible_text(text: &str) -> String {
 mod tests {
     use super::*;
     #[test]
-    fn host_prompt_shows_exact_url_and_safe_text_with_accept_and_decline() {
+    fn host_cards_say_once_who_asks_for_what_without_ids_or_commands() {
+        let names = AppRequestNames {
+            app: "Mail".into(),
+            machine: "Desk".into(),
+        };
         let mut offer = HostOffer {
             operation_id: "op".into(),
             owner: "alice".into(),
-            installation: "app".into(),
+            installation: "app_0123".into(),
             generation: 1,
             action: AppHostAction::OpenLink {
                 url: "https://example.org/a?x=%20#y".into(),
             },
             expires_ms: 1,
         };
-        let wire = serde_json::to_value(host_interaction(&offer)).unwrap();
+        let wire = serde_json::to_value(host_interaction(&offer, &names)).unwrap();
         assert_eq!(wire["kernel_operation_id"], "host_action:op");
-        assert!(wire["message"]
-            .as_str()
-            .unwrap()
-            .contains("Exact URL: https://example.org/a?x=%20#y"));
-        assert!(wire["message"]
-            .as_str()
-            .unwrap()
-            .contains("/app host accept op"));
-        let choices = wire["choices"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|choice| choice["id"].as_str().unwrap())
-            .collect::<Vec<_>>();
-        assert_eq!(choices, ["accept_host_action", "decline"]);
+        assert_eq!(wire["title"], "Mail wants to open a link on this device");
+        assert_eq!(wire["message"], "https://example.org/a?x=%20#y");
+        let choices = wire["choices"].as_array().unwrap();
+        assert_eq!(
+            choices
+                .iter()
+                .map(|choice| (
+                    choice["id"].as_str().unwrap(),
+                    choice["label"].as_str().unwrap()
+                ))
+                .collect::<Vec<_>>(),
+            [("accept_host_action", "Open link"), ("decline", "Decline")]
+        );
         assert!(wire.get("default_on_timeout").is_none());
-        offer.action = AppHostAction::OpenLink {
-            url: "https://bücher.example/path".into(),
-        };
-        let prompt = host_interaction(&offer);
-        assert!(prompt
-            .message()
-            .contains("Exact URL: https://bücher.example/path"));
-        assert!(prompt
-            .message()
-            .contains("Destination host (ASCII): xn--bcher-kva.example"));
-        assert!(prompt.message().contains("then /app host accept\n"));
         offer.action = AppHostAction::ClipboardWrite {
-            text: "\u{1b}]52;c;evil\n\u{202e}".into(),
+            text: "\u{1b}]52;c;evil\n\u{202e}{app}".into(),
         };
-        let prompt = host_interaction(&offer);
+        let prompt = host_interaction(&offer, &names);
+        assert_eq!(
+            prompt.title(),
+            Some("Mail wants to copy a text on this device")
+        );
         assert!(!prompt.message().contains('\u{1b}'));
         assert!(!prompt.message().contains('\u{202e}'));
         assert!(prompt.message().contains("\\n"));
+        assert!(
+            prompt.message().contains("{app}"),
+            "the App's text stays as it is"
+        );
+    }
+
+    #[test]
+    fn a_link_that_hides_its_site_says_the_real_one() {
+        let names = AppRequestNames {
+            app: "Mail".into(),
+            machine: "Desk".into(),
+        };
+        let message = |url: &str| {
+            let offer = HostOffer {
+                operation_id: "op".into(),
+                owner: "alice".into(),
+                installation: "app".into(),
+                generation: 1,
+                action: AppHostAction::OpenLink { url: url.into() },
+                expires_ms: 1,
+            };
+            let card = host_interaction(&offer, &names);
+            assert_eq!(
+                card.message().lines().last(),
+                Some(url),
+                "the full address comes last, on a line of its own, where it hides nothing"
+            );
+            card.message().to_owned()
+        };
+        for (url, site) in [
+            ("https://bücher.example/path", "xn--bcher-kva.example"),
+            (
+                "https://bücher.example/?to=xn--bcher-kva.example",
+                "xn--bcher-kva.example",
+            ),
+            ("https://example.org@other.example/", "other.example"),
+            ("https://0x7f.1/", "127.0.0.1"),
+        ] {
+            assert!(
+                message(url).contains(&format!("The address below leads to {site}.")),
+                "{url}"
+            );
+        }
+        for url in [
+            "https://example.org",
+            "https://example.org:8443/a",
+            "https://Example.org/a",
+            "http://example.org?x",
+        ] {
+            assert!(
+                !message(url).contains("The address below leads to"),
+                "{url}"
+            );
+        }
     }
 }

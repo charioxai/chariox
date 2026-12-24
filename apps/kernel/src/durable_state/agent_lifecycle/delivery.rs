@@ -462,6 +462,13 @@ fn apply_row(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
                 )
                 .map_err(sql)?;
                 super::replies::read_in_turn(tx, &room, &agent, sequence, reader.as_ref())?;
+                // The turn it was delivered to has read it now. One still on its way can be refused,
+                // and one that waits for a turn of its own still gets that turn.
+                if let Some(event) = find_event(tx, &room, &agent, sequence)?
+                    .filter(|event| event.state == "accepted")
+                {
+                    super::wait_takeovers::end_got(tx, &event, None)?;
+                }
             }
             Ok(Outcome::Saved)
         }
@@ -678,6 +685,13 @@ fn apply_row(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
             if e.state == "accepted" {
                 super::unread_steers::revert_late_receipt(tx, &mut e, target_ended)?;
             }
+            // The turn a wake started keeps it, also when its text did not fit into the wake. A steer
+            // its turn has not read yet can still go back to pending.
+            if e.state == "accepted"
+                && (e.target_prompt_id.is_none() || super::unread_steers::shown(tx, e.sequence)?)
+            {
+                super::wait_takeovers::end_got(tx, &e, None)?;
+            }
             // A definite rejection may put a message back in the queue after the deadline's
             // first pass. Settle that message before another worker can try to deliver it.
             if e.kind == "message" && e.state == "pending" {
@@ -727,6 +741,7 @@ fn apply_row(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
                 ));
             }
             let already_handled = e.state == "handled";
+            let handling_turn = super::settled_waits::handling_turn(tx, &e, reader.as_ref())?;
             if !handled && e.kind == "child_time_limit_ended" && !already_handled {
                 return Err(error(
                     "handle the child's ended time limit first, then acknowledge with handled: true",
@@ -763,11 +778,12 @@ fn apply_row(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
                 return Ok(Outcome::Event(e));
             }
             if !already_handled {
+                super::wait_takeovers::end_got(tx, &e, reader.as_ref())?;
                 e.state = if handled { "handled" } else { "acknowledged" }.into();
                 save_event(tx, &e)?;
                 super::wakes::record_delivery(tx, &e)?;
                 if handled && e.is_source_outcome() {
-                    record_outcome_turn(tx, &e)?;
+                    record_outcome_turn(tx, &e, handling_turn.as_deref())?;
                 }
             }
             // A loss handled while Blocked keeps its failed obligation until
@@ -777,18 +793,12 @@ fn apply_row(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
                 // Only a turn still at work closes a wait by handling its outcome. A repeated ACK
                 // after the receipt turn ended names a finished turn: the wait answers for itself.
                 let tasks = live_tasks(tx, &room, &agent)?;
-                let closing_turn = e
-                    .target_prompt_id
-                    .as_deref()
-                    .or(e.prompt_id.as_deref())
-                    .filter(|turn| {
-                        tasks.iter().any(|t| {
-                            t.state == ExecutionState::Working
-                                && (t.prompt_id == *turn
-                                    || t.pending_prompt_id.as_deref() == Some(turn))
-                        })
+                let closing_turn = handling_turn.filter(|turn| {
+                    tasks.iter().any(|t| {
+                        t.state == ExecutionState::Working
+                            && (t.prompt_id == *turn || t.pending_prompt_id.as_ref() == Some(turn))
                     })
-                    .map(str::to_owned);
+                });
                 for mut t in tasks {
                     if t.room_id != room
                         || t.agent_id != agent
@@ -891,8 +901,13 @@ fn apply_row(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
 /// Records, on every unfinished task of the agent that waits on the source `e` reports, the turn
 /// that handled `e`: the newest one is the turn whose end closes the wait, and the answer of that
 /// turn is what the wait publishes, whether the publisher or that turn's end records it first.
-/// A receipt read outside a delivered turn names no turn, and the task then answers for itself.
-fn record_outcome_turn(tx: &Transaction<'_>, e: &InboxEvent) -> Result<(), DaemonError> {
+/// A receipt read outside a delivered turn, or handled after that turn ended, names no turn, and the
+/// task then answers for itself.
+fn record_outcome_turn(
+    tx: &Transaction<'_>,
+    e: &InboxEvent,
+    turn: Option<&str>,
+) -> Result<(), DaemonError> {
     let child = (e.kind == "child_finished")
         .then(|| e.payload["child_task_id"].as_str())
         .flatten();
@@ -900,13 +915,7 @@ fn record_outcome_turn(tx: &Transaction<'_>, e: &InboxEvent) -> Result<(), Daemo
         "UPDATE agent_tasks SET outcome_turn_prompt_id=?3 WHERE room_id=?1 AND agent_id=?2 \
          AND (state IS NULL OR state NOT IN ('done','cancelled')) \
          AND task_id IN (SELECT task_id FROM agent_registrations WHERE source_id IN (?4,?5))",
-        params![
-            e.room_id,
-            e.agent_id,
-            e.target_prompt_id.as_ref().or(e.prompt_id.as_ref()),
-            e.source_id,
-            child
-        ],
+        params![e.room_id, e.agent_id, turn, e.source_id, child],
     )
     .map_err(sql)?;
     Ok(())
@@ -1180,7 +1189,7 @@ pub(crate) fn woken_task<'a>(
 
 /// Whether `e` is for `t`'s wait: a row other than a message that names it by `task_id` or
 /// among its `task_ids`.
-fn names_task(e: &InboxEvent, t: &AgentTaskExecution) -> bool {
+pub(super) fn names_task(e: &InboxEvent, t: &AgentTaskExecution) -> bool {
     e.kind != "message"
         && t.room_id == e.room_id
         && t.agent_id == e.agent_id

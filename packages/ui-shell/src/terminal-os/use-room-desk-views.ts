@@ -32,6 +32,8 @@ let workbench: Promise<typeof import("./workflows/workflow-workbench.js")> | nul
 let loadedWorkbench: typeof import("./workflows/workflow-workbench.js")["default"] | null = null
 export const readyWorkflowWorkbench = () => loadedWorkbench
 export const loadWorkflowWorkbench = () => workbench ??= import("./workflows/workflow-workbench.js").then(module => { installWorkflowWorkbenchStyles(module.workflowWorkbenchStyles); loadedWorkbench = module.default; return module })
+  // A failed load is tried again the next time it is wanted.
+  .catch(error => { workbench = null; throw error })
 
 /**
  * The workflow canvas, once its code is here; null until then. Not a Suspense boundary: React keeps a boundary's content back for up

@@ -117,7 +117,7 @@ function baseState(messages, folder = 'Inbox') {
     quickFilter: 'all',
     preferences: { messageListDensity: 'comfortable' },
     uiPrefs: { threadedView: true, dateFormat: 'contextual' },
-    searchFilters: { rawQuery: '', includeServer: false },
+    searchFilters: { rawQuery: '' },
   };
 }
 
@@ -233,13 +233,13 @@ test('Mail 0.1.4: switching folder or clearSelectionUi cancels stale Stage 2 inb
   });
 });
 
-test('Mail 0.1.4: pack-builtin-mail minifies UI JS, UI CSS, and worker runtime and bumps manifest/package to 0.1.4', () => {
+test('Mail 0.1.5: pack-builtin-mail minifies UI JS, UI CSS, and worker runtime and bumps manifest/package to 0.1.5', () => {
   const packSrc = fs.readFileSync(path.join(REPO_ROOT, 'scripts/pack-builtin-mail.mjs'), 'utf8');
   const appJson = JSON.parse(fs.readFileSync(path.join(MAIL_ROOT, 'app.json'), 'utf8'));
   const pkgJson = JSON.parse(fs.readFileSync(path.join(MAIL_ROOT, 'package.json'), 'utf8'));
 
-  assert.equal(appJson.version, '0.1.4', 'apps/mail/app.json version must be 0.1.4');
-  assert.equal(pkgJson.version, '0.1.4', 'apps/mail/package.json version must be 0.1.4');
+  assert.equal(appJson.version, '0.1.5', 'apps/mail/app.json version must be 0.1.5');
+  assert.equal(pkgJson.version, '0.1.5', 'apps/mail/package.json version must be 0.1.5');
   assert.match(
     packSrc,
     /minify:\s*true/,
@@ -419,7 +419,7 @@ test(
     const packed = await packView(
       {
         schema: 'chariox.app.v2',
-        appContractVersion: 2,
+        appContractVersion: 3,
         publisher: { id: 'com.chariox', keyId: 'builtin-1' },
         ui: { entry: 'ui/index.html' },
       },
@@ -472,7 +472,6 @@ const view = mountAppView(document.getElementById('mount'), {
     }
     if (method === 'mail_activity_log') return { entries: [] };
     if (method === 'mail_rules_list') return { rules: [] };
-    if (method === 'mail_send_permission_status') return { accounts: [] };
     return { ok: true };
   },
 });

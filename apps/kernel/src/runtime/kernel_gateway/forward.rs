@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! One request an admitted origin sends to another kernel, with its audit. The Unix
 //! socket door and the agents' reach tools both end here.
 use super::{ledger, GatewayError, Origin};
@@ -103,7 +105,24 @@ pub(crate) async fn forward_audited(
     }
     // Authorization and audit keep the sudo identity; reach events belong to its live run.
     if let Ok(response) = &mut answered {
+        // Row 2000: the other kernel takes this gateway for a terminal of the owner.
+        if !caller
+            .grant_id
+            .starts_with(crate::runtime::state::reach::OWNER_GRANT_PREFIX)
+        {
+            forget_address_keys(response);
+        }
         gateway.note_forwarded(kernel, origin, request, response);
+        if matches!(request, LocalDaemonRequest::Call(_)) {
+            // A name is known by its id at the latest once that machine has answered.
+            let there = gateway
+                .directory
+                .known_kernel_id(kernel)
+                .unwrap_or_else(|| kernel_id.clone());
+            router
+                .runtime_state()
+                .show_calls_read_there(&caller.grant_id, &there, response);
+        }
         gateway
             .follow_forwarded(follow_origin, kernel, request, response)
             .await;
@@ -120,6 +139,22 @@ pub(crate) async fn forward_audited(
         );
     }
     answered
+}
+
+/// An agent gets no key of an HTTP trigger's address, on whichever kernel the trigger is.
+fn forget_address_keys(answer: &mut Value) {
+    match answer {
+        Value::Object(fields) => {
+            for (name, value) in fields {
+                match value {
+                    Value::String(key) if name == "ingress_id" => key.clear(),
+                    value => forget_address_keys(value),
+                }
+            }
+        }
+        Value::Array(values) => values.iter_mut().for_each(forget_address_keys),
+        _ => {}
+    }
 }
 
 /// The caller owns a forwarded command's retry identity: one retry with the same command id,
@@ -145,5 +180,26 @@ where
             }
         }
         result => result,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn row2000_a_forwarded_answer_loses_every_key_and_nothing_else() {
+        let mut answer = serde_json::json!({"GatewayFanOut": {"results": [{"response": {
+            "SessionState": {"session": {"agent_triggers": [
+                {"id": "t", "source": {"kind": "http", "ingress_id": "secret-key", "port": 7}},
+            ]}},
+        }}]}});
+        super::forget_address_keys(&mut answer);
+        assert_eq!(
+            answer,
+            serde_json::json!({"GatewayFanOut": {"results": [{"response": {
+                "SessionState": {"session": {"agent_triggers": [
+                    {"id": "t", "source": {"kind": "http", "ingress_id": "", "port": 7}},
+                ]}},
+            }}]}})
+        );
     }
 }

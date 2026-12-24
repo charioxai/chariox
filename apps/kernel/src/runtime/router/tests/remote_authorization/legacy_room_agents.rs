@@ -86,6 +86,7 @@ async fn f4_legacy_agents_inner() {
 
         if owner {
             let spawn = LocalDaemonRequest::SpawnAgent(crate::local::SpawnAgentRequest {
+                instructions: None,
                 initial_task: None,
                 peer_spawn: None,
                 max_context_tokens: None,
@@ -138,6 +139,7 @@ async fn f4_legacy_agents_inner() {
                 (
                     "update config",
                     LocalDaemonRequest::UpdateAgentConfig(crate::local::UpdateAgentConfigRequest {
+                        instructions: None,
                         max_context_tokens: None,
                         clear_max_context_tokens: false,
                         session_id: id.clone(),

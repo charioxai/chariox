@@ -24,7 +24,7 @@
     },
     {
       "name": "camera_status",
-      "description": "Read available cameras, current settings, active indicator, policy and gallery",
+      "description": "Read available cameras, current settings, active indicator and gallery",
       "inputSchema": { "type": "object", "additionalProperties": false, "properties": {} }
     },
     {
@@ -163,7 +163,7 @@
     },
     {
       "name": "camera_delete_media",
-      "description": "Delete a captured photo or video from the camera folder",
+      "description": "Delete a captured photo or video from the camera folder. camera_undo_delete brings it back for 24 hours",
       "inputSchema": {
         "type": "object",
         "required": ["path"],
@@ -174,14 +174,14 @@
       }
     },
     {
-      "name": "camera_set_policy",
-      "description": "Update agent camera access rule (allow, ask, deny)",
+      "name": "camera_undo_delete",
+      "description": "Bring back a photo or video that the person or an agent deleted in the last 24 hours. camera_gallery lists them under deleted",
       "inputSchema": {
         "type": "object",
-        "required": ["allow_agents"],
+        "required": ["path"],
         "additionalProperties": false,
         "properties": {
-          "allow_agents": { "type": "string", "enum": ["allow", "ask", "deny"] }
+          "path": { "type": "string", "minLength": 1 }
         }
       }
     }

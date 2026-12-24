@@ -3,10 +3,11 @@
 // Settings > Apps: installed Chariox Apps (including background/headless Apps with their state and Uninstall)
 // and the selected machine's browser restart & signed-in sites controls in one uniform row layout.
 import { memo, useEffect, useRef, useState } from "react"
-import { runtimeCardCopy } from "@chariox/kernel-client/runtime-card-copy"
 import { appDisplayName, isSystemAppId, kernelSupportsBrowserH264, kernelSupportsBrowserRestart, kernelSupportsBrowserSignedInSites, type AppInstallationRecord, type KernelBrowserH264, type KernelId, type Navigator, type OutlineKernel, type RoomApp } from "@chariox/terminal-domain"
-import { appInstallationsResource } from "@chariox/terminal-domain/dist/data/app-dev-mode-resource.js"
+import { appInstallationsResource, builtinAppsMissingResource } from "@chariox/terminal-domain/dist/data/app-dev-mode-resource.js"
 import type { RoomBrowserHost } from "@chariox/ui-web-platform/room-browser-host"
+import { AgentTextsSetting } from "./agent-texts-setting.js"
+import { AppAgentRulesPopup, agentGroupsSummary } from "./app-agent-rules-popup.js"
 import { useAppAgentPermissions } from "./data/use-app-agent-permissions.js"
 import { useResource } from "./data/use-resource.js"
 import { DictationMenu } from "./dictation-menu.js"
@@ -16,7 +17,7 @@ import { Icon } from "./icon.js"
 import { useSelectedMachine } from "./selected-machine.js"
 import { useBrowserH264 } from "./data/use-browser-h264.js"
 import { useBrowserRestart } from "./data/use-browser-restart.js"
-import { useBrowserSignedInSites } from "./data/use-browser-signed-in-sites.js"
+import { useBrowserSignedInSites, type BrowserSitesState } from "./data/use-browser-signed-in-sites.js"
 import { useSettingsCommands } from "./ui-actions/settings-commands.js"
 import type { UninstallAppTarget } from "./uninstall-app-confirm.js"
 
@@ -29,25 +30,36 @@ function appStateLabel(app: AppInstallationRecord, system: boolean): string {
   return `${prefix}${app.admissionPaused ? "Paused" : "Running"}`
 }
 
-function browserStateLabel(state: "restarting" | "restarted" | undefined): string {
+function browserStateLabel(
+  state: "restarting" | "restarted" | undefined,
+  sitesStatus?: BrowserSitesState["status"],
+): string {
   if (state === "restarting") return "Restarting…"
   if (state === "restarted") return "Restarted"
+  if (sitesStatus === "stopped") return "Stopped"
+  if (sitesStatus === "loading") return "Checking…"
   return "Running"
 }
 
-/** Row 1473: the agents this App may (Always) or may not (Deny) message without asking again; empty or an older kernel shows nothing. */
+const appAgentPermissionsCopy = {
+  heading: "Can message your agents",
+  always: "Always allowed",
+  deny: "Denied",
+  revoke: "Revoke",
+} as const
+
+/** Row 1473: the agents this App may (Always) or may not (Deny) message; empty or an older kernel shows nothing. */
 function AppAgentPermissions({ navigator, kernel, installationId, name }: {
   readonly navigator: Navigator | undefined
   readonly kernel: OutlineKernel
   readonly installationId: string
   readonly name: string
 }) {
-  const copy = runtimeCardCopy.app_agent_prompt
   const { permissions, revoke } = useAppAgentPermissions(navigator, kernel.id, installationId)
   if (permissions.length === 0) return null
   return (
-    <div className="settings-kernels" data-app-agent-permissions={installationId} aria-label={`${name}: ${copy.settings_heading}`}>
-      <h4 className="settings-window-section">{copy.settings_heading}</h4>
+    <div className="settings-kernels" data-app-agent-permissions={installationId} aria-label={`${name}: ${appAgentPermissionsCopy.heading}`}>
+      <h4 className="settings-window-section">{appAgentPermissionsCopy.heading}</h4>
       {permissions.map(permission => {
         const agent = permission.agentName || "Removed agent"
         return (
@@ -55,14 +67,16 @@ function AppAgentPermissions({ navigator, kernel, installationId, name }: {
             <span className="settings-app-identity">
               <span className="settings-kernel-name">{agent}</span>
             </span>
-            <small className="nav-row-count">{permission.decision === "always" ? copy.settings_always : copy.settings_deny}</small>
-            <button type="button" className="button-secondary settings-app-action" data-action="revoke-app-agent-permission" aria-label={`${copy.settings_revoke} ${name} for ${agent}`} onClick={() => { void revoke(permission.agentId) }}>{copy.settings_revoke}</button>
+            <small className="nav-row-count">{permission.decision === "always" ? appAgentPermissionsCopy.always : appAgentPermissionsCopy.deny}</small>
+            <button type="button" className="button-secondary settings-app-action" data-action="revoke-app-agent-permission" aria-label={`${appAgentPermissionsCopy.revoke} ${name} for ${agent}`} onClick={() => { void revoke(permission.agentId) }}>{appAgentPermissionsCopy.revoke}</button>
           </div>
         )
       })}
     </div>
   )
 }
+
+const appRowName = (app: AppInstallationRecord) => app.name ?? appDisplayName(null, app.appId)
 
 const InstalledAppRow = memo(function InstalledAppRow({ kernel, app, navigator, openApp, onUninstallApp }: {
   readonly kernel: OutlineKernel
@@ -72,13 +86,16 @@ const InstalledAppRow = memo(function InstalledAppRow({ kernel, app, navigator, 
   readonly onUninstallApp?: (app: UninstallAppRequest) => void
 }) {
   const [menuOpen, setMenuOpen] = useState(false)
+  const [rulesOpen, setRulesOpen] = useState(false)
   const moreRef = useRef<HTMLButtonElement | null>(null)
-  const name = app.name ?? appDisplayName(null, app.appId)
+  const name = appRowName(app)
   const system = isSystemAppId(app.appId)
   const state = appStateLabel(app, system)
-  const subtitle = app.version ? `v${app.version}` : null
+  // What follows a plus names the build; a person needs only the version.
+  const subtitle = app.version ? `v${app.version.split("+", 1)[0]}` : null
   const canOpen = Boolean(openApp && app.hasView !== false && app.hasActiveRelease && !app.admissionPaused)
   const canUninstall = Boolean(onUninstallApp && !system && (app.hasActiveRelease || app.dataKept))
+  const hasRules = Boolean(navigator && app.hasActiveRelease && app.agentGroups.length > 0)
   const triggerUninstall = () => {
     setMenuOpen(false)
     onUninstallApp?.({
@@ -96,26 +113,23 @@ const InstalledAppRow = memo(function InstalledAppRow({ kernel, app, navigator, 
       <InstalledAppIcon icon={app.icon ?? null} compact />
       <span className="settings-app-identity">
         <span className="settings-kernel-name">{name}</span>
-        {subtitle ? <small className="settings-app-meta">{subtitle}</small> : null}
+        {hasRules || subtitle ? <small className="settings-app-meta">{[hasRules ? agentGroupsSummary(app.agentGroups) : "", subtitle].filter(Boolean).join(" · ")}</small> : null}
       </span>
-      <small className="nav-row-count" data-settings-app-state>{state}</small>
-      {canOpen && canUninstall ? (
-        <span className="status-row-actions">
-          <button type="button" className="button-secondary settings-app-action" data-action="open-installed-app" aria-label={`Open ${name}`} onClick={() => openApp!(kernel.id, { installationId: app.installationId, name, ...(app.windowMode ? { windowMode: app.windowMode } : {}) })}>Open</button>
-          <button ref={moreRef} type="button" className="button-secondary settings-app-action settings-app-more" data-action="app-row-menu" data-installation-id={app.installationId} aria-haspopup="menu" aria-expanded={menuOpen} aria-label={`More actions for ${name}`} onClick={() => setMenuOpen(open => !open)}><Icon name="more-vertical" /></button>
-          {menuOpen && moreRef.current ? (
-            <DictationMenu trigger={moreRef.current} label={`${name} actions`} className="settings-app-uninstall-menu" below close={() => setMenuOpen(false)}>
-              <button type="button" className="nav-row nav-row-primary danger" role="menuitem" data-action="uninstall-app" data-installation-id={app.installationId} aria-label={`Uninstall ${name} from ${kernel.name}`} onClick={triggerUninstall}><Icon name="trash" /><span>Uninstall</span></button>
-            </DictationMenu>
-          ) : null}
-        </span>
-      ) : canOpen ? (
-        <button type="button" className="button-secondary settings-app-action" data-action="open-installed-app" aria-label={`Open ${name}`} onClick={() => openApp!(kernel.id, { installationId: app.installationId, name, ...(app.windowMode ? { windowMode: app.windowMode } : {}) })}>Open</button>
-      ) : canUninstall ? (
-        <button type="button" className="button-danger settings-app-action" data-action="uninstall-app" data-installation-id={app.installationId} aria-label={`Uninstall ${name} from ${kernel.name}`} onClick={triggerUninstall}>Uninstall</button>
-      ) : null}
+      {hasRules && !app.admissionPaused ? null : <small className="nav-row-count" data-settings-app-state>{state}</small>}
+      {hasRules || canOpen || canUninstall ? <span className="status-row-actions">
+        {hasRules ? <button type="button" className="button-secondary settings-app-action" data-action="app-agent-rules" aria-haspopup="dialog" aria-label={`What agents may do in ${name}`} onClick={() => setRulesOpen(true)}>Agents</button> : null}
+        {canOpen ? <button type="button" className="button-secondary settings-app-action" data-action="open-installed-app" aria-label={`Open ${name}`} onClick={() => openApp!(kernel.id, { installationId: app.installationId, name, ...(app.windowMode ? { windowMode: app.windowMode } : {}) })}>Open</button> : null}
+        {canOpen && canUninstall ? <button ref={moreRef} type="button" className="button-secondary settings-app-action settings-app-more" data-action="app-row-menu" data-installation-id={app.installationId} aria-haspopup="menu" aria-expanded={menuOpen} aria-label={`More actions for ${name}`} onClick={() => setMenuOpen(open => !open)}><Icon name="more-vertical" /></button>
+          : canUninstall ? <button type="button" className="button-danger settings-app-action" data-action="uninstall-app" data-installation-id={app.installationId} aria-label={`Uninstall ${name} from ${kernel.name}`} onClick={triggerUninstall}>Uninstall</button> : null}
+        {menuOpen && moreRef.current ? (
+          <DictationMenu trigger={moreRef.current} label={`${name} actions`} className="settings-app-uninstall-menu" below close={() => setMenuOpen(false)}>
+            <button type="button" className="nav-row nav-row-primary danger" role="menuitem" data-action="uninstall-app" data-installation-id={app.installationId} aria-label={`Uninstall ${name} from ${kernel.name}`} onClick={triggerUninstall}><Icon name="trash" /><span>Uninstall</span></button>
+          </DictationMenu>
+        ) : null}
+      </span> : null}
     </div>
     {app.hasActiveRelease ? <AppAgentPermissions navigator={navigator} kernel={kernel} installationId={app.installationId} name={name} /> : null}
+    {rulesOpen && navigator && hasRules ? <AppAgentRulesPopup navigator={navigator} kernelId={kernel.id} app={app} name={name} onClose={() => setRulesOpen(false)} /> : null}
   </>)
 })
 
@@ -127,19 +141,26 @@ const KernelInstalledApps = memo(function KernelInstalledApps({ kernel, navigato
 }) {
   // Read remembered installations synchronously so reopening Settings > Apps renders them on the first frame.
   const installations = useResource(appInstallationsResource, kernel.id, undefined)
+  const missing = useResource(builtinAppsMissingResource, kernel.id, undefined)
 
   useEffect(() => {
     if (!navigator) return
-    return navigator.watchKernelResource(kernel.id, appInstallationsResource, undefined, {}, () => {})
+    const stops = [
+      navigator.watchKernelResource(kernel.id, appInstallationsResource, undefined, {}, () => {}),
+      navigator.watchKernelResource(kernel.id, builtinAppsMissingResource, undefined, {}, () => {}),
+    ]
+    return () => { for (const stop of stops) stop() }
   }, [navigator, kernel.id])
 
   if (installations.state !== "data") return null
   const visible = installations.data.filter(app => app.hasActiveRelease || app.dataKept)
+    .sort((left, right) => appRowName(left).localeCompare(appRowName(right)) || left.installationId.localeCompare(right.installationId))
   return (
     <>
       {visible.map(app => (
         <InstalledAppRow key={`${kernel.id}:${app.installationId}`} kernel={kernel} app={app} navigator={navigator} openApp={openApp} onUninstallApp={onUninstallApp} />
       ))}
+      {missing.state === "data" && missing.data ? <p className="settings-accounts-note" data-builtin-apps-missing>{missing.data}</p> : null}
     </>
   )
 })
@@ -175,7 +196,7 @@ export const AppsSettings = memo(function AppsSettings({ kernels, host, navigato
   const allRestartable = host ? kernels.filter(kernel => !kernel.shared && kernelSupportsBrowserRestart(kernel)) : []
   const restartable = allRestartable.filter(kernel => kernel.id === selected?.id)
   const siteKernels = restartable.filter(kernelSupportsBrowserSignedInSites)
-  const { byKernel, signingOut, refresh, signOut } = useBrowserSignedInSites(host, siteKernels.map(kernel => kernel.id))
+  const { byKernel, signingOut, refresh, signOut } = useBrowserSignedInSites(host, siteKernels.map(kernel => kernel.id), navigator)
   useSettingsCommands(root, envelope => {
     if (envelope.command.kind !== "restartBrowser") return
     const kernelId = envelope.command.kernelId
@@ -205,7 +226,7 @@ export const AppsSettings = memo(function AppsSettings({ kernels, host, navigato
                   <span className="settings-app-identity">
                     <span className="settings-kernel-name">Browser</span>
                   </span>
-                  <small className="nav-row-count" data-settings-app-state>{browserStateLabel(state)}</small>
+                  <small className="nav-row-count" data-settings-app-state>{browserStateLabel(state, supportsSites && host ? (sitesState?.status ?? "loading") : sitesState?.status)}</small>
                   <ActionControl action="settings.restart_browser"><button type="button" className="button-secondary settings-app-action" data-action="restart-browser" disabled={state === "restarting"} aria-label="Restart the browser" onClick={() => { void restart(kernel.id).then(() => { if (supportsSites) void refresh(kernel.id) }, () => {}) }}>Restart</button></ActionControl>
                 </div>
                 {supportsSites ? (
@@ -234,6 +255,7 @@ export const AppsSettings = memo(function AppsSettings({ kernels, host, navigato
           })}
         {navigator ? selectedKernels.filter(kernelSupportsBrowserH264).map(kernel => <BrowserVideoSetting key={`video:${kernel.id}`} kernel={kernel} service={navigator.browserH264} />) : null}
       </div>
+      {navigator ? selectedKernels.map(kernel => <AgentTextsSetting key={`texts:${kernel.id}`} navigator={navigator} kernelId={kernel.id} />) : null}
     </div>
   )
 })

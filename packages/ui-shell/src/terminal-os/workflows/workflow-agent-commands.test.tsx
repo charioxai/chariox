@@ -9,6 +9,7 @@ import { createRoot } from "react-dom/client"
 import { createStore, type RoomSession } from "@chariox/terminal-domain"
 
 import { id, mount } from "../shell-test-support.js"
+import { ActionNoticeProvider } from "../data/data-context.js"
 import { sendWorkflowCommand } from "./workflow-commands.js"
 import WorkflowWorkbench from "./workflow-workbench.js"
 import { workflowViewports } from "./workflow-viewports.js"
@@ -21,7 +22,7 @@ const session = {
   workflows: [{ id: "w", alias: "review-flow", revision: 5, nodes: [{ id: "n", public_label: "Review" }], endpoints: [{ id: "e1", alias: "request", entry_node_id: "n" }, { id: "e2", alias: "intake", entry_node_id: "n" }] }],
 }
 
-async function workbench(t: TestContext, controller: Partial<WorkflowSession> = {}) {
+async function workbench(t: TestContext, controller: Partial<WorkflowSession> = {}, notify: (message: string) => void = () => {}) {
   const shell = await mount(t)
   const previous = globalThis.ResizeObserver
   const observer = class { observe() {} unobserve() {} disconnect() {} }
@@ -31,7 +32,7 @@ async function workbench(t: TestContext, controller: Partial<WorkflowSession> = 
   const host = shell.doc.createElement("div"); shell.doc.body.append(host)
   const root = createRoot(host), noop = () => {}
   const full = { state: createStore({ phase: "ready", error: null, providerRuns: new Map(), session }), ...controller } as unknown as WorkflowSession
-  await act(async () => root.render(<WorkflowWorkbench viewports={workflowViewports(null, null)} deskActive controller={full} room={room} navigator={shell.navigator} kernelId={id("k1")} roomId="r" tab={{ id: "t", kind: "workflow", workflowId: "w" }} actions={{ workflow: noop, node: noop, openWorkflow: noop, surface: noop }} />))
+  await act(async () => root.render(<ActionNoticeProvider notify={notify}><WorkflowWorkbench viewports={workflowViewports(null, null)} deskActive controller={full} room={room} navigator={shell.navigator} kernelId={id("k1")} roomId="r" tab={{ id: "t", kind: "workflow", workflowId: "w" }} actions={{ workflow: noop, node: noop, openWorkflow: noop, surface: noop }} /></ActionNoticeProvider>))
   t.after(async () => { await act(async () => root.unmount()); host.remove(); Object.assign(globalThis, { ResizeObserver: previous }) })
   // Started inside act so the shell draws what the command changes; the answer may wait for that drawing.
   const send = async (command: Parameters<typeof sendWorkflowCommand>[1]) => {
@@ -84,4 +85,13 @@ test("workflow.code download starts the browser download the Code surface's Down
   assert.equal(result.ok, true)
   assert.deepEqual(downloads, [{ name: "review-flow.js", href: "blob:test/0" }], "the browser was handed the file")
   assert.equal(await blobs.get("blob:test/0")!.text(), source)
+})
+
+test("a refused Stop says why: the run was shown as stopped for a moment", async t => {
+  const said: string[] = [], state = createStore({ phase: "ready", error: null, providerRuns: new Map(), session: { ...session, workflow_runs: [{ id: "run-1", workflow_id: "w", status: "Running", created_at_ms: 1 }] } })
+  const { host } = await workbench(t, { state, request: async () => { throw new Error("workflow run `ae0d0bcdb7ac92e441d2fee807d495ae` cannot perform `cancel workflow run` while Completed") } } as unknown as Partial<WorkflowSession>, message => { said.push(message) })
+  const stop = host.querySelector<HTMLButtonElement>('[aria-label="Stop workflow"]')!
+  assert.equal(stop.disabled, false)
+  await act(async () => { stop.click(); await new Promise(resolve => setTimeout(resolve, 0)) })
+  assert.deepEqual(said, ["Couldn’t change this workflow: The run is already completed."])
 })

@@ -875,6 +875,53 @@ mod tests {
         assert!(read_antigravity_observed_turns(dir.path(), "../escape").is_empty());
     }
 
+    /// Row 1644: after a restart a turn whose record ends with the final answer is not asked again.
+    #[test]
+    fn only_a_finished_antigravity_record_has_a_final_answer() {
+        for (name, tool_calls, expected) in [
+            (
+                "finished",
+                serde_json::json!([]),
+                Some("The parser is fixed."),
+            ),
+            (
+                "between-steps",
+                serde_json::json!([{"name": "run_command"}]),
+                None,
+            ),
+        ] {
+            let dir = crate::test_temp_dir::TestTempDir::new("chariox-antigravity-final-answer");
+            let logs_dir = dir
+                .path()
+                .join("antigravity-acp")
+                .join("brain")
+                .join(name)
+                .join(".system_generated")
+                .join("logs");
+            fs::create_dir_all(&logs_dir).unwrap();
+            let lines = [
+                serde_json::json!({"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT",
+                    "status": "DONE", "created_at": "2026-12-13T19:20:00Z",
+                    "content": "<USER_REQUEST>\nFix the parser\n</USER_REQUEST>"}),
+                serde_json::json!({"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE",
+                    "status": "DONE", "created_at": "2026-12-13T19:20:01Z",
+                    "content": "The parser is fixed.", "tool_calls": tool_calls}),
+            ];
+            fs::write(
+                logs_dir.join("transcript_full.jsonl"),
+                lines.map(|line| format!("{line}\n")).concat(),
+            )
+            .unwrap();
+            let turns = read_antigravity_observed_turns(dir.path(), name);
+            assert_eq!(
+                crate::provider::ExternalProviderObservationPolicy::for_provider("antigravity")
+                    .final_answer_since(&turns, 0),
+                expected,
+                "{name}: {turns:?}"
+            );
+        }
+    }
+
     #[test]
     fn preserves_antigravity_user_anchor_across_long_tool_runs() {
         let dir = crate::test_temp_dir::TestTempDir::new("chariox-antigravity-r1096-anchor");

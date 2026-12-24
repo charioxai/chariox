@@ -11,6 +11,7 @@ use crate::calls::{
     CallAudioBridge, CallAudioUse, CallPolicy, CallService, CallTelephony, InboundCallMode,
     IncomingCallOutcome, MachineCallParts, ModemBackend, ModemCallState,
 };
+use crate::messages::sms_backend::SmsSignal;
 use std::time::Duration;
 
 /// Fields drop in order: the servers stop before their socket directory goes.
@@ -403,20 +404,51 @@ fn sms_over_the_socket_sends_lists_deletes_and_delivers_new_texts() {
             assert!(backend.status().await.unwrap().sms_capable);
             let handle = backend.send_sms("+15550004444", "hello").await.unwrap();
             assert_eq!(handle, "out/1");
-            let mut incoming = backend.subscribe_incoming().await.unwrap().unwrap();
+            let mut incoming = backend.subscribe().await.unwrap().unwrap();
             pack.fake().receive_sms("+15550005555", "hi there");
             let received = tokio::time::timeout(Duration::from_secs(5), incoming.recv())
                 .await
                 .unwrap()
                 .unwrap();
+            let SmsSignal::Received(received) = received else {
+                panic!("a text, not {received:?}");
+            };
             assert_eq!(received.text, "hi there");
             let listed = backend.list_received().await.unwrap();
             assert_eq!(listed.len(), 1);
             backend.delete_sms(&listed[0].dbus_path).await.unwrap();
             assert!(backend.list_received().await.unwrap().is_empty());
             assert_eq!(pack.fake().state().sent[0].text, "hello");
+
+            for capable in [false, true] {
+                pack.fake().set_sms_capable(capable);
+                let told = tokio::time::timeout(Duration::from_secs(5), incoming.recv()).await;
+                assert_eq!(told.unwrap(), Some(SmsSignal::Modem));
+                assert_eq!(backend.status().await.unwrap().sms_capable, capable);
+            }
         },
     );
+}
+
+#[test]
+fn sms_without_a_time_came_now_only_when_it_arrives() {
+    run_bounded("sms_without_a_time_came_now_only_when_it_arrives", async {
+        let pack = Pack::all();
+        let backend = crate::messages::sms_backend::sms_backend_for(&pack.registry());
+        let mut incoming = backend.subscribe().await.unwrap().unwrap();
+        let before = crate::session::unix_epoch_ms();
+        pack.fake().receive_sms_at("+15550005555", "hi there", 0);
+        let signal = tokio::time::timeout(Duration::from_secs(5), incoming.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let SmsSignal::Received(received) = signal else {
+            panic!("expected the text")
+        };
+        assert!((before..=crate::session::unix_epoch_ms()).contains(&received.timestamp_ms));
+        let listed = backend.list_received().await.unwrap();
+        assert_eq!(listed[0].timestamp_ms, 0);
+    });
 }
 
 #[test]

@@ -25,6 +25,22 @@ const UNOBSERVED_MS = 200, HEARTBEAT_MS = 100;
 const identities = list => list.map(({ pid, parent, started }) => ({ pid, parent, started })).sort((a, b) => a.pid - b.pid);
 const validMasks = (masks, width, height) => Array.isArray(masks) && masks.length <= 4096 && masks.every(rect => Array.isArray(rect) && rect.length === 4 && rect.every(Number.isSafeInteger) &&
   rect[0] >= 0 && rect[1] >= 0 && rect[2] >= 1 && rect[3] >= 1 && rect[0] + rect[2] <= width && rect[1] + rect[3] <= height);
+// Row 1517: video codecs require even dimensions; an odd-height owned desktop (e.g. 2560x2647)
+// captures at the largest even size inside the root (2560x2646) while keeping 1:1 root coordinates.
+export function desktopCaptureSize(binding) {
+  return { width: binding.width - (binding.width % 2), height: binding.height - (binding.height % 2) };
+}
+export function clipDesktopMasks(masks, width, height) {
+  if (!Array.isArray(masks)) return masks;
+  const clipped = [];
+  for (const rect of masks) {
+    if (!Array.isArray(rect) || rect.length !== 4 || !rect.every(Number.isSafeInteger)) return masks;
+    const x = Math.max(0, rect[0]), y = Math.max(0, rect[1]);
+    const right = Math.min(width, rect[0] + rect[2]), bottom = Math.min(height, rect[1] + rect[3]);
+    if (right > x && bottom > y) clipped.push([x, y, right - x, bottom - y]);
+  }
+  return clipped;
+}
 async function settle(child) {
   if (!child) return;
   safeChildPid(child);
@@ -94,19 +110,20 @@ export class DesktopSource {
   }
   // Fallback without the native worker: the helper masks before its pipe.
   async startHelper() {
+    const { width, height } = desktopCaptureSize(this.binding);
     const child=spawn(python(),['-u',helper('./kernel-browser-xshm.py')],{env:this.binding.environment,stdio:['pipe','pipe','ignore']});this.child=child;
     const fail=()=>{void this.close().catch(()=>{});};child.on('error',fail);child.on('exit',fail);child.stdin.on('error',fail);
     safeChildPid(child);
-    const raster=new NativeRaster();
+    const raster=new NativeRaster({maxHeight:2816,maxPixels:2560*2816});
     const pipe=new NativePipe(header=>{
-      if(header.width!==this.binding.width||header.height!==this.binding.height||!validMasks(header.protected_regions,header.width,header.height))throw Error('MP-11: desktop raster protection/geometry');
+      if(header.width!==width||header.height!==height||!validMasks(header.protected_regions,header.width,header.height))throw Error('MP-11: desktop raster protection/geometry');
     },(header,pixels)=>{
       if(this.closed)return;
       this.helperFrame(header,raster.apply(header,pixels));
-    });
+    },{maxFrameBytes:2560*2816*4});
     child.stdout.on('data',bytes=>{try{pipe.push(bytes);}catch{fail();}});
     const scope=await this.scope();
-    child.stdin.write(JSON.stringify({desktop:true,pid:process.pid,width:this.binding.width,height:this.binding.height,browser_protection:null,protection_serial:0,
+    child.stdin.write(JSON.stringify({desktop:true,pid:process.pid,width,height,browser_protection:null,protection_serial:0,
       mask:scope.mask,values:scope.values,processes:scope.processes,browser_processes:scope.browser_processes})+'\n');
   }
   helperFrame(header,raw) {
@@ -117,7 +134,7 @@ export class DesktopSource {
   // private slots and encodes with x264; every readback is masked here, bound
   // between two equal protection snapshots taken before and after it.
   async startNative() {
-    const {width,height}=this.binding;
+    const {width,height}=desktopCaptureSize(this.binding);
     const environment=this.h264?await prepareNativeCodecEnvironment({worker:this.native.executable,
       environment:{...this.binding.environment,CHARIOX_BROWSER_DISPLAY_CODEC_ROOT:process.env.CHARIOX_BROWSER_DISPLAY_CODEC_ROOT}}):this.binding.environment;
     this.current=await this.scope();
@@ -127,7 +144,7 @@ export class DesktopSource {
     const fail=()=>{void this.close().catch(()=>{});};
     child.on('error',fail);child.on('exit',fail);child.stdin.on('error',fail);safeChildPid(child);
     this.worker=new NativeWorkerControl(child);
-    const pool=new SharedRasterPool(this.poolRoot,(slot,serial)=>this.worker.notify({release:slot,serial}));
+    const pool=new SharedRasterPool(this.poolRoot,(slot,serial)=>this.worker.notify({release:slot,serial}),{width,height,desktop:true});
     const pipe=new NativePipe(header=>{
       if(header.reply!==undefined){this.worker.validate(header);return;}
       if(header.width!==width||header.height!==height||!Number.isSafeInteger(header.serial)||header.serial<1||!Number.isFinite(header.captured_ms))throw Error('MP-11: desktop raster geometry');
@@ -141,7 +158,7 @@ export class DesktopSource {
       raw.nativeCommit=(encoder,admit)=>this.worker.commit(encoder,raw.serial,admit);
       if(this.closed){raw.release();return;}
       this.ownerFrame(raw);this.next?.release();this.next=raw;void this.protect();
-    });
+    },{maxFrameBytes:2560*2816*4});
     child.stdout.on('data',bytes=>{try{pipe.push(bytes);}catch{fail();}});
     child.stdin.write(JSON.stringify({pid:process.pid,width,height,pool:this.poolRoot,desktop:true,h264:this.h264})+'\n');
   }
@@ -174,10 +191,12 @@ export class DesktopSource {
     let timer;
     const next=await Promise.race([this.answers.next(),new Promise(resolve=>{timer=setTimeout(resolve,5000,{done:true});})]).finally(()=>clearTimeout(timer));
     if(next.done)throw Error('MP-11: desktop protection unavailable');
-    const {digest,masks,state}=JSON.parse(next.value);
+    const {width,height}=desktopCaptureSize(this.binding);
+    const {digest,masks:rawMasks,state}=JSON.parse(next.value);
+    const masks=rawMasks===null?null:clipDesktopMasks(rawMasks,width,height);
     // A measured kernel-browser window the transform could not bind (state[3]).
     this.withheld=Array.isArray(state)&&state[3]>0;
-    if(typeof digest!=='string'||masks!==null&&!validMasks(masks,this.binding.width,this.binding.height))throw Error('MP-11: desktop protection reply');
+    if(typeof digest!=='string'||masks!==null&&!validMasks(masks,width,height))throw Error('MP-11: desktop protection reply');
     // Wall-clock ms like the worker's captured_ms; receipt follows completion.
     const snapshot={scope,digest,masks,start,end:Date.now()+1},now=Date.now();
     this.timing('desktop_protection_snapshot'+(Array.isArray(state)&&state.length===4&&state.every(Number.isSafeInteger)?' a'+state[0]+'c'+state[1]+'p'+state[2]+'w'+state[3]:''),start,now);
@@ -223,7 +242,7 @@ export class DesktopSource {
     if(this.next)void this.protect();
   }
   bind(raw,masks,serial,captured) {
-    const {width,height}=this.binding;
+    const {width,height}=desktopCaptureSize(this.binding);
     const regions=masks.map(([x,y,w,h])=>({x,y,width:w,height:h}));
     const masked=maskNativeRaster(raw,regions,this.previousRegions,this.latest?.raw);
     if(masked!==raw)raw.release();

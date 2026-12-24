@@ -5,20 +5,24 @@
 // open (24h seen / 7d unseen), Clear per dismissible group + individual Dismiss, and per-App delivery settings.
 import { memo, useContext, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode, type RefObject } from "react"
 import type { RoomBrowserPage } from "@chariox/terminal-os-model"
-import { navigatorOutline, personInboxResource, type ClientStorage, type KernelId, type Navigator, type NotificationTraceTurn, type OutlineKernel, type PersonInbox } from "@chariox/terminal-domain"
+import { grantAppFiles, navigatorOutline, personInboxResource, takeAppFile, takeAppHostAction, type ClientStorage, type KernelId, type Navigator, type NotificationTraceTurn, type OutlineKernel, type PersonInbox } from "@chariox/terminal-domain"
 import { useNotificationPreferences } from "../data/use-notification-preferences.js"
 
-import { useInboxAnswer, useInboxMute } from "../data/use-inbox-answer.js"
+import { PersonNoticesContext } from "../data/person-notices.js"
+import { answerInboxCard, useInboxAnswer, useInboxMute } from "../data/use-inbox-answer.js"
+import { useTurnOnBatterySaving } from "../data/use-turn-on-battery-saving.js"
 import {
   inboxEntries,
   isAppNotification,
   isPersonAction,
+  isSavingStopped,
   useInboxCardState,
   waitingCount,
   type InboxEntry,
 } from "../data/use-person-inbox.js"
 import { usePersonInboxAppRules, useUnconfirmedInboxes } from "../data/use-notification-center-inbox.js"
 import { subscriptionLink, usePersonSubscriptions, type SubscriptionEntry } from "../data/use-person-subscriptions.js"
+import { useKeptTab } from "../use-kept-tab.js"
 import { useCompact } from "../use-compact.js"
 import { useFastTouchTap } from "../use-fast-touch-tap.js"
 import { DictationMenu } from "../dictation-menu.js"
@@ -28,10 +32,14 @@ import { runtimeCardCopy } from "@chariox/kernel-client/runtime-card-copy"
 import { resolveAccessCardCopy } from "../access-card-copy.js"
 import { InteractionCards } from "../interaction-cards.js"
 import type { InteractionActions } from "../interaction-stripes.js"
+import type { OfferNotice } from "../app-offers.js"
+import { keepNotice, offerActions } from "../offer-actions.js"
+import { OfferNotices } from "../offer-notices.js"
+import { KioskLinkContext } from "../shell-link.js"
 import { machinesStyles } from "../machines/machines-styles.js"
 import { MachineRowMenu } from "../machines/row-menu.js"
 import { usePasskeyHub } from "../passkey-context.js"
-import { OpenAccountsContext, OpenAppContext, OpenAssistantContext, OpenMessagesContext, OpenPhoneContext } from "../pane-turn-info.js"
+import { OpenAccountsContext, OpenAppContext, OpenAssistantContext, OpenMessagesContext, OpenPhoneContext, OpenSoftwareUpdateContext } from "../pane-turn-info.js"
 import { PlaceholderView } from "../programs/program-window.js"
 import { cachedViewMarks } from "../../platform/os-view-cache-window.js"
 import type { MachineContributions } from "../machine-contributions.js"
@@ -44,6 +52,8 @@ import { openInboxTarget } from "./open-inbox-target.js"
 import { OriginBadge, originIconName } from "./origin-badge.js"
 import { SourcesPane, type SourcesView } from "./sources-pane.js"
 import { useHeadStyle, warmHeadStyle } from "../head-style.js"
+
+const centerTabs = ["inbox", "subscriptions", "sources"] as const
 
 const notificationCenterHeadStyles = machinesStyles + notificationCenterStyles
 warmHeadStyle("notification-center", notificationCenterHeadStyles)
@@ -98,6 +108,8 @@ interface NotificationCenterCardActions {
   readonly openRoom: (entry: InboxEntry) => void
   readonly openPage: (entry: InboxEntry, page: RoomBrowserPage) => void
   readonly openTargetAndMarkRead: (entry: InboxEntry) => void
+  readonly nameFolder: (entry: InboxEntry, choiceId: string, path: string) => Promise<void>
+  readonly offers: (entry: InboxEntry) => ReturnType<typeof offerActions>
 }
 
 /** Memoized per-card wrapper so active toggles and progressive batch flushes skip already-mounted cards (Row 1394). */
@@ -122,6 +134,16 @@ export const NotificationCenterCard = memo(function NotificationCenterCard({ ent
   const originBadge = <OriginBadge origin={entry.card.origin} machineName={machineDisplayName(entry.kernel)} kernelId={entry.kernel.id} kernelsById={kernelsById} roomTitle={entry.roomTitle} appIcon={entry.appIcon} showMachine={!grouped} />
   if (entry.card.kind === "notice") {
     const { notice } = entry.card
+    if (isSavingStopped(entry)) return <NoticeRow
+      cardId={entry.card.cardId}
+      notice={notice}
+      origin={null}
+      originBadge={originBadge}
+      held={!entry.answerable}
+      onOpenLink={() => {}}
+      standingAction={runtimeCardCopy.notify_person_notice_origin_agent.kernel_saving_stopped_action}
+      onAction={() => actionsRef.current.openTargetAndMarkRead(entry)}
+    />
     const agent = notice.agentName ?? "this agent"
     const isAppCard = entry.card.origin.kind === "app"
       || entry.card.origin.itemTarget?.kind === "open_app"
@@ -153,13 +175,19 @@ export const NotificationCenterCard = memo(function NotificationCenterCard({ ent
       onOpenLink={() => { if (!notice.read) void actionsRef.current.change.run([entry], { read: true }) }}
       onMarkRead={() => void actionsRef.current.change.run([entry], { read: true })}
       onDismiss={() => void actionsRef.current.change.run([entry], { dismiss: true })}
-      onAction={notice.action ? () => { actionsRef.current.openTargetAndMarkRead(entry) } : undefined}
+      onAction={notice.action?.kind === "sign_out_device" ? () => void actionsRef.current.change.run([entry], { signOut: true })
+        : notice.action ? () => { actionsRef.current.openTargetAndMarkRead(entry) } : undefined}
       onOpenTarget={hasDirectTarget ? () => { actionsRef.current.openTargetAndMarkRead(entry) } : undefined}
       menu={rowMenu(items)}
     />
   }
   const actions: InteractionActions = {
-    answer: async (_interaction, choiceId, reply) => { if (!(await actionsRef.current.answer.run(entry, choiceId, reply))) throw new Error("The machine did not take your answer. Try again.") },
+    answer: async (interaction, choiceId, reply) => {
+      // A path the machine does not take is corrected in its field, so this card waits for the answer instead of leaving at once.
+      if (entry.card.roomId === "" && interaction.folderPick && reply !== undefined) return actionsRef.current.nameFolder(entry, choiceId, reply)
+      if (!(await actionsRef.current.answer.run(entry, choiceId, reply))) throw new Error("The machine did not take your answer. Try again.")
+    },
+    ...actionsRef.current.offers(entry),
     sudo: async () => undefined,
     passkey: (sessionId, interactionId) => actionsRef.current.passkeys?.show(sessionId, interactionId, entry.kernel.id) ?? false,
     // Every Inbox card is the person's own, so the live page it asks about is theirs to see; the full tab is in its Room.
@@ -176,7 +204,7 @@ export const NotificationCenterCard = memo(function NotificationCenterCard({ ent
     ...overflowActions,
     ...(overflowActions.length ? [() => <hr key="overflow-sep" className="center-menu-divider" />] : []),
     ...snooze,
-    ...(entry.card.roomId === "kernel-access" ? [] : [openOrigin]),
+    ...(entry.card.roomId === "kernel-access" || entry.card.roomId === "" ? [] : [openOrigin]),
   ])
   const roomName = grouped ? undefined : (entry.roomTitle ?? undefined)
   const machineName = grouped ? undefined : entry.kernel.name
@@ -216,7 +244,7 @@ const NotificationSubscriptionsTab = memo(function NotificationSubscriptionsTab(
   readonly openTurn: (entry: SubscriptionEntry, turn: NotificationTraceTurn) => void
 }) {
   const liveKernels = useLiveNotificationOutline(navigator, kernels)
-  const { entries: subscriptions, ...subscriptionActions } = usePersonSubscriptions(navigator, liveKernels, true)
+  const { entries: subscriptions, known, ...subscriptionActions } = usePersonSubscriptions(navigator, liveKernels, true)
   // A subscription made again for the same source and subscriber has a new id; the inspector that was open on it follows.
   const inspected = useRef<{ readonly link: string | null; readonly keys: ReadonlySet<string> }>({ link: null, keys: new Set() })
   useEffect(() => {
@@ -226,7 +254,7 @@ const NotificationSubscriptionsTab = memo(function NotificationSubscriptionsTab(
     const successor = selected && link ? subscriptions.find(entry => !keys.has(entry.key) && subscriptionLink(entry) === link) : undefined
     if (successor) select(successor.key)
   }, [subscriptions, selected, select])
-  return <SubscriptionsView navigator={navigator} entries={subscriptions} kernels={liveKernels} actions={subscriptionActions} selected={selected} select={select} openTurn={openTurn} />
+  return <SubscriptionsView navigator={navigator} entries={subscriptions} known={known} kernels={liveKernels} actions={subscriptionActions} selected={selected} select={select} openTurn={openTurn} />
 })
 
 const NotificationSourcesTab = memo(function NotificationSourcesTab({ navigator, kernels, notify, view, show }: {
@@ -256,7 +284,6 @@ export const NotificationCenterWindow = memo(function NotificationCenterWindow({
   readonly onFocusedCardHandled?: (() => void) | undefined
   readonly active?: boolean
 }) {
-  const rootRef = useRef<HTMLDivElement | null>(null)
   const phone = useCompact()
   useHeadStyle("notification-center", notificationCenterHeadStyles)
   const viewRef = useRef<HTMLDivElement | null>(null)
@@ -267,7 +294,7 @@ export const NotificationCenterWindow = memo(function NotificationCenterWindow({
   activeRef.current = active
   const [folded, setFolded] = useState<ReadonlySet<string>>(new Set())
   const [grouped, setGrouped] = useState(false)
-  const [tab, setTab] = useState<"inbox" | "subscriptions" | "sources">("inbox")
+  const [tab, setTab] = useKeptTab("notification-center", centerTabs)
   const [machineFilter, setMachineFilter] = useState<KernelId | "all">("all")
   const [originFilter, setOriginFilter] = useState<OriginFilter>("all")
   const [openFilter, setOpenFilter] = useState<"machine" | "origin" | null>(null)
@@ -289,9 +316,13 @@ export const NotificationCenterWindow = memo(function NotificationCenterWindow({
   const appRules = usePersonInboxAppRules(kernels, machineFilter)
   const [notificationPrefs] = useNotificationPreferences(storage, principal)
   const openAccounts = useContext(OpenAccountsContext)
+  const openSoftwareUpdate = useContext(OpenSoftwareUpdateContext)
+  const personNotices = useContext(PersonNoticesContext)
   const openMessages = useContext(OpenMessagesContext)
   const openPhone = useContext(OpenPhoneContext)
   const openApp = useContext(OpenAppContext)
+  const kioskLink = useContext(KioskLinkContext)
+  const [offerNotices, setOfferNotices] = useState<readonly OfferNotice[]>([])
   const openAssistant = useContext(OpenAssistantContext)
 
   const listedMachines = useMemo(() => kernels.filter(kernel => kernel.availability.listed), [kernels])
@@ -401,7 +432,7 @@ export const NotificationCenterWindow = memo(function NotificationCenterWindow({
     }
   }, [active, progressivePending, phoneRenderLimit, totalSectionCards])
 
-  const hasInboxList = tab === "inbox" && (visibleEntries.length > 0 || Boolean(extraCards) || unconfirmed.length > 0)
+  const hasInboxList = tab === "inbox" && (visibleEntries.length > 0 || offerNotices.length > 0 || Boolean(extraCards) || unconfirmed.length > 0)
   // Track the real enclosing .window-body scroll container so deep scroll positions are never trimmed
   // while hidden (even if content-visibility:hidden reports 0) and scrolling immediately flushes cards.
   useEffect(() => {
@@ -472,16 +503,23 @@ export const NotificationCenterWindow = memo(function NotificationCenterWindow({
       setMachineFilter("all")
       setOriginFilter("all")
     }
-    const root = rootRef.current
+    const root = viewRef.current
     if (!root) return
     const target = [...root.querySelectorAll<HTMLElement>("[data-card-id]")].find(el => el.getAttribute("data-card-id") === focusedCardId)
-    if (!target) return
+    if (!target) {
+      const settled = tab === "inbox" && machineFilter === "all" && originFilter === "all" && !Number.isFinite(effectiveRenderLimit)
+      // A phone draws the first cards only until it is scrolled: the one asked for may be further down.
+      if (!settled) setPhoneRenderLimit(Number.POSITIVE_INFINITY)
+      // Hidden by the person's own choice or in a folded group: the Inbox is open, and the other tabs stay free.
+      else onFocusedCardHandled?.()
+      return
+    }
     target.setAttribute("data-focused-card", "true")
     if (typeof target.scrollIntoView === "function") target.scrollIntoView({ block: "center" })
     if (!target.hasAttribute("tabindex")) target.setAttribute("tabindex", "-1")
     target.focus({ preventScroll: true })
     onFocusedCardHandled?.()
-  }, [focusedCardId, tab, machineFilter, originFilter, filtered, onFocusedCardHandled])
+  }, [focusedCardId, tab, machineFilter, originFilter, filtered, effectiveRenderLimit, onFocusedCardHandled])
 
   // Opening the Notification Center records `seen_at_ms` once on visible unseen non-App notices (starting 24h retention without dismissing).
   // On phone, defer past the slide-in transition so optimistic + reply Inbox updates never stall the opening animation (Row 1394).
@@ -518,15 +556,29 @@ export const NotificationCenterWindow = memo(function NotificationCenterWindow({
     return () => releases.forEach(release => release())
   }, [passkeys, askingKernels])
 
-  const targetHandlers = { openRoom, openAssistant, openPhone, openMessages, openApp, openAccounts }
+  const targetHandlers = { openRoom, openAssistant, openPhone, openMessages, openApp, openAccounts, openSoftwareUpdate }
+  const turnOnBatterySaving = useTurnOnBatterySaving(navigator, notify)
   const openTargetAndMarkRead = (entry: InboxEntry) => {
-    const opened = openInboxTarget(entry, targetHandlers)
-    if (opened && entry.card.kind === "notice" && !entry.card.notice.read && entry.answerable) {
-      void change.run([entry], { read: true })
+    if (entry.card.kind === "notice" && entry.card.notice.action?.kind === "turn_on_battery_saving") {
+      void turnOnBatterySaving.run(entry.kernel.id)
+      return
     }
+    const opened = openInboxTarget(entry, targetHandlers)
+    if (opened && !isSavingStopped(entry)) personNotices?.opened(entry)
   }
-  const cardActionsRef = useRef<NotificationCenterCardActions>({ change, mute, answer, passkeys, openRoom, openPage, openTargetAndMarkRead })
-  cardActionsRef.current = { change, mute, answer, passkeys, openRoom, openPage, openTargetAndMarkRead }
+  const offers = (entry: InboxEntry) => {
+    const send = (request: Record<string, unknown>) => navigator.requestKernel(entry.kernel.id, request as Parameters<typeof navigator.requestKernel>[1])
+    return offerActions({
+      kioskLink,
+      grant: (operationId, files) => grantAppFiles(send, entry.card.roomId, operationId, files),
+      take: operationId => takeAppHostAction(send, entry.card.roomId, operationId),
+      takeFile: operationId => takeAppFile(send, entry.card.roomId, operationId),
+      keep: notice => setOfferNotices(keepNotice(notice)),
+    })
+  }
+  const nameFolder = (entry: InboxEntry, choiceId: string, path: string) => answerInboxCard(navigator, entry, choiceId, path)
+  const cardActionsRef = useRef<NotificationCenterCardActions>({ change, mute, answer, passkeys, openRoom, openPage, openTargetAndMarkRead, nameFolder, offers })
+  cardActionsRef.current = { change, mute, answer, passkeys, openRoom, openPage, openTargetAndMarkRead, nameFolder, offers }
   const hasOpenAssistant = Boolean(openAssistant)
 
   const card = (entry: InboxEntry) => (
@@ -541,7 +593,7 @@ export const NotificationCenterWindow = memo(function NotificationCenterWindow({
     />
   )
 
-  const clearableEntries = (items: readonly InboxEntry[]) => items.filter(entry => entry.card.kind === "notice" && entry.answerable)
+  const clearableEntries = (items: readonly InboxEntry[]) => items.filter(entry => entry.card.kind === "notice" && entry.answerable && !isSavingStopped(entry))
 
   const list = (shown: readonly InboxEntry[], allowGroupClear: boolean) => {
     if (!grouped) return <div className="center-card-grid">{shown.map(card)}</div>
@@ -658,7 +710,7 @@ export const NotificationCenterWindow = memo(function NotificationCenterWindow({
     </div>
     {tab === "sources" ? <NotificationSourcesTab navigator={navigator} kernels={kernels} notify={notify} view={sources} show={setSources} />
       : tab === "subscriptions" ? <NotificationSubscriptionsTab navigator={navigator} kernels={kernels} selected={selected} select={setSelected} openTurn={openTurn} />
-      : visibleEntries.length === 0 && !extraCards && !unconfirmed.length ? <PlaceholderView icon="bell" title="Nothing needs you" line="Cards from every Room, App, and machine show up here." role="tabpanel" />
+      : visibleEntries.length === 0 && !offerNotices.length && !extraCards && !unconfirmed.length ? <PlaceholderView icon="bell" title="Nothing needs you" line="Cards from every Room, App, and machine show up here." role="tabpanel" />
       : <div ref={listRef} className="center-list" role="tabpanel"
           onScroll={progressivePending ? () => setPhoneRenderLimit(Number.POSITIVE_INFINITY) : undefined}
           onTouchStart={progressivePending ? () => setPhoneRenderLimit(Number.POSITIVE_INFINITY) : undefined}>
@@ -748,6 +800,7 @@ export const NotificationCenterWindow = memo(function NotificationCenterWindow({
         {hasActiveFilter && filtered.length === 0
           ? <p className="workflow-settings-muted" data-empty-filter>No notifications match these filters.</p>
           : <>
+            {offerNotices.length ? <OfferNotices notices={offerNotices} onDismiss={id => setOfferNotices(current => current.filter(item => item.id !== id))} copy={text => { void window.navigator.clipboard?.writeText(text) }} /> : null}
             {shownNeedsYou.length ? <section className="workflow-settings-section" aria-label="Needs you"><header><span>Needs you</span></header>{list(shownNeedsYou, false)}</section>
               : needsYou.length ? null : unconfirmed.length ? <p className="workflow-settings-muted" data-inbox-unconfirmed>{waitingFor(unconfirmed)}</p> : <p className="workflow-settings-muted">Nothing needs you.</p>}
             {shownAppCards.length ? <section className="workflow-settings-section" aria-label="Apps"><header><span>Apps</span><div className="center-section-actions"><button type="button" className="button-secondary" data-action="clear-apps" disabled={clearableEntries(appCards).length === 0} onClick={() => void change.run(clearableEntries(appCards), { dismiss: true })}>Clear</button></div></header>{list(shownAppCards, true)}</section> : null}

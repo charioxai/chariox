@@ -11,18 +11,25 @@ import WebSocket from "ws"
 import { finalizeDrillArtifacts, prepareDrillArtifacts } from "./lib/drill-artifacts.mjs"
 import {
   JsonRpcClient,
-  fetchJson,
+  createOpenCodeSession,
   hiddenInstruction,
   loadCliIpcModules,
   makeProbe,
+  nextOpenCodeMessageId,
   nowStamp,
+  openCodeEnvironment,
+  openCodeIsWorking,
+  openCodeMessageText,
+  openCodeMessages,
   opencodeTurn,
+  parseOpenCodeModel,
   providerModel,
   readRawProviderOutputs,
   reservePort,
   sessionHasActivePrompt,
   spawnLogged,
   stopChild,
+  submitOpenCodePrompt,
   summarizeProbe,
   unwrap,
   visiblePromptForTurn,
@@ -305,18 +312,15 @@ async function runOpenCodeDrill(options, root) {
   const executable = process.env.CHARIOX_OPENCODE_BIN?.trim() || "opencode"
   const child = spawnLogged(executable, ["serve", "--hostname", "127.0.0.1", "--port", String(port)], {
     cwd: options.worktree,
+    env: openCodeEnvironment(),
     stdout: logs.stdout,
     stderr: logs.stderr,
   })
   try {
     await waitForOpenCode(baseUrl, child)
-    const session = await fetchJson(new URL("/session", baseUrl), {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({}),
-    })
-    const sessionId = session?.id
-    if (!sessionId) throw new Error(`OpenCode session create returned no id: ${JSON.stringify(session)}`)
+    const sessionId = await createOpenCodeSession(
+      baseUrl, options.worktree, parseOpenCodeModel(providerModel(options, provider)),
+    )
     const probe = makeProbe(provider)
     const first = await opencodeTurn(baseUrl, sessionId, options, probe, probe.tokenA, "a")
     await waitForOpenCodeIdle(baseUrl, sessionId, options.timeoutMs)
@@ -326,11 +330,11 @@ async function runOpenCodeDrill(options, root) {
     const midturnSteering = options.includeMidturnSteering
       ? await opencodeMidturnSteeringProbe(baseUrl, sessionId, options, provider)
       : null
-    const messages = await fetchJson(new URL(`/session/${sessionId}/message`, baseUrl))
+    const messages = await openCodeMessages(baseUrl, sessionId)
     const visibleHistory = JSON.stringify(messages)
     return summarizeProbe({
       provider,
-      channel: "POST /session/{id}/prompt_async body.system",
+      channel: "the conversation's instruction entries",
       sessionId,
       tokenA: probe.tokenA,
       tokenB: probe.tokenB,
@@ -352,26 +356,16 @@ async function opencodeMidturnSteeringProbe(baseUrl, sessionId, options, provide
   const secondMarker = `${marker}_SECOND`
   const firstMessageId = nextOpenCodeMessageId()
   const secondMessageId = nextOpenCodeMessageId()
-  const firstBody = opencodePromptBody(options, firstMessageId, [
+  await submitOpenCodePrompt(baseUrl, sessionId, firstMessageId, [
     `Begin your answer with ${firstMarker}.`,
     "Then continue with a deliberately long numbered list from 1 to 120.",
     "Do not mention any second prompt unless one is delivered.",
   ].join(" "))
-  await fetchJson(new URL(`/session/${sessionId}/prompt_async`, baseUrl), {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify(firstBody),
-  }, [200, 204])
   await sleep(750)
   let secondSubmit = "accepted"
   let secondError = null
   try {
-    const secondBody = opencodePromptBody(options, secondMessageId, `Midturn steering probe: include ${secondMarker} in your current answer if you can see this before finishing.`)
-    await fetchJson(new URL(`/session/${sessionId}/prompt_async`, baseUrl), {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify(secondBody),
-    }, [200, 204])
+    await submitOpenCodePrompt(baseUrl, sessionId, secondMessageId, `Midturn steering probe: include ${secondMarker} in your current answer if you can see this before finishing.`, "steer")
   } catch (error) {
     secondSubmit = "rejected"
     secondError = error.message
@@ -384,7 +378,7 @@ async function opencodeMidturnSteeringProbe(baseUrl, sessionId, options, provide
     timeoutMs: Math.min(options.timeoutMs, 90_000),
   })
   return {
-    channel: "opencode prompt_async while session status is busy",
+    channel: "opencode prompt with delivery steer while the conversation is at work",
     firstMessageId,
     secondMessageId,
     secondSubmit,
@@ -395,46 +389,22 @@ async function opencodeMidturnSteeringProbe(baseUrl, sessionId, options, provide
   }
 }
 
-function opencodePromptBody(options, messageId, text) {
-  const body = {
-    messageID: messageId,
-    parts: [{ type: "text", text }],
-    agent: "build",
-    tools: {
-      bash: false,
-      edit: false,
-      write: false,
-      apply_patch: false,
-      multiedit: false,
-      task: false,
-    },
-  }
-  const model = providerModel(options, "opencode")
-  const parsedModel = parseOpenCodeModel(model)
-  if (parsedModel) body.model = parsedModel
-  return body
-}
-
 async function collectOpenCodeMidturnMessages(baseUrl, sessionId, { firstMessageId, secondMessageId, firstMarker, secondMarker, timeoutMs }) {
   const deadline = Date.now() + timeoutMs
-  let lastMessages = []
+  let messages = []
   while (Date.now() < deadline) {
-    lastMessages = await fetchJson(new URL(`/session/${sessionId}/message`, baseUrl)).catch(() => [])
-    const text = JSON.stringify(lastMessages)
-    if (text.includes(firstMarker) && (text.includes(secondMarker) || text.includes(secondMessageId))) break
-    const statusMap = await fetchJson(new URL("/session/status", baseUrl)).catch(() => ({}))
-    if ((statusMap?.[sessionId]?.type ?? "idle") === "idle" && text.includes(firstMarker)) break
+    messages = await openCodeMessages(baseUrl, sessionId)
+    const working = await openCodeIsWorking(baseUrl, sessionId)
+    if (!working && JSON.stringify(messages).includes(secondMessageId)) break
     await sleep(500)
   }
-  const messages = Array.isArray(lastMessages) ? lastMessages : []
-  const firstChildren = messages.filter((message) => message?.info?.parentID === firstMessageId)
-  const secondChildren = messages.filter((message) => message?.info?.parentID === secondMessageId)
-  const output = messages.map((message) =>
-    (message.parts ?? []).map((part) => part.text ?? part.state?.output ?? "").join("")
-  ).join("\n")
+  const second = messages.findIndex((message) => message.id === secondMessageId)
+  const answers = (list) => list.filter((message) => message.type === "assistant")
+  const output = answers(messages).map(openCodeMessageText).join("\n")
   return {
-    firstAssistantChildren: firstChildren.length,
-    secondAssistantChildren: secondChildren.length,
+    firstAssistantMessages: answers(second < 0 ? messages : messages.slice(0, second))
+      .filter((message) => openCodeMessageText(message).includes(firstMarker)).length,
+    secondAssistantMessages: second < 0 ? 0 : answers(messages.slice(second)).length,
     sawFirstMarker: output.includes(firstMarker),
     sawSecondMarker: output.includes(secondMarker),
     outputPreview: output.trim().slice(0, 2000),

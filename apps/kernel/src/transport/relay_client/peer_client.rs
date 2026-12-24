@@ -462,6 +462,7 @@ pub(super) async fn enqueue_peer_request_to_known_kernel_via_relay_authorized(
     // A prompt is not among them: its own loop sends it again and looks in between whether it still counts.
     let resend = (!matches!(request, RelayPeerRequest::SubmitLeasedPrompt { .. }))
         .then(|| (target.clone(), encrypted_request.clone()));
+    let may_run_again = super::peer_replay::may_run_again(&request);
     if !sent_direct {
         let outgoing_tx = outgoing_tx.expect("relay sender checked at enqueue");
         if !is_peer_direct_signaling && router_opt.is_some() {
@@ -511,6 +512,7 @@ pub(super) async fn enqueue_peer_request_to_known_kernel_via_relay_authorized(
         let mut active_rx = response_rx;
         let mut fallback = relay_fallback;
         let mut relay_identity_retry = relay_identity_retry;
+        let mut may_have_run_directly = false;
         let envelope = loop {
             let response = match response_deadline {
                 Some(deadline) => tokio::time::timeout_at(deadline, active_rx).await,
@@ -548,7 +550,7 @@ pub(super) async fn enqueue_peer_request_to_known_kernel_via_relay_authorized(
             let is_direct_disconnect = envelope
                 .error
                 .as_ref()
-                .is_some_and(|e| e.code == "peer_direct_disconnected");
+                .is_some_and(|e| e.code == super::peer_direct::PEER_DIRECT_DISCONNECTED_CODE);
             if is_direct_disconnect || stale_direct_identity {
                 if let Some((fb_target, fb_encrypted, sent_at)) = fallback.take() {
                     if stale_direct_identity {
@@ -559,7 +561,7 @@ pub(super) async fn enqueue_peer_request_to_known_kernel_via_relay_authorized(
                     {
                         return Err(DaemonError::RelayTransport {
                             operation: "read relay peer response",
-                            code: "peer_direct_ambiguous_disconnect".into(),
+                            code: super::peer_direct::PEER_DIRECT_AMBIGUOUS_CODE.into(),
                             message: "direct peer link dropped past replay retention window; reconcile before retrying".into(),
                             retryable: false,
                         });
@@ -583,6 +585,7 @@ pub(super) async fn enqueue_peer_request_to_known_kernel_via_relay_authorized(
                             encrypted_request: fb_encrypted,
                         };
                         if send_outgoing_envelope(&tx, retry_env).is_ok() {
+                            may_have_run_directly = is_direct_disconnect && !may_run_again;
                             active_rx = new_rx;
                             continue;
                         }
@@ -645,7 +648,20 @@ pub(super) async fn enqueue_peer_request_to_known_kernel_via_relay_authorized(
                 message: "persistent peer response came from another kernel".into(),
             });
         }
-        if let Some(error) = envelope.error {
+        if let Some(mut error) = envelope.error {
+            // The relay refused only the repeat. The other kernel may have run the request it got
+            // over the direct link, so the refusal must not read as "never ran".
+            let repeat_refused = relay_refusal
+                || chariox_relay::protocol::REFUSALS_IN_THE_TARGETS_NAME
+                    .contains(&error.code.as_str());
+            if may_have_run_directly && repeat_refused {
+                error.message = format!(
+                    "the direct link was lost before the answer, and the relay refused the repeat: {} ({})",
+                    error.message, error.code
+                );
+                error.code = super::peer_direct::PEER_DIRECT_DISCONNECTED_CODE.into();
+                error.retryable = true;
+            }
             trace.log_completed(
                 "relay_error",
                 Some(&error.message),

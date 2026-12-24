@@ -4,6 +4,7 @@
 // it brings it back), then the Desks overview and the shortcut list. When the
 // windows no longer fit the bar they collapse into the prototype's
 // "Open windows" menu.
+import { SteadyTitle } from "../design-system/SteadyTitle.js"
 import { cachedViewMarks } from "../platform/os-view-cache-window.js"
 import { Fragment, memo, useCallback, useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react"
 import { createPortal } from "react-dom"
@@ -19,7 +20,8 @@ import { MachineChip } from "./machine-chip.js"
 
 import { Icon } from "./icon.js"
 import { ActionControl } from "./action-control.js"
-import { windowIcon, windowTitle } from "./window-title.js"
+import { WindowIcon } from "./window-icon.js"
+import { windowTitle } from "./window-title.js"
 
 type OpenRoomActivities = Readonly<Record<string, string | null>>
 const EMPTY_ACTIVITIES: OpenRoomActivities = {}
@@ -144,6 +146,7 @@ export const SystemBar = memo(function SystemBar({ clock, status, isPoppedOut = 
   const reveal = (frame: WindowFrame) => { setMenuOpen(false); onReveal(frame.id) }
   const [providerMenuOpen, setProviderMenuOpen] = useState(false)
   const visibleWindows = desk ? visibleDeskWindows(desk) : []
+  const openWindows = visibleWindows.map(frame => frame.id).join(" ")
   return (
     <header className="system-bar" aria-label="System bar" data-provider-menu-open={providerMenuOpen ? "true" : undefined} {...cachedViewMarks("system-bar", true)}>
       <span className="system-dock-slot"><ActionControl action="dock.hide"><button type="button" className="bar-button" data-action="toggle-dock" data-tooltip-shortcut="toggleDock" data-tooltip={dockAction} data-tooltip-placement="bottom" aria-label={dockAction} aria-expanded={!dockHidden} onClick={onToggleDock}><Icon name="panel" /></button></ActionControl></span>
@@ -158,10 +161,10 @@ export const SystemBar = memo(function SystemBar({ clock, status, isPoppedOut = 
             const audio = windowAudio?.(frame.id) ?? null
             return (
               <div key={frame.id} className={`system-window-reference${focused ? " active" : ""}${poppedOut ? " popped-out" : frame.minimized ? " minimized" : ""}${audio?.playing ? " playing-audio" : ""}`} data-has-reveal="true" data-window-audio={audio?.playing ? "playing" : undefined}>
-                <ActionControl action="window.focus"><button type="button" className="system-window-reveal" data-action="reveal-window" data-reveal-window={frame.id} data-tooltip={poppedOut ? `${title}, open in browser tab` : title} data-tooltip-overflow="span" data-tooltip-icon-only data-tooltip-placement="bottom"
+                <ActionControl action="window.focus"><button type="button" className="system-window-reveal" data-action="reveal-window" data-reveal-window={frame.id} data-tooltip={poppedOut ? `${title}, open in browser tab` : title} data-tooltip-overflow=".system-window-label" data-tooltip-icon-only data-tooltip-placement="bottom"
                   aria-label={`${poppedOut ? `${title}, open in browser tab` : frame.minimized ? `${title}, minimized` : title}${activity && activity !== "idle" ? `, ${activity.replace("-", " ")}` : ""}${audio?.playing ? ", playing audio" : ""}`} aria-current={focused ? "true" : undefined} onClick={() => reveal(frame)}>
-                  <Icon name={windowIcon(tab)} />
-                  <span className="system-window-label">{title}</span>
+                  <WindowIcon tab={tab} />
+                  <SteadyTitle className="system-window-label" title={title} row={openWindows} />
                   {poppedOut ? <Icon name="popout" className="window-reference-popout" /> : null}
                 </button></ActionControl>
                 {audio?.playing ? <button type="button" className="system-window-audio" data-action="mute-system-window-audio" aria-label={`Mute audio in ${title}`} data-tooltip="Mute audio" data-tooltip-placement="bottom" onClick={() => audio.mute()}><Icon name="speaker" /></button> : null}
@@ -183,7 +186,7 @@ export const SystemBar = memo(function SystemBar({ clock, status, isPoppedOut = 
                 return (
                   <div key={frame.id} className={`provider-account window-menu-reference${focused ? " active" : ""}`}>
                     <ActionControl action="window.focus"><button type="button" role="menuitem" className="window-menu-reveal" data-reveal-window={frame.id} aria-label={`${poppedOut ? `${title}, open in browser tab` : frame.minimized ? `${title}, minimized` : title}${activity && activity !== "idle" ? `, ${activity.replace("-", " ")}` : ""}`} onClick={() => reveal(frame)}>
-                      <span className="provider-account-copy window-menu-copy"><Icon name={windowIcon(tab)} /><span className="provider-account-name">{title}</span></span>
+                      <span className="provider-account-copy window-menu-copy"><WindowIcon tab={tab} /><span className="provider-account-name">{title}</span></span>
                       <span className="provider-account-usage">{poppedOut ? "Browser tab" : focused ? "Focused" : frame.minimized ? "Minimized" : "Open"}</span>
                     </button></ActionControl>
                     <ActionControl action="window.close"><button type="button" role="menuitem" className="system-window-close" data-action="close-system-window" data-close-window={frame.id} aria-label={`Close ${title} window`} onClick={() => close(frame)}><Icon name="close" /></button></ActionControl>

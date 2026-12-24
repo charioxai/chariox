@@ -15,6 +15,7 @@ import { holdRoomBrowserLink } from "./room-browser-link.js"
 import { useCardForeground } from "./card-foreground.js"
 import { keepCardForeground } from "../kernel-browser/foreground-claim.js"
 import { ActionControl } from "./action-control.js"
+import { useActionFailureNotice } from "./data/data-context.js"
 import { ensureInteractionBrowserRegionStyles } from "./interaction-browser-region-styles.js"
 import { setBrowserRegionSnapshot, useBrowserCommands } from "./ui-actions/browser-commands.js"
 import { reportUiError } from "./ui-error.js"
@@ -315,6 +316,8 @@ export const InteractionBrowserRegion = memo(function InteractionBrowserRegion({
   const onMode = useCallback((value: BrowserPaintMode) => setMode(value), [])
   const claimCard = useCardForeground(client, shownTab.tab_id, region.generation, mode === "mirror" || mode === "video")
   const onError = useCallback((message: string) => { if (message) reportUiError("interaction.browser-region", message) }, [])
+  const notify = useActionFailureNotice()
+  const onInputLost = useCallback((message: string) => notify?.(message), [notify])
   const scale = frameScale(frame, width, cropMax)
   const cardWidth = regionCardWidth(frame, chromeX)
   const cropHeight = regionCropHeight(frame, cropMax)
@@ -356,7 +359,7 @@ export const InteractionBrowserRegion = memo(function InteractionBrowserRegion({
       {!client && !roomBinding || mode !== "mirror" && mode !== "video" ? <p className="interaction-region-status" role="status">{!client && !roomBinding || mode === null ? "Connecting to page…" : "The page is reconnecting. You can continue in the full tab."}</p> : null}
       {(view || roomBinding && browser.room) && width > 0 ? <div className="interaction-region-scroll" style={{ width: viewport.width * scale, height: viewport.height * scale }}>
         <div className="interaction-region-page" style={{ width: viewport.width, height: viewport.height, transform: `scale(${scale})` }}>
-        {roomBinding && browser.room ? <RoomBoundBrowserPage key={JSON.stringify([roomBinding,region.generation,region.document_id])} host={browser.host} kernelId={browser.kernelId} binding={roomBinding} region={region} context={browser.room} onPaint={onRoomPaint} onError={onError}/> : view ? <BrowserPageSurface view={view} current={false} fixedViewport={viewport} quiet track={track} onMode={onMode} onError={onError} onNavigation={onNavigation} onActivity={claimCard} onViewport={onViewport} /> : null}
+        {roomBinding && browser.room ? <RoomBoundBrowserPage key={JSON.stringify([roomBinding,region.generation,region.document_id])} host={browser.host} kernelId={browser.kernelId} binding={roomBinding} region={region} context={browser.room} onPaint={onRoomPaint} onError={onError}/> : view ? <BrowserPageSurface view={view} current={false} fixedViewport={viewport} quiet track={track} onMode={onMode} onError={onError} onInputLost={onInputLost} onNavigation={onNavigation} onActivity={claimCard} onViewport={onViewport} /> : null}
         </div>
       </div> : null}
     </div>

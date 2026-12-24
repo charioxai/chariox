@@ -2,7 +2,7 @@
 //! reason: to the parent through `child_finished`, else to the agents whose messages started the
 //! turn, else to the owner's Inbox. The Room always reads why it stopped. A person's Stop and a
 //! turn that answered tell nobody.
-use super::child_finished::{family, team_with, Team};
+use super::child_finished::{family, team_with, Family, Team};
 use super::*;
 use crate::durable_state::agent_lifecycle::InboxEvent;
 
@@ -328,6 +328,17 @@ async fn row1477_unresponsive_provider_retries_same_request_with_backoff_before_
             .all(|notice| !notice.contains("send it again")),
         "must not emit a 'send it again' notice before automatic retry backoff runs"
     );
+    let tasks = runtime
+        .owned
+        .durable_state_store
+        .agent_tasks(Some(room), Some(lead))
+        .unwrap();
+    assert!(
+        tasks
+            .iter()
+            .all(|task| !format!("{task:?}").contains("Send the request again")),
+        "the agent's own line must not ask for a message the kernel is about to send: {tasks:?}"
+    );
 
     // Wait for the bounded backoff retry to re-submit the exact same request.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
@@ -351,6 +362,392 @@ async fn row1477_unresponsive_provider_retries_same_request_with_backoff_before_
         Some(original_text.as_str()),
         "kernel must automatically retry the exact same request after provider stops responding"
     );
+}
+
+/// Row 1960: the repeat waits in the stored queue, so the kernel that restarts before it is due
+/// sends it. A message that already waits goes on instead, and the person reads why the first one
+/// stopped.
+#[tokio::test]
+async fn the_repeat_of_an_unanswered_turn_survives_a_restart_and_yields_to_a_waiting_message() {
+    for message_waits in [false, true] {
+        let team = family("unanswered-repeat-stored", 0, None, true).await;
+        let (runtime, room, lead) = (&team.runtime, team.room.as_str(), team.parent.as_str());
+        // Never due while this test runs: only the restart may start it.
+        runtime
+            .owned
+            .goal_continuation_retry_base_ms
+            .store(3_600_000, std::sync::atomic::Ordering::Relaxed);
+        let state = || {
+            let session = runtime.owned.session_store.get_session(room).unwrap();
+            runtime.owned.prompt_state_owner.state_parts(&session, lead)
+        };
+        let first = state().0.expect("the lead's turn runs");
+        if message_waits {
+            let next = crate::session::PromptQueueItem::new(
+                "next-message",
+                first.source_attachment_id(),
+                lead,
+                "the next message",
+                crate::session::PromptStatus::Queued,
+            );
+            runtime
+                .submit_prepared_prompt(crate::app::KernelPreparedPromptSubmission {
+                    session_id: room.into(),
+                    prompt: next,
+                    force_queue: false,
+                    refresh_projection: true,
+                })
+                .await
+                .unwrap();
+        }
+
+        let unanswered = crate::provider::TurnOutcome::new(
+            crate::provider::TurnOutcomeKind::StreamEnded,
+            true,
+            STALL_REASON,
+        );
+        fail_turn(runtime, room, lead, first.id(), unanswered).await;
+
+        let repeat_id = format!("repeat:{}", first.id());
+        let (active, queued) = state();
+        let waiting: Vec<_> = queued.iter().map(|prompt| prompt.id()).collect();
+        assert_eq!(
+            owner_notices(runtime, room).len(),
+            usize::from(message_waits),
+            "the person reads that a turn stopped only when nothing repeats it"
+        );
+        if message_waits {
+            assert!(
+                active
+                    .iter()
+                    .chain(&queued)
+                    .all(|prompt| prompt.id() != repeat_id),
+                "active {active:?}, waiting {waiting:?}"
+            );
+            continue;
+        }
+        assert!(active.is_none(), "the repeat is not due yet: {active:?}");
+        assert_eq!(waiting, [repeat_id.as_str()]);
+        let stored = runtime
+            .owned
+            .durable_state_store
+            .load_events_after(0)
+            .unwrap()
+            .iter()
+            .any(|event| event.payload.to_string().contains(&repeat_id));
+        assert!(stored, "a kernel that stops now must find the repeat again");
+
+        let mut recovery = runtime.spawn_durable_restart_recovery();
+        recovery.wait().await;
+        let repeated = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                if let Some(prompt) = state().0 {
+                    return prompt;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the restarted kernel sends the request again");
+        assert_eq!(repeated.id(), repeat_id);
+        assert_eq!(repeated.prompt(), first.prompt());
+        assert!(state().1.is_empty(), "it is sent once");
+    }
+}
+
+/// Row 1960: when the repeat cannot be written down, nothing sends the request again. The turn then
+/// ends as stopped and the person reads it, instead of the request getting lost without a word.
+#[tokio::test]
+async fn an_unanswered_turn_whose_repeat_cannot_be_stored_is_told_as_stopped() {
+    let team = family("unanswered-repeat-refused", 0, None, true).await;
+    let (runtime, room, lead) = (&team.runtime, team.room.as_str(), team.parent.as_str());
+    runtime
+        .owned
+        .goal_continuation_retry_base_ms
+        .store(10, std::sync::atomic::Ordering::Relaxed);
+    let state = || {
+        let session = runtime.owned.session_store.get_session(room).unwrap();
+        runtime.owned.prompt_state_owner.state_parts(&session, lead)
+    };
+    let first = state().0.expect("the lead's turn runs");
+    let repeat_id = format!("repeat:{}", first.id());
+    let fault = rusqlite::Connection::open(runtime.owned.durable_state_store.path()).unwrap();
+    fault
+        .execute_batch(&format!(
+            "CREATE TRIGGER refuse_the_repeat BEFORE INSERT ON durable_state_events
+             WHEN NEW.kind = '{}' AND instr(NEW.payload_json, '{repeat_id}') > 0
+             BEGIN SELECT RAISE(FAIL, 'injected repeat write failure'); END;",
+            crate::durable_prompt_state::DURABLE_PROMPT_STATE_EVENT_KIND,
+        ))
+        .unwrap();
+
+    let unanswered = crate::provider::TurnOutcome::new(
+        crate::provider::TurnOutcomeKind::StreamEnded,
+        true,
+        STALL_REASON,
+    );
+    fail_turn(runtime, room, lead, first.id(), unanswered).await;
+
+    let notices = owner_notices(runtime, room);
+    assert_eq!(notices.len(), 1, "the person reads it once: {notices:?}");
+    assert!(notices[0]
+        .body
+        .as_deref()
+        .is_some_and(|body| body.contains(STALL_REASON)));
+    // Also after the write works again: the person was told, so nothing sends it by itself.
+    fault
+        .execute_batch("DROP TRIGGER refuse_the_repeat;")
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let (active, queued) = state();
+    assert!(active.is_none(), "{active:?}");
+    assert!(queued.is_empty(), "{queued:?}");
+    let repeat_task = runtime
+        .owned
+        .durable_state_store
+        .agent_turn_task(room, lead, &repeat_id)
+        .unwrap();
+    assert!(repeat_task.is_none(), "{repeat_task:?}");
+}
+
+/// Row 1601: when the Antigravity process crashes mid-turn (`TurnOutcomeKind::ProviderCrashed`),
+/// the agent must continue by itself ONCE without re-sending the already-executed original step
+/// verbatim into the resumed session; if the continuation also crashes, it must stop retrying
+/// and surface a clear failure message.
+#[tokio::test]
+async fn row1601_dead_antigravity_provider_crash_continues_once_without_resending_executed_step_and_reports_if_second_fails(
+) {
+    let team = family("row1601-crash-continue-once", 0, None, true).await;
+    let (runtime, room, lead) = (&team.runtime, team.room.as_str(), team.parent.as_str());
+    runtime
+        .owned
+        .goal_continuation_retry_base_ms
+        .store(40, std::sync::atomic::Ordering::Relaxed);
+    // Preserve the Antigravity session id just as `preserve_antigravity_resume_state` does
+    // before settling a mid-turn process exit: the resumed conversation already holds the
+    // original prompt and any step executed before the crash.
+    runtime
+        .owned
+        .agent_store
+        .set_agent_provider_resume_state(
+            lead,
+            crate::provider::ProviderResumeState::from_antigravity_session_id(
+                "ag-r1601-resumed-session",
+            ),
+        )
+        .unwrap();
+
+    let session = runtime.owned.session_store.get_session(room).unwrap();
+    let initial = runtime
+        .owned
+        .prompt_state_owner
+        .active_prompt_for_agent(&session, lead)
+        .expect("the lead's turn runs");
+    let original_id = initial.id().to_owned();
+    let original_text = initial.prompt().to_owned();
+
+    let crash_reason = "Antigravity stopped unexpectedly before finishing the reply.";
+    let crash = crate::provider::TurnOutcome::new(
+        crate::provider::TurnOutcomeKind::ProviderCrashed,
+        true,
+        crash_reason,
+    );
+    fail_turn(runtime, room, lead, &original_id, crash.clone()).await;
+
+    assert!(
+        owner_notices(runtime, room).is_empty(),
+        "first mid-turn provider crash must retry automatically instead of surfacing a stopped notice"
+    );
+
+    // Wait for the single automatic continuation prompt to start.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    let mut continued: Option<(String, String)> = None;
+    while std::time::Instant::now() < deadline {
+        let current_session = runtime.owned.session_store.get_session(room).unwrap();
+        if let Some(active) = runtime
+            .owned
+            .prompt_state_owner
+            .active_prompt_for_agent(&current_session, lead)
+        {
+            if active.id() != original_id {
+                continued = Some((active.id().to_owned(), active.prompt().to_owned()));
+                break;
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    let (retry_id, retry_text) = continued
+        .expect("agent must continue by itself once after a mid-turn provider process crash");
+    assert_ne!(
+        retry_text, original_text,
+        "resumed crash continuation must not re-send the original already-executed request verbatim"
+    );
+    assert!(
+        retry_text.to_ascii_lowercase().contains("do not repeat"),
+        "resumed crash continuation must explicitly instruct not to repeat executed steps: {retry_text:?}"
+    );
+
+    // If the continuation also crashes, it must NOT retry a second time and must surface a clear message.
+    fail_turn(runtime, room, lead, &retry_id, crash).await;
+
+    let notices = owner_notices(runtime, room);
+    assert_eq!(
+        notices.len(),
+        1,
+        "second crash must surface a clear failure notice: {notices:?}"
+    );
+    assert!(
+        notices[0]
+            .body
+            .as_deref()
+            .is_some_and(|body| body.contains(crash_reason)),
+        "failure notice must carry the clear crash reason: {notices:?}"
+    );
+    assert!(
+        runtime
+            .session_notices_for_test(room)
+            .iter()
+            .any(|notice| notice.contains(crash_reason)),
+        "room notice must carry the clear crash reason"
+    );
+
+    // Confirm no second retry is started after the backoff window.
+    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    let final_session = runtime.owned.session_store.get_session(room).unwrap();
+    assert!(
+        runtime
+            .owned
+            .prompt_state_owner
+            .active_prompt_for_agent(&final_session, lead)
+            .is_none(),
+        "provider crash must only auto-continue once, not loop on repeated crashes"
+    );
+}
+
+fn mid_turn_crash() -> crate::provider::TurnOutcome {
+    crate::provider::TurnOutcome::new(
+        crate::provider::TurnOutcomeKind::ProviderCrashed,
+        true,
+        "Antigravity stopped unexpectedly before finishing the reply.",
+    )
+}
+
+/// The lead's running turn, on a conversation that Antigravity can resume.
+fn resumable_lead_turn(team: &Family, retry_base_ms: u64) -> crate::session::PromptQueueItem {
+    let owned = &team.runtime.owned;
+    owned
+        .goal_continuation_retry_base_ms
+        .store(retry_base_ms, std::sync::atomic::Ordering::Relaxed);
+    owned
+        .agent_store
+        .set_agent_provider_resume_state(
+            &team.parent,
+            crate::provider::ProviderResumeState::from_antigravity_session_id("ag-r1601-session"),
+        )
+        .unwrap();
+    let session = owned.session_store.get_session(&team.room).unwrap();
+    owned
+        .prompt_state_owner
+        .active_prompt_for_agent(&session, &team.parent)
+        .expect("the lead's turn runs")
+}
+
+/// Waits up to 3 s for `find` to see the prompt a crash retry sent.
+async fn retried_prompt(
+    find: impl Fn() -> Option<crate::session::PromptQueueItem>,
+) -> crate::session::PromptQueueItem {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        if let Some(prompt) = find() {
+            return prompt;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the interrupted request must not be lost"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+}
+
+/// Row 1601: a message that starts a turn before the retry must not swallow the interrupted
+/// request; its continuation waits in the queue and names the request.
+#[tokio::test]
+async fn row1601_crash_continuation_waits_behind_a_message_that_came_first() {
+    let team = family("row1601-crash-then-message", 0, None, true).await;
+    let (runtime, room, lead) = (&team.runtime, team.room.as_str(), team.parent.as_str());
+    let interrupted = resumable_lead_turn(&team, 400);
+    fail_turn(runtime, room, lead, interrupted.id(), mid_turn_crash()).await;
+
+    let agent = runtime.owned.agent_store.get_agent(lead).unwrap();
+    let attachment = runtime
+        .ensure_agent_message_attachment(room, &agent)
+        .unwrap();
+    let mut message = crate::app::KernelPreparedPromptSubmission {
+        session_id: room.into(),
+        prompt: crate::session::PromptQueueItem::new(
+            runtime.owned.session_store.reserve_prompt_id(),
+            attachment,
+            lead,
+            "a message that came first",
+            crate::session::PromptStatus::Queued,
+        ),
+        force_queue: false,
+        refresh_projection: true,
+    };
+    message
+        .prepare_task_prompt_identity(|| runtime.owned.session_store.reserve_prompt_id())
+        .unwrap();
+    runtime.submit_prepared_prompt(message).await.unwrap();
+
+    let queued = retried_prompt(|| {
+        let session = runtime.owned.session_store.get_session(room).unwrap();
+        runtime
+            .owned
+            .prompt_state_owner
+            .peek_next_queued_prompt(&session, lead)
+    })
+    .await;
+    assert!(
+        queued.prompt().contains("Do not repeat"),
+        "{:?}",
+        queued.prompt()
+    );
+    assert!(
+        queued
+            .hidden_system_context()
+            .contains(interrupted.prompt()),
+        "after another turn the continuation must say which request was interrupted"
+    );
+}
+
+/// Row 1601: when the program ends before it received the request, the resumed conversation
+/// does not hold it, so the whole request is sent again.
+#[tokio::test]
+async fn row1601_crash_before_delivery_sends_the_whole_request_again() {
+    let team = family("row1601-crash-before-delivery", 0, None, true).await;
+    let (runtime, room, lead) = (&team.runtime, team.room.as_str(), team.parent.as_str());
+    let undelivered = resumable_lead_turn(&team, 40);
+    let session = runtime.owned.session_store.get_session(room).unwrap();
+    runtime
+        .owned
+        .prompt_state_owner
+        .set_active_prompt_status_for_test(
+            &session,
+            lead,
+            crate::session::PromptStatus::Dispatching,
+        );
+    fail_turn(runtime, room, lead, undelivered.id(), mid_turn_crash()).await;
+
+    let resent = retried_prompt(|| {
+        let session = runtime.owned.session_store.get_session(room).unwrap();
+        runtime
+            .owned
+            .prompt_state_owner
+            .active_prompt_for_agent(&session, lead)
+            .filter(|prompt| prompt.id() != undelivered.id())
+    })
+    .await;
+    assert_eq!(resent.prompt(), undelivered.prompt());
 }
 
 /// Row 1477 (Miguel 19:02Z): failure/stopped notices go to the agent's parent/coordinator FIRST,
@@ -823,4 +1220,185 @@ async fn row1438_failed_inbox_turn_counts_between_visible_turns() {
             }
         }
     }
+}
+
+/// Row 1509: a built-in stand-in provider (`unresponsive-structured`) accepts a prompt and then
+/// stops answering structured output polls. Chariox settles the turn with a plain-language
+/// `StreamEnded` notice + next step, fails any in-progress tool call, and clears running state at
+/// once — for every provider.
+#[tokio::test]
+async fn row1509_unresponsive_standin_tells_the_conversation_and_clears_running_state() {
+    let worktree = crate::test_support::TestWorktree::new("row1509-unresponsive-standin");
+    let mut app = DaemonApp::bootstrap(crate::config::DaemonConfig::for_tests())
+        .expect("daemon bootstrap should succeed");
+    let (session, agent) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(worktree.session_request())
+        .expect("session should be created");
+    let attachment = crate::app::KernelSessionService::new(&mut app)
+        .attach(crate::attachment::AttachRequest::new(
+            session.id(),
+            "client-row1509",
+            crate::attachment::ClientCapabilityLevel::FullTerminal,
+        ))
+        .expect("attachment should attach");
+    let request = crate::provider::LaunchProviderRequest::new(
+        session.id(),
+        "dev-stub",
+        "unresponsive-structured",
+        "default",
+        "unresponsive-structured",
+    )
+    .with_agent_id(agent.id());
+    let mut run = crate::provider::RuntimeProviderRun::new(
+        "provider-run-row1509-unresponsive",
+        &request,
+        crate::provider::ProviderLaunchResult {
+            endpoint_mode: crate::provider::AgentEndpointMode::External,
+            process_label: "unresponsive-structured".to_string(),
+            pty_target: None,
+            pty_program: None,
+            pty_args: Vec::new(),
+            pty_env: std::collections::BTreeMap::new(),
+            pty_env_remove: Vec::new(),
+            working_directory: None,
+            structured_endpoint: Some("test-unresponsive-structured".to_string()),
+        },
+    );
+    run.mark_running();
+    app.providers_mut().insert_run_for_test(run.clone());
+    app.sessions
+        .set_active_provider_run(session.id(), Some(run.id().to_string()))
+        .expect("active provider run should be set");
+    app.update_provider_run_projection(run.clone());
+    let prompt = crate::session::PromptQueueItem::new(
+        app.sessions_mut().reserve_prompt_id(),
+        attachment.id(),
+        agent.id(),
+        "Check build status\n",
+        crate::session::PromptStatus::Queued,
+    );
+    app.prompt_owner_submit_prepared_prompt(session.id(), prompt, false)
+        .expect("prompt should start");
+    let prompt_id = app
+        .prompt_owner_active_prompt_for_agent_snapshot(session.id(), agent.id())
+        .expect("prompt state should load")
+        .expect("prompt should be active")
+        .id()
+        .to_string();
+    app.mark_active_prompt_delivery(
+        session.id(),
+        agent.id(),
+        &prompt_id,
+        crate::session::DurablePromptDeliveryPhase::Delivered,
+        Some(run.id().to_string()),
+        None,
+    )
+    .expect("structured prompt dispatch should be durable");
+
+    let app = Arc::new(Mutex::new(app));
+    let runtime = owned_runtime_state(&app).await;
+    let tool_bytes = serde_json::to_vec(&serde_json::json!({
+        "id": "tool-call-1",
+        "tool": "run_command",
+        "status": "running",
+        "input": {"command": "pnpm test"}
+    }))
+    .unwrap();
+    runtime
+        .owned
+        .prompt_activity
+        .write()
+        .entry(run.id().to_string())
+        .or_default()
+        .observe_provider_tool(Some("tool-call-1"), &tool_bytes);
+    assert!(
+        runtime
+            .owned
+            .prompt_activity
+            .read()
+            .get(run.id())
+            .is_some_and(|state| state.has_active_provider_tools()),
+        "running tool must be active before provider stops responding"
+    );
+
+    // Drive the real structured output pump through the built-in `unresponsive-structured`
+    // stand-in until repeated unresponsive poll failures settle the turn.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    let mut settled_error = None;
+    while tokio::time::Instant::now() < deadline {
+        runtime
+            .owned
+            .structured_output_records
+            .mark_output_ready(run.id().to_string());
+        match runtime
+            .pump_owned_structured_provider_output(
+                session.id(),
+                run.id(),
+                vec![attachment.id().to_string()],
+            )
+            .await
+        {
+            Ok(_) => tokio::time::sleep(std::time::Duration::from_millis(15)).await,
+            Err(error) => {
+                settled_error = Some(error);
+                break;
+            }
+        }
+    }
+    let settled_error =
+        settled_error.expect("unresponsive-structured stand-in must settle after repeated polls");
+    assert!(
+        crate::provider::is_unresponsive_provider_error(&settled_error),
+        "built-in stand-in error must classify as unresponsive: {settled_error:?}"
+    );
+
+    // 1. Running state is cleared immediately.
+    assert!(
+        runtime
+            .owned
+            .session_snapshot(session.id())
+            .unwrap()
+            .active_prompt_for_agent(agent.id())
+            .is_none(),
+        "active prompt must clear immediately when Chariox ends an unresponsive turn"
+    );
+
+    // 2. Agent activity records StreamEnded with plain-language notice + next step.
+    let session_state = runtime.owned.session_snapshot(session.id()).unwrap();
+    let activity = runtime.agent_activity_for_session(&session_state);
+    let completed = activity
+        .get(agent.id())
+        .and_then(|entry| entry.last_completed_turn.as_ref())
+        .expect("settled turn must appear in agent activity");
+    assert_eq!(
+        completed.settlement_status,
+        crate::git_observer::CompletedTurnSettlementStatus::Failed
+    );
+    let failure = completed
+        .provider_termination
+        .as_ref()
+        .and_then(|termination| termination.failure.as_ref())
+        .expect("unresponsive turn must record TurnOutcome");
+    assert_eq!(
+        (failure.kind, failure.retryable),
+        (crate::provider::TurnOutcomeKind::StreamEnded, true)
+    );
+    assert!(
+        failure.notice().ends_with(
+            " stopped responding, so Chariox stopped this reply. Send the request again."
+        ),
+        "expected plain-language notice + next step, got {:?}",
+        failure.reason
+    );
+
+    // 3. Pending tool call is settled and no longer left running.
+    assert!(
+        !runtime
+            .owned
+            .prompt_activity
+            .read()
+            .get(run.id())
+            .is_some_and(|state| state.has_active_provider_tools()),
+        "in-progress tool calls must be settled when an unresponsive turn ends"
+    );
 }

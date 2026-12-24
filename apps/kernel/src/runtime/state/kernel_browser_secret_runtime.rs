@@ -285,12 +285,18 @@ impl KernelRuntimeState {
         let protection = &self.owned.kernel_browser_secret_observations;
         // Profile-directory identity survives restart, so revocation discovers
         // dormant browsers too. Never enumerate or read their profile contents.
-        for scope in self
+        // The owner's scope is always "local", but a second account's profile
+        // directory has another name: name that scope itself.
+        let mut scopes = self
             .owned
             .kernel_browser_host
             .profile_keys()
-            .map_err(host_error)?
-        {
+            .map_err(host_error)?;
+        let own = KernelBrowserHost::profile_key("local");
+        if !scopes.contains(&own) {
+            scopes.push(own);
+        }
+        for scope in scopes {
             let _barrier = self.kernel_browser_exclusive(&scope).await?;
             if protection.uses_vault_key(&scope, key)? {
                 protection.forget(&scope)?;
@@ -1257,6 +1263,41 @@ mod tests {
         assert_eq!(
             recovered.scrub_text_or_withhold(&KernelBrowserHost::profile_key("other"), "benign"),
             "benign"
+        );
+    }
+    #[tokio::test]
+    async fn vault_retirement_reaches_the_owner_when_only_another_accounts_profile_exists() {
+        use super::super::browser_controller_action_execution_runtime_state::computer_input_reconcile_test_support::TestRoom;
+        use super::super::room_secret_observation::RoomSecretObservations;
+        let root = crate::test_support::TestWorktree::new("md5-second-account");
+        let mut room = TestRoom::new("md5-second-account");
+        let config = room.runtime.owned.config_projection.snapshot();
+        let host = KernelBrowserHost::new(root.path().join("runtime"));
+        std::fs::create_dir_all(host.profile_root("second-account")).unwrap();
+        assert_eq!(
+            host.profile_keys().unwrap(),
+            [KernelBrowserHost::profile_key("second-account")]
+        );
+        room.runtime.owned.kernel_browser_host = host;
+        room.runtime.owned.kernel_browser_secret_observations =
+            RoomSecretObservations::new(root.path().join("observations"), BTreeSet::new())
+                .with_identity(&config.relay_private_key);
+        let scope = KernelBrowserHost::profile_key("local");
+        let store = &room.runtime.owned.kernel_browser_secret_observations;
+        store
+            .register_credential_source(&scope, Some("login"))
+            .unwrap();
+        store
+            .register(&scope, "synthetic-md5-second-account")
+            .unwrap();
+        room.runtime
+            .revoke_vault_observation_values("login")
+            .await
+            .unwrap();
+        assert!(!store.uses_vault_key(&scope, "login").unwrap());
+        assert_eq!(
+            store.scrub_text_or_withhold(&scope, "echo synthetic-md5-second-account"),
+            "echo [redacted]"
         );
     }
     #[test]

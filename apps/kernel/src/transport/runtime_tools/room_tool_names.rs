@@ -15,7 +15,8 @@ pub(crate) fn room_name(meta: &str) -> Option<String> {
         | MESSAGES_SEND
         | MESSAGES_GET_RULES
         | MESSAGES_SET_RULES
-        | MESSAGES_PROPOSE_REPLY => meta.into(),
+        | MESSAGES_PROPOSE_REPLY
+        | MESSAGES_DELETE_MESSAGE => meta.into(),
         META_HISTORY_SEARCH_TOOL => "chariox.history.search".into(),
         META_SESSION_OVERVIEW_TOOL => "chariox.room.overview".into(),
         META_RUN_COMMAND_TOOL => "chariox.room.run_command".into(),
@@ -82,7 +83,7 @@ pub(crate) fn room_runtime_tool_specs() -> Vec<RuntimeToolSpec> {
             return Some(spec);
         }
         if spec.name == "chariox.history.turn" {
-            spec.description = "Read a room peer's sanitized public turn events. Private reasoning, hidden context and unknown legacy provenance are excluded.".into();
+            spec.description = "Read a peer's public turn events; in another room only the answer of an agent you started or asked (exact agent_ref, turn_ref). No private reasoning or hidden context.".into();
             return Some(spec);
         }
         spec.description = if spec.name == "chariox.room.run_command" {

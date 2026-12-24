@@ -1,5 +1,8 @@
 //! The home kernel owns the decision for a stalled turn, including turns that run on a lease.
+//! A turn stalls in two ways: its provider went quiet, or a command it runs stands still
+//! (row 1964). Each is one decision in the agent's pane, told to the agent above it.
 use super::*;
+use crate::runtime::process_resources::StillCommand;
 use crate::runtime::projection::{AgentPromptRuntimeStatus, AgentWaitKind, STALLED_AFTER_MS};
 use crate::session::{RuntimeInteraction, RuntimeSession};
 
@@ -40,6 +43,8 @@ struct StallNotice {
     prompt: String,
     run: Option<String>,
     quiet_since_ms: u64,
+    /// The command that stands still; `None` for a quiet provider.
+    still: Option<StillCommand>,
 }
 
 impl StallNotice {
@@ -52,7 +57,11 @@ impl StallNotice {
             &self.run,
             self.quiet_since_ms,
         );
-        let key = Sha256::digest(serde_json::to_vec(&identity).expect("stall identity serializes"));
+        let identity = match &self.still {
+            None => serde_json::to_vec(&identity),
+            Some(still) => serde_json::to_vec(&(identity, &still.process_id)),
+        };
+        let key = Sha256::digest(identity.expect("stall identity serializes"));
         format!("{PREFIX}{key:x}")
     }
 }
@@ -74,10 +83,12 @@ impl KernelRuntimeState {
             };
             let activity = self.agent_activity_for_session_at(&room, None, now);
             for agent in room.agents().iter().filter(|agent| !agent.archived()) {
-                let Some(current) = activity.get(agent.id()).filter(|a| a.liveness.stalled) else {
+                let Some(current) = activity.get(agent.id()) else {
                     continue;
                 };
-                if let Some(notice) = stall_notice(&room, agent.id(), current) {
+                let notice = stall_notice(&room, agent.id(), current, now)
+                    .filter(|notice| notice.still.is_some() || current.liveness.stalled);
+                if let Some(notice) = notice {
                     stalled.insert(agent.id().to_owned(), notice);
                 }
             }
@@ -177,12 +188,15 @@ impl KernelRuntimeState {
         notice: &StallNotice,
         now: u64,
     ) -> Result<(), DaemonError> {
-        let id = notice.id();
-        let room = self.owned.session_store.get_session(&notice.room)?;
         let agent = self.owned.agent_store.get_agent(&notice.agent)?;
         let name = agent.alias().unwrap_or(agent.agent_ref());
         let minutes = now.saturating_sub(notice.quiet_since_ms) / 60_000;
         let provider = super::provider_auth_recovery::provider_label(agent.provider());
+        if let Some(still) = &notice.still {
+            return self
+                .raise_still_command(notice, still, &agent, minutes)
+                .await;
+        }
         let workflow_node = self
             .stall_room(&notice.room)?
             .active_prompt_for_agent(agent.id())
@@ -195,16 +209,62 @@ impl KernelRuntimeState {
         } else {
             message
         };
-        let choices = actions::RecoveryAction::choices(workflow_node);
+        let choices = actions::RecoveryAction::choices(workflow_node || agent.answers_visitor());
+        self.ask_stall_decision(
+            notice,
+            &agent,
+            "Agent stalled",
+            &message,
+            choices,
+            crate::session::RuntimeInteractionLevel::Critical,
+        )
+        .await
+    }
+
+    /// The command may be right to wait (for a lock, for another machine), so nothing ends by
+    /// itself: the person or the agent above decides, and only this command ends.
+    async fn raise_still_command(
+        &self,
+        notice: &StallNotice,
+        still: &StillCommand,
+        agent: &crate::agent::AgentInstance,
+        minutes: u64,
+    ) -> Result<(), DaemonError> {
+        let name = agent.alias().unwrap_or(agent.agent_ref());
+        let message = format!(
+            "{name} is waiting for a command that has not run for {minutes} minutes: {}. It may be waiting for something that never comes.",
+            still.command
+        );
+        self.ask_stall_decision(
+            notice,
+            agent,
+            "Command stands still",
+            &message,
+            actions::RecoveryAction::command_choices(),
+            crate::session::RuntimeInteractionLevel::Warning,
+        )
+        .await
+    }
+
+    async fn ask_stall_decision(
+        &self,
+        notice: &StallNotice,
+        agent: &crate::agent::AgentInstance,
+        title: &str,
+        message: &str,
+        choices: Vec<crate::session::RuntimeInteractionChoice>,
+        level: crate::session::RuntimeInteractionLevel,
+    ) -> Result<(), DaemonError> {
+        let id = notice.id();
         let interaction =
-            RuntimeInteraction::for_kernel_operation(&id, &id, "Agent stalled", &message, choices)
+            RuntimeInteraction::for_kernel_operation(&id, &id, title, message, choices)
                 .without_timeout()
                 .with_related_agent_id(agent.id().to_owned())
-                .with_level(crate::session::RuntimeInteractionLevel::Critical);
+                .with_level(level);
         let rx = self
             .create_kernel_operation_interaction(
                 crate::runtime::state::InteractionSurface::PaneStatus,
-                room.id(),
+                &notice.room,
                 agent.owner_user_id(),
                 interaction,
             )
@@ -233,28 +293,35 @@ impl KernelRuntimeState {
                         .attachment_store
                         .list_session_attachment_ids(&action_notice.room),
                     format!(
-                        "Could not recover the stalled turn. {}",
+                        "Could not {}. {}",
+                        if action_notice.still.is_some() {
+                            "end the command"
+                        } else {
+                            "recover the stalled turn"
+                        },
                         crate::secret_redaction::redact_secrets(&error.to_string())
                     ),
                 );
             }
         });
-
         Ok(())
     }
 }
+
+/// A tool's process may be seen a moment before the tool call that started it.
+const TOOL_START_SLACK_MS: u64 = 2_000;
 
 fn stall_notice(
     room: &RuntimeSession,
     agent: &str,
     activity: &crate::runtime::projection::AgentRuntimeActivity,
+    now: u64,
 ) -> Option<StallNotice> {
     let turn = activity.active_turn.as_ref()?;
     let wait = activity.liveness.waiting_on.as_ref()?;
     let prompt = room.active_prompt_for_agent(agent)?;
     if room.is_hidden()
         || room.status() == crate::session::SessionStatus::Ended
-        || wait.kind != AgentWaitKind::Provider
         || !matches!(
             turn.status,
             AgentPromptRuntimeStatus::Running | AgentPromptRuntimeStatus::Settling
@@ -265,11 +332,26 @@ fn stall_notice(
     {
         return None;
     }
+    let (quiet_since_ms, still) = match wait.kind {
+        AgentWaitKind::Provider => (wait.since_ms, None),
+        // Only a command of the tool call the turn waits for: a server that a tool started
+        // earlier may rightly stand still.
+        AgentWaitKind::Tool if now.saturating_sub(wait.since_ms) >= STALLED_AFTER_MS => {
+            let still = crate::runtime::process_resources::still_command_for_key(
+                turn.provider_run_id.as_deref()?,
+                wait.since_ms.saturating_sub(TOOL_START_SLACK_MS),
+                now,
+            )?;
+            (still.since_ms, Some(still))
+        }
+        _ => return None,
+    };
     Some(StallNotice {
         room: room.id().into(),
         agent: agent.into(),
         prompt: prompt.id().to_owned(),
         run: turn.provider_run_id.clone(),
-        quiet_since_ms: wait.since_ms,
+        quiet_since_ms,
+        still,
     })
 }

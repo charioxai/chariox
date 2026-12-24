@@ -11,6 +11,10 @@ import { spawn, spawnSync } from "node:child_process"
 import { fileURLToPath } from "node:url"
 
 export const MAX_CAPTURED_IMAGE_LAYERS = 100
+// The most layers the slice image itself may have. A machine made from an image at
+// the limit above is exported and imported whole at every backup and save, so the
+// image must stay well below it.
+export const MAX_BUILT_IMAGE_LAYERS = 90
 
 export function captureNeedsFlatten(parentLayerCount, maxLayers = MAX_CAPTURED_IMAGE_LAYERS) {
   if (!Number.isSafeInteger(parentLayerCount) || parentLayerCount < 1) {
@@ -156,7 +160,8 @@ export async function captureContainerImage({ container, image, docker = "docker
   return { flattened: false, image: inspect(docker, env, "image", image) }
 }
 
-if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
+// The compiled Setup carries this module too, and there every module has the program's own URL.
+if (typeof Bun === "undefined" && process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
   const [command, container, image] = process.argv.slice(2)
   if (command !== "flatten" || !container || !image) {
     console.error("usage: captured-image-depth.mjs flatten <container> <image>")

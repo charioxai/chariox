@@ -41,6 +41,7 @@ async fn update_agent_config_invalidates_only_that_agents_idle_provider_run() {
     );
 
     let request = LocalDaemonRequest::UpdateAgentConfig(UpdateAgentConfigRequest {
+        instructions: None,
         max_context_tokens: None,
         clear_max_context_tokens: false,
         session_id: session_id.clone(),
@@ -136,6 +137,7 @@ async fn update_agent_config_keeps_turn_scoped_provider_run_alive() {
     );
 
     let request = LocalDaemonRequest::UpdateAgentConfig(UpdateAgentConfigRequest {
+        instructions: None,
         max_context_tokens: None,
         clear_max_context_tokens: false,
         session_id: session_id.clone(),

@@ -22,7 +22,7 @@ export function renderHistoryLoadingIndicator({
   renderer,
   assignText,
 }: RenderHistoryLoadingOptions): void {
-  if (!box) {
+  if (!box || box.isDestroyed || (renderer as { isDestroyed?: boolean }).isDestroyed) {
     return
   }
   const content = message ?? "loading..."

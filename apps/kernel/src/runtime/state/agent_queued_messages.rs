@@ -149,6 +149,7 @@ impl KernelRuntimeState {
                 .prompt_state_owner
                 .active_prompt_for_agent(&session, agent)
                 .is_none()
+            && !self.resume_for_urgent_message(&recipient).await?
         {
             return Err(DaemonError::LocalTransport {
                 operation: "send queued message",

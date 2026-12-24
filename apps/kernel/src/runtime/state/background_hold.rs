@@ -49,7 +49,7 @@ impl BackgroundHolds {
                 notification_started: false,
             });
     }
-    fn get(&self, task_id: &str) -> Option<HeldTask> {
+    pub(super) fn get(&self, task_id: &str) -> Option<HeldTask> {
         self.lock().get(task_id).cloned()
     }
     pub(super) fn note_output_of_run(&self, run: &str, active_prompt: Option<&str>) {
@@ -118,9 +118,23 @@ impl KernelRuntimeOwnedState {
         prompt: &str,
     ) -> Result<BackgroundCalls, DaemonError> {
         Ok(crate::app::background_calls(
-            self.operational_history_store
-                .load_provider_tool_entries_for_prompt(room, run, prompt)?,
+            self.provider_calls_of_prompt(room, run, prompt)?,
         ))
+    }
+
+    /// The rows of the provider's own calls in `prompt`'s turn. Row 1899: the kernel's row of an
+    /// earlier task's wait can be filed there too, and is no command this turn left running.
+    pub(super) fn provider_calls_of_prompt(
+        &self,
+        room: &str,
+        run: &str,
+        prompt: &str,
+    ) -> Result<Vec<crate::history::SessionHistoryEntry>, DaemonError> {
+        let mut entries = self
+            .operational_history_store
+            .load_provider_tool_entries_for_prompt(room, run, prompt)?;
+        entries.retain(|entry| !super::agent_wait_rows::is_wait_row(entry));
+        Ok(entries)
     }
 
     /// A child's plain turn ends while a background call runs: its task stays Working, so the
@@ -185,19 +199,8 @@ impl KernelRuntimeOwnedState {
         if self.background_answer_target(task)?.is_some() {
             return Ok(true);
         }
-        if let Some(answer) = self.durable_state_store.answer_turn(&task.task_id)? {
-            if self
-                .durable_state_store
-                .agent_task(&answer.turn.task_id)?
-                .is_some_and(|target| {
-                    !matches!(
-                        target.state,
-                        ExecutionState::Done | ExecutionState::Cancelled
-                    )
-                })
-            {
-                return Ok(false);
-            }
+        if self.held_turn_answered_elsewhere(task)? {
+            return Ok(false);
         }
         // Its notification turn runs, waiting for adoption behind another prompt: the turn's end
         // releases it, after the output that answers it is in history.
@@ -260,6 +263,85 @@ impl KernelRuntimeOwnedState {
         Ok(held.into_iter().next().map(|(_, task)| task.prompt))
     }
 
+    /// Whether another turn took in the end of a call of the held `task` and still runs. Once that
+    /// turn ended, the held task is over too, even if the other task goes on waiting for more or is
+    /// itself held for a command of its own.
+    pub(super) fn held_turn_answered_elsewhere(
+        &self,
+        task: &AgentTaskExecution,
+    ) -> Result<bool, DaemonError> {
+        let Some(answer) = self.durable_state_store.answer_turn(&task.task_id)? else {
+            return Ok(false);
+        };
+        Ok(self.is_held_for_background_calls(&task.task_id)
+            && self
+                .durable_state_store
+                .agent_task(&answer.turn.task_id)?
+                .is_some_and(|target| {
+                    target.state == ExecutionState::Working
+                        && target.prompt_id == answer.turn.prompt_id
+                        && !self.is_held_for_background_calls(&target.task_id)
+                }))
+    }
+
+    /// The held `task` and why it failed, when the provider's program ended before the follow-up
+    /// turn: the command went with it and nobody reported its result. A leased run ends on its
+    /// worker, which says so itself.
+    pub(super) fn held_task_of_ended_run(
+        &self,
+        task: &AgentTaskExecution,
+    ) -> Option<(HeldTask, crate::provider::TurnOutcome)> {
+        let held = self
+            .background_holds
+            .get(&task.task_id)
+            .filter(|held| !held.run.starts_with("leased:"))?;
+        let run = self.provider_store.get_run(&held.run).ok();
+        if run
+            .as_ref()
+            .is_some_and(|run| run.state() != crate::provider::ProviderRunState::Ended)
+        {
+            return None;
+        }
+        let mut reason = "The agent's program ended before it reported on the background command \
+                          this turn left running, so its result is not known."
+            .to_owned();
+        if let Some(diagnostic) = run.as_ref().and_then(|run| run.terminal_diagnostic()) {
+            reason = format!("{reason} {diagnostic}");
+        }
+        let outcome = crate::provider::TurnOutcome::new(
+            crate::provider::TurnOutcomeKind::ProviderCrashed,
+            false,
+            &reason,
+        );
+        Some((held, outcome))
+    }
+
+    /// Settles a held task whose turn ended without a text of its own.
+    pub(super) fn settle_silent_held_turn(
+        &self,
+        task: &AgentTaskExecution,
+        source: &crate::session::PromptQueueItem,
+    ) -> Result<Option<(AgentTaskExecution, bool)>, DaemonError> {
+        let Some(run) = task.provider_run_id.as_deref().filter(|_| {
+            task.state == ExecutionState::Working
+                && self.is_held_for_background_calls(&task.task_id)
+        }) else {
+            return Ok(None);
+        };
+        let answer_run =
+            super::agent_task_projection::task_answer_history_run(Some(run)).unwrap_or(run);
+        Ok(self
+            .settle_agent_task_answered_by(
+                &task.room_id,
+                &task.agent_id,
+                source,
+                run,
+                answer_run,
+                false,
+            )?
+            .filter(|(settled, _)| settled.revision != task.revision))
+    }
+
     pub(super) fn is_held_for_background_calls(&self, task_id: &str) -> bool {
         self.background_holds.get(task_id).is_some()
     }
@@ -312,5 +394,40 @@ impl KernelRuntimeOwnedState {
             };
         }
         Ok(Some(answer))
+    }
+}
+
+impl KernelRuntimeState {
+    /// Ends the held task `task_id` failed with `outcome`, and tells its parent.
+    pub(super) async fn fail_held_task(
+        &self,
+        task_id: &str,
+        held: HeldTask,
+        outcome: &crate::provider::TurnOutcome,
+    ) -> Result<(), DaemonError> {
+        self.owned.background_holds.release(task_id);
+        let still_working = self
+            .owned
+            .durable_state_store
+            .agent_task(task_id)?
+            .is_some_and(|task| task.state == ExecutionState::Working);
+        if !still_working {
+            return Ok(());
+        }
+        let prompt = crate::session::PromptQueueItem::new(
+            held.prompt,
+            "kernel-supervisor",
+            &held.agent,
+            "",
+            crate::session::PromptStatus::Completed,
+        );
+        let settlement = self.owned.end_failed_agent_task(
+            &held.room,
+            &held.agent,
+            &prompt,
+            &held.run,
+            outcome,
+        )?;
+        Box::pin(self.finish_failed_agent_task_settlement(settlement, &prompt, Some(outcome))).await
     }
 }

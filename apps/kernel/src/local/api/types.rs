@@ -12,6 +12,7 @@ use crate::slice::{
 use crate::terminal::{RuntimeNoticeRecord, TerminalOutputKind, TerminalOutputRecord};
 use chariox_relay::protocol::RelayKernelPresence;
 
+mod account_join;
 mod account_kernels;
 mod account_transfer;
 mod agent_deadline;
@@ -50,12 +51,14 @@ mod machine_acquire;
 mod managed_context;
 mod messages;
 mod metaagent;
+mod native_provider_server;
 mod notes;
 mod notification_subscription;
 mod outside_events;
 mod own_machine_enrollment;
 mod owner_view;
 mod pane_feed;
+mod person_contacts;
 mod person_doc;
 mod person_inbox;
 mod project_environment;
@@ -89,6 +92,7 @@ mod workflow;
 mod workflow_notification;
 mod workspace;
 
+pub use account_join::*;
 pub use account_kernels::*;
 pub use account_transfer::*;
 pub use agent_deadline::*;
@@ -127,12 +131,14 @@ pub use machine_acquire::*;
 pub use managed_context::*;
 pub use messages::*;
 pub use metaagent::*;
+pub use native_provider_server::*;
 pub use notes::*;
 pub use notification_subscription::*;
 pub use outside_events::*;
 pub use own_machine_enrollment::*;
 pub use owner_view::*;
 pub use pane_feed::*;
+pub use person_contacts::*;
 pub use person_doc::*;
 pub use person_inbox::*;
 pub use project_environment::*;
@@ -595,9 +601,7 @@ pub use workspace::*;
 /// owner's App accounts (`GrantAppAccount`, `RevokeAppAccount`, `ListAppAccounts` → `AppAccounts`) for the
 /// credentialed network destinations a signed manifest declares; the App-managed event routes
 /// (`SetAppInboxRoutePaused`, `PauseAppAutomation`, `AppInboxRouteSummary.paused`,
-/// `AppConnectionSummary.event_routing`) and the `eventRouting` manifest capability; the owner's standing
-/// permissions (`GrantAppStanding`, `RevokeAppStanding`, `ListAppStanding` → `AppStanding`,
-/// `AppInstallationSummary.standing_permissions`, the `standing` declaration of a signed action) and the
+/// `AppConnectionSummary.event_routing`) and the `eventRouting` manifest capability; the
 /// backend-supplied `AppConfirmationFrame.preview` rows; the owner's machine capability lists the service's
 /// `offers` (`MachineOption`) and an acquire names the chosen `class_id` and `region`; a waiting agent lists
 /// every event it would wake on (`liveness.waiting_events`), `wait.long_wait_notified` goes with the
@@ -926,4 +930,88 @@ pub use workspace::*;
 /// - o#3152/o#3145 (rows 883/908): C1 Shell UI catalogue (156 actions; `app.open` takes any built-in app, service or installed App).
 /// - o#3515 (row 1449): optional `continued` on the mirror v2 `children` op (a later part of the first build).
 /// - o#3533 (row 1503): the user config key `browser.h264` (`CharioxUserConfig.browser`), whether Browser and screen video may be H.264.
-pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1051;
+/// - row 1363 (1067, relay peer unchanged): `KernelBrowserCommand::DisplayFilm` puts a page region's video below the page on this device's own screen (capability `display_film_v1`).
+///
+/// Local 1057 (row 1419): `Store { action: progress }` -> `progress`, the running Store installs with measured bytes and steps.
+/// Local 1053 (row 1325, relay peer unchanged): `StartAppOAuth` and `chariox.oauth.start` take only `sign_in`, `account`
+/// and `email`; provider, scopes and servers come from the App's signed `capabilities.signIn`, and the kernel names the
+/// Vault entry. `provider_id`, `vault_credential_id`, `scopes`, `tcp_endpoints`, `login_hint` and `bind_on_complete` are gone.
+/// Local 1064 (row 1762, relay peer unchanged): `CameraCommand::UndoDelete` -> `CameraResult::Restored`; `deleted` (`CameraDeletedItem`) on
+/// `CameraState` and `CameraResult::Gallery`. A deleted photo or video can be brought back for a day.
+/// Local 1080 (row 1596): optional `ProviderAccountProfile.preferred_login_method`, the sign-in method a client offers first.
+/// Local 1092 (row 2007, relay peer unchanged): the opt-in `child_splice` on `mirror_subscribe`: a changed long list of children
+/// travels as the changed stretch (`splice` on the mirror v2 `children` op) instead of whole.
+/// Local 1078 (row 1523, relay peer unchanged): optional `resume_surface_id` on `RegisterUiSurface`: a page whose link
+/// dropped takes its UI surface and the open calls over on its new link.
+/// Local 1058 (row 1628 / tracker #388, relay peer unchanged): `ApproveCloudRelayLogin` -> `CloudRelayLoginApproved`,
+/// `ListCloudRelayLoginApprovals` -> `CloudRelayLoginApprovalsListed` (`CloudRelayLoginApproval`), and optional
+/// `approved_by` on `PairedClientRecord`, `TerminalRecord`, and `GatewayKernel` so Assistant approvals name their origin.
+/// Local 1090 (row 1710, relay peer unchanged): lasting instructions of one agent, `instructions` on
+/// `UpdateAgentConfig`, `SpawnAgent` and each `SpawnAgents` item, and `AgentSettings.instructions`
+/// (`AgentInstructions`: the text, when it changed and by whom).
+/// Local 1070 (row 1855, relay peer unchanged): a visitor of an agent's HTTP trigger sees their own requests and
+/// the answers to them. `OpenAgentTriggerVisitor` -> `AgentTriggerVisitorOpened`, `visitor` on `InvokeAgentTrigger`,
+/// `ReadAgentTriggerReply` and `ResendTriggerDelivery`, `AgentTriggerTranscript {page}`, `ReadAgentTriggerPicture`
+/// and the reply `answered_elsewhere`; a stored trigger no longer lists `recent_firings`.
+/// Local 1073 (row 1764, relay peer unchanged): `LockState.sound` (`LockScreenSound`), what an App plays on this device,
+/// and `LockCommand::{PauseSound, ResumeSound}` from its own screen, also while locked.
+/// Local 1079 (row 1860, relay peer unchanged): every visitor of a trigger's page has an agent of their own.
+/// `ReadAgentVisitorAccess` -> `AgentVisitorAccessRead {refused}`, the invocation `visitors_refused`,
+/// `takes_visitors` on the visitor's page and `new_conversation` on its turns.
+/// Local 1054 (issue 467): `SetAppAgentPermission` -> `AppAgentPermissions`, the person's answer
+/// (`always` / `deny`) about an App messaging an agent, given while they choose the agent for the App;
+/// `machine` names the other machine an agent is on (relay peer 475 carries the App's message there).
+/// Local 1052 (row 1482, relay peer unchanged): one contact store per person. `PersonContacts` -> `PersonContacts` and the
+/// `person_contacts` resource.
+///
+/// Local 1066 (row 1801, relay peer unchanged): why the call agent cannot take a call and the settings page that
+/// helps: optional `CallCard.agent_unavailable` and `CallAgentState::Unavailable.remedy` (`CallAgentRemedy`).
+/// `HandToAgent` and an agent's `Answer` are refused while the call takes away the phone's internet.
+/// Local 1063 (row 1769, relay peer 477): an App's release says in groups what its actions do and the person
+/// sets Allow, Ask or Off per group: `ListAppAgentRules` and `SetAppAgentRule` -> `AppAgentRules`,
+/// `AppInstallationSummary.agent_groups`, `AppConfirmationFrame.group_name` and `.labels`. They replace the
+/// standing permissions (`GrantAppStanding`, `RevokeAppStanding`, `ListAppStanding`).
+///
+/// Local 1086 (row 1867): optional `AppInstallationsListed.builtin_apps_missing`, one sentence about built-in Apps this
+/// start could not add.
+/// Local 1091 (row 1997, relay peer unchanged): the owner chooses what visitors' agents may use beyond reading the
+/// shared folder. `visitor_access` of an HTTP trigger's `source` names what this kernel offers (`change_files`), all
+/// off at first; `UpdateAgentTriggerRequest.visitor_access` changes the names it carries.
+/// Local 1068 (row 1827, relay peer unchanged): battery saving of a machine with a battery: `PowerCommand::SetBatterySaving`,
+/// optional `PowerState.battery_saving`, and `PersonInboxNoticeAction::TurnOnBatterySaving` on the question at 20 percent.
+/// Local 1094 (row 2135, relay peer unchanged): optional `WorkflowFailureEvent.cause` (`room_ended`), so that a client can
+/// tell a run that stopped because its Room ended from any other stopped run.
+/// Local 1069 (row 1715, peer 470): `NativeProviderServer` (peer `leased_native_provider_server`), what OpenCode's own
+/// window asks of the server of its agent; the kernel that runs the server adds the password.
+/// Local 1094 (row 2155, relay peer unchanged): `SlicesListed.starts` (`SliceStartProgress`): the step, the running time and
+/// the current work of each slice the machine is starting; `SliceLogs` also carries the `build-image` log.
+/// Local 1075 (row 1936, relay peer unchanged): an agent gets the words of a call only when the person asked for them,
+/// and none while the phone is locked. Optional `OnBehalfOf.person_asked`, sent only with a `Call` or Inbox request
+/// to a kernel that advertises `person_asked_v1`; refusals `call_text_locked`, `call_text_not_asked` and, for an agent
+/// outside Chariox, `call_text_only_in_chariox`.
+/// Local 1077 (row 1802, relay peer unchanged): the person deletes one ended call: `CallCommand::Delete`,
+/// `CallResult::Deleted` and `CallServiceStatus.deleted_calls`. An agent may when the person asked in its turn; else
+/// `call_delete_not_asked`, `call_text_locked` or, for an agent outside Chariox, `call_delete_only_in_chariox`.
+/// Local 1081 (row 1802, relay peer unchanged): the words of a call are kept locked and read only while the person's
+/// Vault is open: optional `CallSnapshot.text_locked` (`CallTextLock`) and `CallServiceStatus.texts_locked`.
+/// Row 1968, in the same number: a text message is locked the same way once it was read or sent; optional
+/// `text_locked` on `SmsMessageRecord` and `SmsThreadSummary`, whose `body` and `last_message_preview` are then empty.
+/// Local 1088 (row 1449, relay peer unchanged): `layers_included` in a region's display answer, its pixels are cut out of the screen.
+/// Local 1083 (row 1449, relay peer unchanged): the mirror v2 op `gutter`, the measured room of a document's own scrollbar.
+/// Local 1060 (row 1409, relay peer unchanged): recording and managing the owner's voice print in Voice settings.
+/// Local 1065 (row 1409, relay peer unchanged): talking to an agent on the locked phone (`LockCommand::{TalkTo, SetTalkWhileLocked}`, `LockState.talk_while_locked`, `LockTalkAgent`, `LockTalk.{agent, answer}`, and `LockTalkState::{Thinking, Answering, Answered, WaitsForUnlock, NoAgent, TurnedOff}`).
+/// Local 1071 (row 1409, relay peer unchanged): check the owner's voice before answering on the locked phone.
+/// Local 1082 (row 1974, relay peer unchanged): offer a phone a better dictation model beside the small one.
+///
+/// Local 1052 (row 1868): `MachineAcquisitionRequest::Acquire` and `ControlPlaneRequest::Acquire` name the `logins` an ordered
+/// machine gets; without them no login is copied. `Acquired` repeats them. The selection `{"kind":"all"}` of 1017 and its
+/// capability `managed_context_all_providers_v1` are gone.
+/// Local 1099 (row 2204): the shell UI catalogue's `room.job` no longer takes `run_remotely`; ordering a paid machine for a
+/// waiting command is the person's click (`machine.acquire`, person-only). A tab registers only with a kernel that holds its catalogue.
+/// Local 1084 (row 1926): `DeviceCommand::SignIns` signs in the person's other devices from the phone's own screen, and
+/// `InboxCardChange::SignOut` with the notice action `sign_out_device` signs one out from its Inbox card.
+/// - Local 1085 (row 1900, relay peer unchanged): `AccountJoin` (`look`, `approve`, `check`, `join`) -> `AccountJoin { view }`
+///   brings what several accounts of one person made on this kernel together, after an approval by each of them.
+///
+/// Local 1100 (row 2214, relay peer unchanged): CallPolicy drops outbound_requires_confirmation and outbound_allowed_numbers.
+pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1100;

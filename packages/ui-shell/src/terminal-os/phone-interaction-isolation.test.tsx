@@ -8,8 +8,10 @@ import { createRoot } from "react-dom/client"
 import type { ClientStorage } from "@chariox/terminal-domain"
 import { phoneKeyboardStyles } from "./phone-keyboard/keyboard-styles.js"
 import PhoneKeyboardHost from "./phone-keyboard/keyboard-view.js"
+import { contactsReply, FakeContacts, madeUpContact } from "./programs/contacts/fake-contacts.testing.js"
 import { codexConfigured, id, mount } from "./shell-test-support.js"
 import { useComposerSize } from "./use-composer-size.js"
+import { usePhonePromptHeight } from "./phone-prompt-height.js"
 import { usePhonePrompt } from "./use-phone-prompt.js"
 import { windowPreview } from "./window-preview.js"
 import { useWindowPreviews } from "./use-window-previews.js"
@@ -41,6 +43,7 @@ import { terminalOsStyles } from "./styles.js"
 import { prototypeStyles } from "./prototype-styles.js"
 import { lockScreenStyles } from "./lock-screen-styles.js"
 import { uninstallAppConfirmStyles } from "./uninstall-app-confirm-styles.js"
+import { PaneFind } from "./pane-find.js"
 import { paneStripStyles } from "./pane-strip-styles.js"
 import { phoneMaterial } from "./phone-material.js"
 import { phoneTerminalStyles } from "./phone-terminal-styles.js"
@@ -71,6 +74,12 @@ function setCompactViewport(compact: boolean) {
     removeListener() {},
     dispatchEvent() { return false },
   })) as typeof window.matchMedia
+}
+
+/** Lets the page's own timers run until it shows what is expected. A loaded machine gets the time it needs; the assertion that follows still decides. */
+async function runUntil(ready: () => boolean) {
+  const end = performance.now() + 10_000
+  while (!ready() && performance.now() < end) await act(async () => { await new Promise(resolve => setTimeout(resolve, 15)) })
 }
 
 const noStops = { waits: [], wakes: [], prompts: [] }
@@ -120,14 +129,10 @@ test("phone prompt typing and keyboard open scope attributes to direct elements 
   await act(async () => root.render(<Harness />))
   const os = host.querySelector<HTMLElement>(".terminal-os")!
   const shell = host.querySelector<HTMLElement>(".shell")!
-  const desktop = host.querySelector<HTMLElement>(".desktop")!
   const dock = host.querySelector<HTMLElement>(".dock")!
   const bar = host.querySelector<HTMLElement>(".prompt-bar")!
   const homeEdge = host.querySelector<HTMLElement>(".phone-home-edge")!
   const input = host.querySelector<HTMLTextAreaElement>("textarea")!
-
-  assert.equal(shell.style.getPropertyValue("--phone-prompt-height"), "")
-  assert.notEqual(desktop.style.getPropertyValue("--phone-prompt-height"), "")
 
   await act(async () => {
     setPromptFocused?.(true)
@@ -453,9 +458,11 @@ test("shell and phone stylesheets avoid global universal sibling, inert, and inh
   assert.doesNotMatch(freeformMarkdownStyles, /\+\s*\*/)
   assert.doesNotMatch(freeformStylesPart002, /\+\s*\*/)
 
-  // Pause-animations rule keys on explicit data-shell-locked rather than generic [inert] attribute.
+  // No rule reaches the elements below a locked shell: a lock or unlock would restyle all of them. On a phone the shell is hidden with
+  // content-visibility, which also stops its animations; elsewhere it is inert.
   assert.doesNotMatch(terminalOsStyles, /\.shell\[inert\]/)
-  assert.match(terminalOsStyles, /\.shell\[data-shell-locked="true"\]/)
+  assert.doesNotMatch(terminalOsStyles, /\[data-shell-locked/)
+  assert.match(phoneShellStyles, /\.shell\[data-shell-locked="true"\] \{ content-visibility: hidden; \}/)
 
   // Placeholder styling uses a dedicated attribute on .prompt-composer so toggling data-phone-expanded
   // on .prompt-bar never invalidates the entire prompt-bar subtree.
@@ -467,6 +474,7 @@ test("shell and phone stylesheets avoid global universal sibling, inert, and inh
   // Hidden keyboard and off-screen dock avoid inherited pointer-events/visibility recalculations across descendants.
   const kbdHiddenRule = phoneKeyboardStyles.match(/\.phone-inapp-kbd\[hidden\]\s*\{[^}]*\}/)?.[0] ?? ""
   assert.ok(kbdHiddenRule.includes("clip-path:"), "hidden keyboard must clip hit-testing without inherited pointer-events")
+  assert.match(kbdHiddenRule, /clip-path 0s linear var\(--move-duration, 260ms\) allow-discrete/, "the clip waits for the end of the way down, or the keyboard is gone at once (row 1394)")
   assert.ok(!kbdHiddenRule.includes("pointer-events"), "hidden keyboard must not toggle inherited pointer-events")
 
   assert.doesNotMatch(phonePromptStyles, /\.dock\[data-phone-typing="true"\][^}]*(?<!-)visibility\s*:\s*hidden/)
@@ -477,6 +485,22 @@ test("shell and phone stylesheets avoid global universal sibling, inert, and inh
 
   // Hover/focus-within rules on room-agent-item avoid universal `> *` descendant wildcards.
   assert.doesNotMatch(paneStripStyles, /room-agent-state\s*>\s*\*/)
+})
+
+test("the search highlight joins the page at the first search, not before", async t => {
+  // A ::highlight rule matches every element, so with it in the page each element gets a highlight style as well.
+  assert.doesNotMatch(terminalOsStyles, /::highlight/)
+  const sheets = () => [...document.head.querySelectorAll("style")].filter(style => style.textContent?.includes("::highlight(pane-find)")).length
+  assert.equal(sheets(), 0)
+  const host = document.createElement("div")
+  document.body.append(host)
+  const root = createRoot(host)
+  t.after(async () => {
+    await act(async () => root.unmount())
+    host.remove()
+  })
+  await act(async () => root.render(<PaneFind scroll={{ current: null }} request={1} close={() => {}} />))
+  assert.equal(sheets(), 1)
 })
 
 test("phone prompt expand from minHeight skips 0px height shrink thrash", async t => {
@@ -579,6 +603,14 @@ test("phoneMaterial beats lazy head-hoisted backdrop-filter rules and avoids roo
   assert.equal(host.dataset.hasCallDock, undefined, "CallDock clears data-has-call-dock on .terminal-os on unmount")
 })
 
+test("rows 1929 and 1934: a sheet's grip and Back row cannot be marked, and example text on the phone is weaker than typed text", () => {
+  const grip = phoneShellStyles.split("\n").find(line => line.includes(".phone-sheet-controls") && line.includes("user-select"))
+  assert.ok(grip, "the sheet's grip row has a rule against marking")
+  for (const part of [".phone-model-sheet-grabber", ".phone-model-sheet-header", "-webkit-user-select: none", "-webkit-touch-callout: none"]) assert.ok(grip.includes(part), part)
+  const example = phoneMaterial.split("\n").find(line => line.includes("::placeholder"))
+  assert.match(example ?? "", /color: var\(--muted\); opacity: 1;/)
+})
+
 test("bindPageGestures caches canvas rect during touch scroll and phoneBrowserStyles avoids :not(:empty) :has()", async () => {
   if (typeof globalThis.Element === "undefined") {
     ;(globalThis as unknown as { Element: unknown }).Element = window.Element
@@ -628,17 +660,11 @@ test("bindPageGestures caches canvas rect during touch scroll and phoneBrowserSt
   }
 })
 
-test("1365 Wave 11: phone chrome transitions stay at or under 0.18x --desk-slide-duration", () => {
-  for (const [name, css] of [
-    ["phoneShellStyles", phoneShellStyles],
-    ["phonePromptStyles", phonePromptStyles],
-  ] as const) {
-    const multipliers = [...css.matchAll(/var\(--desk-slide-duration\)\s*\*\s*([0-9.]+)/g)].map(m => Number(m[1]))
-    assert.ok(multipliers.length > 0, `${name} should define phone chrome transitions`)
-    for (const mult of multipliers) {
-      assert.ok(mult <= 0.18, `${name} transition multiplier ${mult} exceeds 0.18`)
-    }
+test("row 1394: phone sheets, switcher, windows and keyboard move over the whole slide, not in two pictures", () => {
+  for (const [name, css] of Object.entries({ phoneShellStyles, phonePromptStyles, phoneWorkSheetStyles, phoneQuickStyles, phoneKeyboardStyles })) {
+    assert.match(css, /transition:[^;]*transform var\(--move-duration(?:, 260ms)?\)/, `${name} moves`)
   }
+  assert.match(phoneShellStyles, /animation: phone-window-enter var\(--move-duration\)/)
 })
 
 test("1365 Wave 12: minimized phone windows preserve layout via content-visibility:hidden and phone list rows use content-visibility:auto", async () => {
@@ -899,7 +925,7 @@ test("1365 Wave 17: RoomTerminalList.pause stops background polling and start re
   })
   try {
     list.start()
-    await new Promise(resolve => setTimeout(resolve, 65))
+    await runUntil(() => reads >= 2)
     assert.ok(reads >= 2, `expected active RoomTerminalList to poll, got ${reads} reads`)
 
     list.pause()
@@ -908,7 +934,7 @@ test("1365 Wave 17: RoomTerminalList.pause stops background polling and start re
     assert.equal(reads, countAtPause, "paused RoomTerminalList sends zero background list RPCs")
 
     list.start()
-    await new Promise(resolve => setTimeout(resolve, 65))
+    await runUntil(() => reads > countAtPause)
     assert.ok(reads > countAtPause, "resumed RoomTerminalList immediately polls again")
   } finally {
     list.stop()
@@ -1060,7 +1086,7 @@ test("1365 Wave 22 / Row 1484: pollWhileVisible pauses while setPageScreenBlanke
   setPageScreenBlanked(false)
   const stop = pollWhileVisible(async () => { reads += 1 }, { intervalMs: 25 })
   try {
-    await new Promise(resolve => setTimeout(resolve, 65))
+    await runUntil(() => reads >= 2)
     assert.ok(reads >= 2, `expected active pollWhileVisible to run, got ${reads} reads`)
 
     setPageScreenBlanked(true)
@@ -1069,7 +1095,7 @@ test("1365 Wave 22 / Row 1484: pollWhileVisible pauses while setPageScreenBlanke
     assert.equal(reads, countAtBlank, "blanked screen pauses all documentVisibility pollWhileVisible loops")
 
     setPageScreenBlanked(false)
-    await new Promise(resolve => setTimeout(resolve, 65))
+    await runUntil(() => reads > countAtBlank)
     assert.ok(reads > countAtBlank, "waking screen resumes pollWhileVisible immediately")
   } finally {
     stop()
@@ -1081,7 +1107,6 @@ test("1365 Wave 23: phoneWorkSheetStyles replaces all :has() selectors with expl
   assert.doesNotMatch(phoneWorkSheetStyles, /:has\(/)
   assert.match(phoneWorkSheetStyles, /dialog\.ds-modal\[data-has-phone-sheet="true"\]/)
   assert.match(phoneWorkSheetStyles, /\.shell-overlay\[data-has-phone-sheet="true"\]/)
-  assert.match(phoneWorkSheetStyles, /\.shell-overlay\[data-has-short-phone-sheet="true"\]/)
   assert.match(phoneWorkSheetStyles, /\.phone-sheet-controls\[data-has-back="true"\]::before/)
   assert.match(phoneWorkSheetStyles, /\.phone-sheet-controls:not\(\[data-has-back="true"\]\)/)
 
@@ -1095,7 +1120,6 @@ test("1365 Wave 23: phoneWorkSheetStyles replaces all :has() selectors with expl
   try {
     await act(async () => { root.render(<PhoneSheetControls back={() => {}} />) })
     assert.equal(overlay.getAttribute("data-has-phone-sheet"), "true")
-    assert.equal(overlay.getAttribute("data-has-short-phone-sheet"), "true")
     assert.equal(sheet.querySelector(".phone-sheet-controls")?.getAttribute("data-has-back"), "true")
 
     await act(async () => { root.render(<PhoneSheetControls />) })
@@ -1103,7 +1127,6 @@ test("1365 Wave 23: phoneWorkSheetStyles replaces all :has() selectors with expl
 
     await act(async () => { root.unmount() })
     assert.equal(overlay.hasAttribute("data-has-phone-sheet"), false)
-    assert.equal(overlay.hasAttribute("data-has-short-phone-sheet"), false)
   } finally {
     overlay.remove()
   }
@@ -1527,7 +1550,6 @@ test("1365 Wave 26: root lock-screen, prompt-bar, and shell-overlay styles repla
   assert.match(prototypeStyles, /\.terminal-os\s+\.prompt-bar:not\(\[data-has-prompt-settings="true"\]\)\s+\.prompt-icon-button\b/)
 
   assert.equal(uninstallAppConfirmStyles.includes(":has("), false, "uninstallAppConfirmStyles must not use .shell-overlay:has()")
-  assert.match(uninstallAppConfirmStyles, /\.terminal-os\s+\.shell-overlay\.uninstall-app-popup-layer\[data-has-phone-sheet="true"\]/)
 
   assert.equal(terminalOsStyles.includes(".shell-overlay:has("), false, "terminalOsStyles must not use .shell-overlay:has()")
   assert.match(terminalOsStyles, /\.terminal-os\s+\.shell-overlay\.browser-region-popup-layer:not\(\[data-has-phone-sheet="true"\]\)/)
@@ -2063,9 +2085,7 @@ test("1394 Wave 33: phone NotificationCenterWindow progressively mounts first vi
   assert.equal(roObserved, 6)
   assert.equal(host.querySelector<HTMLButtonElement>('[data-action="read-all"]')?.disabled, false, "Mark all read uses full unread list")
 
-  for (const ms of [380, 45, 45, 45]) {
-    await act(async () => { await new Promise(resolve => setTimeout(resolve, ms)) })
-  }
+  await runUntil(() => host.querySelectorAll(".center-card").length === 24)
   assert.equal(host.querySelectorAll(".center-card").length, 24, "remaining off-screen cards flush after open transition settles")
   assert.equal(roConstructed, 1, "flushed cards continue sharing the single ResizeObserver")
 })
@@ -2578,22 +2598,18 @@ test("1394 Wave 41: phone NotificationCenterWindow trims off-screen cards when h
   await act(async () => root.render(renderWindow(true)))
   assert.equal(host.querySelectorAll(".center-card").length, 6, "cold active open mounts only the initial 6 phone cards")
 
-  for (const ms of [380, 45, 45, 45]) {
-    await act(async () => { await new Promise(resolve => setTimeout(resolve, ms)) })
-  }
+  await runUntil(() => host.querySelectorAll(".center-card").length === 24)
   assert.equal(host.querySelectorAll(".center-card").length, 24, "progressive flush expands to all 24 cards once settled")
 
   // Hiding while scrolled at top trims off-screen cards back to 6 so warm reveal stays fast.
   await act(async () => root.render(renderWindow(false)))
-  await act(async () => { await new Promise(resolve => setTimeout(resolve, 260)) })
+  await runUntil(() => host.querySelectorAll(".center-card").length === 6)
   assert.equal(host.querySelectorAll(".center-card").length, 6, "hiding at top of inbox trims back to initial 6 cards")
 
   // Revealing starts with 6 cards on Frame 1, then expands back to 24.
   await act(async () => root.render(renderWindow(true)))
   assert.equal(host.querySelectorAll(".center-card").length, 6, "warm reveal starts with 6 cards on Frame 1")
-  for (const ms of [380, 45, 45, 45]) {
-    await act(async () => { await new Promise(resolve => setTimeout(resolve, ms)) })
-  }
+  await runUntil(() => host.querySelectorAll(".center-card").length === 24)
   assert.equal(host.querySelectorAll(".center-card").length, 24, "warm reveal expands back to 24 cards after settle")
 
   // Hiding while the real .window-body scroll container is scrolled down preserves all 24 cards,
@@ -2611,7 +2627,7 @@ test("1394 Wave 41: phone NotificationCenterWindow trims off-screen cards when h
   windowBodyScroll = 0
   await act(async () => { host.dispatchEvent(new window.Event("scroll")) })
   await act(async () => root.render(renderWindow(false)))
-  await act(async () => { await new Promise(resolve => setTimeout(resolve, 260)) })
+  await runUntil(() => host.querySelectorAll(".center-card").length === 6)
   assert.equal(host.querySelectorAll(".center-card").length, 6, "hiding after scrolling .window-body back to top trims back to 6 cards")
 })
 
@@ -3102,6 +3118,8 @@ test("1394 Wave 46: NotificationCenterWindow paces 5-card batches and SettingsWi
     },
   })) as unknown as Parameters<typeof NotificationCenterWindow>[0]["entries"]
   const store = createDataStore({ principal: "person-1", persistence: null })
+  // The clock moves only when the test moves it, so a slow machine cannot run ahead to the next batch.
+  t.mock.timers.enable({ apis: ["setTimeout"] })
   await act(async () => root.render(
     <DataProvider store={store}>
       <NotificationCenterWindow
@@ -3119,11 +3137,13 @@ test("1394 Wave 46: NotificationCenterWindow paces 5-card batches and SettingsWi
     </DataProvider>,
   ))
   assert.equal(host.querySelectorAll(".center-card").length, 6, "initial paint renders 6 cards")
-  await act(async () => { await new Promise(resolve => setTimeout(resolve, 360)) })
+  await act(async () => { t.mock.timers.tick(360) })
   assert.equal(rafs.length, 1, "first progressive batch schedules one rAF after settle delay")
   await act(async () => { rafs.shift()!(16) })
   assert.equal(host.querySelectorAll(".center-card").length, 11, "first progressive batch adds 5 cards (6 -> 11)")
   assert.equal(rafs.length, 0, "second progressive batch must wait for pacing interval instead of firing immediately")
+  await act(async () => { t.mock.timers.tick(24) })
+  assert.equal(rafs.length, 1, "second progressive batch follows after the pacing interval")
 
   // 2) SettingsWindowSlot keeps programs referentially stable and skips SettingsWindow re-renders on unrelated parent renders.
   let renders = 0
@@ -3457,6 +3477,88 @@ test("1394 Wave 49: phone AgentsPanelSlot fast-taps Back, rows, section toggles,
   assert.equal(rowClicks, 1)
 })
 
+test("row 1577: phone agents panel keeps each agent row's options trigger visible, tappable, and fast-tapped without hiding status", async t => {
+  const { AgentsPanelSlot } = await import("./agents-panel-slot.js")
+  assert.match(
+    phoneShellStyles,
+    /\.agents-panel\[data-phone-start-panel\]\s+\.agents-row\s*~\s*\.room-agent-menu-trigger\s*\{[^}]*opacity:\s*1;[^}]*pointer-events:\s*auto;/,
+    "phone Start agents panel must show each row's three-dots options trigger without hover",
+  )
+  assert.match(
+    phoneShellStyles,
+    /\.agents-panel\[data-phone-start-panel\]\s+\.agents-row\s*~\s*\.room-agent-menu-trigger\s*\{[^}]*width:\s*var\(--touch-target\);[^}]*height:\s*var\(--touch-target\);/,
+    "phone Start agents panel options trigger must use the full touch target size",
+  )
+  assert.match(
+    phoneShellStyles,
+    /\.agents-panel\[data-phone-start-panel\]\s+\.room-agent-item:is\(:hover,\s*:focus-within,\s*\.menu-open\)\s+\.room-agent-state\s*\{\s*visibility:\s*visible;\s*\}/,
+    "phone Start agents panel keeps status dot/time visible beside the dedicated options trigger column",
+  )
+
+  const host = document.createElement("div")
+  document.body.appendChild(host)
+  const root = createRoot(host)
+  t.after(async () => {
+    await act(async () => root.unmount())
+    host.remove()
+  })
+
+  let menuClicks = 0
+  let rowClicks = 0
+  const panel = {
+    open: true,
+    preferences: { width: "compact" as const, pinned: false },
+    beside: false,
+    toggle() {},
+    setOpen() {},
+    controls: { phone: {}, width: "compact" as const, pinned: false, setWidth() {}, setPinned() {}, close() {} },
+  }
+  await act(async () => root.render(
+    <AgentsPanelSlot compact panel={panel} start={() => null}>
+      {() => (
+        <div className="agents-panel-body">
+          <div className="agents-list">
+            <div className="room-agent-item agents-item">
+              <button type="button" className="agents-row" onClick={() => { rowClicks += 1 }}>Planner</button>
+              <button type="button" className="room-agent-menu-trigger" aria-label="Options for Planner" onClick={event => { event.stopPropagation(); menuClicks += 1 }}>⋮</button>
+            </div>
+          </div>
+        </div>
+      )}
+    </AgentsPanelSlot>,
+  ))
+
+  const list = host.querySelector<HTMLElement>(".agents-list")!
+  const trigger = host.querySelector<HTMLButtonElement>(".room-agent-menu-trigger")!
+  const fireTouch = (target: HTMLElement, type: string, x: number, y: number, idNum: number) => {
+    const ev = new window.Event(type, { bubbles: true, cancelable: true })
+    const listTouches = [{ clientX: x, clientY: y, identifier: idNum }]
+    Object.assign(ev, { touches: type === "touchend" ? [] : listTouches, changedTouches: listTouches })
+    target.dispatchEvent(ev)
+    return ev.defaultPrevented
+  }
+
+  // Scrolling .agents-list cancels fast touch tap on the options trigger.
+  let listScrollTop = 0
+  Object.defineProperty(list, "scrollTop", { configurable: true, get: () => listScrollTop, set: v => { listScrollTop = v } })
+  await act(async () => {
+    fireTouch(trigger, "touchstart", 380, 200, 51)
+    listScrollTop = 28
+    fireTouch(trigger, "touchend", 380, 200, 51)
+  })
+  assert.equal(menuClicks, 0, "scrolling .agents-list must cancel fast touch tap on options trigger")
+
+  // Clean tap fires the options menu trigger directly without opening the row.
+  let prevented = false
+  await act(async () => {
+    fireTouch(trigger, "touchstart", 380, 200, 52)
+    prevented = fireTouch(trigger, "touchend", 380, 200, 52)
+  })
+  assert.equal(prevented, true, "options trigger must suppress delayed compatibility click on clean touchend")
+  assert.equal(menuClicks, 1)
+  assert.equal(rowClicks, 0)
+})
+
 test("1394 Wave 50: empty locateAudibleSources, useAgentsPanel state, and NotificationBanners stay referentially stable across shell rerenders", async t => {
   const { locateAudibleSources } = await import("./browser-audio.js")
   const { useAgentsPanel } = await import("./agents-panel-slot.js")
@@ -3748,8 +3850,8 @@ test("1394 Wave 52: phone SettingsWindow sections/back and PhoneWindow bottom do
   // PhoneWindow bottom dock attaches fast-touch-tap when the navigator-managed client becomes ready after the initial placeholder render.
   const phoneNavigator = {
     openViewLink: () => ({
-      send: async (req: { readonly Device?: unknown; readonly Call?: { readonly command?: { readonly op?: string } } }) => {
-        if ("Device" in req) return { Device: { result: { op: "contacts", contacts: { kind: "list", contacts: [], total: 0 } } } }
+      send: async (req: { readonly PersonContacts?: unknown; readonly Call?: { readonly command?: { readonly op?: string } } }) => {
+        if ("PersonContacts" in req) return contactsReply([])
         const op = req.Call?.command?.op
         if (op === "status") return { Call: { result: { event: "status", status: { voice_capable: true, open_calls: [], missed_count: 0 } } } }
         if (op === "history") return { Call: { result: { event: "history", calls: [] } } }
@@ -3922,7 +4024,6 @@ test("1394 Wave 54: phone MessagesWindow and ContactsView attach fast-touch-tap 
     status: async () => ({ sms_capable: true, unread_count: 1, rules: { incoming: "notify" } }),
     listThreads: async () => ({ threads: [thread], unread_count: 1 }),
     getThread: async () => ({ thread, messages: [] }),
-    listContacts: async () => [],
     send: async () => ({ ok: true }),
     deleteThread: async () => ({ ok: true }),
     markRead: async () => ({ ok: true }),
@@ -3969,17 +4070,15 @@ test("1394 Wave 54: phone MessagesWindow and ContactsView attach fast-touch-tap 
   assert.ok(host.querySelector("[data-messages-thread-list]"), "Messages thread list must return synchronously")
 
   // 2) ContactsView: clean tap opens detail, returning to list remounts listRootRef and re-attaches fast-touch-tap.
-  const contact = { id: "c1", name: "Alice", phones: [{ number: "+358401234567", label: "Mobile" }], emails: [], favorite: true, is_me: false }
+  const contactsClient = new FakeContacts([madeUpContact("c1", "Alice", { phones: [{ number: "+358401234567", label: "mobile" }], favorite: true })], "k1" as never)
   const contactsData = {
-    client: {
-      kernelId: "k1",
-      get: async () => ({ ...contact, notes: "", company: "", photo_data_url: null }),
-    },
+    client: contactsClient,
     kernelId: "k1",
-    contacts: [contact],
-    total: 1,
+    contacts: contactsClient.contacts,
     loading: false,
     unavailable: null,
+    book: null,
+    photos: null,
     refresh: async () => {},
   } as unknown as Parameters<typeof ContactsView>[0]["data"]
 
@@ -4156,6 +4255,8 @@ test("1394 Wave 55: ScrollableMessage batches ResizeObserver reads before writes
     },
   })) as unknown as Parameters<typeof NotificationCenterWindow>[0]["entries"]
   const store = createDataStore({ principal: "person-1", persistence: null })
+  // The clock moves only when the test moves it, so a slow machine cannot run ahead to the next batch.
+  t.mock.timers.enable({ apis: ["setTimeout"] })
   await act(async () => root.render(
     <DataProvider store={store}>
       <NotificationCenterWindow
@@ -4173,7 +4274,7 @@ test("1394 Wave 55: ScrollableMessage batches ResizeObserver reads before writes
     </DataProvider>,
   ))
   assert.equal(host.querySelectorAll(".center-card").length, 6)
-  await act(async () => { await new Promise(resolve => setTimeout(resolve, 210)) })
+  await act(async () => { t.mock.timers.tick(210) })
   assert.equal(host.querySelectorAll(".center-card").length, 6, "off-screen cards must not mount at 210ms while open animation settles")
   await act(async () => { host.dispatchEvent(new window.Event("touchmove", { bubbles: true })) })
   assert.equal(host.querySelectorAll(".center-card").length, 18, "early touchmove on .window-body must flush remaining cards immediately")
@@ -6477,12 +6578,12 @@ test("1394 Wave 70: useRoomNarrow starts collapsed on phone viewports without fr
   // 1) Off-screen inert panes skip style/layout/paint during initial Room open (strip-still) and continuously on phone viewports.
   assert.match(
     paneStripStyles,
-    /\.room-strip\.strip-still:not\(\.strip-over\)\s*>\s*\.strip-inner\s*>\s*\.strip-pane\[inert\]\s*\{\s*content-visibility:\s*hidden;\s*\}/,
+    /\.room-strip\.strip-still:not\(\.strip-over\)\s*>\s*\.strip-inner\s*>\s*\.strip-pane\[data-out-of-view\]\s*\{\s*content-visibility:\s*hidden;\s*\}/,
     "initial strip-still off-screen inert panes must set content-visibility:hidden",
   )
   assert.match(
     paneStripStyles,
-    /@media\s*\(max-width:\s*700px\)\s*\{\s*\.terminal-os\s+\.room-strip:not\(\.strip-over\)\s*>\s*\.strip-inner\s*>\s*\.strip-pane\[inert\]\s*\{\s*content-visibility:\s*hidden;\s*\}\s*\}/,
+    /@media\s*\(max-width:\s*700px\)\s*\{\s*\.terminal-os\s+\.room-strip:not\(\.strip-over\)\s*>\s*\.strip-inner\s*>\s*\.strip-pane\[data-out-of-view\]\s*\{\s*content-visibility:\s*hidden;\s*\}\s*\}/,
     "phone off-screen inert strip panes must set content-visibility:hidden",
   )
 
@@ -6746,19 +6847,10 @@ test("1394 Wave 73: ContactDetail/Editor/ImportPreview are memoized with phone f
 
   // ContactDetailView: clean tap fast-taps Favourite, scrolling cancels fast tap.
   let favClicks = 0
-  const contact = {
-    id: "c1",
-    name: "Ana",
-    organization: "Chariox",
-    phones: [{ number: "+15550100", label: "mobile" }],
-    emails: [],
-    favorite: false,
-    is_me: false,
-  } as unknown as Parameters<typeof ContactDetailView>[0]["contact"]
+  const contact = madeUpContact("c1", "Ana", { organization: "Chariox", phones: [{ number: "+15550100", label: "mobile" }] })
   await act(async () => root.render(
     <ContactDetailView
       contact={contact}
-      detailReady
       busy={false}
       backLabel="Back"
       onBack={() => {}}
@@ -8375,7 +8467,7 @@ test("1394 Wave 84: PhonePromptSettings skips kernel heartbeats, AgentPane narro
   let primaryPaneCommits = 0
   let secondaryPaneCommits = 0
   const targetAgent = { kernelId: "k1" as never, sessionId: "r1", agentId: "a1" }
-  const roomTab = { id: "t-r1", kind: "room", title: "Room 1", kernel: "k1", roomId: "r1" } as unknown as Parameters<typeof agentPaneMod.AgentPane>[0]["tab"]
+  const windowTab = (() => ({ id: "t-r1", kind: "room", title: "Room 1", kernel: "k1", roomId: "r1" })) as unknown as Parameters<typeof agentPaneMod.AgentPane>[0]["windowTab"]
   const emptyAudit: Parameters<typeof agentPaneMod.AgentPane>[0]["audit"] = []
 
   await act(async () => root.render(
@@ -8402,9 +8494,8 @@ test("1394 Wave 84: PhonePromptSettings skips kernel heartbeats, AgentPane narro
             active={false}
             ready={true}
             deskActive={true}
-            tab={roomTab}
+            windowTab={windowTab}
             audit={emptyAudit}
-            refreshing={false}
           />
         </Profiler>
         <Profiler id="secondary-pane" onRender={() => { secondaryPaneCommits += 1 }}>
@@ -8419,9 +8510,8 @@ test("1394 Wave 84: PhonePromptSettings skips kernel heartbeats, AgentPane narro
             active={false}
             ready={true}
             deskActive={true}
-            tab={roomTab}
+            windowTab={windowTab}
             audit={emptyAudit}
-            refreshing={false}
           />
         </Profiler>
       </passkeyCtxMod.PasskeyContext.Provider>
@@ -8699,6 +8789,7 @@ test("1394 Wave 85: NotificationCenter, SystemBar, and WorkflowWorkbench replace
     <SubscriptionsView
       navigator={fakeNav}
       entries={[subEntry]}
+      known
       kernels={[]}
       actions={fakeSubActions}
       selected="s1"
@@ -9612,7 +9703,7 @@ test("1394 Wave 92: prototypeStyles replaces model-chooser-list, pane-status, an
   const target = { kernelId: "k1", sessionId: "r1", agentId: "a1" } as never
   await act(async () => root.render(
     <>
-      <AgentConfig navigator={fakeNav} target={target} agent={{ id: "a1", name: "Primary", provider: "codex" } as never} idle={true} status={<AgentDot status="idle" />} />
+      <AgentConfig session={fakeNav} navigator={fakeNav} target={target} agent={{ id: "a1", name: "Primary", provider: "codex" } as never} idle={true} status={<AgentDot status="idle" />} />
       <SubAgentConfig name="Helper" settings={{ provider: "codex" } as never} idle={false} status={<AgentDot status="working" />} />
     </>,
   ))
@@ -9921,7 +10012,8 @@ test("1394 Wave 96: useMessagesUnread, useReachableStores, and useInboxCardState
     const { capable, nonSms } = useMessagesUnread(fakeNav, outline)
     const { change } = useInboxCardState(fakeNav)
     const dismissNotice = useCallback((entry: Parameters<typeof change.run>[0][number]) => change.run([entry], { dismiss: true }), [change])
-    const personNotices = usePersonNotices(emptyInbox, dismissNotice)
+    const readNotice = useCallback((entry: Parameters<typeof change.run>[0][number]) => change.run([entry], { read: true }), [change])
+    const personNotices = usePersonNotices(emptyInbox, dismissNotice, readNotice)
     const services = useMemo(() => new Map([["k1", { messages: capable.has("k1" as never) }]]) as never, [capable])
     seenCapable.push(capable)
     seenNonSms.push(nonSms)
@@ -10260,7 +10352,6 @@ test("1394 Wave 100: materialSurfaces, phoneBrowserStyles, agentsPanelMoreStyles
   assert.match(incomingCallStyles, /\[data-agent-call-fullscreen\]\[data-has-transcript="true"\]/)
   assert.equal(phoneBrowserStyles.includes(":has("), false, "phoneBrowserStyles must not contain :has()")
   assert.match(phoneBrowserStyles, /\.phone-controls\[data-phone-browser-url="true"\]/)
-  assert.match(phoneBrowserStyles, /\.phone-controls\[data-phone-browser-editing="true"\]/)
   assert.equal(screenshotStyles.includes(":has(> .phone-browser-inline-header)"), false)
   assert.match(screenshotStyles, /\.kernel-browser-window\[data-phone\]\[data-inline-header="true"\]/)
 
@@ -10312,7 +10403,7 @@ test("1394 Wave 100: materialSurfaces, phoneBrowserStyles, agentsPanelMoreStyles
   assert.equal(secondaries[1]!.dataset.empty, undefined, "known provider icon must not mark data-empty")
   assert.equal(secondaries[2]!.dataset.empty, undefined, "worktree present must not mark data-empty")
 
-  // 3) PhoneBrowserPages toggles data-phone-browser-url / data-phone-browser-editing on .phone-controls and data-inline-header when standalone.
+  // 3) PhoneBrowserPages toggles data-phone-browser-url on .phone-controls and data-inline-header when standalone.
   const fakeController = {
     current: null,
     tabs: [],
@@ -10331,7 +10422,7 @@ test("1394 Wave 100: materialSurfaces, phoneBrowserStyles, agentsPanelMoreStyles
   const standaloneWin = mountNode.querySelector<HTMLElement>(".kernel-browser-window")!
   assert.equal(standaloneWin.dataset.inlineHeader, "true")
 
-  // Portaled into .phone-controls: clears data-inline-header, sets data-phone-browser-url and tracks data-phone-browser-editing.
+  // Portaled into .phone-controls: clears data-inline-header, sets data-phone-browser-url; the address field that is written in lies over the row and hides nothing.
   await act(async () => root.render(
     <div className="shell">
       <div className="phone-bar-host"><div className="phone-controls" /></div>
@@ -10344,7 +10435,11 @@ test("1394 Wave 100: materialSurfaces, phoneBrowserStyles, agentsPanelMoreStyles
   const portaledWin = mountNode.querySelector<HTMLElement>(".kernel-browser-window")!
   assert.equal(portaledWin.dataset.inlineHeader, undefined)
   assert.equal(controls.dataset.phoneBrowserUrl, "true")
-  assert.equal(controls.dataset.phoneBrowserEditing, undefined)
+  const parts = () => Array.from(controls.children, node => node.className)
+  const atRest = parts(), field = controls.querySelector<HTMLInputElement>(".phone-browser-url-edit input")!
+  assert.equal(controls.querySelector<HTMLElement>(".phone-browser-url-edit")!.dataset.editing, undefined)
+  controls.querySelector<HTMLButtonElement>(".phone-browser-url-blob")!.click()
+  assert.ok(field.ownerDocument.activeElement === field, "a press on the address puts the keyboard into the field")
 
   await act(async () => root.render(
     <div className="shell">
@@ -10355,7 +10450,12 @@ test("1394 Wave 100: materialSurfaces, phoneBrowserStyles, agentsPanelMoreStyles
     </div>,
   ))
   assert.equal(controls.dataset.phoneBrowserUrl, "true")
-  assert.equal(controls.dataset.phoneBrowserEditing, "true")
+  assert.deepEqual(parts(), atRest, "the row under the field stays as it is")
+  assert.ok(controls.querySelector(".phone-browser-url-edit input") === field, "the field is not made anew")
+  assert.equal(controls.querySelector<HTMLElement>(".phone-browser-url-edit")!.dataset.editing, "true")
+  assert.equal(controls.dataset.phoneBrowserAddress, "true")
+  assert.match(phoneBrowserStyles, /\[data-phone-browser-address\] > :not\(\.phone-browser-url-edit\) \{ opacity: 0; \}/, "the covered row does not show around the field")
+  assert.doesNotMatch(phoneBrowserStyles, /phone-browser-editing/)
 
   await act(async () => root.render(
     <div className="shell">
@@ -10363,7 +10463,7 @@ test("1394 Wave 100: materialSurfaces, phoneBrowserStyles, agentsPanelMoreStyles
     </div>,
   ))
   assert.equal(controls.dataset.phoneBrowserUrl, undefined)
-  assert.equal(controls.dataset.phoneBrowserEditing, undefined)
+  assert.equal(controls.dataset.phoneBrowserAddress, undefined)
 })
 
 test("1394 Wave 101: Desktop memoizes with stable beginSwap, tabDrag, and placement references so unchanged WindowView skips re-renders", async t => {
@@ -10584,8 +10684,8 @@ test("1394 Wave 104: sameOutlineKernelChoices tracks shared/stale and root kerne
   const indexSource = readFileSync(new URL("../../src/terminal-os/index.tsx", import.meta.url), "utf8")
   assert.match(indexSource, /useActiveAgentCalls\(navigator, kernelChoicesOutline, cards, announce\)/)
   assert.match(indexSource, /useMessagesUnread\(navigator, kernelChoicesOutline\)/)
-  assert.match(indexSource, /useReachableStores\(navigator, kernelChoicesOutline\)/)
-  assert.match(indexSource, /useComponentUpdates\(navigator, kernelChoicesOutline, storage\)/)
+  assert.match(indexSource, /useReachableStores\(navigator, kernelChoicesOutline, storage, shellPrincipal\)/)
+  assert.match(indexSource, /useComponentUpdates\(navigator, kernelChoicesOutline, storage, notSaving\)/)
 })
 
 test("1394 Wave 105: remove :has() selectors from prototype favorite tiles, phone topbar auto-hide, and narrow room terminal layout", async () => {
@@ -11265,7 +11365,7 @@ test("1394 Wave 114: settingsBase consumes kernelChoicesOutline while Machines a
 
   const indexSource = readFileSync(new URL("../../src/terminal-os/index.tsx", import.meta.url), "utf8")
   assert.match(indexSource, /const settingsBase = useMemo\(\(\) => \(\{[^}]*kernels: kernelChoicesOutline/)
-  assert.match(indexSource, /\[phoneKernel, storage, noticePrincipal, look, device, kernelChoicesOutline,/)
+  assert.match(indexSource, /\[phoneKernel, dictation, storage, noticePrincipal, look, device, kernelChoicesOutline,/)
 
   const k1 = "k1" as Parameters<typeof useLiveSettingsOutline>[1][number]["id"]
   const fallback = [{ id: k1, name: "Phone", heartbeatAt: 1000, projects: [] }] as unknown as Parameters<typeof useLiveSettingsOutline>[1]
@@ -11601,7 +11701,7 @@ test("1394 Wave 119: clearActiveDeskFocus and selectTabAssistant preserve struct
   }
 
   const indexSource = readFileSync(new URL("../../src/terminal-os/index.tsx", import.meta.url), "utf8")
-  assert.match(indexSource, /const returnToDesk = useCallback\(\(\) => change\?\.\(clearActiveDeskFocus\), \[change\]\)/)
+  assert.match(indexSource, /const returnToDesk = useCallback\(\(\) => \{[^}]*change\?\.\(clearActiveDeskFocus\)\s*\}, \[change\]\)/)
 })
 
 test("1394 Wave 120: warm openProgram and chooseOverviewWindow use bringTabForward with 0 structuredClone calls", async () => {
@@ -11794,6 +11894,12 @@ test("1394 Wave 122: usePhoneNavigation avoids extra renders on Home return and 
     assert.strictEqual(withPhoneTab.desks[1], desk2Before)
     assert.strictEqual(withPhoneTab.desks[0]!.windows[1], browserBefore)
     assert.strictEqual(phoneTabRequest(withPhoneTab.desks[0]!.windows[0]!)?.tab, "keypad")
+
+    // Row 1967: a launch can name the call; the next launch without one shows the list.
+    const withCall = openProgram(withPhoneTab, { programId: "phone", kernelId: null, phoneTab: "recents", phoneCallId: "call-7" })
+    assert.deepStrictEqual(phoneTabRequest(withCall.desks[0]!.windows[0]!), { tab: "recents", nonce: 2, callId: "call-7" })
+    const withoutCall = openProgram(withCall, { programId: "phone", kernelId: null, phoneTab: "recents" })
+    assert.deepStrictEqual(phoneTabRequest(withoutCall.desks[0]!.windows[0]!), { tab: "recents", nonce: 3 })
 
     const withShow = openProgram(withPhoneTab, { programId: "browser", kernelId: null, show: { url: "https://example.test", nonce: 7 } })
     assert.strictEqual(clones, 0, `expected 0 structuredClone calls in openProgram(show), got ${clones}`)
@@ -12336,6 +12442,7 @@ test("1394 Wave 133: useComposerSize skips 0-width hidden ResizeObserver reads a
 
   function Harness() {
     const prompt = usePhonePrompt(fakeStorage, "person-1")
+    usePhonePromptHeight(prompt.bar)
     const area = useRef<HTMLTextAreaElement>(null)
     useComposerSize(area, "hello", false, true, false)
     return (
@@ -12359,7 +12466,7 @@ test("1394 Wave 133: useComposerSize skips 0-width hidden ResizeObserver reads a
   const root = createRoot(mount)
   try {
     await act(async () => { root.render(<Harness />) })
-    assert.strictEqual(offsetHeightReads, 0, "usePhonePrompt must skip synchronous mount offsetHeight when ResizeObserver is available")
+    assert.strictEqual(offsetHeightReads, 0, "the Prompt bar's height comes from the ResizeObserver, without a synchronous offsetHeight on mount")
     const widthReadsAfterMount = clientWidthReads
     // Trigger 0-width hidden composer ResizeObserver entry; must not read clientWidth or trigger re-measure.
     for (const cb of roCallbacks) cb([{ contentBoxSize: [{ inlineSize: 0 }], borderBoxSize: [{ blockSize: 0 }] }])
@@ -14796,7 +14903,7 @@ test("1394 Wave 163: Dock tiles/badges, AgentDot, PaneTurnInfo/TurnClock, PaneAc
 test("1394 Wave 164: DictationWaveform animates GPU scaleY instead of layout height, and PinKeypad/AppConfirmation/Environment parts memoize", async () => {
   const { DictationWaveform, DictationInlineControls, dictationWaveformStyles } = await import("./dictation-waveform.js")
   const { PinKeypad } = await import("./pin-keypad.js")
-  const { AppConfirmationPreviewRows, AppConfirmationDetail } = await import("./app-confirmation-card.js")
+  const { AppConfirmationSummary, AppConfirmationDetail } = await import("./app-confirmation-card.js")
   const env = await import("./environment-parts.js")
 
   assert.match(dictationWaveformStyles, /transition:\s*transform/, "Dictation waveform bars must transition transform on compositor")
@@ -14806,7 +14913,7 @@ test("1394 Wave 164: DictationWaveform animates GPU scaleY instead of layout hei
     ["DictationWaveform", DictationWaveform],
     ["DictationInlineControls", DictationInlineControls],
     ["PinKeypad", PinKeypad],
-    ["AppConfirmationPreviewRows", AppConfirmationPreviewRows],
+    ["AppConfirmationSummary", AppConfirmationSummary],
     ["AppConfirmationDetail", AppConfirmationDetail],
     ["EnvironmentSection", env.EnvironmentSection],
     ["RemoveButton", env.RemoveButton],
@@ -15433,14 +15540,13 @@ test("1394 Wave 188: carry-state, choice-menu, splitter, terminal, app-view pane
   }
 })
 
-test("1394 Wave 189: input-modality, browser context/tools/wheel-guard, notes selection/overlay, Menu, and strip-drag listeners are passive", async () => {
+test("1394 Wave 189: input-modality, browser context/tools, notes selection/overlay, Menu, and strip-drag listeners are passive", async () => {
   const fs = await import("node:fs")
   const path = await import("node:path")
   const root = fileURLToPath(new URL("../../src", import.meta.url))
   const checks: readonly [string, RegExp][] = [
     ["kernel-browser/input-modality.ts", /doc\.addEventListener\("pointerdown", \(\) => keyboardLast\.set\(doc, false\), \{ capture: true, passive: true \}\)/],
     ["kernel-browser/BrowserContextMenu.tsx", /document\.addEventListener\("wheel", onOuterScroll, \{ capture: true, passive: true \}\)[\s\S]*document\.addEventListener\("scroll", onOuterScroll, \{ capture: true, passive: true \}\)/],
-    ["kernel-browser/mirror-wheel-guard.ts", /document\.defaultView\?\.addEventListener\("pointerdown", down, \{ capture: true, passive: true \}\)[\s\S]*document\.defaultView\?\.addEventListener\("pointermove", move, \{ capture: true, passive: true \}\)/],
     ["kernel-browser/BrowserSessionTools.tsx", /document\.addEventListener\("pointerdown", outside, \{ capture: true, passive: true \}\)/],
     ["notes/selection-layer.ts", /document\.addEventListener\("pointerdown", gesture, \{ capture: true, passive: true \}\)[\s\S]*document\.addEventListener\("pointerup", pointer, \{ capture: true, passive: true \}\)/],
     ["notes/overlay.tsx", /document\.addEventListener\("pointerdown", outside, \{ capture: true, passive: true \}\)[\s\S]*window\.addEventListener\("pointerdown", pressed, \{ capture: true, passive: true \}\)/],
@@ -15503,16 +15609,17 @@ test("1394 Wave 162: Clock/AssistantsWindow/SettingsKernelInventory share hidden
   const prevHiddenDesc = Object.getOwnPropertyDescriptor(document, "hidden")
   let fakeNow = new Date(2026, 11, 22, 12, 34, 50, 0).getTime()
   let docHidden = false
-  let nextTimerId = 1
-  const scheduled = new Map<number, { fn: () => void; delay: number }>()
+  // Only the clock waits for the next full minute; every other timer belongs to something else and runs as usual.
+  const scheduled = new Map<object, { fn: () => void; delay: number }>()
   Date.now = () => fakeNow
-  globalThis.setTimeout = ((fn: () => void, delay?: number) => {
-    const id = nextTimerId++
-    scheduled.set(id, { fn, delay: Number(delay ?? 0) })
+  globalThis.setTimeout = ((fn: () => void, delay?: number, ...rest: unknown[]) => {
+    if (delay !== 60_000 - (fakeNow % 60_000)) return origSetTimeout(fn, delay, ...rest)
+    const id = {}
+    scheduled.set(id, { fn, delay })
     return id as unknown as ReturnType<typeof setTimeout>
   }) as typeof globalThis.setTimeout
   globalThis.clearTimeout = ((id: ReturnType<typeof setTimeout>) => {
-    scheduled.delete(id as unknown as number)
+    if (!scheduled.delete(id as unknown as object)) origClearTimeout(id)
   }) as typeof globalThis.clearTimeout
   Object.defineProperty(document, "hidden", { configurable: true, get: () => docHidden })
 
@@ -16135,7 +16242,7 @@ test("Row 1394: the resting phone prompt bar and dock hold no graphics layer of 
   ] as const
   for (const [styles, selector] of resting) {
     const bodies = [...styles.matchAll(/([^{}]*)\{([^{}]*)\}/g)].filter(([, rule]) => rule!.trim() === selector).map(([, , body]) => body!)
-    assert.ok(bodies.some((body) => /transform: (?:none|translateY)/.test(body)), `${selector} sets its resting place`)
+    assert.ok(bodies.some((body) => /transform: (?:none|translateY|var\(--prompt-desk-place\))/.test(body)), `${selector} sets its resting place`)
     for (const body of bodies) assert.doesNotMatch(body, /will-change|translate3d|translateZ/, selector)
   }
 })

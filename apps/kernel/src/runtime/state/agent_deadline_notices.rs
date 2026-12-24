@@ -309,6 +309,9 @@ impl KernelRuntimeState {
         &self,
         agent: &crate::agent::AgentInstance,
     ) -> Option<crate::agent::AgentInstance> {
+        if agent.answers_visitor() {
+            return None;
+        }
         let mut next = agent.parent_agent_id().map(str::to_owned);
         while let Some(id) = next {
             let Ok(parent) = self.owned.agent_store.get_agent(&id) else {

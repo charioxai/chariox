@@ -30,6 +30,8 @@ pub(super) enum RemoteQueuedPromptSteerReceiptSettlement {
     Pending,
     Accepted,
     Rejected,
+    /// Nobody can say whether the agent has the message: it is in the transcript with a note.
+    Unconfirmed,
     AlreadySettled,
 }
 
@@ -112,19 +114,6 @@ impl KernelRuntimeOwnedState {
                 ),
             });
         };
-        let agent = self.agent_store.get_agent(agent_id)?;
-        if !agent.remote_execution().is_some_and(|binding| {
-            binding.worker_kernel_id == worker_kernel_id
-                && binding.worker_machine_id == worker_machine_id
-                && binding.execution_lease_id == execution_lease_id
-                && binding.leased_agent_id == leased_agent_id
-        }) {
-            return Err(DaemonError::LocalTransport {
-                operation: "query queued steer receipt",
-                message: "current remote worker binding no longer matches the durable queued steer"
-                    .to_string(),
-            });
-        }
         Ok(Some(RemoteQueuedPromptSteerReceiptQuery {
             target_home_prompt_id,
             worker_provider_run_id,
@@ -409,6 +398,27 @@ impl KernelRuntimeOwnedState {
             activity_mutation,
             sweep_stale_interactions,
         )
+    }
+
+    /// Stores a stop that just marked the turn `before`. One that is not stored never happened: the
+    /// turn is as before, so the next Stop is a first one again and not taken for a repeated one.
+    pub(super) fn store_begun_cancellation(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        before: &crate::session::PromptQueueItem,
+    ) -> Result<(), DaemonError> {
+        let stored = self.mirror_prompt_owner_agent_state(session_id, agent_id);
+        if stored.is_err() {
+            let _writes = self.prompt_state_owner.lock_prompt_state_writes();
+            let session = self.session_store.get_session(session_id)?;
+            self.prompt_state_owner
+                .take_back_cancellation(&session, agent_id, before);
+            let (active, queued) = self.prompt_state_owner.state_parts(&session, agent_id);
+            self.session_store
+                .mirror_agent_prompt_state(session_id, agent_id, active, queued)?;
+        }
+        stored
     }
 
     /// The durable commit of a mirror: under `prompt_state_writes` the owner's state is read, the
@@ -875,6 +885,80 @@ impl KernelRuntimeOwnedState {
         self.advance_queued_prompt_dispatch_for_head(session_id, agent_id, provider_run_id, None)
     }
 
+    /// The queued prompt whose agent was stopped before its start was through becomes the agent's
+    /// turn without a provider run, for that Stop to end it (row 1527). `None` when the prompt has
+    /// left the head of the queue, or its own cancellation removes it.
+    pub(super) fn activate_queued_prompt_of_stopped_start(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        queue_id: &str,
+    ) -> Result<Option<crate::session::PromptQueueItem>, DaemonError> {
+        let session = self.session_store.get_session(session_id)?;
+        let Some(prompt) = self
+            .prompt_state_owner
+            .try_activate_next_queued_prompt_for_dispatch(&session, agent_id, queue_id, |_| {
+                Ok(true)
+            })?
+        else {
+            return Ok(None);
+        };
+        self.mirror_prompt_owner_agent_state(session_id, agent_id)?;
+        let source_attachment_id =
+            self.promoted_prompt_source_attachment_id(session_id, prompt.source_attachment_id())?;
+        self.record_started_user_prompt(session_id, &source_attachment_id, &prompt)?;
+        self.workflow_mark_prompt_started(session_id, &prompt)?;
+        Ok(Some(prompt))
+    }
+
+    /// Drops any queued workflow prompts at the head of `agent_id`'s queue whose
+    /// workflow run is already terminal, paused, or archived so they can never
+    /// block later runs on the same agent.
+    pub(super) fn prune_non_runnable_queued_workflow_prompts(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+    ) -> Result<usize, DaemonError> {
+        let mut pruned = 0;
+        loop {
+            let session = self.session_store.get_session(session_id)?;
+            let Some(next_prompt) = self
+                .prompt_state_owner
+                .peek_next_queued_prompt(&session, agent_id)
+            else {
+                break;
+            };
+            let workflow_is_runnable =
+                next_prompt.workflow_run_id().is_none_or(|workflow_run_id| {
+                    session
+                        .workflow_runs()
+                        .iter()
+                        .find(|workflow_run| workflow_run.id() == workflow_run_id)
+                        .is_some_and(|workflow_run| {
+                            matches!(
+                                workflow_run.status(),
+                                crate::session::WorkflowRunStatus::Created
+                                    | crate::session::WorkflowRunStatus::Running
+                                    | crate::session::WorkflowRunStatus::Waiting
+                            )
+                        })
+                });
+            if workflow_is_runnable {
+                break;
+            }
+            let Some(removed) =
+                self.prompt_state_owner
+                    .remove_queued_prompt(&session, agent_id, next_prompt.id())
+            else {
+                continue;
+            };
+            self.release_unsent_agent_events(session_id, std::slice::from_ref(&removed));
+            self.mirror_prompt_owner_agent_state(session_id, agent_id)?;
+            pruned += 1;
+        }
+        Ok(pruned)
+    }
+
     pub(super) fn advance_queued_prompt_dispatch_for_head(
         &self,
         session_id: &str,
@@ -895,7 +979,8 @@ impl KernelRuntimeOwnedState {
         {
             return Ok(None);
         }
-        let (session, next_prompt) = loop {
+        let (session, next_prompt) = {
+            self.prune_non_runnable_queued_workflow_prompts(session_id, agent_id)?;
             let session = self.session_store.get_session(session_id)?;
             let Some(next_prompt) = self
                 .prompt_state_owner
@@ -911,31 +996,7 @@ impl KernelRuntimeOwnedState {
             if self.hold_queued_provider_turn(&session, agent_id, &next_prompt)? {
                 return Ok(None);
             }
-            let workflow_is_runnable =
-                next_prompt.workflow_run_id().is_none_or(|workflow_run_id| {
-                    session
-                        .workflow_runs()
-                        .iter()
-                        .find(|workflow_run| workflow_run.id() == workflow_run_id)
-                        .is_some_and(|workflow_run| {
-                            matches!(
-                                workflow_run.status(),
-                                crate::session::WorkflowRunStatus::Created
-                                    | crate::session::WorkflowRunStatus::Running
-                                    | crate::session::WorkflowRunStatus::Waiting
-                            )
-                        })
-                });
-            if workflow_is_runnable {
-                break (session, next_prompt);
-            }
-            let removed =
-                self.prompt_state_owner
-                    .remove_queued_prompt(&session, agent_id, next_prompt.id());
-            if removed.is_none() {
-                continue;
-            }
-            self.mirror_prompt_owner_agent_state(session_id, agent_id)?;
+            (session, next_prompt)
         };
         let agent = self.agent_store.get_agent(agent_id)?;
         if !self.provider_account_allows_queued_prompt_advance(
@@ -1249,6 +1310,16 @@ impl KernelRuntimeOwnedState {
         let Some(remote_execution) = context.agent.remote_execution().cloned() else {
             return Ok(None);
         };
+        // Asked again after each wait: the person may have stopped the turn meanwhile.
+        if context.active_prompt.status() != crate::session::PromptStatus::Running {
+            return Err(DaemonError::LocalTransport {
+                operation: "steer remote queued prompt",
+                message: format!(
+                    "the turn `{}` is no longer running",
+                    context.active_prompt.id()
+                ),
+            });
+        }
         Ok(Some(RemoteQueuedPromptSteerPreparation {
             remote_execution,
             target_active_prompt_id: context.active_prompt.id().to_string(),
@@ -2102,8 +2173,7 @@ impl KernelRuntimeOwnedState {
         receipt: &crate::transport::relay_peer::LeasedPromptReceipt,
     ) -> Result<RemoteQueuedPromptSteerReceiptSettlement, DaemonError> {
         let session = self.session_store.get_session(session_id)?;
-        let (active_prompt, queued_prompts) =
-            self.prompt_state_owner.state_parts(&session, agent_id);
+        let (_, queued_prompts) = self.prompt_state_owner.state_parts(&session, agent_id);
         let Some(queued_prompt) = queued_prompts
             .iter()
             .find(|prompt| prompt.id() == queued_prompt_id)
@@ -2154,30 +2224,6 @@ impl KernelRuntimeOwnedState {
                         .to_string(),
             });
         }
-        let current_agent = self.agent_store.get_agent(agent_id)?;
-        let binding = current_agent
-            .remote_execution()
-            .filter(|binding| {
-                binding.worker_kernel_id == worker_kernel_id
-                    && binding.worker_machine_id == worker_machine_id
-                    && binding.execution_lease_id == expected_execution_lease_id
-                    && binding.leased_agent_id == leased_agent_id
-            })
-            .ok_or_else(|| DaemonError::LocalTransport {
-                operation: "reconcile remote queued prompt steer",
-                message: "current worker binding no longer matches the durable steer receipt"
-                    .to_string(),
-            })?;
-        if active_prompt
-            .as_ref()
-            .is_some_and(|active| active.id() != target_home_prompt_id)
-        {
-            return Err(DaemonError::LocalTransport {
-                operation: "reconcile remote queued prompt steer",
-                message: "a different home prompt is active; the uncertain steer remains held"
-                    .to_string(),
-            });
-        }
         if receipt.phase == crate::transport::relay_peer::LeasedPromptReceiptPhase::SteerDispatching
         {
             return Ok(RemoteQueuedPromptSteerReceiptSettlement::Pending);
@@ -2189,7 +2235,7 @@ impl KernelRuntimeOwnedState {
                     queued_prompt.source_attachment_id(),
                 )?;
                 let projected_provider_run_id = crate::provider::projected_leased_provider_run_id(
-                    &binding.leased_agent_id,
+                    &leased_agent_id,
                     &receipt.worker_provider_run_id,
                 );
                 // The stable prompt merge key makes this idempotent if a crash
@@ -2258,12 +2304,117 @@ impl KernelRuntimeOwnedState {
                 self.mirror_prompt_owner_agent_state(session_id, agent_id)?;
                 Ok(RemoteQueuedPromptSteerReceiptSettlement::Rejected)
             }
+            crate::transport::relay_peer::LeasedPromptReceiptPhase::AdmissionRejected(
+                crate::transport::relay_peer::LeasedPromptRejection::Interrupted,
+            ) => self.settle_held_remote_steer_unconfirmed(session_id, agent_id, queued_prompt_id),
             _ => Err(DaemonError::LocalTransport {
                 operation: "reconcile remote queued prompt steer",
                 message: "worker returned a prompt receipt without a queued-steer outcome"
                     .to_string(),
             }),
         }
+    }
+
+    /// The turn a held message was sent into, while the agent still runs it. A turn is over once
+    /// the prompt owner no longer holds it as the agent's active prompt.
+    pub(super) fn held_remote_steer_turn_runs(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        queued_prompt_id: &str,
+    ) -> bool {
+        let Ok(session) = self.session_store.get_session(session_id) else {
+            return false;
+        };
+        let (active, queued) = self.prompt_state_owner.state_parts(&session, agent_id);
+        queued
+            .iter()
+            .find(|prompt| prompt.id() == queued_prompt_id)
+            .and_then(crate::session::PromptQueueItem::remote_steer_outcome_uncertainty)
+            .is_some_and(|(target, ..)| active.is_some_and(|active| active.id() == target))
+    }
+
+    /// Ends the hold of a message when nobody can say whether the agent on the other machine has
+    /// it. It is not sent again by itself: the transcript keeps its text and says so.
+    pub(super) fn settle_held_remote_steer_unconfirmed(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        queued_prompt_id: &str,
+    ) -> Result<RemoteQueuedPromptSteerReceiptSettlement, DaemonError> {
+        let session = self.session_store.get_session(session_id)?;
+        let (_, queued) = self.prompt_state_owner.state_parts(&session, agent_id);
+        let Some((position, prompt)) = queued
+            .iter()
+            .enumerate()
+            .find(|(_, prompt)| prompt.id() == queued_prompt_id)
+        else {
+            return Ok(RemoteQueuedPromptSteerReceiptSettlement::AlreadySettled);
+        };
+        let Some((target_prompt_id, worker_run_id, _, _, _, leased_agent_id)) =
+            prompt.remote_steer_outcome_uncertainty()
+        else {
+            return Ok(RemoteQueuedPromptSteerReceiptSettlement::AlreadySettled);
+        };
+        let worker_run_id = worker_run_id.unwrap_or_default();
+        self.append_steering_prompt_history(
+            session_id,
+            &worker_run_id,
+            &target_prompt_id,
+            prompt.source_attachment_id(),
+            agent_id,
+            prompt.id(),
+            prompt.prompt(),
+            prompt.attachments(),
+            prompt.prompt_origin(),
+        )?;
+        if let Some(trigger_id) = prompt.agent_trigger_id() {
+            self.settle_steered_firing(
+                session_id,
+                prompt.trigger_resend_of().is_none().then_some(trigger_id),
+                prompt.id(),
+                Some(crate::session::TriggerDelivery::not_confirmed(
+                    prompt.id(),
+                    trigger_id,
+                    agent_id,
+                    prompt.prompt_origin(),
+                    prompt.prompt(),
+                    crate::session::AgentTriggerBusyPolicy::Steer,
+                    crate::session::unix_epoch_ms(),
+                )),
+            )?;
+        }
+        self.persist_queued_prompt_steer_handoff(
+            session_id,
+            agent_id,
+            prompt.id(),
+            &target_prompt_id,
+        )?;
+        let Some(removed) =
+            self.prompt_state_owner
+                .remove_queued_prompt(&session, agent_id, prompt.id())
+        else {
+            return Ok(RemoteQueuedPromptSteerReceiptSettlement::AlreadySettled);
+        };
+        if let Err(error) = self.mirror_prompt_owner_agent_state(session_id, agent_id) {
+            // The stored queue still holds the message: keep it here too, for the next attempt.
+            self.prompt_state_owner
+                .restore_queued_prompt(&session, agent_id, position, removed);
+            return Err(error);
+        }
+        let run_id = if worker_run_id.is_empty() {
+            worker_run_id
+        } else {
+            crate::provider::projected_leased_provider_run_id(&leased_agent_id, &worker_run_id)
+        };
+        self.record_steer_delivery_note(
+            session_id,
+            agent_id,
+            &run_id,
+            &target_prompt_id,
+            steer_delivery_notes::TURN_ENDED_FIRST,
+        );
+        Ok(RemoteQueuedPromptSteerReceiptSettlement::Unconfirmed)
     }
 
     pub(super) fn cancel_queued_prompt(
@@ -2274,6 +2425,18 @@ impl KernelRuntimeOwnedState {
         prompt_id: &str,
     ) -> Result<crate::app::KernelQueuedPromptCancellation, DaemonError> {
         let _ = self.ensure_attachment_in_session(session_id, attachment_id)?;
+        self.cancel_queued_prompt_of_any_window(session_id, agent_id, attachment_id, prompt_id)
+    }
+
+    /// As `cancel_queued_prompt`, for a caller with its own authority over the prompt:
+    /// `attachment_id` is only the window that sent it, and that may be gone.
+    pub(super) fn cancel_queued_prompt_of_any_window(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        attachment_id: &str,
+        prompt_id: &str,
+    ) -> Result<crate::app::KernelQueuedPromptCancellation, DaemonError> {
         let target_agent = self.agent_store.get_agent(agent_id)?;
         if target_agent.session_id() != session_id {
             return Err(DaemonError::AgentNotInSession {
@@ -2497,6 +2660,7 @@ impl KernelRuntimeOwnedState {
         attachment_id: &str,
         prompt_id: &str,
         prompt_text: &str,
+        agent_user: Option<&str>,
     ) -> Result<crate::app::KernelQueuedPromptUpdate, DaemonError> {
         let attachment = self.ensure_attachment_in_session(session_id, attachment_id)?;
         let target_agent = self.agent_store.get_agent(agent_id)?;
@@ -2530,7 +2694,13 @@ impl KernelRuntimeOwnedState {
             None => {
                 let goal = super::agent_goal_runtime::parse_goal_prompt(prompt_text)?;
                 if goal.is_some() {
-                    self.validate_goal_request(session_id, agent_id, attachment_id, prompt_id)?;
+                    self.validate_goal_request(
+                        session_id,
+                        agent_id,
+                        attachment_id,
+                        prompt_id,
+                        agent_user,
+                    )?;
                 }
                 let text = goal
                     .as_ref()
@@ -2598,5 +2768,4 @@ fn remote_steer_binding_identity_matches(
         && current.leased_agent_id == expected.leased_agent_id
         && current.relay_url == expected.relay_url
         && current.relay_token == expected.relay_token
-        && current.relay_peer_protocol_version == expected.relay_peer_protocol_version
 }

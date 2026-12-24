@@ -14,6 +14,7 @@ use chariox_app_runtime::{
     package_upload::{UploadError, MAX_UPLOAD_ARCHIVE_BYTES},
     publisher_trust::PublisherTrustError,
     release_store::{ReleaseStore, ReleaseStoreError, StageBudget, StagedRelease},
+    worker_process::node::{NodeRuntime, NodeUnavailable},
 };
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
@@ -47,7 +48,12 @@ pub(crate) enum PreparationError {
     PublisherRevoked,
     PackageRejected(ErrorCode),
     LegacyNodePackage,
-    NodeRuntimeUnavailable,
+    NodeRuntimeUnavailable(NodeUnavailable),
+    /// Only Apps Chariox distributes may declare `capabilities.agents`.
+    AgentsRightReserved,
+    /// The package names Chariox as its publisher, but none of this release's Chariox keys
+    /// signed it: an old copy, a release older than the key, or somebody else's App.
+    CharioxKeyUnknown,
     InsufficientStorage,
     UnsafeRelease,
     ArchiveMismatch,
@@ -121,7 +127,7 @@ impl AppPackagePreparation {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((worker, node));
     }
 
-    fn node_runtime_available(&self) -> bool {
+    fn node_runtime_unavailable(&self) -> Option<NodeUnavailable> {
         #[cfg(test)]
         {
             if let Some((worker, node)) = self
@@ -130,13 +136,12 @@ impl AppPackagePreparation {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clone()
             {
-                return chariox_app_runtime::worker_process::node::NodeRuntime::open(
-                    &worker, &node,
-                )
-                .is_ok();
+                return NodeRuntime::open(&worker, &node)
+                    .err()
+                    .map(|_| NodeRuntime::unavailable(&worker, true));
             }
         }
-        chariox_app_runtime::worker_process::node::NodeRuntime::beside_kernel().is_ok()
+        NodeRuntime::unavailable_beside_kernel()
     }
     /// Frees the upload a durably staged operation came from. Best effort:
     /// expiry removes an upload this misses.
@@ -179,7 +184,7 @@ impl AppPackagePreparation {
             // only; without one the enrolled legacy path stays usable.
             let portable_only =
                 chariox_app_runtime::worker_process::wasm::WasmRuntime::beside_kernel().is_ok()
-                    || service.node_runtime_available();
+                    || service.node_runtime_unavailable().is_none();
             service.prepare_at(
                 &trusted_owner,
                 &upload_handle,
@@ -348,7 +353,13 @@ impl AppPackagePreparation {
                         .trusted_app_publisher(owner, &claimed.id, &claimed.key_id)
                         .map_err(publisher_error)?
                 } else {
-                    return Err(PreparationError::PublisherNotEnrolled);
+                    return Err(
+                        if crate::runtime::builtin_apps::names_chariox(&claimed.id) {
+                            PreparationError::CharioxKeyUnknown
+                        } else {
+                            PreparationError::PublisherNotEnrolled
+                        },
+                    );
                 }
             }
             Err(other) => return Err(publisher_error(other)),
@@ -362,6 +373,17 @@ impl AppPackagePreparation {
         if verified.package_digest() != expected_digest {
             return Err(PreparationError::UploadDigestMismatch);
         }
+        if !verified.manifest().capabilities.agents.is_empty()
+            && crate::runtime::builtin_apps::agent_rights(&verified).is_empty()
+        {
+            return Err(
+                if crate::runtime::builtin_apps::names_chariox(&claimed.id) {
+                    PreparationError::CharioxKeyUnknown
+                } else {
+                    PreparationError::AgentsRightReserved
+                },
+            );
+        }
         if portable_only && matches!(verified, chariox_app_package::VerifiedAppPackage::Node(_)) {
             return Err(PreparationError::LegacyNodePackage);
         }
@@ -369,9 +391,10 @@ impl AppPackagePreparation {
             &verified,
             chariox_app_package::VerifiedAppPackage::Wasm(package)
                 if package.manifest().runtime.node_entry().is_some()
-        ) && !self.node_runtime_available()
-        {
-            return Err(PreparationError::NodeRuntimeUnavailable);
+        ) {
+            if let Some(reason) = self.node_runtime_unavailable() {
+                return Err(PreparationError::NodeRuntimeUnavailable(reason));
+            }
         }
         let candidate = VerifiedInstallCandidate::from_verified(&verified, &trust).map_err(
             |error| match error {

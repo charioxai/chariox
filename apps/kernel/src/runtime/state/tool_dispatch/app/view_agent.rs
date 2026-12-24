@@ -5,19 +5,15 @@
 //! and reaches the model only after known secret values are scrubbed.
 
 use super::*;
-use crate::durable_state::app_standing::StandingCommand;
+use crate::durable_state::app_agent_rules::AgentSwitch;
 use crate::local::AppViewChannelError as ViewError;
 use crate::runtime::{
+    app_agent_decision::{AppFacts, Decision},
     app_view_authority::{self, AppViewAuthority},
     app_views::AppViewBinding,
 };
-use crate::session::{
-    RuntimeInteraction, RuntimeInteractionChoice, RuntimeInteractionChoiceStyle,
-    RuntimeInteractionKind, RuntimeInteractionLevel,
-};
-use chariox_app_package::v2::{
-    self as declared_actions, StandingUse, UiActionDeclaration, UiActionEffect,
-};
+use crate::session::RuntimeInteraction;
+use chariox_app_package::v2::{self as declared_actions, group_of};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -30,7 +26,6 @@ const TOOLS: [&str; 5] = [CATALOG, INVOKE, STATE, CHANGES, BATCH];
 
 const CHANGES_MAX_WAIT_MS: u64 = 10_000;
 const MAX_BATCH_STEPS: usize = 32;
-const APPROVAL_TIMEOUT_SEC: u64 = 300;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -80,15 +75,6 @@ pub(super) enum BackendCall<'a> {
     Changes(u64, u64),
 }
 
-/// Whether a call of an action with this effect that has passed its gates was decided by a person:
-/// the card, the standing permission and the confirmation each are that decision, a plain write is not.
-fn person_decided(effect: &UiActionEffect) -> bool {
-    matches!(
-        effect,
-        UiActionEffect::Approval | UiActionEffect::PersonConfirmed
-    )
-}
-
 fn empty_input() -> Value {
     json!({})
 }
@@ -124,9 +110,12 @@ struct ViewContext {
     user_view: Option<BoundUserView>,
     binding: AppViewBinding,
     authority: AppViewAuthority,
-    declared: Vec<UiActionDeclaration>,
-    /// A person approved the action this context runs: set only once the approval,
-    /// the standing permission or the confirmation has been given.
+    facts: AppFacts,
+    /// The App's page lists its actions, so a call is checked against that list too. Not when
+    /// an agent calls a function by its own name.
+    registered: bool,
+    /// The person decided about the action this context runs: on the card, with their switch,
+    /// with an exception or with `/sudo`.
     approved: bool,
 }
 
@@ -137,12 +126,12 @@ pub(super) fn specs() -> Vec<RuntimeToolSpec> {
     vec![
         RuntimeToolSpec {
             name: CATALOG.into(),
-            description: "List granted backend-served Apps in this Room: each view's declared actions (name, description, effect, input schema) and current state. Run actions with chariox.app_view_invoke.".into(),
+            description: "List granted backend-served Apps in this Room: each view's declared actions (name, description, input schema), what they do, the person's switch for them, and the current state. Run actions with chariox.app_view_invoke.".into(),
             input_schema: json!({"type": "object", "properties": {}, "additionalProperties": false}),
         },
         RuntimeToolSpec {
             name: INVOKE.into(),
-            description: "Run one declared action in a granted App view, as you. Read and write actions run at once; an approval action asks the user first (unless /sudo or an existing approval covers it); a person_confirmed action runs only after the person confirms this exact input on a card (unless /sudo or a standing permission covers it), and nothing else can answer it. Read the changed state with chariox.app_view_state.".into(),
+            description: "Run one declared action in a granted App view, as you. The person decides per group of actions: allowed ones run at once, others wait for the person's yes on a card, which nobody else can give (/sudo covers it), and an action they turned off is refused. Read the changed state with chariox.app_view_state.".into(),
             input_schema: json!({"type": "object", "properties": {"view": view, "action": {"type": "string"}, "input": input}, "required": ["view", "action"], "additionalProperties": false}),
         },
         RuntimeToolSpec {
@@ -158,12 +147,25 @@ pub(super) fn specs() -> Vec<RuntimeToolSpec> {
         },
         RuntimeToolSpec {
             name: BATCH.into(),
-            description: format!("Run several declared actions in order in one view. Every step is checked before the first runs. It stops at the first error and at the first approval or person_confirmed action, which it does not run (run that one with chariox.app_view_invoke); it reports the steps that completed. Nothing is rolled back. At most {MAX_BATCH_STEPS} steps."),
+            description: format!("Run several declared actions in order in one view. Every step is checked before the first runs. It stops at the first error and at the first action the person has to be asked about, which it does not run (run that one with chariox.app_view_invoke); it reports the steps that completed. Nothing is rolled back. At most {MAX_BATCH_STEPS} steps."),
             input_schema: json!({"type": "object", "properties": {"view": view, "steps": {"type": "array", "maxItems": MAX_BATCH_STEPS,
                 "items": {"type": "object", "properties": {"action": {"type": "string"}, "input": input}, "required": ["action"], "additionalProperties": false}}},
                 "required": ["view", "steps"], "additionalProperties": false}),
         },
     ]
+}
+
+/// The view tools, with one sentence about what the person turned `off`: those functions
+/// left the agent's list, so it says why.
+fn specs_naming(off: &[String]) -> Vec<RuntimeToolSpec> {
+    let mut specs = specs();
+    if !off.is_empty() {
+        for spec in specs.iter_mut().filter(|spec| spec.name == CATALOG) {
+            spec.description
+                .push_str(&format!(" Turned off by the person: {}.", off.join("; ")));
+        }
+    }
+    specs
 }
 
 fn view_result(result: Result<Value, ViewError>) -> RuntimeToolResult {
@@ -185,17 +187,15 @@ impl KernelRuntimeState {
         let [run] = runs else {
             return Vec::new();
         };
-        let granted = self.app_agent_for_provider_run(run).is_ok_and(|agent| {
+        let Some(agent) = self.app_agent_for_provider_run(run).ok().filter(|agent| {
             agent
                 .extension_grants()
                 .iter()
                 .any(|grant| grant.kind == ExtensionKind::App)
-        });
-        if granted {
-            specs()
-        } else {
-            Vec::new()
-        }
+        }) else {
+            return Vec::new();
+        };
+        specs_naming(&self.app_control().turned_off_for(&agent))
     }
 
     pub(in crate::runtime::state) async fn try_app_view_tool(
@@ -263,12 +263,16 @@ impl KernelRuntimeState {
             STATE => {
                 let call: ViewArguments = serde_json::from_value(arguments).map_err(malformed)?;
                 let context = self.view_context(agent, &call.view).await?;
+                self.admit(run_id, agent, &context, backend::STATE_TOOL, json!({}))
+                    .await?;
                 self.view_call(&context, BackendCall::State).await
             }
             CHANGES => {
                 let call: ChangesArguments =
                     serde_json::from_value(arguments).map_err(malformed)?;
                 let context = self.view_context(agent, &call.view).await?;
+                self.admit(run_id, agent, &context, backend::CHANGES_TOOL, json!({}))
+                    .await?;
                 let wait = call.wait_ms.min(CHANGES_MAX_WAIT_MS);
                 self.view_call(&context, BackendCall::Changes(call.since, wait))
                     .await
@@ -285,12 +289,8 @@ impl KernelRuntimeState {
     async fn view_catalog(&self, agent: &crate::agent::AgentInstance) -> Value {
         let mut views = Vec::new();
         for installation in agent.granted_extension_names(ExtensionKind::App) {
-            let entry = match self.view_context(agent, &installation).await {
-                Ok(context) => {
-                    let state = self.view_call(&context, BackendCall::State).await;
-                    json!({"view": installation, "app": installation, "generation": context.binding.generation,
-                        "actions": context.declared, "state": state.unwrap_or_else(|error| json!({"unavailable": error}))})
-                }
+            let entry = match self.catalog_entry(agent, &installation).await {
+                Ok(entry) => entry,
                 Err(error) => {
                     json!({"view": installation, "app": installation, "unavailable": error})
                 }
@@ -298,6 +298,67 @@ impl KernelRuntimeState {
             views.push(entry);
         }
         json!({"views": views})
+    }
+
+    /// An App in the catalog. Listing raises no card: a state the person has to be asked about
+    /// says so instead, and what they turned off is named without its actions.
+    async fn catalog_entry(
+        &self,
+        agent: &crate::agent::AgentInstance,
+        installation: &str,
+    ) -> Result<Value, ViewError> {
+        let context = self.view_context(agent, installation).await?;
+        let rules = self.agent_rules(&context).await?;
+        // Listing the views never waits: the other Apps work on the locked phone.
+        let waits = crate::runtime::action_facts::waits_while_locked(
+            &context.facts.action_facts(backend::STATE_TOOL),
+        ) && self.turn_waits_for_unlock(agent.session_id(), agent.id());
+        let state = match context
+            .facts
+            .decide(&rules, agent.id(), backend::STATE_TOOL, &json!({}))
+        {
+            Decision::Run(_) if waits => Err(failure(
+                "phone_locked",
+                "The phone is locked. Calling this view waits for the unlock.",
+            )),
+            Decision::Run(_) => self.view_call(&context, BackendCall::State).await,
+            Decision::Ask(group) => Err(failure(
+                "ASKS_THE_PERSON",
+                format!(
+                    "{} asks the person; chariox.app_view_state does so",
+                    group.name
+                ),
+            )),
+            Decision::Off(group) => Err(gate::turned_off(group)),
+        };
+        let off = |name: &str| {
+            group_of(&context.facts.groups, name)
+                .is_some_and(|group| rules.switch(group) == AgentSwitch::Off)
+        };
+        let groups: Vec<_> = context
+            .facts
+            .groups
+            .iter()
+            .map(|group| {
+                let mut said = json!({"name": group.name, "does": group.does, "labels": group.labels,
+                    "switch": rules.switch(group)});
+                if rules.switch(group) != AgentSwitch::Off {
+                    said["actions"] = json!(group.actions);
+                }
+                said
+            })
+            .collect();
+        let actions: Vec<_> = context
+            .facts
+            .declared
+            .iter()
+            .filter(|action| !off(&action.name))
+            .collect();
+        Ok(
+            json!({"view": installation, "app": installation, "generation": context.binding.generation,
+                "groups": groups, "actions": actions,
+                "state": state.unwrap_or_else(|error| json!({"unavailable": error}))}),
+        )
     }
 
     /// Row 1176: whether `agent` uses the App `installation`: its own App grant, or, for an
@@ -308,9 +369,8 @@ impl KernelRuntimeState {
     }
 
     /// Row 1176: an assistant calls an action in the person's open App view `view_id` (from
-    /// `OpenUserAppView`). The same gates as any agent's App call: an `approval` action needs the
-    /// person's standing permission or their approval card; a `person_confirmed` one the person's
-    /// confirmation card; the call runs with the assistant's attribution.
+    /// `OpenUserAppView`). The person's switches hold as for any agent; the
+    /// call runs with the assistant's attribution.
     pub(in crate::runtime::state) async fn invoke_person_view_as_assistant(
         &self,
         run_id: &str,
@@ -345,7 +405,7 @@ impl KernelRuntimeState {
             .await
     }
 
-    /// Declared, well-formed, approved when it must be, then run in the backend:
+    /// Declared, well-formed, admitted by the person's rules, then run in the backend:
     /// every gate comes before the App sees the call.
     async fn invoke_declared(
         &self,
@@ -356,38 +416,16 @@ impl KernelRuntimeState {
         input: Value,
     ) -> Result<Value, ViewError> {
         let action =
-            declared_actions::find_declared(&context.declared, name).map_err(action_error)?;
+            declared_actions::find_declared(&context.facts.declared, name).map_err(action_error)?;
         declared_actions::check_input(action, &input).map_err(action_error)?;
-        let input = self.pin_standing_account(context, action, input).await;
-        let standing = self.standing_covers(context, action, &input).await?;
-        if action.effect == UiActionEffect::Approval && !standing {
-            self.approve_view_action(run_id, agent, context, action, &input)
-                .await?;
-        }
-        context.authority.check()?;
-        // A sudo task the owner started for this work is the person's consent to it; the action
-        // itself still checks the pull request's state and head.
-        if action.effect == UiActionEffect::PersonConfirmed
-            && !standing
-            && !self
-                .sudo_task_authorizes_agent(agent.session_id(), agent.id())
-                .await
-        {
-            self.confirm_view_action(run_id, agent, context, action, &input)
-                .await?;
-        }
-        // Past the card, the standing permission or the confirmation, the person has decided.
-        let approved = ViewContext {
-            approved: person_decided(&action.effect),
+        let admitted = self.admit(run_id, agent, context, name, input).await?;
+        let context = ViewContext {
+            approved: admitted.by_person,
             ..context.clone()
         };
-        self.run_in_view(&approved, name, input).await
+        self.run_in_view(&context, name, admitted.input).await
     }
 
-    /// A call that names no account runs as the one its App picks (the repository's, the default,
-    /// else the first known). A backend-served App says which, and the input then names it, so the
-    /// permission is judged for, and the call runs as, the same account. An App that cannot say
-    /// leaves the input as it was: the account it names, else the only one bound, decides.
     /// While a call waits on the person, it is using the view: a view nobody's client renders
     /// (one an assistant opened) would otherwise lose its 60 s client lease long before the
     /// card's answer and close under it. Never returns; select it beside the wait.
@@ -415,129 +453,6 @@ impl KernelRuntimeState {
         }
     }
 
-    async fn pin_standing_account(
-        &self,
-        context: &ViewContext,
-        action: &UiActionDeclaration,
-        input: Value,
-    ) -> Value {
-        let Some((field, repo)) = unpinned_standing_account(action, &input) else {
-            return input;
-        };
-        // Not `view_call`: the run itself checks the release, and a label that is not a bound
-        // account covers nothing, so only the secret scrub applies here.
-        let answer = self
-            .backend_view_call(
-                context,
-                BackendCall::Invoke(backend::ACCOUNT_TOOL, json!({ "repo": repo })),
-            )
-            .await;
-        pinned(input, &field, self.scrub_answer(context, answer))
-    }
-
-    /// The remote-assistant twin of `pin_standing_account`: the App names the account through
-    /// the person's own view, as the assistant's (row 1176).
-    async fn pin_standing_account_for_remote(
-        &self,
-        owner: &str,
-        view_id: &str,
-        binding: &AppViewBinding,
-        action: &UiActionDeclaration,
-        input: Value,
-        actor: &str,
-    ) -> Value {
-        let Some((field, repo)) = unpinned_standing_account(action, &input) else {
-            return input;
-        };
-        #[cfg(test)]
-        if let Some(answer) = backend::test_backend::answer(
-            view_id,
-            backend::ACCOUNT_TOOL,
-            &json!({ "repo": repo }),
-            false,
-        ) {
-            return pinned(input, &field, answer);
-        }
-        let mut tracked = self
-            .app_control()
-            .views()
-            .track_call(view_id, view_id, None);
-        let answer = self
-            .invoke_user_app_view_call_classified(
-                owner,
-                view_id,
-                binding,
-                backend::ACCOUNT_TOOL,
-                json!({ "repo": repo }),
-                &mut tracked,
-                crate::runtime::state::app_view_runtime::ViewCaller::RemoteAssistant {
-                    actor,
-                    approved: false,
-                },
-                None,
-            )
-            .await
-            .map_err(|classified| classified.error);
-        pinned(input, &field, answer)
-    }
-
-    /// Whether the owner's standing permission for this repository, account and action class
-    /// covers the call, so its card is not raised. Only what the signed declaration names can be covered,
-    /// read from the validated input; the use is counted for the owner to see.
-    async fn standing_covers(
-        &self,
-        context: &ViewContext,
-        action: &UiActionDeclaration,
-        input: &Value,
-    ) -> Result<bool, ViewError> {
-        self.standing_covers_for(&context.binding, action, input)
-            .await
-    }
-
-    /// Whether a standing permission of the person covers `action` with `input` in the App of
-    /// `binding`.
-    async fn standing_covers_for(
-        &self,
-        binding: &AppViewBinding,
-        action: &UiActionDeclaration,
-        input: &Value,
-    ) -> Result<bool, ViewError> {
-        let Some(StandingUse {
-            class,
-            repo,
-            account,
-        }) = action.standing_use(input)
-        else {
-            return Ok(false);
-        };
-        let store = self.owned.durable_state_store.clone();
-        let (owner, installation) = (binding.owner.clone(), binding.installation.clone());
-        let covering = tokio::task::spawn_blocking(move || {
-            store.app_standing_command(StandingCommand::Use {
-                owner,
-                installation,
-                repo,
-                class,
-                account,
-                now_ms: crate::session::unix_epoch_ms(),
-            })
-        })
-        .await
-        .map_err(|_| {
-            failure(
-                "storage_unavailable",
-                "Standing permissions could not be read; retry",
-            )
-        })?
-        .map_err(|_| {
-            failure(
-                "storage_unavailable",
-                "Standing permissions could not be read; retry",
-            )
-        })?;
-        Ok(covering.is_some())
-    }
-
     async fn view_batch(
         &self,
         agent: &crate::agent::AgentInstance,
@@ -555,36 +470,47 @@ impl KernelRuntimeState {
             .iter()
             .map(|step| (step.action.as_str(), &step.input))
             .collect();
-        let plan = match declared_actions::plan_batch(&context.declared, &steps) {
-            Ok(plan) => plan,
-            Err((at, error)) => {
-                return Ok(
-                    json!({"completed": [], "stopped": {"at": at, "reason": "refused", "error": action_error(error)}}),
-                );
-            }
-        };
+        if let Err((at, error)) = declared_actions::check_batch(&context.facts.declared, &steps) {
+            return Ok(
+                json!({"completed": [], "stopped": {"at": at, "reason": "refused", "error": action_error(error)}}),
+            );
+        }
         let mut completed = Vec::new();
-        context.authority.check()?;
-        for (at, step) in call.steps[..plan.run].iter().enumerate() {
+        for (at, step) in call.steps.into_iter().enumerate() {
+            let stopped = |reason: &str, error: Option<ViewError>| json!({"at": at, "action": step.action, "reason": reason, "error": error});
+            let admitted = match self
+                .admit_unasked(agent, &context, &step.action, step.input.clone())
+                .await
+            {
+                Ok(Some(admitted)) => admitted,
+                Ok(None) => {
+                    return Ok(
+                        json!({"completed": completed, "stopped": stopped("asks_the_person", None)}),
+                    )
+                }
+                Err(error) => {
+                    return Ok(
+                        json!({"completed": completed, "stopped": stopped("error", Some(error))}),
+                    )
+                }
+            };
+            let context = ViewContext {
+                approved: admitted.by_person,
+                ..context.clone()
+            };
             match self
-                .run_in_view(&context, &step.action, step.input.clone())
+                .run_in_view(&context, &step.action, admitted.input)
                 .await
             {
                 Ok(value) => completed.push(json!({"action": step.action, "value": value})),
                 Err(error) => {
-                    return Ok(json!({"completed": completed,
-                        "stopped": {"at": at, "action": step.action, "reason": "error", "error": error}}));
+                    return Ok(
+                        json!({"completed": completed, "stopped": stopped("error", Some(error))}),
+                    )
                 }
             }
         }
-        let stopped = plan.approval.map(|action| match action.effect {
-            UiActionEffect::PersonConfirmed => {
-                json!({"at": plan.run, "action": action.name, "reason": "person_confirmation"})
-            }
-            _ => json!({"at": plan.run, "action": action.name, "reason": "approval",
-                "approvalReason": action.approval_reason}),
-        });
-        Ok(json!({"completed": completed, "stopped": stopped}))
+        Ok(json!({"completed": completed, "stopped": null}))
     }
 
     /// The backend-served view (or open tabless Desktop `UserAppView`), the agent's grant on its
@@ -662,15 +588,15 @@ impl KernelRuntimeState {
                     Some(self.app_binding_epoch(agent.id(), &binding.installation)),
                 );
                 authority.check()?;
-                let (_, signed_actions) = self
-                    .check_inspected_release(None, binding)
-                    .await
-                    .map_err(|_| {
-                        failure(
-                            "APP_VIEW_STALE",
-                            "The signed App release changed; reopen the view",
-                        )
-                    })?;
+                let (_, signed) =
+                    self.check_inspected_release(None, binding)
+                        .await
+                        .map_err(|_| {
+                            failure(
+                                "APP_VIEW_STALE",
+                                "The signed App release changed; reopen the view",
+                            )
+                        })?;
                 let store = self.owned.durable_state_store.clone();
                 let (catalog_owner, catalog_app) =
                     (binding.owner.clone(), binding.installation.clone());
@@ -683,8 +609,8 @@ impl KernelRuntimeState {
                 if !matches_view && !backend::serves_view(catalog.app_catalog()) {
                     continue;
                 }
-                let declared = catalog.app_catalog().ui_actions().to_vec();
-                if catalog.generation() != binding.generation || declared != signed_actions {
+                let facts = AppFacts::of(catalog.app_catalog());
+                if catalog.generation() != binding.generation || facts != signed {
                     return Err(failure(
                         "APP_VIEW_STALE",
                         "The App release changed; reopen its view",
@@ -714,7 +640,8 @@ impl KernelRuntimeState {
                     }),
                     binding: context_binding,
                     authority,
-                    declared,
+                    facts,
+                    registered: true,
                     approved: false,
                 }));
             }
@@ -742,11 +669,18 @@ impl KernelRuntimeState {
         name: &str,
         input: Value,
     ) -> Result<Value, ViewError> {
-        let registrations = self.view_call(context, BackendCall::Registrations).await?;
-        declared_actions::check_registered(&context.declared, &registrations, name)
-            .map_err(action_error)?;
+        self.check_registered(context, name).await?;
         self.view_call(context, BackendCall::Invoke(name, input))
             .await
+    }
+
+    async fn check_registered(&self, context: &ViewContext, name: &str) -> Result<(), ViewError> {
+        if !context.registered {
+            return Ok(());
+        }
+        let registrations = self.view_call(context, BackendCall::Registrations).await?;
+        declared_actions::check_registered(&context.facts.declared, &registrations, name)
+            .map_err(action_error)
     }
 
     /// A backend answer on its way to the model: known secret values are
@@ -807,7 +741,7 @@ impl KernelRuntimeState {
                 ));
             }
         }
-        let (_, signed_actions) = self
+        let (_, signed) = self
             .check_inspected_release(None, &context.binding)
             .await
             .map_err(|_| {
@@ -816,7 +750,7 @@ impl KernelRuntimeState {
                     "The signed App release changed; reopen the view",
                 )
             })?;
-        if signed_actions != context.declared {
+        if signed != context.facts {
             return Err(failure(
                 "APP_VIEW_STALE",
                 "The signed App actions changed; reopen the view",
@@ -825,138 +759,11 @@ impl KernelRuntimeState {
         context.authority.check()?;
         Ok(())
     }
-
-    /// An approval action asks through the existing kernel interaction, shown
-    /// on every client of the Room; /sudo answers it like any provider permission.
-    async fn approve_view_action(
-        &self,
-        run_id: &str,
-        agent: &crate::agent::AgentInstance,
-        context: &ViewContext,
-        action: &UiActionDeclaration,
-        input: &Value,
-    ) -> Result<(), ViewError> {
-        let current_turn = || {
-            self.authorize_room_provider_epoch(Some(agent.id()), Some(run_id))
-                .map_err(|_| {
-                    failure(
-                        "approval_expired",
-                        "The approval belongs to a turn that has ended",
-                    )
-                })
-        };
-        current_turn()?;
-        context.authority.check()?;
-        if self.app_control().views().action_approved(
-            &context.session,
-            &context.agent_id,
-            &context.binding,
-            &action.name,
-        ) {
-            return Ok(());
-        }
-        let shown = serde_json::to_string(input).unwrap_or_default();
-        let shown: String = shown.chars().take(2000).collect();
-        let interaction = RuntimeInteraction::new(
-            format!("app-view-action-{:032x}", rand::random::<u128>()),
-            agent.id(),
-            RuntimeInteractionKind::Permission,
-            RuntimeInteractionLevel::Warning,
-            Some(format!("Approve {} in an App view?", action.name)),
-            format!(
-                "Agent {} asks to run `{}` in the {} view.\nWhy it needs approval: {}\nInput: {shown}",
-                agent.agent_ref(),
-                action.name,
-                context.binding.installation,
-                action.approval_reason.as_deref().unwrap_or("the App marked it as needing approval"),
-            ),
-            vec![
-                RuntimeInteractionChoice::new("allow_once", "Allow once", "allow", Some(RuntimeInteractionChoiceStyle::Primary)),
-                RuntimeInteractionChoice::new("allow_session", "Allow for session", "allow_session", Some(RuntimeInteractionChoiceStyle::Secondary)),
-                RuntimeInteractionChoice::new("deny", "Deny", "deny", Some(RuntimeInteractionChoiceStyle::Danger)),
-            ],
-            None,
-            Some(APPROVAL_TIMEOUT_SEC),
-            Some("deny".into()),
-        )
-        .with_native_origin(self.owned.capture_native_interaction_origin(agent.session_id(), agent.id(), run_id));
-        let answer = tokio::select! {
-            answer = crate::runtime::native_interaction_bridge::request_provider_native_interaction(
-                self, agent.session_id(), interaction, "app_view_action_approval") => {
-                answer.map_err(|error| failure("approval_unavailable", error.to_string()))?
-            }
-            () = context.authority.cancelled() => return Err(app_view_authority::not_granted()),
-            never = self.keep_bound_view_leased(context) => match never {},
-        };
-        if !matches!(
-            answer.explicit_choice(),
-            Some("allow_once" | "allow_session")
-        ) {
-            if answer.is_timed_out() || answer.explicit_choice().is_none() {
-                return Err(failure(
-                    "approval_timed_out",
-                    format!(
-                        "The approval request for {} timed out before the user answered.",
-                        action.name
-                    ),
-                ));
-            }
-            return Err(failure(
-                "approval_denied",
-                format!(
-                    "The user did not approve {}. Do not retry it unless they ask.",
-                    action.name
-                ),
-            ));
-        }
-        current_turn()?;
-        context.authority.check()?;
-        if answer.explicit_choice() == Some("allow_session") {
-            self.app_control().views().approve_action(
-                &context.session,
-                &context.agent_id,
-                &context.binding,
-                &action.name,
-                context.authority.clone(),
-            );
-        }
-        Ok(())
-    }
-}
-
-/// A standing call that names no account: the input field the account goes in and the
-/// repository whose account the App must name (APPS_V2_CONTRACTS section 9).
-fn unpinned_standing_account(
-    action: &UiActionDeclaration,
-    input: &Value,
-) -> Option<(String, String)> {
-    let declared = action.standing.as_ref()?;
-    match action.standing_use(input)? {
-        StandingUse {
-            repo,
-            account: None,
-            ..
-        } => Some((declared.account.clone(), repo)),
-        _ => None,
-    }
-}
-
-/// `input` with the account the App named in `answer`; unchanged when it named none.
-fn pinned(mut input: Value, field: &str, answer: Result<Value, ViewError>) -> Value {
-    match answer {
-        Ok(answer) => match answer["account"].as_str().filter(|label| !label.is_empty()) {
-            Some(label) => input[field] = json!(label),
-            None => tracing::debug!("the App answered no account for a standing call"),
-        },
-        Err(error) => {
-            tracing::debug!(message = %error.message, "the App could not say which account runs a standing call")
-        }
-    }
-    input
 }
 
 mod backend;
 mod confirmation;
+mod gate;
 mod remote;
 mod remote_assistant;
 

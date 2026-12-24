@@ -1,14 +1,18 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 // MP-07 / MP-08 / MP-11: mocked release server + actual shared target install filesystem.
 import assert from "node:assert/strict"
 import { createServer } from "node:http"
-import { execFileSync } from "node:child_process"
+import { execFileSync, spawn } from "node:child_process"
 import { createHash, generateKeyPairSync } from "node:crypto"
-import { copyFile, cp, lstat, mkdir, mkdtemp, readFile, readlink, realpath, readdir, rm, symlink, writeFile } from "node:fs/promises"
+import { chmod, copyFile, cp, lstat, mkdir, mkdtemp, readFile, readlink, realpath, readdir, rm, symlink, writeFile } from "node:fs/promises"
 import { dirname, join } from "node:path"
 import { tmpdir } from "node:os"
 import test from "node:test"
-import { cliCompletionText, installLocal, targetPlatform, publicUrl } from "./installer.mjs"
+import { completionText, installLocal, openPage, targetPlatform, publicUrl } from "./installer.mjs"
 import { setupFixture } from "./fixture.mjs"
+import { privateUserGroup } from "./node.mjs"
+import { linuxNodeArtifact } from "../../scripts/build-chariox-setup.mjs"
 import { launchdDefinition, launchdManager } from "./launchd.mjs"
 import { command, runMachine, requireUserManager } from "./machine/remote.mjs"
 const extractorSource = await readFile(new URL("../../deploy/runtime-release/extract-release.py", import.meta.url), "utf8")
@@ -25,7 +29,7 @@ async function harness(t, overrides = {}) {
   const server = createServer((req, res) => { requests.push(req.url); if (!responses.has(req.url)) { res.writeHead(404); return res.end() }; res.end(responses.get(req.url)) })
   await new Promise(r => server.listen(0, "127.0.0.1", r)); t.after(() => new Promise(r => server.close(r)))
   const root = join(home, ".local/share/chariox/machines/local")
-  const options = { home, platform: f.platform, version: f.version, publicKeyHex: f.publicKeyHex, releaseBase: `http://127.0.0.1:${server.address().port}`, apiUrl: "http://127.0.0.1:1", extractorSource, installOnly: true, servicePersistence: async () => {}, agentConfinement: async () => {}, serviceManager: async args => { calls.push(args); return "LoadState=not-found\nFragmentPath=\nDropInPaths=\nActiveState=inactive\nUnitFileState=disabled\n" } }
+  const options = { home, platform: f.platform, version: f.version, publicKeyHex: f.publicKeyHex, releaseBase: `http://127.0.0.1:${server.address().port}`, apiUrl: "http://127.0.0.1:1", extractorSource, installOnly: true, hostPreparation: async () => {}, hostWithdrawal: async () => {}, serviceManager: async args => { calls.push(args); return "LoadState=not-found\nFragmentPath=\nDropInPaths=\nActiveState=inactive\nUnitFileState=disabled\n" } }
   return { dir, home, f, responses, requests, calls, root, options, serve }
 }
 test("MP-07 platform and URL admission reject credential URLs and unsupported targets", () => {
@@ -441,6 +445,17 @@ test("MP-07 a user without a systemd user session is refused in plain words befo
     assert.deepEqual(asked.map(([program, args]) => `${program} ${args[0]}`), ["systemctl --user"], "only looks; never enables lingering itself")
   }
 })
+test("Setup asks for the administrator's part before it creates or downloads anything, and not for an uninstall", async t => {
+  const h = await harness(t)
+  const refused = async () => { throw new Error("no administrator") }
+  await assert.rejects(installLocal({ ...h.options, installOnly: false, hostPreparation: refused }), /no administrator/)
+  assert.deepEqual(await readdir(h.home), [])
+  assert.deepEqual(h.requests, [])
+  await installLocal(h.options)
+  let withdrawn = 0
+  await installLocal({ ...h.options, action: "remove", hostPreparation: refused, hostWithdrawal: async () => { withdrawn += 1 } })
+  assert.equal(withdrawn, 1)
+})
 test("MP-07 a healthy user manager with a large environment passes the preflight", async () => {
   // `systemctl --user show-environment` prints the whole manager environment. Only its exit status
   // matters, so output beyond the capture limit must not read as an unreachable manager.
@@ -457,12 +472,34 @@ test("MP-07 requireUserManager proceeds with a live manager and names a manager 
   await assert.rejects(requireUserManager(async () => { throw new Error("down") }, 1000, "u", async () => true), /exists, but this shell cannot reach the user manager there.*Nothing was changed/)
 })
 
-test("Setup's completion text names the full CLI path, the PATH step and the first agent commands", () => {
-  const text = cliCompletionText("/home/ada", "local")
-  assert.match(text, /^Chariox CLI: \/home\/ada\/\.local\/bin\/chariox$/m)
-  assert.match(text, /add \/home\/ada\/\.local\/bin to PATH/)
-  assert.match(text, /`chariox guide`, then `chariox access request --no-wait`/)
-  assert.match(cliCompletionText("/home/ada", "md"), /^Chariox CLI: \/home\/ada\/\.local\/bin\/chariox-md$/m)
+test("Setup ends with one sentence for the person and one line for an agent", () => {
+  const at = { home: "/home/ada", machine: "kims-server", apiUrl: "https://staging.chariox.com" }
+  assert.equal(completionText({ status: "ready", installId: "local" }, at),
+    "Chariox is ready on kims-server. Open https://staging.chariox.com/terminal in your browser.\n"
+    + "An agent starts with `/home/ada/.local/bin/chariox guide`, then `/home/ada/.local/bin/chariox access request --no-wait`.")
+  assert.match(completionText({ status: "ready", installId: "md" }, { ...at, apiUrl: "https://cloud.example.test/" }), /Open https:\/\/cloud\.example\.test\/terminal in.*chariox-md guide/s)
+  assert.match(completionText({ status: "installed", installId: "local" }, at), /^Chariox is installed on kims-server\.\nAn agent/)
+  assert.equal(completionText({ status: "removed", installId: "local" }, at), "Chariox is removed from kims-server. Its data is still in /home/ada/.chariox/dev/machines/local.")
+})
+test("Setup opens a page only where the person has a screen, and a failed opening is no failure", () => {
+  const opened = [], start = (program, args) => { opened.push([program, ...args].join(" ")); return { once() {}, unref() {} } }
+  const url = "https://staging.chariox.com/terminal"
+  for (const env of [{}, { DISPLAY: "localhost:10.0", SSH_CONNECTION: "a b" }, { WAYLAND_DISPLAY: "wayland-0", SSH_TTY: "/dev/pts/1" }]) openPage(url, { platform: "linux", env, start })
+  openPage(url, { platform: "darwin", env: { SSH_TTY: "/dev/ttys001" }, start })
+  assert.deepEqual(opened, [])
+  openPage(url, { platform: "linux", env: { DISPLAY: ":0" }, start })
+  openPage(url, { platform: "linux", env: { WAYLAND_DISPLAY: "wayland-0" }, start })
+  openPage(url, { platform: "darwin", env: {}, start })
+  assert.deepEqual(opened, [`xdg-open ${url}`, `xdg-open ${url}`, `open ${url}`])
+  openPage(url, { platform: "linux", env: { DISPLAY: ":0" }, start: () => { throw new Error("no program") } })
+  openPage("https://nothing.invalid", { platform: "linux", env: { DISPLAY: ":0" }, start: (_program, args, options) => spawn("/nonexistent/opener", args, options) })
+})
+test("nothing a person reads from Setup carries an internal code", async () => {
+  const seen = []
+  for (const file of ["main.mjs", "../../deploy/setup/install.sh", "../../scripts/build-chariox-setup.mjs"]) {
+    for (const line of (await readFile(new URL(file, import.meta.url), "utf8")).split("\n")) if (/(write\(|printf|sys\.exit|new Error).*MP-\d/.test(line)) seen.push(line)
+  }
+  assert.deepEqual(seen, [])
 })
 
 test("Row 1164: Setup writes [store] url when --store-url is passed, preserves owner config, and writes nothing by default", async t => {
@@ -481,4 +518,177 @@ test("Row 1164: Setup writes [store] url when --store-url is passed, preserves o
   await installLocal({ ...h2.options, installOnly: true })
   const cfgPath2 = join(h2.home, ".chariox/dev/machines/local/config.toml")
   await assert.rejects(readFile(cfgPath2, "utf8"), { code: "ENOENT" })
+})
+
+// Node.js for Apps and the browser controller: Setup's own copy, only where the kernel would find none it accepts.
+async function nodeHarness(t, { platform = "linux-x64", ...overrides } = {}) {
+  const h = await harness(t, { platform, ...overrides }), notices = [], name = `node-v24.20.0-${platform}`
+  const base = h.options.releaseBase, bin = join(h.dir, "bin"); await mkdir(bin)
+  const program = async (path, version, mode = 0o755) => {
+    await mkdir(dirname(path), { recursive: true }); await writeFile(path, `#!/bin/sh\necho v${version}\n`); await chmod(path, mode)
+  }
+  const files = join(h.dir, "node-build")
+  await program(join(files, name, "bin/node"), "24.20.0"); await program(join(files, name, "bin/npm"), "11.0.0"); await writeFile(join(files, name, "LICENSE"), "Node.js licence")
+  const archive = join(h.dir, "node.tar.gz"); execFileSync("tar", ["-czf", archive, "-C", files, name])
+  const bytes = await readFile(archive); h.responses.set(`/${name}.tar.gz`, bytes)
+  const nodeArtifact = { version: "24.20.0", url: `${base}/${name}.tar.gz`, sha256: createHash("sha256").update(bytes).digest("hex"), size: bytes.length }
+  Object.assign(h.options, { nodeArtifact, nodeSystemBins: [], providerEnv: { HOME: h.home, PATH: bin }, notice: line => notices.push(line) })
+  const folder = join(h.home, ".local/share/chariox/node")
+  return { ...h, bin, program, notices, folder, node: join(folder, "bin/node"), downloads: () => h.requests.filter(path => path.includes("/node-v")).length,
+    path: async () => (await readFile(join(h.home, ".config/systemd/user/chariox-machine-local.service"), "utf8")).match(/(?<=^Environment="PATH=).*(?="$)/gm).at(-1) }
+}
+
+for (const platform of ["linux-x64", "linux-arm64"]) test(`Setup brings Node.js for the service alone to a ${platform} machine without one`, async t => {
+  const h = await nodeHarness(t, { platform }); await installLocal(h.options)
+  assert.equal(execFileSync(h.node, ["--version"], { encoding: "utf8" }), "v24.20.0\n")
+  assert.equal(await h.path(), `${h.bin}:${h.folder}/bin`, "the person's folders go first")
+  assert.deepEqual((await readdir(h.folder)).sort(), ["LICENSE", "bin"]); assert.deepEqual(await readdir(join(h.folder, "bin")), ["node"])
+  assert.deepEqual((await readdir(join(h.home, ".local/bin"))).sort(), ["chariox", "chariox-setup"]); assert.deepEqual(await readdir(h.bin), [])
+  assert.deepEqual((await readdir(h.home)).sort(), [".chariox", ".config", ".local"], "no shell file of the person is written")
+  for (const path of [h.folder, join(h.folder, "bin"), h.node]) assert.equal((await lstat(path)).mode & 0o022, 0)
+  assert.ok(h.notices.includes(`Node.js 24.20.0: using ${h.node}`))
+})
+
+test("Setup uses a Node.js the kernel accepts and downloads none", async t => {
+  const h = await nodeHarness(t), before = process.env.PATH; await h.program(join(h.bin, "node"), "22.1.0")
+  await installLocal(h.options)
+  assert.equal(h.downloads(), 0); assert.equal(await h.path(), before); await assert.rejects(lstat(h.folder), { code: "ENOENT" })
+  assert.ok(h.notices.includes(`Node.js 22.1.0: using ${h.bin}/node`))
+})
+
+test("Setup brings its Node.js beside one the kernel refuses and leaves that one as it is", async t => {
+  for (const [version, mode] of [["18.19.1", 0o755], ["24.20.0", 0o757]]) {
+    const h = await nodeHarness(t), theirs = join(h.bin, "node"); await h.program(theirs, version, mode)
+    await installLocal(h.options)
+    assert.equal(h.downloads(), 1); assert.equal(await h.path(), `${h.bin}:${h.folder}/bin`)
+    assert.equal(execFileSync(theirs, { encoding: "utf8" }), `v${version}\n`); assert.equal((await lstat(theirs)).mode & 0o777, mode)
+  }
+})
+
+test("Setup runs no Node.js that fails its pinned checksum and publishes no service", async t => {
+  const h = await nodeHarness(t); h.options.nodeArtifact.sha256 = "0".repeat(64)
+  await assert.rejects(installLocal(h.options), /Could not install Node\.js for Chariox: the download does not match its pinned checksum\. Retry Setup/)
+  assert.deepEqual([await readdir(h.folder), await readdir(join(h.folder, "bin"))], [["bin"], []])
+  await assert.rejects(h.path(), { code: "ENOENT" })
+  h.options.nodeArtifact.sha256 = createHash("sha256").update(h.responses.get("/node-v24.20.0-linux-x64.tar.gz")).digest("hex")
+  await installLocal(h.options); assert.equal(await h.path(), `${h.bin}:${h.folder}/bin`)
+})
+
+test("Setup restores its own Node.js on repair, a second run and upgrade, and only for an install that uses it", async t => {
+  const h = await nodeHarness(t); await installLocal(h.options)
+  for (const action of ["repair", "install"]) {
+    await rm(h.node); await installLocal({ ...h.options, action }); await lstat(h.node)
+  }
+  await h.program(h.node, "22.9.0")
+  const nextDir = join(h.dir, "next"); await mkdir(nextDir); const next = await setupFixture(nextDir, { version: "0.4.0", keys: h.f.keys }); await h.serve(next)
+  await installLocal({ ...h.options, version: next.version, action: "upgrade", kernelCommand: async () => ({ connected: true }) })
+  assert.equal(execFileSync(h.node, { encoding: "utf8" }), "v24.20.0\n"); assert.equal(h.downloads(), 4)
+  await installLocal({ ...h.options, action: "repair" }); assert.equal(h.downloads(), 4, "a good file is not downloaded again")
+  await h.program(h.node, "24.24.0"); await installLocal({ ...h.options, action: "repair" })
+  assert.equal(execFileSync(h.node, { encoding: "utf8" }), "v24.24.0\n", "a newer file of another install stays")
+  const bare = await nodeHarness(t); delete bare.options.providerEnv.PATH; await installLocal(bare.options); await rm(bare.node)
+  await installLocal({ ...bare.options, action: "repair" }); await lstat(bare.node)
+  const other = await nodeHarness(t); await other.program(join(other.bin, "node"), "22.1.0"); await installLocal(other.options)
+  await rm(join(other.bin, "node")); await installLocal({ ...other.options, action: "repair" }); assert.equal(other.downloads(), 0)
+})
+
+test("Setup deletes its Node.js with the last install of the user and keeps files it did not put there", async t => {
+  const h = await nodeHarness(t), second = { ...h.options, installId: "second", port: 55239 }
+  await installLocal(h.options); await installLocal(second)
+  await installLocal({ ...h.options, action: "remove" }); await lstat(h.node)
+  await installLocal({ ...second, action: "remove" }); await assert.rejects(lstat(h.folder), { code: "ENOENT" })
+  const kept = await nodeHarness(t); await installLocal(kept.options); await writeFile(join(kept.folder, "bin/notes"), "mine")
+  await installLocal({ ...kept.options, action: "remove" }); assert.deepEqual(await readdir(kept.folder), ["bin"]); assert.deepEqual(await readdir(join(kept.folder, "bin")), ["notes"])
+})
+
+test("Setup signs the kernel in with private folders whatever the umask of the person's shell is", async t => {
+  const h = await harness(t), state = join(h.home, ".chariox/dev/machines/local/state"), before = process.umask(0o002); t.after(() => process.umask(before))
+  const kernelCommand = async () => { await mkdir(state, { recursive: true }); return { kernelId: "kernel", machineId: "machine", userId: "owner", publicKeyThumbprint: "pin", connected: true } }
+  assert.equal((await installLocal({ ...h.options, installOnly: false, ticket: "synthetic-single-use-code", kernelCommand })).status, "ready")
+  assert.equal((await lstat(state)).mode & 0o777, 0o700); assert.equal(process.umask(), 0o002, "the shell's umask is back afterwards")
+})
+
+test("Setup trusts group write access only in a group that is the user's alone, like the kernel", () => {
+  const passwd = "root:x:0:0::/root:/bin/sh\nkim:x:1000:1000::/home/kim:/bin/sh\n", group = "root:x:0:\nkim:x:1000:\n"
+  assert.equal(privateUserGroup(1000, 1000, passwd, group), true)
+  assert.equal(privateUserGroup(1000, 1000, passwd, "kim:x:1000:kim\n"), true)
+  assert.equal(privateUserGroup(1000, 1000, passwd, "kim:x:1000:kim,lee\n"), false)
+  assert.equal(privateUserGroup(1000, 1000, passwd, "users:x:1000:\n"), false)
+  assert.equal(privateUserGroup(1000, 1000, `${passwd}lee:x:1001:1000::/home/lee:/bin/sh\n`, group), false)
+  assert.equal(privateUserGroup(1000, 100, passwd, group), false)
+  assert.equal(privateUserGroup(1000, 1000, "", ""), false)
+})
+
+test("Each Linux Setup pins the official Node.js build of its own platform", async () => {
+  const repository = join(import.meta.dirname, "../..")
+  const [x64, arm64] = await Promise.all(["linux-x64", "linux-arm64"].map(target => linuxNodeArtifact(repository, target)))
+  assert.equal(x64.url, `https://nodejs.org/dist/v${x64.version}/node-v${x64.version}-linux-x64.tar.gz`)
+  assert.equal(arm64.url, `https://nodejs.org/dist/v${x64.version}/node-v${x64.version}-linux-arm64.tar.gz`)
+  assert.notEqual(x64.sha256, arm64.sha256); await assert.rejects(linuxNodeArtifact(repository, "darwin-arm64"), /must pin the official Node\.js build/)
+})
+
+// Row 2300: what systemd writes when the running kernel raises its own MemoryMin.
+const ownMemoryMin = '# This is a drop-in unit file extension, created via "systemctl set-property"\n# or an equivalent operation. Do not edit.\n[Service]\nMemoryMin=2147483648\n'
+async function runningKernel(t) {
+  const h = await harness(t); await installLocal(h.options)
+  const control = join(h.dir, "user.control"), dir = join(control, "chariox-machine-local.service.d"), file = join(dir, "50-MemoryMin.conf")
+  const kernelRaises = async () => { await mkdir(dir, { recursive: true, mode: 0o755 }); await writeFile(file, ownMemoryMin, { mode: 0o644 }) }
+  await kernelRaises()
+  const nextDir = join(h.dir, "next"); await mkdir(nextDir)
+  const next = await setupFixture(nextDir, { version: "0.4.0", keys: h.f.keys }); await h.serve(next)
+  const calls = []
+  const serviceManager = async args => {
+    calls.push(args)
+    return `LoadState=not-found\nFragmentPath=\nDropInPaths=${(await readdir(dir).catch(() => [])).map(name => join(dir, name)).join(" ")}\nActiveState=inactive\nUnitFileState=disabled\n`
+  }
+  const options = { ...h.options, control, serviceManager, kernelCommand: async () => ({ connected: true }) }
+  const machine = { action: "inspect", installId: "local", port: 55139, releaseDigest: h.f.digest }
+  return { ...h, control, dir, file, kernelRaises, calls, serviceManager, next, options, inspect: () => runMachine(machine, { home: h.home, control, serviceManager }) }
+}
+test("row 2300: a kernel that raised its own MemoryMin can be repaired, upgraded, removed and installed again", async t => {
+  const h = await runningKernel(t)
+  assert.equal((await installLocal(h.options)).status, "installed")
+  assert.equal((await installLocal({ ...h.options, action: "repair" })).status, "installed")
+  const upgrade = { ...h.options, version: h.next.version, action: "upgrade" }
+  let readiness = 0
+  await assert.rejects(installLocal({ ...upgrade, kernelCommand: async () => { if (++readiness === 1) return { connected: true }; throw new Error("not ready") } }), /not ready/, "and the way back")
+  assert.equal((await installLocal(upgrade)).status, "upgraded")
+  assert.equal(await readFile(h.file, "utf8"), ownMemoryMin, "only the removal clears it")
+  assert.equal((await installLocal({ ...h.options, action: "remove" })).status, "removed")
+  assert.deepEqual(await readdir(h.control), [], "nothing of the service stays behind")
+  await h.kernelRaises() // as an older Setup leaves it
+  assert.equal((await h.inspect()).status, "absent")
+  assert.equal((await installLocal(h.options)).status, "installed")
+})
+test("row 2300: any other addition to the service is refused by name, before anything is changed", async t => {
+  const cases = {
+    "a second setting": h => writeFile(h.file, `${ownMemoryMin}ExecStartPre=/bin/false\n`),
+    "another setting": h => writeFile(h.file, ownMemoryMin.replace("MemoryMin=2147483648", "MemoryMax=1")),
+    "another section": h => writeFile(h.file, ownMemoryMin.replace("[Service]", "[Unit]")),
+    "a comment that continues": h => writeFile(h.file, ownMemoryMin.replace("Do not edit.", "\\")),
+    "a second file": h => writeFile(join(h.dir, "override.conf"), ownMemoryMin),
+    "another name": async h => { await rm(h.file); await writeFile(join(h.dir, "50-MemoryMax.conf"), ownMemoryMin) },
+    "a link": async h => { await rm(h.file); await writeFile(join(h.control, "elsewhere"), ownMemoryMin); await symlink("../elsewhere", h.file) },
+    "a file others may write": h => chmod(h.file, 0o666),
+  }
+  for (const [name, change] of Object.entries(cases)) await t.test(name, async t => {
+    const h = await runningKernel(t); await change(h)
+    const files = (await readdir(h.dir)).map(entry => join(h.dir, entry)), named = error => files.every(file => error.message.includes(file))
+    for (const [action, version] of [["install", h.f.version], ["repair", h.f.version], ["upgrade", h.next.version], ["remove", h.f.version]]) await assert.rejects(installLocal({ ...h.options, action, version }), named, action)
+    await assert.rejects(h.inspect(), named)
+    assert.ok(h.calls.every(args => args[0] === "show"), "the service is not touched")
+    assert.equal((await readdir(h.dir)).length, files.length)
+  })
+})
+test("row 2300: a removal that was cut off still clears the kernel's MemoryMin", async t => {
+  const h = await runningKernel(t)
+  await assert.rejects(installLocal({ ...h.options, action: "remove", serviceManager: async args => { if (args[0] === "daemon-reload") throw new Error("cut off"); return h.serviceManager(args) } }), /cut off/)
+  let remembers = true // systemd names the deleted file until it reloads
+  const serviceManager = async args => {
+    if (args[0] === "daemon-reload") remembers = false
+    const answer = await h.serviceManager(args)
+    return remembers ? answer.replace(/^DropInPaths=.*$/m, `DropInPaths=${h.file}`) : answer
+  }
+  assert.equal((await installLocal({ ...h.options, action: "remove", serviceManager })).status, "removed")
+  assert.deepEqual(await readdir(h.control), [])
 })

@@ -137,4 +137,10 @@ test("Row 1650: the Dictate pill lies above the prompt and its Send button, and 
   top = 736
   await resized()
   assert.equal(foot(), "736", "above the field that would lie under it")
+  viewport.height = 524
+  top = 472
+  const shell = doc.querySelector<HTMLElement>(".shell")!
+  shell.getBoundingClientRect = () => ({ top: -210, height: 844, bottom: 634, left: 0, right: 390, width: 390, x: 0, y: -210, toJSON: () => ({}) })
+  await resized()
+  assert.equal(foot(), String(472 + 210), "Row 1654: in a shell the keyboard moved up by 210 it still lies right above the field")
 })

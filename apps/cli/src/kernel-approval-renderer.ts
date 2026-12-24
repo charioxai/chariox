@@ -1,5 +1,5 @@
 import { BoxRenderable, ScrollBoxRenderable, TextRenderable, MouseButton, TextAttributes, type CliRenderer } from "@opentui/core"
-import type { KernelApprovalView } from "./kernel-approval-controller.js"
+import { appRequestCommand, type KernelApprovalView } from "./kernel-approval-controller.js"
 import { approvalShortcutLabel } from "./approval-shortcuts.js"
 import { theme } from "./theme.js"
 import { handoffChangeLines, handoffReasonLabel } from "@chariox/kernel-client/owner-handoff"
@@ -19,11 +19,11 @@ export function createKernelApprovalRenderer(renderer: CliRenderer, actions: {
     assign(value: BoxRenderable) { box = value; lastFrame = "" },
     scroll(direction: -1 | 1) { body?.scrollBy(direction * 4) },
     render(view: KernelApprovalView, dimensions: { width: number; height: number }) {
-      if (!box && !banner) return
+      if (renderer.isDestroyed || ((!box || box.isDestroyed) && (!banner || banner.isDestroyed))) return
       const frame = JSON.stringify([view, dimensions, theme.text, theme.primary, theme.backgroundPanel, theme.backgroundElement])
       if (lastFrame === frame) return
       lastFrame = frame
-      if (banner) {
+      if (banner && !banner.isDestroyed) {
         for (const child of [...banner.getChildren()]) {
           banner.remove(String(child.id))
           child.destroyRecursively()
@@ -54,7 +54,7 @@ export function createKernelApprovalRenderer(renderer: CliRenderer, actions: {
         }
         banner.requestRender()
       }
-      if (!box) return
+      if (!box || box.isDestroyed) return
       body = undefined
       for (const child of [...box.getChildren()]) {
         box.remove(String(child.id))
@@ -111,6 +111,11 @@ export function createKernelApprovalRenderer(renderer: CliRenderer, actions: {
         text(body, `Expires ${new Date(handoff.expires_at_ms).toLocaleTimeString()}. Only you can act; the agent sees only the outcome.`)
       } else {
         text(body, view.interaction.message)
+        const command = appRequestCommand(view.interaction)
+        if (command) {
+          text(body, "To take it in this terminal, press Esc and type:", true)
+          text(body, command)
+        }
       }
       if (view.interaction.choices.some(choice => choice.requires_passkey)) {
         text(body, "Critical — passkey needed. Select an approval choice to enter your passkey.", true)

@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! MP-08/MP-10/MP-11: loopback gateways have the kernel's lifetime, never a relay tunnel.
 use super::agent_trigger_http::http_error;
 use super::*;
@@ -13,6 +15,8 @@ pub(super) struct AgentTriggerGatewayStore(Arc<tokio::sync::Mutex<GatewayState>>
 #[derive(Default)]
 struct GatewayState {
     children: BTreeMap<String, Child>,
+    /// The Room and the key of each address, as it is masked in that Room's history.
+    masked: BTreeMap<String, (String, String)>,
     retry_at: BTreeMap<String, u64>,
 }
 
@@ -22,10 +26,7 @@ impl KernelRuntimeState {
         session_id: &str,
         trigger: &AgentTrigger,
     ) -> Result<(), DaemonError> {
-        let crate::session::AgentTriggerSource::Http {
-            ingress_id, port, ..
-        } = trigger.source()
-        else {
+        let crate::session::AgentTriggerSource::Http { port, .. } = trigger.source() else {
             return Ok(());
         };
         let key = format!("{session_id}:{}", trigger.id());
@@ -40,7 +41,8 @@ impl KernelRuntimeState {
             }
         }
         gateways.children.remove(&key);
-        let result = launch_gateway(self, session_id, trigger.id(), ingress_id, port.get()).await;
+        self.mask_agent_address(&mut gateways, &key, session_id, trigger.id())?;
+        let result = launch_gateway(self, session_id, trigger.id(), port.get()).await;
         match result {
             Ok(child) => {
                 gateways.children.insert(key.clone(), child);
@@ -56,7 +58,112 @@ impl KernelRuntimeState {
         }
     }
 
+    /// Whoever has the address may use it, so its key is written into no history, notice or
+    /// answer to an agent. A key that is gone is forgotten: a Room keeps only so many.
+    fn mask_agent_address(
+        &self,
+        gateways: &mut GatewayState,
+        gateway: &str,
+        room: &str,
+        trigger: &str,
+    ) -> Result<(), DaemonError> {
+        // As it is now: the caller's copy of the trigger can be older than a new key.
+        let Some(key) = self
+            .owned
+            .session_store
+            .read()
+            .non_ended_session_refs()
+            .find(|session| session.id() == room)
+            .and_then(|session| session.agent_triggers().iter().find(|t| t.id() == trigger))
+            .and_then(|trigger| trigger.address_key().map(str::to_owned))
+        else {
+            return Err(http_error("the HTTP trigger no longer exists"));
+        };
+        if gateways
+            .masked
+            .get(gateway)
+            .is_some_and(|(_, known)| *known == key)
+        {
+            return Ok(());
+        }
+        {
+            let _history = self.owned.operational_history_store.lock_public_history()?;
+            self.owned
+                .room_secret_observations
+                .register_stored_with_locked_public_history(room, &key)?;
+        }
+        if let Some((room, old)) = gateways
+            .masked
+            .insert(gateway.to_owned(), (room.to_owned(), key))
+        {
+            self.unmask_agent_address(&room, &old);
+        }
+        Ok(())
+    }
+
+    fn unmask_agent_address(&self, room: &str, key: &str) {
+        let _ = self
+            .owned
+            .room_secret_observations
+            .drop_value(room, "", key, false);
+    }
+
+    /// Ends the gateway that knows the old key and starts one that reads the new key.
+    pub(super) async fn restart_agent_trigger_gateway(
+        &self,
+        session_id: &str,
+        trigger: &AgentTrigger,
+    ) -> Result<(), DaemonError> {
+        let key = format!("{session_id}:{}", trigger.id());
+        let old = self
+            .owned
+            .agent_trigger_gateways
+            .0
+            .lock()
+            .await
+            .children
+            .remove(&key);
+        if let Some(mut child) = old {
+            // It holds the port until it has ended.
+            child
+                .kill()
+                .await
+                .map_err(|e| http_error(format!("cannot end the old gateway: {e}")))?;
+        }
+        self.start_agent_trigger_gateway(session_id, trigger).await
+    }
+
+    /// Row 2000: an address made by an earlier kernel gets a key before its gateway starts.
+    pub(super) fn key_guessable_agent_addresses(&self) {
+        let rooms: Vec<String> = self
+            .owned
+            .session_store
+            .read()
+            .non_ended_session_refs()
+            .filter(|session| {
+                session
+                    .agent_triggers()
+                    .iter()
+                    .any(crate::session::AgentTrigger::address_is_guessable)
+            })
+            .map(|session| session.id().to_owned())
+            .collect();
+        for room in rooms {
+            let changed = self
+                .owned
+                .session_store
+                .write()
+                .key_guessable_agent_addresses(&room);
+            if changed.is_ok() {
+                let _ = self
+                    .owned
+                    .persist_agent_trigger_session(&room, "agent_trigger_address_keyed");
+            }
+        }
+    }
+
     pub(super) async fn reconcile_agent_trigger_gateways(&self) {
+        self.key_guessable_agent_addresses();
         // Only the HTTP triggers are copied; the guard ends before any await.
         let desired: BTreeMap<_, _> = self
             .owned
@@ -90,6 +197,13 @@ impl KernelRuntimeState {
                 false
             });
             gateways.retry_at.retain(|key, _| desired.contains_key(key));
+            gateways.masked.retain(|key, (room, old)| {
+                let kept = desired.contains_key(key);
+                if !kept {
+                    self.unmask_agent_address(room, old);
+                }
+                kept
+            });
         }
         for (key, (session_id, trigger)) in desired {
             let retry_at = self
@@ -105,19 +219,37 @@ impl KernelRuntimeState {
             if retry_at > crate::session::unix_epoch_ms() {
                 continue;
             }
-            if let Err(error) = self
+            match self
                 .start_agent_trigger_gateway(&session_id, &trigger)
                 .await
             {
-                let _ = self.owned.session_store.write().mark_agent_trigger_failed(
-                    &session_id,
-                    trigger.id(),
-                    crate::session::unix_epoch_ms(),
-                    error.to_string(),
-                );
-                let _ = self
-                    .owned
-                    .persist_agent_trigger_session(&session_id, "agent_trigger_gateway_failed");
+                Ok(()) => {
+                    // Asked of the copy first: nearly always there is nothing to write.
+                    if trigger.clone().mark_gateway_started()
+                        && self
+                            .owned
+                            .session_store
+                            .write()
+                            .mark_agent_gateway_started(&session_id, trigger.id())
+                            .unwrap_or(false)
+                    {
+                        let _ = self.owned.persist_agent_trigger_session(
+                            &session_id,
+                            "agent_trigger_gateway_started",
+                        );
+                    }
+                }
+                Err(error) => {
+                    let _ = self.owned.session_store.write().mark_agent_gateway_failed(
+                        &session_id,
+                        trigger.id(),
+                        crate::session::unix_epoch_ms(),
+                        error.to_string(),
+                    );
+                    let _ = self
+                        .owned
+                        .persist_agent_trigger_session(&session_id, "agent_trigger_gateway_failed");
+                }
             }
         }
     }
@@ -127,7 +259,6 @@ async fn launch_gateway(
     state: &KernelRuntimeState,
     session: &str,
     trigger: &str,
-    ingress: &str,
     port: u16,
 ) -> Result<Child, DaemonError> {
     let cli = super::workflow_publication_runtime_lifecycle::resolve_chariox_cli_bin()?;
@@ -192,7 +323,7 @@ async fn launch_gateway(
             path,
         );
     }
-    let started = start_gateway(command, port, ingress).await;
+    let started = start_gateway(command, port, trigger).await;
     if let Some(path) = credential {
         let _ = std::fs::remove_file(path);
     }
@@ -202,7 +333,7 @@ async fn launch_gateway(
 async fn start_gateway(
     mut command: Command,
     port: u16,
-    ingress: &str,
+    trigger: &str,
 ) -> Result<Child, DaemonError> {
     let mut child = command
         .spawn()
@@ -217,7 +348,7 @@ async fn start_gateway(
         if let Some(status) = child.try_wait().map_err(|e| http_error(e.to_string()))? {
             return Err(http_error(format!("local HTTP gateway exited ({status}); check the server build and recreate the trigger")));
         }
-        if gateway_ready(port, ingress).await {
+        if gateway_ready(port, trigger).await {
             return Ok(child);
         }
         if tokio::time::Instant::now() >= deadline {
@@ -229,12 +360,13 @@ async fn start_gateway(
     }
 }
 
-async fn gateway_ready(port: u16, ingress: &str) -> bool {
+/// Asks by the trigger's id, never by the address's key: another program may hold the port.
+async fn gateway_ready(port: u16, trigger: &str) -> bool {
     tokio::time::timeout(std::time::Duration::from_millis(250), async {
         let mut stream = tokio::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST,port)).await.ok()?;
-        stream.write_all(format!("GET /{ingress}/health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n").as_bytes()).await.ok()?;
+        stream.write_all(format!("GET /{trigger}/health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n").as_bytes()).await.ok()?;
         let mut bytes = Vec::new(); stream.take(4096).read_to_end(&mut bytes).await.ok()?;
         let body = String::from_utf8(bytes).ok()?;
-        Some(body.starts_with("HTTP/1.1 200") && body.contains(ingress))
+        Some(body.starts_with("HTTP/1.1 200") && body.contains(trigger))
     }).await.ok().flatten().unwrap_or(false)
 }

@@ -191,6 +191,14 @@ pub trait ModemBackend: Send + Sync {
     fn send_dtmf(&self, modem_id: &str, call_id: &str, tones: &str) -> ModemFuture<'_, ()>;
 }
 
+fn accept_not_confirmed() -> DaemonError {
+    super::refuse(
+        super::ACCEPT_NOT_CONFIRMED,
+        "The phone could not confirm that it answered the call.",
+        true,
+    )
+}
+
 pub fn validate_modem_id(id: &str) -> Result<&str, DaemonError> {
     validate_numeric_object_id(id, "modem")
 }
@@ -232,6 +240,26 @@ pub fn validate_dtmf_tones(tones: &str) -> Result<&str, DaemonError> {
         ));
     }
     Ok(tones)
+}
+
+/// A tool's error text for the log: short, on one line, and without anything that may be a phone number.
+fn without_long_numbers(text: &str) -> String {
+    let mut out = String::new();
+    let mut digits = String::new();
+    for c in text.trim().chars().take(300).chain(std::iter::once('\n')) {
+        if c.is_ascii_digit() {
+            digits.push(c);
+            continue;
+        }
+        out.push_str(if digits.len() > 4 {
+            "<number>"
+        } else {
+            &digits
+        });
+        digits.clear();
+        out.push(if c.is_control() { ' ' } else { c });
+    }
+    out.trim_end().to_string()
 }
 
 /// How a ModemManager modem maps onto the Linux QRTR QMI VOICE bus.
@@ -339,8 +367,10 @@ impl MmcliModemBackend {
         args: Vec<String>,
         timeout: Duration,
     ) -> Result<String, DaemonError> {
+        let accepting = args.iter().any(|arg| arg == "--accept");
         let binary = self.mmcli_binary.clone();
         let effective_timeout = timeout.min(self.timeout).max(Duration::from_millis(1));
+        let answering = args.iter().any(|arg| arg == "--accept");
         let output = tokio::task::spawn_blocking(move || {
             let mut command = crate::process_spawn::command(&binary);
             // Match the service's known refusal consistently on localized handsets.
@@ -355,15 +385,19 @@ impl MmcliModemBackend {
                 true,
             )
         })?
-        .map_err(|_| {
-            super::refuse(
-                "calls_modem_unavailable",
-                "Phone service is unavailable. Wait a moment, then try again.",
-                true,
-            )
-        })?;
+        .map_err(|_| modem_unavailable())?;
 
         if !output.status.success() {
+            if answering {
+                // The only place that knows why the modem refused an answer.
+                crate::logging::warn_with_fields(
+                    "calls.modem",
+                    "ModemManager refused to answer a call",
+                    serde_json::json!({
+                        "reason": without_long_numbers(&String::from_utf8_lossy(&output.stderr)),
+                    }),
+                );
+            }
             // The keypad displays the service's refusal. Never forward system diagnostics.
             let reason = String::from_utf8_lossy(&output.stderr).to_ascii_lowercase();
             if reason.contains("only emergency calls allowed")
@@ -381,6 +415,10 @@ impl MmcliModemBackend {
                     "The call has ended.",
                     false,
                 ));
+            }
+            // The modem did not refuse, it was only slow: the call may be connected, or be so in a moment.
+            if accepting && (reason.contains("timed out") || reason.contains("timeout")) {
+                return Err(accept_not_confirmed());
             }
             return Err(super::refuse(
                 "calls_modem_command_failed",
@@ -441,6 +479,14 @@ fn dial_failure(error: DaemonError) -> DaemonError {
     }
 }
 
+fn modem_unavailable() -> DaemonError {
+    super::refuse(
+        "calls_modem_unavailable",
+        "Phone service is unavailable. Wait a moment, then try again.",
+        true,
+    )
+}
+
 impl ModemBackend for MmcliModemBackend {
     fn list_modems(&self) -> ModemFuture<'_, Vec<ModemInfo>> {
         Box::pin(async move {
@@ -463,15 +509,24 @@ impl ModemBackend for MmcliModemBackend {
                     // ModemManager 1.22+ (`mmcli -J -m <id>`) omits the top-level `voice` object even on
                     // voice-capable modems (the OnePlus 6 does). Listing its calls succeeds exactly on a modem
                     // with voice, also when there are no calls and whatever the idle list prints.
-                    info.voice_capable = self
+                    let voice = self
                         .run_mmcli(vec![
                             "-J".to_string(),
                             "-m".to_string(),
                             modem_id,
                             "--voice-list-calls".to_string(),
                         ])
-                        .await
-                        .is_ok();
+                        .await;
+                    info.voice_capable = match voice {
+                        Ok(_) => true,
+                        // ModemManager is too busy to answer: that says nothing about the modem.
+                        Err(DaemonError::RelayTransport { code, .. })
+                            if code == "calls_modem_unavailable" =>
+                        {
+                            return Err(modem_unavailable());
+                        }
+                        Err(_) => false,
+                    };
                 }
                 modems.push(info);
             }
@@ -962,7 +1017,12 @@ impl ModemBackend for MmcliModemBackend {
                             "--hangup".to_string(),
                         ])
                         .await;
-                    Err(error)
+                    // It was accepted: an error of the look afterwards is no refusal.
+                    Err(if super::is_call_already_gone_error(&error) {
+                        error
+                    } else {
+                        accept_not_confirmed()
+                    })
                 }
             }
         })
@@ -1359,6 +1419,7 @@ fn parse_created_call_id(stdout: &str) -> Result<String, DaemonError> {
 
 #[derive(Debug)]
 struct MockModemState {
+    unanswered_lists: u32,
     modems: Vec<ModemInfo>,
     calls: BTreeMap<(String, String), ModemCall>,
     next_call_id: u64,
@@ -1366,6 +1427,17 @@ struct MockModemState {
     hangup_log: Vec<(String, String)>,
     hangup_noop_remaining: BTreeMap<(String, String), usize>,
     hangup_error_remaining: BTreeMap<(String, String), usize>,
+    accept_log: Vec<String>,
+    accept_refusals: std::collections::VecDeque<AcceptRefusal>,
+}
+
+/// How the simulated modem refuses the next answer.
+#[derive(Debug, Clone)]
+pub struct AcceptRefusal {
+    /// ModemManager ends its entry of the call, with the reason `error`.
+    pub ends_entry: bool,
+    /// The numbers of the calls it then lists as new ringing ones.
+    pub lists: Vec<String>,
 }
 
 /// Deterministic in-memory ModemManager simulator for tests and drills without SIM hardware.
@@ -1396,6 +1468,7 @@ impl MockModemBackend {
     pub fn with_modems(modems: Vec<ModemInfo>) -> Self {
         Self {
             state: Mutex::new(MockModemState {
+                unanswered_lists: 0,
                 modems,
                 calls: BTreeMap::new(),
                 next_call_id: 1,
@@ -1403,6 +1476,8 @@ impl MockModemBackend {
                 hangup_log: Vec::new(),
                 hangup_noop_remaining: BTreeMap::new(),
                 hangup_error_remaining: BTreeMap::new(),
+                accept_log: Vec::new(),
+                accept_refusals: std::collections::VecDeque::new(),
             }),
         }
     }
@@ -1410,6 +1485,12 @@ impl MockModemBackend {
     #[cfg(test)]
     pub(super) fn simulate_service_state(&self, state: &str) {
         self.lock().modems[0].state = state.to_owned();
+    }
+
+    /// The next `count` requests for the modems get no answer.
+    #[cfg(test)]
+    pub fn simulate_unanswered_lists(&self, count: u32) {
+        self.lock().unanswered_lists = count;
     }
 
     /// ModemManager stopped or the modem is gone: its calls cannot be read any more.
@@ -1445,6 +1526,29 @@ impl MockModemBackend {
         validate_modem_id(modem_id)?;
         let mut state = self.lock();
         Self::ensure_modem_exists(&state, modem_id)?;
+        Ok(Self::list_incoming(&mut state, modem_id, raw_number))
+    }
+
+    /// Refuses the next answers, one per entry.
+    pub fn refuse_accepts(&self, refusals: impl IntoIterator<Item = AcceptRefusal>) {
+        self.lock().accept_refusals.extend(refusals);
+    }
+
+    /// ModemManager learns the number of a call it already listed.
+    #[cfg(test)]
+    pub fn set_call_number(&self, modem_id: &str, call_id: &str, number: &str) {
+        let key = (modem_id.to_string(), call_id.to_string());
+        if let Some(call) = self.lock().calls.get_mut(&key) {
+            call.number = number.to_string();
+        }
+    }
+
+    /// Every modem call id passed to `accept_call`, in order.
+    pub fn accept_history(&self) -> Vec<String> {
+        self.lock().accept_log.clone()
+    }
+
+    fn list_incoming(state: &mut MockModemState, modem_id: &str, raw_number: &str) -> ModemCall {
         let call_id = state.next_call_id.to_string();
         state.next_call_id += 1;
         let record = ModemCall {
@@ -1462,7 +1566,7 @@ impl MockModemBackend {
         state
             .calls
             .insert((modem_id.to_string(), call_id), record.clone());
-        Ok(record)
+        record
     }
 
     /// Simulates the remote party answering an outgoing call.
@@ -1599,8 +1703,15 @@ impl MockModemBackend {
 
 impl ModemBackend for MockModemBackend {
     fn list_modems(&self) -> ModemFuture<'_, Vec<ModemInfo>> {
-        let modems = self.lock().modems.clone();
-        Box::pin(async move { Ok(modems) })
+        let mut state = self.lock();
+        let listed = match state.unanswered_lists.checked_sub(1) {
+            Some(left) => {
+                state.unanswered_lists = left;
+                Err(modem_unavailable())
+            }
+            None => Ok(state.modems.clone()),
+        };
+        Box::pin(async move { listed })
     }
 
     fn list_calls(&self, modem_id: &str) -> ModemFuture<'_, Vec<ModemCall>> {
@@ -1731,6 +1842,8 @@ impl ModemBackend for MockModemBackend {
             validate_call_id(&call_id)?;
             let mut state = self.lock();
             Self::ensure_modem_exists(&state, &modem_id)?;
+            state.accept_log.push(call_id.clone());
+            let refusal = state.accept_refusals.pop_front();
             let record = state
                 .calls
                 .get_mut(&(modem_id.clone(), call_id.clone()))
@@ -1754,6 +1867,20 @@ impl ModemBackend for MockModemBackend {
                         record.state
                     ),
                     false,
+                ));
+            }
+            if let Some(refusal) = refusal {
+                if refusal.ends_entry {
+                    record.state = ModemCallState::Terminated;
+                    record.state_reason = Some("error".to_string());
+                }
+                for number in &refusal.lists {
+                    Self::list_incoming(&mut state, &modem_id, number);
+                }
+                return Err(super::refuse(
+                    "calls_modem_command_failed",
+                    "The phone couldn’t do that. Check your SIM and mobile service, then try again.",
+                    true,
                 ));
             }
             record.state = ModemCallState::Active;

@@ -5,3 +5,5 @@
 export const webFeatureMinimumProtocolVersion = 1024
 // Row 487: a mirror v2 stream follows a page resize by an ordinary delta (`layout_delta`) instead of a layout reset.
 export const browserLayoutDeltaProtocolVersion = 1015
+// Row 2007: a changed list of children travels as the changed stretch (`child_splice`), not whole.
+export const browserChildSpliceProtocolVersion = 1092

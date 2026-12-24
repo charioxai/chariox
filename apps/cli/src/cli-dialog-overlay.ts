@@ -48,7 +48,7 @@ type CliDialogOverlayOptions = {
 
 export function renderCliDialogOverlay(options: CliDialogOverlayOptions): void {
   const { overlayBox, renderer, dimensions } = options
-  if (!overlayBox) {
+  if (!overlayBox || overlayBox.isDestroyed || (renderer as { isDestroyed?: boolean }).isDestroyed) {
     return
   }
   for (const child of [...overlayBox.getChildren()]) {
