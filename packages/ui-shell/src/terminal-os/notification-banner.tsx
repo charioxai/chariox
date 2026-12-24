@@ -14,8 +14,10 @@ import { notificationBannerStyles } from "./notification-banner-styles.js"
 
 warmHeadStyle("notification-banner", notificationBannerStyles)
 import type { RoomLaunch } from "./prepared-rooms.js"
+import { CARD_OPENING_WAIT_MS, cardOnScreen, isCardOf } from "./passkey-card-on-screen.js"
 import { reportUiError } from "./ui-error.js"
 import type { InboxSnapshot } from "./use-notification-banners.js"
+import { useStore } from "./use-store.js"
 
 /** Where a tapped banner leads: the shell's own openers. */
 export interface BannerTargets {
@@ -218,16 +220,33 @@ export const NotificationBanners = memo(function NotificationBanners({ waiting, 
     setQueue(previous => reconcileBannerQueue(previous, entries, loadedKernels, { doNotDisturb, quietKernels, preferences }))
   }, [entries, loadedKernels, doNotDisturb, quietKernels, preferences])
   const dismiss = useCallback((key: string) => { setQueue(previous => dismissBannerKey(previous, key)) }, [])
-  const entry = entries.find(item => item.key === queue.queue[0])
+  // On the phone a request whose own card stands on the screen is not announced over that card: it keeps its sound and its Inbox entry, and
+  // the next banner comes in its place. On the desktop card and banner stand apart.
+  const card = useStore(cardOnScreen), [late, setLate] = useState<string | null>(null)
+  const own = compact && !hidden && card ? entries.find(item => isCardOf(card, item) && queue.queue.includes(item.key)) : undefined
+  const announced = own && card && (card.open || late !== card.key) ? own : undefined, stands = announced && card?.open ? announced.key : null
+  const entry = entries.find(item => item.key === queue.queue.find(key => key !== announced?.key))
   const quiet = !entry || isQuietEntry(entry, { doNotDisturb, quietKernels })
   const audible = Boolean(entry && !hidden && !quiet && shouldPlayNotificationSound(entry, preferences, { doNotDisturb, quietKernels }))
   const soundedArrivals = useRef<Set<string>>(new Set())
   useEffect(() => {
-    if (hidden || !entry || quiet) return
-    if (hasSeenBannerArrival(entry, soundedArrivals.current)) return
-    recordBannerArrival(entry, soundedArrivals.current)
-    if (audible) playNotificationChime()
-  }, [hidden, entry, quiet, audible])
+    if (hidden) return
+    let sounds = false
+    for (const item of [announced, entry]) {
+      if (!item || isQuietEntry(item, { doNotDisturb, quietKernels }) || hasSeenBannerArrival(item, soundedArrivals.current)) continue
+      recordBannerArrival(item, soundedArrivals.current)
+      if (shouldPlayNotificationSound(item, preferences, { doNotDisturb, quietKernels })) sounds = true
+    }
+    if (sounds) playNotificationChime()
+  }, [hidden, announced, entry, doNotDisturb, quietKernels, preferences])
+  // After the sound above: what its card announced has had its turn, also when the person closes the card.
+  useEffect(() => { if (stands !== null) dismiss(stands) }, [stands, dismiss])
+  const opening = own && card && !card.open ? card.key : null
+  useEffect(() => {
+    if (opening === null) return
+    const timer = window.setTimeout(() => setLate(opening), CARD_OPENING_WAIT_MS)
+    return () => window.clearTimeout(timer)
+  }, [opening])
   const standing = useRef<HTMLElement | null>(null), place = useRef<Element | null>(null), leaving = useRef(new Set<() => void>())
   const shown = hidden || !entry || quiet ? null : entry.key
   useLayoutEffect(() => {

@@ -21,6 +21,7 @@ import { resolveAccessCardCopy, splitAccessRequester } from "./access-card-copy.
 import { interactionCardStyles } from "./interaction-card-styles.js"
 import { Overlay } from "./overlay.js"
 import { installInteractionCardStyles } from "./shell-sheets.js"
+import { useCardOnScreen } from "./passkey-card-on-screen.js"
 import { usePasskeyHub } from "./passkey-context.js"
 import { useStore } from "./use-store.js"
 
@@ -72,6 +73,7 @@ export const PasskeyPopup = memo(function PasskeyPopup({ state, machineName }: {
   const entries = state.entries.filter(entry => entry.key !== settled)
   const open = entries.filter(entry => !hidden.has(entry.key))
   const entry = open.find(item => item.key === shown) ?? open[0]
+  useCardOnScreen(entry, true)
   if (!entry) {
     const failure = installFailures[0]
     if (!failure) return null

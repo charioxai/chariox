@@ -6,12 +6,14 @@ import assert from "node:assert/strict"
 import test from "node:test"
 import { act } from "react"
 import { createRoot } from "react-dom/client"
-import type { KernelId } from "@chariox/terminal-domain"
+import type { KernelId, PasskeyPopupEntry, PasskeyPopupState } from "@chariox/terminal-domain"
 import type { InboxEntry } from "./data/use-person-inbox.js"
 import { phoneBrowserStyles } from "../kernel-browser/phone-browser-pages.js"
 import { screenshotStyles } from "../styles/screenshot.js"
 import { NotificationBanners, type BannerTargets } from "./notification-banner.js"
 import { notificationBannerStyles } from "./notification-banner-styles.js"
+import { CARD_OPENING_WAIT_MS, useCardOnScreen } from "./passkey-card-on-screen.js"
+import { ChunkedPasskeyPopup } from "./passkey-popup-chunk.js"
 import { phoneFloatingStyles } from "./phone-floating-styles.js"
 import PhoneSheetControls from "./phone-sheet-controls.js"
 import { terminalOsStyles } from "./styles.js"
@@ -135,4 +137,87 @@ test("row 1912: what leaves takes no input and still moves", () => {
   assert.equal(lines.length, 4)
   assert.ok(lines.at(-1)!.includes("animation-play-state: paused !important"), "the rule that holds still what takes no input")
   for (const line of lines) assert.match(line, /, \[inert\]:not\(\.ap-leave, \[data-leaving\]\), /)
+})
+
+/** A request as the machine's approval feed gives it; its Inbox entry is `entry(id)`. */
+const request = (id: string, origin = "k1") => ({
+  key: `${origin}:${id}`, origin, remainingMs: 60_000, confirmed: true, answer: async () => {},
+  prompt: { interactionId: id, kind: "approval", sessionId: "kernel-access", title: `Question ${id}`, message: "Yes or no?", approveChoiceId: "yes", refuseChoiceId: "no" },
+}) as unknown as PasskeyPopupEntry
+
+/** The approval card and the banner as the shell draws them, side by side; `seen` holds every banner that ever stood, `sounds` counts the chimes. */
+async function cardAndBanners(t: { after(run: () => unknown): void }, compact = true) {
+  const page = document.createElement("div"), root = createRoot(page), seen: string[] = [], globals = globalThis as { AudioContext?: unknown }, real = globals.AudioContext
+  let sounds = 0
+  const node = () => ({ connect() {}, start() {}, stop() {}, frequency: { setValueAtTime() {}, exponentialRampToValueAtTime() {} }, gain: { setValueAtTime() {}, exponentialRampToValueAtTime() {} } })
+  globals.AudioContext = class { state = "running"; currentTime = 0; destination = {}; constructor() { sounds += 1 } createOscillator = node; createGain = node; close = async () => {} }
+  page.className = "terminal-os"
+  document.body.append(page)
+  const titles = () => [...page.querySelectorAll("[data-notification-banner] [data-banner-title]")].map(item => item.textContent ?? "")
+  const watch = new window.MutationObserver(changes => { for (const change of changes) for (const added of change.addedNodes) for (const title of (added as Element).querySelectorAll?.("[data-notification-banner] [data-banner-title]") ?? []) seen.push(title.textContent ?? "") })
+  watch.observe(page, { childList: true, subtree: true })
+  t.after(async () => { watch.disconnect(); await act(async () => root.unmount()); page.remove(); globals.AudioContext = real })
+  const draw = (card: React.ReactNode, entries: readonly InboxEntry[]) => act(async () => root.render(<div className="shell"><div className="shell-overlay" />{card}<NotificationBanners waiting={waiting} entries={entries} loadedKernels={loadedKernels} doNotDisturb={false} quietKernels={quietKernels} hidden={false} compact={compact} targets={targets} /></div>))
+  return {
+    draw, titles, seen,
+    show: async (requests: readonly PasskeyPopupEntry[], entries: readonly InboxEntry[], focus: PasskeyPopupState["focus"] = null) => {
+      await draw(<ChunkedPasskeyPopup state={{ entries: requests, focus }} />, entries)
+      for (let turn = 0; requests.length > 0 && !document.querySelector("[data-passkey-prompt]") && turn < 400; turn += 1) await act(async () => { await new Promise(done => setTimeout(done, 25)) })
+    },
+    card: () => document.querySelector("[data-passkey-prompt]"),
+    escape: () => act(async () => { document.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Escape", bubbles: true })) }),
+    sounds: () => sounds,
+  }
+}
+
+test("row 1912: on the phone a request whose own card opens gets its sound and no banner, from the first moment to after the card is closed", async t => {
+  const page = await cardAndBanners(t)
+  await page.show([request("one")], [entry("one")])
+  assert.ok(page.card(), "its card stands")
+  await page.escape()
+  assert.equal(page.card(), null)
+  assert.deepEqual([page.titles(), page.seen, page.sounds()], [[], [], 1])
+})
+
+test("row 1912: a banner that already stands leaves as soon as its card opens, and sounds once", async t => {
+  const page = await cardAndBanners(t)
+  await page.show([], [entry("one")])
+  assert.deepEqual(page.titles(), ["Question one"])
+  await page.show([request("one")], [entry("one")])
+  assert.ok(page.card())
+  assert.deepEqual([page.titles(), page.sounds()], [[], 1])
+})
+
+test("row 1912: over an open card the banner of anything else still comes, also of the same request on another machine", async t => {
+  const page = await cardAndBanners(t)
+  await page.show([request("one")], [entry("one")])
+  await page.show([request("one")], [entry("one"), entry("two")])
+  assert.ok(page.card())
+  assert.deepEqual([page.titles(), page.sounds()], [["Question two"], 2])
+  await page.show([request("three", "k2")], [entry("three")])
+  assert.deepEqual(page.titles(), ["Question three"], "the card is of the machine k2, the banner of k1")
+})
+
+test("row 1912: two requests at once: only the one behind the card is announced, until its own card comes forward", async t => {
+  const page = await cardAndBanners(t), requests = [request("one"), request("two")], entries = [entry("one"), entry("two")]
+  await page.show(requests, entries)
+  assert.deepEqual([page.titles(), page.sounds()], [["Question two"], 1])
+  await page.show(requests, entries, { key: "k1:two", nonce: 1 })
+  assert.deepEqual([page.titles(), page.seen.includes("Question one")], [[], false])
+})
+
+test("row 1912: on the desktop a request keeps its banner beside its card", async t => {
+  const page = await cardAndBanners(t, false)
+  await page.show([request("one")], [entry("one")])
+  assert.ok(page.card())
+  assert.deepEqual([page.titles(), page.sounds()], [["Question one"], 1])
+})
+
+test("row 1912: a card whose code takes long does not leave the person without a word", async t => {
+  const Opening = () => { useCardOnScreen(request("one"), false); return null }
+  const page = await cardAndBanners(t)
+  await page.draw(<Opening />, [entry("one")])
+  assert.deepEqual([page.titles(), page.sounds()], [[], 1], "it waits for its card, its sound does not")
+  await act(async () => { await new Promise(done => setTimeout(done, CARD_OPENING_WAIT_MS + 100)) })
+  assert.deepEqual([page.titles(), page.sounds()], [["Question one"], 1])
 })
