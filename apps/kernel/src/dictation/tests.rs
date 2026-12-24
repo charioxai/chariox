@@ -1289,3 +1289,38 @@ fn whisper_multilang_collapses_monolingual_to_single_decode_and_splits_code_swit
     );
     assert_eq!(switch_out.language, "es");
 }
+
+// tracker 1136: the speech library held only the build computer's instructions, and the kernel ended on other processors.
+#[test]
+fn the_speech_library_runs_the_part_for_this_processor() {
+    let part = engine::speech_processor();
+    // What the part that really runs was compiled with, in its own words ("AVX2 = 1").
+    let runs = whisper_rs::print_system_info();
+    let has = |name: &str| runs.contains(&format!("{name} = 1"));
+    eprintln!("speech processor part: {part}; {runs}");
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        assert!(["plain", "sse42", "avx2", "avxvnni", "avx512", "avx512bf16"].contains(&part));
+        assert_eq!(has("SSE3"), part != "plain", "{part}: {runs}");
+        assert_eq!(has("AVX2"), part.starts_with("avx"), "{part}: {runs}");
+        assert_eq!(has("AVX512"), part.starts_with("avx512"), "{part}: {runs}");
+        assert_eq!(has("AVX512_BF16"), part == "avx512bf16", "{part}: {runs}");
+        // Never more than this processor has, and never the slow part where it has more.
+        assert_eq!(
+            has("AVX2"),
+            is_x86_feature_detected!("avx2")
+                && is_x86_feature_detected!("fma")
+                && is_x86_feature_detected!("bmi2")
+                && is_x86_feature_detected!("f16c")
+        );
+        if has("AVX512") {
+            assert!(is_x86_feature_detected!("avx512vnni"));
+            assert!(is_x86_feature_detected!("avx512vbmi"));
+        }
+    }
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    {
+        assert_eq!(part, "plain");
+        assert!(!has("AVX"), "{runs}");
+    }
+}

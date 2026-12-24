@@ -46,6 +46,7 @@ RUN printf '%s\n' 'deb [check-valid-until=no] https://snapshot.debian.org/archiv
     protobuf-compiler \
   && rm -rf /var/lib/apt/lists/*
 COPY Cargo.toml Cargo.lock ./
+COPY .cargo .cargo
 COPY docs/runtime-card-types.json docs/runtime-card-types.json
 COPY docs/card-decisions.json docs/card-decisions.json
 COPY fixtures fixtures

@@ -8,6 +8,20 @@ use whisper_rs::{
 
 use super::languages::RecognitionLanguages;
 
+extern "C" {
+    fn speech_processor_name() -> *const std::ffi::c_char;
+}
+
+/// Which build of the speech library's processor part this computer runs (`speech/speech-processors.c`):
+/// "plain" runs everywhere, the others are faster. A kernel whose library was compiled without
+/// `.cargo/config.toml`, for the build computer's processor only, does not link.
+pub(super) fn speech_processor() -> &'static str {
+    // SAFETY: no arguments; returns a pointer to one of a few constant strings.
+    unsafe { std::ffi::CStr::from_ptr(speech_processor_name()) }
+        .to_str()
+        .unwrap_or("unknown")
+}
+
 /// Whisper segments at or above this no-speech probability are dropped as silence hallucinations.
 const WHISPER_NO_SPEECH_PROB_THRESHOLD: f32 = 0.6;
 /// Local Whisper silence gate (-46 dBFS RMS / -40 dBFS peak) so quiet room noise is not decoded
@@ -136,6 +150,7 @@ impl WhisperEngine {
             return Ok(current.context.clone());
         }
         let path = model.to_str().ok_or("the model path is not valid UTF-8")?;
+        tracing::info!(processor = speech_processor(), "loading the speech model");
         let context = Arc::new(
             WhisperContext::new_with_params(path, WhisperContextParameters::default())
                 .map_err(|error| format!("cannot load the speech model: {error}"))?,
