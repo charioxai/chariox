@@ -1720,3 +1720,107 @@ test("Row 1238: with no machine that can call, the no-modem state says what to c
   assert.equal(unavailable.querySelector("p")?.textContent, "This machine has no voice-capable modem. Connect a machine with a cellular modem to make calls.")
   assert.equal(unavailable.querySelectorAll("button[data-phone-use-machine]").length, 0)
 })
+
+test("Row 2259: Phone window Hang up works at once, once, when speaker, mute, handover, or status hangs", async t => {
+  type HangCase = "speaker" | "mute" | "handover" | "status"
+  for (const hangCase of ["speaker", "mute", "handover", "status"] as const satisfies readonly HangCase[]) {
+    const store = createDataStore({ principal: "person", persistence: null })
+    const call: CallSnapshot = {
+      call_id: `call-2259-${hangCase}`,
+      direction: "inbound",
+      number: "+15550101",
+      contact_name: "Ada Example",
+      state: "active",
+      handler: { kind: "person" },
+      voice_mode: "none",
+      muted: false,
+      speaker: false,
+      started_at_ms: 10_000,
+      answered_at_ms: 12_000,
+      missed: false,
+    }
+    const readyStatus: PhoneStatus = {
+      voice_capable: true,
+      call_agent: { provider: "openai", model: "gpt-4o", account_id: null, name: "Call agent", availability: { state: "ready" } },
+      open_calls: [call],
+      missed_count: 0,
+    }
+    store.put(phoneStatusResource, phoneKernel.id, undefined, readyStatus)
+
+    const client = new FakePhoneClient()
+    client.openCalls = [call]
+    client.callAgent = readyStatus.call_agent
+
+    let resolveSlow: ((value: PhoneActionOutcome) => void) | null = null
+    let resolveStatus: ((value: PhoneStatus) => void) | null = null
+    let resolveHangup: ((value: PhoneActionOutcome) => void) | null = null
+    let hangupCount = 0
+
+    if (hangCase === "speaker" || hangCase === "mute") {
+      client.setAudioRoute = async (callId, muted, speaker) => {
+        client.log.push(`route:${callId}:m=${muted}:s=${speaker}`)
+        return await new Promise<PhoneActionOutcome>(resolve => { resolveSlow = resolve })
+      }
+    } else if (hangCase === "handover") {
+      client.handToAgent = async (callId, instruction) => {
+        client.log.push(`hand_to_agent:${callId}:${instruction ?? ""}`)
+        return await new Promise<PhoneActionOutcome>(resolve => { resolveSlow = resolve })
+      }
+    } else if (hangCase === "status") {
+      client.status = async () => {
+        client.log.push("status")
+        return await new Promise<PhoneStatus>(resolve => { resolveStatus = resolve })
+      }
+    }
+
+    client.hangup = async callId => {
+      hangupCount++
+      client.log.push(`hangup:${callId}`)
+      return await new Promise<PhoneActionOutcome>(resolve => { resolveHangup = resolve })
+    }
+
+    const { host } = await mountPhone(t, client, 52_000, store)
+    assert.ok(host.querySelector(`[data-phone-incall="${call.call_id}"]`), `${hangCase}: active call shown`)
+
+    if (hangCase === "speaker") {
+      await act(async () => { host.querySelector<HTMLButtonElement>("[data-action='phone-speaker']")!.click() })
+      assert.equal(host.querySelector<HTMLButtonElement>("[data-action='phone-speaker']")?.getAttribute("aria-busy"), "true", "speaker shows waiting")
+    } else if (hangCase === "mute") {
+      await act(async () => { host.querySelector<HTMLButtonElement>("[data-action='phone-mute']")!.click() })
+      assert.equal(host.querySelector<HTMLButtonElement>("[data-action='phone-mute']")?.getAttribute("aria-busy"), "true", "mute shows waiting")
+    } else if (hangCase === "handover") {
+      await act(async () => { host.querySelector<HTMLButtonElement>("[data-action='phone-hand-to-agent']")!.click() })
+    } else if (hangCase === "status") {
+      assert.ok(resolveStatus, "status request is hanging")
+    }
+
+    const hangupBtn = host.querySelector<HTMLButtonElement>("[data-action='phone-hangup']")!
+    assert.equal(hangupBtn.disabled, false, `${hangCase}: Hang up must stay enabled while ${hangCase} hangs`)
+
+    await act(async () => { hangupBtn.click() })
+    assert.equal(hangupCount, 1, `${hangCase}: Hang up goes to the kernel at once`)
+    assert.equal(hangupBtn.disabled, true, `${hangCase}: Hang up shows waiting while its own request runs`)
+    assert.equal(hangupBtn.getAttribute("aria-busy"), "true", `${hangCase}: Hang up exposes aria-busy while running`)
+
+    // A second press on Hang up while the first runs is ignored.
+    await act(async () => { hangupBtn.click() })
+    assert.equal(hangupCount, 1, `${hangCase}: second Hang up press while first runs is ignored`)
+
+    const ended: CallSnapshot = { ...call, state: "ended", ended_at_ms: 52_000 }
+    await act(async () => { resolveHangup!({ kind: "call", detail: { call: ended, lines: [], next_seq: 0 } }) })
+    await settle()
+    assert.equal(Boolean(host.querySelector(`[data-phone-incall="${call.call_id}"]`)), false, `${hangCase}: screen leaves call when hangup finishes`)
+
+    // Late resolution of the hanging request must not resurrect the ended call.
+    if (resolveSlow) {
+      await act(async () => { resolveSlow!({ kind: "call", detail: { call, lines: [], next_seq: 0 } }) })
+      await settle()
+      assert.equal(Boolean(host.querySelector(`[data-phone-incall="${call.call_id}"]`)), false, `${hangCase}: late slow reply must not resurrect ended call`)
+    }
+    if (resolveStatus) {
+      await act(async () => { resolveStatus!(readyStatus) })
+      await settle()
+      assert.equal(Boolean(host.querySelector(`[data-phone-incall="${call.call_id}"]`)), false, `${hangCase}: late status reply must not resurrect ended call`)
+    }
+  }
+})

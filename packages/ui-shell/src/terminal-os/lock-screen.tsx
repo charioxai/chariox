@@ -491,7 +491,7 @@ export const DeviceLockScreen = memo(function DeviceLockScreen({
   }
 
   const hangupEmergencyCall = async () => {
-    if (!emergency.activeCall || emergency.busy) return
+    if (!emergency.activeCall || emergency.hangingUp) return
     const ended = await emergency.hangup()
     if (ended) {
       setEmergencyDigits("")
@@ -1062,7 +1062,8 @@ export const DeviceLockScreen = memo(function DeviceLockScreen({
                 data-solid="true"
                 data-action="lock-emergency-hangup"
                 aria-label="End emergency call"
-                disabled={emergency.busy}
+                aria-busy={emergency.hangingUp || undefined}
+                disabled={Boolean(emergency.hangingUp)}
                 onClick={() => { void hangupEmergencyCall() }}
               >
                 <IconPhoneOff size={24} stroke={1.9} aria-hidden="true" />

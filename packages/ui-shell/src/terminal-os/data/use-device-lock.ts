@@ -205,6 +205,7 @@ export function useDeviceLock(
 export interface LockEmergencyCallController {
   readonly activeCall: CallSnapshot | null
   readonly placing: boolean
+  readonly hangingUp?: boolean
   readonly busy: boolean
   readonly error: string | null
   readonly muted: boolean
@@ -324,6 +325,7 @@ export function useLockEmergencyCall(
   return {
     activeCall,
     placing: placeAction.busy,
+    hangingUp: hangupAction.busy,
     busy: placeAction.busy || hangupAction.busy || audioAction.busy,
     error,
     muted: effectiveMuted,

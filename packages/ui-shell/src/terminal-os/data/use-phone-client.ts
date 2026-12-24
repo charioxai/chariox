@@ -174,10 +174,12 @@ export function usePhoneData(
   const transcript = useCallTranscript(client, activeCall)
   const statusRef = useRef<PhoneStatus | null>(status)
   statusRef.current = status
+  const statusRevisionRef = useRef(0)
   const historyRef = useRef<readonly CallSnapshot[]>(history)
   historyRef.current = history
 
   const publishStatus = useCallback((next: PhoneStatus) => {
+    statusRevisionRef.current += 1
     setLocalStatus(next)
     if (store && kernelId) store.put(phoneStatusResource, kernelId, undefined, next)
   }, [store, kernelId])
@@ -190,12 +192,13 @@ export function usePhoneData(
   const refresh = useCallback(async () => {
     if (!client) return
     const before = store?.view(phoneStatusResource, client.kernelId, undefined)
+    const revision = statusRevisionRef.current
     try {
       const reply = await client.status()
-      // The subscription can deliver a modem change while this read is in flight.
+      // The subscription or a local action (such as Hang up) can update status while this read is in flight.
       const current = store?.view(phoneStatusResource, client.kernelId, undefined)
-      const newer = current !== before && current?.state === "data"
-      const nextStatus = newer ? current.data : reply
+      const newer = statusRevisionRef.current !== revision || (current !== before && current?.state === "data")
+      const nextStatus = newer ? (current?.state === "data" ? current.data : statusRef.current ?? reply) : reply
       if (!newer) publishStatus(nextStatus)
       setStatusLoaded(true)
       const open = nextStatus.open_calls.find(call => call.state !== "ended") ?? null
@@ -258,8 +261,10 @@ export function usePhoneData(
 
   const refreshStatusOnly = useCallback(async (): Promise<PhoneStatus | null> => {
     if (!client) return null
+    const revision = statusRevisionRef.current
     try {
       const reply = await client.status()
+      if (statusRevisionRef.current !== revision) return statusRef.current
       publishStatus(reply)
       setActiveCall(reply.open_calls.find(call => call.state !== "ended") ?? null)
       return reply

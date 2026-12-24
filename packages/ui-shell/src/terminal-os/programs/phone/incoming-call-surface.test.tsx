@@ -3223,3 +3223,186 @@ test("row 2241: Sent to call agent note disappears after 4 s and agent call audi
     t.mock.timers.reset()
   }
 })
+
+test("Row 2259: small call bar and locked call screen Hang up works at once, once, when speaker, mute, handover, or status hangs", async t => {
+  type HangCase = "speaker" | "mute" | "handover" | "status"
+  for (const surface of ["small-bar", "locked-screen"] as const) {
+    for (const hangCase of ["speaker", "mute", "handover", "status"] as const satisfies readonly HangCase[]) {
+      const host = document.createElement("div")
+      document.body.append(host)
+      const root = createRoot(host)
+      t.after(async () => { await act(async () => { root.unmount() }); host.remove() })
+
+      const phoneId = id(`phone-2259-${surface}-${hangCase}`)
+      const kernel = {
+        id: phoneId,
+        name: "Phone",
+        shared: false,
+        connectivity: { state: "connected", protocol: 1066 },
+        availability: { listed: true },
+      } as unknown as OutlineKernel
+
+      const call: CallSnapshot = {
+        call_id: `call-2259-${surface}-${hangCase}`,
+        direction: "inbound",
+        number: "+15550101",
+        contact_name: "Ada Example",
+        state: "active",
+        handler: { kind: "person" },
+        audio_owner: { kind: "phone" },
+        voice_mode: "none",
+        muted: false,
+        speaker: false,
+        started_at_ms: 10_000,
+        answered_at_ms: 12_000,
+        missed: false,
+      }
+      const readyStatus: PhoneStatus = {
+        voice_capable: true,
+        call_agent: { provider: "openai", model: "gpt-4o", account_id: null, name: "Call agent", availability: { state: "ready" } },
+        open_calls: [call],
+        missed_count: 0,
+      }
+      const store = createDataStore({ principal: "person", persistence: null })
+      store.put(phoneStatusResource, phoneId, undefined, readyStatus)
+
+      let hangupCount = 0
+      let resolveSlow: ((value: unknown) => void) | null = null
+      let resolveHangup: ((value: unknown) => void) | null = null
+      let statusHung = false
+      const wireCall = (c: CallSnapshot) => ({
+        call_id: c.call_id,
+        direction: c.direction,
+        number: c.number,
+        contact_name: c.contact_name,
+        state: c.state,
+        handler: c.handler,
+        audio_owner: c.audio_owner,
+        audio: { muted: c.muted, speaker: c.speaker },
+        voice_mode: c.voice_mode,
+        started_at_ms: c.started_at_ms,
+        answered_at_ms: c.answered_at_ms,
+        ended_at_ms: c.ended_at_ms,
+        missed: c.missed,
+      })
+
+      const sendRequest = async (request: Record<string, unknown>) => {
+        if (!("Call" in request)) return {}
+        const cmd = (request.Call as { command: { op: string } }).command
+        if (cmd.op === "status") {
+          if (hangCase === "status") {
+            statusHung = true
+            return await new Promise(resolve => { resolveSlow = resolve })
+          }
+          return {
+            Call: {
+              result: {
+                event: "status",
+                status: {
+                  modem: { state: "watching", modem_id: "0" },
+                  call_agent: readyStatus.call_agent,
+                  open_calls: [{ call: wireCall(call), lines: [] }],
+                  missed_count: 0,
+                },
+              },
+            },
+          }
+        }
+        if (cmd.op === "history") return { Call: { result: { event: "history", calls: [] } } }
+        if (cmd.op === "read") return { Call: { result: { event: "call", call: wireCall(call), lines: [], next_seq: 0 } } }
+        if (cmd.op === "set_audio_route" && (hangCase === "speaker" || hangCase === "mute")) {
+          return await new Promise(resolve => { resolveSlow = resolve })
+        }
+        if (cmd.op === "hand_to_agent" && hangCase === "handover") {
+          return await new Promise(resolve => { resolveSlow = resolve })
+        }
+        if (cmd.op === "hangup") {
+          hangupCount++
+          return await new Promise(resolve => { resolveHangup = resolve })
+        }
+        return { Call: { result: { event: "call", call: wireCall(call), lines: [], next_seq: 0 } } }
+      }
+
+      const listeners = new Set<(event: unknown) => void>()
+      const nav = {
+        dictation: {} as Navigator["dictation"],
+        requestKernel: (async (_kernelId: unknown, request: KernelRequest) => sendRequest(request as Record<string, unknown>)) as unknown as Navigator["requestKernel"],
+        openViewLink: (() => ({
+          send: sendRequest,
+          subscribe: (_req: unknown, onEvent: (e: unknown) => void) => {
+            listeners.add(onEvent)
+            return () => { listeners.delete(onEvent) }
+          },
+          status: () => ({ state: "ready", protocol: 1066 }),
+          onStatus: (cb: (s: unknown) => void) => {
+            if (hangCase === "status") setTimeout(() => cb({ state: "ready", protocol: 1066 }), 0)
+            return () => {}
+          },
+          close: () => {},
+        })) as unknown as Navigator["openViewLink"],
+      }
+
+      await act(async () => {
+        root.render(
+          <DataProvider store={store}>
+            <IncomingCallSurface
+              entries={[]}
+              answered={[{ kernel, callId: call.call_id, call }]}
+              device={surface === "locked-screen" ? "phone" : "desktop"}
+              compact={surface === "locked-screen"}
+              locked={surface === "locked-screen"}
+              localKernelId={surface === "locked-screen" ? phoneId : null}
+              pendingKeys={new Set()}
+              navigator={nav}
+              onAnswer={() => {}}
+            />
+          </DataProvider>,
+        )
+      })
+      await settle()
+
+      const rootSel = surface === "locked-screen"
+        ? `[data-phone-incall="${call.call_id}"]`
+        : `[data-person-call-banner="${call.call_id}"]`
+      assert.ok(host.querySelector(rootSel), `${surface}/${hangCase}: call UI mounted`)
+
+      if (hangCase === "speaker") {
+        await act(async () => { host.querySelector<HTMLButtonElement>(`${rootSel} [data-action='phone-speaker']`)!.click() })
+        assert.equal(host.querySelector<HTMLButtonElement>(`${rootSel} [data-action='phone-speaker']`)?.getAttribute("aria-busy"), "true", `${surface}: speaker shows waiting`)
+      } else if (hangCase === "mute") {
+        await act(async () => { host.querySelector<HTMLButtonElement>(`${rootSel} [data-action='phone-mute']`)!.click() })
+        assert.equal(host.querySelector<HTMLButtonElement>(`${rootSel} [data-action='phone-mute']`)?.getAttribute("aria-busy"), "true", `${surface}: mute shows waiting`)
+      } else if (hangCase === "handover") {
+        await act(async () => { host.querySelector<HTMLButtonElement>(`${rootSel} [data-action='phone-hand-to-agent']`)!.click() })
+      } else if (hangCase === "status") {
+        assert.equal(statusHung, true, `${surface}: status request is hanging`)
+      }
+
+      const hangupBtn = host.querySelector<HTMLButtonElement>(`${rootSel} [data-action='phone-hangup']`)!
+      assert.equal(hangupBtn.disabled, false, `${surface}/${hangCase}: Hang up stays enabled while ${hangCase} hangs`)
+
+      await act(async () => { hangupBtn.click() })
+      assert.equal(hangupCount, 1, `${surface}/${hangCase}: Hang up goes to kernel at once`)
+      assert.equal(hangupBtn.disabled, true, `${surface}/${hangCase}: Hang up shows waiting while its own request runs`)
+      assert.equal(hangupBtn.getAttribute("aria-busy"), "true", `${surface}/${hangCase}: Hang up sets aria-busy while running`)
+
+      await act(async () => { hangupBtn.click() })
+      assert.equal(hangupCount, 1, `${surface}/${hangCase}: second Hang up press while running is ignored`)
+
+      const ended: CallSnapshot = { ...call, state: "ended", ended_at_ms: 52_000 }
+      await act(async () => {
+        resolveHangup!({ Call: { result: { event: "call", call: wireCall(ended), lines: [], next_seq: 0 } } })
+      })
+      await settle()
+      assert.equal(Boolean(host.querySelector(rootSel)), false, `${surface}/${hangCase}: screen clears ended call even while ${hangCase} hangs`)
+
+      if (resolveSlow && hangCase !== "status") {
+        await act(async () => {
+          resolveSlow!({ Call: { result: { event: "call", call: wireCall(call), lines: [], next_seq: 0 } } })
+        })
+        await settle()
+        assert.equal(Boolean(host.querySelector(rootSel)), false, `${surface}/${hangCase}: late slow reply does not resurrect ended call`)
+      }
+    }
+  }
+})

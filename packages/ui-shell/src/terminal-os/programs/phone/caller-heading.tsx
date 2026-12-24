@@ -143,6 +143,7 @@ export const HangUpButton = memo(function HangUpButton({ busy, onHangup }: { rea
       data-choice-id="hangup"
       data-action="phone-hangup"
       aria-label="Hang up"
+      aria-busy={busy || undefined}
       disabled={busy}
       onClick={onHangup}
     >

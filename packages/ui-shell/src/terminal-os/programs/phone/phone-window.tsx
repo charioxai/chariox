@@ -211,6 +211,7 @@ export const PhoneWindow = memo(function PhoneWindow({
   const showActionError = (message: string) => setActionError(current => ({ message, nonce: (current?.nonce ?? 0) + 1 }))
   const [sourceMicMuted, setSourceMicMuted] = useState(false)
   const [unmutingMic, setUnmutingMic] = useState(false)
+  const [waitingAudio, setWaitingAudio] = useState<"mute" | "speaker" | null>(null)
   const [clockMs, setClockMs] = useState(now)
 
   useEffect(() => {
@@ -248,6 +249,8 @@ export const PhoneWindow = memo(function PhoneWindow({
   // A failure belongs to the call it was about and to the status it was read against: it goes when the call ends or
   // another call shows, and when a fresh status replaces what the person acted on.
   const activeCallId = activeCall?.call_id ?? null
+  const shownCallRef = useRef<string | null>(activeCallId)
+  shownCallRef.current = activeCallId
   useEffect(() => {
     setActionError(null)
   }, [activeCallId, syncCount])
@@ -295,12 +298,16 @@ export const PhoneWindow = memo(function PhoneWindow({
     setActionError(null)
     try {
       const outcome = await action()
-      if (!stillShown()) return await resync()
+      if (!stillShown()) {
+        if (shownCallRef.current !== null) await resync()
+        return
+      }
       const notice = applyOutcome(outcome)
       if (notice) showActionError(notice)
     } catch (err) {
+      if (!stillShown()) return
       // The call was answered elsewhere, ended, or is no longer active: the window was behind, so it reads the call again.
-      if (isCallMovedOn(err) || !stillShown()) {
+      if (isCallMovedOn(err)) {
         await resync()
         return
       }
@@ -312,10 +319,11 @@ export const PhoneWindow = memo(function PhoneWindow({
       throw err
     }
   }
-  const callAction = useAction("phone.action", (action: () => Promise<PhoneActionOutcome>) => perform(action))
+  const callAction = useAction("phone.action", (action: () => Promise<PhoneActionOutcome>, stillShown?: () => boolean) => perform(action, stillShown))
+  const hangupAction = useAction("phone.hangup", (action: () => Promise<PhoneActionOutcome>, stillShown?: () => boolean) => perform(action, stillShown))
   const handOverAction = useHandOver(activeCall?.call_id ?? null, perform)
   const busy = callAction.busy
-  const runAction = (action: () => Promise<PhoneActionOutcome>) => callAction.run(action)
+  const runAction = (action: () => Promise<PhoneActionOutcome>, stillShown?: () => boolean) => callAction.run(action, stillShown)
   // A modem can accept the request and fail later. Only explain the attempt made from this window.
   const ended = attempt && client === attempt.client && !activeCall
     ? history.find(item => item.call_id === attempt.id)
@@ -495,29 +503,46 @@ export const PhoneWindow = memo(function PhoneWindow({
             lines={transcript}
             nowMs={clockMs}
             busy={busy}
+            hangingUp={hangupAction.busy}
+            waitingAudio={waitingAudio}
             actionError={actionError?.message ?? null}
             onClearError={() => setActionError(null)}
-            onToggleMute={() => void runAction(async () => {
-              try {
-                return await client.setAudioRoute(activeCall.call_id, !activeCall.muted, activeCall.speaker)
-              } catch (err) {
-                if (isCallMovedOn(err) || /code=calls_mic_muted\b/.test(errorMessage(err))) throw err
-                const fresh = await refreshStatusOnly()
-                const actual = fresh?.open_calls.find(call => call.call_id === activeCall.call_id) ?? activeCall
-                throw new Error(audioRouteFailureMessage(err, "mute", actual))
-              }
-            })}
-            onToggleSpeaker={() => void runAction(async () => {
-              try {
-                return await client.setAudioRoute(activeCall.call_id, activeCall.muted, !activeCall.speaker)
-              } catch (err) {
-                if (isCallMovedOn(err) || /code=calls_mic_muted\b/.test(errorMessage(err))) throw err
-                const fresh = await refreshStatusOnly()
-                const actual = fresh?.open_calls.find(call => call.call_id === activeCall.call_id) ?? activeCall
-                throw new Error(audioRouteFailureMessage(err, "speaker", actual))
-              }
-            })}
-            onSendDtmf={tone => void runAction(() => client.sendDtmf(activeCall.call_id, tone))}
+            onToggleMute={() => {
+              const callId = activeCall.call_id
+              void runAction(async () => {
+                setWaitingAudio("mute")
+                try {
+                  return await client.setAudioRoute(callId, !activeCall.muted, activeCall.speaker)
+                } catch (err) {
+                  if (isCallMovedOn(err) || /code=calls_mic_muted\b/.test(errorMessage(err))) throw err
+                  const fresh = await refreshStatusOnly()
+                  const actual = fresh?.open_calls.find(call => call.call_id === callId) ?? activeCall
+                  throw new Error(audioRouteFailureMessage(err, "mute", actual))
+                } finally {
+                  setWaitingAudio(current => current === "mute" ? null : current)
+                }
+              }, () => shownCallRef.current === callId)
+            }}
+            onToggleSpeaker={() => {
+              const callId = activeCall.call_id
+              void runAction(async () => {
+                setWaitingAudio("speaker")
+                try {
+                  return await client.setAudioRoute(callId, activeCall.muted, !activeCall.speaker)
+                } catch (err) {
+                  if (isCallMovedOn(err) || /code=calls_mic_muted\b/.test(errorMessage(err))) throw err
+                  const fresh = await refreshStatusOnly()
+                  const actual = fresh?.open_calls.find(call => call.call_id === callId) ?? activeCall
+                  throw new Error(audioRouteFailureMessage(err, "speaker", actual))
+                } finally {
+                  setWaitingAudio(current => current === "speaker" ? null : current)
+                }
+              }, () => shownCallRef.current === callId)
+            }}
+            onSendDtmf={tone => {
+              const callId = activeCall.call_id
+              void runAction(() => client.sendDtmf(callId, tone), () => shownCallRef.current === callId)
+            }}
             onAnswer={() => runClaimedAction(activeCall.call_id, () => client.answer(activeCall.call_id, { kind: "person" }))}
             onDecline={() => {
               const callId = activeCall.call_id
@@ -531,12 +556,12 @@ export const PhoneWindow = memo(function PhoneWindow({
                   if (isCallMovedOn(err)) onReleaseRemoteCall?.(kernelId, callId)
                   throw err
                 }
-              })
+              }, () => shownCallRef.current === callId)
             }}
             onHangup={() => {
               const callId = activeCall.call_id
               const kernelId = client.kernelId
-              void runAction(async () => {
+              void hangupAction.run(async () => {
                 try {
                   const outcome = await client.hangup(callId)
                   if (outcome.detail.call.state === "ended") onReleaseRemoteCall?.(kernelId, callId)
@@ -545,7 +570,7 @@ export const PhoneWindow = memo(function PhoneWindow({
                   if (isCallMovedOn(err)) onReleaseRemoteCall?.(kernelId, callId)
                   throw err
                 }
-              })
+              }, () => shownCallRef.current === callId)
             }}
             onTakeOver={() => runClaimedAction(activeCall.call_id, () => client.takeOver(activeCall.call_id))}
             kernelId={client.kernelId}

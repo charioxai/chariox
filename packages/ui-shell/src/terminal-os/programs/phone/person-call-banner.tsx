@@ -3,7 +3,7 @@
 // Row 1268: compact desktop/non-phone banner for an active person call on another machine (phone).
 // Shows caller, live timer, origin phone name, and direct Mute / Speaker / Hang up controls without covering the workspace;
 // expands in place on click to reuse the full PhoneWindow / PhoneInCall view (glass c#1557).
-import { memo, useEffect, useState } from "react"
+import { memo, useEffect, useRef, useState } from "react"
 import {
   callHandOverUnavailable,
   type CallSnapshot,
@@ -116,6 +116,8 @@ export const CompactPersonCallBanner = memo(function CompactPersonCallBanner({
   const [actionError, setActionError] = useState<{ readonly message: string; readonly nonce: number } | null>(null)
   const showActionError = (message: string) => setActionError(current => ({ message, nonce: (current?.nonce ?? 0) + 1 }))
   const [showHandOverWhy, setShowHandOverWhy] = useState(false)
+  const [endedCallId, setEndedCallId] = useState<string | null>(null)
+  const [waitingAudio, setWaitingAudio] = useState<"mute" | "speaker" | null>(null)
   const {
     client,
     status,
@@ -129,8 +131,14 @@ export const CompactPersonCallBanner = memo(function CompactPersonCallBanner({
   const [instruction, setInstruction] = useState("")
   const handOverUnavailable = callHandOverUnavailable(status)
 
-  const activeCall = liveCall ?? initialCall ?? null
+  const activeCall = endedCallId === callId ? null : (liveCall ?? initialCall ?? null)
   const activeCallId = activeCall?.call_id ?? null
+  const shownCallRef = useRef<string | null>(activeCallId)
+  shownCallRef.current = activeCallId
+
+  useEffect(() => {
+    setEndedCallId(null)
+  }, [callId])
 
   useEffect(() => {
     setActionError(null)
@@ -151,10 +159,13 @@ export const CompactPersonCallBanner = memo(function CompactPersonCallBanner({
     setActionError(null)
     try {
       const outcome = await action()
+      if (!stillShown()) return
+      if (outcome.detail.call.state === "ended") setEndedCallId(outcome.detail.call.call_id)
       const notice = applyOutcome(outcome)
       if (notice) showActionError(notice)
     } catch (err) {
-      if (isCallMovedOn(err) || !stillShown()) {
+      if (!stillShown()) return
+      if (isCallMovedOn(err)) {
         await bannerActions.resyncStatus().catch(() => {})
         await resync()
         return
@@ -163,7 +174,8 @@ export const CompactPersonCallBanner = memo(function CompactPersonCallBanner({
       throw err
     }
   }
-  const callAction = useAction("phone.banner-action", (action: () => Promise<PhoneActionOutcome>) => perform(action))
+  const callAction = useAction("phone.banner-action", (action: () => Promise<PhoneActionOutcome>, stillShown?: () => boolean) => perform(action, stillShown))
+  const hangupAction = useAction("phone.banner-hangup", (action: () => Promise<PhoneActionOutcome>, stillShown?: () => boolean) => perform(action, stillShown))
   const handOverAction = useHandOver(activeCallId, perform)
 
   if (!activeCall) return null
@@ -292,18 +304,23 @@ export const CompactPersonCallBanner = memo(function CompactPersonCallBanner({
             className="person-call-control"
             data-action="phone-mute"
             aria-pressed={activeCall.muted}
+            aria-busy={waitingAudio === "mute" || undefined}
             disabled={controlsDisabled}
             onClick={() => {
+              const targetId = activeCall.call_id
               void callAction.run(async () => {
+                setWaitingAudio("mute")
                 try {
-                  return await bannerActions.setAudioRoute(activeCall.call_id, !activeCall.muted, activeCall.speaker)
+                  return await bannerActions.setAudioRoute(targetId, !activeCall.muted, activeCall.speaker)
                 } catch (err) {
                   if (isCallMovedOn(err)) throw err
                   const fresh = await bannerActions.resyncStatus().catch(() => null)
-                  const actual = fresh?.open_calls.find(call => call.call_id === activeCall.call_id) ?? activeCall
+                  const actual = fresh?.open_calls.find(call => call.call_id === targetId) ?? activeCall
                   throw new Error(audioRouteFailureMessage(err, "mute", actual))
+                } finally {
+                  setWaitingAudio(current => current === "mute" ? null : current)
                 }
-              })
+              }, () => shownCallRef.current === targetId)
             }}
           >
             <Icon name={activeCall.muted ? "mic-off" : "mic"} />
@@ -314,18 +331,23 @@ export const CompactPersonCallBanner = memo(function CompactPersonCallBanner({
             className="person-call-control"
             data-action="phone-speaker"
             aria-pressed={activeCall.speaker}
+            aria-busy={waitingAudio === "speaker" || undefined}
             disabled={controlsDisabled}
             onClick={() => {
+              const targetId = activeCall.call_id
               void callAction.run(async () => {
+                setWaitingAudio("speaker")
                 try {
-                  return await bannerActions.setAudioRoute(activeCall.call_id, activeCall.muted, !activeCall.speaker)
+                  return await bannerActions.setAudioRoute(targetId, activeCall.muted, !activeCall.speaker)
                 } catch (err) {
                   if (isCallMovedOn(err)) throw err
                   const fresh = await bannerActions.resyncStatus().catch(() => null)
-                  const actual = fresh?.open_calls.find(call => call.call_id === activeCall.call_id) ?? activeCall
+                  const actual = fresh?.open_calls.find(call => call.call_id === targetId) ?? activeCall
                   throw new Error(audioRouteFailureMessage(err, "speaker", actual))
+                } finally {
+                  setWaitingAudio(current => current === "speaker" ? null : current)
                 }
-              })
+              }, () => shownCallRef.current === targetId)
             }}
           >
             <Icon name="speaker" />
@@ -347,8 +369,12 @@ export const CompactPersonCallBanner = memo(function CompactPersonCallBanner({
             className="button-danger"
             data-solid="true"
             data-action="phone-hangup"
-            disabled={controlsDisabled}
-            onClick={() => { void callAction.run(() => bannerActions.hangup(activeCall.call_id)) }}
+            aria-busy={hangupAction.busy || undefined}
+            disabled={hangupAction.busy}
+            onClick={() => {
+              const targetId = activeCall.call_id
+              void hangupAction.run(() => bannerActions.hangup(targetId), () => shownCallRef.current === targetId)
+            }}
           >
             <Icon name="phone" />
             <span>Hang up</span>

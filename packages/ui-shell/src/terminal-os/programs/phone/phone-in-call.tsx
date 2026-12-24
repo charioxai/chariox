@@ -31,6 +31,8 @@ export const PhoneInCall = memo(function PhoneInCall({
   lines,
   nowMs,
   busy,
+  hangingUp = false,
+  waitingAudio = null,
   actionError = null,
   onClearError,
   onToggleMute,
@@ -53,6 +55,10 @@ export const PhoneInCall = memo(function PhoneInCall({
   readonly lines: readonly CallTranscriptLine[]
   readonly nowMs: number
   readonly busy: boolean
+  /** True only while Hang up itself is running so other pending controls never block Hang up. */
+  readonly hangingUp?: boolean | undefined
+  /** Which audio toggle is currently waiting on the kernel. */
+  readonly waitingAudio?: "mute" | "speaker" | null | undefined
   readonly actionError?: string | null | undefined
   readonly onClearError?: (() => void) | undefined
   readonly onToggleMute: () => void
@@ -124,6 +130,7 @@ export const PhoneInCall = memo(function PhoneInCall({
             className="phone-control-btn"
             data-action="phone-mute"
             aria-pressed={call.muted}
+            aria-busy={waitingAudio === "mute" || undefined}
             disabled={busy}
             onClick={onToggleMute}
           >
@@ -145,6 +152,7 @@ export const PhoneInCall = memo(function PhoneInCall({
             className="phone-control-btn"
             data-action="phone-speaker"
             aria-pressed={call.speaker}
+            aria-busy={waitingAudio === "speaker" || undefined}
             disabled={busy}
             onClick={onToggleSpeaker}
           >
@@ -236,7 +244,7 @@ export const PhoneInCall = memo(function PhoneInCall({
                 <span>Let agent take over</span>
               </button>
             ) : null}
-            <HangUpButton busy={busy} onHangup={onHangup} />
+            <HangUpButton busy={hangingUp} onHangup={onHangup} />
           </>
         )}
       </div>
