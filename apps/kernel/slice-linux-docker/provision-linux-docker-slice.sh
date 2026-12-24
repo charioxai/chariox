@@ -81,7 +81,8 @@ runtime_source_revision() {
     # A repository above this directory, such as a home folder kept in Git, says nothing about these files.
     export GIT_CEILING_DIRECTORIES="${REPO_ROOT%/*}"
     if run_with_timeout 20 git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-      run_with_timeout 20 git ls-files --cached --others --exclude-standard "${roots[@]}"
+      run_with_timeout 20 git ls-files --cached --others --exclude-standard "${roots[@]}" \
+        | awk '$0 == "apps/kernel/slice-linux-docker/prebuilt/.gitkeep" || $0 !~ /^apps\/kernel\/slice-linux-docker\/prebuilt\//'
     else
       git_status=$?
       [[ "$git_status" != 124 ]] || fail "Git source identity probe timed out"
@@ -90,9 +91,10 @@ runtime_source_revision() {
         -type f \
         ! -path '*/target/*' \
         ! -path '*/node_modules/*' \
+        ! \( -path 'apps/kernel/slice-linux-docker/prebuilt/*' ! -path 'apps/kernel/slice-linux-docker/prebuilt/.gitkeep' \) \
         | LC_ALL=C sort
     fi
-  ) | python3 "$SCRIPT_DIR/slice-command-guard.py" digest-paths "$REPO_ROOT"
+  ) | PYTHONDONTWRITEBYTECODE=1 python3 "$SCRIPT_DIR/slice-command-guard.py" digest-paths "$REPO_ROOT"
 }
 
 DRILL_LABELS=()
@@ -949,6 +951,7 @@ build_standard_runtime_image() {
       --build-arg "CARGO_PROFILE_RELEASE_OPT_LEVEL=$SLICE_CARGO_PROFILE_RELEASE_OPT_LEVEL" \
       --build-arg "CHARIOX_RELAY_PEER_PROTOCOL_VERSION=$SLICE_RELAY_PEER_PROTOCOL_VERSION" \
       --build-arg "CHARIOX_RUNTIME_SOURCE_REVISION=$SLICE_RUNTIME_SOURCE_REVISION" \
+      --build-arg "CHARIOX_SOURCE_COMMIT=${CHARIOX_SOURCE_COMMIT:-}" \
       -f "$REPO_ROOT/apps/kernel/slice-linux-docker/docker/Dockerfile" \
       -t "$image" \
       "$REPO_ROOT"
@@ -967,6 +970,7 @@ build_standard_runtime_image() {
     --build-arg "CARGO_PROFILE_RELEASE_OPT_LEVEL=$SLICE_CARGO_PROFILE_RELEASE_OPT_LEVEL" \
     --build-arg "CHARIOX_RELAY_PEER_PROTOCOL_VERSION=$SLICE_RELAY_PEER_PROTOCOL_VERSION" \
     --build-arg "CHARIOX_RUNTIME_SOURCE_REVISION=$SLICE_RUNTIME_SOURCE_REVISION" \
+    --build-arg "CHARIOX_SOURCE_COMMIT=${CHARIOX_SOURCE_COMMIT:-}" \
     -f "$REPO_ROOT/apps/kernel/slice-linux-docker/docker/Dockerfile" \
     -t "$image" \
     "$REPO_ROOT"

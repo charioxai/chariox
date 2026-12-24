@@ -99,7 +99,8 @@ RUN mkdir -p /opt/chariox-runtime-bin /opt/chariox-runtime-lib/chariox/display-c
       && install -m 0755 /opt/chariox-prebuilt/chariox-kernel /opt/chariox-runtime-bin/chariox-kernel \
       && install -m 0755 /opt/chariox-prebuilt/chariox-relay /opt/chariox-runtime-bin/chariox-relay \
       && if [ -e /opt/chariox-prebuilt/chariox ]; then \
-        install -m 0755 /opt/chariox-prebuilt/chariox /opt/chariox-runtime-bin/chariox; \
+        bash apps/kernel/slice-linux-docker/docker/check-prebuilt-glibc.sh /opt/chariox-prebuilt/chariox \
+        && install -m 0755 /opt/chariox-prebuilt/chariox /opt/chariox-runtime-bin/chariox; \
       fi \
       && if [ -f /opt/chariox-prebuilt/libavcodec.so.61 ] && [ -f /opt/chariox-prebuilt/libavutil.so.59 ]; then \
         bash apps/kernel/slice-linux-docker/docker/check-prebuilt-glibc.sh /opt/chariox-prebuilt/libavcodec.so.61 /opt/chariox-prebuilt/libavutil.so.59 /opt/chariox-prebuilt/libva.so.2 /opt/chariox-prebuilt/libva-drm.so.2 /opt/chariox-prebuilt/libdrm.so.2 \

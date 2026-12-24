@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 // MP-07 / MP-08 / MP-10 / MP-11: release preflight checks the distributed
 // context, never the builder checkout. This resolves local inputs; it does not
 // claim that the complete image or its runtime has passed live acceptance.
@@ -95,7 +97,10 @@ export async function sliceContextRevision(directory) {
       if (entry.isFile()) paths.add(join(entry.parentPath, entry.name).slice(join(directory, '/').length));
   }
   const digest = createHash('sha256');
-  for (const path of [...paths].filter(path => !/\/(?:target|node_modules)\//.test(path)).sort((a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b))))
+  for (const path of [...paths]
+    .filter(path => !/\/(?:target|node_modules)\//.test(path)
+      && (path === 'apps/kernel/slice-linux-docker/prebuilt/.gitkeep' || !path.startsWith('apps/kernel/slice-linux-docker/prebuilt/')))
+    .sort((a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b))))
     digest.update(`${path} ${createHash('sha256').update(await readFile(join(directory, path))).digest('hex')}\n`);
   return digest.digest('hex');
 }

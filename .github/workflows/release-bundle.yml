@@ -177,16 +177,30 @@ jobs:
             unsigned/bin/* unsigned/lib/chariox/display-codecs/*.so.*
       # A tarball keeps the executable modes that an artifact upload drops.
       - run: tar -czf unsigned-${{ matrix.platform }}.tar.gz -C unsigned .
+      - name: Write unsigned build checksum manifest
+        run: |
+          node scripts/stage-prebuilt-slice-runtime.mjs manifest \
+            --dir unsigned \
+            --archive "unsigned-${{ matrix.platform }}.tar.gz" \
+            --platform "${{ matrix.platform }}" \
+            --version "$VERSION" \
+            --commit "${{ needs.prepare.outputs.commit }}" \
+            --run-id "${{ github.run_id }}" \
+            --output "unsigned-${{ matrix.platform }}.manifest.json"
       - uses: actions/upload-artifact@v4
         with:
           name: unsigned-${{ matrix.platform }}
-          path: unsigned-${{ matrix.platform }}.tar.gz
+          path: |
+            unsigned-${{ matrix.platform }}.tar.gz
+            unsigned-${{ matrix.platform }}.manifest.json
           if-no-files-found: error
           retention-days: 7
 
   # The slice image every machine downloads at the first Start of a slice, one per Docker architecture.
+  # amd64 reuses the verified same-run linux-x64 binaries and display codecs (glibc 2.35 <= Debian 12's 2.36);
+  # arm64 builds from source inside Debian 12 (linux-arm64's host build is glibc 2.39).
   slice-image:
-    needs: prepare
+    needs: [prepare, build]
     strategy:
       fail-fast: true
       matrix:
@@ -207,18 +221,32 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: ${{ env.NODE_VERSION }}
-      # Compiling the kernel for release needs more than the runner's 16 GB of memory.
+      # Compiling the arm64 kernel from source inside Docker needs more than the runner's 16 GB of memory.
       - name: Free disk space and add swap for the image build
+        if: matrix.architecture == 'arm64'
         run: |
           sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
           sudo fallocate -l 16G /chariox-swap
           sudo chmod 600 /chariox-swap
           sudo mkswap /chariox-swap
           sudo swapon /chariox-swap
+      - name: Download prebuilt Linux x64 runtime from this run
+        if: matrix.architecture == 'amd64'
+        uses: actions/download-artifact@v4
+        with:
+          name: unsigned-linux-x64
+          path: ${{ runner.temp }}/unsigned-linux-x64
       - name: Build the slice image from the slice sources the bundles carry
         run: |
           node scripts/release-bundle.mjs slice-context --source-commit "$COMMIT" --output "$RUNNER_TEMP/slice-build-context"
-          "$RUNNER_TEMP/slice-build-context/apps/kernel/slice-linux-docker/provision-linux-docker-slice.sh" build-source-image
+          if [[ "${{ matrix.architecture }}" == "amd64" ]]; then
+            node scripts/stage-prebuilt-slice-runtime.mjs stage \
+              --dir "$RUNNER_TEMP/unsigned-linux-x64" \
+              --commit "$COMMIT" \
+              --run-id "${{ github.run_id }}" \
+              --slice-context "$RUNNER_TEMP/slice-build-context"
+          fi
+          CHARIOX_SOURCE_COMMIT="$COMMIT" "$RUNNER_TEMP/slice-build-context/apps/kernel/slice-linux-docker/provision-linux-docker-slice.sh" build-source-image
           node scripts/slice-image-archive.mjs export --image chariox-slice-linux:0.1.0 --output "$RUNNER_TEMP/slice-image"
       - uses: actions/upload-artifact@v4
         with:
