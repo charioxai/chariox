@@ -5,6 +5,7 @@ import {tmpdir} from 'node:os';import path from 'node:path';
 import {NativeWorkerControl,retireNativeStates} from './kernel-browser-native-worker.mjs';
 import {DisplayStream,PortableEncoder,directLease} from './kernel-browser-display.mjs';
 import {displayMaskRegions,displayUnprotected} from './kernel-browser-pixels.mjs';
+import {KernelBrowserHost} from './kernel-browser-host.mjs';
 
 const root=mkdtempSync(path.join(process.env.TMPDIR??tmpdir(),'lease-packets-'));
 process.env.CHARIOX_BROWSER_DISPLAY_PACKET_ROOT=root;
@@ -139,6 +140,41 @@ test('MP-11 the lease renews only while the frame binding still holds',async()=>
  }finally{await s.close()}
 });
 
+// A held lease sends no credit through Node: the display's 60 s end has to follow the lease, not the last credit.
+test('row 2141: a display outlives its 60 s while its lease is renewed, and ends 60 s after the lease did',async t=>{
+ t.mock.timers.enable({apis:['setTimeout','setInterval','Date'],now:1_000_000});
+ const {s}=stream('visible_page');let held=true,renewed=0;const removed=[];
+ const host=Object.assign(Object.create(KernelBrowserHost.prototype),{displays:new Map([['s',s]]),removeDisplay:async stream=>{removed.push(Date.now());host.displays.delete(stream.subscription_id);}});
+ try{
+  s.lastCreditAt=Date.now();s.expires=Date.now()+60_000;host.armDisplayExpiry(s);
+  const lease=offer([],()=>held);lease.renew=()=>renewed++;
+  const first=await s.frame(source(lease,true,true),'d',0,async()=>true,()=>true);
+  assert.ok(first[directLease]());
+  // Five minutes of video that never touches Node.
+  for(let i=0;i<3000;i++)t.mock.timers.tick(100);
+  assert.ok(renewed>=2990);
+  assert.deepEqual(removed,[],'the display is still there after five minutes');
+  assert.ok(s.expires>Date.now()+59_000,'no other look at expires finds it over');
+  assert.ok(Date.now()-s.lastCreditAt<=100,'an interruption now may still resume it');
+  held=false;const ended=Date.now();
+  for(let i=0;i<590;i++)t.mock.timers.tick(100);
+  assert.deepEqual(removed,[],'a viewer has its whole 60 s after the lease');
+  for(let i=0;i<20;i++)t.mock.timers.tick(100);
+  assert.equal(removed.length,1,'nobody watches: it ends');
+  assert.ok(removed[0]-ended<=60_100);
+ }finally{t.mock.timers.reset();await s.close()}
+});
+
+test('row 2141: a display nobody asks for still ends after 60 s without a lease',t=>{
+ t.mock.timers.enable({apis:['setTimeout','setInterval','Date'],now:1_000_000});
+ const {s}=stream('visible_page');const removed=[];
+ const host=Object.assign(Object.create(KernelBrowserHost.prototype),{displays:new Map([['s',s]]),removeDisplay:async()=>{removed.push(Date.now());}});
+ s.expires=Date.now()+60_000;host.armDisplayExpiry(s);
+ t.mock.timers.tick(59_900);assert.deepEqual(removed,[]);
+ t.mock.timers.tick(200);assert.equal(removed.length,1);
+ t.mock.timers.reset();
+});
+
 test('L3 a retire storm neither re-arms nor grants until the retires have been quiet',()=>{
  const r=rig(),record={encoder:'e',bitrate:8e6,reduced:false,until_ms:Date.now()+1e6};
  assert.ok(r.bridge.arm(record),'the first record arms at once');
@@ -166,12 +202,12 @@ test('L3 only sustained motion is offered a lease; a lease end starts the count 
  try{
   let sequence=0,offered=0;
   const frame=async()=>{const f=await defaults.frame(source(offer(granted),true,true),'d',sequence++);if(f[directLease])offered++;return f;};
-  for(let n=0;n<29;n++){clock+=16;await frame();}
-  assert.equal(offered,0,'29 consecutive frames are not yet sustained motion (a typed key, a scroll notch)');
-  clock+=16;await frame();assert.equal(offered,1,'the 30th consecutive frame is');
+  for(let n=0;n<11;n++){clock+=16;await frame();}
+  assert.equal(offered,0,'11 consecutive frames are not yet sustained motion (a typed key, a scroll notch)');
+  clock+=16;await frame();assert.equal(offered,1,'the 12th consecutive frame is');
   clock+=500;await frame();assert.equal(offered,1,'a pause restarts the count');
-  for(let n=0;n<29;n++){clock+=16;await frame();}
-  assert.equal(offered,2,'30 consecutive frames after the pause');
+  for(let n=0;n<11;n++){clock+=16;await frame();}
+  assert.equal(offered,2,'12 consecutive frames after the pause');
   defaults.adoptLease(0);defaults.leased=true;
   defaults.adoptLease(sequence);clock+=16;await frame();assert.equal(offered,2,'the end of a lease restarts the count');
  }finally{await defaults.close()}

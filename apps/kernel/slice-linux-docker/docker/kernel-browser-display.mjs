@@ -337,6 +337,9 @@ export class DisplayStream {
       }
       if(checkRegion&&this.now()-lastVerified>=400){this.endLease();return;}
       offer.renew();
+      // Its frames bypass Node, so no credit renews the display itself: the kernel holds a lease only while a viewer
+      // acknowledges it, and the display lasts as long as that and 60 s more.
+      this.lastCreditAt=Date.now();this.expires=this.lastCreditAt+60_000;
     },100);
     this.leaseTimer.unref?.();
   }

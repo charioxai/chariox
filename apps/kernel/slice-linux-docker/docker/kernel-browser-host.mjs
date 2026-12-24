@@ -1771,6 +1771,8 @@ export class KernelBrowserHost {
     clearTimeout(stream.timer);
     stream.timer = setTimeout(() => {
       if (this.displays.get(stream.subscription_id) !== stream) return;
+      // A renewed lease moves `expires` without a credit that would arm this timer again.
+      if (stream.expires > Date.now()) return this.armDisplayExpiry(stream);
       void this.removeDisplay(stream).catch(()=>{});
     }, Math.max(1, stream.expires - Date.now()));
     stream.timer.unref?.();
