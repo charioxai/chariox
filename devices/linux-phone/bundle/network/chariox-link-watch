@@ -656,6 +656,7 @@ class SavedWifiRetry:
         self.non_self_failures = 0
         self.ask_user = False
         self.last_connected_conn: Optional[str] = None
+        self._connecting_conn: Optional[str] = None
         self._saw_need_auth_conn: Optional[str] = None
         self._saw_need_auth_was_activated = False
         self._pending_failure: Optional[tuple[str, bool, bool, Optional[str]]] = None
@@ -681,19 +682,30 @@ class SavedWifiRetry:
                 return False
             new_state, old_state, reason = int(state.group(2)), int(state.group(3)), int(state.group(4))
             if reason == REASON_USER_REQUESTED:
+                self._connecting_conn = None
                 self._saw_need_auth_conn = None
                 self._saw_need_auth_was_activated = False
                 self._pending_failure = None
                 self.cancel("Wi-Fi was disconnected by hand", guard)
                 return False
             if new_state in (DEVICE_ACTIVATED, DEVICE_DISCONNECTED):
+                self._connecting_conn = None
                 self._saw_need_auth_conn = None
                 self._saw_need_auth_was_activated = False
+                return False
+            if new_state == DEVICE_PREPARE:
+                self._connecting_conn = self.system.active_wifi_connection(guard.device) if guard.device else None
+                return False
+            if new_state == DEVICE_CONFIG:
+                if self._connecting_conn is None and guard.device:
+                    self._connecting_conn = self.system.active_wifi_connection(guard.device)
                 return False
             if new_state == DEVICE_NEED_AUTH:
                 active = self.system.active_wifi_connection(guard.device) if guard.device else None
                 if active:
                     conn = active
+                elif self._connecting_conn:
+                    conn = self._connecting_conn
                 elif old_state == DEVICE_ACTIVATED:
                     conn = guard.connection or self.connection or self.last_connected_conn
                 else:
@@ -710,11 +722,14 @@ class SavedWifiRetry:
                     active = self.system.active_wifi_connection(guard.device) if guard.device else None
                     if active:
                         conn = active
+                    elif self._connecting_conn:
+                        conn = self._connecting_conn
                     elif old_state == DEVICE_ACTIVATED:
                         conn = guard.connection or self.connection or self.last_connected_conn
                     else:
                         conn = self.connection
                 was_activated = self._saw_need_auth_was_activated or old_state == DEVICE_ACTIVATED
+                self._connecting_conn = None
                 self._saw_need_auth_conn = None
                 self._saw_need_auth_was_activated = False
                 if not conn:
@@ -751,6 +766,7 @@ class SavedWifiRetry:
                     self.cancel("another network was chosen", guard)
             return
         if seen.wifi_connecting and seen.wifi_connection:
+            self._connecting_conn = seen.wifi_connection
             if self.connection is not None and seen.wifi_connection != self.connection:
                 self.cancel("another network was chosen", guard)
                 self._pending_failure = None

@@ -2390,6 +2390,28 @@ class SavedWifiRetryTest(unittest.TestCase):
             watcher.tick()
         self.assertIn("wifi_up", system.steps)
 
+    def test_connecting_conn_captured_at_prepare_survives_fast_need_auth_to_disconnected_teardown(self):
+        connected = self._obs(associated=True, conn="Home")
+        disc = self._obs(associated=False, conn=None)
+        system = FakeSystem([connected, disc, disc, disc])
+        watcher = mod.Watcher(system)
+        with self.assertLogs(level=logging.INFO):
+            watcher.tick()
+            # Re-activation after disconnect: NM enters PREPARE with Home active, then fails NEED_AUTH -> FAILED -> DISCONNECTED
+            # within milliseconds so active_wifi_connection is already None by the time NEED_AUTH is queried.
+            watcher.on_event(state_line(mod.DEVICE_DISCONNECTED, mod.DEVICE_DEACTIVATING, 0))
+            system.active_conn = "Home"
+            watcher.on_event(state_line(mod.DEVICE_PREPARE, mod.DEVICE_DISCONNECTED, 0))
+            system.active_conn = None
+            watcher.on_event(state_line(mod.DEVICE_NEED_AUTH, mod.DEVICE_CONFIG, mod.REASON_SUPPLICANT_DISCONNECT))
+            watcher.on_event(state_line(mod.DEVICE_FAILED, mod.DEVICE_NEED_AUTH, mod.REASON_NO_SECRETS))
+            watcher.tick()
+            system.clock += mod.SAVED_WIFI_RETRY_SECS[0]
+            watcher.tick()
+        self.assertTrue(watcher.retry.active)
+        self.assertEqual(watcher.retry.connection, "Home")
+        self.assertEqual(system.steps, ["wifi_up"])
+
 
 if __name__ == "__main__":
     unittest.main()
