@@ -24,7 +24,7 @@ profile ${PROFILE} ${path} flags=(unconfined) {
 `
 }
 // A line that opens a profile for this path, for JavaScript (\\s) and for grep -E ([[:space:]]).
-const attachment = (path, space) => `^${space}*(profile${space}+[^{]+${space}+)?"?${path}"?${space}*(flags|xattrs|[(]|[{])`
+export const attachment = (path, space) => `^${space}*(profile${space}+([^{]+${space}+)?)?"?${path.replaceAll(".", "[.]")}"?${space}*(flags|xattrs|[(]|[{])`
 
 // Every step an administrator must take, as one program behind one sudo, so sudo asks at most once.
 // "-" leaves a step out. Its exit codes start at 40: sudo itself ends with 1 when it refuses.
@@ -103,6 +103,8 @@ const system = () => ({
   terminal, elevate, notice: message => process.stderr.write(`${message}\n`),
   restricted: () => readFile(RESTRICTION, "utf8").then(value => value.trim() === "1", () => false),
 })
+// A system without sudo has an administrator who works as root.
+const sudoPrefix = async host => await onPath("sudo", host.path) ? "sudo " : ""
 async function onPath(name, path = "") {
   for (const directory of path.split(":").filter(entry => entry.startsWith("/"))) {
     const found = await realpath(join(directory, name)).catch(() => null)
@@ -182,8 +184,7 @@ export async function prepareHost(overrides = {}) {
     needs.manager ?? "-", needs.bwrap ?? "-", needs.linger ?? "-", profiles,
     needs.bwrap ? bubblewrapProfile(needs.bwrap) : "", needs.bwrap ? attachment(needs.bwrap, "[[:space:]]") : "", "600",
   ])
-  // A system without sudo has an administrator who works as root.
-  const sudo = await onPath("sudo", host.path) ? "sudo " : ""
+  const sudo = await sudoPrefix(host)
   const commands = `\n\n${commandsFor(needs, sudo)}\n`
   if (code === 40) fail(`This system was still busy with its own updates after 10 minutes. Start Setup again when they are done. ${UNUSED}`)
   if (code === 41) fail(`The package bubblewrap could not be installed; the lines above say why. Start Setup again when that is solved. ${UNUSED}`)
@@ -205,5 +206,6 @@ export async function withdrawHost(home, overrides = {}) {
   }
   host.notice("Setup needs administrator rights once, to take back the permission it gave to Bubblewrap.")
   if (await administrator(host, WITHDRAW, [file, text.trimEnd()]) === 0) return
-  host.notice(`Chariox is removed, but that permission is still there. An administrator can remove it:\nsudo apparmor_parser -R ${file}\nsudo rm ${file}`)
+  const sudo = await sudoPrefix(host)
+  host.notice(`Chariox is removed, but that permission is still there. An administrator can remove it${sudo ? "" : " as root"}:\n${sudo}apparmor_parser -R ${file}\n${sudo}rm ${file}`)
 }

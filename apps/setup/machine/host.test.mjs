@@ -5,7 +5,7 @@ import { chmod, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import test from "node:test"
-import { PREPARE, WITHDRAW, bubblewrapProfile, prepareHost, withdrawHost } from "./host.mjs"
+import { PREPARE, WITHDRAW, attachment, bubblewrapProfile, prepareHost, withdrawHost } from "./host.mjs"
 
 async function folder(t) {
   const dir = await mkdtemp(join(process.env.CHARIOX_BYOM_TEST_STATE ?? tmpdir(), "setup-host-"))
@@ -96,10 +96,14 @@ test("Setup leaves someone else's profile and any other protection as they are",
   await chmod(m.bin, 0o777)
   const path = join(m.bin, "bwrap")
   await assert.rejects(prepareHost(m.host), /can be changed by users other than root, so Setup does not approve it/)
-  for (const line of [`profile bwrap ${path} flags=(attach_disconnected) {`, `${path} {`, `profile "a b" "${path}" (complain) {`]) {
+  for (const line of [`profile bwrap ${path} flags=(attach_disconnected) {`, `profile ${path} flags=(unconfined) {`, `profile ${path} {`, `profile "${path}" {`, `${path} {`, `profile "a b" "${path}" (complain) {`]) {
     await writeFile(join(m.profiles, "bwrap"), `abi <abi/4.0>,\n${line}\n}\n`)
     await assert.rejects(prepareHost(m.host), error => error.message.includes(`the AppArmor profile in ${m.profiles}/bwrap covers it and Setup leaves that as it is`), line)
   }
+  // Another program's profile, also one whose path differs only where this one has a dot, is not this program's.
+  const mine = new RegExp(attachment("/opt/v1.2/bwrap", "\\s"), "m")
+  assert.ok(mine.test("profile /opt/v1.2/bwrap {"))
+  for (const line of ["profile /opt/v1x2/bwrap {", "profile /opt/v1.2/bwrap-other {", "  /opt/v1.2/bwrap ix,"]) assert.ok(!mine.test(line), line)
   const blocked = await machine(t, { restricted: false })
   await tool(blocked.bin, "bwrap", "exit 1")
   await assert.rejects(prepareHost(blocked.host), /Setup does not switch protections off/)
@@ -116,7 +120,7 @@ async function steps(t, apt) {
   // The install script sets this umask for its own files; the system's files must stay readable.
   const run = (script, args) => spawnSync("/bin/sh", ["-c", `umask 077\n${script}`, "chariox-setup", ...args], { encoding: "utf8", timeout: 20_000, env: { PATH: `${bin}:/usr/bin:/bin` } })
   const text = bubblewrapProfile("/usr/bin/bwrap")
-  const prepare = (limit = "600") => run(PREPARE, ["apt-get", "/usr/bin/bwrap", "kim", profiles, text, '^[[:space:]]*(profile[[:space:]]+[^{]+[[:space:]]+)?"?/usr/bin/bwrap"?[[:space:]]*(flags|xattrs|[(]|[{])', limit])
+  const prepare = (limit = "600") => run(PREPARE, ["apt-get", "/usr/bin/bwrap", "kim", profiles, text, attachment("/usr/bin/bwrap", "[[:space:]]"), limit])
   return { dir, bin, profiles, text, run, prepare, file: join(profiles, "chariox-bwrap"), calls: async () => (await readFile(log, "utf8")).trim().split("\n") }
 }
 test("the administrator's step fetches the package lists, installs, permits and keeps the service", async t => {
@@ -150,6 +154,9 @@ test("a profile that arrives with the package is left alone, and one the system 
   const packaged = await steps(t, `printf 'profile bwrap /usr/bin/bwrap flags=(unconfined) {\\n}\\n' >"$(dirname "$0")/../apparmor.d/bwrap"`)
   assert.equal(packaged.prepare().status, 0)
   assert.deepEqual(await readdir(packaged.profiles), ["bwrap"])
+  const unnamed = await steps(t, `printf 'profile /usr/bin/bwrap flags=(unconfined) {\\n}\\n' >"$(dirname "$0")/../apparmor.d/theirs"`)
+  assert.equal(unnamed.prepare().status, 0)
+  assert.deepEqual(await readdir(unnamed.profiles), ["theirs"])
   const refused = await steps(t, "exit 0")
   await tool(refused.bin, "apparmor_parser", "echo refused >&2; exit 1")
   assert.equal(refused.prepare().status, 43)
@@ -158,7 +165,7 @@ test("a profile that arrives with the package is left alone, and one the system 
 test("an uninstall takes back only Setup's own permission, and only with the last install", async t => {
   const s = await steps(t, "exit 0"), home = join(s.dir, "home"), marker = join(home, ".local/share/chariox/machines/other")
   const elevated = [], notices = []
-  const host = { uid: 1001, profiles: s.profiles, terminal: () => true, notice: message => notices.push(message), elevate: async argv => { elevated.push(argv); return s.run(argv[4], argv.slice(6)).status } }
+  const host = { uid: 1001, path: s.bin, profiles: s.profiles, terminal: () => true, notice: message => notices.push(message), elevate: async argv => { elevated.push(argv); return s.run(argv[4], argv.slice(6)).status } }
   await withdrawHost(home, host)
   await writeFile(s.file, `${s.text}# changed by the administrator\n`)
   await withdrawHost(home, host)
@@ -179,5 +186,8 @@ test("an uninstall takes back only Setup's own permission, and only with the las
   assert.ok((await s.calls()).includes(`apparmor_parser -R ${s.file}`))
   await writeFile(s.file, s.text)
   await withdrawHost(home, { ...host, elevate: async () => 1 })
-  assert.match(notices.at(-1), /Chariox is removed.*\nsudo apparmor_parser -R .*\nsudo rm /)
+  assert.match(notices.at(-1), /Chariox is removed.*can remove it as root:\napparmor_parser -R .*\nrm /)
+  await tool(s.bin, "sudo", "exit 1")
+  await withdrawHost(home, { ...host, elevate: async () => 1 })
+  assert.match(notices.at(-1), /can remove it:\nsudo apparmor_parser -R .*\nsudo rm /)
 })
