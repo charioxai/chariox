@@ -35,16 +35,46 @@ impl KernelRuntimeState {
         ),
         DaemonError,
     > {
-        let (session, invite) = self.owned.session_store.write().create_session_invite(
-            session_id,
-            invite_id,
-            created_by_user_id,
-            expires_at_ms,
-            max_uses,
-            collaboration_level,
-        )?;
-        let session = self.owned.session_snapshot(session.id())?;
-        Ok((session, invite))
+        self.change_members(session_id, "invite_created", |sessions| {
+            sessions.create_session_invite(
+                session_id,
+                invite_id,
+                created_by_user_id,
+                expires_at_ms,
+                max_uses,
+                collaboration_level,
+            )
+        })
+    }
+
+    /// Changes who belongs to a Room or may join it, and stores the Room before anyone sees the
+    /// change: a restart must neither forget a member nor bring a revoked invitation back.
+    fn change_members<T>(
+        &self,
+        session_id: &str,
+        reason: &'static str,
+        change: impl FnOnce(
+            &mut crate::session::SessionService,
+        ) -> Result<(crate::session::RuntimeSession, T), DaemonError>,
+    ) -> Result<(crate::session::RuntimeSession, T), DaemonError> {
+        let changed = {
+            let mut sessions = self.owned.session_store.write();
+            let before = sessions.get_session(session_id)?;
+            let (session, changed) = change(&mut sessions)?;
+            if let Err(error) = self.owned.durable_state_store.append_event(
+                "session.updated",
+                Some(session_id.to_owned()),
+                serde_json::json!({
+                    "session": session.durable_runtime_snapshot(),
+                    "reason": reason,
+                }),
+            ) {
+                sessions.restore_session(before);
+                return Err(error);
+            }
+            changed
+        };
+        Ok((self.owned.session_snapshot(session_id)?, changed))
     }
 
     pub(crate) fn join_session_invite(
@@ -60,13 +90,9 @@ impl KernelRuntimeState {
         ),
         DaemonError,
     > {
-        let (session, member) = self
-            .owned
-            .session_store
-            .write()
-            .join_session_invite(session_id, invite_id, user_id, now_ms)?;
-        let session = self.owned.session_snapshot(session.id())?;
-        Ok((session, member))
+        self.change_members(session_id, "invite_joined", |sessions| {
+            sessions.join_session_invite(session_id, invite_id, user_id, now_ms)
+        })
     }
 
     pub(crate) fn revoke_session_invite(
@@ -80,13 +106,9 @@ impl KernelRuntimeState {
         ),
         DaemonError,
     > {
-        let (session, invite) = self
-            .owned
-            .session_store
-            .write()
-            .revoke_session_invite(session_id, invite_ref)?;
-        let session = self.owned.session_snapshot(session.id())?;
-        Ok((session, invite))
+        self.change_members(session_id, "invite_revoked", |sessions| {
+            sessions.revoke_session_invite(session_id, invite_ref)
+        })
     }
 
     pub(crate) fn create_workspace_link(
