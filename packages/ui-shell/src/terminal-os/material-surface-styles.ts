@@ -14,7 +14,6 @@ ${shell} .notification-banner,
 ${shell} .center-view.incoming-call-banners > :is(.live-call-panel,.person-call-banner),
 ${host} .center-view.incoming-call-banners > :is(.live-call-panel,.person-call-banner),
 ${host} .center-view.incoming-call-banners > .incoming-call-banner-wrap > .center-card,
-${shell} dialog.call-layer.incoming-call-screen[open],
 ${shell} .shell-overlay > [data-phone-sheet],
 ${shell} :is(.provider-menu,.session-flyout-panel)[data-phone-sheet] {
   border-radius: var(--pane-curve);
@@ -35,8 +34,6 @@ ${shell} :is(.provider-menu,.session-flyout-panel)[data-has-list]:not([data-phon
   corner-shape: inherit;
   backdrop-filter: var(--frost);
 }
-${shell} dialog.call-layer.incoming-call-screen[open] { border-radius: 0; border: 0; box-shadow: none !important; }
-${shell} dialog.call-layer.incoming-call-screen::backdrop { background: transparent; }
 ${shell} :is(.ui-input,.ui-select,.ui-textarea,.agents-search,.command-search,.store-search,.store-machine-trigger,.store-filter-chip,.center-filter-pill,.center-card-label,.center-card-preview,.center-card-details-task,.center-card-reply input,.center-card-body code,.notification-banner-icon,.incoming-call-screen-badge,.incoming-call-audio-btn,.call-banner-guidance,.person-call-control,.person-call-banner-collapse,.env-script,.phone-switch-desk,.phone-switcher-start,.button-secondary,.kernel-browser-omnibox):not(:hover,:focus,[aria-pressed=true]) {
   background: var(--mist);
   border-color: var(--edge);

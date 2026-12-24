@@ -59,18 +59,22 @@ ${shell} :is(.phone-incall-primary,.incoming-call-screen-actions):not(.phone-con
   min-height: calc(56 * var(--px));
   height: auto;
   justify-content: center;
+  border-radius: calc(var(--density-radius) * 1.5);
+  corner-shape: round;
 }
 .terminal-os[data-look] :is(.shell .phone-window, .shell .call-layer, .call-layer) .button-success[data-solid=true] {
   background: var(--call-accept-fill);
   color: var(--call-action-label);
 }
-/* A full-screen conversation interrupts any other activity. Put the opaque
-   wallpaper behind the frost so that activity never shows through. */
+/* A full-screen conversation interrupts any other activity. Paint every call
+   screen (ringing and active, open and locked) with the shared paper ground. */
 .terminal-os[data-look] :is(.shell dialog.call-layer, dialog.call-layer)[open]::backdrop { background: var(--wall), var(--desktop); }
 .terminal-os[data-look] :is(.shell dialog.call-layer, dialog.call-layer)[open] {
-  background: var(--glass);
+  background: var(--paper);
   border-radius: 0;
+  border: 0;
   box-shadow: none !important;
+  backdrop-filter: none;
 }
 .terminal-os[data-look] :is(.shell .call-layer, .call-layer) { --muted: var(--glass-secondary); }
 `

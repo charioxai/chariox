@@ -126,7 +126,7 @@ export const incomingCallStyles = `
 .terminal-os .incoming-call-screen-actions > button,
 .terminal-os .incoming-call-screen-actions > button.button-danger.button-danger,
 .terminal-os .incoming-call-screen-actions > button.button-success.button-success,
-.terminal-os .incoming-call-screen-actions > button.button-secondary.button-secondary { width: 100%; height: auto; min-height: calc(var(--px) * 54); justify-content: center; border-radius: calc(var(--density-radius) * 1.5); font-weight: 600; }
+.terminal-os .incoming-call-screen-actions > button.button-secondary.button-secondary { width: 100%; height: auto; min-height: calc(var(--px) * 54); justify-content: center; border-radius: calc(var(--density-radius) * 1.5); corner-shape: round; font-weight: 600; }
 .terminal-os .incoming-call-screen-actions > button.button-danger.button-danger[data-solid="true"],
 .terminal-os .center-view.incoming-call-banners :is(.center-card-actions, [data-call-actions]) > .button-danger.button-danger[data-solid="true"] { background: var(--call-decline-fill); color: var(--call-action-label); }
 .terminal-os .incoming-call-screen-actions > button.button-danger.button-danger[data-solid="true"]:hover:not(:disabled),

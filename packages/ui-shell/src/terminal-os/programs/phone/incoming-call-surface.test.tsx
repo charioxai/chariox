@@ -2773,6 +2773,23 @@ test("active Agent Call row-2 Take over and Hang up buttons lock to identical 68
     /\.terminal-os :is\(\.shell \.phone-incall, \.call-layer \.phone-incall, \.shell \[data-agent-call-fullscreen\], \.call-layer\[data-agent-call-fullscreen\]\) \.phone-incall-controls \.phone-control-btn\s*\{[^}]*border-radius:\s*50%;/,
     "Mute, Keypad, and Speaker controls stay round on both unlocked (.shell) and locked (.call-layer) call screens",
   )
+  // Ringing screen shares the call screen's var(--paper) ground and keeps all-round button corners on both open and locked phones.
+  const { materialSurfaces } = await import("../../material-surface-styles.js")
+  assert.doesNotMatch(
+    materialSurfaces,
+    /dialog\.call-layer\.incoming-call-screen\[open\][\s\S]*?background:\s*var\(--lens\)/,
+    "materialSurfaces does not override the ringing screen ground to var(--lens)",
+  )
+  assert.match(
+    css,
+    /\.terminal-os\[data-look\] :is\(\.shell dialog\.call-layer, dialog\.call-layer\)\[open\]\s*\{[^}]*background:\s*var\(--paper\);/,
+    "full-screen call and ringing layers share the var(--paper) ground token",
+  )
+  assert.match(
+    css,
+    /:is\(\.phone-incall-primary,\s*\.incoming-call-screen-actions\):not\(\.phone-conversation-actions\)\s*>\s*button\s*\{[^}]*border-radius:\s*calc\(var\(--density-radius\) \* 1\.5\);[^}]*corner-shape:\s*round;/,
+    "ringing action buttons stay evenly round on both open (.shell) and locked (.call-layer) phones across looks",
+  )
 })
 
 test("reconnecting call banners render a quiet Reconnecting badge and disable call actions across full-screen, desktop agent, remote audio, and person call banners", async t => {
