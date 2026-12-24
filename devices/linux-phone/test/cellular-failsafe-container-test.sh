@@ -21,13 +21,13 @@ docker run --rm --privileged -v "$here:/dev1:ro" "$image" bash -c '
   unshare -n sleep infinity & sleep .3; N=$(pgrep -f "^sleep infinity")
   ip link add w0 type veth peer name p0 netns $N; nsenter -t $N -n sh -c "ip addr add 10.9.0.1/24 dev p0; ip link set p0 up; ip link set lo up"
   mkdir -p /www && printf "NetworkManager is online" > /www/nm
-  online() { nsenter -t $N -n python3 -m http.server -d /www 80 >/dev/null 2>&1 & }
-  offline() { pkill -f "http.server -d /www"; }
+  online() { nsenter -t $N -n python3 -m http.server -d /www 80 >/dev/null 2>&1 & web=$!; }
+  offline() { kill $web; wait $web 2>/dev/null; }
   printf "[main]\nplugins=keyfile\n[keyfile]\nunmanaged-devices=none\n[connectivity]\nenabled=true\nuri=http://10.9.0.1/nm\nresponse=NetworkManager is online\ninterval=1\ntimeout=1\n" > /etc/NetworkManager/conf.d/99-test.conf
   # with a read-only /sys NetworkManager does not wait for udev, which a container does not have
   mount -o remount,ro /sys; mkdir -p /run/dbus && dbus-daemon --system --fork
   nm_start() { NetworkManager >/tmp/nm.log 2>&1; within 10 sh -c "nmcli -t -g STATE general >/dev/null 2>&1"; }
-  nm_stop() { pkill -x NetworkManager; within 10 sh -c "! pgrep -x NetworkManager >/dev/null"; }
+  nm_stop() { local pid; pid=$(cat /run/NetworkManager/NetworkManager.pid) && kill $pid && within 10 test ! -e /proc/$pid; }
   is() { [ "$(nmcli networking connectivity)" = full ]; }; isnt() { ! is; }
   radios() { [ "$(nmcli -t -f WIFI,WWAN radio)" = "$1:$1" ]; }
   airplane() { nmcli radio all off; radios disabled; }
