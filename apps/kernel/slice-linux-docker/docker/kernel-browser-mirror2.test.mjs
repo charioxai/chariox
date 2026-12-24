@@ -284,7 +284,12 @@ test('MP-10: queued credits wait one period each after their predecessor (one he
   // Row 2022: the clock moves only when a credit waits, so a busy machine cannot change the numbers.
   t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 });
   const mirror = new Mirror2({ host: {} }), stream = { chain: Promise.resolve(), issued: 0 }, waits = [];
-  mirror.packet = async (s, command, scope, signal, deadline) => { const wait = deadline - Date.now(); waits.push(wait); t.mock.timers.setTime(Date.now() + Math.max(0, wait)); return { sequence: ++stream.issued }; };
+  mirror.packet = async (s, command, scope, signal, deadline) => {
+    waits.push(deadline - Date.now());
+    await new Promise(setImmediate); // a credit that does not queue behind its predecessor would start here
+    t.mock.timers.setTime(Math.max(Date.now(), deadline));
+    return { sequence: ++stream.issued };
+  };
   await Promise.all([1, 2, 3, 4].map(n => mirror.next(stream, { command_id: `c${n}`, after_sequence: 1, wait_ms: 100 }, 'scope')));
   assert.deepEqual(waits, [100, 100, 100, 0], 'each wait starts when its predecessor is answered; the fourth credit is bounded at 3 waits from its arrival');
   assert.equal(Date.now(), 1_000_300);
