@@ -3126,6 +3126,9 @@ Event    ui_action_cancelled { surface_id, call_id, code }                      
   surface. A call in flight on a surface that ends fails `UI_CLIENT_GONE` and is never sent again.
 - Registrations are checked against the compiled `apps/kernel/src/runtime/ui_surface/shell-ui-actions.json` with
   `check_registration` (`ui_action_mismatch`). State is at most 64 KiB, an answer at most 256 KiB.
+- protocol 1099: `room.job` takes `show_in_machines` and `stop` only. Moving a waiting command to a paid machine is the
+  person's click (`machine.acquire`, person-only): the kernel refuses `run_remotely` from an agent as `person_only` and names
+  `chariox.machines.acquire`, where the owner's card or no-ask limits decide.
 - The subscription belongs to the person client that opened it (its authenticated identity and subscription key);
   Register, UpdateUiState, AnswerUiAction and UnregisterUiSurface from any other client are refused `ui_surface_not_yours`.
 - The surface's client is the requester's authenticated identity (`KernelCaller.client_id`). A person relay connection's

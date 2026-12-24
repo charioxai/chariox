@@ -4,7 +4,7 @@ import assert from "node:assert/strict"
 import test from "node:test"
 import { uiSurfaceSentinel, type KernelEventRecord, type KernelId, type KernelLink } from "../platform/kernel-link.js"
 import { shareKernelLinks } from "../platform/shared-kernel-links.js"
-import { createUiSurfaceHub, UiActionFailure, type UiCall, type UiSurfaceHost } from "./ui-surface-hub.js"
+import { createUiSurfaceHub, UiActionFailure, uiSurfaceMinimumProtocolVersion, type UiCall, type UiSurfaceHost } from "./ui-surface-hub.js"
 
 const kernelId = "kernel-a" as KernelId
 const identity = { name: "Mac · Chrome", kind: "desktop" as const }
@@ -260,7 +260,7 @@ test("Row 1466: permanent refusal persists per (kernelId, protocol) across relea
   release2()
 
   // Upgrading the kernel to a newer protocol clears the stale refusal and registers cleanly.
-  protocol = 1042
+  protocol = uiSurfaceMinimumProtocolVersion
   rejectMismatch = false
   const release3 = hub.retain(kernelId, protocol)
   await settle(); await settle()

@@ -7,6 +7,8 @@ import { createRoot } from "react-dom/client"
 import { JSDOM } from "jsdom"
 import { createStore, type KernelId, type KernelLink, type OutlineKernel } from "@chariox/terminal-domain"
 
+import { uiSurfaceMinimumProtocolVersion } from "@chariox/terminal-domain/dist/ui-surface/ui-surface-hub.js"
+
 import { UiSurface, uiSurfaceKernels } from "./ui-surface.js"
 import { noPresence, type UiPresence } from "../ui-actions/ui-presence.js"
 
@@ -100,10 +102,10 @@ test("Row 1466: UiSurface diffs retain/release per kernel so outline churn never
     await settle()
   }
 
-  // Initial outline: a 1042 kernel built before the C1 catalogue (refuses RegisterUiSurface) + healthy kernel A
+  // Initial outline: a kernel of the first protocol but with another catalogue (refuses RegisterUiSurface) + healthy kernel A
   await renderWith([
-    makeOutlineKernel("l22-c0", "connected", 1042),
-    makeOutlineKernel("l22-a", "connected", 1042),
+    makeOutlineKernel("l22-c0", "connected", uiSurfaceMinimumProtocolVersion),
+    makeOutlineKernel("l22-a", "connected", uiSurfaceMinimumProtocolVersion),
   ])
   assert.equal(registers.get("l22-c0"), 1)
   assert.equal(registers.get("l22-a"), 1)
@@ -111,22 +113,22 @@ test("Row 1466: UiSurface diffs retain/release per kernel so outline churn never
 
   // Outline churn: kernel B connects, then disconnects, then outline reorders.
   await renderWith([
-    makeOutlineKernel("l22-a", "connected", 1042),
-    makeOutlineKernel("l22-c0", "connected", 1042),
-    makeOutlineKernel("l22-b", "connected", 1042),
+    makeOutlineKernel("l22-a", "connected", uiSurfaceMinimumProtocolVersion),
+    makeOutlineKernel("l22-c0", "connected", uiSurfaceMinimumProtocolVersion),
+    makeOutlineKernel("l22-b", "connected", uiSurfaceMinimumProtocolVersion),
   ])
   await renderWith([
-    makeOutlineKernel("l22-c0", "connected", 1042),
-    makeOutlineKernel("l22-a", "connected", 1042),
+    makeOutlineKernel("l22-c0", "connected", uiSurfaceMinimumProtocolVersion),
+    makeOutlineKernel("l22-a", "connected", uiSurfaceMinimumProtocolVersion),
   ])
   // Even if l22-c0 briefly drops and reconnects at the same protocol, it must not re-register or re-log!
   await renderWith([
-    makeOutlineKernel("l22-c0", "reconnecting", 1042),
-    makeOutlineKernel("l22-a", "connected", 1042),
+    makeOutlineKernel("l22-c0", "reconnecting", uiSurfaceMinimumProtocolVersion),
+    makeOutlineKernel("l22-a", "connected", uiSurfaceMinimumProtocolVersion),
   ])
   await renderWith([
-    makeOutlineKernel("l22-c0", "connected", 1042),
-    makeOutlineKernel("l22-a", "connected", 1042),
+    makeOutlineKernel("l22-c0", "connected", uiSurfaceMinimumProtocolVersion),
+    makeOutlineKernel("l22-a", "connected", uiSurfaceMinimumProtocolVersion),
   ])
 
   assert.equal(registers.get("l22-c0"), 1, "refused C0 kernel must register only once across outline churn and reconnect at same protocol")
@@ -143,6 +145,6 @@ test("Row 1466: UiSurface diffs retain/release per kernel so outline churn never
 
 const kernel = (id: string, protocol: number): OutlineKernel => ({ id: id as KernelId, connectivity: { state: "connected", protocol } }) as unknown as OutlineKernel
 
-test("a kernel before 1042 holds another shell catalogue (C0 or none), so the tab never registers with it", () => {
-  assert.deepEqual(uiSurfaceKernels([kernel("landing-17", 1023), kernel("l21", 1041), kernel("c1", 1042)]), ["c1"])
+test("a kernel before 1099 holds another shell catalogue, so the tab never registers with it", () => {
+  assert.deepEqual(uiSurfaceKernels([kernel("landing-17", 1023), kernel("l21", 1041), kernel("l22", 1051), kernel("row-2204", 1099)]), ["row-2204"])
 })

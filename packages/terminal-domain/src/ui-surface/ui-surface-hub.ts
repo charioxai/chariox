@@ -4,9 +4,9 @@
 // runs the calls an agent sends it, and answers each one. The kernel decides which surface a call goes to; this side never guesses.
 import { uiSurfaceSentinel, type KernelEventRecord, type KernelId, type KernelLink } from "../platform/kernel-link.js"
 
-/** The first local protocol whose kernel takes `RegisterUiSurface` with this shell's catalogue (C1, rows 883/908); an older
- *  kernel holds another catalogue and refuses the registration, so the tab does not try. */
-export const uiSurfaceMinimumProtocolVersion = 1042
+/** The first local protocol whose kernel takes `RegisterUiSurface` with this shell's catalogue (row 2204: `room.job` without
+ *  `run_remotely`); an older kernel holds another catalogue and refuses the registration, so the tab does not try. */
+export const uiSurfaceMinimumProtocolVersion = 1099
 
 export type UiClientKind = "desktop" | "phone" | "tablet"
 

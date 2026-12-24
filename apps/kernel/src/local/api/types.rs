@@ -926,4 +926,7 @@ pub use workspace::*;
 /// - o#3152/o#3145 (rows 883/908): C1 Shell UI catalogue (156 actions; `app.open` takes any built-in app, service or installed App).
 /// - o#3515 (row 1449): optional `continued` on the mirror v2 `children` op (a later part of the first build).
 /// - o#3533 (row 1503): the user config key `browser.h264` (`CharioxUserConfig.browser`), whether Browser and screen video may be H.264.
-pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1051;
+///
+/// Local 1099 (row 2204): the shell UI catalogue's `room.job` no longer takes `run_remotely`; ordering a paid machine for a
+/// waiting command is the person's click (`machine.acquire`, person-only). A tab registers only with a kernel that holds its catalogue.
+pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1099;
