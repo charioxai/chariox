@@ -2391,6 +2391,47 @@ async fn row_1845_a_service_that_refuses_after_it_connected_never_cuts_the_first
     }
 }
 
+/// A caller too quiet for the phone's own loudness check, whom the service understood: when the service then breaks, the
+/// caller hears that the line had a problem (row 1845).
+#[tokio::test]
+async fn row_1845_a_quiet_caller_the_service_understood_gets_the_apology_when_it_breaks() {
+    let voice = LoopbackVoice::start_each(&[
+        (Service::Talks, Duration::ZERO),
+        (Service::Talks, Duration::ZERO),
+    ])
+    .await;
+    let phone = Phone::new(
+        "row1845-quiet-caller",
+        Keys {
+            saved: vec!["openai"],
+            locked: false,
+        },
+        &voice.url,
+        LiveVoiceSettings::default(),
+    )
+    .await;
+    let call_id = phone.person_talks_with_words_ready().await;
+    let _conversation = phone.hand_over(&call_id).await;
+    until("the call's own connection is up", || {
+        voice.received("session.update").len() == 2
+    })
+    .await;
+    voice
+        .send
+        .send(
+            json!({"type": "conversation.item.input_audio_transcription.completed",
+                     "transcript": "Two pizzas, please."}),
+        )
+        .unwrap();
+    until_line(&phone, &call_id, "Two pizzas, please.").await;
+    voice.send.send(no_credit()).unwrap();
+    until("the phone's own voice talks", || {
+        !phone.voice.spoken().is_empty()
+    })
+    .await;
+    assert_eq!(phone.voice.spoken()[0], VOICE_RESUMED);
+}
+
 /// The service takes the connection and never answers it: seconds after the first words the phone's own voice goes on,
 /// and the caller never waits for the connection's own limits (row 1845).
 #[tokio::test]

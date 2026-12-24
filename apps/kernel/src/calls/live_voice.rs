@@ -968,6 +968,7 @@ pub async fn run_live_voice(
                 Ok(DuplexAction::Transcript { role, text }) => {
                     if role.eq_ignore_ascii_case("user") {
                         conversation.caller_said_live(text);
+                        only_first_words = false;
                         if reply.outdated_by_words(response_active) {
                             outbound.truncate(reply.earlier);
                         }
@@ -990,6 +991,8 @@ pub async fn run_live_voice(
                             conversation.set_speaking(talks || held.is_some(), Some(false));
                         }
                         DuplexMark::CallerWords => {
+                            // The service also understands a caller too quiet for the loudness check above.
+                            only_first_words = false;
                             if reply.outdated_by_words(response_active) {
                                 outbound.truncate(reply.earlier);
                             }
