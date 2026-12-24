@@ -95,11 +95,10 @@ test("row 2283: a still picture holds a video's frame and never its live stream"
   mediaPrototype.play = async () => {}
   t.after(() => { Object.assign(canvasPrototype, { getContext, toDataURL }); mediaPrototype.play = play; source.remove(); surface.remove() })
   const preview = windowPreview(source, surface, { still: true })
-  assert.equal(surface.querySelector("video"), null)
-  // An image: Chrome paints no canvas in the copied page, which runs no script.
-  const frame = surface.querySelector<HTMLImageElement>("img.film")
-  assert.ok(frame, "the frame stands where the video stood")
-  assert.deepEqual([frame.src, frame.style.objectFit], ["data:image/webp,320x180", "fill"])
+  const copy = surface.querySelector<HTMLVideoElement>("video.film")
+  assert.ok(copy, "the page's own styles still find the film")
+  assert.equal(copy.srcObject ?? null, null)
+  assert.deepEqual([copy.poster, copy.style.objectFit], ["data:image/webp,320x180", "fill"])
   assert.deepEqual(drawn, [video])
   preview.close()
   assert.equal(surface.childNodes.length, 0)

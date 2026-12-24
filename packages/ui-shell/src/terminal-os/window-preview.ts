@@ -358,18 +358,14 @@ export function windowPreview(source: HTMLElement, surface: HTMLElement, options
     for (const frame of frames) frame.removeEventListener("load", loaded)
   }
   // The source's stream may stop as soon as the still picture covers it: hold the frame, never the stream.
-  // The frame is an image, because a mirrored page runs no script and Chrome paints no canvas in it.
+  // The frame is the copy's poster: a mirrored page runs no script and Chrome paints no canvas in it.
   const holdVideoFrames = () => {
     for (const [video, copy] of videoNodes) {
       if (video.readyState < 2 || !video.videoWidth) continue
       const frame = view.document.createElement("canvas")
       frame.width = video.videoWidth; frame.height = video.videoHeight
       frame.getContext("2d")?.drawImage(video, 0, 0)
-      const still = copy.ownerDocument.createElement("img")
-      for (const { name, value } of copy.attributes) still.setAttribute(name, value)
-      still.alt = ""
-      still.src = frame.toDataURL("image/webp", 0.8)
-      copy.replaceWith(still)
+      copy.poster = frame.toDataURL("image/webp", 0.8)
     }
     videoNodes.clear()
   }
