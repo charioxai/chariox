@@ -46,6 +46,7 @@ const causes: ReadonlyMap<string, string> = new Map([
   ["browser_root_user_unsupported", "the machine's browser cannot run as the root user, so the machine must run as a normal user"],
   ["browser_launch_failed", "the browser could not start on this machine"],
   ["browser_executable_missing", "no browser is installed on this machine"],
+  ["browser_pivot_root_missing", "the program pivot_root is missing on this machine (package util-linux, on Ubuntu 26.04 util-linux-extra)"],
   ["browser_executable_permission_denied", "this machine may not run its browser"],
   ["browser_sandbox_unavailable", "the browser's sandbox is not available on this machine"],
   ["browser_namespace_permission_denied", "the browser's sandbox is not permitted on this machine"],
@@ -95,6 +96,9 @@ function knownCause(reason: string): string | null {
   const host = /\b(browser_[a-z0-9_]+)\b/.exec(reason)?.[1]
   return host ? (causes.get(host) ?? browserExitPhrase(host)) : null
 }
+
+// Reasons that stay until someone changes the machine: the first open says them at once instead of waiting for a browser that cannot come.
+export const browserCannotStart = (reason: string): boolean => /\bbrowser_(?:pivot_root_missing|executable_missing|executable_permission_denied|sandbox_unavailable|namespace_permission_denied|root_user_unsupported)\b/.test(reason)
 
 const cause = (reason: string): string => knownCause(reason) ?? "of an unexpected problem"
 

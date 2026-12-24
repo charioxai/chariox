@@ -60,6 +60,8 @@ export function browserFailureReason(error:unknown):string {
  // The kernel's browser host sends these with its "MP-08: " tracker prefix; accept them with or without it.
  const lostMatch=/\bfailed with browser_unavailable: (?:MP-08: )?(?:the browser was lost and restarts after a short wait|browser disconnected; interrupted action was not replayed)(?: \(cause=(browser_[a-z0-9_]+)(?:: [^)\n]*)?\))?$/.exec(clean)
  if(lostMatch)return lostMatch[1]??'browser_restarting'
+ // Row 2089: the machine says before the start which program its browser needs.
+ if(/\bfailed with kernel_browser_failed: (?:MP-08: )?the browser cannot start because the program pivot_root is missing on this machine\b/.test(clean))return 'browser_pivot_root_missing'
  const fence=/\bfailed with (browser_(?:unavailable|action_cancelled|navigation_invalid|navigation_failed|tab_close_failed|target_not_found|tab_limit|action_timeout|wait_timeout)|stale_document_reference):/.exec(clean)?.[1]
  if(fence)return fence
  const admission=/\bfailed with (user_domain_(?:foreign_owner|stale_epoch|stale_reference|not_granted|sensitive_requires_focus)):/.exec(clean)?.[1]

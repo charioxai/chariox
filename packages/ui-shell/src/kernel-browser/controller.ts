@@ -12,7 +12,7 @@ import { browserHomeUrl } from "./omnibox.js"
 import { browserBeingRestarted, browserFailureReason } from "./diagnostics.js"
 import type { DisplayReadiness } from "./display-readiness.js"
 import { keepWarm, warmBudget } from "./warm-tabs.js"
-import { browserActionFailure, browserExitPhrase } from "./failure-wording.js"
+import { browserActionFailure, browserExitPhrase, browserCannotStart } from "./failure-wording.js"
 
 type BrowserActor = { actor_id: string; kind: "agent" | "human"; display_label: string }
 export type Tab = { can_go_back?: boolean | null; can_go_forward?: boolean | null; back_url?: string | null; forward_url?: string | null; favicon_hash?: string | null; favicon_png_base64?: string | null; muted?: boolean; audible?: boolean; tab_id: string; document_id?: string; url: string; title: string; opened_by?: BrowserActor | null; owner_room_id?: string | null; opener_tab_id?: string; taken_over?: boolean }
@@ -1078,7 +1078,12 @@ export class KernelBrowserController {
     const client = this.deps.client(), binding = this.deps.bindingKey()
     const current = () => binding === this.deps.bindingKey() && client === this.deps.client()
     if (!client) return "unsettled"
-    try { await this.guarded(client, binding).send({ KernelBrowser: { command: { op: "start" } } }) } catch { return "unsettled" }
+    try { await this.guarded(client, binding).send({ KernelBrowser: { command: { op: "start" } } }) } catch (error) {
+      // Row 2089: a machine that cannot start its browser says why; a lost connection is only tried again.
+      if (current() && browserCannotStart(browserFailureReason(error))) { this.error = this.failureMessage(error, "The browser didn't open. Try again."); this.publish() }
+      return "unsettled"
+    }
+    if (current()) this.error = null
     const startedAfter = this.accessIssued
     for (let wait = 0; wait < 20 && this.stateApplied <= startedAfter; wait++) {
       if (!current()) return "unsettled"
