@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
+import { browserCanvasInputState } from './canvas-text-input.js'
 import { BrowserNavigationTransition, browserChromeFocus, mirrorViewportSettled } from './page-navigation.js'
 import { HeldClickKeeper } from './held-click.js'
 import { browserFailureDetail, browserFailureReason, emitBrowserDiagnostic, type BrowserPageDiagnostic } from "./diagnostics.js"
@@ -445,6 +446,10 @@ export function startBrowserPage(options: {
       const selected=packet.selection
       mirrorSelection=selected===undefined?undefined:!!selected&&(selected.anchor_id!==selected.focus_id||selected.anchor_offset!==selected.focus_offset)
       typingPaused=false
+      // The person typed on the video this copy replaces: the keyboard goes with the page, or their next keys reach nothing.
+      const typed=videoView&&browserCanvasInputState(options.canvas).focused
+      videoView=false
+      if(refusedInputs.length)settleRefused(false)
       releaseHeld()
       if(first)restoreChromeFocus()
       // A window that opens, joins or reloads with the person's focus on its own chrome (its section, or the dock's Browser
@@ -457,6 +462,7 @@ export function startBrowserPage(options: {
       mirrorViewport=transition?.mirrorViewport(packet)??{width:packet.css_width,height:packet.css_height}
       mirrorPixels={width:mirrorViewport.width*packet.device_scale_factor,height:mirrorViewport.height*packet.device_scale_factor}
       if(options.container.style)options.container.style.opacity="";options.container.inert=false;options.canvas.hidden=true
+      if(typed){(options.canvas.ownerDocument?.activeElement as HTMLElement|null)?.blur?.();mirror2?.renderer.frame?.focus?.({preventScroll:true});mirror2?.renderer.setInteractive?.(true,true)}
       videoPainted=false
       shownPage.document_id=packet.document_id
       dropHeldTyping()
@@ -872,7 +878,7 @@ export function startBrowserPage(options: {
     const inputs=refusedInputs.splice(0);refusedBy=undefined
     let lost=0
     for(const {value,page} of inputs)if(send&&active&&videoDocument()===page)sendDisplayInput(value,true);else lost++
-    if(lost&&active&&options.inputAllowed?.()!==false)options.onError(browserInputRefused("the page changed"))
+    if(lost&&active&&options.inputAllowed?.()!==false)options.onError(browserInputRefused("user_domain_stale_reference"))
     flushHeldTyping()
   }
   const keepRefused=(area:NonNullable<typeof display>,input:(typeof refusedInputs)[number])=>{

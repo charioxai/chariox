@@ -26,13 +26,17 @@ for (const elsewhere of [false, true]) test(`MP-08/MP-10 keys typed ${elsewhere 
     const container = document.getElementById('wrap'), canvas = document.getElementById('video')
     const frame = document.createElement('iframe'); container.append(frame)
     frame.contentDocument.body.innerHTML = '<input id="field">'
-    const state = window.state = { sent: [], errors: [], shows: [], mirrors: 0 }
+    const state = window.state = { sent: [], typed: [], errors: [], shows: [], mirrors: 0 }
     state.runtime = View.startBrowserPage({
       client: { localDaemonProtocolVersion: 1040, send: async () => ({}) }, binding: { tab_id: 't', generation: 1, device_scale_factor: 1 },
-      container, canvas, onMode: mode => { state.mode = mode }, onError: message => { if (message) state.errors.push(message) }, onMirror() {}, transientFallbackRetryMs: 60_000,
+      container, canvas, onMode: mode => { state.mode = mode }, onError: message => { if (message) state.errors.push(message) }, onMirror() {}, transientFallbackRetryMs: 1500,
     }, {
       mirror: async () => { throw Error('v2 required') },
-      mirror2: async (_t, _c, _b, handlers) => { if (!state.mirrors++) state.handlers = handlers; return { renderer: { frame, painted: true, documentId: 'd1' }, close: async () => {}, input: async () => {}, synchronize: async () => {}, wake() {} } },
+      mirror2: async (_t, _c, _b, handlers) => {
+        state.mirrors++; state.handlers = handlers
+        let copy = frame
+        if (state.mirrors > 1) { copy = state.copy = document.createElement('iframe'); container.append(copy); copy.contentDocument.body.innerHTML = '<input id="field">'; copy.contentDocument.addEventListener('keydown', event => state.typed.push(event.key)) }
+        return { renderer: { frame: copy, painted: true, documentId: 'd1', setInteractive(_on, focus) { if (focus) { copy.focus(); copy.contentDocument.getElementById('field').focus() } } }, close: async () => {}, input: async () => {}, synchronize: async () => {}, wake() {} } },
       display: async () => { let closed = false; return { tabDisplay: true, viewport: { width: 600, height: 400 }, documentId: 'd1', park: async () => {},
         next: () => new Promise(resolve => state.shows.push(() => resolve(!closed))), input: async value => { state.sent.push(value) }, close: async () => { closed = true; for (const show of state.shows.splice(0)) show() } } },
     })
@@ -61,5 +65,14 @@ for (const elsewhere of [false, true]) test(`MP-08/MP-10 keys typed ${elsewhere 
     assert.deepEqual(out.sent.map(value => value.text ?? value.key), ['a', 'Enter', 'b'])
     assert.deepEqual(out.errors.filter(message => !message.startsWith('Reconnecting')), [])
   }
+  // The copy fits again and replaces the video: the keyboard stays with the page, or with the field the person went to.
+  await page.waitForFunction(() => window.state.mirrors > 1, undefined, { timeout: 5000 })
+  await page.evaluate(() => window.state.handlers.packet({ wire: 2, sequence: 1, document_id: 'd1', reset: true, snapshot_complete: true, css_width: 600, css_height: 400, scroll: [0, 0], focused: 'n2' }))
+  await page.waitForFunction(() => window.state.mode === 'mirror')
+  await page.waitForTimeout(50)
+  await page.keyboard.press('c')
+  const back = await page.evaluate(() => ({ typed: window.state.typed, field: window.state.copy.contentDocument.getElementById('field').value, sent: window.state.sent.length, address: document.getElementById('address').value }))
+  if (elsewhere) { assert.deepEqual(back.typed, []); assert.equal(back.address, 'bc') }
+  else { assert.deepEqual(back.typed, ['c'], 'the key typed after the copy came back reaches the copy'); assert.equal(back.field, 'c'); assert.equal(back.sent, 3) }
   await page.evaluate(() => window.state.runtime.close())
 })
