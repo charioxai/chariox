@@ -108,12 +108,12 @@ def check(what, passed):
         raise SystemExit(1)
 
 
-def wait_for(what, true, secs=10):
+def wait_for(what, true, secs=10, pause=0.005):
     end = time.monotonic() + secs
     while not true():
         if time.monotonic() > end:
             check(what, False)
-        time.sleep(0.005)
+        time.sleep(pause)
 
 
 def lock(locked):
@@ -144,7 +144,8 @@ def call(phone, kernel_tells):
         check("and the ringing screen is on the glass", visible)
         took = at - seen["drawn"]
     else:
-        wait_for("the title alone lifts the cover too", green)
+        # Pictures without a pause keep the compositor so busy that the cover goes seconds late.
+        wait_for("the title alone lifts the cover too", green, pause=0.1)
         took = time.monotonic() - seen["drawn"]
     time.sleep(0.4)
     check("told once" if kernel_tells else "without the kernel's word it is not told", len(heard) == kernel_tells)
