@@ -40,16 +40,18 @@ async function runs(owner) {
  * An unmarked lock is from Setup 0.1.0 or from the kernel's own update. Its owner started before the lock was
  * made: if no such process of this user is left, nobody owns it.
  */
-async function unmarkedOwnerPossible(madeAt) {
+export async function unmarkedOwnerPossible(madeAt, names) {
   if (process.platform !== "linux") return true
   const uptime = Number((await text("/proc/uptime"))?.split(" ")[0])
-  const own = await text("/proc/self/comm")
-  if (!Number.isFinite(uptime) || !own) return true
-  const bootedAt = Date.now() - uptime * 1000, names = new Set(["chariox-setup", "chariox-kernel", own])
+  names ??= ["chariox-setup", "chariox-kernel", await text("/proc/self/comm")]
+  if (!Number.isFinite(uptime)) return true
+  const bootedAt = Date.now() - uptime * 1000
   for (const pid of (await readdir("/proc")).filter(name => /^\d+$/.test(name))) {
-    if (!names.has(await text(`/proc/${pid}/comm`))) continue
+    if (!names.includes(await text(`/proc/${pid}/comm`))) continue
     // The kernel's own files in /proc belong to root, so the user is read from its status.
     if (Number(/^Uid:\s+(\d+)/m.exec(await text(`/proc/${pid}/status`) ?? "")?.[1]) !== process.getuid()) continue
+    // The kernel that Setup starts for the sign-in never holds the lock, and may outlive a killed Setup.
+    if ((await text(`/proc/${pid}/cmdline`))?.includes("\0--owner-managed-")) continue
     const start = Number(await startOf(pid))
     if (bootedAt + start * 10 <= madeAt + 1000) return true
   }

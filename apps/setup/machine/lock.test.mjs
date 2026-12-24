@@ -8,7 +8,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import test from "node:test"
 import { setupFixture } from "../fixture.mjs"
-import { requireUnlocked, takeLock } from "./lock.mjs"
+import { requireUnlocked, takeLock, unmarkedOwnerPossible } from "./lock.mjs"
 
 const linux = { skip: process.platform !== "linux" && "reads /proc" }
 async function folder(t) {
@@ -88,10 +88,22 @@ test("an unmarked lock is free once no Setup or kernel that is older than it run
   await mkdir(old); const hours = new Date(Date.now() - 2 * 3600_000); await utimes(old, hours, hours)
   await takeLock(old)
 })
+test("the kernel that waits for the sign-in outlives a killed Setup and is not taken for the owner", linux, async t => {
+  const dir = await folder(t), program = join(dir, "lock-kernel")
+  await writeFile(program, "#!/bin/sh\necho up\nread -r line\n", { mode: 0o755 })
+  for (const [args, possible] of [[["--owner-managed-device-enroll-stdin"], false], [[], true]]) {
+    const kernel = spawn(program, args, { stdio: ["pipe", "pipe", "inherit"] })
+    await once(kernel.stdout, "data")
+    assert.equal(await unmarkedOwnerPossible(Date.now(), ["lock-kernel"]), possible, args[0] ?? "a running kernel may be updating itself")
+    assert.equal(await unmarkedOwnerPossible(Date.now() - 60_000, ["lock-kernel"]), false, "started after the lock")
+    kernel.stdin.end("end\n"); await once(kernel, "close")
+  }
+})
 async function kernelOfThisUserRuns() {
   for (const pid of (await readdir("/proc")).filter(name => /^\d+$/.test(name))) {
     const [name, status] = await Promise.all(["comm", "status"].map(file => readFile(`/proc/${pid}/${file}`, "utf8").catch(() => "")))
-    if (["chariox-kernel", "chariox-setup"].includes(name.trim()) && Number(/^Uid:\s+(\d+)/m.exec(status)?.[1]) === process.getuid()) return true
+    const helper = (await readFile(`/proc/${pid}/cmdline`, "utf8").catch(() => "")).includes("\0--owner-managed-")
+    if (!helper && ["chariox-kernel", "chariox-setup"].includes(name.trim()) && Number(/^Uid:\s+(\d+)/m.exec(status)?.[1]) === process.getuid()) return true
   }
   return false
 }
