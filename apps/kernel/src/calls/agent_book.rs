@@ -56,6 +56,8 @@ pub(super) struct AgentCall {
     system_prompt_additions: Option<String>,
     /// The agent that asked for this call (`request_call`): it gets the outcome and the summary.
     requester: Option<crate::local::CallRequester>,
+    /// The person's own microphone was muted when they handed the call over: it is so again when they take it back.
+    person_muted: bool,
 }
 
 /// The call audit's name of a live voice service.
@@ -110,6 +112,15 @@ impl VoiceAudit {
         snapshot.audit.voice_services = self.services;
         snapshot.audit.voice_fallback = self.fallback;
     }
+}
+
+/// One step of a call between the person and the agent, for the times between them: no words, no numbers.
+pub(crate) fn log_step(call_id: &str, step: &'static str) {
+    crate::logging::info_with_fields(
+        "calls.handover",
+        step,
+        serde_json::json!({ "call_id": call_id }),
+    );
 }
 
 fn bind(snapshot: &mut CallSnapshot, binding: &AgentBinding) {
@@ -546,6 +557,7 @@ impl CallService {
                     binding: binding.clone(),
                     system_prompt_additions: binding.system_prompt_additions.clone(),
                     requester: None,
+                    person_muted: false,
                 },
             );
         let snapshot = self
@@ -638,6 +650,7 @@ impl CallService {
                     binding: binding.clone(),
                     system_prompt_additions: binding.system_prompt_additions.clone(),
                     requester: None,
+                    person_muted: false,
                 },
             );
         self.finish_outgoing_tracked(&snapshot.call_id);
@@ -903,15 +916,24 @@ impl CallService {
                 false,
             ));
         };
+        log_step(call_id, "take_over_pressed");
         // Order (design 1029, section 4): stop the agent's audio, then the microphone, then the handler.
         conversation.end(ConversationEnd::PersonTookOver);
         self.join_voice(call_id).await;
         let bridge = Arc::clone(&self.bridge);
         let modem_call_id = tracked.modem_call_id.clone();
-        let handed = tokio::task::spawn_blocking(move || bridge.hand_to_person(&modem_call_id))
-            .await
-            .map_err(|error| refuse("call_take_over_failed", error.to_string(), true))
-            .and_then(|handed| handed);
+        let muted = self
+            .agent_calls
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(call_id)
+            .is_some_and(|call| call.person_muted);
+        let handed = tokio::task::spawn_blocking(move || {
+            bridge.hand_over(&modem_call_id, CallAudioUse::Person, muted)
+        })
+        .await
+        .map_err(|error| refuse("call_take_over_failed", error.to_string(), true))
+        .and_then(|handed| handed);
         if let Err(error) = handed {
             // The agent is silent but the caller cannot hear the person yet: no success, and a retry stays open.
             crate::logging::warn_with_fields(
@@ -928,10 +950,12 @@ impl CallService {
                 true,
             ));
         }
+        log_step(call_id, "person_talks");
         conversation.note("The person took over the call.");
         let mut snapshot = tracked.snapshot;
         snapshot.handler = CallHandler::Person;
         snapshot.audio_owner = Some(CallAudioOwner::Phone);
+        snapshot.audio.muted = muted;
         let _ = actor;
         self.finish_action(call_id, Some(snapshot))
             .ok_or_else(|| refuse("call_not_found", "The call ended.", false))
@@ -953,18 +977,18 @@ impl CallService {
             (CallState::Active, CallHandler::Agent { .. } | CallHandler::AutoAnswer) => {
                 Err(refuse(
                     "call_already_agent",
-                    "The assistant is already handling this call.",
+                    "Your agent is already on this call.",
                     false,
                 ))
             }
             (CallState::Dialing | CallState::RingingOut, _) => Err(refuse(
                 "call_not_active",
-                "Wait until the call connects before handing it to the assistant.",
+                "Wait until the call connects, then your agent can take over.",
                 false,
             )),
             _ => Err(refuse(
                 "call_not_active",
-                "Only an active call can be handed to the assistant.",
+                "Your agent can only take over a call that is connected.",
                 false,
             )),
         })?;
@@ -1023,10 +1047,16 @@ impl CallService {
             .await;
         let bridge = Arc::clone(&self.bridge);
         let modem_call_id = tracked.modem_call_id.clone();
-        let cut = tokio::task::spawn_blocking(move || bridge.hand_to_kernel_voice(&modem_call_id))
-            .await
-            .map_err(|error| refuse("call_hand_to_agent_failed", error.to_string(), true))
-            .and_then(|res| res);
+        log_step(call_id, "voice_ready");
+        // The agent starts heard, whatever the person's own microphone was.
+        let mut tracked = tracked;
+        let person_muted = std::mem::take(&mut tracked.snapshot.audio.muted);
+        let cut = tokio::task::spawn_blocking(move || {
+            bridge.hand_over(&modem_call_id, CallAudioUse::KernelVoice, false)
+        })
+        .await
+        .map_err(|error| refuse("call_hand_to_agent_failed", error.to_string(), true))
+        .and_then(|res| res);
         if let Err(error) = cut {
             crate::logging::warn_with_fields(
                 "calls.audio",
@@ -1037,10 +1067,11 @@ impl CallService {
             self.finish_action(call_id, None);
             return Err(refuse(
                 "call_hand_to_agent_failed",
-                "Could not switch the call audio to the assistant; try again.",
+                "Your agent could not take over the sound of the call; try again.",
                 true,
             ));
         }
+        log_step(call_id, "microphone_cut");
         let voice = match self
             .open_voice(
                 &tracked,
@@ -1056,13 +1087,15 @@ impl CallService {
                 // Restore the handset mic so the person can keep talking if the voice loop failed to open.
                 let bridge = Arc::clone(&self.bridge);
                 let modem_call_id = tracked.modem_call_id.clone();
-                let _ = tokio::task::spawn_blocking(move || bridge.hand_to_person(&modem_call_id))
-                    .await;
+                let _ = tokio::task::spawn_blocking(move || {
+                    bridge.hand_over(&modem_call_id, CallAudioUse::Person, person_muted)
+                })
+                .await;
                 self.finish_action(call_id, None);
                 return Err(error);
             }
         };
-        conversation.note("The person handed the call to the assistant.");
+        conversation.note("The person let the agent take over.");
         let mut snapshot = tracked.snapshot;
         snapshot.audit.handler_chosen_by = Some(actor);
         snapshot.audit.disclosure_played = true;
@@ -1082,6 +1115,7 @@ impl CallService {
                     owner_id: binding.owner_id.clone(),
                     context: binding.context.clone(),
                     requester: None,
+                    person_muted,
                     binding: binding.clone(),
                     system_prompt_additions: binding.system_prompt_additions.clone(),
                 },

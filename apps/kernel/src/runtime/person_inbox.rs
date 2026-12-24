@@ -213,6 +213,28 @@ pub(crate) fn locked_incoming_call_inbox_response(
             interaction.retain_choices(|choice| {
                 matches!(choice.id(), "answer" | "decline" | "agent_answers")
             });
+            // The reason may name the person's account, and its settings page needs the unlocked phone.
+            if let Some(call) = interaction.call().cloned() {
+                if let Some(unavailable) = &call.agent_unavailable {
+                    let reason = if unavailable.remedy == Some(crate::local::CallAgentRemedy::Wifi)
+                    {
+                        unavailable.reason.clone()
+                    } else {
+                        crate::runtime::state::calls_runtime::card_copy(
+                            CALL_CARD_TYPE,
+                            "agent_unavailable",
+                            &[],
+                        )
+                    };
+                    interaction = interaction.with_call(crate::local::CallCard {
+                        agent_unavailable: Some(crate::local::CallAgentUnavailable {
+                            reason,
+                            remedy: None,
+                        }),
+                        ..call
+                    });
+                }
+            }
             let card_id = interaction.id().to_owned();
             let origin = inbox.interaction_origin(None, &interaction);
             PersonInboxCard {

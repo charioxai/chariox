@@ -37,6 +37,19 @@ impl AlsaMixer {
             .map(drop)
     }
 
+    /// One signal of the card itself, such as a jack that has something in it. Costs one control, not all of them.
+    pub fn card_signal(&self, name: &str) -> Result<bool, DaemonError> {
+        let stdout = self.run(&["cget", &format!("iface=CARD,name={name}")])?;
+        let values = parse_amixer_contents(&stdout);
+        values.get(name).map(|value| value == "on").ok_or_else(|| {
+            super::refuse(
+                "calls_audio_mixer_failed",
+                format!("This phone's sound driver does not say `{name}`."),
+                false,
+            )
+        })
+    }
+
     fn run(&self, args: &[&str]) -> Result<String, DaemonError> {
         let mut command = crate::process_spawn::command(&self.amixer);
         command.arg("-c").arg(&self.card).args(args);

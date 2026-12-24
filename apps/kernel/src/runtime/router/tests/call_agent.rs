@@ -367,6 +367,22 @@ impl Rig {
         })
     }
 
+    /// The ringing card shows why the agent cannot answer, and does not offer it.
+    fn why_no_agent_on_the_card(&self) -> String {
+        self.until("the ringing card", || self.card("incoming_call").is_some());
+        let (_, card) = self.card("incoming_call").unwrap();
+        assert!(card.choice("agent_answers").is_none());
+        let unavailable = card.call().unwrap().agent_unavailable.clone();
+        unavailable.expect("the card says why").reason
+    }
+
+    fn card_offers_the_agent(&self) -> bool {
+        self.card("incoming_call").is_some_and(|(_, card)| {
+            card.choice("agent_answers").is_some()
+                && card.call().unwrap().agent_unavailable.is_none()
+        })
+    }
+
     fn answer_card(&self, card_type: &str, choice: &str) {
         self.answer_card_with(card_type, choice, None);
     }
@@ -437,6 +453,13 @@ impl Rig {
         self.harness
             .wait_for_prompt_delivery(&self.session_id, &self.agent_id, prompt.id());
         prompt.id().to_string()
+    }
+
+    fn end_turn(&self, agent_id: &str) {
+        self.harness.with_app_mut(|app| {
+            app.prompt_owner_complete_active_prompt_only(&self.session_id, agent_id)
+                .expect("the agent's turn ends");
+        });
     }
 
     fn notices(&self) -> Vec<(String, Option<String>)> {
@@ -563,10 +586,10 @@ fn row_1568_a_call_the_policy_gives_the_agent_rings_for_the_person_when_it_cuts_
     assert!(ringing.agent_unavailable.is_some());
     rig.until("the person's card", || rig.card("incoming_call").is_some());
     let (_, card) = rig.card("incoming_call").unwrap();
-    assert!(
-        card.message().contains("no internet during this call"),
-        "{}",
-        card.message()
+    assert_eq!(card.message(), "Incoming call");
+    assert_eq!(
+        card.call().unwrap().agent_unavailable,
+        Some(no_internet(CANNOT_ANSWER))
     );
     assert!(card.choice("agent_answers").is_none());
     rig.answer_card("incoming_call", "answer");
@@ -575,6 +598,154 @@ fn row_1568_a_call_the_policy_gives_the_agent_rings_for_the_person_when_it_cuts_
             call.state == CallState::Active && call.handler == CallHandler::Person
         })
     });
+}
+
+const CANNOT_ANSWER: &str =
+    "Your agent can’t answer: this call cuts the phone’s internet. On Wi-Fi it can.";
+const CANNOT_TAKE_OVER: &str =
+    "Your agent can’t take over: this call cuts the phone’s internet. On Wi-Fi it can.";
+
+fn no_internet(reason: &str) -> crate::local::CallAgentUnavailable {
+    crate::local::CallAgentUnavailable {
+        reason: reason.into(),
+        remedy: Some(crate::local::CallAgentRemedy::Wifi),
+    }
+}
+
+fn cut_mobile_data(rig: &Rig, cut: bool) {
+    let state = rig.harness.runtime_state();
+    state
+        .device_services()
+        .test_data_cut
+        .store(cut, std::sync::atomic::Ordering::SeqCst);
+}
+
+fn agent_state(rig: &Rig) -> crate::local::CallAgentState {
+    let CallResult::Status { status } = rig.call(CallCommand::Status) else {
+        panic!("expected Status reply");
+    };
+    status.call_agent.expect("a call agent is chosen").state
+}
+
+#[test]
+fn row_1801_the_ringing_card_offers_the_agent_only_while_the_call_has_internet() {
+    crate::test_support::isolated_env_test!();
+    let log = crate::logging::init_process_logger("calls-test").unwrap();
+    let rig = Rig::new("row-1801-ringing");
+    let changed = || {
+        rig.harness
+            .runtime_state()
+            .calls()
+            .changes()
+            .record_change()
+    };
+    cut_mobile_data(&rig, true);
+    rig.ring("+12025550146");
+    rig.until("the ringing card", || rig.card("incoming_call").is_some());
+    let (_, card) = rig.card("incoming_call").unwrap();
+    assert!(card.choice("agent_answers").is_none());
+    assert!(card.custom_choice().is_none(), "nothing to tell the agent");
+    assert_eq!(
+        card.call().unwrap().agent_unavailable,
+        Some(no_internet(CANNOT_ANSWER))
+    );
+
+    // Wi-Fi joins while it rings: the same card offers the agent, and takes the offer back when it is gone.
+    cut_mobile_data(&rig, false);
+    changed();
+    rig.until("the offer", || {
+        rig.card("incoming_call").is_some_and(|(_, card)| {
+            card.choice("agent_answers").is_some()
+                && card.custom_choice().is_some()
+                && card.call().unwrap().agent_unavailable.is_none()
+        })
+    });
+    let (_, offered) = rig.card("incoming_call").unwrap();
+    assert_eq!(offered.id(), card.id());
+
+    // The internet goes just before the tap: the call keeps ringing for the person, with the reason.
+    cut_mobile_data(&rig, true);
+    rig.answer_card_with(
+        "incoming_call",
+        "agent_answers",
+        Some("Private instruction"),
+    );
+    rig.until("the card with the reason", || {
+        rig.card("incoming_call").is_some_and(|(_, card)| {
+            card.call().unwrap().agent_unavailable == Some(no_internet(CANNOT_ANSWER))
+        })
+    });
+    assert_eq!(
+        rig.open_calls()[0].agent_unavailable.as_deref(),
+        Some(CANNOT_ANSWER)
+    );
+    drop(crate::logging::ProcessLogGuard);
+    let log = std::fs::read_to_string(&log).unwrap();
+    assert!(log.contains("\"reason\":\"agent_unavailable\""));
+    assert!(
+        !log.contains("Private instruction"),
+        "private call data in the card log"
+    );
+    rig.answer_card("incoming_call", "answer");
+    rig.until("the answered call", || {
+        rig.open_calls().first().is_some_and(|call| {
+            call.state == CallState::Active && call.handler == CallHandler::Person
+        })
+    });
+}
+
+#[test]
+fn row_1801_a_hand_over_without_internet_is_refused_and_the_person_keeps_the_call() {
+    crate::test_support::isolated_env_test!();
+    let rig = Rig::new("row-1801-hand-over");
+    let call_id = rig.ring("+12025550146").call_id;
+    rig.call(CallCommand::Answer {
+        call_id: call_id.clone(),
+        handler: CallHandlerChoice::Person,
+    });
+    let state = rig.harness.runtime_state();
+    let (_, bridge) = state.calls().test_parts();
+    let (_, modem_call_id) = state.calls().modem_identity(&call_id).unwrap();
+    let audio_before = bridge.audio_use(&modem_call_id);
+    assert_eq!(agent_state(&rig), crate::local::CallAgentState::Ready);
+
+    cut_mobile_data(&rig, true);
+    for instruction in ["", "Ask for a callback number."] {
+        let error = rig
+            .harness
+            .dispatch(LocalDaemonRequest::Call(CallRequest {
+                command: CallCommand::HandToAgent {
+                    call_id: call_id.clone(),
+                    instruction: instruction.into(),
+                },
+            }))
+            .expect_err("an agent without internet cannot take the call");
+        assert!(error.to_string().contains(CANNOT_TAKE_OVER), "{error}");
+    }
+    let call = rig.open_calls().remove(0);
+    assert_eq!(call.state, CallState::Active);
+    assert_eq!(call.handler, CallHandler::Person);
+    assert_eq!(call.audio_owner, Some(crate::local::CallAudioOwner::Phone));
+    assert_eq!(bridge.audio_use(&modem_call_id), audio_before);
+    assert!(rig.spoken().is_empty(), "the caller hears nothing of it");
+    assert_eq!(
+        agent_state(&rig),
+        crate::local::CallAgentState::Unavailable {
+            reason: CANNOT_TAKE_OVER.into(),
+            remedy: Some(crate::local::CallAgentRemedy::Wifi),
+        }
+    );
+
+    // On Wi-Fi the same call goes to the agent.
+    cut_mobile_data(&rig, false);
+    assert_eq!(agent_state(&rig), crate::local::CallAgentState::Ready);
+    let CallResult::Call { call, .. } = rig.call(CallCommand::HandToAgent {
+        call_id,
+        instruction: String::new(),
+    }) else {
+        panic!("expected Call reply");
+    };
+    assert!(matches!(call.handler, CallHandler::Agent { .. }));
 }
 
 #[test]
@@ -770,7 +941,7 @@ fn call_agent_out_of_usage_mid_call_hands_the_call_to_the_person() {
     );
     let status = rig.status().call_agent.expect("the call agent");
     assert!(
-        matches!(&status.state, crate::local::CallAgentState::Unavailable { reason } if reason.contains("reached its usage limit until")),
+        matches!(&status.state, crate::local::CallAgentState::Unavailable { reason, .. } if reason.contains("reached its usage limit until")),
         "{:?}",
         status.state
     );
@@ -2452,16 +2623,9 @@ fn cold_call_agent_keeps_the_card_until_its_own_run_lists_the_phone_tools() {
     rig.harness.list_mcp_tools(&other);
     rig.ring("+491701234567");
     assert!(unavailable_reason(&rig.status()).contains("getting ready"));
-    rig.answer_card_with("incoming_call", "agent_answers", Some("Take a message"));
-    rig.until("still ringing with a reason", || {
-        rig.open_calls()[0]
-            .agent_unavailable
-            .as_deref()
-            .is_some_and(|s| s.contains("getting ready"))
-    });
+    assert!(rig.why_no_agent_on_the_card().contains("getting ready"));
     assert_eq!(rig.open_calls()[0].state, CallState::RingingIn);
     assert!(rig.spoken().is_empty());
-    rig.until("the card again", || rig.card("incoming_call").is_some());
     let listing = rig.harness.list_mcp_tools(&rig.token);
     let tools = listing["result"]["tools"].as_array().unwrap();
     for suffix in ["speak", "note", "hand_over", "hang_up", "send_dtmf"] {
@@ -2476,6 +2640,7 @@ fn cold_call_agent_keeps_the_card_until_its_own_run_lists_the_phone_tools() {
         rig.status().call_agent.unwrap().state,
         crate::local::CallAgentState::Ready
     );
+    rig.until("the offer on the same card", || rig.card_offers_the_agent());
     rig.answer_card("incoming_call", "agent_answers");
     rig.until("the agent answers", || !rig.spoken().is_empty());
 }
@@ -2505,20 +2670,16 @@ fn a_busy_agent_is_not_handed_a_call_and_the_call_keeps_ringing() {
     );
     assert_eq!(rig.open_calls()[0].state, CallState::RingingIn);
 
-    rig.answer_card_with("incoming_call", "agent_answers", Some("Take a message"));
-    rig.until("the plain state", || {
-        rig.open_calls()
-            .first()
-            .is_some_and(|call| call.agent_unavailable.is_some())
-    });
-    let call = rig.open_calls().remove(0);
-    assert_eq!(call.state, CallState::RingingIn);
     assert_eq!(
-        call.agent_unavailable.as_deref(),
-        Some("The call agent is working on something else.")
+        rig.why_no_agent_on_the_card(),
+        "Your agent is working on something else."
     );
+    assert_eq!(rig.open_calls()[0].state, CallState::RingingIn);
     assert!(rig.spoken().is_empty(), "nothing was said to the caller");
-    rig.until("the card again", || rig.card("incoming_call").is_some());
+
+    // The agent is done while it still rings: the same card offers it.
+    rig.end_turn(&rig.agent_id);
+    rig.until("the offer", || rig.card_offers_the_agent());
 }
 
 #[test]
@@ -2632,7 +2793,7 @@ fn assert_plain(text: &str) {
 
 fn unavailable_reason(status: &crate::local::CallServiceStatus) -> String {
     match status.call_agent.as_ref().map(|agent| &agent.state) {
-        Some(crate::local::CallAgentState::Unavailable { reason }) => reason.clone(),
+        Some(crate::local::CallAgentState::Unavailable { reason, .. }) => reason.clone(),
         other => panic!("not unavailable: {other:?}"),
     }
 }
@@ -2690,7 +2851,7 @@ fn call_agent_cell_12_a_call_agent_of_the_phones_previous_account_is_unavailable
     let reason = unavailable_reason(&before);
     assert_eq!(
         reason,
-        "The call agent belongs to this phone's previous account. Choose it again in Phone settings to set it up for this account."
+        "Your agent belongs to this phone's previous account. Choose it again in Phone settings to set it up for this account."
     );
     assert_plain(&reason);
 
@@ -2769,7 +2930,7 @@ fn call_agent_cell_13_a_removed_call_agent_is_unavailable_and_the_next_choice_ma
     let reason = unavailable_reason(&rig.status());
     assert_eq!(
         reason,
-        "The call agent was removed. Choose it again in Phone settings to set it up again."
+        "Your agent was removed. Choose it again in Phone settings to set it up again."
     );
     assert_plain(&reason);
     let refused = rig
@@ -3084,15 +3245,9 @@ fn call_agent_cell_9_without_a_call_agent_agent_calls_are_refused_and_the_person
     );
 
     let ringing = rig.ring("+491701234567");
-    rig.answer_card("incoming_call", "agent_answers");
-    rig.until("the plain state", || {
-        rig.open_calls()
-            .first()
-            .is_some_and(|call| call.agent_unavailable.is_some())
-    });
     assert_eq!(
-        rig.open_calls()[0].agent_unavailable.as_deref(),
-        Some("Choose a call agent in Phone settings.")
+        rig.why_no_agent_on_the_card(),
+        "Choose a call agent in Phone settings."
     );
     rig.answer_card("incoming_call", "answer");
     rig.until("the person's call", || {
@@ -3307,9 +3462,11 @@ fn a_locked_voice_account_requests_unlock_instead_of_warming_forever() {
         );
         harness.block_on_test_task(async { tokio::time::sleep(Duration::from_millis(10)).await });
     };
-    let status = harness.runtime_state().call_agent_status().unwrap();
+    let status = harness
+        .block_on_test_task(async { harness.runtime_state().call_agent_status().await })
+        .unwrap();
     assert!(
-        matches!(status.state, crate::local::CallAgentState::Unavailable { reason }
+        matches!(status.state, crate::local::CallAgentState::Unavailable { reason, .. }
         if reason.contains("Unlock") && reason.contains("Vault"))
     );
     harness
@@ -4289,7 +4446,7 @@ fn row_1425_hand_to_agent_transitions_person_call_to_call_agent_and_take_over_re
     for expected in [
         "Segment one note before person takeover.",
         "The person took over the call.",
-        "The person handed the call to the assistant.",
+        "The person let the agent take over.",
         "Segment two note after second handoff.",
     ] {
         assert!(

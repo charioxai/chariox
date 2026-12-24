@@ -3209,6 +3209,11 @@ Rules:
   cannot apply `changes` re-watches the key with `known_revision: null`.
 - The owner's `incoming_call` and `call_hand_over` interactions (local 1040) carry
   `call: { number, contact_name, machine_id, machine_name }`. All four are strings.
+  Local 1066: `call.agent_unavailable: { reason, remedy? }` on a ringing card says why the call agent is not offered
+  (`agent_answers` and the typed reply are absent then); `remedy` is the settings page that helps:
+  `wifi | call_agent | accounts`. The card changes in place while it rings. `CallAgentState.unavailable` carries the
+  same `remedy`, and while a call takes away the phone's internet the agent is `unavailable`, `hand_to_agent` is
+  refused with `call_agent_unavailable`, and the person keeps the call.
   A withheld number, missing contact name or unavailable machine name is `null`.
   The title gives the caller's name, number or “Unknown caller”. A viewer on
   another machine can add the phone's name once.

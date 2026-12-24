@@ -78,8 +78,29 @@ fn calls_wire_types_1042_contract_hash() {
     // Any CallCommand or call wire-shape change in `types/calls.rs` must bump protocol & update this pin.
     assert_eq!(
         format!("{:x}", Sha256::digest(include_str!("../../types/calls.rs"))),
-        "ebef4440f4946e72780ef849c1d2d428089a819e603811e9a75f3f6113e589c6"
+        "677a17dbf4ecac19407cf89ba2d694164ce5ac56737d7faa63bfbb1e2d4ee9e3"
     );
+}
+
+#[test]
+fn call_agent_unavailable_1066_round_trip() {
+    const {
+        assert!(LOCAL_DAEMON_PROTOCOL_VERSION >= 1066);
+    };
+    let card = serde_json::json!({
+        "number": "+12025550146", "contact_name": null, "machine_id": "machine-1", "machine_name": "phone",
+        "agent_unavailable": {"reason": "On Wi-Fi it can.", "remedy": "wifi"}
+    });
+    let parsed: crate::local::CallCard = serde_json::from_value(card.clone()).unwrap();
+    assert_eq!(serde_json::to_value(parsed).unwrap(), card);
+    for state in [
+        serde_json::json!({"unavailable": {"reason": "Sign in again.", "remedy": "accounts"}}),
+        serde_json::json!({"unavailable": {"reason": "Choose one.", "remedy": "call_agent"}}),
+        serde_json::json!({"unavailable": {"reason": "Try again in a moment."}}),
+    ] {
+        let parsed: crate::local::CallAgentState = serde_json::from_value(state.clone()).unwrap();
+        assert_eq!(serde_json::to_value(parsed).unwrap(), state);
+    }
 }
 
 #[test]

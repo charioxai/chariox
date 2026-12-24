@@ -12,10 +12,13 @@ pub mod callaudiod;
 pub mod context;
 pub mod dsp_bridge;
 pub mod emergency;
+mod end_tones;
 pub mod generic_bridge;
+mod headphones;
 pub mod live_voice;
 pub mod mixer;
 pub mod modem;
+pub mod person_output;
 pub mod piper_worker;
 pub mod playback_pacer;
 pub mod policy;
@@ -59,6 +62,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use serde::{Deserialize, Serialize};
 
+pub(crate) use agent_book::log_step;
 pub use agent_book::{AgentBinding, AgentHangUp};
 pub use agent_loop::{
     normalize_call_pcm, resample_pcm16_linear, run_call_voice_duplex, split_spoken_sentences,
@@ -829,6 +833,32 @@ impl CallService {
         let call_id = call_id.to_string();
         tokio::spawn(async move {
             if let Err(error) = me.stop_bridge_blocking(&call_id).await {
+                crate::logging::warn_with_fields(
+                    "calls.audio",
+                    "the call audio of an ended call did not stop cleanly",
+                    serde_json::json!({ "modem_call_id": call_id, "error": error.to_string() }),
+                );
+            }
+        });
+        Ok(())
+    }
+
+    /// Like [`Self::stop_bridge_after_end`], after the two tones that tell the person the other side is gone. They play
+    /// in the background: the call's end shows at once. Without them when the audio still starts or cannot play them.
+    async fn stop_bridge_with_end_tones(&self, call_id: &str) -> Result<(), DaemonError> {
+        let Some(me) = self.me.upgrade().filter(|me| me.bridge.plays_end_tones()) else {
+            return self.stop_bridge_after_end(call_id).await;
+        };
+        let Ok(audio) = Arc::clone(&self.audio_ops).try_lock_owned() else {
+            return self.stop_bridge_after_end(call_id).await;
+        };
+        let call_id = call_id.to_string();
+        tokio::spawn(async move {
+            // Held through both, so the next call's audio starts after them.
+            let _audio = audio;
+            let (bridge, playing) = (Arc::clone(&me.bridge), call_id.clone());
+            let _ = tokio::task::spawn_blocking(move || bridge.play_end_tones(&playing)).await;
+            if let Err(error) = me.stop_bridge_held(&call_id).await {
                 crate::logging::warn_with_fields(
                     "calls.audio",
                     "the call audio of an ended call did not stop cleanly",

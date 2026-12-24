@@ -5,6 +5,7 @@
 // expands in place on click to reuse the full PhoneWindow / PhoneInCall view (glass c#1557).
 import { memo, useEffect, useState } from "react"
 import {
+  callHandOverUnavailable,
   type CallSnapshot,
   type KernelId,
   type KernelsState,
@@ -17,7 +18,9 @@ import { formatCallDuration, isCallMovedOn, matchContactForNumber } from "@chari
 import { useAction } from "../../data/use-action.js"
 import { useCallBannerActions, usePhoneData } from "../../data/use-phone-client.js"
 import { Icon } from "../../icon.js"
-import { displayParty } from "./caller-heading.js"
+import { displayParty, muteLabel } from "./caller-heading.js"
+import { CallAgentWhy } from "./call-agent-why.js"
+import { handOverInstructionMaxLength } from "./phone-in-call.js"
 import { PhoneWindow } from "./phone-window.js"
 
 function errorMessage(error: unknown): string {
@@ -59,6 +62,16 @@ export const personCallBannerStyles = `
 .terminal-os .person-call-banner-actions > .person-call-control > .icon,
 .terminal-os .person-call-banner-actions > .button-danger > .icon { width: calc(var(--px) * 14); height: calc(var(--px) * 14); flex: 0 0 auto; }
 .terminal-os .person-call-banner-actions > .button-danger[data-solid="true"] .icon-phone { transform: rotate(135deg); }
+.terminal-os .person-call-banner-hand-over { flex: 1 1 calc(var(--px) * 180); max-width: calc(var(--px) * 420); min-width: 0; }
+/* The caller and the line for the agent share what the buttons leave. Why the agent cannot take over stands in the
+   line's place; when it does not fit it hangs below the bar as a bubble, so the desk never moves. */
+.terminal-os .person-call-banner-lead { display: flex; flex: 1 1 calc(var(--px) * 410); flex-wrap: wrap; align-items: center; gap: calc(var(--density-gap) * 0.5) calc(var(--density-gap) * 1.25); min-width: 0; }
+.terminal-os .person-call-banner-row[data-hand-over-blocked] { container: person-call-row / inline-size; }
+.terminal-os .person-call-banner-lead[data-hand-over-blocked] { height: var(--density-row-compact); row-gap: calc(var(--density-gap) * 1.2); }
+.terminal-os .person-call-banner-lead > .call-agent-why { flex: 0 1 auto; width: auto; max-width: 100%; min-height: var(--density-row-compact); margin-inline-start: auto; padding-block: 0; background: var(--panel); }
+.terminal-os .person-call-banner-lead > button.call-agent-why:hover { background: linear-gradient(var(--surface-hover), var(--surface-hover)), var(--panel); }
+@container person-call-row (max-width: 870px) { .terminal-os .person-call-banner-lead > .call-agent-why { position: absolute; top: calc(100% + var(--density-gap) * 0.6 + var(--px) * 2); right: 0; } }
+.terminal-os .person-call-banner-actions > .person-call-control[data-action="phone-hand-to-agent"]:disabled { opacity: 0.5; cursor: var(--cursor-default); }
 .terminal-os .person-call-banner-error { display: block; margin: 0; color: var(--danger); line-height: 1.3; }
 .terminal-os .person-call-banner-expanded-bar { display: flex; align-items: center; justify-content: space-between; gap: var(--density-gap); padding-bottom: calc(var(--density-gap) * 0.6); border-bottom: var(--rule); }
 .terminal-os .person-call-banner-expanded-origin { display: inline-flex; align-items: center; gap: calc(var(--px) * 6); min-width: 0; color: var(--muted); font-weight: 600; }
@@ -110,7 +123,8 @@ export const CompactPersonCallBanner = memo(function CompactPersonCallBanner({
     syncCount,
   } = usePhoneData(navigator, kernel.id, [kernel], undefined, callId)
   const bannerActions = useCallBannerActions(requestKernel, kernelsStore, kernel.id, client)
-  const canHandToAgent = Boolean(status?.policy?.call_agent || status?.call_agent)
+  const [instruction, setInstruction] = useState("")
+  const handOverUnavailable = callHandOverUnavailable(status)
 
   const activeCall = liveCall ?? initialCall ?? null
   const activeCallId = activeCall?.call_id ?? null
@@ -147,6 +161,12 @@ export const CompactPersonCallBanner = memo(function CompactPersonCallBanner({
       : formatCallDuration(activeCall.answered_at_ms ?? activeCall.started_at_ms, nowMs)
   // Row 1268: compact banner controls stay enabled while reconnecting so useCallBannerActions queues them until the link recovers.
   const controlsDisabled = callAction.busy
+  const personTalks = activeCall.state === "active" && activeCall.handler.kind === "person"
+  const canHandOver = personTalks && handOverUnavailable === null
+  const handOver = () => {
+    if (controlsDisabled) return
+    void callAction.run(() => bannerActions.handToAgent(activeCall.call_id, instruction.trim() || undefined)).then(done => { if (done) setInstruction("") })
+  }
 
   if (expanded) {
     return (
@@ -181,6 +201,7 @@ export const CompactPersonCallBanner = memo(function CompactPersonCallBanner({
           kernels={[kernel]}
           liveCallId={callId}
           now={now}
+          onLeaveCall={() => setExpanded(false)}
           onOpenVoiceSettings={onOpenVoiceSettings ? kernelId => {
             setExpanded(false)
             onOpenVoiceSettings(kernelId)
@@ -199,37 +220,47 @@ export const CompactPersonCallBanner = memo(function CompactPersonCallBanner({
       data-call-banner-mode="compact"
       data-reconnecting={reconnecting ? "true" : undefined}
     >
-      <div className="person-call-banner-row">
-        <button
-          type="button"
-          className="person-call-banner-head"
-          data-action="expand-call-banner"
-          aria-expanded="false"
-          aria-label={`Expand call with ${caller} on ${kernel.name}`}
-          title="Expand call controls and keypad"
-          onClick={() => setExpanded(true)}
-        >
-          <span className="person-call-banner-badge" aria-hidden="true">
-            <Icon name="phone" />
-          </span>
-          <span className="person-call-banner-copy">
-            <strong className="person-call-banner-caller">{caller}</strong>
-            <small className="person-call-banner-meta">
-              <span className="person-call-banner-timer" data-call-status-line>{statusLine}</span>
-              <span aria-hidden="true">·</span>
-              <span className="person-call-banner-origin" data-call-origin={kernel.name}>On {kernel.name}</span>
-              {reconnecting ? (
-                <>
-                  <span aria-hidden="true">·</span>
-                  <span data-call-reconnecting>Reconnecting</span>
-                </>
-              ) : null}
-            </small>
-          </span>
-          <span className="person-call-banner-chevron" aria-hidden="true">
-            <Icon name="down" />
-          </span>
-        </button>
+      <div className="person-call-banner-row" data-hand-over-blocked={personTalks && handOverUnavailable ? "" : undefined}>
+        <div className="person-call-banner-lead" data-hand-over-blocked={personTalks && handOverUnavailable ? "" : undefined}>
+          <button
+            type="button"
+            className="person-call-banner-head"
+            data-action="expand-call-banner"
+            aria-expanded="false"
+            aria-label={`Expand call with ${caller} on ${kernel.name}`}
+            title="Expand call controls and keypad"
+            onClick={() => setExpanded(true)}
+          >
+            <span className="person-call-banner-badge" aria-hidden="true">
+              <Icon name="phone" />
+            </span>
+            <span className="person-call-banner-copy">
+              <strong className="person-call-banner-caller">{caller}</strong>
+              <small className="person-call-banner-meta">
+                <span className="person-call-banner-timer" data-call-status-line>{statusLine}</span>
+                <span aria-hidden="true">·</span>
+                <span className="person-call-banner-origin" data-call-origin={kernel.name}>On {kernel.name}</span>
+                {reconnecting ? (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <span data-call-reconnecting>Reconnecting</span>
+                  </>
+                ) : null}
+              </small>
+            </span>
+            <span className="person-call-banner-chevron" aria-hidden="true">
+              <Icon name="down" />
+            </span>
+          </button>
+
+          {canHandOver ? (
+            <form className="person-call-banner-hand-over" onSubmit={event => { event.preventDefault(); handOver() }}>
+              <input type="text" data-hand-over-instruction maxLength={handOverInstructionMaxLength} value={instruction}
+                placeholder="Tell your agent what to do (optional)" aria-label="Tell your agent what to do (optional)" enterKeyHint="go"
+                onChange={event => setInstruction(event.currentTarget.value)} />
+            </form>
+          ) : personTalks && handOverUnavailable ? <CallAgentWhy unavailable={handOverUnavailable} kernelId={kernel.id} /> : null}
+        </div>
 
         <div className="person-call-banner-actions" role="group" aria-label="Call controls">
           <button
@@ -241,7 +272,7 @@ export const CompactPersonCallBanner = memo(function CompactPersonCallBanner({
             onClick={() => { void callAction.run(() => bannerActions.setAudioRoute(activeCall.call_id, !activeCall.muted, activeCall.speaker)) }}
           >
             <Icon name={activeCall.muted ? "mic-off" : "mic"} />
-            <span>{activeCall.muted ? "Muted" : "Mute"}</span>
+            <span>{muteLabel(activeCall)}</span>
           </button>
           <button
             type="button"
@@ -254,15 +285,15 @@ export const CompactPersonCallBanner = memo(function CompactPersonCallBanner({
             <Icon name="speaker" />
             <span>Speaker</span>
           </button>
-          {activeCall.state === "active" && activeCall.handler.kind === "person" && canHandToAgent ? (
+          {personTalks && handOverUnavailable !== undefined ? (
             <button
               type="button"
               className="person-call-control"
               data-action="phone-hand-to-agent"
-              disabled={controlsDisabled}
-              onClick={() => { void callAction.run(() => bannerActions.handToAgent(activeCall.call_id)) }}
+              disabled={controlsDisabled || !canHandOver}
+              onClick={handOver}
             >
-              <span>Assistant takes over</span>
+              <span>Let agent take over</span>
             </button>
           ) : null}
           <button

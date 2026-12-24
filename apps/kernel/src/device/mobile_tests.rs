@@ -1287,6 +1287,36 @@ async fn row_1568_only_a_call_that_cuts_the_mobile_data_in_use_counts_as_data_cu
     }
 }
 
+/// Both kinds of call as the phone reported them in real calls: over 4G the network keeps the data all the time, on the
+/// old network it takes the data away before the first ring. A 4G call can also drop to the old network in the middle.
+#[tokio::test]
+async fn row_1801_only_a_call_that_really_cuts_the_internet_counts_also_when_it_drops_from_4g() {
+    const ATTACHED: u32 = 2;
+    const DETACHED: u32 = 1;
+    let phone = phone(Setup::default()).await;
+    let cut = |packet_service| {
+        phone.world().primary = "gsm";
+        phone.world().packet_service = packet_service;
+        phone.services.mobile_data_cut()
+    };
+    for (call, seen) in [
+        ("over 4G", [ATTACHED, ATTACHED, ATTACHED, ATTACHED]),
+        (
+            "on the old network",
+            [ATTACHED, DETACHED, DETACHED, ATTACHED],
+        ),
+        ("dropped from 4G", [ATTACHED, ATTACHED, DETACHED, ATTACHED]),
+    ] {
+        for (moment, packet_service) in ["before", "rings", "connected", "after"].iter().zip(seen) {
+            assert_eq!(
+                cut(packet_service).await,
+                packet_service == DETACHED,
+                "a call {call}: {moment}"
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn row_1568_a_machine_that_does_not_say_or_not_in_time_has_no_data_cut() {
     let slow = phone(Setup::default()).await;

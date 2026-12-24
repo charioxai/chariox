@@ -4,7 +4,7 @@ import { memo, useEffect, useRef, useState, type ReactNode } from "react"
 
 // The phone shell observes this button expanding and presents its own Wi-Fi
 // panel. Only the open gesture crosses the boundary, never network or Vault data.
-export const LocalWifiButton = memo(function LocalWifiButton({ quick, children }: { quick?: boolean; children: ReactNode }) {
+export const LocalWifiButton = memo(function LocalWifiButton({ quick, className, label = "Wi-Fi", children }: { quick?: boolean; className?: string; label?: string; children: ReactNode }) {
   const button = useRef<HTMLButtonElement>(null)
   const [state, setState] = useState<"closed" | "opening" | "failed">("closed")
   useEffect(() => {
@@ -20,7 +20,7 @@ export const LocalWifiButton = memo(function LocalWifiButton({ quick, children }
   }, [state])
   return <>
     <button type="button" ref={button} id={quick ? "chariox-wifi-quick" : "chariox-wifi-settings"}
-      className={quick ? "quick-tile" : "nav-row nav-row-primary"} aria-label="Wi-Fi"
+      className={className ?? (quick ? "quick-tile" : "nav-row nav-row-primary")} aria-label={label}
       data-settings-section={quick ? undefined : "wifi"} data-device-settings-section={quick ? undefined : "wifi"}
       data-phone-settings-section={quick ? undefined : "wifi"} aria-haspopup="dialog" aria-expanded={state === "opening"}
       onClick={() => setState("opening")}>{children}</button>

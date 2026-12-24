@@ -231,6 +231,8 @@ export type RuntimeInteraction = RuntimeInteractionSubject & RuntimeInteractionP
     contact_name: string | null
     machine_id: string
     machine_name: string | null
+    /** Protocol 1066: why the ringing card does not offer the call agent, and the settings page that helps. */
+    agent_unavailable?: { reason: string; remedy?: "wifi" | "call_agent" | "accounts" }
   }
   requester?: KernelAccessRequester | null
   provider_login?: import("./provider-login-projection.js").RuntimeProviderLogin | null
