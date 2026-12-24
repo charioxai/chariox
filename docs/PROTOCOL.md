@@ -3214,6 +3214,19 @@ Rules:
   `wifi | call_agent | accounts`. The card changes in place while it rings. `CallAgentState.unavailable` carries the
   same `remedy`, and while a call takes away the phone's internet the agent is `unavailable`, `hand_to_agent` is
   refused with `call_agent_unavailable`, and the person keeps the call.
+  Local 1075: an agent gets the words of a call only when the person's own message started its turn or
+  came into it. The person is the owner of the phone's kernel: a message that a guest of the Room wrote or
+  changed is not theirs, and a turn that a guest began or wrote in has no words, also when the owner wrote in
+  it. A message of an agent that a guest owns, or sent from a turn a guest wrote in, counts as the guest's from the
+  moment the turn gets or reads it, and so does a message from another machine, which does not say who asked for
+  it. What an agent sends with a kernel request counts the same way. An agent started in a turn a guest wrote in,
+  alone, in a batch, by a workflow or as a fork, stays the guest's for its whole life (`works_for_a_guest` on the agent, only
+  when true); what the turn was given before stays given. Otherwise
+  `read` answers `call_text_not_asked` and `history` leaves the words out. While the phone is locked an agent's
+  `read` and `history` answer `call_text_locked`. An agent outside Chariox gets no words at all: `read` answers
+  `call_text_only_in_chariox`. The same agent's `person_inbox` says that a call took place, without
+  the summary. A forwarded `Call` or Inbox request says that the person asked in the optional
+  `on_behalf_of.person_asked`, sent only to a kernel that advertises `person_asked_v1`; absent means not asked.
   A withheld number, missing contact name or unavailable machine name is `null`.
   The title gives the caller's name, number or “Unknown caller”. A viewer on
   another machine can add the phone's name once.

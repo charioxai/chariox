@@ -89,6 +89,7 @@ fn kernel_gateway_protocol_568_shapes_and_hash() {
         grant_id: "grant-1".into(),
         harness: "claude".into(),
         assistant: false,
+        person_asked: false,
     };
     let heartbeat = LocalDaemonRequest::HeartbeatAttachments(HeartbeatAttachmentsRequest {
         attachments: vec![GatewayAttachmentRef {
@@ -268,7 +269,7 @@ fn outside_events_snapshot_and_hash() {
             "{:x}",
             Sha256::digest(serde_json::to_vec(&snapshot).unwrap())
         ),
-        "06ebf42a6ee39524a0776193bc327e1a12ed66329f363ce0faff3f9fe17ace66"
+        "a217940b3d7895f2567f68d123b1dc222bdf22fa9123c9e50d64a44889807f5e"
     );
 }
 

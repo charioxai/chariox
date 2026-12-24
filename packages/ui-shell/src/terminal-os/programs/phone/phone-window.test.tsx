@@ -1414,6 +1414,55 @@ test("row 1802: while the agent connects the person talks on, and a start that f
   assert.equal(client.log.at(-1), "hand_to_agent:live-1:Agree on Tuesday")
 })
 
+test("row 1802: a call that ends while the agent connects leaves nothing of it on the next call", async t => {
+  const client = new FakePhoneClient()
+  client.policy = { call_agent: { provider: "openai", model: "demo-model", account_id: null } }
+  const store = createDataStore({ principal: "person", persistence: null })
+  const { host, click } = await mountPhone(t, client, 52_000, store)
+  const show = async (...calls: CallSnapshot[]) => {
+    await act(async () => {
+      client.openCalls = calls
+      store.put(phoneStatusResource, phoneKernel.id, undefined, { voice_capable: true, open_calls: calls, missed_count: 0, policy: client.policy })
+    })
+    await settle()
+  }
+  const talking = (call_id: string, number: string): CallSnapshot => ({
+    call_id, direction: "inbound", number, state: "active",
+    handler: { kind: "person" }, voice_mode: "none", muted: false, speaker: false,
+    started_at_ms: 1_000, answered_at_ms: 10_000, missed: false,
+  })
+  const connecting = () => host.querySelector("[data-call-agent-connecting]")
+  const line = () => host.querySelector<HTMLInputElement>("[data-hand-over-instruction]")
+  const ends: ((error: Error) => void)[] = []
+  const asked: string[] = []
+  client.handToAgent = callId => new Promise((_, reject) => { asked.push(callId); ends.push(reject) })
+
+  await show(talking("first", "+12025550123"))
+  const setValue = Object.getOwnPropertyDescriptor(line()!.ownerDocument.defaultView!.HTMLInputElement.prototype, "value")!.set!
+  await act(async () => {
+    setValue.call(line(), "Agree on Tuesday")
+    line()!.dispatchEvent(new (line()!.ownerDocument.defaultView!.Event)("input", { bubbles: true }))
+  })
+  await click("[data-action='phone-hand-to-agent']")
+  assert.ok(connecting())
+
+  await show(talking("second", "+12025550177"))
+  assert.ok(!connecting(), "the second call's agent is not connecting")
+  assert.equal(line()?.value, "", "the words were for the first caller")
+  assert.equal(host.querySelector<HTMLButtonElement>("[data-action='phone-hand-to-agent']")?.disabled, false)
+
+  // The first one's agent gives up only now: not a word about it on the second call, whose own agent connects.
+  await click("[data-action='phone-hand-to-agent']")
+  assert.deepEqual(asked, ["first", "second"])
+  await act(async () => { ends[0]!(new Error("Your agent could not start. You are still on the call.")) })
+  await settle()
+  assert.ok(!host.querySelector("[data-phone-error]"))
+  assert.ok(connecting(), "the second call's own agent still connects")
+  await act(async () => { ends[1]!(new Error("Your agent could not start. You are still on the call.")) })
+  await settle()
+  assert.equal(host.querySelector("[data-phone-error] .phone-error-text")?.textContent, "Your agent could not start. You are still on the call.")
+})
+
 function statusLink(kernelId: KernelId, voiceCapable: boolean | "fails", asked: KernelId[], closed: KernelId[]): KernelLink {
   return {
     kernelId,

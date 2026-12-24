@@ -480,13 +480,23 @@ async fn row_1802_an_agent_that_cannot_start_leaves_the_person_on_the_call() {
 /// Row 1802: hanging up while the agent connects ends the call, and the voice that comes later is closed.
 #[tokio::test]
 async fn row_1802_hanging_up_while_the_agent_connects_ends_the_call() {
+    for voice_comes_late in [true, false] {
+        hang_up_while_the_agent_connects(voice_comes_late).await;
+    }
+}
+
+async fn hang_up_while_the_agent_connects(voice_comes_late: bool) {
     let voice = LoopbackVoice::start(Service::Silent).await;
     let keys = Keys {
         saved: vec!["openai"],
         locked: false,
     };
     let phone = Phone::new(
-        "row1802-hang-up",
+        if voice_comes_late {
+            "row1802-hang-up"
+        } else {
+            "row1802-hang-up-silent"
+        },
         keys,
         &voice.url,
         LiveVoiceSettings::default(),
@@ -527,11 +537,23 @@ async fn row_1802_hanging_up_while_the_agent_connects_ends_the_call() {
         .hangup(&call_id, talking_person())
         .await
         .expect("hanging up works while the agent connects");
-    // The voice comes just after: it finds no call.
-    for frame in reply("Too late.") {
-        voice.send.send(frame).unwrap();
+    // The voice that comes just after finds no call; one that never comes keeps nobody waiting.
+    if voice_comes_late {
+        for frame in reply("Too late.") {
+            voice.send.send(frame).unwrap();
+        }
     }
-    handing.await.unwrap().expect_err("the call has ended");
+    let ended = Instant::now();
+    let refused = handing.await.unwrap().expect_err("the call has ended");
+    assert!(
+        matches!(&refused, DaemonError::RelayTransport { code, .. } if code == "call_not_found"),
+        "{refused:?}"
+    );
+    assert!(
+        ended.elapsed() < Duration::from_secs(1),
+        "well before the limit: {:?}",
+        ended.elapsed()
+    );
     assert!(phone.service.open_call(&call_id).is_none());
     assert_eq!(
         phone.service.live_voice_sessions().active_session_count(),

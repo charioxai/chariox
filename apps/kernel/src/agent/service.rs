@@ -157,6 +157,7 @@ impl AgentService {
             agent.set_parent_agent(request.parent_agent_id);
             agent.set_spawn_key(request.spawn_key);
             agent.set_peer_spawn_limit(request.peer_spawn_limit);
+            agent.set_works_for_a_guest(request.works_for_a_guest);
             agent.set_role(request.role);
             agent.set_service_tier(request.service_tier);
             agent.set_service_tier_inherited(request.service_tier_inherited);
@@ -266,6 +267,7 @@ impl AgentService {
         agent.set_parent_agent(request.parent_agent_id);
         agent.set_spawn_key(request.spawn_key);
         agent.set_peer_spawn_limit(request.peer_spawn_limit);
+        agent.set_works_for_a_guest(request.works_for_a_guest);
         if request.role == crate::agent::AgentRole::Meta {
             return Err(DaemonError::LocalTransport {
                 operation: "create agent",

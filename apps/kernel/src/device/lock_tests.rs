@@ -1421,10 +1421,17 @@ async fn direct_call_status_redacts_transcript_policy_and_call_agent_while_locke
     };
     assert_eq!(status.policy, crate::calls::CallPolicy::default());
     assert!(status.policy_warning.is_none());
+    let shown_while_locked = |state| crate::local::CallAgentStatus {
+        provider: "hidden".into(),
+        model: "hidden".into(),
+        account_id: None,
+        name: String::new(),
+        state,
+    };
     assert_eq!(
-        status.call_agent.map(|agent| agent.state),
-        Some(crate::local::CallAgentState::Ready),
-        "the locked phone knows whether its button works"
+        status.call_agent,
+        Some(shown_while_locked(crate::local::CallAgentState::Ready)),
+        "the locked phone knows whether its button works, and nothing else of the agent"
     );
     assert_eq!(status.open_calls.len(), 1);
     assert!(status.open_calls[0].lines.is_empty());
@@ -1469,9 +1476,16 @@ async fn direct_call_status_redacts_transcript_policy_and_call_agent_while_locke
         panic!("expected CallResult::Status");
     };
     assert_eq!(locked_st.policy, crate::calls::CallPolicy::default());
-    assert!(locked_st
-        .call_agent
-        .is_none_or(|agent| agent.name.is_empty() && agent.provider == "hidden"));
+    if let Some(agent) = locked_st.call_agent {
+        if let crate::local::CallAgentState::Unavailable { reason, remedy } = &agent.state {
+            assert_eq!(
+                reason,
+                "Unlock the phone to see why your agent can’t take over."
+            );
+            assert_eq!(*remedy, None);
+        }
+        assert_eq!(agent, shown_while_locked(agent.state.clone()));
+    }
     assert!(locked_st.policy_warning.is_none());
 
     harness

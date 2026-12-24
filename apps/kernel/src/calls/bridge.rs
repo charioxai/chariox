@@ -160,6 +160,8 @@ pub struct LoopbackCallBridge {
     stop_delay: Mutex<std::time::Duration>,
     /// How long starting a call's audio takes (callaudiod's mode switch), for tests of what happens meanwhile.
     start_delay: Mutex<std::time::Duration>,
+    /// The code the next starts of a call's audio are refused with, for tests of what the person sees then.
+    start_refusal: Mutex<Option<&'static str>>,
 }
 
 impl LoopbackCallBridge {
@@ -210,6 +212,13 @@ impl LoopbackCallBridge {
             .start_delay
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = delay;
+    }
+
+    pub fn refuse_starts(&self, code: Option<&'static str>) {
+        *self
+            .start_refusal
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = code;
     }
 
     #[cfg(test)]
@@ -276,6 +285,13 @@ impl CallAudioBridge for LoopbackCallBridge {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         std::thread::sleep(delay);
+        let refusal = *self
+            .start_refusal
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(code) = refusal {
+            return Err(super::refuse(code, "The call audio did not start.", true));
+        }
         let mut state = self.lock();
         if state.active.contains_key(call_id) {
             return Err(super::refuse(

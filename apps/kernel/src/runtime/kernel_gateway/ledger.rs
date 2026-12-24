@@ -212,7 +212,7 @@ fn has_location_points(response: &Value) -> bool {
             .is_some_and(|points| !points.is_empty())
 }
 
-fn completed_without_details(response: &Value) -> Value {
+pub(crate) fn completed_without_details(response: &Value) -> Value {
     let (response_kind, payload) = response
         .as_object()
         .and_then(|tagged| tagged.iter().next())
@@ -374,6 +374,16 @@ pub(crate) fn is_repeatable(request: &crate::local::LocalDaemonRequest) -> bool 
     ]
     .iter()
     .any(|prefix| variant.starts_with(prefix))
+}
+
+/// Reads of the phone's calls. Their answers hold what was said on a call, so no receipt or reply cache keeps
+/// one: each is answered anew, and refused once the phone is locked (row 1936). They stay audited.
+pub(crate) fn reads_calls(request: &crate::local::LocalDaemonRequest) -> bool {
+    use crate::local::{CallCommand, LocalDaemonRequest};
+    matches!(request, LocalDaemonRequest::Call(call) if matches!(
+        call.command,
+        CallCommand::Status | CallCommand::History { .. } | CallCommand::Read { .. }
+    ))
 }
 
 /// Whether the target records a gateway request in its durable audit: every request
@@ -1210,6 +1220,29 @@ mod tests {
             assert!(!is_repeatable(&change), "{change:?}");
             assert!(is_audited(&change), "{change:?}");
         }
+    }
+
+    #[test]
+    fn row_1936_what_was_said_on_a_call_is_never_kept_for_a_replay() {
+        let call = |command: serde_json::Value| -> LocalDaemonRequest {
+            serde_json::from_value(serde_json::json!({"Call": {"command": command}})).unwrap()
+        };
+        for read in [
+            serde_json::json!({"op": "status"}),
+            serde_json::json!({"op": "history", "limit": 5}),
+            serde_json::json!({"op": "read", "call_id": "call-1"}),
+        ] {
+            let read = call(read);
+            assert!(reads_calls(&read), "{read:?}");
+            assert!(is_audited(&read), "{read:?}");
+            assert!(
+                !crate::runtime_transport::command_cache::request_is_cacheable(&read),
+                "{read:?}"
+            );
+        }
+        let change = call(serde_json::json!({"op": "hangup", "call_id": "call-1"}));
+        assert!(!reads_calls(&change));
+        assert!(crate::runtime_transport::command_cache::request_is_cacheable(&change));
     }
 
     // A join or a pairing answers when the network or the device has, which the usual 30 s

@@ -629,6 +629,94 @@ fn row_1568_a_call_the_policy_gives_the_agent_rings_for_the_person_when_it_cuts_
     });
 }
 
+/// Row 1904: with the phone's microphone still on, the caller would hear the room. The agent does not answer then,
+/// whether the person tapped or a rule chose it; the card says why and the person can answer.
+#[test]
+fn row_1904_the_card_says_why_the_agent_did_not_answer_when_the_microphone_stays_on() {
+    crate::test_support::isolated_env_test!();
+    const WHY: &str = "Your agent did not answer: the phone couldn’t switch its microphone off. Answer it yourself, or try again.";
+    let rig = Rig::new("row-1904-card");
+    let (_, bridge) = rig.harness.runtime_state().calls().test_parts();
+    bridge.refuse_starts(Some(crate::calls::MICROPHONE_STAYED_ON));
+    let says_why = || {
+        rig.card("incoming_call").is_some_and(|(_, card)| {
+            card.message() == WHY && card.choice("agent_answers").is_some()
+        })
+    };
+
+    rig.ring("+12025550146");
+    rig.answer_card("incoming_call", "agent_answers");
+    rig.until("the card with the reason", says_why);
+    assert_eq!(rig.open_calls()[0].state, CallState::RingingIn);
+    assert!(rig.spoken().is_empty());
+
+    // The microphone goes off at the second try.
+    bridge.refuse_starts(None);
+    rig.answer_card("incoming_call", "agent_answers");
+    rig.until("the agent's call", || {
+        rig.open_calls().first().is_some_and(|call| {
+            call.state == CallState::Active && matches!(call.handler, CallHandler::Agent { .. })
+        })
+    });
+    let call_id = rig.open_calls()[0].call_id.clone();
+    assert_eq!(rig.open_calls()[0].agent_unavailable, None);
+    rig.until("the agent's turn about the call", || {
+        rig.harness.with_app(|app| {
+            app.sessions()
+                .get_session(&rig.session_id)
+                .unwrap()
+                .active_prompt_for_agent(&rig.agent_id)
+                .is_some()
+        })
+    });
+    rig.call(CallCommand::Hangup { call_id });
+    rig.until("the end", || rig.open_calls().is_empty());
+    // Free for the next call: a turn about the first one would be another reason not to answer.
+    rig.end_turn(&rig.agent_id);
+
+    bridge.refuse_starts(Some(crate::calls::MICROPHONE_STAYED_ON));
+    let caller = allow_automatic_answer(&rig, true);
+    rig.ring(&caller);
+    rig.until("the card after the automatic answer", says_why);
+    rig.answer_card("incoming_call", "answer");
+    rig.until("the person's call", || {
+        rig.open_calls().first().is_some_and(|call| {
+            call.state == CallState::Active && call.handler == CallHandler::Person
+        })
+    });
+}
+
+/// The modem says nothing when the kernel ends a call by itself: its card closes and the call is stored all the same.
+#[test]
+fn row_1904_the_card_of_a_call_the_kernel_ended_closes_without_a_signal() {
+    crate::test_support::isolated_env_test!();
+    let rig = Rig::new("row-1904-ended");
+    let state = rig.harness.runtime_state();
+    let publishing = rig
+        .harness
+        .spawn_test_task(async move { state.publish_kernel_ended_calls().await });
+    rig.ring("+12025550147");
+    let (modem, _) = rig.harness.runtime_state().calls().test_parts();
+    let modem_call_id = rig
+        .harness
+        .block_on_test_task(async move {
+            crate::calls::ModemBackend::list_call_ids(modem.as_ref(), "0").await
+        })
+        .unwrap()
+        .pop()
+        .unwrap();
+    rig.until("the ringing card", || rig.card("incoming_call").is_some());
+
+    let calls = rig.harness.runtime_state().calls().clone();
+    assert!(rig
+        .harness
+        .block_on_test_task(async move { calls.close_ended("0", &modem_call_id).await }));
+
+    rig.until("the card is closed", || rig.card("incoming_call").is_none());
+    assert!(rig.open_calls().is_empty());
+    publishing.abort();
+}
+
 const CANNOT_ANSWER: &str =
     "Your agent can’t answer: this call cuts the phone’s internet. On Wi-Fi it can.";
 const CANNOT_TAKE_OVER: &str =
@@ -845,6 +933,63 @@ fn row_1802_any_agent_lets_the_call_agent_take_over_only_on_the_persons_word_of_
     assert_eq!(call.handler, CallHandler::Person);
 }
 
+/// The person types into a turn that runs already: a word of theirs like the message that begins one.
+#[test]
+fn row_1802_the_persons_word_sent_into_a_running_turn_counts_and_an_agents_does_not() {
+    use crate::attachment::ClientCapabilityLevel::FullTerminal;
+    crate::test_support::isolated_env_test!();
+    let rig = Rig::new("row-1802-steer");
+    let (helper, token) = rig.second_agent("helper");
+    let turn = rig.prompt_from("prompt-bar", FullTerminal, &helper, "Sort my mail.");
+    let call_id = rig.person_talks("+12025550146").call_id;
+    let take_over = || {
+        rig.tool_as(
+            &token,
+            TAKE_OVER_TOOL,
+            serde_json::json!({"call_id": call_id, "instruction": "Ask when they can come."}),
+        )
+    };
+    let steer = |client_id: &str| {
+        let LocalDaemonResponse::SessionAttached { attachment } = rig
+            .harness
+            .dispatch(LocalDaemonRequest::AttachToSession(
+                crate::local::AttachToSessionRequest {
+                    session_id: rig.session_id.clone(),
+                    client_id: client_id.into(),
+                    capability_level: FullTerminal,
+                },
+            ))
+            .unwrap()
+        else {
+            panic!("attached");
+        };
+        rig.harness
+            .dispatch(LocalDaemonRequest::SteerActivePrompt(
+                crate::local::SteerActivePromptRequest {
+                    session_id: rig.session_id.clone(),
+                    attachment_id: attachment.id().to_string(),
+                    target_agent_id: helper.clone(),
+                    expected_active_prompt_id: turn.clone(),
+                    require_exact_turn: true,
+                    prompt: "Let the agent take over my call.".into(),
+                    attachments: vec![],
+                },
+            ))
+            .expect("the running turn takes the message");
+    };
+    assert!(
+        take_over().unwrap_err().contains(NOT_ASKED),
+        "before the call"
+    );
+    steer("agent:other");
+    assert!(
+        take_over().unwrap_err().contains(NOT_ASKED),
+        "an agent's word"
+    );
+    steer("prompt-bar");
+    assert_eq!(take_over().unwrap()["event"], "agent_took_over");
+}
+
 #[test]
 fn row_1802_the_call_agent_itself_takes_over_in_the_turn_it_has() {
     crate::test_support::isolated_env_test!();
@@ -855,7 +1000,18 @@ fn row_1802_the_call_agent_itself_takes_over_in_the_turn_it_has() {
         TAKE_OVER_TOOL,
         serde_json::json!({"call_id": call_id, "instruction": "Ask for a callback number."}),
     );
-    assert_eq!(rig.finish(taken).unwrap()["event"], "agent_took_over");
+    let taken = rig.finish(taken).unwrap();
+    assert_eq!(taken["event"], "agent_took_over");
+    let briefing = taken["briefing"]
+        .as_str()
+        .expect("no turn of its own tells it");
+    for part in [
+        "You are on the call now.",
+        "Ask for a callback number.",
+        "Messages and requests:",
+    ] {
+        assert!(briefing.contains(part), "{part}: {briefing}");
+    }
     assert!(matches!(
         rig.open_calls().remove(0).handler,
         CallHandler::Agent { ref agent_id, .. } if agent_id == &rig.agent_id
@@ -1736,6 +1892,8 @@ fn call_agent_prompt_dispatch_failure_hands_over_the_call_instead_of_going_silen
             .expect("active call prompt");
         (run_id, prompt)
     });
+    // Row 1936: the kernel began this turn for the caller. It opens no other call's words.
+    assert_eq!(prompt.person_asked_at_ms(), None);
     let dispatch = crate::app::KernelPromptDispatch {
         session_id: rig.session_id.clone(),
         provider_run_id: run_id.clone(),

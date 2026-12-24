@@ -947,7 +947,9 @@ test("row 1802: a machine that never answers a hand-over does not keep the perso
   const refused = assert.rejects(handing, (error: unknown) =>
     error instanceof PhoneServiceError && error.message === "Your agent could not start. You are still on the call.")
   await Promise.resolve()
-  t.mock.timers.tick(7_000)
+  t.mock.timers.tick(11_000)
+  assert.equal(await Promise.race([handing.catch(() => "refused"), Promise.resolve("waits")]), "waits", "a slow machine still answers")
+  t.mock.timers.tick(1_000)
   await refused
 })
 

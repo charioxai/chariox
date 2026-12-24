@@ -296,6 +296,9 @@ impl From<Refusal> for CallAgentUnavailable {
     }
 }
 
+/// The card text for a call the agent did not get because the phone's microphone would have stayed on in it.
+const MICROPHONE_ON_WORDS: &str = "agent_microphone_on";
+
 /// The words for a call that takes away the phone's internet, for a ringing call or one the person is on.
 fn no_internet(ringing: bool) -> Refusal {
     Refusal {
@@ -665,6 +668,7 @@ impl KernelRuntimeState {
             } => {
                 self.hand_call_to_agent(&call_id, &instruction, actor, true)
                     .await?
+                    .0
             }
             CallCommand::AttachAudio { call_id } => {
                 let (attached, call) = calls.attach_remote_audio(&call_id).await?;
@@ -854,14 +858,15 @@ impl KernelRuntimeState {
     }
 
     /// The call the person talks on goes to the phone's call agent: the button of every client and the agents' tool.
-    /// `start_turn` is false when the call agent itself asked and goes on in the turn it has.
+    /// `start_turn` is false when the call agent itself asked and goes on in the turn it has. It then gets with the
+    /// call what its own turn would have told it.
     pub(super) async fn hand_call_to_agent(
         &self,
         call_id: &str,
         instruction: &str,
         actor: CallActor,
         start_turn: bool,
-    ) -> Result<CallSnapshot, DaemonError> {
+    ) -> Result<(CallSnapshot, Option<String>), DaemonError> {
         let calls = &self.owned.calls;
         let peer = calls.open_call(call_id);
         // Never an id a client made up: only an open call is logged.
@@ -894,8 +899,10 @@ impl KernelRuntimeState {
                 self.publish_calls(vec![back]).await;
                 return Err(error);
             }
+            return Ok((call, None));
         }
-        Ok(call)
+        let briefing = self.call_briefing(&binding, &call, None);
+        Ok((call, Some(briefing)))
     }
 
     /// Refuses the call agent for a call that takes away the phone's internet, before anything on the call changes.
@@ -1601,6 +1608,17 @@ impl KernelRuntimeState {
         call: &CallSnapshot,
         requested_by: Option<&str>,
     ) -> Result<(), DaemonError> {
+        let prompt_text = self.call_briefing(binding, call, requested_by);
+        self.submit_call_prompt_text(binding, prompt_text).await
+    }
+
+    /// What the call agent has to know for the call it is on now.
+    fn call_briefing(
+        &self,
+        binding: &AgentBinding,
+        call: &CallSnapshot,
+        requested_by: Option<&str>,
+    ) -> String {
         let conversation = self.owned.calls.conversation(&call.call_id);
         if let Some(failure) = conversation
             .as_ref()
@@ -1608,13 +1626,12 @@ impl KernelRuntimeState {
         {
             self.live_voice_failure_notice(binding, call, failure);
         }
-        let prompt_text = call_prompt(
+        call_prompt(
             call,
             binding,
             conversation.is_some_and(|conversation| conversation.is_live()),
             requested_by,
-        );
-        self.submit_call_prompt_text(binding, prompt_text).await
+        )
     }
 
     /// Submits a call-agent turn prompt (initial or automatic recovery retry).
@@ -1830,7 +1847,10 @@ impl KernelRuntimeState {
     /// The ringing card: Answer or Decline, from any client of the owner. The first answer wins; the card closes
     /// on every client when the call stops ringing.
     fn ring(&self, call: &CallSnapshot) {
-        self.ring_after(call, None);
+        // The agent was to take it and the phone's microphone stayed on: the card says so.
+        let microphone_on = call.agent_unavailable.as_deref()
+            == Some(registered_words(CALL_CARD_TYPE, MICROPHONE_ON_WORDS));
+        self.ring_after(call, microphone_on.then_some(MICROPHONE_ON_WORDS));
     }
 
     /// `failed` names the card text for the choice that did not go through, when the card comes up again after one.
@@ -2050,6 +2070,11 @@ impl KernelRuntimeState {
             Err(DaemonError::RelayTransport { code, .. }) if code == "call_agent_busy" => {
                 unavailable(CALL_AGENT_ON_CALL)
             }
+            Err(DaemonError::RelayTransport { code, .. })
+                if code == crate::calls::MICROPHONE_STAYED_ON =>
+            {
+                unavailable(registered_words(CALL_CARD_TYPE, MICROPHONE_ON_WORDS))
+            }
             Err(error) => Err(error),
         }
     }
@@ -2121,6 +2146,7 @@ impl KernelRuntimeState {
                 tokio::select! {
                     () = follow_modem_manager("gdbus", |signal| self.reconcile_calls(signal)) => {},
                     () = self.keep_call_agent_ready() => {},
+                    () = self.publish_kernel_ended_calls() => {},
                 }
             }
             #[cfg(unix)]
@@ -2131,7 +2157,21 @@ impl KernelRuntimeState {
                         |signal| self.reconcile_calls(signal),
                     ) => {},
                     () = self.keep_call_agent_ready() => {},
+                    () = self.publish_kernel_ended_calls() => {},
                 }
+            }
+        }
+    }
+
+    /// Stores a call the kernel ended by itself and closes its card at once, without waiting for a signal of the modem.
+    pub(crate) async fn publish_kernel_ended_calls(&self) {
+        let calls = &self.owned.calls;
+        loop {
+            let seen = calls.changes().sequence();
+            if calls.has_unpublished() {
+                self.publish_calls(Vec::new()).await;
+            } else {
+                calls.changes().wait_for_change_after(seen).await;
             }
         }
     }
@@ -2472,6 +2512,7 @@ mod card_copy_tests {
             "instruction_placeholder",
             "decline_failed",
             "answer_failed",
+            "agent_microphone_on",
             "action_failed",
         ]
         .into_iter()

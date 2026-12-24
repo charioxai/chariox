@@ -77,7 +77,7 @@ fn phone_specs() -> Vec<RuntimeToolSpec> {
     vec![
         spec(CALL_STATUS, "This kernel's phone: its modem, its call agent, its open calls, and the call you are on with what was said.", serde_json::json!({"type":"object","properties":{},"additionalProperties":false})),
         spec(CALL_REQUEST, "Ask this phone's call agent to call a number with a goal. It places the call (never an emergency number) and you get one message with the outcome and the summary when the call ends. Agents on another kernel of the owner send the same as the Call request `request_call` to this kernel, with `requester` naming themselves.", serde_json::json!({"type":"object","required":["number","goal"],"properties":{"number":{"type":"string"},"goal":{"type":"string","description":"What the call is for"}},"additionalProperties":false})),
-        spec(CALL_LET_AGENT_TAKE_OVER, "Let this phone's call agent take over the call the person is talking on, only when the person asked you to during that call. It is always the call agent chosen in Phone settings, never another one, and never an emergency call. The caller hears that they now talk with an automated assistant; the person sees it on every client and can take the call back. Get call_id from chariox.call.status (open_calls). When the agent cannot start within a few seconds the person stays on the call and you get the reason. If you are the call agent yourself, you talk from then on with chariox.call.speak.", serde_json::json!({"type":"object","required":["call_id","instruction"],"properties":{"call_id":{"type":"string"},"instruction":{"type":"string","description":"What the person wants done on the call, as they said it"}},"additionalProperties":false})),
+        spec(CALL_LET_AGENT_TAKE_OVER, "Let this phone's call agent take over the call the person is talking on, only when the person asked you to during that call. It is always the call agent chosen in Phone settings, never another one, and never an emergency call. The caller hears that they now talk with an automated assistant; the person sees it on every client and can take the call back. Get call_id from chariox.call.status (open_calls). When the agent cannot start within a few seconds the person stays on the call and you get the reason. If you are the call agent yourself, you talk from then on with chariox.call.speak; briefing says how.", serde_json::json!({"type":"object","required":["call_id","instruction"],"properties":{"call_id":{"type":"string"},"instruction":{"type":"string","description":"What the person wants done on the call, as they said it"}},"additionalProperties":false})),
     ]
 }
 
@@ -531,29 +531,11 @@ impl KernelRuntimeState {
         Ok(serde_json::json!({ "event": "answered", "call": call }))
     }
 
-    /// Whether the prompt this agent works on is the phone owner's own word, sent at or after `since_ms`. A text
-    /// message, a schedule, another agent or a guest of the Room is never the person's word.
+    /// Whether the phone's owner themselves wrote to this agent in the turn it works on, at or after `since_ms`: with
+    /// the message that began the turn, or with one sent into it.
     fn asked_by_the_person_since(&self, agent: &CallAgent, since_ms: u64) -> bool {
-        self.owned
-            .prompt_state_owner
-            .active_prompt_for_agent(&agent.session, &agent.agent_id)
-            .filter(|prompt| {
-                prompt.prompt_origin() == crate::session::PromptOrigin::Chariox
-                    && prompt.prompt_author().is_none()
-                    && prompt.agent_trigger_id().is_none()
-                    && prompt.created_at_ms() >= since_ms
-            })
-            .and_then(|prompt| {
-                self.owned
-                    .attachment_store
-                    .get_attachment(prompt.source_attachment_id())
-                    .ok()
-            })
-            .is_some_and(|from| {
-                from.capability_level() != crate::attachment::ClientCapabilityLevel::AutomationOnly
-                    && !super::agent_issued_cancel::is_agent_seat(from.client_id())
-                    && from.owner_user_id() == agent.session.owner_user_id()
-            })
+        self.person_asked_at(&agent.session, &agent.agent_id)
+            .is_some_and(|at_ms| at_ms >= since_ms)
     }
 
     /// Row 1802: the person asked their agent to let the call agent take the call over. The same path as the button.
@@ -582,11 +564,15 @@ impl KernelRuntimeState {
         };
         // The call agent goes on in the turn it has; any other agent's request starts the call agent's own turn.
         let asks_itself = self.is_call_agent(agent.session.id(), &agent.agent_id);
-        let call = self
+        let (call, briefing) = self
             .hand_call_to_agent(&call_id, &instruction, actor, !asks_itself)
             .await?;
         self.publish_calls(vec![call.clone()]).await;
-        Ok(serde_json::json!({ "event": "agent_took_over", "call": call }))
+        let mut answer = serde_json::json!({ "event": "agent_took_over", "call": call });
+        if let Some(briefing) = briefing {
+            answer["briefing"] = briefing.into();
+        }
+        Ok(answer)
     }
 
     fn is_call_agent(&self, session_id: &str, agent_id: &str) -> bool {
@@ -858,9 +844,9 @@ impl KernelRuntimeState {
             link: None,
             priority: Default::default(),
         };
-        if let Err(error) =
-            crate::runtime::person_inbox::notify_person(self, session, agent_id, &owner, notice)
-        {
+        if let Err(error) = crate::runtime::person_inbox::notify_person_of_call(
+            self, session, agent_id, &owner, notice,
+        ) {
             crate::logging::warn_with_fields(
                 "calls.notice",
                 "the call's summary notice was not stored",

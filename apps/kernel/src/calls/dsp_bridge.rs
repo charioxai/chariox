@@ -255,12 +255,11 @@ impl DspCallBridge {
         })
     }
 
-    fn take_over(
-        &self,
-        saved: &MixerValues,
-        displaced: &[String],
-        audio_use: CallAudioUse,
-    ) -> Result<(), DaemonError> {
+    fn take_over(&self, displaced: &[String], audio_use: CallAudioUse) -> Result<(), DaemonError> {
+        // A person's call starts with the microphone live.
+        if audio_use == CallAudioUse::KernelVoice {
+            self.cut_microphone()?;
+        }
         // Disconnect the other back ends while they still hold the front ends, then connect the pseudo ports.
         for control in displaced {
             self.mixer.set(control, OFF)?;
@@ -271,15 +270,25 @@ impl DspCallBridge {
         for switch in &self.profile.in_call_switches {
             self.mixer.set(switch, ON)?;
         }
-        // A person's call starts with the microphone live.
-        if audio_use == CallAudioUse::KernelVoice
-            && saved.get(self.profile.mic_mux.as_str()).map(String::as_str)
-                != Some(self.profile.mic_cut.as_str())
-        {
-            self.mixer
-                .set(self.profile.mic_mux.as_str(), self.profile.mic_cut.as_str())?;
-        }
         Ok(())
+    }
+
+    /// Takes the phone's microphone off the line before the kernel's voice has the call; a cut that did not take is an
+    /// error, never a call with an open microphone.
+    fn cut_microphone(&self) -> Result<(), DaemonError> {
+        self.put_microphone(self.profile.mic_cut.as_str())
+            .map_err(|error| {
+                crate::logging::warn_with_fields(
+                    "calls.audio",
+                    "the phone's microphone could not be switched off",
+                    serde_json::json!({ "error": error.to_string() }),
+                );
+                super::refuse(
+                    super::MICROPHONE_STAYED_ON,
+                    "The phone could not switch its microphone off.",
+                    true,
+                )
+            })
     }
 
     /// Lets the agent's voice out at the ear or on the loudspeaker. A refusal leaves the person without it and the
@@ -335,6 +344,10 @@ impl DspCallBridge {
         } else {
             &current.saved[self.profile.mic_mux.as_str()]
         };
+        self.put_microphone(target)
+    }
+
+    fn put_microphone(&self, target: &str) -> Result<(), DaemonError> {
         self.mixer.set(self.profile.mic_mux.as_str(), target)?;
         if self
             .mixer
@@ -607,7 +620,7 @@ impl CallAudioBridge for DspCallBridge {
                 return Err(error);
             }
         };
-        if let Err(error) = self.take_over(&saved, &displaced, audio_use) {
+        if let Err(error) = self.take_over(&displaced, audio_use) {
             let _ = self.give_back(&saved, &displaced);
             let _ = self.ask_call_audio(call_id, CallAudioMode::Default);
             if let Some(was_muted) = pre_call_source_muted {
@@ -774,14 +787,10 @@ impl CallAudioBridge for DspCallBridge {
                     false,
                 )
             })?;
-        if current
-            .saved
-            .get(self.profile.mic_mux.as_str())
-            .map(String::as_str)
-            != Some(self.profile.mic_cut.as_str())
-        {
-            self.mixer
-                .set(self.profile.mic_mux.as_str(), self.profile.mic_cut.as_str())?;
+        if let Err(error) = self.cut_microphone() {
+            // The person keeps the call, and with it the microphone as they had it.
+            let _ = self.set_microphone(current, current.route.muted);
+            return Err(error);
         }
         self.mixer
             .set(PLAYBACK_MIXER, if current.route.muted { OFF } else { ON })?;

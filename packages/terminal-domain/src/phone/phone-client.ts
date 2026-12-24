@@ -25,8 +25,11 @@ export const remoteCallAudioMinimumProtocolVersion = 1040
 /** Minimum protocol version where mid-call `CallCommand::HandToAgent` (row 1425) is supported. */
 export const handToAgentMinimumProtocolVersion = 1042
 
-/** The machine gives up after 5 seconds; a machine that does not answer at all must not keep the person waiting. */
-export const handToAgentLimitMs = 7_000
+/**
+ * The machine gives the agent's voice 5 seconds, and checks the internet and switches the sound around it; its answer is
+ * the true one. Only a machine that does not answer at all must not keep the person waiting.
+ */
+export const handToAgentLimitMs = 12_000
 export const handToAgentNotStartedMessage = "Your agent could not start. You are still on the call."
 export const handToAgentUpdateNeededMessage = "Update this phone to let your agent take over a call."
 

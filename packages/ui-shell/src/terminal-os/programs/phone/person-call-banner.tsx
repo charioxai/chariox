@@ -22,6 +22,7 @@ import { displayParty, muteLabel } from "./caller-heading.js"
 import { CallAgentConnecting, CallAgentWhy } from "./call-agent-why.js"
 import { handOverInstructionMaxLength } from "./phone-in-call.js"
 import { PhoneWindow } from "./phone-window.js"
+import { useHandOver } from "./use-hand-over.js"
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
@@ -133,14 +134,14 @@ export const CompactPersonCallBanner = memo(function CompactPersonCallBanner({
     setActionError(null)
   }, [activeCallId, syncCount])
 
-  const perform = async (action: () => Promise<PhoneActionOutcome>) => {
+  const perform = async (action: () => Promise<PhoneActionOutcome>, stillShown = () => true) => {
     setActionError(null)
     try {
       const outcome = await action()
       const notice = applyOutcome(outcome)
       if (notice) setActionError(notice)
     } catch (err) {
-      if (isCallMovedOn(err)) {
+      if (isCallMovedOn(err) || !stillShown()) {
         await bannerActions.resyncStatus().catch(() => {})
         await resync()
         return
@@ -149,8 +150,8 @@ export const CompactPersonCallBanner = memo(function CompactPersonCallBanner({
       throw err
     }
   }
-  const callAction = useAction("phone.banner-action", perform)
-  const handOverAction = useAction("phone.hand-over", perform)
+  const callAction = useAction("phone.banner-action", (action: () => Promise<PhoneActionOutcome>) => perform(action))
+  const handOverAction = useHandOver(activeCallId, perform)
 
   if (!activeCall) return null
 

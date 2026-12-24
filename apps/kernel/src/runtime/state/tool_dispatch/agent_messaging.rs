@@ -569,6 +569,17 @@ impl KernelRuntimeState {
         if let Some((operation_id, fingerprint)) = durable_identity.as_ref() {
             prompt = prompt.with_durable_operation(operation_id, fingerprint);
         }
+        let from_a_guests_agent = self.sends_for_a_guest(session, sender);
+        let comes_into_the_turn = || {
+            if from_a_guests_agent {
+                let guest = crate::session::PromptWriter::Guest;
+                let _ = self.note_someone_writes(session.id(), target.id(), Ok((guest, None)));
+            }
+        };
+        if from_a_guests_agent {
+            let guest = crate::session::PromptWriter::Guest;
+            prompt.mark_written_by(guest, crate::session::unix_epoch_ms());
+        }
         let prepared = self.prepare_local_active_prompt_steer_dispatch(session.id(), &prompt)?;
         if let Some(dispatch) = prepared {
             let _permit = self
@@ -580,6 +591,7 @@ impl KernelRuntimeState {
             {
                 return Ok(agent_message_failure(refusal));
             }
+            comes_into_the_turn();
             self.enqueue_prompt_dispatch(&dispatch).await?;
             let mut sequence = None;
             if let Some(active_prompt_id) = dispatch.target_active_prompt_id.as_deref() {
@@ -649,6 +661,9 @@ impl KernelRuntimeState {
             self.stale_agent_message_sender(session.id(), sender.id(), sender_prompt_id)?
         {
             return Ok(agent_message_failure(refusal));
+        }
+        if target.remote_execution().is_some() {
+            comes_into_the_turn();
         }
         if let Some(provider_run_id) = self
             .steer_remote_agent_message(session.id(), &prompt, None, false)

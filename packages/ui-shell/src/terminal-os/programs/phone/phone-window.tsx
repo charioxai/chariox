@@ -38,6 +38,7 @@ import { PlaceholderView } from "../program-window.js"
 import { PhoneDialpad } from "./phone-dialpad.js"
 import { PhoneInCall } from "./phone-in-call.js"
 import { PhoneRecents, RecentNumberInfo, type RecentsFilter } from "./phone-recents.js"
+import { useHandOver } from "./use-hand-over.js"
 import { phoneProgramStyles } from "./phone-styles.js"
 
 warmHeadStyle("phone-program", phoneProgramStyles)
@@ -261,15 +262,16 @@ export const PhoneWindow = memo(function PhoneWindow({
     }
   }
 
-  const perform = async (action: () => Promise<PhoneActionOutcome>) => {
+  const perform = async (action: () => Promise<PhoneActionOutcome>, stillShown = () => true) => {
     setActionError(null)
     try {
       const outcome = await action()
+      if (!stillShown()) return await resync()
       const notice = applyOutcome(outcome)
       if (notice) setActionError(notice)
     } catch (err) {
       // The call was answered elsewhere, ended, or is no longer active: the window was behind, so it reads the call again.
-      if (isCallMovedOn(err)) {
+      if (isCallMovedOn(err) || !stillShown()) {
         await resync()
         return
       }
@@ -281,9 +283,8 @@ export const PhoneWindow = memo(function PhoneWindow({
       throw err
     }
   }
-  const callAction = useAction("phone.action", perform)
-  // The agent takes seconds to start: meanwhile the person talks, mutes and hangs up as before.
-  const handOverAction = useAction("phone.hand-over", perform)
+  const callAction = useAction("phone.action", (action: () => Promise<PhoneActionOutcome>) => perform(action))
+  const handOverAction = useHandOver(activeCall?.call_id ?? null, perform)
   const busy = callAction.busy
   const runAction = (action: () => Promise<PhoneActionOutcome>) => callAction.run(action)
   // A modem can accept the request and fail later. Only explain the attempt made from this window.
@@ -458,6 +459,7 @@ export const PhoneWindow = memo(function PhoneWindow({
       >
         {activeCall ? (
           <PhoneInCall
+            key={activeCall.call_id}
             call={activeCall}
             contactName={activeContact?.name ?? null}
             photo={activeContact && effectiveContactsData.contacts.find(c => c.id === activeContact.id)?.photo_data_url}

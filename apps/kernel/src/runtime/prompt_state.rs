@@ -2505,6 +2505,84 @@ impl PromptStateOwner {
         queue.insert(position.min(queue.len()), prompt);
     }
 
+    /// The person or a guest writes into the agent's running turn: `Ok` names that turn (`None`: whichever runs),
+    /// `Err` a waiting message sent into it, which counts for whoever wrote it.
+    pub(crate) fn mark_turn_written_by(
+        &self,
+        session: &RuntimeSession,
+        agent_id: &str,
+        turn_or_waiting: Result<(crate::session::PromptWriter, Option<&str>), &str>,
+        at_ms: u64,
+    ) -> Option<WroteInTurn> {
+        let mut owner =
+            crate::runtime::checked_lock::lock_watched("prompt_state_owner", &self.state)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let state = owner.ensure_agent_state(session, agent_id);
+        let (writer, turn) = match turn_or_waiting {
+            Ok(written) => written,
+            Err(waiting) => {
+                let queued = state
+                    .queued_prompts
+                    .iter()
+                    .find(|queued| queued.id() == waiting)?;
+                (queued.writer()?, None)
+            }
+        };
+        let active = state
+            .active_prompt
+            .as_mut()
+            .filter(|active| turn.is_none_or(|turn| active.id() == turn))?;
+        active.mark_written_by(writer, at_ms);
+        Some(WroteInTurn {
+            turn: active.id().to_owned(),
+            writer,
+            at_ms,
+        })
+    }
+
+    /// The message did not reach that turn. The other messages keep their marks.
+    pub(crate) fn take_back_written_by(
+        &self,
+        session: &RuntimeSession,
+        agent_id: &str,
+        wrote: &WroteInTurn,
+    ) {
+        let mut owner =
+            crate::runtime::checked_lock::lock_watched("prompt_state_owner", &self.state)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let state = owner.ensure_agent_state(session, agent_id);
+        if let Some(active) = state
+            .active_prompt
+            .as_mut()
+            .filter(|active| active.id() == wrote.turn)
+        {
+            active.take_back_written_by(wrote.writer, wrote.at_ms);
+        }
+    }
+
+    pub(crate) fn mark_queued_prompt_edited_by_another(
+        &self,
+        session: &RuntimeSession,
+        agent_id: &str,
+        prompt_id: &str,
+        guest_at_ms: Option<u64>,
+    ) {
+        let mut owner =
+            crate::runtime::checked_lock::lock_watched("prompt_state_owner", &self.state)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(queued) = owner
+            .ensure_agent_state(session, agent_id)
+            .queued_prompts
+            .iter_mut()
+            .find(|queued| queued.id() == prompt_id)
+        {
+            queued.mark_not_the_persons();
+            if let Some(at_ms) = guest_at_ms {
+                queued.mark_written_by(crate::session::PromptWriter::Guest, at_ms);
+            }
+        }
+    }
+
     pub(crate) fn set_queued_prompt_local_steer_submitted(
         &self,
         session: &RuntimeSession,
@@ -4340,6 +4418,14 @@ mod tests {
             Some("prompt-active")
         );
     }
+}
+
+/// A turn that the person or a guest wrote into, and the mark to take back if their message does not arrive there.
+#[derive(Debug)]
+pub(crate) struct WroteInTurn {
+    turn: String,
+    writer: crate::session::PromptWriter,
+    at_ms: u64,
 }
 
 #[cfg(test)]

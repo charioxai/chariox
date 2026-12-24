@@ -753,6 +753,7 @@ impl CallService {
         }
         let mut snapshot = tracked.snapshot;
         snapshot.state = CallState::Active;
+        snapshot.agent_unavailable = None;
         snapshot.answered_at_ms = Some(crate::session::unix_epoch_ms());
         snapshot.audit.handler_chosen_by = Some(actor);
         snapshot.audit.disclosure_played = true;
@@ -844,6 +845,7 @@ impl CallService {
                 call: call.clone(),
                 bridge: Some(handle),
                 started_at_ms: now_ms,
+                unaccepted: false,
             },
         );
         let conversation = self.new_conversation(&snapshot.call_id, &binding, &plan);
@@ -1377,23 +1379,34 @@ impl CallService {
                 )
                 .await
         });
-        match tokio::time::timeout(self.hand_over_limit, &mut starting).await {
-            Ok(Ok(started)) => Ok(started),
-            Ok(Err(_)) => Err(not_started()),
-            Err(_) => {
+        let (end, refused) = tokio::select! {
+            started = &mut starting => return started.map_err(|_| not_started()),
+            () = self.call_is_over(&conversation.call_id) => (
+                ConversationEnd::CallEnded,
+                refuse("call_not_found", "The call ended.", false),
+            ),
+            () = tokio::time::sleep(self.hand_over_limit) => {
                 crate::logging::warn_with_fields(
                     "calls.hand_over",
                     "the agent's voice was not ready in time; the person stays on the call",
                     serde_json::json!({ "call_id": conversation.call_id }),
                 );
-                conversation.end(ConversationEnd::PersonTookOver);
-                tokio::spawn(async move {
-                    if let Ok((engine, _)) = starting.await {
-                        engine.close().await;
-                    }
-                });
-                Err(not_started())
+                (ConversationEnd::PersonTookOver, not_started())
             }
+        };
+        conversation.end(end);
+        tokio::spawn(async move {
+            if let Ok((engine, _)) = starting.await {
+                engine.close().await;
+            }
+        });
+        Err(refused)
+    }
+
+    /// Ends when the call is no longer open, whoever ended it.
+    async fn call_is_over(&self, call_id: &str) {
+        while self.open_call(call_id).is_some() {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
     }
 

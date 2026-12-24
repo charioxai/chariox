@@ -91,6 +91,46 @@ impl CachedCommandResult {
     }
 }
 
+impl CachedCommandResult {
+    /// Row 1936: a receipt on disk says that a call request ran and which call it was, never what was said on the
+    /// call. True when something was taken out.
+    fn drop_call_words(&mut self) -> bool {
+        if self.fingerprint.command_type != "call" {
+            return false;
+        }
+        let Some(mut response) = *self.response_value() else {
+            return false;
+        };
+        // The gateway ledger keeps the answer under `ok`.
+        let answer = if response.get("ok").is_some() {
+            &mut response["ok"]
+        } else {
+            &mut response
+        };
+        let Some(stored) = answer.pointer_mut("/Call/result") else {
+            return false;
+        };
+        match serde_json::from_value::<crate::local::CallResult>(stored.clone()) {
+            Ok(mut result) => {
+                let before = result.clone();
+                crate::runtime::router::priority_dispatch::redact_call_words_for_receipt(
+                    &mut result,
+                );
+                if result == before {
+                    return false;
+                }
+                *stored = serde_json::to_value(result).expect("a call result is JSON");
+            }
+            // Another kernel version wrote it: only that the request ran is kept.
+            Err(_) => {
+                *answer = crate::runtime::kernel_gateway::ledger::completed_without_details(answer)
+            }
+        }
+        self.response = serialized_response(&Some(response));
+        true
+    }
+}
+
 fn serialized_response(response: &Option<Value>) -> Option<Arc<RawValue>> {
     response
         .as_ref()
@@ -240,7 +280,9 @@ pub(crate) enum CommandReservation {
 pub(crate) fn request_is_cacheable(request: &LocalDaemonRequest) -> bool {
     // A read is answered again on replay; keeping its result only holds memory.
     // File contents and heartbeats are reads too, so they never enter the cache.
-    if crate::runtime::kernel_gateway::ledger::is_repeatable(request) {
+    if crate::runtime::kernel_gateway::ledger::is_repeatable(request)
+        || crate::runtime::kernel_gateway::ledger::reads_calls(request)
+    {
         return false;
     }
     // Exec byte pages and stdin acknowledgements are owned by the bounded
@@ -544,6 +586,10 @@ impl CommandResultCache {
             .entries
             .retain(|entry| !expired.contains(&entry.entry.command_id));
         retained.compact_after_load |= retained.entries.len() != count;
+        // Up to v0.1.0 the receipts also kept what was said on a call: the file is written anew without it.
+        for entry in &mut retained.entries {
+            retained.compact_after_load |= entry.entry.result.drop_call_words();
+        }
         cache.receipt_retention = Mutex::new(expired);
         if retained.compact_after_load {
             let entries = retained
@@ -1226,6 +1272,20 @@ fn restrict_to_owner(path: &std::path::Path) -> io::Result<()> {
     }
 }
 
+/// The one way a receipt gets into a file, appended or rewritten: the copy in memory may still hold what was said on
+/// a call, for a repeated request of the same client.
+fn write_receipt(file: &mut impl Write, entry: &PersistentCommandResult) -> io::Result<()> {
+    let written = if entry.result.fingerprint.command_type == "call" {
+        let mut entry = entry.clone();
+        entry.result.drop_call_words();
+        serde_json::to_writer(&mut *file, &entry)
+    } else {
+        serde_json::to_writer(&mut *file, entry)
+    };
+    written.map_err(io::Error::other)?;
+    file.write_all(b"\n")
+}
+
 fn append_persistent_result(path: &PathBuf, entry: &PersistentCommandResult) -> io::Result<()> {
     use std::os::unix::fs::OpenOptionsExt;
     let mut file = BufWriter::new(
@@ -1235,8 +1295,7 @@ fn append_persistent_result(path: &PathBuf, entry: &PersistentCommandResult) -> 
             .mode(0o600)
             .open(path)?,
     );
-    serde_json::to_writer(&mut file, entry).map_err(io::Error::other)?;
-    file.write_all(b"\n")?;
+    write_receipt(&mut file, entry)?;
     file.flush()
 }
 
@@ -1266,8 +1325,7 @@ fn rewrite_persistent_results(
         Err(error) => return Err(error),
     }
     for entry in entries {
-        serde_json::to_writer(&mut file, entry).map_err(io::Error::other)?;
-        file.write_all(b"\n")?;
+        write_receipt(&mut file, entry)?;
     }
     file.flush()?;
     file.get_ref().sync_all()?;

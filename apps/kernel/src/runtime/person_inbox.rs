@@ -392,6 +392,45 @@ pub(crate) fn notify_person(
     agent_owner_user_id: &str,
     notice: PersonNotice,
 ) -> Result<String, DaemonError> {
+    store_notice(
+        runtime_state,
+        session,
+        agent_id,
+        agent_owner_user_id,
+        notice,
+        "notice_",
+    )
+}
+
+/// The card id of the notice the kernel writes after an agent's call: its body is what was said and agreed, which
+/// another agent gets only when the person asked (row 1936).
+pub(crate) const CALL_SUMMARY_NOTICE_PREFIX: &str = "call_notice_";
+
+pub(crate) fn notify_person_of_call(
+    runtime_state: &KernelRuntimeState,
+    session: &RuntimeSession,
+    agent_id: &str,
+    agent_owner_user_id: &str,
+    notice: PersonNotice,
+) -> Result<String, DaemonError> {
+    store_notice(
+        runtime_state,
+        session,
+        agent_id,
+        agent_owner_user_id,
+        notice,
+        CALL_SUMMARY_NOTICE_PREFIX,
+    )
+}
+
+fn store_notice(
+    runtime_state: &KernelRuntimeState,
+    session: &RuntimeSession,
+    agent_id: &str,
+    agent_owner_user_id: &str,
+    notice: PersonNotice,
+    card_id_prefix: &str,
+) -> Result<String, DaemonError> {
     if !runtime_state.acts_for_room_owner(session, agent_owner_user_id) {
         return Err(refused(
             "chariox.notify_person notifies the Room's owner; a guest's agent cannot use it. Ask in the Room instead.",
@@ -407,7 +446,10 @@ pub(crate) fn notify_person(
     let stored = runtime_state
         .durable_state_store()
         .record_person_notice(StoredNotice {
-            card_id: format!("notice_{created_at_ms}_{:016x}", rand::random::<u64>()),
+            card_id: format!(
+                "{card_id_prefix}{created_at_ms}_{:016x}",
+                rand::random::<u64>()
+            ),
             owner_user_id: session.owner_user_id().to_owned(),
             session_id: session.id().to_owned(),
             agent_id: agent_id.to_owned(),

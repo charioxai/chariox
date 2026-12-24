@@ -36,6 +36,9 @@ pub struct KernelCommand {
     pub(crate) terminal_lifetime: Option<TerminalLifetime>,
     #[serde(skip)]
     pub(crate) same_computer: bool,
+    /// An agent on another of the owner's kernels sent this through its gateway. `None`: not forwarded for an agent.
+    #[serde(skip)]
+    pub(crate) forwarded_for_agent: Option<ForwardedAgent>,
     pub session_id: Option<String>,
     pub attachment_id: Option<String>,
     pub agent_id: Option<String>,
@@ -49,6 +52,29 @@ pub struct KernelCommand {
     pub payload: Value,
 }
 
+/// The agent a request was forwarded for, as its own kernel describes it (row 1936).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ForwardedAgent {
+    /// An agent in Chariox, and its kernel vouches that the person asked in its current turn.
+    Asked,
+    NotAsked,
+    /// It runs outside Chariox and has no turn there: it came in with an access grant.
+    OutsideChariox,
+}
+
+impl ForwardedAgent {
+    pub(crate) fn of(on_behalf_of: &crate::local::OnBehalfOf) -> Self {
+        let in_chariox = [crate::runtime::state::reach::REACH_PREFIX, "sudo:"]
+            .iter()
+            .any(|prefix| on_behalf_of.grant_id.starts_with(prefix));
+        match (in_chariox, on_behalf_of.person_asked) {
+            (false, _) => Self::OutsideChariox,
+            (true, true) => Self::Asked,
+            (true, false) => Self::NotAsked,
+        }
+    }
+}
+
 impl KernelCommand {
     pub(crate) fn external_grant_id(&self) -> Option<String> {
         // A request a gateway forwards for an external agent names no grant of this kernel.
@@ -58,6 +84,19 @@ impl KernelCommand {
                 == Some(crate::local::KernelConnectionClass::KernelAgent)
                 && self.caller.caller_id.starts_with("sudo:")))
         .then(|| self.caller.caller_id.clone())
+    }
+
+    /// An agent sent this, here or through another kernel's gateway; not the person from a client of theirs.
+    pub(crate) fn is_from_an_agent(&self) -> bool {
+        self.forwarded_for_agent.is_some()
+            || self.caller.metaagent_id.is_some()
+            || matches!(
+                self.caller.connection_class,
+                Some(
+                    crate::local::KernelConnectionClass::ExternalAgent
+                        | crate::local::KernelConnectionClass::KernelAgent
+                )
+            )
     }
 
     /// A command a kernel owner's Room agent sent through its reach tools.
@@ -147,6 +186,7 @@ impl KernelCommand {
             caller,
             terminal_lifetime: None,
             same_computer: false,
+            forwarded_for_agent: None,
             session_id: metadata.session_id,
             attachment_id: metadata.attachment_id,
             agent_id: metadata.agent_id,

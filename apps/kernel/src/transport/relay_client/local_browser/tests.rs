@@ -899,7 +899,7 @@ fn local_browser_wire_includes_direct_renewal() {
     });
     assert_eq!(
         format!("{:x}", Sha256::digest(serde_json::to_vec(&wire).unwrap())),
-        "02653b69cc58e35ab2a783cd90baa1f1d60fa7adca188e453801f22199519843"
+        "760cfafd885cc81e480b7663d490759eb17ed94d14ad2dc21684f7ebb46850a1"
     );
 }
 
@@ -2092,7 +2092,7 @@ fn mp08_local_browser_expires_in_1014_snapshot_and_hash() {
     );
     assert_eq!(
         format!("{:x}", Sha256::digest(bytes)),
-        "b7aad86b0cd30fb13c26dfe07522fc54f193069b4b3a1606913ea1c143726451"
+        "cf7fc8b568379e9e06d1e9386d306c3eabef830305594b728ba5c710fef32692"
     );
     let fixture: serde_json::Value = serde_json::from_slice(bytes).unwrap();
     assert_eq!(

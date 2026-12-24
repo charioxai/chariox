@@ -43,7 +43,9 @@ pub struct CallRequest {
 impl CallRequest {
     /// Call ops an owner's agent may send (through the owner's gateway, from any of the owner's
     /// kernels): requesting a call from this phone's call agent, and read-only call status,
-    /// Recents history, and call transcripts (Row 1370). Active call control stays with the person
+    /// Recents history, and call transcripts (Row 1370). What was said is held back unless the person
+    /// asked in that agent's turn, and always while the phone is locked (row 1936, `CallTexts`).
+    /// Active call control stays with the person
     /// or the designated call agent's `chariox.call.*` tools.
     pub fn open_to_agents(&self) -> bool {
         matches!(
