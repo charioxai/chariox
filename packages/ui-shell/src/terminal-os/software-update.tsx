@@ -79,6 +79,9 @@ function countSummary(readyCount: number, applyingCount: number): string {
   return "Updating…"
 }
 
+/** The notice of a machine that can no longer save sends the person here to look for this one thing. */
+const noNewerChariox = "No newer Chariox yet. Look here again later."
+
 export const SoftwareUpdate = memo(function SoftwareUpdate({
   updates,
   renderOutdatedUpgrade,
@@ -234,7 +237,7 @@ export const SoftwareUpdate = memo(function SoftwareUpdate({
       ) : lines.length === 0 ? (
         <div className="settings-kernels">
           <SettingsRow
-            label={!machineReported ? "No machine reports its updates yet." : notSaving ? "No newer Chariox yet. Look here again later." : "Everything is up to date."}
+            label={!machineReported ? "No machine reports its updates yet." : notSaving ? noNewerChariox : "Everything is up to date."}
             className="software-update-row"
             data-update-empty
           />
@@ -299,6 +302,12 @@ export const SoftwareUpdate = memo(function SoftwareUpdate({
                 <p className="software-update-note">The machine restarts Chariox; running agents continue.</p>
               )}
             </section>
+          ) : null}
+
+          {notSaving && machineReported && !charioxLine ? (
+            <div className="settings-kernels">
+              <SettingsRow label={noNewerChariox} className="software-update-row" data-update-empty />
+            </div>
           ) : null}
 
           {providerLines.length > 0 ? (

@@ -415,6 +415,11 @@ fn saved_snapshot_restore_crashes_before_and_after_commit_replay_idempotently_af
             Err(Error::StorageUnavailable)
         ));
         assert!(f.store.require_writer_healthy().is_err());
+        assert_eq!(
+            f.store.writer_condition(),
+            crate::durable_state::storage_full::DurableWriterCondition::Stopped,
+            "whatever is refused after this has its notice"
+        );
         // The writer commits only structured state and its receipt. Even an
         // after-commit interruption leaves bytes untouched until recovery.
         assert_eq!(data.read_file("fixture-file", 64).unwrap(), b"prior");

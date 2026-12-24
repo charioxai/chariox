@@ -2070,13 +2070,7 @@ fn run_durable_writer_with(
     event_writes: Arc<DurableEventWriteTracker>,
     deadline_clock: Arc<agent_lifecycle::DeadlineClockState>,
 ) {
-    struct MarkStopped(Arc<DurableWriterHealth>);
-    impl Drop for MarkStopped {
-        fn drop(&mut self) {
-            self.0.fatal.store(true, Ordering::Release);
-        }
-    }
-    let _stopped = MarkStopped(health.clone());
+    let _stopped = writer_fence::MarkStopped(health.clone());
     let mut storage = storage_full::StorageProbe::new(&connection);
     let mut pending = None;
     loop {
@@ -2132,8 +2126,7 @@ fn run_durable_writer_with(
             }
             #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
             DurableWriterRequest::AppRestore(request) => {
-                if app_snapshot_restore::execute(&mut connection, *request, &health.fatal) {
-                    health.fatal.store(true, Ordering::Release);
+                if app_snapshot_restore::execute(&mut connection, *request, &health) {
                     break;
                 }
                 continue;

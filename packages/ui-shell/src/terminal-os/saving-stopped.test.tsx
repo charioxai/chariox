@@ -163,10 +163,16 @@ test("row 2135 without a newer Chariox, Software Update of a machine that can no
   assert.equal(await words(["k2"]), "Everything is up to date.")
   assert.equal(await words([]), "Everything is up to date.")
   assert.equal(await words(["k1"], false), "No machine reports its updates yet.", "nothing is claimed before the machine answered")
+  const codex = { entry: { installId: "codex-1", machineId: "m1", componentId: "codex", installedVersion: "0.1.0", availableVersion: "0.2.0", status: "available", servingKernelIds: ["k1"] }, reportedBy: "k1", machineName: "studio" }
+  assert.equal(await words(["k1"], true, [codex]), "No newer Chariox yet. Look here again later.", "said too when only a provider has an update")
+  const sentence = host.querySelector("[data-update-empty]"), providers = host.querySelector("[aria-label='Providers']")
+  assert.ok(sentence && providers && sentence.compareDocumentPosition(providers) & 4, "above the providers, which stay")
+  assert.equal(await words([], true, [codex]), undefined, "a machine that saves lists its providers as before")
   const newer = { entry: { installId: "chariox-1", machineId: "m1", componentId: "chariox", installedVersion: "0.1.0", availableVersion: "0.9.9", status: "available", servingKernelIds: ["k1"] }, reportedBy: "k1", machineName: "studio" }
   const offers = async (notSaving: readonly string[]) => { await words(notSaving, true, [newer]); return [Boolean(host.querySelector("[data-action='update-component']")), Boolean(host.querySelector("[aria-label^='More actions for']"))] }
   assert.deepEqual(await offers([]), [true, true], "Update, and the menu with Skip")
   assert.deepEqual(await offers(["k1"]), [true, false], "Update stays; the way out cannot be skipped")
+  assert.equal(host.querySelector("[data-update-empty]"), null, "a newer Chariox is there, so nothing says it is not")
 })
 
 test("row 2135 a skipped Chariox is offered again while its machine can no longer save; other skipped releases stay away", () => {

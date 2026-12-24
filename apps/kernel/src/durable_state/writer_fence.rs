@@ -51,6 +51,20 @@ impl DurableWriterHealth {
     }
 }
 
+/// Marks the writer stopped when its thread ends. Ending because the kernel closes is no news for
+/// the owner; ending by a panic is a stop like any other, so it raises the same notice.
+pub(super) struct MarkStopped(pub(super) Arc<DurableWriterHealth>);
+
+impl Drop for MarkStopped {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.0.stop_uncertain("writer_panicked");
+        } else {
+            self.0.fatal.store(true, Ordering::Release);
+        }
+    }
+}
+
 pub(super) fn fenced_writer_error() -> DaemonError {
     DaemonError::LocalTransport {
         operation: "durable_state.fenced",
@@ -61,6 +75,27 @@ pub(super) fn fenced_writer_error() -> DaemonError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::durable_state::storage_full::DurableWriterCondition;
+
+    #[test]
+    fn a_writer_that_panicked_is_a_stop_the_owner_hears_about_but_a_closed_one_is_not() {
+        for (panics, condition) in [
+            (true, DurableWriterCondition::Stopped),
+            (false, DurableWriterCondition::Writable),
+        ] {
+            let health = Arc::new(DurableWriterHealth::default());
+            let held = MarkStopped(health.clone());
+            let ended = std::thread::spawn(move || {
+                let _held = held;
+                assert!(!panics, "the writer's thread ends by a panic");
+            })
+            .join();
+            assert_eq!(ended.is_err(), panics);
+            assert!(health.fatal.load(Ordering::Acquire), "no more writes");
+            assert_eq!(health.condition(), condition);
+        }
+    }
+
     #[test]
     fn fatal_fence_discards_queued_writes_and_waits_for_actual_writer_exit() {
         struct Scratch(PathBuf);
