@@ -37,7 +37,7 @@ async function pane(t: TestContext, options: { readonly phone?: boolean; readonl
       return options.change ? options.change(request.UpdateAgentTrigger) : { AgentTriggerUpdated: { trigger: { source: { visitor_access: { ...off, ...visitor_access } } } } }
     },
   } as unknown as Navigator
-  const show = (banner: RoomBanner) => act(async () => root.render(<RoomWork navigator={navigator} agent={agent} name="desk" banners={[banner]} readOnly={options.readOnly === true} />))
+  const show = (banner: RoomBanner, readOnly = options.readOnly === true) => act(async () => root.render(<RoomWork navigator={navigator} agent={agent} name="desk" banners={[banner]} readOnly={readOnly} />))
   return { show, changes }
 }
 
@@ -107,6 +107,18 @@ test("a machine without this choice, and somebody who only reads, get no Visitor
   const reading = await pane(t, { readOnly: true })
   await reading.show(address(off))
   assert.equal(document.querySelectorAll("[data-action=address-visitors]").length, 0)
+})
+
+test("a menu whose button went away stays closed when the button comes back", async t => {
+  const { show } = await pane(t)
+  await show(address(off))
+  await press("[data-action=address-visitors]")
+  assert.ok(sentence())
+  await show(address(off), true)
+  assert.equal(sentence(), undefined)
+  await show(address(off), false)
+  assert.ok(query("[data-action=address-visitors]"))
+  assert.equal(sentence(), undefined, "it would hang at a button that is no longer there")
 })
 
 test("on a phone the switches lie in the address's own sheet", async t => {

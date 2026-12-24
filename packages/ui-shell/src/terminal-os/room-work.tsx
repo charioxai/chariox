@@ -100,6 +100,7 @@ export const RoomWork = memo(function RoomWork({ deskActive = true, navigator, a
     if (!selected) { inspect(null); if (phone) { setEditing(null); setEditingGoal(null) } }
   }, [phone, selected])
   const address = !phone && !readOnly && visitorsOf ? current.find(banner => banner.triggerId === visitorsOf.triggerId && banner.visitorAccess) : undefined
+  useEffect(() => { if (visitorsOf && !address) setVisitorsOf(null) }, [visitorsOf, address])
   const visitors = (banner: RoomBanner) => ({ agent, ask: (request: Record<string, unknown>) => navigator.requestKernel(agent.kernelId, request), access: banner.visitorAccess!, allow: (permission: VisitorPermission, on: boolean) => { void triggers.allow(banner.triggerId!, permission, on) } })
   const isUnfinishedGoal = (goal: RoomBanner["goal"]) => goal !== undefined && goal.state !== "completed" && goal.state !== "cancelled"
   const workActions = (banner: RoomBanner) => {
