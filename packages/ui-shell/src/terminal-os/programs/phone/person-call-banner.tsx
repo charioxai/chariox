@@ -21,7 +21,7 @@ import { Icon } from "../../icon.js"
 import { displayParty, muteLabel } from "./caller-heading.js"
 import { CallAgentConnecting, CallAgentWhy } from "./call-agent-why.js"
 import { handOverInstructionMaxLength } from "./phone-in-call.js"
-import { PhoneWindow } from "./phone-window.js"
+import { audioRouteFailureMessage, callActionErrorDismissMs, isStickyCallAudioWarning, PhoneWindow } from "./phone-window.js"
 import { useHandOver } from "./use-hand-over.js"
 
 function errorMessage(error: unknown): string {
@@ -113,7 +113,9 @@ export const CompactPersonCallBanner = memo(function CompactPersonCallBanner({
     if (onExpandedChange) onExpandedChange(next)
     else setUncontrolledExpanded(next)
   }
-  const [actionError, setActionError] = useState<string | null>(null)
+  const [actionError, setActionError] = useState<{ readonly message: string; readonly nonce: number } | null>(null)
+  const showActionError = (message: string) => setActionError(current => ({ message, nonce: (current?.nonce ?? 0) + 1 }))
+  const [showHandOverWhy, setShowHandOverWhy] = useState(false)
   const {
     client,
     status,
@@ -132,21 +134,32 @@ export const CompactPersonCallBanner = memo(function CompactPersonCallBanner({
 
   useEffect(() => {
     setActionError(null)
+    setShowHandOverWhy(false)
   }, [activeCallId, syncCount])
+
+  useEffect(() => {
+    if (!handOverUnavailable) setShowHandOverWhy(false)
+  }, [handOverUnavailable])
+
+  useEffect(() => {
+    if (!actionError || isStickyCallAudioWarning(actionError.message)) return
+    const timer = setTimeout(() => setActionError(null), callActionErrorDismissMs)
+    return () => clearTimeout(timer)
+  }, [actionError])
 
   const perform = async (action: () => Promise<PhoneActionOutcome>, stillShown = () => true) => {
     setActionError(null)
     try {
       const outcome = await action()
       const notice = applyOutcome(outcome)
-      if (notice) setActionError(notice)
+      if (notice) showActionError(notice)
     } catch (err) {
       if (isCallMovedOn(err) || !stillShown()) {
         await bannerActions.resyncStatus().catch(() => {})
         await resync()
         return
       }
-      setActionError(errorMessage(err))
+      showActionError(errorMessage(err))
       throw err
     }
   }
@@ -166,9 +179,15 @@ export const CompactPersonCallBanner = memo(function CompactPersonCallBanner({
   const controlsDisabled = callAction.busy
   const personTalks = activeCall.state === "active" && activeCall.handler.kind === "person"
   const canHandOver = personTalks && handOverUnavailable === null
-  const lineIsText = personTalks && (Boolean(handOverUnavailable) || handOverAction.busy)
+  const lineIsText = personTalks && ((showHandOverWhy && Boolean(handOverUnavailable)) || handOverAction.busy)
   const handOver = () => {
     if (controlsDisabled || handOverAction.busy) return
+    if (handOverUnavailable) {
+      setActionError(null)
+      setShowHandOverWhy(true)
+      return
+    }
+    if (!canHandOver) return
     // The words stay for the next press when the agent could not start.
     void handOverAction.run(() => bannerActions.handToAgent(activeCall.call_id, instruction.trim() || undefined)).then(done => { if (done) setInstruction("") })
   }
@@ -264,7 +283,7 @@ export const CompactPersonCallBanner = memo(function CompactPersonCallBanner({
                 placeholder="Tell your agent what to do (optional)" aria-label="Tell your agent what to do (optional)" enterKeyHint="go"
                 onChange={event => setInstruction(event.currentTarget.value)} />
             </form>
-          ) : personTalks && handOverUnavailable ? <CallAgentWhy unavailable={handOverUnavailable} kernelId={kernel.id} /> : null}
+          ) : personTalks && showHandOverWhy && handOverUnavailable ? <CallAgentWhy unavailable={handOverUnavailable} kind="active" kernelId={kernel.id} /> : null}
         </div>
 
         <div className="person-call-banner-actions" role="group" aria-label="Call controls">
@@ -274,7 +293,17 @@ export const CompactPersonCallBanner = memo(function CompactPersonCallBanner({
             data-action="phone-mute"
             aria-pressed={activeCall.muted}
             disabled={controlsDisabled}
-            onClick={() => { void callAction.run(() => bannerActions.setAudioRoute(activeCall.call_id, !activeCall.muted, activeCall.speaker)) }}
+            onClick={() => {
+              void callAction.run(async () => {
+                try {
+                  return await bannerActions.setAudioRoute(activeCall.call_id, !activeCall.muted, activeCall.speaker)
+                } catch (err) {
+                  if (isCallMovedOn(err)) throw err
+                  await bannerActions.resyncStatus().catch(() => {})
+                  throw new Error(audioRouteFailureMessage(err, "mute", activeCall))
+                }
+              })
+            }}
           >
             <Icon name={activeCall.muted ? "mic-off" : "mic"} />
             <span>{muteLabel(activeCall)}</span>
@@ -285,7 +314,17 @@ export const CompactPersonCallBanner = memo(function CompactPersonCallBanner({
             data-action="phone-speaker"
             aria-pressed={activeCall.speaker}
             disabled={controlsDisabled}
-            onClick={() => { void callAction.run(() => bannerActions.setAudioRoute(activeCall.call_id, activeCall.muted, !activeCall.speaker)) }}
+            onClick={() => {
+              void callAction.run(async () => {
+                try {
+                  return await bannerActions.setAudioRoute(activeCall.call_id, activeCall.muted, !activeCall.speaker)
+                } catch (err) {
+                  if (isCallMovedOn(err)) throw err
+                  await bannerActions.resyncStatus().catch(() => {})
+                  throw new Error(audioRouteFailureMessage(err, "speaker", activeCall))
+                }
+              })
+            }}
           >
             <Icon name="speaker" />
             <span>Speaker</span>
@@ -295,7 +334,7 @@ export const CompactPersonCallBanner = memo(function CompactPersonCallBanner({
               type="button"
               className="person-call-control"
               data-action="phone-hand-to-agent"
-              disabled={controlsDisabled || handOverAction.busy || !canHandOver}
+              disabled={controlsDisabled || handOverAction.busy}
               onClick={handOver}
             >
               <span>Let agent take over</span>
@@ -315,7 +354,7 @@ export const CompactPersonCallBanner = memo(function CompactPersonCallBanner({
         </div>
       </div>
 
-      {actionError ? <small className="person-call-banner-error" role="alert">{actionError}</small> : null}
+      {actionError ? <small className="person-call-banner-error" role="alert">{actionError.message}</small> : null}
     </div>
   )
 })

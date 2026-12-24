@@ -29,6 +29,7 @@ import {
 import { DataProvider } from "../../data/data-context.js"
 import { OpenCallAgentRemedyContext } from "../../pane-turn-info.js"
 import { SelectedMachineContext } from "../../selected-machine.js"
+import { PhoneInCall } from "./phone-in-call.js"
 import { PhoneWindow } from "./phone-window.js"
 import { phoneProgramStyles } from "./phone-styles.js"
 
@@ -90,6 +91,7 @@ class FakePhoneClient implements KernelPhoneClient {
   historyTranscripts = new Map<string, readonly CallTranscriptLine[]>()
   readCallError: Error | null = null
   handToAgentError: Error | null = null
+  setAudioRouteError: Error | null = null
   historyCalls: CallSnapshot[] = [...sampleHistory]
   contactList: PhoneContact[] = [...sampleContacts]
   initialPlaceState: CallSnapshot["state"] = "active"
@@ -189,6 +191,7 @@ class FakePhoneClient implements KernelPhoneClient {
   }
   async setAudioRoute(callId: string, muted: boolean, speaker: boolean): Promise<PhoneActionOutcome> {
     this.log.push(`route:${callId}:m=${muted}:s=${speaker}`)
+    if (this.setAudioRouteError) throw this.setAudioRouteError
     const next: CallSnapshot = { ...this.openCalls[0]!, muted, speaker }
     this.openCalls = [next]
     return { kind: "call", detail: { call: next, lines: this.transcriptLines, next_seq: this.transcriptLines.length } }
@@ -671,14 +674,13 @@ test("row 1038 answered from the card: the window follows the calls feed, waits 
   await feed([active])
   assert.equal(host.querySelector("[data-phone-incall]")?.getAttribute("data-call-state"), "active", "the feed's answered call replaces the ringing one")
 
-  // A refusal that is not the call's state shows the kernel's own sentence, which the person can dismiss.
+  // A refusal that is not the call's state shows one short inline line inside the call screen, and clears on the next press or after 5 s.
   replies.set_audio_route = [callRefusal("call_audio_failed", "The speaker could not be switched on."), callRefusal("call_audio_failed", "The speaker could not be switched on.")]
   await click("[data-action='phone-speaker']")
+  assert.equal(host.querySelector(".phone-window > .phone-error"), null, "active call shows no top red error box")
   assert.equal(errorText()?.includes("The speaker could not be switched on."), true)
   assert.equal(host.querySelector("[data-action='phone-speaker']")?.getAttribute("aria-pressed"), "false")
   assert.doesNotMatch(errorText() ?? "", /kernel|code|call_|request failed/i)
-  await click("[data-action='dismiss-phone-error']")
-  assert.equal(errorText(), null, "the error closes")
   await click("[data-action='phone-speaker']")
   assert.ok(errorText(), "a new failure shows again")
 
@@ -1281,16 +1283,17 @@ test("row 1425: Let agent take over is hidden without a configured Call Agent an
   assert.ok(host2.querySelector("[data-action='phone-hand-to-agent']"), "stays on active person call after refusal")
 })
 
-test("row 1801: a call the agent cannot take over says why and leads to the settings page, in place of the button", async t => {
+test("row 1801 & row 2241: a call the agent cannot take over stays quiet until pressed, sends nothing, and leads to the settings page", async t => {
   const client = new FakePhoneClient()
   const opened: string[] = []
   const wrap = (children: ReactNode) =>
     <OpenCallAgentRemedyContext.Provider value={(kernelId, remedy) => { opened.push(`${kernelId}:${remedy}`) }}>{children}</OpenCallAgentRemedyContext.Provider>
   const reason = "Your agent can’t take over: this call cuts the phone’s internet. On Wi-Fi it can."
+  const shortReason = "On Wi-Fi your agent can take over."
   const agent = { provider: "openai", model: "demo-model", account_id: null }
   const cases: readonly (readonly [PhoneStatus["policy"], PhoneStatus["call_agent"], string, string | null])[] = [
     [{ call_agent: null }, null, "Choose a call agent in Phone settings.", "call_agent"],
-    [{ call_agent: agent }, { ...agent, availability: { state: "unavailable", reason, remedy: "wifi" } }, reason, "wifi"],
+    [{ call_agent: agent }, { ...agent, availability: { state: "unavailable", reason, remedy: "wifi" } }, shortReason, "wifi"],
     [{ call_agent: agent }, { ...agent, availability: { state: "busy" } }, "Your agent is working on something else.", null],
   ]
   for (const [policy, callAgent, words, remedy] of cases) {
@@ -1300,8 +1303,11 @@ test("row 1801: a call the agent cannot take over says why and leads to the sett
     const { host, click } = await mountPhone(t, client, 52_000, undefined, false, wrap)
     await click("[data-dial-key='5']")
     await click("[data-action='phone-place-call']")
-    assert.equal(host.querySelector<HTMLButtonElement>("[data-action='phone-hand-to-agent']")?.disabled, true, `the button stays, greyed out: ${words}`)
+    assert.equal(host.querySelector<HTMLButtonElement>("[data-action='phone-hand-to-agent']")?.disabled, false, `the button stays enabled: ${words}`)
     assert.ok(!host.querySelector("[data-hand-over-instruction]"), "nothing to tell an agent that cannot take over")
+    assert.equal(host.querySelector("[data-call-agent-why]"), null, `call screen stays quiet before press: ${words}`)
+
+    await click("[data-action='phone-hand-to-agent']")
     const why = host.querySelector<HTMLElement>("[data-call-agent-why]")
     assert.equal(why?.textContent, words)
     if (remedy) {
@@ -1310,7 +1316,7 @@ test("row 1801: a call the agent cannot take over says why and leads to the sett
     } else assert.equal(why?.tagName, "P", "no page helps, so the sentence is no button")
     assert.ok(host.querySelector("[data-action='phone-hangup']"))
   }
-  assert.ok(!client.log.some(entry => entry.startsWith("hand_to_agent")))
+  assert.ok(!client.log.some(entry => entry.startsWith("hand_to_agent")), "pressing while unavailable must not send anything to the call")
 })
 
 test("row 1801: the optional line goes to the agent with the hand-over, and the button works without it", async t => {
@@ -1365,15 +1371,141 @@ test("row 1802: the locked phone hands the call over with the button alone", asy
   assert.deepEqual(client.log.filter(entry => entry.startsWith("hand_to_agent")), ["hand_to_agent:live-1"])
 })
 
-test("row 1802: the locked phone says why the agent cannot take over and opens no page", async t => {
+test("row 1802 & row 2241: the locked phone stays quiet until pressed, shows the short reason itself, and opens no page", async t => {
   const client = new FakePhoneClient()
   const reason = "Your agent can’t take over: this call cuts the phone’s internet. On Wi-Fi it can."
   client.callAgent = { provider: "hidden", model: "hidden", account_id: null, availability: { state: "unavailable", reason, remedy: "wifi" } }
   const host = await lockedCall(t, client)
+  assert.equal(host.querySelector("[data-call-agent-why]"), null, "locked call screen starts quiet")
+  const button = host.querySelector<HTMLButtonElement>("[data-action='phone-hand-to-agent']")
+  assert.equal(button?.disabled, false, "Let agent take over stays pressable on locked phone")
+  await act(async () => { button!.click() })
+  await settle()
   const why = host.querySelector("[data-call-agent-why]")
-  assert.equal(why?.textContent, reason)
+  assert.equal(why?.textContent, "On Wi-Fi your agent can take over.")
   assert.equal(why?.tagName, "P")
-  assert.equal(host.querySelector<HTMLButtonElement>("[data-action='phone-hand-to-agent']")?.disabled, true)
+  assert.ok(!client.log.some(entry => entry.startsWith("hand_to_agent")), "pressing on locked phone while unavailable sends nothing")
+})
+
+test("row 2241: when Wi-Fi returns mid-call the revealed reason clears and the same press hands over", async t => {
+  const client = new FakePhoneClient()
+  const agent = { provider: "openai", model: "demo-model", account_id: null }
+  const reason = "Your agent can’t take over: this call cuts the phone’s internet. On Wi-Fi it can."
+  client.policy = { call_agent: agent }
+  client.callAgent = { ...agent, availability: { state: "unavailable", reason, remedy: "wifi" } }
+  const store = createDataStore({ principal: "person", persistence: null })
+  const { host, click } = await mountPhone(t, client, 52_000, store)
+  await click("[data-dial-key='5']")
+  await click("[data-action='phone-place-call']")
+  await click("[data-action='phone-hand-to-agent']")
+  assert.equal(host.querySelector("[data-call-agent-why]")?.textContent, "On Wi-Fi your agent can take over.")
+  assert.deepEqual(client.log.filter(e => e.startsWith("hand_to_agent")), [])
+
+  // Wi-Fi comes back mid-call: reason clears and pressing the same button now works.
+  client.callAgent = { ...agent, availability: { state: "ready" } }
+  await act(async () => {
+    store.put(phoneStatusResource, phoneKernel.id, undefined, {
+      voice_capable: true,
+      policy: client.policy,
+      call_agent: client.callAgent,
+      open_calls: client.openCalls,
+      missed_count: 0,
+    })
+  })
+  await settle()
+  assert.equal(host.querySelector("[data-call-agent-why]"), null, "reason disappears when Wi-Fi returns")
+  await click("[data-action='phone-hand-to-agent']")
+  assert.deepEqual(client.log.filter(e => e.startsWith("hand_to_agent")), ["hand_to_agent:live-1"])
+})
+
+test("row 2241: loudspeaker failure shows one short inline line, keeps true button state, and disappears after 5 s", async t => {
+  const client = new FakePhoneClient()
+  const agent = { provider: "openai", model: "demo-model", account_id: null }
+  client.policy = { call_agent: agent }
+  client.callAgent = { ...agent, availability: { state: "unavailable", reason: "Your agent can’t take over: this call cuts the phone’s internet. On Wi-Fi it can.", remedy: "wifi" } }
+  client.openCalls = [{ call_id: "live-1", direction: "inbound", number: "0305550199", state: "active", handler: { kind: "person" }, voice_mode: "none", muted: false, speaker: false, started_at_ms: 1_000, missed: false }]
+  client.setAudioRouteError = new Error("The phone could not confirm the microphone or speaker change. Try again.")
+  const host = await lockedCall(t, client)
+
+  t.mock.timers.enable({ apis: ["setTimeout"] })
+  try {
+    const speaker = () => host.querySelector<HTMLButtonElement>("[data-action='phone-speaker']")!
+    assert.equal(speaker().getAttribute("aria-pressed"), "false")
+    await act(async () => { speaker().click() })
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); await Promise.resolve() })
+    assert.equal(host.querySelector(".phone-window > .phone-error"), null, "no top red error box during call")
+    assert.equal(host.querySelector("[data-phone-incall] [data-phone-error] .phone-error-text")?.textContent, "Speaker didn’t switch. Still off.")
+    assert.equal(speaker().getAttribute("aria-pressed"), "false", "button shows true off state after refusal")
+
+    // Still visible at 4.9 s, gone at 5 s.
+    await act(async () => { t.mock.timers.tick(4_900) })
+    assert.ok(host.querySelector("[data-phone-error]"), "error still shown just before 5 s")
+    await act(async () => { t.mock.timers.tick(100) })
+    assert.equal(host.querySelector("[data-phone-error]"), null, "error gone after 5 s")
+    assert.equal(speaker().getAttribute("aria-pressed"), "false", "button still shows true state after error clears")
+  } finally {
+    t.mock.timers.reset()
+  }
+})
+
+test("row 2241: PhoneInCall hides voice fallback banner and uses plain Call ended for ended calls", async t => {
+  const host = document.createElement("div")
+  document.body.appendChild(host)
+  const root = createRoot(host)
+  t.after(async () => { await act(async () => { root.unmount() }); host.remove() })
+  const endedWithFallback: CallSnapshot = {
+    call_id: "ended-1", direction: "outbound", number: "+15550101", state: "ended", end_reason: "remote_ended",
+    handler: { kind: "person" }, voice_mode: "cascade", voice_fallback: "Using Standard because Live failed.",
+    muted: false, speaker: false, started_at_ms: 1_000, ended_at_ms: 5_000, missed: false,
+  }
+  await act(async () => {
+    root.render(
+      <PhoneInCall
+        call={endedWithFallback}
+        contactName="Ada"
+        photo={null}
+        lines={[]}
+        nowMs={6_000}
+        busy={false}
+        onToggleMute={() => {}}
+        onToggleSpeaker={() => {}}
+        onSendDtmf={() => {}}
+        onAnswer={() => {}}
+        onDecline={() => {}}
+        onHangup={() => {}}
+        onTakeOver={() => {}}
+      />,
+    )
+  })
+  assert.equal(host.querySelector("[data-call-voice-fallback]"), null, "no Using Standard box on running/ended PhoneInCall")
+  assert.equal(host.querySelector("[data-call-status-line]")?.textContent, "Call ended", "never shows raw end_reason")
+})
+
+test("row 2241: calls_audio_not_restored stays visible past 5 s so the person knows the other side may not hear them", async t => {
+  const client = new FakePhoneClient()
+  client.openCalls = [{
+    call_id: "live-audio-warn", direction: "inbound", number: "+358405550101", state: "active",
+    handler: { kind: "person" }, voice_mode: "none", muted: false, speaker: false,
+    started_at_ms: 1_000, answered_at_ms: 2_000, missed: false,
+  }]
+  const warning = "The phone could not restore the previous audio settings. Check the speaker and microphone, then try again."
+  client.setAudioRoute = async () => { throw new Error(warning) }
+  const { host } = await mountPhone(t, client)
+  t.mock.timers.enable({ apis: ["setTimeout"] })
+  try {
+    const speaker = host.querySelector<HTMLButtonElement>("[data-action='phone-speaker']")!
+    await act(async () => { speaker.click() })
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); await Promise.resolve() })
+    assert.equal(host.querySelector("[data-phone-error] .phone-error-text")?.textContent, warning)
+    await act(async () => { t.mock.timers.tick(6_000) })
+    assert.equal(
+      host.querySelector("[data-phone-error] .phone-error-text")?.textContent,
+      warning,
+      "calls_audio_not_restored stays visible past the 5 s transient dismiss window",
+    )
+  } finally {
+    t.mock.timers.reset()
+  }
 })
 
 test("row 1802: while the agent connects the person talks on, and a start that fails gives the button back with the words", async t => {
