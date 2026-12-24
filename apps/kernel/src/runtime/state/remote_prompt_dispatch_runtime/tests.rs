@@ -2734,6 +2734,59 @@ mod receipt_reconciliation {
         );
     }
 
+    // Row 1894: a message the worker puts back was already written into the conversation when it
+    // first started. Starting it again writes no second copy; one behind it is written once.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_message_the_worker_put_back_is_in_the_conversation_once() {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("fake relay listener should bind");
+        let relay_url = format!("ws://{}", listener.local_addr().unwrap());
+        let fixture = make_receipt_reconciliation_fixture(&relay_url, "put-back-once").await;
+        let (session_id, agent_id) = (&fixture.session_id, &fixture.agent_id);
+        let owned = &fixture.runtime.owned;
+        let written = |prompt_id: &str| {
+            let key = format!("prompt:{prompt_id}");
+            owned
+                .operational_history_store
+                .load_session_history_entries(session_id, Some(agent_id))
+                .expect("the conversation should load")
+                .iter()
+                .filter(|entry| entry.merge_key.as_deref() == Some(key.as_str()))
+                .count()
+        };
+        let put_back = |dispatch: &crate::app::KernelRemotePromptDispatch| {
+            assert!(matches!(
+                owned
+                    .defer_remote_dispatch_for_memory(dispatch, "Waiting for the other machine")
+                    .expect("the message goes back into the queue"),
+                super::super::super::remote_prompt_owned_state::RemotePromptDispatchSettlement::Settled(_)
+            ));
+        };
+        let start_next = || {
+            owned
+                .advance_next_queued_remote_prompt_dispatch(session_id, agent_id)
+                .expect("the next message should start")
+                .expect("a message waits")
+                .remote_dispatch
+                .expect("it goes to the worker")
+        };
+        let first = fixture.dispatch.prompt_id.clone();
+        let before = written(&first);
+        put_back(&fixture.dispatch);
+        let again = start_next();
+        assert_eq!(again.prompt_id, first, "it keeps its place");
+        assert_eq!(written(&first), before, "the first start wrote it already");
+        put_back(&again);
+        assert_eq!(start_next().prompt_id, first);
+        assert_eq!(written(&first), before, "nor does a third start");
+        assert_eq!(
+            written(&fixture.successor_prompt_id),
+            0,
+            "the message behind it has not started"
+        );
+    }
+
     // Review P2 (#1850 r9): a failed turn puts its agent in Error in the commit that ends it,
     // under the lock its successor's acknowledgement takes; no finisher sets Error later. So
     // the successor acknowledged right after the commit, before any finisher of the old ending
