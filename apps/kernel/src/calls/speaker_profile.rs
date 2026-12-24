@@ -130,19 +130,15 @@ impl SpeakerProfileSwitcher {
         ))
     }
 
-    /// The sound server's sink of the call on the earpiece or the loudspeaker. The phone's sound service may still be
-    /// making it when the call has just begun.
-    pub fn call_sink(&self, speaker: bool) -> Result<String, DaemonError> {
-        let ending = if speaker {
-            ".Voice_Call__Speaker__sink"
-        } else {
-            ".Voice_Call__Earpiece__sink"
-        };
+    /// The sound server's sink of the call. It is one sink for both outputs, and its name need not follow the switch
+    /// from the ear to the loudspeaker. The phone's sound service may still be making it when the call has just begun.
+    pub fn call_sink(&self) -> Result<String, DaemonError> {
         for attempt in 0..SINK_ATTEMPTS {
-            let found = self
-                .endpoints("sinks")?
-                .into_iter()
-                .find(|name| name.starts_with("alsa_output.") && name.ends_with(ending));
+            let found = self.endpoints("sinks")?.into_iter().find(|name| {
+                name.starts_with("alsa_output.")
+                    && name.contains(".Voice_Call__")
+                    && name.ends_with("__sink")
+            });
             if let Some(sink) = found {
                 return Ok(sink);
             }
@@ -152,7 +148,7 @@ impl SpeakerProfileSwitcher {
         }
         Err(super::refuse(
             "calls_audio_sink_missing",
-            format!("The phone has no call sound on {}.", route_label(speaker)),
+            "The phone has no call sound.",
             true,
         ))
     }

@@ -1288,6 +1288,7 @@ mod mute_tests {
             line: raw_sink.clone(),
             person: Some(person.clone()),
             muted: Arc::clone(&conv.muted),
+            line_lost: Arc::new(AtomicBool::new(false)),
         });
         conv.attach_sink(Some(gated_sink.clone()));
         conv.say_for_kernel("Hello caller.");
