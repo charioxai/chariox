@@ -26,11 +26,11 @@ function machineReason(error: unknown, machineName?: string | null, reason?: Rol
   if (isKernelAwayMessage(raw) || /\b(?:not connected|disconnected|offline|client closed|websocket)\b/i.test(raw)) {
     return `${machine} is offline.`
   }
+  const known = reason?.(raw, machineName)
+  if (known) return known
   if (/\b(?:timed out|timeout)\b/i.test(raw)) {
     return `${machine} didn’t answer in time.`
   }
-  const known = reason?.(raw, machineName)
-  if (known) return known
   if (!systemMisses.test(raw) && /\b(?:was not found|not found|does not exist|no such|unknown (?:subscription|trigger|workflow|agent|slice))\b/i.test(raw)) {
     return "it no longer exists."
   }
