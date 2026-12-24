@@ -4042,7 +4042,7 @@ fn the_agent_calls_a_saved_person_by_name_with_the_contacts_of_that_moment() {
 fn the_agent_calls_somebody_by_what_the_note_calls_them() {
     crate::test_support::isolated_env_test!();
     let rig = Rig::new("call-by-note");
-    let phone = rig.harness.runtime_state().device_services().clone();
+    let phone = rig.harness.runtime_state().device_services_arc();
     phone.set_test_contacts(vec![
         saved("Carlos Silva", "+358403334444"),
         saved("Ben Okafor", "+442079460018"),
