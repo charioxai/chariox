@@ -1713,6 +1713,102 @@ fn row_2267_a_refused_press_leaves_the_call_at_the_ear_with_the_microphone_on() 
     bridge.stop_bridge("7").unwrap();
 }
 
+/// A press whose voice stream does not open can still have moved the call. The sound service's output, what the clients see
+/// and the chip's switch then agree, wherever the call ended up.
+#[test]
+fn row_2267_after_a_failed_press_the_output_follows_the_call() {
+    const EAR_FAILS: &str = "SLIMBUS_0_RX Voice Mixer VoiceMMode1=on";
+    const LOUD_FAILS: &str = "QUAT_MI2S_RX Voice Mixer VoiceMMode1=on";
+    assert!(EAR_FAILS.starts_with(VOICE_EARPIECE) && LOUD_FAILS.starts_with(VOICE_SPEAKER));
+    // From, the switches that fail after that, the stream's answers, and where the call ends up.
+    let cases: [(bool, &[&str], Vec<Option<&[u8]>>, bool); 3] = [
+        // Back to the ear: the call goes there, and stays there when the stream fails.
+        (true, &[], vec![Some(b"0"), Some(b"1")], false),
+        // To the loudspeaker: the stream fails and the way back to the ear as well.
+        (false, &[EAR_FAILS], vec![Some(b"0")], true),
+        // No switch takes: the call never left the ear.
+        (false, &[EAR_FAILS, LOUD_FAILS], vec![], false),
+    ];
+    for (from, fails, replies, ends) in cases {
+        let mut phone = phone_with_two_outputs("q6-failed-press");
+        let (owner, listener) = VoiceOwner::bind(&phone);
+        let mut bridge = agent_bridge(&phone);
+        bridge.start_bridge("7", CallAudioUse::Person).unwrap();
+        if from {
+            bridge.set_audio_route("7", false, true).unwrap();
+        }
+        let sink = |speaker| if speaker { LOUD_SINK } else { EAR_SINK };
+        wait_until("the output counts", || {
+            phone.file("default.sink") == sink(from)
+        });
+        phone.socket = Some(owner.path.clone());
+        bridge.voice_socket = phone.socket.clone();
+        std::fs::write(phone.dir.path().join("fail-cset"), fails.join("\n")).unwrap();
+        let served = VoiceOwner::serve(listener, phone.dir.path().join("card.profile"), replies);
+        bridge.set_audio_route("7", false, !from).unwrap_err();
+        served.join().unwrap();
+        assert_eq!(phone.call_on_loudspeaker(), ends, "from {from}: the chip");
+        assert_eq!(
+            bridge.audio_route("7").unwrap().speaker,
+            ends,
+            "from {from}: what the clients see"
+        );
+        wait_until("the sound service's output follows the call", || {
+            phone.file("default.sink") == sink(ends)
+        });
+        std::fs::remove_file(phone.dir.path().join("fail-cset")).unwrap();
+        bridge.stop_bridge("7").unwrap();
+    }
+}
+
+/// Where the bridge moves the call, the codec's cut is the mute. A failed press does not ask the sound service either: it
+/// may hang, and it would keep the microphone muted after the call.
+#[test]
+fn row_2267_a_failed_press_on_a_muted_call_does_not_ask_the_sound_service() {
+    let mut phone = phone_with_two_outputs("q6-failed-press-muted");
+    let (owner, listener) = VoiceOwner::bind(&phone);
+    let mut bridge = agent_bridge(&phone);
+    bridge.start_bridge("7", CallAudioUse::Person).unwrap();
+    bridge.set_audio_route("7", true, false).unwrap();
+    phone.socket = Some(owner.path.clone());
+    bridge.voice_socket = phone.socket.clone();
+    let replies: Vec<Option<&[u8]>> = vec![Some(b"0"), Some(b"1")];
+    let served = VoiceOwner::serve(listener, phone.dir.path().join("card.profile"), replies);
+    bridge.set_audio_route("7", true, true).unwrap_err();
+    served.join().unwrap();
+    assert!(bridge.audio_route("7").unwrap().muted);
+    assert_eq!(phone.mixer()[MIC_MUX], "ZERO");
+    let asked: Vec<String> = phone
+        .log("busctl.log")
+        .into_iter()
+        .filter(|line| line.contains("MuteMic b true"))
+        .collect();
+    assert_eq!(asked, Vec::<String>::new());
+    assert!(!phone.source_muted());
+    bridge.voice_socket = None;
+    bridge.stop_bridge("7").unwrap();
+    assert!(!phone.source_muted(), "after the call");
+}
+
+/// The thread that gives the choice of output back works in the test's directory: the bridge waits for it at its end.
+#[test]
+fn row_2267_a_dropped_bridge_leaves_no_thread_behind_in_a_test() {
+    let phone = phone_with_two_outputs("q6-dropped");
+    let bridge = agent_bridge(&phone);
+    bridge.start_bridge("7", CallAudioUse::Person).unwrap();
+    wait_until("the ear counts", || phone.file("choice") == EAR_SINK);
+    let hangs = phone.dir.path().join("service-hangs");
+    std::fs::write(&hangs, "").unwrap();
+    bridge.stop_bridge("7").unwrap();
+    let answers = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        std::fs::remove_file(hangs).unwrap();
+    });
+    drop(bridge);
+    assert_eq!(phone.file("choice"), "", "the choice is back already");
+    answers.join().unwrap();
+}
+
 #[test]
 fn row_1845_a_muted_microphone_is_no_muted_agent_and_is_muted_again_after_take_over() {
     let phone = phone_with_two_outputs("q6-own-mutes");
