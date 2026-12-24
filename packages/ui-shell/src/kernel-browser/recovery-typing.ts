@@ -220,7 +220,8 @@ export function captureRecoveryTyping(frame: HTMLIFrameElement, container: HTMLE
     press = undefined
     if (!began) return
     const { click, page, x, y } = began
-    const places = [doc.defaultView, next === frame ? null : next?.contentWindow].filter(place => !!place)
+    // The release of a press in the old copy goes to that copy for as long as its frame is there, also under the video.
+    const places = [doc.defaultView, next === frame ? null : next?.contentWindow, began === livePress ? framePage : null].filter(place => !!place)
     const stop = () => { for (const place of places) { place.removeEventListener("pointerup", up, true); place.removeEventListener("pointercancel", stop, true); place.removeEventListener("pointerdown", stop, true) } }
     const up = (event: PointerEvent) => {
       if (!event.isTrusted || event.pointerType === "touch" || event.button !== 0) return
