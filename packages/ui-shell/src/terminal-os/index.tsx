@@ -140,7 +140,7 @@ import { installedAppDockId, useMachineApps, type MachineAppEntry } from "./mach
 import { SelectedMachineContext, useSelectedMachine, useSelectedMachineState } from "./selected-machine.js"
 import type { UninstallAppTarget, WatchReinstall } from "./uninstall-app-confirm.js"
 import { useInboxCardState, usePersonInboxWithLoaded, waitingCount, type InboxEntry } from "./data/use-person-inbox.js"
-import { useNotificationBanners } from "./use-notification-banners.js"
+import { useBannerCall, useNotificationBanners } from "./use-notification-banners.js"
 import { useComponentUpdates } from "./data/use-component-updates.js"
 import { StoreAvailable, useReachableStores } from "./data/use-store-availability.js"
 import { NonSmsKernels, SmsKernels, useMessagesUnread } from "./data/use-messages-unread.js"
@@ -859,7 +859,9 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, assista
     if (previousLocked && previousLocked !== currentLocked) passkeys.wake(previousLocked)
   }, [enforcedLock?.kernel.id, passkeys])
   const cameraBuiltIn = dockApp("camera")
-  const banners = useNotificationBanners(inbox, inboxLoadedKernels, enforcedLock?.kernel.id ?? phoneKernel ?? localKernelId ?? null, storage, noticePrincipal)
+  const bannerCall = useBannerCall(incomingCalls.length > 0, activeAgentCalls.open)
+  const bannersHidden = Boolean(enforcedLock || popouts.child)
+  const banners = useNotificationBanners(inbox, inboxLoadedKernels, enforcedLock?.kernel.id ?? phoneKernel ?? localKernelId ?? null, { call: bannerCall, hidden: bannersHidden, lockedBy: enforcedLock?.kernel.id ?? null }, storage, noticePrincipal)
   const dismissShellNotice = useCallback(() => setShellNoticeQueue(queue => queue.slice(1)), [])
   const dismissAnnouncement = useCallback(() => recordAnnouncement(null), [])
   const cancelCreatingMachineRef = useRef<CancelCreatingMachine | null>(null)
@@ -1391,7 +1393,9 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, assista
           doNotDisturb={banners.doNotDisturb}
           quietKernels={banners.quietKernels}
           preferences={banners.preferences}
-          hidden={Boolean(enforcedLock || popouts.child)}
+          call={bannerCall}
+          unlocked={banners.unlocked}
+          hidden={bannersHidden}
           compact={compact}
           targets={bannerTargets}
         />
