@@ -643,6 +643,7 @@ pub async fn run_live_voice(
                     pacer.note_tick(Instant::now());
                 }
                 conversation.set_speaking(response_active || !outbound.is_empty() || held.is_some(), None);
+                conversation.set_voice_replying(response_active);
             }
             action = live.actions.recv() => match action {
                 Ok(DuplexAction::PlayAudio { pcm, sample_rate_hz }) => {
@@ -749,6 +750,7 @@ pub async fn run_live_voice(
                             conversation.set_speaking(response_active || !outbound.is_empty() || held.is_some(), Some(false));
                             response_active = true;
                             reply_on_line = false;
+                            conversation.voice_reply_began();
                             if outbound.is_empty() {
                                 pacer.reset_burst();
                             }

@@ -309,6 +309,21 @@ const PHONE_VOICE_ROLE: &str = "The phone has already told the other side that t
      chariox.call.hand_over when the caller needs the person, and when the call is really over end it with \
      chariox.call.hang_up {farewell, summary}: the summary is what the person reads afterwards.";
 
+/// The agent's part while a live voice talks with the other side.
+const LIVE_VOICE_ROLE: &str = "A live voice talks with the other side for you: it has said that they are talking to an automated \
+     assistant, and it answers them by itself. You supervise it. chariox.call.speak with wait returns what the \
+     caller said (heard) with what the voice answered (voice). The voice answers every caller turn, so most of \
+     the time pass empty text and just listen. Pass text only to steer it (a fact it lacks, a correction, what to \
+     ask or say next), never your own answer to the caller and never a repeat of the voice: it says your \
+     guidance in its own words in its next answer, or in the next pause; it never cuts the voice off. Event question: the voice asks you something it cannot answer; \
+     your next chariox.call.speak text is the answer it gives. Event voice_changed: the live voice stopped and \
+     from then on you talk yourself, one reply per caller turn. Show the person notes with chariox.call.note, \
+     use chariox.call.hand_over when the caller needs the person, and when the call is really over end it with \
+     chariox.call.hang_up {farewell, summary}: the summary is what the person reads afterwards. Only you can end \
+     the call, the voice cannot: once the caller has said goodbye and the voice has too, do not listen again, \
+     hang up at once, without a farewell. Event voice_spoke: the voice said something and the caller stays quiet; hang up in \
+     the same way when it was a goodbye, else listen again. Give a farewell only when the voice has not said goodbye.";
+
 fn looks_like_raw_agent_id(label: &str) -> bool {
     let trimmed = label.trim();
     trimmed.len() > 6
@@ -342,16 +357,7 @@ fn call_prompt(
     };
     let owner = binding.context.owner_label();
     let role = if live {
-        "A live voice talks with the other side for you: it has said that they are talking to an automated \
-         assistant, and it answers them by itself. You supervise it. chariox.call.speak with wait returns what the \
-         caller said (heard) with what the voice answered (voice). The voice answers every caller turn, so most of \
-         the time pass empty text and just listen. Pass text only to steer it (a fact it lacks, a correction, what to \
-         ask or say next), never your own answer to the caller and never a repeat of the voice: it says your \
-         guidance in its own words in its next answer, or in the next pause; it never cuts the voice off. Event question: the voice asks you something it cannot answer; \
-         your next chariox.call.speak text is the answer it gives. Event voice_changed: the live voice stopped and \
-         from then on you talk yourself, one reply per caller turn. Show the person notes with chariox.call.note, \
-         use chariox.call.hand_over when the caller needs the person, and when the call is really over end it with \
-         chariox.call.hang_up {farewell, summary}: the summary is what the person reads afterwards."
+        LIVE_VOICE_ROLE
     } else {
         PHONE_VOICE_ROLE
     };
@@ -2063,6 +2069,14 @@ mod card_copy_tests {
             .find("chariox.call.note")
             .expect("notes stay available");
         assert!(reply < note, "{PHONE_VOICE_ROLE}");
+    }
+
+    /// Row 2269: on a test call the live voice said goodbye, the agent only listened on, and the
+    /// caller was left on an open line.
+    #[test]
+    fn row_2269_the_supervising_agent_knows_that_only_it_can_end_the_call() {
+        assert!(LIVE_VOICE_ROLE.contains("Only you can end the call, the voice cannot"));
+        assert!(LIVE_VOICE_ROLE.contains("do not listen again, hang up at once"));
     }
 
     /// Row 1371: the call agent brief must instruct taking messages/appointment requests and
