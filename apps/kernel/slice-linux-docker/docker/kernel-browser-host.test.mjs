@@ -16,6 +16,7 @@ import { BrowserControllerStdioServer } from "./browser-controller.mjs";
 import path from "node:path";
 import { encodePng, decodePng, maskPng } from "./kernel-browser-pixels.mjs";
 import { BACKGROUND_FREEZE_MS, KernelBrowserHost, SHOWN_IDLE_MS, UNWATCHED_MEDIA_PAUSE_MS, navigationUrl, scheduleHostRequest } from "./kernel-browser-host.mjs";
+import { browserUserMessages } from './kernel-browser-error-label.mjs';
 import { candidates as macCandidates, launchEnvironment as macEnvironment } from "./kernel-browser-macos.mjs";
 import { launchEnvironment as linuxEnvironment } from "./kernel-browser-linux.mjs";
 import { launchArguments, HostChromium, chromiumTemporaryEnvironment } from "./kernel-browser-process.mjs";
@@ -4155,6 +4156,28 @@ test('row 548: three launches in a row that fail continue on a new Chromium obje
   assert.equal(host.chromium, replacement, 'the third failure builds a new Chromium object, as a restarted controller would have');
   await host.start(); assert.equal(host.launchFailures, 0);
   chromium.start = start;
+}));
+
+test('row 2089: while the machine cannot start its browser every screen reads the reason, not that the browser was lost', () => using(async ({ host, chromium }) => {
+  const start = chromium.start;
+  const lasting = [
+    ...Object.values(browserUserMessages).map(message => Object.assign(new Error(message), { code: 'browser_user_unavailable' })),
+    new Error('MD-2: install native Chromium or set CHARIOX_KERNEL_BROWSER_EXECUTABLE'),
+    Object.assign(new Error('MD-2: host Chromium launch failed'), { code: 'browser_sandbox_unavailable' }),
+  ];
+  for (const failure of lasting) {
+    host.launchFailures = 0;
+    chromium.start = async () => { throw failure; };
+    await assert.rejects(host.start(), error => error === failure);
+    assert.equal(host.recovery.waiting(), true);
+    await assert.rejects(host.start({ allowStart: false }), error => error === failure, 'the read of another screen');
+  }
+  chromium.start = async () => { throw new Error('MD-2: host Chromium launch failed'); };
+  await assert.rejects(host.start());
+  await assert.rejects(host.start({ allowStart: false }), /was lost and restarts/, 'another failure does not keep the old reason');
+  chromium.start = start;
+  await host.start();
+  assert.equal(host.startRefusal, null);
 }));
 
 test("row 74: stop is idempotent when already stopped and still stops after preserveDesktop or restart", () => using(async ({ host, chromium }) => {

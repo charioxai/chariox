@@ -38,6 +38,18 @@ export function clientExceptionPosition(error:unknown,sourceUrl=import.meta.url)
  }catch{/* A malformed exception cannot break error presentation. */}
  return null
 }
+// Row 2089: the starts of the host's fixed sentences (browserUserMessages in kernel-browser-error-label.mjs).
+const startRefusals:readonly (readonly [string,string])[]=[
+ ['the browser cannot start because the program pivot_root is missing on this machine','browser_pivot_root_missing'],
+ ['cannot use the unprivileged browser account','browser_account_unavailable'],
+ ['browser confinement could not start because the kernel is already inside Bubblewrap','browser_confinement_nested'],
+ ['browser confinement could not create a private mount namespace','browser_mount_not_permitted'],
+ ['browser confinement could not prepare its private account directory','browser_ownership_not_permitted'],
+ ['Linux denied browser confinement','browser_confinement_denied'],
+ ['Linux does not permit an ordinary user the private area of the browser','browser_user_namespace_denied'],
+ ['the browser namespace probe did not complete successfully','browser_confinement_check_failed'],
+ ['the browser namespace launcher is unavailable','browser_launcher_missing'],
+]
 export function browserFailureReason(error:unknown):string {
  // classify first-party transport errors without forwarding
  // their request path, payload, cause or arbitrary response text.
@@ -60,8 +72,12 @@ export function browserFailureReason(error:unknown):string {
  // The kernel's browser host sends these with its "MP-08: " tracker prefix; accept them with or without it.
  const lostMatch=/\bfailed with browser_unavailable: (?:MP-08: )?(?:the browser was lost and restarts after a short wait|browser disconnected; interrupted action was not replayed)(?: \(cause=(browser_[a-z0-9_]+)(?:: [^)\n]*)?\))?$/.exec(clean)
  if(lostMatch)return lostMatch[1]??'browser_restarting'
+ // Row 2089: the machine says before the start what keeps its browser from starting.
+ const refused=/\bfailed with kernel_browser_failed: (?:MP-08: )?(.+)$/.exec(clean)?.[1]??''
+ for(const [start,reason] of startRefusals)if(refused.startsWith(start))return reason
  const fence=/\bfailed with (browser_(?:unavailable|action_cancelled|navigation_invalid|navigation_failed|tab_close_failed|target_not_found|tab_limit|action_timeout|wait_timeout)|stale_document_reference):/.exec(clean)?.[1]
  if(fence)return fence
+ if(/could not locate a trusted Node\.js executable|\bCHARIOX_NODE_BIN\b/i.test(clean))return 'browser_runtime_node_missing'
  const admission=/\bfailed with (user_domain_(?:foreign_owner|stale_epoch|stale_reference|not_granted|sensitive_requires_focus)):/.exec(clean)?.[1]
  if(admission)return admission
  if (/^[a-z_]{1,64}$/.test(message)) return message

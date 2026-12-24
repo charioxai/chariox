@@ -27,7 +27,7 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
 import { displayTiming, slowMark, timestamp, timedHostRequests } from './kernel-browser-timing.mjs';
-import { hostErrorLabel, hostFailureMessage, classifyBrowserExit, browserExitSummary, isCrashExit } from './kernel-browser-error-label.mjs';
+import { machineCannotStart, hostErrorLabel, hostFailureMessage, classifyBrowserExit, browserExitSummary, isCrashExit } from './kernel-browser-error-label.mjs';
 // The kernel's daemon log carries the lines of the controller's stderr that start with this prefix (fixed labels only).
 const LAUNCH_FAILURES_BEFORE_REBUILD = 3;
 const lifecycleLog = text => process.stderr.write(`CHARIOX-LOG ${text}\n`);
@@ -185,6 +185,7 @@ export class KernelBrowserHost {
     this.lifecycle = Promise.resolve();
     this.restoredOpeners = new Map();
     this.launchFailures = 0;
+    this.startRefusal = null;
     // Row 548: only a host that built its own Chromium can build another.
     this.chromiumFactory = chromiumFactory ?? (arguments[1]?.chromium ? null : () => new HostChromium(root, { appStorageRoot }));
     this.recovery = new BrowserRecovery(this);
@@ -362,7 +363,8 @@ export class KernelBrowserHost {
     if (this.starting) return this.starting;
     if (this.isBrowserLive()) return;
     if (!allowStart && !this.recovery.enabled) throw new BrowserActionError("browser_unavailable", "MP-11: user browser is stopped or unavailable; explicitly start/open the browser");
-    if (!allowStart && this.recovery.waiting()) throw new BrowserActionError("browser_unavailable", this.browserLostMessage("MP-08: the browser was lost and restarts after a short wait", this.browserExitInfo()));
+    // Row 2089: a browser this machine cannot start was not lost; every screen hears what is missing.
+    if (!allowStart && this.recovery.waiting()) throw this.startRefusal ?? new BrowserActionError("browser_unavailable", this.browserLostMessage("MP-08: the browser was lost and restarts after a short wait", this.browserExitInfo()));
     const recovering = this.recovery.enabled;
     this.recovery.enabled = true;
     this.recovery.disarm();
@@ -372,8 +374,9 @@ export class KernelBrowserHost {
     // Recovery belongs to the shared browser, not the viewer whose read first
     // notices the loss. Its caller still checks cancellation after this wait.
     this.starting = this.serial(() => this.startNow({ signal: recovering ? undefined : signal }));
-    try { const started = await this.starting; this.launchFailures = 0; return started; }
+    try { const started = await this.starting; this.launchFailures = 0; this.startRefusal = null; return started; }
     catch (error) {
+      this.startRefusal = machineCannotStart(error) ? error : null;
       this.recovery.schedule();
       if (++this.launchFailures >= LAUNCH_FAILURES_BEFORE_REBUILD) { this.launchFailures = 0; this.rebuildChromium(); }
       throw error;

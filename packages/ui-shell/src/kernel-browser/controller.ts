@@ -12,7 +12,7 @@ import { browserHomeUrl } from "./omnibox.js"
 import { browserBeingRestarted, browserFailureReason } from "./diagnostics.js"
 import type { DisplayReadiness } from "./display-readiness.js"
 import { keepWarm, warmBudget } from "./warm-tabs.js"
-import { browserActionFailure, browserExitPhrase } from "./failure-wording.js"
+import { browserActionFailure, browserExitPhrase, browserCannotStart } from "./failure-wording.js"
 
 type BrowserActor = { actor_id: string; kind: "agent" | "human"; display_label: string }
 export type Tab = { can_go_back?: boolean | null; can_go_forward?: boolean | null; back_url?: string | null; forward_url?: string | null; favicon_hash?: string | null; favicon_png_base64?: string | null; muted?: boolean; audible?: boolean; tab_id: string; document_id?: string; url: string; title: string; opened_by?: BrowserActor | null; owner_room_id?: string | null; opener_tab_id?: string; taken_over?: boolean }
@@ -243,6 +243,8 @@ export class KernelBrowserController {
   private tabsSeen = false
   /** The last state read was answered "stopped": the browser may hold Tabs it restores once started. */
   private browserStopped = false
+  /** Why this machine cannot start its browser, until it does: the empty window says it, also where failures are only logged. */
+  cannotStart: string | null = null
   /** Tabs being closed: hidden from the strip while the neighbour takes over the view. */
   closing = new Set<string>()
   private revision = 0
@@ -591,7 +593,7 @@ export class KernelBrowserController {
       this.actingAgents.clear(); this.tabOrder = []; this.activeTabId = null; this.nativeSelection = null; this.restoreFence = null; this.openFocusFence = null
       this.releaseUnusedSubscription(this.current)
       this.clearPageCaches()
-      ++this.revision; this.current = null; this.chromeWindow = null; this.tabs = []; this.dialogs = []; this.generation = 0; this.busy = false; this.error = null; this.actionError = null; this.restarting = false; this.restartReason = null; this.stoppedNotice = false; this.targetDisconnected = false; this.forgetKernelProcess(); this.binding = ""; this.stateLoaded = false; this.homeOpened = false; this.homeRetry = false; this.readFailures = 0; this.nextReadAt = 0; this.closing.clear(); this.publish()
+      ++this.revision; this.current = null; this.chromeWindow = null; this.tabs = []; this.dialogs = []; this.generation = 0; this.busy = false; this.cannotStart = this.error = null; this.actionError = null; this.restarting = false; this.restartReason = null; this.stoppedNotice = false; this.targetDisconnected = false; this.forgetKernelProcess(); this.binding = ""; this.stateLoaded = false; this.homeOpened = false; this.homeRetry = false; this.readFailures = 0; this.nextReadAt = 0; this.closing.clear(); this.publish()
     }
     this.startRecovery()
   }
@@ -848,6 +850,7 @@ export class KernelBrowserController {
       this.targetDisconnected = false
       this.stateLoaded = true; this.browserStopped = false; this.stateApplied = issued; this.readFailures = 0; this.nextReadAt = 0
       if (this.stoppedNotice) { this.stoppedNotice = false; this.error = null }
+      if (this.cannotStart) this.cannotStart = this.error = null // it runs now, whoever started it
       const selected = this.tabs.find(tab => tab.tab_id === this.current?.tab.tab_id)
       const retired = !!this.current && (changedGeneration || !selected)
       // A popup closing hands the view back to the page that opened it, not to whatever Tab the browser makes active.
@@ -948,7 +951,10 @@ export class KernelBrowserController {
         }
         // A stopped browser is an answer; only reads that got none wait for the back-off.
         if (!refused) this.nextReadAt = (this.deps.now?.() ?? Date.now()) + this.pollDelayMs()
-        if (this.failed && !this.current) { this.error = this.failureMessage(error, "The browser didn't open. Try again."); this.publish() }
+        // Row 2089: another screen, or this one opened again, reads why the browser cannot start. It counts as stopped: Try again starts it.
+        const why = this.current || this.reconnectView ? null : browserCannotStart(reason)
+        if (why) { this.stateLoaded = this.browserStopped = true; this.cannotStart = this.error = why; this.publish() }
+        else if (this.failed && !this.current) { this.error = this.failureMessage(error, "The browser didn't open. Try again."); this.publish() }
         // A shown page whose state reads keep failing (a popup or a navigation left the browser unable to answer) is never a silent watch-only view.
         else if (this.current && !this.restarting && !this.reconnectView && this.readFailures >= readFailuresBeforeFailed && !this.error) { this.error = this.failureMessage(error, "The page view stopped. Choose Try again to reload it."); this.stoppedNotice = true; this.publish() }
       }
@@ -1047,7 +1053,7 @@ export class KernelBrowserController {
   /** A fresh, empty browser shows the home page once, like a new browser window. */
   /** The person asked again after the browser failed to open. */
   async retry(): Promise<void> {
-    this.readFailures = 0; this.nextReadAt = 0; this.error = null; this.homeOpened = false; this.homeRetry = false; this.publish()
+    this.readFailures = 0; this.nextReadAt = 0; this.cannotStart = this.error = null; this.homeOpened = false; this.homeRetry = false; this.publish()
     await this.refreshWindowAccess()
     await this.openHome()
   }
@@ -1060,7 +1066,8 @@ export class KernelBrowserController {
     if (this.browserStopped) {
       const restored = await this.startRestoring()
       if (restored === "empty") { await this.open(); return }
-      if (restored === "unsettled" && this.binding === this.deps.bindingKey()) { this.homeOpened = false; this.homeRetry = true }
+      // Not where the machine cannot start it: Try again asks anew there, and a browser another screen starts gets one home page, not one per screen.
+      if (restored === "unsettled" && !this.cannotStart && this.binding === this.deps.bindingKey()) { this.homeOpened = false; this.homeRetry = true }
       this.publish(); return
     }
     await this.open()
@@ -1078,7 +1085,13 @@ export class KernelBrowserController {
     const client = this.deps.client(), binding = this.deps.bindingKey()
     const current = () => binding === this.deps.bindingKey() && client === this.deps.client()
     if (!client) return "unsettled"
-    try { await this.guarded(client, binding).send({ KernelBrowser: { command: { op: "start" } } }) } catch { return "unsettled" }
+    try { await this.guarded(client, binding).send({ KernelBrowser: { command: { op: "start" } } }) } catch (error) {
+      // Row 2089: a machine that cannot start its browser says why; a lost connection is only tried again.
+      const why = browserCannotStart(browserFailureReason(error))
+      if (why && current()) { this.cannotStart = this.error = why; this.publish() }
+      return "unsettled"
+    }
+    if (current() && this.cannotStart) this.cannotStart = this.error = null
     const startedAfter = this.accessIssued
     for (let wait = 0; wait < 20 && this.stateApplied <= startedAfter; wait++) {
       if (!current()) return "unsettled"

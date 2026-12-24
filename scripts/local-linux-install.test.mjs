@@ -50,6 +50,8 @@ async function harness() {
   await mkdir(join(root, "etc/at-spi2"), { recursive: true })
   await writeFile(join(root, "etc/at-spi2/accessibility.conf"), "<busconfig/>")
   for (const name of DESKTOP) await script(join(root, "usr/bin", name), "#!/bin/sh\n")
+  await mkdir(join(root, "usr/sbin"), { recursive: true })
+  await script(join(root, "usr/sbin/pivot_root"), "#!/bin/sh\n")
   await script(join(root, "usr/bin/apt-get"), `#!/bin/sh
 echo "$*" >> "$HARNESS_STATE/native-apt"
 [ "\${HARNESS_NATIVE_APT_FAIL:-0}" = 0 ] || exit 42

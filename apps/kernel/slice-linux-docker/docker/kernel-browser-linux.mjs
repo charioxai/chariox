@@ -2,6 +2,7 @@
 import { spawnSync } from "node:child_process";
 import { accessSync, constants, readdirSync, statSync } from "node:fs";
 import { browserConfinementFailure, browserUserFailure } from "./linux-browser-user.mjs";
+import { browserUserMessages } from "./kernel-browser-error-label.mjs";
 // install-root.sh installs the pinned Chromium (deploy/local-linux/kernel-browser-chromium.lock.json)
 // read-only under /usr/lib/chariox; the kernel prefers it over a system browser.
 export const pinnedChromium = "/usr/lib/chariox/browser/chromium/155.0.8059.79/chrome-linux64/chrome";
@@ -83,6 +84,21 @@ export function namespaceLauncher(stat = statSync) {
 export function policyNamespaceAvailable(run = spawnSync, launcher = namespaceLauncher()) {
   const probe = run(launcher, ["--user", "--map-root-user", "--mount", "--", "/bin/true"], { stdio: "ignore", timeout: 5000 });
   return probe.status === 0;
+}
+// Row 2089: an ordinary user's Chariox asks before anything starts. The desktop goes through the same launcher and would only end without a reason.
+export function requireUserPolicyNamespace(run = spawnSync, launcher = namespaceLauncher()) {
+  const probe = run(launcher, ["--user", "--map-root-user", "--mount", "--", "/bin/true"], { stdio: ["ignore", "ignore", "pipe"], encoding: "utf8", maxBuffer: 8192, timeout: 5000 });
+  if (probe.status === 0) return;
+  if (probe.error?.code === "ENOENT") throw browserUserFailure("launcher");
+  const nested = browserConfinementFailure();
+  if (nested.message === browserUserMessages.nested) throw nested;
+  // "No space left on device" is the kernel's answer when it permits no user namespaces at all.
+  throw browserUserFailure(/operation not permitted|permission denied|no space left on device/i.test(probe.stderr ?? "") ? "ordinary" : "probe");
+}
+// The launch script needs it; without it the browser would end before it starts, with no reason given.
+export function requirePivotRoot(access = accessSync) {
+  for (const file of ["/usr/sbin/pivot_root", "/usr/bin/pivot_root"]) try { access(file, constants.X_OK); return; } catch { /* the other place */ }
+  throw browserUserFailure("pivot");
 }
 export function policyLaunch(layer, temporary, binary, args, uid = process.getuid(), gid = process.getgid(), launcher = namespaceLauncher(), storage) {
   requireStorageRoot(storage);

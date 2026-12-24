@@ -4,7 +4,9 @@ export const browserUserMessages = Object.freeze({
  namespaceCapability: 'MP-08: browser confinement could not create a private mount namespace. The root kernel service lacks effective CAP_SYS_ADMIN. Ask the host operator to check the service configuration or use a dedicated lab machine',
  ownershipCapability: 'MP-08: browser confinement could not prepare its private account directory. The root kernel service lacks effective CAP_CHOWN. Ask the host operator to check the service configuration or use a dedicated lab machine',
  host: 'MP-08: Linux denied browser confinement. Ask the host operator to check AppArmor, user namespace policy and the kernel service capabilities, then retry',
+ ordinary: 'MP-08: Linux does not permit an ordinary user the private area of the browser on this machine. Run the Chariox Setup on it again, then retry',
  probe: 'MP-08: the browser namespace probe did not complete successfully. Ask the host operator to check the service configuration and the Bubblewrap and util-linux installation, then retry',
+ pivot: 'MP-08: the browser cannot start because the program pivot_root is missing on this machine. Install the package that has it (util-linux, on Ubuntu 26.04 util-linux-extra), then retry',
  launcher: 'MP-08: the browser namespace launcher is unavailable. Install util-linux or repair the Chariox host installation, then retry',
 });
 /** A Computer screen without H.264 is encoded by the Python video library; the person can act on either half of this. */
@@ -136,6 +138,11 @@ export function hostErrorLabel(error) {
  const navigation=error?.code==='browser_navigation_failed'?/^browser navigation failed: net::([A-Z_]+)$/.exec(description)?.[1]:null;
  return 'host_error '+name+(codes.has(error?.code)?' '+error.code:'')+(method&&methods.has(method)?' '+method:'')+(command&&cdpReasons.has(command[2])?' '+cdpReasons.get(command[2]):'')+(navigation&&navigationReasons.has(navigation)?' net::'+navigation:'')+(observerReasons.has(error?.mirrorReason)?' '+error.mirrorReason:'')+(desktopExit?' desktop_'+desktopExit[1].toLowerCase().replaceAll('-','_')+'_failed_to_start':'')+(codes.has(error?.code)&&/^note_observer_/.test(error.code)&&Number.isSafeInteger(error?.noteObserverLine)&&error.noteObserverLine>0&&error.noteObserverLine<=256?' note_observer:'+error.noteObserverLine:'')+(nativeStages.has(error?.nativeStage)?' native_worker_'+error.nativeStage:'')+(fixedReasons.has(error?.message)?' '+fixedReasons.get(error.message):'')+(frame?' '+frames.map(m=>m[1]+':'+m[2]+':'+m[3]).join(' < '):'');
 }
+
+// Row 2089: what keeps a browser from starting until someone changes this machine. The Browser window names each of them
+// (browserFailureReason and browserCannotStart in packages/ui-shell); a new sentence above needs its words there.
+const lastingStartFailures=new Set(['browser_user_unavailable','browser_executable_unavailable','browser_executable_missing','browser_executable_permission_denied','browser_sandbox_unavailable','browser_namespace_permission_denied','browser_policy_mount_denied']);
+export const machineCannotStart=error=>lastingStartFailures.has(fixedReasons.get(error?.message))||lastingStartFailures.has(error?.code);
 
 // MP-08/MP-10/MP-11: shared public reply and log classifier. Exception messages,
 // CDP descriptions, arguments and private path prefixes never cross this boundary.
