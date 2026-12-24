@@ -1011,7 +1011,7 @@ async fn row_2158_a_reply_read_aloud_keeps_the_time_after_a_colon() {
         crate::voice_capabilities::DuplexSessionManager::new(),
         lock_changes,
     );
-    conversations
+    let started = conversations
         .start_read_aloud(NewReadAloud {
             owner_id: OWNER.to_owned(),
             from_device_screen: false,
@@ -1025,6 +1025,10 @@ async fn row_2158_a_reply_read_aloud_keeps_the_time_after_a_colon() {
             vault_open: None,
         })
         .await
+        .unwrap();
+    // A device listens, as in the app; a conversation nobody listens to ends before its last words.
+    let _listening = conversations
+        .watch(OWNER, &started.conversation_id)
         .unwrap();
     let reply = "Two trains go there today: at 7:45 and at 8:15. The command is: \
                  `chariox trains --from here --to there --today`. Shall I wake you?";
