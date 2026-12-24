@@ -976,9 +976,10 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       if (held) fill.state = 'filled'; else if (fill.state === 'filled') fill.state = 'retired';
     };
     const listened = new WeakSet(), listening = new AbortController();
-    let viewportScrollGen = 0;
+    let viewportScrollGen = 0, scrolls = 0;
     const scrollCounts = new WeakMap();
     const recordScrollTarget = target => {
+      scrolls++;
       if (!target || typeof target !== 'object') return;
       if (target === window || target === document || target === document.documentElement || target === document.body) {
         viewportScrollGen++;
@@ -1825,7 +1826,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         if (nodes.get(then.id) !== then.node || !then.root && kindOf.get(then.id) !== then.kind) return true;
         if (then.root) { watch(then.node, then.id); rootSignatures.set(then.id, adoptedSignature(then.node)); }
         open.add(then.id);
-        (then.later ? later : stack).push({ node: then.node, id: then.id, kind: then.kind, depth: then.depth, list: [...then.node.childNodes], index: 0, seen: null, done: false, shadow: !then.root, opened: true });
+        (then.later ? later : stack).push({ order: later.length, node: then.node, id: then.id, kind: then.kind, depth: then.depth, list: [...then.node.childNodes], index: 0, seen: null, done: false, shadow: !then.root, opened: true });
         return true;
       };
       const viewportRank = (el, id) => {
@@ -1837,27 +1838,26 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         const dx = r.right <= 0 ? -r.right : r.left >= innerWidth ? r.left - innerWidth : 0;
         return [1, dy + dx];
       };
-      const pickLater = () => {
-        if (later.length <= 1) return 0;
-        let best = 0, [bestTier, bestDist] = viewportRank(later[0].node, later[0].id);
-        if (bestTier === 0) return 0;
-        for (let i = 1; i < later.length; i++) {
-          const [tier, dist] = viewportRank(later[i].node, later[i].id);
-          if (tier < bestTier || tier === bestTier && dist < bestDist) {
-            best = i; bestTier = tier; bestDist = dist;
-            if (bestTier === 0) return i;
-          }
-        }
-        return best;
+      // Row 2134: the waiting frames are ranked together, nearest last, and taken from the end. Ranking all of them again for
+      // each one taken made a list of 10,000 entries block its page for seconds per credit. A scroll or a new window size ranks
+      // again at once; other layout changes do after a moment, so ranking stays a small part of the page's time.
+      let ranked = null, rankedAt = 0, rankCost = 0;
+      const rankLater = () => {
+        const now = performance.now(), view = `${scrollX},${scrollY},${innerWidth},${innerHeight},${scrolls}`;
+        if (ranked === view && now - rankedAt < Math.max(100, rankCost * 10)) return;
+        for (const entry of later) entry.rank = viewportRank(entry.node, entry.id);
+        later.sort((a, b) => b.rank[0] - a.rank[0] || (a.rank[1] === b.rank[1] ? b.order - a.order : a.rank[1] < b.rank[1] ? 1 : -1));
+        ranked = view; rankedAt = performance.now(); rankCost = rankedAt - now;
       };
       const reprioritize = () => {
         if (!defer?.walked || !stack.length || !later.length) return;
         flushThen();
         if (!stack.length || !later.length) return;
         if (viewportRank(stack[0].node, stack[0].id)[0] === 0) return;
-        if (!later.some(entry => viewportRank(entry.node, entry.id)[0] === 0)) return;
-        later.unshift({ node: stack[0].node, id: stack[0].id, frames: stack.splice(0), pending, fresh });
-        pending = null; fresh = false;
+        rankLater();
+        if (later.at(-1).rank[0] !== 0) return;
+        later.push({ node: stack[0].node, id: stack[0].id, order: stack[0].order, frames: stack.splice(0), pending, fresh });
+        pending = null; fresh = false; ranked = null;
       };
       const iterator = {
         [Symbol.iterator]() { return iterator; },
@@ -1882,7 +1882,8 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
                 return { value: undefined, done: true };
               }
               if (later.length) {
-                const next = later.splice(pickLater(), 1)[0];
+                rankLater();
+                const next = later.pop();
                 if (next.frames) { stack.push(...next.frames); pending = next.pending; fresh = next.fresh; }
                 else { next.list = [...next.node.childNodes]; stack.push(next); }
                 continue;

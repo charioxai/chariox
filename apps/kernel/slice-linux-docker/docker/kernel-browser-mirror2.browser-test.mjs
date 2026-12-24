@@ -4757,6 +4757,41 @@ test('MP-08/MP-10 protocol 629: scrolling ahead during viewport-first continuati
   {},
 ));
 
+// Row 2134: the far rest of a long page. Its text rows, and how often the observer measured an element for them.
+const farRest = async (viewer, packet, onPacket = () => {}) => {
+  const seen = new Map(), take = rows => { for (const row of rows) if (row[2] === 0) seen.set(row[3], seen.size); };
+  take(packet.nodes ?? []);
+  for (let guard = 0; !packet.snapshot_complete && guard < 2000; guard++) {
+    packet = await viewer.next(300); assert.notEqual(packet.reset, true, 'the copy does not start anew'); assert(!packet.fallback);
+    for (const op of packet.ops) if (op.op === 'children') take(op.nodes);
+    await onPacket(seen);
+  }
+  assert.equal(packet.snapshot_complete, true, 'the rest arrives whole');
+  return seen;
+};
+test('row 2134: the far entries of a long list arrive without measuring every waiting one for each one sent', () => mirrored(
+  `<h1>List</h1><ul>${Array.from({ length: 4000 }, (_, i) => `<li>entry ${i}</li>`).join('')}</ul>`, async ({ host, subscribe }) => {
+    const viewer = await subscribe({ viewport_first: true }), first = await viewer.next();
+    assert.equal(first.snapshot_viewport_complete, true); assert.equal(first.snapshot_complete, false, 'the far entries follow');
+    const { connection, sessionId, contextId } = host.mirror.streams.get(viewer.subscription_id).world;
+    const inWorld = async expression => { const reply = await connection.send('Runtime.evaluate', { contextId, expression, returnByValue: true }, sessionId); assert(!reply.exceptionDetails); return reply.result.value; };
+    await inWorld(`{const read=Element.prototype.getBoundingClientRect;globalThis.__rects=0;Element.prototype.getBoundingClientRect=function(){globalThis.__rects++;return read.call(this)}};true`);
+    const seen = await farRest(viewer, first), rects = await inWorld('__rects');
+    assert.deepEqual([...seen.keys()].filter(text => /^entry \d+$/.test(text)), Array.from({ length: 4000 }, (_, i) => `entry ${i}`), 'every entry once, the nearest first');
+    assert(rects < 4000 * 40, `measured ${rects} times for 4000 entries`);
+  }));
+
+test('row 2134: a pane scrolled while the far rest streams gets what it shows next', () => mirrored(
+  `<style>*{margin:0}#pane{height:300px;overflow:auto}li{height:30px}</style><div id="pane"><ul>${Array.from({ length: 6000 }, (_, i) => `<li>entry ${i}</li>`).join('')}</ul></div>`, async ({ subscribe, evaluate }) => {
+    const viewer = await subscribe({ viewport_first: true }), first = await viewer.next();
+    assert.equal(first.snapshot_complete, false, 'the far entries follow');
+    let before = null;
+    const seen = await farRest(viewer, first, async seen => { if (before !== null) return; before = -1; await evaluate(`new Promise(done=>{const pane=document.getElementById('pane');pane.addEventListener('scroll',()=>setTimeout(()=>done(true),0),{once:true});pane.scrollTop=5000*30})`); before = seen.size; });
+    assert(seen.get('entry 5005') >= before, 'the pane was scrolled before its entry was sent');
+    assert(seen.get('entry 5005') - before < 600, `the shown entry came ${seen.get('entry 5005') - before} entries after the scroll`);
+    assert.equal(seen.size >= 6000, true);
+  }));
+
 test('MP-08/MP-10/MP-11: decoded same-origin Shadow DOM <img> falls back to element pixel readback when response body is evicted and uncacheable, without leaking tainted cross-origin pixels', async () => {
   const rgba = (w, h, r, g, b) => {
     const buf = Buffer.alloc(w * h * 4);
