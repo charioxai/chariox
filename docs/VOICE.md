@@ -422,7 +422,7 @@ A turn of the call agent that ends in failure while it is on a call — includin
 usage limit, mid-call auth failure (without waiting for interactive sign-in
 recovery), prompt dispatch runtime error, provider error or missing model — goes to
 `call_agent_turn_failed` (`runtime/state/call_agent_failure.rs`). A completed,
-answered-elsewhere or cancelled turn does not count. `AgentConversation::agent_failed`
+answered-elsewhere or cancelled turn does not count here (see row 1981 below). `AgentConversation::agent_failed`
 clears any queued agent speech, makes the voice say "One moment, please." at once,
 notes the reason in the transcript, and stops late agent speech/DTMF/hang-up/hand-over
 tool calls from talking over the hand-over. The kernel then raises the same
@@ -436,6 +436,12 @@ The call agent is Ready only while its account is signed in and not at its usage
 limit; otherwise it is `unavailable` with the account (and reset time for a limit),
 and incoming calls ring the person. Once the account recovers, resets, or is switched
 in Phone settings, Voice is Ready again.
+
+The agent can also end its turn normally while the call goes on (row 1981). Nothing gives it a new turn, so
+nobody would answer the caller. When a caller then waits for an answer, the watchdog of
+`runtime/state/call_agent_stall.rs` sees it within about 2 s and the same steps follow: "One moment, please.",
+the card, the hold line, the inbox notice and the goodbye. With a live voice, which answers the caller itself,
+this happens only when that voice waits for the agent's answer to its question.
 
 ## Protocol shapes (proposed; awaiting allocated local version > 1032)
 

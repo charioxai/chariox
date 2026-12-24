@@ -1459,3 +1459,47 @@ async fn row_1245_cascade_wakes_immediately_on_speak_and_flushes_first_audio_wit
         "first synthesized cascade audio must flush without waiting for a 20 ms tick: p95={synth_to_out}ms ({timing:?})"
     );
 }
+
+/// Row 1981: who waits for the agent. The cascade needs it for every answer; a live voice answers the caller itself
+/// and needs the agent only for its own open question.
+#[tokio::test]
+async fn row_1981_a_caller_waits_for_the_agent_only_while_no_answer_is_on_its_way() {
+    let phone = Phone::new("call-agent-1981-waits").await;
+    let (_, _, conversation) = phone
+        .agent_answers("+12025550184", "Take a message.", None)
+        .await;
+    conversation.set_speaking(false, Some(false));
+    assert!(!conversation.caller_waits_for_the_agent());
+
+    conversation.caller_said("Hello?".into());
+    assert!(conversation.caller_waits_for_the_agent());
+    conversation.set_speaking(false, Some(true));
+    assert!(
+        !conversation.caller_waits_for_the_agent(),
+        "a caller who still talks is not waiting"
+    );
+    conversation.set_speaking(false, Some(false));
+
+    conversation.set_live(true);
+    assert!(
+        !conversation.caller_waits_for_the_agent(),
+        "the live voice answers the caller itself"
+    );
+    let asking = {
+        let conversation = Arc::clone(&conversation);
+        tokio::spawn(async move { conversation.ask("Is Friday free?").await })
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !conversation.caller_waits_for_the_agent() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("an open question waits for the agent");
+    asking.abort();
+    let _ = asking.await;
+    assert!(
+        !conversation.caller_waits_for_the_agent(),
+        "nobody waits for the answer any more"
+    );
+}

@@ -18,6 +18,9 @@ const HOLD_EVERY: Duration = Duration::from_secs(8);
 pub(crate) const NOBODY_LINE: &str =
     "Sorry, nobody can take your call right now. Please call again later. Goodbye.";
 
+/// Why the person is asked when the agent's turn ended before the call did (row 1981).
+const CALL_AGENT_LEFT: &str = "The call agent stopped before the call was over";
+
 impl KernelRuntimeState {
     /// A turn of `agent_id` failed for good. When that agent is on a call, the call goes to the person.
     pub(super) fn call_agent_turn_failed(
@@ -102,20 +105,52 @@ impl KernelRuntimeState {
                 return;
             }
         }
-        let note = format!("{cause}.");
-        if !conversation.agent_failed(&note) {
+        let log = serde_json::json!({
+            "call_id": call_id,
+            "provider": run.provider(),
+            "account_profile": run.account_profile(),
+            "outcome": failure.kind.label(),
+            "detail": failure.reason.trim(),
+        });
+        self.give_the_call_to_the_person(session_id, agent_id, call_id, conversation, cause, log);
+    }
+
+    /// Row 1981: the agent's turn ended normally while the call goes on, and the caller waits for it. The person is
+    /// asked, as when the agent cannot go on.
+    pub(super) fn call_agent_left_the_call(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        call_id: &str,
+        conversation: Arc<AgentConversation>,
+    ) {
+        self.give_the_call_to_the_person(
+            session_id,
+            agent_id,
+            call_id.to_string(),
+            conversation,
+            CALL_AGENT_LEFT.to_string(),
+            serde_json::json!({ "call_id": call_id, "outcome": "turn_ended_during_the_call" }),
+        );
+    }
+
+    /// The caller hears at once that someone is coming, then the person is asked. Once per call.
+    fn give_the_call_to_the_person(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        call_id: String,
+        conversation: Arc<AgentConversation>,
+        cause: String,
+        log: serde_json::Value,
+    ) {
+        if !conversation.agent_failed(&format!("{cause}.")) {
             return;
         }
         crate::logging::warn_with_fields(
             "calls.agent",
             "the call agent cannot go on; the call goes to the person",
-            serde_json::json!({
-                "call_id": call_id,
-                "provider": run.provider(),
-                "account_profile": run.account_profile(),
-                "outcome": failure.kind.label(),
-                "detail": failure.reason.trim(),
-            }),
+            log,
         );
         let state = self.clone();
         let (session_id, agent_id) = (session_id.to_string(), agent_id.to_string());
