@@ -2955,3 +2955,107 @@ test("Row 1364: taking over a voice-fallback agent call and tapping Fix in Setti
   await act(async () => { expandHead.click() })
   assert.ok(host.querySelector('dialog.call-layer[aria-label="Phone call"]'), "tapping docked bar restores full-screen person call")
 })
+
+test("row 2266: a call the agent has on the locked phone keeps its screen and working buttons until it ends", async t => {
+  const phone = new FakeKernel(id("phone-1"))
+  const laptop = new FakeKernel(id("laptop-1"))
+  const entries: KernelEntry[] = [
+    { kernelId: id("phone-1"), displayName: "Personal phone", machineId: "oneplus", machineName: "oneplus-6", issuer: "cloud", presence: "online" },
+    { kernelId: id("laptop-1"), displayName: "Laptop", machineId: "laptop", machineName: "laptop", issuer: "cloud", presence: "online" },
+  ]
+  const lockState = {
+    pin_configured: true, pin_length: 4, locked: true, chariox_locked: true, shell_locked: false,
+    screen_blanked: false, failed_attempts: 0, enforced_for_client: true,
+  }
+  const agentCall = (call_id: string, phase: string, more: Record<string, unknown> = {}) => ({
+    // As the kernel sends it to a locked screen: without what the agent was told.
+    ...phoneCall(call_id, phase), handler: { kind: "agent", instruction: "" }, muted: false, speaker: false, ...more,
+  }) as ReturnType<typeof phoneCall>
+  let open: ReturnType<typeof phoneCall>[] = []
+  const commands: Record<string, unknown>[] = []
+  const send = phone.send.bind(phone)
+  phone.send = async <T,>(request: KernelRequest): Promise<T> => {
+    if ("Device" in request) {
+      const command = (request.Device as { command?: { op?: string; action?: string } }).command
+      if (command?.op === "lock" && command.action === "status") return { Device: { result: { op: "lock", lock: lockState } } } as T
+    }
+    if ("Call" in request) {
+      const { command } = request.Call as { command: { op: string; muted?: boolean; speaker?: boolean } }
+      if (command.op === "status") return { Call: { result: { event: "status", status: { modem: { state: "watching", modem_id: "0" }, open_calls: open.map(call => ({ call, lines: [] })) } } } } as T
+      if (command.op === "history") return { Call: { result: { event: "history", calls: [] } } } as T
+      commands.push(command)
+      // What the kernel answers a locked screen that asks for the words of a call.
+      if (command.op === "read") throw new Error("This device is locked. Enter your PIN to unlock.")
+      const change = command.op === "take_over" ? { handler: { kind: "person" } }
+        : command.op === "set_audio_route" ? { muted: command.muted, speaker: command.speaker }
+        : command.op === "hangup" ? { state: { phase: "ended", reason: "local_hangup" } } : {}
+      const call = { ...open[0], ...change }
+      open = command.op === "hangup" ? [] : [call as ReturnType<typeof phoneCall>]
+      return { Call: { result: { event: "call", call, lines: [], next_seq: 0 } } } as T
+    }
+    return send<T>(request)
+  }
+  const shell = await mount(t, { kernels: [phone, laptop], entries, compact: true, localKernelId: id("phone-1") })
+  const { doc, click } = shell
+  for (const kernel of [phone, laptop]) {
+    await act(async () => kernel.setStatus({ state: "ready", protocol: 1041 }))
+    await kernel.pushResources()
+  }
+  const lockScreen = () => doc.querySelector("[data-device-lock-screen]")
+  for (let i = 0; i < 40 && !lockScreen(); i++) await settle()
+  assert.ok(lockScreen(), "the phone is locked")
+  const show = async (calls: ReturnType<typeof phoneCall>[]) => {
+    open = calls
+    await act(async () => publishCalls(phone, calls))
+    await settle()
+  }
+  const agentScreen = (callId: string) => doc.querySelector<HTMLElement>(`dialog[open][data-agent-call-fullscreen='${callId}']`)
+
+  await act(async () => publishCalls(laptop, [agentCall("call-elsewhere", "active")]))
+  await settle()
+  assert.ok(!doc.querySelector("[data-agent-call-fullscreen], .call-banner"), "another machine's call is not shown on the locked phone")
+
+  await show([agentCall("call-agent", "active")])
+  assert.ok(agentScreen("call-agent"), "the agent's call is drawn over the lock screen")
+  assert.equal(agentScreen("call-agent")!.dataset.overLock, "true")
+  assert.deepEqual(
+    [...agentScreen("call-agent")!.querySelectorAll("button")].map(button => button.dataset.action ?? button.dataset.choiceId).sort(),
+    ["phone-hangup", "phone-mute", "phone-speaker", "take_over"],
+    "the locked call has its four buttons and nothing that leads elsewhere",
+  )
+  assert.ok(!agentScreen("call-agent")!.querySelector("textarea, input, a"), "no guidance field on a locked phone")
+
+  // Longer than the lock screen waits before it goes dark.
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 6_500)) })
+  assert.ok(agentScreen("call-agent"), "the buttons stay without a touch")
+  assert.ok(!doc.querySelector("[data-screen-blanked], [data-lock-blanked]"), "the screen does not go dark during the call")
+
+  await click("[data-agent-call-fullscreen='call-agent'] [data-action='phone-mute']")
+  await show(open)
+  await click("[data-agent-call-fullscreen='call-agent'] [data-action='phone-speaker']")
+  await show(open)
+  assert.deepEqual(
+    commands.map(({ op, muted, speaker }) => ({ op, muted, speaker })),
+    [{ op: "set_audio_route", muted: true, speaker: false }, { op: "set_audio_route", muted: true, speaker: true }],
+    "Mute and Speaker reach the kernel, and the words of the call are not asked for",
+  )
+
+  await click("[data-agent-call-fullscreen='call-agent'] [data-choice-id='take_over']")
+  await settle()
+  assert.ok(!agentScreen("call-agent"))
+  assert.ok(doc.querySelector("dialog[open][aria-label='Phone call'] [data-phone-incall='call-agent']"), "the person's call follows at once")
+  assert.ok(!doc.querySelector("[data-screen-blanked], [data-lock-blanked]"))
+  await show([])
+  assert.ok(!doc.querySelector("dialog.call-layer[open]"))
+  assert.ok(lockScreen(), "after the call the phone is still locked")
+  assert.ok(!doc.querySelector("[data-screen-blanked]"), "and shows its lock screen")
+
+  await show([agentCall("call-placed", "dialing", { direction: "outgoing" })])
+  assert.ok(agentScreen("call-placed"), "a call the agent places itself has the same screen")
+  await click("[data-agent-call-fullscreen='call-placed'] [data-action='phone-hangup']")
+  await settle()
+  assert.equal(commands.at(-1)?.op, "hangup")
+  await show([])
+  assert.ok(!agentScreen("call-placed"))
+  assert.ok(lockScreen())
+})
