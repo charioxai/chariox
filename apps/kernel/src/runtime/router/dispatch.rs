@@ -42,7 +42,6 @@ impl CommandRouter {
     ) -> Result<LocalDaemonResponse, DaemonError> {
         self.authorize_external_request(&command, &request)?;
         self.authorize_device_lock(&command, &request)?;
-        crate::runtime::phone_let_in::authorize_let_in_by_phone(&command.caller, &request)?;
         let mut router = self.clone();
         router.runtime_state = self
             .runtime_state
