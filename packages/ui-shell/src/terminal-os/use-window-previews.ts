@@ -10,7 +10,8 @@ const sourceWindowBody = (doc: Document, id: string) =>
  * Miniatures copy the presented window; they do not attach a second Room or browser viewer.
  * Runs synchronously by default for desktop overview; when `defer` is set (phone switcher),
  * defers DOM cloning past transition settle and hydrates only the origin card and cards near the viewport.
- * The rAF sync loop runs only while a preview has live canvas or video and the document is visible.
+ * A deferred preview is one still picture. The desktop's follow their windows: the rAF sync loop runs only
+ * while a preview has live canvas or video and the document is visible.
  */
 export function useWindowPreviews(grid: RefObject<HTMLElement | null>, state: unknown, options?: { readonly defer?: boolean }) {
   const defer = options?.defer ?? false
@@ -78,7 +79,7 @@ export function useWindowPreviews(grid: RefObject<HTMLElement | null>, state: un
       built.add(surface)
       const source = sourceWindowBody(doc, surface.dataset.previewWindow!)
       if (!source) return false
-      const preview = windowPreview(source, surface, { onRefresh: startPaintLoop })
+      const preview = windowPreview(source, surface, defer ? { still: true } : { onRefresh: startPaintLoop })
       const card = surface.closest<HTMLElement>(".phone-card-preview")
       if (card) card.dataset.hasPreview = "true"
       previews.push({ preview, card })
@@ -169,7 +170,7 @@ export function useWindowPreviews(grid: RefObject<HTMLElement | null>, state: un
           } else {
             scheduleQueue()
           }
-        } else startPaintLoop()
+        }
       }
       const enqueue = (surface: HTMLElement) => {
         if (cancelled || built.has(surface) || queue.includes(surface)) return
