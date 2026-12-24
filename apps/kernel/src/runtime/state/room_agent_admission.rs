@@ -72,24 +72,23 @@ impl KernelRuntimeState {
         actor_id: &str,
         request: &LocalDaemonRequest,
     ) -> Result<(), DaemonError> {
-        if self
-            .owned
-            .agent_store
-            .get_agent(actor_id)
-            .is_ok_and(|actor| self.owned.is_assistant_agent(&actor))
-        {
-            return Ok(());
+        let actor = self.owned.agent_store.get_agent(actor_id);
+        if let Ok(actor) = &actor {
+            // A visitor is a stranger, whether or not the owner's agents have Room tools.
+            if actor.answers_visitor() {
+                return Err(denied(
+                    "a visitor's agent reaches no Room and no other agent",
+                ));
+            }
+            if self.owned.is_assistant_agent(actor) {
+                return Ok(());
+            }
         }
         let rooms_made_by_agents = self.room_agent_tools_enabled();
         if !rooms_made_by_agents {
             return Ok(());
         }
-        let actor = self.owned.agent_store.get_agent(actor_id)?;
-        if actor.answers_visitor() {
-            return Err(denied(
-                "a visitor's agent reaches no Room and no other agent",
-            ));
-        }
+        let actor = actor?;
         if actor.archived() {
             return Err(denied("unarchive this agent before using Room tools"));
         }

@@ -308,7 +308,10 @@ async fn a_visitors_agent_is_not_copied_or_moved() {
         .agent_lifecycle(Operation::Block {
             task: request.clone(),
             prompt: request.clone(),
-            reason: crate::provider::switch_turn::too_large("the conversation").to_string(),
+            // As a failed delivery writes it down.
+            reason: crate::terminal::user_facing_dispatch_failure(
+                &crate::provider::switch_turn::too_large("the conversation"),
+            ),
         })
         .unwrap();
     let task = owned
