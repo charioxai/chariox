@@ -463,6 +463,64 @@ async fn row_419_a_stop_during_a_queued_prompts_start_ends_that_turn_and_the_nex
     );
 }
 
+/// Between the moment a stopped message becomes the turn and the moment its Stop ends it, the
+/// watcher for ended provider runs may look: it must not report that turn as a crash.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn row_419_the_watcher_leaves_the_turn_of_a_stopped_start_to_its_stop() {
+    let room = Room::new(1);
+    let agent = room.agents[0].as_str();
+    let hold = ProviderInitializationHold::install(agent, HOLD_LIMIT);
+    let submission = room.submit(agent, "stopped", false);
+    until("the provider start is held", || hold.holding()).await;
+    let runtime = &room.runtime;
+    let run_id = runtime
+        .starting_run_id_without_active_prompt(&room.session, agent)
+        .expect("the held start is Starting");
+    assert!(runtime
+        .end_starting_provider_run_for_stop(&room.session, agent, &room.attachment, &run_id)
+        .await
+        .unwrap());
+    hold.release();
+    drop(hold);
+    submission.await.unwrap().unwrap();
+    assert_eq!(room.active(agent), None);
+    let stopped_by = runtime.start_stopped_by(&run_id).expect("who stopped it");
+
+    let looked_at = crate::app::KernelPreparedPromptSubmission {
+        session_id: room.session.clone(),
+        prompt: crate::session::PromptQueueItem::new(
+            "looked at",
+            &room.attachment,
+            agent,
+            "looked at",
+            crate::session::PromptStatus::Queued,
+        ),
+        force_queue: false,
+        refresh_projection: true,
+    };
+    let admitted = runtime
+        .owned
+        .admit_prompt_of_stopped_start(&looked_at)
+        .unwrap();
+    let PromptSubmissionOutcome::Started { prompt } = &admitted.outcome else {
+        panic!("the message is the agent's turn: {:?}", admitted.outcome);
+    };
+    runtime
+        .reconcile_provider_run_exit(&room.session, &run_id)
+        .await
+        .unwrap();
+    assert_eq!(room.active(agent).as_deref(), Some("looked at"));
+
+    let end = || runtime.end_turn_of_stopped_start(&room.session, agent, prompt.id(), stopped_by);
+    end().unwrap();
+    assert_eq!(room.active(agent), None);
+    assert_eq!(
+        settled_as(runtime, &room.session, agent, prompt.id()).await,
+        "cancelled"
+    );
+    end().expect("a turn another Stop has ended is over, not an error");
+}
+
 /// The cleanup of a failed start ends its run too: that is no Stop, and the sender reads the
 /// provider's own error once the cleanup is done.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

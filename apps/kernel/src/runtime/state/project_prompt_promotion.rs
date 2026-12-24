@@ -289,12 +289,15 @@ impl KernelRuntimeState {
                         let Some(prompt) = prompt else {
                             return Ok(false);
                         };
-                        self.end_local_turn_without_provider(
+                        match self.end_local_turn_without_provider(
                             session_id,
                             agent_id,
                             prompt.id(),
                             stopped_by,
-                        )?;
+                        ) {
+                            Ok(_) | Err(DaemonError::NoActivePrompt { .. }) => {}
+                            Err(error) => return Err(error),
+                        }
                         self.owned.session_snapshot(session_id)?;
                         Ok(true)
                     });

@@ -635,7 +635,8 @@ impl KernelRuntimeState {
     }
 
     /// The turn of a prompt whose agent was stopped before its start was through (row 1527) ends
-    /// as any stopped turn. What waits behind it starts by itself and holds back no answer.
+    /// as any stopped turn. What waits behind it starts by itself and holds back no answer. A turn
+    /// that a second Stop has ended already is over: its own ending moves the queue on.
     pub(super) fn end_turn_of_stopped_start(
         &self,
         session_id: &str,
@@ -643,15 +644,19 @@ impl KernelRuntimeState {
         prompt_id: &str,
         stopped_by: crate::durable_state::agent_lifecycle::CancelInitiator,
     ) -> Result<crate::session::RuntimeSession, DaemonError> {
-        let cancellation =
-            self.end_local_turn_without_provider(session_id, agent_id, prompt_id, stopped_by)?;
-        let state = self.clone();
-        let (session, agent) = (session_id.to_string(), agent_id.to_string());
-        tokio::spawn(async move {
-            state
-                .start_queue_head_after_cancellation(&session, &agent, cancellation)
-                .await;
-        });
+        match self.end_local_turn_without_provider(session_id, agent_id, prompt_id, stopped_by) {
+            Ok(cancellation) => {
+                let state = self.clone();
+                let (session, agent) = (session_id.to_string(), agent_id.to_string());
+                tokio::spawn(async move {
+                    state
+                        .start_queue_head_after_cancellation(&session, &agent, cancellation)
+                        .await;
+                });
+            }
+            Err(DaemonError::NoActivePrompt { .. }) => {}
+            Err(error) => return Err(error),
+        }
         self.owned.session_snapshot(session_id)
     }
 

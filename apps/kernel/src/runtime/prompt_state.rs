@@ -58,14 +58,17 @@ pub(crate) fn prompt_claims_provider_run(
 /// ended (and its end or a sweep cleared the selection) it still holds it
 /// while no later run of its agent started, so the run's end fails it with a
 /// reason instead of leaving it to a settlement that would close it as
-/// completed (m3h).
+/// completed (m3h). A run that was stopped before its start was through never had a turn: the
+/// Stop itself ends the prompt it was started for (row 1527).
 pub(crate) fn prompt_holds_provider_run(
     prompt: &PromptQueueItem,
     provider_run: &crate::provider::RuntimeProviderRun,
     session: &RuntimeSession,
     providers: &crate::provider::ProviderProcessServiceStore,
 ) -> bool {
-    if provider_run.unwritten_prompt_to_redispatch() == Some(prompt.id()) {
+    if provider_run.unwritten_prompt_to_redispatch() == Some(prompt.id())
+        || provider_run.start_stopped_by().is_some()
+    {
         return false;
     }
     let unbound_run_selected = session.active_provider_run_id() == Some(provider_run.id())
