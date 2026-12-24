@@ -190,11 +190,11 @@ test("row 2056: two messages from one browser reach the same visitor", async () 
 test("row 2056: two browsers are two visitors, and a value says nothing at another address", async () => {
   const f = await visitorFixture(), ada = f.browser(), ben = f.browser()
   try {
-    await ada("POST", "/agent-triggers/desk/send", "ADA_ASKS");await ben("POST", "/agent-triggers/desk/send", "BEN_ASKS")
+    await ada("POST", "/agent-triggers/desk/send", "ADA_ASKS");await ben("POST", "/agent-triggers/desk/send", "BEN_ASKS");await ada("POST", "/agent-triggers/desk/send", "ADA_AGAIN")
     // The other address starts with the same letters; neither the browser nor the kernel takes the value there.
     await ada("POST", "/agent-triggers/desk-two/send", "ADA_ELSEWHERE")
     await f.app.inject({method: "POST", url: "/agent-triggers/desk-two/send", headers: {cookie: "chariox_visitor=given-1.sig", "content-type": "application/json"}, payload: JSON.stringify({prompt: "CARRIED_OVER"})})
-    assert.deepEqual(f.texts(), {"given-1.sig": ["ADA_ASKS"], "given-2.sig": ["BEN_ASKS"], "given-3.sig": ["ADA_ELSEWHERE"], "given-4.sig": ["CARRIED_OVER"]})
+    assert.deepEqual(f.texts(), {"given-1.sig": ["ADA_ASKS", "ADA_AGAIN"], "given-2.sig": ["BEN_ASKS"], "given-3.sig": ["ADA_ELSEWHERE"], "given-4.sig": ["CARRIED_OVER"]})
   } finally {await f.app.close()}
 })
 
