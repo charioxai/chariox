@@ -2440,11 +2440,16 @@ async fn row_1845_a_quiet_caller_the_service_understood_gets_the_apology_when_it
         .unwrap();
     until_line(&phone, &call_id, "Two pizzas, please.").await;
     voice.send.send(no_credit()).unwrap();
-    until("the phone's own voice talks", || {
-        !phone.voice.spoken().is_empty()
+    // The phone's own voice says it sentence by sentence.
+    until("the phone's own voice says the apology", || {
+        phone.voice.spoken().join(" ").contains(VOICE_RESUMED)
     })
     .await;
-    assert_eq!(phone.voice.spoken()[0], VOICE_RESUMED);
+    assert!(
+        phone.voice.spoken().join(" ").starts_with(VOICE_RESUMED),
+        "the apology comes first: {:?}",
+        phone.voice.spoken()
+    );
 }
 
 /// The service takes the connection and never answers it: seconds after the first words the phone's own voice goes on,
