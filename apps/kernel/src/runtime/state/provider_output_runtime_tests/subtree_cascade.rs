@@ -190,6 +190,16 @@ async fn ending_the_room_ends_its_sub_agents() {
 // needs worker threads of its own to be observable.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_stuck_orphan_cleanup_does_not_hold_back_due_wakes() {
+    a_due_wake_fires_beside_a_held_registry(false).await;
+}
+
+/// The notice of a command that waits for room looks its owner up in the same registry.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_process_wait_beside_a_held_registry_does_not_hold_back_due_wakes() {
+    a_due_wake_fires_beside_a_held_registry(true).await;
+}
+
+async fn a_due_wake_fires_beside_a_held_registry(process_wait: bool) {
     use crate::durable_state::agent_lifecycle::{AgentWake, Operation};
     let tree = tree("cascade-stuck-sweep").await;
     // g's parent c1 is gone, so g is an orphan; r and c2 are live.
@@ -198,6 +208,16 @@ async fn a_stuck_orphan_cleanup_does_not_hold_back_due_wakes() {
         .await
         .unwrap();
     let registry = crate::runtime::process_resources::hold_registry_for_test();
+    if process_wait {
+        use crate::runtime::process_resources::{push_wait_event, WaitChange, WaitEvent};
+        push_wait_event(WaitEvent {
+            keys: vec!["a-workload-of-nobody".into()],
+            process_id: "waiting-process".into(),
+            change: WaitChange::Resumed { waited_ms: 1 },
+            state: crate::runtime::process_resources::SessionProcessState::Running,
+            owner: None,
+        });
+    }
     let scheduler = {
         let runtime = tree.runtime.clone();
         tokio::spawn(async move { runtime.run_agent_wake_scheduler().await })
