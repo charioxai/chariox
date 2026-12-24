@@ -141,14 +141,14 @@ test('MP-08/MP-10 Row 1449: held patches track html zoom, clip, and scroll; scal
     const doc = document.getElementById('mirror').contentDocument, video = doc.getElementById('v')
     doc.getElementById('scroller').scrollTop = 0
     const next = await window.openVideo()
-    const before = { stands: video.readyState >= 2, filter: video.style.filter !== '' }
+    const before = { stands: video.readyState >= 2, filter: getComputedStyle(video).filter !== 'none' }
     await next.show(window.clipped, 45)
     window.next = next
-    return { before, live: video.readyState, filter: video.style.filter !== '' }
+    return { before, live: video.readyState, filter: getComputedStyle(video).filter !== 'none' }
   })
   assert.deepEqual(again, { before: { stands: true, filter: true }, live: 4, filter: true }, 'the new picture takes over, past the hold time too')
   near(await colorAt(100, 50), half, 'the new picture, its layer drawn once')
-  assert.equal(await page.evaluate(() => { window.next.surface.close(); return document.getElementById('mirror').contentDocument.getElementById('v').style.filter }), '', 'the filter goes with the live video')
+  assert.equal(await page.evaluate(() => { window.next.surface.close(); return getComputedStyle(document.getElementById('mirror').contentDocument.getElementById('v')).filter }), 'none', 'the filter goes with the live video')
   const alone = await page.evaluate(async () => {
     const old = document.getElementById('mirror').contentDocument.getElementById('v'), video = old.cloneNode()
     old.replaceWith(video)
@@ -157,9 +157,9 @@ test('MP-08/MP-10 Row 1449: held patches track html zoom, clip, and scroll; scal
     await last.show(window.clipped, 1)
     const stands = video.srcObject !== null
     await new Promise(r => setTimeout(r, 1600))
-    return { stands, gone: video.srcObject === null, filter: video.style.filter }
+    return { stands, gone: video.srcObject === null, filter: getComputedStyle(video).filter }
   })
-  assert.deepEqual(alone, { stands: true, gone: true, filter: '' }, 'nobody reopened it: the picture goes after the hold time')
+  assert.deepEqual(alone, { stands: true, gone: true, filter: 'none' }, 'nobody reopened it: the picture goes after the hold time')
 
   // Case 3: object-fit: scale-down promotes <video> to root patch, while object-fit: contain stays direct.
   const case3 = await page.evaluate(() => {
