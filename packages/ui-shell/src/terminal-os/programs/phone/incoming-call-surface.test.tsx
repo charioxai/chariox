@@ -11,6 +11,7 @@ import { createDataStore, phoneStatusResource, type CallSnapshot, type FeedWatch
 import { remoteCallAudioMinimumProtocolVersion } from "@chariox/terminal-domain/phone"
 import { DataProvider } from "../../data/data-context.js"
 import { FakeKernel, id, mount } from "../../shell-test-support.js"
+import { fakeElementTiming } from "../../fake-element-timing.js"
 import {
   IncomingCallSurface,
   incomingCallEntries,
@@ -201,6 +202,7 @@ for (const locked of [false, true]) {
       assert.ok(agoMs >= 0 && agoMs < 1000, String(agoMs))
       reports.push(card)
     } })
+    const { paint } = fakeElementTiming(t, shell.doc.defaultView!)
     await act(async () => { phoneKernel.setStatus({ state: "ready", protocol: 1041 }) })
     if (locked) {
       const lock = { pin_configured: true, pin_length: 4, locked: true, chariox_locked: true, shell_locked: false, screen_blanked: false, failed_attempts: 0, enforced_for_client: true }
@@ -215,12 +217,16 @@ for (const locked of [false, true]) {
       await act(async () => { await new Promise(resolve => setTimeout(resolve, 100)) })
     }
     await show(incomingCallInteraction("c1"))
+    assert.deepEqual(reports, [], "drawn by the page, but not shown yet")
+    paint()
     assert.equal(shell.doc.querySelector("[data-incoming-call-fullscreen]")?.getAttribute("data-over-lock") ?? null, locked ? "true" : null)
     assert.deepEqual(reports, ["call-ring-c1"])
     await show(incomingCallInteraction("c1", "+491705550101", "Anna"))
+    paint()
     assert.deepEqual(reports, ["call-ring-c1"], "the name is no new screen")
     await show()
     await show(incomingCallInteraction("c2"))
+    paint()
     assert.deepEqual(reports, ["call-ring-c1", "call-ring-c2"])
   })
 }
@@ -233,8 +239,10 @@ test("row 1546 a page that only shows the banner of another machine's call tells
   phoneKernel.kernelAccessInteractions = [incomingCallInteraction("c1")]
   const reports: string[] = []
   const shell = await mount(t, { kernels: [phoneKernel], entries, compact: false, callScreenDrawn: card => { reports.push(card) } })
+  const { paint } = fakeElementTiming(t, shell.doc.defaultView!)
   await act(async () => { phoneKernel.setStatus({ state: "ready", protocol: 1041 }) })
   await act(async () => { await new Promise(resolve => setTimeout(resolve, 100)) })
+  paint()
   assert.ok(shell.doc.querySelector("[data-incoming-call-banner='call-ring-c1']"))
   assert.deepEqual(reports, [])
 })

@@ -947,7 +947,7 @@ class KioskScreenTests(unittest.TestCase):
     def _told(self, **kwargs):
         """A controller of a page that reports, and the list of its words to the ring program."""
         told = []
-        ctrl, events, _scheduled, releases = self._make_controller(ring_screen_shown=lambda: told.append(True), **kwargs)
+        ctrl, events, _scheduled, releases = self._make_controller(ring_screen_shown=told.append, **kwargs)
         ctrl.on_page_shows((False, False), 0.0)
         return ctrl, events, releases, told
 
@@ -956,15 +956,15 @@ class KioskScreenTests(unittest.TestCase):
         ctrl.on_lock_changed(True, True, 1.0)
         self.assertTrue(ctrl.display_off)
         self.assertEqual(ctrl.on_call_ringing(True, 20.0), "wake_call")
-        self.assertEqual(ctrl.on_ring_screen_drawn(True, 20.4), "drawn")
+        self.assertEqual(ctrl.on_ring_screen_drawn("1", 20.4), "drawn")
         self.assertEqual(told, [], "drawn under the black cover is not visible")
         self.assertEqual(ctrl.on_cover_release_timeout(20.4 + releases[-1][1]), "hide_cover")
-        self.assertEqual((events[-1], told), ("hide_cover", [True]))
+        self.assertEqual((events[-1], told), ("hide_cover", ["1"]))
         # The title, 200 ms late, first still with what was drawn before.
         for report in ((True, False), (True, True)):
             self.assertIsNone(ctrl.on_page_shows(report, 20.6))
         self.assertFalse(ctrl.cover_visible)
-        self.assertEqual(told, [True], "once for each call")
+        self.assertEqual(told, ["1"], "once for each call")
 
     def test_row_1546_an_open_phone_rings_with_the_page(self):
         for dark in (True, False):
@@ -975,8 +975,8 @@ class KioskScreenTests(unittest.TestCase):
                     self.assertTrue(ctrl.display_off)
                 ctrl.on_call_ringing(True, 20.0)
                 self.assertEqual(told, [])
-                ctrl.on_ring_screen_drawn(True, 20.2)
-                self.assertEqual(told, [True])
+                ctrl.on_ring_screen_drawn("1", 20.2)
+                self.assertEqual(told, ["1"])
 
     def test_row_1546_each_call_waits_for_its_own_screen(self):
         ctrl, _events, _releases, told = self._told()
@@ -984,17 +984,37 @@ class KioskScreenTests(unittest.TestCase):
             ctrl.on_call_ringing(True, start)
             ctrl.on_page_shows((False, True), start + 0.1)
             self.assertEqual(len(told), rings - 1, "a call screen of another call is not this one")
-            ctrl.on_ring_screen_drawn(True, start + 0.2)
+            ctrl.on_ring_screen_drawn("1", start + 0.2)
             self.assertEqual(len(told), rings)
             ctrl.on_call_ringing(False, start + 5)
-            ctrl.on_ring_screen_drawn(False, start + 5)
+            ctrl.on_ring_screen_drawn(None, start + 5)
+
+    def test_row_1546_a_call_that_ends_before_it_is_visible_leaves_the_page_its_time(self):
+        for answered in (False, True):
+            with self.subTest(answered=answered):
+                ctrl, events, releases, told = self._told()
+                ctrl.on_lock_changed(True, True, 1.0)
+                ctrl.on_call_ringing(True, 20.0)
+                ctrl.on_ring_screen_drawn("1", 20.4)
+                self.assertEqual(ctrl.on_ring_screen_drawn(None, 20.42), "hold_cover")
+                ctrl.on_call_state(False, answered, 20.42)
+                self.assertEqual((ctrl.cover_visible, told), (True, []))
+                self.assertEqual(releases[-1][1], ks.NEUTRAL_AFTER_SECS)
+                self.assertNotEqual(events[-1], "hide_cover")
+
+    def test_row_1546_a_second_ringing_call_is_told_with_its_own_id(self):
+        ctrl, _events, _releases, told = self._told()
+        ctrl.on_call_ringing(True, 20.0)
+        ctrl.on_ring_screen_drawn("1", 20.2)
+        ctrl.on_ring_screen_drawn("2", 21.0)
+        self.assertEqual(told, ["1", "2"])
 
     def test_row_1546_a_panel_that_did_not_go_on_shows_nothing(self):
         ctrl, _events, _releases, told = self._told()
         ctrl._request_blank(1.0)
         ctrl._set_display_power = lambda _on: False
         ctrl.on_call_ringing(True, 20.0)
-        ctrl.on_ring_screen_drawn(True, 20.2)
+        ctrl.on_ring_screen_drawn("1", 20.2)
         self.assertEqual(told, [])
 
     def test_row_1546_the_neutral_picture_has_no_answer_button(self):
@@ -1003,9 +1023,9 @@ class KioskScreenTests(unittest.TestCase):
         ctrl.on_call_ringing(True, 20.0)
         self.assertEqual(ctrl.on_cover_release_timeout(20.0 + ks.NEUTRAL_AFTER_SECS), "neutral")
         self.assertEqual(told, [])
-        self.assertEqual(ctrl.on_ring_screen_drawn(True, 22.0), "drawn")
+        self.assertEqual(ctrl.on_ring_screen_drawn("1", 22.0), "drawn")
         self.assertEqual(ctrl.on_cover_release_timeout(22.0 + releases[-1][1]), "hide_cover")
-        self.assertEqual(told, [True])
+        self.assertEqual(told, ["1"])
 
     def test_row_1546_the_kernels_word_uncovers_the_call_and_the_ring_program_gets_its_id(self):
         class Call:
@@ -1078,12 +1098,22 @@ class KioskScreenTests(unittest.TestCase):
             calls()
             calls(c14=3)
             self.assertIsNone(heard())
+            # The first of two calls is answered while its drawn screen is still under the cover.
+            calls(c15=3)
+            guard.controller.on_lock_changed(True, True, time.monotonic())
+            guard.controller._request_blank(time.monotonic())
+            calls(c15=3, c16=3)
+            kernel_says(b"15")
+            calls(c15=4, c16=3)
+            self.assertIsNone(heard(), "the screen of the second call is not drawn yet")
+            calls()
+            calls(c14=3)
             # Nobody reads any more: the display does not wait.
             kernel_says(b"14")
             started = time.monotonic()
             with contextlib.redirect_stderr(io.StringIO()) as said:
                 for _ in range(2000):
-                    guard._ring_screen_shown()
+                    guard._ring_screen_shown("14")
             self.assertLess(time.monotonic() - started, 5)
             self.assertIn("was not told", said.getvalue())
 

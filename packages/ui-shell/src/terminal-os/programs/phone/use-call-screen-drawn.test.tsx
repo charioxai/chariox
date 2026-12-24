@@ -5,16 +5,17 @@ import assert from "node:assert/strict"
 import test from "node:test"
 import { act } from "react"
 import { createRoot } from "react-dom/client"
-import { useCallScreenDrawn, type CallScreenDrawn } from "./use-call-screen-drawn.js"
+import { fakeElementTiming } from "../../fake-element-timing.js"
+import { answerShownTiming, useCallScreenDrawn, type CallScreenDrawn } from "./use-call-screen-drawn.js"
 
 const reports: string[] = []
 const report: CallScreenDrawn = card => { reports.push(card) }
 function Screen({ card }: { readonly card: string | null }) {
   useCallScreenDrawn(card, report)
-  return null
+  return card ? <button key={card} {...answerShownTiming(card)}>Answer</button> : null
 }
 
-test("a ringing screen is told once, after its frame is finished, and never when the call ends or the page stays dark before that", async t => {
+test("a ringing screen is told once, when the browser has shown its Answer button, and never when the call ends or the page stays dark before that", async t => {
   const view = window
   const real = { request: view.requestAnimationFrame, cancel: view.cancelAnimationFrame }
   const waiting = new Map<number, FrameRequestCallback>()
@@ -26,6 +27,7 @@ test("a ringing screen is told once, after its frame is finished, and never when
     waiting.clear()
     for (const callback of due) callback(view.performance.now())
   }
+  const { paint } = fakeElementTiming(t, view)
   const host = document.createElement("div")
   document.body.append(host)
   const root = createRoot(host)
@@ -37,24 +39,21 @@ test("a ringing screen is told once, after its frame is finished, and never when
   const show = (card: string | null) => act(async () => root.render(<Screen card={card} />))
 
   await show("call-ring-c1")
-  assert.deepEqual(reports, [], "rendered is not drawn; a dark screen stays here")
-  frame()
-  assert.deepEqual(reports, [], "the frame with the button only starts here")
-  frame()
+  frame(); frame(); frame()
+  assert.deepEqual(reports, [], "a frame the page has handed over is not shown yet; a dark screen stays here")
+  paint()
   assert.deepEqual(reports, ["call-ring-c1"])
   await show("call-ring-c1")
-  frame(); frame()
+  paint()
   assert.deepEqual(reports, ["call-ring-c1"], "a late name draws the same call again")
 
   await show("call-ring-c2")
-  frame()
   await show(null)
-  frame(); frame()
-  assert.deepEqual(reports, ["call-ring-c1"], "a call that ended before its frame was finished is not told")
+  paint()
+  assert.deepEqual(reports, ["call-ring-c1"], "a call that ended before its button was shown is not told")
 
   await show("call-ring-c3")
-  frame()
   await show("call-ring-c4")
-  frame(); frame()
+  paint()
   assert.deepEqual(reports, ["call-ring-c1", "call-ring-c4"], "each report names the call on the screen")
 })

@@ -43,15 +43,20 @@ guard = ScreenGuard()
 GLib.MainLoop().run()
 """
 PAGE = """<!doctype html><title>Chariox\u2061</title><body style="margin:0;background:#fff"><script>
-const frame = () => new Promise(requestAnimationFrame)
+let calls = 0
+const shown = id => new Promise(done => new PerformanceObserver((list, all) => {
+  if (list.getEntries().some(entry => entry.identifier === id)) { all.disconnect(); done() }
+}).observe({ type: "element", buffered: true }))
 const run = {
   ring: async () => {
+    const id = "answer-" + ++calls
     document.body.style.background = "#0a0"
-    await frame(); await frame()
+    document.body.innerHTML = `<button elementtiming="${id}">Answer</button>`
+    await shown(id)
     document.title = "Chariox\u2061\u2063"
     await fetch("/drawn")
   },
-  open: async () => { document.body.style.background = "#fff"; document.title = "Chariox\u2061" },
+  open: async () => { document.body.style.background = "#fff"; document.body.innerHTML = ""; document.title = "Chariox\u2061" },
 }
 ;(async () => { let done = 0; for (;;) {
   const { id, name } = await (await fetch("/next")).json()

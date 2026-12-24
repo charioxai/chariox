@@ -446,7 +446,7 @@ class ScreenController:
         schedule_cover_release,
         cancel_cover_release,
         show_neutral=lambda ringing: None,
-        ring_screen_shown=lambda: None,
+        ring_screen_shown=lambda call: None,
         idle_secs=LOCK_IDLE_OFF_SECS,
         short_press_max_secs=SHORT_PRESS_MAX_SECS,
         wake_absorb_secs=WAKE_ABSORB_SECS,
@@ -481,9 +481,9 @@ class ScreenController:
         self.page_reports = False
         self.page_lock = False
         self.page_call = False
-        # The page has drawn the ringing screen of the call that rings.
-        self.ring_drawn = False
-        self._ring_on_glass = False
+        # The ringing call whose screen the page has drawn, and the one a person can see.
+        self.ring_drawn = None
+        self._ring_on_glass = None
         self._panel_lit = True
         # The page still said "lock screen" when the phone was unlocked: it has yet to draw the unlocked screen.
         self._page_lock_is_old = False
@@ -518,12 +518,11 @@ class ScreenController:
 
     def _note_ring_screen(self):
         """Tells the ring program once for each call that its Answer button is visible: drawn, uncovered and lit."""
-        on_glass = (
-            self.ringing_in and self.ring_drawn and self._panel_lit and not self.screen_off and not self.cover_visible
-        )
-        if on_glass and not self._ring_on_glass:
-            self._ring_screen_shown()
-        self._ring_on_glass = on_glass
+        visible = self.ringing_in and self._panel_lit and not self.screen_off and not self.cover_visible
+        call = self.ring_drawn if visible else None
+        if call and call != self._ring_on_glass:
+            self._ring_screen_shown(call)
+        self._ring_on_glass = call
 
     def _hold_for_page(self, now):
         """Keeps the cover up until the page reports; a page that stays silent leaves a neutral picture, not black."""
@@ -718,15 +717,20 @@ class ScreenController:
         self._release_when_drawn(now)
         return "drawn"
 
-    def on_ring_screen_drawn(self, drawn, now):
-        """Whether the page has drawn the ringing screen, with its Answer button, of the call that rings."""
-        if drawn == self.ring_drawn:
+    def on_ring_screen_drawn(self, call, now):
+        """`call` rings and the page has drawn its screen, with the Answer button; None once no such call rings."""
+        if call == self.ring_drawn:
             return None
-        self.ring_drawn = drawn
+        self.ring_drawn = call
         self._note_ring_screen()
-        if drawn and self.locked and self.cover_visible and not self.screen_off:
+        if not self.locked or not self.cover_visible or self.screen_off:
+            return None
+        if call:
             self._release_when_drawn(now)
             return "drawn"
+        if self.page_reports and self._waits_for_page() and not self.cover_neutral:
+            self._hold_for_page(now)
+            return "hold_cover"
         return None
 
     def set_initial_lock(self, locked, pin_configured, now):
@@ -1208,11 +1212,11 @@ class ScreenGuard:
         if display is not None:
             display.flush()
 
-    def _ring_screen_shown(self):
+    def _ring_screen_shown(self, call):
         """Tells the ring program which call has its Answer button on the glass. Never waits; without it nothing happens."""
         with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM | socket.SOCK_NONBLOCK) as ring_program:
             try:
-                ring_program.sendto(self._drawn_call.encode(), str(self.ring_socket_path))
+                ring_program.sendto(call.encode(), str(self.ring_socket_path))
             except FileNotFoundError:
                 pass  # this device has no ring program
             except OSError as error:
@@ -1440,12 +1444,14 @@ class ScreenGuard:
         self._ringing_calls = {call for call, state in states.items() if state == MM_CALL_RINGING_IN}
         if self._drawn_call in before - self._ringing_calls:
             self._drawn_call = None  # ModemManager counts its calls from 0 again after a restart
+            self._update_ring_screen()
         active = any(state in MM_CALL_ACTIVE_STATES for state in states.values())
         self.controller.on_call_state(bool(self._ringing_calls), active, time.monotonic())
         self._update_ring_screen()
 
     def _update_ring_screen(self):
-        self.controller.on_ring_screen_drawn(self._drawn_call in self._ringing_calls, time.monotonic())
+        drawn = self._drawn_call if self._drawn_call in self._ringing_calls else None
+        self.controller.on_ring_screen_drawn(drawn, time.monotonic())
 
     def _listen_for_ring_screen(self, path):
         self._kiosk_socket = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM | socket.SOCK_NONBLOCK)
@@ -1455,6 +1461,8 @@ class ScreenGuard:
             path.chmod(0o600)
         except OSError as error:
             print("The kernel cannot say when a call's screen is drawn; the window title says it later:", error, file=sys.stderr)
+            self._kiosk_socket.close()
+            self._kiosk_socket = None
             return
         self._kiosk_source = self._GLib.io_add_watch(self._kiosk_socket.fileno(), self._GLib.IOCondition.IN, self._ring_screen_drawn)
 
@@ -1494,8 +1502,10 @@ class ScreenGuard:
             self._GLib.source_remove(self._kiosk_source)
             self._kiosk_source = None
         if self._kiosk_socket is not None:
+            path = self._kiosk_socket.getsockname()
             self._kiosk_socket.close()
             self._kiosk_socket = None
+            Path(path).unlink(missing_ok=True)
         self.use = None
         self._write_state(False)
         self.output_power.close()
