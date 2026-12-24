@@ -3,6 +3,7 @@ import { createHash, verify } from "node:crypto"
 import { spawn } from "node:child_process"
 import { copyFile, lstat, mkdir, mkdtemp, readFile, readlink, realpath, rename, rm, symlink, writeFile } from "node:fs/promises"
 import { join } from "node:path"
+import { prepareHost, withdrawHost } from "./machine/host.mjs"
 import { runMachine, command, regular, tree, validateRequest, requireUserManager } from "./machine/remote.mjs"
 import { download, publicUrl } from "./download.mjs"
 import { prepareProviders } from "./providers.mjs"
@@ -149,7 +150,7 @@ async function cliLink(home, root, id, remove = false) {
   }
 }
 export async function installLocal(options) {
-  const { home = process.env.HOME, version, publicKeyHex, releaseBase = "https://github.com/charioxai/chariox/releases/download", apiUrl, storeUrl, installId = "local", port = 55139, action = "install", ticket, userId, extractorSource, openBrowser = async () => {}, notice = message => process.stdout.write(`${message}\n`), serviceManager, servicePersistence, agentConfinement, kernelCommand } = options
+  const { home = process.env.HOME, version, publicKeyHex, releaseBase = "https://github.com/charioxai/chariox/releases/download", apiUrl, storeUrl, installId = "local", port = 55139, action = "install", ticket, userId, extractorSource, openBrowser = async () => {}, notice = message => process.stdout.write(`${message}\n`), serviceManager, hostPreparation = () => prepareHost({ notice }), hostWithdrawal = () => withdrawHost(home, { notice }), kernelCommand } = options
   if (!/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(version ?? "")) fail("a pinned release version is required")
   const platform = targetPlatform(options.platform?.split("-")[0], options.platform?.split("-")[1])
 
@@ -161,6 +162,8 @@ export async function installLocal(options) {
   // Linux services run in the user's systemd manager: prove it exists before creating or downloading anything.
   // An injected service manager is a test seam and brings its own answer.
   if (!platform.startsWith("darwin")) await (options.userManager ?? (serviceManager ? async () => {} : requireUserManager))()
+  // Everything the administrator must do comes first and once, before the download and before the enrollment code is used.
+  if (!platform.startsWith("darwin") && action !== "remove" && !options.installOnly) await hostPreparation()
   const parent = await tree(home, ".local/share/chariox/machines")
   const root = join(parent, installId)
   const stage = await mkdtemp(join(parent, ".setup-"))
@@ -178,14 +181,18 @@ export async function installLocal(options) {
     } else digest = await prepareRelease({ stage, version, platform, releaseBase, publicKeyHex })
     const request = { action: action === "start" ? "repair" : action, installId, port, releaseDigest: digest }
     const adapter = bundleAdapter({ version, platform, extractorSource })
-    const deps = { home, stage, releaseAdapter: adapter, ...(platform.startsWith("darwin") ? { serviceDefinition: launchdDefinition(installId), serviceManager: serviceManager ?? launchdManager(home, installId) } : serviceManager ? { serviceManager } : {}), ...(servicePersistence ? { servicePersistence } : {}), ...(agentConfinement ? { agentConfinement } : {}), ...(kernelCommand ? { kernelCommand } : {}) }
+    const deps = { home, stage, releaseAdapter: adapter, ...(platform.startsWith("darwin") ? { serviceDefinition: launchdDefinition(installId), serviceManager: serviceManager ?? launchdManager(home, installId) } : serviceManager ? { serviceManager } : {}), hostPreparation, ...(kernelCommand ? { kernelCommand } : {}) }
     if (platform === "linux-x64" && options.providerArtifacts && action === "install") {
       deps.prepareServiceEnvironment = () => prepareProviders({
         home, artifacts: options.providerArtifacts, env: options.providerEnv ?? process.env, systemBins: options.providerSystemBins, notice,
       })
     }
     const installed = await runMachine(request, { ...deps, enrollKernel: async () => { throw new Error("start requires enrollment") } })
-    if (action === "remove") { await cliLink(home, root, installId, true); return installed }
+    if (action === "remove") {
+      await cliLink(home, root, installId, true)
+      if (!platform.startsWith("darwin")) await hostWithdrawal()
+      return installed
+    }
     await cliLink(home, root, installId)
     if (normalizedStoreUrl) await writeStoreUrlConfig(home, installId, normalizedStoreUrl)
     if (options.installOnly || action === "upgrade") return installed

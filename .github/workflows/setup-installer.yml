@@ -35,7 +35,7 @@ jobs:
           bun-version: '1.4.2'
       - name: Focused installer tests (MP-07 / MP-11)
         if: startsWith(matrix.target, 'linux-')
-        run: node --test --test-concurrency=1 apps/setup/installer.test.mjs scripts/chariox-setup-install-script.test.mjs scripts/package-chariox-setup-linux.test.mjs
+        run: node --test --test-concurrency=1 apps/setup/installer.test.mjs apps/setup/machine/host.test.mjs scripts/chariox-setup-install-script.test.mjs scripts/package-chariox-setup-linux.test.mjs
       - name: Compile generic Setup with public pins only (MP-07 / MP-11)
         env:
           VERSION: ${{ inputs.version }}

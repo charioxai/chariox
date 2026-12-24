@@ -14,14 +14,19 @@ Before it creates, downloads or enables anything, Linux Setup checks that the us
 user manager. A user without one (for example an exec/su user on a host without lingering) gets one
 plain message saying so, with both fixes (log in through a session that has a user manager, or ask
 the host administrator to run `loginctl enable-linger <user>`), and Setup exits non-zero having
-changed nothing. For MP-07 / MP-08, Linux Setup checks logind lingering before enrollment/start,
-repair or upgrade so the user service survives logout. It enables lingering
-for the current user when host policy permits. Otherwise it stops with the exact
-administrator command before consuming an enrollment code; it never invokes sudo.
-Agents run inside Bubblewrap, so Linux Setup also checks that `bwrap` can make a
-mount namespace: run as root it installs the `bubblewrap` package with apt-get or
-dnf, otherwise it stops with the administrator command, before consuming an
-enrollment code.
+changed nothing.
+Next, still before any download and before an enrollment code is used, Linux Setup looks at
+everything only an administrator can provide: Bubblewrap (agents run inside it), permission for
+Bubblewrap to make its sandbox where the system blocks that (Ubuntu 24.04 and later), and
+lingering, so the user service survives logout. If something is missing, Setup says why in one
+sentence and does all of it behind one `sudo`, which asks for the password itself on the terminal,
+also when Setup came through a pipe. As root it does the same without `sudo`; if nothing is missing
+it uses no `sudo`. While the system installs its own updates, Setup waits up to 10 minutes. Without
+sudo rights, or without a terminal where sudo needs one, it stops and prints the exact commands for
+an administrator. The permission is one AppArmor profile, `/etc/apparmor.d/chariox-bwrap`, for the
+one `bwrap` program and only for user namespaces; it stays over a restart. Setup leaves a profile
+that already covers that program as it is, and never switches a protection of the system off.
+`--uninstall` takes its own profile out again after the last Chariox install of any user.
 A fresh Linux installation provisions Claude Code, Codex CLI (including its
 code-mode host, rg and bwrap), and OpenCode before starting the kernel. Setup
 uses an explicit provider executable selection first, then the first match in

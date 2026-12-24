@@ -25,7 +25,7 @@ async function harness(t, overrides = {}) {
   const server = createServer((req, res) => { requests.push(req.url); if (!responses.has(req.url)) { res.writeHead(404); return res.end() }; res.end(responses.get(req.url)) })
   await new Promise(r => server.listen(0, "127.0.0.1", r)); t.after(() => new Promise(r => server.close(r)))
   const root = join(home, ".local/share/chariox/machines/local")
-  const options = { home, platform: f.platform, version: f.version, publicKeyHex: f.publicKeyHex, releaseBase: `http://127.0.0.1:${server.address().port}`, apiUrl: "http://127.0.0.1:1", extractorSource, installOnly: true, servicePersistence: async () => {}, agentConfinement: async () => {}, serviceManager: async args => { calls.push(args); return "LoadState=not-found\nFragmentPath=\nDropInPaths=\nActiveState=inactive\nUnitFileState=disabled\n" } }
+  const options = { home, platform: f.platform, version: f.version, publicKeyHex: f.publicKeyHex, releaseBase: `http://127.0.0.1:${server.address().port}`, apiUrl: "http://127.0.0.1:1", extractorSource, installOnly: true, hostPreparation: async () => {}, hostWithdrawal: async () => {}, serviceManager: async args => { calls.push(args); return "LoadState=not-found\nFragmentPath=\nDropInPaths=\nActiveState=inactive\nUnitFileState=disabled\n" } }
   return { dir, home, f, responses, requests, calls, root, options, serve }
 }
 test("MP-07 platform and URL admission reject credential URLs and unsupported targets", () => {
@@ -440,6 +440,17 @@ test("MP-07 a user without a systemd user session is refused in plain words befo
     assert.equal(h.calls.length, 0)
     assert.deepEqual(asked.map(([program, args]) => `${program} ${args[0]}`), ["systemctl --user"], "only looks; never enables lingering itself")
   }
+})
+test("Setup asks for the administrator's part before it creates or downloads anything, and not for an uninstall", async t => {
+  const h = await harness(t)
+  const refused = async () => { throw new Error("no administrator") }
+  await assert.rejects(installLocal({ ...h.options, installOnly: false, hostPreparation: refused }), /no administrator/)
+  assert.deepEqual(await readdir(h.home), [])
+  assert.deepEqual(h.requests, [])
+  await installLocal(h.options)
+  let withdrawn = 0
+  await installLocal({ ...h.options, action: "remove", hostPreparation: refused, hostWithdrawal: async () => { withdrawn += 1 } })
+  assert.equal(withdrawn, 1)
 })
 test("MP-07 a healthy user manager with a large environment passes the preflight", async () => {
   // `systemctl --user show-environment` prints the whole manager environment. Only its exit status
