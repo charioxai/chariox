@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { chmod, lstat, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { chmod, lstat, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
@@ -133,6 +133,45 @@ test('stage-prebuilt-slice-runtime refuses wrong commit, wrong run, wrong sum, o
     const entries = (await readdir(join(ctx, 'apps/kernel/slice-linux-docker/prebuilt'))).sort();
     assert.deepEqual(entries, ['.gitkeep'], `${label}: prebuilt/ stays clean after rejection`);
   }
+
+  // Symlink inside unsigned-linux-x64.tar.gz is refused before extraction.
+  const symRoot = await mkdtemp(join(tmpdir(), 'chariox-prebuilt-stage-symlink-'));
+  t.after(() => rm(symRoot, { recursive: true, force: true }));
+  const symUnsigned = join(symRoot, 'unsigned');
+  const symArt = join(symRoot, 'artifact');
+  await mkdir(symArt, { recursive: true });
+  for (const spec of SLICE_PREBUILT_FILES) {
+    const target = join(symUnsigned, spec.source);
+    await mkdir(dirname(target), { recursive: true });
+    await writeFile(target, `content:${spec.source}\n`, { mode: spec.mode });
+    await chmod(target, spec.mode);
+  }
+  const symArchive = join(symArt, 'unsigned-linux-x64.tar.gz');
+  const symManifest = join(symArt, 'unsigned-linux-x64.manifest.json');
+  await writeFile(symArchive, 'placeholder');
+  await writeUnsignedManifest({
+    dir: symUnsigned,
+    archive: symArchive,
+    platform: 'linux-x64',
+    version: VERSION,
+    commit: COMMIT,
+    runId: RUN_ID,
+    output: symManifest,
+  });
+  await symlink('/tmp', join(symUnsigned, 'escape'));
+  execFileSync('tar', ['-czf', symArchive, '-C', symUnsigned, '.']);
+  const manifestObj = JSON.parse(await readFile(symManifest, 'utf8'));
+  const { fileDigest } = await import('./build-macos-release.mjs');
+  const arcDigest = await fileDigest(symArchive);
+  manifestObj.archive.size = arcDigest.size;
+  manifestObj.archive.sha256 = arcDigest.sha256;
+  await writeFile(symManifest, JSON.stringify(manifestObj));
+  const symCtx = await makeSliceContext(symRoot);
+  await assert.rejects(
+    stagePrebuiltSliceRuntime({ dir: symArt, commit: COMMIT, runId: RUN_ID, sliceContext: symCtx }),
+    /non-regular\/non-directory entry/,
+  );
+  assert.deepEqual((await readdir(join(symCtx, 'apps/kernel/slice-linux-docker/prebuilt'))).sort(), ['.gitkeep']);
 });
 
 test('provisioner runtime_source_revision ignores staged prebuilt files and passes CHARIOX_SOURCE_COMMIT to Docker', async t => {

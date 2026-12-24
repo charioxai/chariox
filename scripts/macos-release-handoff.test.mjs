@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { chmod, lstat, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -126,9 +126,13 @@ test('build-macos-release builds all 7 executables, runs processor check, and wr
   const root = await mkdtemp(join(tmpdir(), 'chariox-mac-build-ok-'));
   t.after(() => rm(root, { recursive: true, force: true }));
   const fakeRepo = join(root, 'repo');
+  const customCargoTarget = join(root, 'custom-cargo-target');
   await mkdir(join(fakeRepo, 'scripts'), { recursive: true });
-  await mkdir(join(fakeRepo, 'target/release'), { recursive: true });
+  await mkdir(join(customCargoTarget, 'release'), { recursive: true });
   await writeFile(join(fakeRepo, 'scripts/check-program-processor.mjs'), '// stub\n');
+
+  // Verify the real repository checkout carries scripts/check-program-processor.mjs.
+  assert.ok((await lstat(join(REPO_ROOT, 'scripts/check-program-processor.mjs'))).isFile());
 
   const calls = [];
   const run = (cmd, args, opts = {}) => {
@@ -138,9 +142,10 @@ test('build-macos-release builds all 7 executables, runs processor check, and wr
     if (cmd === 'cargo') {
       assert.equal(opts.env.CHARIOX_RELEASE_VERSION, VERSION);
       assert.equal(opts.env.CHARIOX_SOURCE_COMMIT, COMMIT);
+      assert.equal(opts.env.CARGO_TARGET_DIR, customCargoTarget);
       assert.ok(!args.includes('--features'), 'macOS kernel stays featureless');
       for (const name of ['chariox-kernel', 'chariox-relay', 'chariox-app-package', 'chariox-app-wasm-worker', 'chariox-app-node-worker']) {
-        execFileSync('sh', ['-c', `printf '#!/bin/sh\\necho ${name}\\n' > "$1" && chmod 0755 "$1"`, '--', join(fakeRepo, 'target/release', name)]);
+        execFileSync('sh', ['-c', `printf '#!/bin/sh\\necho ${name}\\n' > "$1" && chmod 0755 "$1"`, '--', join(customCargoTarget, 'release', name)]);
       }
       return '';
     }
@@ -176,7 +181,7 @@ test('build-macos-release builds all 7 executables, runs processor check, and wr
   const outDir = join(root, 'out');
   const built = await buildMacosRelease(
     { commit: COMMIT, version: VERSION, publicKey: PUBLIC_KEY, output: outDir },
-    { platform: 'darwin', arch: 'arm64', repoRoot: fakeRepo, run },
+    { platform: 'darwin', arch: 'arm64', repoRoot: fakeRepo, env: { ...process.env, CARGO_TARGET_DIR: customCargoTarget }, run },
   );
 
   assert.equal(built.manifest.commit, COMMIT);
@@ -313,4 +318,37 @@ done
   const forged = await runReleaseStep('forged-kernel', { handoffDir: forgedDir });
   assert.notEqual(forged.result.status, 0);
   assert.match(forged.result.stderr, /--source-commit/);
+
+  // 5. Symlink inside the handoff archive is refused BEFORE extraction creates the target directory.
+  const symRoot = await mkdtemp(join(tmpdir(), 'chariox-mac-case-symlink-'));
+  t.after(() => rm(symRoot, { recursive: true, force: true }));
+  const symHandoff = join(symRoot, 'handoff');
+  const symStage = join(symRoot, 'stage');
+  await mkdir(symHandoff, { recursive: true });
+  await mkdir(join(symStage, 'bin'), { recursive: true });
+  const symFiles = [];
+  for (const name of MACOS_RELEASE_BINARIES) {
+    const filePath = join(symStage, 'bin', name);
+    await writeFile(filePath, `#!/bin/sh\necho ${name}\n`, { mode: 0o755 });
+    const digest = await fileDigest(filePath);
+    symFiles.push({ path: `bin/${name}`, size: digest.size, sha256: digest.sha256 });
+  }
+  await symlink('/tmp', join(symStage, 'escape'));
+  const symArchive = join(symHandoff, ARCHIVE_NAME);
+  execFileSync('tar', ['-czf', symArchive, '-C', symStage, '.']);
+  const symArchiveDigest = await fileDigest(symArchive);
+  await writeFile(join(symHandoff, MANIFEST_NAME), JSON.stringify({
+    schema: HANDOFF_SCHEMA,
+    platform: HANDOFF_PLATFORM,
+    version: VERSION,
+    commit: COMMIT,
+    archive: { name: ARCHIVE_NAME, size: symArchiveDigest.size, sha256: symArchiveDigest.sha256 },
+    files: symFiles,
+  }));
+  const symExtract = join(symRoot, 'extract-never-created');
+  await assert.rejects(
+    verifyMacosUnsignedHandoff({ dir: symHandoff, version: VERSION, commit: COMMIT, extract: symExtract }),
+    /non-regular\/non-directory entry/,
+  );
+  await assert.rejects(lstat(symExtract), { code: 'ENOENT' });
 });

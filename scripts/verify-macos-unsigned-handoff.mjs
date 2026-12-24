@@ -62,7 +62,14 @@ function runTar(args) {
   return result.stdout ?? '';
 }
 
-function assertSafeTarEntries(listing) {
+function assertSafeTarEntries(listing, verboseListing) {
+  for (const rawLine of verboseListing.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    if (!/^[-d]/.test(line)) {
+      fail(`archive contains non-regular/non-directory entry (${line.slice(0, 10)})`);
+    }
+  }
   for (const rawLine of listing.split(/\r?\n/)) {
     const entry = rawLine.trim();
     if (!entry) continue;
@@ -181,7 +188,7 @@ export async function verifyMacosUnsignedHandoff(options) {
     }
   }
 
-  assertSafeTarEntries(runTar(['-tzf', archivePath]));
+  assertSafeTarEntries(runTar(['-tzf', archivePath]), runTar(['-tvzf', archivePath]));
   await mkdir(extract, { recursive: true, mode: 0o755 });
   try {
     runTar(['-xzf', archivePath, '-C', extract]);

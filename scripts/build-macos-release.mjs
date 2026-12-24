@@ -11,7 +11,7 @@
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { createReadStream } from 'node:fs';
-import { chmod, copyFile, lstat, mkdir, mkdtemp, readdir, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { chmod, copyFile, lstat, mkdir, mkdtemp, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -174,17 +174,21 @@ export async function buildMacosRelease(options, deps = {}) {
       '-p', 'chariox-app-node-worker',
       ...RUST_BINARIES.map(name => `--bin=${name}`),
     ];
+    const cargoTargetDir = baseEnv.CARGO_TARGET_DIR
+      ? resolve(repoRoot, baseEnv.CARGO_TARGET_DIR)
+      : join(repoRoot, 'target');
     run('cargo', cargoArgs, {
       cwd: repoRoot,
       env: {
         ...baseEnv,
+        CARGO_TARGET_DIR: cargoTargetDir,
         CHARIOX_RELEASE_VERSION: options.version,
         CHARIOX_SOURCE_COMMIT: options.commit,
       },
     });
 
     for (const name of RUST_BINARIES) {
-      const src = join(repoRoot, 'target/release', name);
+      const src = join(cargoTargetDir, 'release', name);
       const dst = join(binDir, name);
       await copyFile(src, dst);
       await chmod(dst, 0o755);
@@ -218,12 +222,14 @@ export async function buildMacosRelease(options, deps = {}) {
       '--version', options.version,
     ], { cwd: repoRoot });
 
-    // bun writes linked source maps beside the executable; move them out of bin/.
+    // bun writes linked source maps beside the executable; move them out of bin/
+    // via copy+remove so crossing filesystems between tmpdir and --output never fails with EXDEV.
     const sourcemapsDir = join(output, 'sourcemaps');
     for (const entry of await readdir(binDir)) {
       if (entry.endsWith('.map')) {
         await mkdir(sourcemapsDir, { recursive: true, mode: 0o755 });
-        await rename(join(binDir, entry), join(sourcemapsDir, entry));
+        await copyFile(join(binDir, entry), join(sourcemapsDir, entry));
+        await rm(join(binDir, entry), { force: true });
       }
     }
     run(nodeBin, ['apps/cli/scripts/release-smoke.mjs', join(binDir, 'chariox'), options.version], { cwd: repoRoot });

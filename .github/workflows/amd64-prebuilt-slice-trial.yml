@@ -2,14 +2,13 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 name: Trial amd64 prebuilt slice image
 
-# Temporary read-only trial for v0.1.1:
-# 1. Reproduces the unmodified main validate-screen.sh failure on BOTH the new
-#    amd64 prebuilt slice image (5d560a9e3d84) and the known-good source-built
-#    arm64 slice image from run 51551929867 (605a1530239f), proving the bug is
-#    in validate-screen.sh (missing export CHARIOX_SLICE_CHROME_PROFILE).
-# 2. Runs the repaired validate-screen.sh (prepare + interact, strict) on BOTH
-#    images plus live codecs, Selkies video, and xfce4-terminal window checks.
-# No secrets, no environment, publishes nothing.
+# Temporary read-only trial for v0.1.1 (#4196 exact head 48dcf412b6a4):
+# 1. Builds linux-x64 release binaries + display-codec libs from exact commit
+#    48dcf412b6a49390cc941006c47ad74488d3f374 (with processor + ELF portability checks).
+# 2. Builds & exports Debian 12 amd64 slice image via CHARIOX_PREBUILT_RUNTIME=1
+#    from that same run's unsigned-linux-x64, then runs strict `validate-screen`
+#    (prepare + interact), codecs, Selkies video, and live window verification.
+# Read rights only, no secrets, no environment, publishes nothing.
 
 on:
   push:
@@ -18,56 +17,200 @@ on:
 
 permissions:
   contents: read
-  actions: read
 
 concurrency:
   group: amd64-prebuilt-slice-trial-${{ github.ref }}
   cancel-in-progress: false
 
 env:
+  BUN_VERSION: '1.4.2'
   NODE_VERSION: '24.20.0'
-  TRIAL_COMMIT: '5d560a9e3d84637c3de83d7de4be5aaf9d5dbb19'
-  TRIAL_BUILD_RUN_ID: '51579419355'
+  PNPM_VERSION: '9.15.0'
+  RUST_TOOLCHAIN: '1.99.1'
+  VERSION: '0.1.1-trial'
+  TRIAL_COMMIT: '48dcf412b6a49390cc941006c47ad74488d3f374'
 
 jobs:
-  amd64-prebuilt-validate:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
+  build-linux-x64:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
           fetch-depth: 0
+      - name: Check out exact #4196 head 48dcf412b6a4
+        run: |
+          git checkout "$TRIAL_COMMIT"
+          test "$(git rev-parse HEAD)" = "$TRIAL_COMMIT"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - uses: pnpm/action-setup@v4
+        with:
+          version: ${{ env.PNPM_VERSION }}
       - uses: actions/setup-node@v4
         with:
           node-version: ${{ env.NODE_VERSION }}
-      - name: Save repaired validate-screen.sh and browser-cdp.mjs from trial head and check out 5d560a9e3d84
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+      - name: Install native display build dependencies
         run: |
-          cp apps/kernel/slice-linux-docker/docker/validate-screen.sh "$RUNNER_TEMP/validate-screen-repaired.sh"
-          cp apps/kernel/slice-linux-docker/docker/browser-cdp.mjs "$RUNNER_TEMP/browser-cdp-repaired.mjs"
-          chmod 0755 "$RUNNER_TEMP/validate-screen-repaired.sh" "$RUNNER_TEMP/browser-cdp-repaired.mjs"
+          sudo apt-get update
+          sudo apt-get install -y libx11-dev libxext-dev libxdamage-dev libxcomposite-dev libxtst-dev libx264-dev libwebp-dev nasm pkg-config xz-utils
+      - name: Build pinned LGPL FFmpeg display codec libraries
+        run: |
+          CHARIOX_GLIBC_FLOOR=2.35 bash apps/kernel/slice-linux-docker/display-codecs/build-ffmpeg.sh --output "$RUNNER_TEMP/display-codecs"
+          echo "CHARIOX_NATIVE_DISPLAY_INCLUDE=$RUNNER_TEMP/display-codecs/include" >> "$GITHUB_ENV"
+      - name: Build pinned libyuv static library
+        run: |
+          bash apps/kernel/slice-linux-docker/display-codecs/build-libyuv.sh --output "$RUNNER_TEMP/display-codecs"
+          echo "CHARIOX_NATIVE_DISPLAY_LIB=$RUNNER_TEMP/display-codecs/lib" >> "$GITHUB_ENV"
+      - name: Free disk space and add swap for the kernel build
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
+          sudo fallocate -l 16G /chariox-swap
+          sudo chmod 600 /chariox-swap
+          sudo mkswap /chariox-swap
+          sudo swapon /chariox-swap
+      - name: Build the kernel, relay and helpers
+        env:
+          CHARIOX_RELEASE_VERSION: ${{ env.VERSION }}
+          CHARIOX_SOURCE_COMMIT: ${{ env.TRIAL_COMMIT }}
+        run: |
+          bins=(chariox-kernel chariox-relay chariox-app-package chariox-app-wasm-worker chariox-app-node-worker)
+          cargo build --release --locked --features chariox-kernel/native-display -p chariox-kernel -p chariox-relay -p chariox-app-package -p chariox-app-wasm-worker -p chariox-app-node-worker "${bins[@]/#/--bin=}"
+          mkdir -p unsigned/bin unsigned/lib/chariox/display-codecs
+          cp target/release/{chariox-kernel,chariox-relay,chariox-app-package,chariox-app-wasm-worker,chariox-app-node-worker} unsigned/bin/
+          test "$(unsigned/bin/chariox-kernel --source-commit)" = "$TRIAL_COMMIT"
+          cp \
+            "$RUNNER_TEMP/display-codecs/lib/libavcodec.so.61" \
+            "$RUNNER_TEMP/display-codecs/lib/libavutil.so.59" \
+            "$RUNNER_TEMP/display-codecs/lib/libva.so.2" \
+            "$RUNNER_TEMP/display-codecs/lib/libva-drm.so.2" \
+            "$RUNNER_TEMP/display-codecs/lib/libdrm.so.2" \
+            "$RUNNER_TEMP/display-codecs/lib/COPYING.LGPLv2.1" \
+            "$RUNNER_TEMP/display-codecs/lib/COPYING.VAAPI-MIT" \
+            "$RUNNER_TEMP/display-codecs/lib/FFMPEG-NOTICE.txt" \
+            unsigned/lib/chariox/display-codecs/
+      - name: Check the WASM App worker starts
+        run: unsigned/bin/chariox-app-wasm-worker identity | grep -q "\"workerBuild\""
+      - name: Check the Node App worker starts
+        run: unsigned/bin/chariox-app-node-worker identity --node "$(which node)" | grep -q "\"worker_build\""
+      - name: Check Linux kernel startup without display libraries
+        run: |
+          label_lines="$(node scripts/lib/drill-docker-owner.mjs labels release-bundle "$$")"
+          mapfile -t labels <<< "$label_lines"
+          docker run --rm "${labels[@]}" -v "$PWD/unsigned:/bundle:ro" ubuntu:22.04 /bundle/bin/chariox-kernel --help
+      - name: Compile the CLI/TUI into one executable
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm --filter @chariox/cli run build
+          pnpm --filter @chariox/cli run test:compile
+          bun apps/cli/scripts/compile.mjs --target linux-x64 --outfile unsigned/bin/chariox --version "$VERSION"
+          mkdir -p "$RUNNER_TEMP/sourcemaps" && mv unsigned/bin/*.map "$RUNNER_TEMP/sourcemaps/"
+          node apps/cli/scripts/release-smoke.mjs unsigned/bin/chariox "$VERSION"
+      - name: Compile generic Chariox Setup (trial dummy public key)
+        run: |
+          node scripts/build-chariox-setup.mjs --version "$VERSION" --public-key "0000000000000000000000000000000000000000000000000000000000000000" --target linux-x64 --output "$RUNNER_TEMP/setup"
+          cp "$RUNNER_TEMP/setup/chariox-setup" unsigned/bin/
+      - name: Check the programs run on other processors than this one
+        run: |
+          files=(unsigned/bin/* "$RUNNER_TEMP"/display-codecs/with-names/*)
+          sudo apt-get install -y --no-install-recommends qemu-user
+          node scripts/check-program-processor.mjs "${files[@]}"
+      - name: Check Linux release ELF portability across distros
+        run: |
+          node scripts/lib/linux-elf-portability.mjs \
+            --platform linux-x64 \
+            --glibc-floor 2.35 \
+            --require-elf \
+            unsigned/bin/* unsigned/lib/chariox/display-codecs/*.so.*
+      - run: tar -czf unsigned-linux-x64.tar.gz -C unsigned .
+      - name: Write unsigned build checksum manifest
+        run: |
+          node scripts/stage-prebuilt-slice-runtime.mjs manifest \
+            --dir unsigned \
+            --archive unsigned-linux-x64.tar.gz \
+            --platform linux-x64 \
+            --version "$VERSION" \
+            --commit "$TRIAL_COMMIT" \
+            --run-id "$GITHUB_RUN_ID" \
+            --output unsigned-linux-x64.manifest.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: unsigned-linux-x64
+          path: |
+            unsigned-linux-x64.tar.gz
+            unsigned-linux-x64.manifest.json
+          if-no-files-found: error
+          retention-days: 1
+
+  slice-image-amd64:
+    needs: build-linux-x64
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Check out exact #4196 head 48dcf412b6a4
+        run: |
           git checkout "$TRIAL_COMMIT"
-      - name: Download verified Linux x64 runtime from run 51579419355
+          test "$(git rev-parse HEAD)" = "$TRIAL_COMMIT"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - name: Download prebuilt Linux x64 runtime from this run
         uses: actions/download-artifact@v4
         with:
           name: unsigned-linux-x64
-          run-id: 51579419355
-          github-token: ${{ github.token }}
           path: ${{ runner.temp }}/unsigned-linux-x64
-      - name: Build amd64 slice image from verified prebuilt runtime
+      - name: Build amd64 slice image from verified prebuilt runtime and export
         run: |
           node scripts/release-bundle.mjs slice-context --source-commit "$TRIAL_COMMIT" --output "$RUNNER_TEMP/slice-build-context"
           clean_rev="$(node -e 'import("./scripts/slice-build-context.mjs").then(async m => console.log(await m.sliceContextRevision(process.argv[1])))' "$RUNNER_TEMP/slice-build-context")"
+          echo "clean_rev=$clean_rev"
+
           node scripts/stage-prebuilt-slice-runtime.mjs stage \
             --dir "$RUNNER_TEMP/unsigned-linux-x64" \
             --commit "$TRIAL_COMMIT" \
-            --run-id "$TRIAL_BUILD_RUN_ID" \
+            --run-id "$GITHUB_RUN_ID" \
             --slice-context "$RUNNER_TEMP/slice-build-context"
+
+          metrics="$RUNNER_TEMP/metrics.txt"
+          (
+            min_mem=999999999; max_swap=0; min_disk=999999999
+            while true; do
+              mem=$(awk '/MemAvailable:/ {print int($2/1024)}' /proc/meminfo)
+              swap=$(awk '/SwapTotal:/ {t=$2} /SwapFree:/ {f=$2} END {print int((t-f)/1024)}' /proc/meminfo)
+              disk=$(df -BM --output=avail / | tail -n 1 | tr -dc '0-9')
+              (( mem < min_mem )) && min_mem=$mem
+              (( swap > max_swap )) && max_swap=$swap
+              (( disk < min_disk )) && min_disk=$disk
+              printf 'min_mem_mb=%s max_swap_mb=%s min_disk_mb=%s\n' "$min_mem" "$max_swap" "$min_disk" > "$metrics"
+              sleep 5
+            done
+          ) &
+          sampler_pid=$!
+          trap 'kill "$sampler_pid" 2>/dev/null || true' EXIT
+
+          start_ts=$(date +%s)
           CHARIOX_SOURCE_COMMIT="$TRIAL_COMMIT" "$RUNNER_TEMP/slice-build-context/apps/kernel/slice-linux-docker/provision-linux-docker-slice.sh" build-source-image
-          img_rev="$(docker image inspect chariox-slice-linux:0.1.0 --format '{{index .Config.Labels "io.chariox.runtime-source-revision"}}')"
-          test "$img_rev" = "$clean_rev"
-          echo "TRIAL_IMAGE_REVISION=$img_rev"
-      - name: Prove main validate-screen.sh bug, then pass strict repaired validate-screen + codecs + video + windows
+          build_secs=$(( $(date +%s) - start_ts ))
+
+          node scripts/slice-image-archive.mjs export --image chariox-slice-linux:0.1.0 --output "$RUNNER_TEMP/slice-image"
+          exported_rev="$(node -e 'const fs=require("fs"); console.log(JSON.parse(fs.readFileSync(process.argv[1],"utf8")).runtimeSourceRevision)' "$RUNNER_TEMP/slice-image/slice-image.json")"
+          test "$exported_rev" = "$clean_rev"
+          echo "TRIAL_SLICE_BUILD_SECS=$build_secs"
+          echo "TRIAL_REVISION_MATCH=$exported_rev"
+          ls -lh "$RUNNER_TEMP/slice-image/chariox-slice-linux.tar.gz"
+          sha256sum "$RUNNER_TEMP/slice-image/chariox-slice-linux.tar.gz"
+          cat "$RUNNER_TEMP/slice-image/slice-image.json"
+          cat "$metrics"
+      - name: Strict live verification (validate-screen, codecs, Selkies video, live window) on 48dcf412b6a4
         run: |
           node scripts/release-bundle.mjs slice-context --source-commit "$TRIAL_COMMIT" --output "$RUNNER_TEMP/slice-verify-context"
           prov="$RUNNER_TEMP/slice-verify-context/apps/kernel/slice-linux-docker/provision-linux-docker-slice.sh"
@@ -92,37 +235,12 @@ jobs:
           }
           trap cleanup EXIT
 
-          echo "=== A. Reproduce unmodified main validate-screen.sh failure on amd64 prebuilt image ==="
+          echo "=== 1. Start desktop and run strict validate-screen (prepare + interact) from exact 48dcf412b6a4 ==="
           "$prov" start-desktop
-          docker exec -u slice "$CHARIOX_SLICE_NAME" /bin/bash -lc '
-            set +e
-            bash -x /opt/chariox-slice/validate-screen.sh prepare > /tmp/old-val.out 2> /tmp/old-val.err
-            old_rc=$?
-            echo "old_validate_screen_rc=$old_rc"
-            tail -n 20 /tmp/old-val.err
-            echo "--- what slice-screen.sh screenshot without PROFILE printed ---"
-            /opt/chariox-slice/slice-screen.sh screenshot /tmp/old-shot.png || true
-            echo "--- what slice-screen.sh screenshot WITH PROFILE captures ---"
-            CHARIOX_SLICE_CHROME_PROFILE=/tmp/chariox-slice-chromium-validation /opt/chariox-slice/slice-screen.sh screenshot /tmp/old-shot-with-profile.png
-            CHARIOX_SLICE_CHROME_PROFILE=/tmp/chariox-slice-chromium-validation /opt/chariox-slice/slice-screen.sh ocr /tmp/old-shot-with-profile.png
-            echo "--- tail chromium-gui.log ---"
-            tail -n 30 /opt/chariox-slice/logs/chromium-gui.log
-            test "$old_rc" -ne 0
-          '
-          mkdir -p "$RUNNER_TEMP/amd64-shots"
-          docker cp "$CHARIOX_SLICE_NAME:/tmp/old-shot-with-profile.png" "$RUNNER_TEMP/amd64-shots/sectionA-old-shot-with-profile.png" || true
+          "$prov" validate-screen
+          docker cp "$CHARIOX_SLICE_NAME:/tmp/chariox-slice-screen-test.png" "$RUNNER_TEMP/amd64-48dcf412-validate-screen.png"
 
-          echo "=== B. Install repaired validate-screen.sh + browser-cdp.mjs and run STRICT prepare + interact ==="
-          docker cp "$RUNNER_TEMP/validate-screen-repaired.sh" "$CHARIOX_SLICE_NAME:/opt/chariox-slice/validate-screen.sh"
-          docker cp "$RUNNER_TEMP/browser-cdp-repaired.mjs" "$CHARIOX_SLICE_NAME:/opt/chariox-slice/browser-cdp.mjs"
-          docker exec -u root "$CHARIOX_SLICE_NAME" chown slice:slice /opt/chariox-slice/validate-screen.sh /opt/chariox-slice/browser-cdp.mjs
-          docker exec -u root "$CHARIOX_SLICE_NAME" chmod 0755 /opt/chariox-slice/validate-screen.sh /opt/chariox-slice/browser-cdp.mjs
-
-          docker exec -u slice "$CHARIOX_SLICE_NAME" /opt/chariox-slice/validate-screen.sh prepare
-          docker exec -u slice "$CHARIOX_SLICE_NAME" /opt/chariox-slice/validate-screen.sh interact
-          docker cp "$CHARIOX_SLICE_NAME:/tmp/chariox-slice-screen-test.png" "$RUNNER_TEMP/amd64-shots/sectionB-validate-screen.png"
-
-          echo "=== C. Verify runtime binaries, H.264 codecs, Selkies video, and live program window ==="
+          echo "=== 2. Verify runtime binaries, H.264 codecs, Selkies video, and live program window ==="
           docker exec -u slice "$CHARIOX_SLICE_NAME" /bin/bash -lc '
             set -euo pipefail
             commit="$(/opt/chariox-slice/bin/chariox-kernel --source-commit)"
@@ -145,61 +263,12 @@ jobs:
             win_tree="$(DISPLAY=:99 xwininfo -root -tree)"
             grep -q "CHARIOX-TRIAL-WINDOW" <<< "$win_tree"
             kill "$term_pid" 2>/dev/null || true
-            echo "ALL_AMD64_CHECKS_PASS=1"
+            echo "ALL_AMD64_48DCF412_CHECKS_PASS=1"
           '
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: amd64-validate-screen-shot
-          path: ${{ runner.temp }}/amd64-shots
+          name: amd64-48dcf412-shot
+          path: ${{ runner.temp }}/amd64-48dcf412-validate-screen.png
           if-no-files-found: ignore
           retention-days: 1
-
-  arm64-known-good-validate:
-    runs-on: ubuntu-24.04-arm
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - name: Download known-good source-built arm64 slice image from run 51551929867
-        uses: actions/download-artifact@v4
-        with:
-          name: slice-image-arm64
-          run-id: 51551929867
-          github-token: ${{ github.token }}
-          path: ${{ runner.temp }}/slice-image-arm64
-      - name: Prove unmodified main validate-screen.sh fails identically on known-good arm64 image, then passes when repaired
-        run: |
-          image_id="$(node -e 'console.log(JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).imageId)' "$RUNNER_TEMP/slice-image-arm64/slice-image.json")"
-          gzip -dc "$RUNNER_TEMP/slice-image-arm64/chariox-slice-linux.tar.gz" | docker load
-          docker tag "$image_id" chariox-slice-linux:arm64-good
-          docker run -d --name chariox-arm64-good --init \
-            --security-opt "seccomp=$PWD/apps/kernel/slice-linux-docker/chromium-seccomp.json" \
-            chariox-slice-linux:arm64-good sleep infinity
-          trap 'docker rm -f chariox-arm64-good || true' EXIT
-
-          echo "=== A. Unmodified main validate-screen.sh on known-good source-built arm64 image ==="
-          docker exec -u slice chariox-arm64-good /bin/bash -lc '
-            set +e
-            bash -x /opt/chariox-slice/validate-screen.sh prepare > /tmp/old-val.out 2> /tmp/old-val.err
-            old_rc=$?
-            echo "arm64_old_validate_screen_rc=$old_rc"
-            tail -n 20 /tmp/old-val.err
-            echo "--- what slice-screen.sh screenshot without PROFILE printed ---"
-            /opt/chariox-slice/slice-screen.sh screenshot /tmp/old-shot.png || true
-            echo "--- what slice-screen.sh screenshot WITH PROFILE captures ---"
-            CHARIOX_SLICE_CHROME_PROFILE=/tmp/chariox-slice-chromium-validation /opt/chariox-slice/slice-screen.sh screenshot /tmp/old-shot-with-profile.png
-            CHARIOX_SLICE_CHROME_PROFILE=/tmp/chariox-slice-chromium-validation /opt/chariox-slice/slice-screen.sh ocr /tmp/old-shot-with-profile.png
-            test "$old_rc" -ne 0
-          '
-
-          echo "=== B. Repaired validate-screen.sh + browser-cdp.mjs (STRICT prepare + interact) on known-good arm64 image ==="
-          docker cp apps/kernel/slice-linux-docker/docker/validate-screen.sh chariox-arm64-good:/opt/chariox-slice/validate-screen.sh
-          docker cp apps/kernel/slice-linux-docker/docker/browser-cdp.mjs chariox-arm64-good:/opt/chariox-slice/browser-cdp.mjs
-          docker exec -u root chariox-arm64-good chown slice:slice /opt/chariox-slice/validate-screen.sh /opt/chariox-slice/browser-cdp.mjs
-          docker exec -u root chariox-arm64-good chmod 0755 /opt/chariox-slice/validate-screen.sh /opt/chariox-slice/browser-cdp.mjs
-
-          docker exec -u slice chariox-arm64-good /opt/chariox-slice/validate-screen.sh prepare
-          docker exec -u slice chariox-arm64-good /opt/chariox-slice/validate-screen.sh interact
-          echo "ALL_ARM64_KNOWN_GOOD_CHECKS_PASS=1"

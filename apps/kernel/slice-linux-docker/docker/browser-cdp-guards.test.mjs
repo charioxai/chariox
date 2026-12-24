@@ -1,7 +1,10 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
   createCdpMessenger,
+  dispatchMouseClickAllowDialog,
   selectPageTarget,
   validateDebuggerWebSocketUrl,
 } from "./browser-cdp.mjs";
@@ -49,4 +52,34 @@ test("createCdpMessenger rejects pending requests on socket close, ignores malfo
   const slowSock = new FakeSocket();
   const slow = createCdpMessenger(slowSock, 20);
   await assert.rejects(slow.send("Runtime.evaluate", {}), /timed out/);
+});
+
+test("dispatchMouseClickAllowDialog returns promptly when mouseReleased opens a synchronous JavaScript dialog", async () => {
+  class FakeSocket extends EventTarget {
+    sent = [];
+    send(data) {
+      const msg = JSON.parse(data);
+      this.sent.push(msg);
+      if (msg.method === "Input.dispatchMouseEvent" && msg.params?.type === "mouseReleased") {
+        queueMicrotask(() => {
+          this.dispatchEvent(new MessageEvent("message", {
+            data: JSON.stringify({ method: "Page.javascriptDialogOpening", params: { type: "alert", message: "READY" } }),
+          }));
+        });
+        return;
+      }
+      queueMicrotask(() => {
+        this.dispatchEvent(new MessageEvent("message", {
+          data: JSON.stringify({ id: msg.id, result: {} }),
+        }));
+      });
+    }
+  }
+
+  const sock = new FakeSocket();
+  const { send, waitForEvent, failAll } = createCdpMessenger(sock, 5000);
+  const openedDialog = await dispatchMouseClickAllowDialog(send, waitForEvent, 120, 200, 1000);
+  assert.equal(openedDialog, true);
+  assert.equal(sock.sent[0].method, "Page.enable");
+  failAll("test cleanup");
 });
