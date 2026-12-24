@@ -108,6 +108,8 @@ jobs:
             tail -n 30 /opt/chariox-slice/logs/chromium-gui.log
             test "$old_rc" -ne 0
           '
+          mkdir -p "$RUNNER_TEMP/amd64-shots"
+          docker cp "$CHARIOX_SLICE_NAME:/tmp/old-shot-with-profile.png" "$RUNNER_TEMP/amd64-shots/sectionA-old-shot-with-profile.png" || true
 
           echo "=== B. Install repaired validate-screen.sh and run STRICT prepare + interact ==="
           docker cp "$RUNNER_TEMP/validate-screen-repaired.sh" "$CHARIOX_SLICE_NAME:/opt/chariox-slice/validate-screen.sh"
@@ -116,7 +118,7 @@ jobs:
 
           docker exec -u slice "$CHARIOX_SLICE_NAME" /opt/chariox-slice/validate-screen.sh prepare
           docker exec -u slice "$CHARIOX_SLICE_NAME" /opt/chariox-slice/validate-screen.sh interact
-          docker cp "$CHARIOX_SLICE_NAME:/tmp/chariox-slice-screen-test.png" "$RUNNER_TEMP/amd64-browser-page.png"
+          docker cp "$CHARIOX_SLICE_NAME:/tmp/chariox-slice-screen-test.png" "$RUNNER_TEMP/amd64-shots/sectionB-validate-screen.png"
 
           echo "=== C. Verify runtime binaries, H.264 codecs, Selkies video, and live program window ==="
           docker exec -u slice "$CHARIOX_SLICE_NAME" /bin/bash -lc '
@@ -147,7 +149,7 @@ jobs:
         if: always()
         with:
           name: amd64-validate-screen-shot
-          path: ${{ runner.temp }}/amd64-browser-page.png
+          path: ${{ runner.temp }}/amd64-shots
           if-no-files-found: ignore
           retention-days: 1
 
@@ -170,7 +172,9 @@ jobs:
           image_id="$(node -e 'console.log(JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).imageId)' "$RUNNER_TEMP/slice-image-arm64/slice-image.json")"
           gzip -dc "$RUNNER_TEMP/slice-image-arm64/chariox-slice-linux.tar.gz" | docker load
           docker tag "$image_id" chariox-slice-linux:arm64-good
-          docker run -d --name chariox-arm64-good --init chariox-slice-linux:arm64-good sleep infinity
+          docker run -d --name chariox-arm64-good --init \
+            --security-opt "seccomp=$PWD/apps/kernel/slice-linux-docker/chromium-seccomp.json" \
+            chariox-slice-linux:arm64-good sleep infinity
           trap 'docker rm -f chariox-arm64-good || true' EXIT
 
           echo "=== A. Unmodified main validate-screen.sh on known-good source-built arm64 image ==="
@@ -180,7 +184,11 @@ jobs:
             old_rc=$?
             echo "arm64_old_validate_screen_rc=$old_rc"
             tail -n 20 /tmp/old-val.err
+            echo "--- what slice-screen.sh screenshot without PROFILE printed ---"
             /opt/chariox-slice/slice-screen.sh screenshot /tmp/old-shot.png || true
+            echo "--- what slice-screen.sh screenshot WITH PROFILE captures ---"
+            CHARIOX_SLICE_CHROME_PROFILE=/tmp/chariox-slice-chromium-validation /opt/chariox-slice/slice-screen.sh screenshot /tmp/old-shot-with-profile.png
+            CHARIOX_SLICE_CHROME_PROFILE=/tmp/chariox-slice-chromium-validation /opt/chariox-slice/slice-screen.sh ocr /tmp/old-shot-with-profile.png
             test "$old_rc" -ne 0
           '
 
