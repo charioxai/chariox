@@ -59,6 +59,8 @@ const ASKS_FIRST = [
   /^[A-Z][A-Za-z0-9_]*_(AVX\w*|ERMS|F16C|NEON_DotProd|NEON_I8MM|SVE\w*|SME\w*)$/,
   // Rust crates with is_x86_feature_detected! or cpufeatures in front of their #[target_feature] functions.
   /^_R\w*?(11rand_chacha|8chacha20|16curve25519_dalek|6memchr|12aho_corasick|4sha2|9bytecount|8httparse|12simd_adler32|6argon2)/,
+  // Rust's own fused multiply-add: fma::initializer asks with cpuid at the first call.
+  /^_R\w*17compiler_builtins\w*4arch3x863fma1[2-4]fmaf?_with_fma4?$/,
   // The standard library's own wrappers of single instructions, called by the functions above.
   /^_R\w*9core_arch3x86/,
 ]

@@ -34,6 +34,9 @@ test('a function is let through only where the processor is asked first', () => 
   assert.deepEqual(judge('speech_other__ggml_vec_dot_q5_1_q8_1', ['avx2']), ['avx2'], 'an unknown variant')
   assert.deepEqual(judge('ring_core_0_17_14__bn_mulx4x_mont', ['avx2']), [])
   assert.deepEqual(judge('ARGBToYRow_AVX2', ['avx2']), [])
+  assert.deepEqual(judge('_RNvNtNtNtNtNtCs3GpnaDyeEpO_17compiler_builtins4math9libm_math4arch3x863fma12fma_with_fma', ['avx2']), [])
+  assert.deepEqual(judge('_RNvNtNtNtNtNtCs3GpnaDyeEpO_17compiler_builtins4math9libm_math4arch3x863fma14fmaf_with_fma4', ['avx2']), [])
+  assert.deepEqual(judge('_RNvNtNtNtNtNtCs3GpnaDyeEpO_17compiler_builtins4math9libm_math4arch3x863fma12fma_fallback', ['avx2']), ['avx2'], 'the way out for older processors must stay plain')
   // The speech library's own functions with such words in their names are not libyuv's.
   assert.deepEqual(judge('_Z28gemm_q4_b32_8x8_q8_0_lut_avxI14block_iq4_nlx8EviPfmPKvS3_iiDv4_x', ['avx2']), ['avx2'])
 })
