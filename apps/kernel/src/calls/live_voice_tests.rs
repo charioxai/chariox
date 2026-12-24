@@ -470,6 +470,10 @@ async fn row_1802_an_agent_that_cannot_start_leaves_the_person_on_the_call() {
         .hangup(&call_id, talking_person())
         .await
         .unwrap();
+    no_voice_stays_open(&phone).await;
+}
+
+async fn no_voice_stays_open(phone: &Phone) {
     let deadline = Instant::now() + Duration::from_secs(8);
     while phone.service.live_voice_sessions().active_session_count() > 0 {
         assert!(Instant::now() < deadline, "the late voice is closed");
@@ -555,10 +559,8 @@ async fn hang_up_while_the_agent_connects(voice_comes_late: bool) {
         ended.elapsed()
     );
     assert!(phone.service.open_call(&call_id).is_none());
-    assert_eq!(
-        phone.service.live_voice_sessions().active_session_count(),
-        0
-    );
+    // The person has their answer; the voice that was on its way is closed behind it.
+    no_voice_stays_open(&phone).await;
 }
 
 #[tokio::test]
