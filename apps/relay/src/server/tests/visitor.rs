@@ -186,6 +186,8 @@ async fn a_visitor_reaches_only_a_kernel_that_knows_visitors_and_only_asks() {
             let (mut kernel, handshake) = connect_async_with_retry(&url).await.unwrap();
             let mut registration =
                 test_registration_with_token(id, id, "Linux", 1, &format!("kernel-{id}"));
+            // The relay confirms the registration from this protocol on.
+            registration.local_protocol = Some(crate::protocol::DAEMON_REGISTERED_PROTOCOL);
             if knows {
                 registration
                     .capabilities
@@ -196,7 +198,10 @@ async fn a_visitor_reaches_only_a_kernel_that_knows_visitors_and_only_asks() {
                 &signed_register(&url, &handshake, registration),
             )
             .await;
-            receive(&mut kernel).await;
+            assert!(matches!(
+                receive(&mut kernel).await,
+                RelayEnvelope::DaemonRegistered
+            ));
             kernel
         }
     };
