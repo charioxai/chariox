@@ -6,7 +6,7 @@ import { memo, useEffect, useRef, useState } from "react"
 import { reportBackgroundReadError, reportUiError } from "../ui-error.js"
 import { ActionControl } from "../action-control.js"
 import type { RuntimeSessionSummary, RuntimeWorkflowSummary } from "@chariox/kernel-transport/runtime-types"
-import { formatWorkflowConsolePayload, rebuildWorkflowCodeSourceRequest, removeWorkflowScheduleRequest, setWorkflowScheduleEnabledRequest, updateWorkflowCodeSourceFromWorkflowRequest } from "@chariox/terminal-domain"
+import { formatWorkflowConsolePayload, invokeWorkflowEndpointRequest, rebuildWorkflowCodeSourceRequest, removeWorkflowScheduleRequest, setWorkflowScheduleEnabledRequest, updateWorkflowCodeSourceFromWorkflowRequest } from "@chariox/terminal-domain"
 import { PublicationCard } from "./publication-controls.js"
 import type { WorkflowSession } from "./workflow-session.js"
 
@@ -19,6 +19,23 @@ function workflowCodeRebuildReason(error: unknown): string | null {
   }
   return null
 }
+
+type WorkflowRun = NonNullable<RuntimeSessionSummary["workflow_runs"]>[number]
+
+const endedWithRoom = (failure: unknown): boolean => (failure as { readonly kind?: unknown } | null)?.kind === "room_ended"
+
+/** A run that stopped because its Room was ended says so, and starts again with the same input: a new run, the stopped one stays in the list (row 2135). */
+const RoomEndedRun = memo(function RoomEndedRun({ stopped, roomId, controller, run }: { readonly stopped: WorkflowRun; readonly roomId: string; readonly controller: WorkflowSession; readonly run: (action: () => Promise<unknown>) => void }) {
+  const [asked, setAsked] = useState<"no" | "starting" | "waiting" | "started">("no")
+  if (stopped.status?.toLowerCase() !== "stopped" || !stopped.failure_events?.some(endedWithRoom)) return null
+  const again = () => {
+    setAsked("starting")
+    run(() => controller.request(invokeWorkflowEndpointRequest(roomId, stopped.workflow_id, stopped.endpoint_id, stopped.invocation_prompt, stopped.queue_ref))
+      .then(answer => { setAsked("WorkflowPromptEnqueued" in answer ? "waiting" : "started") }, error => { setAsked("no"); throw error }))
+  }
+  return <div className="workflow-trigger-row" data-room-ended-run><span role="status">{asked === "waiting" ? "Waiting to start." : asked === "started" ? "Started again." : "Stopped because the Room was ended."}</span>
+    {asked === "no" || asked === "starting" ? <span><ActionControl action="workflow.run"><button type="button" className="button-secondary button-compact" data-action="run-again" disabled={asked === "starting"} onClick={again}>Run again</button></ActionControl></span> : null}</div>
+})
 
 /** The run a stripe opened is brought into view once, when its card first appears. */
 const showMarked = (card: HTMLElement | null) => {
@@ -40,8 +57,9 @@ export function downloadWorkflowCode(workflow: Pick<RuntimeWorkflowSummary, "ali
 }
 
 export const WorkflowSurface = memo(function WorkflowSurface({ markedRun = null, surface, session, workflow, controller, roomId, run }: { readonly markedRun?: string | null; readonly surface: string; readonly session: RuntimeSessionSummary; readonly workflow: RuntimeWorkflowSummary; readonly controller: WorkflowSession; readonly roomId: string; readonly run: (action: () => Promise<unknown>) => void }) {
+  const start = run
   return <div className={`workflow-surface-page${surface === "code" ? " workflow-code-page" : ""}`}><header><small>{surface === "runs" ? "Execution history" : surface === "live" ? "Triggers and public views" : "Workflow as code"}</small><h3>{surface === "runs" ? "Runs" : surface === "live" ? "Live" : "Code"}</h3></header>
-    {surface === "runs" ? <div className="workflow-run-list">{[...(session.workflow_runs ?? [])].filter(run => run.workflow_id === workflow.id).sort((a, b) => (b.created_at_ms ?? 0) - (a.created_at_ms ?? 0)).map(run => <ServiceSection key={run.id} initiallyOpen={run.id === markedRun} label={`${run.status ?? "Run"} · ${run.invocation_prompt || run.id}`}><article key={run.id} className={`workflow-run-card${run.id === markedRun ? " marked" : ""}`} data-workflow-run={run.id} ref={run.id === markedRun ? showMarked : undefined}><header><span><strong>{run.status}</strong><small>{run.invocation_source}</small></span><time>{run.created_at_ms ? formatLocaleDateTime(run.created_at_ms) : ""}</time></header><p>{run.invocation_prompt}</p><dl><div><dt>Entry point</dt><dd>{workflow.endpoints?.find(endpoint => endpoint.id === run.endpoint_id)?.alias || run.endpoint_id}</dd></div>{run.registry_source ? <div><dt>Catalog</dt><dd>{`${run.registry_source.entry_name}@${run.registry_source.version.slice(0, 12)}`}</dd></div> : null}<div><dt>Instance</dt><dd>{run.runtime_instance_id}</dd></div><div><dt>Queue</dt><dd>{run.queue_ref}</dd></div><div><dt>Revision</dt><dd>{run.workflow_revision}</dd></div></dl>{run.node_runs?.map(nodeRun => <pre key={nodeRun.id}>{typeof nodeRun.completion?.output?.message === "string" ? nodeRun.completion.output.message : nodeRun.completion?.output != null ? formatWorkflowConsolePayload(nodeRun.completion.output) : nodeRun.summary}</pre>)}{run.final_output != null ? <pre>{formatWorkflowConsolePayload(run.final_output)}</pre> : null}{run.failure_events?.map((failure, index) => <pre key={index}>{formatWorkflowConsolePayload(failure)}</pre>)}</article></ServiceSection>)}</div> : null}
+    {surface === "runs" ? <div className="workflow-run-list">{[...(session.workflow_runs ?? [])].filter(run => run.workflow_id === workflow.id).sort((a, b) => (b.created_at_ms ?? 0) - (a.created_at_ms ?? 0)).map(run => <ServiceSection key={run.id} initiallyOpen={run.id === markedRun} label={`${run.status ?? "Run"} · ${run.invocation_prompt || run.id}`}><article key={run.id} className={`workflow-run-card${run.id === markedRun ? " marked" : ""}`} data-workflow-run={run.id} ref={run.id === markedRun ? showMarked : undefined}><header><span><strong>{run.status}</strong><small>{run.invocation_source}</small></span><time>{run.created_at_ms ? formatLocaleDateTime(run.created_at_ms) : ""}</time></header><p>{run.invocation_prompt}</p><RoomEndedRun stopped={run} roomId={roomId} controller={controller} run={start} /><dl><div><dt>Entry point</dt><dd>{workflow.endpoints?.find(endpoint => endpoint.id === run.endpoint_id)?.alias || run.endpoint_id}</dd></div>{run.registry_source ? <div><dt>Catalog</dt><dd>{`${run.registry_source.entry_name}@${run.registry_source.version.slice(0, 12)}`}</dd></div> : null}<div><dt>Instance</dt><dd>{run.runtime_instance_id}</dd></div><div><dt>Queue</dt><dd>{run.queue_ref}</dd></div><div><dt>Revision</dt><dd>{run.workflow_revision}</dd></div></dl>{run.node_runs?.map(nodeRun => <pre key={nodeRun.id}>{typeof nodeRun.completion?.output?.message === "string" ? nodeRun.completion.output.message : nodeRun.completion?.output != null ? formatWorkflowConsolePayload(nodeRun.completion.output) : nodeRun.summary}</pre>)}{run.final_output != null ? <pre>{formatWorkflowConsolePayload(run.final_output)}</pre> : null}{run.failure_events?.filter(failure => !endedWithRoom(failure)).map((failure, index) => <pre key={index}>{formatWorkflowConsolePayload(failure)}</pre>)}</article></ServiceSection>)}</div> : null}
     {surface === "live" ? <>
       {session.workflow_schedules?.filter(schedule => schedule.workflow_id === workflow.id).map(schedule => <ServiceSection key={schedule.id} label={schedule.id}><article key={schedule.id} className="workflow-live-card"><header><span><strong>{schedule.id}</strong><small>{schedule.enabled ? "Active" : "Paused"}</small></span></header><p>{schedule.invocation_prompt}</p><div className="workflow-trigger-row"><span><strong>{schedule.trigger ? JSON.stringify(schedule.trigger) : ""}</strong><small>{schedule.next_run_at_ms ? formatLocaleDateTime(schedule.next_run_at_ms) : schedule.last_status}</small></span><span><ActionControl action="workflow.schedule"><button type="button" className="button-secondary button-compact" onClick={() => run(() => controller.request(setWorkflowScheduleEnabledRequest(roomId, schedule.id, !schedule.enabled)))}>{schedule.enabled ? "Pause" : "Resume"}</button></ActionControl><ActionControl action="workflow.schedule"><button type="button" className="button-danger button-compact" onClick={() => run(() => controller.request(removeWorkflowScheduleRequest(roomId, schedule.id)))}>Remove</button></ActionControl></span></div></article></ServiceSection>)}
       {session.workflow_publications?.filter(publication => publication.workflow_id === workflow.id).map(publication => <ServiceSection key={publication.id} label={publication.alias || publication.id}><PublicationCard key={publication.id} publication={publication} roomId={roomId} controller={controller} run={run} /></ServiceSection>)}
