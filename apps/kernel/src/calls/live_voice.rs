@@ -709,7 +709,7 @@ pub async fn run_live_voice(
                     if waiting {
                         // A noise can have made the service think so: the answer is in doubt, not gone.
                         outbound.drain(..reply.earlier);
-                        reply.doubted();
+                        reply.doubted(muted);
                     } else {
                         reply.interrupted(muted);
                         outbound.clear();
@@ -752,6 +752,11 @@ pub async fn run_live_voice(
                             conversation.time(|timer| timer.endpoint(now));
                             conversation.set_speaking(talks || held.is_some(), Some(false));
                         }
+                        DuplexMark::CallerWords => {
+                            if reply.outdated_by_words(response_active) {
+                                outbound.truncate(reply.earlier);
+                            }
+                        }
                         DuplexMark::ResponseStarted => {
                             // An answer means the caller's turn is over, also for a service that never marks its end.
                             caller_turn_open = false;
@@ -763,7 +768,7 @@ pub async fn run_live_voice(
                         }
                         DuplexMark::ResponseFinished => {
                             response_active = false;
-                            reply.finished();
+                            reply.finished(conversation.is_muted());
                             if let Some(resampler) = downlink_resampler.as_mut() {
                                 let mut tail = resampler.flush();
                                 outbound_hpf.process_in_place(&mut tail);
@@ -882,7 +887,7 @@ struct ReplyProgress {
 const CALLER_PAUSE_FRAMES: usize = 5;
 
 /// How long after the caller's voice an answer in doubt stays back from an unmute, for the words or the new answer that
-/// tell whether it is outdated. After a noise neither comes, and it plays.
+/// tell whether it is outdated. After a noise neither comes, and it plays, this long after the unmute at the latest.
 pub(super) const DOUBT: std::time::Duration = std::time::Duration::from_secs(2);
 
 impl ReplyProgress {
@@ -905,9 +910,10 @@ impl ReplyProgress {
 
     /// Another frame from the caller, with their voice or without. Their voice puts a finished reply that a mute holds in
     /// doubt: it may be the answer to old words. A level of sound alone never takes it away; nothing would make up for
-    /// a reply dropped by mistake. A reply that is still coming is the service's to stop.
+    /// a reply dropped by mistake. A reply that is still coming is the service's to stop. After the unmute no sound
+    /// makes the wait longer: in a noise that lasts, nobody would hear anything until it ends.
     fn caller_frame(&mut self, voiced: bool, response_active: bool, muted: bool) {
-        if response_active || self.begun || self.dropped || !(muted || self.doubt.is_some()) {
+        if response_active || self.begun || self.dropped || !muted {
             return;
         }
         if !voiced {
@@ -925,10 +931,17 @@ impl ReplyProgress {
     }
 
     /// The service stopped it because it heard the caller, or something like them: what played before it is over.
-    fn doubted(&mut self) {
+    fn doubted(&mut self, muted: bool) {
         self.earlier = 0;
         self.replacing = None;
-        self.doubt = Some(Instant::now());
+        self.doubt_again(muted);
+    }
+
+    /// The time to wait starts anew, but only while the mute holds the reply anyway.
+    fn doubt_again(&mut self, muted: bool) {
+        if muted || self.doubt.is_none() {
+            self.doubt = Some(Instant::now());
+        }
     }
 
     /// The service recognised words of the caller. Whether that takes away a reply in doubt: then only what still plays
@@ -972,10 +985,10 @@ impl ReplyProgress {
     }
 
     /// The service ended a reply. One without a sound leaves the waiting one as it was, still in doubt.
-    fn finished(&mut self) {
+    fn finished(&mut self, muted: bool) {
         if let Some(old_words) = self.replacing.take() {
             self.words.truncate(old_words);
-            self.doubt = Some(Instant::now());
+            self.doubt_again(muted);
         }
     }
 
