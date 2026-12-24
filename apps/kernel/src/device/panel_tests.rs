@@ -766,9 +766,11 @@ async fn the_display_panel_hears_the_backlight_change_whoever_set_it() {
     })
     .await;
 
-    std::fs::write(panel.join("brightness"), "900\n").unwrap();
-    assert!(hears(&mut watch).await);
-    tokio::time::sleep(SETTLED).await;
+    // Writing a file empties it first: that can be said as a change of its own, together with the rest.
+    heard_after(&mut watch, || async {
+        std::fs::write(panel.join("brightness"), "900\n").unwrap();
+    })
+    .await;
     // Reading the file, as every status does, is no change.
     let _ = std::fs::read_to_string(panel.join("brightness")).unwrap();
     quiet(&mut watch).await;
