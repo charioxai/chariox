@@ -77,14 +77,14 @@ fn caller_operation_collision_does_not_replay_a_private_workflow_entry() {
 #[test]
 fn row_1936_a_message_in_doubt_counts_for_a_guest_and_for_the_person_only_when_it_was_sent() {
     use crate::session::PromptWriter::{Guest, Person};
-    let stays = |writer, delivered| {
+    fn stays(writer: crate::session::PromptWriter, delivered: Result<bool, &DaemonError>) -> bool {
         let wrote = super::WroteInTurn {
             turn: "turn".into(),
             writer,
             at_ms: 1,
         };
         wrote.stays(delivered)
-    };
+    }
     let relay = |code: &str| DaemonError::RelayTransport {
         operation: "steer",
         code: code.into(),
