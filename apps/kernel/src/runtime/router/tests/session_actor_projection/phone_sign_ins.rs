@@ -396,6 +396,7 @@ fn let_in_by_phone() -> crate::runtime::command::KernelCaller {
 fn an_agent() -> crate::runtime::command::KernelCaller {
     let mut caller = let_in_by_phone();
     caller.caller_id = "browser:sam:0123".into();
+    caller.client_id = Some(caller.caller_id.clone());
     caller.metaagent_id = Some("agent-1".into());
     caller
 }
