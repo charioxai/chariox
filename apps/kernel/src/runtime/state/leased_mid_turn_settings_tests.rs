@@ -391,6 +391,12 @@ async fn the_next_step_waits_for_the_last_turn_when_it_needs_another_provider_ru
         ("the provider reported another model", "first-model"),
     ] {
         let turn = running_leased_turn().await;
+        let _attachments = crate::test_support::TestTempPath::in_shared_directory(
+            turn.attachment_root()
+                .parent()
+                .expect("an attachment root has a session directory")
+                .to_path_buf(),
+        );
         if model == "first-model" {
             let mut run = turn.live_run();
             run.set_model("reported-model");
@@ -430,6 +436,5 @@ async fn the_next_step_waits_for_the_last_turn_when_it_needs_another_provider_ru
         assert_ne!(run_id, turn.run_id, "{case}: in a new provider run");
         assert_eq!(turn.live_run().model(), model, "{case}");
         assert_eq!(turn.attachment_files(), 1, "{case}");
-        std::fs::remove_dir_all(turn.attachment_root().parent().unwrap()).unwrap();
     }
 }
