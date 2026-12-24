@@ -1142,6 +1142,23 @@ impl CallService {
         Ok(tracked.snapshot.clone())
     }
 
+    /// The agent wants to end its call: it says its goodbye, unless the caller still talks. Then their words come back,
+    /// once, and the call goes on (row 2269). Only the agent's `hang_up` asks; every other end is at once.
+    pub async fn agent_says_goodbye(
+        &self,
+        call_id: &str,
+        farewell: Option<&str>,
+    ) -> Option<String> {
+        let conversation = self.conversation(call_id)?;
+        conversation
+            .until_torn_down(std::time::Duration::from_secs(15))
+            .await;
+        if conversation.ended().is_some() || self.open_call(call_id).is_none() {
+            return None;
+        }
+        conversation.say_goodbye(farewell).await
+    }
+
     /// The agent ends its call: it says its farewell first, then the call ends; its summary goes into the audit.
     pub async fn agent_hang_up(
         &self,

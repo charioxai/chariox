@@ -570,6 +570,57 @@ async fn cell_12_a_dropped_call_ends_the_agent_and_the_summary_still_lands() {
     ));
 }
 
+/// Row 2269 on the phone's own voice: a goodbye answers the words the agent has heard; words it has not heard bring the
+/// hang-up back once.
+#[tokio::test]
+async fn row_2269_the_phones_own_voice_hangs_up_only_after_what_the_caller_says() {
+    let phone = Phone::new("calls-agent-goodbye").await;
+    let (call_id, _, conversation) = phone
+        .agent_answers("+491701234567", "Take a message.", None)
+        .await;
+    phone.caller_starts(&conversation).await;
+    phone.voice.caller_says("And one more thing.");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !phone
+        .service
+        .lines(&call_id, 0)
+        .iter()
+        .any(|line| line.text == "And one more thing.")
+    {
+        assert!(Instant::now() < deadline, "never recognized");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let goodbye = Some("Thank you, goodbye.");
+    let back = phone.service.agent_says_goodbye(&call_id, goodbye).await;
+    assert!(
+        back.as_deref()
+            .is_some_and(|words| words.contains("And one more thing.")),
+        "{back:?}"
+    );
+    assert!(!phone
+        .voice
+        .spoken()
+        .iter()
+        .any(|said| said.contains("goodbye")));
+    assert_eq!(
+        phone.service.agent_says_goodbye(&call_id, goodbye).await,
+        None
+    );
+    phone.until_spoken("Thank you, goodbye.").await;
+
+    let phone = Phone::new("calls-agent-goodbye-heard").await;
+    let (call_id, _, conversation) = phone
+        .agent_answers("+491701234567", "Take a message.", None)
+        .await;
+    phone.caller_starts(&conversation).await;
+    assert_eq!(
+        phone.service.agent_says_goodbye(&call_id, goodbye).await,
+        None,
+        "the goodbye is the answer to the words the agent has heard"
+    );
+    phone.until_spoken("Thank you, goodbye.").await;
+}
+
 #[tokio::test]
 async fn one_agent_call_at_a_time_and_no_voice_means_no_answer() {
     let phone = Phone::new("calls-agent-one").await;
