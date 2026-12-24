@@ -7,11 +7,11 @@ use crate::error::DaemonError;
 use crate::session::PromptOrigin;
 
 use super::session_log::external_provider_observed_merge_key_with_prefix_is_state_signal;
-use super::STEERING_PROMPT_MERGE_KEY_PREFIX;
 use super::{
     HistoryEvent, HistoryEventTurnContext, OperationalHistoryStore, SessionHistoryEntry,
     SessionHistoryEntryKind, SessionHistoryEntrySource,
 };
+use super::{STARTED_PROMPT_MERGE_KEY_PREFIX, STEERING_PROMPT_MERGE_KEY_PREFIX};
 
 /// A prompt the kernel sent, with the local files it attached: the provider may echo it behind an
 /// `@path` mention of each of them.
@@ -146,6 +146,8 @@ impl OperationalHistoryStore {
             })
     }
 
+    /// The newest prompts of an agent, oldest first. A prompt its worker put back before anything
+    /// ran writes its row again when it starts again: only the newest one counts.
     pub fn load_latest_user_prompt_events(
         &self,
         session_id: &str,
@@ -162,6 +164,17 @@ impl OperationalHistoryStore {
                  WHERE session_id = ?1 AND agent_id = ?2 AND kind = 'user_prompt'
                    AND (?3 IS NULL OR sequence < ?3)
                    AND (metadata_text IS NULL OR metadata_text NOT LIKE ?4)
+                   AND NOT (
+                     merge_key IS NOT NULL
+                     AND substr(merge_key, 1, length(?6)) = ?6
+                     AND EXISTS (
+                       SELECT 1 FROM history_events AS later
+                       WHERE later.session_id = ?1 AND later.agent_id = ?2
+                         AND later.merge_key = history_events.merge_key
+                         AND later.sequence > history_events.sequence
+                         AND later.kind = 'user_prompt'
+                     )
+                   )
                  ORDER BY sequence DESC
                  LIMIT ?5",
             )
@@ -177,6 +190,7 @@ impl OperationalHistoryStore {
                 before_sequence.map(|sequence| sequence as i64),
                 format!("%{STEERING_PROMPT_MERGE_KEY_PREFIX}%"),
                 limit.max(1) as i64,
+                STARTED_PROMPT_MERGE_KEY_PREFIX,
             ])
             .map_err(|error| DaemonError::SessionHistoryFailed {
                 session_id: Some(session_id.to_string()),
@@ -186,6 +200,37 @@ impl OperationalHistoryStore {
         let mut events = read_history_events_from_rows(session_id, &mut rows)?;
         events.reverse();
         Ok(events)
+    }
+
+    /// Whether `event` is the row of an earlier start of a prompt that started again later
+    /// (`load_latest_user_prompt_events`).
+    pub(crate) fn prompt_started_again_later(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        event: &HistoryEvent,
+    ) -> Result<bool, DaemonError> {
+        let Some(merge_key) = super::history_event_merge_key(event).filter(|key| {
+            event.kind == super::HistoryEventKind::UserPrompt
+                && key.starts_with(STARTED_PROMPT_MERGE_KEY_PREFIX)
+        }) else {
+            return Ok(false);
+        };
+        self.lock_read_connection(Some(session_id))?
+            .query_row(
+                "SELECT EXISTS (
+                   SELECT 1 FROM history_events
+                   WHERE session_id = ?1 AND agent_id = ?2 AND merge_key = ?3
+                     AND sequence > ?4 AND kind = 'user_prompt'
+                 )",
+                params![session_id, agent_id, merge_key, event.sequence as i64],
+                |row| row.get::<_, bool>(0),
+            )
+            .map_err(|error| DaemonError::SessionHistoryFailed {
+                session_id: Some(session_id.to_string()),
+                operation: "read whether a prompt started again",
+                message: error.to_string(),
+            })
     }
 
     pub(crate) fn load_agent_notice_events_before(

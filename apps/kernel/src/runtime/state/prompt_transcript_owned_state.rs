@@ -1475,9 +1475,6 @@ impl KernelRuntimeOwnedState {
         prompt: &crate::session::PromptQueueItem,
         prompt_sent_at_ms: u64,
     ) -> Result<(), DaemonError> {
-        if prompt.in_conversation() {
-            return Ok(());
-        }
         let prompt_text = crate::prompt_transcript::workflow_prompt_history_text(prompt);
         self.append_user_prompt_history(
             session_id,
@@ -1943,7 +1940,10 @@ fn warn_operational_history_append_failed(
 }
 
 fn user_prompt_history_merge_key(prompt_id: &str) -> String {
-    format!("prompt:{prompt_id}")
+    format!(
+        "{}{prompt_id}",
+        crate::history::STARTED_PROMPT_MERGE_KEY_PREFIX
+    )
 }
 
 #[cfg(test)]

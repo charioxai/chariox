@@ -267,10 +267,6 @@ pub(crate) struct DurablePromptPrivateState {
     /// and no longer rewrites the prompt from its occurrences.
     #[serde(default, skip_serializing_if = "is_false_bool")]
     queued_text_edited: bool,
-    /// The conversation already shows this queued prompt: it had started, and the worker put it
-    /// back before a provider run existed.
-    #[serde(default, skip_serializing_if = "is_false_bool")]
-    in_conversation: bool,
     /// The goal this queued `/goal` prompt starts when its turn starts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pending_goal: Option<PendingGoal>,
@@ -307,7 +303,6 @@ struct PromptPrivateMetadata {
     queued_notifications: Vec<QueuedNotification>,
     inbox_wakes: Vec<u64>,
     queued_text_edited: bool,
-    in_conversation: bool,
     pending_goal: Option<PendingGoal>,
 }
 
@@ -391,7 +386,6 @@ impl DurablePromptPrivateState {
             queued_notifications: metadata.queued_notifications,
             inbox_wakes: metadata.inbox_wakes,
             queued_text_edited: metadata.queued_text_edited,
-            in_conversation: metadata.in_conversation,
             pending_goal: metadata.pending_goal,
         })
     }
@@ -739,22 +733,6 @@ impl PromptQueueItem {
         self.private_metadata
             .get_or_insert_with(|| Box::new(PromptPrivateMetadata::default()))
             .queued_text_edited = true;
-    }
-
-    /// Whether the conversation already shows this queued prompt. Its next start writes it only
-    /// when it does not, or when its text was changed since.
-    pub(crate) fn set_in_conversation(&mut self, shown: bool) {
-        if self.in_conversation() != shown {
-            self.private_metadata
-                .get_or_insert_with(|| Box::new(PromptPrivateMetadata::default()))
-                .in_conversation = shown;
-        }
-    }
-
-    pub(crate) fn in_conversation(&self) -> bool {
-        self.private_metadata
-            .as_deref()
-            .is_some_and(|metadata| metadata.in_conversation)
     }
 
     pub(crate) fn queued_text_edited(&self) -> bool {
@@ -1379,7 +1357,6 @@ impl PromptQueueItem {
             queued_notifications: private.queued_notifications.clone(),
             inbox_wakes: private.inbox_wakes.clone(),
             queued_text_edited: private.queued_text_edited,
-            in_conversation: private.in_conversation,
             pending_goal: private.pending_goal.clone(),
         }));
         self.restore_remote_steer_outcome_uncertainty(private.remote_steer_uncertainty.clone());

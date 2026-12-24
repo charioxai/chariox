@@ -344,6 +344,16 @@ fn load_scoped_agent_outline(
                 }
             }
         }
+        // The row of an earlier start of a prompt its worker put back lies in the turn before it.
+        let mut started_again = BTreeSet::new();
+        for event in &events {
+            if event.sequence != prompt.sequence
+                && operational_history.prompt_started_again_later(session_id, agent_id, event)?
+            {
+                started_again.insert(event.sequence);
+            }
+        }
+        events.retain(|event| !started_again.contains(&event.sequence));
         // A hidden check turn's reply sits between two visible prompts.
         events.retain(|event| {
             !event.is_completion_check_turn()

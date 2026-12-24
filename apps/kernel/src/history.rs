@@ -63,6 +63,9 @@ const OPERATIONAL_HISTORY_READ_CONNECTIONS: usize = 4;
 const OPERATIONAL_HISTORY_WRITE_QUEUE_LIMIT: usize = 4096;
 const OPERATIONAL_HISTORY_WRITE_BATCH_LIMIT: usize = 256;
 
+/// The prefix of the row a prompt's own start writes.
+pub(crate) const STARTED_PROMPT_MERGE_KEY_PREFIX: &str = "prompt:";
+
 pub fn steering_prompt_merge_key(prompt_id: &str) -> String {
     format!("{STEERING_PROMPT_MERGE_KEY_PREFIX}{prompt_id}")
 }
