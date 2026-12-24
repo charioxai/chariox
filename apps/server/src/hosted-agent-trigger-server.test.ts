@@ -3,6 +3,7 @@ import assert from "node:assert/strict"
 import Fastify from "fastify"
 import {buildHostedAgentTriggerServer} from "./hosted-agent-trigger-server.js"
 import {remoteAdmission, selfHostedAdmission} from "./agent-trigger-admission.js"
+import {TokenBuckets, visitorNetwork} from "./token-buckets.js"
 import type {AgentHttpOptions, TriggerReply} from "@chariox/agent-trigger-gateway/http-trigger"
 
 // MP-08 / MP-09 / MP-10 / MP-11: runtime bytes never enter the control-plane request.
@@ -224,6 +225,25 @@ test("row 2091: a ticket that is not a visitor's, or not for this browser or mac
     assert.equal((await f.app.inject({url: "/agent-triggers/deployment/ticket"})).statusCode, 405)
     for (const status of [401, 403, 404, 429]) {f.deny(status);assert.equal((await f.app.inject(askTicket())).statusCode, status)}
   } finally {await f.close()}
+})
+
+test("row 2091: one visitor's many tickets do not take those of the others", async () => {
+  const f = await fixture()
+  try {
+    f.ticketIs(signed({subject_kind: "visitor", public_key_thumbprint: browserKey}))
+    const from = async (address: string) => (await f.app.inject({...askTicket(), headers: {"content-type": "application/json", "x-forwarded-for": address}})).statusCode
+    const refused = async (addresses: string[]) => (await Promise.all(addresses.map(from))).filter(status => status === 429).length
+    assert((await refused(Array.from({length: 60}, (_, i) => `2001:db8:0:1::${i.toString(16)}`))) >= 20, "one household, however many addresses it uses")
+    assert((await refused(Array.from({length: 20}, (_, i) => `203.0.113.${i}, 2001:db8:0:1::99`))) >= 10, "what the caller itself writes there does not count")
+    assert.equal(await from("2001:db8:0:2::1"), 200);assert.equal(await from("198.51.100.7"), 200)
+  } finally {await f.close()}
+})
+
+test("row 2091: buckets refill, and a new key finds room among ten thousand", () => {
+  const buckets = new TokenBuckets(2, 1_000, 2)
+  assert.deepEqual([buckets.take("a", 0), buckets.take("a", 0), buckets.take("a", 500), buckets.take("a", 1_000), buckets.take("a", 1_100)], [true, true, false, true, false])
+  assert.equal(buckets.take("b", 1_100), true);assert.equal(buckets.take("c", 1_200), true, "the oldest key makes room")
+  assert.deepEqual(["198.51.100.7", "::ffff:198.51.100.7", "2001:db8::1", "2001:0db8:0:0:9::1", "::1"].map(visitorNetwork), ["198.51.100.7", "198.51.100.7", "2001:db8:0:0", "2001:db8:0:0", "0:0:0:0"])
 })
 
 test("row 2091: a self-hosted ingress gives no ticket, also not to who shows its access token", async () => {
