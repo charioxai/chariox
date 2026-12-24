@@ -11,6 +11,7 @@ import { AgentSettingRows } from "./agent-setting-rows.js"
 import { AgentChoices, useAgentSettings } from "./agent-settings.js"
 import { ActionControl } from "./action-control.js"
 import { DeleteAgentConfirm, useRunningAgentsForDelete } from "./delete-agent-confirm.js"
+import { useOutsidePressDismiss } from "./dismiss-gesture.js"
 import { Icon } from "./icon.js"
 import { RemoteJobPolicyOption } from "./remote-job-policy.js"
 import { isPhoneSheetMenu } from "./use-choice-menu.js"
@@ -94,21 +95,22 @@ export const RoomAgentMenu = memo(function RoomAgentMenu({ navigator, target, ag
   const compact = useCompact()
   usePlaced(menu, anchor, true)
   useFastTouchTap(menu, compact, ".agent-option-row", ".provider-menu, .agent-option-list")
+  useOutsidePressDismiss(
+    () => anchor.ownerDocument,
+    !confirmingDelete && !editingInstructions,
+    target => Boolean(menu.current?.contains(target) || submenu.current?.contains(target) || anchor.contains(target) || target?.closest?.(".agent-option-submenu")),
+    onClose,
+  )
   useEffect(() => {
     if (confirmingDelete || editingInstructions) return
     const doc = anchor.ownerDocument
-    const outside = (event: PointerEvent) => {
-      const node = event.target as Node
-      if (menu.current?.contains(node) || submenu.current?.contains(node) || anchor.contains(node) || (node as Element).closest?.(".agent-option-submenu")) return
-      onClose()
-    }
     const escape = (event: KeyboardEvent) => {
       if (event.key !== "Escape" || doc.querySelector(".agent-option-submenu")) return
       event.preventDefault()
       if (openedRef.current) { setOpened(false); configuration.current?.focus() } else { onClose(); anchor.focus() }
     }
-    doc.addEventListener("pointerdown", outside, { passive: true }); doc.addEventListener("keydown", escape)
-    return () => { doc.removeEventListener("pointerdown", outside); doc.removeEventListener("keydown", escape) }
+    doc.addEventListener("keydown", escape)
+    return () => { doc.removeEventListener("keydown", escape) }
   }, [anchor, onClose, confirmingDelete, editingInstructions])
   // A delete leaves at once and offers Undo (UI-OPTIMISTIC-01) when idle; running work asks first and names what will stop.
   const remove = () => {

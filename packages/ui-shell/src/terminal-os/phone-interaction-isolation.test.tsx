@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import "./test-dom.js"
 import assert from "node:assert/strict"
@@ -15497,7 +15498,9 @@ test("1394 Wave 186: ServiceSection, NewRoom, NewWorkflowCanvas, PublicationCard
     assert.equal((comp as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), `${name} must be memoized`)
   }
   const lazySrc = fs.readFileSync(fileURLToPath(new URL("../../src/terminal-os/lazy-surfaces.tsx", import.meta.url)), "utf8")
-  assert.match(lazySrc, /addEventListener\("pointerdown", down, \{ capture: true, passive: true \}\)/, "DismissWhileLoading pointerdown listener must be passive")
+  const dismissSrc = fs.readFileSync(fileURLToPath(new URL("../../src/terminal-os/dismiss-gesture.ts", import.meta.url)), "utf8")
+  assert.match(lazySrc, /useOutsidePressDismiss\(/, "DismissWhileLoading must delegate outside press dismissal to shared gesture helper")
+  assert.match(dismissSrc, /doc\.addEventListener\("pointerdown", onPointerDown, \{ capture: true, passive: true \}\)/, "shared outside-press pointerdown listener must be passive")
 })
 
 test("1394 Wave 187: document and window pointer listeners in dock reveal, submenu aim, output presentation, new room warmth, agents panel, room agent menu, and prompt bar are passive", async () => {
@@ -15509,9 +15512,10 @@ test("1394 Wave 187: document and window pointer listeners in dock reveal, subme
     ["submenu-aim.ts", /doc\.addEventListener\("pointermove", move, \{ capture: true, passive: true \}\)/],
     ["use-output-presentation.ts", /doc\.addEventListener\("pointerup", schedule, \{ passive: true \}\)/],
     ["use-new-room-warmth.ts", /host\.addEventListener\("pointerover", near, \{ passive: true \}\)[\s\S]*host\.addEventListener\("pointerdown", near, \{ passive: true \}\)/],
-    ["agents-panel/agents-panel.tsx", /doc\.addEventListener\("pointerdown", outside, \{ passive: true \}\)[\s\S]*doc\.addEventListener\("pointerdown", down, \{ capture: true, passive: true \}\)/],
-    ["agents-panel-slot.tsx", /doc\.addEventListener\("pointerdown", outside, \{ capture: true, passive: true \}\)/],
-    ["room-agent-menu.tsx", /doc\.addEventListener\("pointerdown", outside, \{ passive: true \}\)/],
+    ["dismiss-gesture.ts", /doc\.addEventListener\("pointerdown", onPointerDown, \{ capture: true, passive: true \}\)[\s\S]*doc\.addEventListener\("pointermove", onPointerMove, \{ capture: true, passive: true \}\)[\s\S]*doc\.addEventListener\("pointercancel", onPointerCancel, \{ capture: true, passive: true \}\)/],
+    ["agents-panel/agents-panel.tsx", /useOutsidePressDismiss\(/],
+    ["agents-panel-slot.tsx", /useOutsidePressDismiss\(/],
+    ["room-agent-menu.tsx", /useOutsidePressDismiss\(/],
     ["prompt-bar.tsx", /doc\.addEventListener\("pointerup", onPointerEnd, \{ capture: true, passive: true \}\)[\s\S]*doc\.addEventListener\("mouseup", onPointerEnd, \{ capture: true, passive: true \}\)[\s\S]*doc\.addEventListener\("pointercancel", onPointerEnd, \{ capture: true, passive: true \}\)/],
   ]
   for (const [rel, pattern] of checks) {
@@ -15525,11 +15529,11 @@ test("1394 Wave 188: carry-state, choice-menu, splitter, terminal, app-view pane
   const path = await import("node:path")
   const root = fileURLToPath(new URL("../../src/terminal-os", import.meta.url))
   const checks: readonly [string, RegExp][] = [
-    ["use-choice-menu.ts", /doc\.addEventListener\("pointerdown", outside, \{ passive: true \}\)/],
+    ["use-choice-menu.ts", /useOutsidePressDismiss\(/],
     ["splitter.tsx", /document\.addEventListener\("pointerup", end, \{ passive: true \}\)[\s\S]*document\.addEventListener\("pointercancel", end, \{ passive: true \}\)/],
     ["room-terminal.tsx", /element\.addEventListener\("pointerdown", onPointerDown, \{ capture: true, passive: true \}\)/],
-    ["programs/app-view-agent-pane-view.tsx", /doc\.addEventListener\("pointerdown", onPointerDown, \{ passive: true \}\)/],
-    ["programs/contacts/contacts-view.tsx", /document\.addEventListener\("pointerdown", onPointerDown, \{ passive: true \}\)/],
+    ["programs/app-view-agent-pane-view.tsx", /useOutsidePressDismiss\(/],
+    ["programs/contacts/contacts-view.tsx", /useOutsidePressDismiss\(/],
     ["programs/files/files-splitter.tsx", /document\.addEventListener\("pointermove", move, \{ passive: true \}\)[\s\S]*document\.addEventListener\("pointerup", end, \{ passive: true \}\)[\s\S]*document\.addEventListener\("pointercancel", end, \{ passive: true \}\)/],
     ["carry-state.tsx", /document\.addEventListener\("pointermove", move, \{ passive: true \}\)[\s\S]*document\.addEventListener\("pointerdown", release, \{ passive: true \}\)/],
     ["strip-handles.tsx", /win\.addEventListener\("pointermove", move, \{ passive: true \}\); win\.addEventListener\("pointerup", up, \{ passive: true \}\); win\.addEventListener\("pointercancel", up, \{ passive: true \}\)/],

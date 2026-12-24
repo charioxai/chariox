@@ -36,6 +36,7 @@ import {
   type ProviderModelChoice,
 } from "@chariox/terminal-domain"
 import { accessModeIcon, hasNamedProvider, type AgentSettings } from "./agent-settings.js"
+import { useBackdropDismiss } from "./dismiss-gesture.js"
 import { ensureHeadStyle, warmHeadStyle } from "./head-style.js"
 import { Icon } from "./icon.js"
 import { LiveKernelStatus, useKernelRoster } from "./kernel-status.js"
@@ -545,6 +546,8 @@ const SheetBody = memo(function SheetBody({
     }
   }, [target])
 
+  const backdropDismiss = useBackdropDismiss(onClose)
+
   if (!target) return null
 
   return createPortal(
@@ -552,7 +555,7 @@ const SheetBody = memo(function SheetBody({
       ref={scrimRef}
       className="phone-model-sheet-scrim"
       data-phone-model-sheet-scrim
-      onMouseDown={event => { if (event.target === event.currentTarget) onClose() }}
+      {...backdropDismiss}
     >
         <div ref={backdropRef} className="phone-model-sheet-backdrop" aria-hidden="true" />
         <div
