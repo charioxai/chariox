@@ -612,6 +612,8 @@ pub(super) fn write_workflow_runtime_transition(
         write.session_id,
         write.workflow_runs,
     )?;
+    // A save that was prepared before its Room ended must not open a run again.
+    super::ended_room_runs::settle_in(transaction, write.owner_id, write.session_id)?;
     delete_missing_delivery_receipts(
         transaction,
         write.owner_id,
@@ -819,7 +821,7 @@ fn write_workflow_hot_entities(
     Ok(())
 }
 
-fn write_workflow_runs(
+pub(super) fn write_workflow_runs(
     transaction: &Transaction<'_>,
     owner_id: &str,
     timestamp_ms: u64,
@@ -1136,7 +1138,7 @@ fn decode_workflow_hot_entity(
     Ok(())
 }
 
-fn encode_workflow_run(
+pub(super) fn encode_workflow_run(
     session_id: &str,
     workflow_run: &WorkflowRun,
 ) -> Result<DurableWorkflowRunWrite, DaemonError> {

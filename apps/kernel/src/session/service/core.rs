@@ -159,6 +159,13 @@ impl SessionService {
         self.store.get(session_id).is_some()
     }
 
+    /// Only a Room that is there and has not ended takes up queued workflow work.
+    pub(crate) fn takes_up_workflow_runs(&self, session_id: &str) -> bool {
+        self.store
+            .get(session_id)
+            .is_some_and(|session| session.status() != SessionStatus::Ended)
+    }
+
     pub(crate) fn durable_sessions(&self) -> Vec<RuntimeSession> {
         self.durable_session_refs()
             .map(RuntimeSession::durable_runtime_snapshot)

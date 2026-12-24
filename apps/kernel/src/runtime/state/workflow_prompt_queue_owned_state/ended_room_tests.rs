@@ -156,3 +156,32 @@ fn a_refused_save_of_a_failed_entry_does_not_stop_the_kernels_saving() {
     assert_eq!(stored_run(&db, &run).0, "Failed");
     drop(blocker);
 }
+
+/// The other side of the refused save: when the commit itself fails, nobody
+/// knows what was kept, and the kernel must still stop saving.
+#[test]
+fn an_entry_whose_save_has_an_unknown_outcome_still_stops_the_kernels_saving() {
+    let (runtime, session, run, blocker, _root) = blocked_entry();
+    for (operation, stops) in [
+        ("durable_state.commit_write", false),
+        ("durable_state.await_write", true),
+    ] {
+        let error = DaemonError::LocalTransport {
+            operation,
+            message: "injected".into(),
+        };
+        runtime
+            .owned
+            .workflow_entry_not_saved(&session, &run, &error);
+        assert_eq!(
+            runtime
+                .owned
+                .durable_state_store
+                .require_writer_healthy()
+                .is_err(),
+            stops,
+            "{operation}"
+        );
+    }
+    drop(blocker);
+}

@@ -178,13 +178,18 @@ impl KernelRuntimeOwnedState {
         if run.status() == WorkflowRunStatus::Paused {
             return Ok(None);
         }
+        if run.status().is_terminal() {
+            // The run ended here, but the store refused that save. Save it now.
+            drop(sessions);
+            self.persist_workflow_runtime_session(session, "workflow_entry_ended")?;
+            return Ok(None);
+        }
         let node = run
             .node_runs()
             .iter()
             .find(|node| node.id() == intent.node_id)
             .ok_or_else(entry_conflict)?;
-        if run.status().is_terminal()
-            || node.id() != intent.node_id
+        if node.id() != intent.node_id
             || node.agent_id() != intent.agent_id
             || run.queue_item_id() != Some(intent.queued_prompt.id())
             || run.workflow_id() != intent.queued_prompt.workflow_id()
@@ -255,6 +260,21 @@ impl KernelRuntimeOwnedState {
             self.session_snapshot(session)?;
         }
         Ok(admitted)
+    }
+
+    /// A save of an entry's end or wait failed. The kernel stops saving only when
+    /// that save may have been kept all the same. A refused one kept nothing: the
+    /// entry stays as it was stored, and the next pass over the Room saves it again.
+    pub(super) fn workflow_entry_not_saved(&self, session: &str, run: &str, error: &DaemonError) {
+        if crate::durable_state::durable_write_outcome_unknown(error) {
+            let _ = self.durable_state_store.fence_writer();
+            return;
+        }
+        crate::logging::warn_with_fields(
+            "daemon.workflow_queue",
+            "a workflow run's end or wait was not saved; the next pass saves it again",
+            serde_json::json!({"session_id": session, "workflow_run_id": run, "error": error.to_string()}),
+        );
     }
 
     /// Before admission the exact Ready intent remains retryable. Once the

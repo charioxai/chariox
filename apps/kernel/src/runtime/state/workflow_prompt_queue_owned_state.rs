@@ -1376,11 +1376,10 @@ impl KernelRuntimeOwnedState {
                 "Waiting: no account can run agent `{agent_id}`{until}; the run starts by itself when one can."
             ),
         );
-        if self
-            .persist_workflow_runtime_session(session_id, "workflow_entry_waiting")
-            .is_err()
+        if let Err(error) =
+            self.persist_workflow_runtime_session(session_id, "workflow_entry_waiting")
         {
-            let _ = self.durable_state_store.fence_writer();
+            self.workflow_entry_not_saved(session_id, workflow_run_id, &error);
         }
         true
     }
@@ -1497,17 +1496,18 @@ impl KernelRuntimeOwnedState {
                     .session_store
                     .write()
                     .release_workflow_runtime_instance_for_run(session_id, workflow_run.id());
-                if self
-                    .persist_workflow_runtime_session_with_activity_mutation(
-                        session_id,
-                        "workflow_entry_validation_failed",
-                        activity_mutation,
-                    )
-                    .is_err()
-                {
-                    let _ = self.durable_state_store.fence_writer();
-                } else if released_claim {
-                    failure_dispatches.extend(self.workflow_retry_blocked_claims());
+                match self.persist_workflow_runtime_session_with_activity_mutation(
+                    session_id,
+                    "workflow_entry_validation_failed",
+                    activity_mutation,
+                ) {
+                    Err(error) => {
+                        self.workflow_entry_not_saved(session_id, workflow_run.id(), &error)
+                    }
+                    Ok(_) if released_claim => {
+                        failure_dispatches.extend(self.workflow_retry_blocked_claims());
+                    }
+                    Ok(_) => {}
                 }
                 return Err(error);
             }
@@ -1549,7 +1549,9 @@ impl KernelRuntimeOwnedState {
         DaemonError,
     > {
         self.require_linked_workflow_owner(session_id)?;
-        if !self.publication_activation.is_active() {
+        if !self.publication_activation.is_active()
+            || !self.session_store.read().takes_up_workflow_runs(session_id)
+        {
             return Ok((None, WorkflowPromptDispatches::default()));
         }
         self.durable_state_store.require_writer_healthy()?;
@@ -1618,7 +1620,9 @@ impl KernelRuntimeOwnedState {
         if self.require_linked_workflow_owner(session_id).is_err() {
             return WorkflowPromptDispatches::default();
         }
-        if !self.publication_activation.is_active() {
+        if !self.publication_activation.is_active()
+            || !self.session_store.read().takes_up_workflow_runs(session_id)
+        {
             return WorkflowPromptDispatches::default();
         }
         if self.durable_state_store.require_writer_healthy().is_err() {

@@ -65,6 +65,7 @@ mod apps_tests;
 pub(crate) mod browser_import;
 mod created_resources;
 mod decision_holders;
+mod ended_room_runs;
 pub(crate) mod local_ui_state;
 mod owner_view;
 pub(crate) mod person_doc;
@@ -207,9 +208,23 @@ pub(crate) fn is_retryable_durable_write_error(error: &DaemonError) -> bool {
                 operation: "durable_state.lock_writer"
                     | "durable_state.enqueue_write"
                     | "durable_state.await_write"
-                    | "durable_state.commit_write",
+                    | "durable_state.commit_write"
+                    | "durable_state.commit_outcome",
                 ..
             }
+    )
+}
+
+/// Whether a failed write may have been kept all the same. Only then does what the
+/// kernel holds in memory possibly differ from the store in a way only a start can
+/// tell; every other failure kept nothing, and the kernel goes on saving.
+pub(crate) fn durable_write_outcome_unknown(error: &DaemonError) -> bool {
+    matches!(
+        error,
+        DaemonError::LocalTransport {
+            operation: "durable_state.await_write" | "durable_state.commit_outcome",
+            ..
+        }
     )
 }
 
@@ -288,6 +303,11 @@ enum DurableWriteError {
         volume: Option<String>,
         detail: String,
     },
+    /// The writer had stopped before this write: nothing of it was kept.
+    Fenced,
+    /// The commit itself failed: the write may or may not have been kept.
+    OutcomeUnknown(String),
+    /// Refused before the commit and rolled back: nothing of it was kept.
     Other(String),
 }
 
@@ -390,6 +410,9 @@ enum DurableWriteOperation {
         owner_id: String,
         records: Vec<(String, String, String)>,
         sequence: u64,
+    },
+    SettleEndedRooms {
+        owner_id: String,
     },
     Event {
         event_id: String,
@@ -1928,6 +1951,11 @@ impl DurableStateWriter {
                 DurableWriteError::StorageFull { volume, detail } => {
                     storage_full::storage_full_error("durable_state.commit_write", &detail, volume)
                 }
+                DurableWriteError::Fenced => writer_fence::fenced_writer_error(),
+                DurableWriteError::OutcomeUnknown(message) => DaemonError::LocalTransport {
+                    operation: "durable_state.commit_outcome",
+                    message,
+                },
                 DurableWriteError::Other(message) => DaemonError::LocalTransport {
                     operation: "durable_state.commit_write",
                     message,
@@ -2362,10 +2390,7 @@ fn commit_durable_write_batch(
     event_writes: &DurableEventWriteTracker,
 ) {
     if health.fatal.load(Ordering::Acquire) {
-        send_durable_batch_error(
-            batch,
-            DurableWriteError::Other("durable writer requires recovery".into()),
-        );
+        send_durable_batch_error(batch, DurableWriteError::Fenced);
         return;
     }
     let sync_started = sync_timing::sync_us();
@@ -2380,9 +2405,7 @@ fn commit_durable_write_batch(
     let mut failure = None;
     for request in &batch {
         if health.fatal.load(Ordering::Acquire) {
-            failure = Some(DurableWriteError::Other(
-                "durable writer requires recovery".into(),
-            ));
+            failure = Some(DurableWriteError::Fenced);
             break;
         }
         let result = match &request.operation {
@@ -2391,6 +2414,9 @@ fn commit_durable_write_batch(
                 records,
                 sequence,
             } => retired_sessions::commit_backfill(&transaction, owner_id, records, *sequence),
+            DurableWriteOperation::SettleEndedRooms { owner_id } => {
+                ended_room_runs::settle_all_in(&transaction, owner_id)
+            }
             DurableWriteOperation::AcquiredMachine(write) => {
                 acquired_machines::apply(&transaction, write)
             }
@@ -2616,9 +2642,7 @@ fn commit_durable_write_batch(
         }
     }
     if health.fatal.load(Ordering::Acquire) {
-        failure = Some(DurableWriteError::Other(
-            "durable writer requires recovery".into(),
-        ));
+        failure = Some(DurableWriteError::Fenced);
     }
     if let Some(error) = failure {
         drop(transaction);
@@ -2627,7 +2651,11 @@ fn commit_durable_write_batch(
     }
     let commit_started = Instant::now();
     if let Err(error) = transaction.commit() {
-        send_durable_batch_error(batch, DurableWriteError::from_sqlite(&error));
+        let error = match DurableWriteError::from_sqlite(&error) {
+            DurableWriteError::Other(message) => DurableWriteError::OutcomeUnknown(message),
+            known => known,
+        };
+        send_durable_batch_error(batch, error);
         return;
     }
     let batch_len = batch.len() as u64;

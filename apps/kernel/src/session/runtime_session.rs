@@ -44,6 +44,7 @@ use super::workflow_scheduling::{
 use super::workflow_turns::{WorkflowNodeRunStatus, WorkflowRunStatus};
 use super::workspace_links::WorkspaceLinkDefinition;
 
+mod ended_room;
 mod projection;
 mod workflow_visibility;
 mod workflows;
@@ -1765,6 +1766,7 @@ impl RuntimeSession {
             self.active_provider_run_id = None;
             self.focused_agent_id = None;
             self.clear_attachments();
+            self.stop_workflow_runs_with_ended_room();
             self.prompt_runtime.clear();
         }
 
