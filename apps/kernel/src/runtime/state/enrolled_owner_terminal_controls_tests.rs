@@ -512,19 +512,20 @@ fn row_1455_an_agent_starts_edits_and_cancels_a_goal_with_its_own_attachment() {
         edit.keep_agent_busy();
         edit.send("look at the drill").unwrap();
         edit.edit_waiting("/goal finish the drill").unwrap();
-        assert_eq!(edit.waiting_goal().as_deref(), Some("finish the drill"));
+        assert_eq!(edit.goal_task().goal.unwrap().objective, "finish the drill");
 
         let control = GoalRoom::new(&format!("row-1455-control-{name}"), class, "kernel-owner");
         control.room.give_goal();
-        control.send("/goal edit finish the drill twice").unwrap();
-        assert_eq!(
-            control.goal_task().goal.unwrap().objective,
-            "finish the drill twice"
-        );
+        // Before the change of its words, which also leaves a goal paused.
         control.send("/goal pause").unwrap();
         assert_eq!(
             control.goal_task().state,
             crate::durable_state::agent_lifecycle::ExecutionState::Blocked
+        );
+        control.send("/goal edit finish the drill twice").unwrap();
+        assert_eq!(
+            control.goal_task().goal.unwrap().objective,
+            "finish the drill twice"
         );
         control.send("/goal cancel").unwrap();
         assert_eq!(
