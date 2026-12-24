@@ -13,7 +13,7 @@ use super::alsa_bridge::{AlsaCallAudioSink, AlsaCallConfig};
 use super::CallAudioSink;
 use crate::error::DaemonError;
 
-/// A player that starts again sooner than this did not play: the output rests before the next try.
+/// After a failure the output rests this long before the next try.
 const RETRY_AFTER: Duration = Duration::from_secs(1);
 /// After this many failures the output stays silent until the sound moves to another one.
 const FAILURE_LIMIT: u32 = 2;
@@ -27,8 +27,6 @@ struct State {
     /// The streams on the output the call has now.
     config: Option<AlsaCallConfig>,
     sink: Option<Arc<AlsaCallAudioSink>>,
-    spawns: u64,
-    last_spawn: Option<Instant>,
     rest_until: Option<Instant>,
     failures: u32,
 }
@@ -48,8 +46,6 @@ impl PersonCallOutput {
                 ended: false,
                 config: None,
                 sink: None,
-                spawns: 0,
-                last_spawn: None,
                 rest_until: None,
                 failures: 0,
             }),
@@ -85,8 +81,6 @@ impl PersonCallOutput {
             let mut state = self.lock();
             state.open = false;
             state.ended |= ended;
-            state.spawns = 0;
-            state.last_spawn = None;
             state.rest_until = None;
             state.sink.take()
         };
@@ -110,11 +104,8 @@ impl PersonCallOutput {
         state.sink.clone()
     }
 
-    /// The player after words ended: the next words start a new one at once, and that is no failure.
-    fn between_words(&self) -> Option<Arc<AlsaCallAudioSink>> {
-        let mut state = self.lock();
-        state.last_spawn = None;
-        state.sink.clone()
+    fn playing(&self) -> Option<Arc<AlsaCallAudioSink>> {
+        self.lock().sink.clone()
     }
 
     fn warn(&self, message: &str, error: Option<&DaemonError>) {
@@ -125,17 +116,20 @@ impl PersonCallOutput {
         );
     }
 
-    fn rest(&self, state: &mut State, error: Option<&DaemonError>) {
+    fn rest(&self, state: &mut State, error: &DaemonError) {
         state.rest_until = Some(Instant::now() + RETRY_AFTER);
         state.failures += 1;
         if state.failures == 1 {
-            self.warn("the person does not hear the agent on the phone", error);
+            self.warn(
+                "the person does not hear the agent on the phone",
+                Some(error),
+            );
         }
         if state.failures >= FAILURE_LIMIT {
             state.open = false;
             self.warn(
                 "the agent's sound on the phone stays off for this call",
-                error,
+                Some(error),
             );
         }
     }
@@ -152,20 +146,9 @@ impl CallAudioSink for PersonCallOutput {
         let Some(sink) = self.player(&mut state) else {
             return Ok(());
         };
-        let spawns = sink.spawn_count();
-        if spawns > state.spawns {
-            let restarted = state
-                .last_spawn
-                .is_some_and(|at| now.duration_since(at) < RETRY_AFTER);
-            state.spawns = spawns;
-            state.last_spawn = Some(now);
-            if restarted {
-                self.rest(&mut state, None);
-                return Ok(());
-            }
-        }
+        // The sink itself counts the players that end too soon and says when the output is lost.
         if let Err(error) = sink.write_16khz_pcm(pcm_16khz_s16le) {
-            self.rest(&mut state, Some(&error));
+            self.rest(&mut state, &error);
         }
         Ok(())
     }
@@ -182,18 +165,17 @@ impl CallAudioSink for PersonCallOutput {
     }
 
     fn finish_turn_playback(&self) -> Result<(), DaemonError> {
-        self.between_words()
+        self.playing()
             .map_or(Ok(()), |sink| sink.finish_turn_playback())
     }
 
     fn reset_finished_playback(&self) -> Result<(), DaemonError> {
-        self.between_words()
+        self.playing()
             .map_or(Ok(()), |sink| sink.reset_finished_playback())
     }
 
     fn stop_playback(&self) -> Result<(), DaemonError> {
-        self.between_words()
-            .map_or(Ok(()), |sink| sink.stop_playback())
+        self.playing().map_or(Ok(()), |sink| sink.stop_playback())
     }
 }
 

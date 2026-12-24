@@ -1910,6 +1910,30 @@ fn row_1845_the_persons_player_closes_between_two_replies() {
     bridge.stop_bridge("7").unwrap();
 }
 
+/// A reply can end before its player runs, as after a change between ear and loudspeaker on a busy phone. The player of
+/// the next reply is then no player that starts too soon: the person hears every reply whole (row 2238).
+#[test]
+fn row_2238_a_player_that_starts_at_the_end_of_a_reply_costs_the_person_nothing() {
+    let phone = Phone::new("q6-person-tail", &card_with_person_output("on"), "b true\n");
+    let bridge = agent_bridge(&phone);
+    let handle = bridge.start_bridge("7", CallAudioUse::KernelVoice).unwrap();
+    let person = bridge.open_person_output(&handle).unwrap();
+    let mut said = 0;
+    for frames in [1, 5, 1, 5, 1, 5] {
+        for _ in 0..frames {
+            person.write_16khz_pcm(&[1; 640]).unwrap();
+            said += 640;
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        person.finish_turn_playback().unwrap();
+        wait_until("the person hears the reply whole", || {
+            heard(&phone, EAR_SINK).len() == said
+        });
+    }
+    assert_eq!(phone.log("pacat.log").len(), 6, "one player per reply");
+    bridge.stop_bridge("7").unwrap();
+}
+
 /// Row 2237: the phone's own call sound is open on the ear, and the caller interrupts the agent again and again. The chip
 /// refuses nothing: every reply reaches the caller and the ear.
 #[test]
