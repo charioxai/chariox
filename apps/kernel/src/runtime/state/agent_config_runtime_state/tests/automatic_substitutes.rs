@@ -567,6 +567,13 @@ async fn a_substitute_waiting_for_its_provider_leaves_the_app_to_other_agents() 
 async fn a_turn_stopped_while_its_substitute_starts_does_not_run_on_it() {
     for aimed_at_the_failed_run in [false, true] {
         let turn = Arc::new(failing_turn(&[("dev-stub", SUBSTITUTE_A, None)]).await);
+        turn.runtime.start_active_turn_with_trace_id(
+            &turn.session_id,
+            &turn.agent_id,
+            &turn.prompt_id,
+            &turn.failed_run_id,
+            "trace-1",
+        );
         let hold = held_start(&turn);
         let failing = fail_in_background(&turn);
         while !hold.entered() {
@@ -601,7 +608,8 @@ async fn a_turn_stopped_while_its_substitute_starts_does_not_run_on_it() {
         failing.await.unwrap();
 
         let over = async {
-            while turn.active_prompt().is_some() {
+            while turn.active_prompt().is_some() || !turn.runtime.active_turn_snapshot().is_empty()
+            {
                 tokio::time::sleep(std::time::Duration::from_millis(5)).await;
             }
         };
@@ -609,7 +617,8 @@ async fn a_turn_stopped_while_its_substitute_starts_does_not_run_on_it() {
             .await
             .unwrap_or_else(|_| {
                 panic!(
-                    "the stopped turn is over (aimed at the failed run: {aimed_at_the_failed_run})"
+                    "the stopped turn is over and the agent idle (aimed at the failed run: {aimed_at_the_failed_run}): {:?}",
+                    turn.runtime.active_turn_snapshot().keys()
                 )
             });
         assert!(owned

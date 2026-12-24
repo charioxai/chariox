@@ -122,12 +122,16 @@ impl KernelRuntimeState {
                 .active_prompt_for_agent(&session, attempt.agent_id)
                 .filter(|current| current.id() == active_prompt.id())
             {
-                None => return Ok(SubstituteRerun::Started),
-                Some(current) if current.status() == crate::session::PromptStatus::Cancelling => {
-                    self.finish_stop_on_latest_run(session_id, attempt.agent_id, &current);
+                Some(current) if current.status() != crate::session::PromptStatus::Cancelling => {}
+                stopped => {
+                    // The Stop ends the substitute's tracking only; the failed
+                    // attempt's would keep the agent working after its turn.
+                    let _ = self.owned.clear_prompt_activity(failed_run.id());
+                    if let Some(stopped) = stopped {
+                        self.finish_stop_on_latest_run(session_id, attempt.agent_id, &stopped);
+                    }
                     return Ok(SubstituteRerun::Started);
                 }
-                Some(_) => {}
             }
             let error = match launched {
                 Ok(provider_run_id) => {
