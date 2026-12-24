@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import "../test-dom.js"
 import assert from "node:assert/strict"
@@ -5,7 +6,9 @@ import test from "node:test"
 import { act } from "react"
 import { createRoot } from "react-dom/client"
 import { computeKeyRects } from "./hit-resolver.js"
+import { phoneKeyboardStyles } from "./keyboard-styles.js"
 import PhoneKeyboardHost from "./keyboard-view.js"
+import { getLayoutRows } from "./layouts.js"
 
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
 
@@ -89,4 +92,49 @@ test("1365 Wave 10: control keys (backspace, shift, symbols, alpha) and touch di
   assert.equal(kbd.hidden, true)
   await act(async () => { dismiss.click() })
   assert.equal(kbd.hidden, true)
+})
+
+test("Row 2288: Send and other word enter keys use small text, wide span, and horizontal margin", async t => {
+  const host = document.createElement("div")
+  document.body.append(host)
+  const root = createRoot(host)
+  t.after(async () => { await act(async () => root.unmount()); host.remove() })
+  await act(async () => root.render(
+    <>
+      <textarea data-prompt-input enterKeyHint="send" />
+      <textarea id="plain" />
+      <PhoneKeyboardHost enabled initialLang="en" />
+    </>,
+  ))
+
+  await act(async () => { host.querySelector<HTMLTextAreaElement>("[data-prompt-input]")!.focus() })
+  const enterKey = host.querySelector<HTMLElement>('[data-phone-keyboard] [data-kind="enter"]')!
+  assert.ok(enterKey)
+  assert.equal(enterKey.querySelector("small")?.textContent, "Send", "word enter label must use <small> like other word keys")
+
+  // Plain return glyph stays full key size (not wrapped in <small>).
+  await act(async () => { host.querySelector<HTMLTextAreaElement>("#plain")!.focus() })
+  assert.equal(enterKey.textContent, "↵")
+  assert.equal(enterKey.querySelector("small"), null, "return symbol stays at key text size")
+
+  // Layout row 3 stays contiguous across 10 units and gives enter >= 2.0 units (~68px at 360px) for longer languages.
+  for (const mode of ["alpha", "symbols", "symbols2"] as const) {
+    for (const lang of ["en", "es"] as const) {
+      const row3 = getLayoutRows(mode, lang)[3]!
+      let cursor = 0
+      for (const key of row3) {
+        assert.ok(Math.abs(key.col - cursor) < 1e-6, `${mode}/${lang} ${key.id} must be contiguous`)
+        cursor += key.span
+      }
+      assert.ok(Math.abs(cursor - 10) < 1e-6, `${mode}/${lang} row 3 must sum to 10`)
+      const enter = row3.find(key => key.action === "enter")!
+      assert.ok(enter.span >= 2.0, `${mode}/${lang} enter key must span at least 2.0 units for longer language labels`)
+    }
+  }
+
+  // Design rules: inline padding via design token, zero font-size rules.
+  const enterRule = phoneKeyboardStyles.match(/\.phone-inapp-kbd-key\[data-kind="enter"\]\s*\{[^}]*\}/)
+  assert.ok(enterRule)
+  assert.match(enterRule[0], /padding:\s*0\s+var\(--density-gap\);/)
+  assert.doesNotMatch(phoneKeyboardStyles, /font-size\s*:/)
 })

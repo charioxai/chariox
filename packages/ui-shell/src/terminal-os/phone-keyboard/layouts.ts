@@ -80,15 +80,15 @@ function buildAlphaRows(lang: KeyboardLang): readonly (readonly KeySpec[])[] {
     ...charRow(["z", "x", "c", "v", "b", "n", "m"], 2, 1.5, 10),
     { id: "backspace", label: "⌫", action: "backspace", col: 8.5, span: 1.5, row: 2, rowUnits: 10 },
   ]
-  // Extra-wide Spacebar spanning 5.05 columns (50.5% width, covering directly beneath c, v, b, and n)
-  // so right-thumb space taps under 'n'/'b' never spill onto '.' or 'n'.
+  // Wide Spacebar covering beneath c, v, and b while giving the action key enough width
+  // for "Send" and longer language labels with matching side margins (Row 2288).
   const row3: KeySpec[] = [
-    { id: "mode-symbols", label: "123", action: "mode-symbols", col: 0, span: 1.35, row: 3, rowUnits: 10 },
-    { id: "lang", label: lang === "es" ? "ES" : "EN", action: "lang", col: 1.35, span: 1.0, row: 3, rowUnits: 10 },
-    { id: "space", label: lang === "es" ? "espacio" : "space", value: " ", action: "space", col: 2.35, span: 5.05, row: 3, rowUnits: 10 },
-    { id: "dot", label: ".", value: ".", action: "char", col: 7.4, span: 0.75, row: 3, rowUnits: 10, accents: ACCENTS["."] },
-    { id: "dictate", label: "mic", action: "dictate", col: 8.15, span: 0.75, row: 3, rowUnits: 10 },
-    { id: "enter", label: "↵", action: "enter", col: 8.9, span: 1.1, row: 3, rowUnits: 10 },
+    { id: "mode-symbols", label: "123", action: "mode-symbols", col: 0, span: 1.3, row: 3, rowUnits: 10 },
+    { id: "lang", label: lang === "es" ? "ES" : "EN", action: "lang", col: 1.3, span: 1.0, row: 3, rowUnits: 10 },
+    { id: "space", label: lang === "es" ? "espacio" : "space", value: " ", action: "space", col: 2.3, span: 4.05, row: 3, rowUnits: 10 },
+    { id: "dot", label: ".", value: ".", action: "char", col: 6.35, span: 0.75, row: 3, rowUnits: 10, accents: ACCENTS["."] },
+    { id: "dictate", label: "mic", action: "dictate", col: 7.1, span: 0.75, row: 3, rowUnits: 10 },
+    { id: "enter", label: "↵", action: "enter", col: 7.85, span: 2.15, row: 3, rowUnits: 10 },
   ]
   return [row0, row1, row2, row3]
 }
@@ -103,11 +103,11 @@ function buildSymbolsRows(lang: KeyboardLang): readonly (readonly KeySpec[])[] {
     { id: "backspace", label: "⌫", action: "backspace", col: 8.5, span: 1.5, row: 2, rowUnits: 10 },
   ]
   const row3: KeySpec[] = [
-    { id: "mode-alpha", label: "ABC", action: "mode-alpha", col: 0, span: 1.5, row: 3, rowUnits: 10 },
-    { id: "lang", label: lang === "es" ? "ES" : "EN", action: "lang", col: 1.5, span: 1.0, row: 3, rowUnits: 10 },
-    { id: "space", label: lang === "es" ? "espacio" : "space", value: " ", action: "space", col: 2.5, span: 4.9, row: 3, rowUnits: 10 },
-    { id: "comma", label: ",", value: ",", action: "char", col: 7.4, span: 1.0, row: 3, rowUnits: 10 },
-    { id: "enter", label: "↵", action: "enter", col: 8.4, span: 1.6, row: 3, rowUnits: 10 },
+    { id: "mode-alpha", label: "ABC", action: "mode-alpha", col: 0, span: 1.4, row: 3, rowUnits: 10 },
+    { id: "lang", label: lang === "es" ? "ES" : "EN", action: "lang", col: 1.4, span: 1.0, row: 3, rowUnits: 10 },
+    { id: "space", label: lang === "es" ? "espacio" : "space", value: " ", action: "space", col: 2.4, span: 4.5, row: 3, rowUnits: 10 },
+    { id: "comma", label: ",", value: ",", action: "char", col: 6.9, span: 0.95, row: 3, rowUnits: 10 },
+    { id: "enter", label: "↵", action: "enter", col: 7.85, span: 2.15, row: 3, rowUnits: 10 },
   ]
   return [SYMBOLS_ROW0, SYMBOLS_ROW1, row2, row3]
 }
@@ -122,11 +122,11 @@ function buildSymbols2Rows(lang: KeyboardLang): readonly (readonly KeySpec[])[] 
     { id: "backspace", label: "⌫", action: "backspace", col: 8.5, span: 1.5, row: 2, rowUnits: 10 },
   ]
   const row3: KeySpec[] = [
-    { id: "mode-alpha", label: "ABC", action: "mode-alpha", col: 0, span: 1.5, row: 3, rowUnits: 10 },
-    { id: "lang", label: lang === "es" ? "ES" : "EN", action: "lang", col: 1.5, span: 1.0, row: 3, rowUnits: 10 },
-    { id: "space", label: lang === "es" ? "espacio" : "space", value: " ", action: "space", col: 2.5, span: 4.9, row: 3, rowUnits: 10 },
-    { id: "slash", label: "/", value: "/", action: "char", col: 7.4, span: 1.0, row: 3, rowUnits: 10 },
-    { id: "enter", label: "↵", action: "enter", col: 8.4, span: 1.6, row: 3, rowUnits: 10 },
+    { id: "mode-alpha", label: "ABC", action: "mode-alpha", col: 0, span: 1.4, row: 3, rowUnits: 10 },
+    { id: "lang", label: lang === "es" ? "ES" : "EN", action: "lang", col: 1.4, span: 1.0, row: 3, rowUnits: 10 },
+    { id: "space", label: lang === "es" ? "espacio" : "space", value: " ", action: "space", col: 2.4, span: 4.5, row: 3, rowUnits: 10 },
+    { id: "slash", label: "/", value: "/", action: "char", col: 6.9, span: 0.95, row: 3, rowUnits: 10 },
+    { id: "enter", label: "↵", action: "enter", col: 7.85, span: 2.15, row: 3, rowUnits: 10 },
   ]
   return [SYMBOLS2_ROW0, SYMBOLS2_ROW1, row2, row3]
 }

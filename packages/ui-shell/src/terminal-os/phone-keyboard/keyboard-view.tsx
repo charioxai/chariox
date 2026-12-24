@@ -198,7 +198,7 @@ const KeyboardKeyRows = memo(function KeyboardKeyRows({
               >
                 {icon ? <Icon name={icon} /> : key.action === "dictate" ? (
                   standalone || isBrowserTarget ? "@" : <Icon name="mic" />
-                ) : key.action === "space" || key.action === "lang" || key.action === "mode-symbols" || key.action === "mode-symbols2" || key.action === "mode-alpha" ? (
+                ) : key.action === "space" || key.action === "lang" || key.action === "mode-symbols" || key.action === "mode-symbols2" || key.action === "mode-alpha" || (isEnter && label !== "↵") ? (
                   <small>{label}</small>
                 ) : (
                   label

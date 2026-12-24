@@ -163,6 +163,14 @@ dialog.ds-modal[data-phone-kbd-open="true"] > .ds-modal-inner[data-phone-sheet] 
   border-color: var(--action-fill);
   color: var(--action-label);
   font-weight: 600;
+  padding: 0 var(--density-gap);
+  white-space: nowrap;
+  overflow: hidden;
+}
+.phone-inapp-kbd-key[data-kind="enter"] > small {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .phone-inapp-kbd-key[data-active="true"],
 .phone-inapp-kbd-key[data-pressed="true"] {
