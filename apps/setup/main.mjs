@@ -1,8 +1,8 @@
 // MP-07 / MP-08 / MP-11: generic Setup executable; build injects public release inputs only.
 import { createInterface } from "node:readline/promises"
 import { stdin, stdout } from "node:process"
-import { cliCompletionText, installLocal, publicUrl } from "./installer.mjs"
-import { command } from "./machine/remote.mjs"
+import { hostname } from "node:os"
+import { completionText, installLocal, openPage, publicUrl, webAppUrl } from "./installer.mjs"
 import { buildToolchainHelp, runBuildToolchain } from "./build-toolchain.mjs"
 
 export async function runSetup(build, argv = process.argv.slice(2)) {
@@ -12,7 +12,7 @@ export async function runSetup(build, argv = process.argv.slice(2)) {
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]
     if (arg === "--version") { stdout.write(`Chariox Setup ${build.version}\n`); return }
-    if (arg === "--help") { stdout.write("MP-07/MP-08/MP-11: Chariox Setup [--repair|--upgrade|--uninstall] [--enroll] [--install-only --login] [--id ID --port PORT]\n--enroll reads a single-use code from stdin or a hidden terminal prompt; codes are never accepted in argv.\n"); stdout.write(buildToolchainHelp); return }
+    if (arg === "--help") { stdout.write("Chariox Setup [--repair|--upgrade|--uninstall] [--enroll] [--install-only --login] [--id ID --port PORT]\n--enroll reads a single-use code from stdin or a hidden terminal prompt; codes are never accepted in argv.\n"); stdout.write(buildToolchainHelp); return }
     if (arg === "--enroll") { enroll = true; continue }
     if (arg === "--login") { login = true; continue }
     if (arg === "--install-only") { options.installOnly = true; continue }
@@ -53,11 +53,12 @@ export async function runSetup(build, argv = process.argv.slice(2)) {
   options.openBrowser = async url => {
     publicUrl(url.split("?")[0])
     // URL/code are public device-flow verification, never a kernel credential.
-    try { await command(process.platform === "darwin" ? "open" : "xdg-open", [url]) } catch { /* printed URL remains available */ }
+    openPage(url)
   }
   const result = await installLocal(options)
-  stdout.write(`MP-07/MP-08/MP-11: Chariox ${result.status}; install=${result.installId}\n`)
-  if (options.action !== "remove") stdout.write(`${cliCompletionText(options.home ?? process.env.HOME, result.installId)}\n`)
+  const home = options.home ?? process.env.HOME
+  stdout.write(`${completionText(result, { home, apiUrl: options.apiUrl, machine: hostname() })}\n`)
+  if (result.status === "ready") openPage(webAppUrl(options.apiUrl))
   if (login) {
     const { spawn } = await import("node:child_process")
     const path = `${options.home ?? process.env.HOME}/.local/bin/${!options.installId || options.installId === "local" ? "chariox" : `chariox-${options.installId}`}`

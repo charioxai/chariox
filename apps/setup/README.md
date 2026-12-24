@@ -27,6 +27,10 @@ an administrator. The permission is one AppArmor profile, `/etc/apparmor.d/chari
 one `bwrap` program and only for user namespaces; it stays over a restart. Setup leaves a profile
 that already covers that program as it is, and never switches a protection of the system off.
 `--uninstall` takes its own profile out again after the last Chariox install of any user.
+When the machine is ready, Setup says so with the machine's name and the address of the web app of
+the Cloud it signed in to, and opens that page if the person has a screen (not over SSH). One more
+line tells an agent how to start. What Setup prints carries no internal codes; no program reads it,
+the exit status is the result.
 A fresh Linux installation provisions Claude Code, Codex CLI (including its
 code-mode host, rg and bwrap), and OpenCode before starting the kernel. Setup
 uses an explicit provider executable selection first, then the first match in

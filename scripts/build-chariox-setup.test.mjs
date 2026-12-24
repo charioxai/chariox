@@ -20,7 +20,7 @@ test("MP-07 / MP-11 generated Setup entry retains the actionable failure without
   const result = await execute(process.execPath, [join(output, "chariox-setup"), "--invalid-option"]).catch(error => error)
   assert.equal(result.code, 1)
   assert.equal(result.stdout, "")
-  assert.equal(result.stderr, "MP-07/MP-08/MP-11: Setup failed: invalid Setup arguments; enrollment codes belong on stdin\n")
+  assert.equal(result.stderr, "Setup failed: invalid Setup arguments; enrollment codes belong on stdin\n")
   assert.doesNotMatch(result.stderr, /at runSetup|entry\.mjs/)
 })
 

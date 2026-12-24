@@ -134,10 +134,24 @@ async function writeStoreUrlConfig(home, id, storeUrl) {
 }
 // One exclusive link: refuse existing unowned CLI executables rather than replacing them.
 function cliNames(id) { return ["chariox", "chariox-setup"].map(name => ({ name, link: id === "local" ? name : `${name}-${id}` })) }
-// The full CLI path and the first agent steps, so a person or an agent opening a fresh shell can start from the Setup text alone.
-export function cliCompletionText(home, id) {
-  const bin = `${home}/.local/bin`, name = cliNames(id)[0].link
-  return `Chariox CLI: ${bin}/${name}\nIf \`${name}\` is not found, add ${bin} to PATH.\nAn agent starts with \`${name} guide\`, then \`${name} access request --no-wait\`.`
+/** The web app of the Cloud this machine signed in to; the kernel refuses to become ready with any other Cloud. */
+export function webAppUrl(apiUrl) { return new URL("/terminal", publicUrl(apiUrl)).href }
+/** What Setup says at the end: one sentence for the person, one line for an agent. */
+export function completionText({ status, installId }, { home, apiUrl, machine }) {
+  if (status === "removed") return `Chariox is removed from ${machine}. Its data is still in ${kernelHome(home, installId)}.`
+  const cli = `${home}/.local/bin/${cliNames(installId)[0].link}`
+  const person = status === "ready" ? `Chariox is ready on ${machine}. Open ${webAppUrl(apiUrl)} in your browser.` : `Chariox is installed on ${machine}.`
+  return `${person}\nAn agent starts with \`${cli} guide\`, then \`${cli} access request --no-wait\`.`
+}
+/** Opens a page where the person has a screen. Without one, or when that fails, the printed address is enough. */
+export function openPage(url, { platform = process.platform, env = process.env, start = spawn } = {}) {
+  const screen = !env.SSH_CONNECTION && !env.SSH_TTY && (platform === "darwin" || Boolean(env.DISPLAY || env.WAYLAND_DISPLAY))
+  if (!screen) return
+  try {
+    const child = start(platform === "darwin" ? "open" : "xdg-open", [url], { stdio: "ignore", detached: true })
+    child.once("error", () => {})
+    child.unref()
+  } catch { /* the printed address remains */ }
 }
 async function cliLink(home, root, id, remove = false) {
   const bin = await tree(home, ".local/bin")

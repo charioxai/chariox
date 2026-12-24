@@ -1,13 +1,13 @@
 // MP-07 / MP-08 / MP-11: mocked release server + actual shared target install filesystem.
 import assert from "node:assert/strict"
 import { createServer } from "node:http"
-import { execFileSync } from "node:child_process"
+import { execFileSync, spawn } from "node:child_process"
 import { createHash, generateKeyPairSync } from "node:crypto"
 import { copyFile, cp, lstat, mkdir, mkdtemp, readFile, readlink, realpath, readdir, rm, symlink, writeFile } from "node:fs/promises"
 import { dirname, join } from "node:path"
 import { tmpdir } from "node:os"
 import test from "node:test"
-import { cliCompletionText, installLocal, targetPlatform, publicUrl } from "./installer.mjs"
+import { completionText, installLocal, openPage, targetPlatform, publicUrl } from "./installer.mjs"
 import { setupFixture } from "./fixture.mjs"
 import { launchdDefinition, launchdManager } from "./launchd.mjs"
 import { command, runMachine, requireUserManager } from "./machine/remote.mjs"
@@ -468,12 +468,34 @@ test("MP-07 requireUserManager proceeds with a live manager and names a manager 
   await assert.rejects(requireUserManager(async () => { throw new Error("down") }, 1000, "u", async () => true), /exists, but this shell cannot reach the user manager there.*Nothing was changed/)
 })
 
-test("Setup's completion text names the full CLI path, the PATH step and the first agent commands", () => {
-  const text = cliCompletionText("/home/ada", "local")
-  assert.match(text, /^Chariox CLI: \/home\/ada\/\.local\/bin\/chariox$/m)
-  assert.match(text, /add \/home\/ada\/\.local\/bin to PATH/)
-  assert.match(text, /`chariox guide`, then `chariox access request --no-wait`/)
-  assert.match(cliCompletionText("/home/ada", "md"), /^Chariox CLI: \/home\/ada\/\.local\/bin\/chariox-md$/m)
+test("Setup ends with one sentence for the person and one line for an agent", () => {
+  const at = { home: "/home/ada", machine: "kims-server", apiUrl: "https://staging.chariox.com" }
+  assert.equal(completionText({ status: "ready", installId: "local" }, at),
+    "Chariox is ready on kims-server. Open https://staging.chariox.com/terminal in your browser.\n"
+    + "An agent starts with `/home/ada/.local/bin/chariox guide`, then `/home/ada/.local/bin/chariox access request --no-wait`.")
+  assert.match(completionText({ status: "ready", installId: "md" }, { ...at, apiUrl: "https://cloud.example.test/" }), /Open https:\/\/cloud\.example\.test\/terminal in.*chariox-md guide/s)
+  assert.match(completionText({ status: "installed", installId: "local" }, at), /^Chariox is installed on kims-server\.\nAn agent/)
+  assert.equal(completionText({ status: "removed", installId: "local" }, at), "Chariox is removed from kims-server. Its data is still in /home/ada/.chariox/dev/machines/local.")
+})
+test("Setup opens a page only where the person has a screen, and a failed opening is no failure", () => {
+  const opened = [], start = (program, args) => { opened.push([program, ...args].join(" ")); return { once() {}, unref() {} } }
+  const url = "https://staging.chariox.com/terminal"
+  for (const env of [{}, { DISPLAY: "localhost:10.0", SSH_CONNECTION: "a b" }, { WAYLAND_DISPLAY: "wayland-0", SSH_TTY: "/dev/pts/1" }]) openPage(url, { platform: "linux", env, start })
+  openPage(url, { platform: "darwin", env: { SSH_TTY: "/dev/ttys001" }, start })
+  assert.deepEqual(opened, [])
+  openPage(url, { platform: "linux", env: { DISPLAY: ":0" }, start })
+  openPage(url, { platform: "linux", env: { WAYLAND_DISPLAY: "wayland-0" }, start })
+  openPage(url, { platform: "darwin", env: {}, start })
+  assert.deepEqual(opened, [`xdg-open ${url}`, `xdg-open ${url}`, `open ${url}`])
+  openPage(url, { platform: "linux", env: { DISPLAY: ":0" }, start: () => { throw new Error("no program") } })
+  openPage("https://nothing.invalid", { platform: "linux", env: { DISPLAY: ":0" }, start: (_program, args, options) => spawn("/nonexistent/opener", args, options) })
+})
+test("nothing a person reads from Setup carries an internal code", async () => {
+  const seen = []
+  for (const file of ["main.mjs", "../../deploy/setup/install.sh", "../../scripts/build-chariox-setup.mjs"]) {
+    for (const line of (await readFile(new URL(file, import.meta.url), "utf8")).split("\n")) if (/(write\(|printf|sys\.exit|new Error).*MP-\d/.test(line)) seen.push(line)
+  }
+  assert.deepEqual(seen, [])
 })
 
 test("Row 1164: Setup writes [store] url when --store-url is passed, preserves owner config, and writes nothing by default", async t => {
