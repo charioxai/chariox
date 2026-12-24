@@ -104,7 +104,7 @@ impl Written {
                     None => return true,
                 },
             };
-            self.only_code |= self.handed == 0;
+            self.only_code |= self.text[..self.handed].trim().is_empty();
             match code_end(&rest[from..], fence, self.code.is_none(), all_written) {
                 Some(end) => {
                     self.code = None;

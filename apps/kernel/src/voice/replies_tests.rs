@@ -433,6 +433,7 @@ fn row_2165_code_is_left_out_and_the_words_after_it_are_said() {
             "This is the text: Shall I save it?",
         ),
         ("```\na: 1\n\nb: 2\n```", "Done. I updated the code."),
+        ("\n\n```\na: 1\n```\n", "Done. I updated the code."),
     ] {
         for letter_by_letter in [false, true] {
             for splitter in [
