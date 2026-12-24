@@ -2190,9 +2190,10 @@ async fn row2157_an_agents_instruction_that_a_sudo_turn_refuses_is_the_next_turn
             .prompt_state_owner
             .state_parts(&session, &turn.agent_id);
         assert_eq!(active.unwrap().id(), "sudo-exact-turn");
+        // By its text: without agent tools the queue gives a waiting prompt an id of its own.
         queued
             .iter()
-            .map(|prompt| prompt.id().to_owned())
+            .map(|prompt| prompt.prompt().to_owned())
             .collect::<Vec<_>>()
     };
     let history = || {
@@ -2224,7 +2225,7 @@ async fn row2157_an_agents_instruction_that_a_sudo_turn_refuses_is_the_next_turn
 
     instruct(&f.state, "refused-instruction", "REFUSED_INSTRUCTION");
     tokio::time::timeout(Duration::from_secs(20), async {
-        while queued() != ["refused-instruction"] {
+        while queued() != ["REFUSED_INSTRUCTION"] {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
