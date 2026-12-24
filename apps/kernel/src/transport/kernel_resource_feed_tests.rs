@@ -146,10 +146,17 @@ fn watch(resource: &str, known_revision: Option<&str>) -> KernelResourceWatch {
 }
 
 async fn next_change(events: &mut mpsc::UnboundedReceiver<KernelEvent>) -> (String, Value) {
+    next_change_within(events, Duration::from_secs(10)).await
+}
+
+async fn next_change_within(
+    events: &mut mpsc::UnboundedReceiver<KernelEvent>,
+    time: Duration,
+) -> (String, Value) {
     loop {
-        let event = tokio::time::timeout(Duration::from_secs(10), events.recv())
+        let event = tokio::time::timeout(time, events.recv())
             .await
-            .expect("a kernel_resource_changed event within 10 s")
+            .expect("a kernel_resource_changed event in time")
             .expect("the feed is running");
         if let KernelEvent::KernelResourceChanged { revision, body, .. } = event {
             return (revision, serde_json::to_value(body).unwrap());
@@ -1763,6 +1770,35 @@ mod device {
             sms_status(&next_change(&mut events).await.1)["sms_capable"],
             true
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_page_that_opens_while_the_modem_does_not_answer_hears_of_it_later() {
+        let temp = crate::test_temp_dir::TestTempDir::new("silent-sms-modem");
+        let bus = PrivateBus::start(temp.path(), "system");
+        let modems = ObjectsWorld::default();
+        modems.silent.store(true, Ordering::SeqCst);
+        let manager = modems.serve(&bus, MODEM_MANAGER, MODEM_MANAGER_PATH).await;
+        modem_gains(&modems, &manager, MESSAGING_INTERFACE).await;
+        let kernel = kernel_with_texts_on(&bus);
+
+        // The second time the modem answers what it answered before: no change that anything tells.
+        let mut pages = Vec::new();
+        for _ in 0..2 {
+            modems.silent.store(true, Ordering::SeqCst);
+            let (inbox, mut events) = kernel.feed();
+            let refused = submit_watch_set(&inbox, vec![watch("messages", None)], owner())
+                .await
+                .unwrap();
+            let codes: Vec<_> = refused.iter().map(|refusal| &refusal.code).collect();
+            // The general name of a refusal that is worth another try.
+            assert_eq!(codes, ["local_transport_error"]);
+            modems.silent.store(false, Ordering::SeqCst);
+            // The feed asks again every ten seconds.
+            let (_, body) = next_change_within(&mut events, Duration::from_secs(30)).await;
+            assert_eq!(sms_status(&body)["sms_capable"], true);
+            pages.push((inbox, events));
+        }
     }
 
     /// The texts of the one conversation, once there are `count`; later ones would show too.

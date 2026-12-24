@@ -260,6 +260,8 @@ pub(crate) type Managed = HashMap<OwnedObjectPath, HashMap<String, HashMap<Strin
 pub(crate) struct ObjectsWorld {
     objects: Arc<Mutex<Managed>>,
     pub(crate) reads: Arc<AtomicU32>,
+    /// Busy: a question gets no answer.
+    pub(crate) silent: Arc<AtomicBool>,
 }
 
 impl ObjectsWorld {
@@ -313,10 +315,13 @@ pub(crate) struct ObjectManager(ObjectsWorld);
 
 #[zbus::interface(name = "org.freedesktop.DBus.ObjectManager")]
 impl ObjectManager {
-    fn get_managed_objects(&self) -> Managed {
+    fn get_managed_objects(&self) -> zbus::fdo::Result<Managed> {
         self.0.reads.fetch_add(1, Ordering::SeqCst);
+        if self.0.silent.load(Ordering::SeqCst) {
+            return Err(zbus::fdo::Error::NoReply("busy starting".into()));
+        }
         let objects = self.0.objects.lock().unwrap();
-        objects
+        Ok(objects
             .iter()
             .map(|(path, interfaces)| {
                 let interfaces = interfaces
@@ -331,7 +336,7 @@ impl ObjectManager {
                     .collect();
                 (path.clone(), interfaces)
             })
-            .collect()
+            .collect())
     }
 }
 

@@ -441,8 +441,8 @@ impl Feed {
                     );
                 }
                 Err(error) => {
-                    if modem_is_absent(&resource, &error) {
-                        // ModemManager runs before it has its modem: the follower says when it comes.
+                    if let Some(retry) = kept_when_refused(&resource, &error) {
+                        // The page hears of the modem once it is there, without asking again.
                         self.watched.insert(
                             resource,
                             Watched {
@@ -452,7 +452,7 @@ impl Feed {
                                 lease_ends_at_ms: None,
                                 lease_refreshed_at_ms: None,
                                 vault_unlocked: false,
-                                retry: false,
+                                retry,
                             },
                         );
                     } else {
@@ -559,10 +559,13 @@ impl Feed {
         for resource in resources {
             let (data, revision) = match self.read_revised(&resource, &mut events).await {
                 Ok(read) => read,
-                Err(error) if modem_is_absent(&resource, &error) => continue,
                 Err(error) => {
+                    let kept = kept_when_refused(&resource, &error);
                     if let Some(watched) = self.watched.get_mut(&resource) {
-                        watched.retry = true;
+                        watched.retry = kept.unwrap_or(true);
+                    }
+                    if kept == Some(false) {
+                        continue;
                     }
                     crate::logging::warn_with_fields(
                         "daemon.kernel_resource_feed",
@@ -1027,18 +1030,26 @@ impl Feed {
     }
 }
 
-/// ModemManager answers and has no modem now. Its follower says when one comes, so nothing asks again meanwhile.
-fn modem_is_absent(resource: &FeedResource, error: &DaemonError) -> bool {
-    matches!(
-        resource,
-        FeedResource::DeviceArea {
-            area: DeviceArea::Modem
-        }
-    ) && matches!(
-        error,
-        DaemonError::MachineRequest { code, .. } | DaemonError::RelayTransport { code, .. }
-            if code == "mobile_absent"
-    )
+/// A phone's modem that is late refuses the first read, but its watch stays. The value says whether
+/// the feed itself asks again.
+fn kept_when_refused(resource: &FeedResource, error: &DaemonError) -> Option<bool> {
+    let (DaemonError::MachineRequest { code, .. } | DaemonError::RelayTransport { code, .. }) =
+        error
+    else {
+        return None;
+    };
+    match (resource, code.as_str()) {
+        // ModemManager answers and has no modem now. Its follower says when one comes.
+        (
+            FeedResource::DeviceArea {
+                area: DeviceArea::Modem,
+            },
+            "mobile_absent",
+        ) => Some(false),
+        // ModemManager is busy starting. An answer equal to its last one is no change, so nothing would tell.
+        (FeedResource::Messages, "messages_modem_timeout") => Some(true),
+        _ => None,
+    }
 }
 
 fn refusal(watch: KernelResourceWatch, code: String, message: String) -> KernelResourceRefusal {
