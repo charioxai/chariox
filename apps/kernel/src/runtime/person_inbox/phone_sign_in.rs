@@ -144,31 +144,45 @@ fn plan(
     Plan { raise, clear }
 }
 
+/// The notice about a new device is for the person at a device that was there before. The device it
+/// tells about, and an agent, cannot take it away or say it was read.
+fn may_settle(caller: &KernelCaller) -> bool {
+    !caller.let_in_by_phone() && !caller.is_agent()
+}
+
 /// Reads, snoozes, dismisses or signs out what the cards tell. Signing out waits until the
 /// connected service confirms it; a card that has no device to sign out refuses.
 pub(crate) async fn set_inbox_card_state(
     runtime_state: &KernelRuntimeState,
-    request: SetInboxCardStateRequest,
+    mut request: SetInboxCardStateRequest,
     caller: &KernelCaller,
 ) -> Result<LocalDaemonResponse, DaemonError> {
-    let sign_out = request.change == InboxCardChange::SignOut {};
-    let told = if sign_out || request.change == (InboxCardChange::Dismiss {}) {
-        OwnedInbox::read(runtime_state, caller, unix_epoch_ms())?.phone_sign_ins(&request.card_ids)
-    } else {
-        Vec::new()
-    };
-    if sign_out {
-        if told.len() != request.card_ids.len() || told.iter().any(|(kind, _)| *kind != SIGNED_IN) {
+    if request.change == (InboxCardChange::SignOut {}) {
+        return sign_out(runtime_state, request, caller).await;
+    }
+    if !may_settle(caller) {
+        let asked = request.card_ids.len();
+        request
+            .card_ids
+            .retain(|card_id| told_by(card_id).is_none());
+        let only_these = asked > 0 && request.card_ids.is_empty();
+        // Looking at the Inbox marks what is in it. Only a wish to take the notice away is refused.
+        if only_these
+            && matches!(
+                request.change,
+                InboxCardChange::Dismiss {} | InboxCardChange::Snooze { .. }
+            )
+        {
             return Err(refused(
-                "Only a card about a device you signed in with your phone can sign it out.",
+                "This notice stays until the person dismisses it on a device that was signed in before, or on their phone.",
             ));
         }
-        let profile = runtime_state.linked_profile().await?;
-        for (_, id) in &told {
-            end_phone_sign_in(profile.clone(), id.clone()).await?;
-        }
-        return execute_set_inbox_card_state(runtime_state, request, caller);
     }
+    let told = match request.change {
+        InboxCardChange::Dismiss {} => OwnedInbox::read(runtime_state, caller, unix_epoch_ms())?
+            .phone_sign_ins(&request.card_ids),
+        _ => Vec::new(),
+    };
     let answer = execute_set_inbox_card_state(runtime_state, request, caller)?;
     if !told.is_empty() {
         let runtime_state = runtime_state.clone();
@@ -176,13 +190,48 @@ pub(crate) async fn set_inbox_card_state(
             if let Err(error) = runtime_state.clear_told_phone_sign_ins(told).await {
                 crate::logging::warn_with_fields(
                     "cloud.phone_sign_in_notices",
-                    "the notice was dismissed here and stays on the person's other machines",
+                    "the notice was dismissed here and stays on the person's other machines until the next check-in",
                     serde_json::json!({ "error": error.to_string() }),
                 );
+                // The next check-in reads the notices again and settles what was dismissed here.
+                *runtime_state.phone_sign_in_notices_read.lock().await = None;
             }
         });
     }
     Ok(answer)
+}
+
+/// A card can have left this machine when the device was signed out on another one. The connected
+/// service ends a sign-in once and says yes again, so the person hears that the device is out.
+async fn sign_out(
+    runtime_state: &KernelRuntimeState,
+    mut request: SetInboxCardStateRequest,
+    caller: &KernelCaller,
+) -> Result<LocalDaemonResponse, DaemonError> {
+    let told: Vec<_> = request.card_ids.iter().map(|id| told_by(id)).collect();
+    let Some(sign_ins) = told
+        .into_iter()
+        .map(|told| told.filter(|(kind, _)| *kind == SIGNED_IN))
+        .map(|told| told.map(|(_, id)| id.to_owned()))
+        .collect::<Option<Vec<_>>>()
+    else {
+        return Err(refused(
+            "Only a card about a device you signed in with your phone can sign it out.",
+        ));
+    };
+    let owner = |user: &str| runtime_state.provider_account_authority_owner_user_id(user);
+    if owner(&caller_user_id(caller)) != owner(&runtime_state.kernel_owner_user_id()) {
+        return Err(refused("Only the owner of this machine can sign it out."));
+    }
+    let inbox = OwnedInbox::read(runtime_state, caller, unix_epoch_ms())?;
+    let profile = runtime_state.linked_profile().await?;
+    for id in sign_ins {
+        end_phone_sign_in(profile.clone(), id).await?;
+    }
+    request
+        .card_ids
+        .retain(|card_id| inbox.card_owner(card_id).is_some());
+    execute_set_inbox_card_state(runtime_state, request, caller)
 }
 
 fn told_or_logged(told: Result<(), DaemonError>) -> bool {
@@ -265,7 +314,38 @@ impl KernelRuntimeState {
         &self,
         profile: PersistedCloudRelayProfile,
     ) -> Result<(), DaemonError> {
-        self.reconcile_phone_sign_ins(&read_phone_sign_in_notices(profile).await?)
+        let notices = read_phone_sign_in_notices(profile).await?;
+        self.reconcile_phone_sign_ins(&notices)?;
+        self.clear_told_phone_sign_ins(self.dismissed_phone_sign_ins(&notices)?)
+            .await
+    }
+
+    /// What the person dismissed here and the connected service still tells: it did not hear of it.
+    fn dismissed_phone_sign_ins(
+        &self,
+        notices: &[PhoneSignInNotice],
+    ) -> Result<Vec<(&'static str, String)>, DaemonError> {
+        let owner = self.provider_account_authority_owner_user_id(&self.kernel_owner_user_id());
+        let now = unix_epoch_ms();
+        let store = self.durable_state_store();
+        let shown: BTreeSet<_> = store
+            .person_inbox_state(&owner, now)?
+            .notices
+            .into_iter()
+            .map(|notice| notice.card_id)
+            .collect();
+        let kept: BTreeSet<_> = store
+            .person_inbox_all_notices(&owner, now)?
+            .into_iter()
+            .map(|notice| notice.card_id)
+            .collect();
+        Ok(notices
+            .iter()
+            .filter_map(card)
+            .map(|(card_id, ..)| card_id)
+            .filter(|card_id| kept.contains(card_id) && !shown.contains(card_id))
+            .filter_map(|card_id| told_by(&card_id).map(|(kind, id)| (kind, id.to_owned())))
+            .collect())
     }
 
     fn reconcile_phone_sign_ins(&self, notices: &[PhoneSignInNotice]) -> Result<(), DaemonError> {

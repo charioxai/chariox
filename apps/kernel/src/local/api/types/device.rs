@@ -627,6 +627,8 @@ pub struct WaitingDevice {
     pub requested_at: String,
     pub expires_at: String,
     pub signed_in_for_days: u32,
+    /// This phone approved it already; the device collects the sign-in by itself.
+    pub approved: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

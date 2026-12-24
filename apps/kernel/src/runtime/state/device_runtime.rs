@@ -54,17 +54,6 @@ pub(super) fn refusal(code: &str, message: impl Into<String>) -> DaemonError {
     }
 }
 
-pub(super) fn is_agent_caller(caller: &KernelCommand) -> bool {
-    matches!(
-        caller.caller.connection_class,
-        Some(KernelConnectionClass::KernelAgent | KernelConnectionClass::ExternalAgent)
-    ) || caller
-        .caller
-        .metaagent_id
-        .as_deref()
-        .is_some_and(|id| !id.trim().is_empty())
-}
-
 fn connectivity_actor_label(caller: &KernelCommand) -> String {
     if let Some(meta) = caller
         .caller
@@ -199,7 +188,7 @@ impl KernelRuntimeState {
         }
         if let (Some(change), Some(guarded_services)) = (
             ConnectivityChange::classify_disable(&command),
-            services_arc.filter(|_| is_agent_caller(caller) || !from_device_screen),
+            services_arc.filter(|_| caller.caller.is_agent() || !from_device_screen),
         ) {
             return self
                 .guarded_connectivity_disable(guarded_services, caller, change, command)
@@ -405,7 +394,7 @@ impl KernelRuntimeState {
         let owner = self.owned.config_projection.local_owner_user_id();
         let revert_wait = services.connectivity_revert_wait();
         let revert_secs = revert_wait.as_secs().max(1);
-        let agent = is_agent_caller(caller);
+        let agent = caller.caller.is_agent();
         let actor = connectivity_actor_label(caller);
 
         if agent {
@@ -934,7 +923,7 @@ impl KernelRuntimeState {
         caller: &KernelCommand,
         command: CameraCommand,
     ) -> Result<DeviceResult, DaemonError> {
-        let agent = is_agent_caller(caller);
+        let agent = caller.caller.is_agent();
         let owner = self.owned.config_projection.local_owner_user_id();
         let user = crate::runtime::command::command_caller_user_id(caller);
         if matches!(command, CameraCommand::SetPolicy { .. })

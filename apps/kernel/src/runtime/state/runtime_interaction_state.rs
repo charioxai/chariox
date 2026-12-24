@@ -534,8 +534,8 @@ impl KernelRuntimeState {
             && connection_class
                 .is_some_and(|class| class != crate::local::KernelConnectionClass::Terminal)
             && (interaction_id.starts_with("capability-request-")
-                || interaction_id.starts_with("machine-acquisition-")
-                || interaction_id.starts_with("kernel-enrollment-"))
+                || super::is_machine_acquisition_decision(interaction_id)
+                || super::is_kernel_enrollment_decision(interaction_id))
             && self
                 .owned
                 .pending_interactions

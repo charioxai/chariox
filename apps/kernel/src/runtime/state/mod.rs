@@ -139,10 +139,11 @@ mod card_call;
 mod job_kernel_access;
 mod jobs;
 mod kernel_enrollment;
+pub(crate) use kernel_enrollment::is_kernel_enrollment_decision;
 mod leased_agent_file_serve;
 pub(crate) mod machine_acquisition;
 mod owner_wait;
-pub(crate) use machine_acquisition::{AcquisitionHold, Approval};
+pub(crate) use machine_acquisition::{is_machine_acquisition_decision, AcquisitionHold, Approval};
 mod folder_sync_runtime;
 mod machine_files_runtime;
 pub(crate) use file_watch_runtime::{FileWatchPermit, RemoteFileWatch};
@@ -176,7 +177,7 @@ pub(crate) use sudo::SUDO_WINDOW_LENGTH_FOR_TEST;
 pub(crate) use sudo::{
     is_sudo_control, is_sudo_prompt, sudo_request_forbidden, sudo_window_minutes,
 };
-pub(crate) use sudo::{LimitGrant, RequestedRaise};
+pub(crate) use sudo::{sudo_arguments, LimitGrant, RequestedRaise};
 mod passkey_prompts;
 pub(crate) use passkey_prompts::INTERACTION_CLOSED;
 #[cfg(test)]

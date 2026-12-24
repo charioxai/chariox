@@ -179,6 +179,16 @@ impl KernelCommand {
 }
 
 impl KernelCaller {
+    pub(crate) fn is_agent(&self) -> bool {
+        matches!(
+            self.connection_class,
+            Some(KernelConnectionClass::KernelAgent | KernelConnectionClass::ExternalAgent)
+        ) || self
+            .metaagent_id
+            .as_deref()
+            .is_some_and(|id| !id.trim().is_empty())
+    }
+
     pub(crate) fn is_terminal_caller(&self) -> bool {
         self.metaagent_id.is_none()
             && self.connection_class == Some(KernelConnectionClass::Terminal)

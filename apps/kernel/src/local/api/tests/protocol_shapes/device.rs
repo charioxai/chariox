@@ -448,7 +448,7 @@ fn phone_sign_ins_1084_round_trip() {
     });
     let waiting = serde_json::json!({
         "code": "KTRW-4H7M", "device": "Firefox on Windows", "requested_at": "2026-12-23T19:20:00.000Z",
-        "expires_at": "2026-12-23T19:30:00.000Z", "signed_in_for_days": 30
+        "expires_at": "2026-12-23T19:30:00.000Z", "signed_in_for_days": 30, "approved": false
     });
     for sign_ins in [
         serde_json::json!({"kind":"state","permission":"waiting","pin_configured":true,"devices":[device]}),

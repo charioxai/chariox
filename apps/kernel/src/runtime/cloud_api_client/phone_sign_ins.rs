@@ -134,6 +134,7 @@ pub(crate) async fn show_phone_code(
         requested_at: String,
         expires_at: String,
         signed_in_for_days: u32,
+        approved: bool,
     }
     let path = format!(
         "/v1/phone-sign-ins/code?userCode={}",
@@ -147,6 +148,7 @@ pub(crate) async fn show_phone_code(
         requested_at: waiting.requested_at,
         expires_at: waiting.expires_at,
         signed_in_for_days: waiting.signed_in_for_days,
+        approved: waiting.approved,
     })
 }
 
@@ -220,7 +222,13 @@ async fn ask_at_the_phone<T: serde::de::DeserializeOwned + Send + 'static>(
         let text = response.into_string().map_err(|_| broken_off(changes))?;
         // A change without an answer body says so with 204.
         let text = if text.is_empty() { "null" } else { &text };
-        serde_json::from_str(text).map_err(|_| broken_off(changes))
+        serde_json::from_str(text).map_err(|_| match changes {
+            true => broken_off(true),
+            false => DaemonError::MachineRequest {
+                code: "sign_ins_not_understood".into(),
+                message: "This phone does not understand our server's answer. Nothing was approved. Update Chariox on this phone.".into(),
+            },
+        })
     });
     answer.await
 }

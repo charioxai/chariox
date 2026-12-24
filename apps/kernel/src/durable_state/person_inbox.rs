@@ -43,6 +43,9 @@ pub(crate) const APP_NOTICE_PREFIX: &str = "app:";
 const SMS_NOTICE_PATTERN: &str = "sms:*";
 const PHONE_NOTICE_PATTERN: &str = "phone:*";
 const APP_NOTICE_PATTERN: &str = "app:*";
+/// The connected service tells these until the person dismisses them. Forgotten after a look, such a
+/// card would come back as new.
+const PHONE_SIGN_IN_NOTICE_PATTERN: &str = "phone-sign-in:*";
 /// Seen notices leave after 24 hours; unseen notices leave after 7 days (row 1225 / plan 17.2).
 pub(crate) const SEEN_NOTICE_RETENTION_MS: u64 = 24 * 60 * 60 * 1_000;
 /// The kernel's existing retention for unseen notices and finished records (7 days).
@@ -358,7 +361,8 @@ pub(super) fn apply_event(tx: &Transaction<'_>, kind: &str, payload: &str) -> ru
                         "UPDATE person_inbox_notices
                         SET seen_at_ms = COALESCE(seen_at_ms, ?3)
                         WHERE owner_user_id = ?1 AND card_id = ?2
-                          AND card_id NOT GLOB ?4 AND card_id NOT GLOB ?5 AND card_id NOT GLOB ?6",
+                          AND card_id NOT GLOB ?4 AND card_id NOT GLOB ?5 AND card_id NOT GLOB ?6
+                          AND card_id NOT GLOB ?7",
                         params![
                             state.owner_user_id,
                             card_id,
@@ -366,6 +370,7 @@ pub(super) fn apply_event(tx: &Transaction<'_>, kind: &str, payload: &str) -> ru
                             SMS_NOTICE_PATTERN,
                             PHONE_NOTICE_PATTERN,
                             APP_NOTICE_PATTERN,
+                            PHONE_SIGN_IN_NOTICE_PATTERN,
                         ],
                     )?,
                     InboxCardChange::Snooze { until_ms: Some(until) } => tx.execute(

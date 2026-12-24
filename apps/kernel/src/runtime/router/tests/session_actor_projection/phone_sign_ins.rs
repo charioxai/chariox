@@ -18,6 +18,10 @@ struct Cloud {
     refuses: bool,
     /// The phone may sign in other devices.
     allowed: bool,
+    /// The phone approved the waiting code.
+    approved: bool,
+    /// Answers something that is no answer to the question.
+    talks_nonsense: bool,
 }
 
 impl Cloud {
@@ -35,6 +39,9 @@ impl Cloud {
         });
         if self.refuses {
             return (503, serde_json::json!({ "error": "unavailable" }));
+        }
+        if self.talks_nonsense {
+            return (200, serde_json::json!({ "hello": "world" }));
         }
         let leaves = |id: &serde_json::Value, open: &mut Vec<(&str, &str)>| {
             open.retain(|(_, open)| *id != *open);
@@ -83,6 +90,7 @@ impl Cloud {
                     "userCode": "KTRW-4H7M", "device": "Firefox on Windows", "place": null,
                     "requestedAt": "2026-12-23T19:20:00.000Z",
                     "expiresAt": "2026-12-23T19:30:00.000Z", "signedInForDays": 30,
+                    "approved": self.approved,
                 }),
             ),
             "GET /v1/phone-sign-ins/code?userCode=AAAA%20BBBB" => (
@@ -94,6 +102,7 @@ impl Cloud {
             ),
             "POST /v1/phone-sign-ins/code" => {
                 if body["decision"] == "approve" {
+                    self.approved = true;
                     self.open.push(("signed_in", "s1"));
                 }
                 (200, serde_json::json!({ "device": "Firefox on Windows" }))
@@ -211,6 +220,16 @@ impl Machine {
 
     async fn send(&self, request: LocalDaemonRequest) -> Result<LocalDaemonResponse, DaemonError> {
         let command = KernelCommand::from_local_request("phone-sign-ins", None, None, &request);
+        self.router.dispatch(command, request).await
+    }
+
+    async fn send_as(
+        &self,
+        caller: crate::runtime::command::KernelCaller,
+        request: LocalDaemonRequest,
+    ) -> Result<LocalDaemonResponse, DaemonError> {
+        let mut command = KernelCommand::from_local_request("phone-sign-ins", None, None, &request);
+        command.caller = caller;
         self.router.dispatch(command, request).await
     }
 
@@ -342,7 +361,7 @@ async fn sign_out_on_the_card_ends_that_sign_in_and_only_then_closes_the_card() 
     assert_eq!(left.len(), 1);
     assert_eq!(left[0].0, phone);
 
-    for other in [phone.as_str(), device.as_str(), "no-card"] {
+    for other in [phone.as_str(), "no-card"] {
         assert!(
             machine
                 .change(other, InboxCardChange::SignOut {})
@@ -352,6 +371,160 @@ async fn sign_out_on_the_card_ends_that_sign_in_and_only_then_closes_the_card() 
         );
     }
     assert_eq!(machine.asked("POST /v1/phone-sign-ins/end"), 2);
+    // Another machine of the person was quicker, and the card has left here.
+    machine
+        .change(&device, InboxCardChange::SignOut {})
+        .await
+        .expect("the device is signed out, whoever did it");
+}
+
+/// The caller behind a browser that a phone let in, as the relay names it.
+fn let_in_by_phone() -> crate::runtime::command::KernelCaller {
+    let mut caller = crate::runtime::command::KernelCaller::for_source(
+        &crate::runtime::command::KernelCommandSource::RelayClient,
+    );
+    caller.caller_id = "phone-browser:sam:0123".into();
+    caller.client_id = Some(caller.caller_id.clone());
+    caller.user_id = Some(crate::session::DEFAULT_LOCAL_USER_ID.into());
+    caller.connection_class = Some(crate::local::KernelConnectionClass::Terminal);
+    caller
+}
+
+fn an_agent() -> crate::runtime::command::KernelCaller {
+    let mut caller = let_in_by_phone();
+    caller.caller_id = "browser:sam:0123".into();
+    caller.metaagent_id = Some("agent-1".into());
+    caller
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_new_device_cannot_take_the_notice_about_itself_away() {
+    let machine = Machine::linked(&[("signed_in", "s1"), ("phone_allowed", "phone-1")]);
+    machine.checks_in().await;
+    let cards: Vec<_> = machine
+        .cards()
+        .await
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
+    for caller in [let_in_by_phone(), an_agent()] {
+        let snooze = InboxCardChange::Snooze {
+            until_ms: Some(u64::MAX / 4),
+        };
+        for change in [InboxCardChange::Dismiss {}, snooze] {
+            let request = LocalDaemonRequest::SetInboxCardState(SetInboxCardStateRequest {
+                card_ids: cards.clone(),
+                change: change.clone(),
+            });
+            let answer = machine.send_as(caller.clone(), request).await;
+            let told = answer.expect_err("refused").to_string();
+            assert!(told.contains("signed in before"), "{change:?}: {told}");
+        }
+        for change in [
+            InboxCardChange::Read { read: true },
+            InboxCardChange::Seen {},
+        ] {
+            let request = LocalDaemonRequest::SetInboxCardState(SetInboxCardStateRequest {
+                card_ids: cards.clone(),
+                change,
+            });
+            let LocalDaemonResponse::PersonInbox { cards, .. } =
+                machine.send_as(caller.clone(), request).await.unwrap()
+            else {
+                panic!("expected the Inbox")
+            };
+            for card in cards {
+                let PersonInboxCardBody::Notice(notice) = card.body else {
+                    panic!("expected a notice")
+                };
+                assert!(!notice.read, "looking there says nothing to the person");
+            }
+        }
+    }
+    machine.checks_in().await;
+    assert_eq!(machine.cards().await.len(), 2);
+    assert_eq!(machine.asked("POST /v1/phone-sign-ins/notices/clear"), 0);
+
+    // It may sign itself out.
+    let request = LocalDaemonRequest::SetInboxCardState(SetInboxCardStateRequest {
+        card_ids: cards
+            .iter()
+            .filter(|id| id.contains(":signed_in:"))
+            .cloned()
+            .collect(),
+        change: InboxCardChange::SignOut {},
+    });
+    machine.send_as(let_in_by_phone(), request).await.unwrap();
+    assert_eq!(machine.cards().await.len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_device_let_in_by_a_phone_adds_no_machine_through_this_one() {
+    let machine = Machine::linked(&[]);
+    let request = LocalDaemonRequest::IssueOwnMachineEnrollment(
+        crate::local::IssueOwnMachineEnrollmentRequest {},
+    );
+    assert_eq!(
+        refusal_code(machine.send_as(let_in_by_phone(), request).await),
+        "normal_sign_in_needed"
+    );
+    assert_eq!(machine.asked(""), 0, "our Cloud was asked nothing");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_card_that_was_seen_does_not_come_back_as_new() {
+    let machine = Machine::linked(&[("signed_in", "s1")]);
+    machine.checks_in().await;
+    let (card, _) = machine.cards().await.remove(0);
+    machine
+        .change(&card, InboxCardChange::Read { read: true })
+        .await
+        .unwrap();
+    machine
+        .change(&card, InboxCardChange::Seen {})
+        .await
+        .unwrap();
+    let store = machine.router.runtime_state.durable_state_store();
+    let two_days_on = crate::session::unix_epoch_ms() + 2 * 24 * 60 * 60 * 1000;
+    let owner = machine.router.runtime_state.kernel_owner_user_id();
+    let kept = store.person_inbox_all_notices(&owner, two_days_on).unwrap();
+    let kept: Vec<_> = kept
+        .iter()
+        .map(|notice| (&notice.card_id, notice.read))
+        .collect();
+    assert_eq!(
+        kept,
+        [(&card, true)],
+        "it is still known, so it is not told as new"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dismissal_that_did_not_get_through_is_told_again_at_the_next_check_in() {
+    let machine = Machine::linked(&[("signed_in", "s1")]);
+    machine.checks_in().await;
+    let (card, _) = machine.cards().await.remove(0);
+    machine.cloud.lock().unwrap().refuses = true;
+    machine
+        .change(&card, InboxCardChange::Dismiss {})
+        .await
+        .unwrap();
+    const CLEAR: &str = "POST /v1/phone-sign-ins/notices/clear";
+    let state = &machine.router.runtime_state;
+    for _ in 0..50 {
+        if machine.asked(CLEAR) == 1 && state.phone_sign_in_notices_read.lock().await.is_none() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    machine.cloud.lock().unwrap().refuses = false;
+    machine.checks_in().await;
+    assert_eq!(machine.asked(CLEAR), 2);
+    assert!(machine.cloud.lock().unwrap().open.is_empty());
+    assert!(
+        machine.cards().await.is_empty(),
+        "and it did not come back here"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -388,6 +561,7 @@ impl Machine {
     /// This machine is a phone with a PIN; the Cloud has been asked nothing yet.
     async fn phone(open: &[(&'static str, &'static str)]) -> Self {
         let phone = Self::linked(open);
+        phone.has_a_screen();
         let new_pin = DevicePin::new(PIN);
         let set = LockCommand::SetPin {
             current_pin: None,
@@ -395,6 +569,11 @@ impl Machine {
         };
         phone.at_the_screen(DeviceCommand::Lock(set)).await.unwrap();
         phone
+    }
+
+    fn has_a_screen(&self) {
+        let state = &self.router.runtime_state;
+        state.device_services().set_own_screen_for_test();
     }
 
     async fn at_the_screen(&self, command: DeviceCommand) -> Result<DeviceResult, DaemonError> {
@@ -452,6 +631,7 @@ async fn the_person_at_the_phone_signs_a_device_in_with_the_pin() {
     };
     assert_eq!(waiting.device, "Firefox on Windows");
     assert_eq!((waiting.place, waiting.signed_in_for_days), (None, 30));
+    assert!(!waiting.approved);
 
     assert_eq!(
         refusal_code(phone.sign_ins(approve("1111")).await),
@@ -466,6 +646,10 @@ async fn the_person_at_the_phone_signs_a_device_in_with_the_pin() {
         SignInsResult::Approved { device }
     );
     assert_eq!(phone.asked(DECIDED), 1);
+    // A phone that did not hear the answer asks for the code again.
+    let code = "KTRW-4H7M".to_owned();
+    let shown = phone.sign_ins(SignInsCommand::ShowCode { code }).await;
+    assert!(matches!(shown, Ok(SignInsResult::Waiting { waiting }) if waiting.approved));
     let asked = phone.cloud.lock().unwrap().asked.join("\n");
     assert!(!asked.contains(PIN), "the PIN stays on the phone: {asked}");
 
@@ -530,8 +714,17 @@ async fn nobody_but_the_person_at_the_unlocked_phone_may_ask() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_machine_without_a_screen_is_no_phone_even_at_its_own_terminal() {
+    let server = Machine::linked(&[("signed_in", "s1")]);
+    let answer = server.sign_ins(SignInsCommand::Status {}).await;
+    assert_eq!(refusal_code(answer), "sign_ins_refused");
+    assert_eq!(server.asked(""), 0, "our Cloud was asked nothing");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn the_permission_needs_the_pin_on_the_phone() {
     let without_pin = Machine::linked(&[]);
+    without_pin.has_a_screen();
     let state = without_pin.sign_ins(SignInsCommand::Status {}).await;
     assert_eq!(
         state.unwrap(),
@@ -576,6 +769,13 @@ async fn the_phone_says_what_happened_when_it_did_not_work() {
         other => panic!("expected our Cloud's own sentence, got {other:?}"),
     }
 
+    phone.cloud.lock().unwrap().talks_nonsense = true;
+    assert_eq!(
+        refusal_code(phone.sign_ins(SignInsCommand::Status {}).await),
+        "sign_ins_not_understood"
+    );
+    phone.cloud.lock().unwrap().talks_nonsense = false;
+
     phone.cloud.lock().unwrap().refuses = true;
     assert_eq!(
         refusal_code(phone.sign_ins(SignInsCommand::Status {}).await),
@@ -601,11 +801,7 @@ async fn the_phone_says_what_happened_when_it_did_not_work() {
 async fn only_a_machine_with_its_own_screen_says_that_it_signs_in_devices() {
     let machine = Machine::linked(&[]);
     machine.checks_in().await;
-    machine
-        .router
-        .runtime_state
-        .device_services()
-        .set_own_screen_for_test();
+    machine.has_a_screen();
     machine.checks_in().await;
     let asked = machine.cloud.lock().unwrap().asked.clone();
     let said: Vec<_> = asked

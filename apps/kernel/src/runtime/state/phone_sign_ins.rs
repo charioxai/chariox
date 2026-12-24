@@ -1,7 +1,7 @@
 //! The person signs in their other devices with this phone (row 1926). Only the person at this
 //! device's own screen may ask; approving and taking the permission also need the PIN, which is
 //! checked here before anything is asked of the connected service.
-use super::device_runtime::{is_agent_caller, refusal};
+use super::device_runtime::refusal;
 use super::KernelRuntimeState;
 use crate::config::PersistedCloudRelayProfile;
 use crate::error::DaemonError;
@@ -20,7 +20,8 @@ impl KernelRuntimeState {
         from_device_screen: bool,
         command: SignInsCommand,
     ) -> Result<DeviceResult, DaemonError> {
-        if !from_device_screen || is_agent_caller(caller) {
+        // A machine without a screen of its own is no phone, whoever asks at its terminal.
+        if !from_device_screen || !services.has_own_screen() || caller.caller.is_agent() {
             return Err(refusal(
                 "sign_ins_refused",
                 "Other devices are signed in on this phone's own screen only.",

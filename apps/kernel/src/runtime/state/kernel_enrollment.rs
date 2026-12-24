@@ -22,6 +22,13 @@ const POLL_EVERY: Duration = if cfg!(test) {
 
 pub(super) const ENROLL_TOOL: &str = "chariox.kernels.enroll";
 
+const ENROLLMENT_DECISION_PREFIX: &str = "kernel-enrollment-";
+
+/// Whether this card asks the owner to let a new kernel join their account.
+pub(crate) fn is_kernel_enrollment_decision(id: &str) -> bool {
+    id.starts_with(ENROLLMENT_DECISION_PREFIX)
+}
+
 fn enrollment_error(code: &str, message: impl Into<String>) -> DaemonError {
     DaemonError::MachineRequest {
         code: code.into(),
@@ -246,7 +253,7 @@ impl KernelRuntimeState {
             ));
         }
         let id = format!(
-            "kernel-enrollment-{:x}",
+            "{ENROLLMENT_DECISION_PREFIX}{:x}",
             sha2::Sha256::digest(format!("{user_code}:{}", reach.agent_id).as_bytes())
         );
         let started = tokio::time::Instant::now();

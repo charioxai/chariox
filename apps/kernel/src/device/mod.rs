@@ -1308,7 +1308,6 @@ fn timed_out(error: &zbus::Error) -> bool {
     matches!(error, zbus::Error::InputOutput(error) if error.kind() == std::io::ErrorKind::TimedOut)
 }
 
-/// The D-Bus error name of a service's refusal.
 /// The person's sign-ins belong to the runtime, which has the account and knows who asks.
 fn sign_ins_elsewhere() -> DaemonError {
     DaemonError::MachineRequest {
@@ -1317,6 +1316,7 @@ fn sign_ins_elsewhere() -> DaemonError {
     }
 }
 
+/// The D-Bus error name of a service's refusal.
 fn refusal_name(error: &zbus::Error) -> Option<String> {
     match error {
         zbus::Error::MethodError(name, _, _) => Some(name.to_string()),
