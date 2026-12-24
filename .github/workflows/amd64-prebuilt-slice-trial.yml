@@ -112,8 +112,9 @@ jobs:
             sleep 2
             windows="$(printf "{\"pid\":%s}\n" "$term_pid" | DISPLAY=:99 /opt/chariox-slice/bin/chariox-kernel --display-native-windows)"
             echo "native_windows=$windows"
-            echo "$windows" | grep -q '"id"'
-            DISPLAY=:99 xwininfo -root -tree | grep -q "CHARIOX-TRIAL-WINDOW"
+            grep -q "\"id\"" <<< "$windows"
+            win_tree="$(DISPLAY=:99 xwininfo -root -tree)"
+            grep -q "CHARIOX-TRIAL-WINDOW" <<< "$win_tree"
             echo "program_window_detected=ok"
             /opt/chariox-slice/slice-screen.sh screenshot /tmp/trial-desktop.png
             ls -lh /tmp/trial-desktop.png
