@@ -2909,19 +2909,13 @@ async fn remote_machine_agents_execute_prompts_through_the_home_session_async(
             "ordinary completion must leave the reserved queued prompt for the steer reply"
         );
         if fail_queued_prompt_reply {
-            let rejection = match dispatch_result {
-                Err(DaemonError::RelayTransport {
-                    operation: "read temporary relay peer response",
-                    code,
-                    retryable: false,
-                    ..
-                }) => code,
-                other => panic!("expected a terminal explicit worker rejection, got {other:?}"),
-            };
-            assert_eq!(
-                rejection, "no_active_provider_run",
-                "the worker must return its validated terminal rejection code"
-            );
+            // The turn it was meant for is over and the message goes out next: no refusal.
+            match dispatch_result {
+                Ok(LocalDaemonResponse::QueuedPromptSteered { prompt, .. }) => {
+                    assert_eq!(prompt.id(), queued_prompt_id)
+                }
+                other => panic!("the press is accepted, got {other:?}"),
+            }
             // MP-08/MP-10: rejection advances home admission synchronously,
             // but worker delivery runs in another task. Wait on its
             // session changes instead of racing a two-second polling budget
