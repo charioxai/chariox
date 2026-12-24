@@ -1080,7 +1080,7 @@ async fn row1053_a_live_voice_that_fails_mid_call_hands_the_call_to_the_cascade(
             .voice_fallback
             .as_deref()
             .is_some_and(|reason| reason
-                == "Live voice stopped: Live voice connection was interrupted. The phone's voice took over."),
+                == "This call went on with Standard. Live voice connection was interrupted."),
         "the record says the live voice stopped: {:?}",
         open.audit.voice_fallback
     );
@@ -1233,15 +1233,14 @@ async fn row1053_a_live_voice_without_credit_answers_on_the_cascade_and_says_why
         assert_eq!(open.audit.voice_mode, CallVoiceMode::Cascade, "{name}");
         let reason = open.audit.voice_fallback.clone().unwrap_or_default();
         assert!(
-            reason
-                .starts_with("Live voice was unavailable: Your OpenAI account has no API credit."),
+            reason.starts_with("This call used Standard. Your OpenAI account has no API credit."),
             "{name}: {reason:?}"
         );
         assert!(
             !conversation.is_live(),
             "{name}: the agent is briefed for the phone's voice"
         );
-        until_line(&phone, &call_id, "Live voice was unavailable").await;
+        until_line(&phone, &call_id, "This call used Standard").await;
         let deadline = Instant::now() + Duration::from_secs(10);
         while phone.voice.spoken().is_empty() {
             assert!(
@@ -1586,7 +1585,7 @@ async fn plain_word_live_voice_fallback_notices_hide_internal_transport_jargon()
     let fallback = open.audit.voice_fallback.as_deref().unwrap_or_default();
     assert_eq!(
         fallback,
-        "Live voice was unavailable: Could not connect to live voice. Check your connection and API key. The phone's voice was used."
+        "This call used Standard. Could not connect to live voice. Check your connection and API key."
     );
     let lines = phone.service.lines(&call_id, 0);
     let note = lines
@@ -1595,7 +1594,7 @@ async fn plain_word_live_voice_fallback_notices_hide_internal_transport_jargon()
         .expect("transcript fallback note");
     assert_eq!(
         note.text,
-        "Live voice was unavailable: Could not connect to live voice. Check your connection and API key. The phone's voice was used."
+        "This call used Standard. Could not connect to live voice. Check your connection and API key."
     );
     for forbidden in [
         "kernel",
@@ -1634,7 +1633,7 @@ async fn plain_word_live_voice_fallback_notices_hide_internal_transport_jargon()
     // Row 1364: the drop's own plain reason is kept.
     assert_eq!(
         fallback2,
-        "Live voice stopped: Live voice connection was interrupted. The phone's voice took over."
+        "This call went on with Standard. Live voice connection was interrupted."
     );
     for forbidden in [
         "kernel",
@@ -1656,15 +1655,15 @@ fn row1364_fallback_notes_preserve_plain_connection_reasons_and_hide_internal_ja
         super::live_voice::fallback_on_start_note(
             "Could not connect to live voice. Check your connection and API key."
         ),
-        "Live voice was unavailable: Could not connect to live voice. Check your connection and API key. The phone's voice was used."
+        "This call used Standard. Could not connect to live voice. Check your connection and API key."
     );
     assert_eq!(
         super::live_voice::fallback_on_start_note("Could not prepare the live voice connection."),
-        "Live voice was unavailable: Could not prepare the live voice connection. The phone's voice was used."
+        "This call used Standard. Could not prepare the live voice connection."
     );
     assert_eq!(
         super::live_voice::fallback_mid_call_note("OpenAI ended the live voice: session expired"),
-        "Live voice stopped: OpenAI ended the live voice: session expired. The phone's voice took over."
+        "This call went on with Standard. OpenAI ended the live voice: session expired."
     );
     for raw in [
         "",
@@ -1674,12 +1673,12 @@ fn row1364_fallback_notes_preserve_plain_connection_reasons_and_hide_internal_ja
     ] {
         assert_eq!(
             super::live_voice::fallback_on_start_note(raw),
-            "Live voice was unavailable, so the phone's voice was used.",
+            "This call used Standard because Live could not start.",
             "raw start reason must collapse: {raw:?}"
         );
         assert_eq!(
             super::live_voice::fallback_mid_call_note(raw),
-            "Live voice stopped, so the phone's voice took over.",
+            "This call went on with Standard because Live stopped.",
             "raw mid-call reason must collapse: {raw:?}"
         );
     }

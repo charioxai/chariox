@@ -62,7 +62,7 @@ export function CallVoiceFallbackBanner({
   return (
     <div className="call-voice-fallback" role="status" data-call-voice-fallback>
       <div className="call-voice-fallback-copy">
-        <strong className="call-voice-fallback-title">Using the phone voice</strong>
+        <strong className="call-voice-fallback-title">Using Standard</strong>
         <small className="call-voice-fallback-reason" data-call-voice-fallback-reason>{reason}</small>
       </div>
       {onOpenVoiceSettings ? (

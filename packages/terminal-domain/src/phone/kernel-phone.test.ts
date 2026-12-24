@@ -954,7 +954,7 @@ test("row 1802: a machine that never answers a hand-over does not keep the perso
 })
 
 test("Row 1364: phoneStatusOf preserves CallAudit.voice_fallback from wire and memory-store re-sanitization", () => {
-  const reason = "Live voice was unavailable: Your OpenAI account has no API credit. The phone's voice was used."
+  const reason = "This call used Standard. Your OpenAI account has no API credit."
   const wire = phoneStatusOf({
     result: {
       event: "status",

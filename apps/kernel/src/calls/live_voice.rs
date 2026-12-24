@@ -1547,27 +1547,24 @@ pub(super) fn is_retryable_start_error(reason: &str) -> bool {
     true
 }
 
-/// Person-facing note when live voice could not start before the call began.
+/// Person-facing note when a call that should have Live started with Standard.
 pub(super) fn fallback_on_start_note(reason: &str) -> String {
     if is_person_facing_reason(reason) {
-        format!(
-            "Live voice was unavailable: {} The phone's voice was used.",
-            ensure_sentence_punct(reason)
-        )
+        format!("This call used Standard. {}", ensure_sentence_punct(reason))
     } else {
-        "Live voice was unavailable, so the phone's voice was used.".to_owned()
+        "This call used Standard because Live could not start.".to_owned()
     }
 }
 
-/// Person-facing note when live voice stopped during an active call and the phone's voice took over.
+/// Person-facing note when Live stopped during a call and Standard went on.
 pub(super) fn fallback_mid_call_note(reason: &str) -> String {
     if is_person_facing_reason(reason) {
         format!(
-            "Live voice stopped: {} The phone's voice took over.",
+            "This call went on with Standard. {}",
             ensure_sentence_punct(reason)
         )
     } else {
-        "Live voice stopped, so the phone's voice took over.".to_owned()
+        "This call went on with Standard because Live stopped.".to_owned()
     }
 }
 

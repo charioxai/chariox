@@ -2827,7 +2827,7 @@ test("Row 1364: live agent call surfaces render CallAudit.voice_fallback banner 
     availability: { listed: true },
   } as unknown as OutlineKernel
 
-  const fallbackReason = "Live voice was unavailable: Your OpenAI account has no API credit. The phone's voice was used."
+  const fallbackReason = "This call used Standard. Your OpenAI account has no API credit."
   const fallbackCall: CallSnapshot = {
     call_id: "call-voice-fallback",
     direction: "inbound",
@@ -2859,12 +2859,12 @@ test("Row 1364: live agent call surfaces render CallAudit.voice_fallback banner 
     )
   })
 
-  // 1. Full-screen phone call shows "Using the phone voice", exact reason, and "Fix in Settings -> Voice".
+  // 1. Full-screen phone call shows "Using Standard", exact reason, and "Fix in Settings -> Voice".
   const fullscreen = host.querySelector(`[data-agent-call-fullscreen="${fallbackCall.call_id}"]`)!
   assert.ok(fullscreen, "full-screen phone call mounted")
   const banner = fullscreen.querySelector("[data-call-voice-fallback]")!
   assert.ok(banner, "full-screen call shows voice fallback banner")
-  assert.match(banner.textContent ?? "", /Using the phone voice/)
+  assert.match(banner.textContent ?? "", /Using Standard/)
   assert.equal(banner.querySelector("[data-call-voice-fallback-reason]")?.textContent, fallbackReason)
   const fixBtn = banner.querySelector<HTMLButtonElement>('[data-action="fix-call-voice-settings"]')!
   assert.ok(fixBtn, "Fix in Settings -> Voice button rendered")
@@ -2941,7 +2941,7 @@ test("Row 1364: taking over a voice-fallback agent call and tapping Fix in Setti
     availability: { listed: true },
   } as unknown as OutlineKernel
 
-  const fallbackReason = "Live voice was unavailable: Your OpenAI account has no API credit. The phone's voice was used."
+  const fallbackReason = "This call used Standard. Your OpenAI account has no API credit."
   const agentCall: CallSnapshot = {
     call_id: "call-takeover-fallback",
     direction: "inbound",

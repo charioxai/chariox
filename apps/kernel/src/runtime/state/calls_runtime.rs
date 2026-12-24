@@ -1731,7 +1731,7 @@ impl KernelRuntimeState {
 fn live_voice_failure_notice_body(failure: &str) -> String {
     let trimmed = failure.trim();
     if trimmed.is_empty() {
-        return "Live voice was unavailable, so the phone's voice was used. Fix in Settings → Voice."
+        return "This call used Standard because Live could not start. Fix in Settings → Voice."
             .to_owned();
     }
     if trimmed.contains("Settings → Voice") || trimmed.contains("Settings -> Voice") {
@@ -2690,12 +2690,12 @@ mod card_copy_tests {
 
     #[test]
     fn row1364_live_voice_failure_notice_preserves_reason_and_points_to_voice_settings() {
-        let connection_failure = "Live voice was unavailable: Could not connect to live voice. Check your connection and API key. The phone's voice was used.";
+        let connection_failure = "This call used Standard. Could not connect to live voice. Check your connection and API key.";
         assert_eq!(
             live_voice_failure_notice_body(connection_failure),
-            "Live voice was unavailable: Could not connect to live voice. Check your connection and API key. The phone's voice was used. Fix in Settings → Voice."
+            "This call used Standard. Could not connect to live voice. Check your connection and API key. Fix in Settings → Voice."
         );
-        let already_points = "Live voice was unavailable: Save your OpenAI API key in Settings → Voice to use its live voice. The phone's voice was used.";
+        let already_points = "This call used Standard. Save your OpenAI API key in Settings → Voice to use its live voice.";
         assert_eq!(
             live_voice_failure_notice_body(already_points),
             already_points

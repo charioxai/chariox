@@ -609,8 +609,7 @@ fn reply_usage(done: &Value) -> ReplyUsage {
 fn openai_error_reason(code: &str, kind: &str, message: &str) -> String {
     let known = |name: &str| code == name || kind == name;
     if known("insufficient_quota") {
-        "Your OpenAI account has no API credit. Add credit at platform.openai.com, or remove the key in Settings → \
-         Voice."
+        "Your OpenAI account has no API credit. Add credit at platform.openai.com or choose Standard."
             .to_owned()
     } else if known("invalid_api_key") || known("authentication_error") {
         "OpenAI refused the saved API key. Replace it in Settings → Voice.".to_owned()
