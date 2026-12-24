@@ -4,7 +4,7 @@
 //! person's own message began, and no agent does while this phone is locked, from whichever machine it asks.
 use super::*;
 use crate::local::{CallCommand, CallResult, PersonInboxCard, PersonInboxCardBody};
-use crate::runtime::command::ForwardedAgent;
+use crate::runtime::command::{ForwardedAgent, KernelCommand};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CallTexts {
@@ -190,9 +190,11 @@ impl KernelRuntimeState {
         command.forwarded_for_agent.is_some()
             || !self
                 .acts_for_kernel_owner(&crate::runtime::command::command_caller_user_id(command))
-            || self
-                .agent_behind(command)
-                .is_some_and(|agent_id| self.agent_sends_for_a_guest(&agent_id))
+            || match self.agent_behind(command) {
+                Some(agent_id) => self.agent_sends_for_a_guest(&agent_id),
+                // Elevated rights are always an agent's. Which one is not known when its run has just ended.
+                None => command.is_sudo_command(),
+            }
     }
 
     pub(super) fn agent_sends_for_a_guest(&self, agent_id: &str) -> bool {
@@ -210,10 +212,12 @@ impl KernelRuntimeState {
     /// The agent of this kernel whose turn sent the command, with its usual rights or with elevated ones.
     fn agent_behind(&self, command: &KernelCommand) -> Option<String> {
         if command.is_sudo_command() {
-            let run = self
-                .owned
-                .provider_store
-                .get_run(command.provider_run_id.as_deref()?);
+            let run_id = command.provider_run_id.as_deref()?;
+            // An agent on another machine: its run is not among the runs of this kernel.
+            if let Some(agent) = self.leased_agent_for_projected_run(run_id) {
+                return Some(agent.id().to_owned());
+            }
+            let run = self.owned.provider_store.get_run(run_id);
             return run.ok()?.agent_instance_id().map(str::to_owned);
         }
         self.reach_for_id(&command.caller.caller_id)
