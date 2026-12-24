@@ -14,6 +14,7 @@ import {
   resolveBuiltBinary,
   resolveBuiltBinarySync,
   withDevStubProviderInventory,
+  withRoomWorkflows,
 } from "./drill-runtime-helpers.mjs"
 import { cleanupHostedCloudIdentity } from "./live-hosted-cloud-relay-drill-helpers.mjs"
 
@@ -411,5 +412,25 @@ test("findMatchingProcessIdsFromPsOutput supports regex markers and empty patter
       /chariox-rnt-codex-[ab]-4242/,
     ], 999),
     [301],
+  )
+})
+
+test('a Room state gets its workflows and their runs from their own requests', async () => {
+  const requests = {
+    listWorkflowsRequest: (session) => ({ ListWorkflows: { session } }),
+    listWorkflowRunsRequest: (session) => ({ ListWorkflowRuns: { session } }),
+  }
+  const send = async (request) => ('ListWorkflows' in request
+    ? { WorkflowsListed: { workflows: [{ id: `flow of ${request.ListWorkflows.session}` }] } }
+    : { WorkflowRunsListed: { workflow_runs: [{ id: `run of ${request.ListWorkflowRuns.session}` }], next_cursor: null } })
+  assert.deepEqual(await withRoomWorkflows({ id: 'room-1', scheduler_state: 'Running' }, 'room-1', send, requests), {
+    id: 'room-1',
+    scheduler_state: 'Running',
+    workflows: [{ id: 'flow of room-1' }],
+    workflow_runs: [{ id: 'run of room-1' }],
+  })
+  await assert.rejects(
+    withRoomWorkflows({}, 'room-1', async () => ({ Error: { message: 'refused' } }), requests),
+    /workflows were not listed.*refused/,
   )
 })

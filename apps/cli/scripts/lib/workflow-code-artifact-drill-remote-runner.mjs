@@ -297,10 +297,8 @@ export async function waitForCompletedWorkflowRun(client, requests, sessionId, w
   const deadline = Date.now() + timeoutMs
   let lastRun = null
   while (Date.now() < deadline) {
-    const stateResponse = await send(client, requests.getSessionStateRequest(sessionId), 'load session state for workflow run ' + workflowRunId, 10_000)
-    const state = unwrap(stateResponse, 'SessionStateLoaded')?.session
-      ?? unwrap(stateResponse, 'SessionState')?.session
-    const run = (state?.workflow_runs ?? []).find((entry) => entry.id === workflowRunId)
+    const response = await send(client, requests.getWorkflowRunRequest(sessionId, workflowRunId), 'load workflow run ' + workflowRunId, 10_000)
+    const run = unwrap(response, 'WorkflowRun')?.workflow_run
     if (run) {
       lastRun = run
       if (['Completed', 'Failed', 'Stopped'].includes(run.status)) {

@@ -4,6 +4,7 @@ import { access, mkdir, rm, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { finalizeDrillArtifacts, prepareDrillArtifacts } from './lib/drill-artifacts.mjs'
+import { withDevStubProviderInventory, withRoomWorkflows } from './lib/drill-runtime-helpers.mjs'
 import { historyOutlineText } from './lib/drill-history-outline.mjs'
 import { installDrillSkill, listDrillSkills } from './lib/drill-skills.mjs'
 
@@ -177,7 +178,12 @@ async function waitForState(client, sessionId, predicate, label, timeoutMs = 10_
       `poll ${label}`,
       Math.min(timeoutMs, 5_000),
     )
-    lastSession = variant(response, 'SessionState').session
+    lastSession = await withRoomWorkflows(
+      variant(response, 'SessionState').session,
+      sessionId,
+      (request) => sendWithTimeout(client, request, `poll ${label}`, Math.min(timeoutMs, 5_000)),
+      requests,
+    )
     if (predicate(lastSession)) return lastSession
     await sleep(250)
   }
@@ -202,6 +208,11 @@ function assert(condition, message) {
   if (!condition) throw new Error(message)
 }
 
+/** `active_prompt` of a Room belongs to the agent in focus, which after a restart need not be this agent. */
+function activePromptOf(state, agentId) {
+  return state.prompt_states?.[agentId]?.active_prompt ?? null
+}
+
 function asArray(value) {
   return Array.isArray(value) ? value : []
 }
@@ -222,7 +233,7 @@ async function main() {
   const ports = makePorts()
   const kernelUrl = `ws://127.0.0.1:${ports.kernelPort}`
   const daemonId = `restart-drill-${process.pid}-${Date.now()}`
-  const env = {
+  const env = withDevStubProviderInventory({
     ...process.env,
     HOME: home,
     XDG_CONFIG_HOME: configHome,
@@ -234,7 +245,7 @@ async function main() {
     CHARIOX_DAEMON_ID: daemonId,
     CHARIOX_DAEMON_SOCKET: path.join(rootDir, 'daemon.sock'),
     CHARIOX_SESSION_HISTORY_DIR: path.join(rootDir, 'history'),
-  }
+  })
 
   let daemon = null
   let client = null
@@ -328,7 +339,8 @@ async function main() {
           adapter_key: 'dev-stub',
           provider: 'dev-stub',
           account_profile: 'default',
-          model: 'workflow-drill-node-1',
+          // This stand-in never answers, so the turn is still running when the kernel is killed.
+          model: 'workflow-test-idle',
           variant: 'low',
         },
       }),
@@ -356,7 +368,7 @@ async function main() {
     log('workflow-active', { workflowId: workflow.id, workflowRunId: workflowRun.id })
 
     const beforeCrash = variant(await client.send(getSessionStateRequest(sessionId)), 'SessionState').session
-    const workflowPromptId = beforeCrash.active_prompt?.id
+    const workflowPromptId = activePromptOf(beforeCrash, agent.id)?.id
     assert(workflowPromptId, 'workflow prompt was not active before the crash')
 
     await sleep(250)
@@ -382,7 +394,7 @@ async function main() {
       client,
       sessionId,
       (state) => state.active_provider_run_id != null
-        && state.active_prompt?.id === workflowPromptId
+        && activePromptOf(state, agent.id)?.id === workflowPromptId
         && asArray(state.workflow_runs).some((run) => run.id === workflowRun.id && run.status === 'Running'),
       'active workflow recovery after kernel crash',
     )
@@ -395,14 +407,14 @@ async function main() {
     const restoredAgent = restoredAgents.find((candidate) => candidate.id === agent.id)
     assert(restoredAgent, 'spawned agent did not restore')
     assert(restoredAgent.provider === 'dev-stub', `expected restored provider dev-stub, got ${restoredAgent.provider}`)
-    assert(restoredAgent.model === 'workflow-drill-node-1', `expected restored model workflow-drill-node-1, got ${restoredAgent.model}`)
+    assert(restoredAgent.model === 'workflow-test-idle', `expected restored model workflow-test-idle, got ${restoredAgent.model}`)
     assert(hasExtensionGrant(restoredAgent, 'mcp', 'm8_restart_echo'), 'MCP grant did not restore')
     assert((await listDrillSkills(client)).some((candidate) => candidate.id === skill.id), 'skill did not stay in the catalog')
     assert(asArray(restored.workflows).some((candidate) => candidate.id === workflow.id), 'workflow definition did not restore')
     const restoredRun = asArray(restored.workflow_runs).find((candidate) => candidate.id === workflowRun.id)
     assert(restoredRun, 'workflow run did not restore')
     assert(restored.active_provider_run_id, 'provider run was not relaunched after kernel crash')
-    assert(restored.active_prompt?.id === workflowPromptId, 'active workflow prompt identity changed during recovery')
+    assert(activePromptOf(restored, agent.id)?.id === workflowPromptId, 'active workflow prompt identity changed during recovery')
     assert(restoredRun.status === 'Running', `workflow run did not remain active after recovery: ${restoredRun.status}`)
     assert(
       !JSON.stringify(restoredRun.failure_events ?? []).includes('interrupted by kernel restart'),
@@ -432,7 +444,7 @@ async function main() {
       agentId: agent.id,
       workflowRunId: workflowRun.id,
       workflowRunStatus: restoredRun.status,
-      activePromptId: restored.active_prompt.id,
+      activePromptId: activePromptOf(restored, agent.id).id,
       recoveredProviderRunId: restored.active_provider_run_id,
     })
 

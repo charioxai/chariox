@@ -1,7 +1,8 @@
 import { mkdir, readFile, readdir, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 
-import { applyWorkflowCodeArtifactRequest, applyWorkflowCodeRequest, createWorkflowCodeArtifactRequest, exportWorkflowCodeArtifactRequest, exportWorkflowCodeSourceRequest, focusAgentRequest, getProviderRunRequest, getSessionStateRequest, importWorkflowCodeArtifactRequest, invokeWorkflowEndpointRequest, launchProviderRunRequest, validateWorkflowCodeRequest } from '@chariox/kernel-client'
+import { applyWorkflowCodeArtifactRequest, applyWorkflowCodeRequest, createWorkflowCodeArtifactRequest, exportWorkflowCodeArtifactRequest, exportWorkflowCodeSourceRequest, focusAgentRequest, getProviderRunRequest, getSessionStateRequest, listWorkflowRunsRequest, listWorkflowsRequest, importWorkflowCodeArtifactRequest, invokeWorkflowEndpointRequest, launchProviderRunRequest, validateWorkflowCodeRequest } from '@chariox/kernel-client'
+import { withRoomWorkflows } from './drill-runtime-helpers.mjs'
 import { buildWorkflowOutline } from '../../dist/workflow-outline/build.js'
 import { renderWorkflowOutlineToText } from '../../dist/workflow-outline/text.js'
 import { assert, defaultToyExpectation, expectationFromDefinition, providerFamily, providerSetForDefinition, realProviderRebindingsForDefinition, rebindingByNode, rebindingsForDefinition, repoRoot, sha256Hex, shouldPrelaunchRealProvider, sleep, stage, topologyRuntimeExpectation, topologyRuntimeRebindingsForDefinition, unwrap, writeSourceDirectoryExport } from './workflow-code-artifact-drill-runtime.mjs'
@@ -415,8 +416,9 @@ export function validateExampleRuntimeResult(exampleName, run) {
 
 export async function validateTopologyTuiOutlineProjection(client, sessionId, exampleName, apply, completedRun) {
   const stateResponse = await client.send(getSessionStateRequest(sessionId))
-  const session = unwrap(stateResponse, 'SessionStateLoaded')?.session
+  const state = unwrap(stateResponse, 'SessionStateLoaded')?.session
     ?? unwrap(stateResponse, 'SessionState')?.session
+  const session = await withRoomWorkflows(state, sessionId, (request) => client.send(request), { listWorkflowsRequest, listWorkflowRunsRequest })
   const workflow = (session?.workflows ?? []).find((entry) => entry.id === apply.workflow_id)
   assert(workflow, `example ${exampleName} TUI outline should find workflow in session`, { workflowId: apply.workflow_id })
   const entryNodeId = completedRun.entry_node_id ?? workflow.endpoints?.[0]?.entry_node_id ?? workflow.nodes?.[0]?.id

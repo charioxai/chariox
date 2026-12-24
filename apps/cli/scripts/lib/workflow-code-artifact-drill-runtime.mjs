@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 
 import { createSessionRequest, endSessionRequest } from '@chariox/kernel-client'
+import { withDevStubProviderInventory } from './drill-runtime-helpers.mjs'
 
 const scriptDir = path.dirname(fileURLToPath(import.meta.url))
 export const cliRoot = path.resolve(scriptDir, '..', '..')
@@ -218,7 +219,7 @@ export function spawnedKernel(label = 'workflow-code-drill', rootDir = null) {
   const kernelPort = 45400 + Math.floor(Math.random() * 1000)
   const runId = `${label}-${process.pid}-${Date.now()}`
   const socketPath = path.join(os.tmpdir(), `${runId}.sock`)
-  const env = {
+  const env = withDevStubProviderInventory({
     ...process.env,
     CHARIOX_KERNEL_PORT: String(kernelPort),
     CHARIOX_MCP_PORT: String(kernelPort + 1000),
@@ -226,7 +227,7 @@ export function spawnedKernel(label = 'workflow-code-drill', rootDir = null) {
     CHARIOX_CODEX_PORT: String(kernelPort + 2001),
     CHARIOX_DAEMON_SOCKET: socketPath,
     CHARIOX_DAEMON_ID: runId,
-  }
+  })
   if (rootDir) {
     env.CHARIOX_HOME = path.join(rootDir, 'chariox-home')
   }

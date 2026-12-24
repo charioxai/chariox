@@ -13,6 +13,7 @@ import {
 } from './workflow-code-artifact-drill-topology.mjs'
 import { remoteWorkflowCodeRunnerSource } from './workflow-code-artifact-drill-remote-runner.mjs'
 import { buildKernel, defaultToyExpectation, workflowCodeSource } from './workflow-code-artifact-drill-runtime.mjs'
+import { waitForCompletedWorkflowRun } from './workflow-code-artifact-drill-waits.mjs'
 
 test('workflow-code artifact topology helpers keep their filesystem dependencies', async () => {
   const tempDir = await mkdtemp(path.join(os.tmpdir(), 'chariox-workflow-code-topology-'))
@@ -85,4 +86,20 @@ test('workflow-code artifact drill modules have no unresolved runtime identifier
       return `${prefix}${ts.flattenDiagnosticMessageText(diagnostic.messageText, '\n')}`
     })
   assert.deepEqual(unresolved, [])
+})
+
+test('a finished workflow run is found although the Room state does not carry runs', async () => {
+  const asked = []
+  const client = {
+    async send(request) {
+      const [kind] = Object.keys(request)
+      asked.push(kind)
+      if (kind !== 'GetWorkflowRun') return { SessionState: { session: { id: 'room-1' } } }
+      const { session_id: sessionId, workflow_run_ref: id } = request.GetWorkflowRun
+      assert.equal(sessionId, 'room-1')
+      return { WorkflowRun: { workflow_run: { id, status: asked.length < 2 ? 'Running' : 'Completed' } } }
+    },
+  }
+  const run = await waitForCompletedWorkflowRun(client, 'room-1', 'run-1', 5_000)
+  assert.deepEqual(run, { id: 'run-1', status: 'Completed' })
 })

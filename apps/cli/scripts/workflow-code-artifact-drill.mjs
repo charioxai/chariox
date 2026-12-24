@@ -3,7 +3,8 @@ import { spawn } from 'node:child_process'
 import { mkdir, rm } from 'node:fs/promises'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { LocalIpcClient, applyWorkflowCodeArtifactRequest, attachToSessionRequest, createSessionRequest, createWorkflowCodeArtifactRequest, deleteWorkflowCodeArtifactRequest, endSessionRequest, exportWorkflowCodePackageRequest, exportWorkflowCodeSourceRequest, getSessionStateRequest, getWorkflowCodeArtifactRequest, importWorkflowCodeArtifactRequest, listWorkflowCodeArtifactsRequest, runWorkflowCodeArtifactRequest, updateWorkflowCodeArtifactRequest } from '@chariox/kernel-client'
+import { LocalIpcClient, applyWorkflowCodeArtifactRequest, attachToSessionRequest, createSessionRequest, createWorkflowCodeArtifactRequest, deleteWorkflowCodeArtifactRequest, endSessionRequest, exportWorkflowCodePackageRequest, exportWorkflowCodeSourceRequest, getSessionStateRequest, listWorkflowRunsRequest, listWorkflowsRequest, getWorkflowCodeArtifactRequest, importWorkflowCodeArtifactRequest, listWorkflowCodeArtifactsRequest, runWorkflowCodeArtifactRequest, updateWorkflowCodeArtifactRequest } from '@chariox/kernel-client'
+import { withRoomWorkflows } from './lib/drill-runtime-helpers.mjs'
 import { finalizeDrillArtifacts, prepareDrillArtifacts } from './lib/drill-artifacts.mjs'
 import { installDrillSkill, removeDrillSkill } from './lib/drill-skills.mjs'
 import { WORKFLOW_CODE_ARTIFACT_SKILL_PREFIX, assert, buildKernel, cliRoot, defaultToyExpectation, parseArgs, providerRebindings, repoRoot, sleep, spawnedKernel, unwrap, waitForKernel, workflowCodeSource } from './lib/workflow-code-artifact-drill-runtime.mjs'
@@ -201,7 +202,8 @@ async function main() {
     const stateResponse = await client.send(getSessionStateRequest(session.id))
     const state = unwrap(stateResponse, 'SessionStateLoaded')?.session
       ?? unwrap(stateResponse, 'SessionState')?.session
-    assert((state?.workflows ?? []).some((workflow) => workflow.id === runApply.workflow_id), 'run workflow should be in loaded session state')
+    const loaded = await withRoomWorkflows(state, session.id, (request) => client.send(request), { listWorkflowsRequest, listWorkflowRunsRequest })
+    assert(loaded.workflows.some((workflow) => workflow.id === runApply.workflow_id), 'run workflow should be listed for the loaded session')
     const existingAgentArtifact = await applyExistingAgentArtifact(client, session, nodePath, workspace)
     let exampleSuite = []
     let exampleSuiteLiveExports = []

@@ -428,3 +428,18 @@ function shellDisplayArg(value) {
 function shellQuote(value) {
   return `'${String(value).replaceAll("'", "'\\''")}'`
 }
+
+/**
+ * The Room state as GetSessionState answers it, together with the Room's workflows and their runs.
+ * The kernel leaves both out of the Room state; they are read with their own requests.
+ */
+export async function withRoomWorkflows(session, sessionId, send, { listWorkflowsRequest, listWorkflowRunsRequest }) {
+  const [listed, runs] = await Promise.all([
+    send(listWorkflowsRequest(sessionId)),
+    send(listWorkflowRunsRequest(sessionId)),
+  ])
+  if (!listed?.WorkflowsListed || !runs?.WorkflowRunsListed) {
+    throw new Error(`the Room's workflows were not listed: ${JSON.stringify({ listed, runs })}`)
+  }
+  return { ...session, workflows: listed.WorkflowsListed.workflows, workflow_runs: runs.WorkflowRunsListed.workflow_runs }
+}

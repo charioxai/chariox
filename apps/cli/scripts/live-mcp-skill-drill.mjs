@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process'
-import { access, mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises'
+import { access, mkdir, readFile, readdir, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { finalizeDrillArtifacts, prepareDrillArtifacts } from './lib/drill-artifacts.mjs'
@@ -10,28 +10,9 @@ const scriptDir = path.dirname(fileURLToPath(import.meta.url))
 const cliRoot = path.resolve(scriptDir, '..')
 const repoRoot = path.resolve(cliRoot, '..', '..')
 
-async function loadCliModules(runtimeDir) {
-  const [{ transformAsync }, tsPreset] = await Promise.all([
-    import('@babel/core'),
-    import('@babel/preset-typescript'),
-  ])
-  for (const rel of ['src/ipc.ts', 'src/ipc-requests.ts']) {
-    const sourcePath = path.join(cliRoot, rel)
-    const outPath = path.join(runtimeDir, path.basename(rel).replace(/\.tsx?$/, '.js'))
-    const code = await readFile(sourcePath, 'utf8')
-    const transformed = await transformAsync(code, {
-      filename: sourcePath,
-      presets: [[tsPreset.default ?? tsPreset]],
-      sourceMaps: false,
-    })
-    await writeFile(outPath, transformed?.code ?? '', 'utf8')
-  }
-  const ipcUrl = new URL(`file://${path.join(runtimeDir, 'ipc.js')}`).href
-  const requestsUrl = new URL(`file://${path.join(runtimeDir, 'ipc-requests.js')}`).href
-  const { LocalIpcClient } = await import(ipcUrl)
-  const requests = await import(requestsUrl)
-  return { LocalIpcClient, requests }
-}
+// The built client, as the restart drill uses it: a hand-picked list of its files goes stale with every new one.
+const { LocalIpcClient } = await import('../../../packages/kernel-client/dist/ipc.js')
+const requests = await import('../../../packages/kernel-client/dist/ipc-requests.js')
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 const unwrap = (resp, key) => resp?.[key] ?? resp
@@ -453,18 +434,14 @@ async function main() {
     throw new Error('--history-dir is required with --no-spawn-daemon unless --skip-live-provider is set')
   }
 
-  const runtimeDir = path.join(cliRoot, '.tmp-live-mcp-skill-drill')
   const rootDir = path.join(cliRoot, 'target', 'live-mcp-skill-drill', `${process.pid}-${Date.now()}`)
   const workspace = path.join(rootDir, 'workspace')
   const outputsDir = path.join(workspace, 'outputs')
   const historyDir = options.historyDir ?? path.join(rootDir, 'history')
   await prepareDrillArtifacts(rootDir)
-  await rm(runtimeDir, { recursive: true, force: true }).catch(() => {})
-  await mkdir(runtimeDir, { recursive: true })
   await mkdir(outputsDir, { recursive: true })
   await writeFile(path.join(workspace, 'README.md'), '# M7 MCP/skill live drill workspace\n', 'utf8')
 
-  const { LocalIpcClient, requests } = await loadCliModules(runtimeDir)
   const {
     attachToSessionRequest,
     createSessionRequest,
@@ -895,7 +872,6 @@ async function main() {
         includeGithubMcp: options.includeGithubMcp,
         webSkillRepo: options.webSkillRepo,
         kernelUrl,
-        runtimeDir,
         workspace,
         outputsDir,
         historyDir,
@@ -904,12 +880,7 @@ async function main() {
       },
       log: (name, details) => console.log(`[mcp-skill-drill] ${name}`, JSON.stringify(details)),
     })
-    if (succeeded || !options.keepArtifactsOnFailure) {
-      await rm(runtimeDir, { recursive: true, force: true }).catch(() => {})
-    } else {
-      console.error(`[mcp-skill-drill] kept artifacts at ${rootDir}`)
-      console.error(`[mcp-skill-drill] kept transient CLI modules at ${runtimeDir}`)
-    }
+    if (!succeeded && options.keepArtifactsOnFailure) console.error(`[mcp-skill-drill] kept artifacts at ${rootDir}`)
   }
 }
 

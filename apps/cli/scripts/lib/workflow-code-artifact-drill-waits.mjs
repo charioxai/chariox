@@ -1,4 +1,4 @@
-import { getProviderRunRequest, getSessionStateRequest } from '@chariox/kernel-client'
+import { getProviderRunRequest, getWorkflowRunRequest } from '@chariox/kernel-client'
 import { compactWorkflowRunSummary } from './workflow-code-artifact-drill-topology.mjs'
 import { sleep, stage, unwrap, withTimeout } from './workflow-code-artifact-drill-runtime.mjs'
 
@@ -8,14 +8,12 @@ export async function waitForCompletedWorkflowRun(client, sessionId, workflowRun
   let lastProgressAt = 0
   let lastProgressKey = null
   while (Date.now() < deadline) {
-    const stateResponse = await withTimeout(
-      client.send(getSessionStateRequest(sessionId)),
+    const response = await withTimeout(
+      client.send(getWorkflowRunRequest(sessionId, workflowRunId)),
       Math.min(30_000, timeoutMs),
       `${progressLabel ?? 'workflow run'} status poll timed out for ${workflowRunId}`,
     )
-    const state = unwrap(stateResponse, 'SessionStateLoaded')?.session
-      ?? unwrap(stateResponse, 'SessionState')?.session
-    const run = (state?.workflow_runs ?? []).find((entry) => entry.id === workflowRunId)
+    const run = unwrap(response, 'WorkflowRun')?.workflow_run
     if (run) {
       lastRun = run
       if (progressLabel) {
