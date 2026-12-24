@@ -44,6 +44,9 @@ const ALL: [&str; 10] = [
 const MAX_AGENT_DTMF: usize = 6;
 pub(crate) const HAND_OVER_CARD_TYPE: &str = "call_hand_over";
 const HAND_OVER_CARD_SECONDS: u64 = 20;
+/// How long a call by name waits for the address book.
+const CONTACTS_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+const MAX_FITTING_CONTACTS: usize = 8;
 
 fn canonical(name: &str) -> Option<&'static str> {
     let name = name.strip_prefix("mcp__chariox__").unwrap_or(name);
@@ -76,7 +79,7 @@ fn spec(name: &str, description: &str, schema: serde_json::Value) -> RuntimeTool
 fn phone_specs() -> Vec<RuntimeToolSpec> {
     vec![
         spec(CALL_STATUS, "This kernel's phone: its modem, its call agent, its open calls, and the call you are on with what was said.", serde_json::json!({"type":"object","properties":{},"additionalProperties":false})),
-        spec(CALL_REQUEST, "Ask this phone's call agent to call a number with a goal. It places the call (never an emergency number) and you get one message with the outcome and the summary when the call ends. Agents on another kernel of the owner send the same as the Call request `request_call` to this kernel, with `requester` naming themselves.", serde_json::json!({"type":"object","required":["number","goal"],"properties":{"number":{"type":"string"},"goal":{"type":"string","description":"What the call is for"}},"additionalProperties":false})),
+        spec(CALL_REQUEST, "Ask this phone's call agent to call a saved contact by name, or a phone number, with a goal. It places the call (never an emergency number) and you get one message with the outcome and the summary when the call ends. Agents on another kernel of the owner send the same as the Call request `request_call` to this kernel, with `requester` naming themselves.", serde_json::json!({"type":"object","required":["number","goal"],"properties":{"number":{"type":"string","description":"The name as the person said it, or the phone number they gave"},"goal":{"type":"string","description":"What the call is for"}},"additionalProperties":false})),
         spec(CALL_LET_AGENT_TAKE_OVER, "Let this phone's call agent take over the call the person is talking on, only when the person asked you to during that call. It is always the call agent chosen in Phone settings, never another one, and never an emergency call. The caller hears that they now talk with an automated assistant; the person sees it on every client and can take the call back. Get call_id from chariox.call.status (open_calls). When the agent cannot start within a few seconds the person stays on the call and you get the reason. If you are the call agent yourself, you talk from then on with chariox.call.speak; briefing says how.", serde_json::json!({"type":"object","required":["call_id","instruction"],"properties":{"call_id":{"type":"string"},"instruction":{"type":"string","description":"What the person wants done on the call, as they said it"}},"additionalProperties":false})),
     ]
 }
@@ -84,7 +87,7 @@ fn phone_specs() -> Vec<RuntimeToolSpec> {
 /// For this phone's call agent only.
 fn call_agent_specs() -> Vec<RuntimeToolSpec> {
     vec![
-        spec(CALL_PLACE, "Call a number for the person with a goal, when the person or your instructions ask for it. The kernel dials (every client of the person sees the call and can hang up or take it over), says that an automated assistant is calling once answered, and you talk with chariox.call.speak. Never for emergency numbers: those are refused and the person is offered their own call.", serde_json::json!({"type":"object","required":["number","goal"],"properties":{"number":{"type":"string"},"goal":{"type":"string","description":"What the call is for, as the person said it"}},"additionalProperties":false})),
+        spec(CALL_PLACE, "Call a saved contact by name, or a phone number, for the person with a goal, when the person or your instructions ask for it. The phone looks the name up in its contacts at that moment; never say somebody is not in the contacts without trying. The kernel dials (every client of the person sees the call and can hang up or take it over), says that an automated assistant is calling once answered, and you talk with chariox.call.speak. Never for emergency numbers: those are refused and the person is offered their own call.", serde_json::json!({"type":"object","required":["number","goal"],"properties":{"number":{"type":"string","description":"The name as the person said it, or the phone number they gave"},"goal":{"type":"string","description":"What the call is for, as the person said it"}},"additionalProperties":false})),
         spec(CALL_ANSWER, "Answer a ringing call for the person, only when the person asked you to while it rang. The kernel answers, says that an automated assistant is speaking, and you talk with chariox.call.speak.", serde_json::json!({"type":"object","required":["call_id","instruction"],"properties":{"call_id":{"type":"string"},"instruction":{"type":"string","description":"What the person asked you to do on the call"}},"additionalProperties":false})),
     ]
 }
@@ -434,11 +437,62 @@ impl KernelRuntimeState {
 
     /// The agent dials for the person (asked by the person or by its instructions): no confirmation step; the call
     /// shows on every client like any call, with Hang up and Take over. Never an emergency number.
+    /// The numbers saved under a name, else under a nickname or what a note calls the person, such as "my brother".
+    /// `None` when the address book did not answer.
+    async fn saved_numbers_for(&self, said: &str) -> Option<Vec<crate::calls::NamedNumber>> {
+        let named = crate::calls::numbers_named(&self.search_call_contacts(None).await?, said);
+        if !named.is_empty() {
+            return Some(named);
+        }
+        let found = self.search_call_contacts(Some(said.to_owned())).await?;
+        Some(crate::calls::numbers_nicknamed(&found, said))
+    }
+
+    /// The number an agent's call goes to: the one it gave, or the one saved in the contacts at this moment for the
+    /// name it gave. Unless exactly one fits, nothing is dialled and the agent learns what to ask the person.
+    pub(super) async fn number_to_dial(&self, said: &str) -> Result<String, DaemonError> {
+        if crate::calls::emergency::normalize_dial_number(said).is_ok() {
+            return Ok(said.to_owned());
+        }
+        let mut found = tokio::time::timeout(CONTACTS_WAIT, self.saved_numbers_for(said))
+            .await
+            .ok()
+            .flatten()
+            .ok_or_else(|| {
+                refusal(
+                    "call_contacts_unreadable",
+                    "The phone's contacts could not be read just now. Nothing was dialled. Try again, or ask the person for the number.",
+                )
+            })?;
+        match found.len() {
+            0 => Err(refusal(
+                "call_contact_not_found",
+                format!("No saved contact with a phone number is called \"{}\". Nothing was dialled. Ask the person for the full name or the number.", said.trim()),
+            )),
+            1 => Ok(found.remove(0).number),
+            fitting => {
+                let mut names: Vec<String> = found
+                    .iter()
+                    .take(MAX_FITTING_CONTACTS)
+                    .map(crate::calls::NamedNumber::told_apart)
+                    .collect();
+                if fitting > names.len() {
+                    names.push(format!("and {} more", fitting - names.len()));
+                }
+                Err(refusal(
+                    "call_contact_unclear",
+                    format!("More than one saved number fits \"{}\": {}. Nothing was dialled. Ask the person which one, then call with exactly those words.", said.trim(), names.join(", ")),
+                ))
+            }
+        }
+    }
+
     async fn agent_place(
         &self,
         agent: &CallAgent,
         PlaceArgs { number, goal }: PlaceArgs,
     ) -> Result<serde_json::Value, DaemonError> {
+        let number = self.number_to_dial(&number).await?;
         let context = self.resolve_call_context(Some(&number)).await;
         let system_prompt_additions = self
             .owned

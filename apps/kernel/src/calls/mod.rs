@@ -85,7 +85,8 @@ pub use bridge::{
     BridgeHandle, CallAudioBridge, CallAudioModeState, CallAudioUse, CallStreams,
     LoopbackCallBridge, DEFAULT_CALL_SAMPLE_RATE_HZ,
 };
-pub use context::{CallContactSummary, CallContext, CallParty};
+pub(crate) use context::{numbers_named, numbers_nicknamed, NamedNumber};
+pub use context::{CallContext, CallParty};
 pub use dsp_bridge::{DspCallBridge, DspProfile};
 pub use generic_bridge::GenericCallAudioBridge;
 pub use modem::{

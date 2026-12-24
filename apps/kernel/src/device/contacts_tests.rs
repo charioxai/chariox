@@ -619,6 +619,32 @@ async fn list_sorts_by_name_and_tells_how_many_there_are() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_query_finds_a_contact_by_its_nickname_and_by_what_its_note_calls_it() {
+    let phone = phone().await;
+    phone.seed(&[
+        card(&[
+            "VERSION:3.0",
+            "UID:a",
+            "FN:Carlos Silva",
+            "NICKNAME:Charly,Chuck",
+            "TEL;TYPE=CELL:+358 40 333 4444",
+            "NOTE:Birthday 3 May\\nMy brother\\, plays chess",
+        ]),
+        card(&[
+            "VERSION:3.0",
+            "UID:b",
+            "FN:Ben Okafor",
+            "TEL;TYPE=CELL:+44 20 7946 0018",
+            "NOTE:Brother of Ana",
+        ]),
+    ]);
+    for said in ["my brother", "Brother", "chuck", "plays chess"] {
+        assert_eq!(phone.found(said).await, ["Carlos Silva"], "{said}");
+    }
+    assert!(phone.found("birthday").await.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_query_finds_contacts_by_name_email_address_and_phone_number() {
     let phone = phone().await;
     phone.seed(&[

@@ -6,12 +6,12 @@
 //! supervising call agent's prompt; they are never included in the live-voice brief sent to a
 //! third-party voice service.
 
-use crate::local::{CallDirection, ContactPhoneLabel, ContactSummary};
+use crate::local::{CallDirection, ContactPhone, ContactPhoneLabel, ContactSummary};
 
 use super::agent_call::{DISCLOSURE_INCOMING, DISCLOSURE_OUTGOING};
 
-/// Upper bound on saved contacts included in the supervising call agent's prompt.
-pub const MAX_BRIEF_CONTACTS: usize = 50;
+/// What the call agent is told instead of a list of contacts, which would be as old as the call it came with.
+const CONTACTS_NOTE: &str = "Saved contacts: this text has none, and any list or number from earlier may be old. To call somebody the person names, give chariox.call.place that name; the phone looks it up at that moment.";
 
 /// Who is on the other side of a phone call.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -29,13 +29,107 @@ pub enum CallParty {
     Unknown,
 }
 
-/// One saved contact summarized for the supervising call agent.
+/// One number saved in the address book, as a call by name chooses among them.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CallContactSummary {
-    pub name: String,
-    pub organization: Option<String>,
-    pub numbers: Vec<String>,
-    pub favorite: bool,
+pub(crate) struct NamedNumber {
+    pub(crate) number: String,
+    name: String,
+    label: Option<&'static str>,
+}
+
+impl NamedNumber {
+    /// The contact's name with what tells this number from the others: its label and its last digits. Said back as
+    /// the name to call, it finds this number.
+    pub(crate) fn told_apart(&self) -> String {
+        let digits = digits_of(&self.number);
+        let last = &digits[digits.len().saturating_sub(4)..];
+        match self.label {
+            Some(label) => format!("{} ({label}, ending {last})", self.name),
+            None => format!("{} (ending {last})", self.name),
+        }
+    }
+}
+
+fn digits_of(number: &str) -> String {
+    number.chars().filter(char::is_ascii_digit).collect()
+}
+
+fn words(text: &str) -> Vec<String> {
+    text.to_lowercase()
+        .split(|character: char| !character.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The numbers saved for what the person said: a contact of exactly that name, else every number whose contact has
+/// all those words in its name or organization, its label or its last digits. Part of a word never counts, so "Ann"
+/// does not call Hannah.
+pub(crate) fn numbers_named(contacts: &[ContactSummary], said: &str) -> Vec<NamedNumber> {
+    let said: Vec<String> = words(said)
+        .into_iter()
+        .filter(|word| word != "ending")
+        .collect();
+    if said.is_empty() {
+        return Vec::new();
+    }
+    let exact = contacts.iter().any(|contact| words(&contact.name) == said);
+    numbers_of(contacts, |contact, phone| {
+        let name = words(&contact.name);
+        if exact && name != said {
+            return false;
+        }
+        let organization = words(contact.organization.as_deref().unwrap_or_default());
+        let label = phone.label.map(phone_label_name);
+        let digits = digits_of(&phone.number);
+        said.iter().all(|word| {
+            name.contains(word)
+                || organization.contains(word)
+                || label == Some(word.as_str())
+                || ((3..=4).contains(&word.len())
+                    && word.bytes().all(|byte| byte.is_ascii_digit())
+                    && digits.ends_with(word.as_str()))
+        })
+    })
+}
+
+/// The numbers of the contacts a search for `said` found by a nickname or by what their note calls them. Those it
+/// found because `said` is a piece of their name, organization or address are left out: they are somebody else.
+pub(crate) fn numbers_nicknamed(found: &[ContactSummary], said: &str) -> Vec<NamedNumber> {
+    let said = said.trim().to_lowercase();
+    numbers_of(found, |contact, _| {
+        !std::iter::once(contact.name.as_str())
+            .chain(contact.organization.as_deref())
+            .chain(contact.emails.iter().map(|email| email.address.as_str()))
+            .any(|text| text.to_lowercase().contains(&said))
+    })
+}
+
+/// The numbers of `contacts` that fit, each once however it is written.
+fn numbers_of(
+    contacts: &[ContactSummary],
+    fits: impl Fn(&ContactSummary, &ContactPhone) -> bool,
+) -> Vec<NamedNumber> {
+    let mut found: Vec<NamedNumber> = Vec::new();
+    for contact in contacts {
+        for phone in &contact.phones {
+            let known = found
+                .iter()
+                .any(|known| crate::device::same_phone_number(&known.number, &phone.number));
+            if known || digits_of(&phone.number).is_empty() || !fits(contact, phone) {
+                continue;
+            }
+            let called = trimmed_non_empty(&contact.name)
+                .or(contact.organization.as_deref())
+                .unwrap_or("A contact without a name");
+            found.push(NamedNumber {
+                number: phone.number.clone(),
+                name: called.to_owned(),
+                label: phone.label.map(phone_label_name),
+            });
+        }
+    }
+    found
 }
 
 /// Resolved person and contacts context for one phone call.
@@ -47,10 +141,6 @@ pub struct CallContext {
     pub owner_numbers: Vec<String>,
     /// Who is on the other side of this call.
     pub party: CallParty,
-    /// Bounded contacts directory for the supervising call agent (never sent to live voice).
-    pub contacts: Vec<CallContactSummary>,
-    /// Total non-owner contacts found in the address book before truncation.
-    pub total_contacts: usize,
 }
 
 fn phone_label_name(label: ContactPhoneLabel) -> &'static str {
@@ -235,47 +325,10 @@ impl CallContext {
             None => CallParty::Unknown,
         };
 
-        let mut eligible: Vec<CallContactSummary> = contacts
-            .iter()
-            .filter(|contact| Some(contact.id.as_str()) != owner_contact_id)
-            .filter_map(|contact| {
-                let name = trimmed_non_empty(&contact.name)?.to_owned();
-                let mut numbers = Vec::new();
-                for phone in &contact.phones {
-                    push_unique_number(&mut numbers, &phone.number);
-                }
-                if numbers.is_empty() {
-                    return None;
-                }
-                let organization = contact
-                    .organization
-                    .as_deref()
-                    .and_then(trimmed_non_empty)
-                    .map(str::to_owned);
-                Some(CallContactSummary {
-                    name,
-                    organization,
-                    numbers,
-                    favorite: contact.favorite,
-                })
-            })
-            .collect();
-
-        let total_contacts = eligible.len();
-        eligible.sort_by(|left, right| {
-            right
-                .favorite
-                .cmp(&left.favorite)
-                .then_with(|| left.name.to_lowercase().cmp(&right.name.to_lowercase()))
-        });
-        eligible.truncate(MAX_BRIEF_CONTACTS);
-
         Self {
             owner_name,
             owner_numbers,
             party,
-            contacts: eligible,
-            total_contacts,
         }
     }
 
@@ -447,30 +500,7 @@ impl CallContext {
             }
         }
 
-        if !self.contacts.is_empty() {
-            let header = if self.total_contacts > self.contacts.len() {
-                format!(
-                    "Saved contacts (showing {} of {}):",
-                    self.contacts.len(),
-                    self.total_contacts
-                )
-            } else {
-                format!("Saved contacts ({}):", self.contacts.len())
-            };
-            lines.push(header);
-            for contact in &self.contacts {
-                let org = contact
-                    .organization
-                    .as_deref()
-                    .map_or_else(String::new, |o| format!(" ({o})"));
-                lines.push(format!(
-                    "- {}{}: {}",
-                    contact.name,
-                    org,
-                    contact.numbers.join(", ")
-                ));
-            }
-        }
+        lines.push(CONTACTS_NOTE.to_owned());
 
         lines.join("\n")
     }
@@ -479,7 +509,6 @@ impl CallContext {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::local::ContactPhone;
 
     fn contact(
         id: &str,
@@ -624,31 +653,70 @@ mod tests {
     }
 
     #[test]
-    fn row_1371_contacts_directory_sorts_favorites_first_and_caps_at_limit() {
-        let mut contacts = Vec::new();
-        for i in 0..(MAX_BRIEF_CONTACTS + 10) {
-            contacts.push(contact(
-                &format!("c-{i}"),
-                &format!("Contact {i:03}"),
-                &[(&format!("+35840000{i:04}"), ContactPhoneLabel::Mobile)],
+    fn a_name_finds_the_numbers_saved_for_it_and_nothing_like_it() {
+        let mobile = ContactPhoneLabel::Mobile;
+        let mut contacts = vec![
+            contact(
+                "1",
+                "Ana Silva",
+                &[
+                    ("+358 40 333 4444", mobile),
+                    ("+358 9 555 0101", ContactPhoneLabel::Work),
+                ],
                 None,
-                i == MAX_BRIEF_CONTACTS + 5,
                 false,
-            ));
-        }
-        let ctx = CallContext::from_contacts(&contacts, &[], None);
-        assert_eq!(ctx.total_contacts, MAX_BRIEF_CONTACTS + 10);
-        assert_eq!(ctx.contacts.len(), MAX_BRIEF_CONTACTS);
-        assert!(ctx.contacts[0].favorite, "favorite contact must sort first");
-        let block = ctx.call_agent_context_block(None);
-        assert!(
-            block.contains(&format!(
-                "showing {} of {}",
-                MAX_BRIEF_CONTACTS,
-                MAX_BRIEF_CONTACTS + 10
-            )),
-            "{block}"
+                false,
+            ),
+            contact(
+                "2",
+                "Ana Costa",
+                &[("+351 91 555 0102", mobile)],
+                None,
+                false,
+                false,
+            ),
+            contact(
+                "3",
+                "Hannah",
+                &[("+49 30 5550103", mobile)],
+                Some("Design Co"),
+                false,
+                false,
+            ),
+            contact(
+                "4",
+                "Test Line",
+                &[("+1 202 555 0104", mobile), ("+12025550104", mobile)],
+                None,
+                false,
+                false,
+            ),
+        ];
+        contacts[1].phones.push(ContactPhone {
+            number: "+351 21 555 0105".into(),
+            label: None,
+        });
+        let told = |said: &str| -> Vec<String> {
+            numbers_named(&contacts, said)
+                .iter()
+                .map(NamedNumber::told_apart)
+                .collect()
+        };
+        assert_eq!(told("test line"), ["Test Line (mobile, ending 0104)"]);
+        assert_eq!(told("Hannah"), ["Hannah (mobile, ending 0103)"]);
+        assert_eq!(told("design co"), ["Hannah (mobile, ending 0103)"]);
+        assert_eq!(
+            told("Costa"),
+            ["Ana Costa (mobile, ending 0102)", "Ana Costa (ending 0105)"]
         );
+        assert_eq!(told("Ana").len(), 4);
+        for nobody in ["An", "Hanna", "Ana Hannah", "", "?", "ending"] {
+            assert!(told(nobody).is_empty(), "{nobody}");
+        }
+        // What told them apart finds exactly that one.
+        for found in numbers_named(&contacts, "Ana") {
+            assert_eq!(told(&found.told_apart()), [found.told_apart()]);
+        }
     }
 
     #[test]

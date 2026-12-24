@@ -329,6 +329,9 @@ pub struct DeviceServices {
     notification_lock: tokio::sync::Mutex<()>,
     #[cfg(test)]
     test_contacts: std::sync::Mutex<Option<TestContacts>>,
+    /// The note of a test contact, by its id.
+    #[cfg(test)]
+    pub(crate) test_contact_notes: std::sync::Mutex<std::collections::BTreeMap<String, String>>,
     #[cfg(test)]
     pub(crate) test_data_cut: std::sync::atomic::AtomicBool,
 }
@@ -377,6 +380,8 @@ impl DeviceServices {
             #[cfg(test)]
             test_contacts: std::sync::Mutex::new(None),
             #[cfg(test)]
+            test_contact_notes: Default::default(),
+            #[cfg(test)]
             test_data_cut: Default::default(),
         }
     }
@@ -402,6 +407,8 @@ impl DeviceServices {
             radio_lock: tokio::sync::Mutex::new(()),
             notification_lock: tokio::sync::Mutex::new(()),
             test_contacts: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            test_contact_notes: Default::default(),
             #[cfg(test)]
             test_data_cut: Default::default(),
         }
@@ -432,6 +439,8 @@ impl DeviceServices {
             radio_lock: tokio::sync::Mutex::new(()),
             notification_lock: tokio::sync::Mutex::new(()),
             test_contacts: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            test_contact_notes: Default::default(),
             #[cfg(test)]
             test_data_cut: Default::default(),
         }
@@ -966,14 +975,14 @@ impl DeviceServices {
             }
             DeviceCommand::Contacts(command) => {
                 #[cfg(test)]
-                if let crate::local::ContactsCommand::List { .. } = &command {
+                if let crate::local::ContactsCommand::List { query, .. } = &command {
                     let book = self
                         .test_contacts
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner())
                         .clone();
                     if let Some(mut book) = book {
-                        let contacts = book
+                        let mut contacts = book
                             .wait_for(Option::is_some)
                             .await
                             .map_err(|_| DaemonError::LocalTransport {
@@ -982,6 +991,16 @@ impl DeviceServices {
                             })?
                             .clone()
                             .unwrap_or_default();
+                        if let Some(query) = query {
+                            let notes = self
+                                .test_contact_notes
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            contacts.retain(|contact| {
+                                let note = notes.get(&contact.id).map_or("", String::as_str);
+                                contacts::test_finds(query, contact, note)
+                            });
+                        }
                         let total = contacts.len() as u32;
                         return Ok(DeviceResult::Contacts {
                             contacts: crate::local::ContactsResult::List {
