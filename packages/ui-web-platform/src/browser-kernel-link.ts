@@ -160,6 +160,7 @@ export function openBrowserKernelLink<TClient extends KernelLinkClient>(kernelId
     if (!deps.pairing) requireWebKernelProtocol(transport.localDaemonProtocolVersion)
   }
   const reconnect = (transport: KernelLinkClient) => {
+    if (reconnectTimer) clearTimeout(reconnectTimer)
     reconnectTimer = null
     if (closed || attempting) return
     attempting = true
@@ -173,7 +174,8 @@ export function openBrowserKernelLink<TClient extends KernelLinkClient>(kernelId
         attempting = false
         if (closed) return
         if (error instanceof KernelNeedsUpdate || error instanceof RelayAccessEndedError) { setStatus(lost(error)); return }
-        setStatus({ state: "reconnecting", reason: errorReason(error), attemptFailed: true, ...offline() })
+        // A machine slow to answer over a connection that still stands is asked again; its views keep what they have.
+        if (current.state !== "ready") setStatus({ state: "reconnecting", reason: errorReason(error), attemptFailed: true, ...offline() })
         if (closed || attempting || reconnectTimer !== null) return
         const pause = Math.min((deps.reconnectDelayMs ?? controlReconnectDelayMs) * 2 ** Math.min(failedReconnects++, 10), controlReconnectCeilingMs)
         reconnectTimer = setTimeout(() => reconnect(transport), withRetryJitter(pause, deps.random))
@@ -197,7 +199,7 @@ export function openBrowserKernelLink<TClient extends KernelLinkClient>(kernelId
       if (event.event === "transport_resumed" && !source && current.state === "ready") reconnect(transport)
     })
     transport.onControlTransportLost(() => {
-      if (closed || reconnectTimer || attempting) return
+      if (closed || (current.state !== "ready" && (reconnectTimer || attempting))) return
       setStatus({ state: "reconnecting", reason: "The connection to the relay was lost.", ...offline() })
       reconnect(transport)
     })
@@ -221,7 +223,6 @@ export function openBrowserKernelLink<TClient extends KernelLinkClient>(kernelId
       return
     }
     if (attempting || current.state !== "reconnecting") return
-    if (reconnectTimer) clearTimeout(reconnectTimer)
     reconnect(created)
   })
   return {
