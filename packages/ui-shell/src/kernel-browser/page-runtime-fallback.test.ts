@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import assert from "node:assert/strict"
 import test from "node:test"
+import { BrowserKernelRequestError } from "@chariox/kernel-transport/browser-kernel-errors"
 import { notePageSite, shownPageOfTab } from "../kernel/mirror-input-page.js"
 import { startBrowserPage } from "./page-runtime.js"
 
@@ -408,3 +409,67 @@ test("row 1667: the document the person sees is the copy's, and the video's once
   assert.equal(renderer.seenDocument!(), "seen-video")
   const closing = runtime.close(); for (const resolve of frames) resolve(false); await closing
 })
+
+// Row 2018: pages and tabs changed quickly, the kernel refused a request of a tab that had just changed, and the whole view
+// went to video with the notice "Video fallback" until the copy was asked for again.
+const hostRefusal = () => new BrowserKernelRequestError({ message: "local transport `kernel_browser` failed: browser controller `host.browser` failed with kernel_browser_failed: MD-2: host browser operation failed; refresh state or check host browser readiness (Error browser_target_not_found browser-controller-cdp.mjs:1756:13)", code: "local_transport_error" })
+const staleReference = () => new BrowserKernelRequestError({ message: "stale reference", code: "user_domain_stale_reference" })
+const busyRenderer = () => new BrowserKernelRequestError({ message: "browser controller `host.browser` failed with kernel_browser_failed: MD-2: host browser operation failed; refresh state or check host browser readiness (Error browser_cdp_timeout browser-controller-cdp.mjs:500:10)", code: "local_transport_error" })
+const noObserver = () => new Error("mirror renderer unavailable")
+
+async function refusedView(refuse: () => Error, times: number, paintsFirst: boolean) {
+  const { container, canvas } = fakeSurface()
+  const modes: string[] = [], errors: string[] = []
+  // Behind the video the copy is asked for again, so what counts is how often it was asked for when video took the view.
+  let attached = 0, displays = 0, askedBeforeVideo: number | undefined
+  const runtime = startBrowserPage(
+    {
+      client: { localDaemonProtocolVersion: 1040, send: async <T>() => ({} as T) },
+      binding: { tab_id: "t", generation: 1, device_scale_factor: 1 },
+      container, canvas, mirrorRetryMs: 5,
+      onMode: mode => { modes.push(mode); if (mode === "video") askedBeforeVideo ??= attached }, onError: message => { if (message) errors.push(message) }, onMirror() {},
+    },
+    {
+      mirror: async () => assert.fail("v2 required"),
+      mirror2: (async (_t: any, _c: any, _b: any, h: any) => {
+        const index = attached++
+        const paint = () => h.packet({ wire: 2, sequence: 1, reset: true, snapshot_complete: true, css_width: 910, css_height: 460, device_scale_factor: 1 })
+        if (paintsFirst && index === 0) setTimeout(() => { paint(); setTimeout(() => h.failure(refuse()), 2) }, 1)
+        else if (index < times) throw refuse()
+        else setTimeout(paint, 1)
+        return { renderer: { frame: {}, painted: true }, close: async () => {} }
+      }) as any,
+      display: async () => {
+        displays++
+        let closed = false
+        return { viewport: { width: 910, height: 460 }, documentId: "d1", next: async () => { await new Promise(resolve => setTimeout(resolve, 5)); return !closed }, input: async () => {}, close: async () => { closed = true } }
+      },
+    },
+  )
+  try {
+    const until = Date.now() + 1500
+    while (Date.now() < until && !(attached > times && modes.at(-1) === "mirror") && !modes.includes("video")) await new Promise(resolve => setTimeout(resolve, 2))
+    return { modes: [...modes], errors, attached, displays, askedBeforeVideo }
+  } finally { await runtime.close() }
+}
+
+for (const [name, refuse] of [["a tab that had just changed", hostRefusal], ["a stale reference", staleReference]] as const) {
+  test(`row 2018: a page refused for ${name} is asked for again, without video and without a word`, async () => {
+    const opened = await refusedView(refuse, 2, false)
+    assert.deepEqual(opened, { modes: ["mirror"], errors: [], attached: 3, displays: 0, askedBeforeVideo: undefined })
+    const shown = await refusedView(refuse, 1, true)
+    assert.ok(!shown.modes.includes("video") && shown.modes.at(-1) === "mirror", shown.modes.join())
+    assert.deepEqual([shown.errors, shown.attached, shown.displays], [[], 2, 0])
+  })
+  test(`row 2018: a page that stays refused for ${name} is shown as video after two more tries`, async () => {
+    const seen = await refusedView(refuse, 99, false)
+    assert.deepEqual([seen.modes[0], seen.askedBeforeVideo], ["video", 3])
+  })
+}
+
+for (const [name, refuse] of [["whose copy cannot be made", noObserver], ["whose renderer is busy", busyRenderer]] as const) {
+  test(`row 2018: a page ${name} goes to video at once`, async () => {
+    const seen = await refusedView(refuse, 99, false)
+    assert.deepEqual([seen.modes[0], seen.askedBeforeVideo], ["video", 1])
+  })
+}

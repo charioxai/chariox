@@ -25,6 +25,11 @@ import { Mirror2RegionConsumer, pageRegionMinimumProtocolVersion, type Mirror2Re
 import { BrowserMirrorFlow, MirrorAttachmentChanged, MirrorFlowClosed } from "./mirror-transport.js"
 
 const UNWATCHED="unwatched"
+/** A refusal that speaks of the tab or the browser, not of what the page shows: the tab changed, went, or the browser was not ready. */
+const refusedForNow=(error:unknown):boolean=>error instanceof MirrorAttachmentChanged||error instanceof BrowserKernelRequestError
+  &&(error.code==="user_domain_stale_reference"
+    ||error.code==="local_transport_error"&&(/\bMP-11: stale mirror input epoch\b/.test(error.message)
+      ||/\bkernel_browser_failed: MD-2: (?:host browser operation failed; refresh state|browser operation failed:)/.test(error.message)))
 export type BrowserPaintMode = "mirror" | "video" | "recovering" | "unavailable"
 // A navigation preview is native video by design until the mirror takes over; only a page the
 // mirror cannot show is a fallback (r47 BBC: every navigation read "Video fallback" for ~5 s).
@@ -566,6 +571,7 @@ export function startBrowserPage(options: {
       // queue, so the retry waits longer each time instead of the short ladder of an ordinary refusal.
       const busyStart=options.mirrorBusyRetryMs??8000
       let busyWait=busyStart
+      let refusals=0,refusedAt=-Infinity
       for (let backoff=options.mirrorRetryMs??250; active; backoff=Math.min(4000,backoff*2)) {
         if(!promotedMirrorRun){
           if(displayReady&&!displayReady.value){await waitForReadiness(displayReady,retryAbort.signal);if(!active)return;backoff=options.mirrorRetryMs??250}
@@ -597,6 +603,15 @@ export function startBrowserPage(options: {
         // DOM mirror + region video and retry rather than flipping to whole-page "Video fallback".
         // An explicit kernel fallback still selects video for non-DOM content.
         const linkRecovery=isTypingLinkFailure(ended.failure)||Boolean(heldMirror&&ended.failure instanceof Error&&/^(link resumed|layout changed)$/.test(ended.failure.message))
+        // Row 2018: such a refusal says nothing against the page's copy, so it is asked for again before video takes the view.
+        // At most twice, and again only after ten seconds without one; no word is said and the last picture stays.
+        // A renderer that did not answer in time is busy: the next try waits for seconds, so video shows the page meanwhile.
+        if(!ended.kernelFallback&&refusedForNow(ended.failure)&&!/browser_cdp_timeout/.test((ended.failure as Error).message)){
+          const now=performance.now()
+          if(now-refusedAt>10_000)refusals=0
+          refusedAt=now
+          if(++refusals<=2){diagnostic("mirror_refused_retry",ended.failure,{wire:2});await visibleAfter(options.canvas.ownerDocument,backoff,()=>active,retrySignal());continue}
+        }
         if (options.videoFallback !== false && (!linkRecovery || ended.kernelFallback)) {
           const transient=ended.kernelFallback&&/^(byte_budget|node_budget|observer_unavailable)$/.test(String(ended.failure))
           // A kernel run without the DOM mirror refuses every subscription: video is its view. Asking again closed that
@@ -672,11 +687,7 @@ export function startBrowserPage(options: {
           } else {
           // Refresh read-only state after a structured stale reference or host refusal.
           // Closing the renderer drops queued gestures; no input is replayed.
-          retry=active&&(refusal instanceof MirrorAttachmentChanged||refusal instanceof BrowserKernelRequestError
-            &&(refusal.code==="user_domain_stale_reference"
-              ||refusal.code==="local_transport_error"&&(/\bMP-11: stale mirror input epoch\b/.test(refusal.message)
-                ||/\bkernel_browser_failed: MD-2: (?:host browser operation failed; refresh state or check host browser readiness|browser operation failed:)/.test(refusal.message))))
-            &&++staleRefusals<=2
+          retry=active&&refusedForNow(refusal)&&++staleRefusals<=2
           }
         } finally {attachmentFlow.close();await mirror?.close().catch(()=>{});mirror=undefined}
       } while (active&&retry)
