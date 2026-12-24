@@ -51,7 +51,9 @@ const COUNTRIES: &str = "\
     960:900 961:80,90,91 962:70,85,9 963 964 965 966:9 967 968:900 970:1 971:70,90 972:12,17,19 \
     973:8,9 974 975 976 977 992 993 994:90 995 996 998";
 
-/// A service's short number written with a country code is shorter than any subscriber's.
+/// A service's short number written with a country code is shorter than nearly any subscriber's. In
+/// the few countries whose ordinary numbers are as short (Saint Helena, the Cook Islands, the
+/// Falkland Islands) every number asks.
 const SHORTEST_ORDINARY_DIGITS: usize = 9;
 
 pub(crate) fn costs_extra(peer: &str) -> bool {
