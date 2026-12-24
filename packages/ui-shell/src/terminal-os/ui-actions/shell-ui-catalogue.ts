@@ -1963,7 +1963,7 @@ export const shellUiDeclarations = [
   },
   {
     "name": "room.job",
-    "description": "Show a queued or running Room process in Machines, run it on a remote VM, or stop it, as the process stripe buttons do.",
+    "description": "Show a queued or running Room process in Machines, or stop it, as the process stripe buttons do.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -1991,7 +1991,6 @@ export const shellUiDeclarations = [
           "type": "string",
           "enum": [
             "show_in_machines",
-            "run_remotely",
             "stop"
           ]
         }
@@ -4312,6 +4311,7 @@ export const personOnlyControlNames = [
   "agent.setting",
   "agent.usage_limit",
   "room.remote_jobs",
+  "machine.acquire",
   "machine.action",
   "machine.process"
 ] as const

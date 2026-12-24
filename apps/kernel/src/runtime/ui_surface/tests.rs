@@ -192,6 +192,7 @@ fn the_shell_catalogue_is_the_full_first_pass_without_person_only_actions() {
         "environment.proposal",
         "environment.entry",
         "machine.rent",
+        "machine.acquire",
         "machine.action",
         "machine.process",
         "notifications.start_machine",

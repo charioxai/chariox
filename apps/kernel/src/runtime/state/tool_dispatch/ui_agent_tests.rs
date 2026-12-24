@@ -547,6 +547,34 @@ fn a_prompt_from_the_terminal_ui_leaves_the_turn_to_the_only_open_screen() {
 }
 
 #[test]
+fn an_agent_cannot_press_run_on_a_vm_at_a_waiting_command() {
+    run_in_large_stack(async {
+        let world = world();
+        let (mut mine, _) = world.surface("sub-mine", "relay-client-7", "Mac · Chrome");
+        let vm = json!({"room": "r", "process_id": "job-1", "action": "run_remotely"});
+        for (tool, arguments) in [
+            (
+                "chariox.ui_invoke",
+                json!({"action": "room.job", "input": vm}),
+            ),
+            (
+                "chariox.ui_batch",
+                json!({"steps": [{"action": "room.job", "input": vm}]}),
+            ),
+        ] {
+            let (_, refused) = world.tool(tool, arguments).await;
+            let said = refused.to_string();
+            assert!(said.contains("person_only"), "{tool}: {said}");
+            assert!(said.contains("chariox.machines.acquire"), "{tool}: {said}");
+        }
+        assert!(
+            mine.events.try_recv().is_err(),
+            "nothing reaches the screen"
+        );
+    });
+}
+
+#[test]
 fn the_agents_stop_cancels_its_call_in_flight() {
     run_in_large_stack(async {
         let world = world();

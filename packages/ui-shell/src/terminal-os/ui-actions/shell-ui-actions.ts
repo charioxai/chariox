@@ -96,8 +96,6 @@ export interface ShellUiContext {
   readonly linkCarriers?: LinkCarriers
   /** Opens the Machines window on a waiting process row, as RoomWork's Show in Machines button does. */
   readonly openMachinesRow?: (processId: string) => void
-  /** Moves a queued or running Room process onto a remote VM, as RoomWork's Run on a VM button does. */
-  readonly startRemoteJob?: (agent: AgentRef, processId: string) => Promise<void>
   /** Opens a workflow run in its Room's Workflows view. */
   readonly openWorkflowRun?: (kernelId: KernelId, roomId: string, title: string, workflowId: string, runId: string) => void
   /** Opens an installed App's view in its own window. */
@@ -1129,14 +1127,8 @@ export function runShellUiAction(context: ShellUiContext, action: string, input:
         context.openMachinesRow(processId)
         return { room: entry.room.title, process_id: processId, action: actionArg }
       }
-      if (actionArg === "run_remotely") {
-        if (!context.startRemoteJob) fail("remote_jobs_unavailable", "Running jobs remotely is unavailable in this shell")
-        const agentId = agentOf(entry, text(input, "agent")) ?? entry.agents[0]?.id ?? fail("agent_not_found", `Room "${entry.room.title}" has no agents`)
-        return context.startRemoteJob({ kernelId: kernel.id, sessionId: entry.room.id, agentId }, processId).then(
-          () => ({ room: entry.room.title, process_id: processId, action: actionArg }),
-          error => fail("remote_job_failed", error instanceof Error ? error.message : String(error)),
-        )
-      }
+      // An older kernel still lets "run_remotely" through: it must neither order a paid machine nor stop the command.
+      if (actionArg !== "stop") fail("person_only", `Only the person can do "${actionArg}" with a process. Ask for a machine of your own with chariox.machines.acquire`)
       return stopRoomProcess(context.navigator, kernel.id, entry.room.id, processId).then(result => {
         if (!result.ok) fail(result.code, result.reason)
         return { room: entry.room.title, process_id: processId, stopped: true }
@@ -1277,7 +1269,7 @@ export function shellUiControl(action: string, input: Input, focusedWindowId: st
     case "panel.open": case "room.open": case "room.star": case "project.open": case "project.pin":
     case "room.archive": case "room.delete": case "room.rename": case "workflow.open": case "environment.open": case "agent.setting":
     case "room.app_open": case "room.agent_hide": case "room.agent_delete": case "room.invite": case "room.remote_jobs": case "room.extensions":
-    case "interaction.answer": case "room.sudo": case "agent.usage_limit": case "agent.queue": case "agent.trigger": case "room.job": case "workflow.run_action": case "agent.reparent": case "agent.wait_cancel": return "dock:menu"
+    case "interaction.answer": case "room.sudo": case "agent.usage_limit": case "agent.queue": case "agent.trigger": case "room.job": case "machine.acquire": case "workflow.run_action": case "agent.reparent": case "agent.wait_cancel": return "dock:menu"
     case "panel.pin": return "panel:pin"
     case "panel.width": return "panel:width"
     case "panel.filter": case "panel.group": case "panel.hidden": return "panel:filters"

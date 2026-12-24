@@ -783,7 +783,6 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, assista
       // A command goes to the window the call named, rendered by then: its change above is flushed before the command looks for it.
       roomPane: roomPaneCommandIn, roomTerminal: roomTerminalCommandIn, agentPane: agentPaneCommandIn,
       openMachinesRow,
-      ...(remoteJobs ? { startRemoteJob: (agent, processId) => remoteJobs.start(agent, processId) } : {}),
       openWorkflowRun: (kernelId, roomId, title, workflowId, runId) => {
         popouts.changeWindows({ kind: "room", tab: { id: "", title, kind: "room", kernel: kernelId, roomId, roomViews: ["agents", "workflows"], activeRoomView: "workflows", workflowId, workflowRunId: runId } })
       },
