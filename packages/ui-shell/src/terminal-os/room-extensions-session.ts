@@ -102,8 +102,8 @@ export function startRoomExtensions(link: KernelLink, roomId: string, preferredA
   let closed = false
   let agents: readonly ScopeAgent[] = []
   let generation = 0
-  /** The remembered list is on screen and the machine has not answered yet. */
-  let choosing = before !== null
+  /** The agent whose remembered list is on screen while the machine has not answered yet. */
+  let unanswered = before ? preferredAgentId : null
   // Counts the times the link announced it is ready; a read that failed while one passed is read again.
   let readyAnnouncements = 0
   let environments: ReturnType<typeof extensionEnvironmentListFromResponse> = []
@@ -119,9 +119,12 @@ export function startRoomExtensions(link: KernelLink, roomId: string, preferredA
     const announced = readyAnnouncements
     const initial = agent.extensionGrants.map(grantKey)
     const current = state.get(), known = remembered?.read(agent.id) ?? null
-    // What the person ticked over the remembered list stays ticked when the machine's answer takes its place.
-    const draft = choosing && current.agentId === agent.id && extensionsChanged(current) ? current.draft : initial
-    choosing = false
+    // What the person changed over the remembered list of this agent is changed in the machine's answer too, and nothing else is.
+    const draft = unanswered !== agent.id ? initial : [
+      ...initial.filter(key => !current.applied.includes(key) || current.draft.includes(key)),
+      ...current.draft.filter(key => !current.applied.includes(key) && !initial.includes(key)),
+    ]
+    unanswered = null
     set({ phase: "loading", reason: "", rows: known?.rows ?? [], listed: known !== null, applied: initial, draft, notice: null })
     try {
       if (agent.directory === "") throw new Error("The machine names no workspace for this agent, so its extensions cannot be listed.")
@@ -142,7 +145,9 @@ export function startRoomExtensions(link: KernelLink, roomId: string, preferredA
         ...scripts.map((script): ExtensionRow => ({ key: `script:${script.name}`, kind: "script", name: script.name, detail: script.description ?? script.runtime ?? "", credentialRequired: false, runtime: script.runtime ?? null })),
         ...connectors.map((connector): ExtensionRow => ({ key: `connector:${connector.name}`, kind: "connector", name: connector.name, detail: connector.description ?? "", credentialRequired: connector.credential?.required === true, runtime: null })),
       ]
-      set({ phase: "ready", rows, listed: true })
+      // A tick on something that is no longer installed has no row any more and cannot be applied.
+      const { applied, draft } = state.get()
+      set({ phase: "ready", rows, listed: true, draft: draft.filter(key => applied.includes(key) || rows.some(row => row.key === key)) })
       keep(agent.id)
     } catch (error) {
       if (closed || mine !== generation) return
@@ -261,10 +266,17 @@ export function startRoomExtensions(link: KernelLink, roomId: string, preferredA
     state,
     chooseAgent(agentId) {
       if (fixedAgent && agentId !== preferredAgentId) return
+      if (agentId === state.get().agentId) return
       const agent = agents.find(candidate => candidate.id === agentId)
-      if (!agent || agentId === state.get().agentId) return
-      set({ agentId })
-      void listFor(agent)
+      if (agent) {
+        set({ agentId })
+        void listFor(agent)
+      } else if (agents.length === 0 && state.get().agents.some(candidate => candidate.id === agentId)) {
+        // Chosen among the remembered agents before the machine answered: its answer then lists this one.
+        const known = remembered?.read(agentId) ?? null
+        unanswered = agentId
+        set({ agentId, rows: known?.rows ?? [], listed: known !== null, applied: known?.applied ?? [], draft: known?.applied ?? [], notice: null })
+      }
     },
     toggle(key) { set({ draft: state.get().draft.includes(key) ? state.get().draft.filter(candidate => candidate !== key) : [...state.get().draft, key], notice: null }) },
     search(text) { if (text !== state.get().search) set({ search: text }) },

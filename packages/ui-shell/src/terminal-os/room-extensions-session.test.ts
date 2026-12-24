@@ -5,12 +5,12 @@ import test from "node:test"
 import type { RoomExtensions } from "@chariox/terminal-domain"
 import { startRoomExtensions } from "./room-extensions-session.js"
 
-/** A machine that answers when the test says so: one agent that may use `search`, with `search` and `mail` installed. */
-function machine() {
+/** A machine that answers when the test says so. Without other words: one agent that may use `search`, with `search` and `mail` installed. */
+function machine(agents: Readonly<Record<string, readonly string[]>> = { a: ["search"] }, installed: readonly string[] = ["search", "mail"]) {
   const waiting: (() => void)[] = []
   const answers: Record<string, unknown> = {
-    GetRoomListSnapshot: { RoomListSnapshot: { snapshot: { schema_version: 14, inventory_version: "v", structural_version: "s", activity_revision: "a", sessions: [{ id: "r", status: "Active", directory: "/work", agents: [{ id: "a", alias: "agent-1", extension_grants: [{ kind: "mcp", name: "search" }] }] }] } } },
-    ListMcpServers: { McpServersListed: { mcps: [{ name: "search" }, { name: "mail" }] } }, ListScripts: { ScriptsListed: { scripts: [] } }, ListConnectors: { ConnectorsListed: { connectors: [] } },
+    GetRoomListSnapshot: { RoomListSnapshot: { snapshot: { schema_version: 14, inventory_version: "v", structural_version: "s", activity_revision: "a", sessions: [{ id: "r", status: "Active", directory: "/work", agents: Object.entries(agents).map(([id, may]) => ({ id, alias: `agent-${id}`, extension_grants: may.map(name => ({ kind: "mcp", name })) })) }] } } },
+    ListMcpServers: { McpServersListed: { mcps: installed.map(name => ({ name })) } }, ListScripts: { ScriptsListed: { scripts: [] } }, ListConnectors: { ConnectorsListed: { connectors: [] } },
     ListEnvironments: { EnvironmentsListed: { environments: [] } }, ListCredentials: { CredentialsListed: { credentials: [] } },
   }
   const link = {
@@ -39,4 +39,45 @@ test("the Extensions of an agent stand there at once when they are opened again,
   assert.deepEqual(now(), { phase: "ready", agentId: "a", listed: true, rows: ["search", "mail"], applied: ["mcp:search"], draft: ["mcp:search", "mcp:mail"] })
   assert.deepEqual(known.kept.get("a")!.applied, ["mcp:search"], "a tick that is not applied is not remembered")
   reopened.close()
+})
+
+/** The view opened again over what was known of the agents, before the machine answers. */
+async function reopened(known: ReturnType<typeof memory>, then: ReturnType<typeof machine>, before = machine({ a: ["search"], b: ["mail"] }, ["search", "mail", "maps"])) {
+  for (const agent of ["a", "b"]) { const once = startRoomExtensions(before.link, "r", agent, () => {}, false, known); await before.answer(); once.close() }
+  const session = startRoomExtensions(then.link, "r", "a", () => {}, false, known)
+  return { session, now: () => { const { phase, agentId, rows, applied, draft } = session.state.get(); return { phase, agentId, rows: rows.map(row => row.name), applied, draft } } }
+}
+
+test("only what the person changed is changed when the machine's list is another one than the remembered", async () => {
+  const then = machine({ a: ["mail"] }), { session, now } = await reopened(memory(), then)
+  session.toggle("mcp:maps")
+  await then.answer()
+  // `search` was taken away and `mail` given elsewhere, and `maps` is gone: none of them may stand there as this person's change.
+  assert.deepEqual(now(), { phase: "ready", agentId: "a", rows: ["search", "mail"], applied: ["mcp:mail"], draft: ["mcp:mail"] })
+  session.close()
+
+  const more = machine({ a: ["search", "mail"] }), second = await reopened(memory(), more)
+  second.session.toggle("mcp:search")
+  await more.answer()
+  assert.deepEqual(second.now(), { phase: "ready", agentId: "a", rows: ["search", "mail"], applied: ["mcp:search", "mcp:mail"], draft: ["mcp:mail"] })
+  second.session.close()
+})
+
+test("ticks for an agent that is gone do not go to another agent", async () => {
+  const then = machine({ b: ["mail"] }), { session, now } = await reopened(memory(), then)
+  session.toggle("mcp:mail"); session.toggle("mcp:search")
+  await then.answer()
+  assert.deepEqual(now(), { phase: "ready", agentId: "b", rows: ["search", "mail"], applied: ["mcp:mail"], draft: ["mcp:mail"] })
+  session.close()
+})
+
+test("another agent can be chosen before the machine answers", async () => {
+  const then = machine({ a: ["search"], b: ["mail"] }), { session, now } = await reopened(memory(), then)
+  session.toggle("mcp:mail")
+  session.chooseAgent("b")
+  assert.deepEqual(now(), { phase: "loading", agentId: "b", rows: ["search", "mail", "maps"], applied: ["mcp:mail"], draft: ["mcp:mail"] })
+  session.toggle("mcp:search")
+  await then.answer()
+  assert.deepEqual(now(), { phase: "ready", agentId: "b", rows: ["search", "mail"], applied: ["mcp:mail"], draft: ["mcp:mail", "mcp:search"] })
+  session.close()
 })
