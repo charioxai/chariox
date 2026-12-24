@@ -1,4 +1,3 @@
-use crate::runtime::bounded_process::BoundedChildExt as _;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
@@ -9,7 +8,6 @@ use std::time::{Duration, Instant};
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use wait_timeout::ChildExt;
 
 #[cfg(test)]
 use super::browser_controller_action::BrowserDialogAction;
@@ -347,12 +345,12 @@ impl ShutdownHandle {
         live.pending_responses
             .fail_all("browser controller killed during shutdown");
         // Signal the verified owned process group BEFORE locking `live.child`: if
-        // `terminate_child` holds `child.lock()` during `wait_timeout`, SIGKILL wakes it
-        // immediately instead of letting `force_kill()` block until `wait_timeout` expires.
+        // `terminate_child` holds `child.lock()` while it waits, SIGKILL wakes it
+        // immediately instead of letting `force_kill()` block until that wait expires.
         live.owned_group.signal();
         let mut child = live.child.lock().unwrap_or_else(|error| error.into_inner());
         let _ = child.kill();
-        let _ = child.bounded_wait();
+        let _ = live.owned_group.reap(&mut child);
         true
     }
 }
@@ -444,10 +442,12 @@ impl BrowserControllerProcessStdioBackend {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt;
-            command.process_group(0);
+        if self.host {
+            // Row 2071: Chrome's helpers leave their parents at once; the session proves them ours all the same.
+            owned_process_group::lead_session(&mut command);
+        } else {
+            #[cfg(unix)]
+            std::os::unix::process::CommandExt::process_group(&mut command, 0);
         }
         if self.host {
             // MD-2: browser descendants receive OS display settings, never provider/control secrets.
@@ -504,13 +504,11 @@ impl BrowserControllerProcessStdioBackend {
         if let Some(frames) = &direct_frames {
             frames.bind_controller(child.id());
         }
-        let mut owned_group = owned_process_group::OwnedProcessGroup::new(child.id());
-        if self.host {
-            if let Err(error) = owned_group.start_tracking() {
-                kill_owned_child(&mut child, &mut owned_group);
-                return Err(format!("failed to track browser descendants: {error}"));
-            }
-        }
+        let mut owned_group = if self.host {
+            owned_process_group::OwnedProcessGroup::of_session(child.id())
+        } else {
+            owned_process_group::OwnedProcessGroup::new(child.id())
+        };
         let stdin = child.stdin.take().ok_or_else(|| {
             kill_owned_child(&mut child, &mut owned_group);
             "browser controller did not expose stdin".to_string()
@@ -992,11 +990,16 @@ impl BrowserControllerProcessStdioBackend {
             .lock()
             .map_err(|_| "controller child lock poisoned")?;
         let process_id = child.id();
-        let status = child
-            .try_wait()
-            .map_err(|error| format!("failed to inspect browser controller: {error}"))?;
-        drop(child);
-        if let Some(status) = status {
+        if process.owned_group.exited() {
+            // MD-2: signal before the reap, while the group's number is still ours.
+            if self.host {
+                process.owned_group.signal();
+            }
+            let status = process
+                .owned_group
+                .reap(&mut child)
+                .map_err(|error| format!("failed to inspect browser controller: {error}"))?;
+            drop(child);
             // A controller killed by a signal (the OOM killer) writes no error line of its own.
             crate::logging::warn_with_fields(
                 "daemon.browser_controller",
@@ -1007,10 +1010,6 @@ impl BrowserControllerProcessStdioBackend {
                     "signal": std::os::unix::process::ExitStatusExt::signal(&status),
                 }),
             );
-            // MD-2: reparented descendants must match identities recorded while owned.
-            if self.host {
-                process.owned_group.signal();
-            }
             self.process.take();
             self.shutdown_handle.clear();
             return Ok(Some(process_id));
@@ -1690,7 +1689,7 @@ fn read_controller_responses(
             Ok(response) => {
                 // Cold capture/encoder replacement returns an independent frame.
                 // Record lifecycle identities before publishing it; deltas never
-                // scan here. The observer covers launches during idle/failed RPCs.
+                // scan here.
                 if response.result.as_ref().is_some_and(|v| {
                     v.pointer("/display_frame/key")
                         .and_then(serde_json::Value::as_bool)
@@ -1734,19 +1733,10 @@ fn terminate_child(
     group: &mut owned_process_group::OwnedProcessGroup,
     timeout: Duration,
 ) {
-    let _ = child.wait_timeout(timeout);
+    // Not reaped here: that would give up the proof for whatever outlives the controller.
+    group.wait_exited(timeout);
     // MD-4: even a successful shutdown can leave recorded browser descendants.
     kill_owned_child(child, group);
-}
-
-fn kill_child(child: &mut Child) {
-    // A reaped child's PID may already belong to someone else, and the group
-    // is anchored to the PID's identity; only an unreaped child is pinned.
-    if !matches!(child.try_wait(), Ok(None)) {
-        return;
-    }
-    let mut group = owned_process_group::OwnedProcessGroup::new(child.id());
-    kill_owned_child(child, &mut group);
 }
 
 fn kill_owned_child(child: &mut Child, group: &mut owned_process_group::OwnedProcessGroup) {
@@ -1756,7 +1746,7 @@ fn kill_owned_child(child: &mut Child, group: &mut owned_process_group::OwnedPro
     // MD-4: preserve start identities recorded before the controller exited.
     group.signal();
     let _ = child.kill();
-    let _ = child.bounded_wait();
+    let _ = group.reap(child);
 }
 
 /// `browser.reconcile` parameters for both the barrier and observation paths.

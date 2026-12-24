@@ -195,7 +195,7 @@
       "kind": "rust-group",
       "text": "libc::kill(-(self.root as i32), libc::SIGKILL);",
       "count": 1,
-      "reason": "MP-11 verified group send: the root's start identity is recorded while it is an unreaped child and every live member is proven ours by start identity before the send."
+      "reason": "MP-11 verified group send: the root leads a session of its own, which nobody outside can join, and is still our unreaped child at the send; otherwise the root's start identity is recorded while it is an unreaped child and every live member is proven ours by start identity before the send."
     },
     {
       "path": "apps/kernel/src/runtime/containment.rs",

@@ -9,6 +9,7 @@ pub(super) struct PendingAction {
     cancellation_response: pending_responses::PendingResponse<BrowserControllerRpcResponse>,
     stdin: Arc<Mutex<ChildStdin>>,
     child: Arc<Mutex<Child>>,
+    owned_group: owned_process_group::OwnedProcessGroup,
     timeout: Duration,
 }
 
@@ -85,6 +86,7 @@ impl StdioOwnership {
             cancellation_response,
             stdin: Arc::clone(&process.stdin),
             child: Arc::clone(&process.child),
+            owned_group: process.owned_group.witness(),
             timeout: backend
                 .timeout
                 .saturating_add(Duration::from_millis(timeout_ms)),
@@ -94,7 +96,7 @@ impl StdioOwnership {
 
 impl PendingAction {
     pub(super) fn wait(
-        self,
+        mut self,
         signal: &cancellation::CancellationSignal,
     ) -> Result<BrowserControllerRpcResponse, String> {
         let started = Instant::now();
@@ -143,7 +145,10 @@ impl PendingAction {
             if remaining.is_zero() {
                 if signal.requested() {
                     // Retain the original Child, so a replacement process is never fenced.
-                    kill_child(&mut self.child.lock().unwrap_or_else(|error| error.into_inner()));
+                    kill_owned_child(
+                        &mut self.child.lock().unwrap_or_else(|error| error.into_inner()),
+                        &mut self.owned_group,
+                    );
                     signal.confirm_fence();
                     return Ok(BrowserControllerRpcResponse {
                         id: Some(self.request_id),
