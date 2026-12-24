@@ -434,6 +434,6 @@ const KernelRoomBrowser = memo(function KernelRoomBrowser({ chooseRoom, selected
   const agentLine = useMemo(() => roomAgentLine(agents), [agents])
   return <section tabIndex={-1} data-room-browser className="room-browser" aria-label="Room browser" ref={section}>
     {/* Until the kernel's browser link is up the window shows the loading mark, never a blank body (docs/CLIENT_DATA_PLANE.md 11.4, W9). */}
-    {browser ? <KernelBrowserModal chooseRoom={chooseRoom} embedded open suspendSurfaces={suspended} controller={browser.controller} agentLine={agentLine} onFailure={logFailure} onActionFailure={notifyActionFailure} /> : <LoadingMark />}
+    {browser ? <KernelBrowserModal key={`${kernelId}\0${parkKey}`} chooseRoom={chooseRoom} embedded open suspendSurfaces={suspended} controller={browser.controller} agentLine={agentLine} onFailure={logFailure} onActionFailure={notifyActionFailure} /> : <LoadingMark />}
   </section>
 })

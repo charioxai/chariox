@@ -197,9 +197,21 @@ export function KernelBrowserModal({ controller, open, suspendSurfaces = false, 
     }
   }, [url, current?.tab.tab_id, awaitingNewTab])
   // The shown view stays painted until the incoming one has painted (tab switch, close, new Tab).
-  const [held, setShown] = useState<BrowserView | null>(null)
+  // Bind held state to the active controller so switching Rooms never retains an old Room's view.
+  const [heldState, setHeldState] = useState<{ readonly controller: KernelBrowserController; readonly view: BrowserView } | null>(null)
+  const held = heldState?.controller === controller ? heldState.view : null
+  const setShown = useCallback(
+    (next: BrowserView | null | ((previous: BrowserView | null) => BrowserView | null)) => {
+      setHeldState(previousState => {
+        const previous = previousState?.controller === controller ? previousState.view : null
+        const resolved = typeof next === "function" ? next(previous) : next
+        return resolved ? { controller, view: resolved } : null
+      })
+    },
+    [controller],
+  )
   const shown = current ? held ?? current : null
-  useEffect(() => { if (!current) setShown(null); else if (!held) setShown(current) }, [current, held])
+  useEffect(() => { if (!current) setShown(null); else if (!held) setShown(current) }, [current, held, setShown])
   const incoming = current && shown && viewKey(current) !== viewKey(shown) ? current : null
   // Row 486: a switch to another Tab takes effect at once. Until the new Tab paints, the page area shows
   // that Tab's own last picture (or nothing) with a loading indicator, never the previous Tab's picture. The same
@@ -225,7 +237,12 @@ export function KernelBrowserModal({ controller, open, suspendSurfaces = false, 
   }, [open, current?.tab.tab_id, current?.generation, current?.attachmentRevision, controller, cancelPendingClaim])
   // A Tab shown moments ago is still attached and painted (BROWSER-UX-14): it comes back at once.
   const paintedKeys = useRef(new Set<string>())
-  useLayoutEffect(() => { if (incoming && paintedKeys.current.has(viewKey(incoming))) setShown(incoming) }, [incoming])
+  const paintedController = useRef(controller)
+  if (paintedController.current !== controller) {
+    paintedController.current = controller
+    paintedKeys.current.clear()
+  }
+  useLayoutEffect(() => { if (incoming && paintedKeys.current.has(viewKey(incoming))) setShown(incoming) }, [incoming, setShown])
   const [paintMode,setPaintMode]=useState<BrowserPaintMode|null>(null),[preview,setPreview]=useState<NavigationPreview|null>(null),[displayError,setDisplayError]=useState<string|null>(null),[bandError,setBandError]=useState<string|null>(null)
   // Only the Tab being shown reports its mode and errors; a hidden, retained one stays quiet.
   const [modeReports,setModeReports]=useState(0)
@@ -337,8 +354,30 @@ export function KernelBrowserModal({ controller, open, suspendSurfaces = false, 
     if (!frontKeys.has(viewKey(view))) { background.push(view); backgroundSet.add(view) }
   }
   const currentKey = current ? viewKey(current) : null
+  const shownKey = shown ? viewKey(shown) : null
+  // Row 2253: while suspended (phone off-screen, locked, or dark), keep ONLY the single foreground page that was
+  // already mounted and painted when suspension began; never mount a different tab while suspended, and drop
+  // unmounted background tabs from paintedKeys so switching to them later shows loading until they repaint.
+  const suspendedKeyRef = useRef<string | null>(null)
+  const suspendedControllerRef = useRef(controller)
+  if (suspendedControllerRef.current !== controller) {
+    suspendedControllerRef.current = controller
+    suspendedKeyRef.current = null
+  }
+  if (!suspendSurfaces) {
+    suspendedKeyRef.current = open && shownKey && shownKey === currentKey && paintedKeys.current.has(shownKey) ? shownKey : null
+  } else if (!open || !currentKey || currentKey !== suspendedKeyRef.current) {
+    suspendedKeyRef.current = null
+  }
+  const suspendedKept = suspendSurfaces && suspendedKeyRef.current && shown && shownKey === suspendedKeyRef.current ? shown : null
   // One stable DOM order (moving an iframe reloads it): oldest attachment first.
-  const layers = suspendSurfaces ? [] : [...front, ...background].sort((a, b) => (a.attachmentRevision ?? 0) - (b.attachmentRevision ?? 0))
+  const layers = suspendSurfaces
+    ? (suspendedKept ? [suspendedKept] : [])
+    : [...front, ...background].sort((a, b) => (a.attachmentRevision ?? 0) - (b.attachmentRevision ?? 0))
+  const mountedKeys = new Set(layers.map(viewKey))
+  for (const key of paintedKeys.current) {
+    if (!mountedKeys.has(key)) paintedKeys.current.delete(key)
+  }
   // A fresh browser's first open (cold Chrome on a new machine takes seconds) shows the home
   // Tab opening, never an empty strip over a blank page (BROWSER-UX-01).
   const waiting = !current && !controller.error && (controller.busy || !controller.stateLoaded || !controller.homeOpened)
@@ -446,11 +485,12 @@ export function KernelBrowserModal({ controller, open, suspendSurfaces = false, 
   const session = renderSession()
   const pages = layers.map(view => {
     const key = viewKey(view)
-    const isBackground = backgroundSet.has(view)
-    const isCurrentView = currentKey !== null && key === currentKey
+    const isSuspendedLayer = suspendSurfaces && view === suspendedKept
+    const isBackground = backgroundSet.has(view) || isSuspendedLayer
+    const isCurrentView = !suspendSurfaces && currentKey !== null && key === currentKey
     return <div key={key} className="kernel-browser-layer" data-incoming={view === incoming || undefined} data-left={view === leaving || undefined}
-      data-background={isBackground || undefined} inert={view === incoming || isBackground || windowFront || !isCurrentView}>
-      <BrowserPageSurface view={view} quiet={embedded} displayReady={controller.displayReadinessFor(view.generation, view.attachmentRevision)} retention={controller.retention} resizeCache={controller.resizeCache} track={controller.trackPage} registerHistoryPreview={controller.registerHistoryPreview} contextMenuActions={{ openTab: url => { void controller.open(url) }, back: () => { void controller.history("back") }, forward: () => { void controller.history("forward") }, reload: () => { void controller.reload() }, canGoBack: Boolean(historyAvailable && view.tab.can_go_back), canGoForward: Boolean(historyAvailable && view.tab.can_go_forward) }} pointer={isCurrentView ? pointer : null} anchor={native ? "top" : "center"} current={(embedded || !!area) && view !== incoming && !isBackground && isCurrentView} covered={windowFront} layoutSettled={sizeSettled && !(phone && (editing || phoneKeyboardSettling))} onNavigation={onNavigation} onPlaying={onPlaying} onMode={onMode} onError={onError} onPainted={onPainted} onViewport={onPageViewport} onGeneration={onGeneration} onActivity={onActivity} />
+      data-background={isBackground || undefined} inert={suspendSurfaces || view === incoming || isBackground || windowFront || !isCurrentView}>
+      <BrowserPageSurface view={view} quiet={embedded} displayReady={controller.displayReadinessFor(view.generation, view.attachmentRevision)} retention={controller.retention} resizeCache={controller.resizeCache} track={controller.trackPage} registerHistoryPreview={controller.registerHistoryPreview} contextMenuActions={{ openTab: url => { void controller.open(url) }, back: () => { void controller.history("back") }, forward: () => { void controller.history("forward") }, reload: () => { void controller.reload() }, canGoBack: Boolean(historyAvailable && view.tab.can_go_back), canGoForward: Boolean(historyAvailable && view.tab.can_go_forward) }} pointer={isCurrentView ? pointer : null} anchor={native ? "top" : "center"} current={(embedded || !!area) && view !== incoming && !isBackground && isCurrentView} covered={windowFront} suspended={suspendSurfaces} layoutSettled={sizeSettled && !(phone && (editing || phoneKeyboardSettling))} onNavigation={onNavigation} onPlaying={onPlaying} onMode={onMode} onError={onError} onPainted={onPainted} onViewport={onPageViewport} onGeneration={onGeneration} onActivity={onActivity} />
     </div>
   })
   return <><section ref={windowElement} role={embedded ? "region" : "dialog"} aria-modal={embedded ? undefined : "false"} data-embedded={embedded || undefined} data-phone={phone || undefined} data-suspended={suspendSurfaces ? "true" : undefined} aria-hidden={!open || undefined} inert={!open} className="kernel-browser-window" aria-label="Browser" onWheelCapture={event => { if (event.isTrusted && !(event.target as Element).closest?.("[role=tab], .kernel-browser-tab")) controller.noteForegroundInput() }} onPointerDownCapture={event => { if (!(event.target as Element).closest?.("[role=tab], .kernel-browser-tab")) controller.claimShown() }} onKeyDownCapture={event => { const tabShortcut = browserTabShortcut(event); if (tabShortcut) { event.preventDefault(); event.stopPropagation(); handleTabShortcut(tabShortcut); return } if (event.isTrusted && !(event.target as Element).closest?.("[role=tab], .kernel-browser-tab")) controller.claimShown(); const direction = historyShortcut(event.nativeEvent); if (direction) { event.preventDefault(); event.stopPropagation(); void controller.history(direction) } }} data-band={native ? "" : undefined}

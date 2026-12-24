@@ -14,6 +14,8 @@ export interface Watched {
 export interface WatchOptions {
   /** True while the element belongs to the Tab its mounted view shows; read again on `refresh()`. */
   retain?: () => boolean
+  /** True while the host suspended this surface (phone off-screen, locked, or dark screen); read again on `refresh()`. */
+  suspended?: () => boolean
 }
 
 function hiddenByApp(element: Element): boolean {
@@ -28,7 +30,7 @@ export function watchElement(element: Element, options: WatchOptions = {}): Watc
   let shown = !document?.hidden, inView = true
   let shownByAppStale = Boolean(document && (!shown || options.retain?.()))
   let shownByApp = shownByAppStale ? true : !(document && hiddenByApp(element))
-  let value = shown && (!!options.retain?.() || inView && shownByApp)
+  let value = shown && !options.suspended?.() && (!!options.retain?.() || inView && shownByApp)
   const refreshHiddenByApp = () => {
     if (closed || !shownByAppStale || !document || !shown || options.retain?.()) return
     shownByAppStale = false
@@ -36,7 +38,7 @@ export function watchElement(element: Element, options: WatchOptions = {}): Watc
   }
   const update = () => {
     if (closed) return
-    const next = shown && (!!options.retain?.() || inView && shownByApp)
+    const next = shown && !options.suspended?.() && (!!options.retain?.() || inView && shownByApp)
     if (next === value) return
     value = next
     for (const listener of [...listeners]) listener(next)
