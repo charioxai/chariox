@@ -21,7 +21,7 @@ use crate::voice::catalog::VoiceSpec;
 use crate::voice::engine::{SynthesizedAudio, TtsEngine};
 use crate::voice_capabilities::duplex::{AgentToolInvoker, BoxFuture, DuplexGuidance};
 use crate::voice_capabilities::{
-    DuplexAction, DuplexMark, DuplexSessionManager, StartDuplexSessionRequest,
+    DuplexAction, DuplexMark, DuplexSessionManager, StartDuplexSessionRequest, TurnEnd,
 };
 
 /// How long a voice service has to say the words.
@@ -177,6 +177,7 @@ impl LiveVoiceKit {
                 )),
                 vault: self.vault.clone(),
                 invoker: Arc::new(NoTools),
+                turn_end: TurnEnd::Certain,
             })
             .await
             .map_err(|error| reason(&error))?;

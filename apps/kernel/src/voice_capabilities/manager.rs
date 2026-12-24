@@ -5,7 +5,7 @@
 //! using the owner's uncached Vault API key, enforces per-owner and global
 //! capacity limits, isolates sessions strictly by owner, and strips code/diffs/
 //! logs from agent answers before returning them to the speech front.
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -19,12 +19,13 @@ use zeroize::Zeroizing;
 use super::duplex::{
     duplex_error, parse_agent_tool_prompt, truncate_tool_output, AgentToolInvoker, BoxFuture,
     DuplexAction, DuplexEvent, DuplexFrontTransport, DuplexGuidance, DuplexMark, DuplexToolCall,
-    DuplexUplink, OpenAiRealtimeTransport, DUPLEX_AGENT_TOOL_NAME, MAX_TOOL_OUTPUT_CHARS,
+    DuplexUplink, OpenAiRealtimeTransport, TurnEnd, DUPLEX_AGENT_TOOL_NAME, MAX_TOOL_OUTPUT_CHARS,
     OPENAI_REALTIME_URL,
 };
 use super::gemini_live::{
     GeminiLiveTransport, GEMINI_LIVE_DEFAULT_MODEL, GEMINI_LIVE_DEFAULT_VOICE, GEMINI_LIVE_URL,
 };
+use super::held_reply::{Admit, DroppedReply, HeldReply};
 use super::{providers_matching_capabilities, voice_provider_descriptor, VoiceCapability};
 use crate::config::UserCredentialVaultConfig;
 use crate::error::DaemonError;
@@ -218,6 +219,9 @@ pub struct StartDuplexSessionRequest {
     pub instructions: Option<String>,
     pub vault: Option<UserCredentialVaultConfig>,
     pub invoker: Arc<dyn AgentToolInvoker>,
+    /// [`TurnEnd::Early`] only when the caller of this session tells it when to release each reply. A service that
+    /// has no early end keeps its own.
+    pub turn_end: TurnEnd,
 }
 
 impl fmt::Debug for StartDuplexSessionRequest {
@@ -229,6 +233,7 @@ impl fmt::Debug for StartDuplexSessionRequest {
             .field("agent_id", &self.agent_id)
             .field("voice", &self.voice)
             .field("has_vault", &self.vault.is_some())
+            .field("turn_end", &self.turn_end)
             .finish_non_exhaustive()
     }
 }
@@ -247,6 +252,7 @@ enum SessionCommand {
     BargeIn {
         reply: oneshot::Sender<Result<(), DaemonError>>,
     },
+    ReleaseReply,
     Stop {
         reply: oneshot::Sender<Result<(), DaemonError>>,
     },
@@ -361,6 +367,15 @@ impl DuplexFront {
         match self {
             Self::OpenAiRealtime => OPENAI_REALTIME_URL,
             Self::GeminiLive => GEMINI_LIVE_URL,
+        }
+    }
+
+    /// The turn end this front serves when `wanted` is asked for: only OpenAI tells when the caller stops and lets an
+    /// unheard reply be taken back.
+    fn turn_end(self, wanted: TurnEnd) -> TurnEnd {
+        match self {
+            Self::OpenAiRealtime => wanted,
+            Self::GeminiLive => TurnEnd::Certain,
         }
     }
 
@@ -503,8 +518,9 @@ impl DuplexSessionManager {
             .filter(|value| !value.is_empty())
             .unwrap_or(DEFAULT_DUPLEX_INSTRUCTIONS);
 
+        let turn_end = front.turn_end(request.turn_end);
         let (transport, endpoint_overridden) = self
-            .connect_transport(front, &api_key, voice, instructions)
+            .connect_transport(front, &api_key, voice, instructions, turn_end)
             .await?;
         let uplink = transport.uplink();
         let input_sample_rate_hz = uplink.input_sample_rate_hz();
@@ -543,6 +559,7 @@ impl DuplexSessionManager {
                 actions_tx.clone(),
                 cancel_rx,
                 weak_state,
+                HeldReply::new(turn_end == TurnEnd::Early),
             ));
             ManagedSession {
                 summary: summary_for_entry,
@@ -668,6 +685,15 @@ impl DuplexSessionManager {
             .await
             .map_err(|_| session_unknown())?;
         reply_rx.await.map_err(|_| session_unknown())?
+    }
+
+    /// The caller has finished: the reply that waited since the service ended their turn is heard now
+    /// ([`TurnEnd::Early`]).
+    pub async fn release_reply(&self, owner_id: &str, session_id: &str) -> Result<(), DaemonError> {
+        self.owner_command_tx(owner_id, session_id)?
+            .send(SessionCommand::ReleaseReply)
+            .await
+            .map_err(|_| session_unknown())
     }
 
     /// Stops one duplex session owned by `owner_id`, closing its WebSocket and
@@ -829,6 +855,7 @@ impl DuplexSessionManager {
         api_key: &str,
         voice: &str,
         instructions: &str,
+        turn_end: TurnEnd,
     ) -> Result<(Box<dyn DuplexFrontTransport>, bool), DaemonError> {
         let override_url = self.endpoint_overrides.get(&front);
         if let Some(url) = override_url {
@@ -841,7 +868,14 @@ impl DuplexSessionManager {
         let url = override_url.map_or(front.default_endpoint(), String::as_str);
         let transport: Box<dyn DuplexFrontTransport> = match front {
             DuplexFront::OpenAiRealtime => Box::new(
-                OpenAiRealtimeTransport::connect_to_url(url, api_key, voice, instructions).await?,
+                OpenAiRealtimeTransport::connect_to_url(
+                    url,
+                    api_key,
+                    voice,
+                    instructions,
+                    turn_end,
+                )
+                .await?,
             ),
             DuplexFront::GeminiLive => Box::new(
                 GeminiLiveTransport::connect_to_url(
@@ -944,12 +978,15 @@ async fn run_duplex_session(
     actions_tx: broadcast::Sender<DuplexAction>,
     mut cancel_rx: oneshot::Receiver<()>,
     manager_state: Weak<Mutex<ManagerState>>,
+    mut held: HeldReply,
 ) {
     let (tool_tx, mut tool_rx) = mpsc::channel::<ToolCompletion>(SESSION_TOOL_RESULT_BUFFER);
     let mut tool_tasks: JoinSet<()> = JoinSet::new();
     let mut response_active = false;
     let mut interrupted = false;
     let mut lines = TranscriptLines::default();
+    // A released reply's events, handled before anything newer from the service.
+    let mut released: VecDeque<DuplexEvent> = VecDeque::new();
     let send = |action: DuplexAction| {
         let _ = actions_tx.send(action);
     };
@@ -988,6 +1025,7 @@ async fn run_duplex_session(
                         }
                         let _ = reply.send(result);
                     }
+                    Some(SessionCommand::ReleaseReply) => released.extend(held.release()),
                     Some(SessionCommand::Stop { reply }) => {
                         tool_tasks.abort_all();
                         let result = uplink.close().await;
@@ -1031,7 +1069,30 @@ async fn run_duplex_session(
                 }
             }
 
-            event_res = transport.next_event() => {
+            event_res = async {
+                match released.pop_front() {
+                    Some(event) => Ok(Some(event)),
+                    None => transport.next_event().await,
+                }
+            } => {
+                let (event_res, dropped) = match event_res {
+                    Ok(Some(event)) => admit(&mut held, event),
+                    other => (Some(other), None),
+                };
+                if let Some(dropped) = dropped {
+                    dropped.over.into_iter().map(DuplexAction::ReplyDropped).for_each(send);
+                    let taken_back = uplink.drop_reply(dropped.running, &dropped.items).await;
+                    if taken_back.is_err() {
+                        tool_tasks.abort_all();
+                        let _ = uplink.close().await;
+                        lines.flush_all().into_iter().for_each(send);
+                        send(DuplexAction::Closed {
+                            reason: Some("Could not interrupt live voice.".to_owned()),
+                        });
+                        break;
+                    }
+                }
+                let Some(event_res) = event_res else { continue };
                 match event_res {
                     Ok(Some(DuplexEvent::ResponseStarted)) => {
                         response_active = true;
@@ -1040,12 +1101,14 @@ async fn run_duplex_session(
                         lines.flush(USER_ROLE).into_iter().for_each(send);
                         send(DuplexAction::Mark(DuplexMark::ResponseStarted));
                     }
-                    Ok(Some(DuplexEvent::ResponseFinished)) => {
+                    Ok(Some(DuplexEvent::ResponseFinished(_))) => {
                         response_active = false;
                         interrupted = false;
                         lines.flush_all().into_iter().for_each(send);
                         send(DuplexAction::Mark(DuplexMark::ResponseFinished));
                     }
+                    // Only a reply that may have to be dropped needs its items.
+                    Ok(Some(DuplexEvent::ReplyItem { .. })) => {}
                     Ok(Some(DuplexEvent::RecoverableError { code, .. })) => {
                         if code == "response_cancel_not_active" {
                             interrupted = false;
@@ -1066,7 +1129,12 @@ async fn run_duplex_session(
                         }
                     }
                     Ok(Some(DuplexEvent::TranscriptFinal { role, text })) => {
-                        lines.finish(role, &text).into_iter().for_each(send);
+                        let caller = role == "user";
+                        match lines.finish(role, &text) {
+                            Some(line) => send(line),
+                            None if caller => send(DuplexAction::Mark(DuplexMark::CallerWordless)),
+                            None => {}
+                        }
                     }
                     Ok(Some(DuplexEvent::BargeIn)) => {
                         send(DuplexAction::Mark(DuplexMark::CallerSpeechStarted));
@@ -1141,6 +1209,40 @@ async fn run_duplex_session(
         let mut guard = lock_state(&state);
         guard.sessions.remove(&session_id);
     }
+}
+
+/// Runs one event past the held reply: what the session still has to handle, and what is taken back from the service.
+#[allow(clippy::type_complexity)]
+fn admit(
+    held: &mut HeldReply,
+    event: DuplexEvent,
+) -> (
+    Option<Result<Option<DuplexEvent>, DaemonError>>,
+    Option<DroppedReply>,
+) {
+    let (running, items, over) = match held.admit(event) {
+        Admit::Pass(event) => {
+            let dropped = match event {
+                DuplexEvent::BargeIn => held.caller_started(),
+                DuplexEvent::SpeechStopped => {
+                    held.caller_stopped();
+                    None
+                }
+                _ => None,
+            };
+            return (Some(Ok(Some(event))), dropped);
+        }
+        Admit::Nothing => return (None, None),
+        Admit::Cancel => (true, Vec::new(), Vec::new()),
+        Admit::Remove(item_id) => (false, vec![item_id], Vec::new()),
+        Admit::Over(usage) => (false, Vec::new(), vec![usage]),
+    };
+    let dropped = DroppedReply {
+        running,
+        items,
+        over,
+    };
+    (None, Some(dropped))
 }
 
 /// Joins provider transcript fragments into complete lines, kept in the order each line began.

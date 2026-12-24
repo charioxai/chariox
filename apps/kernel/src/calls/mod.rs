@@ -27,6 +27,7 @@ pub mod resampler;
 pub(crate) mod ring_program;
 pub mod speaker_profile;
 pub mod system_prompt;
+mod turn_end;
 pub mod turn_timing;
 mod voice_driver;
 mod voice_stream;
@@ -583,6 +584,7 @@ impl CallService {
                 sessions: crate::voice_capabilities::DuplexSessionManager::new(),
                 vault: None,
                 start_retry_backoffs: live_voice::default_start_retry_backoffs(),
+                early_replies: live_voice::early_replies(),
             },
             openings,
             preparing: Mutex::new(None),

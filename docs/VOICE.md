@@ -403,6 +403,14 @@ microphone and speaker.
     nothing about the call. At the hand-over the phone plays it at once and the call's voice connects behind it; what
     the caller says meanwhile (10 s at most) goes to that voice first. Without a kept sound the call waits for the
     voice's own opening line as before. The phone's own voice keeps its first sentences in memory the same way.
+  - **Early replies** (row 1334, OpenAI on calls only): the service ends the caller's turn after 0.3 s of silence and
+    starts its reply, which nobody hears yet. `calls/turn_end.rs` decides when the caller has finished: after 1.0 s of
+    silence, or 2.0 s when their words lead on to more (English and Spanish) or are not written down yet. Until then
+    the reply's audio, its questions to the call agent and the caller's words all wait, so the agent acts on nothing.
+    When the caller goes on, the reply is stopped and removed from the service's conversation. Each call logs
+    `calls.voice` "replies started early" with the number of dropped replies and their tokens, and each turn
+    `calls.voice.turn` "the caller has finished". `CHARIOX_CALL_EARLY_REPLIES=off` brings back the service's own turn
+    end. In the timing below, `endpoint` is the call's decision, not the service's.
   - **Fallback**: a live voice that cannot connect at answer time starts the cascade (`audit.voice_fallback` says
     why); one that fails mid-call hands the same streams to the cascade, which says a short apology, and the agent
     gets `voice_changed` and talks itself from then on. The caller is never hung up on for a voice failure.
