@@ -188,8 +188,6 @@ impl KernelRuntimeState {
         notice: &StallNotice,
         now: u64,
     ) -> Result<(), DaemonError> {
-        let id = notice.id();
-        let room = self.owned.session_store.get_session(&notice.room)?;
         let agent = self.owned.agent_store.get_agent(&notice.agent)?;
         let name = agent.alias().unwrap_or(agent.agent_ref());
         let minutes = now.saturating_sub(notice.quiet_since_ms) / 60_000;
