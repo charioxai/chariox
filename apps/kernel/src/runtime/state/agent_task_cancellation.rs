@@ -210,7 +210,7 @@ impl KernelRuntimeOwnedState {
 
     /// Adds to what the parent reads of the finished `task` the work that goes on after it: what its
     /// turn left running, or what a newer task of its agent took over and still waits for (row
-    /// 1892), and the earlier tasks whose taken-over work ended with this one.
+    /// 1892), and the earlier tasks whose taken-over work has ended by now.
     pub(super) fn tell_work_going_on(
         &self,
         task: &AgentTaskExecution,
@@ -224,7 +224,7 @@ impl KernelRuntimeOwnedState {
             })?;
             told["continues_in_task"] = takeover.task_id.as_str().into();
             told["note"] = format!(
-                "Replaced by a newer wait of the same agent; nothing was interrupted and there is nothing to do. The work named in background_work_still_running still runs. Task {} waits for it, and the end of that task names this one in ends_earlier_tasks.",
+                "Replaced by a newer wait of the same agent; nothing was interrupted and there is nothing to do. The work named in background_work_still_running still runs. Task {} waits for it now. Once that work has ended, a later finish notice of this agent names this task in ends_earlier_tasks.",
                 takeover.task_id
             )
             .into();
@@ -232,7 +232,7 @@ impl KernelRuntimeOwnedState {
         if !still_running.is_empty() {
             told["background_work_still_running"] = still_running.into();
         }
-        let earlier = store.agent_tasks_ended_in(&task.task_id)?;
+        let earlier = store.agent_tasks_ended_in(task)?;
         if !earlier.is_empty() {
             told["ends_earlier_tasks"] = earlier.into();
         }

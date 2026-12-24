@@ -996,10 +996,11 @@ parent as one urgent `child_finished` inbox event carrying `child_agent_id`,
 `success`, the typed turn `outcome` and `deadline_reached`. It comes when the
 turn ends; work the child left running is named in `background_work_still_running`
 (absent when there is none), and its later end is the child's own event. When a newer wait of the
-child took over what the task waited for, `continues_in_task` names the newer task, `note` says that
-nothing was interrupted, and the end of the newer task lists the earlier one in
-`ends_earlier_tasks` once its work has ended. The result of `chariox.agents.run` carries the same
-fields. Its `public_answer.excerpt` carries the child's answer or explains why there is no
+child took over what the task waited for, `continues_in_task` names the newer task and `note` says
+that nothing was interrupted. Once all of the earlier task's work has ended, `ends_earlier_tasks`
+names it in the notice of the newer task, or, when that task ended first, in the notice of the turn
+that got the work's end. Agents read `continues_in_task` as `continues_in_work`. The result of
+`chariox.agents.run` carries the same fields. Its `public_answer.excerpt` carries the child's answer or explains why there is no
 text answer and identifies the child agent and prompt to open in
 `chariox.history.turn`. `other_tasks_unfinished` is true while the child still works or waits
 on another task. A turn that waited on a question when the kernel

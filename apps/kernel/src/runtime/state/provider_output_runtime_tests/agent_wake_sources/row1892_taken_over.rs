@@ -43,8 +43,7 @@ fn end_turn_waiting(f: &Fixture, task: &AgentTaskExecution, registration: &str) 
     }
 }
 
-/// The command ends, and the turn that this starts reads and handles it.
-async fn end_command(f: &Fixture, id: &str, waiting: &AgentTaskExecution) -> AgentTaskExecution {
+async fn exit_command(f: &Fixture, id: &str) {
     f.store()
         .agent_lifecycle(Operation::ProcessExited {
             id: id.into(),
@@ -57,6 +56,11 @@ async fn end_command(f: &Fixture, id: &str, waiting: &AgentTaskExecution) -> Age
         .deliver_agent_inbox(&f.room, &f.agent)
         .await
         .unwrap();
+}
+
+/// The command ends, and the turn that this starts reads and handles it.
+async fn end_command(f: &Fixture, id: &str, waiting: &AgentTaskExecution) -> AgentTaskExecution {
+    exit_command(f, id).await;
     let turn = f.next_turn_of(waiting).await;
     f.handle_inbox();
     turn
@@ -137,6 +141,102 @@ async fn row1892_the_parent_hears_what_goes_on_in_which_task_and_its_real_end() 
     assert!(told.get("continues_in_task").is_none(), "{told}");
     assert_eq!(told["other_tasks_unfinished"], false, "{told}");
     publisher.abort();
+}
+
+/// The newer task handles its own short command and ends without waiting again for the long one it
+/// took over. The long one's end starts a turn of its own: that turn's end names the first task.
+#[tokio::test]
+async fn row1892_the_real_end_is_told_when_the_newer_task_ends_first() {
+    let f = child_fixture("row1892-newer-ends-first").await;
+    let publisher = {
+        let runtime = f.runtime.clone();
+        tokio::spawn(async move { runtime.run_finished_task_publisher().await })
+    };
+    let first = f.begin(&f.prompt_id);
+    let long = start_command(&f, &first, "long", "build of 40 s");
+    end_turn_waiting(&f, &first, &long);
+    let second = f.begin("turn-second");
+    let short = start_command(&f, &second, "short", "check of 6 s");
+    end_turn_waiting(&f, &second, &short);
+    let told = told_about(&f, &first).await;
+    assert!(
+        told["note"]
+            .as_str()
+            .is_some_and(|note| note.contains("a later finish notice of this agent")),
+        "it promises no particular task: {told}"
+    );
+
+    let next = end_command(&f, "short", &second).await;
+    f.end_turn(&next.prompt_id).await;
+    let told = told_about(&f, &second).await;
+    assert_eq!(
+        told["background_work_still_running"],
+        serde_json::json!(["build of 40 s"]),
+        "{told}"
+    );
+    assert!(told.get("ends_earlier_tasks").is_none(), "{told}");
+
+    exit_command(&f, "long").await;
+    let last = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let woken = f
+                .store()
+                .agent_inbox(&f.room, &f.agent, 0)
+                .unwrap()
+                .into_iter()
+                .find(|event| event.occurrence_id.contains("long") && event.state == "accepted");
+            if let Some(turn) = woken.and_then(|event| event.prompt_id) {
+                return turn;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the long command's end starts a turn");
+    f.handle_inbox();
+    let last = f.end_turn(&last).await;
+    assert_ne!(last.task_id, second.task_id);
+    let told = told_about(&f, &last).await;
+    assert_eq!(
+        told["ends_earlier_tasks"],
+        serde_json::json!([first.task_id]),
+        "{told}"
+    );
+    publisher.abort();
+}
+
+/// The first task ended by itself with two commands left running, and its parent heard so. A later
+/// turn that waits for both is not told as the one that ended it, whichever command it names first.
+#[tokio::test]
+async fn row1892_a_task_that_ended_with_work_left_running_keeps_its_own_end() {
+    let f = child_fixture("row1892-kept-end").await;
+    let first = f.begin(&f.prompt_id);
+    let left = [("one", "first build"), ("two", "second build")]
+        .map(|(id, label)| start_command(&f, &first, id, label));
+    f.end_turn(&first.prompt_id).await;
+    let second = f.begin("turn-second");
+    let now = crate::session::unix_epoch_ms();
+    f.store()
+        .agent_lifecycle(Operation::Yield {
+            task: second.task_id.clone(),
+            prompt: second.prompt_id.clone(),
+            registrations: left.to_vec(),
+            cursor: 0,
+            deadline: Some(now + 60_000),
+            reason: "Wait for both builds".into(),
+            now,
+        })
+        .unwrap();
+    for registration in f.store().agent_registrations(&second.task_id).unwrap() {
+        assert!(registration.live && left.contains(&registration.id));
+    }
+    assert!(
+        f.store()
+            .agent_wait_takeover(&first.task_id)
+            .unwrap()
+            .is_none(),
+        "neither command is recorded as taken over"
+    );
 }
 
 /// A task that nothing took over is told as before.
