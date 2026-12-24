@@ -58,8 +58,9 @@ impl DaemonApp {
             }
             let entry = found.entry(room.owner_user_id().to_owned()).or_default();
             entry.rooms += u64::from(!room.is_hidden());
-            entry.agents += room
-                .agents()
+            entry.agents += self
+                .agents
+                .get_session_agents(room.id())
                 .iter()
                 .filter(|agent| !agent.hidden() && !agent.archived())
                 .count() as u64;

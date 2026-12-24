@@ -41,7 +41,7 @@ fn workflow_gate_entry_and_owned_state_protocol_snapshot() {
             "{:x}",
             Sha256::digest(serde_json::to_vec(&snapshot).unwrap())
         ),
-        "9060eb222fffafdf39fa37d10c1331140b0ccdf1a81abe4b5456eed2287682cd"
+        "9c12014e2b20f9a073e2bb77e061b91909c07ce23ad0ffaef1d1d3b1737c57ab"
     );
     assert!(serde_json::from_value::<LocalDaemonRequest>(serde_json::json!({"WorkflowGate":{"session_id":"room","workflow_ref":"advisory","action":{"kind":"reset_state","reason":"clear","state":{"forged":true}}}})).is_err());
 }

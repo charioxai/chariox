@@ -527,6 +527,8 @@ async fn owner_scope_isolates_state_across_restart_and_owner_change() {
     )
     .await
     .unwrap();
+    // One kernel at a time owns the stored state.
+    drop(new_owner_router);
     for (user, state) in [("first-owner-user", state), ("new-owner-user", theirs)] {
         config.cloud_relay = Some(signed_in(&daemon_id, user));
         let found = read_as(
