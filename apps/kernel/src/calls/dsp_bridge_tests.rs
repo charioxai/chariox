@@ -2096,6 +2096,68 @@ fn row_2237_a_refused_line_is_a_failure_and_a_short_refusal_is_not() {
     }
 }
 
+/// One word per reply, with a pause after it: the kernel looks at a player only long after it gave up. That is still no
+/// player that played, also when each reply is let finish. A reply that was heard in between counts.
+#[test]
+fn row_2237_short_replies_do_not_hide_a_refused_line() {
+    let replies = |name: &str, finish: bool, pause_ms: u64, heard_at: &[usize], count: usize| {
+        let phone = Phone::new(name, PATCHED_CARD, "b true\n");
+        let busy = phone.dir.path().join(format!("busy-{CALL_PLAYBACK_PCM}"));
+        let bridge = agent_bridge(&phone);
+        let handle = bridge.start_bridge("7", CallAudioUse::KernelVoice).unwrap();
+        let line = bridge.players.open_sink(&handle).unwrap();
+        let failed = (0..count).any(|reply| {
+            if heard_at.contains(&reply) {
+                std::fs::remove_file(&busy).unwrap();
+            } else {
+                std::fs::write(&busy, "").unwrap();
+            }
+            let refused = line.write_16khz_pcm(&[1; 640]).is_err();
+            if finish {
+                line.finish_turn_playback().unwrap();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(pause_ms));
+            refused
+        });
+        drop(line);
+        bridge.stop_bridge("7").unwrap();
+        failed
+    };
+    std::thread::scope(|scope| {
+        let left_open = scope.spawn(|| replies("q6-line-left-open", false, 1_100, &[], 7));
+        let finished = scope.spawn(|| replies("q6-line-finished", true, 700, &[], 4));
+        let between = scope.spawn(|| replies("q6-line-between", true, 700, &[2, 5], 6));
+        assert!(left_open.join().unwrap(), "the line stays open");
+        assert!(finished.join().unwrap(), "each reply is let finish");
+        assert!(!between.join().unwrap(), "heard after two refusals");
+    });
+}
+
+/// A player that gives up while the kernel writes to it breaks the pipe. That is one lost player like any other.
+#[test]
+fn row_2237_a_pipe_that_breaks_once_does_not_end_the_call() {
+    let phone = Phone::new("q6-line-pipe", PATCHED_CARD, "b true\n");
+    let bridge = agent_bridge(&phone);
+    let gives_up = "#!/bin/bash\ndir=$(dirname \"$0\")\necho \"$2\" >> \"$dir/aplay.log\"\n\
+        [ \"$(wc -l < \"$dir/aplay.log\")\" -gt 1 ] || { exec 0<&-; sleep 0.5; exit 1; }\n\
+        exec cat >> \"$dir/heard-$2\"\n";
+    std::fs::write(phone.dir.path().join("aplay"), gives_up).unwrap();
+    let handle = bridge.start_bridge("7", CallAudioUse::KernelVoice).unwrap();
+    let line = bridge.players.open_sink(&handle).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while heard(&phone, CALL_PLAYBACK_PCM).len() < 6400 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the line stays silent"
+        );
+        line.write_16khz_pcm(&[1; 640]).expect("one lost player");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(phone.log("aplay.log").len(), 2);
+    drop(line);
+    bridge.stop_bridge("7").unwrap();
+}
+
 /// The modem of [`MockModemBackend`], writing what it does with a call into the log of the sound card's switches, so that
 /// both stand in one order.
 struct ModemOnTheCardsLog {
