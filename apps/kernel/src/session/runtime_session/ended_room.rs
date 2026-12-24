@@ -34,12 +34,15 @@ impl WorkflowRun {
             .or(open_step)
             .unwrap_or_else(|| self.id().to_string());
         self.clear_active_node_run();
-        self.add_failure_event(WorkflowFailureEvent::new(
-            WorkflowFailureKind::RunStopped,
-            step,
-            Vec::new(),
-            ROOM_ENDED,
-        ));
+        self.add_failure_event(
+            WorkflowFailureEvent::new(
+                WorkflowFailureKind::RunStopped,
+                step,
+                Vec::new(),
+                ROOM_ENDED,
+            )
+            .with_cause(WorkflowFailureCause::RoomEnded),
+        );
         self.set_status(WorkflowRunStatus::Stopped);
         true
     }
@@ -49,7 +52,7 @@ impl WorkflowRun {
             && self
                 .failure_events()
                 .iter()
-                .any(|event| event.message() == ROOM_ENDED)
+                .any(|event| event.cause() == Some(WorkflowFailureCause::RoomEnded))
     }
 }
 

@@ -37,6 +37,14 @@ impl WorkflowFailureKind {
     }
 }
 
+/// Why the kernel itself stopped a run, where a client offers something for it.
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkflowFailureCause {
+    /// The run's Room ended; the run can be started again in the reopened Room.
+    RoomEnded,
+}
+
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WorkflowFailurePolicyMode {
@@ -78,6 +86,8 @@ impl WorkflowFailurePolicy {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkflowFailureEvent {
     kind: WorkflowFailureKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cause: Option<WorkflowFailureCause>,
     source_node_run_id: String,
     edge_ids: Vec<String>,
     message: String,
@@ -93,6 +103,7 @@ impl WorkflowFailureEvent {
     ) -> Self {
         Self {
             kind,
+            cause: None,
             source_node_run_id: source_node_run_id.into(),
             edge_ids,
             message: message.into(),
@@ -100,8 +111,17 @@ impl WorkflowFailureEvent {
         }
     }
 
+    pub fn with_cause(mut self, cause: WorkflowFailureCause) -> Self {
+        self.cause = Some(cause);
+        self
+    }
+
     pub fn kind(&self) -> WorkflowFailureKind {
         self.kind
+    }
+
+    pub fn cause(&self) -> Option<WorkflowFailureCause> {
+        self.cause
     }
 
     pub fn source_node_run_id(&self) -> &str {

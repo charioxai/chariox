@@ -33,6 +33,9 @@ fn assert_settled(runtime: &KernelRuntimeState, run: &str) {
         reason.contains("Room was ended"),
         "readable reason: {reason}"
     );
+    let events: serde_json::Value = serde_json::from_str(&reason).unwrap();
+    assert_eq!(events[0]["kind"], "run_stopped");
+    assert_eq!(events[0]["cause"], "room_ended");
 }
 
 /// Another Room is opened, used by a workflow save and ended again.

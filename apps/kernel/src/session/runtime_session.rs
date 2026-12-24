@@ -28,7 +28,9 @@ use super::session_lifecycle::{
 };
 use super::types::unix_epoch_ms;
 use super::workflow_definition::WorkflowDefinition;
-use super::workflow_diagnostics::{WorkflowConsole, WorkflowFailureEvent, WorkflowFailureKind};
+use super::workflow_diagnostics::{
+    WorkflowConsole, WorkflowFailureCause, WorkflowFailureEvent, WorkflowFailureKind,
+};
 use super::workflow_instances::{
     WorkflowEndpointRuntimeInstance, WorkflowEndpointRuntimeInstanceStatus,
 };

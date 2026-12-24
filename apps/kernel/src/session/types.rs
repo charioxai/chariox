@@ -36,8 +36,8 @@ pub use super::workflow_definition::{
     WorkflowOriginReason, WorkflowOriginSurface, WorkflowRegistrySource, WorkflowSchemaDefinition,
 };
 pub use super::workflow_diagnostics::{
-    WorkflowConsole, WorkflowConsoleEntry, WorkflowFailureEvent, WorkflowFailureKind,
-    WorkflowFailurePolicy, WorkflowFailurePolicyMode,
+    WorkflowConsole, WorkflowConsoleEntry, WorkflowFailureCause, WorkflowFailureEvent,
+    WorkflowFailureKind, WorkflowFailurePolicy, WorkflowFailurePolicyMode,
 };
 pub use super::workflow_graph::{
     WorkflowEdgeDefinition, WorkflowEdgeEndpointSide, WorkflowEndpointDefinition,
