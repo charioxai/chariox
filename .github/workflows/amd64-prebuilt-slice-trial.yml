@@ -4,7 +4,7 @@ name: Trial amd64 prebuilt slice image
 
 # Temporary read-only trial for v0.1.1: rebuilds amd64 slice image from run
 # 51579419355's verified unsigned-linux-x64 (5d560a9e3d84) and runs the live
-# program window + video verification with the required owner slice labels.
+# desktop + program window + video verification with full diagnostics on failure.
 # No secrets, no environment, publishes nothing.
 
 on:
@@ -28,7 +28,7 @@ env:
 jobs:
   slice-image-amd64-live:
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
         with:
@@ -44,28 +44,19 @@ jobs:
           run-id: 51579419355
           github-token: ${{ github.token }}
           path: ${{ runner.temp }}/unsigned-linux-x64
-      - name: Build amd64 slice image from verified prebuilt runtime and export
+      - name: Build amd64 slice image from verified prebuilt runtime
         run: |
           node scripts/release-bundle.mjs slice-context --source-commit "$TRIAL_COMMIT" --output "$RUNNER_TEMP/slice-build-context"
           clean_rev="$(node -e 'import("./scripts/slice-build-context.mjs").then(async m => console.log(await m.sliceContextRevision(process.argv[1])))' "$RUNNER_TEMP/slice-build-context")"
-          echo "clean_rev=$clean_rev"
-
           node scripts/stage-prebuilt-slice-runtime.mjs stage \
             --dir "$RUNNER_TEMP/unsigned-linux-x64" \
             --commit "$TRIAL_COMMIT" \
             --run-id "$TRIAL_BUILD_RUN_ID" \
             --slice-context "$RUNNER_TEMP/slice-build-context"
-
-          start_ts=$(date +%s)
           CHARIOX_SOURCE_COMMIT="$TRIAL_COMMIT" "$RUNNER_TEMP/slice-build-context/apps/kernel/slice-linux-docker/provision-linux-docker-slice.sh" build-source-image
-          build_secs=$(( $(date +%s) - start_ts ))
-
-          node scripts/slice-image-archive.mjs export --image chariox-slice-linux:0.1.0 --output "$RUNNER_TEMP/slice-image"
-          exported_rev="$(node -e 'const fs=require("fs"); console.log(JSON.parse(fs.readFileSync(process.argv[1],"utf8")).runtimeSourceRevision)' "$RUNNER_TEMP/slice-image/slice-image.json")"
-          test "$exported_rev" = "$clean_rev"
-          echo "TRIAL_SLICE_BUILD_SECS=$build_secs"
-          echo "TRIAL_REVISION_MATCH=$exported_rev"
-          ls -lh "$RUNNER_TEMP/slice-image/chariox-slice-linux.tar.gz"
+          img_rev="$(docker image inspect chariox-slice-linux:0.1.0 --format '{{index .Config.Labels "io.chariox.runtime-source-revision"}}')"
+          test "$img_rev" = "$clean_rev"
+          echo "TRIAL_IMAGE_REVISION=$img_rev"
       - name: Start finished amd64 slice image with program window and video
         run: |
           node scripts/release-bundle.mjs slice-context --source-commit "$TRIAL_COMMIT" --output "$RUNNER_TEMP/slice-verify-context"
@@ -77,22 +68,44 @@ jobs:
           export CHARIOX_SLICE_DOCKER_IMAGE="chariox-slice-linux:0.1.0"
           export CHARIOX_SLICE_BUILD_IMAGE="never"
           export CHARIOX_SLICE_HOME_VOLUME="chariox-amd64-trial-home"
-          trap '"$prov" destroy || true' EXIT
+          cleanup() {
+            local rc=$?
+            if (( rc != 0 )); then
+              echo "=== DIAGNOSTICS ON FAILURE ==="
+              docker exec -u slice "$CHARIOX_SLICE_NAME" /bin/bash -lc '
+                for f in /tmp/chariox-slice-screen-start.out /opt/chariox-slice/logs/*.log /home/slice/.chariox/selkies/streamer.log /tmp/chariox-selkies-*/streamer.log; do
+                  if [[ -f "$f" ]]; then echo "--- $f ---"; tail -n 60 "$f"; fi
+                done
+                ps -ef
+              ' 2>&1 || true
+            fi
+            "$prov" destroy || true
+          }
+          trap cleanup EXIT
 
-          "$prov" validate-screen
+          "$prov" start-desktop
 
           docker exec -u slice "$CHARIOX_SLICE_NAME" /bin/bash -lc '
             set -euo pipefail
+            echo "=== 1. runtime binaries ==="
             commit="$(/opt/chariox-slice/bin/chariox-kernel --source-commit)"
             echo "slice_kernel_commit=$commit"
             test "$commit" = "'"$TRIAL_COMMIT"'"
             echo "slice_kernel_protocol=$(/opt/chariox-slice/bin/chariox-kernel --print-local-daemon-protocol-version)"
             /opt/chariox-slice/bin/chariox-relay --help >/dev/null
             echo "slice_cli_version=$(/opt/chariox-slice/bin/chariox --version)"
+
+            echo "=== 2. native display codecs (H.264 / libavcodec.so.61) ==="
             /opt/chariox-slice/bin/chariox-kernel --display-native-codec-probe
             echo "native_codec_probe=ok"
             /opt/chariox-slice/bin/chariox-kernel --display-native-codec-load
             echo "native_codec_load=ok"
-            DISPLAY=:99 /opt/chariox-slice/bin/chariox-kernel --display-native-windows | head -n 20
+
+            echo "=== 3. desktop, Selkies video streamer, and live program windows ==="
+            /opt/chariox-slice/slice-screen.sh status
             /opt/chariox-selkies/bin/python /opt/chariox-slice/slice-selkies.py status
+            DISPLAY=:99 /opt/chariox-slice/bin/chariox-kernel --display-native-windows
+            /opt/chariox-slice/slice-screen.sh screenshot /tmp/trial-desktop.png
+            ls -lh /tmp/trial-desktop.png
+            test -s /tmp/trial-desktop.png
           '
