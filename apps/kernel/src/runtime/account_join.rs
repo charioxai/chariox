@@ -8,8 +8,8 @@ use crate::config::{DaemonConfig, PersistedCloudRelayProfile};
 use crate::durable_state::joined_accounts::{JoinOrder, JoinState};
 use crate::error::DaemonError;
 use crate::local::{
-    AccountApproval, AccountJoinLine, AccountJoinOutcome, AccountJoinRequest, AccountJoinState,
-    AccountJoinView, LocalDaemonResponse,
+    AccountApproval, AccountJoinApp, AccountJoinLine, AccountJoinOutcome, AccountJoinRequest,
+    AccountJoinState, AccountJoinView, LocalDaemonResponse,
 };
 use crate::runtime::cloud_api_client::{post_cloud_json, CloudDeviceStartResponse};
 use crate::runtime::cloud_relay_login_executor::{
@@ -206,15 +206,25 @@ pub(crate) async fn execute(
             ask(runtime_state, &config, &profile, approvals, account).await?;
         }
         AccountJoinRequest::Check {} => check(&config, &signed_in(&config)?, approvals).await,
-        AccountJoinRequest::Join { accounts } => {
+        AccountJoinRequest::Join { accounts, apps } => {
             let profile = signed_in(&config)?;
-            let order = order(runtime_state, &config, &profile, approvals, &accounts).await?;
+            let order = order(
+                runtime_state,
+                &config,
+                &profile,
+                approvals,
+                &accounts,
+                &apps,
+            )
+            .await?;
             // Answered as it stands before the restart, which ends this program.
             let view = view(runtime_state, &config, approvals).await?;
             if let Err(reason) = crate::hot_reload::request_restart(requester).await {
                 runtime_state.withdraw_account_join(&order, &reason)?;
                 return Err(crate::runtime::state::restart_refused(&reason));
             }
+            // Used up by this one join. After a refused restart they still count.
+            approvals.of(&profile).by_account.clear();
             return Ok(LocalDaemonResponse::AccountJoin { view });
         }
     }
@@ -236,7 +246,7 @@ async fn ask(
     approvals: &AccountApprovals,
     account: String,
 ) -> Result<(), DaemonError> {
-    let (holdings, _) = runtime_state.account_join_status().await?;
+    let (holdings, _, _) = runtime_state.account_join_status().await?;
     if account != profile.user_id && !holdings.iter().any(|known| known.account == account) {
         return Err(refused("This account has nothing on this device."));
     }
@@ -317,6 +327,7 @@ async fn order(
     profile: &PersistedCloudRelayProfile,
     approvals: &AccountApprovals,
     accounts: &[String],
+    apps: &BTreeMap<String, String>,
 ) -> Result<JoinOrder, DaemonError> {
     let now_ms = unix_epoch_ms();
     let missing = {
@@ -332,18 +343,15 @@ async fn order(
             "Every account approves once, the one you use now too. {missing} still missing or expired."
         )));
     }
-    runtime_state.check_account_join(accounts).await?;
+    runtime_state.check_account_join(accounts, apps).await?;
     // Outside the kernel's lock: copying a large database takes a while.
     let source = config.clone();
     let copy = tokio::task::spawn_blocking(move || copy_before_join(&source))
         .await
         .map_err(|error| refused(format!("No copy was made: {error}")))??;
-    let order = runtime_state
-        .note_account_join(&profile.user_id, accounts, copy)
-        .await?;
-    // Used up by this one join.
-    approvals.of(profile).by_account.clear();
-    Ok(order)
+    runtime_state
+        .note_account_join(&profile.user_id, accounts, apps, copy)
+        .await
 }
 
 async fn view(
@@ -351,7 +359,7 @@ async fn view(
     config: &DaemonConfig,
     approvals: &AccountApprovals,
 ) -> Result<AccountJoinView, DaemonError> {
-    let (holdings, last) = runtime_state.account_join_status().await?;
+    let (holdings, apps, last) = runtime_state.account_join_status().await?;
     let now_ms = unix_epoch_ms();
     let profile = signed_in(config).ok();
     let mut current = profile.as_ref().map(|profile| AccountHoldings {
@@ -392,6 +400,14 @@ async fn view(
     Ok(AccountJoinView {
         current,
         others: others.into_iter().map(line).collect(),
+        apps_in_several: apps
+            .into_iter()
+            .map(|one| AccountJoinApp {
+                app: one.app,
+                name: one.name,
+                accounts: one.accounts,
+            })
+            .collect(),
         last: last.map(|order| AccountJoinOutcome {
             state: match order.state {
                 JoinState::Ordered => AccountJoinState::Ordered,
@@ -402,6 +418,7 @@ async fn view(
             accounts: order.accounts,
             reason: order.reason,
             apps_put_aside: order.apps_put_aside,
+            left_out: order.left_out,
         }),
     })
 }

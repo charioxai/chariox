@@ -54,6 +54,8 @@ export const settingsAccountsStyles = `
 .terminal-os .settings-account-join-list { display: grid; grid-template-columns: minmax(0, 1fr); margin: 0; padding: 0; list-style: none; border-top: var(--rule); }
 .terminal-os .settings-account-join-line { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--density-pad-block); padding-block: var(--density-gap); border-bottom: var(--rule); }
 .terminal-os .settings-account-join-line p { margin: 0; overflow-wrap: anywhere; }
+.terminal-os .settings-account-app-choice { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--density-pad-block); min-width: 0; margin: 0; padding: var(--density-gap) 0; border: 0; border-bottom: var(--rule); }
+.terminal-os .settings-account-app-choice label { display: flex; align-items: center; min-height: var(--density-row-compact); gap: var(--density-gap); overflow-wrap: anywhere; }
 .terminal-os .settings-account-join-line .settings-account-login-links { margin: 0; }
 .terminal-os .settings-account-join-line .settings-account-text :is(strong, small) { white-space: normal; overflow-wrap: anywhere; }
 .terminal-os .settings-account-waiting { display: flex; align-items: flex-start; gap: var(--density-gap); margin: var(--density-gap) 0 0; }

@@ -5,13 +5,13 @@
 import { Overlay } from "./overlay.js"
 import { ShellLink } from "./shell-link.js"
 import { useStore } from "./use-store.js"
-import type { AccountJoinLine } from "@chariox/kernel-client/account-join"
-import { hasThings, isApproved, type LocalUiAccountJoin, type LocalUiAccountJoinState } from "@chariox/ui-web-platform/local-ui-account-join"
+import type { AccountJoinApp, AccountJoinLine } from "@chariox/kernel-client/account-join"
+import { appsToChoose, hasThings, isApproved, isDecided, type LocalUiAccountJoin, type LocalUiAccountJoinState } from "@chariox/ui-web-platform/local-ui-account-join"
 import { memo } from "react"
 
 type Things = Pick<AccountJoinLine, "rooms" | "agents" | "texts" | "apps">
 
-const number = (count: number, one: string) => `${count} ${one}${count === 1 ? "" : "s"}`
+const number = (count: number, one: string, more = `${one}s`) => `${count} ${count === 1 ? one : more}`
 
 /** "15 Rooms, 17 agents, 2 Apps": what is there, without the kinds of which there is nothing. */
 export function thingsText(lines: readonly Things[]): string {
@@ -41,7 +41,10 @@ export const BeforeSignIn = memo(function BeforeSignIn({ others, signIn, cancel 
 function resultText({ result, view }: LocalUiAccountJoinState): string {
   const aside = result?.apps_put_aside?.length ?? 0
   const together = view?.others.some(hasThings) ? "The approved accounts are together now." : "Everything is together now."
-  return aside === 0 ? together : `${together} ${aside === 1 ? "One App was" : `${aside} Apps were`} put aside, with everything stored in ${aside === 1 ? "it" : "them"}.`
+  const apps = aside === 0 ? "" : ` ${aside === 1 ? "One App was" : `${aside} Apps were`} put aside, with everything stored in ${aside === 1 ? "it" : "them"}.`
+  const leftOut = result?.left_out ?? 0
+  const drafts = leftOut === 0 ? "" : ` ${number(leftOut, "unsent draft or Desk", "unsent drafts or Desks")} did not fit and ${leftOut === 1 ? "is" : "are"} not shown.`
+  return `${together}${apps}${drafts}`
 }
 
 /** While signed in: what is stored here and not shown, and the way to bring it together. */
@@ -62,6 +65,8 @@ const JoinDialog = memo(function JoinDialog({ joining, state }: { readonly joini
   const current = state.view?.current
   const others = state.view?.others.filter(hasThings) ?? []
   const approved = others.filter(isApproved)
+  const apps = appsToChoose(state.view)
+  const nameOf = (account: string) => account === current?.account ? current.email ?? "This account" : others.find(line => line.account === account)?.email ?? `Account ${others.findIndex(line => line.account === account) + 1}`
   const close = () => joining.close()
   return (
     <Overlay label="Bring accounts together" className="app-popup settings-account-popup" layer="app-popup-layer" dismissible={!state.joining} onClose={close}>
@@ -73,12 +78,14 @@ const JoinDialog = memo(function JoinDialog({ joining, state }: { readonly joini
             {others.map((line, index) => <JoinLine key={line.account} joining={joining} state={state} line={line} name={line.email ?? `Account ${index + 1}`} />)}
           </ul>
           {approved.length > 0 ? <p>You are bringing along {thingsText(approved)}.{isApproved(current) ? "" : " Approve the account you use now, too."}</p> : null}
+          {apps.map(app => <AppChoice key={app.app} joining={joining} state={state} app={app} nameOf={nameOf} />)}
+          {approved.length > 0 ? <small className="settings-account-hint" data-join-limits>Unsent drafts, Desks and text rules come along. Where two accounts have a draft in the same place or a rule for the same number, the one of the account you use now stays. One account keeps up to 16 drafts and 24 Desks.</small> : null}
           {state.problem ? <p role="alert">Nothing was changed: {state.problem}</p> : null}
           {state.joining ? <div className="settings-account-waiting" role="status"><span className="agent-dot working" aria-hidden="true" /><div className="settings-account-waiting-text"><p>Bringing everything together…</p><small className="settings-account-hint">Chariox restarts once. This page continues by itself.</small></div></div> : null}
         </>}
         <footer className="dialog-actions">
           <button type="button" className="button-secondary" data-autofocus data-action="close-account-join" disabled={state.joining} onClick={close}>{state.result ? "Close" : "Cancel"}</button>
-          {state.result ? null : <button type="button" className="button-inverted" data-action="join-accounts" disabled={state.joining || !isApproved(current) || approved.length === 0} onClick={() => { void joining.join() }}>Bring together</button>}
+          {state.result ? null : <button type="button" className="button-inverted" data-action="join-accounts" disabled={state.joining || !isApproved(current) || approved.length === 0 || !isDecided(state)} onClick={() => { void joining.join() }}>Bring together</button>}
         </footer>
       </div>
     </Overlay>
@@ -102,6 +109,19 @@ const JoinLine = memo(function JoinLine({ joining, state, line, name, own = fals
       </> : null}
       {problem && !asking ? <p role="alert">{own ? problem : `Can't be approved right now. ${problem} ${keptText(line)}`}</p> : null}
     </li>
+  )
+})
+
+/** Two accounts have something stored in one App, which one account runs once: only the person knows whose goes on. */
+const AppChoice = memo(function AppChoice({ joining, state, app, nameOf }: { readonly joining: LocalUiAccountJoin; readonly state: LocalUiAccountJoinState; readonly app: AccountJoinApp; readonly nameOf: (account: string) => string }) {
+  return (
+    <fieldset className="settings-account-app-choice" data-choose-app={app.app} disabled={state.joining}>
+      <legend>Whose {app.name} goes on?</legend>
+      {app.accounts.map(account => <label key={account}>
+        <input type="radio" name={`account-join-${app.app}`} value={account} checked={state.choices[app.app] === account} onChange={() => joining.choose(app.app, account)} /> {nameOf(account)}
+      </label>)}
+      <small className="settings-account-hint">Several accounts have something stored in {app.name}. The other one is put aside: it stays stored on this device, but is not shown.</small>
+    </fieldset>
   )
 })
 

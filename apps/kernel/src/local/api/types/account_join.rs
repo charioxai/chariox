@@ -16,7 +16,13 @@ pub enum AccountJoinRequest {
     Check {},
     /// Copies the databases, notes the order and restarts the kernel, which carries it out.
     /// Needs a fresh approval of the signed-in account and of each account named here.
-    Join { accounts: Vec<String> },
+    Join {
+        accounts: Vec<String>,
+        /// App id to the account whose copy goes on, for each App in `apps_in_several` that
+        /// two of the accounts in this join have.
+        #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+        apps: std::collections::BTreeMap<String, String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -26,8 +32,18 @@ pub struct AccountJoinView {
     pub current: Option<AccountJoinLine>,
     /// Accounts whose things are stored here and not shown.
     pub others: Vec<AccountJoinLine>,
+    /// Apps in which more than one account has something stored: the person says whose goes on.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub apps_in_several: Vec<AccountJoinApp>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last: Option<AccountJoinOutcome>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountJoinApp {
+    pub app: String,
+    pub name: String,
+    pub accounts: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -87,4 +103,11 @@ pub struct AccountJoinOutcome {
     /// Installations of Apps that two accounts had: kept with their data, not running.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub apps_put_aside: Vec<String>,
+    /// Unsent drafts and Desks beyond what one account can have. They are in the copy only.
+    #[serde(default, skip_serializing_if = "nothing_left_out")]
+    pub left_out: u64,
+}
+
+fn nothing_left_out(count: &u64) -> bool {
+    *count == 0
 }

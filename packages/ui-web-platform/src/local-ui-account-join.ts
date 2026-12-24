@@ -4,7 +4,7 @@
 // (row 1900). The kernel counts, asks the Cloud for approvals and carries it out at a restart; the page shows and asks.
 import {
   approveAccountRequest, checkAccountApprovalsRequest, joinAccountsRequest, lookAtAccountsRequest,
-  type AccountJoinLine, type AccountJoinOutcome, type AccountJoinRequest, type AccountJoinView,
+  type AccountJoinApp, type AccountJoinLine, type AccountJoinOutcome, type AccountJoinRequest, type AccountJoinView,
 } from "@chariox/kernel-client/account-join"
 import { createStore, type Store } from "@chariox/terminal-domain"
 
@@ -17,6 +17,8 @@ export interface LocalUiAccountJoinState {
   readonly asking: readonly string[]
   /** Per account: why it could not be approved. */
   readonly problems: Readonly<Record<string, string>>
+  /** App to the account whose copy the person wants to go on. */
+  readonly choices: Readonly<Record<string, string>>
   /** Why nothing was changed. */
   readonly problem?: string
   /** What the join ordered on this page came to. */
@@ -29,12 +31,24 @@ export interface LocalUiAccountJoin {
   open(): void
   close(): void
   approve(account: string): Promise<void>
+  choose(app: string, account: string): void
   /** Brings every approved account to the signed-in one. */
   join(): Promise<void>
 }
 
 export const hasThings = (line: AccountJoinLine) => line.rooms + line.agents + line.texts + line.apps > 0
 export const isApproved = (line: AccountJoinLine | undefined) => line?.approval.state === "approved"
+
+/** Apps in which more than one of the accounts that take part has something stored, with those accounts. */
+export function appsToChoose(view: AccountJoinView | null): AccountJoinApp[] {
+  const takingPart = new Set([view?.current, ...(view?.others.filter(isApproved) ?? [])].map(line => line?.account))
+  return (view?.apps_in_several ?? [])
+    .map(app => ({ ...app, accounts: app.accounts.filter(account => takingPart.has(account)) }))
+    .filter(app => app.accounts.length > 1)
+}
+
+export const isDecided = ({ view, choices }: Pick<LocalUiAccountJoinState, "view" | "choices">) =>
+  appsToChoose(view).every(({ app, accounts }) => accounts.includes(choices[app] ?? ""))
 
 // The kernel's own refusals are written for the person; anything else is a fault on the way.
 const refusal = (error: unknown) => error instanceof Error ? /`accounts\.join` failed: (.+)$/s.exec(error.message)?.[1] : undefined
@@ -46,7 +60,7 @@ export function localUiAccountJoin(deps: {
   readonly bringAlong: boolean
   readonly wait: (ms: number) => Promise<void>
 }): LocalUiAccountJoin {
-  const state = createStore<LocalUiAccountJoinState>({ view: null, open: false, joining: false, asking: [], problems: {} })
+  const state = createStore<LocalUiAccountJoinState>({ view: null, open: false, joining: false, asking: [], problems: {}, choices: {} })
   const change = (next: Partial<LocalUiAccountJoinState>) => state.update(now => ({ ...now, ...next }))
   let bringAlong = deps.bringAlong
   let following = false
@@ -111,15 +125,17 @@ export function localUiAccountJoin(deps: {
       change({ asking: state.get().asking.filter(other => other !== account) })
       void follow()
     },
+    choose(app, account) { if (!state.get().joining) change({ choices: { ...state.get().choices, [app]: account }, problem: undefined }) },
     async join() {
-      const { view, joining } = state.get()
+      const { view, joining, choices } = state.get()
       const accounts = view?.others.filter(isApproved).map(line => line.account) ?? []
-      if (joining || !isApproved(view?.current) || accounts.length === 0) return
+      if (joining || !isApproved(view?.current) || accounts.length === 0 || !isDecided({ view, choices })) return
+      const apps = Object.fromEntries(appsToChoose(view).map(({ app }) => [app, choices[app]!]))
       change({ joining: true, problem: undefined, result: undefined })
       let answered = false
       let result: AccountJoinOutcome | null
       try {
-        await ask(joinAccountsRequest(accounts))
+        await ask(joinAccountsRequest(accounts, apps))
         answered = true
       } catch (error) {
         const reason = refusal(error)

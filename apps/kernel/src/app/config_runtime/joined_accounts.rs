@@ -3,7 +3,7 @@
 //! connect, so nothing runs during the change. Accounts of two people are never joined.
 use crate::app::DaemonApp;
 use crate::config::DaemonConfig;
-use crate::durable_state::joined_accounts::{JoinOrder, JoinState, StoredHoldings};
+use crate::durable_state::joined_accounts::{AppInSeveral, JoinOrder, JoinState, StoredHoldings};
 use crate::error::DaemonError;
 use crate::session::{unix_epoch_ms, RuntimeSession, DEFAULT_LOCAL_USER_ID};
 use rusqlite::{Connection, OpenFlags};
@@ -92,10 +92,26 @@ impl DaemonApp {
         self.durable_state.latest_join()
     }
 
-    /// Whether `accounts` can become part of the signed-in one, and who that is.
+    /// Apps in which more than one account has something stored, the signed-in one first.
+    pub(crate) fn apps_in_several_accounts(
+        &self,
+        holdings: &[AccountHoldings],
+    ) -> Result<Vec<AppInSeveral>, DaemonError> {
+        let own = self.signed_in_person();
+        let others = holdings.iter().map(|holdings| holdings.account.as_str());
+        let accounts = own
+            .into_iter()
+            .chain(others.filter(|account| Some(*account) != own))
+            .collect::<Vec<_>>();
+        self.durable_state.apps_in_several(&accounts)
+    }
+
+    /// Whether `accounts` can become part of the signed-in one, and who that is. `apps`
+    /// says for each App that several of them use whose copy goes on.
     pub(crate) fn check_account_join(
         &self,
         accounts: &[String],
+        apps: &BTreeMap<String, String>,
     ) -> Result<(String, Vec<String>), DaemonError> {
         let target = self
             .signed_in_person()
@@ -114,6 +130,26 @@ impl DaemonApp {
         }
         let accounts = accounts.into_iter().collect::<Vec<_>>();
         self.refuse_two_people(&target, &accounts)?;
+        let taking_part = std::iter::once(target.as_str())
+            .chain(accounts.iter().map(String::as_str))
+            .collect::<Vec<_>>();
+        let undecided = self
+            .durable_state
+            .apps_in_several(&taking_part)?
+            .into_iter()
+            .filter(|one| {
+                !apps
+                    .get(&one.app)
+                    .is_some_and(|account| one.accounts.contains(account))
+            })
+            .map(|one| one.name)
+            .collect::<Vec<_>>();
+        if !undecided.is_empty() {
+            return Err(refused(format!(
+                "choose whose {} goes on: two of these accounts have something stored in it",
+                undecided.join(" and whose ")
+            )));
+        }
         let open = self
             .durable_state
             .latest_join()?
@@ -131,16 +167,21 @@ impl DaemonApp {
         &self,
         person: &str,
         accounts: &[String],
+        apps: &BTreeMap<String, String>,
         copy: PathBuf,
     ) -> Result<JoinOrder, DaemonError> {
         let ordered = self
-            .check_account_join(accounts)
+            .check_account_join(accounts, apps)
             .and_then(|(target, accounts)| {
                 if target != person {
                     return Err(refused("another account is signed in now"));
                 }
-                self.durable_state
-                    .order_join(target, accounts, copy.display().to_string())?;
+                self.durable_state.order_join(
+                    target,
+                    accounts,
+                    apps.clone(),
+                    copy.display().to_string(),
+                )?;
                 self.durable_state
                     .latest_join()?
                     .ok_or_else(|| refused("the order was not noted"))

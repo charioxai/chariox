@@ -299,11 +299,13 @@ fn recompute_thread(
 
 /// Moves every text of `old` to `new` and answers the threads that got a new id. The
 /// id is made from the owner and the other number, so a later text from the same
-/// number lands in the same thread; a thread both people have becomes one.
+/// number lands in the same thread; a thread both people have becomes one. When accounts
+/// of one person are `joined`, rules for numbers that `new` has none for come along.
 pub(super) fn enroll_owner_in(
     tx: &Transaction<'_>,
     old: &str,
     new: &str,
+    joined: bool,
 ) -> rusqlite::Result<Vec<(String, String)>> {
     let threads = tx
         .prepare("SELECT thread_id, peer, can_reply FROM sms_threads WHERE owner_user_id = ?1")?
@@ -326,14 +328,47 @@ pub(super) fn enroll_owner_in(
         recompute_thread(tx, new, &own_id, Some((&peer, can_reply)))?;
         moved.push((thread, own_id));
     }
+    if joined {
+        add_rules(tx, old, new)?;
+    }
     tx.execute(
         "UPDATE OR IGNORE sms_rules SET owner_user_id = ?1 WHERE owner_user_id = ?2",
         params![new, old],
     )?;
-    // Their own rules won. The others hold private instructions the next person who signs
+    // Their own rules won. What is left holds private instructions the next person who signs
     // in must not get.
     tx.execute("DELETE FROM sms_rules WHERE owner_user_id = ?1", [old])?;
     Ok(moved)
+}
+
+/// Adds what the rules of `new` do not say from those of `old`, if both have some.
+fn add_rules(tx: &Transaction<'_>, old: &str, new: &str) -> rusqlite::Result<()> {
+    let unreadable =
+        |error: serde_json::Error| rusqlite::Error::ToSqlConversionFailure(Box::new(error));
+    let read = |owner: &str| -> rusqlite::Result<Option<MessagesRules>> {
+        tx.query_row(
+            "SELECT rules_json FROM sms_rules WHERE owner_user_id = ?1",
+            [owner],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?
+        .map(|rules| serde_json::from_str(&rules).map_err(unreadable))
+        .transpose()
+    };
+    let (Some(theirs), Some(mut own)) = (read(old)?, read(new)?) else {
+        return Ok(());
+    };
+    for rule in theirs.contact_rules {
+        if !own.contact_rules.iter().any(|kept| kept.peer == rule.peer) {
+            own.contact_rules.push(rule);
+        }
+    }
+    own.default_agent = own.default_agent.or(theirs.default_agent);
+    tx.execute(
+        "UPDATE sms_rules SET rules_json = ?1 WHERE owner_user_id = ?2",
+        params![serde_json::to_string(&own).map_err(unreadable)?, new],
+    )?;
+    Ok(())
 }
 
 fn preview_snippet(body: &str) -> String {

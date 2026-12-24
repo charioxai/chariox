@@ -151,3 +151,28 @@ test("a refused order says that nothing was changed and leaves the dialog open",
   assert.equal(dialog()!.querySelector('[role="alert"]')!.textContent, "Nothing was changed: two of these accounts are in the same Room, so they stay separate")
   assert.ok(!dialog()!.querySelector<HTMLButtonElement>('[data-action="join-accounts"]')!.disabled)
 })
+
+test("two accounts with something in one App: the person says whose goes on, and learns what did not fit", async t => {
+  const now = { ...earlier("now", { apps: 1, approval: approved }), email: "now@example.test" }
+  const a = { ...earlier("a", { apps: 1, approval: approved }), email: "earlier@example.test" }
+  const several = [{ app: "mail", name: "Mail", accounts: ["now", "a"] }]
+  const views: AccountJoinView[] = [
+    { current: now, others: [a], apps_in_several: several },
+    { current: now, others: [a], last: { state: "ordered", accounts: ["a"] } },
+    { current: now, others: [], last: { state: "done", accounts: ["a"], apps_put_aside: ["mail"], left_out: 2 } },
+  ]
+  const { joins, press } = await show(t, [signedIn], { bringAlong: true, join: () => views.shift()! })
+  const join = () => dialog()!.querySelector<HTMLButtonElement>('[data-action="join-accounts"]')!
+  const choice = dialog()!.querySelector<HTMLElement>('[data-choose-app="mail"]')!
+  assert.equal(choice.querySelector("legend")!.textContent, "Whose Mail goes on?")
+  assert.deepEqual([...choice.querySelectorAll("label")].map(label => label.textContent!.trim()), ["now@example.test", "earlier@example.test"])
+  assert.match(choice.textContent!, /The other one is put aside: it stays stored on this device, but is not shown\./)
+  assert.match(dialog()!.querySelector("[data-join-limits]")!.textContent!, /up to 16 drafts and 24 Desks/)
+  assert.ok(join().disabled, "nothing is chosen for the person")
+  await act(async () => { choice.querySelector<HTMLInputElement>('input[value="a"]')!.click() })
+  assert.ok(!join().disabled)
+  await press("join-accounts")
+  await settle()
+  assert.deepEqual(joins[1], { action: "join", accounts: ["a"], apps: { mail: "a" } })
+  assert.equal(dialog()!.querySelector('[role="status"]')!.textContent, "The approved accounts are together now. One App was put aside, with everything stored in it. 2 unsent drafts or Desks did not fit and are not shown.")
+})

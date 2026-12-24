@@ -29,6 +29,15 @@ export interface AccountJoinOutcome {
   readonly accounts: readonly string[]
   readonly reason?: string
   readonly apps_put_aside?: readonly string[]
+  /** Unsent drafts and Desks beyond what one account can have. */
+  readonly left_out?: number
+}
+
+/** An App in which more than one account has something stored. */
+export interface AccountJoinApp {
+  readonly app: string
+  readonly name: string
+  readonly accounts: readonly string[]
 }
 
 export interface AccountJoinView {
@@ -36,6 +45,7 @@ export interface AccountJoinView {
   readonly current?: AccountJoinLine
   /** Accounts whose things are stored on the kernel and not shown. */
   readonly others: readonly AccountJoinLine[]
+  readonly apps_in_several?: readonly AccountJoinApp[]
   readonly last?: AccountJoinOutcome
 }
 
@@ -43,7 +53,7 @@ export type AccountJoinAction =
   | { readonly action: "look" }
   | { readonly action: "approve"; readonly account: string }
   | { readonly action: "check" }
-  | { readonly action: "join"; readonly accounts: readonly string[] }
+  | { readonly action: "join"; readonly accounts: readonly string[]; readonly apps?: Readonly<Record<string, string>> }
 
 export interface AccountJoinRequest {
   readonly AccountJoin: AccountJoinAction
@@ -57,7 +67,10 @@ export const approveAccountRequest = (account: string): AccountJoinRequest => ({
 
 export const checkAccountApprovalsRequest = (): AccountJoinRequest => ({ AccountJoin: { action: "check" } })
 
-/** Restarts the kernel once. Every account named here and the signed-in one must have approved. */
-export const joinAccountsRequest = (accounts: readonly string[]): AccountJoinRequest => ({
-  AccountJoin: { action: "join", accounts },
+/**
+ * Restarts the kernel once. Every account named here and the signed-in one must have approved. `apps` says for each App in
+ * `apps_in_several` that two of them use whose copy goes on.
+ */
+export const joinAccountsRequest = (accounts: readonly string[], apps: Readonly<Record<string, string>> = {}): AccountJoinRequest => ({
+  AccountJoin: { action: "join", accounts, ...(Object.keys(apps).length > 0 ? { apps } : {}) },
 })

@@ -3,7 +3,7 @@
 import type { AccountApproval, AccountJoinLine, AccountJoinOutcome } from "@chariox/kernel-client/account-join"
 import assert from "node:assert/strict"
 import test from "node:test"
-import { localUiAccountJoin } from "./local-ui-account-join.js"
+import { appsToChoose, localUiAccountJoin } from "./local-ui-account-join.js"
 
 const line = (account: string, state: AccountApproval["state"] = "none", rooms = 2): AccountJoinLine => ({
   account, rooms, agents: 1, texts: 0, apps: 0,
@@ -143,4 +143,21 @@ test("an earlier join is not taken for one whose answer was lost", async t => {
   await tick()
   await joined
   assert.deepEqual([joining.state.get().result, joining.state.get().problem], [undefined, "The device did not take the order. Try again."])
+})
+
+test("an App that several accounts use waits for the person's choice; one of an account that stays behind does not", async () => {
+  const several = [{ app: "mail", name: "Mail", accounts: ["now", "a"] }, { app: "calendar", name: "Calendar", accounts: ["now", "b"] }]
+  const answer = view(line("now", "approved"), [line("a", "approved"), line("b")])
+  const { joining, sent } = page([{ AccountJoin: { view: { ...answer.AccountJoin.view, apps_in_several: several } } }, view(line("now"), [], { state: "ordered", accounts: ["a"] })])
+  await joining.look()
+  assert.deepEqual(appsToChoose(joining.state.get().view).map(({ app }) => app), ["mail"])
+  await joining.join()
+  joining.choose("mail", "b")
+  await joining.join()
+  assert.equal(sent.length, 1, "nothing is ordered before one of the two was chosen")
+  joining.choose("mail", "a")
+  joining.choose("calendar", "b")
+  void joining.join()
+  await settle()
+  assert.deepEqual(sent[1], { action: "join", accounts: ["a"], apps: { mail: "a" } })
 })

@@ -25,6 +25,17 @@
           "person-earlier"
         ]
       }
+    },
+    {
+      "AccountJoin": {
+        "action": "join",
+        "accounts": [
+          "person-earlier"
+        ],
+        "apps": {
+          "mail": "person-earlier"
+        }
+      }
     }
   ],
   "responses": [
@@ -81,6 +92,16 @@
               }
             }
           ],
+          "apps_in_several": [
+            {
+              "app": "mail",
+              "name": "Mail",
+              "accounts": [
+                "person-now",
+                "person-earlier"
+              ]
+            }
+          ],
           "last": {
             "state": "done",
             "accounts": [
@@ -88,7 +109,8 @@
             ],
             "apps_put_aside": [
               "installation-1"
-            ]
+            ],
+            "left_out": 2
           }
         }
       }

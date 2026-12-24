@@ -1,8 +1,12 @@
 //! Row 1900: several accounts of one person become one at the next start, or nothing does.
 use super::*;
 use crate::durable_state::app_state::fixture_named_installation;
+use crate::durable_state::local_ui_state::desks_scope;
 use crate::durable_state::StoredSmsRecord;
-use crate::local::{SmsDeliveryState, SmsDirection, SmsSenderKind};
+use crate::local::{
+    LocalUiDesk, LocalUiPromptDraft, LocalUiStatePayload, MessagesAgentRef, MessagesRules,
+    SmsContactRule, SmsDeliveryState, SmsDirection, SmsSenderKind, LOCAL_UI_STATE_MAX_DRAFTS,
+};
 use crate::messages::normalize::thread_id_for_peer;
 use crate::session::CollaborationLevel;
 
@@ -142,9 +146,18 @@ impl Kernel {
 
 /// As the request does it, without the approvals.
 fn order(app: &DaemonApp, accounts: &[String]) -> Result<JoinOrder, DaemonError> {
-    let (person, _) = app.check_account_join(accounts)?;
+    order_with(app, accounts, &BTreeMap::new())
+}
+
+/// `apps` says whose copy of an App goes on.
+fn order_with(
+    app: &DaemonApp,
+    accounts: &[String],
+    apps: &BTreeMap<String, String>,
+) -> Result<JoinOrder, DaemonError> {
+    let (person, _) = app.check_account_join(accounts, apps)?;
     let copy = copy_before_join(&app.config)?;
-    app.note_account_join(&person, accounts, copy)
+    app.note_account_join(&person, accounts, apps, copy)
 }
 
 fn run_sql(path: &Path, sql: &str) {
@@ -334,47 +347,309 @@ fn row1900_nothing_changes_when_another_person_signs_in_before_the_start() {
     assert_eq!(kernel.latest().state, JoinState::Failed);
 }
 
+/// Mail and Calendar keep what they store in files of their own, other Apps in the database.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Stored {
+    Nothing,
+    Value,
+    File,
+}
+
+impl Kernel {
+    fn stores(&self, installation: &str, what: Stored) {
+        match what {
+            Stored::Nothing => {}
+            Stored::Value => self.run_sql(&format!(
+                "INSERT INTO app_state_values VALUES('{installation}','key',1,'\"{installation}\"')"
+            )),
+            Stored::File => {
+                let folder = self.files_of(installation).join("mail/blobs");
+                std::fs::create_dir_all(&folder).unwrap();
+                std::fs::write(folder.join("draft"), installation).unwrap();
+            }
+        }
+    }
+
+    fn files_of(&self, installation: &str) -> PathBuf {
+        use chariox_app_runtime::worker_process::wasm::storage;
+        storage::root(&self.state())
+            .unwrap()
+            .join(storage::installation(installation))
+            .join("data")
+    }
+
+    fn assert_runs(&self, installation: &str, runs: bool) {
+        let store = &self.app.durable_state;
+        let found = store.get_app_installation(PERSON, installation).unwrap();
+        assert_eq!(found.active.is_some(), runs, "{installation}");
+        assert_eq!(found.retained.is_some(), !runs, "{installation}");
+    }
+}
+
 /// The one that gives way keeps its data; only the other one runs.
 #[test]
-fn row1900_an_app_of_both_accounts_runs_once_and_keeps_both_sets_of_data() {
+fn row1900_an_app_goes_on_with_the_account_that_has_something_stored_in_it() {
     crate::test_support::isolated_env_test!();
-    for (with_values, stays, aside) in [
-        (vec![], "own", "theirs"),
-        (vec!["theirs"], "theirs", "own"),
-        (vec!["theirs", "own"], "own", "theirs"),
+    for (theirs, own, stays, aside) in [
+        (Stored::Nothing, Stored::Nothing, "own", "theirs"),
+        (Stored::Value, Stored::Nothing, "theirs", "own"),
+        (Stored::File, Stored::Nothing, "theirs", "own"),
+        (Stored::Nothing, Stored::File, "own", "theirs"),
     ] {
         let kernel = Kernel::with_accounts("row1900-apps");
         let store = &kernel.app.durable_state;
         fixture_named_installation(store, FIRST, "theirs");
         fixture_named_installation(store, PERSON, "own");
-        for installation in &with_values {
-            kernel.run_sql(&format!(
-                "INSERT INTO app_state_values VALUES('{installation}','key',1,'\"{installation}\"')"
-            ));
-        }
+        // An App that was only started leaves an empty folder, and that is no data.
+        std::fs::create_dir_all(kernel.files_of("own")).unwrap();
+        kernel.stores("theirs", theirs);
+        kernel.stores("own", own);
         kernel.order();
         let kernel = kernel.start_again();
         let order = kernel.latest();
         assert_eq!(order.state, JoinState::Done, "{:?}", order.reason);
-        assert_eq!(order.apps_put_aside, [aside]);
+        assert_eq!(order.apps_put_aside, [aside], "{theirs:?} {own:?}");
         let store = &kernel.app.durable_state;
         assert_eq!(store.stored_holdings(PERSON).unwrap().apps, 2);
         assert_eq!(store.stored_holdings(FIRST).unwrap().apps, 0);
-        assert!(store
-            .get_app_installation(PERSON, stays)
-            .unwrap()
-            .active
-            .is_some());
-        let kept = store.get_app_installation(PERSON, aside).unwrap();
-        assert!(kept.active.is_none() && kept.retained.is_some());
-        let values: i64 = Connection::open(kernel.state())
-            .unwrap()
-            .query_row("SELECT count(*) FROM app_state_values", [], |row| {
-                row.get(0)
-            })
-            .unwrap();
-        assert_eq!(values as usize, with_values.len());
+        kernel.assert_runs(stays, true);
+        kernel.assert_runs(aside, false);
+        for (installation, what) in [("theirs", theirs), ("own", own)] {
+            let kept = kernel.files_of(installation).join("mail/blobs/draft");
+            assert_eq!(kept.exists(), what == Stored::File);
+        }
     }
+}
+
+/// With something stored on both sides nobody but the person can say whose goes on.
+#[test]
+fn row1900_an_app_both_accounts_use_needs_the_persons_choice() {
+    crate::test_support::isolated_env_test!();
+    for (stored, keeps, stays, aside) in [
+        (Stored::File, FIRST, "theirs", "own"),
+        (Stored::File, PERSON, "own", "theirs"),
+        (Stored::Value, FIRST, "theirs", "own"),
+    ] {
+        let kernel = Kernel::with_accounts("row1900-app-choice");
+        let store = &kernel.app.durable_state;
+        fixture_named_installation(store, FIRST, "theirs");
+        fixture_named_installation(store, PERSON, "own");
+        kernel.stores("theirs", stored);
+        kernel.stores("own", stored);
+        let holdings = kernel.app.account_holdings().unwrap();
+        let asked = kernel.app.apps_in_several_accounts(&holdings).unwrap();
+        assert_eq!(asked.len(), 1);
+        assert_eq!(asked[0].accounts, [PERSON, FIRST]);
+        let accounts = [FIRST.to_owned(), SECOND.to_owned()];
+        for chosen in [None, Some(SECOND)] {
+            let chosen = chosen.map(|account| (asked[0].app.clone(), account.to_owned()));
+            let refused = order_with(&kernel.app, &accounts, &chosen.into_iter().collect());
+            let refused = refused.unwrap_err().to_string();
+            assert!(refused.contains(&asked[0].name), "{refused}");
+        }
+        // An account without the App does not have to choose.
+        kernel
+            .app
+            .check_account_join(&[SECOND.into()], &BTreeMap::new())
+            .unwrap();
+        let chosen = BTreeMap::from([(asked[0].app.clone(), keeps.to_owned())]);
+        order_with(&kernel.app, &accounts, &chosen).unwrap();
+        let kernel = kernel.start_again();
+        let order = kernel.latest();
+        assert_eq!(order.state, JoinState::Done, "{:?}", order.reason);
+        assert_eq!(order.apps_put_aside, [aside]);
+        kernel.assert_runs(stays, true);
+        kernel.assert_runs(aside, false);
+    }
+}
+
+/// What was stored between the order and the start may need a choice nobody made.
+#[test]
+fn row1900_nothing_changes_when_an_app_needs_a_choice_only_at_the_start() {
+    crate::test_support::isolated_env_test!();
+    let kernel = Kernel::with_accounts("row1900-app-late");
+    let store = &kernel.app.durable_state;
+    fixture_named_installation(store, FIRST, "theirs");
+    fixture_named_installation(store, PERSON, "own");
+    kernel.stores("theirs", Stored::File);
+    kernel.order();
+    kernel.stores("own", Stored::File);
+    let kernel = kernel.start_again();
+    kernel.assert_unchanged();
+    let order = kernel.latest();
+    assert_eq!(order.state, JoinState::Failed);
+    assert!(order.reason.unwrap().contains("whose goes on"));
+    let store = &kernel.app.durable_state;
+    for (account, installation) in [(FIRST, "theirs"), (PERSON, "own")] {
+        let found = store.get_app_installation(account, installation).unwrap();
+        assert!(found.active.is_some());
+    }
+}
+
+fn draft(id: &str, text: &str) -> LocalUiPromptDraft {
+    LocalUiPromptDraft {
+        draft_id: id.into(),
+        text: text.into(),
+        attachments: Vec::new(),
+    }
+}
+
+fn desk(id: &str) -> LocalUiDesk {
+    LocalUiDesk {
+        id: id.into(),
+        name: Some(format!("Desk {id}")),
+    }
+}
+
+/// Text that was typed and not sent, Desks and text rules are nowhere else.
+#[test]
+fn row1900_drafts_desks_and_text_rules_of_every_account_are_put_together() {
+    crate::test_support::isolated_env_test!();
+    let kernel = Kernel::with_accounts("row1900-drafts");
+    let store = &kernel.app.durable_state;
+    let save = |account: &str, desks: Vec<LocalUiDesk>, drafts: Vec<LocalUiPromptDraft>| {
+        let state = LocalUiStatePayload {
+            active_desk_id: desks[0].id.clone(),
+            desks,
+            drafts,
+        };
+        let payload = serde_json::to_string(&state).unwrap();
+        store
+            .save_local_ui_state(&desks_scope(account), 0, payload, 1)
+            .unwrap();
+    };
+    let many = (0..LOCAL_UI_STATE_MAX_DRAFTS - 2)
+        .map(|index| draft(&format!("second-{index}"), "text"))
+        .collect::<Vec<_>>();
+    save(
+        PERSON,
+        vec![desk("main"), desk("own")],
+        vec![draft("room-1", "mine")],
+    );
+    save(
+        FIRST,
+        vec![desk("main"), desk("first")],
+        vec![draft("room-1", "other"), draft("room-2", "typed, not sent")],
+    );
+    save(SECOND, vec![desk("second")], many.clone());
+    let rule = |peer: &str, instruction: &str| SmsContactRule {
+        peer: peer.into(),
+        mode: Default::default(),
+        instruction: instruction.into(),
+    };
+    let rules = |contact_rules, agent: Option<&str>| MessagesRules {
+        contact_rules,
+        default_agent: agent.map(|agent| MessagesAgentRef {
+            session_id: "room".into(),
+            agent_id: agent.into(),
+        }),
+        ..MessagesRules::default()
+    };
+    store
+        .set_sms_rules(PERSON, rules(vec![rule("+1", "mine")], None), 1)
+        .unwrap();
+    let theirs = vec![rule("+1", "other"), rule("+2", "first")];
+    store
+        .set_sms_rules(FIRST, rules(theirs, Some("agent-first")), 1)
+        .unwrap();
+    store
+        .set_sms_rules(
+            SECOND,
+            rules(vec![rule("+3", "second")], Some("agent-second")),
+            1,
+        )
+        .unwrap();
+
+    kernel.order();
+    let kernel = kernel.start_again();
+    let order = kernel.latest();
+    assert_eq!(order.state, JoinState::Done, "{:?}", order.reason);
+    assert_eq!(order.left_out, 1, "two texts for one place, one is shown");
+    let store = &kernel.app.durable_state;
+    let shown = store.read_local_ui_state(&desks_scope(PERSON)).unwrap();
+    assert_eq!(
+        shown.revision, 3,
+        "a page that shows the old set reads again"
+    );
+    let shown = shown.state.unwrap();
+    assert_eq!(shown.active_desk_id, "main");
+    assert_eq!(
+        shown.desks,
+        [desk("main"), desk("own"), desk("first"), desk("second")]
+    );
+    let expected = [draft("room-1", "mine"), draft("room-2", "typed, not sent")]
+        .into_iter()
+        .chain(many)
+        .collect::<Vec<_>>();
+    assert_eq!(shown.drafts, expected);
+    let kept = store.sms_rules(PERSON).unwrap();
+    assert_eq!(
+        kept.contact_rules,
+        [
+            rule("+1", "mine"),
+            rule("+2", "first"),
+            rule("+3", "second")
+        ]
+    );
+    assert_eq!(kept.default_agent.unwrap().agent_id, "agent-first");
+    for account in [FIRST, SECOND] {
+        let left = store.read_local_ui_state(&desks_scope(account)).unwrap();
+        assert!(left.state.is_none());
+        assert_eq!(store.sms_rules(account).unwrap(), MessagesRules::default());
+    }
+}
+
+/// More than one account can have is counted, never dropped in silence.
+#[test]
+fn row1900_drafts_beyond_the_limit_are_counted() {
+    crate::test_support::isolated_env_test!();
+    let kernel = Kernel::with_accounts("row1900-many-drafts");
+    for account in [PERSON, FIRST] {
+        let state = LocalUiStatePayload {
+            desks: vec![desk("main")],
+            active_desk_id: "main".into(),
+            drafts: (0..10)
+                .map(|index| draft(&format!("{account}-{index}"), "text"))
+                .collect(),
+        };
+        let payload = serde_json::to_string(&state).unwrap();
+        kernel
+            .app
+            .durable_state
+            .save_local_ui_state(&desks_scope(account), 0, payload, 1)
+            .unwrap();
+    }
+    kernel.order();
+    let kernel = kernel.start_again();
+    assert_eq!(kernel.latest().left_out, 4);
+    let shown = kernel
+        .app
+        .durable_state
+        .read_local_ui_state(&desks_scope(PERSON))
+        .unwrap();
+    assert_eq!(shown.state.unwrap().drafts.len(), LOCAL_UI_STATE_MAX_DRAFTS);
+}
+
+/// Nobody ordered anything at a sign-in, so no App may stop there without a word.
+#[test]
+fn row1900_a_sign_in_puts_no_app_aside() {
+    crate::test_support::isolated_env_test!();
+    let kernel = Kernel::with_accounts("row1900-sign-in-apps");
+    let store = &kernel.app.durable_state;
+    fixture_named_installation(store, DEFAULT_LOCAL_USER_ID, "before");
+    fixture_named_installation(store, PERSON, "own");
+    let kernel = kernel.start_again();
+    let store = &kernel.app.durable_state;
+    let owner = store.list_app_installations(PERSON, None, 50).unwrap();
+    assert_eq!(
+        owner
+            .installations
+            .iter()
+            .filter(|one| one.active.is_some())
+            .count(),
+        2,
+        "both go on"
+    );
 }
 
 /// The present account's own answer about a publisher counts, and no other stays behind.

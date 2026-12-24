@@ -220,8 +220,11 @@ fn row1900_accounts_come_together_only_after_every_one_of_them_approved() {
     assert_eq!(view.others[0].texts, 1, "nothing was changed");
     assert_eq!(computer.copies(), 0);
 
-    // The approvals counted for that one time.
-    assert_eq!(view.others[0].approval, AccountApproval::None);
+    // Nothing was joined, so nobody has to approve again.
+    assert!(matches!(
+        view.others[0].approval,
+        AccountApproval::Approved { .. }
+    ));
     let refused = computer.join().unwrap_err().to_string();
-    assert!(refused.contains("2 still missing"), "{refused}");
+    assert!(refused.contains("It keeps running"), "{refused}");
 }

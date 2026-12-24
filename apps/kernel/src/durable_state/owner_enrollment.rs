@@ -2,8 +2,9 @@
 //! the sole writer: all of it or none. The first Cloud sign-in hands over what was made
 //! before it; joining a person's accounts (row 1900) hands over several at once.
 //! Records of the receiving account are never overwritten. A record it already holds
-//! under the same key wins and the other one stays stored under its old owner; desks and
-//! text rules are private and one of a kind, so there the outvoted ones go.
+//! under the same key wins and the other one stays stored under its old owner. Desks,
+//! drafts and text rules are private and one of a kind: at a sign-in the outvoted ones go,
+//! when accounts of one person are joined they are put together.
 use super::joined_accounts::{self, JoinState};
 use super::workflow_gate;
 use super::workflow_notifications;
@@ -94,6 +95,7 @@ pub(super) enum OwnerEnrollmentRequest {
     Order {
         target: String,
         accounts: Vec<String>,
+        apps: BTreeMap<String, String>,
         copy_dir: String,
         response: mpsc::Sender<Result<i64, DaemonError>>,
     },
@@ -159,11 +161,13 @@ impl DurableKernelStateStore {
         &self,
         target: String,
         accounts: Vec<String>,
+        apps: BTreeMap<String, String>,
         copy_dir: String,
     ) -> Result<i64, DaemonError> {
         self.request_owner_change(|response| OwnerEnrollmentRequest::Order {
             target,
             accounts,
+            apps,
             copy_dir,
             response,
         })
@@ -218,11 +222,12 @@ pub(super) fn execute(
         OwnerEnrollmentRequest::Order {
             target,
             accounts,
+            apps,
             copy_dir,
             response,
         } => {
             let (result, disposition) = in_one_transaction(connection, |tx| {
-                joined_accounts::order_in(tx, &target, &accounts, &copy_dir, unix_epoch_ms())
+                joined_accounts::order_in(tx, &target, &accounts, &apps, &copy_dir, unix_epoch_ms())
             });
             let _ = response.send(result);
             disposition
@@ -273,85 +278,11 @@ fn apply_all(
 ) -> Result<Vec<DurableStateEvent>, DaemonError> {
     let mut events = Vec::new();
     let mut put_aside = Vec::new();
-    for enrollment in enrollments {
-        let held = |account: &str| joined_accounts::holdings_in(tx, account).map_err(sql);
-        let (theirs, own) = (held(&enrollment.old)?, held(&enrollment.new)?);
-        put_aside.extend(put_apps_aside(tx, &enrollment.old, &enrollment.new)?);
-        events.extend(apply(tx, enrollment)?);
-        let after = held(&enrollment.new)?;
-        if held(&enrollment.old)? != Default::default()
-            || after.texts != own.texts + theirs.texts
-            || after.apps != own.apps + theirs.apps
-        {
-            return Err(failed(
-                "the texts or Apps do not add up; nothing was changed",
-            ));
-        }
-    }
+    let mut left_out = 0;
+    // Only an order puts an App aside, and says so afterwards. At a sign-in both stay.
     if let Some(order) = order {
-        joined_accounts::note_apps_put_aside_in(tx, order, &put_aside)?;
-        joined_accounts::advance_in(
-            tx,
-            order,
-            (JoinState::Ordered, JoinState::Moved),
-            None,
-            unix_epoch_ms(),
-        )?;
-    }
-    Ok(events)
-}
-
-/// One account runs an App once. When both have it, the receiving account's stays,
-/// unless only the other one holds saved values. What gives way is uninstalled with its
-/// data kept, so nothing is lost and nothing is mixed.
-fn put_apps_aside(tx: &Transaction<'_>, old: &str, new: &str) -> Result<Vec<String>, DaemonError> {
-    struct Active {
-        owner: String,
-        installation: String,
-        generation: i64,
-        has_values: bool,
-    }
-    let mut by_app = BTreeMap::<String, Vec<Active>>::new();
-    let mut statement = tx
-        .prepare(
-            "SELECT app_id, owner_id, installation_id, generation,
-                EXISTS(SELECT 1 FROM app_state_values v WHERE v.installation_id = i.installation_id)
-             FROM app_installations i
-             WHERE owner_id IN (?1, ?2) AND channel = 'release' AND active_json IS NOT NULL
-             ORDER BY owner_id = ?2 DESC, installation_id",
-        )
-        .map_err(sql)?;
-    let rows = statement
-        .query_map([old, new], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                Active {
-                    owner: row.get(1)?,
-                    installation: row.get(2)?,
-                    generation: row.get(3)?,
-                    has_values: row.get(4)?,
-                },
-            ))
-        })
-        .map_err(sql)?;
-    for row in rows {
-        let (app, active) = row.map_err(sql)?;
-        by_app.entry(app).or_default().push(active);
-    }
-    let mut put_aside = Vec::new();
-    for active in by_app.into_values() {
-        let both_have_it =
-            active.iter().any(|one| one.owner == old) && active.iter().any(|one| one.owner == new);
-        if !both_have_it {
-            continue;
-        }
-        // The receiving account's come first.
-        let stays = active.iter().position(|one| one.has_values).unwrap_or(0);
-        let own_stays = active[stays].owner == new;
-        for (index, one) in active.into_iter().enumerate() {
-            if index == stays || (own_stays && one.owner == new) {
-                continue;
-            }
+        let database = tx.path().map(std::path::PathBuf::from).unwrap_or_default();
+        for one in joined_accounts::apps_giving_way_in(tx, &database, order)? {
             InstallationRegistry::uninstall_in(
                 tx,
                 &one.installation,
@@ -363,12 +294,40 @@ fn put_apps_aside(tx: &Transaction<'_>, old: &str, new: &str) -> Result<Vec<Stri
             put_aside.push(one.installation);
         }
     }
-    Ok(put_aside)
+    for enrollment in enrollments {
+        let held = |account: &str| joined_accounts::holdings_in(tx, account).map_err(sql);
+        let (theirs, own) = (held(&enrollment.old)?, held(&enrollment.new)?);
+        events.extend(apply(tx, enrollment, order.is_some(), &mut left_out)?);
+        let after = held(&enrollment.new)?;
+        if held(&enrollment.old)? != Default::default()
+            || after.texts != own.texts + theirs.texts
+            || after.apps != own.apps + theirs.apps
+        {
+            return Err(failed(
+                "the texts or Apps do not add up; nothing was changed",
+            ));
+        }
+    }
+    if let Some(order) = order {
+        joined_accounts::note_result_in(tx, order, &put_aside, left_out)?;
+        joined_accounts::advance_in(
+            tx,
+            order,
+            (JoinState::Ordered, JoinState::Moved),
+            None,
+            unix_epoch_ms(),
+        )?;
+    }
+    Ok(events)
 }
 
+/// `joined`: `old` is an account the same person has approved, not the time before a
+/// sign-in, so what both have is put together. `left_out` counts what did not fit.
 fn apply(
     tx: &Transaction<'_>,
     enrollment: &OwnerEnrollment,
+    joined: bool,
+    left_out: &mut u64,
 ) -> Result<Vec<DurableStateEvent>, DaemonError> {
     let OwnerEnrollment { old, new, .. } = enrollment;
     let mut events = Vec::new();
@@ -415,10 +374,10 @@ fn apply(
     workflow_notifications::enroll_owner_in(tx, old, new)?;
     // A view the owner took away from an agent stays taken away.
     super::owner_view::enroll_owner_in(tx, old, new).map_err(sql)?;
-    let threads = super::messages::enroll_owner_in(tx, old, new).map_err(sql)?;
+    let threads = super::messages::enroll_owner_in(tx, old, new, joined).map_err(sql)?;
     super::person_inbox::enroll_owner_in(tx, enrollment, &threads).map_err(sql)?;
     super::usage_alerts::enroll_owner_in(tx, old, new, &enrollment.owned_rooms).map_err(sql)?;
-    super::local_ui_state::enroll_owner_in(tx, old, new).map_err(sql)?;
+    *left_out += super::local_ui_state::enroll_owner_in(tx, old, new, joined).map_err(sql)?;
     for (table, column) in [
         ("durable_browser_import", "user_id"),
         ("peer_agent_followers", "owner"),

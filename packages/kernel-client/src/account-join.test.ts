@@ -13,5 +13,6 @@ test("row 1900: the requests are the ones the kernel pins", () => {
     approveAccountRequest("person-earlier"),
     checkAccountApprovalsRequest(),
     joinAccountsRequest(["person-earlier"]),
+    joinAccountsRequest(["person-earlier"], { mail: "person-earlier" }),
   ], pinned.requests)
 })
