@@ -46,19 +46,19 @@ fn a_browser_let_in_by_a_phone_neither_rents_nor_adds_through_a_machine() {
     let normal = browser("browser:sam:0123");
     let refused = [
         (
-            RENT,
+            ADD,
             serde_json::json!({"ControlPlane": {"action": "acquire", "capability_revision": "r", "request_id": "q"}}),
         ),
         (
-            RENT,
+            ADD,
             serde_json::json!({"ControlPlane": {"action": "acquire_job", "capability_revision": "r", "request_id": "q", "job_ref": "j", "timeout_s": 60}}),
         ),
         (
-            RENT,
+            ADD,
             serde_json::json!({"MachineAcquisition": {"action": "acquire"}}),
         ),
-        (RENT, answer("machine-acquisition-5f", "approve")),
-        (RENT, app_answer("machine-acquisition-5f", "approve")),
+        (ADD, answer("machine-acquisition-5f", "approve")),
+        (ADD, app_answer("machine-acquisition-5f", "approve")),
         (ADD, answer("kernel-enrollment-5f", "approve")),
         (ADD, serde_json::json!({"IssueOwnMachineEnrollment": {}})),
         (

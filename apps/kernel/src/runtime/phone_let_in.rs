@@ -2,7 +2,7 @@
 //! browsers, for 30 days or until it is signed out. What would outlast that, or change who may let it
 //! in, needs a browser where the person signed in the normal way. The connected service refuses it
 //! when the browser asks directly; asked through a machine, that service sees only the machine, so
-//! the machine refuses it here in the same words. The limit travels with the sign-in: the service
+//! the machine refuses it here. The limit travels with the sign-in: the service
 //! signs it into the browser's name, which the relay and a direct connection carry unchanged.
 use crate::error::DaemonError;
 use crate::local::{
@@ -16,7 +16,6 @@ use crate::runtime::state::{
 /// How the connected service begins the name of such a browser.
 const LET_IN_BY_PHONE: &str = "phone-browser:";
 
-const RENT: &str = "To rent a machine, sign in the normal way in this browser.";
 const ADD: &str = "To add a machine or a terminal, sign in the normal way in this browser.";
 const CHANGE: &str = "To change this, sign in the normal way.";
 
@@ -50,7 +49,7 @@ fn needs_normal_sign_in(request: &LocalDaemonRequest) -> Option<&'static str> {
         Request::ControlPlane(
             ControlPlaneRequest::Acquire { .. } | ControlPlaneRequest::AcquireJob { .. },
         )
-        | Request::MachineAcquisition(MachineAcquisitionRequest::Acquire { .. }) => RENT,
+        | Request::MachineAcquisition(MachineAcquisitionRequest::Acquire { .. }) => ADD,
         Request::RespondToInteraction(answer) => {
             return agreed_to(&answer.interaction_id, &answer.choice_id)
         }
@@ -76,7 +75,7 @@ fn needs_normal_sign_in(request: &LocalDaemonRequest) -> Option<&'static str> {
         | Request::StartCloudRelayLogin(_)
         | Request::LogoutCloudRelay(_)
         | Request::CreateSessionInvite(_) => CHANGE,
-        // Within these limits an agent rents without asking anybody.
+        // Within these limits an agent gets a machine without asking anybody.
         Request::SetUserConfigValue(change) if is_no_ask_limit(&change.path) => CHANGE,
         Request::UnsetUserConfigValue(change) if is_no_ask_limit(&change.path) => CHANGE,
         Request::SubmitPrompt(prompt) if raises_limits(&prompt.prompt) => CHANGE,
@@ -91,9 +90,9 @@ fn needs_normal_sign_in(request: &LocalDaemonRequest) -> Option<&'static str> {
 fn agreed_to(interaction_id: &str, choice_id: &str) -> Option<&'static str> {
     if choice_id == "deny" {
         None
-    } else if is_machine_acquisition_decision(interaction_id) {
-        Some(RENT)
-    } else if is_kernel_enrollment_decision(interaction_id) {
+    } else if is_machine_acquisition_decision(interaction_id)
+        || is_kernel_enrollment_decision(interaction_id)
+    {
         Some(ADD)
     } else {
         None
