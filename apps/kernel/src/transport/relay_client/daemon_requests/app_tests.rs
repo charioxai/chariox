@@ -2799,7 +2799,10 @@ async fn row_2273_owners_agent_on_another_machine_opens_room_browser_tab_and_see
         opened.error
     );
 
-    // 3. Same owner's agent can also read a screenshot in Room Browser scope.
+    // 3. Same owner's agent can also read a large (>256 KiB) screenshot in Room Browser scope
+    // without the durable gateway write ledger truncating it into `GatewayWriteCompleted`.
+    let big_b64 = "A".repeat(320_000);
+    std::fs::write(root.0.join("screenshot.b64"), &big_b64).unwrap();
     let shot = send(
         &owner,
         "cmd-shot-2273",
@@ -2819,6 +2822,38 @@ async fn row_2273_owners_agent_on_another_machine_opens_room_browser_tab_and_see
         "row 2273: Room Browser screenshot must succeed for the owner's agent: {:?}",
         shot.error
     );
+    let shot_plaintext = relay_crypto::decrypt_payload_for_private_key(
+        &gateway_key,
+        &shot.encrypted_response.expect("encrypted Screenshot"),
+    )
+    .unwrap()
+    .plaintext;
+    let shot_opened = crate::transport::terminal_output_wire::open(&shot_plaintext).unwrap();
+    let shot_json: serde_json::Value = serde_json::from_slice(&shot_opened).unwrap();
+    assert_eq!(
+        shot_json["KernelBrowser"]["result"]["data_base64"].as_str(),
+        Some(big_b64.as_str()),
+        "row 2273: large Browser screenshots must not be replaced with GatewayWriteCompleted"
+    );
+    assert!(crate::runtime::kernel_gateway::ledger::reads_browser(
+        &LocalDaemonRequest::KernelBrowser(crate::local::KernelBrowserRequest {
+            command: crate::local::KernelBrowserCommand::Room {
+                session_id: session_id.clone(),
+                command: Box::new(crate::local::KernelBrowserCommand::Screenshot {
+                    tab_id: "host-tab-fixture".into(),
+                    generation: 1,
+                }),
+            },
+        })
+    ));
+    assert!(!crate::runtime::kernel_gateway::ledger::reads_browser(
+        &LocalDaemonRequest::KernelBrowser(crate::local::KernelBrowserRequest {
+            command: crate::local::KernelBrowserCommand::Open {
+                url: "about:blank".into(),
+                mirror_subscribe: None,
+            },
+        })
+    ));
 
     // 3b. Same owner's agent can subscribe to the moving Browser display and pull inline frames.
     let sub = send(

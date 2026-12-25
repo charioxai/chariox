@@ -121,6 +121,9 @@ impl KernelRuntimeState {
             let mut state = self
                 .kernel_browser_operation_admitted(&user, Some(admission), "host.browser", params)
                 .await?;
+            if !caller.is_terminal_caller() {
+                super::kernel_browser_password_save::strip_owner_only_dialogs(&mut state);
+            }
             signal = state
                 .as_object_mut()
                 .and_then(|object| object.remove("_state_signal"))

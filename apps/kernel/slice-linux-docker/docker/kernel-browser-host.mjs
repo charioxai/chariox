@@ -2412,9 +2412,9 @@ export class KernelBrowserHost {
     // MP-08/MP-10/MP-11: allocated536 default fallback never resizes the owned desktop.
     // The visible-page adapter attests H.264; an offer without it (no decoder, VP8/VP9 only) takes the CDP display below.
     // Row 665: a background Tab (not tab_display) skips native visible-page capture and falls through to CDP DisplayStream.
-    // Row 2273: an agent display stream (_masked_display) skips unmasked visible-page capture when Vault fills are present.
-    const maskedProtected = command._masked_display === true && (this.protection.unknown || this.protection.targets?.length || this.browser?.fillTargets?.size);
-    if(!maskedProtected&&command.op==='display_subscribe'&&!command.target&&command.codecs?.includes?.('avc1.420033')&&this.chromium.desktop?.binding?.()){
+    // Row 2273: an agent display stream (_masked_display) never enters unmasked native visible-page
+    // or region/window capture, even when subscribed before a Vault fill happens.
+    if(command._masked_display!==true&&command.op==='display_subscribe'&&!command.target&&command.codecs?.includes?.('avc1.420033')&&this.chromium.desktop?.binding?.()){
       const background=command.tab_display!==true&&await this.isBackgroundTab(this.tabs.get(command.tab_id));
       if(!background){
         try{return await this.initialPush(command,await subscribeVisiblePage(this,command,scope,signal));}
@@ -2422,6 +2422,9 @@ export class KernelBrowserHost {
       }
     }
     if(command.op==='display_subscribe'&&command.target) {
+      if (command._masked_display === true) {
+        throw new Error('MD-DISPLAY: masked display supports whole-page tab subscriptions only; omit target');
+      }
       const {subscribeRegion}=await import('./kernel-browser-display-regions.mjs');
       return this.initialPush(command,await subscribeRegion(this,command,scope,signal));
     }

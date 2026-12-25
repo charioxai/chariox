@@ -397,6 +397,26 @@ impl KernelBrowserCommand {
             | Self::Unsubscribe { .. } => true,
         }
     }
+
+    /// Row 2273: read-only Browser commands that may be repeated safely without going through the
+    /// 256 KiB durable gateway write ledger (which would replace large screenshots/frames/snapshots
+    /// with `GatewayWriteCompleted` and fill the write ledger during display polling).
+    pub(crate) fn is_read(&self) -> bool {
+        match self {
+            Self::Room { command, .. } => command.is_read(),
+            Self::State
+            | Self::StateWait { .. }
+            | Self::Snapshot { .. }
+            | Self::Screenshot { .. }
+            | Self::DisplayCapture { .. }
+            | Self::DisplayNext { .. }
+            | Self::MirrorNext { .. }
+            | Self::DisplayActors
+            | Self::SignedInSites
+            | Self::DownloadsWait { .. } => true,
+            _ => false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

@@ -109,7 +109,7 @@ async function displayCreditOnce(host, stream, command, signal) {
   const { connection, sessionId } = region ? stream.regionSource : native ? host.displayDocuments.connection(tab) : await host.browser.resolvePageTarget(tab.target_id);
   const capturePolicy=host.protection;
   const epoch = host.inputEpochs.get(tab.tab_id) ?? 0;
-  const maskedProtected = stream.masked === true && Boolean(capturePolicy?.unknown || capturePolicy?.targets?.length || host.browser?.fillTargets?.size);
+  const maskedProtected = stream.masked === true && Boolean(capturePolicy?.unknown || capturePolicy?.targets?.length || capturePolicy?.values?.length || host.browser?.fillTargets?.size);
   const compositor = maskedProtected ? null : await host.compositorFor(tab,stream);
   const regionRevision=compositor?.regionRevision;
   const sample=compositor?.sample(),p=stream.producer,sampleW=sample?.width??sample?.raw?.width,sampleH=sample?.height??sample?.raw?.height;

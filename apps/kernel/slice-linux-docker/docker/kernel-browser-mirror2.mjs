@@ -17,7 +17,7 @@ import { worldContext } from './browser-focus-world.mjs';
 // VAUDIT S3 / AU-03: the owner's own view shows Vault fills and captures as the page does. Only the
 // mask inputs change; staleness still follows the live protection policy's identity.
 const OWNER_VIEW = Object.freeze({ unknown: false, values: Object.freeze([]), targets: Object.freeze([]) });
-export const maskPolicy = (stream, policy) => stream.audience === 'owner' ? OWNER_VIEW : policy;
+export const maskPolicy = (stream, policy) => stream.audience === 'owner' ? OWNER_VIEW : (policy ? { ...policy, display_masked: true } : policy);
 import { decodePng, encodePng, halvePixels, maskPixels, regionPixels, withoutLayers } from './kernel-browser-pixels.mjs';
 // YM-C1: one transparent pixel, stretched over a canvas whose own pixels read clear.
 const CLEAR_STILL = encodePng(1, 1, Buffer.alloc(4));
@@ -2338,7 +2338,11 @@ export class Mirror2 {
     const x1 = Math.min(viewport.width, Math.ceil(Math.max(...boxes.map(b => area(b)[0] + area(b)[2])))), y1 = Math.min(viewport.height, Math.ceil(Math.max(...boxes.map(b => area(b)[1] + area(b)[3]))));
     if (x1 <= x0 || y1 <= y0) return out;
     const clip = { x: x0, y: y0, width: x1 - x0, height: y1 - y0, scale: 1 };
-    const masks = await captureRegionMasks(world.connection, world.sessionId);
+    const masks = await captureRegionMasks(world.connection, world.sessionId, {
+      targetId: tab.target_id,
+      policy: maskPolicy(stream, this.host.protection),
+      browser: this.host.browser,
+    });
     const captured = await this.host.screenshot(tab, clip);
     const protectedRegions = await masks.afterCapture({ width: viewport.width * scale, height: viewport.height * scale });
     const decoded = decodePng(captured.data_base64, scale);

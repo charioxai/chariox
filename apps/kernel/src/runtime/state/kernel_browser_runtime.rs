@@ -363,30 +363,32 @@ impl KernelRuntimeState {
                 .kernel_browser_terminal_paste_secret(caller, credential_id, tab_id, generation)
                 .await;
         }
-        if let KernelBrowserCommand::Dialog {
-            ref tab_id,
-            generation,
-            ref document_id,
-            ref dialog_id,
-            action,
-            ref prompt_text,
-        } = command
-        {
-            if let Some(result) = self
-                .kernel_browser_try_answer_password_save(
-                    caller,
-                    &super::kernel_browser_password_save::PasswordSaveDialogRequest {
-                        tab_id: tab_id.clone(),
-                        generation,
-                        document_id: document_id.clone(),
-                        dialog_id: dialog_id.clone(),
-                        action,
-                        prompt_text: prompt_text.clone(),
-                    },
-                )
-                .await?
+        if caller.is_terminal_caller() {
+            if let KernelBrowserCommand::Dialog {
+                ref tab_id,
+                generation,
+                ref document_id,
+                ref dialog_id,
+                action,
+                ref prompt_text,
+            } = command
             {
-                return Ok(result);
+                if let Some(result) = self
+                    .kernel_browser_try_answer_password_save(
+                        caller,
+                        &super::kernel_browser_password_save::PasswordSaveDialogRequest {
+                            tab_id: tab_id.clone(),
+                            generation,
+                            document_id: document_id.clone(),
+                            dialog_id: dialog_id.clone(),
+                            action,
+                            prompt_text: prompt_text.clone(),
+                        },
+                    )
+                    .await?
+                {
+                    return Ok(result);
+                }
             }
         }
         if let KernelBrowserCommand::Unsubscribe {
@@ -634,6 +636,9 @@ impl KernelRuntimeState {
                     )
                     .await?;
                 super::kernel_browser_favicons::name_favicons(&mut result, None);
+                if !caller.is_terminal_caller() {
+                    super::kernel_browser_password_save::strip_owner_only_dialogs(&mut result);
+                }
                 return Ok(result);
             }
         };
@@ -1022,6 +1027,11 @@ impl KernelRuntimeState {
             } => {
                 let mut params = serde_json::json!({"op":"display_subscribe","tab_id":tab_id,"generation":generation,"codecs":codecs,"bitrate":bitrate,"device_scale_factor":device_scale_factor});
                 if !is_terminal {
+                    if target.is_some() {
+                        return Err(host_error(
+                            "MD-DISPLAY: masked display supports whole-page tab subscriptions only; omit target".into(),
+                        ));
+                    }
                     params["_masked_display"] = true.into();
                 }
                 if tab_display {
@@ -1958,5 +1968,99 @@ mod document_tests {
                 reason: crate::error::UserDomainRefusalReason::NotGranted
             }
         ));
+    }
+
+    #[test]
+    fn row_2273_owner_agent_dialog_strips_save_password_and_takeover_registers_as_agent() {
+        use crate::local::{KernelBrowserDialogAction, KernelConnectionClass};
+        use crate::runtime::command::{ForwardedAgent, KernelCommand, KernelCommandSource};
+        use crate::runtime::router::CommandRouter;
+        let root = crate::test_support::TestTempDir::new("row2273-dialog-takeover");
+        let app =
+            crate::app::DaemonApp::bootstrap(crate::config::DaemonConfig::for_tests()).unwrap();
+        let router = CommandRouter::with_interactive_capacity(Arc::new(Mutex::new(app)), 4);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let state = router.runtime_state();
+            let owner = router.local_owner_user_id();
+            let browser_user = state.provider_account_authority_owner_user_id(&owner);
+            state.install_kernel_browser_fixture(&browser_user, root.path());
+            let dialog_cmd = KernelBrowserCommand::Dialog {
+                tab_id: "host-tab-fixture".into(),
+                generation: 1,
+                document_id: "document".into(),
+                dialog_id: "page-alert-1".into(),
+                action: KernelBrowserDialogAction::Accept,
+                prompt_text: None,
+            };
+            let request = crate::local::LocalDaemonRequest::KernelBrowser(
+                crate::local::KernelBrowserRequest {
+                    command: dialog_cmd.clone(),
+                },
+            );
+            let mut agent_cmd = KernelCommand::from_local_request_with_source(
+                "agent-dialog-2273",
+                KernelCommandSource::RelayClient,
+                None,
+                None,
+                &request,
+            );
+            agent_cmd.caller.connection_class = Some(KernelConnectionClass::ExternalAgent);
+            agent_cmd.caller.user_id = Some(owner.clone());
+            agent_cmd.forwarded_for_agent = Some(ForwardedAgent::OutsideChariox);
+
+            // Ordinary page/permission dialogs work for owner agents without tripping host.secret
+            // save_password handling, and owner-only save_password prompts are stripped from replies.
+            let reply = state
+                .kernel_browser_terminal_request(&agent_cmd, dialog_cmd)
+                .await
+                .expect("owner agent must be able to answer ordinary Browser dialogs");
+            let dialogs = reply["dialogs"].as_array().expect("dialogs array");
+            assert!(
+                dialogs.iter().all(|d| d["kind"] != "save_password"),
+                "save_password dialogs must be stripped for non-terminal callers: {reply}"
+            );
+            assert!(
+                dialogs.iter().any(|d| d["kind"] == "alert"),
+                "ordinary page dialogs stay visible: {reply}"
+            );
+
+            // DisplayTakeover registers the owner agent as Agent (not Human), so it never trips
+            // `browser actor kind conflict` and receives the normal `browser takeover denied` reply.
+            let takeover_err = state
+                .kernel_browser_terminal_request(
+                    &agent_cmd,
+                    KernelBrowserCommand::DisplayTakeover {
+                        tab_id: "host-tab-fixture".into(),
+                        generation: 1,
+                    },
+                )
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(
+                takeover_err.contains("browser takeover denied"),
+                "expected normal agent takeover denial, got: {takeover_err}"
+            );
+            assert!(
+                !takeover_err.contains("actor kind conflict"),
+                "owner agent must never be leased as Human: {takeover_err}"
+            );
+            let actors = state
+                .kernel_browser_terminal_request(&agent_cmd, KernelBrowserCommand::DisplayActors)
+                .await
+                .expect("owner agent can read DisplayActors");
+            let (_, actor_id) = state.kernel_browser_caller_context(&agent_cmd).unwrap();
+            let listed = actors["actors"].as_array().expect("actors array");
+            assert!(
+                listed
+                    .iter()
+                    .any(|a| a["actor_id"] == actor_id && a["kind"] == "agent"),
+                "owner agent must be registered with kind=agent, not human: {actors}"
+            );
+        });
     }
 }

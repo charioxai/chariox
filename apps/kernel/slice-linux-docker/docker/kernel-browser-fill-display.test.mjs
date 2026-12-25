@@ -146,3 +146,43 @@ test('Row 2273: displayCredit forces protected masking and bypasses unmasked com
     await stream.close();
   }
 });
+
+test('Row 2273: maskPolicy forces display_masked=true for non-owner mirror streams even when owner browser has display_masked=false', async () => {
+  const { maskPolicy } = await import('./kernel-browser-mirror2.mjs');
+  const ownerBrowserPolicy = { unknown: false, display_masked: false, targets: [{ kind: 'browser' }], values: ['synthetic'] };
+  const agentPolicy = maskPolicy({ audience: 'masked' }, ownerBrowserPolicy);
+  assert.equal(agentPolicy.display_masked, true);
+  assert.deepEqual(agentPolicy.targets, ownerBrowserPolicy.targets);
+  let measured = 0;
+  const guard = await captureRegionMasks(null, 'S', {
+    targetId: 'T',
+    policy: agentPolicy,
+    measure: async () => { measured++; return { document_id: 'D', viewport: [1280, 800], regions: [[10, 20, 30, 40]], withheld: [] }; },
+  });
+  assert.deepEqual(await guard.afterCapture({ width: 1280, height: 800 }), [{ x: 10, y: 20, width: 30, height: 40 }]);
+  assert.equal(measured, 2, 'masked agent mirror stream must measure protected Vault targets');
+
+  const ownerView = maskPolicy({ audience: 'owner' }, ownerBrowserPolicy);
+  assert.deepEqual(ownerView.targets, []);
+});
+
+test('Row 2273: _masked_display refuses native region/window display targets', async () => {
+  const { KernelBrowserHost } = await import('./kernel-browser-host.mjs');
+  const host = new KernelBrowserHost('/unused-row2273-profile', { chromium: { start: async () => { throw new Error('must not launch'); } } });
+  host.start = async () => {};
+  host.browser = {};
+  host.protection = { unknown: false, targets: [], values: [] };
+  await assert.rejects(
+    host.request({
+      op: 'display_subscribe',
+      tab_id: 'tab-1',
+      generation: 1,
+      _masked_display: true,
+      target: { kind: 'browser_window', window_generation: 1 },
+      codecs: ['png', 'avc1.420033'],
+      bitrate: 2_000_000,
+      device_scale_factor: 1,
+    }),
+    /whole-page tab subscriptions only/,
+  );
+});

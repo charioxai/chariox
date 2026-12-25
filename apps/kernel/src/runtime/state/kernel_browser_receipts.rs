@@ -156,6 +156,7 @@ while IFS= read -r request; do
   *'"op":"wait"'*) if test -e "$1/matched"; then m=true; else m=false; fi; printf '{"id":%s,"ok":true,"result":{"generation":1,"matched":%s,"waited_ms":0,"tabs":[{"tab_id":"host-tab-fixture","document_id":"document"}]}}\n' "$id" "$m" ;;
   *'"op":"save"'*) printf '{"id":%s,"ok":true,"result":{"generation":1,"tab_id":"host-tab-fixture","document_id":"document","path":"images/logo.png","bytes":4,"mime_type":"image/png","sha256":"00"}}\n' "$id" ;;
   *'"op":"input"'*) printf 'input\n' > "$1/input"; printf '{"id":%s,"ok":true,"result":{}}\n' "$id" ;;
+  *'"op":"dialog"'*) printf '{"id":%s,"ok":true,"result":{"generation":1,"dialogs":[{"dialog_id":"pw-1","kind":"save_password","message":"Save"},{"dialog_id":"al-1","kind":"alert","message":"Hi"}]}}\n' "$id" ;;
   *'"op":"display_film"'*) printf '{"id":%s,"ok":true,"result":{"film":true}}\n' "$id" ;;
   *'"op":"films_hide"'*) printf '{"id":%s,"ok":true,"result":{"hidden":1}}\n' "$id" ;;
   *'"op":"audio_subscribe"'*) printf 'subscribe\n' >> "$1/audio-subscribes"; printf '{"id":%s,"ok":true,"result":{"subscription_id":"host-audio-fixture","tab_id":"host-tab-fixture","generation":1,"codec":"opus","sample_rate_hz":48000,"channels":2,"frame_duration_us":20000}}\n' "$id" ;;

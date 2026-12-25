@@ -1115,7 +1115,7 @@ async fn dispatch_on_behalf_of(
     gateway_public_key: &str,
 ) -> RelayDispatchOutcome {
     use crate::runtime::kernel_gateway::ledger::{
-        self, is_repeatable, reads_calls, Failure, Settled,
+        self, is_repeatable, reads_browser, reads_calls, Failure, Settled,
     };
     // A decision answered through the paired gateway is the external agent's, not a person's.
     // So is any of the person's own frontend channels (their views, browser, notes, App views),
@@ -1264,7 +1264,7 @@ async fn dispatch_on_behalf_of(
     });
     // Row 1936: what an agent of another machine asks for stays an agent's request on this kernel.
     let forwarded_for_agent = (!from_the_person).then(|| ForwardedAgent::of(on_behalf_of));
-    if is_repeatable(&request) || reads_calls(&request) {
+    if is_repeatable(&request) || reads_calls(&request) || reads_browser(&request) {
         let mut outcome = dispatch_forwarded_request(
             router,
             command_sequence,

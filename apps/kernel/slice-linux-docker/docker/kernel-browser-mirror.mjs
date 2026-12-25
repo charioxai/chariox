@@ -264,12 +264,12 @@ export class MirrorService {
       const inputEpoch=this.host.inputEpochs?.get(tab.tab_id)??0,typedAt=this.host.inputChangedAt?.get(tab.tab_id)??-Infinity;
       const refine=stream.refinePending&&stream.tileRevision===sourceRevision&&stream.tileInputEpoch===inputEpoch&&performance.now()-typedAt>=refineQuietMs;
       const clip=refine?{x:0,y:0,width:geometry.width,height:geometry.height,scale:1}:{x:x0,y:y0,width:x1-x0,height:y1-y0,scale:1};
-      const masks=await captureRegionMasks(world.connection,world.sessionId,{targetId:tab.target_id,policy});
+      const regionMasks=await captureRegionMasks(world.connection,world.sessionId,{targetId:tab.target_id,policy:masks,browser:this.host.browser});
       mark('tile_masks_before');
       const captured=await this.host.screenshot(tab,refine?null:clip);
       stream.refinePending=!refine;stream.tileRevision=sourceRevision;stream.tileInputEpoch=inputEpoch;
       mark('tile_capture');
-      const protectedRegions=await masks.afterCapture({width:geometry.width*scale,height:geometry.height*scale});
+      const protectedRegions=await regionMasks.afterCapture({width:geometry.width*scale,height:geometry.height*scale});
       mark('tile_masks_after');
       const frame=maskPixels(decodePng(captured.data_base64,scale),protectedRegions.map(r=>[r.x-clip.x*scale,r.y-clip.y*scale,r.width,r.height]));tileFrame=[];
       for(const node of tiles) {
