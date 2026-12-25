@@ -70,12 +70,28 @@ jobs:
         include:
           - label: kernel state crate
             target: state
+            shard: 0
+            shards: 1
           - label: kernel library (state group)
             target: group-state
-          - label: kernel library (runtime group)
+            shard: 0
+            shards: 1
+          - label: kernel library (runtime group 1/3)
             target: group-runtime
+            shard: 0
+            shards: 3
+          - label: kernel library (runtime group 2/3)
+            target: group-runtime
+            shard: 1
+            shards: 3
+          - label: kernel library (runtime group 3/3)
+            target: group-runtime
+            shard: 2
+            shards: 3
           - label: kernel library (surface group)
             target: group-surface
+            shard: 0
+            shards: 1
   rust:
     steps:
       - name: Test workspace packages and kernel integration
@@ -134,12 +150,57 @@ test('kernel-test-groups fails when CI or runner forgets a test group or crate, 
   const cases = [
     [
       'missing group-runtime in ci.yml',
-      { '.github/workflows/ci.yml': VALID_CI_YML.replace('          - label: kernel library (runtime group)\n            target: group-runtime\n', '') },
+      {
+        '.github/workflows/ci.yml': VALID_CI_YML.replace(
+          /          - label: kernel library \(runtime group [123]\/3\)\n            target: group-runtime\n            shard: [012]\n            shards: 3\n/g,
+          '',
+        ),
+      },
       /missing target "group-runtime"/,
     ],
     [
+      'missing one shard of group-runtime in ci.yml',
+      {
+        '.github/workflows/ci.yml': VALID_CI_YML.replace(
+          '          - label: kernel library (runtime group 2/3)\n            target: group-runtime\n            shard: 1\n            shards: 3\n',
+          '',
+        ),
+      },
+      /missing shard 1\/3 for target "group-runtime"/,
+    ],
+    [
+      'duplicate shard of group-runtime in ci.yml',
+      {
+        '.github/workflows/ci.yml': VALID_CI_YML.replace(
+          '          - label: kernel library (runtime group 2/3)\n            target: group-runtime\n            shard: 1\n            shards: 3\n',
+          '          - label: kernel library (runtime group 2/3)\n            target: group-runtime\n            shard: 0\n            shards: 3\n',
+        ),
+      },
+      /duplicate rust-kernel matrix shard 0\/3 for target "group-runtime"/,
+    ],
+    [
+      'negative shard of group-runtime in ci.yml',
+      {
+        '.github/workflows/ci.yml': VALID_CI_YML.replace(
+          '          - label: kernel library (runtime group 2/3)\n            target: group-runtime\n            shard: 1\n            shards: 3\n',
+          '          - label: kernel library (runtime group 2/3)\n            target: group-runtime\n            shard: -1\n            shards: 3\n',
+        ),
+      },
+      /invalid shard\/shards \(-1\/3\) for rust-kernel target "group-runtime"/,
+    ],
+    [
+      'missing shard field in ci.yml',
+      {
+        '.github/workflows/ci.yml': VALID_CI_YML.replace(
+          '          - label: kernel state crate\n            target: state\n            shard: 0\n            shards: 1\n',
+          '          - label: kernel state crate\n            target: state\n',
+        ),
+      },
+      /must declare explicit shard and shards/,
+    ],
+    [
       'missing state target in ci.yml',
-      { '.github/workflows/ci.yml': VALID_CI_YML.replace('          - label: kernel state crate\n            target: state\n', '') },
+      { '.github/workflows/ci.yml': VALID_CI_YML.replace('          - label: kernel state crate\n            target: state\n            shard: 0\n            shards: 1\n', '') },
       /missing target "state"/,
     ],
     [

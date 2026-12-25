@@ -455,13 +455,54 @@ def chunk_names(names, batch_size):
     return [names[offset:offset + batch_size] for offset in range(0, len(names), batch_size)]
 
 
-def select_kernel_lib_shard(listing, shard, count):
+KERNEL_TEST_TIMINGS_FILE = Path(__file__).with_name("kernel-test-timings.json")
+
+
+def load_kernel_test_timings(target):
+    """Load optional measured per-test/prefix durations for time-balanced kernel sharding."""
+    if not KERNEL_TEST_TIMINGS_FILE.is_file():
+        return None
+    data = json.loads(KERNEL_TEST_TIMINGS_FILE.read_text(encoding="utf-8"))
+    targets = data.get("targets") if isinstance(data, dict) else None
+    entry = targets.get(target) if isinstance(targets, dict) else None
+    return entry if isinstance(entry, dict) else None
+
+
+def test_duration_weight(name, timings):
+    """Return deterministic estimated duration in seconds for one test name."""
+    exact = timings.get("tests") or {}
+    if name in exact:
+        return max(0.01, float(exact[name]))
+    prefixes = timings.get("prefixes") or {}
+    parts = name.split("::")
+    for depth in range(len(parts) - 1, 0, -1):
+        prefix = "::".join(parts[:depth]) + "::"
+        if prefix in prefixes:
+            return max(0.01, float(prefixes[prefix]))
+    return max(0.01, float(timings.get("default_seconds", 1.0)))
+
+
+def select_kernel_lib_shard(listing, shard, count, timings=None):
     if count < 1 or not 0 <= shard < count:
         raise ValueError(f"Invalid shard {shard} for shard count {count}")
     tests = sorted(match[1] for line in listing.splitlines() if (match := LIST_ENTRY.fullmatch(line)))
     if len(set(tests)) != len(tests) or len(tests) < count:
         raise ValueError("Kernel library test listing is incomplete or has duplicate names")
-    return tests, tests[shard::count]
+    if count == 1 or timings is None:
+        return tests, tests[shard::count]
+    buckets = [[] for _ in range(count)]
+    loads = [0.0] * count
+    weighted = [(test_duration_weight(name, timings), name) for name in tests]
+    for weight, name in sorted(weighted, key=lambda item: (-item[0], item[1])):
+        idx = min(range(count), key=lambda i: (loads[i], len(buckets[i]), i))
+        buckets[idx].append(name)
+        loads[idx] += weight
+    for bucket in buckets:
+        bucket.sort()
+    combined = sorted(name for bucket in buckets for name in bucket)
+    if combined != tests:
+        raise ValueError("Time-balanced kernel library shard partition does not match --list")
+    return tests, buckets[shard]
 
 
 def parse_artifact_executable(output, target_name, require_lib_test=False):
@@ -642,15 +683,20 @@ def _run_kernel_target_shard(
         listing = subprocess.check_output([*command, "--", "--list"], text=True, env=build_env)
         batch_prefix = [*command, "--", "--exact"]
         run_env = build_env
-    tests, names = select_kernel_lib_shard(listing, shard, count)
+    timings = load_kernel_test_timings(target) if count > 1 else None
+    tests, names = select_kernel_lib_shard(listing, shard, count, timings=timings)
     batches = chunk_names(names, batch_size)
     if record_inventory:
         print("KERNEL_LIB_INVENTORY " + json.dumps({
             "source": subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
             "target": target, "shard": shard, "shards": count, "batch_size": batch_size, "tests": tests, "selected": names,
         }), flush=True)
+    est_note = ""
+    if timings is not None:
+        est_min = sum(test_duration_weight(name, timings) for name in names) / 60.0
+        est_note = f" (~{est_min:.1f}m est)"
     print(
-        f"Kernel library target {target} shard {shard + 1}/{count}: {len(names)} of {len(tests)} named tests "
+        f"Kernel library target {target} shard {shard + 1}/{count}: {len(names)} of {len(tests)} named tests{est_note} "
         f"in {len(batches)} process batches (batch_size={batch_size})",
         flush=True,
     )
