@@ -105,6 +105,17 @@ pub(crate) enum DeviceCondition {
     WebOlder,
 }
 
+/// A lost-call episode the device pack repaired, reported once in Notifications.
+#[cfg(any(all(target_os = "linux", not(chariox_device_unsupported)), test))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RecoveredCallLoss {
+    pub(crate) id: String,
+    pub(crate) count: u32,
+    pub(crate) from_at: u64,
+    pub(crate) until_at: u64,
+    pub(crate) repaired_at: u64,
+}
+
 /// What the watcher of a machine's device services reports.
 #[cfg(any(all(target_os = "linux", not(chariox_device_unsupported)), test))]
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -117,6 +128,8 @@ pub(crate) enum DeviceSignal {
         condition: DeviceCondition,
         holds: bool,
     },
+    /// The device pack detected lost incoming calls and repaired the mobile connection.
+    IncomingCallsRecovered(RecoveredCallLoss),
 }
 
 /// Whether the person is being asked to turn battery saving on, and about which charge.

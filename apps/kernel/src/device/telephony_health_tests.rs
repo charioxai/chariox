@@ -24,17 +24,35 @@ fn registry(health_file: serde_json::Value) -> DeviceRegistry {
         .with_manifest(Manifest::parse(manifest.to_string().as_bytes()).expect("a v1 manifest"))
 }
 
-fn health(notify: bool, updated_at: u64) -> String {
-    let (state, reason) = if notify {
-        ("failed", serde_json::json!("incoming_calls_lost"))
+fn health_v2(
+    state: &str,
+    notify: bool,
+    lost_times: &[u64],
+    recovered_notice: serde_json::Value,
+    updated_at: u64,
+) -> String {
+    let reason = if notify {
+        serde_json::json!("incoming_calls_lost")
     } else {
-        ("ok", serde_json::Value::Null)
+        serde_json::Value::Null
     };
     serde_json::json!({
-        "version": 1, "state": state, "reason": reason, "notify": notify,
-        "restarts_6h": 2, "restarts_24h": 2, "updated_at": updated_at,
+        "version": 2,
+        "state": state,
+        "reason": reason,
+        "notify": notify,
+        "lost_times": lost_times,
+        "recovered_notice": recovered_notice,
+        "restarts_6h": 1,
+        "restarts_24h": 1,
+        "updated_at": updated_at,
     })
     .to_string()
+}
+
+fn health(notify: bool, updated_at: u64) -> String {
+    let state = if notify { "failed" } else { "ok" };
+    health_v2(state, notify, &[], serde_json::Value::Null, updated_at)
 }
 
 /// Replaces `file` the way a pack does: a finished temporary file renamed over it.
@@ -79,6 +97,13 @@ impl Phone {
                 holds
             })
         );
+    }
+
+    async fn says_recovered(&mut self, expected: RecoveredCallLoss) {
+        let said = tokio::time::timeout(Duration::from_secs(20), self.reported.recv())
+            .await
+            .expect("the watcher reports recovered notice within 20 s");
+        assert_eq!(said, Some(DeviceSignal::IncomingCallsRecovered(expected)));
     }
 
     async fn quiet(&mut self) {
@@ -148,9 +173,34 @@ async fn a_file_that_says_nothing_usable_changes_nothing() {
     let file = phone.file();
     write(&file, &health(true, 1));
     phone.says(true).await;
-    write(&file, "{\"version\": 1, \"notify\":");
-    write(&file, "{\"version\": 1}");
-    write(&file, "{\"version\": 2, \"notify\": false}");
+    write(&file, "{\"version\": 2, \"notify\":");
+    write(&file, "{\"version\": 2}");
+    // Strict v2 contract: v1 files and v2 files missing lost_times/recovered_notice or invalid state are rejected.
+    write(
+        &file,
+        "{\"version\": 1, \"state\": \"ok\", \"notify\": false}",
+    );
+    write(
+        &file,
+        "{\"version\": 2, \"state\": \"ok\", \"notify\": false}",
+    );
+    write(
+        &file,
+        "{\"version\": 2, \"state\": \"bogus\", \"notify\": false, \"lost_times\": [], \"recovered_notice\": null}",
+    );
+    write(
+        &file,
+        "{\"version\": 2, \"state\": \"suspect\", \"notify\": false, \"lost_times\": [], \"recovered_notice\": null}",
+    );
+    write(
+        &file,
+        "{\"version\": 2, \"state\": \"ok\", \"notify\": false, \"lost_times\": [100], \"recovered_notice\": {\"id\": \"x\", \"count\": 0, \"from_at\": 100, \"until_at\": 100, \"repaired_at\": 120}}",
+    );
+    write(
+        &file,
+        "{\"version\": 2, \"state\": \"ok\", \"notify\": false, \"lost_times\": [100], \"recovered_notice\": {\"id\": \"x\", \"count\": 2, \"from_at\": 200, \"until_at\": 100, \"repaired_at\": 220}}",
+    );
+    write(&file, "{\"version\": 3, \"notify\": false}");
     write(
         &file,
         &format!("{}{}", health(false, 2), " ".repeat(64 * 1024)),
@@ -164,6 +214,76 @@ async fn a_file_that_says_nothing_usable_changes_nothing() {
     phone.quiet().await;
     write(&file, &health(false, 4));
     phone.says(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_recovered_call_loss_is_reported_once_per_id() {
+    let mut phone = Phone::start(true);
+    let file = phone.file();
+    write(
+        &file,
+        &health_v2(
+            "suspect",
+            false,
+            &[1_798_165_055],
+            serde_json::Value::Null,
+            1,
+        ),
+    );
+    phone.says(false).await;
+    phone.quiet().await;
+
+    let rec1 = serde_json::json!({
+        "id": "boot-1:1798165310:2",
+        "count": 2,
+        "from_at": 1_798_165_055_u64,
+        "until_at": 1_798_165_290_u64,
+        "repaired_at": 1_798_165_310_u64,
+    });
+    write(
+        &file,
+        &health_v2(
+            "ok",
+            false,
+            &[1_798_165_055, 1_798_165_290],
+            rec1.clone(),
+            2,
+        ),
+    );
+    phone
+        .says_recovered(RecoveredCallLoss {
+            id: "boot-1:1798165310:2".into(),
+            count: 2,
+            from_at: 1_798_165_055,
+            until_at: 1_798_165_290,
+            repaired_at: 1_798_165_310,
+        })
+        .await;
+    // Rewriting with the same id emits nothing new.
+    write(
+        &file,
+        &health_v2("ok", false, &[1_798_165_055, 1_798_165_290], rec1, 3),
+    );
+    phone.quiet().await;
+
+    // A later recovery with a new id emits once more.
+    let rec2 = serde_json::json!({
+        "id": "boot-1:1798169000:1",
+        "count": 1,
+        "from_at": 1_798_168_950_u64,
+        "until_at": 1_798_168_950_u64,
+        "repaired_at": 1_798_169_000_u64,
+    });
+    write(&file, &health_v2("ok", false, &[1_798_168_950], rec2, 4));
+    phone
+        .says_recovered(RecoveredCallLoss {
+            id: "boot-1:1798169000:1".into(),
+            count: 1,
+            from_at: 1_798_168_950,
+            until_at: 1_798_168_950,
+            repaired_at: 1_798_169_000,
+        })
+        .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

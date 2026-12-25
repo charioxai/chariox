@@ -83,6 +83,9 @@ impl KernelRuntimeState {
                         DeviceSignal::Condition { condition, holds } => {
                             format!("{condition:?} {holds}")
                         }
+                        DeviceSignal::IncomingCallsRecovered(_) => {
+                            "incoming_calls_recovered".to_owned()
+                        }
                     };
                     let code = crate::transport::kernel_protocol::map_kernel_error(&error).code;
                     crate::logging::warn_with_fields(
@@ -207,6 +210,9 @@ impl KernelRuntimeState {
                     self.device_services().note_battery_low(holds);
                 }
                 self.reconcile_device_notice(condition, holds)
+            }
+            DeviceSignal::IncomingCallsRecovered(recovered) => {
+                self.record_recovered_calls_notice(&recovered)
             }
         }
     }
