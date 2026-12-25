@@ -8,6 +8,7 @@ pub use runtime_mcp::{TestRuntimeMcp, TestWorktreeRuntimeMcpExt};
 pub use skill_catalog::install_skill_through_requests;
 
 extern "C" fn register_upper_test_app_bootstrap() {
+    chariox_kernel_base::mark_running_in_test_harness();
     crate::register_upper_app_bootstrap();
 }
 

@@ -131,25 +131,39 @@ pub fn build_device_services(
     voice_replies: std::sync::Arc<device_shared::voice_replies::ReplyListeners>,
 ) -> DeviceAppBundle {
     #[cfg(any(test, feature = "test-support"))]
-    let _ = &dictation;
-    #[cfg(any(test, feature = "test-support"))]
-    let calls =
-        calls::CallService::with_test_modem(config.private_runtime_state_root().join("calls"));
+    let use_test_devices =
+        chariox_kernel_base::is_test_harness() || config.test_state_root.is_some();
     #[cfg(not(any(test, feature = "test-support")))]
-    let calls = calls::CallService::for_machine(
-        config.private_runtime_state_root().join("calls"),
-        config.user_config.credential_vault.clone(),
-        dictation,
-        &device_interface::DeviceRegistry::of_this_machine(),
-    );
-    let device = std::sync::Arc::new(device::DeviceServices::new(
+    let use_test_devices = false;
+
+    let calls = if use_test_devices {
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            let _ = &dictation;
+            calls::CallService::with_test_modem(config.private_runtime_state_root().join("calls"))
+        }
         #[cfg(not(any(test, feature = "test-support")))]
+        unreachable!()
+    } else {
+        calls::CallService::for_machine(
+            config.private_runtime_state_root().join("calls"),
+            config.user_config.credential_vault.clone(),
+            dictation,
+            &device_interface::DeviceRegistry::of_this_machine(),
+        )
+    };
+    let device = std::sync::Arc::new(device::DeviceServices::new(if use_test_devices {
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            device::DeviceEnvironment::without_buses(&config.private_runtime_state_root())
+        }
+        #[cfg(not(any(test, feature = "test-support")))]
+        unreachable!()
+    } else {
         device::DeviceEnvironment::of_this_machine(
             config.private_runtime_state_root().join("device"),
-        ),
-        #[cfg(any(test, feature = "test-support"))]
-        device::DeviceEnvironment::without_buses(&config.private_runtime_state_root()),
-    ));
+        )
+    }));
     let voice = voice::VoiceService::with_replies(
         config.private_runtime_state_root().join("voice"),
         voice_replies,
@@ -164,6 +178,7 @@ pub fn build_device_services(
 #[cfg(test)]
 mod device_test_bootstrap {
     extern "C" fn register_device_test_upper_app_bootstrap() {
+        chariox_kernel_base::mark_running_in_test_harness();
         chariox_kernel_base::app::upper_services::register_noop_upper_app_bootstrap_for_test();
     }
 

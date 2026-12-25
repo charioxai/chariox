@@ -119,3 +119,21 @@ pub use error::DaemonError;
 pub fn release_version() -> &'static str {
     option_env!("CHARIOX_RELEASE_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"))
 }
+
+static IN_TEST_HARNESS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Marks the current process as a test harness (unit test binary or in-process integration test).
+/// Never called by production binaries (`chariox-kernel`, `chariox-kernel-harness`), so Cargo's
+/// dev-dependency feature unification of `test-support` during `cargo test` cannot leak test-only
+/// runtime defaults (such as `dev-stub` opt-in bypass) into `CARGO_BIN_EXE_chariox-kernel`.
+#[cfg(any(test, feature = "test-support"))]
+pub fn mark_running_in_test_harness() {
+    IN_TEST_HARNESS.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// True inside unit-test binaries (`cfg(test)` in `chariox-kernel-base`, or after
+/// `mark_running_in_test_harness()` in sibling/upper test harnesses); always `false` in
+/// production binaries even when built with `test-support` unified by Cargo.
+pub fn is_test_harness() -> bool {
+    cfg!(test) || IN_TEST_HARNESS.load(std::sync::atomic::Ordering::Relaxed)
+}

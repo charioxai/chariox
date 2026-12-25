@@ -358,6 +358,8 @@ impl DaemonConfig {
     }
 
     pub fn for_tests() -> Self {
+        #[cfg(any(test, feature = "test-support"))]
+        crate::mark_running_in_test_harness();
         // Test-state paths must not capture another fixture's temporary TMPDIR
         // while its environment guard owns and will remove that directory.
         #[cfg(any(test, feature = "test-support"))]

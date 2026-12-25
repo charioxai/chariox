@@ -71,21 +71,16 @@ impl Default for ProviderRegistry {
 impl ProviderRegistry {
     pub fn new() -> Self {
         Self {
-            dev_stub_enabled: cfg!(any(test, feature = "test-support"))
-                || super::dev_stub_enabled(),
+            dev_stub_enabled: crate::is_test_harness() || super::dev_stub_enabled(),
         }
     }
 
     pub fn registered_adapter_count(&self) -> usize {
         #[cfg(any(test, feature = "test-support"))]
-        {
-            7
+        if crate::is_test_harness() {
+            return 7;
         }
-
-        #[cfg(not(any(test, feature = "test-support")))]
-        {
-            5
-        }
+        5
     }
 
     pub fn resolve(&self, key: &str) -> Option<&'static dyn AgentEndpointAdapter> {
@@ -96,9 +91,11 @@ impl ProviderRegistry {
             OpenCodeAdapter::KEY => Some(&OPENCODE_ADAPTER),
             AntigravityAdapter::KEY => Some(&ANTIGRAVITY_ADAPTER),
             #[cfg(any(test, feature = "test-support"))]
-            ManagedDevStubAdapter::KEY => Some(&MANAGED_DEV_STUB_ADAPTER),
+            ManagedDevStubAdapter::KEY if crate::is_test_harness() => {
+                Some(&MANAGED_DEV_STUB_ADAPTER)
+            }
             #[cfg(any(test, feature = "test-support"))]
-            FailingPtyAdapter::KEY => Some(&FAILING_PTY_ADAPTER),
+            FailingPtyAdapter::KEY if crate::is_test_harness() => Some(&FAILING_PTY_ADAPTER),
             _ => None,
         }
     }
@@ -111,15 +108,14 @@ impl ProviderRegistry {
             OpenCodeAdapter::KEY.to_string(),
             AntigravityAdapter::KEY.to_string(),
         ];
-        #[cfg(not(any(test, feature = "test-support")))]
-        return keys;
         #[cfg(any(test, feature = "test-support"))]
-        {
+        if crate::is_test_harness() {
             let mut keys = keys;
             keys.push(ManagedDevStubAdapter::KEY.to_string());
             keys.push(FailingPtyAdapter::KEY.to_string());
-            keys
+            return keys;
         }
+        keys
     }
 
     pub fn advertised_provider_ids(&self) -> Vec<String> {
@@ -141,15 +137,12 @@ impl ProviderRegistry {
                     .map(|backend| backend.id.to_string()),
             );
         }
-        #[cfg(not(any(test, feature = "test-support")))]
-        return ids;
         #[cfg(any(test, feature = "test-support"))]
-        {
-            let mut ids = ids;
+        if crate::is_test_harness() {
             ids.push(ManagedDevStubAdapter::KEY.to_string());
             ids.push(FailingPtyAdapter::KEY.to_string());
-            ids
         }
+        ids
     }
 }
 
