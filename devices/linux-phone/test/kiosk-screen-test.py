@@ -1245,6 +1245,21 @@ class KioskScreenTests(unittest.TestCase):
         self.assertEqual(ctrl.on_cover_release_timeout(22.0 + releases[-1][1]), "hide_cover")
         self.assertEqual(told, ["1"])
 
+    def test_row_2352_the_call_on_the_neutral_picture_rings_with_its_buttons(self):
+        ctrl, _events, releases, told = self._told()
+        ctrl.on_lock_changed(True, True, 1.0)
+        ctrl.on_call_ringing(True, 20.0)
+        ctrl.on_neutral_ring_screen("1")
+        self.assertEqual(told, [], "the cover is still black")
+        ctrl.on_neutral_ring_screen(None)
+        self.assertEqual(ctrl.on_cover_release_timeout(20.0 + ks.NEUTRAL_AFTER_SECS), "neutral")
+        self.assertEqual(told, [], "only the clock, the kernel has not said who calls")
+        ctrl.on_neutral_ring_screen("1")
+        self.assertEqual(told, ["1"])
+        self.assertEqual(ctrl.on_ring_screen_drawn("1", 22.0), "drawn")
+        self.assertEqual(ctrl.on_cover_release_timeout(22.0 + releases[-1][1]), "hide_cover")
+        self.assertEqual(told, ["1"], "once for each call")
+
     def test_row_2352_a_call_answered_on_the_neutral_picture_keeps_it_until_the_page_draws_or_the_call_ends(self):
         for page_wakes in (True, False):
             with self.subTest(page_wakes=page_wakes):
@@ -1268,8 +1283,8 @@ class KioskScreenTests(unittest.TestCase):
                 self.assertEqual(events[-1], "hide_cover")
 
     def test_row_2352_the_modem_decides_whether_there_is_a_call_and_the_kernel_who_it_is(self):
-        rings = {"id": "c1", "card": "Incoming call", "answered_at_ms": None}
-        runs = {"id": "c1", "card": None, "answered_at_ms": 1}
+        rings = {"id": "c1", "modem_call": "3", "card": "Incoming call", "answered_at_ms": None}
+        runs = {"id": "c1", "modem_call": "3", "card": None, "answered_at_ms": 1}
         for what, ringing, active, told, picture_rings, wanted in (
             ("a ringing call", True, False, [rings], False, [(True, rings)]),
             ("an answered call", False, True, [runs], True, [(False, runs)]),
@@ -1279,13 +1294,20 @@ class KioskScreenTests(unittest.TestCase):
             ("a kernel that ended left its last call behind", False, False, [runs, rings], False, [(False, None)]),
         ):
             with self.subTest(what):
-                shown = []
+                shown, buttons = [], []
                 guard = ks.ScreenGuard.__new__(ks.ScreenGuard)
                 guard._told_calls, guard._dark = told, False
-                guard.controller = types.SimpleNamespace(call_active=active)
-                guard._own_picture = types.SimpleNamespace(rings=picture_rings, show=lambda *, ringing, call, dark: shown.append((ringing, call)))
+                guard.controller = types.SimpleNamespace(call_active=active, on_neutral_ring_screen=buttons.append)
+                picture = guard._own_picture = types.SimpleNamespace(rings=picture_rings)
+
+                def show(*, ringing, call, dark):
+                    shown.append((ringing, call))
+                    picture.rings = ringing and call is not None
+
+                picture.show = show
                 guard._show_neutral(ringing)
                 self.assertEqual(shown, wanted)
+                self.assertEqual(buttons, ["3" if ringing else None] * len(wanted))
 
     def test_row_1546_a_late_ringing_screen_is_never_preceded_by_what_the_page_showed_before(self):
         # A page that was busy in the dark says that its lock screen is drawn while the glass still has the open screen.
