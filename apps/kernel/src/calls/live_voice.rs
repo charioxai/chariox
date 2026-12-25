@@ -2348,8 +2348,8 @@ struct LocalBargeIn {
     pending_outbound_dbfs: f32,
     floor_ring: [f32; LOCAL_BARGEIN_FLOOR_WINDOW_FRAMES],
     floor_idx: usize,
+    idle_quiet_streak: usize,
     streak: usize,
-    voiced_play_frames: usize,
     noisy_line: bool,
     quiet_clear_streak: usize,
 }
@@ -2358,12 +2358,13 @@ const LOCAL_BARGEIN_MIN_DBFS: f32 = -24.0;
 const LOCAL_BARGEIN_ECHO_MARGIN_DB: f32 = 11.0;
 const LOCAL_BARGEIN_OUTBOUND_HOLD_FRAMES: usize = 12; // 240 ms sliding max window
 const LOCAL_BARGEIN_STREAK_FRAMES: usize = 3; // 60 ms post-VAD (120 ms total incl. 80 ms VAD onset)
-const LOCAL_BARGEIN_FLOOR_WINDOW_FRAMES: usize = 50; // 1.0 s ambient caller noise-floor window
-const LOCAL_BARGEIN_FLOOR_MARGIN_DB: f32 = 10.0;
-const LOCAL_BARGEIN_VOICED_FLOOR_HOLD_FRAMES: usize = 75; // 1.5 s: quiet caller speech never poisons floor
-const LOCAL_BARGEIN_NOISY_LINE_DISABLE_DBFS: f32 = -38.0;
-const LOCAL_BARGEIN_NOISY_LINE_CLEAR_DBFS: f32 = -44.0;
+const LOCAL_BARGEIN_FLOOR_WINDOW_FRAMES: usize = 150; // 3.0 s ambient p90 envelope window (top 15 frames = 300 ms)
+const LOCAL_BARGEIN_FLOOR_MARGIN_DB: f32 = 8.0; // p90 + 8 dB separates close speaker from demo room/music/TV
+const LOCAL_BARGEIN_NOISY_LINE_DISABLE_DBFS: f32 = -18.0; // disable only when room p90 rivals normal speech
+const LOCAL_BARGEIN_NOISY_LINE_CLEAR_DBFS: f32 = -24.0;
 const LOCAL_BARGEIN_NOISY_LINE_CLEAR_FRAMES: usize = 100; // 2.0 s quiet floor to re-enable mid-reply
+const LOCAL_BARGEIN_IDLE_QUIET_RESET_DBFS: f32 = -45.0;
+const LOCAL_BARGEIN_IDLE_QUIET_RESET_FRAMES: usize = 25; // 500 ms quiet turn-end clears caller's prior turn
 const LOCAL_BARGEIN_CONFIRM_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(550);
 const LOCAL_BARGEIN_MAX_PAUSE: std::time::Duration = std::time::Duration::from_secs(2);
 
@@ -2375,8 +2376,8 @@ impl Default for LocalBargeIn {
             pending_outbound_dbfs: -90.0,
             floor_ring: [-90.0; LOCAL_BARGEIN_FLOOR_WINDOW_FRAMES],
             floor_idx: 0,
+            idle_quiet_streak: 0,
             streak: 0,
-            voiced_play_frames: 0,
             noisy_line: false,
             quiet_clear_streak: 0,
         }
@@ -2393,11 +2394,14 @@ impl LocalBargeIn {
         self.outbound_idx = 0;
         self.pending_outbound_dbfs = -90.0;
         self.streak = 0;
-        self.voiced_play_frames = 0;
     }
 
     fn reset(&mut self) {
         self.reset_outbound();
+        if self.idle_quiet_streak >= LOCAL_BARGEIN_IDLE_QUIET_RESET_FRAMES {
+            self.floor_ring = [-90.0; LOCAL_BARGEIN_FLOOR_WINDOW_FRAMES];
+            self.floor_idx = 0;
+        }
         self.noisy_line = self.caller_noise_floor_dbfs() >= LOCAL_BARGEIN_NOISY_LINE_DISABLE_DBFS;
         self.quiet_clear_streak = 0;
     }
@@ -2425,7 +2429,7 @@ impl LocalBargeIn {
     fn caller_noise_floor_dbfs(&self) -> f32 {
         let mut sorted = self.floor_ring;
         sorted.sort_unstable_by(f32::total_cmp);
-        sorted[LOCAL_BARGEIN_FLOOR_WINDOW_FRAMES / 2]
+        sorted[LOCAL_BARGEIN_FLOOR_WINDOW_FRAMES * 9 / 10]
     }
 
     fn push_caller_floor(&mut self, level_dbfs: f32) {
@@ -2449,8 +2453,12 @@ impl LocalBargeIn {
         self.advance_outbound_window();
         let level = pcm16_rms_dbfs(pcm_16khz);
         self.push_caller_floor(level);
+        if level <= LOCAL_BARGEIN_IDLE_QUIET_RESET_DBFS {
+            self.idle_quiet_streak = self.idle_quiet_streak.saturating_add(1);
+        } else {
+            self.idle_quiet_streak = 0;
+        }
         self.streak = 0;
-        self.voiced_play_frames = 0;
         self.noisy_line = self.caller_noise_floor_dbfs() >= LOCAL_BARGEIN_NOISY_LINE_DISABLE_DBFS;
         self.quiet_clear_streak = 0;
     }
@@ -2459,18 +2467,11 @@ impl LocalBargeIn {
         self.advance_outbound_window();
         let level = pcm16_rms_dbfs(pcm_16khz);
         let threshold = self.threshold_dbfs();
-        // Only non-voiced frames update the ambient room noise floor immediately; voiced frames
-        // during playback are withheld for 1.5 s so a quiet caller's own speech never raises the
-        // noise floor against themselves, while continuous mid-playback cafe/roar still adapts.
-        if !vad_voiced {
-            self.voiced_play_frames = 0;
-            self.push_caller_floor(level);
-        } else {
-            self.voiced_play_frames = self.voiced_play_frames.saturating_add(1);
-            if self.voiced_play_frames > LOCAL_BARGEIN_VOICED_FLOOR_HOLD_FRAMES {
-                self.push_caller_floor(level);
-            }
-        }
+        // 3.0 s p90 requires 15 loud frames (300 ms) to shift, so real cut-ins <= 300 ms
+        // trigger before p90 moves, while demo-room voices, music, TV, cafe, and traffic
+        // continuously track their own upper envelope.
+        self.push_caller_floor(level);
+        self.idle_quiet_streak = 0;
         let new_floor = self.caller_noise_floor_dbfs();
         if new_floor >= LOCAL_BARGEIN_NOISY_LINE_DISABLE_DBFS {
             self.noisy_line = true;
@@ -2557,8 +2558,7 @@ mod local_barge_in_tests {
         let echo_m22 = pcm_frame_at_dbfs(-22.0);
         let soft_mhm = pcm_frame_at_dbfs(-30.0);
         let quiet_caller = pcm_frame_at_dbfs(-26.0);
-        let cafe = pcm_frame_at_dbfs(-24.0);
-        let caller = pcm_frame_at_dbfs(-18.0);
+        let caller = pcm_frame_at_dbfs(-14.0);
 
         // 1. Loud agent syllable followed by a 160 ms pause with delayed -22 dBFS echo peaks
         // (matching -30 dBFS active-RMS echo) must never false-pause playback.
@@ -2588,12 +2588,36 @@ mod local_barge_in_tests {
             assert!(!gate.observe_caller(&soft_mhm, true));
         }
 
-        // 3. Persistent ambient noise (continuous -24 dBFS cafe or choppy 8-on/3-off row 1845)
-        // disables local pause cleanly and is NOT cleared by loud outbound peaks.
+        // 3. Demo-room background talk (-26 dBFS) stays silent on its own, while a closer
+        // caller speaking at -14 dBFS peaks breaks through cleanly; continuous -12 dBFS roar
+        // (row 1845 choppy 8-on/3-off) disables local pause completely.
         gate.reset_all();
+        let demo_room = pcm_frame_at_dbfs(-26.0);
+        let close_caller = pcm_frame_at_dbfs(-14.0);
+        for _ in 0..50 {
+            gate.observe_caller_idle(&demo_room, true);
+        }
+        gate.reset();
+        assert!(!gate.is_noisy_line());
+        for _ in 0..20 {
+            gate.observe_outbound(&agent_peak);
+            assert!(!gate.observe_caller(&demo_room, true));
+        }
+        let mut demo_triggered_at = None;
+        for frame_no in 1..=6 {
+            gate.observe_outbound(&pcm_frame_at_dbfs(-16.0));
+            if gate.observe_caller(&close_caller, true) {
+                demo_triggered_at = Some(frame_no);
+                break;
+            }
+        }
+        assert_eq!(demo_triggered_at, Some(LOCAL_BARGEIN_STREAK_FRAMES));
+
+        gate.reset_all();
+        let loud_roar = pcm_frame_at_dbfs(-12.0);
         for _ in 0..5 {
             for _ in 0..8 {
-                gate.observe_caller_idle(&cafe, true);
+                gate.observe_caller_idle(&loud_roar, true);
             }
             for _ in 0..3 {
                 gate.observe_caller_idle(&silence, false);
@@ -2603,7 +2627,7 @@ mod local_barge_in_tests {
         assert!(gate.is_noisy_line());
         for _ in 0..40 {
             gate.observe_outbound(&agent_peak);
-            assert!(!gate.observe_caller(&cafe, true));
+            assert!(!gate.observe_caller(&loud_roar, true));
         }
         assert!(gate.is_noisy_line());
 
@@ -2639,6 +2663,79 @@ mod local_barge_in_tests {
         assert!(
             pause.should_resume(t0 + std::time::Duration::from_millis(2_000)),
             "firm 2.0 s upper cap must resume even if continuous sound refreshes last_voiced"
+        );
+    }
+
+    #[test]
+    fn quiet_reset_keeps_fast_stop_active_and_still_learns_new_noise() {
+        let mut gate = LocalBargeIn::default();
+        let silence = pcm_frame_at_dbfs(-58.0);
+        let agent = pcm_frame_at_dbfs(-16.0);
+        let caller = pcm_frame_at_dbfs(-14.0);
+        let new_cafe = pcm_frame_at_dbfs(-24.0);
+        let new_roar = pcm_frame_at_dbfs(-12.0);
+
+        // 1. Quiet 1.0 s idle -> reset() -> 0.5 s quiet playback -> normal caller cuts in.
+        // Fast stop MUST trigger on frame 3 and must NOT mark the caller's own voice as noisy_line.
+        for _ in 0..50 {
+            gate.observe_caller_idle(&silence, false);
+        }
+        gate.reset();
+        for _ in 0..25 {
+            gate.observe_outbound(&agent);
+            assert!(!gate.observe_caller(&silence, false));
+        }
+        let mut triggered_at = None;
+        for frame_no in 1..=6 {
+            gate.observe_outbound(&agent);
+            if gate.observe_caller(&caller, true) {
+                triggered_at = Some(frame_no);
+                break;
+            }
+        }
+        assert!(
+            !gate.is_noisy_line(),
+            "caller's own 3-frame cut-in after quiet reset must not flip noisy_line"
+        );
+        assert_eq!(
+            triggered_at,
+            Some(LOCAL_BARGEIN_STREAK_FRAMES),
+            "fast stop must stay active in quiet room after 500 ms quiet reset"
+        );
+
+        // 2. A genuinely new noise starting after a quiet reset MUST still be learned within ~300 ms.
+        gate.reset_all();
+        for _ in 0..50 {
+            gate.observe_caller_idle(&silence, false);
+        }
+        gate.reset();
+        for _ in 0..20 {
+            gate.observe_outbound(&agent);
+            let _ = gate.observe_caller(&new_cafe, true);
+        }
+        assert!(
+            gate.caller_noise_floor_dbfs() >= -25.0,
+            "new -24 dBFS ambient noise after quiet reset must be learned (got {} dBFS)",
+            gate.caller_noise_floor_dbfs()
+        );
+        // Once learned, continued -24 dBFS noise stays well below p90 + 8 dB and stops triggering.
+        for _ in 0..20 {
+            gate.observe_outbound(&agent);
+            assert!(!gate.observe_caller(&new_cafe, true));
+        }
+        // Continuous -12 dBFS roar after a quiet reset must still disable local stop via is_noisy_line.
+        gate.reset_all();
+        for _ in 0..50 {
+            gate.observe_caller_idle(&silence, false);
+        }
+        gate.reset();
+        for _ in 0..20 {
+            gate.observe_outbound(&agent);
+            let _ = gate.observe_caller(&new_roar, true);
+        }
+        assert!(
+            gate.is_noisy_line(),
+            "continuous -12 dBFS roar after quiet reset must still flip noisy_line"
         );
     }
 }
