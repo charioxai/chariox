@@ -154,11 +154,20 @@ export function useDictation(
     return () => document.removeEventListener("keydown", escape, true)
   }, [])
 
+  useEffect(() => {
+    const view = globalThis.window
+    if (!view || typeof view.addEventListener !== "function") return
+    const onPageHide = () => { discard() }
+    view.addEventListener("pagehide", onPageHide)
+    return () => view.removeEventListener("pagehide", onPageHide)
+  }, [])
+
   const begin = (handoff?: BargeInHandoff) => {
     if (screenLockedRef.current) {
       abortHandoff(handoff)
       return
     }
+    if (recognition.current) discard()
     setMicMuted(false)
     callbacks.current.notify(null)
     const options = callbacks.current.streaming

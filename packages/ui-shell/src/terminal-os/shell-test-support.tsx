@@ -795,6 +795,7 @@ export class FakeKernel implements KernelLink {
       case "use_better_model": better!.inUse = command.on === true; return status()
       case "download_model": if (state.model === "not_downloaded" || state.model === "failed") state.model = "downloading"; return status()
       case "append_audio": state.audioBytes += atob(command.pcm_base64 as string).length; return { Dictation: { result: { event: "audio_accepted", upload_id: command.upload_id, received_bytes: state.audioBytes } } }
+      case "discard_audio": return { Dictation: { result: { event: "audio_discarded", upload_id: command.upload_id } } }
       case "transcribe_partial": {
         if (state.partialFailure) throw new Error(state.partialFailure)
         state.partialCalls += 1

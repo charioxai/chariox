@@ -258,14 +258,17 @@ impl DictationService {
             } => {
                 let received_bytes = {
                     let mut inner = self.lock();
-                    match inner.uploads.append_with_origin(
+                    match inner.uploads.append_with_origin_evicting(
                         owner,
                         &upload_id,
                         offset,
                         &pcm_base64,
                         from_device_screen,
                     ) {
-                        Ok(received) => {
+                        Ok((received, evicted)) => {
+                            if let Some(evicted_id) = evicted {
+                                inner.partials.clear(owner, &evicted_id);
+                            }
                             if offset == 0 {
                                 inner.partials.clear(owner, &upload_id);
                             }
@@ -284,6 +287,10 @@ impl DictationService {
                     upload_id,
                     received_bytes,
                 })
+            }
+            DictationCommand::DiscardAudio { upload_id } => {
+                self.discard_upload(owner, &upload_id);
+                Ok(DictationResult::AudioDiscarded { upload_id })
             }
             DictationCommand::TranscribePartial { upload_id, .. } => {
                 let partial = self

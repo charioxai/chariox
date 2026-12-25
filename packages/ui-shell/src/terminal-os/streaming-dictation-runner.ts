@@ -35,6 +35,8 @@ function isCompactPhoneViewport(): boolean {
 
 /** Shorter recordings (under 0.3 s) hold no speech; the kernel would answer with nothing. */
 const minimumStreamingPcmBytes = 16_000 * 2 * 0.3
+/** If no audio piece arrives within this time after microphone access is ready, retry once automatically (row 2441; covers slow phone open + first Opus frame). */
+const firstPieceTimeoutMs = 1_500
 /** If status() has been stalled this long when the person taps Stop, tell them the machine could not be reached instead of silently vanishing (row 1430). */
 const stalledStatusStopMs = 1_000
 /** Remembers whether a kernel uses local vs remote speech so desktop taps can pick batch/live immediately without waiting on status() (row 2449). */
@@ -56,6 +58,7 @@ function failureFrom(error: unknown): DictationFailure {
       dictation_service_changed: "serviceChanged",
       dictation_audio_too_long: "tooLong",
       dictation_mic_muted: "micMuted",
+      dictation_busy: "busy",
     }
     if (mapped[code]) return mapped[code]!
     if (code.startsWith("dictation_")) return "transcriptionFailed"
@@ -144,6 +147,10 @@ export function createStreamingDictationCapture(params: {
   let stopRequested = false
   let stopRequestedAt: number | null = null
   let listeningReported = false
+  let sawAudioPiece = false
+  let awaitingPermission = false
+  let attemptToken = 0
+  let firstPieceTimer: ReturnType<typeof setTimeout> | null = null
   let reachedLimit = false
   let limitTimer: ReturnType<typeof setTimeout> | null = null
   let sawDirectLevel = false
@@ -163,6 +170,13 @@ export function createStreamingDictationCapture(params: {
   const clearPending = () => {
     pendingPcm.length = 0
     totalPcmBytes = 0
+  }
+
+  const clearFirstPieceTimer = () => {
+    if (firstPieceTimer !== null) {
+      clearTimeout(firstPieceTimer)
+      firstPieceTimer = null
+    }
   }
 
   const markListening = () => {
@@ -223,9 +237,20 @@ export function createStreamingDictationCapture(params: {
     params.onLevel(level)
   }
 
+  let resolveCaptureReady!: () => void
+  let captureReadySettled = false
+  const settleCaptureReady = () => {
+    if (captureReadySettled) return
+    captureReadySettled = true
+    resolveCaptureReady()
+  }
+  const captureReady = new Promise<void>(resolve => { resolveCaptureReady = resolve })
+
   const fail = (error: unknown) => {
     if (!live) return
     live = false
+    attemptToken += 1
+    clearFirstPieceTimer()
     clearLimitTimer()
     clearPending()
     batchTailPromise = null
@@ -233,6 +258,7 @@ export function createStreamingDictationCapture(params: {
     streamSession?.abort()
     abortBatchRecording()
     abortLiveRecording()
+    settleCaptureReady()
     params.onError(failureFrom(error))
   }
 
@@ -244,8 +270,16 @@ export function createStreamingDictationCapture(params: {
     capture.stop()
   }
 
+  const noteAudioPiece = () => {
+    if (!live || stopRequested) return
+    sawAudioPiece = true
+    clearFirstPieceTimer()
+    markListening()
+  }
+
   const pushChunk = (pcm: Uint8Array) => {
     if (!live || stopRequested || pcm.byteLength === 0) return
+    noteAudioPiece()
     const remaining = Math.max(0, maxAudioBytes - totalPcmBytes) & ~1
     const hitCap = pcm.byteLength >= remaining
     const accepted = hitCap ? pcm.subarray(0, remaining) : pcm
@@ -278,42 +312,117 @@ export function createStreamingDictationCapture(params: {
           ? readDefaultInputMuted((id, req) => options.navigator.requestKernel!(id, req), captureKernelId)
           : Promise.resolve(false)
         const statusPromise = options.navigator.dictation.status(kernelId)
-        // Row 2449: start microphone capture immediately on tap in parallel with kernel status and
-        // mute checks so a slow kernel line never drops opening words, while showing "listening"
-        // only once capture is really keeping sound.
+        // Row 2441 & 2449: start microphone capture on tap in parallel with kernel checks,
+        // show "listening" only once the first audio piece arrives, and retry once automatically
+        // if no audio arrives within 1 s or the stream ends at once.
         let captureError: unknown = null
-        let capturePromise: Promise<void>
         if (liveRecording) {
-          markListening()
-          capturePromise = Promise.resolve()
+          noteAudioPiece()
+          settleCaptureReady()
         } else {
           const startBatch = (isCompactPhoneViewport() || knownServiceByKernel.get(kernelId) === "remote") && !handoff
-          capturePromise = (startBatch
-            ? recorder.begin(pushChunk, handleLevel).then(begun => {
-                if (!live || (stopRequested && !listeningReported)) {
-                  begun.abort()
+          const isRetryableStartFailure = (error: unknown): boolean => {
+            const kind = failureFrom(error)
+            return kind === "noAudio" || kind === "microphoneUnavailable" || kind === "stopped"
+          }
+          const startAttempt = (attempt: 0 | 1) => {
+            if (!live || stopRequested) {
+              settleCaptureReady()
+              return
+            }
+            const token = ++attemptToken
+            let attemptResolved = false
+            clearFirstPieceTimer()
+            const armFirstPieceTimer = () => {
+              clearFirstPieceTimer()
+              if (!live || stopRequested || sawAudioPiece || awaitingPermission || token !== attemptToken) return
+              firstPieceTimer = setTimeout(() => {
+                firstPieceTimer = null
+                if (!live || stopRequested || sawAudioPiece || awaitingPermission || token !== attemptToken) return
+                abortBatchRecording()
+                abortLiveRecording()
+                if (attempt === 0) {
+                  startAttempt(1)
+                } else {
+                  const err = new DictationRecorderError("noAudio")
+                  captureError = err
+                  fail(err)
+                }
+              }, firstPieceTimeoutMs)
+            }
+            const handleNoAudioStart = (error: unknown) => {
+              if (!live || stopRequested || sawAudioPiece || token !== attemptToken) return
+              clearFirstPieceTimer()
+              abortBatchRecording()
+              abortLiveRecording()
+              if (attempt === 0 && isRetryableStartFailure(error)) {
+                startAttempt(1)
+              } else {
+                captureError = error
+                fail(error)
+              }
+            }
+            armFirstPieceTimer()
+            const events = {
+              onPermissionPrompt: (waiting: boolean) => {
+                if (!live || stopRequested || token !== attemptToken) return
+                awaitingPermission = waiting
+                if (waiting) clearFirstPieceTimer()
+                else armFirstPieceTimer()
+              },
+              onAudioPiece: () => {
+                if (!live || stopRequested || token !== attemptToken) return
+                noteAudioPiece()
+                if (attemptResolved) settleCaptureReady()
+              },
+              onStreamEnded: () => {
+                if (!live || stopRequested || token !== attemptToken) return
+                if (!sawAudioPiece) {
+                  handleNoAudioStart(new DictationRecorderError("noAudio"))
                   return
                 }
-                usedBatchRecording = true
-                batchRecording = begun
-                markListening()
-              })
-            : recorder.beginLive(pushChunk, handleLevel).then(begun => {
-                if (!live || (stopRequested && !listeningReported)) {
-                  begun.abort()
-                  return
-                }
-                liveRecording = begun
-                markListening()
-              })
-          ).catch(error => {
-            captureError = error
-            fail(error)
-          })
+                params.onStopping?.()
+                capture.stop()
+              },
+            }
+            const attemptPromise = startBatch
+              ? recorder.begin(
+                  pcm => { if (token === attemptToken) pushChunk(pcm) },
+                  level => { if (token === attemptToken) handleLevel(level) },
+                  events,
+                ).then(begun => {
+                  if (!live || token !== attemptToken || (stopRequested && !listeningReported)) {
+                    begun.abort()
+                    return
+                  }
+                  usedBatchRecording = true
+                  batchRecording = begun
+                  attemptResolved = true
+                  if (sawAudioPiece) settleCaptureReady()
+                })
+              : recorder.beginLive!(
+                  pcm => { if (token === attemptToken) pushChunk(pcm) },
+                  level => { if (token === attemptToken) handleLevel(level) },
+                  events,
+                ).then(begun => {
+                  if (!live || token !== attemptToken || (stopRequested && !listeningReported)) {
+                    begun.abort()
+                    return
+                  }
+                  liveRecording = begun
+                  attemptResolved = true
+                  if (sawAudioPiece) settleCaptureReady()
+                })
+            void attemptPromise.catch(error => {
+              if (token !== attemptToken || !live) return
+              handleNoAudioStart(error)
+            })
+          }
+          startAttempt(0)
         }
         const status = await statusPromise
         if (!live) {
-          await capturePromise
+          await captureReady
           return
         }
         knownServiceByKernel.set(kernelId, status.service === "local" ? "local" : "remote")
@@ -327,13 +436,13 @@ export function createStreamingDictationCapture(params: {
         if (status.keyState === "missing") throw new DictationServiceError("noKey", "Add the API key in Settings → Dictation.")
         if (await micMutedCheck) throw new DictationRecorderError("micMuted")
         if (!live) {
-          await capturePromise
+          await captureReady
           return
         }
         if (stopRequested && stopRequestedAt !== null && stopRequestedAt - startedAt >= stalledStatusStopMs) {
           throw new DictationServiceError("kernelUnreachable", "Dictation could not reach your machine.")
         }
-        await capturePromise
+        await captureReady
         if (captureError !== null || !live) return
         if (stopRequested && !listeningReported) {
           live = false
@@ -387,7 +496,9 @@ export function createStreamingDictationCapture(params: {
       if (!live || stopRequested) return
       stopRequested = true
       stopRequestedAt = Date.now()
+      clearFirstPieceTimer()
       clearLimitTimer()
+      settleCaptureReady()
       streamSession?.stopPartials()
       stopActiveRecorderNow()
       void (async () => {
@@ -457,6 +568,8 @@ export function createStreamingDictationCapture(params: {
     },
     abort() {
       live = false
+      attemptToken += 1
+      clearFirstPieceTimer()
       clearLimitTimer()
       clearPending()
       batchTailPromise = null
@@ -464,6 +577,7 @@ export function createStreamingDictationCapture(params: {
       streamSession?.abort()
       abortBatchRecording()
       abortLiveRecording()
+      settleCaptureReady()
     },
   }
   return capture

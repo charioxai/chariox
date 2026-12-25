@@ -937,6 +937,9 @@ mod voice_settings_admission_tests {
                 offset: 0,
                 pcm_base64: String::new(),
             }),
+            dictation(DictationCommand::DiscardAudio {
+                upload_id: "u".into(),
+            }),
             dictation(DictationCommand::TranscribePartial {
                 upload_id: "u".into(),
                 context: None,
