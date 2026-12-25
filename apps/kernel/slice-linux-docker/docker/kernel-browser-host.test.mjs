@@ -6166,6 +6166,60 @@ test("row 665: a watched background tab stays unthrottled while watched by a vie
   assert.ok(!host.backgroundHolds.has(targetA), "unwatched background tab releases after idle linger");
 }, { backgroundIdleMs: 60 }));
 
+test("row 2285: mirror_close on a background tab stops its viewer screencast hold immediately and keeps windowLayout", () => using(async ({ host, sent }) => {
+  const previousMirror = process.env.CHARIOX_KERNEL_BROWSER_MIRROR;
+  process.env.CHARIOX_KERNEL_BROWSER_MIRROR = "1";
+  try {
+    const tabA = await host.request({ op: "open", url: "https://example.com/a" });
+    const tabB = await host.request({ op: "open", url: "https://example.com/b" });
+    const targetA = host.tabs.get(tabA.tab_id).target_id;
+    const targetB = host.tabs.get(tabB.tab_id).target_id;
+    host.activeTarget = targetB;
+    host.browser.inputCapture = new BrowserInputCapture();
+    host.windowLayout = { width: 432, height: 752 };
+    const layoutCalls = [];
+    const origSetLayout = host.browser.setLayout?.bind(host.browser);
+    host.browser.setLayout = async (target, layout) => { layoutCalls.push([target, layout]); return origSetLayout?.(target, layout); };
+
+    const sub = await host.request({ op: "mirror_subscribe", tab_id: tabA.tab_id, generation: host.generation, wire: 2, device_scale_factor: 2, layout_width: 432, layout_height: 752 }, { observed_by: "terminal:phone" });
+    await host.backgroundHolds.get(targetA)?.pending;
+    assert.ok(host.backgroundHolds.has(targetA), "background mirror subscribe acquires a background renderer hold");
+    assert.equal(sent.filter(call => call.method === "Page.startScreencast").length, 1, "background mirror subscribe starts screencast");
+
+    await host.request({ op: "mirror_close", subscription_id: sub.subscription_id, generation: host.generation }, { observed_by: "terminal:phone" });
+    assert.equal(host.backgroundHolds.has(targetA), false, "mirror_close releases a viewer-only background hold immediately instead of waiting backgroundIdleMs");
+    assert.equal(sent.filter(call => call.method === "Page.stopScreencast").length, 1, "mirror_close stops background screencast immediately");
+    assert.ok(host.tabUnwatchedAt.has(tabA.tab_id), "mirror_close records the tab as unwatched immediately");
+    assert.deepEqual(host.pageSize(tabA.tab_id), { width: 432, height: 752 }, "mirror_close keeps windowLayout instead of reverting to canonical desktop size");
+    assert.equal(layoutCalls.some(([target, layout]) => target === targetA && layout === null), false, "releaseLayout does not clear emulation back to desktop when windowLayout is set");
+  } finally {
+    if (previousMirror === undefined) delete process.env.CHARIOX_KERNEL_BROWSER_MIRROR;
+    else process.env.CHARIOX_KERNEL_BROWSER_MIRROR = previousMirror;
+  }
+}, { backgroundIdleMs: 30_000 }));
+
+test("row 2285: mirror_close on a background tab preserves an active agent linger hold", () => using(async ({ host, sent }) => {
+  const previousMirror = process.env.CHARIOX_KERNEL_BROWSER_MIRROR;
+  process.env.CHARIOX_KERNEL_BROWSER_MIRROR = "1";
+  try {
+    const tabA = await host.request({ op: "open", url: "https://example.com/a", focused_agent: true });
+    const tabB = await host.request({ op: "open", url: "https://example.com/b" });
+    const targetA = host.tabs.get(tabA.tab_id).target_id;
+    const targetB = host.tabs.get(tabB.tab_id).target_id;
+    host.activeTarget = targetB;
+    host.browser.inputCapture = new BrowserInputCapture();
+
+    await host.holdBackground(host.tabs.get(tabA.tab_id));
+    const sub = await host.request({ op: "mirror_subscribe", tab_id: tabA.tab_id, generation: host.generation, wire: 2, device_scale_factor: 1 }, { observed_by: "terminal:phone" });
+    await host.request({ op: "mirror_close", subscription_id: sub.subscription_id, generation: host.generation }, { observed_by: "terminal:phone" });
+    assert.ok(host.backgroundHolds.has(targetA), "agent background hold stays active across viewer mirror_close until backgroundIdleMs elapses");
+    assert.equal(sent.filter(call => call.method === "Page.stopScreencast").length, 0, "agent screencast is not stopped early by viewer close");
+  } finally {
+    if (previousMirror === undefined) delete process.env.CHARIOX_KERNEL_BROWSER_MIRROR;
+    else process.env.CHARIOX_KERNEL_BROWSER_MIRROR = previousMirror;
+  }
+}, { backgroundIdleMs: 30_000 }));
+
 test("row 665: whole-page display_subscribe on a background tab falls back to CDP compositor without stealing foreground", () => using(async ({ host }) => {
   const previousDisplay = process.env.CHARIOX_KERNEL_BROWSER_DISPLAY;
   process.env.CHARIOX_KERNEL_BROWSER_DISPLAY = "1";
