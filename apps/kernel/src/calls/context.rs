@@ -118,8 +118,8 @@ fn numbers_named(people: &[Person], said: &str) -> Vec<NamedNumber> {
         words(&person.details.name) == said
             && phones(person).any(|phone| !digits_of(&phone.number).is_empty())
     });
-    let people: Vec<&Person> = people.iter().collect();
-    numbers_of(&people, |person, phone| {
+    let people_refs: Vec<&Person> = people.iter().collect();
+    let mut found = numbers_of(&people_refs, |person, phone| {
         let name = words(&person.details.name);
         if exact && name != said {
             return false;
@@ -138,7 +138,74 @@ fn numbers_named(people: &[Person], said: &str) -> Vec<NamedNumber> {
                         && word.bytes().all(|byte| byte.is_ascii_digit())
                         && digits.ends_with(word.as_str()))
             })
-    })
+    });
+    if found.is_empty() {
+        return found;
+    }
+    // Separate phone label / last-digit qualifiers from spoken name words, preserving any
+    // word that literally appears in a contact's name or organization (e.g. "Home Depot").
+    let in_any_name = |word: &String| {
+        people.iter().any(|p| {
+            words(&p.details.name).contains(word)
+                || words(p.details.organization.as_deref().unwrap_or_default()).contains(word)
+        })
+    };
+    let mut name_words: Vec<String> = Vec::new();
+    let mut wanted_label: Option<&'static str> = None;
+    let mut wanted_digits: Option<String> = None;
+    for word in &said {
+        let folded = crate::person_contacts::name_match::fold_latin(word);
+        if !in_any_name(word) {
+            if let Some(label) = phone_label_from_word(&folded) {
+                wanted_label = Some(label);
+                continue;
+            }
+            if (3..=4).contains(&word.len()) && word.bytes().all(|byte| byte.is_ascii_digit()) {
+                wanted_digits = Some(word.clone());
+                continue;
+            }
+        }
+        name_words.push(word.clone());
+    }
+    if name_words.is_empty() {
+        return found;
+    }
+    // Limit (b): a full first and last name that fits one person never asks because of a sibling.
+    let exact_full_name_people = people
+        .iter()
+        .filter(|person| {
+            name_words.len() >= 2
+                && words(&person.details.name) == name_words
+                && phones(person).any(|phone| !digits_of(&phone.number).is_empty())
+        })
+        .count();
+    if exact_full_name_people == 1 {
+        return found;
+    }
+    // Row 2484: when a spoken partial name matched literally, also include contacts whose name
+    // truly sounds the same (strict `sound_word` equality) so calls and texts ask one short
+    // question instead of acting on the wrong sibling (e.g. "Klara" with Clara Lind & Klara Lindholm).
+    let siblings = numbers_of(&people_refs, |person, phone| {
+        let label_ok = wanted_label.is_none_or(|w| phone.label.map(phone_label_name) == Some(w));
+        let digits_ok = wanted_digits
+            .as_deref()
+            .is_none_or(|d| digits_of(&phone.number).ends_with(d));
+        label_ok
+            && digits_ok
+            && crate::person_contacts::name_match::person_matches_same_sound(
+                person,
+                &name_words,
+                true,
+            )
+    });
+    for sibling in siblings {
+        if !found.iter().any(|existing| {
+            existing.exact_name() == sibling.exact_name() && existing.number == sibling.number
+        }) {
+            found.push(sibling);
+        }
+    }
+    found
 }
 
 /// The numbers saved under a name, else those of the contacts the person calls so in a nickname or a note, such as
@@ -1473,5 +1540,104 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["Veikko Halonen"]
         );
+    }
+
+    #[test]
+    fn row_2484_same_sound_siblings_ask_one_short_question_with_limits_a_to_d() {
+        let mobile = ContactPhoneLabel::Mobile;
+        let contacts = ShownContacts::of_test_contacts(vec![
+            contact(
+                "1",
+                "Clara Lind",
+                &[("+12025550612", mobile)],
+                None,
+                false,
+                false,
+            ),
+            contact(
+                "2",
+                "Klara Lindholm",
+                &[("+12025550613", mobile)],
+                None,
+                false,
+                false,
+            ),
+            contact(
+                "3",
+                "Carla Morales",
+                &[("+12025550614", mobile)],
+                None,
+                false,
+                false,
+            ),
+            contact(
+                "4",
+                "Riikka Salo",
+                &[("+358401234569", mobile)],
+                None,
+                false,
+                false,
+            ),
+            contact(
+                "5",
+                "Rika Koskinen",
+                &[("+358401234570", mobile)],
+                None,
+                false,
+                false,
+            ),
+            contact(
+                "6",
+                "Stefan Weber",
+                &[("+49170100015", mobile)],
+                None,
+                false,
+                false,
+            ),
+            contact(
+                "7",
+                "Stephan Weber",
+                &[("+49170100016", mobile)],
+                None,
+                false,
+                false,
+            ),
+        ]);
+        let called = |said: &str| -> Vec<String> {
+            numbers_called(&contacts, said)
+                .iter()
+                .map(|n| n.exact_name().to_owned())
+                .collect()
+        };
+
+        // Spoken "Klara" surfaces both Klara Lindholm and Clara Lind (one short question),
+        // while Limit (c) keeps merely similar "Carla Morales" out.
+        let klara = called("Klara");
+        assert!(
+            klara.contains(&"Klara Lindholm".to_string())
+                && klara.contains(&"Clara Lind".to_string())
+        );
+        assert_eq!(klara.len(), 2, "only true same-sound siblings: {klara:?}");
+
+        // Limit (b): full first + last name fitting one person acts at once without asking.
+        assert_eq!(called("Klara Lindholm"), ["Klara Lindholm"]);
+        assert_eq!(called("Clara Lind"), ["Clara Lind"]);
+        assert_eq!(called("Stefan Weber"), ["Stefan Weber"]);
+
+        // Spoken "Stefan" surfaces both Stefan Weber and Stephan Weber.
+        let stefan = called("Stefan");
+        assert_eq!(stefan.len(), 2, "Stefan/Stephan sound the same: {stefan:?}");
+
+        // Finnish double-letter invented pair: spoken "Riikka" surfaces both Riikka Salo & Rika Koskinen...
+        let riikka_spoken = called("Riikka");
+        assert!(
+            riikka_spoken.contains(&"Riikka Salo".to_string())
+                && riikka_spoken.contains(&"Rika Koskinen".to_string()),
+            "spoken Riikka must surface same-sound Rika: {riikka_spoken:?}"
+        );
+        // ...while Limit (a) SPELLED "R-I-I-K-K-A" or "R-I-I-K-K-A S-A-L-O" is exact -> NO question!
+        assert_eq!(called("R-I-I-K-K-A"), ["Riikka Salo"]);
+        assert_eq!(called("R-I-I-K-K-A S-A-L-O"), ["Riikka Salo"]);
+        assert_eq!(called("R-I-K-A"), ["Rika Koskinen"]);
     }
 }

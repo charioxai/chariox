@@ -2610,8 +2610,10 @@ fn agent_messages_send_resolves_spoken_and_spelled_contact_names_directly() {
     };
     add_contact("Bruno Alvarez", "+12025550611");
     add_contact("Veikko Halonen", "+358401234567");
-    add_contact("Klara Lind", "+12025550612");
+    add_contact("Clara Lind", "+12025550612");
     add_contact("Klara Lindholm", "+12025550613");
+    add_contact("Riikka Salo", "+358401234569");
+    add_contact("Rika Koskinen", "+358401234570");
 
     // Direct spoken contact name sends without pre-checking contacts.
     let res = rig.text("Bruno Alvarez").expect("exact contact name sends");
@@ -2642,17 +2644,49 @@ fn agent_messages_send_resolves_spoken_and_spelled_contact_names_directly() {
     );
     assert_eq!(rig.backend.sent_messages().len(), sent_before);
 
-    // Two similar names ask ONE short question without sending.
+    // Same-sound siblings ("Clara Lind" vs "Klara Lindholm"): spoken "Klara" asks ONE short question...
     let ambig_err = rig
         .text("Klara")
-        .expect_err("ambiguous contact name should ask");
+        .expect_err("same-sound sibling should ask one short question");
     assert!(
-        ambig_err.contains("Klara Lind") && ambig_err.contains("Klara Lindholm"),
-        "ambiguous refusal should name both candidates: {ambig_err}"
+        ambig_err.contains("Clara Lind") && ambig_err.contains("Klara Lindholm"),
+        "ambiguous refusal should name both same-sound candidates: {ambig_err}"
     );
     assert_eq!(rig.backend.sent_messages().len(), sent_before);
 
+    // ...and answering with the full first + last name acts at once (Limit b).
+    let res = rig
+        .text("Klara Lindholm")
+        .expect("full first + last name sends without asking");
+    assert_eq!(res["kind"], "sent");
+    assert_eq!(
+        rig.backend.sent_messages().last().unwrap().1,
+        "+12025550613"
+    );
+
+    // Finnish double-letter pair: spoken "Riikka" asks because of same-sound "Rika Koskinen",
+    // while SPELLED "R-I-I-K-K-A" is exact and sends at once with zero question (Limit a).
+    let sent_after_klara = rig.backend.sent_messages().len();
+    let riikka_ambig = rig
+        .text("Riikka")
+        .expect_err("spoken Riikka with Rika sibling should ask");
+    assert!(
+        riikka_ambig.contains("Riikka Salo") && riikka_ambig.contains("Rika Koskinen"),
+        "spoken Riikka refusal should name both: {riikka_ambig}"
+    );
+    assert_eq!(rig.backend.sent_messages().len(), sent_after_klara);
+
+    let res = rig
+        .text("R-I-I-K-K-A")
+        .expect("spelled Finnish double-letter name sends directly without asking");
+    assert_eq!(res["kind"], "sent");
+    assert_eq!(
+        rig.backend.sent_messages().last().unwrap().1,
+        "+358401234569"
+    );
+
     // Unknown name says nobody matched and offers to have the name spelled.
+    let sent_after_riikka = rig.backend.sent_messages().len();
     let miss_err = rig
         .text("Tariq Benali")
         .expect_err("unknown contact name should refuse");
@@ -2660,5 +2694,5 @@ fn agent_messages_send_resolves_spoken_and_spelled_contact_names_directly() {
         miss_err.to_lowercase().contains("spell"),
         "unknown refusal should offer to have the name spelled: {miss_err}"
     );
-    assert_eq!(rig.backend.sent_messages().len(), sent_before);
+    assert_eq!(rig.backend.sent_messages().len(), sent_after_riikka);
 }

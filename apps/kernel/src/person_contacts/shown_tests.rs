@@ -529,3 +529,48 @@ fn row_2483_spelled_first_and_last_name_matches_unique_contact_in_shared_lookup(
         ["Veikko Halonen"]
     );
 }
+
+#[test]
+fn row_2484_same_sound_siblings_in_shared_search_and_mail_lookup() {
+    let contacts = ShownContacts::new(
+        &[
+            contact("1", "Clara Lind", "+12025550612"),
+            contact("2", "Klara Lindholm", "+12025550613"),
+            contact("3", "Carla Morales", "+12025550614"),
+            contact("4", "Riikka Salo", "+358401234569"),
+            contact("5", "Rika Koskinen", "+358401234570"),
+            contact("6", "Stefan Weber", "+49170100015"),
+            contact("7", "Stephan Weber", "+49170100016"),
+        ],
+        1,
+    );
+
+    // Spoken partial name with a true same-sound sibling returns BOTH so caller asks 1 short question.
+    let klara_hits = names(&contacts.matching("Klara"));
+    assert_eq!(klara_hits, ["Klara Lindholm", "Clara Lind"]);
+    assert!(
+        !klara_hits.iter().any(|n| n == "Carla Morales"),
+        "Limit (c): merely similar Carla must not collide with Klara: {klara_hits:?}"
+    );
+
+    // Limit (b): full first and last name fitting one person never asks because of a sibling.
+    assert_eq!(
+        names(&contacts.matching("Klara Lindholm")),
+        ["Klara Lindholm"]
+    );
+    assert_eq!(names(&contacts.matching("Clara Lind")), ["Clara Lind"]);
+    assert_eq!(names(&contacts.matching("Stefan Weber")), ["Stefan Weber"]);
+
+    // Finnish double-letter pair: spoken "Riikka" surfaces both Riikka Salo & Rika Koskinen...
+    assert_eq!(
+        names(&contacts.matching("Riikka")),
+        ["Riikka Salo", "Rika Koskinen"]
+    );
+    // ...while Limit (a) SPELLED "R-I-I-K-K-A" or "R-I-I-K-K-A S-A-L-O" is exact -> NO sibling!
+    assert_eq!(names(&contacts.matching("R-I-I-K-K-A")), ["Riikka Salo"]);
+    assert_eq!(
+        names(&contacts.matching("R-I-I-K-K-A S-A-L-O")),
+        ["Riikka Salo"]
+    );
+    assert_eq!(names(&contacts.matching("R-I-K-A")), ["Rika Koskinen"]);
+}

@@ -997,6 +997,39 @@ pub(crate) fn person_spelled_exact(person: &Person, query: &SpelledQuery) -> boo
     matches_word(&query.primary) || query.double_u_exact.as_deref().is_some_and(matches_word)
 }
 
+/// Whether every spoken query word has the exact same phonetic skeleton (`sound_word`)
+/// as a word in `person`'s primary name (or organization when `include_org` is true).
+/// Strictly requires exact `sound_word` equality (no edit distance) so merely similar names
+/// never match, and ignores 1-letter tokens so initials never collide.
+pub(crate) fn person_matches_same_sound(
+    person: &Person,
+    query_words: &[String],
+    include_org: bool,
+) -> bool {
+    if query_words.is_empty() {
+        return false;
+    }
+    let q_sounds: Vec<String> = query_words
+        .iter()
+        .map(|w| sound_word(&fold_latin(w)))
+        .collect();
+    if q_sounds.iter().any(|s| s.chars().count() < 2) {
+        return false;
+    }
+    let mut target_sounds: Vec<String> = folded_words(&person.details.name)
+        .into_iter()
+        .map(|w| sound_word(&w))
+        .collect();
+    if include_org {
+        if let Some(org) = person.details.organization.as_deref() {
+            target_sounds.extend(folded_words(org).into_iter().map(|w| sound_word(&w)));
+        }
+    }
+    q_sounds
+        .iter()
+        .all(|qs| target_sounds.iter().any(|ts| ts == qs))
+}
+
 /// Best near-match score for a spelled query (primary + alternates) against a person's name or aliases.
 pub(crate) fn person_spelled_near(person: &Person, query: &SpelledQuery) -> Option<NearMatch> {
     let mut best: Option<NearMatch> = None;

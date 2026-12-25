@@ -241,7 +241,39 @@ impl ShownContacts {
             return whole_exact;
         }
         if !whole_exact.is_empty() {
-            whole_exact.extend(prefix_only);
+            // Row 2484: when a spoken partial name matched literally (not an email address and
+            // not a full first+last name uniquely fitting one person), also surface contacts whose
+            // name truly sounds the same (strict `sound_word` equality) so mail/contacts ask one
+            // short question instead of acting on the wrong sibling (e.g. "Klara" -> Clara/Klara).
+            let exact_full_name_matches = if query_words.len() >= 2 && !text.contains('@') {
+                whole_exact
+                    .iter()
+                    .filter(|person| {
+                        super::name_match::folded_words(&person.details.name) == query_words
+                    })
+                    .count()
+            } else {
+                0
+            };
+            if !text.contains('@') && exact_full_name_matches != 1 {
+                for person in &self.people {
+                    if super::name_match::person_matches_same_sound(person, &query_words, true)
+                        && !whole_exact
+                            .iter()
+                            .any(|existing| existing.ids == person.ids)
+                    {
+                        whole_exact.push(person);
+                    }
+                }
+            }
+            for person in prefix_only {
+                if !whole_exact
+                    .iter()
+                    .any(|existing| existing.ids == person.ids)
+                {
+                    whole_exact.push(person);
+                }
+            }
             return whole_exact;
         }
         if let Some(spelled) = super::name_match::extract_spelled_query(query) {
