@@ -445,9 +445,11 @@ ${hiddenAnimationStyles.trim()}
 .terminal-os .agent-option-choices hr { margin: var(--size-4) 0; border: 0; border-top: var(--rule); }
 .terminal-os .kernel-choice-name > span, .terminal-os .kernel-choice-name > small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .terminal-os .kernel-choice-name > small { color: var(--muted); }
-.terminal-os .machine-name-split { display: inline-flex; align-items: baseline; min-width: 0; max-width: 100%; overflow: hidden; text-overflow: clip; white-space: nowrap; }
-.terminal-os .machine-name-split > .machine-name-base { min-width: 0; flex: 0 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.terminal-os .machine-name-split > .machine-name-suffix { flex: 0 0 auto; overflow: visible; text-overflow: clip; white-space: pre; }
+.terminal-os span.machine-name-split { display: inline-flex; align-items: baseline; gap: 0; min-width: 0; max-width: 100%; overflow: hidden; text-overflow: clip; white-space: nowrap; }
+.terminal-os span.machine-name-split > .machine-name-base { min-width: 0; flex: 0 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.terminal-os span.machine-name-split > .machine-name-suffix { flex: 0 0 auto; overflow: visible; text-overflow: clip; white-space: pre; }
+.terminal-os .agent-option-choice > span.agent-option-choice-label { display: flex; align-items: center; gap: 0; min-width: 0; overflow: hidden; text-overflow: clip; }
+.terminal-os .agent-option-choice > span.agent-option-choice-label > .machine-name-split { flex: 0 1 auto; }
 .terminal-os [data-settings-kernel].settings-kernel-management-row:not(.settings-app-row) { flex-wrap: wrap; row-gap: var(--density-pad-block); }
 .terminal-os [data-settings-kernel].settings-kernel-management-row:not(.settings-app-row) > .kernel-choice-name { flex: 1 1 14ch; }
 .terminal-os [data-settings-kernel].settings-kernel-management-row:not(.settings-app-row) > .status-row-actions { margin-left: auto; }

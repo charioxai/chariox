@@ -25,9 +25,10 @@ export const notificationCenterStyles = `
 .terminal-os .center-section-actions { display:inline-flex; align-items:center; gap:calc(var(--density-gap) * 0.75); }
 .terminal-os .center-group-header { display:flex; align-items:center; justify-content:space-between; gap:var(--density-gap); min-width:0; }
 .terminal-os .center-origin-badge { display:flex; flex-wrap:wrap; align-items:center; gap:calc(var(--density-pad-block) * 0.75); min-width:0; max-width:100%; }
+.terminal-os .center-origin-head { display:inline-flex; align-items:center; gap:calc(var(--density-pad-block) * 0.75); min-width:0; max-width:100%; }
 .terminal-os .center-origin-icon { width:var(--nav-compact-icon-size); height:var(--nav-compact-icon-size); flex:0 0 auto; color:var(--muted); }
 .terminal-os .center-origin-app-icon { border-radius:calc(var(--density-radius) / 2); object-fit:cover; display:block; }
-.terminal-os .center-origin-label { color:var(--ink); font-weight:500; overflow-wrap:anywhere; }
+.terminal-os .center-origin-label { min-width:0; color:var(--ink); font-weight:500; overflow-wrap:anywhere; }
 .terminal-os .center-origin-machine-wrap { display:inline-flex; align-items:center; gap:calc(var(--density-pad-block) * 0.75); min-width:0; max-width:100%; }
 .terminal-os .center-origin-machine-wrap .kernel-status-dot { width:calc(var(--density-pad-block) * 1.75); height:calc(var(--density-pad-block) * 1.75); flex:0 0 auto; margin:0; }
 .terminal-os .center-origin-machine { color:var(--ink); font-weight:500; min-width:0; max-width:100%; }

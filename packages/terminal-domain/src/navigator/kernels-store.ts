@@ -336,6 +336,9 @@ export function applyObservedMachineName(
   if (tracksMachine) {
     return applyKernelRenamed(state, id, trimmed)
   }
+  if (!machineNameKnown) {
+    return state
+  }
   const fromMachine = nextSuperseded(item.renamed?.fromMachine, [item.machineName, currentRaw], trimmed)
   return disambiguateMachineNames({
     ...state,

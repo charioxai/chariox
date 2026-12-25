@@ -55,10 +55,12 @@ export const OriginBadge = memo(function OriginBadge({ origin, machineName, kern
   const label = originSourceLabel(origin, roomTitle)
   return (
     <span className="center-origin-badge" data-origin-kind={origin.kind} data-origin-app-id={origin.appId ?? undefined}>
-      {origin.kind === "app" && appIcon
-        ? <AppIconArtwork src={appIcon} className="center-origin-icon center-origin-app-icon" />
-        : <Icon name={icon} className="center-origin-icon" />}
-      <span className="center-origin-label">{label}</span>
+      <span className="center-origin-head">
+        {origin.kind === "app" && appIcon
+          ? <AppIconArtwork src={appIcon} className="center-origin-icon center-origin-app-icon" />
+          : <Icon name={icon} className="center-origin-icon" />}
+        <span className="center-origin-label">{label}</span>
+      </span>
       {showMachine && machineName ? (
         <>
           {" "}

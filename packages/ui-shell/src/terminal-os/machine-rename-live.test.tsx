@@ -491,12 +491,22 @@ test("row 2346: narrow machine names keep bracketed short endings intact and tru
   assert.match(plainHtml, />build-box</)
 
   // CSS rules ensure only the base shrinks with ellipsis while the bracketed suffix never shrinks or clips,
+  // .machine-name-split beats .agent-option-choice > span specificity (0,2,1) in machine chooser menus,
   // narrow Settings > Machines rows wrap actions instead of crushing the name beside Restart / Unlink,
-  // and phone notification card origins stay confined to the left of the timestamp metadata.
-  assert.match(terminalOsStyles, /\.machine-name-split\s*\{[^}]*display:\s*inline-flex/)
+  // and phone notification card origins stay confined left of the timestamp with the icon beside the title.
+  assert.match(terminalOsStyles, /span\.machine-name-split\s*\{[^}]*display:\s*inline-flex/)
   assert.match(terminalOsStyles, /\.machine-name-base\s*\{[^}]*text-overflow:\s*ellipsis/)
   assert.match(terminalOsStyles, /\.machine-name-suffix\s*\{[^}]*flex:\s*0 0 auto/)
+  assert.match(terminalOsStyles, /\.agent-option-choice\s*>\s*span\.agent-option-choice-label\s*\{[^}]*display:\s*flex/)
   assert.match(terminalOsStyles, /\[data-settings-kernel\]\.settings-kernel-management-row:not\(\.settings-app-row\)\s*\{[^}]*flex-wrap:\s*wrap/)
   assert.match(notificationCenterStyles, /\.center-card-kind\s*\{[^}]*flex:\s*1 1 0/)
   assert.match(notificationCenterStyles, /\.center-card \.center-origin\s*\{[^}]*display:\s*block;[^}]*min-width:\s*0;[^}]*max-width:\s*100%/)
+  assert.match(notificationCenterStyles, /\.center-origin-head\s*\{[^}]*display:\s*inline-flex/)
+  const badgeHtml = renderToStaticMarkup(
+    <OriginBadge
+      origin={{ kind: "chariox", label: "External process (PID 58316)", appId: null, appName: null, agentId: null, agentName: null, roomTitle: null, itemTarget: null }}
+      machineName="box-node-7e623f612ab14d3c (96D9)"
+    />,
+  )
+  assert.match(badgeHtml, /class="center-origin-head"[^>]*>.*class="center-origin-label">External process \(PID 58316\)<\/span><\/span>/)
 })

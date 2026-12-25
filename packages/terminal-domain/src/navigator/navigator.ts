@@ -400,10 +400,14 @@ export function startNavigator(deps: NavigatorDeps): Navigator {
   }
   const skillsChanges = new Set<(kernelId: KernelId, change: SkillCatalogEvent) => void>()
   const observedLinks = new Map<KernelId, KernelLinkStatus>()
+  const lastRelayMachineName = new Map<KernelId, string>()
   const openKernelLink = shareKernelLinks(deps.openKernelLink, deps.liveness, (kernelId, status) => {
     if (closed) return
-    if (status === null) { observedLinks.delete(kernelId); return }
+    if (status === null) { observedLinks.delete(kernelId); lastRelayMachineName.delete(kernelId); return }
     observedLinks.set(kernelId, status)
+    if (status.state === "ready" && typeof status.machineName === "string" && status.machineName.trim()) {
+      lastRelayMachineName.set(kernelId, status.machineName.trim())
+    }
     // The list's source is chosen again before the change is derived: a source that dropped hands its own machine over carried, so
     // that machine's kernels are never read, even for a moment, as on a machine no list names (a stopped one would lose its word).
     chooseMachinesFrom()
@@ -826,7 +830,6 @@ export function startNavigator(deps: NavigatorDeps): Navigator {
   }
 
   // Only changes of the rows the lists show are heard: the Room list reads no relay, machine, terminal or account data.
-  const lastRelayMachineName = new Map<KernelId, string>()
   const onEvent = (kernelId: KernelId, connection: KernelConnection, event: KernelEventRecord) => {
     connection.launch.hear(event)
     if (machinesFrom === kernelId) connection.machines.hear(event)
@@ -964,7 +967,7 @@ export function startNavigator(deps: NavigatorDeps): Navigator {
           data?.retainKernels(present)
           for (const kernelId of kernels.get().order) {
             if (!present.has(kernelId)) {
-              closeConnection(kernelId); failures.delete(kernelId); notBefore.delete(kernelId); unconsumedRemembered.delete(kernelId); displayedSnapshots.delete(kernelId)
+              closeConnection(kernelId); failures.delete(kernelId); notBefore.delete(kernelId); unconsumedRemembered.delete(kernelId); displayedSnapshots.delete(kernelId); lastRelayMachineName.delete(kernelId)
               rooms.update(state => forgetKernelRooms(state, kernelId))
               agents.update(state => forgetKernelAgents(state, kernelId))
               assistants.update(state => forgetKernelAssistants(state, kernelId))

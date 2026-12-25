@@ -5,7 +5,7 @@ import test from "node:test"
 
 import { createDataStore } from "../data/store.js"
 import { kernelsResource } from "../data/resources.js"
-import { applyDirectory, applyKernelRenamed, applyLinkStatus, applyMachineNames, noKernels } from "./kernels-store.js"
+import { applyDirectory, applyKernelRenamed, applyLinkStatus, applyMachineNames, applyObservedMachineName, noKernels } from "./kernels-store.js"
 import { applyMachines } from "./machines-store.js"
 import { startNavigator } from "./navigator.js"
 import { entry, FakeDirectory, FakeLink, kernelId, manualTimers, reply, snapshot } from "./test-support.js"
@@ -547,4 +547,54 @@ test("row 2346: paired self-hosted kernels without machineId disambiguate when a
   } finally {
     await navigator.close()
   }
+})
+
+test("row 2346 review 3: paired self-hosted kernel with existing custom alias follows live renames and never freezes stale (XXXX) endings", async () => {
+  const k1 = new FakeLink(kernelId("kernel-cbab2a6809dc3beb"))
+  const k2 = new FakeLink(kernelId("kernel-7822330e7475bb43"))
+  const entries = [
+    entry("kernel-cbab2a6809dc3beb", { displayName: "build-box", issuer: "pasted", presence: "unknown" }),
+    entry("kernel-7822330e7475bb43", { displayName: "build-box", issuer: "pasted", presence: "unknown" }),
+  ]
+  const navigator = startNavigator({
+    directory: { list: async () => entries, onChanged: () => () => {} },
+    openKernelLink(id) { return id === "kernel-cbab2a6809dc3beb" ? k1 : k2 },
+  })
+  try {
+    await settle()
+    // Both paired kernels already have custom machine_alias "build-box" on OS host "ns3042610".
+    k1.setStatus({ state: "ready", protocol: 1100, machineName: "build-box" } as never)
+    k2.setStatus({ state: "ready", protocol: 1100, machineName: "build-box" } as never)
+    await settle()
+    assert.equal(navigator.kernels.get().byId["kernel-cbab2a6809dc3beb"]?.name, "build-box (3BEB)")
+    assert.equal(navigator.kernels.get().byId["kernel-7822330e7475bb43"]?.name, "build-box (BB43)")
+
+    // Live rename k1 from its existing custom alias "build-box" -> "prod-box".
+    k1.emit({
+      event: "relay_status_changed",
+      status: { daemon_id: "kernel-cbab2a6809dc3beb", machine_id: "m-1", machine_alias: "prod-box", os_machine_name: "ns3042610", machine_name_chosen: true },
+    } as never)
+    assert.equal(navigator.kernels.get().byId["kernel-cbab2a6809dc3beb"]?.name, "prod-box")
+    assert.equal(navigator.kernels.get().byId["kernel-7822330e7475bb43"]?.name, "build-box")
+
+    // Clearing k2's custom alias back to its OS hostname "ns3042610" must also update k2 live.
+    k2.emit({
+      event: "relay_status_changed",
+      status: { daemon_id: "kernel-7822330e7475bb43", machine_id: "m-2", machine_alias: null, os_machine_name: "ns3042610", machine_name_chosen: false },
+    } as never)
+    assert.equal(navigator.kernels.get().byId["kernel-7822330e7475bb43"]?.name, "ns3042610")
+  } finally {
+    await navigator.close()
+  }
+
+  // Direct store guard: a machineName: null paired kernel whose displayName does not track the machine name
+  // must not populate rawMachineName or freeze a stale (XXXX) ending when relay_status_changed carries another alias.
+  const paired = applyDirectory(noKernels, [
+    entry("kernel-cbab2a6809dc3beb", { displayName: "custom-label", issuer: "pasted", presence: "online", lastSeenAt: 100 }),
+    entry("kernel-7822330e7475bb43", { displayName: "custom-label", issuer: "pasted", presence: "online", lastSeenAt: 100 }),
+  ])
+  const afterUnrelated = applyObservedMachineName(paired, kernelId("kernel-cbab2a6809dc3beb"), "prod-box", ["ns3042610"])
+  assert.equal(afterUnrelated.byId["kernel-cbab2a6809dc3beb"]?.name, "custom-label (3BEB)")
+  assert.equal(afterUnrelated.byId["kernel-7822330e7475bb43"]?.name, "custom-label (BB43)")
+  assert.equal(afterUnrelated.byId["kernel-cbab2a6809dc3beb"]?.machineName, null)
 })
