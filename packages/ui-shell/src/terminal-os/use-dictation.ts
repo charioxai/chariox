@@ -18,7 +18,6 @@ export interface DictationFinishResult {
 
 type Capture = {
   source: DictationCapture
-  listening: boolean
   stopping: boolean
   words: string
   done: Promise<DictationFinishResult>
@@ -145,12 +144,6 @@ export function useDictation(
   const stop = () => {
     const session = recognition.current
     if (!session || session.stopping) return
-    if (!session.listening) {
-      // Second tap / Escape before the microphone is keeping sound cancels startup cleanly.
-      discard()
-      setPhase("idle")
-      return
-    }
     session.stopping = true
     resetLevels()
     setPhase("transcribing")
@@ -201,8 +194,8 @@ export function useDictation(
     let settled = false
     const done = new Promise<DictationFinishResult>(resolve => { resolveDone = resolve })
     const settle = (result: DictationFinishResult) => { if (!settled) { settled = true; resolveDone(result) } }
-    const session: Capture = { listening: false, stopping: false, words: "", done, settle, source: { start() {}, stop() {}, abort() {} } }
-    recognition.current = session; setPartialText(""); resetLevels()
+    const session: Capture = { stopping: false, words: "", done, settle, source: { start() {}, stop() {}, abort() {} } }
+    recognition.current = session; setPartialText(""); resetLevels(); setPhase("listening")
     const onError = (error: DictationFailure | "unsupported", message?: string) => {
       if (recognition.current !== session) return
       session.settle({ words: session.words, cancelled: error === "aborted" })
@@ -223,12 +216,6 @@ export function useDictation(
       const inner = createDictationCapture({
         options: { ...options, captureKernelId: callbacks.current.captureKernelId },
         ...(handoff ? { handoff } : {}),
-        onListening: () => {
-          if (recognition.current === session && !session.stopping) {
-            session.listening = true
-            setPhase("listening")
-          }
-        },
         onPartial: text => { if (recognition.current === session) setPartialText(text) },
         onLevel: level => {
           if (recognition.current !== session || session.stopping) return
