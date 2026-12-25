@@ -6,7 +6,7 @@
 // fails is read again by the reader itself on a growing pause, for as long as the link is up, until the kernel answers.
 import { providerAccountFamily } from "../launch/account-options.js"
 import { catalogRequest, readCatalogReply, readWorktreesReply, worktreesRequest, launchCatalogScopeKey, type CatalogRevisions, type LaunchCatalogScope, type LaunchCatalog } from "../launch/launch-data.js"
-import { announcesMissedEvents, type KernelEventRecord, type KernelLink } from "../platform/kernel-link.js"
+import { announcesMissedEvents, withheldByDeviceLock, type KernelEventRecord, type KernelLink } from "../platform/kernel-link.js"
 import { boundedSend } from "./bounded-send.js"
 import { readBackoff } from "./read-backoff.js"
 import { getUserConfigRequest, readLaunchDefaults, type KernelLaunch } from "./launch-store.js"
@@ -143,6 +143,7 @@ export function startLaunchReader(deps: LaunchReaderDeps): LaunchReader {
       if (isLaunchWorkspace) confirmed.set("worktrees", deps.now())
       forgive(`workspace:${workspaceId}`)
     }).catch(error => {
+      if (withheldByDeviceLock(error)) return
       failedRead(`workspace:${workspaceId}`)
       if (deps.live()) deps.update({ workspaceWorktreeProblems: { ...deps.current().workspaceWorktreeProblems, [workspaceId]: error instanceof Error ? error.message : String(error) } })
     }).finally(() => {
@@ -215,6 +216,7 @@ export function startLaunchReader(deps: LaunchReaderDeps): LaunchReader {
       scopeConfirmed.add(key)
       forgive(`scope:${key}`)
     }).catch(error => {
+      if (withheldByDeviceLock(error)) return
       if (isProfileUnavailableError(error)) {
         unavailableScopes.set(key, scope)
         scopes.delete(key)
@@ -267,7 +269,7 @@ export function startLaunchReader(deps: LaunchReaderDeps): LaunchReader {
         })
         workspaceConfirmed.set(workspaceId, deps.now())
       } catch (error) {
-        if (deps.live()) deps.update({ workspaceWorktreeProblems: { ...deps.current().workspaceWorktreeProblems, [workspaceId]: error instanceof Error ? error.message : String(error) } })
+        if (!withheldByDeviceLock(error) && deps.live()) deps.update({ workspaceWorktreeProblems: { ...deps.current().workspaceWorktreeProblems, [workspaceId]: error instanceof Error ? error.message : String(error) } })
         throw error
       }
     },
@@ -282,7 +284,7 @@ export function startLaunchReader(deps: LaunchReaderDeps): LaunchReader {
     if (flights.has(part) || held(part)) return
     flights.add(part)
     syncRefreshing()
-    void readers[part]().then(() => { confirmed.set(part, deps.now()); forgive(part) }, () => failedRead(part)).finally(() => {
+    void readers[part]().then(() => { confirmed.set(part, deps.now()); forgive(part) }, error => { if (!withheldByDeviceLock(error)) failedRead(part) }).finally(() => {
       flights.delete(part)
       if (again.delete(part) && deps.live() && ready()) { forgive(part); start(part) }
       else syncRefreshing()

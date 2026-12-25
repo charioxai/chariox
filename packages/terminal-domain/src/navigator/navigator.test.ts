@@ -629,6 +629,36 @@ test("a Room-list subscription that fails is asked for again, and its failure st
   await navigator.close()
 })
 
+test("row 2368: a locked device pauses Room-list snapshot and watch retries until unlock", async () => {
+  const { navigator, latest, timers } = setup([entry("k1")])
+  await settle()
+  const link = latest("k1")!
+  let locked = true
+  const lockError = () => Object.assign(new Error("This device is locked."), { code: "device_locked", kernelRefused: true })
+  link.answer = request => {
+    if ("GetRoomListSnapshot" in request && locked) return lockError()
+    return reply(snapshot([{ id: "r1" }]))
+  }
+  link.watchRoomList = async () => { link.watched++; if (locked) throw lockError() }
+  ready(link)
+  await settle()
+  const snapshotCalls = () => link.requests.filter(r => "GetRoomListSnapshot" in r).length
+  assert.equal(snapshotCalls(), 1)
+  assert.equal(link.watched, 1)
+  timers.fire(); await settle()
+  timers.fire(); await settle()
+  assert.equal(snapshotCalls(), 1, "no GetRoomListSnapshot retries while locked")
+  assert.equal(link.watched, 1, "no watchRoomList retries while locked")
+  locked = false
+  link.emit({ event: "transport_resumed", session_id: "__kernel_resources__", resumed_from_event_id: null, source: "device_unlocked" } as never)
+  await settle()
+  timers.fire(); await settle()
+  assert.equal(link.watched, 2, "unlock resumes watchRoomList")
+  assert.equal(snapshotCalls(), 2, "unlock reads a fresh Room list snapshot")
+  assert.deepEqual(roomsOf(navigator.rooms.get(), kernelId("k1")).rooms.map(room => room.id), ["r1"])
+  await navigator.close()
+})
+
 test("a Room-row activity change refreshes unread output even when structural inventory stays the same", async () => {
   const { navigator, latest, later } = setup([entry("k1")])
   await settle()

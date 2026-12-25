@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-import type { KernelId, Navigator } from "@chariox/terminal-domain"
+import { withheldByDeviceLock, type KernelId, type Navigator } from "@chariox/terminal-domain"
 
 /**
  * Starts `ask` with `start`, and starts it afresh when the machine's link announces that its events have a gap (a reconnect,
@@ -22,6 +22,8 @@ export function askAgainWhenMissed(
       return answer
     } catch (error) {
       failed = true
+      // The device screen lock withholds answers until unlock; pause the repeating poll and let `onMissedEvents` resume on unlock.
+      if (withheldByDeviceLock(error)) { stop(); stop = () => {} }
       throw error
     } finally {
       asking = false

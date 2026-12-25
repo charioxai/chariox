@@ -4,7 +4,7 @@
 // with their agents, Workflows and activity. Every client lists Rooms from it.
 // A reply is checked once here; code after this trusts the shape.
 import type { AssistantView } from "../assistants/assistants.js"
-import type { KernelLink } from "../platform/kernel-link.js"
+import { withheldByDeviceLock, type KernelLink } from "../platform/kernel-link.js"
 import type { ActivityItemSource, SessionSource } from "./session-activity.js"
 
 export const publicSnapshotSchemaVersion = 14
@@ -144,7 +144,7 @@ export async function readCompletePublicSnapshot(link: Pick<KernelLink, "send">)
       if (sessions.size !== snapshot.sessions_total) throw new Error("The machine returned an incomplete session list.")
       return { kind: "snapshot", snapshot: { ...snapshot, sessions: [...sessions.values()], sessions_next_cursor: null } }
     } catch (error) {
-      if (attempt === 2) throw error
+      if (withheldByDeviceLock(error) || attempt === 2) throw error
     }
   }
   throw new Error("The machine could not finish listing its sessions.")

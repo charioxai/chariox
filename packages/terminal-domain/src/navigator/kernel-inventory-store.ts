@@ -5,6 +5,7 @@
 // was shown or an event could not be applied: those ask for a revalidation, which waits for a reason, for the shortest gap
 // between two reads and for a visible page, and coalesces into one read.
 import type { PublicSnapshotReading } from "../inventory/public-snapshot.js"
+import { withheldByDeviceLock } from "../platform/kernel-link.js"
 import type { LinkVisibility } from "../platform/shared-kernel-links.js"
 import { longestReadWaitMs } from "./read-backoff.js"
 
@@ -64,6 +65,8 @@ export interface KernelInventoryStore {
   rowsApplied(): void
   /** Reads now, whatever the gap: a person is waiting for the answer. A read in flight is followed by one more. */
   read(): Promise<void>
+  /** Pauses automatic retries while this device's screen lock withholds the Room list. */
+  setLocked(locked: boolean): void
   stop(): void
 }
 
@@ -79,13 +82,14 @@ export function startKernelInventoryStore(deps: InventoryStoreDeps): KernelInven
   let failures = 0
   let queued: (() => void) | null = null
   let retrying: (() => void) | null = null
+  let locked = false
   let stopped = false
 
   const visible = () => deps.visibility?.visible() ?? true
   const aged = () => confirmedAt === null || deps.now() - confirmedAt >= inventoryFreshMs
   const needsRead = () => phase !== "fresh" || aged()
   const linkUsable = () => !stopped && deps.live() && deps.linkReady()
-  const usable = () => linkUsable() && visible()
+  const usable = () => linkUsable() && visible() && !locked
   const clearTimers = () => { queued?.(); queued = null; retrying?.(); retrying = null }
 
   const retryLater = () => {
@@ -95,6 +99,7 @@ export function startKernelInventoryStore(deps: InventoryStoreDeps): KernelInven
   }
 
   const read = (): Promise<void> => {
+    locked = false
     if (reading) { again = true; return reading }
     const run = async () => {
       do {
@@ -117,6 +122,15 @@ export function startKernelInventoryStore(deps: InventoryStoreDeps): KernelInven
           }
         } catch (error) {
           if (stopped || !deps.live()) return
+          if (withheldByDeviceLock(error)) {
+            // The kernel withholds the Room list while this device's screen is locked; unlock announces missed events and revalidates at once.
+            locked = true
+            failures = 0
+            lastReadStartedAt = null
+            clearTimers()
+            if (phase === "fresh" || phase === "cached") phase = "stale"
+            return
+          }
           phase = "error"
           deps.failed(error instanceof Error ? error.message : String(error))
           retryLater()
@@ -140,11 +154,12 @@ export function startKernelInventoryStore(deps: InventoryStoreDeps): KernelInven
   const revalidate = (reason: RevalidateReason) => {
     if (stopped) return
     if (reason === "changed") {
+      locked = false
       changedSeq++
       if (phase === "fresh" || phase === "cached") phase = "stale"
-    } else if (!needsRead()) return
+    } else if (locked || !needsRead()) return
     // A list nobody has read yet is read once even in a page nobody sees, so it is there when the page is shown; nothing after that is.
-    if (usable() || linkUsable() && phase === "cold") requestGated()
+    if (usable() || (linkUsable() && !locked && phase === "cold")) requestGated()
   }
 
   const stopWatchingPage = deps.visibility?.onChange(() => {
@@ -166,6 +181,7 @@ export function startKernelInventoryStore(deps: InventoryStoreDeps): KernelInven
         failures = 0
         revalidate("link-ready")
       } else if (wasReady) {
+        locked = false
         clearTimers()
         changedSeq++
         if (phase === "fresh" || phase === "cached") phase = "stale"
@@ -173,6 +189,10 @@ export function startKernelInventoryStore(deps: InventoryStoreDeps): KernelInven
     },
     rowsApplied() { if (phase === "fresh") confirmedAt = deps.now() },
     read,
+    setLocked(next) {
+      locked = next
+      if (next) clearTimers()
+    },
     stop() { stopped = true; clearTimers(); stopWatchingPage?.() },
   }
 }

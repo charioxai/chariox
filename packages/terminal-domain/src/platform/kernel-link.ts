@@ -124,7 +124,9 @@ export function deviceLockedIn(event: KernelEventRecord): boolean | null {
 }
 
 /** Whether the kernel withheld the answer only because the device's screen is locked: the same question is answered after the unlock. */
-export const withheldByDeviceLock = (refusal: unknown): boolean => (refusal as { readonly code?: unknown } | null | undefined)?.code === "device_locked"
+export const withheldByDeviceLock = (refusal: unknown): boolean =>
+  (refusal as { readonly code?: unknown } | null | undefined)?.code === "device_locked"
+  || (refusal instanceof Error && /\bcode=device_locked\b/i.test(refusal.message))
 
 /** What a link rejects with when the kernel itself answered a request with a refusal, so it certainly did not apply it. */
 export class KernelRefusal extends Error {

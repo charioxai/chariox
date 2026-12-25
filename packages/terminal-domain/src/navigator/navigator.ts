@@ -25,7 +25,7 @@ import { startRoomSession, type RoomListing, type RoomSession, type RoomViewSnap
 import type { Collaboration, KernelDirectory, PendingKernelRemoval } from "../control-plane/control-plane.js"
 import { readCompletePublicSnapshot, type InventorySessionSource, type ProjectSource, type PublicSnapshot } from "../inventory/public-snapshot.js"
 import { applyConfirmedChange, applyRowsChanged, readRowsChanged, type RowsChange } from "../inventory/rows-delta.js"
-import { announcesMissedEvents, KernelRefusal, refusedByKernel, type KernelRequest, type KernelEventRecord, type KernelId, type KernelLink, type KernelLinkStatus, type KernelSendOptions } from "../platform/kernel-link.js"
+import { announcesMissedEvents, deviceLockedIn, KernelRefusal, refusedByKernel, withheldByDeviceLock, type KernelRequest, type KernelEventRecord, type KernelId, type KernelLink, type KernelLinkStatus, type KernelSendOptions } from "../platform/kernel-link.js"
 import { pageVisibility, shareKernelLinks, type LinkLiveness, type LinkVisibility } from "../platform/shared-kernel-links.js"
 import { kernelLinkRetryDelaysMs, withRetryJitter } from "@chariox/kernel-transport/retry-delays"
 import { acknowledgeAgentOutputSeenRequest } from "@chariox/kernel-transport/agent-output"
@@ -794,6 +794,11 @@ export function startNavigator(deps: NavigatorDeps): Navigator {
       if (recovered) void connection.inventory.read()
     }, error => {
       if (!live()) return
+      // The kernel withholds Room-list watching while this device's screen is locked; unlock announces missed events and resumes it.
+      if (withheldByDeviceLock(error)) {
+        connection.watchPending = false
+        return
+      }
       // Keep the remembered list while a restart races subscription setup.
       if (connection.link.status().state === "ready" && !isKernelAwayMessage(errorReason(error))) {
         connection.watchProblem = `Room changes are not announced: ${errorReason(error)}`
@@ -841,8 +846,12 @@ export function startNavigator(deps: NavigatorDeps): Navigator {
       }
       return
     }
+    const locked = deviceLockedIn(event)
+    if (locked !== null) connection.inventory.setLocked(locked)
     if (event.event === "client_catalog_changed" || event.event === "room_list_changed") { connection.inventory.revalidate("changed"); return }
     if (announcesMissedEvents(event)) {
+      connection.inventory.setLocked(false)
+      if (!connection.watching && connection.link.status().state === "ready") watchRooms(kernelId, connection)
       for (const listener of [...missedEventListeners.get(kernelId) ?? []]) listener(event)
       connection.staleSnapshot = connection.staleSnapshot ?? connection.snapshot
       connection.snapshot = null
