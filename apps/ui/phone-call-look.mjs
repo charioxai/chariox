@@ -18,6 +18,11 @@ const origin = "http://127.0.0.1:4173"
 /** What the display program draws of each screen: the name it knows it by, and where it is on the page. */
 const parts = {
   ringing: {
+    time: ".phone-status-bar .status-time", avatar: ".incoming-call-screen-badge .contacts-avatar", name: "h2",
+    status: "[data-incoming-call-kicker]", decline: "[data-choice-id=decline]", answer: "[data-choice-id=answer]",
+  },
+  /** Only a number, or not even that. */
+  ringing_unknown: {
     time: ".phone-status-bar .status-time", badge: ".incoming-call-screen-badge", badge_icon: ".incoming-call-screen-badge .icon", name: "h2",
     status: "[data-incoming-call-kicker]", decline: "[data-choice-id=decline]", answer: "[data-choice-id=answer]",
   },
@@ -51,6 +56,7 @@ const call = name => ({ call_id: "c1", state: "active", number, contact_name: na
 const bar = h("div", { className: "phone-status-bar", "data-locked": "true", style: { height: "var(--phone-status-height)" } }, h("span", { className: "phone-status-left" }, h("span", { className: "status-time" }, "12:34")))
 const screens = {
   ringing: name => h(IncomingCallSurface, { entries: [{ key: "k", kernel, answerable: true, card: { kind: "needs_you", origin: { kind: "chariox" }, interaction: interaction(name) } }], device: { kind: "phone" }, compact: true, locked: true, localKernelId: "phone-1", pendingKeys: new Set(), onAnswer: nothing, onCallScreenDrawn: nothing }),
+  ringing_unknown: () => screens.ringing(null),
   answered: name => h(CallScreen, { "aria-label": "Phone call" }, h("div", { className: "phone-window" }, h("div", { className: "phone-body", "data-phone-view": "incall" },
     h(PhoneInCall, { call: call(name), contactName: name, photo: null, lines: [], nowMs: 72000, busy: false, onToggleMute: nothing, onToggleSpeaker: nothing, onSendDtmf: nothing, onAnswer: nothing, onDecline: nothing, onHangup: nothing, onTakeOver: nothing })))),
   locked: () => h("div", { className: "device-lock-screen", "data-lock-stage": "cover" }, h("div", { className: "device-lock-cover" }, h("header", { className: "device-lock-hero" }, h("div", { className: "device-lock-date" }, "Friday"), h("h1", { className: "device-lock-time" }, "12:34")))),
@@ -118,10 +124,10 @@ async function paint({ svg, size, colour }) {
 
 const round = number => Number(number.toFixed(3))
 const at = { width: 412, height: 869, status: 32 }
-const longest = "Example ".repeat(20).trim()
+const twoLines = "Maximiliane Alexandra Example"
 
 /** Those of the test's pictures (devices/linux-phone/test/kiosk-own-picture.py). */
-const shotNames = [["", undefined], ["-long", "Maximiliane von Hohenstein"], ["-longest", "Maximiliane Alexandra von Hohenstein-Example"]]
+const shotNames = [["", undefined], ["-long", "Maximiliane von Hohenstein"], ["-longest", "Maximiliane Alexandra Philippa von Hohenstein-Example"]]
 
 /** `shot`, when given, is called with each screen as the phone shows it, and `icon` with each icon as a picture. */
 export async function phoneCallLook({ shot, icon } = {}) {
@@ -150,22 +156,21 @@ export async function phoneCallLook({ shot, icon } = {}) {
     }
     const look = {}
     await Promise.all(Object.keys(parts).map(async screen => {
-      // Every place is a straight line in the width, the height and the status bar of the phone and in the size of the name's letters,
-      // which a long name makes smaller (caller-heading.tsx): five pages tell it.
+      // Every place is a straight line in the width, the height and the status bar of the phone, and a name
+      // that takes a second line moves it once more: five pages tell it.
       const [light, dark, wide, high, notch, long] = await Promise.all([
-        read(screen, "light", at), read(screen, "dark", at), read(screen, "light", { ...at, width: at.width - 20 }), read(screen, "light", { ...at, height: at.height - 40 }), read(screen, "light", { ...at, status: at.status + 8 }), read(screen, "light", { ...at, name: longest }),
+        read(screen, "light", at), read(screen, "dark", at), read(screen, "light", { ...at, width: at.width - 20 }), read(screen, "light", { ...at, height: at.height - 40 }), read(screen, "light", { ...at, status: at.status + 8 }), read(screen, "light", { ...at, name: twoLines }),
       ])
-      const largest = light.name?.box.letters ?? 0, smallest = long.name?.box.letters ?? 0
       look[screen] = Object.fromEntries(Object.entries(light).map(([name, { box, text, colours, ...rest }]) => {
         const line = edge => {
           const byWidth = (box[edge] - wide[name].box[edge]) / 20
           const byHeight = (box[edge] - high[name].box[edge]) / 40, byStatus = (notch[name].box[edge] - box[edge]) / 8
-          const byLetters = largest && (box[edge] - long[name].box[edge]) / (largest - smallest)
-          return [byWidth, byHeight, byStatus, byLetters, box[edge] - byWidth * at.width - byHeight * at.height - byStatus * at.status - byLetters * largest].map(round)
+          const bySecondLine = long[name].box[edge] - box[edge]
+          return [byWidth, byHeight, byStatus, bySecondLine, box[edge] - byWidth * at.width - byHeight * at.height - byStatus * at.status].map(round)
         }
         return [name, {
           ...rest, ...(rest.radius === undefined ? {} : { radius: round(rest.radius) }),
-          ...(name === "name" ? { largest, smallest } : {}),
+          ...(name === "name" ? { lineHeight: round(box.height) } : {}),
           ...(["Decline", "Answer"].includes(text) ? { text } : {}),
           ...(box ? { box: Object.fromEntries(Object.keys(box).map(edge => [edge, line(edge)])) } : {}),
           light: colours, dark: dark[name].colours,
@@ -178,10 +183,10 @@ export async function phoneCallLook({ shot, icon } = {}) {
     if (icon) for (const screen of Object.values(look)) for (const [name, { svg, box, ...colours }] of Object.entries(screen)) if (svg) for (const base of ["light", "dark"]) {
       await icon(`${name.replaceAll("_", "-")}-${base}`, await tab.evaluate(paint, { svg, size: box.width.at(-1), colour: colours[base].text }))
     }
-    if (shot) await Promise.all(Object.keys(parts).flatMap(screen => ["light", "dark"].flatMap(base => (screen === "locked" ? shotNames.slice(0, 1) : shotNames).map(async ([suffix, name]) =>
+    if (shot) await Promise.all(Object.keys(parts).flatMap(screen => ["light", "dark"].flatMap(base => (["ringing", "answered"].includes(screen) ? shotNames : shotNames.slice(0, 1)).map(async ([suffix, name]) =>
       shot(`${screen}-${base}${suffix}`, await open(screen, base, { ...at, name }))))))
     const twoDigitCountryCodes = numbers.filter(([, shown]) => /^\+\d\d 555 0101$/.test(shown)).map(([number]) => number.slice(1, 3))
-    return { ringing: look.ringing, answered: look.answered, locked: look.locked, twoDigitCountryCodes }
+    return { ringing: look.ringing, ringing_unknown: look.ringing_unknown, answered: look.answered, locked: look.locked, twoDigitCountryCodes }
   } finally {
     await browser.close()
   }
