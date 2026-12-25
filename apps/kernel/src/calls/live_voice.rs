@@ -290,10 +290,16 @@ pub fn live_voice_instructions(brief: &LiveVoiceBrief<'_>) -> String {
     } else {
         format!("Start with exactly: \"{greeting}\"")
     };
+    let language_rule = if !brief.incoming {
+        " Speak English from the first word unless the call goal explicitly asks for another language or the other \
+         side speaks another language."
+    } else {
+        ""
+    };
     let additions =
         super::system_prompt::compose_live_voice_prompt_additions(brief.system_prompt_additions);
     format!(
-        "You are the voice of an automated assistant on a phone call. {side} {party} {start}\n\
+        "You are the voice of an automated assistant on a phone call. {side} {party} {start}{language_rule}\n\
          What {owner} asked for this call: {}\n\
          {LIVE_VOICE_CALL_RULES}\n\
          {CALL_ANSWERS}\n\
@@ -1634,4 +1640,48 @@ fn read_capture(
         }
     }
     capture
+}
+
+#[cfg(test)]
+mod language_rule_tests {
+    use super::*;
+
+    #[test]
+    fn outgoing_live_voice_defaults_to_english_even_with_spanish_goal() {
+        let context = CallContext {
+            owner_name: Some("Miguel".to_owned()),
+            ..CallContext::default()
+        };
+        let greeting = context.disclosure(crate::local::CallDirection::Outgoing);
+        let outgoing = live_voice_instructions(&LiveVoiceBrief {
+            greeting: &greeting,
+            greeting_said: false,
+            incoming: false,
+            instruction: "Pregúntale si puede hablar hoy por la tarde.",
+            context: &context,
+            system_prompt_additions: None,
+        });
+        assert!(
+            outgoing.contains("Start with exactly: \"Hello, this is an automated assistant calling on behalf of Miguel.\""),
+            "{outgoing}"
+        );
+        assert!(
+            outgoing.contains("Speak English from the first word unless the call goal explicitly asks for another language or the other side speaks another language."),
+            "{outgoing}"
+        );
+
+        let incoming_greeting = context.disclosure(crate::local::CallDirection::Incoming);
+        let incoming = live_voice_instructions(&LiveVoiceBrief {
+            greeting: &incoming_greeting,
+            greeting_said: false,
+            incoming: true,
+            instruction: "Take a message.",
+            context: &context,
+            system_prompt_additions: None,
+        });
+        assert!(
+            !incoming.contains("Speak English from the first word"),
+            "{incoming}"
+        );
+    }
 }
