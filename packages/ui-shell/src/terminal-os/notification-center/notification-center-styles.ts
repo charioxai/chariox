@@ -28,6 +28,7 @@ export const notificationCenterStyles = `
 .terminal-os .center-origin-icon { width:var(--nav-compact-icon-size); height:var(--nav-compact-icon-size); flex:0 0 auto; color:var(--muted); }
 .terminal-os .center-origin-app-icon { border-radius:calc(var(--density-radius) / 2); object-fit:cover; display:block; }
 .terminal-os .center-origin-label { color:var(--ink); font-weight:500; overflow-wrap:anywhere; }
+.terminal-os .center-origin-label:has(+ .center-origin-machine-wrap) { margin-inline-end:calc(var(--density-gap) - var(--density-pad-block) * 0.75); }
 .terminal-os .center-origin-machine-wrap { display:inline-flex; align-items:center; gap:calc(var(--density-pad-block) * 0.75); min-width:0; }
 .terminal-os .center-origin-machine-wrap .kernel-status-dot { width:calc(var(--density-pad-block) * 1.75); height:calc(var(--density-pad-block) * 1.75); flex:0 0 auto; margin:0; }
 .terminal-os .center-origin-machine { color:var(--ink); font-weight:500; }

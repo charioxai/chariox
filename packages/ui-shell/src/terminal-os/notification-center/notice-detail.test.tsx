@@ -8,6 +8,7 @@ import { createDataStore, type Navigator, type OutlineKernel, type PersonInboxNo
 import { DataProvider } from "../data/data-context.js"
 import type { InboxEntry } from "../data/use-person-inbox.js"
 import { NoticeRow } from "./notice-row.js"
+import { notificationCenterStyles } from "./notification-center-styles.js"
 import { NotificationCenterWindow } from "./notification-center-window.js"
 
 test.afterEach(cleanup)
@@ -84,4 +85,9 @@ test("row 2069: in Notification Center grouped by machine, an opened notice stil
   assert.match(detailSource, /Watcher/, "the opened notice names the sender")
   assert.match(detailSource, /release/, "the opened notice names the Room")
   assert.match(detailSource, /builder-box/, "the opened notice names the machine even when grouped by machine")
+  assert.match(
+    notificationCenterStyles,
+    /\.center-origin-label:has\(\+ \.center-origin-machine-wrap\)\s*\{[^}]*margin-inline-end:/,
+    "machine status dot keeps a full density-gap separation from the preceding source label",
+  )
 })
