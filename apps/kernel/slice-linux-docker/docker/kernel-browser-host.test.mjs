@@ -6918,6 +6918,75 @@ test("Row 1484 review2 F2/F3: freezing awaits releasingBackground by target_id a
   host.mirror.streams.delete("m-bg-dl");
 }, { shownIdleMs: 60_000, unwatchedMediaPauseMs: 20, backgroundFreezeMs: 50, backgroundIdleMs: 30_000 }));
 
+test("Row 1484 review3: suspended displays are excluded from isTabWatched/watched/isTabActiveOrProtected so display_suspend releases viewer holds and starts unwatched timer", () => using(async ({ host }) => {
+  const prevDisplay = process.env.CHARIOX_KERNEL_BROWSER_DISPLAY;
+  process.env.CHARIOX_KERNEL_BROWSER_DISPLAY = "1";
+  try {
+    const bg = await host.request({ op: "open", url: "https://bg.example/suspend" });
+    const fg = await host.request({ op: "open", url: "https://fg.example/front" });
+    const bgTab = host.tabs.get(bg.tab_id);
+    const fgTarget = host.tabs.get(fg.tab_id).target_id;
+    host.activeTarget = fgTarget;
+
+    let releasedRender = 0;
+    let resumedRender = 0;
+    let releasedBg = 0;
+    host.backgroundHolds.set(bgTab.target_id, { pending: Promise.resolve(), lease: { release: async () => { releasedBg++; } } });
+
+    const subId = "disp-suspend-test";
+    const fakeStream = {
+      subscription_id: subId,
+      observed_by: "viewer:main",
+      tab_id: bg.tab_id,
+      source_kind: "region",
+      regionTarget: { kind: "visible_page" },
+      regionLease: { binding_id: "b1", document_id: bgTab.document_id, sequence: 1 },
+      parked: false,
+      suspended: false,
+      expires: Date.now() + 60_000,
+      lastCreditAt: Date.now(),
+      codec: "avc1.420033",
+      bitrate: 1_000_000,
+      device_scale_factor: 1,
+      invalidate: () => {},
+      releaseRegionRender: async () => { releasedRender++; },
+      ensureRegionRender: async () => { resumedRender++; },
+      close: async () => {},
+    };
+    host.displays.set(subId, fakeStream);
+    const sameSource = { id: "src-1" };
+    host.displayResumeBinding = async () => sameSource;
+
+    assert.equal(host.isTabWatched(bg.tab_id), true);
+    assert.equal(host.watched(), true);
+    assert.equal(host.isTabActiveOrProtected(bgTab), true);
+
+    await host.request({ op: "display_suspend", subscription_id: subId, generation: host.generation, observed_by: "viewer:main" });
+    assert.equal(fakeStream.suspended, true);
+    assert.equal(releasedRender, 1, "display_suspend releases region render hold");
+    assert.equal(host.isTabWatched(bg.tab_id), false, "suspended display does not keep tab watched");
+    assert.equal(host.watched(), false, "suspended display does not keep host watched");
+    await host.releasingBackground.get(bgTab.target_id);
+    assert.equal(releasedBg, 1, "display_suspend releases viewer-only background hold");
+    assert.equal(host.isTabActiveOrProtected(bgTab), false, "suspended display does not protect background tab");
+    assert.equal(host.tabUnwatchedAt.has(bg.tab_id), true, "display_suspend stamps tabUnwatchedAt");
+
+    // Desktop display suspended also does not protect background tabs.
+    fakeStream.source_kind = "desktop";
+    assert.equal(host.isTabActiveOrProtected(bgTab), false, "suspended desktop display does not protect background tab");
+    fakeStream.source_kind = "region";
+
+    await host.request({ op: "display_resume", subscription_id: subId, generation: host.generation, observed_by: "viewer:main" });
+    assert.equal(fakeStream.suspended, false);
+    assert.equal(resumedRender, 1, "display_resume re-acquires region render hold");
+    assert.equal(host.isTabWatched(bg.tab_id), true);
+    host.displays.delete(fakeStream.subscription_id);
+  } finally {
+    if (prevDisplay === undefined) delete process.env.CHARIOX_KERNEL_BROWSER_DISPLAY;
+    else process.env.CHARIOX_KERNEL_BROWSER_DISPLAY = prevDisplay;
+  }
+}, { shownIdleMs: 60_000, unwatchedMediaPauseMs: 20, backgroundFreezeMs: 50, backgroundIdleMs: 30_000 }));
+
 test("Row 1566: after Home music (<audio> or audible audio-only tab) plays on past idle freezes while <video> pauses, freezes, and clears audible", () => using(async ({ host, sent, connection }) => {
   const musicTab = await host.request({ op: "open", url: "https://music.example/radio" });
   const videoTab = await host.request({ op: "open", url: "https://video.example/watch" });
