@@ -172,6 +172,27 @@ impl VoiceSpec {
         }
     }
 
+    /// Finnish voice (`fi_FI-harri-medium`, CC0 Public Domain, 22,050 Hz).
+    pub fn default_fi() -> Self {
+        Self {
+            id: "fi_FI-harri-medium".to_string(),
+            language: "fi".to_string(),
+            sample_rate_hz: 22_050,
+            model: FileSpec {
+                file_name: "fi_FI-harri-medium.onnx".to_string(),
+                url: "https://huggingface.co/rhasspy/piper-voices/resolve/0e65c26a78e9a841beb05f417d0240aca74d38cb/fi/fi_FI/harri/medium/fi_FI-harri-medium.onnx".to_string(),
+                sha256: "a44167faa34caed940e4fcad139fcc35922266b2593bcebe77701774c0fb2389".to_string(),
+                size_bytes: 63_221_984,
+            },
+            config: FileSpec {
+                file_name: "fi_FI-harri-medium.onnx.json".to_string(),
+                url: "https://huggingface.co/rhasspy/piper-voices/resolve/0e65c26a78e9a841beb05f417d0240aca74d38cb/fi/fi_FI/harri/medium/fi_FI-harri-medium.onnx.json".to_string(),
+                sha256: "3f9c9f76f74adf1fbe7279e41eea17d6610757e45effd6808bbea6be74b8916d".to_string(),
+                size_bytes: 6_079,
+            },
+        }
+    }
+
     pub fn model_path(&self, dir: &Path) -> PathBuf {
         dir.join(&self.model.file_name)
     }
@@ -204,7 +225,11 @@ impl VoiceCatalog {
     pub fn pinned() -> Self {
         Self {
             runtime: RuntimeSpec::for_host(),
-            voices: vec![VoiceSpec::default_en(), VoiceSpec::default_es()],
+            voices: vec![
+                VoiceSpec::default_en(),
+                VoiceSpec::default_es(),
+                VoiceSpec::default_fi(),
+            ],
         }
     }
 
