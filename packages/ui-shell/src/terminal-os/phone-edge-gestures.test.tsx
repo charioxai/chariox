@@ -1000,3 +1000,53 @@ test("row 2405: App-opened Overlay and standalone PhoneSheet mark data-phone-ove
   assert.equal(host.dataset.phoneOverlay, undefined, "data-phone-overlay clears once sheets unmount")
   assert.equal(shell.dataset.phoneWindow, undefined, "home swipe returned to Desk")
 })
+
+test("row 2405: compact non-PhoneSheet useChoiceMenu dropdown (BrowserAudioPill / PhoneBar) marks data-phone-overlay and closes on home swipe", async t => {
+  const { useRef } = await import("react")
+  const { createRoot } = await import("react-dom/client")
+  const { useChoiceMenu } = await import("./use-choice-menu.js")
+  const { doc, openRoom, kernel } = await mount(t, kiosk)
+  await act(async () => kernel.setStatus({ state: "ready", protocol: 1047 }))
+  await openRoom()
+  const host = doc.querySelector<HTMLElement>(".terminal-os")!
+  const shell = doc.querySelector<HTMLElement>(".shell")!
+  const edge = doc.querySelector<HTMLElement>(".phone-home-edge")!
+  edge.getBoundingClientRect = () => ({ top: 896, bottom: 912, left: 0, right: 432, width: 432, height: 16, x: 0, y: 896, toJSON() {} })
+
+  const container = doc.createElement("div")
+  shell.appendChild(container)
+  const root = createRoot(container)
+  t.after(async () => {
+    await act(async () => root.unmount())
+    container.remove()
+  })
+
+  let open = true
+  function Dropdown({ shown }: { shown: boolean }) {
+    const anchor = useRef<HTMLButtonElement>(null)
+    const menu = useRef<HTMLDivElement>(null)
+    useChoiceMenu(shown ? anchor.current : null, menu, () => { open = false })
+    return (
+      <>
+        <button ref={anchor} type="button">Audio</button>
+        {shown ? (
+          <div ref={menu} className="provider-menu browser-audio-menu" role="menu" aria-label="Playing browser audio">
+            <button type="button" role="menuitem">Mute</button>
+          </div>
+        ) : null}
+      </>
+    )
+  }
+
+  // First render mounts anchor; second render opens menu with anchor.current populated.
+  await act(async () => root.render(<Dropdown shown={false} />))
+  await act(async () => root.render(<Dropdown shown={true} />))
+  assert.equal(host.dataset.phoneOverlay, "true", "compact non-PhoneSheet choice menu sets data-phone-overlay")
+  assert.equal(shell.dataset.phoneWindow, "true", "window is open underneath")
+
+  await act(async () => { swipe(edge, 908, 720) })
+  assert.equal(open, false, "home swipe closes non-PhoneSheet choice menu")
+  await act(async () => root.render(<Dropdown shown={false} />))
+  assert.equal(host.dataset.phoneOverlay, undefined, "data-phone-overlay clears once dropdown unmounts")
+  assert.equal(shell.dataset.phoneWindow, undefined, "home swipe returned to Desk")
+})

@@ -4,6 +4,8 @@ import { flushSync } from "react-dom"
 import { useEffect, useLayoutEffect, useRef, type RefObject } from "react"
 import { useOutsidePressDismiss } from "./dismiss-gesture.js"
 import { outOfReach } from "./out-of-reach.js"
+import { acquirePhoneOverlay } from "./phone-overlay.js"
+import { useCompact } from "./use-compact.js"
 
 const isInert = (node: HTMLElement) => {
   for (let at: HTMLElement | null = node; at; at = at.parentElement) if (at.inert) return true
@@ -28,7 +30,10 @@ function markHolder(menu: HTMLElement): () => void {
 }
 
 /** The prototype's flyout, anchored to its control (its start edge, or its end edge with `alignEnd`) and flipped at the viewport edge; "above" always draws it over the control, and "beside" puts it at the side of the menu that holds the control. */
-export function useChoiceMenu(anchor: HTMLElement | null, panel: RefObject<HTMLElement | null>, close: () => void, revision: unknown = null, placement: "auto" | "above" | "beside" | "beside-bottom" = "auto", takeFocus = true, alignEnd = false, returnFocus: HTMLElement | null = null, outsideIgnoreSelector?: string) {
+export function useChoiceMenu(anchor: HTMLElement | null, panel: RefObject<HTMLElement | null>, close: () => void, revision: unknown = null, placement: "auto" | "above" | "beside" | "beside-bottom" = "auto", takeFocus = true, alignEnd = false, returnFocus: HTMLElement | null = null, outsideIgnoreSelector?: string, onHome?: () => void) {
+  const compact = useCompact()
+  const homeCloseRef = useRef<() => void>(onHome ?? close)
+  homeCloseRef.current = onHome ?? close
   useLayoutEffect(() => {
     const menu = panel.current, view = anchor?.ownerDocument.defaultView
     if (!anchor || !menu || !view) return
@@ -87,6 +92,12 @@ export function useChoiceMenu(anchor: HTMLElement | null, panel: RefObject<HTMLE
       position()
     }
     const phoneSheet = isPhoneSheetMenu(menu)
+    // Compact choice dropdowns without a PhoneSheet (e.g. PhoneBar window/more, BrowserAudioPill)
+    // register as phone overlays so home swipe lifts over them and dismisses them cleanly.
+    const terminalHost = compact && !phoneSheet
+      ? (menu.closest<HTMLElement>(".terminal-os") ?? anchor.closest<HTMLElement>(".terminal-os"))
+      : null
+    const releasePhoneOverlay = terminalHost ? acquirePhoneOverlay(terminalHost, () => { homeCloseRef.current() }) : null
     const unmark = phoneSheet ? null : markHolder(menu)
     if (!phoneSheet) {
       position()
@@ -98,8 +109,8 @@ export function useChoiceMenu(anchor: HTMLElement | null, panel: RefObject<HTMLE
       ;(current ?? menu).focus()
     }
     view.addEventListener("resize", onResize)
-    return () => { unmark?.(); detachDesktop(); view.removeEventListener("resize", onResize) }
-  }, [anchor, panel, revision, placement, takeFocus, alignEnd])
+    return () => { releasePhoneOverlay?.(); unmark?.(); detachDesktop(); view.removeEventListener("resize", onResize) }
+  }, [anchor, panel, revision, placement, takeFocus, alignEnd, compact])
   useMenuKeys(anchor, panel, close, true, returnFocus, outsideIgnoreSelector)
 }
 
