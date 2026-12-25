@@ -2554,8 +2554,8 @@ mod row2468_immediate_app_tools {
             serde_json::json!({"names": [&echo_tool]}),
         )
         .await;
-        let loaded_before: Vec<&str> = parse_tool_result(&found_before)["result"]
-            ["structuredContent"]["loaded"]
+        let found_before_msg = parse_tool_result(&found_before);
+        let loaded_before: Vec<&str> = found_before_msg["result"]["structuredContent"]["loaded"]
             .as_array()
             .expect("loaded before revoke")
             .iter()
@@ -2572,10 +2572,10 @@ mod row2468_immediate_app_tools {
             serde_json::json!({"call": {"name": "chariox.app_view_catalog", "arguments": {}}}),
         )
         .await;
-        assert_ne!(
-            parse_tool_result(&view_before)["result"]["isError"],
-            true,
-            "app_view_catalog must succeed before revoke: {view_before}"
+        let view_before_msg = parse_tool_result(&view_before);
+        assert!(
+            view_before_msg["result"]["structuredContent"]["views"].is_array(),
+            "app_view_catalog must succeed before revoke: {view_before_msg}"
         );
 
         // Revoking the App must immediately remove both its own tool and app_view access.
