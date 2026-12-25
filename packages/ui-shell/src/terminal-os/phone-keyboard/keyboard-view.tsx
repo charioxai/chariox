@@ -47,6 +47,7 @@ import { resolveKeyHit, type HitResolution, type KeyboardGridRect } from "./hit-
 import { phoneKeyboardStyles } from "./keyboard-styles.js"
 import { afterLeaving } from "../phone-leave.js"
 import { getLayoutRows, type KeyboardLang, type KeyboardMode, type KeySpec, type ShiftState } from "./layouts.js"
+import { isPhoneSwipeTelemetryEnabled, PHONE_SWIPE_NO_END_MS, reportPhoneSwipe } from "../phone-swipe-telemetry.js"
 
 warmHeadStyle("phone-inapp-keyboard", phoneKeyboardStyles)
 
@@ -264,6 +265,16 @@ const PhoneKeyboardHost = memo(function PhoneKeyboardHost({ enabled, initialLang
     repeatCount: number
   } | null>(null)
   const rootSwipeRef = useRef<{ readonly pointerId: number; readonly startX: number; readonly startY: number } | null>(null)
+  const kbdSwipeTelemetryRef = useRef<{
+    readonly pointerId: number
+    readonly source: "root" | "grid"
+    readonly startX: number
+    readonly startY: number
+    readonly startMs: number
+    readonly startedAtBottom: boolean
+    noEndTimer: number | null
+  } | null>(null)
+  const settledPointerIdsRef = useRef<Set<number>>(new Set())
   const dismissedOnDownRef = useRef<boolean>(false)
   const pastedOnDownRef = useRef<boolean>(false)
   const lastShiftTapRef = useRef<number>(0)
@@ -355,6 +366,7 @@ const PhoneKeyboardHost = memo(function PhoneKeyboardHost({ enabled, initialLang
 
   const closeKeyboard = useCallback((blurTarget = false) => {
     const target = activeTargetRef.current
+    rootSwipeRef.current = null
     setVisible(false)
     setAccentPopup(null)
     setUndoState(null)
@@ -1024,11 +1036,75 @@ const PhoneKeyboardHost = memo(function PhoneKeyboardHost({ enabled, initialLang
     if (doc) doc.dispatchEvent(new EventCtor(PHONE_HOME_EVENT))
   }, [closeKeyboard])
 
+  const kbdSwipeNow = () => (typeof performance !== "undefined" && typeof performance.now === "function" ? performance.now() : Date.now())
+
+  const clearKbdTelemetry = useCallback(() => {
+    const pending = kbdSwipeTelemetryRef.current
+    kbdSwipeTelemetryRef.current = null
+    if (pending?.noEndTimer !== null && pending?.noEndTimer !== undefined) {
+      const view = rootRef.current?.ownerDocument.defaultView ?? window
+      view.clearTimeout(pending.noEndTimer)
+    }
+    return pending
+  }, [])
+
+  useEffect(() => () => { clearKbdTelemetry() }, [clearKbdTelemetry])
+
+  const beginKbdTelemetry = (pointerId: number, source: "root" | "grid", startX: number, startY: number, startedAtBottom: boolean) => {
+    if (!isPhoneSwipeTelemetryEnabled()) return
+    const prev = clearKbdTelemetry()
+    if (prev?.startedAtBottom) {
+      reportPhoneSwipe({
+        surface: "keyboard_home",
+        outcome: "no_end",
+        upwardPx: 0,
+        sidewaysPx: 0,
+        durationMs: kbdSwipeNow() - prev.startMs,
+      })
+    }
+    const startMs = kbdSwipeNow()
+    const entry: {
+      readonly pointerId: number
+      readonly source: "root" | "grid"
+      readonly startX: number
+      readonly startY: number
+      readonly startMs: number
+      readonly startedAtBottom: boolean
+      noEndTimer: number | null
+    } = { pointerId, source, startX, startY, startMs, startedAtBottom, noEndTimer: null }
+    if (startedAtBottom) {
+      const view = rootRef.current?.ownerDocument.defaultView ?? window
+      entry.noEndTimer = view.setTimeout(() => {
+        if (kbdSwipeTelemetryRef.current !== entry) return
+        kbdSwipeTelemetryRef.current = null
+        reportPhoneSwipe({
+          surface: "keyboard_home",
+          outcome: "no_end",
+          upwardPx: 0,
+          sidewaysPx: 0,
+          durationMs: kbdSwipeNow() - entry.startMs,
+        })
+      }, PHONE_SWIPE_NO_END_MS)
+    }
+    kbdSwipeTelemetryRef.current = entry
+  }
+
+  const noteSettledPointer = (pointerId: number) => {
+    if (!isPhoneSwipeTelemetryEnabled()) return
+    const set = settledPointerIdsRef.current
+    if (set.size >= 8) set.clear()
+    set.add(pointerId)
+  }
+
   const onRootPointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
     event.preventDefault()
     if (gridRef.current?.contains(event.target as Node | null)) return
+    settledPointerIdsRef.current.delete(event.pointerId)
     const kbdRect = rootRef.current?.getBoundingClientRect()
-    if (kbdRect && kbdRect.bottom > 0 && kbdRect.bottom - event.clientY <= BOTTOM_HOME_EDGE_PX) {
+    const startedAtBottom = Boolean(kbdRect && kbdRect.bottom > 0 && kbdRect.bottom - event.clientY <= BOTTOM_HOME_EDGE_PX)
+    beginKbdTelemetry(event.pointerId, "root", event.clientX, event.clientY, startedAtBottom)
+    if (startedAtBottom) {
+      try { event.currentTarget.setPointerCapture(event.pointerId) } catch { /* jsdom */ }
       rootSwipeRef.current = { pointerId: event.pointerId, startX: event.clientX, startY: event.clientY }
     } else {
       rootSwipeRef.current = null
@@ -1040,31 +1116,102 @@ const PhoneKeyboardHost = memo(function PhoneKeyboardHost({ enabled, initialLang
     if (!s || s.pointerId !== event.pointerId) return
     const upward = s.startY - event.clientY
     const dx = Math.abs(event.clientX - s.startX)
-    if (dx > 12 && dx > upward) { rootSwipeRef.current = null; return }
+    if (dx > 12 && dx > upward) {
+      rootSwipeRef.current = null
+      const pending = clearKbdTelemetry()
+      noteSettledPointer(event.pointerId)
+      reportPhoneSwipe({
+        surface: "keyboard_home",
+        outcome: "dx_exceeded",
+        upwardPx: upward,
+        sidewaysPx: dx,
+        durationMs: pending ? kbdSwipeNow() - pending.startMs : 0,
+      })
+      return
+    }
     if (upward >= HOME_SWIPE_COMMIT_PX && upward > dx * HOME_SWIPE_RATIO) {
       rootSwipeRef.current = null
+      const pending = clearKbdTelemetry()
+      noteSettledPointer(event.pointerId)
+      reportPhoneSwipe({
+        surface: "keyboard_home",
+        outcome: "home_sent",
+        upwardPx: upward,
+        sidewaysPx: dx,
+        durationMs: pending ? kbdSwipeNow() - pending.startMs : 0,
+      })
       dispatchPhoneHome()
     }
   }
 
   const onRootPointerUp = (event: ReactPointerEvent<HTMLDivElement>) => {
     const s = rootSwipeRef.current
-    if (!s || s.pointerId !== event.pointerId) return
+    const fromGrid = Boolean(gridRef.current?.contains(event.target as Node | null))
+    const rootTelemetryActive = kbdSwipeTelemetryRef.current?.source === "root" && kbdSwipeTelemetryRef.current.pointerId === event.pointerId
+    if (fromGrid && !s && !rootTelemetryActive) return
+    if (s && s.pointerId !== event.pointerId) {
+      if (settledPointerIdsRef.current.delete(event.pointerId)) return
+      reportPhoneSwipe({ surface: "keyboard_home", outcome: "pointer_id_mismatch", upwardPx: 0, sidewaysPx: 0, durationMs: 0 })
+      return
+    }
+    if (!s) {
+      if (settledPointerIdsRef.current.delete(event.pointerId)) return
+      const pending = clearKbdTelemetry()
+      const durationMs = pending ? kbdSwipeNow() - pending.startMs : 0
+      if (pending && !pending.startedAtBottom) {
+        const upward = pending.startY - event.clientY
+        const dx = Math.abs(event.clientX - pending.startX)
+        if (upward >= SWIPE_UP_CANCEL_PX) {
+          reportPhoneSwipe({ surface: "keyboard_home", outcome: "not_at_bottom", upwardPx: upward, sidewaysPx: dx, durationMs })
+        }
+      } else if (!pending) {
+        reportPhoneSwipe({ surface: "keyboard_home", outcome: "no_start", upwardPx: 0, sidewaysPx: 0, durationMs: 0 })
+      }
+      return
+    }
     rootSwipeRef.current = null
+    const pending = clearKbdTelemetry()
+    const durationMs = pending ? kbdSwipeNow() - pending.startMs : 0
     const upward = s.startY - event.clientY
     const dx = Math.abs(event.clientX - s.startX)
     if (upward >= HOME_SWIPE_COMMIT_PX && upward > dx * HOME_SWIPE_RATIO) {
+      reportPhoneSwipe({ surface: "keyboard_home", outcome: "home_sent", upwardPx: upward, sidewaysPx: dx, durationMs })
       dispatchPhoneHome()
+      return
+    }
+    const outcome = upward >= HOME_SWIPE_COMMIT_PX ? "sideways" : "short"
+    reportPhoneSwipe({ surface: "keyboard_home", outcome, upwardPx: upward, sidewaysPx: dx, durationMs })
+  }
+
+  const onRootPointerCancel = (event: ReactPointerEvent<HTMLDivElement>) => {
+    const s = rootSwipeRef.current
+    const fromGrid = Boolean(gridRef.current?.contains(event.target as Node | null))
+    const rootTelemetryActive = kbdSwipeTelemetryRef.current?.source === "root" && kbdSwipeTelemetryRef.current.pointerId === event.pointerId
+    if (fromGrid && !s && !rootTelemetryActive) return
+    settledPointerIdsRef.current.delete(event.pointerId)
+    rootSwipeRef.current = null
+    const pending = clearKbdTelemetry()
+    if (pending?.startedAtBottom) {
+      reportPhoneSwipe({
+        surface: "keyboard_home",
+        outcome: "cancelled",
+        upwardPx: 0,
+        sidewaysPx: 0,
+        durationMs: kbdSwipeNow() - pending.startMs,
+      })
     }
   }
 
   const onGridPointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
     event.preventDefault()
+    settledPointerIdsRef.current.delete(event.pointerId)
     // Two-thumb key rollover: if another finger is still down on a normal key, commit it immediately instead of dropping the new tap.
     if (activePointerRef.current) {
       const prev = activePointerRef.current
       cancelPointerTimers()
       activePointerRef.current = null
+      clearKbdTelemetry()
+      noteSettledPointer(prev.pointerId)
       clearPressedVisual()
       if (!prev.accentShown && !prev.didSpaceDrag && !prev.didRepeatBackspace && !prev.didSwipeUp && !prev.committedOnDown) {
         executeTappedKey(prev.key, prev.alternatives)
@@ -1074,13 +1221,18 @@ const PhoneKeyboardHost = memo(function PhoneKeyboardHost({ enabled, initialLang
     }
     const gridRect = readGridRect()
     const hit = resolveCurrentTap(event.clientX, event.clientY, gridRect)
-    if (!hit) return
+    if (!hit) {
+      reportPhoneSwipe({ surface: "keyboard_home", outcome: "no_hit", upwardPx: 0, sidewaysPx: 0, durationMs: 0 })
+      return
+    }
     const key = hit.key
 
     const view = event.currentTarget.ownerDocument.defaultView
     const kbdBottom = rootRef.current?.getBoundingClientRect().bottom || (gridRect ? gridRect.top + gridRect.height : 0)
     try { event.currentTarget.setPointerCapture(event.pointerId) } catch { /* jsdom */ }
     setPressedVisual(key.id)
+    const startedAtBottom = kbdBottom > 0 && kbdBottom - event.clientY <= BOTTOM_HOME_EDGE_PX
+    beginKbdTelemetry(event.pointerId, "grid", event.clientX, event.clientY, startedAtBottom)
     const state = {
       pointerId: event.pointerId,
       key,
@@ -1091,7 +1243,7 @@ const PhoneKeyboardHost = memo(function PhoneKeyboardHost({ enabled, initialLang
       didSpaceDrag: false,
       didRepeatBackspace: false,
       didSwipeUp: false,
-      startedAtBottom: kbdBottom > 0 && kbdBottom - event.clientY <= BOTTOM_HOME_EDGE_PX,
+      startedAtBottom,
       committedOnDown: false,
       accentShown: false,
       longPressTimer: null as number | null,
@@ -1154,6 +1306,15 @@ const PhoneKeyboardHost = memo(function PhoneKeyboardHost({ enabled, initialLang
         clearPressedVisual()
         if (p.startedAtBottom && upward >= HOME_SWIPE_COMMIT_PX) {
           activePointerRef.current = null
+          const pending = clearKbdTelemetry()
+          noteSettledPointer(event.pointerId)
+          reportPhoneSwipe({
+            surface: "keyboard_home",
+            outcome: "home_sent",
+            upwardPx: upward,
+            sidewaysPx: dx,
+            durationMs: pending ? kbdSwipeNow() - pending.startMs : 0,
+          })
           dispatchPhoneHome()
         }
         return
@@ -1192,10 +1353,27 @@ const PhoneKeyboardHost = memo(function PhoneKeyboardHost({ enabled, initialLang
 
   const onGridPointerUp = (event: ReactPointerEvent<HTMLDivElement>) => {
     const p = activePointerRef.current
-    if (!p || p.pointerId !== event.pointerId) return
+    const isRootSwipe = rootSwipeRef.current?.pointerId === event.pointerId
+      || (kbdSwipeTelemetryRef.current?.source === "root" && kbdSwipeTelemetryRef.current.pointerId === event.pointerId)
+    if (!p) {
+      if (isRootSwipe) return
+      if (settledPointerIdsRef.current.delete(event.pointerId)) return
+      reportPhoneSwipe({ surface: "keyboard_home", outcome: "no_start", upwardPx: 0, sidewaysPx: 0, durationMs: 0 })
+      return
+    }
+    if (p.pointerId !== event.pointerId) {
+      if (isRootSwipe) return
+      if (settledPointerIdsRef.current.delete(event.pointerId)) return
+      reportPhoneSwipe({ surface: "keyboard_home", outcome: "pointer_id_mismatch", upwardPx: 0, sidewaysPx: 0, durationMs: 0 })
+      return
+    }
     event.preventDefault()
     cancelPointerTimers()
     activePointerRef.current = null
+    const pending = clearKbdTelemetry()
+    const durationMs = pending ? kbdSwipeNow() - pending.startMs : 0
+    const upward = p.startY - event.clientY
+    const dx = Math.abs(event.clientX - p.startX)
     // Read release geometry before removing the pressed style to avoid a synchronous style update.
     const releasedHit = p.accentShown || p.didSpaceDrag || p.didRepeatBackspace || p.committedOnDown
       ? null
@@ -1203,6 +1381,9 @@ const PhoneKeyboardHost = memo(function PhoneKeyboardHost({ enabled, initialLang
     clearPressedVisual()
 
     if (p.accentShown) {
+      if (p.startedAtBottom || upward >= SWIPE_UP_CANCEL_PX) {
+        reportPhoneSwipe({ surface: "keyboard_home", outcome: "key_gesture_taken", upwardPx: upward, sidewaysPx: dx, durationMs })
+      }
       const popup = accentPopupRef.current
       const chosen = popup?.options[popup.selectedIndex] ?? p.key.value
       setAccentPopup(null)
@@ -1210,15 +1391,29 @@ const PhoneKeyboardHost = memo(function PhoneKeyboardHost({ enabled, initialLang
       return
     }
 
-    if (p.didSpaceDrag || p.didRepeatBackspace || p.committedOnDown) return
-
-    const upward = p.startY - event.clientY
-    const dx = Math.abs(event.clientX - p.startX)
-    if (p.didSwipeUp || (upward >= SWIPE_UP_CANCEL_PX && upward > dx * HOME_SWIPE_RATIO)) {
-      if (p.startedAtBottom && upward >= HOME_SWIPE_COMMIT_PX && upward > dx * HOME_SWIPE_RATIO) {
-        dispatchPhoneHome()
+    if (p.didSpaceDrag || p.didRepeatBackspace || p.committedOnDown) {
+      if (p.startedAtBottom || upward >= SWIPE_UP_CANCEL_PX) {
+        reportPhoneSwipe({ surface: "keyboard_home", outcome: "key_gesture_taken", upwardPx: upward, sidewaysPx: dx, durationMs })
       }
       return
+    }
+
+    if (p.didSwipeUp || (upward >= SWIPE_UP_CANCEL_PX && upward > dx * HOME_SWIPE_RATIO)) {
+      if (p.startedAtBottom && upward >= HOME_SWIPE_COMMIT_PX && upward > dx * HOME_SWIPE_RATIO) {
+        reportPhoneSwipe({ surface: "keyboard_home", outcome: "home_sent", upwardPx: upward, sidewaysPx: dx, durationMs })
+        dispatchPhoneHome()
+      } else if (!p.startedAtBottom) {
+        reportPhoneSwipe({ surface: "keyboard_home", outcome: "not_at_bottom", upwardPx: upward, sidewaysPx: dx, durationMs })
+      } else {
+        const outcome = upward >= HOME_SWIPE_COMMIT_PX ? "sideways" : "short"
+        reportPhoneSwipe({ surface: "keyboard_home", outcome, upwardPx: upward, sidewaysPx: dx, durationMs })
+      }
+      return
+    }
+
+    if (p.startedAtBottom) {
+      const outcome = upward >= SWIPE_UP_CANCEL_PX ? "sideways" : "typed_key"
+      reportPhoneSwipe({ surface: "keyboard_home", outcome, upwardPx: upward, sidewaysPx: dx, durationMs })
     }
 
     // Resolve at release coordinates (matches where the thumb settled, with offset + probability hit zones).
@@ -1227,10 +1422,21 @@ const PhoneKeyboardHost = memo(function PhoneKeyboardHost({ enabled, initialLang
   }
 
   const onGridPointerCancel = (event: ReactPointerEvent<HTMLDivElement>) => {
+    settledPointerIdsRef.current.delete(event.pointerId)
     const p = activePointerRef.current
     if (!p || p.pointerId !== event.pointerId) return
     cancelPointerTimers()
     activePointerRef.current = null
+    const pending = clearKbdTelemetry()
+    if (p.startedAtBottom) {
+      reportPhoneSwipe({
+        surface: "keyboard_home",
+        outcome: "cancelled",
+        upwardPx: 0,
+        sidewaysPx: 0,
+        durationMs: pending ? kbdSwipeNow() - pending.startMs : 0,
+      })
+    }
     clearPressedVisual()
     setAccentPopup(null)
   }
@@ -1251,7 +1457,7 @@ const PhoneKeyboardHost = memo(function PhoneKeyboardHost({ enabled, initialLang
       onPointerDown={onRootPointerDown}
       onPointerMove={onRootPointerMove}
       onPointerUp={onRootPointerUp}
-      onPointerCancel={() => { rootSwipeRef.current = null }}
+      onPointerCancel={onRootPointerCancel}
     >
       <div className="phone-inapp-kbd-strip">
         <div className="phone-inapp-kbd-suggestions" role="list" aria-label="Suggestions">
