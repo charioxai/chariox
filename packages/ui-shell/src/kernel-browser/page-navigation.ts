@@ -44,7 +44,7 @@ const BLANK_HOLD_MS = 10_000
 const REBIND_INPUT_MS = 5_000
 // A native mouseWheel notch animates smoothly in Chromium (~160-250 ms) after the input RPC resolves; handing over to Mirror2
 // before it settles synchronizes an intermediate scrollY and drops the remaining pixels of the notch (stripe: 1080/1096 vs 1200).
-const WHEEL_HANDOVER_SETTLE_MS = 300
+export const WHEEL_HANDOVER_SETTLE_MS = 300
 /** The Browser window's own chrome when it holds the focus (its section, or the dock's Browser button that opened it): a page
  *  it opens takes that focus, as Chrome focuses a page it loads. */
 export function browserChromeFocus(canvas:HTMLCanvasElement, includeSelectedTab=false, includeBand=false):HTMLElement|null{
@@ -444,6 +444,7 @@ export class BrowserNavigationTransition {
  private rebound():void{for(const wake of this.rebinding.splice(0))wake()}
  input(input:KernelBrowserInput):Promise<unknown>{
   if(!this.showing)return Promise.reject(Error('Browser navigation display unavailable'))
+  const serial=this.serial
   this.revision++;this.touched=true;this.held.clear() // the user clicked again on the visible native page
   if(input.kind==='scroll')this.noteWheelInput()
   // The preview stays on screen while its failed source rebinds: what the person does meanwhile waits for it (bounded), in order.
@@ -452,8 +453,12 @@ export class BrowserNavigationTransition {
    const timer=setTimeout(wake,REBIND_INPUT_MS)
    this.rebinding.push(wake)
   }).then(()=>{if(this.closed||!this.showing||!this.display)throw Error('Browser navigation display unavailable');return this.display.input(input)})
-  const pending=sent.then(reply=>{this.parked=(reply as {parked_input?:number}|null)?.parked_input??0;return reply});this.inputs.add(pending)
-  void pending.finally(()=>{this.inputs.delete(pending);if(input.kind==='scroll'&&this.active&&!this.closed)this.noteWheelInput();void this.consider()}).catch(()=>{})
+  const pending=sent.then(reply=>{
+   this.parked=(reply as {parked_input?:number}|null)?.parked_input??0
+   if(input.kind==='scroll'&&this.active&&!this.closed&&this.serial===serial)this.noteWheelInput()
+   return reply
+  });this.inputs.add(pending)
+  void pending.finally(()=>{this.inputs.delete(pending);void this.consider()}).catch(()=>{})
   return pending
  }
  // A page still loading hands over once its mirrored viewport is filled; the rest streams in as normal deltas.
