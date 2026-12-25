@@ -1,5 +1,5 @@
 //! MP-08 / MP-10 / MP-11: conditional public catalogs; ordinary kernel authority.
-use super::provider_catalog_control::CatalogRead;
+use super::provider_catalog_control::{CatalogRead, CatalogReadMode};
 use crate::error::DaemonError;
 use crate::local::{
     ClientCatalogRevisions, ClientCatalogSnapshot, GetClientCatalogSnapshotRequest,
@@ -10,6 +10,12 @@ use crate::runtime::projection::{DaemonConfigProjectionStore, ProviderCatalogPro
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
+struct SnapshotRead<'a> {
+    mode: CatalogReadMode,
+    allow_stale: bool,
+    known: Option<&'a ClientCatalogRevisions>,
+}
+
 pub(super) async fn catalog_revisions(
     providers: &ProviderCatalogProjectionStore,
     config: &DaemonConfigProjectionStore,
@@ -17,7 +23,19 @@ pub(super) async fn catalog_revisions(
     owner: &str,
     request: GetProviderCatalogRequest,
 ) -> Result<LocalDaemonResponse, DaemonError> {
-    let snapshot = load(providers, config, accounts, owner, request, false, None).await?;
+    let snapshot = load(
+        providers,
+        config,
+        accounts,
+        owner,
+        request,
+        SnapshotRead {
+            mode: CatalogReadMode::Silent,
+            allow_stale: false,
+            known: None,
+        },
+    )
+    .await?;
     Ok(LocalDaemonResponse::ClientCatalogRevisions {
         revisions: snapshot.revisions,
     })
@@ -31,19 +49,21 @@ pub(super) async fn catalog_snapshot(
     request: GetClientCatalogSnapshotRequest,
 ) -> Result<LocalDaemonResponse, DaemonError> {
     let known = request.known;
-    let is_cold_open = known.is_none();
     let mut snapshot = load(
         providers,
         config,
         accounts,
         owner,
         request.scope,
-        true,
-        known.as_ref(),
+        SnapshotRead {
+            mode: CatalogReadMode::Passive,
+            allow_stale: true,
+            known: known.as_ref(),
+        },
     )
     .await?;
-    // A failed scoped lookup must not trigger machine discovery.
-    accounts.request_discovery(is_cold_open);
+    // Unlocking, reconnecting, or reloading a page must never wake machine
+    // provider discovery (boot discovery and explicit auth changes handle it).
     if let Some(known) = known {
         if known.provider_accounts == snapshot.revisions.provider_accounts {
             snapshot.provider_accounts = None;
@@ -67,20 +87,20 @@ async fn load(
     accounts: &crate::account_profile::ProviderAccountProfileRegistry,
     owner: &str,
     request: GetProviderCatalogRequest,
-    allow_stale: bool,
-    known: Option<&ClientCatalogRevisions>,
+    read: SnapshotRead<'_>,
 ) -> Result<ClientCatalogSnapshot, DaemonError> {
     let owner =
         crate::account_profile::provider_account_authority_owner_user_id(&config.snapshot(), owner);
     let provider = request.provider.clone();
-    let catalog = super::provider_catalog_control::read_catalog(
+    let catalog = super::provider_catalog_control::read_catalog_with_mode(
         providers,
         config,
         accounts,
         &owner,
         request,
-        allow_stale,
-        known.is_some(),
+        read.mode,
+        read.allow_stale,
+        read.known.is_some(),
     )
     .await?;
     // Accounts are read after discovery: a rename during a slow read is never missed.
@@ -93,7 +113,7 @@ async fn load(
     let terminal = super::terminal_command_catalog::terminal_command_catalog()?;
     // A scope still being discovered keeps the caller's copy; the change event
     // that ends discovery makes it ask again.
-    let (catalog_revision, catalog) = match (catalog, known) {
+    let (catalog_revision, catalog) = match (catalog, read.known) {
         (CatalogRead::Loaded(catalog) | CatalogRead::LoadedStale(catalog), _) => {
             let catalog = usable_providers_only(catalog);
             (revision(&catalog)?, Some(catalog))
@@ -127,7 +147,9 @@ fn is_backend_provider(id: &str) -> bool {
 /// machine, or a backend's own. OpenCode lists every other models.dev provider
 /// too, which made the snapshot megabytes (235 providers and 9,173 models:
 /// 3.2 MB per Room list open over the relay).
-fn usable_providers_only(mut catalog: OpenCodeProviderCatalog) -> OpenCodeProviderCatalog {
+pub(super) fn usable_providers_only(
+    mut catalog: OpenCodeProviderCatalog,
+) -> OpenCodeProviderCatalog {
     let usable = |provider: &crate::provider::OpenCodeProviderInfo| {
         catalog.connected.contains(&provider.id)
             || !provider.remote_machine_aliases.is_empty()

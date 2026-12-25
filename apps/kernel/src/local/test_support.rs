@@ -280,6 +280,23 @@ impl LocalRouterTestHarness {
         (stop, task)
     }
 
+    /// The background discovery loop after boot with MIN_DISCOVERY_INTERVAL already elapsed.
+    pub(crate) fn spawn_provider_discovery_after_boot_for_test(
+        &self,
+    ) -> (
+        tokio::sync::watch::Sender<bool>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let (stop, shutdown) = tokio::sync::watch::channel(false);
+        let router = self.router.clone();
+        let task = self.runtime.spawn(async move {
+            router
+                .run_provider_discovery_after_boot_for_test(shutdown)
+                .await
+        });
+        (stop, task)
+    }
+
     pub(crate) fn warmed_default_catalog(
         &self,
     ) -> Option<crate::provider::OpenCodeProviderCatalog> {

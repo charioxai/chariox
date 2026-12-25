@@ -77,11 +77,28 @@ pub fn claude_provider_catalog() -> OpenCodeProviderCatalog {
 
 /// Cached variant of Claude's native model catalog probe keyed on executable
 /// revision and profile config/credential stamps under `state_root`.
+#[cfg(test)]
 pub(crate) fn claude_provider_catalog_cached(
     state_root: &std::path::Path,
     owner_user_id: &str,
     account_profile: &str,
     environment: &BTreeMap<String, String>,
+) -> OpenCodeProviderCatalog {
+    claude_provider_catalog_cached_with_max_age(
+        state_root,
+        owner_user_id,
+        account_profile,
+        environment,
+        None,
+    )
+}
+
+pub(crate) fn claude_provider_catalog_cached_with_max_age(
+    state_root: &std::path::Path,
+    owner_user_id: &str,
+    account_profile: &str,
+    environment: &BTreeMap<String, String>,
+    max_age: Option<std::time::Duration>,
 ) -> OpenCodeProviderCatalog {
     let fallback = claude_provider_catalog();
     if crate::shutdown::cancelled() {
@@ -90,12 +107,13 @@ pub(crate) fn claude_provider_catalog_cached(
     let Ok(executable) = resolve_claude_executable() else {
         return fallback;
     };
-    match super::catalog_cache::load_or_probe_claude_catalog(
+    match super::catalog_cache::load_or_probe_claude_catalog_with_max_age(
         state_root,
         &executable,
         owner_user_id,
         account_profile,
         environment,
+        max_age,
         || {
             super::usage_probe::probe_claude_models(&executable, environment)
                 .ok()
@@ -114,6 +132,28 @@ pub(crate) fn claude_provider_catalog_cached(
             fallback
         }
     }
+}
+
+/// Returns the stored Claude catalog (memory/disk cache, or offline fallback) without
+/// spawning `claude`. The boolean is `true` only when a fresh fingerprint-matched cache hit.
+pub(crate) fn claude_provider_catalog_stored(
+    state_root: &std::path::Path,
+    owner_user_id: &str,
+    account_profile: &str,
+    environment: &BTreeMap<String, String>,
+) -> (OpenCodeProviderCatalog, bool) {
+    let fallback = claude_provider_catalog();
+    let Ok(executable) = resolve_claude_executable() else {
+        return (fallback, false);
+    };
+    super::catalog_cache::load_stored_claude_catalog(
+        state_root,
+        &executable,
+        owner_user_id,
+        account_profile,
+        environment,
+    )
+    .unwrap_or((fallback, false))
 }
 
 fn catalog_from_native_models(value: &serde_json::Value) -> Option<OpenCodeProviderCatalog> {
