@@ -36,7 +36,7 @@ fn app_accounts_contract_snapshot() {
             "{:x}",
             Sha256::digest(serde_json::to_vec(&snapshot).unwrap())
         ),
-        "0e05f489ac777936bb2cb40a7be1a8977700616657250eb3fc56251cc28356be"
+        "a9f475e817a817c186e755b9597b1041cdf51d9f04d8b0d6472937bd61370e71"
     );
     // The reply names a Vault entry by id and carries no value field at all.
     for forged in [

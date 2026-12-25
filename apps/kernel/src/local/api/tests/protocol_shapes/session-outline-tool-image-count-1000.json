@@ -1,5 +1,5 @@
 {
-  "local_protocol": 1095,
+  "local_protocol": 1096,
   "peer_protocol": 469,
   "stored_tool_call": {
     "id": "call-chart",

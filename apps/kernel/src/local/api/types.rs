@@ -936,4 +936,6 @@ pub use workspace::*;
 /// Local 1095 (row 2091, relay peer unchanged): strangers at an agent's public address. A relay ticket of the
 /// kind `visitor` (capability `agent_trigger_visitor_v1`), `open_to_everybody` on `UpdateAgentTrigger` and on a
 /// trigger (off, left out while off), the invocation `limit_reached`.
-pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1095;
+/// Local 1096 (row 2091, relay peer unchanged): `public_url` on a trigger, the address strangers open as Cloud gave it out
+/// (left out while it has none).
+pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1096;

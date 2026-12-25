@@ -195,6 +195,8 @@ export type AgentTrigger = {
   last_error?: string | null
   /** Protocol 1095: strangers may open this HTTP trigger's public address. Left out while it is off. */
   open_to_everybody?: boolean
+  /** Protocol 1096: the address strangers open, as Cloud gave it out. It stays the same when it is shut and opened again. */
+  public_url?: string | null
 }
 
 /** Protocol 901: a trigger firing the provider did not confirm; the person can resend it once. */
