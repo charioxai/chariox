@@ -10,6 +10,9 @@ use crate::local::{DICTATION_MAX_AUDIO_BYTES, DICTATION_MAX_CHUNK_BYTES};
 
 pub(crate) const MAX_UPLOADS: usize = 4;
 pub(crate) const UPLOAD_TTL: Duration = Duration::from_secs(120);
+/// Minimum idle time before an untouched upload of the same owner may give way when `MAX_UPLOADS` is full,
+/// so an upload that is still receiving audio is never evicted.
+pub(crate) const IDLE_UPLOAD_EVICT_AGE: Duration = Duration::from_secs(2);
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum AudioError {
@@ -55,7 +58,19 @@ impl AudioUploads {
         pcm_base64: &str,
         from_device_screen: bool,
     ) -> Result<u64, AudioError> {
-        self.append_at_with_origin(
+        self.append_with_origin_evicting(owner, upload_id, offset, pcm_base64, from_device_screen)
+            .map(|(received, _)| received)
+    }
+
+    pub(crate) fn append_with_origin_evicting(
+        &mut self,
+        owner: &str,
+        upload_id: &str,
+        offset: u64,
+        pcm_base64: &str,
+        from_device_screen: bool,
+    ) -> Result<(u64, Option<String>), AudioError> {
+        self.append_at_with_origin_evicting(
             owner,
             upload_id,
             offset,
@@ -86,6 +101,26 @@ impl AudioUploads {
         now: Instant,
         from_device_screen: bool,
     ) -> Result<u64, AudioError> {
+        self.append_at_with_origin_evicting(
+            owner,
+            upload_id,
+            offset,
+            pcm_base64,
+            now,
+            from_device_screen,
+        )
+        .map(|(received, _)| received)
+    }
+
+    pub(crate) fn append_at_with_origin_evicting(
+        &mut self,
+        owner: &str,
+        upload_id: &str,
+        offset: u64,
+        pcm_base64: &str,
+        now: Instant,
+        from_device_screen: bool,
+    ) -> Result<(u64, Option<String>), AudioError> {
         self.uploads
             .retain(|_, upload| now.duration_since(upload.touched) < UPLOAD_TTL);
         if upload_id.is_empty()
@@ -125,10 +160,7 @@ impl AudioUploads {
             upload.pcm.extend_from_slice(&chunk);
             upload.touched = now;
             upload.from_device_screen |= from_device_screen;
-            return Ok(upload.pcm.len() as u64);
-        }
-        if self.uploads.len() >= MAX_UPLOADS {
-            return Err(AudioError::Busy);
+            return Ok((upload.pcm.len() as u64, None));
         }
         if offset != 0 {
             return Err(AudioError::OutOfOrder { held: 0 });
@@ -136,6 +168,24 @@ impl AudioUploads {
         if chunk.len() > DICTATION_MAX_AUDIO_BYTES {
             return Err(AudioError::TooLong);
         }
+        let evicted = if self.uploads.len() >= MAX_UPLOADS {
+            let oldest_idle = self
+                .uploads
+                .iter()
+                .filter(|((upload_owner, _), upload)| {
+                    upload_owner == owner
+                        && now.duration_since(upload.touched) >= IDLE_UPLOAD_EVICT_AGE
+                })
+                .min_by_key(|(_, upload)| (upload.touched, upload.generation))
+                .map(|(k, _)| k.clone());
+            let Some(evict_key) = oldest_idle else {
+                return Err(AudioError::Busy);
+            };
+            self.uploads.remove(&evict_key);
+            Some(evict_key.1)
+        } else {
+            None
+        };
         self.next_generation += 1;
         let len = chunk.len() as u64;
         self.uploads.insert(
@@ -147,7 +197,7 @@ impl AudioUploads {
                 from_device_screen,
             },
         );
-        Ok(len)
+        Ok((len, evicted))
     }
 
     /// Discards every buffered upload that received audio from this device's own screen and

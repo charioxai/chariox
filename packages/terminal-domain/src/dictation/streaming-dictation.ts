@@ -217,6 +217,7 @@ export function createStreamingDictationSession(
       || message.includes("dictation_vault_locked")
       || message.includes("dictation_mic_muted")
       || message.includes("dictation_audio_too_long")
+      || message.includes("dictation_busy")
     )
   }
 

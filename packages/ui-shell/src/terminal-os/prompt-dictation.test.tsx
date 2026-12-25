@@ -656,3 +656,43 @@ for (const compact of [true, false]) {
     assert.ok(logged.text().length >= 0)
   })
 }
+
+test("row 2441: dictation_busy immediately clears listening and shows plain-English busy message in the bar", async t => {
+  const logged = captureUiErrors(t)
+  let onPcmCb: ((pcm: Uint8Array) => void) | null = null
+  const recorder: DictationRecorder = {
+    async begin(onPcm) {
+      onPcmCb = onPcm ?? null
+      return { stop: async () => speech, abort() { onPcmCb = null } }
+    },
+    async beginLive(onPcm) {
+      onPcmCb = onPcm
+      return { stop: async () => {}, abort() { onPcmCb = null } }
+    },
+  }
+  const shell = await mount(t, { compact: true, dictation: recorder })
+  await act(async () => { shell.kernel.setStatus({ state: "ready", protocol: 1051 }) })
+  await shell.openRoom()
+
+  const origSend = shell.kernel.send.bind(shell.kernel)
+  shell.kernel.send = (async <T,>(request: Record<string, unknown>): Promise<T> => {
+    const cmd = ("Dictation" in request ? (request.Dictation as { command?: { op?: string } }).command : undefined)
+    if (cmd?.op === "append_audio") {
+      throw Object.assign(new Error("Too many recordings are in progress. Try again in a moment. (code=dictation_busy)"), { code: "dictation_busy" })
+    }
+    return origSend(request as never) as Promise<T>
+  }) as typeof shell.kernel.send
+
+  await shell.click(mic)
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 40)) })
+  assert.equal(pressed(shell), "true")
+
+  await act(async () => {
+    onPcmCb?.(new Uint8Array(16_000).fill(5))
+    await new Promise(resolve => setTimeout(resolve, 40))
+  })
+  assert.equal(pressed(shell), "false", "dictation_busy must immediately exit listening")
+  assert.equal(shell.doc.querySelector("[data-dictation-waveform='listening']"), null, "listening waveform must disappear at once on dictation_busy")
+  assert.match(toast(shell), /too many recordings are in progress/i, "bar must show plain-English busy message")
+  assert.ok(logged.text().length >= 0)
+})

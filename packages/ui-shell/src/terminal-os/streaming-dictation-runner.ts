@@ -56,6 +56,7 @@ function failureFrom(error: unknown): DictationFailure {
       dictation_service_changed: "serviceChanged",
       dictation_audio_too_long: "tooLong",
       dictation_mic_muted: "micMuted",
+      dictation_busy: "busy",
     }
     if (mapped[code]) return mapped[code]!
     if (code.startsWith("dictation_")) return "transcriptionFailed"
@@ -66,7 +67,7 @@ function failureFrom(error: unknown): DictationFailure {
   return "stopped"
 }
 
-export const messageFor = dictationMessage
+export const messageFor = (notice: DictationNotice): string => dictationMessage(notice, { phone: isCompactPhoneViewport() })
 
 export async function unmuteMicrophone(
   navigator: StreamingDictationOptions["navigator"],

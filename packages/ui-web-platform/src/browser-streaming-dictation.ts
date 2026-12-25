@@ -6,12 +6,12 @@ import {
   DICTATION_MAX_AUDIO_BYTES,
   DICTATION_MAX_DURATION_SECONDS,
   DictationRecorderError,
-  type DictationFailure,
   type DictationRecording,
   type LiveDictationRecording,
 } from "@chariox/terminal-domain"
 import { STREAMING_SAMPLE_RATE_HZ } from "@chariox/terminal-domain/dictation/streaming-dictation"
 import type { BrowserDictationEnvironment, BrowserDictationRecorder } from "./browser-dictation.js"
+import { captureMicrophoneFailure, defaultMicrophoneEnvironment, openRealMicrophoneStream, type RealMicrophoneEnvironment } from "./browser-microphone.js"
 
 const maxSeconds = DICTATION_MAX_DURATION_SECONDS
 const maxPcmBytes = DICTATION_MAX_AUDIO_BYTES
@@ -50,21 +50,17 @@ export interface LivePcmCapture {
   stop(): Promise<void>
 }
 
-interface CaptureEnvironment {
-  readonly getUserMedia?: (constraints: MediaStreamConstraints) => Promise<MediaStream>
+interface CaptureEnvironment extends RealMicrophoneEnvironment {
   readonly AudioContext?: new () => AudioContext
 }
 
 function defaultEnv(): CaptureEnvironment {
   const view = globalThis as unknown as {
-    navigator?: Navigator
     AudioContext?: new () => AudioContext
     webkitAudioContext?: new () => AudioContext
   }
   return {
-    getUserMedia: view.navigator?.mediaDevices?.getUserMedia
-      ? constraints => view.navigator!.mediaDevices.getUserMedia(constraints)
-      : undefined,
+    ...defaultMicrophoneEnvironment(),
     AudioContext: view.AudioContext ?? view.webkitAudioContext,
   }
 }
@@ -166,9 +162,10 @@ export async function startBrowserLivePcmCapture(
   if (!env.getUserMedia || !env.AudioContext) {
     throw new Error("Live microphone audio capture is unavailable in this browser.")
   }
-  const stream = await env.getUserMedia({
-    audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true },
-  })
+  const stream = await openRealMicrophoneStream(
+    { channelCount: 1, echoCancellation: true, noiseSuppression: true },
+    env,
+  )
   if (await waitForUnmutedCaptureStream(stream)) {
     stream.getTracks().forEach(track => track.stop())
     throw new DictationRecorderError("micMuted")
@@ -226,14 +223,6 @@ export async function startBrowserLivePcmCapture(
     stream.getTracks().forEach(track => track.stop())
     await context?.close?.().catch(() => undefined)
     throw error
-  }
-}
-
-function captureFailure(error: unknown): DictationFailure {
-  switch ((error as { name?: string } | null)?.name) {
-    case "NotAllowedError": case "SecurityError": return "denied"
-    case "NotFoundError": case "NotReadableError": case "OverconstrainedError": case "AbortError": return "microphoneUnavailable"
-    default: return "stopped"
   }
 }
 
@@ -311,14 +300,26 @@ async function toKernelPcm(
 }
 
 export async function beginBrowserBatchDictation(
-  env: Required<BrowserDictationEnvironment> & { readonly stopFallbackMs?: number },
+  env: Pick<Required<BrowserDictationEnvironment>, "getUserMedia" | "MediaRecorder" | "AudioContext" | "OfflineAudioContext"> & {
+    readonly enumerateDevices?: BrowserDictationEnvironment["enumerateDevices"]
+    readonly permissionsQuery?: BrowserDictationEnvironment["permissionsQuery"]
+    readonly startTimeoutMs?: number
+    readonly stopFallbackMs?: number
+  },
   onPcm?: (pcm: Uint8Array) => void,
   onLevel?: (level: number) => void,
 ): Promise<DictationRecording> {
-  const { getUserMedia, MediaRecorder, AudioContext, OfflineAudioContext } = env
+  const { MediaRecorder, AudioContext, OfflineAudioContext } = env
   let stream: MediaStream
-  try { stream = await getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true } }) }
-  catch (error) { throw new DictationRecorderError(captureFailure(error)) }
+  try {
+    stream = await openRealMicrophoneStream(
+      { channelCount: 1, echoCancellation: true, noiseSuppression: true },
+      env,
+    )
+  } catch (error) {
+    if (error instanceof DictationRecorderError) throw error
+    throw new DictationRecorderError(captureMicrophoneFailure(error))
+  }
   let stopMeter = () => {}
   let released = false
   let stopFallbackTimer: ReturnType<typeof setTimeout> | null = null
@@ -348,6 +349,7 @@ export async function beginBrowserBatchDictation(
   let prefixDecoding = false
   let lastPrefixDecodeAt = 0
   let decodedPartsCount = 0
+  let prefixDecodeFailures = 0
 
   // The recorder can end by itself (the microphone was unplugged or its track ended); what it recorded still counts.
   let settled = false
@@ -384,6 +386,7 @@ export async function beginBrowserBatchDictation(
     const prefix = new Blob(parts, { type: parts[0]?.type })
     void toKernelPcm(prefix, { AudioContext, OfflineAudioContext }, { fastOnly: true })
       .then(pcm => {
+        prefixDecodeFailures = 0
         if (stopped || !onPcm) return
         const safeEnd = Math.min(maxPcmBytes, Math.max(0, pcm.byteLength - progressiveTailMarginBytes) & ~1)
         if (safeEnd - emittedBytes >= progressiveMinStepBytes) {
@@ -399,8 +402,10 @@ export async function beginBrowserBatchDictation(
         }
       })
       .catch(() => {
-        // Containers that cannot decode partial prefixes (e.g. fragmented audio/mp4) fall back cleanly to full upload on stop().
-        progressiveDisabled = true
+        // The first chunk can hold only container headers before decodable frames arrive.
+        // Only disable progressive pre-upload after repeated failures (e.g. fragmented audio/mp4).
+        prefixDecodeFailures += 1
+        if (prefixDecodeFailures >= 3) progressiveDisabled = true
       })
       .finally(() => { prefixDecoding = false })
   }
@@ -467,7 +472,7 @@ export async function beginBrowserLiveDictation(
     }
   } catch (error) {
     if (error instanceof DictationRecorderError) throw error
-    throw new DictationRecorderError(captureFailure(error))
+    throw new DictationRecorderError(captureMicrophoneFailure(error))
   }
 }
 
