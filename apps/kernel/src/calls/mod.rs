@@ -259,6 +259,8 @@ pub struct CallService {
     handing_over: Mutex<std::collections::BTreeSet<String>>,
     /// How long that start may take.
     hand_over_limit: std::time::Duration,
+    /// How long an outgoing call's early live-voice connection may stay open while ringing (ms).
+    outgoing_preconnect_limit_ms: std::sync::atomic::AtomicU64,
     /// Exclusive active remote call audio sessions, keyed by kernel call id (row 1052).
     remote_audio: Mutex<BTreeMap<String, Arc<remote_audio::RemoteAudioSession>>>,
     /// Records whether a ringing/hand-over card answer came from a remote client (`!from_the_phone`).
@@ -643,6 +645,10 @@ impl CallService {
             remote_audio_factory,
             handing_over: Mutex::default(),
             hand_over_limit: agent_book::HAND_OVER_LIMIT,
+            outgoing_preconnect_limit_ms: std::sync::atomic::AtomicU64::new(
+                u64::try_from(agent_book::OUTGOING_PRECONNECT_LIMIT.as_millis())
+                    .unwrap_or(u64::MAX),
+            ),
             remote_audio: Mutex::new(BTreeMap::new()),
             pending_remote_card: Mutex::new(BTreeMap::new()),
             me: std::sync::Weak::new(),
@@ -665,6 +671,21 @@ impl CallService {
 
     pub(crate) fn changes(&self) -> &crate::runtime::state::RuntimeChangeSignal {
         &self.changes
+    }
+
+    pub(super) fn outgoing_preconnect_limit(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(
+            self.outgoing_preconnect_limit_ms
+                .load(std::sync::atomic::Ordering::Relaxed),
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_outgoing_preconnect_limit(&self, limit: std::time::Duration) {
+        self.outgoing_preconnect_limit_ms.store(
+            u64::try_from(limit.as_millis()).unwrap_or(u64::MAX),
+            std::sync::atomic::Ordering::Relaxed,
+        );
     }
 
     pub(crate) fn raise_card(&self) -> RaisingCard {

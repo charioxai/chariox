@@ -281,6 +281,7 @@ impl CallService {
         let mut changed = Vec::new();
         let mut new_incoming = Vec::new();
         let mut ended = Vec::new();
+        let mut agent_ringing_out = Vec::new();
         let mut agent_answered = Vec::new();
         let policy = self.policy();
         {
@@ -348,7 +349,12 @@ impl CallService {
                         }
                     }
                     Some((ModemCallState::RingingOut, _)) => {
-                        tracked.snapshot.state = CallState::RingingOut;
+                        if before.state != CallState::RingingOut {
+                            tracked.snapshot.state = CallState::RingingOut;
+                            if matches!(before.handler, CallHandler::Agent { .. }) {
+                                agent_ringing_out.push(call_id.clone());
+                            }
+                        }
                     }
                     Some(_) => {}
                 }
@@ -496,7 +502,11 @@ impl CallService {
         for (call_id, modem_id, modem_call_id) in ended {
             self.stop_remote_audio(&call_id, "call_ended");
             self.stop_agent_voice(&call_id);
+            self.close_preconnect(&call_id).await;
             self.release_bridge(modem_id, modem_call_id).await;
+        }
+        for call_id in agent_ringing_out {
+            self.pre_connect_outgoing_agent_voice(&call_id);
         }
         for call_id in agent_answered {
             self.start_answered_agent_voice(&call_id).await;
@@ -1083,6 +1093,7 @@ impl CallService {
         // An agent's voice or remote audio stream stops before the call's audio path goes away.
         self.stop_remote_audio(call_id, "call_ended");
         self.stop_agent_voice(call_id);
+        self.close_preconnect(call_id).await;
         let result = if self.is_unaccepted(&tracked.modem_id, &tracked.modem_call_id) {
             self.end_unaccepted(&tracked.modem_id, &tracked.modem_call_id)
                 .await

@@ -1693,6 +1693,7 @@ impl CallVoiceEngine {
 /// Starts the call's voice on its own thread (the streams block); the disclosure is the first thing said. A live voice
 /// that fails hands the call's streams to the cascade: it says the disclosure when the caller has not heard the live
 /// voice yet, else a short apology, and `on_fallback` gets the line the person reads about it.
+#[allow(clippy::too_many_arguments)]
 pub fn start_voice(
     conversation: Arc<AgentConversation>,
     parts: CallVoiceParts,
@@ -1700,6 +1701,7 @@ pub fn start_voice(
     greeting: String,
     engine: CallVoiceEngine,
     on_fallback: Box<dyn FnOnce(String) + Send>,
+    on_disclosure_played: Box<dyn FnOnce() + Send>,
     on_exit: Box<dyn FnOnce() + Send>,
 ) -> Result<std::thread::JoinHandle<()>, DaemonError> {
     config.voice_dir = parts.voice_dir.clone();
@@ -1738,6 +1740,7 @@ pub fn start_voice(
                 muted: Arc::clone(&conversation.muted),
             });
             conversation.attach_sink(Some(Arc::clone(&sink)));
+            let mut on_disclosure_played = Some(on_disclosure_played);
             let (capture, greeting) = match engine {
                 CallVoiceEngine::Cascade => (capture, Some(greeting)),
                 CallVoiceEngine::Live(live) => {
@@ -1750,6 +1753,7 @@ pub fn start_voice(
                         capture,
                         sink.clone(),
                         deadline,
+                        &mut on_disclosure_played,
                     )) {
                         LiveEnd::Ended => {
                             conversation.attach_sink(None);
@@ -1782,6 +1786,9 @@ pub fn start_voice(
                                 FallbackLine::Nothing => None,
                             };
                             if line.is_some() {
+                                if let Some(mark) = on_disclosure_played.take() {
+                                    mark();
+                                }
                                 conversation.greeting_playing(config.direction);
                             }
                             (capture, line)

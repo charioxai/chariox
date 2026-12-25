@@ -49,6 +49,10 @@ const EARLY_WORDS_CHUNK: usize = 5;
 /// How long a new live voice has to start its opening line. A voice that cannot talk (no credit, a refused key, a
 /// service error) fails within it, before the call depends on it.
 const OPENING_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+/// How long an answered outgoing call listens for the other side's first words before opening.
+const OUTGOING_ANSWER_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+/// Safety net after the callee finishes their opening word if the service does not start replying on its own.
+const OUTGOING_CALLEE_REPLY_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// Default retry backoffs when Live Voice fails transiently on call start.
 pub(crate) fn default_start_retry_backoffs() -> Vec<std::time::Duration> {
@@ -430,6 +434,19 @@ impl LiveCall {
             .await;
     }
 
+    /// Waits until the live voice service closes an idle pre-connected session.
+    pub async fn wait_closed(&mut self) -> String {
+        loop {
+            match self.actions.recv().await {
+                Ok(DuplexAction::Closed { reason }) => {
+                    return reason.unwrap_or_else(|| SESSION_CLOSED.to_owned())
+                }
+                Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+                Err(broadcast::error::RecvError::Closed) => return SESSION_CLOSED.to_owned(),
+            }
+        }
+    }
+
     /// Why the voice stopped when a send to it failed: the service's own reason when it closed the session first
     /// (the send then only finds the session gone), else the send's error.
     fn failure(&mut self, error: &DaemonError) -> String {
@@ -474,8 +491,22 @@ impl AgentToolInvoker for AskTheCallAgent {
 pub enum LiveStart {
     /// It says its opening line ([`LiveCall::open`]).
     Talking(LiveCall),
+    /// An answered outgoing call: listens for the callee's first words (or 1 s of silence) before greeting.
+    Listening(LiveCall),
     /// The phone says the opening line it has ready while the voice connects.
     Opening(Opening),
+}
+
+/// Outgoing post-answer listen-first gate: lets the callee say their name or greeting before the agent opens.
+#[derive(Clone, Copy)]
+enum OutgoingAnswerWait {
+    /// Waiting up to [`OUTGOING_ANSWER_WAIT`] (1 s) for the callee to speak first.
+    Waiting { since: Instant },
+    /// The callee spoke after answer; wait for their turn to end so we never talk over them.
+    CalleeSpeaking {
+        since: Instant,
+        last_voiced: Instant,
+    },
 }
 
 /// The agent's first words from the phone and the live voice that goes on after them (row 1845).
@@ -490,7 +521,7 @@ impl LiveStart {
     /// Lets go of a voice whose call never got it.
     pub async fn close(self) {
         match self {
-            Self::Talking(live) => live.close().await,
+            Self::Talking(live) | Self::Listening(live) => live.close().await,
             Self::Opening(opening) => opening.close().await,
         }
     }
@@ -589,6 +620,7 @@ pub async fn run_live_voice(
     capture: Box<dyn CallAudioCapture>,
     sink: Arc<dyn CallAudioSink>,
     deadline: tokio::time::Instant,
+    on_disclosure_played: &mut Option<Box<dyn FnOnce() + Send>>,
 ) -> LiveEnd {
     let stop_flag = Arc::new(AtomicBool::new(false));
     let (frame_tx, mut frame_rx) = mpsc::channel(CAPTURE_CHANNEL_CAPACITY);
@@ -640,6 +672,10 @@ pub async fn run_live_voice(
     let mut reply_playing = false;
     // A voice that says its opening line itself has it under way: `open` asked for it.
     let mut response_active = matches!(start, LiveStart::Talking(_));
+    let mut answer_wait =
+        matches!(start, LiveStart::Listening(_)).then(|| OutgoingAnswerWait::Waiting {
+            since: Instant::now(),
+        });
     let mut tick = tokio::time::interval(FRAME_INTERVAL);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut early = EarlyWords::default();
@@ -647,7 +683,7 @@ pub async fn run_live_voice(
     // nobody.
     let mut only_first_words = false;
     let mut live = match start {
-        LiveStart::Talking(live) => {
+        LiveStart::Talking(live) | LiveStart::Listening(live) => {
             schedule_warm_sink(&mut warm_task, &sink);
             live
         }
@@ -803,6 +839,8 @@ pub async fn run_live_voice(
     let mut dropped_replies = 0u32;
     let mut dropped_usage = ReplyUsage::default();
     let mut line_quiet_since = Instant::now();
+    let mut reply_released_at: Option<Instant> = None;
+    let mut speech_stopped_at: Option<Instant> = None;
     let failure: Option<DaemonError> = 'voice: loop {
         if conversation.cancelled() {
             break None;
@@ -832,6 +870,18 @@ pub async fn run_live_voice(
                     conversation.is_muted(),
                 );
                 conversation.caller_sound(&frame, voiced);
+                if voiced || caller_voice.voiced_frame() {
+                    if let Some(wait) = answer_wait {
+                        let since = match wait {
+                            OutgoingAnswerWait::Waiting { since }
+                            | OutgoingAnswerWait::CalleeSpeaking { since, .. } => since,
+                        };
+                        answer_wait = Some(OutgoingAnswerWait::CalleeSpeaking {
+                            since,
+                            last_voiced: Instant::now(),
+                        });
+                    }
+                }
                 if voiced {
                     caller_voiced_at = Some(Instant::now());
                     // The caller took the turn: held guidance shapes the voice's answer to it. A farewell is never
@@ -892,10 +942,43 @@ pub async fn run_live_voice(
                     }
                     // A session that is gone says so itself, with its reason.
                     let _ = live.sessions.release_reply(&live.owner_id, &live.session_id).await;
+                    reply_released_at = Some(Instant::now());
                 }
                 let caller_speaking = caller_turn_open
                     || caller_turn.waiting()
                     || caller_voiced_at.is_some_and(|at| at.elapsed() < CALLER_HANGOVER);
+                if let Some(wait) = answer_wait {
+                    let open_now = !caller_turn_open
+                        && !caller_turn.waiting()
+                        && !response_active
+                        && outbound.is_empty()
+                        && match wait {
+                            OutgoingAnswerWait::Waiting { since } => {
+                                since.elapsed() >= OUTGOING_ANSWER_WAIT
+                            }
+                            OutgoingAnswerWait::CalleeSpeaking { since, last_voiced } => {
+                                since.elapsed() >= OUTGOING_ANSWER_WAIT
+                                    && last_voiced.elapsed() >= CALLER_HANGOVER
+                                    && reply_released_at
+                                        .is_none_or(|at| at.elapsed() >= OUTGOING_CALLEE_REPLY_WAIT)
+                                    && speech_stopped_at
+                                        .is_none_or(|at| at.elapsed() >= OUTGOING_CALLEE_REPLY_WAIT)
+                            }
+                        };
+                    if open_now {
+                        answer_wait = None;
+                        let opening =
+                            DuplexGuidance::new("Say your opening line now.").with_speak_now(true);
+                        if let Err(error) = live
+                            .sessions
+                            .send_guidance(&live.owner_id, &live.session_id, opening)
+                            .await
+                        {
+                            break Some(error);
+                        }
+                        response_active = true;
+                    }
+                }
                 // Not every service says at once that the caller starts. While a goodbye waits and the line is quiet,
                 // the phone's own ear does.
                 let over_goodbye = held.is_some()
@@ -908,7 +991,12 @@ pub async fn run_live_voice(
                 let pause = if conversation.farewell_queued() { FAREWELL_SETTLE } else { GUIDANCE_PAUSE };
                 // A mute takes the voice from the caller at the sink; the person hears the reply out that is on the line.
                 let muted = conversation.is_muted();
-                if muted || response_active || !outbound.is_empty() || caller_speaking {
+                if muted
+                    || response_active
+                    || !outbound.is_empty()
+                    || caller_speaking
+                    || answer_wait.is_some()
+                {
                     line_quiet_since = Instant::now();
                 } else if line_quiet_since.elapsed() >= pause && !conversation.caller_first() {
                     if let Some(text) = held.take() {
@@ -935,6 +1023,11 @@ pub async fn run_live_voice(
                     ) {
                         break 'voice None;
                     }
+                    if spoke {
+                        if let Some(mark) = on_disclosure_played.take() {
+                            mark();
+                        }
+                    }
                 } else if response_active {
                     pacer.note_tick(Instant::now());
                 } else {
@@ -952,6 +1045,9 @@ pub async fn run_live_voice(
             }
             action = live.actions.recv() => match action {
                 Ok(DuplexAction::PlayAudio { pcm, sample_rate_hz }) => {
+                    answer_wait = None;
+                    reply_released_at = None;
+                    speech_stopped_at = None;
                     only_first_words = false;
                     if reply.replaced_by_the_new_one() {
                         outbound.truncate(reply.earlier);
@@ -991,7 +1087,8 @@ pub async fn run_live_voice(
                     // to 20 ms for the next pacer tick (row 1334).
                     if !reply.begun
                         && outbound.len() >= VAD_FRAME_BYTES
-                        && !write_due_playback(
+                    {
+                        if !write_due_playback(
                             &mut outbound,
                             &mut pacer,
                             sink.as_ref(),
@@ -1004,6 +1101,12 @@ pub async fn run_live_voice(
                             last_downlink_in_hz,
                         ) {
                             break 'voice None;
+                        }
+                        if spoke {
+                            if let Some(mark) = on_disclosure_played.take() {
+                                mark();
+                            }
+                        }
                     }
                 }
                 Ok(DuplexAction::StopPlayback) => {
@@ -1061,12 +1164,25 @@ pub async fn run_live_voice(
                     match mark {
                         DuplexMark::CallerSpeechStarted => {
                             caller_turn_open = true;
+                            reply_released_at = None;
+                            speech_stopped_at = None;
+                            if let Some(wait) = answer_wait {
+                                let since = match wait {
+                                    OutgoingAnswerWait::Waiting { since }
+                                    | OutgoingAnswerWait::CalleeSpeaking { since, .. } => since,
+                                };
+                                answer_wait = Some(OutgoingAnswerWait::CalleeSpeaking {
+                                    since,
+                                    last_voiced: now,
+                                });
+                            }
                             caller_turn.caller_started();
                             conversation.time(|timer| timer.caller_started());
                             conversation.set_speaking(talks || held.is_some(), Some(true));
                         }
                         DuplexMark::CallerSpeechStopped => {
                             caller_turn_open = false;
+                            speech_stopped_at = Some(now);
                             if live.early_replies {
                                 caller_turn.service_stopped(now);
                             } else {
@@ -1084,6 +1200,9 @@ pub async fn run_live_voice(
                         DuplexMark::CallerWordless => caller_turn.wordless(),
                         DuplexMark::ResponseStarted => {
                             // An answer means the caller's turn is over, also for a service that never marks its end.
+                            answer_wait = None;
+                            reply_released_at = None;
+                            speech_stopped_at = None;
                             caller_turn_open = false;
                             conversation.set_speaking(response_active || !outbound.is_empty() || held.is_some(), Some(false));
                             response_active = true;

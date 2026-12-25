@@ -4291,3 +4291,885 @@ async fn row_1845_a_mute_between_two_live_replies_holds_only_the_second() {
         "They open at nine."
     );
 }
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+#[derive(Clone)]
+struct PreconnectConnSpec {
+    connect_delay: Duration,
+    response_delay: Duration,
+    fail_at_setup: bool,
+    drop_after_setup: Option<Duration>,
+    transcript_on_speech: String,
+    reply_text: String,
+}
+
+impl Default for PreconnectConnSpec {
+    fn default() -> Self {
+        Self {
+            connect_delay: Duration::from_millis(400),
+            response_delay: Duration::from_millis(40),
+            fail_at_setup: false,
+            drop_after_setup: None,
+            transcript_on_speech: "Hello?".to_owned(),
+            reply_text: "Hello, this is an automated assistant calling on behalf of Miguel."
+                .to_owned(),
+        }
+    }
+}
+
+struct PreconnectStandIn {
+    url: String,
+    session_updates: Arc<AtomicUsize>,
+    response_creates: Arc<AtomicUsize>,
+    audio_appends: Arc<AtomicUsize>,
+    connections_accepted: Arc<AtomicUsize>,
+    server: tokio::task::JoinHandle<()>,
+}
+
+impl PreconnectStandIn {
+    async fn start(specs: Vec<PreconnectConnSpec>) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!(
+            "ws://{}/v1/realtime?model=gpt-realtime-2.1",
+            listener.local_addr().unwrap()
+        );
+        let session_updates = Arc::new(AtomicUsize::new(0));
+        let response_creates = Arc::new(AtomicUsize::new(0));
+        let audio_appends = Arc::new(AtomicUsize::new(0));
+        let connections_accepted = Arc::new(AtomicUsize::new(0));
+        let su = Arc::clone(&session_updates);
+        let rc = Arc::clone(&response_creates);
+        let aa = Arc::clone(&audio_appends);
+        let ca = Arc::clone(&connections_accepted);
+        let server = tokio::spawn(async move {
+            for spec in specs {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                ca.fetch_add(1, Ordering::SeqCst);
+                if !spec.connect_delay.is_zero() {
+                    tokio::time::sleep(spec.connect_delay).await;
+                }
+                let Ok(ws) = tokio_tungstenite::accept_async(stream).await else {
+                    continue;
+                };
+                let (mut write, mut read) = ws.split();
+                let mut speaking = false;
+                let mut silent_since: Option<Instant> = None;
+                let mut replied_to_speech = false;
+                let mut vad_tick = tokio::time::interval(Duration::from_millis(20));
+                loop {
+                    tokio::select! {
+                        _ = vad_tick.tick(), if speaking && !replied_to_speech => {
+                            if silent_since.is_some_and(|at| at.elapsed() >= Duration::from_millis(260)) {
+                                speaking = false;
+                                silent_since = None;
+                                replied_to_speech = true;
+                                let mut frames = vec![
+                                    json!({"type": "input_audio_buffer.speech_stopped"}),
+                                    json!({
+                                        "type": "conversation.item.input_audio_transcription.completed",
+                                        "transcript": spec.transcript_on_speech,
+                                    }),
+                                ];
+                                if !spec.response_delay.is_zero() {
+                                    tokio::time::sleep(spec.response_delay).await;
+                                }
+                                frames.extend(reply(&spec.reply_text));
+                                for item in frames {
+                                    if write.send(Message::Text(item.to_string().into())).await.is_err() {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        msg = read.next() => {
+                            let Some(Ok(Message::Text(text))) = msg else { break };
+                            let frame: Value = serde_json::from_str(&text).unwrap();
+                            let kind = frame["type"].as_str().unwrap_or_default();
+                            match kind {
+                                "session.update" => {
+                                    su.fetch_add(1, Ordering::SeqCst);
+                                    if spec.fail_at_setup {
+                                        let _ = write.send(Message::Text(no_credit().to_string().into())).await;
+                                        break;
+                                    }
+                                    let _ = write.send(Message::Text(json!({"type": "session.updated"}).to_string().into())).await;
+                                    if let Some(delay) = spec.drop_after_setup {
+                                        tokio::time::sleep(delay).await;
+                                        let _ = write.send(Message::Close(None)).await;
+                                        break;
+                                    }
+                                }
+                                "input_audio_buffer.append" => {
+                                    aa.fetch_add(1, Ordering::SeqCst);
+                                    if is_speech(&frame) {
+                                        silent_since = None;
+                                        if !speaking {
+                                            speaking = true;
+                                            replied_to_speech = false;
+                                            let _ = write.send(Message::Text(json!({"type": "input_audio_buffer.speech_started"}).to_string().into())).await;
+                                        }
+                                    } else if speaking && silent_since.is_none() {
+                                        silent_since = Some(Instant::now());
+                                    }
+                                }
+                                "response.create" => {
+                                    rc.fetch_add(1, Ordering::SeqCst);
+                                    if !spec.response_delay.is_zero() {
+                                        tokio::time::sleep(spec.response_delay).await;
+                                    }
+                                    for item in reply(&spec.reply_text) {
+                                        if write.send(Message::Text(item.to_string().into())).await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        Self {
+            url,
+            session_updates,
+            response_creates,
+            audio_appends,
+            connections_accepted,
+            server,
+        }
+    }
+}
+
+impl Drop for PreconnectStandIn {
+    fn drop(&mut self) {
+        self.server.abort();
+    }
+}
+
+fn outgoing_binding(phone: &Phone) -> AgentBinding {
+    AgentBinding {
+        owner_id: OWNER.into(),
+        live_voice: phone.live_voice.clone(),
+        session_id: "phone-room".into(),
+        agent_id: "call-agent".into(),
+        instruction: "Ask Miikka if he is free for coffee at four.".into(),
+        opening: None,
+        context: super::context::CallContext {
+            owner_name: Some("Miguel".into()),
+            owner_numbers: vec!["+15550100".into()],
+            party: super::context::CallParty::Unknown,
+        },
+        system_prompt_additions: None,
+    }
+}
+
+async fn place_and_ring_out(phone: &Phone, number: &str) -> (String, String) {
+    use super::modem::ModemBackend as _;
+    let super::book::PlaceOutcome::Placed(placed) = phone
+        .service
+        .place_for_agent(number, outgoing_binding(phone), talking_person())
+        .await
+        .unwrap()
+    else {
+        panic!("expected Placed outcome");
+    };
+    let dialled = phone
+        .modem
+        .list_calls("0")
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|c| c.number == number)
+        .expect("dialled call on modem");
+    phone
+        .modem
+        .set_call_state("0", &dialled.id, super::modem::ModemCallState::RingingOut)
+        .unwrap();
+    let changed = phone.service.reconcile(600).await.unwrap();
+    assert!(
+        changed
+            .iter()
+            .any(|c| c.call_id == placed.call_id && c.state == CallState::RingingOut),
+        "call must transition to RingingOut: {changed:?}"
+    );
+    (placed.call_id, dialled.id)
+}
+
+fn spawn_callee_audio(
+    voice_kit: Arc<super::voice_fixture::ScriptedVoiceKit>,
+    opened_before: usize,
+    answered_at: Instant,
+    segments: Vec<(u64, u64)>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let wait_limit = answered_at + Duration::from_secs(5);
+        while voice_kit.opened() <= opened_before && Instant::now() < wait_limit {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        if voice_kit.opened() <= opened_before {
+            return;
+        }
+        for (start_ms, end_ms) in segments {
+            let start_at = answered_at + Duration::from_millis(start_ms);
+            let end_at = answered_at + Duration::from_millis(end_ms);
+            if let Some(wait) = start_at.checked_duration_since(Instant::now()) {
+                tokio::time::sleep(wait).await;
+            }
+            while Instant::now() < end_at {
+                voice_kit.speech(1);
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        }
+    })
+}
+
+async fn wait_first_greeting_audio(sink: &BufferCallAudioSink, baseline: usize) -> Instant {
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while sink.total_bytes_written() <= baseline {
+        assert!(
+            Instant::now() < deadline,
+            "greeting audio never arrived on sink"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    Instant::now()
+}
+
+#[tokio::test]
+async fn outbound_preconnect_connects_while_ringing_silent_answer_waits_1s_without_connect_delay() {
+    let stand_in = PreconnectStandIn::start(vec![PreconnectConnSpec::default()]).await;
+    let phone = Phone::new(
+        "outbound-preconnect-silent",
+        Keys {
+            saved: vec!["openai"],
+            locked: false,
+        },
+        &stand_in.url,
+        LiveVoiceSettings::default(),
+    )
+    .await;
+    let (call_id, modem_call_id) = place_and_ring_out(&phone, "+15550101").await;
+
+    // Must connect during RingingOut without sending any speech or line audio.
+    until("pre-connect completes session.update while ringing", || {
+        stand_in.session_updates.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    assert_eq!(
+        phone.service.live_voice_sessions().active_session_count(),
+        1
+    );
+    assert_eq!(stand_in.response_creates.load(Ordering::SeqCst), 0);
+    assert_eq!(stand_in.audio_appends.load(Ordering::SeqCst), 0);
+    assert_eq!(phone.voice.sink.total_bytes_written(), 0);
+
+    // Callee answers and says nothing: FrameCapture streams silence automatically.
+    let baseline = phone.voice.sink.total_bytes_written();
+    let answered_at = Instant::now();
+    phone.modem.remote_answer("0", &modem_call_id).unwrap();
+    phone.service.reconcile(600).await.unwrap();
+
+    let first_audio = wait_first_greeting_audio(&phone.voice.sink, baseline).await;
+    let answer_to_greeting_ms = first_audio.duration_since(answered_at).as_millis();
+    eprintln!("MEASURE says_nothing: answer_to_greeting_ms={answer_to_greeting_ms}");
+    assert!(
+        answer_to_greeting_ms >= 950,
+        "silent callee must get ~1 s to say their name before greeting, got {answer_to_greeting_ms} ms"
+    );
+    assert!(
+        answer_to_greeting_ms < 1350,
+        "pre-connected outgoing call must not add 400 ms connect delay after 1 s wait, got {answer_to_greeting_ms} ms"
+    );
+    assert_eq!(stand_in.connections_accepted.load(Ordering::SeqCst), 1);
+
+    phone
+        .service
+        .hangup(&call_id, talking_person())
+        .await
+        .unwrap();
+    until("session closed after hangup", || {
+        phone.service.live_voice_sessions().active_session_count() == 0
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn outbound_preconnect_waits_for_callee_hello_at_300ms_without_talking_over() {
+    let stand_in = PreconnectStandIn::start(vec![PreconnectConnSpec {
+        transcript_on_speech: "Hello?".to_owned(),
+        ..Default::default()
+    }])
+    .await;
+    let phone = Phone::new(
+        "outbound-preconnect-hello-300ms",
+        Keys {
+            saved: vec!["openai"],
+            locked: false,
+        },
+        &stand_in.url,
+        LiveVoiceSettings::default(),
+    )
+    .await;
+    let (call_id, modem_call_id) = place_and_ring_out(&phone, "+15550102").await;
+    until("pre-connect ready while ringing", || {
+        stand_in.session_updates.load(Ordering::SeqCst) == 1
+    })
+    .await;
+
+    let baseline = phone.voice.sink.total_bytes_written();
+    let opened_before = phone.voice.opened();
+    let answered_at = Instant::now();
+    phone.modem.remote_answer("0", &modem_call_id).unwrap();
+    // 0..300 ms silence, 300..600 ms "Hello?", then silence
+    let feed = spawn_callee_audio(
+        Arc::clone(&phone.voice),
+        opened_before,
+        answered_at,
+        vec![(300, 600)],
+    );
+    phone.service.reconcile(600).await.unwrap();
+
+    let first_audio = wait_first_greeting_audio(&phone.voice.sink, baseline).await;
+    feed.abort();
+    let answer_to_greeting_ms = first_audio.duration_since(answered_at).as_millis();
+    eprintln!("MEASURE hello_at_300ms: answer_to_greeting_ms={answer_to_greeting_ms}");
+    assert!(
+        answer_to_greeting_ms >= 600,
+        "must not talk into callee's 'Hello?' (300..600 ms), got {answer_to_greeting_ms} ms"
+    );
+    assert_eq!(stand_in.connections_accepted.load(Ordering::SeqCst), 1);
+
+    phone
+        .service
+        .hangup(&call_id, talking_person())
+        .await
+        .unwrap();
+    until("session closed", || {
+        phone.service.live_voice_sessions().active_session_count() == 0
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn outbound_preconnect_waits_when_callee_says_name_and_keeps_talking() {
+    let stand_in = PreconnectStandIn::start(vec![PreconnectConnSpec {
+        transcript_on_speech: "Miikka speaking, how can I help you?".to_owned(),
+        ..Default::default()
+    }])
+    .await;
+    let phone = Phone::new(
+        "outbound-preconnect-name-talking",
+        Keys {
+            saved: vec!["openai"],
+            locked: false,
+        },
+        &stand_in.url,
+        LiveVoiceSettings::default(),
+    )
+    .await;
+    let (call_id, modem_call_id) = place_and_ring_out(&phone, "+15550103").await;
+    until("pre-connect ready while ringing", || {
+        stand_in.session_updates.load(Ordering::SeqCst) == 1
+    })
+    .await;
+
+    let baseline = phone.voice.sink.total_bytes_written();
+    let opened_before = phone.voice.opened();
+    let answered_at = Instant::now();
+    phone.modem.remote_answer("0", &modem_call_id).unwrap();
+    // 0..300 ms silence, 300..600 ms "Miikka", 600..900 ms brief pause, 900..1800 ms keeps talking
+    let feed = spawn_callee_audio(
+        Arc::clone(&phone.voice),
+        opened_before,
+        answered_at,
+        vec![(300, 600), (900, 1800)],
+    );
+    phone.service.reconcile(600).await.unwrap();
+
+    let first_audio = wait_first_greeting_audio(&phone.voice.sink, baseline).await;
+    feed.abort();
+    let answer_to_greeting_ms = first_audio.duration_since(answered_at).as_millis();
+    eprintln!("MEASURE name_and_keeps_talking: answer_to_greeting_ms={answer_to_greeting_ms}");
+    assert!(
+        answer_to_greeting_ms >= 1800,
+        "must not talk into callee's name + continuation (300..1800 ms), got {answer_to_greeting_ms} ms"
+    );
+
+    phone
+        .service
+        .hangup(&call_id, talking_person())
+        .await
+        .unwrap();
+    until("session closed", || {
+        phone.service.live_voice_sessions().active_session_count() == 0
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn outbound_preconnect_recognises_mailbox_without_talking_over() {
+    let stand_in = PreconnectStandIn::start(vec![PreconnectConnSpec {
+        transcript_on_speech:
+            "Hi, you have reached Miikka's voicemail. Please leave a message after the beep."
+                .to_owned(),
+        ..Default::default()
+    }])
+    .await;
+    let phone = Phone::new(
+        "outbound-preconnect-mailbox",
+        Keys {
+            saved: vec!["openai"],
+            locked: false,
+        },
+        &stand_in.url,
+        LiveVoiceSettings::default(),
+    )
+    .await;
+    let (call_id, modem_call_id) = place_and_ring_out(&phone, "+15550104").await;
+    until("pre-connect ready while ringing", || {
+        stand_in.session_updates.load(Ordering::SeqCst) == 1
+    })
+    .await;
+
+    let baseline = phone.voice.sink.total_bytes_written();
+    let opened_before = phone.voice.opened();
+    let answered_at = Instant::now();
+    phone.modem.remote_answer("0", &modem_call_id).unwrap();
+    // 0..200 ms silence, 200..2200 ms continuous mailbox greeting
+    let feed = spawn_callee_audio(
+        Arc::clone(&phone.voice),
+        opened_before,
+        answered_at,
+        vec![(200, 2200)],
+    );
+    phone.service.reconcile(600).await.unwrap();
+
+    let first_audio = wait_first_greeting_audio(&phone.voice.sink, baseline).await;
+    feed.abort();
+    let answer_to_greeting_ms = first_audio.duration_since(answered_at).as_millis();
+    eprintln!("MEASURE mailbox: answer_to_greeting_ms={answer_to_greeting_ms}");
+    assert!(
+        answer_to_greeting_ms >= 2200,
+        "must not talk over mailbox greeting (200..2200 ms), got {answer_to_greeting_ms} ms"
+    );
+    let lines = phone.service.lines(&call_id, 0);
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.text.to_ascii_lowercase().contains("voicemail")),
+        "mailbox transcript must still be recorded as today: {lines:?}"
+    );
+
+    phone
+        .service
+        .hangup(&call_id, talking_person())
+        .await
+        .unwrap();
+    until("session closed", || {
+        phone.service.live_voice_sessions().active_session_count() == 0
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn outbound_preconnect_closes_session_on_unanswered_busy_refused_hangup_and_takeover() {
+    let stand_in = PreconnectStandIn::start(vec![
+        PreconnectConnSpec {
+            connect_delay: Duration::from_millis(20),
+            ..Default::default()
+        };
+        6
+    ])
+    .await;
+    let phone = Phone::new(
+        "outbound-preconnect-endings",
+        Keys {
+            saved: vec!["openai"],
+            locked: false,
+        },
+        &stand_in.url,
+        LiveVoiceSettings::default(),
+    )
+    .await;
+
+    let cases: [(&str, &str); 6] = [
+        ("+15550201", "no-answer"),
+        ("+15550202", "busy"),
+        ("+15550203", "refused"),
+        ("+15550204", "remote-hangup"),
+        ("+15550205", "local-hangup"),
+        ("+15550206", "take-over"),
+    ];
+    for (idx, (number, ending)) in cases.iter().enumerate() {
+        let (call_id, modem_call_id) = place_and_ring_out(&phone, number).await;
+        until(&format!("pre-connect ready for {ending}"), || {
+            stand_in.session_updates.load(Ordering::SeqCst) == idx + 1
+        })
+        .await;
+        assert_eq!(
+            phone.service.live_voice_sessions().active_session_count(),
+            1
+        );
+        assert_eq!(stand_in.response_creates.load(Ordering::SeqCst), 0);
+        assert_eq!(stand_in.audio_appends.load(Ordering::SeqCst), 0);
+
+        match *ending {
+            "no-answer" | "busy" | "refused" => {
+                phone
+                    .modem
+                    .remote_terminate_with_reason("0", &modem_call_id, Some(ending))
+                    .unwrap();
+                phone.service.reconcile(600).await.unwrap();
+            }
+            "remote-hangup" => {
+                phone.modem.remote_hangup("0", &modem_call_id).unwrap();
+                phone.service.reconcile(600).await.unwrap();
+            }
+            "local-hangup" => {
+                phone
+                    .service
+                    .hangup(&call_id, talking_person())
+                    .await
+                    .unwrap();
+            }
+            "take-over" => {
+                phone
+                    .service
+                    .take_over(&call_id, talking_person())
+                    .await
+                    .unwrap();
+                phone
+                    .service
+                    .hangup(&call_id, talking_person())
+                    .await
+                    .unwrap();
+            }
+            _ => unreachable!(),
+        }
+        assert_eq!(
+            phone.service.live_voice_sessions().active_session_count(),
+            0,
+            "ending `{ending}` must close pre-connected live voice session at once"
+        );
+    }
+    assert_eq!(stand_in.response_creates.load(Ordering::SeqCst), 0);
+    assert_eq!(stand_in.audio_appends.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn outbound_preconnect_failed_early_connection_falls_back_to_connect_on_answer_and_cascade() {
+    // Part A: early connect fails at setup; post-answer connect succeeds.
+    let stand_in = PreconnectStandIn::start(vec![
+        PreconnectConnSpec {
+            connect_delay: Duration::from_millis(20),
+            fail_at_setup: true,
+            ..Default::default()
+        },
+        PreconnectConnSpec {
+            connect_delay: Duration::from_millis(40),
+            fail_at_setup: false,
+            ..Default::default()
+        },
+    ])
+    .await;
+    let phone = Phone::new(
+        "outbound-preconnect-fallback-after-answer",
+        Keys {
+            saved: vec!["openai"],
+            locked: false,
+        },
+        &stand_in.url,
+        LiveVoiceSettings::default(),
+    )
+    .await;
+    let (call_id, modem_call_id) = place_and_ring_out(&phone, "+15550301").await;
+    until("early connection attempted and failed", || {
+        stand_in.session_updates.load(Ordering::SeqCst) == 1
+            && phone.service.live_voice_sessions().active_session_count() == 0
+    })
+    .await;
+
+    let baseline = phone.voice.sink.total_bytes_written();
+    phone.modem.remote_answer("0", &modem_call_id).unwrap();
+    phone.service.reconcile(600).await.unwrap();
+    wait_first_greeting_audio(&phone.voice.sink, baseline).await;
+    assert_eq!(stand_in.connections_accepted.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        phone.service.open_call(&call_id).unwrap().audit.voice_mode,
+        CallVoiceMode::Duplex
+    );
+    phone
+        .service
+        .hangup(&call_id, talking_person())
+        .await
+        .unwrap();
+    until("session closed", || {
+        phone.service.live_voice_sessions().active_session_count() == 0
+    })
+    .await;
+
+    // Part B: both early and post-answer live connections fail -> Cascade fallback works as before.
+    let fail_both = PreconnectStandIn::start(vec![
+        PreconnectConnSpec {
+            connect_delay: Duration::from_millis(20),
+            fail_at_setup: true,
+            ..Default::default()
+        },
+        PreconnectConnSpec {
+            connect_delay: Duration::from_millis(20),
+            fail_at_setup: true,
+            ..Default::default()
+        },
+    ])
+    .await;
+    let phone_cascade = Phone::new(
+        "outbound-preconnect-cascade-fallback",
+        Keys {
+            saved: vec!["openai"],
+            locked: false,
+        },
+        &fail_both.url,
+        LiveVoiceSettings::default(),
+    )
+    .await;
+    let (call_id2, modem_call_id2) = place_and_ring_out(&phone_cascade, "+15550302").await;
+    until("early connection failed", || {
+        fail_both.session_updates.load(Ordering::SeqCst) == 1
+            && phone_cascade
+                .service
+                .live_voice_sessions()
+                .active_session_count()
+                == 0
+    })
+    .await;
+    phone_cascade
+        .modem
+        .remote_answer("0", &modem_call_id2)
+        .unwrap();
+    phone_cascade.service.reconcile(600).await.unwrap();
+    until("fell back to cascade when both connections failed", || {
+        phone_cascade
+            .service
+            .open_call(&call_id2)
+            .is_some_and(|call| call.audit.voice_mode == CallVoiceMode::Cascade)
+            && phone_cascade
+                .service
+                .live_voice_sessions()
+                .active_session_count()
+                == 0
+    })
+    .await;
+    phone_cascade
+        .service
+        .hangup(&call_id2, talking_person())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn outbound_preconnect_ringing_timeout_closes_session_and_falls_back_on_late_answer() {
+    let stand_in = PreconnectStandIn::start(vec![
+        PreconnectConnSpec {
+            connect_delay: Duration::from_millis(20),
+            ..Default::default()
+        },
+        PreconnectConnSpec {
+            connect_delay: Duration::from_millis(40),
+            ..Default::default()
+        },
+    ])
+    .await;
+    let phone = Phone::new(
+        "outbound-preconnect-ringing-timeout",
+        Keys {
+            saved: vec!["openai"],
+            locked: false,
+        },
+        &stand_in.url,
+        LiveVoiceSettings::default(),
+    )
+    .await;
+    // Compress the 60 s ringing limit so the test finishes in milliseconds.
+    assert_eq!(
+        phone.service.outgoing_preconnect_limit(),
+        Duration::from_secs(60)
+    );
+    phone
+        .service
+        .set_outgoing_preconnect_limit(Duration::from_millis(250));
+
+    let (call_id, modem_call_id) = place_and_ring_out(&phone, "+15550501").await;
+    until("pre-connect opened while ringing", || {
+        stand_in.session_updates.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    assert_eq!(stand_in.response_creates.load(Ordering::SeqCst), 0);
+    assert_eq!(stand_in.audio_appends.load(Ordering::SeqCst), 0);
+
+    // After the ringing limit expires, the session must close automatically while still ringing.
+    until("pre-connect closed on ringing limit", || {
+        phone.service.live_voice_sessions().active_session_count() == 0
+    })
+    .await;
+
+    // If the callee answers after the ringing limit closed the early session, fall back to
+    // connecting after answer cleanly.
+    let baseline = phone.voice.sink.total_bytes_written();
+    phone.modem.remote_answer("0", &modem_call_id).unwrap();
+    phone.service.reconcile(600).await.unwrap();
+    wait_first_greeting_audio(&phone.voice.sink, baseline).await;
+    assert_eq!(stand_in.connections_accepted.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        phone.service.open_call(&call_id).unwrap().audit.voice_mode,
+        CallVoiceMode::Duplex
+    );
+    phone
+        .service
+        .hangup(&call_id, talking_person())
+        .await
+        .unwrap();
+    until("late-answer session closed", || {
+        phone.service.live_voice_sessions().active_session_count() == 0
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn outbound_preconnect_line_drop_during_ringing_reconnects_on_answer() {
+    let stand_in = PreconnectStandIn::start(vec![
+        PreconnectConnSpec {
+            connect_delay: Duration::from_millis(20),
+            drop_after_setup: Some(Duration::from_millis(80)),
+            ..Default::default()
+        },
+        PreconnectConnSpec {
+            connect_delay: Duration::from_millis(40),
+            ..Default::default()
+        },
+    ])
+    .await;
+    let phone = Phone::new(
+        "outbound-preconnect-ringing-drop",
+        Keys {
+            saved: vec!["openai"],
+            locked: false,
+        },
+        &stand_in.url,
+        LiveVoiceSettings::default(),
+    )
+    .await;
+
+    let (call_id, modem_call_id) = place_and_ring_out(&phone, "+15550601").await;
+    until("pre-connect opened before dropping while ringing", || {
+        stand_in.session_updates.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    // The live voice connection drops during ringing before the callee answers: session closes
+    // cleanly, no audio or speech was sent, and the ringing call stays alive.
+    until(
+        "dropped pre-connect session cleaned up while ringing",
+        || phone.service.live_voice_sessions().active_session_count() == 0,
+    )
+    .await;
+    assert_eq!(stand_in.response_creates.load(Ordering::SeqCst), 0);
+    assert_eq!(stand_in.audio_appends.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        phone.service.open_call(&call_id).unwrap().state,
+        CallState::RingingOut
+    );
+
+    // Callee answers after the ringing drop: the call connects fresh after answer and greets.
+    let baseline = phone.voice.sink.total_bytes_written();
+    phone.modem.remote_answer("0", &modem_call_id).unwrap();
+    phone.service.reconcile(600).await.unwrap();
+    wait_first_greeting_audio(&phone.voice.sink, baseline).await;
+    assert_eq!(stand_in.connections_accepted.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        phone.service.open_call(&call_id).unwrap().audit.voice_mode,
+        CallVoiceMode::Duplex
+    );
+    phone
+        .service
+        .hangup(&call_id, talking_person())
+        .await
+        .unwrap();
+    until("reconnected session closed after hangup", || {
+        phone.service.live_voice_sessions().active_session_count() == 0
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn outbound_preconnect_sequential_calls_and_incoming_unchanged() {
+    let stand_in = PreconnectStandIn::start(vec![
+        PreconnectConnSpec {
+            connect_delay: Duration::from_millis(120),
+            ..Default::default()
+        };
+        3
+    ])
+    .await;
+    let phone = Phone::new(
+        "outbound-preconnect-sequential",
+        Keys {
+            saved: vec!["openai"],
+            locked: false,
+        },
+        &stand_in.url,
+        LiveVoiceSettings::default(),
+    )
+    .await;
+
+    // Call 1: outgoing busy -> 0 open sessions
+    let (_, m1) = place_and_ring_out(&phone, "+15550401").await;
+    until("call 1 preconnected", || {
+        stand_in.session_updates.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    phone
+        .modem
+        .remote_terminate_with_reason("0", &m1, Some("busy"))
+        .unwrap();
+    phone.service.reconcile(600).await.unwrap();
+    assert_eq!(
+        phone.service.live_voice_sessions().active_session_count(),
+        0
+    );
+
+    // Call 2: outgoing answered -> greets -> hangs up -> 0 open sessions
+    let (c2, m2) = place_and_ring_out(&phone, "+15550402").await;
+    until("call 2 preconnected", || {
+        stand_in.session_updates.load(Ordering::SeqCst) == 2
+    })
+    .await;
+    let b2 = phone.voice.sink.total_bytes_written();
+    phone.modem.remote_answer("0", &m2).unwrap();
+    phone.service.reconcile(600).await.unwrap();
+    wait_first_greeting_audio(&phone.voice.sink, b2).await;
+    phone.service.hangup(&c2, talking_person()).await.unwrap();
+    until("call 2 session closed", || {
+        phone.service.live_voice_sessions().active_session_count() == 0
+    })
+    .await;
+
+    // Call 3: incoming call unchanged (greets right after answer, no 1 s wait)
+    let b3 = phone.voice.sink.total_bytes_written();
+    let started = Instant::now();
+    let (c3, _, _) = phone.agent_answers().await.unwrap();
+    let first_in = wait_first_greeting_audio(&phone.voice.sink, b3).await;
+    let in_ms = first_in.duration_since(started).as_millis();
+    eprintln!("MEASURE incoming_unchanged: total_ms={in_ms}");
+    assert!(
+        in_ms < 800,
+        "incoming call must stay immediate without 1 s outgoing wait, got {in_ms} ms"
+    );
+    phone.service.hangup(&c3, talking_person()).await.unwrap();
+    until("call 3 session closed", || {
+        phone.service.live_voice_sessions().active_session_count() == 0
+    })
+    .await;
+}
