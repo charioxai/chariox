@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 use std::time::Duration;
 
 use super::local_mcp_call_audit;
@@ -100,6 +102,10 @@ impl KernelRuntimeState {
             auth_token,
             name,
         )?;
+        if let Some(agent_id) = run.agent_instance_id() {
+            self.hold_mcp_proxy_until_unlocked(run.session_id(), agent_id, &payload)
+                .await?;
+        }
         if let Some(tool) = run
             .remote_extension_manifest()
             .home_proxy_tool(name)

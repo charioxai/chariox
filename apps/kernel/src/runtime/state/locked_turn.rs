@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Row 1409 / row 2369: the owner spoke to an agent on the locked phone.
 //!
 //! One default-hold allowlist governs every path (MCP tools, Room commands, typed kernel
@@ -150,6 +152,20 @@ impl super::KernelRuntimeState {
         self.hold_until_unlocked(session_id, agent_id).await
     }
 
+    /// The door for external MCP proxy calls (`/mcp/proxy/<name>`), both local and
+    /// home-forwarded: holds `tools/call`, `resources/read`, and `prompts/get` while locked.
+    pub(crate) async fn hold_mcp_proxy_until_unlocked(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        payload: &serde_json::Value,
+    ) -> Result<(), DaemonError> {
+        if !self.device_services().is_locked() || !mcp_proxy_payload_waits(payload) {
+            return Ok(());
+        }
+        self.hold_until_unlocked(session_id, agent_id).await
+    }
+
     /// Refuses unconditionally while locked in a spoken turn (used for remote/other-machine
     /// gateway requests where nothing is light).
     pub(crate) fn refuse_while_locked(&self, agent_id: &str) -> Result<(), DaemonError> {
@@ -272,6 +288,20 @@ pub(crate) fn request_is_light(request: &LocalDaemonRequest) -> bool {
 
 pub(crate) fn request_waits(request: &LocalDaemonRequest) -> bool {
     !request_is_light(request)
+}
+
+/// Whether an external MCP proxy JSON-RPC payload invokes a tool or reads a resource/prompt
+/// (single object or JSON-RPC batch). Discovery/handshake methods (`initialize`, `tools/list`,
+/// `resources/list`, `prompts/list`, `notifications/*`) remain allowed so providers can boot.
+pub(crate) fn mcp_proxy_payload_waits(payload: &serde_json::Value) -> bool {
+    match payload {
+        serde_json::Value::Array(items) => items.iter().any(mcp_proxy_payload_waits),
+        serde_json::Value::Object(map) => matches!(
+            map.get("method").and_then(serde_json::Value::as_str),
+            Some("tools/call" | "resources/read" | "prompts/get")
+        ),
+        _ => false,
+    }
 }
 
 fn device_is_light(command: &DeviceCommand) -> bool {
@@ -606,5 +636,28 @@ mod tests {
             vec!["Call".to_string(), "Device".to_string()],
             "only Call and Device may have light arms in request_is_light"
         );
+    }
+
+    #[test]
+    fn row_2369_mcp_proxy_holds_tool_calls_resources_and_prompts_including_batches() {
+        for method in ["tools/call", "resources/read", "prompts/get"] {
+            let single = serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": method});
+            assert!(mcp_proxy_payload_waits(&single), "{method}");
+            let batch = serde_json::json!([
+                {"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+                {"jsonrpc": "2.0", "id": 2, "method": method}
+            ]);
+            assert!(mcp_proxy_payload_waits(&batch), "batch {method}");
+        }
+        for method in [
+            "initialize",
+            "tools/list",
+            "resources/list",
+            "prompts/list",
+            "ping",
+        ] {
+            let single = serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": method});
+            assert!(!mcp_proxy_payload_waits(&single), "{method}");
+        }
     }
 }

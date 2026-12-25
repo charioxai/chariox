@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! MP-08 / MP-09 / MP-10 / MP-11 A03: agent timers and watched processes.
 use super::*;
 use crate::durable_state::agent_lifecycle::{self as ledger, AgentTaskExecution, AgentWake};

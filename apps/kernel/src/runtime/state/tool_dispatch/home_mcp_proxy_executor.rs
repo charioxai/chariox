@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 use super::capability_registry::mcp_registry_for_workspace;
 use super::*;
 
@@ -40,6 +42,12 @@ impl KernelRuntimeState {
                 .await;
             return Err(error);
         }
+        self.hold_mcp_proxy_until_unlocked(
+            &context.home_session_id,
+            &context.home_agent_id,
+            &payload,
+        )
+        .await?;
         if let Some(cached) = self
             .begin_audited_home_extension_invocation(&context, &metadata, &tool)
             .await?

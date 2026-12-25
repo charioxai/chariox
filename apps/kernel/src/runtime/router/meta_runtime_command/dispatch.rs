@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 use super::agent_tree::PEER_LIFETIME;
 use super::request::*;
 use super::result::*;

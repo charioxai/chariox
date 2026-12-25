@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Device lock tests (Row 1013): PIN hashing, rate-limit backoff, persistence across restart,
 //! logind/ScreenSaver/backlight observation, and kernel refusal of device-screen requests while locked.
 use super::lock::LockController;

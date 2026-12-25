@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Row 1370: Assistants and Room agents reach phone surfaces (Recents/call history,
 //! Contacts, Notifications/Inbox, Settings) through contained on-demand room commands
 //! with zero context-budget growth, and reply in the language of the latest user message.

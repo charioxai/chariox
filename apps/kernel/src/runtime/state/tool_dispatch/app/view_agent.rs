@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Apps v2 A2: the runtime MCP tools through which an agent reads and drives
 //! backend-served App views. The kernel decides what may run from the signed
 //! declarations (`chariox_app_package::v2`); the App's backend answers.

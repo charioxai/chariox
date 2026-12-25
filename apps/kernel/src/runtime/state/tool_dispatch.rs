@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Runtime MCP tool dispatch.
 //!
 //! Provider tool calls enter here and are routed to workspace live sync handlers or other runtime-owned

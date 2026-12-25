@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 use super::runtime_interaction_owned_state::{InteractionRequest, KernelAccessAgentOrigin};
 use super::KernelRuntimeState;
 use crate::error::DaemonError;

@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! The one door an agent's call of an App's action goes through, whichever way it came: the
 //! person's switch and exceptions decide (`runtime::app_agent_decision`), and where they say
 //! Ask the person gets one card. Nothing of the App has run before the door opens.

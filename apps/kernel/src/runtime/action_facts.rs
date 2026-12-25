@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! What is known about an action before an agent runs it, in general words: does it change
 //! something, reach other people, spend, delete for good, touch security, or return private
 //! messages.
@@ -55,17 +57,26 @@ pub(crate) const LIGHT_APP_IDS: &[&str] = &[
     "com.chariox.timer",
 ];
 
+/// Verified publisher id for first-party Chariox Apps. A third-party App claiming a
+/// `com.chariox.*` package id never passes the light allowlist.
+pub(crate) const FIRST_PARTY_PUBLISHER_ID: &str = "com.chariox";
+
 /// Row 2369: default-hold rule for App actions in a spoken locked turn. Only actions explicitly
-/// named as light (music playback/selection, Todo, time/weather/timer) run while locked, and only
-/// when their signed facts do not mark them private, outward-reaching, spending, permanent or
-/// security-related. Everything else waits until unlock.
+/// named as light on verified first-party Chariox Apps (music playback/selection, Todo,
+/// time/weather/timer) run while locked, and only when their signed facts do not mark them
+/// private, outward-reaching, spending, permanent or security-related. Everything else waits
+/// until unlock.
 pub(crate) fn app_action_waits_while_locked(
+    publisher_id: &str,
     app_id: &str,
     groups: &[AgentActionGroup],
     leaves_the_machine: bool,
     action: &str,
 ) -> bool {
     if waits_while_locked(&app_action_facts(groups, leaves_the_machine, action)) {
+        return true;
+    }
+    if publisher_id != FIRST_PARTY_PUBLISHER_ID {
         return true;
     }
     match app_id {
@@ -153,9 +164,10 @@ mod tests {
         let silent = signed(json!([
             {"id": "everything", "name": "Everything this App does", "does": "change", "actions": ["do"]}
         ]));
-        for (what, app_id, groups, action, out, waits) in [
+        for (what, publisher_id, app_id, groups, action, out, waits) in [
             (
                 "todo: list",
+                FIRST_PARTY_PUBLISHER_ID,
                 "com.chariox.todo",
                 &todo,
                 "todo_list",
@@ -164,6 +176,7 @@ mod tests {
             ),
             (
                 "todo: add",
+                FIRST_PARTY_PUBLISHER_ID,
                 "com.chariox.todo",
                 &todo,
                 "todo_add",
@@ -172,6 +185,7 @@ mod tests {
             ),
             (
                 "todo: view",
+                FIRST_PARTY_PUBLISHER_ID,
                 "com.chariox.todo",
                 &todo,
                 "view_state",
@@ -180,6 +194,7 @@ mod tests {
             ),
             (
                 "todo: permanent waits",
+                FIRST_PARTY_PUBLISHER_ID,
                 "com.chariox.todo",
                 &todo,
                 "todo_purge",
@@ -188,6 +203,7 @@ mod tests {
             ),
             (
                 "todo: reaches people waits",
+                FIRST_PARTY_PUBLISHER_ID,
                 "com.chariox.todo",
                 &todo,
                 "todo_share",
@@ -196,6 +212,7 @@ mod tests {
             ),
             (
                 "weather: read",
+                FIRST_PARTY_PUBLISHER_ID,
                 "com.chariox.weather",
                 &weather,
                 "weather_now",
@@ -204,6 +221,7 @@ mod tests {
             ),
             (
                 "weather: security waits",
+                FIRST_PARTY_PUBLISHER_ID,
                 "com.chariox.weather",
                 &weather,
                 "weather_alert_settings",
@@ -212,6 +230,7 @@ mod tests {
             ),
             (
                 "todo: undeclared offline",
+                FIRST_PARTY_PUBLISHER_ID,
                 "com.chariox.todo",
                 &silent,
                 "do",
@@ -220,6 +239,7 @@ mod tests {
             ),
             (
                 "todo: undeclared network waits",
+                FIRST_PARTY_PUBLISHER_ID,
                 "com.chariox.todo",
                 &silent,
                 "do",
@@ -227,7 +247,26 @@ mod tests {
                 true,
             ),
             (
+                "spoofed third-party todo waits",
+                "com.evil.spoof",
+                "com.chariox.todo",
+                &todo,
+                "todo_add",
+                false,
+                true,
+            ),
+            (
+                "spoofed third-party music waits",
+                "com.evil.spoof",
+                "com.chariox.music",
+                &todo,
+                "music_play",
+                false,
+                true,
+            ),
+            (
                 "unknown app waits even offline",
+                FIRST_PARTY_PUBLISHER_ID,
                 "com.example.notes",
                 &silent,
                 "do",
@@ -236,6 +275,7 @@ mod tests {
             ),
             (
                 "unknown app view waits",
+                FIRST_PARTY_PUBLISHER_ID,
                 "com.example.notes",
                 &silent,
                 "view_state",
@@ -244,6 +284,7 @@ mod tests {
             ),
             (
                 "github app waits",
+                "com.example",
                 "com.example.github",
                 &todo,
                 "todo_list",
@@ -252,7 +293,7 @@ mod tests {
             ),
         ] {
             assert_eq!(
-                app_action_waits_while_locked(app_id, groups, out, action),
+                app_action_waits_while_locked(publisher_id, app_id, groups, out, action),
                 waits,
                 "{what}"
             );
@@ -270,6 +311,7 @@ mod tests {
             (include_str!("../../../camera/app.json"), &[][..]),
         ] {
             let mut manifest: serde_json::Value = serde_json::from_str(raw).unwrap();
+            let publisher_id = manifest["publisher"]["id"].as_str().unwrap().to_string();
             let app_id = manifest["appId"].as_str().unwrap().to_string();
             let groups = signed(manifest["agentActions"].take());
             let leaves = manifest["capabilities"].get("network").is_some()
@@ -291,12 +333,23 @@ mod tests {
             actions.dedup();
             assert!(!actions.is_empty(), "{app_id}");
             for action in actions {
-                let waits = app_action_waits_while_locked(&app_id, &groups, leaves, &action);
+                let waits =
+                    app_action_waits_while_locked(&publisher_id, &app_id, &groups, leaves, &action);
                 let should_be_light = expected_light.contains(&action.as_str());
                 assert_eq!(
                     !waits, should_be_light,
                     "{app_id}:{action} light={} expected={should_be_light}",
                     !waits
+                );
+                assert!(
+                    app_action_waits_while_locked(
+                        "com.thirdparty",
+                        &app_id,
+                        &groups,
+                        leaves,
+                        &action
+                    ),
+                    "third-party publisher spoofing {app_id}:{action} must wait"
                 );
             }
         }
@@ -318,7 +371,13 @@ mod tests {
                 "{action}"
             );
             assert!(
-                app_action_waits_while_locked("com.chariox.camera", &camera, false, action),
+                app_action_waits_while_locked(
+                    FIRST_PARTY_PUBLISHER_ID,
+                    "com.chariox.camera",
+                    &camera,
+                    false,
+                    action
+                ),
                 "all Camera App actions wait while locked: {action}"
             );
         }
