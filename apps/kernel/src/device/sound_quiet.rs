@@ -281,7 +281,8 @@ pub(super) async fn run_once(
                             saw_frame = true;
                         });
                         if saw_frame {
-                            session.reconcile(&graph, *call_active.borrow(), &is_browser_pid).await;
+                            let call_open = *call_active.borrow();
+                            session.reconcile(&graph, call_open, &is_browser_pid).await;
                         }
                     }
                 }
@@ -290,7 +291,8 @@ pub(super) async fn run_once(
                 if changed.is_err() {
                     break;
                 }
-                session.reconcile(&graph, *call_active.borrow(), &is_browser_pid).await;
+                let call_open = *call_active.borrow();
+                session.reconcile(&graph, call_open, &is_browser_pid).await;
             }
         }
     }
