@@ -14,7 +14,10 @@ use super::{Captions, NewConversation, VoiceConversations};
 use crate::config::UserCredentialVaultConfig;
 use crate::device::{DeviceEnvironment, DeviceServices};
 use crate::error::DaemonError;
-use crate::local::{VoiceCaptionSpeaker, VoiceConversationFeedEvent, VoiceConversationTarget};
+use crate::local::{
+    VoiceCaptionSpeaker, VoiceConversationFeedEvent, VoiceConversationState,
+    VoiceConversationTarget,
+};
 use crate::test_support::TestTempDir;
 use crate::voice_capabilities::duplex::{AgentToolInvoker, BoxFuture};
 use crate::voice_capabilities::{DuplexSessionManager, VaultKeyResolver};
@@ -510,10 +513,14 @@ async fn conversation_delivers_in_flight_pane_agent_answer_after_mid_work_drop()
 
     let mut got_audio = false;
     let mut got_caption = false;
+    let mut saw_speaking = false;
     tokio::time::timeout(Duration::from_secs(3), async {
         while !(got_audio && got_caption) {
             match watch.events.recv().await {
                 Ok(VoiceConversationFeedEvent::Audio { .. }) => got_audio = true,
+                Ok(VoiceConversationFeedEvent::State {
+                    state: VoiceConversationState::Speaking,
+                }) => saw_speaking = true,
                 Ok(VoiceConversationFeedEvent::Caption { text, .. })
                     if text.contains("Spoken on reconnected session.") =>
                 {
@@ -526,8 +533,83 @@ async fn conversation_delivers_in_flight_pane_agent_answer_after_mid_work_drop()
     .await
     .expect("reconnected session must speak the agent's answer aloud on the feed");
 
+    // Must not stay stuck in Thinking while speaking or after the detached answer finishes.
+    assert!(
+        saw_speaking,
+        "conversation must transition out of Thinking to Speaking when detached answer plays"
+    );
+    until(
+        "conversation returns to Listening after detached answer finishes",
+        || {
+            conversations
+                .list("owner-1")
+                .into_iter()
+                .find(|v| v.conversation_id == view.conversation_id)
+                .is_some_and(|v| v.state == VoiceConversationState::Listening)
+        },
+    )
+    .await;
+
     conversations
         .end("owner-1", &view.conversation_id, "done")
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn conversation_end_succeeds_when_duplex_session_is_already_removed() {
+    let dir = TestTempDir::new("conv-end-unknown-session");
+    let standin = StandInRealtime::start(&[ScriptMode::Normal]).await;
+    let sessions =
+        DuplexSessionManager::with_test_config(Arc::new(TestKeys), Some(standin.url.clone()), 2, 4);
+    let device = Arc::new(DeviceServices::new(DeviceEnvironment::without_buses(
+        dir.path(),
+    )));
+    let conversations = VoiceConversations::with_reconnect_backoffs(
+        Arc::clone(&sessions),
+        device,
+        vec![Duration::from_millis(10)],
+    );
+    let invoker: Arc<dyn AgentToolInvoker> = Arc::new(SlowPaneAgent {
+        started: Arc::new(Notify::new()),
+        release: Arc::new(Notify::new()),
+        reply: "ok".into(),
+    });
+    let view = conversations
+        .start(NewConversation {
+            owner_id: "owner-1".into(),
+            from_device_screen: false,
+            target: VoiceConversationTarget {
+                session_id: "room-1".into(),
+                agent_id: "agent-1".into(),
+            },
+            agent_name: "Assistant".into(),
+            provider_id: "openai".into(),
+            voice: Some("marin".into()),
+            vault: None,
+            invoker,
+        })
+        .await
+        .unwrap();
+    until("conn 1 ready", || {
+        !standin.received("session.update").is_empty()
+    })
+    .await;
+
+    // Simulate the race where DuplexSessionManager already removed the dropped session
+    // before run_live_conversation clears active_session_id (e.g. during resolve_drop_reason).
+    let open = conversations
+        .owned("owner-1", &view.conversation_id)
+        .unwrap();
+    let sid = open
+        .shared
+        .active_session_id()
+        .expect("active session id must be set");
+    sessions.stop_session("owner-1", &sid).await.unwrap();
+    open.shared.set_active_session_id(Some(sid));
+
+    conversations
+        .end("owner-1", &view.conversation_id, "done")
+        .await
+        .expect("ending a conversation whose duplex session was already removed must return Ok");
 }
