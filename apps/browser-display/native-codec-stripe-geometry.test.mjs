@@ -21,11 +21,21 @@ function resolveCodecDir() {
  candidates.push('/usr/lib/x86_64-linux-gnu','/usr/lib/aarch64-linux-gnu','/usr/lib64','/usr/lib');
  return candidates.find(dir=>existsSync(join(dir,'libdrm.so.2'))&&existsSync(join(dir,'libva.so.2')));
 }
+function resolveOpenh264(codecDir) {
+ const explicit=process.env.CHARIOX_BROWSER_DISPLAY_OPENH264;
+ if(explicit) return existsSync(explicit)?explicit:null;
+ if(codecDir&&existsSync(join(codecDir,'libopenh264.so.8'))) return join(codecDir,'libopenh264.so.8');
+ return null;
+}
 try {
+ const codecDir=resolveCodecDir();
+ const openh264=resolveOpenh264(codecDir);
+ if(!openh264) {
+  throw new Error('Missing OpenH264 ABI 8 library (libopenh264.so.8); run `python3 apps/kernel/slice-linux-docker/docker/install-display-codec.py --root <dir>` and set CHARIOX_BROWSER_DISPLAY_OPENH264=<dir>/libopenh264.so.8.');
+ }
  cc(...includes,'-c',join(source,'codec.c'),'-o',join(root,'codec.o'));
  cc('-c',join(source,'openh264.c'),'-o',join(root,'openh264.o'));
  cc(...includes,fileURLToPath(new URL('./native-codec-stripe-geometry.c',import.meta.url)),join(root,'codec.o'),join(root,'openh264.o'),...libraries,'-Wl,-Bstatic','-lyuv','-Wl,-Bdynamic','-ldl','-lpthread','-lm','-o',join(root,'regression'));
- const codecDir=resolveCodecDir();
  const env={...process.env,CHARIOX_BROWSER_DISPLAY_SOFTWARE:'1',...(codecDir?{CHARIOX_BROWSER_DISPLAY_CODEC_DIR:codecDir}:{})};delete env.CHARIOX_BROWSER_DISPLAY_SOFTWARE_ENCODER;
  for(const height of [800,1600]) {
   execFileSync(join(root,'regression'),[String(height),root],{stdio:'inherit',env});
