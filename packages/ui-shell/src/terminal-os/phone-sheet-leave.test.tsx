@@ -54,9 +54,9 @@ test("row 1394: a sheet pulled down takes its shade along, and leaves with movem
   const drag = createSheetDrag(() => ({ sheet, scrim: null }), () => { dismissed += 1 })
   const at = (clientY: number, timeStamp: number) => ({ clientY, timeStamp, pointerId: 1, isPrimary: true, button: 0, target: sheet, currentTarget: {} }) as never
   drag.onPointerDown(at(0, 0)); drag.onPointerMove(at(200, 100)); drag.onPointerUp(at(200, 110))
-  assert.equal(layer.style.backgroundColor, "transparent"); assert.match(layer.style.transition, /background-color 140ms/)
+  assert.equal(layer.dataset.sheetDismissing, ""); assert.equal(layer.style.backgroundColor, "")
   sheet.dispatchEvent(Object.assign(new window.Event("transitionend"), { propertyName: "transform" }))
-  assert.equal(dismissed, 1); assert.equal(layer.style.backgroundColor, ""); assert.equal(sheet.dataset.sheetGone, "")
+  assert.equal(dismissed, 1); assert.equal(layer.dataset.sheetDismissing, undefined); assert.equal(sheet.dataset.sheetGone, "")
   await close()
   assert.equal(layer.dataset.leaving, undefined, "it is already gone"); assert.equal(sheet.dataset.sheetGone, undefined)
 })
@@ -135,6 +135,6 @@ test("row 1394: a menu pulled down over a sheet fades its own shade and leaves t
   const drag = createSheetDrag(() => ({ sheet: menu!, scrim: scrim! }), () => {})
   const at = (clientY: number, timeStamp: number) => ({ clientY, timeStamp, pointerId: 1, isPrimary: true, button: 0, target: menu, currentTarget: {} }) as never
   drag.onPointerDown(at(0, 0)); drag.onPointerMove(at(200, 100)); drag.onPointerUp(at(200, 110))
-  assert.equal(scrim!.style.opacity, "0"); assert.equal(layer.style.backgroundColor, "")
+  assert.equal(scrim!.style.opacity, "0"); assert.equal(layer.dataset.sheetDismissing, undefined)
   drag.cancel()
 })
