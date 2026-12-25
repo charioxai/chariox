@@ -582,11 +582,11 @@ impl KernelRuntimeState {
             .resolve_app_prompt_target(owner, &agent.agent_id, Some(&agent.session_id))
             .map_err(|(code, message)| crate::voice::refuse(code, message, false))?;
         // A phone that anyone can open with a swipe protects nothing: there nothing waits.
-        // Register every press-to-talk turn when a PIN is configured: `locked_turn()` checks
-        // `is_locked()`, so an unlocked turn stays unguarded unless the phone locks in between.
+        // A turn spoken on an unlocked phone counts like a typed turn and is not held if the
+        // phone locks afterwards (row 2429); only turns started while locked with a PIN wait.
         let device = self.device_services();
         let guarded = device.is_locked() && device.is_pin_configured();
-        if device.is_pin_configured() {
+        if guarded {
             device.spoken_turns().add(&prompt_id);
         }
         let prompt = crate::session::PromptQueueItem::new(
@@ -598,6 +598,26 @@ impl KernelRuntimeState {
         )
         .with_hidden_system_context(if guarded { SPOKEN_WHILE_LOCKED } else { "" });
         self.submit_app_agent_prompt(session_id, prompt).await
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        not(chariox_device_unsupported),
+        any(test, feature = "test-support")
+    ))]
+    pub async fn ask_spoken_for_test(
+        &self,
+        owner: &str,
+        session_id: &str,
+        agent_id: &str,
+        words: &str,
+    ) -> Result<String, crate::error::DaemonError> {
+        let agent = TalkAgent {
+            session_id: session_id.to_owned(),
+            agent_id: agent_id.to_owned(),
+            name: String::new(),
+        };
+        self.ask_spoken(owner, &agent, words).await
     }
 
     /// The person reads in the agent's Room why their chosen voice did not speak.

@@ -2834,7 +2834,7 @@ async fn row_2429_unlocked_talk_stays_unlocked_and_locking_in_between_restores_l
     let own_status = harness
         .dispatch(
             KernelCommandSource::LocalCli,
-            local_terminal,
+            local_terminal.clone(),
             true,
             LocalDaemonRequest::Device(DeviceRequest {
                 command: DeviceCommand::Lock(LockCommand::Status),
@@ -2877,6 +2877,72 @@ async fn row_2429_unlocked_talk_stays_unlocked_and_locking_in_between_restores_l
         remote_lock.talk.is_none(),
         "remote status must not carry phone talk state"
     );
+
+    // Router must still refuse starting unlocked talk from the page (the hardware power key owns
+    // starting it), refuse remote stop-talk, and allow stopping/closing unlocked talk from the
+    // phone's own screen (touch Stop/Close on UnlockedTalkPanel).
+    let start_from_page = harness
+        .dispatch(
+            KernelCommandSource::LocalCli,
+            local_terminal.clone(),
+            true,
+            LocalDaemonRequest::Device(DeviceRequest {
+                command: DeviceCommand::Lock(LockCommand::Talk { on: true }),
+            }),
+        )
+        .await;
+    assert!(
+        start_from_page.is_err(),
+        "page must not start unlocked talk via LockCommand::Talk {{ on: true }}"
+    );
+    let stop_from_remote = harness
+        .dispatch(
+            KernelCommandSource::RelayClient,
+            relay_caller("remote-laptop-thumbprint"),
+            false,
+            LocalDaemonRequest::Device(DeviceRequest {
+                command: DeviceCommand::Lock(LockCommand::Talk { on: false }),
+            }),
+        )
+        .await;
+    assert!(
+        stop_from_remote.is_err(),
+        "remote client must not stop phone talk via LockCommand::Talk {{ on: false }}"
+    );
+    harness
+        .dispatch(
+            KernelCommandSource::LocalCli,
+            local_terminal.clone(),
+            true,
+            LocalDaemonRequest::Device(DeviceRequest {
+                command: DeviceCommand::Lock(LockCommand::Talk { on: false }),
+            }),
+        )
+        .await
+        .expect("phone screen Stop/Close must be allowed to end unlocked talk");
+    let stop_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while device.talk().is_some() {
+        assert!(
+            tokio::time::Instant::now() < stop_deadline,
+            "touch Stop/Close via router must clear unlocked talk"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // Re-trigger unlocked talk so we also verify locking the phone in between clears it and
+    // re-enables locked rules.
+    device
+        .handle(DeviceCommand::Lock(LockCommand::Talk { on: true }))
+        .await
+        .unwrap();
+    let restart_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while device.talk().is_none() {
+        assert!(
+            tokio::time::Instant::now() < restart_deadline,
+            "restarted unlocked talk never showed a state"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 
     // Locking the phone in between clears the unlocked talk state and re-enables locked rules.
     device

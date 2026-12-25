@@ -1493,23 +1493,6 @@ pub mod linux {
             loop {
                 tokio::select! {
                     biased;
-                    _ = async {
-                        match pending_lock_deadline {
-                            Some(deadline) => tokio::time::sleep_until(deadline).await,
-                            None => std::future::pending::<()>().await,
-                        }
-                    } => {
-                        pending_lock_deadline = None;
-                        if !controller.talk_active_or_just_ended(TALK_END_LOCK_GRACE)
-                            && controller.lock_from_power_or_sleep().await
-                        {
-                            log_info(
-                                "device locked by power button",
-                                serde_json::json!({ "device": path.display().to_string() }),
-                            );
-                            tell.changed();
-                        }
-                    }
                     changed = talk_press_rx.changed(), if pending_lock_deadline.is_some() => {
                         if changed.is_ok() && talk_press_rx.borrow_and_update().is_some() {
                             pending_lock_deadline = None;
@@ -1566,6 +1549,23 @@ pub mod linux {
                             Ok(Err(err)) if err.kind() == std::io::ErrorKind::Interrupted => continue,
                             Ok(Err(_)) => break,
                             Err(_would_block) => continue,
+                        }
+                    }
+                    _ = async {
+                        match pending_lock_deadline {
+                            Some(deadline) => tokio::time::sleep_until(deadline).await,
+                            None => std::future::pending::<()>().await,
+                        }
+                    } => {
+                        pending_lock_deadline = None;
+                        if !controller.talk_active_or_just_ended(TALK_END_LOCK_GRACE)
+                            && controller.lock_from_power_or_sleep().await
+                        {
+                            log_info(
+                                "device locked by power button",
+                                serde_json::json!({ "device": path.display().to_string() }),
+                            );
+                            tell.changed();
                         }
                     }
                 }
