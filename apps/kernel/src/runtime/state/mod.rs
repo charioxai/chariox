@@ -1083,6 +1083,8 @@ mod provider_turn_adoption;
 mod saving_stopped_tests;
 mod skills_catalog_runtime;
 mod voice_runtime;
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+mod wake_word;
 pub(crate) use skills_catalog_runtime::control_capabilities;
 pub(crate) use voice_runtime::PromptAnswer;
 mod skills_dispatch;

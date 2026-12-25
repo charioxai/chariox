@@ -29,6 +29,11 @@ export function kernelTalksWhileLocked(kernel: OutlineKernel): boolean {
   return kernel.connectivity.state === "connected" && (kernel.connectivity.protocol ?? 0) >= 1065
 }
 
+/** Local 1102: opt-in "Hey phone" wake word while locked. */
+export function kernelSupportsHeyPhoneWhileLocked(kernel: OutlineKernel): boolean {
+  return kernel.connectivity.state === "connected" && (kernel.connectivity.protocol ?? 0) >= 1102
+}
+
 /** True only when the kernel is connected and explicitly speaks an older protocol below 1040. */
 export function kernelRefusesDeviceLock(kernel: OutlineKernel): boolean {
   return kernel.connectivity.state === "connected"
@@ -139,6 +144,8 @@ export function parseDeviceLockState(value: unknown): DeviceLockState | null {
     ...(value.sound ? { sound: value.sound } : {}),
     ...(talk ? { talk } : {}),
     ...(typeof value.talk_while_locked === "boolean" ? { talk_while_locked: value.talk_while_locked } : {}),
+    ...(typeof value.hey_phone_while_locked === "boolean" ? { hey_phone_while_locked: value.hey_phone_while_locked } : {}),
+    ...(typeof value.hey_phone_status === "string" && value.hey_phone_status.length > 0 ? { hey_phone_status: value.hey_phone_status } : {}),
   }
 }
 
@@ -206,6 +213,7 @@ export interface KernelDeviceLock {
   unlock(pin: string): Promise<DeviceLockState>
   talk(on: boolean): Promise<DeviceLockState>
   setTalkWhileLocked(on: boolean): Promise<DeviceLockState>
+  setHeyPhoneWhileLocked(on: boolean): Promise<DeviceLockState>
   setPin(params: { readonly currentPin?: string; readonly newPin: string }): Promise<DeviceLockState>
   clearPin(currentPin: string): Promise<DeviceLockState>
   setAutoLock(seconds: number | null): Promise<DeviceLockState>
@@ -224,6 +232,7 @@ export function startKernelDeviceLock(send: DeviceLockSender): KernelDeviceLock 
     unlock: pin => call({ action: "unlock", pin }),
     talk: on => call({ action: "talk", on }),
     setTalkWhileLocked: on => call({ action: "set_talk_while_locked", on }),
+    setHeyPhoneWhileLocked: on => call({ action: "set_hey_phone_while_locked", on }),
     setPin: ({ currentPin, newPin }) => call({
       action: "set_pin",
       ...(currentPin !== undefined ? { current_pin: currentPin } : {}),

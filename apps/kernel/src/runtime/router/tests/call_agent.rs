@@ -5016,6 +5016,7 @@ fn locked_device_screen_answers_incoming_call_by_agent_with_default_instruction_
         for command in [
             crate::local::LockCommand::TalkTo { agent: None },
             crate::local::LockCommand::SetTalkWhileLocked { on: true },
+            crate::local::LockCommand::SetHeyPhoneWhileLocked { on: true },
         ] {
             rig.harness
                 .dispatch_with_caller(

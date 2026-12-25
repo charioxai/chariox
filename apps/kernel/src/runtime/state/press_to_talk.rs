@@ -23,24 +23,26 @@ const SPOKEN_TURN: &str = "Spoken request from speech-to-text; watch for phoneti
      Your answer is read aloud: reply in the language the person spoke, in one short plain sentence stating what you \
      did, and do not read back or quote the body of an email or text you sent unless asked.";
 
-/// The agent is told in this turn only. Its steps are held by the machine; this is about the ways around them.
+/// Spoken turns on the locked phone use the kernel's PIN wait for restricted actions; the agent
+/// calls the tool directly and never tells the person "I can't, unlock first".
 #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
 const SPOKEN_WHILE_LOCKED: &str = "Spoken on the locked phone from speech-to-text; watch for phonetic mishearings of \
      names and languages (such as 'finish' for 'Finnish' or 'polish' for 'Polish') and keep each recipient's exact \
-     spelling from Contacts. Do not send, call, pay or delete for good through a browser, the computer, commands, \
-     connectors or scripts. Use the App or Chariox's own function; it waits for the unlock by itself. Your answer is \
-     read aloud: reply in the language the person spoke, in one short plain sentence, and do not read back or quote a \
-     message body unless asked.";
+     spelling from Contacts. Call the App or Chariox tool directly; when an action needs the PIN, the phone asks the \
+     person for the PIN and runs it once entered. Never tell the person you cannot do it or ask them to unlock first. \
+     Do not send, call, pay or delete for good through a browser, the computer, commands, connectors or scripts. Your \
+     answer is read aloud: reply in the language the person spoke, in one short plain sentence, and do not read back \
+     or quote a message body unless asked.";
 
 /// As much of an answer as the lock screen shows and one breath of listening takes in.
 #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
 const SHOWN_CHARS: usize = 600;
 
 #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
-struct TalkAgent {
-    session_id: String,
-    agent_id: String,
-    name: String,
+pub(super) struct TalkAgent {
+    pub(super) session_id: String,
+    pub(super) agent_id: String,
+    pub(super) name: String,
 }
 
 /// The agent's answer to one prompt, sentence by sentence while it is written.
@@ -131,6 +133,88 @@ impl Reply {
     }
 }
 
+/// Picks a short spoken PIN prompt matching the language of the person's spoken words.
+pub fn spoken_pin_prompt_for_text(text: &str) -> &'static str {
+    let lower = text.to_lowercase();
+    let words: std::collections::HashSet<&str> = lower
+        .split(|c: char| !c.is_alphabetic())
+        .filter(|w| !w.is_empty())
+        .collect();
+    let es_hits = [
+        "envía",
+        "envia",
+        "llama",
+        "manda",
+        "correo",
+        "mensaje",
+        "mensajes",
+        "dime",
+        "abre",
+        "busca",
+        "cuál",
+        "cual",
+        "qué",
+        "que",
+        "para",
+        "por",
+        "favor",
+        "hola",
+        "con",
+        "mis",
+        "mi",
+        "último",
+        "ultimo",
+        "teléfono",
+        "telefono",
+    ]
+    .iter()
+    .filter(|w| words.contains(**w))
+    .count()
+        + usize::from(lower.contains('¿') || lower.contains('¡') || lower.contains('ñ'));
+    if es_hits >= 2 {
+        return "Introduce tu PIN para continuar.";
+    }
+    let de_hits = [
+        "sende",
+        "schick",
+        "schicke",
+        "ruf",
+        "rufe",
+        "nachricht",
+        "bitte",
+        "öffne",
+        "suche",
+        "meine",
+        "mein",
+        "und",
+        "mit",
+        "an",
+    ]
+    .iter()
+    .filter(|w| words.contains(**w))
+    .count()
+        + usize::from(
+            lower.contains('ß')
+                || lower.contains('ä')
+                || lower.contains('ö')
+                || lower.contains('ü'),
+        );
+    if de_hits >= 2 {
+        return "Bitte gib deine PIN ein, um fortzufahren.";
+    }
+    let fr_hits = [
+        "envoie", "appelle", "ouvre", "cherche", "courriel", "bonjour", "merci", "avec", "pour",
+        "mes", "mon",
+    ]
+    .iter()
+    .filter(|w| words.contains(**w))
+    .count();
+    if fr_hits >= 2 {
+        return "Entre ton code PIN pour continuer.";
+    }
+    "Please enter your PIN to continue."
+}
+
 #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
 fn is_fresh(pressed_ms: u64) -> bool {
     let age_ms = crate::device_interface::since_boot_ms().map(|now| now.saturating_sub(pressed_ms));
@@ -152,7 +236,11 @@ impl KernelRuntimeState {
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
     pub(super) async fn run_press_to_talk(&self) {
         self.keep_speech_loaded();
-        tokio::join!(self.listen_to_presses(), self.load_speech_while_locked());
+        tokio::join!(
+            self.listen_to_presses(),
+            self.listen_for_hey_phone(),
+            self.load_speech_while_locked()
+        );
     }
 
     /// So that the first question does not wait for a model either.
@@ -248,7 +336,7 @@ impl KernelRuntimeState {
     }
 
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
-    async fn call_opens(&self) {
+    pub(super) async fn call_opens(&self) {
         let calls = &self.owned.calls;
         loop {
             let seen = calls.changes().sequence();
@@ -557,7 +645,7 @@ impl KernelRuntimeState {
 
     /// The agent on the phone's screen, and otherwise the default Assistant.
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
-    fn talk_agent(&self, owner: &str) -> Option<TalkAgent> {
+    pub(super) fn talk_agent(&self, owner: &str) -> Option<TalkAgent> {
         let on_screen = self.device_services().talk_to().and_then(|agent| {
             let (session_id, _, _) = self
                 .resolve_app_prompt_target(owner, &agent.agent_id, Some(&agent.session_id))
@@ -626,6 +714,36 @@ impl KernelRuntimeState {
     }
 
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+    pub(super) async fn listen_on_lock_screen_from<S: tokio::io::AsyncRead + Unpin>(
+        &self,
+        agent: &str,
+        recorder: S,
+        voice: Option<Arc<dyn crate::calls::caller_voice::CallerVoiceCheck>>,
+    ) -> (LockTalk, bool) {
+        use crate::voice::press_to_talk::listen;
+        let device = self.device_services();
+        let named = |talk| LockTalk {
+            agent: agent.to_owned(),
+            ..talk
+        };
+        let dictation = self.dictation_service();
+        if !dictation.model_ready() {
+            return (named(LockTalk::new(LockTalkState::NoSpeechModel)), false);
+        }
+        let transcriber: Arc<dyn crate::calls::CallTranscriber> =
+            Arc::new(crate::calls::LocalCallTranscriber::for_phone_call(
+                dictation,
+                &self.kernel_owner_user_id(),
+            ));
+        // Most often they are loaded already.
+        let locked = self.device_services_arc();
+        self.load_speech(voice.clone(), move || locked.is_locked());
+        let show = |talk| device.show_talk(Some(named(talk)));
+        let heard = named(listen(recorder, Arc::clone(&transcriber), voice, show).await);
+        (heard, transcriber.remote_network_failed())
+    }
+
+    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
     fn load_speech(
         &self,
         check: Option<Arc<dyn crate::calls::caller_voice::CallerVoiceCheck>>,
@@ -655,7 +773,13 @@ impl KernelRuntimeState {
     /// sentence by sentence while the agent writes. When offline or the agent cannot answer in time, speaks a short
     /// localized notice aloud via the phone's own voice so the person never gets silence.
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
-    async fn answer_aloud(&self, owner: &str, agent: &TalkAgent, words: String, stt_offline: bool) {
+    pub(super) async fn answer_aloud(
+        &self,
+        owner: &str,
+        agent: &TalkAgent,
+        words: String,
+        stt_offline: bool,
+    ) {
         use crate::voice::press_to_talk::{
             ask_error_spoken_line, collect_spoken_answer, offline_spoken_reply, SpokenSentenceFeed,
             OFFLINE_FIRST_SENTENCE_WAIT,
@@ -742,7 +866,7 @@ impl KernelRuntimeState {
     }
 
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
-    async fn speak_locked_line(
+    pub(super) async fn speak_locked_line(
         &self,
         owner: &str,
         agent: &TalkAgent,
@@ -777,32 +901,46 @@ impl KernelRuntimeState {
     }
 
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+    pub(crate) async fn ask_spoken_for_owner(
+        &self,
+        owner: &str,
+        session_id: &str,
+        agent_id: &str,
+        words: &str,
+    ) -> Result<String, crate::error::DaemonError> {
+        let (session_id, attachment_id, prompt_id) = self
+            .resolve_app_prompt_target(owner, agent_id, Some(session_id))
+            .map_err(|(code, message)| crate::voice::refuse(code, message, false))?;
+        // With a PIN set, actions on the "not possible without PIN" list pause in place, speak a PIN
+        // prompt, open the PIN pad on the lock screen, and run automatically once the PIN is entered.
+        // Without a PIN, nothing waits and the agent has full rights.
+        let device = self.device_services();
+        let guarded = device.is_locked() && device.is_pin_configured();
+        if guarded {
+            device.spoken_turns().add(&prompt_id);
+        } else {
+            device.mark_voice_unlocked_turn(&prompt_id);
+        }
+        let prompt = crate::session::PromptQueueItem::new(
+            prompt_id,
+            attachment_id,
+            agent_id,
+            words,
+            crate::session::PromptStatus::Queued,
+        )
+        .with_hidden_system_context(spoken_turn_hidden_context(guarded));
+        self.submit_app_agent_prompt(session_id, prompt).await
+    }
+
+    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
     async fn ask_spoken(
         &self,
         owner: &str,
         agent: &TalkAgent,
         words: &str,
     ) -> Result<String, crate::error::DaemonError> {
-        let (session_id, attachment_id, prompt_id) = self
-            .resolve_app_prompt_target(owner, &agent.agent_id, Some(&agent.session_id))
-            .map_err(|(code, message)| crate::voice::refuse(code, message, false))?;
-        // A phone that anyone can open with a swipe protects nothing: there nothing waits.
-        // A turn spoken on an unlocked phone counts like a typed turn and is not held if the
-        // phone locks afterwards (row 2429); only turns started while locked with a PIN wait.
-        let device = self.device_services();
-        let guarded = device.is_locked() && device.is_pin_configured();
-        if guarded {
-            device.spoken_turns().add(&prompt_id);
-        }
-        let prompt = crate::session::PromptQueueItem::new(
-            prompt_id,
-            attachment_id,
-            &agent.agent_id,
-            words,
-            crate::session::PromptStatus::Queued,
-        )
-        .with_hidden_system_context(spoken_turn_hidden_context(guarded));
-        self.submit_app_agent_prompt(session_id, prompt).await
+        self.ask_spoken_for_owner(owner, &agent.session_id, &agent.agent_id, words)
+            .await
     }
 
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported), test))]
@@ -854,6 +992,48 @@ impl KernelRuntimeState {
             );
         }
     }
+
+    /// Picks a short spoken PIN prompt in the language of the active conversation turn.
+    pub fn spoken_pin_prompt_for_turn(&self, session_id: &str, agent_id: &str) -> &'static str {
+        let prompt_text = self
+            .owned
+            .session_store
+            .get_session(session_id)
+            .ok()
+            .and_then(|session| {
+                self.owned
+                    .prompt_state_owner
+                    .active_prompt_for_agent_snapshot(&session, agent_id)
+                    .map(|prompt| prompt.prompt().to_owned())
+            })
+            .unwrap_or_default();
+        spoken_pin_prompt_for_text(&prompt_text)
+    }
+
+    /// Best-effort speaks the short PIN prompt aloud on the phone speaker when a held action
+    /// asks for the PIN. Silently skips if no speaker or voice service is available.
+    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+    pub(super) async fn speak_pin_prompt_aloud(&self, session_id: &str, agent_id: &str) {
+        if self.device_services().sound_tool("pw-play").is_none() {
+            return;
+        }
+        let owner = self.kernel_owner_user_id();
+        let sentence = self.spoken_pin_prompt_for_turn(session_id, agent_id);
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let _ = tx.send(sentence.to_owned());
+        drop(tx);
+        let _ = self
+            .say_sentences(
+                &owner,
+                rx,
+                std::time::Instant::now(),
+                AnswerVoice::default(),
+            )
+            .await;
+    }
+
+    #[cfg(any(not(target_os = "linux"), chariox_device_unsupported))]
+    pub(super) async fn speak_pin_prompt_aloud(&self, _session_id: &str, _agent_id: &str) {}
 
     /// Says each sentence with the person's voice service, or with the phone's own voice when that fails. Without any,
     /// the answer is only shown.

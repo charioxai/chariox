@@ -20,6 +20,8 @@ pub mod remote;
 pub mod replies;
 pub mod spoken;
 mod step_by_step;
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+pub mod wake_word;
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;

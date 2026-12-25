@@ -92,9 +92,42 @@ impl AsyncRead for Recorder {
 }
 
 pub(crate) fn record(recorder: &Path, runtime_dir: &Path) -> std::io::Result<Recorder> {
-    let mut process = crate::process_spawn::async_command(recorder)
-        .args(["--raw", "--rate", "16000", "--channels", "1"])
-        .args(["--format", "s16", "--latency", "20ms", "-"])
+    record_with_target(recorder, runtime_dir, None)
+}
+
+/// Records strictly from one named PipeWire `Audio/Source` (`--target <node_name>` with
+/// `node.dont-reconnect=true`) so PipeWire never silently falls back to another microphone
+/// when the chosen source disappears.
+pub(crate) fn record_pinned(
+    recorder: &Path,
+    runtime_dir: &Path,
+    target_node_name: &str,
+) -> std::io::Result<Recorder> {
+    record_with_target(recorder, runtime_dir, Some(target_node_name))
+}
+
+fn record_with_target(
+    recorder: &Path,
+    runtime_dir: &Path,
+    target_node_name: Option<&str>,
+) -> std::io::Result<Recorder> {
+    let mut command = crate::process_spawn::async_command(recorder);
+    command.args([
+        "--raw",
+        "--rate",
+        "16000",
+        "--channels",
+        "1",
+        "--format",
+        "s16",
+        "--latency",
+        "20ms",
+    ]);
+    if let Some(target) = target_node_name {
+        command.args(["--target", target, "-P", "node.dont-reconnect=true"]);
+    }
+    let mut process = command
+        .arg("-")
         .env("XDG_RUNTIME_DIR", runtime_dir)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

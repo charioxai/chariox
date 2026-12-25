@@ -6,9 +6,9 @@
 import { TextField } from "../design-system/TextField.js"
 import { ActionButton } from "../design-system/ActionButton.js"
 import { memo, useEffect, useRef, useState, type FormEvent } from "react"
-import { kernelTalksWhileLocked, type ClientStorage, type Navigator, type OutlineKernel } from "@chariox/terminal-domain"
+import { kernelSupportsHeyPhoneWhileLocked, kernelTalksWhileLocked, type ClientStorage, type Navigator, type OutlineKernel } from "@chariox/terminal-domain"
 import { kioskWindow } from "./kiosk-links.js"
-import { talkWhileLockedRisk, talkWhileLockedUse } from "./talk-while-locked.js"
+import { heyPhoneWhileLockedUse, talkWhileLockedReadyUse, talkWhileLockedUse } from "./talk-while-locked.js"
 import { ChoiceRow } from "./choice-row.js"
 import { useHeadStyle, warmHeadStyle } from "./head-style.js"
 import { Overlay } from "./overlay.js"
@@ -18,6 +18,8 @@ const lockSettingsStyles = `
 .terminal-os .device-lock-settings-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--density-gap); padding: var(--density-gap) 0; border-bottom: var(--rule); }
 .terminal-os .device-lock-settings-copy { display: grid; gap: calc(var(--px) * 2); min-width: 0; flex: 1; }
 .terminal-os .device-lock-settings-meta { color: var(--muted); white-space: normal; overflow-wrap: anywhere; }
+.terminal-os .device-lock-settings-meta.device-lock-settings-status { color: var(--ink); }
+.terminal-os .device-lock-settings-meta.device-lock-settings-status[data-error="true"] { color: var(--danger); }
 .terminal-os .device-lock-settings-actions { display: flex; flex-wrap: wrap; gap: var(--density-gap); }
 .terminal-os .vault-unlock-form > .device-lock-sheet-notice { min-height: calc(var(--ui-text) * 3); margin: 0; color: var(--danger); }
 `
@@ -67,9 +69,30 @@ export const LockSettingsPage = memo(function LockSettingsPage({
   const [sheet, setSheet] = useState<PinSheetMode | null>(null)
   const [sheetError, setSheetError] = useState<string | null>(null)
   const [statusNote, setStatusNote] = useState<string | null>(null)
+  const [hasVoicePrint, setHasVoicePrint] = useState(false)
   const currentPinRef = useRef<HTMLInputElement>(null)
   const newPinRef = useRef<HTMLInputElement>(null)
   const confirmPinRef = useRef<HTMLInputElement>(null)
+
+  useEffect(() => {
+    const kernelId = host.kernel?.id
+    if (!kernelId) {
+      setHasVoicePrint(false)
+      return
+    }
+    let cancelled = false
+    void navigator.requestKernel(kernelId, { Voice: { command: { op: "status" } } })
+      .then(reply => {
+        if (cancelled) return
+        const voice = (reply as { Voice?: { result?: { status?: { owner_voice?: { recorded_at_ms?: number | null } } } } })
+          ?.Voice?.result?.status?.owner_voice
+        setHasVoicePrint(typeof voice?.recorded_at_ms === "number")
+      })
+      .catch(() => {
+        if (!cancelled) setHasVoicePrint(false)
+      })
+    return () => { cancelled = true }
+  }, [navigator, host.kernel?.id])
 
   useEffect(() => {
     if (!sheet) return
@@ -169,6 +192,12 @@ export const LockSettingsPage = memo(function LockSettingsPage({
     if (!result.ok && result.refusal) setStatusNote(result.refusal.message)
   }
 
+  const handleHeyPhoneChange = async (value: string) => {
+    setStatusNote(null)
+    const result = await lock.setHeyPhoneWhileLocked(value === "on")
+    if (!result.ok && result.refusal) setStatusNote(result.refusal.message)
+  }
+
   const handleAutoLockChange = async (value: string) => {
     setStatusNote(null)
     const seconds = value === "off" ? null : Number(value)
@@ -259,18 +288,75 @@ export const LockSettingsPage = memo(function LockSettingsPage({
         change={value => { void handleAutoLockChange(value) }}
       />
 
-      {kernelTalksWhileLocked(host.kernel) && (state?.talk_while_locked !== undefined || onPhoneScreen) ? <>
-        <ChoiceRow
-          label="Talk while locked"
-          value={state?.talk_while_locked ? "on" : "off"}
-          options={talkOptions}
-          disabled={lock.busy || lock.loading}
-          change={value => { void handleTalkChange(value) }}
-        />
-        <p className="settings-note" data-lock-talk-note>
-          {talkWhileLockedUse} {talkWhileLockedRisk}
-        </p>
-      </> : null}
+      {kernelTalksWhileLocked(host.kernel) && (state?.talk_while_locked !== undefined || onPhoneScreen) ? (
+        <div className="device-lock-settings-row" data-lock-talk-row>
+          <div className="device-lock-settings-copy">
+            <span className="settings-kernel-name">Talk while locked</span>
+            <span className="device-lock-settings-meta" data-lock-talk-note>
+              {hasVoicePrint ? talkWhileLockedReadyUse : talkWhileLockedUse}
+            </span>
+          </div>
+          <div className="device-lock-settings-actions">
+            <ActionButton
+              kind={state?.talk_while_locked ? "inverted" : "secondary"}
+              data-lock-talk-while-locked=""
+              data-value={state?.talk_while_locked ? "on" : "off"}
+              disabled={lock.busy || lock.loading}
+              onClick={() => { void handleTalkChange(state?.talk_while_locked ? "off" : "on") }}
+            >
+              {state?.talk_while_locked ? "On" : "Off"}
+            </ActionButton>
+          </div>
+        </div>
+      ) : null}
+
+      {kernelSupportsHeyPhoneWhileLocked(host.kernel) && (state?.hey_phone_while_locked !== undefined || onPhoneScreen) ? (() => {
+        const heyPhoneStatus = state?.hey_phone_status ?? null
+        const heyPhoneFailed = heyPhoneStatus !== null && (
+          heyPhoneStatus.startsWith("Could not download") || heyPhoneStatus.includes("could not start")
+        )
+        return (
+          <div className="device-lock-settings-row" data-lock-hey-phone-row>
+            <div className="device-lock-settings-copy">
+              <span className="settings-kernel-name">&ldquo;Hey phone&rdquo; while locked</span>
+              <span className="device-lock-settings-meta" data-lock-hey-phone-note>
+                {heyPhoneWhileLockedUse}
+              </span>
+              {heyPhoneStatus ? (
+                <span
+                  className="device-lock-settings-meta device-lock-settings-status"
+                  role="status"
+                  data-lock-hey-phone-status
+                  data-error={heyPhoneFailed ? "true" : undefined}
+                >
+                  {heyPhoneStatus}
+                </span>
+              ) : null}
+            </div>
+            <div className="device-lock-settings-actions">
+              {heyPhoneFailed ? (
+                <ActionButton
+                  kind="secondary"
+                  data-action="lock-hey-phone-retry"
+                  disabled={lock.busy || lock.loading}
+                  onClick={() => { void handleHeyPhoneChange("on") }}
+                >
+                  Try again
+                </ActionButton>
+              ) : null}
+              <ActionButton
+                kind={state?.hey_phone_while_locked ? "inverted" : "secondary"}
+                data-lock-hey-phone-while-locked=""
+                data-value={state?.hey_phone_while_locked ? "on" : "off"}
+                disabled={lock.busy || lock.loading}
+                onClick={() => { void handleHeyPhoneChange(state?.hey_phone_while_locked ? "off" : "on") }}
+              >
+                {state?.hey_phone_while_locked ? "On" : "Off"}
+              </ActionButton>
+            </div>
+          </div>
+        )
+      })() : null}
 
       <div className="device-lock-settings-row">
         <div className="device-lock-settings-copy">
