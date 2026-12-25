@@ -306,4 +306,47 @@ test("row 2371 / row 2249: dev phone-timing reports keyboard home swipe outcomes
   await fire(grid, "pointerdown", 180, 865, 9)
   await act(async () => { t.mock.timers.tick(2_100) })
   assert.equal(reports.at(-1)?.outcome, "no_end")
+
+  // Review P2 #1: fast bottom-padding home flick releasing over the key grid still goes home with no false no_start/no_end.
+  const beforeGridReleaseCount = reports.length
+  await fire(kbd, "pointerdown", 180, 882, 10)
+  await fire(grid, "pointerup", 184, 770, 10)
+  await act(async () => { t.mock.timers.tick(2_100) })
+  assert.equal(kbd.hidden, true, "bottom-padding flick releasing over grid closes keyboard")
+  assert.deepEqual(reports.slice(beforeGridReleaseCount).map(r => r.outcome), ["home_sent"])
+
+  // Review P2 #2: home_sent with no subsequent pointerup (hidden keyboard) must not drop the next tap reusing the same pointerId.
+  const typedLetters: string[] = []
+  const prevUnreg = registerBrowserKeyboardTarget(textarea, {
+    element: textarea,
+    sendText: text => { typedLetters.push(text) },
+    sendKey: () => {},
+    isConnected: () => textarea.isConnected,
+    dismiss: () => { textarea.blur() },
+  })
+  t.after(prevUnreg)
+  await act(async () => { textarea.focus() })
+  await fire(grid, "pointerdown", 180, 865, 1)
+  await fire(grid, "pointermove", 184, 770, 1)
+  assert.equal(kbd.hidden, true)
+  // Reopen without ever delivering pointerup for pointerId=1, then tap a letter reusing pointerId=1.
+  await act(async () => { textarea.focus() })
+  assert.equal(kbd.hidden, false)
+  const keys = computeKeyRects("alpha", "en", gridRect)
+  const keyT = keys.find(k => k.key.value === "t")!
+  await fire(grid, "pointerdown", keyT.cx, keyT.cy, 1)
+  await fire(grid, "pointerup", keyT.cx, keyT.cy, 1)
+  assert.equal(typedLetters.at(-1)?.toLowerCase(), "t", "reused pointerId after home_sent still commits tap")
+  assert.equal(grid.querySelector("[data-pressed]"), null, "pressed style cleared on reused pointerId")
+
+  // Review P2 #3: two-thumb rollover from bottom row (Space) to another key emits no false no_end / pointer_id_mismatch / no_start.
+  const beforeRollover = reports.length
+  const keyA = keys.find(k => k.key.value === "a")!
+  await fire(grid, "pointerdown", 180, 865, 20)
+  await fire(grid, "pointerdown", keyA.cx, keyA.cy, 21)
+  await fire(grid, "pointerup", 180, 865, 20)
+  await fire(grid, "pointerup", keyA.cx, keyA.cy, 21)
+  await act(async () => { t.mock.timers.tick(2_100) })
+  const rolloverOutcomes = reports.slice(beforeRollover).map(r => r.outcome)
+  assert.deepEqual(rolloverOutcomes, [], `two-thumb rollover must not emit false failure telemetry: ${rolloverOutcomes}`)
 })
