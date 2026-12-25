@@ -4,7 +4,7 @@
 // Inactive unless the local UI server injects phone_timing.js under CHARIOX_DEV_PHONE_TIMING=1.
 // Never sends page content, typed text, or touch coordinates — only fixed reason enums and whole-number counters.
 
-export type PhoneSwipeSurface = "lock" | "keyboard_home"
+export type PhoneSwipeSurface = "lock" | "keyboard_home" | "home_edge" | "status_bar"
 
 export type PhoneBlankSource = "idle" | "kernel"
 
@@ -12,6 +12,10 @@ export type PhoneSwipeOutcome =
   | "unlocked"
   | "pin_stage_opened"
   | "home_sent"
+  | "quick_opened"
+  | "above_edge"
+  | "excluded"
+  | "arrived_guard"
   | "woke"
   | "short"
   | "sideways"
