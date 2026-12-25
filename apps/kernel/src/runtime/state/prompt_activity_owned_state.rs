@@ -1291,6 +1291,7 @@ impl KernelRuntimeOwnedState {
             }
         }
         self.active_turns.clear(provider_run_id);
+        crate::runtime::process_resources::set_activity_for_key(provider_run_id, false);
         let released_claim = self.prompt_workspace_claims.remove(provider_run_id);
         // Prompt state is mirrored before settlement history is appended. The active turn is
         // the reporter's barrier across that window, so publish a second change only after the
@@ -1430,6 +1431,7 @@ impl KernelRuntimeOwnedState {
             activity.completion_recorded = false;
             activity.settlement_requested = false;
         }
+        crate::runtime::process_resources::set_activity_for_key(provider_run_id, true);
         if let Some(turn) = active_turn {
             if let Err(error) =
                 self.record_session_activity(&turn.session_id, crate::session::unix_epoch_ms())

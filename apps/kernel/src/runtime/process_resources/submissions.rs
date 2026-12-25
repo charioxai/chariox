@@ -103,6 +103,12 @@ impl Submissions {
             .retain(|(_, at)| now.saturating_duration_since(*at) < LINE_WINDOW);
     }
 
+    /// Whether a submitted line is running or waiting for the shell to start it.
+    pub(super) fn line_active(&mut self, now: Instant) -> bool {
+        self.expire(now);
+        self.running.is_some() || !self.queued.is_empty()
+    }
+
     /// Whether `submit` needs the process groups alive now: a shell without
     /// marks changes hands.
     pub(super) fn takes_over(&self, holdable: bool) -> bool {

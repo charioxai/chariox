@@ -1058,3 +1058,151 @@ fn idle_proc_cache_shares_stat_reads_across_idle_watchers() {
     assert_eq!(refreshed, 1);
     assert_eq!(sampling::idle_stat_reads_for_test(), 2);
 }
+
+#[cfg(unix)]
+#[test]
+fn backed_off_watch_wakes_at_once_on_activity_and_terminal_line() {
+    let key = format!("wake-backoff-{:016x}", rand::random::<u64>());
+    let prepared = PreparedDomain::watchdog("wake-backoff-test", None, roomy());
+    let mut child = std::process::Command::new("sleep")
+        .arg("60")
+        .spawn()
+        .unwrap();
+    let domain = prepared.start(child.id()).unwrap();
+    domain.bind_key(&key);
+    bind_terminal_for_key(&key, true);
+
+    let ready_deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while samples_for_key(&key).is_empty() && std::time::Instant::now() < ready_deadline {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(!samples_for_key(&key).is_empty());
+
+    // Wait until the idle watch has entered multi-second backoff (8*250ms + 0.5s + 1s + 2s + 4s).
+    std::thread::sleep(Duration::from_secs(6));
+    let before_submit = samples_for_key(&key)
+        .iter()
+        .map(|sample| sample.sampled_at_ms)
+        .max()
+        .unwrap_or(0);
+
+    // Submitting a terminal line must wake the backed-off watch at once (<1s)
+    // and hold full cadence while the line is active.
+    let wake_start = std::time::Instant::now();
+    submit_line_for_key(&key, true);
+    let wake_deadline = wake_start + Duration::from_secs(1);
+    while samples_for_key(&key)
+        .iter()
+        .map(|sample| sample.sampled_at_ms)
+        .max()
+        .unwrap_or(0)
+        <= before_submit
+    {
+        assert!(
+            std::time::Instant::now() < wake_deadline,
+            "backed-off watch did not wake within 1s after submit_line_for_key"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    line_started_for_key(&key);
+    let active_baseline = samples_for_key(&key)
+        .iter()
+        .map(|sample| sample.sampled_at_ms)
+        .max()
+        .unwrap_or(0);
+    let mut active_samples = std::collections::BTreeSet::new();
+    let measure_until = std::time::Instant::now() + Duration::from_millis(1600);
+    while std::time::Instant::now() < measure_until {
+        if let Some(ts) = samples_for_key(&key)
+            .iter()
+            .map(|sample| sample.sampled_at_ms)
+            .max()
+            .filter(|&ts| ts > active_baseline)
+        {
+            active_samples.insert(ts);
+        }
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    assert!(
+        active_samples.len() >= 4,
+        "watch backed off while a terminal line was running (saw only {} samples in 1.6s)",
+        active_samples.len()
+    );
+
+    // Finishing the line returns the idle shell to coarse backoff, and
+    // agent-turn activity (`set_activity_for_key`) wakes it again at once.
+    line_finished_for_key(&key, &[]);
+    std::thread::sleep(Duration::from_secs(6));
+    let before_turn = samples_for_key(&key)
+        .iter()
+        .map(|sample| sample.sampled_at_ms)
+        .max()
+        .unwrap_or(0);
+    let turn_start = std::time::Instant::now();
+    set_activity_for_key(&key, true);
+    let turn_deadline = turn_start + Duration::from_secs(1);
+    while samples_for_key(&key)
+        .iter()
+        .map(|sample| sample.sampled_at_ms)
+        .max()
+        .unwrap_or(0)
+        <= before_turn
+    {
+        assert!(
+            std::time::Instant::now() < turn_deadline,
+            "backed-off watch did not wake within 1s after set_activity_for_key(true)"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    set_activity_for_key(&key, false);
+
+    let _ = child.kill();
+    let _ = child.wait();
+    drop(domain);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn busy_process_keeps_full_cadence_without_backing_off() {
+    let key = format!("busy-cadence-{:016x}", rand::random::<u64>());
+    let prepared = PreparedDomain::watchdog("busy-cadence-test", None, roomy());
+    let mut child = std::process::Command::new("/bin/sh")
+        .args(["-c", "while :; do :; done"])
+        .spawn()
+        .unwrap();
+    let domain = prepared.start(child.id()).unwrap();
+    domain.bind_key(&key);
+
+    // Wait past IDLE_BACKOFF_TICKS (2s) plus ramp window: a CPU-active shell
+    // must remain at full 250ms cadence rather than backing off.
+    std::thread::sleep(Duration::from_secs(4));
+    let baseline = samples_for_key(&key)
+        .iter()
+        .map(|sample| sample.sampled_at_ms)
+        .max()
+        .unwrap_or(0);
+    let mut seen = std::collections::BTreeSet::new();
+    let measure_until = std::time::Instant::now() + Duration::from_millis(1600);
+    while std::time::Instant::now() < measure_until {
+        if let Some(ts) = samples_for_key(&key)
+            .iter()
+            .map(|sample| sample.sampled_at_ms)
+            .max()
+            .filter(|&ts| ts > baseline)
+        {
+            seen.insert(ts);
+        }
+        std::thread::sleep(Duration::from_millis(40));
+    }
+
+    let _ = child.kill();
+    let _ = child.wait();
+    drop(domain);
+
+    assert!(
+        seen.len() >= 4,
+        "CPU-active process backed off instead of staying at full cadence (saw {} samples in 1.6s)",
+        seen.len()
+    );
+}
