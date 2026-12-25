@@ -4,6 +4,12 @@
 // suppression and gain control, and gap-free playback of PCM frames with a small jitter lead.
 import { dictationMessage, DictationRecorderError } from "@chariox/terminal-domain"
 import { openRealMicrophoneStream } from "@chariox/ui-web-platform/browser-microphone"
+import { compactScreen } from "../use-compact.js"
+
+function isCompactPhoneViewport(): boolean {
+  const view = globalThis.document?.defaultView ?? (typeof window !== "undefined" ? window : undefined)
+  return Boolean(view?.matchMedia?.(compactScreen)?.matches)
+}
 /** Injectable browser audio adapter so Node unit tests exercise the exact framing and teardown lifecycle. */
 export interface LiveAudioDriver {
   startDownlink(sampleRateHz: number): {
@@ -66,7 +72,7 @@ export function createBrowserLiveAudioDriver(): LiveAudioDriver {
       } catch (error) {
         if (error instanceof DictationRecorderError) {
           const notice = error.failure === "aborted" || error.failure === "modelNeeded" ? "stopped" : error.failure
-          throw new Error(dictationMessage(notice))
+          throw new Error(dictationMessage(notice, { phone: isCompactPhoneViewport() }))
         }
         throw error
       }

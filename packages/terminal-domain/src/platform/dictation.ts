@@ -72,7 +72,7 @@ const messages: Record<DictationNotice, string> = {
   kernelUnreachable: "Dictation could not reach your machine. Check that it is online and try again.",
   kernelOutdated: "This machine is too old for dictation. Update it, then try again.",
   busy: "Too many recordings are in progress. Try again in a moment.",
-  noAudio: "No audio reached the microphone. Try again.",
+  noAudio: "The microphone gives no sound. Press again to retry.",
   noSpeech: "No speech was heard. Try the microphone again and speak clearly.",
   transcriptionFailed: "Your machine could not transcribe that recording. Try the microphone again.",
   tooLong: "That recording reached the two-minute limit. Dictate in shorter parts.",
@@ -84,4 +84,6 @@ const messages: Record<DictationNotice, string> = {
   stopFailed: "Dictation could not stop normally. Try the microphone again.",
 }
 
-export const dictationMessage = (notice: DictationNotice): string => messages[notice]
+export const dictationMessage = (notice: DictationNotice, options?: { readonly phone?: boolean }): string => (
+  options?.phone && notice === "microphoneUnavailable" ? messages.noAudio : messages[notice]
+)

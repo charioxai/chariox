@@ -65,7 +65,7 @@ function failureFrom(error: unknown): DictationFailure {
   return "stopped"
 }
 
-export const messageFor = dictationMessage
+export const messageFor = (notice: DictationNotice): string => dictationMessage(notice, { phone: isCompactPhoneViewport() })
 
 export async function unmuteMicrophone(
   navigator: StreamingDictationOptions["navigator"],
