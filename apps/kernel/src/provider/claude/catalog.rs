@@ -134,6 +134,28 @@ pub(crate) fn claude_provider_catalog_cached_with_max_age(
     }
 }
 
+/// Returns the stored Claude catalog (memory/disk cache, or offline fallback) without
+/// spawning `claude`. The boolean is `true` only when a fresh fingerprint-matched cache hit.
+pub(crate) fn claude_provider_catalog_stored(
+    state_root: &std::path::Path,
+    owner_user_id: &str,
+    account_profile: &str,
+    environment: &BTreeMap<String, String>,
+) -> (OpenCodeProviderCatalog, bool) {
+    let fallback = claude_provider_catalog();
+    let Ok(executable) = resolve_claude_executable() else {
+        return (fallback, false);
+    };
+    super::catalog_cache::load_stored_claude_catalog(
+        state_root,
+        &executable,
+        owner_user_id,
+        account_profile,
+        environment,
+    )
+    .unwrap_or((fallback, false))
+}
+
 fn catalog_from_native_models(value: &serde_json::Value) -> Option<OpenCodeProviderCatalog> {
     let mut models = BTreeMap::new();
     let mut default = None;

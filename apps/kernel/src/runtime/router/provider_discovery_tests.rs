@@ -784,3 +784,280 @@ http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
         "opening Model Choice must discover an outside terminal login"
     );
 }
+
+#[test]
+fn row2362_cold_page_start_starts_no_provider_even_on_unseen_scopes_and_invalidation() {
+    crate::test_support::isolated_env_test!();
+    let machine = Machine::new("row2362-cold-page-start");
+    let starts_log = machine.home.join("provider-starts.log");
+    let bin = machine.home.join("fake-bin");
+    let claude_model_file = machine.home.join("claude-model.txt");
+    let opencode_model_file = machine.home.join("opencode-model.txt");
+    std::fs::write(&claude_model_file, "claude-sonnet-5-5").unwrap();
+    std::fs::write(&opencode_model_file, "model-v1").unwrap();
+
+    let write_claude = |tag: &str| {
+        let claude = bin.join("claude");
+        std::fs::write(
+            &claude,
+            format!(
+                "#!/bin/sh\n# {tag}\nprintf 'claude %s\\n' \"$*\" >> '{}'\ncase \"$1\" in\n  --version) printf 'Claude test version\\n' ;;\n  auth) printf '%s\\n' '{{\"loggedIn\":true,\"email\":\"alice@example.com\",\"subscriptionType\":\"max\"}}' ;;\n  -p)\n    model=$(cat '{}')\n    target_dir=\"${{CLAUDE_CONFIG_DIR:-$HOME/.claude}}\"\n    mkdir -p \"$target_dir\"\n    printf '{{\"numStartups\":%s,\"tag\":\"{tag}\"}}\\n' \"$$\" > \"$target_dir/.claude.json\"\n    printf '{{\"numStartups\":%s,\"tag\":\"{tag}\"}}\\n' \"$$\" > \"$HOME/.claude.json\"\n    cat >/dev/null\n    printf '{{\"type\":\"control_response\",\"response\":{{\"request_id\":\"chariox-catalog\",\"subtype\":\"success\",\"response\":{{\"models\":[{{\"value\":\"default\",\"resolvedModel\":\"%s\",\"displayName\":\"Default\"}},{{\"value\":\"sonnet\",\"resolvedModel\":\"%s\",\"displayName\":\"Model %s\"}}]}}}}}}\\n' \"$model\" \"$model\" \"$model\"\n    ;;\n  *) exit 1 ;;\nesac\n",
+                starts_log.display(),
+                claude_model_file.display(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+        claude
+    };
+    let claude = write_claude("v1");
+
+    let opencode_2 = crate::test_support::opencode_2::write_program(&bin);
+    let opencode_serve = bin.join("opencode-serve.py");
+    std::fs::write(
+        &opencode_serve,
+        format!(
+            r#"#!/usr/bin/env python3
+import http.server, json, os, pathlib, sys
+cache_home = pathlib.Path(os.environ.get("XDG_CACHE_HOME", os.path.expanduser("~/.cache"))) / "opencode"
+cache_home.mkdir(parents=True, exist_ok=True)
+(cache_home / "models.json").write_text(json.dumps({{"pid": os.getpid()}}))
+model_file = pathlib.Path({model_file:?})
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        m = model_file.read_text().strip()
+        if self.path == "/api/info":
+            body = {{"version": "2.6.7", "pid": os.getpid()}}
+        elif self.path == "/api/provider":
+            body = {{"data": [{{"id": "opencode", "name": "OpenCode"}}]}}
+        elif self.path == "/api/model":
+            body = {{"data": [{{"id": m, "modelID": m, "providerID": "opencode", "name": m, "status": "active", "enabled": True, "variants": []}}]}}
+        elif self.path == "/api/model/default":
+            body = {{"data": {{"id": m, "modelID": m, "providerID": "opencode", "name": m, "status": "active", "enabled": True, "variants": []}}}}
+        else:
+            self.send_response(404); self.end_headers(); return
+        raw = json.dumps(body).encode()
+        self.send_response(200); self.send_header("Content-Type", "application/json"); self.send_header("Content-Length", str(len(raw))); self.end_headers(); self.wfile.write(raw)
+    def log_message(self, *args): pass
+srv = http.server.HTTPServer(("127.0.0.1", 0), H)
+port = srv.server_address[1]
+print(f"server listening on http://127.0.0.1:{{port}}", flush=True)
+srv.serve_forever()
+"#,
+            model_file = opencode_model_file.display().to_string(),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&opencode_serve, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let write_opencode = |tag: &str| {
+        let opencode = bin.join("opencode");
+        std::fs::write(
+            &opencode,
+            format!(
+                "#!/bin/sh\n# {tag}\nprintf 'opencode %s\\n' \"$*\" >> '{}'\nif [ \"$1\" = \"serve\" ]; then\n  exec '{}' \"$@\"\nfi\nexec '{}' \"$@\"\n",
+                starts_log.display(),
+                opencode_serve.display(),
+                opencode_2.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&opencode, std::fs::Permissions::from_mode(0o755)).unwrap();
+        opencode
+    };
+    let opencode = write_opencode("v1");
+    std::env::set_var("CHARIOX_CLAUDE_BIN", &claude);
+    std::env::set_var("CHARIOX_OPENCODE_BIN", &opencode);
+
+    let harness = LocalRouterTestHarness::new();
+    let registry = harness
+        .runtime_state()
+        .provider_account_profile_registry()
+        .clone();
+    let projection = harness.with_app(|app| app.provider_catalog_projection_store());
+
+    let default_opencode = registry
+        .list(OWNER, Some("opencode"))
+        .unwrap()
+        .into_iter()
+        .find(|profile| profile.is_default)
+        .expect("default OpenCode profile registered");
+    let opencode_env = registry
+        .resolve_environment(OWNER, "opencode", &default_opencode.profile_id)
+        .unwrap();
+    let opencode_data = PathBuf::from(&opencode_env["XDG_DATA_HOME"]).join("opencode");
+    std::fs::create_dir_all(&opencode_data).unwrap();
+    std::fs::write(
+        opencode_data.join("auth.json"),
+        r#"{"openai":{"type":"api","key":"sk-test-row2362"}}"#,
+    )
+    .unwrap();
+
+    // Initial boot discovery + warmup.
+    harness.run_provider_discovery_pass();
+    harness.block_on_test_task(projection.wait_for_refreshes_to_finish());
+
+    let cache_root = harness
+        .block_on_test_task(harness.runtime_state().config_snapshot())
+        .private_runtime_state_root();
+    let claude_scope = crate::local::GetProviderCatalogRequest {
+        provider: Some("claude-p".to_string()),
+        account_profiles: std::collections::BTreeMap::from([(
+            "claude".to_string(),
+            "default".to_string(),
+        )]),
+        ..Default::default()
+    };
+    let opencode_scope = crate::local::GetProviderCatalogRequest {
+        provider: Some("opencode".to_string()),
+        account_profiles: std::collections::BTreeMap::from([(
+            "opencode".to_string(),
+            default_opencode.profile_id.clone(),
+        )]),
+        ..Default::default()
+    };
+
+    // 1. Cold page start requesting unseen scoped catalogs (what agent-settings /
+    //    new-room-prompt-settings send on page mount) must start 0 provider binaries.
+    let _ = std::fs::write(&starts_log, "");
+    for scope in [
+        crate::local::GetProviderCatalogRequest::default(),
+        claude_scope.clone(),
+        opencode_scope.clone(),
+    ] {
+        let resp = harness
+            .dispatch(LocalDaemonRequest::GetClientCatalogSnapshot(
+                crate::local::GetClientCatalogSnapshotRequest { scope, known: None },
+            ))
+            .unwrap();
+        let LocalDaemonResponse::ClientCatalogSnapshot { snapshot } = resp else {
+            panic!("expected ClientCatalogSnapshot");
+        };
+        assert!(snapshot.provider_catalog.is_some());
+    }
+    harness.block_on_test_task(projection.wait_for_refreshes_to_finish());
+    let scoped_starts = std::fs::read_to_string(&starts_log).unwrap_or_default();
+    assert!(
+        scoped_starts.trim().is_empty(),
+        "cold page start on unseen scopes must start 0 provider binaries, got:\n{scoped_starts}"
+    );
+
+    // 2. Cold page start after projection invalidation, expired cache, and binary upgrade
+    //    must STILL start 0 provider binaries and serve the stored list.
+    crate::provider::invalidate_opencode_account_endpoint(OWNER, &default_opencode.profile_id);
+    projection.invalidate();
+    crate::provider::expire_opencode_catalog_cache_for_test(
+        &cache_root,
+        OWNER,
+        &default_opencode.profile_id,
+    );
+    std::fs::write(&claude_model_file, "claude-opus-5-6").unwrap();
+    std::fs::write(&opencode_model_file, "model-v2").unwrap();
+    let _ = write_claude("v2-upgraded-longer");
+    let _ = write_opencode("v2-upgraded-longer");
+    let _ = std::fs::write(&starts_log, "");
+
+    let cold_after_upgrade = match harness
+        .dispatch(LocalDaemonRequest::GetClientCatalogSnapshot(
+            crate::local::GetClientCatalogSnapshotRequest {
+                scope: Default::default(),
+                known: None,
+            },
+        ))
+        .unwrap()
+    {
+        LocalDaemonResponse::ClientCatalogSnapshot { snapshot } => snapshot,
+        other => panic!("unexpected {other:?}"),
+    };
+    let _ = harness
+        .dispatch(LocalDaemonRequest::GetClientCatalogSnapshot(
+            crate::local::GetClientCatalogSnapshotRequest {
+                scope: claude_scope.clone(),
+                known: None,
+            },
+        ))
+        .unwrap();
+    let _ = harness
+        .dispatch(LocalDaemonRequest::GetClientCatalogSnapshot(
+            crate::local::GetClientCatalogSnapshotRequest {
+                scope: Default::default(),
+                known: Some(cold_after_upgrade.revisions),
+            },
+        ))
+        .unwrap();
+    harness.block_on_test_task(projection.wait_for_refreshes_to_finish());
+    let after_upgrade_starts = std::fs::read_to_string(&starts_log).unwrap_or_default();
+    assert!(
+        after_upgrade_starts.trim().is_empty(),
+        "cold page start after invalidation/upgrade must start 0 provider binaries, got:\n{after_upgrade_starts}"
+    );
+    let stored = cold_after_upgrade.provider_catalog.expect("stored catalog");
+    assert!(
+        stored
+            .all
+            .iter()
+            .any(|p| p.id == "claude-p" && !p.models.is_empty()),
+        "cold page start must show stored Claude models"
+    );
+
+    // 3. Explicit model picker open (`GetProviderCatalog`) refreshes live with at most
+    //    1 probe per provider even across concurrent scopes.
+    let _ = std::fs::write(&starts_log, "");
+    let seq = projection.change_sequence();
+    let _ = harness
+        .dispatch(LocalDaemonRequest::GetProviderCatalog(
+            crate::local::GetProviderCatalogRequest::default(),
+        ))
+        .unwrap();
+    let _ = harness
+        .dispatch(LocalDaemonRequest::GetProviderCatalog(claude_scope))
+        .unwrap();
+    harness.block_on_test_task(async {
+        let _ = tokio::time::timeout(
+            Duration::from_secs(15),
+            projection.wait_for_change_after(seq),
+        )
+        .await;
+        projection.wait_for_refreshes_to_finish().await;
+    });
+    let picker_starts = std::fs::read_to_string(&starts_log).unwrap_or_default();
+    let claude_probes = picker_starts
+        .lines()
+        .filter(|line| line.starts_with("claude -p"))
+        .count();
+    let opencode_serves = picker_starts
+        .lines()
+        .filter(|line| line.starts_with("opencode serve"))
+        .count();
+    assert_eq!(
+        claude_probes, 1,
+        "picker open across default + scoped Claude must run exactly 1 claude -p probe, got:\n{picker_starts}"
+    );
+    assert_eq!(
+        opencode_serves, 1,
+        "picker open must run exactly 1 opencode serve, got:\n{picker_starts}"
+    );
+
+    let refreshed = match harness
+        .dispatch(LocalDaemonRequest::GetProviderCatalog(
+            crate::local::GetProviderCatalogRequest::default(),
+        ))
+        .unwrap()
+    {
+        LocalDaemonResponse::ProviderCatalog { catalog } => catalog,
+        other => panic!("unexpected {other:?}"),
+    };
+    assert!(
+        refreshed
+            .all
+            .iter()
+            .any(|p| p.id == "claude-p" && p.models.contains_key("claude-opus-5-6")),
+        "picker refresh must surface updated Claude model claude-opus-5-6"
+    );
+    assert!(
+        refreshed
+            .all
+            .iter()
+            .any(|p| p.id == "opencode" && p.models.contains_key("model-v2")),
+        "picker refresh must surface updated OpenCode model model-v2"
+    );
+}

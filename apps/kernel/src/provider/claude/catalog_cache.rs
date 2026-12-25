@@ -165,6 +165,9 @@ fn build_fingerprint(
     }
 
     let mut watched_files: BTreeMap<String, PathBuf> = BTreeMap::new();
+    // `.claude.json` is Claude Code's mutable runtime/telemetry state rewritten on every
+    // CLI startup (including `probe_claude_models` itself) and every agent turn, so watching
+    // it would self-invalidate the cache immediately after every probe.
     if let Some(config_dir) = env_paths.get("CLAUDE_CONFIG_DIR").map(PathBuf::from) {
         watched_files.insert(
             "dir_credentials".into(),
@@ -175,10 +178,8 @@ fn build_fingerprint(
             "dir_settings_local".into(),
             config_dir.join("settings.local.json"),
         );
-        watched_files.insert("dir_state".into(), config_dir.join(".claude.json"));
     }
     if let Some(home) = env_paths.get("HOME").map(PathBuf::from) {
-        watched_files.insert("home_state".into(), home.join(".claude.json"));
         watched_files.insert(
             "home_credentials".into(),
             home.join(".claude/.credentials.json"),
@@ -313,6 +314,11 @@ where
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
 
+    // Recompute under the flight lock so waiters arriving after the leader mutated a
+    // watched file compare against post-probe stamps and share the cached result.
+    let fingerprint = build_fingerprint(executable, owner_user_id, account_profile, environment)
+        .unwrap_or(fingerprint);
+
     let start_generation = {
         let state = lock_cache();
         if let Some(entry) = state.catalog.get(&mem_key) {
@@ -367,6 +373,9 @@ where
 
     let catalog = probe()?;
     if !catalog.all.is_empty() {
+        let post_fingerprint =
+            build_fingerprint(executable, owner_user_id, account_profile, environment)
+                .unwrap_or(fingerprint);
         let mut state = lock_cache();
         let current_generation = state
             .profile_generation
@@ -378,7 +387,7 @@ where
             let disk_entry = DiskCatalogEntry {
                 schema_version: CACHE_SCHEMA_VERSION,
                 cached_at_unix_ms: now_ms,
-                fingerprint: fingerprint.clone(),
+                fingerprint: post_fingerprint.clone(),
                 catalog: catalog.clone(),
             };
             if let Ok(payload) = serde_json::to_vec(&disk_entry) {
@@ -396,7 +405,7 @@ where
                     fetched_at: now,
                     initial_age: Duration::ZERO,
                     expires_at: now + CLAUDE_CATALOG_CACHE_TTL,
-                    fingerprint,
+                    fingerprint: post_fingerprint,
                     catalog: catalog.clone(),
                     disk_path: path,
                 },
@@ -404,6 +413,81 @@ where
         }
     }
     Some(catalog)
+}
+
+/// Reads a stored Claude catalog from memory or disk without ever spawning the CLI.
+/// Returns `Some((catalog, true))` when fresh and fingerprint-matched, or
+/// `Some((catalog, false))` when an older non-invalidated stored list exists.
+pub(super) fn load_stored_claude_catalog(
+    state_root: &Path,
+    executable: &Path,
+    owner_user_id: &str,
+    account_profile: &str,
+    environment: &BTreeMap<String, String>,
+) -> Option<(OpenCodeProviderCatalog, bool)> {
+    let fingerprint = build_fingerprint(executable, owner_user_id, account_profile, environment)?;
+    let mem_key = (
+        state_root.to_path_buf(),
+        owner_user_id.to_string(),
+        account_profile.to_string(),
+    );
+    let profile_key = (owner_user_id.to_string(), account_profile.to_string());
+    let path = disk_path(state_root, owner_user_id, account_profile);
+
+    {
+        let state = lock_cache();
+        if let Some(entry) = state.catalog.get(&mem_key) {
+            if memory_entry_fresh(entry, &fingerprint, None) {
+                return Some((entry.catalog.clone(), true));
+            }
+            if entry.fingerprint.env_paths == fingerprint.env_paths && !entry.catalog.all.is_empty()
+            {
+                return Some((entry.catalog.clone(), false));
+            }
+        }
+    }
+
+    let bytes = std::fs::read(&path).ok()?;
+    let disk_entry = serde_json::from_slice::<DiskCatalogEntry>(&bytes).ok()?;
+    if disk_entry.schema_version != CACHE_SCHEMA_VERSION
+        || disk_entry.catalog.all.is_empty()
+        || disk_entry.fingerprint.owner_user_id != owner_user_id
+        || disk_entry.fingerprint.account_profile != account_profile
+        || disk_entry.fingerprint.env_paths != fingerprint.env_paths
+    {
+        return None;
+    }
+    let now_ms = crate::session::unix_epoch_ms();
+    let mut state = lock_cache();
+    let floor = state.invalidated_at_unix_ms.get(&profile_key).copied();
+    if floor.is_some_and(|f| disk_entry.cached_at_unix_ms <= f) {
+        return None;
+    }
+    if disk_entry.fingerprint == fingerprint {
+        if let Some(remaining) = remaining_disk_ttl(disk_entry.cached_at_unix_ms, now_ms, floor) {
+            let elapsed =
+                Duration::from_millis(now_ms.saturating_sub(disk_entry.cached_at_unix_ms));
+            let now = Instant::now();
+            state
+                .known_disk_paths
+                .entry(profile_key)
+                .or_default()
+                .insert(path.clone());
+            state.catalog.insert(
+                mem_key,
+                MemoryCatalogEntry {
+                    fetched_at: now,
+                    initial_age: elapsed,
+                    expires_at: now + remaining,
+                    fingerprint,
+                    catalog: disk_entry.catalog.clone(),
+                    disk_path: path,
+                },
+            );
+            return Some((disk_entry.catalog, true));
+        }
+    }
+    Some((disk_entry.catalog, false))
 }
 
 pub(crate) fn invalidate_claude_account_catalog(owner_user_id: &str, account_profile: &str) {
@@ -646,6 +730,147 @@ mod tests {
             probes.load(Ordering::SeqCst),
             1,
             "concurrent Claude catalog misses for one account must share one probe"
+        );
+    }
+
+    #[test]
+    fn claude_catalog_cache_ignores_mutable_claude_json_and_coalesces_probes_that_write_it() {
+        use std::sync::Barrier;
+
+        let temp = crate::test_support::TestTempDir::new("claude-catalog-mutable-state");
+        let state_root = temp.path().join("state");
+        let config_dir = temp.path().join("claude-profile");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        let settings_path = config_dir.join("settings.json");
+        std::fs::write(&settings_path, r#"{"model":"sonnet"}"#).unwrap();
+        let dir_state = config_dir.join(".claude.json");
+        let home_state = temp.path().join(".claude.json");
+        std::fs::write(&dir_state, r#"{"numStartups":1}"#).unwrap();
+        std::fs::write(&home_state, r#"{"numStartups":1}"#).unwrap();
+        let bin = fake_bin(temp.path(), "claude", "#!/bin/sh\necho 2.1.296\n");
+
+        let mut env = BTreeMap::new();
+        env.insert("CLAUDE_CONFIG_DIR".into(), config_dir.display().to_string());
+        env.insert("HOME".into(), temp.path().display().to_string());
+
+        let probes = Arc::new(AtomicUsize::new(0));
+        let barrier = Arc::new(Barrier::new(3));
+        let handles: Vec<_> = (0..3)
+            .map(|_| {
+                let state_root = state_root.clone();
+                let bin = bin.clone();
+                let env = env.clone();
+                let probes = Arc::clone(&probes);
+                let barrier = Arc::clone(&barrier);
+                let dir_state = dir_state.clone();
+                let home_state = home_state.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    load_or_probe_claude_catalog(
+                        &state_root,
+                        &bin,
+                        "owner-r2362-claude",
+                        "default",
+                        &env,
+                        || {
+                            let n = probes.fetch_add(1, Ordering::SeqCst) + 1;
+                            // Real `claude -p` rewrites `.claude.json` during every startup.
+                            std::fs::write(
+                                &dir_state,
+                                format!(r#"{{"numStartups":{},"extra":"run-{n}"}}"#, n + 1),
+                            )
+                            .unwrap();
+                            std::fs::write(
+                                &home_state,
+                                format!(r#"{{"numStartups":{},"extra":"run-{n}"}}"#, n + 1),
+                            )
+                            .unwrap();
+                            std::thread::sleep(Duration::from_millis(60));
+                            Some(super::super::claude_provider_catalog())
+                        },
+                    )
+                    .unwrap()
+                })
+            })
+            .collect();
+        for handle in handles {
+            assert!(!handle.join().unwrap().all.is_empty());
+        }
+        assert_eq!(
+            probes.load(Ordering::SeqCst),
+            1,
+            "concurrent probes that mutate .claude.json must share 1 probe"
+        );
+
+        // Sequential call after `.claude.json` changed during probe (and again on an agent turn).
+        std::fs::write(
+            &dir_state,
+            r#"{"numStartups":99,"lastTurn":"agent-turn-1"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            &home_state,
+            r#"{"numStartups":99,"lastTurn":"agent-turn-1"}"#,
+        )
+        .unwrap();
+        let after_turn = load_or_probe_claude_catalog(
+            &state_root,
+            &bin,
+            "owner-r2362-claude",
+            "default",
+            &env,
+            || {
+                probes.fetch_add(1, Ordering::SeqCst);
+                Some(super::super::claude_provider_catalog())
+            },
+        )
+        .unwrap();
+        assert!(!after_turn.all.is_empty());
+        assert_eq!(
+            probes.load(Ordering::SeqCst),
+            1,
+            "mutating .claude.json must not invalidate memory cache"
+        );
+
+        // Kernel restart (memory cleared): disk cache must still hit after `.claude.json` changes.
+        clear_memory_for_root(&state_root);
+        let from_disk = load_or_probe_claude_catalog(
+            &state_root,
+            &bin,
+            "owner-r2362-claude",
+            "default",
+            &env,
+            || {
+                probes.fetch_add(1, Ordering::SeqCst);
+                Some(super::super::claude_provider_catalog())
+            },
+        )
+        .unwrap();
+        assert!(!from_disk.all.is_empty());
+        assert_eq!(
+            probes.load(Ordering::SeqCst),
+            1,
+            "mutating .claude.json must not invalidate disk cache across restart"
+        );
+
+        // Editing real config (`settings.json`) still invalidates and triggers a fresh probe.
+        std::fs::write(&settings_path, r#"{"model":"opus","updated":true}"#).unwrap();
+        let _ = load_or_probe_claude_catalog(
+            &state_root,
+            &bin,
+            "owner-r2362-claude",
+            "default",
+            &env,
+            || {
+                probes.fetch_add(1, Ordering::SeqCst);
+                Some(super::super::claude_provider_catalog())
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            probes.load(Ordering::SeqCst),
+            2,
+            "editing settings.json must still invalidate the Claude catalog cache"
         );
     }
 }

@@ -460,6 +460,11 @@ where
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
 
+    // Recompute under the flight lock so waiters arriving after the leader updated
+    // `models.json` or sign-in files compare against post-fetch stamps and hit cache.
+    let fingerprint =
+        build_fingerprint(owner_user_id, account_profile, environment, None).unwrap_or(fingerprint);
+
     let start_generation = {
         let state = lock_cache();
         if let Some(entry) = state.catalog.get(&mem_key) {
@@ -516,6 +521,8 @@ where
 
     let catalog = fetch()?;
     if !catalog.all.is_empty() {
+        let post_fingerprint = build_fingerprint(owner_user_id, account_profile, environment, None)
+            .unwrap_or(fingerprint);
         let mut state = lock_cache();
         let current_generation = state
             .profile_generation
@@ -527,7 +534,7 @@ where
             let disk_entry = DiskCatalogEntry {
                 schema_version: CACHE_SCHEMA_VERSION,
                 cached_at_unix_ms: now_ms,
-                fingerprint: fingerprint.clone(),
+                fingerprint: post_fingerprint.clone(),
                 catalog: catalog.clone(),
             };
             if let Ok(payload) = serde_json::to_vec(&disk_entry) {
@@ -547,7 +554,7 @@ where
                     #[cfg(test)]
                     aged_by: Duration::ZERO,
                     expires_at: now + OPENCODE_CATALOG_CACHE_TTL,
-                    fingerprint,
+                    fingerprint: post_fingerprint,
                     catalog: catalog.clone(),
                     disk_path,
                 },
@@ -555,6 +562,82 @@ where
         }
     }
     Ok(catalog)
+}
+
+/// Reads a stored OpenCode catalog from memory or disk without ever starting `opencode serve`.
+/// Returns `Some((catalog, true))` when fresh and fingerprint-matched, or
+/// `Some((catalog, false))` when an older non-invalidated stored list exists.
+pub(crate) fn load_stored_opencode_catalog(
+    state_root: &Path,
+    owner_user_id: &str,
+    account_profile: &str,
+    environment: &BTreeMap<String, String>,
+) -> Option<(OpenCodeProviderCatalog, bool)> {
+    let fingerprint = build_fingerprint(owner_user_id, account_profile, environment, None)?;
+    let mem_key = (
+        state_root.to_path_buf(),
+        owner_user_id.to_string(),
+        account_profile.to_string(),
+    );
+    let profile_key = (owner_user_id.to_string(), account_profile.to_string());
+    let disk_path = catalog_disk_path(state_root, owner_user_id, account_profile);
+
+    {
+        let state = lock_cache();
+        if let Some(entry) = state.catalog.get(&mem_key) {
+            if memory_entry_fresh(entry, &fingerprint, None) {
+                return Some((entry.catalog.clone(), true));
+            }
+            if entry.fingerprint.env_paths == fingerprint.env_paths && !entry.catalog.all.is_empty()
+            {
+                return Some((entry.catalog.clone(), false));
+            }
+        }
+    }
+
+    let bytes = std::fs::read(&disk_path).ok()?;
+    let disk_entry = serde_json::from_slice::<DiskCatalogEntry>(&bytes).ok()?;
+    if disk_entry.schema_version != CACHE_SCHEMA_VERSION
+        || disk_entry.catalog.all.is_empty()
+        || disk_entry.fingerprint.owner_user_id != owner_user_id
+        || disk_entry.fingerprint.account_profile != account_profile
+        || disk_entry.fingerprint.env_paths != fingerprint.env_paths
+    {
+        return None;
+    }
+    let now_ms = crate::session::unix_epoch_ms();
+    let mut state = lock_cache();
+    let floor = state.invalidated_at_unix_ms.get(&profile_key).copied();
+    if floor.is_some_and(|f| disk_entry.cached_at_unix_ms <= f) {
+        return None;
+    }
+    if disk_entry.fingerprint == fingerprint {
+        if let Some(remaining) = remaining_disk_ttl(disk_entry.cached_at_unix_ms, now_ms, floor) {
+            let elapsed =
+                Duration::from_millis(now_ms.saturating_sub(disk_entry.cached_at_unix_ms));
+            let now = Instant::now();
+            state
+                .known_disk_paths
+                .entry(profile_key)
+                .or_default()
+                .insert(disk_path.clone());
+            state.catalog.insert(
+                mem_key,
+                MemoryCatalogEntry {
+                    fetched_at: now,
+                    initial_age: elapsed,
+                    #[cfg(test)]
+                    aged_by: Duration::ZERO,
+                    expires_at: now + remaining,
+                    fingerprint,
+                    catalog: disk_entry.catalog.clone(),
+                    disk_path,
+                },
+            );
+            return Some((disk_entry.catalog, true));
+        }
+    }
+    Some((disk_entry.catalog, false))
 }
 
 /// Returns a cached OpenCode installed-skills snapshot when the binary,
@@ -1222,5 +1305,102 @@ mod tests {
             "6h-old disk-hydrated entry must refresh under 5m picker max_age"
         );
         assert!(picker.all[0].models.contains_key("model-picker-fresh"));
+    }
+
+    #[test]
+    fn opencode_catalog_cache_recomputes_fingerprint_after_fetch_mutates_models_cache() {
+        use std::sync::Barrier;
+
+        crate::test_support::isolated_env_test!();
+        let temp = crate::test_support::TestTempDir::new("opencode-catalog-post-fetch-fp");
+        let state_root = temp.path().join("state");
+        let bin = fake_bin(temp.path(), "opencode", "#!/bin/sh\necho opencode v2.6.7\n");
+        std::env::set_var("CHARIOX_OPENCODE_BIN", &bin);
+
+        let cache_home = temp.path().join("xdg-cache");
+        std::fs::create_dir_all(cache_home.join("opencode")).unwrap();
+        let models_cache = cache_home.join("opencode/models.json");
+        std::fs::write(&models_cache, r#"{"v":1}"#).unwrap();
+
+        let mut env = BTreeMap::new();
+        env.insert("XDG_CACHE_HOME".into(), cache_home.display().to_string());
+
+        let fetches = Arc::new(AtomicUsize::new(0));
+        let barrier = Arc::new(Barrier::new(3));
+        let handles: Vec<_> = (0..3)
+            .map(|_| {
+                let state_root = state_root.clone();
+                let env = env.clone();
+                let fetches = Arc::clone(&fetches);
+                let barrier = Arc::clone(&barrier);
+                let models_cache = models_cache.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    load_or_fetch_opencode_catalog_with_max_age(
+                        &state_root,
+                        "owner-r2362-oc",
+                        "default",
+                        &env,
+                        None,
+                        || {
+                            let n = fetches.fetch_add(1, Ordering::SeqCst) + 1;
+                            // Real `opencode serve` updates `models.json` during startup.
+                            std::fs::write(
+                                &models_cache,
+                                format!(r#"{{"v":{},"updated":"run-{n}"}}"#, n + 10),
+                            )
+                            .unwrap();
+                            std::thread::sleep(Duration::from_millis(60));
+                            Ok(sample_catalog("model-v1"))
+                        },
+                    )
+                    .unwrap()
+                })
+            })
+            .collect();
+        for handle in handles {
+            assert!(handle.join().unwrap().all[0]
+                .models
+                .contains_key("model-v1"));
+        }
+        assert_eq!(
+            fetches.load(Ordering::SeqCst),
+            1,
+            "concurrent OpenCode fetches that mutate models.json must share 1 fetch"
+        );
+
+        let second = load_or_fetch_opencode_catalog_with_max_age(
+            &state_root,
+            "owner-r2362-oc",
+            "default",
+            &env,
+            None,
+            || {
+                fetches.fetch_add(1, Ordering::SeqCst);
+                Ok(sample_catalog("unexpected"))
+            },
+        )
+        .unwrap();
+        assert!(second.all[0].models.contains_key("model-v1"));
+
+        clear_memory_entries_for_root(&state_root);
+        let from_disk = load_or_fetch_opencode_catalog_with_max_age(
+            &state_root,
+            "owner-r2362-oc",
+            "default",
+            &env,
+            None,
+            || {
+                fetches.fetch_add(1, Ordering::SeqCst);
+                Ok(sample_catalog("unexpected"))
+            },
+        )
+        .unwrap();
+        assert!(from_disk.all[0].models.contains_key("model-v1"));
+        assert_eq!(
+            fetches.load(Ordering::SeqCst),
+            1,
+            "post-fetch fingerprint must match memory and disk cache on subsequent reads"
+        );
     }
 }

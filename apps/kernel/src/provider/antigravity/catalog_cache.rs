@@ -330,6 +330,11 @@ where
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
 
+    // Recompute under the flight lock so waiters arriving after the leader mutated
+    // `cache/acp-auth-state.json` compare against post-probe stamps and hit cache.
+    let fingerprint = build_fingerprint(executable, owner_user_id, account_profile, environment)
+        .unwrap_or(fingerprint);
+
     let start_generation = {
         let state = lock_cache();
         if let Some(entry) = state.catalog.get(&mem_key) {
@@ -384,6 +389,9 @@ where
 
     let catalog = probe()?;
     if is_cacheable_catalog(&catalog) {
+        let post_fingerprint =
+            build_fingerprint(executable, owner_user_id, account_profile, environment)
+                .unwrap_or(fingerprint);
         let mut state = lock_cache();
         let current_generation = state
             .profile_generation
@@ -395,7 +403,7 @@ where
             let disk_entry = DiskCatalogEntry {
                 schema_version: CACHE_SCHEMA_VERSION,
                 cached_at_unix_ms: now_ms,
-                fingerprint: fingerprint.clone(),
+                fingerprint: post_fingerprint.clone(),
                 catalog: catalog.clone(),
             };
             if let Ok(payload) = serde_json::to_vec(&disk_entry) {
@@ -413,7 +421,7 @@ where
                     fetched_at: now,
                     initial_age: Duration::ZERO,
                     expires_at: now + ANTIGRAVITY_CATALOG_CACHE_TTL,
-                    fingerprint,
+                    fingerprint: post_fingerprint,
                     catalog: catalog.clone(),
                     disk_path: path,
                 },
@@ -421,6 +429,82 @@ where
         }
     }
     Some(catalog)
+}
+
+/// Reads a stored Antigravity catalog from memory or disk without ever spawning `agy`.
+/// Returns `Some((catalog, true))` when fresh and fingerprint-matched, or
+/// `Some((catalog, false))` when an older non-invalidated stored list exists.
+pub(super) fn load_stored_antigravity_catalog(
+    state_root: &Path,
+    executable: &Path,
+    owner_user_id: &str,
+    account_profile: &str,
+    environment: &BTreeMap<String, String>,
+) -> Option<(OpenCodeProviderCatalog, bool)> {
+    let fingerprint = build_fingerprint(executable, owner_user_id, account_profile, environment)?;
+    let mem_key = (
+        state_root.to_path_buf(),
+        owner_user_id.to_string(),
+        account_profile.to_string(),
+    );
+    let profile_key = (owner_user_id.to_string(), account_profile.to_string());
+    let path = disk_path(state_root, owner_user_id, account_profile);
+
+    {
+        let state = lock_cache();
+        if let Some(entry) = state.catalog.get(&mem_key) {
+            if memory_entry_fresh(entry, &fingerprint, None) {
+                return Some((entry.catalog.clone(), true));
+            }
+            if entry.fingerprint.env_paths == fingerprint.env_paths
+                && is_cacheable_catalog(&entry.catalog)
+            {
+                return Some((entry.catalog.clone(), false));
+            }
+        }
+    }
+
+    let bytes = std::fs::read(&path).ok()?;
+    let disk_entry = serde_json::from_slice::<DiskCatalogEntry>(&bytes).ok()?;
+    if disk_entry.schema_version != CACHE_SCHEMA_VERSION
+        || !is_cacheable_catalog(&disk_entry.catalog)
+        || disk_entry.fingerprint.owner_user_id != owner_user_id
+        || disk_entry.fingerprint.account_profile != account_profile
+        || disk_entry.fingerprint.env_paths != fingerprint.env_paths
+    {
+        return None;
+    }
+    let now_ms = crate::session::unix_epoch_ms();
+    let mut state = lock_cache();
+    let floor = state.invalidated_at_unix_ms.get(&profile_key).copied();
+    if floor.is_some_and(|f| disk_entry.cached_at_unix_ms <= f) {
+        return None;
+    }
+    if disk_entry.fingerprint == fingerprint {
+        if let Some(remaining) = remaining_disk_ttl(disk_entry.cached_at_unix_ms, now_ms, floor) {
+            let elapsed =
+                Duration::from_millis(now_ms.saturating_sub(disk_entry.cached_at_unix_ms));
+            let now = Instant::now();
+            state
+                .known_disk_paths
+                .entry(profile_key)
+                .or_default()
+                .insert(path.clone());
+            state.catalog.insert(
+                mem_key,
+                MemoryCatalogEntry {
+                    fetched_at: now,
+                    initial_age: elapsed,
+                    expires_at: now + remaining,
+                    fingerprint,
+                    catalog: disk_entry.catalog.clone(),
+                    disk_path: path,
+                },
+            );
+            return Some((disk_entry.catalog, true));
+        }
+    }
+    Some((disk_entry.catalog, false))
 }
 
 pub(super) fn invalidate_profile_disk_and_memory(owner_user_id: &str, account_profile: &str) {
@@ -785,5 +869,119 @@ mod tests {
             "concurrent Antigravity catalog misses for one account must share one probe"
         );
         invalidate_profile_disk_and_memory("owner-agsf", "default");
+    }
+
+    #[test]
+    fn antigravity_catalog_cache_recomputes_fingerprint_after_probe_mutates_auth_state() {
+        use std::sync::Barrier;
+
+        let temp = TestTempDir::new("antigravity-catalog-post-probe-fp");
+        let state_root = temp.path().join("state");
+        let gemini_dir = temp.path().join("gemini");
+        let cache_dir = gemini_dir.join(ANTIGRAVITY_APP_DATA_DIR_NAME).join("cache");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        let auth_state_path = cache_dir.join("acp-auth-state.json");
+        std::fs::write(&auth_state_path, r#"{"checked":1}"#).unwrap();
+        let fake_bin = temp.path().join("agy");
+        std::fs::write(&fake_bin, "#!/bin/sh\n").unwrap();
+        let env = BTreeMap::from([
+            (
+                ANTIGRAVITY_GEMINI_DIR_ENV.to_string(),
+                gemini_dir.display().to_string(),
+            ),
+            ("HOME".to_string(), temp.path().display().to_string()),
+        ]);
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let barrier = Arc::new(Barrier::new(3));
+        let handles: Vec<_> = (0..3)
+            .map(|_| {
+                let state_root = state_root.clone();
+                let fake_bin = fake_bin.clone();
+                let env = env.clone();
+                let calls = Arc::clone(&calls);
+                let barrier = Arc::clone(&barrier);
+                let auth_state_path = auth_state_path.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    load_or_probe_antigravity_catalog(
+                        &state_root,
+                        &fake_bin,
+                        "owner-r2362-ag",
+                        "default",
+                        &env,
+                        || {
+                            let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
+                            // Real `agy acp` updates `cache/acp-auth-state.json` during probe.
+                            std::fs::write(
+                                &auth_state_path,
+                                format!(r#"{{"checked":{},"probe":"run-{n}"}}"#, n + 10),
+                            )
+                            .unwrap();
+                            std::thread::sleep(Duration::from_millis(60));
+                            Some(sample_catalog("gemini-4-carbon", true))
+                        },
+                    )
+                    .unwrap()
+                })
+            })
+            .collect();
+        for handle in handles {
+            assert_eq!(
+                handle
+                    .join()
+                    .unwrap()
+                    .default
+                    .get("antigravity")
+                    .map(String::as_str),
+                Some("gemini-4-carbon")
+            );
+        }
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "concurrent Antigravity probes that mutate acp-auth-state.json must share 1 probe"
+        );
+
+        // Sequential call and disk hydration after memory clear must both hit the post-probe fingerprint.
+        let second = load_or_probe_antigravity_catalog(
+            &state_root,
+            &fake_bin,
+            "owner-r2362-ag",
+            "default",
+            &env,
+            || {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Some(sample_catalog("unexpected", true))
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            second.default.get("antigravity").map(String::as_str),
+            Some("gemini-4-carbon")
+        );
+        clear_memory_cache();
+        let from_disk = load_or_probe_antigravity_catalog(
+            &state_root,
+            &fake_bin,
+            "owner-r2362-ag",
+            "default",
+            &env,
+            || {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Some(sample_catalog("unexpected", true))
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            from_disk.default.get("antigravity").map(String::as_str),
+            Some("gemini-4-carbon")
+        );
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "post-probe fingerprint must match memory and disk cache on subsequent reads"
+        );
+        invalidate_profile_disk_and_memory("owner-r2362-ag", "default");
     }
 }

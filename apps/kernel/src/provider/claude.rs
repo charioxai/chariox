@@ -28,6 +28,7 @@ pub use catalog::claude_provider_catalog;
 #[cfg(test)]
 pub(crate) use catalog::claude_provider_catalog_cached;
 pub(crate) use catalog::claude_provider_catalog_cached_with_max_age;
+pub(crate) use catalog::claude_provider_catalog_stored;
 use catalog::CLAUDE_HEADLESS_PROVIDER_ID;
 pub(crate) use catalog_cache::invalidate_claude_account_catalog;
 use launch_args::claude_launch_args;

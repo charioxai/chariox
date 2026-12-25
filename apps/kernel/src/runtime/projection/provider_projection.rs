@@ -523,6 +523,10 @@ pub(crate) struct ProviderCatalogProjectionStore {
     /// failure back. Joining and finishing take this lock, so a failure is kept exactly when
     /// an agent joined before the discovery ended.
     refresh_in_progress: Arc<StdMutex<BTreeMap<String, FailureKept>>>,
+    /// Scopes currently hydrating from stored caches only (zero provider spawns).
+    /// Kept separate from `refresh_in_progress` so passive hydration never swallows
+    /// a concurrent live picker or agent refresh for the same scope.
+    stored_hydration_in_progress: Arc<StdMutex<BTreeSet<String>>>,
     #[cfg(test)]
     refresh_finished: Arc<tokio::sync::Notify>,
     generation: Arc<std::sync::atomic::AtomicU64>,
@@ -700,11 +704,17 @@ impl ProviderCatalogProjectionStore {
 
     #[cfg(test)]
     pub(crate) fn any_refresh_in_flight(&self) -> bool {
-        !self
+        let live_running = !self
             .refresh_in_progress
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .is_empty()
+            .is_empty();
+        let stored_running = !self
+            .stored_hydration_in_progress
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_empty();
+        live_running || stored_running
     }
 
     #[cfg(test)]
@@ -816,6 +826,32 @@ impl ProviderCatalogProjectionStore {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(cache_key)
             .cloned()
+    }
+
+    /// Starts a passive stored-only hydration of `cache_key`, or returns `None` if one is already
+    /// running. Separate from `refresh_in_progress` so a passive read never swallows live
+    /// discovery for the same scope.
+    pub(crate) fn begin_stored_hydration(&self, cache_key: &str) -> Option<u64> {
+        let mut running = self
+            .stored_hydration_in_progress
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !running.insert(cache_key.to_string()) {
+            return None;
+        }
+        Some(self.invalidation_generation())
+    }
+
+    pub(crate) fn finish_stored_hydration(&self, cache_key: &str, generation: u64) {
+        self.stored_hydration_in_progress
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(cache_key);
+        #[cfg(test)]
+        self.refresh_finished.notify_waiters();
+        if generation != self.invalidation_generation() {
+            self.changed();
+        }
     }
 
     /// Starts a background discovery of `cache_key`, or joins the one that runs. An agent's
@@ -933,11 +969,10 @@ impl ProviderCatalogProjectionStore {
                 });
             same_revision
                 && ((!previous.provisional && previous.generation == generation)
-                    || previous
-                        .catalog
-                        .all
-                        .iter()
-                        .any(|kept| !catalog.all.iter().any(|offered| offered.id == kept.id)))
+                    || previous.catalog.all.iter().any(|kept| {
+                        !catalog.all.iter().any(|offered| offered.id == kept.id)
+                            && (!previous.provisional || !kept.models.is_empty())
+                    }))
         }) {
             return true;
         }
