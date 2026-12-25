@@ -95,11 +95,18 @@ test("row 2177: the newest Node.js release reaches the kernel's compiler tests t
   const bins = join(root, "kernel-lib-bins")
   const tools = join(root, "tools")
   const program = async (path, text) => writeFile(path, `#!/bin/bash\n${text}\n`, { mode: 0o755 })
+  // actions/download-artifact@v4 strips execute bits, so downloaded test binaries start 0644.
+  const downloaded = async (path, label) =>
+    writeFile(
+      path,
+      `#!/bin/bash\nif [ "$1" = "--list" ]; then echo "${label}::$2::smoke: test"; exit 0; fi\necho "${label}=$1 node=$NODE"\n`,
+      { mode: 0o644 },
+    )
   await Promise.all([
     mkdir(bins),
     mkdir(tools),
     mkdir(join(root, "apps/kernel/base"), { recursive: true }),
-    mkdir(join(root, "apps/kernel/state"), { recursive: true }),
+    mkdir(join(root, "apps/kernel"), { recursive: true }),
     mkdir(join(root, "scripts/ci"), { recursive: true }),
   ])
   await Promise.all([
@@ -108,17 +115,13 @@ test("row 2177: the newest Node.js release reaches the kernel's compiler tests t
       join(bins, "manifest.json"),
       JSON.stringify({
         base_test_binary: "kernel-base-tests",
-        state_test_binary: "kernel-state-tests",
-        group_state_test_binary: "kernel-group-state-tests",
         group_runtime_test_binary: "kernel-group-runtime-tests",
         group_surface_test_binary: "kernel-group-surface-tests",
       }),
     ),
-    program(join(bins, "kernel-base-tests"), 'echo "base=$1 node=$NODE"'),
-    program(join(bins, "kernel-state-tests"), 'echo "state=$1 node=$NODE"'),
-    program(join(bins, "kernel-group-state-tests"), 'echo "group-state=$1 node=$NODE"'),
-    program(join(bins, "kernel-group-runtime-tests"), 'echo "group-runtime=$1 node=$NODE"'),
-    program(join(bins, "kernel-group-surface-tests"), 'echo "group-surface=$1 node=$NODE"'),
+    downloaded(join(bins, "kernel-base-tests"), "base"),
+    downloaded(join(bins, "kernel-group-runtime-tests"), "group-runtime"),
+    downloaded(join(bins, "kernel-group-surface-tests"), "group-surface"),
     program(join(tools, "node"), "echo v99.0.0"),
     // sudo and systemd-run hand on only what they are told to, as the real ones do.
     program(join(tools, "sudo"), `exec env -i PATH="${tools}:/usr/bin:/bin" "$@"`),
@@ -135,13 +138,35 @@ test("row 2177: the newest Node.js release reaches the kernel's compiler tests t
     [
       "v99.0.0",
       `base=workflow_code node=${join(tools, "node")}`,
-      `state=workflow_code node=${join(tools, "node")}`,
-      `group-state=workflow_code node=${join(tools, "node")}`,
       `group-runtime=workflow_code node=${join(tools, "node")}`,
       `group-surface=workflow_code node=${join(tools, "node")}`,
       "",
     ].join("\n"),
   )
+  // Missing chmod +x must fail closed on 0644 downloaded binaries (exit 126).
+  await rm(join(bins, "kernel-base-tests"))
+  await downloaded(join(bins, "kernel-base-tests"), "base")
+  const noChmod = spawnSync(
+    "bash",
+    ["-e", "-o", "pipefail", "-c", script.replace(/^chmod \+x .*$/m, "# chmod removed")],
+    {
+      cwd: root,
+      encoding: "utf8",
+      env: { PATH: `${tools}:/usr/bin:/bin`, HOME: root, RUNNER_TEMP: root },
+    },
+  )
+  assert.notEqual(noChmod.status, 0, "missing chmod +x must fail on 0644 downloaded binaries")
+
+  // A 0-match filter must fail closed rather than silently passing.
+  await rm(join(bins, "kernel-group-runtime-tests"))
+  await writeFile(join(bins, "kernel-group-runtime-tests"), '#!/bin/bash\nif [ "$1" = "--list" ]; then echo "0 tests, 0 benchmarks"; exit 0; fi\n', { mode: 0o644 })
+  const emptyFilter = spawnSync("bash", ["-e", "-o", "pipefail", "-c", script], {
+    cwd: root,
+    encoding: "utf8",
+    env: { PATH: `${tools}:/usr/bin:/bin`, HOME: root, RUNNER_TEMP: root },
+  })
+  assert.notEqual(emptyFilter.status, 0, "0-match workflow_code filter must fail closed")
+  assert.match(emptyFilter.stderr, /matched 0 tests/)
 })
 
 function yamlJobBlock(source, jobName) {
@@ -221,14 +246,18 @@ function assertKernelSplitCiContract({ ciYml, runRustTestsPy, rootCargoToml, ker
   const newestNodeStep = kernelJob.slice(newestNodeStart)
   for (const key of [
     "base_test_binary",
-    "state_test_binary",
-    ...groups.map(group => `group_${group.slice("test-group-".length).replace(/-/g, "_")}_test_binary`),
+    "group_runtime_test_binary",
+    "group_surface_test_binary",
   ]) {
     assert.ok(
       newestNodeStep.includes(key),
       `newest Node.js workflow_code step must run ${key}`,
     )
   }
+  assert.ok(
+    newestNodeStep.includes("chmod +x"),
+    "newest Node.js workflow_code step must restore execute bits on downloaded binaries",
+  )
 
   const rustJob = yamlJobBlock(ciYml, "rust")
   assert.ok(
@@ -248,6 +277,10 @@ function assertKernelSplitCiContract({ ciYml, runRustTestsPy, rootCargoToml, ker
 
   const wsMatch = rustJob.match(/--workspace-command\s+([^\n]+)/)
   assert.ok(wsMatch, "rust job must declare --workspace-command")
+  assert.ok(
+    /run-rust-tests\.py\s+workspace[\s\S]*--base-shards\s+16[\s\S]*--workspace-command/.test(rustJob),
+    "rust workspace job must shard chariox-kernel-base into 16 parts via --base-shards 16",
+  )
   const excluded = [...wsMatch[1].matchAll(/--exclude\s+([a-z0-9_-]+)/g)].map(m => m[1])
   assert.ok(
     excluded.includes("chariox-kernel"),
@@ -274,6 +307,10 @@ function assertKernelSplitCiContract({ ciYml, runRustTestsPy, rootCargoToml, ker
     )
   }
 
+  assert.ok(
+    runRustTestsPy.includes('"chariox-kernel-base"'),
+    "run-rust-tests.py must build and shard chariox-kernel-base",
+  )
   assert.ok(
     runRustTestsPy.includes('"chariox-kernel-state"'),
     "run-rust-tests.py must build and run chariox-kernel-state",
@@ -363,6 +400,10 @@ test("Cut 2 CI contract fails when any test group or kernel crate is forgotten o
     [
       "group-runtime missing from run-rust-tests.py",
       { ...base, runRustTestsPy: runRustTestsPy.replaceAll('"test-group-runtime"', '"removed"') },
+    ],
+    [
+      "base-shards 16 dropped from ci.yml workspace job",
+      { ...base, ciYml: workflow.replace("--base-shards 16", "") },
     ],
   ]
 

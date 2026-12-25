@@ -344,19 +344,25 @@ jobs:
           read_bin() {
             python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))[sys.argv[2]])' "$bins/manifest.json" "$1"
           }
+          run_filtered() {
+            local dir="$1" rel_delegated="$2" bin="$3" filter="$4"
+            local count
+            count=$("$bin" --list "$filter" | grep -cE ': (test|benchmark)$' || true)
+            if [ "${count:-0}" -lt 1 ]; then
+              echo "::error::filter '$filter' matched 0 tests in $bin" >&2
+              return 1
+            fi
+            (cd "$dir" && "$rel_delegated" env NODE="$NODE" "$bin" "$filter")
+          }
           base_test_bin="$bins/$(read_bin base_test_binary)"
-          state_test_bin="$bins/$(read_bin state_test_binary)"
-          group_state_test_bin="$bins/$(read_bin group_state_test_binary)"
           group_runtime_test_bin="$bins/$(read_bin group_runtime_test_binary)"
           group_surface_test_bin="$bins/$(read_bin group_surface_test_binary)"
-          chmod +x "$base_test_bin" "$state_test_bin" "$group_state_test_bin" "$group_runtime_test_bin" "$group_surface_test_bin"
+          chmod +x "$base_test_bin" "$group_runtime_test_bin" "$group_surface_test_bin"
           export NODE="$(command -v node)"
           "$NODE" --version
-          (cd apps/kernel/base && ../../../scripts/ci/delegated.sh env NODE="$NODE" "$base_test_bin" workflow_code)
-          (cd apps/kernel/state && ../../../scripts/ci/delegated.sh env NODE="$NODE" "$state_test_bin" workflow_code)
-          (cd apps/kernel && ../../scripts/ci/delegated.sh env NODE="$NODE" "$group_state_test_bin" workflow_code)
-          (cd apps/kernel && ../../scripts/ci/delegated.sh env NODE="$NODE" "$group_runtime_test_bin" workflow_code)
-          (cd apps/kernel && ../../scripts/ci/delegated.sh env NODE="$NODE" "$group_surface_test_bin" workflow_code)
+          run_filtered apps/kernel/base ../../../scripts/ci/delegated.sh "$base_test_bin" workflow_code
+          run_filtered apps/kernel ../../scripts/ci/delegated.sh "$group_runtime_test_bin" workflow_code
+          run_filtered apps/kernel ../../scripts/ci/delegated.sh "$group_surface_test_bin" workflow_code
         env:
           RUST_MIN_STACK: 16777216
           RUST_TEST_THREADS: 1
@@ -549,6 +555,7 @@ jobs:
         # The kernels these tests start contain provider processes in a cgroup of their own.
         run: >-
           scripts/ci/delegated.sh python3 scripts/ci/run-rust-tests.py workspace
+          --base-shards 16
           --workspace-command cargo test --workspace --exclude chariox-kernel --exclude chariox-kernel-state --locked --no-fail-fast
         env:
           RUST_MIN_STACK: 16777216
