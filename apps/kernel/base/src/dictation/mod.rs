@@ -170,7 +170,7 @@ impl DictationService {
         }
         Arc::new(Self {
             dir,
-            small: models::Model { spec, engine },
+            small: models::Model::new(spec, engine),
             better,
             services: remote::SpeechServices::default(),
             inner: Mutex::new(Inner {

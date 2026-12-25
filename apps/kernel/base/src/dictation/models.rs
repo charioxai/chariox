@@ -18,18 +18,45 @@ use crate::local::{DictationBetterModel, DictationModelState};
 const LIBRARY: &str = "sherpa-onnx-2.0.4-cp313";
 /// What the recogniser held at most in 40 minutes of speech on a phone.
 const MEMORY_BYTES: u64 = 1_140_000_000;
-/// While the model is unpacked, its archive (488 MB) and its files (672 MB) are both there; the library takes 300 MB.
-const MODEL_ROOM: u64 = 1_160_000_000;
+/// The four model files take 672 MB (fetched directly, no archive copy beside them); the library takes 300 MB.
+const MODEL_ROOM: u64 = 672_000_000;
 const LIBRARY_ROOM: u64 = 300_000_000;
 /// This much stays free for everything else on the phone.
 const STAYS_FREE: u64 = 1_000_000_000;
 
 pub struct Model {
     pub spec: ModelSpec,
+    /// The pinned files that make up the model; for Parakeet, its four files fetched directly.
+    pub files: Vec<ModelSpec>,
     pub engine: Arc<dyn SpeechEngine>,
 }
 
 impl Model {
+    pub fn new(spec: ModelSpec, engine: Arc<dyn SpeechEngine>) -> Self {
+        let files = if spec.id == parakeet::ID {
+            ModelSpec::parakeet_files()
+        } else {
+            vec![spec.clone()]
+        };
+        Self {
+            spec,
+            files,
+            engine,
+        }
+    }
+
+    pub fn with_files(
+        spec: ModelSpec,
+        files: Vec<ModelSpec>,
+        engine: Arc<dyn SpeechEngine>,
+    ) -> Self {
+        Self {
+            spec,
+            files,
+            engine,
+        }
+    }
+
     pub fn path(&self, dir: &Path) -> PathBuf {
         self.spec.path(dir)
     }
@@ -40,7 +67,7 @@ impl Model {
 
     pub fn ready(&self, dir: &Path) -> bool {
         if self.is_parakeet() {
-            return parakeet::ready(&self.path(dir));
+            return parakeet::ready_for(&self.path(dir), &self.files);
         }
         std::fs::metadata(self.path(dir)).is_ok_and(|meta| meta.len() == self.spec.size_bytes)
     }
@@ -72,8 +99,9 @@ impl Better {
         };
         parakeet::clear_interrupted(dir);
         let engine = Arc::new(parakeet::Parakeet::new(library.clone()));
-        Some(Self::with_parts(
+        Some(Self::with_files(
             ModelSpec::parakeet(),
+            ModelSpec::parakeet_files(),
             engine,
             library,
             wheels,
@@ -86,8 +114,19 @@ impl Better {
         library: PathBuf,
         wheels: Vec<ModelSpec>,
     ) -> Self {
+        let files = vec![spec.clone()];
+        Self::with_files(spec, files, engine, library, wheels)
+    }
+
+    pub fn with_files(
+        spec: ModelSpec,
+        files: Vec<ModelSpec>,
+        engine: Arc<dyn SpeechEngine>,
+        library: PathBuf,
+        wheels: Vec<ModelSpec>,
+    ) -> Self {
         Self {
-            model: Model { spec, engine },
+            model: Model::with_files(spec, files, engine),
             library,
             wheels,
             download: Mutex::new(Download::Idle),
@@ -127,8 +166,12 @@ impl Better {
     /// The parts that are still missing.
     fn missing(&self, dir: &Path) -> Vec<&ModelSpec> {
         let library = (!self.library_ready()).then_some(&self.wheels);
-        let model = (!self.model.ready(dir)).then_some(&self.model.spec);
-        library.into_iter().flatten().chain(model).collect()
+        let model = (!self.model.ready(dir)).then_some(&self.model.files);
+        library
+            .into_iter()
+            .flatten()
+            .chain(model.into_iter().flatten())
+            .collect()
     }
 
     /// How much has to be free before the rest is fetched. What a stopped download left already takes its space.
@@ -178,7 +221,7 @@ impl Better {
         if self.ready(dir) || matches!(*download, Download::Running(_)) {
             return Ok(None);
         }
-        // An unpacking that was ended while the kernel went on takes no space from this one.
+        // An interrupted staging folder left while the kernel went on takes no space from this one.
         parakeet::clear_interrupted(dir);
         let (room, free) = (self.room(dir), free());
         if free.is_some_and(|free| free < room) {
@@ -227,7 +270,17 @@ impl Better {
             }
         }
         if !self.model.ready(dir) {
-            download::download_with(&self.model.spec, dir, received, before, &go_on)?;
+            if self.model.is_parakeet() {
+                let mut fetched = Vec::with_capacity(self.model.files.len());
+                for part in &self.model.files {
+                    let partial = download::fetch(part, dir, received, before, &go_on)?;
+                    fetched.push((part, partial));
+                    before += part.size_bytes;
+                }
+                parakeet::install_files(&fetched, &self.model.path(dir))?;
+            } else {
+                download::download_with(&self.model.spec, dir, received, before, &go_on)?;
+            }
         }
         Ok(())
     }

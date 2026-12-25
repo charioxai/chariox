@@ -24,14 +24,56 @@ impl ModelSpec {
         }
     }
 
+    /// Directory summary spec for Parakeet TDT 0.6B v3 int8; the four individually pinned files come from
+    /// [`Self::parakeet_files`].
     pub fn parakeet() -> Self {
+        let size_bytes = Self::parakeet_files()
+            .iter()
+            .map(|part| part.size_bytes)
+            .sum();
         Self {
             id: super::parakeet::ID.into(),
             file_name: super::parakeet::ID.into(),
-            url: "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8.tar.bz2".into(),
-            sha256: "a2bc508667e1016024d4a335627c1f3d866a0b9e70a2279fed299b18e756e3d1".into(),
-            size_bytes: 488_251_891,
+            url: String::new(),
+            sha256: String::new(),
+            size_bytes,
         }
+    }
+
+    /// NVIDIA Parakeet TDT 0.6B v3 int8 (CC BY 4.0) from an immutable Hugging Face commit of the publisher's
+    /// repository (`47ae16ffe8296c615b38407145d645adf5f9e8c0`), each file pinned by size and SHA-256 (row 2435).
+    pub fn parakeet_files() -> Vec<Self> {
+        const BASE: &str = "https://huggingface.co/csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8/resolve/47ae16ffe8296c615b38407145d645adf5f9e8c0";
+        [
+            (
+                "encoder.int8.onnx",
+                "269c3819b33395c9a85b68afa6378d76cb52ccb2f38cb9e657285c23e0a1ebe8",
+                653_312_901,
+            ),
+            (
+                "decoder.int8.onnx",
+                "0222a86147299d4dee90edf95b6d13827edb42ad8b7c9cf0b2582f030937c0b5",
+                11_845_274,
+            ),
+            (
+                "joiner.int8.onnx",
+                "cbd02f3696e9944970111fb439d9c3fd365a80374565f13f2b9c7007d253fc98",
+                6_355_277,
+            ),
+            (
+                "tokens.txt",
+                "d58544679ea4bc6ac563d1f545eb7d474bd6cfa467f0a6e2c1dc1c7d37e3c35d",
+                93_939,
+            ),
+        ]
+        .map(|(file_name, sha256, size_bytes)| Self {
+            id: file_name.into(),
+            file_name: file_name.into(),
+            url: format!("{BASE}/{file_name}"),
+            sha256: sha256.into(),
+            size_bytes,
+        })
+        .into()
     }
 
     /// The packages the phone's speech programs need, for Python 3.13 on a 64-bit Arm phone: sherpa-onnx 2.0.4
