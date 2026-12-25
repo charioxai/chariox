@@ -292,6 +292,25 @@ fn reattach_kept_installation(
     ))?;
     Ok(true)
 }
+/// A failed or cancelled first install leaves an idle `generation = 0` row in
+/// `app_installations`. Reattach a subsequent first install of the same App to
+/// that existing entry so retries never create duplicate rows.
+fn reattach_unfinished_first_installation(
+    tx: &rusqlite::Transaction<'_>,
+    owner: &str,
+    request_id: &str,
+    release: &chariox_app_runtime::installation::ReleaseMetadata,
+) -> Result<bool> {
+    let Some(installation) = unfinished_first_installation(tx, owner, &release.app_id)? else {
+        return Ok(false);
+    };
+    sql(tx.execute(
+        "UPDATE app_installation_operations SET installation_id=?1,base_generation=0,generation=0
+         WHERE owner_id=?2 AND request_id=?3",
+        params![installation, owner, request_id],
+    ))?;
+    Ok(true)
+}
 fn commit(
     tx: rusqlite::Transaction<'_>,
     budget: &AppOperationBudget,
@@ -421,18 +440,30 @@ pub(super) fn apply(connection: &mut Connection, command: PublicCommand) -> Resu
                 .ok_or(InstallOperationError::Storage)?;
             let dev = input.source
                 == chariox_app_runtime::installation::channel::AcquisitionSource::DevPush;
+            let mut retrying_first = false;
             if current.phase == InstallPhase::Preparing
                 && !dev
                 && input.update.is_none()
                 && input.deployment.is_none()
-                && reattach_kept_installation(
+            {
+                if reattach_kept_installation(
                     &tx,
                     &owner,
                     &request_id,
                     candidate.release_metadata(),
-                )?
-            {
-                current = load(&tx, &owner, &request_id)?.ok_or(InstallOperationError::NotFound)?;
+                )? {
+                    current =
+                        load(&tx, &owner, &request_id)?.ok_or(InstallOperationError::NotFound)?;
+                } else if reattach_unfinished_first_installation(
+                    &tx,
+                    &owner,
+                    &request_id,
+                    candidate.release_metadata(),
+                )? {
+                    retrying_first = true;
+                    current =
+                        load(&tx, &owner, &request_id)?.ok_or(InstallOperationError::NotFound)?;
+                }
             }
             let input = current
                 .input
@@ -478,6 +509,9 @@ pub(super) fn apply(connection: &mut Connection, command: PublicCommand) -> Resu
                     &input.session_id,
                     time as u64,
                 ),
+                0 if retrying_first => {
+                    candidate.stage_retry_first_in(&tx, &owner, installation, time as u64)
+                }
                 0 => candidate.stage_first_in(&tx, &owner, installation, time as u64),
                 expected_generation => {
                     // A reinstall inherits no automations or routes.

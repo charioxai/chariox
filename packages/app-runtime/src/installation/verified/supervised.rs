@@ -25,6 +25,35 @@ impl VerifiedInstallCandidate {
         self.stage_supervised_in(tx, owner, installation, 0, now_ms)
     }
 
+    /// Retries a first release install inside the owner's unfinished
+    /// `generation == 0` installation entry instead of creating a duplicate row.
+    pub fn stage_retry_first_in(
+        &self,
+        tx: &Transaction<'_>,
+        owner: &str,
+        installation: &str,
+        now_ms: u64,
+    ) -> Result<UpdateRecord> {
+        if self.release.publisher_id == chariox_app_package::v2::DEV_PUBLISHER_ID {
+            return Err(VerifiedStageError::SignerMismatch);
+        }
+        self.trust.require_current(tx, owner)?;
+        let current = load_installation(tx, installation)?;
+        if current.owner_id != owner {
+            return Err(InstallationError::NotFound.into());
+        }
+        if current.channel != crate::installation::channel::InstallationChannel::Release
+            || current.app_id != self.release.app_id
+            || current.generation != 0
+            || current.active.is_some()
+            || current.retained.is_some()
+            || current.pending_generation.is_some()
+        {
+            return Err(InstallationError::Conflict.into());
+        }
+        self.stage_supervised_in(tx, owner, installation, 0, now_ms)
+    }
+
     /// First dev generation shares staging, migrations and commit with release installs.
     pub fn stage_dev_first_in(
         &self,

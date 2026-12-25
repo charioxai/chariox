@@ -77,13 +77,38 @@ pub(super) fn apply(connection: &mut Connection, command: Command) -> Result<Rep
                 return Ok(Reply::Operation(old));
             }
             admit(&tx, &owner)?;
-            let installation = format!("app_{:032x}", rand::random::<u128>());
             let time = now()?;
-            candidate
-                .stage_first_in(&tx, &owner, &installation, time as u64)
-                .map_err(|_| InstallOperationError::Stale)?;
-            sql(tx.execute("INSERT INTO app_installation_operations(owner_id,request_id,installation_id,package_digest,phase,created_ms,updated_ms)
-                VALUES(?1,?2,?3,?4,'approval',?5,?5)", params![owner,request_id,installation,candidate.release_metadata().package_digest,time]))?;
+            let (installation, staged) = match unfinished_first_installation(
+                &tx,
+                &owner,
+                &candidate.release_metadata().app_id,
+            )? {
+                Some(existing) => {
+                    let staged = candidate
+                        .stage_retry_first_in(&tx, &owner, &existing, time as u64)
+                        .map_err(|_| InstallOperationError::Stale)?;
+                    (existing, staged)
+                }
+                None => {
+                    let installation = format!("app_{:032x}", rand::random::<u128>());
+                    let staged = candidate
+                        .stage_first_in(&tx, &owner, &installation, time as u64)
+                        .map_err(|_| InstallOperationError::Stale)?;
+                    (installation, staged)
+                }
+            };
+            sql(tx.execute(
+                "INSERT INTO app_installation_operations(owner_id,request_id,installation_id,package_digest,phase,generation,created_ms,updated_ms)
+                 VALUES(?1,?2,?3,?4,'approval',?5,?6,?6)",
+                params![
+                    owner,
+                    request_id,
+                    installation,
+                    candidate.release_metadata().package_digest,
+                    staged.token.generation as i64,
+                    time
+                ],
+            ))?;
             let result = load(&tx, &owner, &request_id)?.ok_or(InstallOperationError::Storage)?;
             limit(&budget)?;
             tx.commit().map_err(commit_failed)?;

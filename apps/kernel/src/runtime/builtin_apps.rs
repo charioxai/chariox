@@ -262,7 +262,12 @@ async fn install_builtin_apps_in(
                         "error": failure.error,
                     }),
                 );
-                missing.extend(failure.missing.map(|name| (name, failure.no_node)));
+                missing.extend(failure.missing.map(|name| {
+                    let reason = failure
+                        .no_node
+                        .map_or(BuiltinMissingReason::Other, BuiltinMissingReason::Node);
+                    (name, reason)
+                }));
             }
         }
     }
@@ -276,7 +281,7 @@ async fn install_builtin_apps_in(
                 "Built-in App did not start",
                 serde_json::json!({ "owner": owner, "app": name, "error": error }),
             );
-            missing.push((name, None));
+            missing.push((name, BuiltinMissingReason::from_start_failure(&error)));
             control.set_builtin_apps_missing(&owner, notice(&missing));
         }
     }
@@ -346,16 +351,53 @@ impl From<String> for BuiltinFailure {
     }
 }
 
+/// Typed reason why a built-in App could not be added at start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BuiltinMissingReason {
+    Node(NodeUnavailable),
+    WorkerStartFailed,
+    ContainmentUnavailable,
+    DiskFull,
+    TimedOut,
+    DidNotFinishStarting,
+    Other,
+}
+
+impl BuiltinMissingReason {
+    #[cfg(any(
+        test,
+        target_os = "macos",
+        all(target_os = "linux", target_env = "gnu")
+    ))]
+    fn from_start_failure(code: &str) -> Self {
+        match code {
+            "app_lifecycle_preparation"
+            | "app_wasm_runtime"
+            | "app_aot_incompatible"
+            | "app_aot_integrity" => Self::WorkerStartFailed,
+            "app_wasm_containment" => Self::ContainmentUnavailable,
+            "app_lifecycle_disk_space" | "app_aot_disk_space" => Self::DiskFull,
+            "app_lifecycle_registration_deadline" | "app_lifecycle_deadline" => Self::TimedOut,
+            c if c.starts_with("app_lifecycle_deadline_") => Self::TimedOut,
+            "app_lifecycle_health"
+            | "app_lifecycle_registration"
+            | "app_lifecycle_startup"
+            | "app_lifecycle_worker_exit" => Self::DidNotFinishStarting,
+            _ => Self::Other,
+        }
+    }
+}
+
 /// What the person and agents read about built-in Apps that are not there: which ones, why, and
 /// what to do. `None` when nothing is missing.
 fn missing_builtin_apps_notice(
-    missing: &[(String, Option<NodeUnavailable>)],
+    missing: &[(String, BuiltinMissingReason)],
     configured_node: &str,
 ) -> Option<String> {
-    let sentence = |no_node: Option<NodeUnavailable>, reason: &str| {
+    let sentence = |expected: BuiltinMissingReason, reason: &str| {
         let names: Vec<&str> = missing
             .iter()
-            .filter(|(_, node)| *node == no_node)
+            .filter(|(_, reason)| *reason == expected)
             .map(|(name, _)| name.as_str())
             .collect();
         let (last, rest) = names.split_last()?;
@@ -367,10 +409,13 @@ fn missing_builtin_apps_notice(
         Some(format!("{names} could not be added: {reason}"))
     };
     let sentences: Vec<String> = [
-        sentence(Some(NodeUnavailable::NotFound), NODE_MISSING),
+        sentence(
+            BuiltinMissingReason::Node(NodeUnavailable::NotFound),
+            NODE_MISSING,
+        ),
         // Installing another Node.js changes nothing here: only the named one is tried.
         sentence(
-            Some(NodeUnavailable::Configured),
+            BuiltinMissingReason::Node(NodeUnavailable::Configured),
             &format!(
                 "Chariox is set to use the Node.js at {configured_node}, which is gone or not \
                  accepted. Install Node.js 22 or newer with this machine's package manager, then \
@@ -378,11 +423,35 @@ fn missing_builtin_apps_notice(
             ),
         ),
         sentence(
-            Some(NodeUnavailable::Worker),
+            BuiltinMissingReason::Node(NodeUnavailable::Worker),
             "the App runtime on this machine isn't installed correctly. Reinstall Chariox.",
         ),
         sentence(
-            None,
+            BuiltinMissingReason::WorkerStartFailed,
+            "the App worker on this machine could not start. Reinstall Chariox so its App worker \
+             matches this machine, then restart Chariox.",
+        ),
+        sentence(
+            BuiltinMissingReason::ContainmentUnavailable,
+            "this machine cannot isolate App workers as required. Check the machine's sandbox \
+             setup, then restart Chariox.",
+        ),
+        sentence(
+            BuiltinMissingReason::DiskFull,
+            "there is not enough free disk space on this machine. Free up space, then restart \
+             Chariox.",
+        ),
+        sentence(
+            BuiltinMissingReason::TimedOut,
+            "starting it took too long on this machine. Restart Chariox to try again.",
+        ),
+        sentence(
+            BuiltinMissingReason::DidNotFinishStarting,
+            "it started but did not become ready. Restart Chariox to try again, or reinstall \
+             Chariox if it keeps failing.",
+        ),
+        sentence(
+            BuiltinMissingReason::Other,
             "something went wrong on this machine. Restart Chariox to try again.",
         ),
     ]
@@ -1237,8 +1306,11 @@ mod tests {
         assert_eq!(notice(&[]), None);
         assert_eq!(
             notice(&[
-                ("Camera".into(), None),
-                ("Mail".into(), Some(NodeUnavailable::NotFound))
+                ("Camera".into(), BuiltinMissingReason::Other),
+                (
+                    "Mail".into(),
+                    BuiltinMissingReason::Node(NodeUnavailable::NotFound)
+                )
             ])
             .unwrap(),
             "Mail could not be added: this machine has no Node.js that Chariox can use. Install \
@@ -1247,10 +1319,70 @@ mod tests {
         );
         // Another Node.js would not help: only the configured one is tried.
         assert_eq!(
-            notice(&[("Mail".into(), Some(NodeUnavailable::Configured))]).unwrap(),
+            notice(&[(
+                "Mail".into(),
+                BuiltinMissingReason::Node(NodeUnavailable::Configured)
+            )])
+            .unwrap(),
             "Mail could not be added: Chariox is set to use the Node.js at /opt/node/bin/node, \
              which is gone or not accepted. Install Node.js 22 or newer with this machine's \
              package manager, then reinstall Chariox."
+        );
+        assert_eq!(
+            notice(&[
+                (
+                    "Calendar".into(),
+                    BuiltinMissingReason::from_start_failure("app_lifecycle_preparation")
+                ),
+                (
+                    "Camera".into(),
+                    BuiltinMissingReason::from_start_failure("app_wasm_runtime")
+                ),
+                (
+                    "Mail".into(),
+                    BuiltinMissingReason::from_start_failure("app_aot_incompatible")
+                ),
+            ])
+            .unwrap(),
+            "Calendar, Camera and Mail could not be added: the App worker on this machine could \
+             not start. Reinstall Chariox so its App worker matches this machine, then restart \
+             Chariox."
+        );
+        assert_eq!(
+            notice(&[(
+                "Mail".into(),
+                BuiltinMissingReason::from_start_failure("app_wasm_containment")
+            )])
+            .unwrap(),
+            "Mail could not be added: this machine cannot isolate App workers as required. Check \
+             the machine's sandbox setup, then restart Chariox."
+        );
+        assert_eq!(
+            notice(&[(
+                "Mail".into(),
+                BuiltinMissingReason::from_start_failure("app_lifecycle_disk_space")
+            )])
+            .unwrap(),
+            "Mail could not be added: there is not enough free disk space on this machine. Free \
+             up space, then restart Chariox."
+        );
+        assert_eq!(
+            notice(&[(
+                "Mail".into(),
+                BuiltinMissingReason::from_start_failure("app_lifecycle_deadline_prepare")
+            )])
+            .unwrap(),
+            "Mail could not be added: starting it took too long on this machine. Restart Chariox \
+             to try again."
+        );
+        assert_eq!(
+            notice(&[(
+                "Mail".into(),
+                BuiltinMissingReason::from_start_failure("app_lifecycle_health")
+            )])
+            .unwrap(),
+            "Mail could not be added: it started but did not become ready. Restart Chariox to try \
+             again, or reinstall Chariox if it keeps failing."
         );
     }
 
@@ -1292,8 +1424,9 @@ mod tests {
             control.builtin_apps_missing("alice").as_deref(),
             Some(
                 format!(
-                    "{} could not be added: something went wrong on this machine. Restart Chariox \
-                     to try again.",
+                    "{} could not be added: the App worker on this machine could not start. \
+                     Reinstall Chariox so its App worker matches this machine, then restart \
+                     Chariox.",
                     started.name
                 )
                 .as_str()
