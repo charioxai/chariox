@@ -253,6 +253,7 @@ enum SessionCommand {
         reply: oneshot::Sender<Result<(), DaemonError>>,
     },
     ReleaseReply,
+    DiscardEarlyReply,
     Stop {
         reply: oneshot::Sender<Result<(), DaemonError>>,
     },
@@ -696,6 +697,19 @@ impl DuplexSessionManager {
             .map_err(|_| session_unknown())
     }
 
+    /// Discards a held early reply without playing it (for example when a short mid-sentence
+    /// backchannel like "Mm." or "Yes." is not a real interruption).
+    pub async fn discard_early_reply(
+        &self,
+        owner_id: &str,
+        session_id: &str,
+    ) -> Result<(), DaemonError> {
+        self.owner_command_tx(owner_id, session_id)?
+            .send(SessionCommand::DiscardEarlyReply)
+            .await
+            .map_err(|_| session_unknown())
+    }
+
     /// Stops one duplex session owned by `owner_id`, closing its WebSocket and
     /// releasing its capacity slot immediately.
     pub async fn stop_session(
@@ -1026,6 +1040,28 @@ async fn run_duplex_session(
                         let _ = reply.send(result);
                     }
                     Some(SessionCommand::ReleaseReply) => released.extend(held.release()),
+                    Some(SessionCommand::DiscardEarlyReply) => {
+                        if let Some(dropped) = held.discard() {
+                            dropped
+                                .over
+                                .into_iter()
+                                .map(DuplexAction::ReplyDropped)
+                                .for_each(send);
+                            if uplink
+                                .drop_reply(dropped.running, &dropped.items)
+                                .await
+                                .is_err()
+                            {
+                                tool_tasks.abort_all();
+                                let _ = uplink.close().await;
+                                lines.flush_all().into_iter().for_each(send);
+                                send(DuplexAction::Closed {
+                                    reason: Some("Could not interrupt live voice.".to_owned()),
+                                });
+                                break;
+                            }
+                        }
+                    }
                     Some(SessionCommand::Stop { reply }) => {
                         tool_tasks.abort_all();
                         let result = uplink.close().await;

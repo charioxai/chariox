@@ -6462,3 +6462,291 @@ async fn v7_join_drop_while_ringing_and_during_listen_first_gate_preserves_greet
     })
     .await;
 }
+
+#[tokio::test]
+async fn short_backchannel_mm_and_yes_mid_sentence_resumes_in_400_to_600ms_without_loss_or_repeat()
+{
+    let voice = LoopbackVoice::start(Service::TalksWithoutMarks).await;
+    let phone = Phone::new(
+        "backchannel-mm-yes-resume",
+        Keys {
+            saved: vec!["openai"],
+            locked: false,
+        },
+        &voice.url,
+        LiveVoiceSettings::default(),
+    )
+    .await;
+    let (_call_id, _modem_call, conversation) = phone.agent_answers().await.unwrap();
+    voice
+        .until_received("conversation.item.create", |frame| {
+            frame["item"]["role"] == "system"
+        })
+        .await;
+    until("opening greeting finished", || {
+        phone.voice.sink.total_bytes_written() >= 6_000 && !conversation.is_agent_speaking()
+    })
+    .await;
+
+    for (idx, word) in ["Mm.", "Yes."].into_iter().enumerate() {
+        // Ensure clean quiet line before each reply so noise floor is reset.
+        phone.voice.pcm_frames(vec![vec![0u8; VAD_FRAME_BYTES]; 30]);
+        tokio::time::sleep(Duration::from_millis(60)).await;
+
+        let sent_before = phone.voice.sink.total_bytes_written();
+        let deletes_before = voice.received("conversation.item.delete").len();
+        voice
+            .send
+            .send(json!({"type": "response.created"}))
+            .unwrap();
+        voice
+            .send
+            .send(json!({
+                "type": "response.output_audio.delta",
+                "delta": reply_audio(1_600),
+            }))
+            .unwrap();
+        voice.send.send(json!({"type": "response.done"})).unwrap();
+        let start_deadline = Instant::now() + Duration::from_secs(5);
+        while phone.voice.sink.total_bytes_written() < sent_before + 6_400
+            || !conversation.is_agent_speaking()
+        {
+            assert!(Instant::now() < start_deadline, "reply {idx} never started");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // Caller says a brief mid-sentence "Mm." or "Yes." (~160 ms); remote sends speech_started
+        // (StopPlayback), speech_stopped 180 ms later, transcript, AND an eager early reply that
+        // MUST be discarded instead of ending the agent's sentence.
+        let stops_before = phone.voice.sink.stop_count();
+        phone.voice.speech(8);
+        let pause_deadline = Instant::now() + Duration::from_millis(300);
+        while phone.voice.sink.stop_count() == stops_before {
+            assert!(
+                Instant::now() < pause_deadline,
+                "local pause did not fire within 300 ms for {word}"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let paused_bytes = phone.voice.sink.total_bytes_written();
+        let speech_end = Instant::now();
+        voice
+            .send
+            .send(json!({"type": "input_audio_buffer.speech_started"}))
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        voice
+            .send
+            .send(json!({"type": "input_audio_buffer.speech_stopped"}))
+            .unwrap();
+        voice
+            .send
+            .send(json!({
+                "type": "conversation.item.input_audio_transcription.completed",
+                "transcript": word,
+            }))
+            .unwrap();
+        // Service eagerly generates a reply to the backchannel, held by HeldReply.
+        voice
+            .send
+            .send(json!({"type": "response.created"}))
+            .unwrap();
+        voice
+            .send
+            .send(json!({
+                "type": "response.output_item.added",
+                "item": {"id": format!("bc_item_{idx}")},
+            }))
+            .unwrap();
+        voice
+            .send
+            .send(json!({
+                "type": "response.output_audio.delta",
+                "delta": reply_audio(400),
+            }))
+            .unwrap();
+        voice.send.send(json!({"type": "response.done"})).unwrap();
+
+        // Measure exact time from end of backchannel to first resumed byte.
+        let resume_deadline = Instant::now() + Duration::from_secs(2);
+        while phone.voice.sink.total_bytes_written() == paused_bytes {
+            assert!(
+                Instant::now() < resume_deadline,
+                "mid-sentence backchannel '{word}' ended the sentence instead of resuming"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let resume_ms = speech_end.elapsed().as_millis();
+        assert!(
+            (350..=750).contains(&resume_ms),
+            "backchannel '{word}' must resume in ~0.4-0.6 s (got {resume_ms} ms)"
+        );
+
+        // Wait for the original 1600 ms sentence to finish and verify ZERO bytes lost/repeated
+        // AND that the unwanted early reply item was deleted from the service.
+        until("resumed sentence finishes", || {
+            !conversation.is_agent_speaking()
+        })
+        .await;
+        let written = phone.voice.sink.total_bytes_written() - sent_before;
+        assert!(
+            about(written, 1_600),
+            "backchannel '{word}' must deliver exact 1600 ms reply with zero bytes lost or repeated (wrote {written} bytes)"
+        );
+        voice
+            .until_received("conversation.item.delete", |frame| {
+                frame["item_id"] == format!("bc_item_{idx}")
+            })
+            .await;
+        assert!(
+            voice.received("conversation.item.delete").len() > deletes_before,
+            "unwanted early reply for '{word}' must be deleted"
+        );
+        assert_eq!(
+            conversation.voice_timing().map_or(0, |t| t.interrupted),
+            0,
+            "short backchannel '{word}' must not count as a barged-in interruption"
+        );
+    }
+}
+
+#[tokio::test]
+async fn real_interruption_words_and_post_question_yes_interrupt_and_answer_normally() {
+    let voice = LoopbackVoice::start(Service::TalksWithoutMarks).await;
+    let phone = Phone::new(
+        "real-interrupt-and-post-question-yes",
+        Keys {
+            saved: vec!["openai"],
+            locked: false,
+        },
+        &voice.url,
+        LiveVoiceSettings::default(),
+    )
+    .await;
+    let (_call_id, _modem_call, conversation) = phone.agent_answers().await.unwrap();
+    voice
+        .until_received("conversation.item.create", |frame| {
+            frame["item"]["role"] == "system"
+        })
+        .await;
+    until("opening greeting finished", || {
+        phone.voice.sink.total_bytes_written() >= 6_000 && !conversation.is_agent_speaking()
+    })
+    .await;
+
+    // 1. Mid-sentence real interruption ("Wait, stop please."): silent <= 300 ms, old reply is
+    // discarded immediately on transcript, and the new reply plays normally.
+    phone.voice.pcm_frames(vec![vec![0u8; VAD_FRAME_BYTES]; 30]);
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let sent_before = phone.voice.sink.total_bytes_written();
+    voice
+        .send
+        .send(json!({"type": "response.created"}))
+        .unwrap();
+    voice
+        .send
+        .send(json!({
+            "type": "response.output_audio.delta",
+            "delta": reply_audio(2_000),
+        }))
+        .unwrap();
+    voice.send.send(json!({"type": "response.done"})).unwrap();
+    until("long reply playing", || {
+        phone.voice.sink.total_bytes_written() >= sent_before + 6_400
+    })
+    .await;
+
+    let stops_before = phone.voice.sink.stop_count();
+    let barge_started = Instant::now();
+    phone.voice.speech(8);
+    while phone.voice.sink.stop_count() == stops_before {
+        assert!(
+            barge_started.elapsed() < Duration::from_millis(300),
+            "real interruption must silence within 300 ms"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let bytes_at_stop = phone.voice.sink.total_bytes_written();
+    voice
+        .send
+        .send(json!({"type": "input_audio_buffer.speech_started"}))
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    voice
+        .send
+        .send(json!({"type": "input_audio_buffer.speech_stopped"}))
+        .unwrap();
+    voice
+        .send
+        .send(json!({
+            "type": "conversation.item.input_audio_transcription.completed",
+            "transcript": "Wait, stop please.",
+        }))
+        .unwrap();
+    // Service starts a short 400 ms reply to the real interruption; once released, ONLY those
+    // ~400 ms play (the discarded 1800 ms remainder of the old reply NEVER resumes).
+    voice
+        .send
+        .send(json!({"type": "response.created"}))
+        .unwrap();
+    voice
+        .send
+        .send(json!({
+            "type": "response.output_audio.delta",
+            "delta": reply_audio(400),
+        }))
+        .unwrap();
+    voice.send.send(json!({"type": "response.done"})).unwrap();
+
+    until("new reply after real interruption played", || {
+        phone.voice.sink.total_bytes_written() >= bytes_at_stop + 10_000
+    })
+    .await;
+    until("new reply finished", || !conversation.is_agent_speaking()).await;
+    let new_written = phone.voice.sink.total_bytes_written() - bytes_at_stop;
+    assert!(
+        about(new_written, 400),
+        "real interruption must discard old reply and play only the 400 ms new reply (wrote {new_written} bytes)"
+    );
+
+    // 2. After the agent finishes a question (outbound empty), caller says "Yes." -> must NOT be
+    // suppressed as a backchannel; the service's answer plays normally.
+    let bytes_after_question = phone.voice.sink.total_bytes_written();
+    voice
+        .send
+        .send(json!({"type": "input_audio_buffer.speech_started"}))
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    voice
+        .send
+        .send(json!({"type": "input_audio_buffer.speech_stopped"}))
+        .unwrap();
+    voice
+        .send
+        .send(json!({
+            "type": "conversation.item.input_audio_transcription.completed",
+            "transcript": "Yes.",
+        }))
+        .unwrap();
+    voice
+        .send
+        .send(json!({"type": "response.created"}))
+        .unwrap();
+    voice
+        .send
+        .send(json!({
+            "type": "response.output_audio.delta",
+            "delta": reply_audio(400),
+        }))
+        .unwrap();
+    voice.send.send(json!({"type": "response.done"})).unwrap();
+
+    until("post-question 'Yes.' answered normally", || {
+        phone.voice.sink.total_bytes_written() >= bytes_after_question + 10_000
+    })
+    .await;
+    until("post-question answer finished", || {
+        !conversation.is_agent_speaking()
+    })
+    .await;
+}

@@ -85,9 +85,18 @@ impl Default for ScriptedVoiceKit {
 }
 
 pub fn speech_frame() -> Vec<u8> {
+    // Voiced harmonic speech-like tone (160 Hz F0 + 320 Hz + 480 Hz harmonics) at ~-12.2 dBFS RMS
+    // so both energy VAD and voiced-speech periodicity detectors recognise it as human speech.
     let mut pcm = Vec::with_capacity(VAD_FRAME_BYTES);
+    let sr = 16_000.0f32;
+    let f0 = 160.0f32;
     for idx in 0..(VAD_FRAME_BYTES / 2) {
-        let sample: i16 = if idx % 2 == 0 { 8_000 } else { -8_000 };
+        let t = idx as f32 / sr;
+        let w = 2.0 * std::f32::consts::PI * f0 * t;
+        let v = 0.55 * w.sin() + 0.30 * (2.0 * w).sin() + 0.15 * (3.0 * w).sin();
+        // Normalized RMS of (0.55, 0.30, 0.15) sines = sqrt((0.3025+0.09+0.0225)/2) = 0.4555;
+        // scale by 17_560 so RMS ~= 8_000 (~-12.25 dBFS) and crest ~= 7.2 dB.
+        let sample = (v * 17_560.0).round().clamp(-32767.0, 32767.0) as i16;
         pcm.extend_from_slice(&sample.to_le_bytes());
     }
     pcm
