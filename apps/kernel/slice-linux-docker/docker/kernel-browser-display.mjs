@@ -587,11 +587,12 @@ export class DisplayStream {
   get silent() { return this.parked || Boolean(this.filmResting); }
   rest(resting) { const was = this.silent; this.filmResting = Boolean(resting); this.settle(was); }
   park(parked, watch = false) {
-    const was = this.silent, standby = this.standbyOpen === true, armed = standby && this.standbyArmed();
+    const was = this.silent, wasParked = this.parked, standby = this.standbyOpen === true, armed = standby && this.standbyArmed();
     this[watch ? 'watchParked' : 'viewParked'] = Boolean(parked);
     if (this.parked) this.film?.end('parked');
     if (watch && parked) this.endStandby(); // nobody watches: nothing is kept current
     this.settle(was, watch, standby, armed);
+    if (this.parked !== wasParked) this.onParkChanged?.(this.parked);
   }
   settle(was, watch = false, standby = false, armed = false) {
     if (this.silent === was) return;
