@@ -8256,3 +8256,242 @@ test('stale pipelined credits after byte_budget fallback wait for mirror_close i
   await assert.rejects(pending, /stale or foreign mirror/);
   assert.equal(stream.issued, 3, 'cancelled stale credit must never issue a duplicate fallback packet');
 });
+
+test('Row 2271: Mirror2.tiles skips opaqueBoxes during TILE_REFRESH_MS and when all visible tiles have active region displays', async () => {
+  const mirror = new Mirror2({ host: { pageSize, scales: new Map() } });
+  const calls = [];
+  let activeDisplay = false;
+  mirror.regions = { hasActiveDisplay: (_stream, id) => activeDisplay && id === 'n5' };
+  mirror.evaluate = async (_world, expression) => {
+    calls.push(expression);
+    if (expression.includes('opaqueBoxes')) return [{ id: 'n5', box: [0, 0, 432, 243], video: true }];
+    if (expression.includes('elementPixels')) return { x: 0, y: 0, width: 432, height: 243, data_base64: 'AAAA', opaque: true };
+    return {};
+  };
+  mirror.frames = { opaqueBoxes: async () => [] };
+  const world = { ref: 'm' };
+  const stream = { frames: new Map(), tileKeys: '', tilesAt: 0, inputAt: 0, movedAt: 0 };
+
+  // Initial reset captures the video and records tileKeys = 'n5'.
+  await mirror.tiles(world, { tab_id: 't' }, stream, true, true, false);
+  assert.deepEqual(calls, ['m.opaqueBoxes()', 'm.elementPixels("n5",1,524288)']);
+  assert.equal(stream.tileKeys, 'n5');
+
+  // 1. Intermediate DOM delta packets within TILE_REFRESH_MS must not call opaqueBoxes() at all.
+  calls.length = 0;
+  assert.deepEqual(await mirror.tiles(world, { tab_id: 't' }, stream, false, false, false), []);
+  assert.deepEqual(await mirror.tiles(world, { tab_id: 't' }, stream, false, true, false), []);
+  assert.deepEqual(calls, [], 'non-due delta packets must skip opaqueBoxes() instead of discarding its result');
+
+  // 2. Once the video has an active region video display, tilesDue stays false and quiet packets skip opaqueBoxes().
+  activeDisplay = true;
+  stream.tilesAt = Date.now() - 2000;
+  assert.equal(mirror.tilesDue(stream), false, 'a stream whose visible tiles all have active displays must not wake every TILE_REFRESH_MS');
+  assert.deepEqual(await mirror.tiles(world, { tab_id: 't' }, stream, false, true, false), []);
+  assert.deepEqual(calls, [], 'backed active-display video must skip opaqueBoxes()');
+
+  // 3. If a hidden opaque tile may have been revealed (tilesPending), tilesDue wakes and checks opaqueBoxes().
+  stream.tilesPending = true;
+  assert.equal(mirror.tilesDue(stream), true, 'tilesPending still wakes tilesDue to discover newly revealed opaque tiles');
+  await mirror.tiles(world, { tab_id: 't' }, stream, false, true, false);
+  assert.deepEqual(calls, ['m.opaqueBoxes()'], 'tilesPending triggers opaqueBoxes() once and skips elementPixels for backed video');
+
+  // 4. When the active display closes, tilesDue immediately turns true and captures the fallback still.
+  calls.length = 0;
+  activeDisplay = false;
+  stream.tilesAt = Date.now() - 2000;
+  assert.equal(mirror.tilesDue(stream), true, 'closing the active display makes the unbacked tile due again');
+  await mirror.tiles(world, { tab_id: 't' }, stream, false, true, false);
+  assert.deepEqual(calls, ['m.opaqueBoxes()', 'm.elementPixels("n5",1,524288)']);
+});
+
+test('Row 2271: opaqueBoxes skips layersOver hit-testing and Mirror2.tiles queries videoLayers only on screenshot fallback', async () => {
+  const vm = await import('node:vm');
+  const { mirror2ObserverExpression } = await import('./kernel-browser-mirror2-observer.mjs');
+  const { encodePng, decodePng } = await import('./kernel-browser-pixels.mjs');
+  class FakeMutationObserver { observe() {} disconnect() {} takeRecords() { return []; } }
+  class FakePerformanceObserver { observe() {} disconnect() {} }
+  class FakeDOMMatrixReadOnly { constructor() { this.is2D = true; this.a = 1; this.b = 0; this.c = 0; this.d = 1; } }
+  const defaultStyle = {
+    display: 'block', visibility: 'visible', opacity: '1',
+    position: 'static', overflowX: 'visible', overflowY: 'visible',
+    transform: 'none', perspective: 'none', filter: 'none', backdropFilter: 'none',
+    rotate: 'none', scale: 'none', translate: 'none', contain: 'none', willChange: 'auto',
+    contentVisibility: 'visible', mixBlendMode: 'normal', fontFamily: 'sans-serif',
+    backgroundColor: 'rgba(0, 0, 0, 0)', backgroundImage: 'none', borderTopLeftRadius: '0px', borderBottomRightRadius: '0px',
+    pointerEvents: 'auto', zIndex: 'auto', isolation: 'auto', clipPath: 'none', maskImage: 'none', webkitMaskImage: 'none',
+    paddingLeft: '0px', paddingTop: '0px', paddingRight: '0px', paddingBottom: '0px',
+    borderLeftWidth: '0px', borderTopWidth: '0px', borderRightWidth: '0px', borderBottomWidth: '0px',
+  };
+  let hitTests = 0;
+  const doc = {
+    nodeType: 9, compatMode: 'CSS1Compat', readyState: 'complete', title: 'video-layers',
+    baseURI: 'https://example.test/', location: { href: 'https://example.test/', hash: '' },
+    styleSheets: [], adoptedStyleSheets: [],
+    fonts: { addEventListener() {}, removeEventListener() {}, [Symbol.iterator]: function* () {} },
+    activeElement: null, addEventListener() {}, removeEventListener() {}, getSelection: () => null,
+    visibilityState: 'visible', fullscreenElement: null,
+  };
+  const allNodes = [];
+  const makeNode = (tag, parent, rect, style = {}, extra = {}) => {
+    const node = {
+      nodeType: 1, tagName: tag.toUpperCase(), localName: tag, namespaceURI: 'http://www.w3.org/1999/xhtml',
+      attributes: extra.id ? [{ name: 'id', value: extra.id }] : [], childNodes: [], children: [],
+      validity: { customError: false }, validationMessage: '',
+      parentNode: parent, parentElement: parent?.nodeType === 1 ? parent : null,
+      ownerDocument: doc, isConnected: true, assignedSlot: null, shadowRoot: null, nextElementSibling: null,
+      scrollLeft: 0, scrollTop: 0, scrollWidth: rect.width, scrollHeight: rect.height,
+      clientLeft: 0, clientTop: 0, clientWidth: rect.width, clientHeight: rect.height,
+      offsetWidth: rect.width, offsetHeight: rect.height,
+      readyState: extra.readyState ?? 0, controls: false,
+      getAttribute: (name) => name === 'id' ? (extra.id ?? null) : null,
+      hasAttribute: (name) => name === 'id' && Boolean(extra.id),
+      getRootNode: () => doc,
+      contains: (other) => other === node,
+      getBoundingClientRect: () => ({ x: rect.x, y: rect.y, left: rect.x, top: rect.y, width: rect.width, height: rect.height, right: rect.x + rect.width, bottom: rect.y + rect.height }),
+      matches: () => false, querySelectorAll: () => [],
+      _style: { ...defaultStyle, ...style },
+    };
+    if (parent) {
+      if (parent.children.length) parent.children[parent.children.length - 1].nextElementSibling = node;
+      parent.childNodes.push(node); parent.children.push(node);
+    }
+    allNodes.push(node);
+    return node;
+  };
+  const html = makeNode('html', null, { x: 0, y: 0, width: 432, height: 784 });
+  const body = makeNode('body', html, { x: 0, y: 0, width: 432, height: 784 });
+  doc.documentElement = html; doc.body = body; doc.childNodes = [html]; html.parentNode = doc;
+  doc.getElementsByTagName = () => allNodes;
+  const video = makeNode('video', body, { x: 0, y: 0, width: 320, height: 180 }, {}, { id: 'v', readyState: 4 });
+  const scrim = makeNode('div', body, { x: 0, y: 0, width: 320, height: 180 }, { position: 'absolute', backgroundColor: 'rgba(0, 0, 0, 0.5)' }, { id: 'scrim' });
+  doc.elementsFromPoint = () => { hitTests++; return [scrim, video, body, html]; };
+  const win = {
+    document: doc, MutationObserver: FakeMutationObserver, PerformanceObserver: FakePerformanceObserver,
+    DOMMatrixReadOnly: FakeDOMMatrixReadOnly, AbortController, Node: { ELEMENT_NODE: 1, TEXT_NODE: 3 },
+    ShadowRoot: function ShadowRoot() {}, devicePixelRatio: 1, innerWidth: 432, innerHeight: 784, scrollX: 0, scrollY: 0,
+    getComputedStyle: (el) => el._style ?? defaultStyle,
+    addEventListener() {}, removeEventListener() {}, setTimeout, clearTimeout,
+    requestAnimationFrame: (fn) => setTimeout(fn, 0), cancelAnimationFrame: clearTimeout, performance: { now: () => 0 },
+  };
+  win.window = win; win.top = win; win.parent = win; doc.defaultView = win;
+  vm.runInNewContext(mirror2ObserverExpression(), { ...win, globalThis: win, window: win, document: doc });
+  const obs = win.__charioxMirror2.get('s-layers');
+  try {
+    obs.snapshot();
+
+    const boxes = obs.opaqueBoxes();
+    assert.equal(boxes.length, 1);
+    assert.equal(boxes[0].video, true, 'opaqueBoxes flags eligible video tiles without running hit tests');
+    assert.equal(hitTests, 0, 'opaqueBoxes must not run elementsFromPoint() hit tests');
+    assert.deepEqual(JSON.parse(JSON.stringify(obs.videoLayers(boxes[0].id))), [[0, 0, 0, 0.5]], 'videoLayers computes the translucent overlay on demand');
+    assert.equal(hitTests, 5, 'videoLayers runs the 5-point hit test only when requested');
+  } finally {
+    obs.dispose();
+  }
+
+  // Verify Mirror2.tiles skips videoLayers when elementPixels succeeds, and uses it when falling back to screenshot.
+  const calls = [];
+  const px = Buffer.alloc(16 * 16 * 4);
+  for (let i = 0; i < px.length; i += 4) { px[i] = 100; px[i + 1] = 60; px[i + 2] = 30; px[i + 3] = 255; }
+  const shotPng = encodePng(16, 16, px);
+  const mirror = new Mirror2({
+    host: {
+      pageSize: () => ({ width: 16, height: 16 }),
+      scales: new Map([['t', 1]]),
+      screenshot: async () => ({ data_base64: shotPng }),
+    },
+  });
+  mirror.frames = { opaqueBoxes: async () => [] };
+  let ownPixels = { x: 0, y: 0, width: 16, height: 16, data_base64: shotPng, opaque: true };
+  mirror.evaluate = async (_world, expression) => {
+    calls.push(expression);
+    if (expression.includes('opaqueBoxes')) return [{ id: 'n5', box: [0, 0, 16, 16], video: true }];
+    if (expression.includes('elementPixels')) return ownPixels;
+    if (expression.includes('videoLayers')) return [[0, 0, 0, 0.5]];
+    return {};
+  };
+  const world = { ref: 'm', connection: { send: async () => ({}) }, sessionId: 's' };
+  const stream = { frames: new Map(), frameSlots: new Map(), tileKeys: '', tilesAt: 0, inputAt: 0, movedAt: 0 };
+  await mirror.tiles(world, { tab_id: 't' }, stream, true, true, false);
+  assert.equal(calls.some(c => c.includes('videoLayers')), false, 'elementPixels path must not call videoLayers');
+
+  calls.length = 0;
+  ownPixels = null;
+  stream.tilesAt = 0;
+  const fallbackTiles = await mirror.tiles(world, { tab_id: 't' }, stream, false, true, false, true);
+  assert.equal(calls.some(c => c.includes('videoLayers("n5")')), true, 'screenshot fallback must query videoLayers');
+  assert.equal(fallbackTiles.length, 1);
+  const out = decodePng(fallbackTiles[0].data_base64);
+  assert.deepEqual([...out.pixels.subarray(0, 3)], [200, 120, 60], 'withoutLayers strips the 50% black scrim from screenshot pixels');
+});
+
+test('Row 2271: Mirror2.build keeps tilesPending false for progress-bar ticks when opaque_count matches backed tiles, and sets it when a hidden or new tile may appear', async () => {
+  const policy = { id: 'p1' };
+  const tab = { tab_id: 't', target_id: 'T', document_id: 'D1', url: 'https://example.test/' };
+  const connection = { isOpen: () => true, send: async () => ({ frameTree: { frame: { loaderId: 'D1' } } }) };
+  const world = { connection, sessionId: 'S1', frame: { loaderId: 'D1', url: tab.url }, ref: 'm' };
+  const header = {
+    snapshot_complete: 'true', font_failures: '[]', scroll: '[0,0]', focused: 'null', focus_visible: 'false',
+    selection: 'null', fragment: 'null', page_wheel: 'false', media_playing: 'true',
+  };
+  const stream = {
+    id: 's-build', tab_id: 't', scope: 'viewer', world, issued: 1, resetAt: 1, acked: 1, document_id: 'D1', policy,
+    fallback: null, header, sentScroll: [0, 0], resources: new Map(), attrSequence: new Map(), clickSequence: new Map(),
+    ownScrolls: new Map(), frames: new Map(), frameSlots: new Map(), frameSlot: 0, tileKeys: 'n5', opaqueCount: 1,
+    tilesAt: Date.now() - 2000, tilesPending: false, inputAt: 0, movedAt: 0, hurry: 0,
+  };
+  const host = {
+    protection: policy, generation: 1, pageSize, scales: new Map([['t', 1]]), tabs: new Map([['t', tab]]),
+    mirrorTarget: async () => tab,
+    browser: { connection, documentIdsByTarget: new Map([['T', 'D1']]), sessionsByTarget: new Map([['T', 'S1']]), appTabs: { flushDrafts: async () => false } },
+    timing: Object.assign(() => {}, { event() {} }),
+  };
+  const mirror = new Mirror2({ host, require: () => stream, assertWebTab: () => {}, streams: new Map([['s-build', stream]]) });
+  mirror.regions = { hasActiveDisplay: (_s, id) => id === 'n5', record() {}, noteAttrNodes() {}, endDirectLeasesForNodes() {}, revalidateStreamLeases() {} };
+  mirror.world = async () => world;
+  mirror.protectTargets = async () => {};
+  mirror.syncScriptFonts = async () => {};
+  mirror.askWheel = async () => false;
+  mirror.askWheelBackground = () => {};
+  mirror.sheetOps = async () => [];
+  mirror.markClosedHosts = async () => false;
+  mirror.frames = { drain: async () => ({ ops: [], resources: [], changed: [] }), project: (_, s) => s, opaqueBoxes: async () => [] };
+  let opaqueCalls = 0;
+  let nextDelta;
+  mirror.evaluate = async (_w, expr) => {
+    if (expr.includes('opaqueBoxes')) { opaqueCalls++; return [{ id: 'n5', box: [0, 0, 432, 243], video: true }]; }
+    if (expr.includes('drain')) return nextDelta;
+    return {};
+  };
+
+  // 1. Video-only playback tick (opaque_count === 1 === tileKeys.length): zero opaqueBoxes() calls and tilesPending stays false.
+  nextDelta = {
+    ops: [{ op: 'attr', id: 'n9', name: 'style', value: 'transform: scaleX(0.5)' }, { op: 'text', id: 'n10', text: '0:30' }],
+    changed: [], resources: [], sheets: [], snapshot_complete: true, font_failures: [], scroll: [0, 0],
+    focused: null, focus_visible: false, selection: null, fragment: null, opaque: true, opaque_count: 1, media_playing: true, pressed: 0, loaded: 0,
+  };
+  await mirror.build(stream, { subscription_id: 's-build', generation: 1, after_sequence: 1, wait_ms: 0 }, 'viewer', undefined, Date.now() + 1000);
+  assert.equal(opaqueCalls, 0, 'video-only progress tick must not run opaqueBoxes()');
+  assert.equal(stream.tilesPending, false);
+  assert.equal(mirror.tilesDue(stream), false);
+
+  // 2. Exiting fullscreen raises opaque_count from 1 to 2 even with no styling ops -> wakes opaqueBoxes() to discover the unoccluded tile.
+  nextDelta = {
+    ops: [{ op: 'text', id: 'n10', text: '0:31' }],
+    changed: [], resources: [], sheets: [], snapshot_complete: true, font_failures: [], scroll: [0, 0],
+    focused: null, focus_visible: false, selection: null, fragment: null, opaque: true, opaque_count: 2, media_playing: true, pressed: 0, loaded: 0,
+  };
+  await mirror.build(stream, { subscription_id: 's-build', generation: 1, after_sequence: 2, wait_ms: 0 }, 'viewer', undefined, Date.now() + 1000);
+  assert.equal(opaqueCalls, 1, 'opaque_count growth (e.g. exiting fullscreen) must wake opaqueBoxes()');
+
+  // 3. Hidden opaque tile already counted (opaque_count: 2 > 1) and styling op arrives -> wakes opaqueBoxes() to discover it.
+  stream.tilesAt = Date.now() - 2000;
+  nextDelta = {
+    ops: [{ op: 'attr', id: 'n20', name: 'style', value: 'display: block' }],
+    changed: [], resources: [], sheets: [], snapshot_complete: true, font_failures: [], scroll: [0, 0],
+    focused: null, focus_visible: false, selection: null, fragment: null, opaque: true, opaque_count: 2, media_playing: true, pressed: 0, loaded: 0,
+  };
+  await mirror.build(stream, { subscription_id: 's-build', generation: 1, after_sequence: 3, wait_ms: 0 }, 'viewer', undefined, Date.now() + 1000);
+  assert.equal(opaqueCalls, 2, 'styling op with hidden opaque node (opaque_count > known) must run opaqueBoxes()');
+});

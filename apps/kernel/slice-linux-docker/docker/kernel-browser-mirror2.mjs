@@ -37,7 +37,53 @@ const MIRROR_CHORDS = new Map([
   ...['7', '8', '9', ',', '.'].map(token => [`Ctrl+Shift+${token}`, { key: token, modifiers: 10 }]),
 ]);
 import { Mirror2Regions, packetAffectsRegionLayout } from './kernel-browser-mirror2-regions.mjs';
-import { FontSubsets } from './kernel-browser-font-subset.mjs';
+import { FontSubsets, needsFontGlyphs } from './kernel-browser-font-subset.mjs';
+
+const NON_GLYPH_ATTRS = new Set([
+  'aria-valuenow', 'aria-valuetext', 'aria-valuemin', 'aria-valuemax',
+  'chariox-density', 'chariox-intrinsic', 'chariox-wheel',
+]);
+const STYLE_GLYPH_PATTERN = /(?:^|[;\s])(?:content\s*:|--)/i;
+export function opsMayNeedFontGlyphs(ops) {
+  if (!Array.isArray(ops) || !ops.length) return false;
+  for (const op of ops) {
+    if (!op) continue;
+    if (op.op === 'scroll' || op.op === 'size' || op.op === 'gutter' || op.op === 'res' || op.op === 'fonts') continue;
+    if (op.op === 'text') {
+      if (op.text === undefined || needsFontGlyphs(op.text)) return true;
+      continue;
+    }
+    if (op.op === 'form') {
+      if (op.value === undefined || needsFontGlyphs(op.value)) return true;
+      continue;
+    }
+    if (op.op === 'attr') {
+      if (NON_GLYPH_ATTRS.has(op.name)) continue;
+      if (op.name === 'style') {
+        if (typeof op.value === 'string' && STYLE_GLYPH_PATTERN.test(op.value)) return true;
+        continue;
+      }
+      if (op.name === 'placeholder' || op.name === 'value') {
+        if (typeof op.value === 'string' && needsFontGlyphs(op.value)) return true;
+        continue;
+      }
+      return true;
+    }
+    if (op.op === 'children') {
+      if (!Array.isArray(op.nodes) || !op.nodes.length) continue;
+      for (const node of op.nodes) {
+        if (node?.kind === 'text') {
+          if (node.text === undefined || needsFontGlyphs(node.text)) return true;
+        } else {
+          return true;
+        }
+      }
+      continue;
+    }
+    return true;
+  }
+  return false;
+}
 
 // Row 1870: what a viewer read in each list of a page. A choice travels as a place in its list, so one kept while the page was
 // busy must find the same words there.
@@ -1132,7 +1178,7 @@ export class Mirror2 {
     // Recent input guards its echo in the document it targeted: a followed link's click must not hold the new page's bytes.
     if (stream.document_id !== tab.document_id) {
       if (stream.inputTileWakeTimer) { clearTimeout(stream.inputTileWakeTimer); stream.inputTileWakeTimer = null; }
-      stream.copies = []; stream.acked = 0; stream.prunedAt = 0; stream.bulkSeq = 0; stream.resources.clear(); stream.attrSequence.clear(); stream.shadowHostAttrSequence?.clear(); stream.clickSequence?.clear(); stream.ownScrolls.clear(); stream.ownRootTarget = null; stream.reconciledScrolls?.clear(); stream.tilesAt = 0; stream.tilesInputAt = 0; stream.tilesDirtyAt = 0; stream.loadedCount = -1; stream.inputAt = 0; stream.scrollInputAt = 0;
+      stream.copies = []; stream.acked = 0; stream.prunedAt = 0; stream.bulkSeq = 0; stream.resources.clear(); stream.attrSequence.clear(); stream.shadowHostAttrSequence?.clear(); stream.clickSequence?.clear(); stream.ownScrolls.clear(); stream.ownRootTarget = null; stream.reconciledScrolls?.clear(); stream.tilesAt = 0; stream.tilesInputAt = 0; stream.tilesDirtyAt = 0; stream.opaqueCount = 0; stream.loadedCount = -1; stream.inputAt = 0; stream.scrollInputAt = 0;
       stream.pageWheel = false; stream.wheelNodes = new Set(); stream.sentWheelNodes = new Set(); stream.wheelEligible = new Set();
       stream.scrollEpoch = 0; stream.nearStamp = null; stream.shownStamp = null; stream.pageScroll = undefined;
       stream.hasOpaque = false; stream.scrollTilesPending = false;
@@ -1431,7 +1477,20 @@ export class Mirror2 {
     const inputStill = quietDom && this.inputTilesDue(stream);
     // Row 1106: once scrolling settles on a document with opaque regions, capture newly
     // revealed below-the-fold tiles immediately even if tileKeys was empty.
-    if (!fallback) stream.hasOpaque = source?.opaque !== false || stream.frames.size > 0;
+    if (!fallback) {
+      stream.hasOpaque = source?.opaque !== false || stream.frames.size > 0;
+      const opaqueCount = Number.isInteger(source?.opaque_count) ? source.opaque_count : null;
+      if (!reset) {
+        const addedTile = source?.ops?.some(op => op.op === 'children' && op.nodes?.some(record => record?.kind === 'tile' || record?.foreign));
+        const knownMainTiles = stream.tileKeys ? stream.tileKeys.split(',').filter(id => id && !slotOf(id)).length : 0;
+        const countGrew = opaqueCount !== null && opaqueCount > (stream.opaqueCount ?? 0);
+        const childStyling = stream.frames.size > 0 && source?.ops?.some(op => slotOf(op.id) > 0 && this.hasStylingDomOps([op]));
+        if (addedTile || countGrew || childStyling || (opaqueCount !== null && opaqueCount > knownMainTiles && this.hasStylingDomOps(source?.ops))) {
+          stream.tilesPending = true;
+        }
+      }
+      if (opaqueCount !== null) stream.opaqueCount = opaqueCount;
+    }
     const scrollStill = !reset && !sized && !fallback && (quietDom || !this.recentInput(stream)) && this.scrollTilesDue(stream);
     const dueStill = !reset && !sized && !fallback && !this.recentInput(stream) && this.tilesDue(stream);
     const still = reset || sized || inputStill || scrollStill || dueStill || (quietDom && !this.recentInput(stream) && !this.scrollingTiles(stream));
@@ -1762,7 +1821,7 @@ export class Mirror2 {
   // same-document reset (lost base) does not send them again.
   register(stream, source) {
     for (const descriptor of source?.resources ?? []) if (!stream.resources.has(descriptor.key)) stream.resources.set(descriptor.key, { ...descriptor, state: 'new', tries: 0, sent: false });
-    if (source?.ops?.length) stream.fontsDirty = true;
+    if (opsMayNeedFontGlyphs(source?.ops)) stream.fontsDirty = true;
   }
   // A font sent as a subset follows the document: once the page shows a character the subset lacks, the face is cut again
   // and sent again under its key (the viewer styles the new bytes in place). Checked after DOM changes, at most once per
@@ -1788,7 +1847,7 @@ export class Mirror2 {
   }
   scrollingTiles(stream) { return stream.scrollTilesPending === true && Date.now() - stream.movedAt < SETTLE_MS; }
   scrollTilesDue(stream) { return stream.scrollTilesPending === true && Date.now() - stream.movedAt >= SETTLE_MS; }
-  tilesDue(stream) { return this.scrollTilesDue(stream) || (stream.tileKeys !== '' || stream.tilesPending) && Date.now() - stream.tilesAt >= TILE_REFRESH_MS && !this.recentInput(stream) && !this.scrollingTiles(stream); }
+  tilesDue(stream) { return this.scrollTilesDue(stream) || (this.hasUnbackedTiles(stream) || stream.tilesPending) && Date.now() - stream.tilesAt >= TILE_REFRESH_MS && !this.recentInput(stream) && !this.scrollingTiles(stream); }
   hasUnbackedTiles(stream) {
     if (!stream.tileKeys) return false;
     for (const id of stream.tileKeys.split(',')) if (id && !this.regions?.hasActiveDisplay?.(stream, id)) return true;
@@ -2288,6 +2347,11 @@ export class Mirror2 {
     // MP-08/MP-10: a DOM packet right after viewer input carries no still; its regions (and the 25% budget)
     // are measured by the next quiet packet, so an echo does not wait for an evaluation in a busy page.
     if (!reset && !still && this.recentInput(stream)) { stream.tilesPending = true; return []; }
+    if (!reset && !force && !this.scrollTilesDue(stream) && !stream.tilesPending && stream.tileKeys && !this.hasUnbackedTiles(stream)) return [];
+    if (!reset && !force && (Date.now() - stream.tilesAt < TILE_REFRESH_MS || (!still && stream.tileKeys !== ''))) {
+      if (!stream.tileKeys) stream.tilesPending = true;
+      return [];
+    }
     stream.tilesPending = false;
     const scrollMark = stream.movedAt;
     let boxes = await this.opaqueBoxes(world, stream);
@@ -2298,7 +2362,7 @@ export class Mirror2 {
     const viewport = this.host.pageSize(tab.tab_id);
     const clearScrollTiles = () => { if (stream.movedAt === scrollMark) stream.scrollTilesPending = false; };
     if (!boxes.length) { if (reset || force || (still && this.scrollTilesDue(stream))) clearScrollTiles(); return []; }
-    if (!still || !reset && !force && Date.now() - stream.tilesAt < TILE_REFRESH_MS) return [];
+    if (!still) return [];
     clearScrollTiles();
     const tileCaptureAt = Date.now();
     stream.tilesAt = tileCaptureAt;
@@ -2365,6 +2429,15 @@ export class Mirror2 {
     const x1 = Math.min(viewport.width, Math.ceil(Math.max(...boxes.map(b => area(b)[0] + area(b)[2])))), y1 = Math.min(viewport.height, Math.ceil(Math.max(...boxes.map(b => area(b)[1] + area(b)[3]))));
     if (x1 <= x0 || y1 <= y0) return out;
     const clip = { x: x0, y: y0, width: x1 - x0, height: y1 - y0, scale: 1 };
+    const videoLayers = new Map();
+    for (const b of boxes) {
+      if (b.layers?.length) { videoLayers.set(b.id, b.layers); continue; }
+      if (!b.video || b.foreign) continue;
+      const slot = slotOf(b.id), owner = slot ? stream.frameSlots?.get(slot)?.child : world;
+      if (!owner) continue;
+      const layers = await this.evaluate(owner, `${owner.ref}.videoLayers(${JSON.stringify(slot ? localId(b.id) : b.id)})`).catch(() => []);
+      if (layers?.length) videoLayers.set(b.id, layers);
+    }
     const masks = await captureRegionMasks(world.connection, world.sessionId);
     const captured = await this.host.screenshot(tab, clip);
     const protectedRegions = await masks.afterCapture({ width: viewport.width * scale, height: viewport.height * scale });
@@ -2383,7 +2456,8 @@ export class Mirror2 {
       const w = Math.min(frame.width, Math.ceil((right - x0) * scale)) - x, h = Math.min(frame.height, Math.ceil((bottom - y0) * scale)) - y;
       if (w <= 0 || h <= 0) continue;
       let still = regionPixels(frame, x, y, w, h), data;
-      if (b.layers) still = withoutLayers(still, b.layers);
+      const layers = videoLayers.get(id);
+      if (layers?.length) still = withoutLayers(still, layers);
       while ((data = encodePng(still.width, still.height, still.pixels)).length > budget && (still.width > 1 || still.height > 1)) still = halvePixels(still);
       if (data.length <= budget) send(id, { x: x / scale + x0 - box[0], y: y / scale + y0 - box[1], width: w / scale, height: h / scale, data_base64: data });
     }
