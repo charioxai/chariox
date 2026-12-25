@@ -35,7 +35,10 @@ const MemoEdgeBars = memo(function MemoEdgeBars({ locked, onDesk, onQuick, shell
     }
   })
   return createElement("div", null,
-    createElement("div", { ref: barRef, className: "phone-status-bar", style: { position: "fixed", top: 0, left: 0, right: 0, height: "32px", zIndex: 20, touchAction: "none" } }, "12:00"),
+    createElement("div", { ref: barRef, className: "phone-status-bar", style: { position: "fixed", top: 0, left: 0, right: 0, height: "32px", zIndex: 20, touchAction: "none", display: "flex", justifyContent: "space-between", alignItems: "center" } },
+      createElement("span", { className: "bar-left", style: { width: "160px", height: "32px", display: "inline-block" } }, "12:00"),
+      createElement("span", { className: "bar-right", style: { width: "160px", height: "32px", display: "inline-block" } }, "100%"),
+    ),
     createElement("div", { ref: bottomRef, className: "phone-home-edge", style: { position: "fixed", bottom: 0, left: 0, right: 0, height: "16px", zIndex: 20, touchAction: "none", display: inWindow ? "grid" : "none" } }),
   )
 })
@@ -310,6 +313,17 @@ test("resting finger elsewhere on glass never starts swipe home, while deliberat
   await h.swipePoints([[206, 12], [221, 14], [236, 16], [236, 90], [236, 180]], 240, { id: 103 })
   st = await h.state()
   assert.equal(st.quickOpen, true, "30px sideways then down on status bar must open Quick settings")
+
+  // Two fingers on two different children of .phone-status-bar (.bar-left and .bar-right) must count as multi-touch and cancel
+  await h.reset()
+  const barLeft = { x: 40, y: 12, radiusX: 12, radiusY: 12, force: 1, id: 104 }
+  await h.cdp.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [barLeft] })
+  await h.page.waitForTimeout(40)
+  await h.swipePoints(straight(360, 12, 180, 8), 220, { id: 105, ghosts: [barLeft] })
+  await h.cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [barLeft] })
+  await h.page.waitForTimeout(120)
+  st = await h.state()
+  assert.equal(st.quickOpen, false, "two fingers on different children of status bar must cancel as multi-touch")
 })
 
 test("memo edge bars started locked work after unlock and call latest onDesk", async t => {

@@ -31,12 +31,31 @@ function allowsMotion(frame: HTMLElement, height: number): boolean {
   return Boolean(view?.matchMedia?.("(prefers-reduced-motion: no-preference)")?.matches && height > 0)
 }
 
-function edgeTouchCount(event: TouchEvent): number {
-  return event.targetTouches ? event.targetTouches.length : event.touches.length
+function isInsideElement(target: EventTarget | null | undefined, element: HTMLElement): boolean {
+  if (!target) return true
+  return typeof (target as Node).nodeType === "number" && element.contains(target as Node)
 }
 
-function startedTouch(event: TouchEvent): Touch | undefined {
-  return event.changedTouches?.[0] ?? event.targetTouches?.[0] ?? event.touches[0]
+function edgeTouchCount(event: TouchEvent, element: HTMLElement): number {
+  let count = 0
+  for (let i = 0; i < event.touches.length; i++) {
+    if (isInsideElement(event.touches[i]?.target, element)) count += 1
+  }
+  return count
+}
+
+function startedTouch(event: TouchEvent, element: HTMLElement): Touch | undefined {
+  if (event.changedTouches) {
+    for (let i = 0; i < event.changedTouches.length; i++) {
+      const item = event.changedTouches[i]
+      if (item && isInsideElement(item.target, element)) return item
+    }
+  }
+  for (let i = 0; i < event.touches.length; i++) {
+    const item = event.touches[i]
+    if (item && isInsideElement(item.target, element)) return item
+  }
+  return event.changedTouches?.[0] ?? event.touches[0]
 }
 
 function findTouch(list: TouchList | undefined, id: number): Touch | undefined {
@@ -176,7 +195,7 @@ export function useEdgeSwipe(
     }
 
     function down(event: TouchEvent) {
-      const touch = startedTouch(event)
+      const touch = startedTouch(event, element)
       // Chrome may adjust a nearby contact onto the strip. Only claim starts inside the bottom edge.
       if (zone === "bottom" && touch && touch.clientY < element.getBoundingClientRect().top) {
         emitOutcome("above_edge", 0, 0, 0)
@@ -187,7 +206,7 @@ export function useEdgeSwipe(
       const excluded = zone === "panel"
         ? "input:not([type=range]),textarea,[contenteditable=true]"
         : "input,textarea,[contenteditable=true]"
-      const touchCount = edgeTouchCount(event)
+      const touchCount = edgeTouchCount(event, element)
       if (!touch || touchCount !== 1) {
         emitOutcome("multi_touch", 0, 0, 0)
         return cancel()
@@ -262,7 +281,7 @@ export function useEdgeSwipe(
 
     function move(event: TouchEvent) {
       if (!start) return
-      if (edgeTouchCount(event) !== 1) {
+      if (edgeTouchCount(event, element) !== 1) {
         emitOutcome("multi_touch", (start.lastY - start.y) * dir, Math.abs(start.lastX - start.x), monoNow() - start.atMs)
         return cancel()
       }
@@ -321,7 +340,7 @@ export function useEdgeSwipe(
       clearNoEnd(origin)
       start = null
       drag = null
-      if (edgeTouchCount(event) !== 0) {
+      if (edgeTouchCount(event, element) !== 0) {
         emitOutcome("multi_touch", (touch.clientY - origin.y) * dir, Math.abs(touch.clientX - origin.x), monoNow() - origin.atMs)
         if (active) clearInline(active.home, active.frame, active.controls, active.dock)
         return
