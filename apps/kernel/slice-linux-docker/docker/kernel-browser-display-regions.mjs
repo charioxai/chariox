@@ -146,7 +146,10 @@ async function subscribeReservedRegion(host,command,scope,signal,{Capture=Native
  // R1: without a display of its own (headless), a page region is a crop of the Tab's shared screencast; Chrome's own UI and
  // windows still need the display.
  // With H.264 off the browser's display cannot be read as video either: page regions take the same screencast, in VP8.
- if(!host.chromium?.display||host.h264===false){
+ // A kernel built without `native-display` (the phone's) has the display but nothing that reads its windows (row 1341): every page
+ // region was refused as a lost window, so a playing video showed one still a second and never kept the phone's screen on.
+ const unread=target.kind==='region'&&host.nativeWindowInventoryAvailable?.()===false;
+ if(!host.chromium?.display||host.h264===false||unread){
   if(target.kind!=='region')throw Error('MP-08: region video needs the browser\'s own display');
   if(command._agent_input||command.focused_agent||command.generation!==host.generation)refuse();
   if(!Array.isArray(command.codecs)||command.codecs.length>8||!command.codecs.includes('png')||!command.codecs.some(codec=>regionCodecs.includes(codec))||

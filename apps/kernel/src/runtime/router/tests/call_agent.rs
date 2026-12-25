@@ -2193,6 +2193,37 @@ fn call_agent_rejects_late_speech_and_dtmf_after_mid_call_failure() {
     });
 }
 
+/// Drain the initial `dev-stub` PTY dispatch spawned by `CallCommand::Answer` so its background
+/// `spawn_prompt_dispatch` task has committed `Delivered` and dropped its `provider_runtime_lanes`
+/// permit before the test rewrites `provider-run-1` as a structured run and resets the active
+/// prompt to `Dispatching`. Without this, an in-flight PTY writer still holding the run lane can
+/// commit `Delivered` after the test sets `Dispatching`, causing `spawn_structured_prompt_auth_recovery`
+/// (which awaits the same run lane) to see `Delivered` and skip settlement.
+fn wait_for_initial_prompt_dispatch_settled(rig: &Rig, run_id: &str, prompt_id: &str) {
+    rig.until("initial prompt dispatch delivered", || {
+        rig.harness.with_app(|app| {
+            let Ok(session) = app.sessions().get_session(&rig.session_id) else {
+                return false;
+            };
+            session
+                .active_prompt_for_agent(&rig.agent_id)
+                .is_some_and(|prompt| {
+                    prompt.id() == prompt_id
+                        && prompt.durable_delivery_phase()
+                            == Some(crate::session::DurablePromptDeliveryPhase::Delivered)
+                })
+        })
+    });
+    let lanes = rig
+        .harness
+        .runtime_state()
+        .provider_runtime_lanes_for_test();
+    let run_id = run_id.to_string();
+    rig.harness.block_on_test_task(async move {
+        let _permit = lanes.acquire(&run_id).await;
+    });
+}
+
 /// Row 1273 (`rev-o2423b` P1): a non-auth failure returned from the structured prompt submit
 /// worker (`FinishedProviderPromptSubmitJob`) must hand the live call over via
 /// `WorkflowPromptDispatches` instead of leaving the caller in silence.
@@ -2227,6 +2258,7 @@ fn call_agent_structured_submit_failure_hands_over_the_call_on_non_auth_error() 
             .to_string();
         (run_id, prompt_id)
     });
+    wait_for_initial_prompt_dispatch_settled(&rig, &run_id, &prompt_id);
     rig.harness.with_app_mut(|app| {
         app.mark_active_prompt_delivery(
             &rig.session_id,
@@ -2343,6 +2375,7 @@ fn call_agent_structured_submit_auth_failure_hands_over_immediately_without_wait
             .to_string();
         (account_owner, run_id, prompt_id)
     });
+    wait_for_initial_prompt_dispatch_settled(&rig, &run_id, &prompt_id);
     let registry = state.provider_account_profile_registry();
     let primary = registry
         .create_managed(&account_owner, "claude", "Primary")
@@ -2694,6 +2727,89 @@ fn callback_details_reach_the_assigned_agent_before_any_acknowledgement() {
     };
     for text in messages {
         assert_eq!(lines.iter().filter(|line| line.text == text).count(), 1);
+    }
+}
+
+/// Row 2269 through the agent's own tool: the caller starts while the goodbye waits, so the call goes on; the next
+/// `hang_up` ends it within seconds although they never stop.
+#[test]
+fn row_2269_the_hang_up_tool_goes_back_to_the_caller_once_and_then_ends_the_call() {
+    crate::test_support::isolated_env_test!();
+    let log = crate::logging::capture::start();
+    let rig = Rig::new("call-agent-goodbye");
+    let ringing = rig.ring("+491701234567");
+    rig.call(CallCommand::Answer {
+        call_id: ringing.call_id.clone(),
+        handler: CallHandlerChoice::Agent {
+            instruction: "Take a message.".into(),
+        },
+    });
+    let state = rig.harness.runtime_state();
+    let conversation = state.calls().conversation(&ringing.call_id).unwrap();
+    rig.until("the end of the disclosure", || {
+        !rig.spoken().is_empty() && !conversation.is_agent_speaking()
+    });
+    let voice = state.calls().test_voice();
+    let speak = |text: &str, wait: bool| {
+        let arguments = serde_json::json!({"text": text, "wait": wait});
+        rig.finish(rig.tool("chariox.call.speak", arguments))
+            .unwrap()
+    };
+    voice.caller_says("Hello.");
+    assert_eq!(speak("", true)["heard"], "Hello.");
+    speak("They are back tomorrow. Please call again then.", false);
+    let hang_up = |farewell: &str| {
+        let arguments = serde_json::json!({"farewell": farewell, "summary": "They call again."});
+        rig.tool("chariox.call.hang_up", arguments)
+    };
+    let first = hang_up("Thank you, goodbye.");
+    rig.until("the answer", || {
+        rig.spoken()
+            .iter()
+            .any(|said| said.contains("back tomorrow"))
+    });
+    voice.caller_interrupts("Wait, at what time?", 20);
+    let back = rig.finish(first).unwrap();
+    assert_eq!(back["event"], "caller_still_talking", "{back}");
+    assert_eq!(back["heard"], "Wait, at what time?");
+    assert_eq!(rig.open_calls().len(), 1);
+    assert!(!rig.spoken().iter().any(|said| said.contains("goodbye")));
+
+    let talking = voice.caller_talks("On and on.", Duration::from_secs(15));
+    std::thread::sleep(Duration::from_millis(300));
+    let pressed = Instant::now();
+    let ended = rig.finish(hang_up(&"Goodbye now. ".repeat(20))).unwrap();
+    let took = pressed.elapsed();
+    assert_eq!(ended["event"], "ended");
+    assert!(took < Duration::from_secs(6), "{took:?}");
+    assert!(rig.open_calls().is_empty());
+    drop(voice);
+    talking.join().unwrap();
+
+    // The log alone tells an agent that never asked from one whose `hang_up` came back, without a word of the call.
+    let records = log.records();
+    let asked: Vec<&String> = records
+        .iter()
+        .filter(|line| line.starts_with("calls.agent.tool ") && line.contains("hang_up"))
+        .collect();
+    let expected = [
+        ("the agent asks", "null"),
+        ("the agent has its answer", "\"caller_still_talking\""),
+        ("the agent asks", "null"),
+        ("the agent has its answer", "\"ended\""),
+    ];
+    assert_eq!(asked.len(), expected.len(), "{asked:?}");
+    for (line, (message, event)) in asked.iter().zip(expected) {
+        assert!(line.contains(message), "{line}");
+        assert!(line.contains(&format!("\"event\":{event}")), "{line}");
+    }
+    for line in records
+        .iter()
+        .filter(|line| line.starts_with("calls.agent.tool "))
+    {
+        for words in ["what time", "oodbye", "call again", "back tomorrow"] {
+            assert!(!line.contains(words), "{line}");
+        }
     }
 }
 

@@ -10,16 +10,16 @@ import { reportUiError } from "./ui-error.js"
 /** What the person agrees to, in one honest sentence. */
 export const talkWhileLockedRisk = "Someone who imitates your voice, or plays a recording of it, can use your Apps and give your agents work while the phone is locked."
 
-/** How it is used, on the question and in Settings. */
+/** How it is used in Settings. */
 export const talkWhileLockedUse = "Press the power button twice and speak. The phone answers only you: record your voice in Settings → Voice."
 
-/** Tells the phone which agent is open on its screen, and returns whether the person still has to be asked. */
+/** Tells the phone which agent is open on its screen. */
 export function useTalkWhileLocked(
   navigator: Navigator,
   outline: readonly OutlineKernel[],
   phone: KernelId | null,
   agent: { readonly kernelId: KernelId; readonly sessionId: string; readonly agentId: string } | null,
-): boolean {
+): void {
   const kernel = phone ? outline.find(entry => entry.id === phone) : undefined
   const able = kernel !== undefined && kernelTalksWhileLocked(kernel)
   const lock = useOptionalResource(deviceLockResource, able ? phone : null, undefined)
@@ -38,5 +38,4 @@ export function useTalkWhileLocked(
   }, [navigator, phone, unlocked, told, now, sessionId, agentId])
   // A machine that started again no longer knows it.
   useEffect(() => { if (!able) setTold(null) }, [able])
-  return unlocked && state.talk_while_locked === undefined
 }

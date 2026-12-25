@@ -1,7 +1,8 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-//! What the person hears of the agent on their phone: the agent's voice on the call's own output, the earpiece or the
-//! loudspeaker, beside the caller (row 1845). The sound chip mixes the two there, so it has the volume of the call.
+//! What the person hears of the agent on their phone: the agent's voice at the ear or on the loudspeaker, beside the caller
+//! (row 1845). It plays like any other program of the phone's sound service, on the output that counts there; where that is
+//! during a call says [`super::call_output`].
 //! It is the lesser of the call's two outputs: whatever goes wrong here is logged and never reaches the caller.
 
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -17,8 +18,6 @@ const RETRY_AFTER: Duration = Duration::from_secs(1);
 const CLOSE_LIMIT: Duration = Duration::from_secs(2);
 
 struct State {
-    /// Frames play only while this is set: the bridge clears it while the sound moves between ear and loudspeaker.
-    open: bool,
     ended: bool,
     sink: Option<Arc<AlsaCallAudioSink>>,
     spawns: u64,
@@ -27,7 +26,7 @@ struct State {
     failure_logged: bool,
 }
 
-/// The person's own output of one call. The bridge that owns the sound card opens and closes it.
+/// The person's side of the agent's voice in one call. The bridge that owns the call's sound opens and ends it.
 pub struct PersonCallOutput {
     config: AlsaCallConfig,
     call_id: String,
@@ -40,7 +39,6 @@ impl PersonCallOutput {
             config,
             call_id: call_id.to_string(),
             state: Mutex::new(State {
-                open: false,
                 ended: false,
                 sink: None,
                 spawns: 0,
@@ -57,30 +55,11 @@ impl PersonCallOutput {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// The card's route is set: frames play from now on.
-    pub(super) fn resume(&self) {
-        let mut state = self.lock();
-        state.open = !state.ended;
-    }
-
-    /// Stops the sound and lets go of the sound card, before the route changes.
-    pub(super) fn hold(&self) {
-        self.release(false);
-    }
-
-    /// Like [`Self::hold`], for good: the agent's part or the call is over.
+    /// The agent's part or the call is over: nothing plays from now on.
     pub(super) fn end(&self) {
-        self.release(true);
-    }
-
-    fn release(&self, ended: bool) {
         let sink = {
             let mut state = self.lock();
-            state.open = false;
-            state.ended |= ended;
-            state.spawns = 0;
-            state.last_spawn = None;
-            state.rest_until = None;
+            state.ended = true;
             state.sink.take()
         };
         let Some(sink) = sink else { return };
@@ -132,7 +111,7 @@ impl CallAudioSink for PersonCallOutput {
     fn write_16khz_pcm(&self, pcm_16khz_s16le: &[u8]) -> Result<(), DaemonError> {
         let mut state = self.lock();
         let now = Instant::now();
-        if !state.open || state.rest_until.is_some_and(|until| now < until) {
+        if state.ended || state.rest_until.is_some_and(|until| now < until) {
             return Ok(());
         }
         let sink = self.player(&mut state);
@@ -157,7 +136,7 @@ impl CallAudioSink for PersonCallOutput {
     fn warm_playback(&self) -> Result<(), DaemonError> {
         let sink = {
             let mut state = self.lock();
-            if !state.open || state.rest_until.is_some_and(|until| Instant::now() < until) {
+            if state.ended || state.rest_until.is_some_and(|until| Instant::now() < until) {
                 return Ok(());
             }
             self.player(&mut state)

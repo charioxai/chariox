@@ -16,7 +16,7 @@ use crate::voice::engine::{SynthesizedAudio, TtsEngine};
 use super::agent_call::{CallVoiceKit, CallVoiceParts};
 use super::agent_loop::{BufferCallAudioSink, CallAudioSink, CallFuture, CallTranscriber};
 use super::alsa_bridge::CallAudioCapture;
-use super::bridge::BridgeHandle;
+use super::bridge::{BridgeHandle, CallAudioBridge};
 use super::caller_voice::CallerVoiceCheck;
 
 /// Agent words become 0.4 s of tone per sentence at 16 kHz.
@@ -51,6 +51,8 @@ pub struct ScriptedVoiceKit {
     sink_override: Mutex<Option<Arc<dyn CallAudioSink>>>,
     /// The phone's own output, for tests of what the person hears.
     pub person: Mutex<Option<Arc<dyn CallAudioSink>>>,
+    /// The bridge that opens the phone's own output, as it does on a phone.
+    pub person_bridge: Mutex<Option<Arc<dyn CallAudioBridge>>>,
     pub tts: Arc<RecordingTts>,
     opened: Mutex<usize>,
     held: Arc<Mutex<Option<Held>>>,
@@ -65,6 +67,7 @@ impl Default for ScriptedVoiceKit {
             sink: Arc::new(BufferCallAudioSink::new()),
             sink_override: Mutex::new(None),
             person: Mutex::new(None),
+            person_bridge: Mutex::new(None),
             tts: Arc::new(RecordingTts::default()),
             opened: Mutex::new(0),
             held: Arc::default(),
@@ -175,7 +178,7 @@ impl ScriptedVoiceKit {
 }
 
 impl CallVoiceKit for ScriptedVoiceKit {
-    fn open(&self, _handle: &BridgeHandle, _owner: &str) -> Result<CallVoiceParts, DaemonError> {
+    fn open(&self, handle: &BridgeHandle, _owner: &str) -> Result<CallVoiceParts, DaemonError> {
         let (caller, frames) = std::sync::mpsc::channel();
         *self.caller.lock().unwrap() = Some(caller);
         *self.opened.lock().unwrap() += 1;
@@ -193,7 +196,10 @@ impl CallVoiceKit for ScriptedVoiceKit {
                 held: self.held.clone(),
             }),
             sink,
-            person: self.person.lock().unwrap().clone(),
+            person: match self.person_bridge.lock().unwrap().as_ref() {
+                Some(bridge) => bridge.open_person_output(handle),
+                None => self.person.lock().unwrap().clone(),
+            },
             transcriber: Arc::new(ScriptedTranscriber(self.script.clone(), self.tts.clone())),
             tts: self.tts.clone(),
             voice_dir: PathBuf::from("/nonexistent/voice"),

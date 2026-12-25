@@ -146,3 +146,45 @@ test('Row 1449: Target.targetDestroyed and detached/replaced sessions cancel cra
     } finally { recovery.close(); }
   }
 });
+
+test('Row 2285 v6: crashed background target defers Page.reload until resumed on open, while front target reloads immediately', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const reloaded = [];
+  const connection = { send: async (method, _params, sid) => { assert.equal(method, 'Page.reload'); reloaded.push(sid); } };
+  const browser = {
+    connection,
+    memory: { requireHeadroom: async () => {} },
+    targetsBySession: new Map([['s-front', 't-front'], ['s-bg', 't-bg']]),
+    sessionsByTarget: new Map([['t-front', 's-front'], ['t-bg', 's-bg']]),
+    documentIdsByTarget: new Map([['t-front', 'd1'], ['t-bg', 'd2']]),
+    pageFramesByTarget: new Map(),
+    focusWorldsByTarget: new Map(),
+    snapshotStateByTarget: new Map(),
+  };
+  let frontTarget = 't-front';
+  const recovery = new BrowserRendererRecovery(browser, {
+    shouldAutoReload: tid => tid === frontTarget,
+  });
+  try {
+    // Both front and background targets crash at once (e.g. OOM/heat kill).
+    recovery.observe({ method: 'Inspector.targetCrashed', sessionId: 's-front' });
+    recovery.observe({ method: 'Inspector.targetCrashed', sessionId: 's-bg' });
+    assert.equal(recovery.crashed.get('t-bg')?.deferred, true, 'background crash is marked deferred');
+    assert.equal(recovery.crashed.get('t-front')?.deferred, false, 'front crash is scheduled immediately');
+
+    // After 60 seconds, only the front target auto-reloaded; background target stays quiet (0 reloads).
+    t.mock.timers.tick(1000); await new Promise(setImmediate);
+    assert.deepEqual(reloaded, ['s-front'], 'front tab reloads within 1s');
+    recovery.observe({ method: 'Page.frameNavigated', sessionId: 's-front', params: { frame: { loaderId: 'd1-new' } } });
+    t.mock.timers.tick(60_000); await new Promise(setImmediate);
+    assert.deepEqual(reloaded, ['s-front'], 'unwatched background tab must never auto-reload while in background');
+
+    // When the user opens the background tab, resumeDeferred reloads it immediately once.
+    frontTarget = 't-bg';
+    assert.equal(recovery.resumeDeferred('t-bg'), true);
+    t.mock.timers.tick(10); await new Promise(setImmediate);
+    assert.deepEqual(reloaded, ['s-front', 's-bg'], 'opening deferred crashed background tab reloads it immediately');
+    recovery.observe({ method: 'Page.frameNavigated', sessionId: 's-bg', params: { frame: { loaderId: 'd2-new' } } });
+    assert.equal(recovery.crashed.size, 0);
+  } finally { recovery.close(); }
+});

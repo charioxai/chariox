@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import assert from "node:assert/strict"
 import test from "node:test"
-import type { KernelLink } from "../platform/kernel-link.js"
+import { announcesMissedEvents, kernelResourcesSentinel, uiSurfaceSentinel, type KernelEventRecord, type KernelLink } from "../platform/kernel-link.js"
 import { recordedKernelReply } from "../kernel-wire/recorded-kernel-wire.fixture.js"
 import type { KernelLaunch } from "./launch-store.js"
 import { startLaunchReader } from "./launch-reader.js"
@@ -520,4 +520,100 @@ test("a scope refused as provider_profile_unavailable recovers after an account 
   reader.warm({ provider: "opencode", account: "added-later" }); await settle()
   assert.equal(scopedRequests.length, 2, "explicit warm after reconnect retries the now-registered account")
   assert.ok(current.accountCatalogs?.[JSON.stringify(["opencode", "added-later"])], "scoped catalog loads once the account is present")
+})
+
+test("passive warm and linkReturned send only snapshots while picker refresh sends coalesced GetProviderCatalog and preserves revisions", async () => {
+  let current: KernelLaunch = { target: null, defaults: null, catalog: null, projects: null, worktrees: null }
+  const sent: Record<string, unknown>[] = []
+  let releaseRefresh: (() => void) | undefined
+  const link = {
+    status: () => ({ state: "ready", protocol: 1100 }),
+    send: async (request: Record<string, unknown>) => {
+      sent.push(request)
+      if ("GetUserConfig" in request) return { UserConfig: { config: {} } }
+      if ("GetClientCatalogSnapshot" in request) return catalogSnapshotReply("r1")
+      if ("GetProviderCatalog" in request) {
+        await new Promise<void>(resolve => { releaseRefresh = resolve })
+        return emptyProviderCatalogReply()
+      }
+      return {}
+    },
+  } as unknown as KernelLink
+  const reader = startLaunchReader({ link, now: () => 1, schedule: () => () => {}, freshMs: 30_000, current: () => current, update: patch => { current = { ...current, ...patch } }, live: () => true })
+
+  reader.warm(); await settle()
+  reader.linkReturned(); await settle()
+  assert.equal(sent.filter(request => "GetProviderCatalog" in request).length, 0, "passive warm and linkReturned must not send GetProviderCatalog")
+  assert.equal(current.catalog?.revisions?.provider_catalog, "r1")
+
+  reader.warm(undefined, undefined, { refresh: true })
+  reader.warm(undefined, undefined, { refresh: true })
+  assert.equal(sent.filter(request => "GetProviderCatalog" in request).length, 1, "concurrent picker refreshes coalesce into one GetProviderCatalog")
+  releaseRefresh!(); await settle()
+  assert.equal(current.catalog?.revisions?.provider_catalog, "r1", "picker refresh preserves snapshot revisions")
+})
+
+test("row 2335: device unlock keeps confirmed catalog and defaults quiet, retries withheld reads, and ignores ui_surface and non-unlock kernel_resources resumes", async () => {
+  assert.equal(announcesMissedEvents({ event: "transport_resumed", session_id: uiSurfaceSentinel, resumed_from_event_id: null } as KernelEventRecord), false)
+  assert.equal(announcesMissedEvents({ event: "transport_resumed", session_id: kernelResourcesSentinel, resumed_from_event_id: null } as KernelEventRecord), false)
+  assert.equal(announcesMissedEvents({ event: "transport_resumed", session_id: "__room_list__", resumed_from_event_id: null, source: "device_unlocked" } as KernelEventRecord), false)
+  assert.equal(announcesMissedEvents({ event: "transport_resumed", session_id: kernelResourcesSentinel, resumed_from_event_id: null, source: "device_unlocked" } as KernelEventRecord), true)
+
+  let current: KernelLaunch = { target: { workspace_id: "ws-1", directory: "/ws-1" }, defaults: null, catalog: null, projects: null, worktrees: null }
+  const requests: string[] = []
+  let locked = false
+  const link = {
+    status: () => ({ state: "ready", protocol: 1100 }),
+    send: async (request: Record<string, unknown>) => {
+      const kind = Object.keys(request)[0]!
+      requests.push(kind)
+      if (locked) throw Object.assign(new Error("This device is locked."), { code: "device_locked" })
+      if (kind === "ListWorkspaceWorktrees") return { WorkspaceWorktreesListed: { workspace_empty: false, workspace_id: "ws-1", worktrees: [{ path: "/ws-1" }] } }
+      if (kind === "GetUserConfig") return { UserConfig: { config: {} } }
+      return catalogSnapshotReply("one")
+    },
+  } as unknown as KernelLink
+  const reader = startLaunchReader({ link, now: () => 1_000, schedule: () => () => {}, freshMs: 30_000, current: () => current, update: patch => { current = { ...current, ...patch } }, live: () => true })
+  reader.warm({ provider: "codex", account: "work" }, "ws-1"); await settle()
+  const afterInitial = requests.length
+  assert.ok(afterInitial > 0)
+
+  // Unlock after normal lock must not re-read already-confirmed catalog, defaults, scopes or fresh worktrees.
+  reader.hear({ event: "transport_resumed", session_id: kernelResourcesSentinel, resumed_from_event_id: null, source: "device_unlocked" } as KernelEventRecord)
+  reader.warm({ provider: "codex", account: "work" }, "ws-1"); await settle()
+  assert.equal(requests.length, afterInitial, "confirmed launch data must stay quiet across device unlock")
+
+  // Counter-check: reads withheld by device_locked at boot must recover immediately on unlock.
+  let bootLaunch: KernelLaunch = { target: { workspace_id: "ws-1", directory: "/ws-1" }, defaults: null, catalog: null, projects: null, worktrees: null }
+  const bootRequests: string[] = []
+  locked = true
+  const bootLink = {
+    ...link,
+    send: async (request: Record<string, unknown>) => {
+      bootRequests.push(Object.keys(request)[0]!)
+      return link.send(request)
+    },
+  } as unknown as KernelLink
+  const bootReader = startLaunchReader({ link: bootLink, now: () => 1_000, schedule: () => () => {}, freshMs: 30_000, current: () => bootLaunch, update: patch => { bootLaunch = { ...bootLaunch, ...patch } }, live: () => true })
+  bootReader.warm(); await settle()
+  assert.equal(bootLaunch.catalog, null)
+  const failedAtBoot = bootRequests.length
+  locked = false
+  bootReader.hear({ event: "transport_resumed", session_id: kernelResourcesSentinel, resumed_from_event_id: null, source: "device_unlocked" } as KernelEventRecord)
+  bootReader.warm(); await settle()
+  assert.ok(bootRequests.length > failedAtBoot && bootLaunch.catalog !== null, "withheld boot reads recover immediately on unlock")
+
+  // Re-subscribing room_list after unlock re-emits client_catalog_changed with the same revision; must stay quiet until revision advances.
+  reader.hear({ event: "client_catalog_changed", revision: 1 } as KernelEventRecord); await settle()
+  const afterRev1 = requests.length
+  reader.hear({ event: "client_catalog_changed", revision: 1 } as KernelEventRecord); await settle()
+  assert.equal(requests.length, afterRev1, "same client_catalog_changed revision must not re-read catalog or defaults")
+  reader.hear({ event: "client_catalog_changed", revision: 2 } as KernelEventRecord); await settle()
+  assert.ok(requests.length > afterRev1, "higher client_catalog_changed revision must refresh catalog")
+
+  // After a link reconnect (e.g. kernel restart while locked), process-local revision 1 must be accepted again.
+  reader.linkReturned(); await settle()
+  const afterLinkReturn = requests.length
+  reader.hear({ event: "client_catalog_changed", revision: 1 } as KernelEventRecord); await settle()
+  assert.ok(requests.length > afterLinkReturn, "linkReturned resets lastCatalogRevision so a restarted kernel's revision 1 refreshes")
 })

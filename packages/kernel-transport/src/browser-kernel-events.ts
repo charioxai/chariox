@@ -76,7 +76,7 @@ export type KernelEvent =
     readonly session_id: string
     readonly resumed_from_event_id: number | null
     /** Browser-only fallback after a successful rebind; never sent on the wire. A carrier switch resumes from the cursor and lost nothing. */
-    readonly source?: "kernel" | "client_reconnect" | "carrier_switch"
+    readonly source?: "kernel" | "client_reconnect" | "carrier_switch" | "device_unlocked"
   }
   /** Browser-local boundary for a completed relay rebind; never sent on the wire. */
   | { readonly event: "transport_reconnect_completed"; readonly session_id: string }

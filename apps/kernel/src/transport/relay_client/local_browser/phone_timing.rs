@@ -17,6 +17,13 @@ pub(super) fn instrument(mut html: Vec<u8>) -> Vec<u8> {
 }
 
 #[derive(Deserialize, Serialize)]
+#[serde(untagged)]
+enum Report {
+    Timing(Sample),
+    Swipe(SwipeReport),
+}
+
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Sample {
     origin_ms: u64,
@@ -26,6 +33,71 @@ struct Sample {
     events: Vec<Event>,
     long_tasks: u32,
     layout_shifts: u32,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct SwipeReport {
+    surface: SwipeSurface,
+    outcome: SwipeOutcome,
+    upward_px: i32,
+    sideways_px: u32,
+    duration_ms: u32,
+    #[serde(default)]
+    since_wake_ms: Option<u64>,
+    #[serde(default)]
+    since_connect_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    blank_source: Option<BlankSource>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum SwipeSurface {
+    Lock,
+    KeyboardHome,
+    HomeEdge,
+    StatusBar,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum BlankSource {
+    Idle,
+    Kernel,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum SwipeOutcome {
+    Unlocked,
+    PinStageOpened,
+    HomeSent,
+    QuickOpened,
+    AboveEdge,
+    Excluded,
+    ArrivedGuard,
+    Woke,
+    Short,
+    Sideways,
+    Cancelled,
+    NoStart,
+    NoEnd,
+    Busy,
+    Submitting,
+    Refused,
+    ShellOnlyLock,
+    HoldingScreen,
+    NotCover,
+    MultiTouch,
+    ListScroll,
+    BlankedAtEnd,
+    NotAtBottom,
+    NoHit,
+    PointerIdMismatch,
+    DxExceeded,
+    KeyGestureTaken,
+    TypedKey,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -58,13 +130,20 @@ pub(super) async fn report(state: &LocalUiState, req: Request<Incoming>) -> Resp
     else {
         return plain_response(StatusCode::BAD_REQUEST, "invalid timing body");
     };
-    let Ok(sample) = serde_json::from_slice::<Sample>(&body.to_bytes()) else {
+    let Ok(report) = serde_json::from_slice::<Report>(&body.to_bytes()) else {
         return plain_response(StatusCode::BAD_REQUEST, "invalid timing sample");
     };
-    crate::logging::info_with_fields(
-        "daemon.phone_timing",
-        "phone interaction timings",
-        serde_json::json!(sample),
-    );
+    match report {
+        Report::Timing(sample) => crate::logging::info_with_fields(
+            "daemon.phone_timing",
+            "phone interaction timings",
+            serde_json::json!(sample),
+        ),
+        Report::Swipe(swipe) => crate::logging::info_with_fields(
+            "daemon.phone_timing",
+            "phone swipe outcome",
+            serde_json::json!(swipe),
+        ),
+    }
     plain_response(StatusCode::OK, "ok")
 }

@@ -5,9 +5,10 @@ const MAX_RAPID_CRASHES = 3;
 const MAX_UNCOMMITTED_RELOADS = 2;
 
 export class BrowserRendererRecovery {
-  constructor(browser, { onQuarantine = null } = {}) {
+  constructor(browser, { onQuarantine = null, shouldAutoReload = null } = {}) {
     this.browser = browser;
     this.onQuarantine = onQuarantine;
+    this.shouldAutoReload = shouldAutoReload;
     this.crashed = new Map();
     this.backoff = new Map();
   }
@@ -45,8 +46,25 @@ export class BrowserRendererRecovery {
     if (!['Inspector.targetCrashed', 'Target.targetCrashed'].includes(method)
         || !this.browser.sessionsByTarget.has(targetId) || !this.browser.documentIdsByTarget.has(targetId)) return;
     const existing = this.crashed.get(targetId);
-    if (existing && (existing.quarantined || !existing.awaitingCommit)) return;
+    if (existing && (existing.quarantined || (!existing.awaitingCommit && !existing.deferred))) return;
     clearTimeout(existing?.timer);
+    const autoReload = typeof this.shouldAutoReload === 'function' ? Boolean(this.shouldAutoReload(targetId)) : true;
+    if (!autoReload) {
+      const entry = {
+        connection: this.browser.connection,
+        sessionId: this.browser.sessionsByTarget.get(targetId),
+        uncommittedReloads: existing?.uncommittedReloads ?? 0,
+        quarantined: false,
+        deferred: true,
+        timer: null,
+      };
+      this.crashed.set(targetId, entry);
+      this.browser.pageFramesByTarget.delete(targetId);
+      this.browser.focusWorldsByTarget.delete(targetId);
+      this.browser.snapshotStateByTarget.delete(targetId);
+      this.browser.appliedViewport = null;
+      return;
+    }
     const previous = this.backoff.get(targetId);
     const attempts = previous && performance.now() - previous.at < RAPID_WINDOW_MS ? previous.attempts + 1 : 0;
     this.backoff.set(targetId, { attempts, at: performance.now() });
@@ -55,6 +73,7 @@ export class BrowserRendererRecovery {
       sessionId: this.browser.sessionsByTarget.get(targetId),
       uncommittedReloads: existing?.uncommittedReloads ?? 0,
       quarantined: false,
+      deferred: false,
     };
     this.crashed.set(targetId, entry);
     this.browser.pageFramesByTarget.delete(targetId);
@@ -67,7 +86,26 @@ export class BrowserRendererRecovery {
     }
     this.schedule(targetId, entry, Math.min(30_000, 1000 * 2 ** Math.min(attempts, 5)));
   }
-  schedule(targetId, entry, delay) {
+  resumeDeferred(targetId) {
+    const entry = this.crashed.get(targetId);
+    if (!entry || !entry.deferred || entry.quarantined) return false;
+    if (this.browser.connection !== entry.connection || this.browser.sessionsByTarget.get(targetId) !== entry.sessionId) {
+      clearTimeout(entry.timer);
+      this.crashed.delete(targetId);
+      return false;
+    }
+    entry.deferred = false;
+    const previous = this.backoff.get(targetId);
+    const attempts = previous && performance.now() - previous.at < RAPID_WINDOW_MS ? previous.attempts + 1 : 0;
+    this.backoff.set(targetId, { attempts, at: performance.now() });
+    if (attempts + 1 >= MAX_RAPID_CRASHES) {
+      this.quarantine(targetId, entry, 'rapid_crashes');
+      return false;
+    }
+    this.schedule(targetId, entry, 0, { explicit: true });
+    return true;
+  }
+  schedule(targetId, entry, delay, { explicit = false } = {}) {
     const current = () => this.crashed.get(targetId) === entry
       && this.browser.connection === entry.connection
       && this.browser.sessionsByTarget.get(targetId) === entry.sessionId
@@ -83,6 +121,11 @@ export class BrowserRendererRecovery {
     clearTimeout(entry.timer);
     entry.timer = setTimeout(async () => {
       if (retireIfStale()) return;
+      if (!explicit && typeof this.shouldAutoReload === 'function' && !this.shouldAutoReload(targetId)) {
+        entry.deferred = true;
+        entry.timer = null;
+        return;
+      }
       if (entry.uncommittedReloads >= MAX_UNCOMMITTED_RELOADS) {
         this.quarantine(targetId, entry, 'uncommitted_reloads');
         return;

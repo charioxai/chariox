@@ -25,22 +25,18 @@ pub(crate) async fn execute_provider_account_request(
             | LocalDaemonRequest::GetProviderUsageSnapshot(_)
             | LocalDaemonRequest::GetProviderAccountProfile(_)
     );
-    // A reading older than five minutes is renewed before the answer, so
-    // callers that pick accounts from it never act on a stale meter.
-    match &request {
-        LocalDaemonRequest::ListProviderAccountProfiles(listed) => {
-            runtime_state
-                .provider_usage_refresher()
-                .refresh_stale_for_request(&owner_user_id, listed.provider.as_deref())
-                .await;
-        }
-        LocalDaemonRequest::GetProviderUsageSnapshot(_) => {
-            runtime_state
-                .provider_usage_refresher()
-                .refresh_stale_for_request(&owner_user_id, None)
-                .await;
-        }
-        _ => {}
+    // Opening Accounts or the Usage panel (`ListProviderAccountProfiles`) lets
+    // machine login discovery run if due and renews usage readings older than
+    // five minutes. Passive `GetProviderUsageSnapshot` reads (sent on connect,
+    // unlock, or page reload) serve the kernel's held reading with zero spawns.
+    if let LocalDaemonRequest::ListProviderAccountProfiles(listed) = &request {
+        runtime_state
+            .provider_account_profile_registry()
+            .request_discovery(false);
+        runtime_state
+            .provider_usage_refresher()
+            .refresh_stale_for_request(&owner_user_id, listed.provider.as_deref())
+            .await;
     }
     let registry = runtime_state.provider_account_profile_registry().clone();
     let config = runtime_state.config_snapshot().await;

@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import "./test-dom.js"
 import assert from "node:assert/strict"
@@ -10416,7 +10417,7 @@ test("1394 Wave 100: materialSurfaces, phoneBrowserStyles, agentsPanelMoreStyles
   // Standalone (no .phone-controls): sets data-inline-header="true" on .kernel-browser-window.
   await act(async () => root.render(
     <section className="kernel-browser-window" data-phone="true">
-      <PhoneBrowserPages addressRef={addrRef} url="https://example.com" editing={false} loading={false} headerAvailable={true} controller={fakeController} historyAvailable={false} session={null} label={() => "Example"} onUrlChange={noop} onUrlFocus={noop} onUrlBlur={noop} onSubmit={noop} onHistory={noop} onReload={noop} onNewTab={noop} onSelectTab={noop} onCloseTab={noop} />
+      <PhoneBrowserPages addressRef={addrRef} url="https://example.com" editing={false} loading={false} headerAvailable={true} controller={fakeController} historyAvailable={false} session={null} label={() => "Example"} onUrlChange={noop} onUrlFocus={noop} onUrlBlur={noop} onSubmit={noop} onHistory={noop} onReload={noop} onNewTab={noop} onSelectTab={noop} onCloseTab={noop} onListShown={noop} />
     </section>,
   ))
   const standaloneWin = mountNode.querySelector<HTMLElement>(".kernel-browser-window")!
@@ -10427,7 +10428,7 @@ test("1394 Wave 100: materialSurfaces, phoneBrowserStyles, agentsPanelMoreStyles
     <div className="shell">
       <div className="phone-bar-host"><div className="phone-controls" /></div>
       <section className="kernel-browser-window" data-phone="true">
-        <PhoneBrowserPages addressRef={addrRef} url="https://example.com" editing={false} loading={false} headerAvailable={true} controller={fakeController} historyAvailable={false} session={null} label={() => "Example"} onUrlChange={noop} onUrlFocus={noop} onUrlBlur={noop} onSubmit={noop} onHistory={noop} onReload={noop} onNewTab={noop} onSelectTab={noop} onCloseTab={noop} />
+        <PhoneBrowserPages addressRef={addrRef} url="https://example.com" editing={false} loading={false} headerAvailable={true} controller={fakeController} historyAvailable={false} session={null} label={() => "Example"} onUrlChange={noop} onUrlFocus={noop} onUrlBlur={noop} onSubmit={noop} onHistory={noop} onReload={noop} onNewTab={noop} onSelectTab={noop} onCloseTab={noop} onListShown={noop} />
       </section>
     </div>,
   ))
@@ -10445,7 +10446,7 @@ test("1394 Wave 100: materialSurfaces, phoneBrowserStyles, agentsPanelMoreStyles
     <div className="shell">
       <div className="phone-bar-host"><div className="phone-controls" /></div>
       <section className="kernel-browser-window" data-phone="true">
-        <PhoneBrowserPages addressRef={addrRef} url="https://example.com" editing={true} loading={false} headerAvailable={true} controller={fakeController} historyAvailable={false} session={null} label={() => "Example"} onUrlChange={noop} onUrlFocus={noop} onUrlBlur={noop} onSubmit={noop} onHistory={noop} onReload={noop} onNewTab={noop} onSelectTab={noop} onCloseTab={noop} />
+        <PhoneBrowserPages addressRef={addrRef} url="https://example.com" editing={true} loading={false} headerAvailable={true} controller={fakeController} historyAvailable={false} session={null} label={() => "Example"} onUrlChange={noop} onUrlFocus={noop} onUrlBlur={noop} onSubmit={noop} onHistory={noop} onReload={noop} onNewTab={noop} onSelectTab={noop} onCloseTab={noop} onListShown={noop} />
       </section>
     </div>,
   ))
@@ -12906,9 +12907,9 @@ test("1394 Wave 139: CallTranscript and CallerHeading reuse one ResizeObserver a
 
     const beforeHeading = roConstructs
     await act(async () => { root.render(<CallerHeading name="Alice" number="+15550100" />) })
-    assert.equal(roConstructs - beforeHeading, 1, "CallerHeading constructs one ResizeObserver on mount")
+    assert.equal(roConstructs - beforeHeading, 0, "CallerHeading measures nothing: its lines wrap by themselves")
     await act(async () => { root.render(<CallerHeading name="Alice Smith" number="+15550100" />) })
-    assert.equal(roConstructs - beforeHeading, 1, "CallerHeading reuses its ResizeObserver when caller name updates")
+    assert.equal(roConstructs - beforeHeading, 0, "nor when the caller's name comes later")
   } finally {
     await act(async () => { root.unmount() })
     host.remove()
@@ -14413,9 +14414,8 @@ test("1394 Wave 152: HtmlVisualFrame memoizes and avoids getComputedStyle on ifr
   }
 })
 
-test("1394 Wave 153: CallerHeading skips hidden and identical-width reflows, FilesSplitter/FilesColumns memoize with hidden guards, and AppViewWindow ignores keyboard style mutations and hidden theme pushes", async () => {
+test("1394 Wave 153: FilesSplitter/FilesColumns memoize with hidden guards, and AppViewWindow ignores keyboard style mutations and hidden theme pushes", async () => {
   const { readFileSync } = await import("node:fs")
-  const { CallerHeading } = await import("./programs/phone/caller-heading.js")
   const { FilesSplitter } = await import("./programs/files/files-splitter.js")
   const { FilesColumns } = await import("./programs/files/files-columns.js")
 
@@ -14425,57 +14425,6 @@ test("1394 Wave 153: CallerHeading skips hidden and identical-width reflows, Fil
   const appViewSrc = readFileSync(new URL("../../src/terminal-os/programs/app-view-window.tsx", import.meta.url), "utf8")
   assert.match(appViewSrc, /--phone-keyboard/, "AppViewWindow theme observer must ignore keyboard/viewport inline style mutations")
   assert.match(appViewSrc, /closest\("\[hidden\]"\)/, "AppViewWindow theme push must skip hidden App frames until revealed")
-
-  const prevRO = window.ResizeObserver
-  const callbacks: ResizeObserverCallback[] = []
-  window.ResizeObserver = class {
-    constructor(cb: ResizeObserverCallback) { callbacks.push(cb) }
-    observe() {}
-    unobserve() {}
-    disconnect() {}
-  } as unknown as typeof ResizeObserver
-
-  const host = document.createElement("div")
-  document.body.appendChild(host)
-  const root = createRoot(host)
-  try {
-    let scrollWidthReads = 0
-    await act(async () => {
-      root.render(<CallerHeading name="Very Long Caller Name" />)
-    })
-    const heading = host.querySelector<HTMLHeadingElement>("h2.incoming-call-screen-caller")!
-    assert.ok(heading)
-    let clientWidth = 180
-    Object.defineProperty(heading, "clientWidth", { configurable: true, get: () => clientWidth })
-    Object.defineProperty(heading, "scrollWidth", {
-      configurable: true,
-      get: () => { scrollWidthReads += 1; return 280 },
-    })
-
-    // First resize fits once and sets --caller-scale.
-    for (const cb of callbacks) cb([], {} as ResizeObserver)
-    assert.equal(scrollWidthReads, 2, "initial fit checks scrollWidth and computes scale")
-    assert.ok(heading.style.getPropertyValue("--caller-scale"), "overflowing CallerHeading must set --caller-scale")
-
-    // Identical width resize must NOT re-measure scrollWidth or thrash style.
-    for (const cb of callbacks) cb([], {} as ResizeObserver)
-    assert.equal(scrollWidthReads, 2, "identical-width ResizeObserver notification must skip forced scrollWidth reflow")
-
-    // Hidden ancestor must skip even when width changes.
-    host.hidden = true
-    clientWidth = 220
-    for (const cb of callbacks) cb([], {} as ResizeObserver)
-    assert.equal(scrollWidthReads, 2, "hidden CallerHeading must skip ResizeObserver reflow")
-
-    // Revealing with new width re-measures cleanly.
-    host.hidden = false
-    for (const cb of callbacks) cb([], {} as ResizeObserver)
-    assert.ok(scrollWidthReads > 2, "revealed CallerHeading with new width must refit")
-  } finally {
-    await act(async () => { root.unmount() })
-    host.remove()
-    window.ResizeObserver = prevRO
-  }
 })
 
 test("1394 Wave 154: InteractionBrowserRegion/RoomBoundBrowser/MermaidFigure memoize, hidden layout observers skip work, and useKernelRestart avoids 4Hz polling and preserves restarting Set identity", async () => {
@@ -15497,7 +15446,9 @@ test("1394 Wave 186: ServiceSection, NewRoom, NewWorkflowCanvas, PublicationCard
     assert.equal((comp as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), `${name} must be memoized`)
   }
   const lazySrc = fs.readFileSync(fileURLToPath(new URL("../../src/terminal-os/lazy-surfaces.tsx", import.meta.url)), "utf8")
-  assert.match(lazySrc, /addEventListener\("pointerdown", down, \{ capture: true, passive: true \}\)/, "DismissWhileLoading pointerdown listener must be passive")
+  const dismissSrc = fs.readFileSync(fileURLToPath(new URL("../../src/terminal-os/dismiss-gesture.ts", import.meta.url)), "utf8")
+  assert.match(lazySrc, /useOutsidePressDismiss\(/, "DismissWhileLoading must delegate outside press dismissal to shared gesture helper")
+  assert.match(dismissSrc, /doc\.addEventListener\("pointerdown", onPointerDown, \{ capture: true, passive: true \}\)/, "shared outside-press pointerdown listener must be passive")
 })
 
 test("1394 Wave 187: document and window pointer listeners in dock reveal, submenu aim, output presentation, new room warmth, agents panel, room agent menu, and prompt bar are passive", async () => {
@@ -15509,9 +15460,10 @@ test("1394 Wave 187: document and window pointer listeners in dock reveal, subme
     ["submenu-aim.ts", /doc\.addEventListener\("pointermove", move, \{ capture: true, passive: true \}\)/],
     ["use-output-presentation.ts", /doc\.addEventListener\("pointerup", schedule, \{ passive: true \}\)/],
     ["use-new-room-warmth.ts", /host\.addEventListener\("pointerover", near, \{ passive: true \}\)[\s\S]*host\.addEventListener\("pointerdown", near, \{ passive: true \}\)/],
-    ["agents-panel/agents-panel.tsx", /doc\.addEventListener\("pointerdown", outside, \{ passive: true \}\)[\s\S]*doc\.addEventListener\("pointerdown", down, \{ capture: true, passive: true \}\)/],
-    ["agents-panel-slot.tsx", /doc\.addEventListener\("pointerdown", outside, \{ capture: true, passive: true \}\)/],
-    ["room-agent-menu.tsx", /doc\.addEventListener\("pointerdown", outside, \{ passive: true \}\)/],
+    ["dismiss-gesture.ts", /doc\.addEventListener\("pointerdown", onPointerDown, \{ capture: true, passive: true \}\)[\s\S]*doc\.addEventListener\("pointermove", onPointerMove, \{ capture: true, passive: true \}\)[\s\S]*doc\.addEventListener\("pointercancel", onPointerCancel, \{ capture: true, passive: true \}\)/],
+    ["agents-panel/agents-panel.tsx", /useOutsidePressDismiss\(/],
+    ["agents-panel-slot.tsx", /useOutsidePressDismiss\(/],
+    ["room-agent-menu.tsx", /useOutsidePressDismiss\(/],
     ["prompt-bar.tsx", /doc\.addEventListener\("pointerup", onPointerEnd, \{ capture: true, passive: true \}\)[\s\S]*doc\.addEventListener\("mouseup", onPointerEnd, \{ capture: true, passive: true \}\)[\s\S]*doc\.addEventListener\("pointercancel", onPointerEnd, \{ capture: true, passive: true \}\)/],
   ]
   for (const [rel, pattern] of checks) {
@@ -15525,11 +15477,11 @@ test("1394 Wave 188: carry-state, choice-menu, splitter, terminal, app-view pane
   const path = await import("node:path")
   const root = fileURLToPath(new URL("../../src/terminal-os", import.meta.url))
   const checks: readonly [string, RegExp][] = [
-    ["use-choice-menu.ts", /doc\.addEventListener\("pointerdown", outside, \{ passive: true \}\)/],
+    ["use-choice-menu.ts", /useOutsidePressDismiss\(/],
     ["splitter.tsx", /document\.addEventListener\("pointerup", end, \{ passive: true \}\)[\s\S]*document\.addEventListener\("pointercancel", end, \{ passive: true \}\)/],
     ["room-terminal.tsx", /element\.addEventListener\("pointerdown", onPointerDown, \{ capture: true, passive: true \}\)/],
-    ["programs/app-view-agent-pane-view.tsx", /doc\.addEventListener\("pointerdown", onPointerDown, \{ passive: true \}\)/],
-    ["programs/contacts/contacts-view.tsx", /document\.addEventListener\("pointerdown", onPointerDown, \{ passive: true \}\)/],
+    ["programs/app-view-agent-pane-view.tsx", /useOutsidePressDismiss\(/],
+    ["programs/contacts/contacts-view.tsx", /useOutsidePressDismiss\(/],
     ["programs/files/files-splitter.tsx", /document\.addEventListener\("pointermove", move, \{ passive: true \}\)[\s\S]*document\.addEventListener\("pointerup", end, \{ passive: true \}\)[\s\S]*document\.addEventListener\("pointercancel", end, \{ passive: true \}\)/],
     ["carry-state.tsx", /document\.addEventListener\("pointermove", move, \{ passive: true \}\)[\s\S]*document\.addEventListener\("pointerdown", release, \{ passive: true \}\)/],
     ["strip-handles.tsx", /win\.addEventListener\("pointermove", move, \{ passive: true \}\); win\.addEventListener\("pointerup", up, \{ passive: true \}\); win\.addEventListener\("pointercancel", up, \{ passive: true \}\)/],

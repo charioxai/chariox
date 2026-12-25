@@ -210,6 +210,7 @@ export class BrowserCdpClient {
     // F5: faces a page makes by script reach the mirror as @font-face rules (browser-page-fonts.mjs).
     this.pageFonts = new BrowserPageFonts(this);
     this.networkRequestsBySession = new Map();
+    this.uploadRequestsBySession = new Map();
     this.responseBodies = new BrowserResponseBodies();
     this.cookieWriterFence = null;
     this.cookieWriterFenceInUse = false;
@@ -409,6 +410,16 @@ export class BrowserCdpClient {
     }
   }
 
+  hasActiveUpload(targetId) {
+    if (typeof targetId !== "string" || !targetId) return false;
+    const rootSession = this.sessionsByTarget.get(targetId);
+    if (rootSession && (this.uploadRequestsBySession.get(rootSession)?.size ?? 0) > 0) return true;
+    for (const childSession of this.frameSessions?.sessionsForTarget?.(targetId, this.connection) ?? []) {
+      if ((this.uploadRequestsBySession.get(childSession)?.size ?? 0) > 0) return true;
+    }
+    return false;
+  }
+
   async waitForNetworkIdle(sessionIds) {
     const deadline = Date.now() + this.requestTimeoutMs;
     while (sessionIds.some((sessionId) => (this.networkRequestsBySession.get(sessionId)?.size ?? 0) > 0)) {
@@ -487,6 +498,7 @@ export class BrowserCdpClient {
     this.pageFonts.clear();
     this.dialogDefaults.clear();
     this.networkRequestsBySession.clear();
+    this.uploadRequestsBySession.clear();
     this.responseBodies.clear();
     this.cookieWriterFence = null;
     this.cookieWriterFenceInUse = false;
@@ -820,6 +832,7 @@ export class BrowserCdpClient {
     this.invalidateTargetSession(targetId);
     this.targetsBySession.delete(sessionId);
     this.networkRequestsBySession.delete(sessionId);
+    this.uploadRequestsBySession.delete(sessionId);
     this.responseBodies.drop(sessionId);
     this.sessionsByTarget.delete(targetId);
     this.viewportByTarget.delete(targetId); this.layoutByTarget.delete(targetId); this.layoutQueue.delete(targetId);
@@ -1882,6 +1895,14 @@ export class BrowserCdpClient {
       const requests = this.networkRequestsBySession.get(message.sessionId) ?? new Set();
       requests.add(message.params.requestId);
       this.networkRequestsBySession.set(message.sessionId, requests);
+      const req = message.params.request;
+      const method = typeof req?.method === "string" ? req.method.toUpperCase() : "";
+      const hasBody = req?.hasPostData === true || (typeof req?.postData === "string" && req.postData.length > 0);
+      if ((method === "POST" || method === "PUT" || method === "PATCH") && hasBody && message.params?.type !== "Ping") {
+        const uploads = this.uploadRequestsBySession.get(message.sessionId) ?? new Set();
+        uploads.add(message.params.requestId);
+        this.uploadRequestsBySession.set(message.sessionId, uploads);
+      }
     }
     if (message?.method === "Network.responseReceived" && typeof message.sessionId === "string"
         && message.params?.type === "Document"
@@ -1902,11 +1923,18 @@ export class BrowserCdpClient {
       const requests = this.networkRequestsBySession.get(message.sessionId);
       requests?.delete(message.params.requestId);
       if (requests?.size === 0) this.networkRequestsBySession.delete(message.sessionId);
+      const uploads = this.uploadRequestsBySession.get(message.sessionId);
+      uploads?.delete(message.params.requestId);
+      if (uploads?.size === 0) this.uploadRequestsBySession.delete(message.sessionId);
     }
     const observedTarget = this.targetsBySession.get(message?.sessionId);
     this.passiveCapture.record(redactObservation(message, this.protectedValues), {
       targetId: observedTarget, documentId: this.documentIdsByTarget.get(observedTarget),
     });
+    if (message?.method === "Target.detachedFromTarget") {
+      const detachedSession = message.params?.sessionId ?? message.sessionId;
+      if (typeof detachedSession === "string") this.uploadRequestsBySession.delete(detachedSession);
+    }
     if (this.frameSessions.observe(message, this.connection)) return;
     const dialogTargetId = this.targetsBySession.get(message?.sessionId) ?? message?.params?.targetId;
     this.dialogDefaults.observe(redactObservation(message, this.protectedValues), dialogTargetId, this.documentIdsByTarget.get(dialogTargetId));
@@ -1917,6 +1945,7 @@ export class BrowserCdpClient {
       if (typeof sessionId === "string") {
         this.targetsBySession.delete(sessionId);
         this.networkRequestsBySession.delete(sessionId);
+        this.uploadRequestsBySession.delete(sessionId);
         this.responseBodies.drop(sessionId);
       }
       if (typeof targetId === "string") this.invalidateTargetSession(targetId, sessionId);

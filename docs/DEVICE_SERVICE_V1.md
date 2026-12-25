@@ -186,7 +186,7 @@ comes from the pack's data. The kernel's tests use fakes for every part: `device
 
 | key | shape | used by |
 |---|---|---|
-| `audio.q6_dsp` | `{card, capture_pcm, playback_pcm, in_call_switches: [..], routes: [{control, front_end}], mic_mux, mic_cut, voice_stream_socket, person_output: {pcm, earpiece, speaker}}`; every field left out keeps the reference value | `builtin:qcom-q6-dsp` |
+| `audio.q6_dsp` | `{card, capture_pcm, playback_pcm, in_call_switches: [..], routes: [{control, front_end}], mic_mux, mic_cut, voice_stream_socket, voice_outputs: {earpiece, speaker}}`; every field left out keeps the reference value; `voice_outputs` are the DSP's own switches of the call to the two outputs, a card without them moves a call with its profile | `builtin:qcom-q6-dsp` |
 | `audio.voice_call_profiles` | `{earpiece, speaker}`: the sound card profile names of the two call routes | earpiece/loudspeaker switch (without it the kernel looks for UCM "Voice Call" profiles naming a microphone and the earpiece or the speaker) |
 | `camera.stall_prone_sensors` | `[[node.nick, api.libcamera.path], ..]` | left out of camera discovery (their libcamera node never delivers a frame and stopping it aborts PipeWire) |
 | `camera.flash_leds` | `["white:flash", ..]`, LED class names under `/sys/class/leds` | flash and torch (generic default: `white:flash`, `yellow:flash`) |
@@ -240,10 +240,29 @@ Linux-phone code. Its interfaces with the kernel and the web app are part of thi
   spends money, deletes for good or touches security or private messages waits for the unlock and then goes on by
   itself; everything else runs. The mark goes along with messages to other agents, with new agents and with the agent's
   own later turns. The person says yes to this once, on the unlocked phone; no agent can.
-- **Ring program socket**: `$XDG_RUNTIME_DIR/chariox-ring.sock`, a datagram socket of the pack's ring program, which asks
-  the modem itself and plays the ring tone. When the page has drawn the ringing screen of a call, the kernel sends the
-  ModemManager call id (`3`), once for each call and without waiting, so that sound and screen come together. The ring
-  program sets its own limit for the wait and rings without the message; without the socket nothing changes.
+- **Ring program socket**: `$XDG_RUNTIME_DIR/chariox-ring.sock`, a datagram socket of the pack's ring program, which
+  asks the modem itself and plays the ring tone. When a call's Answer button is visible (panel lit, and on the page
+  without a cover over it or on the controller's own picture while the page hangs), the kiosk's screen controller sends
+  the ModemManager call id (`3`), once for each call and without waiting, so that sound and screen come together. The
+  ring program sets its own limit for the wait and rings without the message; without the socket nothing changes.
+- **Display program sockets**: two datagram sockets, one JSON word each, sent without waiting and never logged or stored.
+  - `$XDG_RUNTIME_DIR/chariox-kiosk-screen.sock` belongs to the kiosk's screen controller; the kernel writes to it.
+    `{"drawn": "3"}`: the page has drawn the ringing screen of this ModemManager call id, once for each call; the
+    controller then lifts the cover of a locked phone. The page's window title says the same 200 ms later, because Chromium
+    holds title changes back. `{"calls": [{"id", "modem_call", "name", "number", "card", "answered_at_ms"}]}`: all calls
+    that ring or run now, after every change. `name` is the contact's; `card` is what the ringing card says while it still
+    waits for the person, else null.
+  - `$XDG_RUNTIME_DIR/chariox-kiosk-press.sock` belongs to the kernel; the screen controller writes to it. `{"answer": id}`,
+    `{"decline": id}` and `{"hang_up": id}` name the button pressed on the controller's own picture of a call. The kernel does
+    what the same button of the page does, through the same ringing card. `"started"` asks for the calls once more.
+  - The controller draws that picture itself while the page hangs (`kiosk_own_picture.py`), one second after a call that
+    waits for the person, on a locked and on an unlocked phone. It shows a ringing call only once its `card` waits, so never
+    a call without buttons. It goes when the page has drawn the call or the call is over; an unlocked phone then shows what
+    was in front before. Its places, sizes and colours are measured on the page's call screen
+    (`apps/ui/phone-call-look.mjs`). The mark U+206A in the window title says that the page wears a dark look.
+  - While the display is off the page draws its lock screen black. The mark U+206B says that the lock screen is lit. After a
+    call on the controller's own picture its clock stays until that mark comes, and a page that is still black one second
+    after a wake is covered by the clock.
 - **Auto-lock**: `in_use` is true while someone touches the screen or types (the compositor's `ext_idle_notifier_v1`, so
   also in web pages and Apps) and while a video plays (Chromium's `org.freedesktop.ScreenSaver` hold); `uses` counts the
   starts. The file holds no time, no key and no content. The kernel locks after the set time without use, never while a

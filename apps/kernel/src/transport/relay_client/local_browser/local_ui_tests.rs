@@ -1334,6 +1334,53 @@ fn phone_timing_requires_opt_in_and_an_authenticated_local_session() {
             parse_http_status(&raw_http(port, &post(&cookie, sample)).await),
             200
         );
+
+        let swipe_ok = r#"{"surface":"lock","outcome":"unlocked","upward_px":240,"sideways_px":30,"duration_ms":310,"since_wake_ms":1700,"since_connect_ms":11000}"#;
+        let swipe_woke = r#"{"surface":"lock","outcome":"woke","upward_px":200,"sideways_px":20,"duration_ms":290,"since_wake_ms":0,"since_connect_ms":9000,"blank_source":"idle"}"#;
+        let swipe_kbd = r#"{"surface":"keyboard_home","outcome":"no_end","upward_px":0,"sideways_px":0,"duration_ms":2000,"since_wake_ms":null,"since_connect_ms":4200}"#;
+        let swipe_home_edge = r#"{"surface":"home_edge","outcome":"home_sent","upward_px":320,"sideways_px":30,"duration_ms":210,"since_wake_ms":null,"since_connect_ms":5100}"#;
+        let swipe_status_bar = r#"{"surface":"status_bar","outcome":"quick_opened","upward_px":170,"sideways_px":25,"duration_ms":190,"since_wake_ms":null,"since_connect_ms":5400}"#;
+        assert!(raw_http(port, &get)
+            .await
+            .contains("__charioxReportPhoneSwipe"));
+        assert_eq!(
+            parse_http_status(&raw_http(port, &post("", swipe_ok)).await),
+            403
+        );
+        for valid in [
+            swipe_ok,
+            swipe_woke,
+            swipe_kbd,
+            swipe_home_edge,
+            swipe_status_bar,
+        ] {
+            assert_eq!(
+                parse_http_status(&raw_http(port, &post(&cookie, valid)).await),
+                200,
+                "{valid}"
+            );
+        }
+        for invalid in [
+            swipe_ok.replace("unlocked", "free_text"),
+            swipe_ok.replace("lock", "other"),
+            swipe_ok.replace("\"duration_ms\":310", "\"duration_ms\":-1"),
+            swipe_ok.replace("\"sideways_px\":30", "\"sideways_px\":-5"),
+            swipe_ok.replace("}", ",\"text\":\"secret\"}"),
+        ] {
+            assert_eq!(
+                parse_http_status(&raw_http(port, &post(&cookie, &invalid)).await),
+                400,
+                "{invalid}"
+            );
+        }
+        set_enabled(false);
+        assert!(!raw_http(port, &get)
+            .await
+            .contains("__charioxReportPhoneSwipe"));
+        assert_ne!(
+            parse_http_status(&raw_http(port, &post(&cookie, swipe_ok)).await),
+            200
+        );
     });
 }
 
