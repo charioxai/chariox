@@ -265,9 +265,13 @@ describe("a release bundle's image", { concurrency: 4 }, () => {
       await mkdir(dirname(dest), { recursive: true })
       await writeFile(dest, /\.so(?:\.\d+)*$/.test(rel) ? createMinimalLinuxElfFixture("linux-x64", "codec", rel) : "stub-codec\n", { mode: 0o644 })
     }
+    const agentTriggerGateway = join(root, "agent-trigger-gateway")
+    await mkdir(join(agentTriggerGateway, "agent-trigger-assets"), { recursive: true })
+    await writeFile(join(agentTriggerGateway, "agent-trigger-main.mjs"), "export {}\n")
+    await writeFile(join(agentTriggerGateway, "agent-trigger-assets/viewer.js"), "export {}\n")
     const output = join(root, "bundle")
     await assemble({ platform: "linux-x64", version: "0.1.0", sourceCommit: commit, executables, sliceBuildContext: context, sliceImage,
-      releaseBase, output })
+      agentTriggerGateway, releaseBase, output })
     await cp(join(output, SLICE_CONTEXT), installed, { recursive: true })
     const { runtimeSourceRevision, archive } = JSON.parse(await readFile(join(sliceImage, "slice-image.json"), "utf8"))
     return { protocol, imageRevision: runtimeSourceRevision, archive }

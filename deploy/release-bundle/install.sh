@@ -131,6 +131,23 @@ else
   rm -rf -- "$context.chariox-old"
 fi
 
+if [[ -d "$stage/share/chariox/agent-trigger-gateway" ]]; then
+  gateway_dir=/usr/local/share/chariox/agent-trigger-gateway
+  if [[ ${#dry_run[@]} -gt 0 ]]; then
+    say "would install $gateway_dir"
+  elif [[ -d "$gateway_dir" && ! -L "$gateway_dir" ]] && diff -rq -- "$stage/share/chariox/agent-trigger-gateway" "$gateway_dir" > /dev/null 2>&1; then
+    say "unchanged $gateway_dir"
+  else
+    say "install $gateway_dir"
+    install -d -m 0755 -o 0 -g 0 /usr/local/share/chariox
+    rm -rf -- "$gateway_dir.chariox-new" "$gateway_dir.chariox-old"
+    cp -R -- "$stage/share/chariox/agent-trigger-gateway" "$gateway_dir.chariox-new"
+    if [[ -e "$gateway_dir" || -L "$gateway_dir" ]]; then mv -- "$gateway_dir" "$gateway_dir.chariox-old"; fi
+    mv -- "$gateway_dir.chariox-new" "$gateway_dir"
+    rm -rf -- "$gateway_dir.chariox-old"
+  fi
+fi
+
 if [[ -d "$stage/share/chariox/apps" ]]; then
   builtin_apps=/usr/local/share/chariox/apps
   if [[ ${#dry_run[@]} -gt 0 ]]; then

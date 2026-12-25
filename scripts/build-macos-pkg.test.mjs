@@ -230,6 +230,9 @@ test('the uninstaller removes every packaged file, and keeps an App file that ch
   const fixture = await bundle(t)
   await mkdir(join(fixture.dir, 'share/chariox/apps'))
   for (const name of ['mail.chariox-app', 'mail.publisher.json']) await writeFile(join(fixture.dir, 'share/chariox/apps', name), name)
+  await mkdir(join(fixture.dir, 'share/chariox/agent-trigger-gateway/agent-trigger-assets'), { recursive: true })
+  await writeFile(join(fixture.dir, 'share/chariox/agent-trigger-gateway/agent-trigger-main.mjs'), 'export {}\n')
+  await writeFile(join(fixture.dir, 'share/chariox/agent-trigger-gateway/agent-trigger-assets/viewer.js'), 'export {}\n')
   const plan = await packagePlan(parseArguments(args(fixture, ['--unsigned']), {}))
   const uninstall = async change => {
     const root = await scratch(t)

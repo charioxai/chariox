@@ -21,6 +21,14 @@ async function mailFixture(scratch) {
   return builtinApps
 }
 
+async function gatewayFixture(scratch) {
+  const gateway = join(scratch, "agent-trigger-gateway")
+  await mkdir(join(gateway, "agent-trigger-assets"), { recursive: true })
+  await writeFile(join(gateway, "agent-trigger-main.mjs"), "export {}\n")
+  await writeFile(join(gateway, "agent-trigger-assets/viewer.js"), "export {}\n")
+  return gateway
+}
+
 /** An image built from the commit that `prepare` releases. */
 async function sliceImageFixture(scratch, architecture) {
   const context = join(scratch, "image-context")
@@ -46,7 +54,7 @@ test("Linux Setup is prepared, signed using only documents, then assembled and v
     await mkdir(join(dest, ".."), { recursive: true })
     await writeFile(dest, /\.so(?:\.\d+)*$/.test(rel) ? createMinimalLinuxElfFixture("linux-x64", "codec", rel) : "stub-codec\n", { mode: 0o644 })
   }
-  const builtinApps = await mailFixture(scratch), sliceImage = await sliceImageFixture(scratch, "amd64")
+  const builtinApps = await mailFixture(scratch), gateway = await gatewayFixture(scratch), sliceImage = await sliceImageFixture(scratch, "amd64")
   const version = "0.1.0-staging.1"
   const releaseBase = "https://setup-assets.example.test/download"
   const control = "https://setup-validation.example.test"
@@ -56,7 +64,7 @@ test("Linux Setup is prepared, signed using only documents, then assembled and v
   assert.throws(() => run("scripts/prepare-linux-setup.mjs", "prepare", ...common, "--platforms", "linux-x64", "--executables", executables,
     "--release-base", releaseBase, "--control-plane-url", control), /Usage: prepare-linux-setup/)
   run("scripts/prepare-linux-setup.mjs", "prepare", ...common, "--platforms", "linux-x64", "--executables", executables,
-    "--release-base", releaseBase, "--control-plane-url", control, "--builtin-apps-dir", builtinApps, "--slice-image", sliceImage)
+    "--release-base", releaseBase, "--control-plane-url", control, "--agent-trigger-gateway", gateway, "--builtin-apps-dir", builtinApps, "--slice-image", sliceImage)
   const docs = join(output, "signing"), signed = join(scratch, "signed")
   assert.deepEqual((await readdir(docs)).sort(), ["install.sh", "manifest.json", "request.json"])
   const request = sha256(await readFile(join(docs, "request.json")))
@@ -83,6 +91,8 @@ test("Linux Setup is prepared, signed using only documents, then assembled and v
   for (const file of ["com.chariox.mail.chariox-app", "com.chariox.mail.publisher.json"]) {
     assert.ok(manifest.files.some(entry => entry.path === `share/chariox/apps/${file}`), `${file} is in the signed bundle`)
   }
+  assert.ok(manifest.files.some(entry => entry.path === "share/chariox/agent-trigger-gateway/agent-trigger-main.mjs"), "agent-trigger-main.mjs is in the signed bundle")
+  assert.ok(manifest.files.some(entry => entry.path === "share/chariox/agent-trigger-gateway/agent-trigger-assets/viewer.js"), "viewer.js is in the signed bundle")
 })
 
 test("Linux arm64 Setup is prepared, signed using only documents, then assembled and verified locally", async t => {
@@ -102,14 +112,14 @@ test("Linux arm64 Setup is prepared, signed using only documents, then assembled
     await mkdir(join(executables, "lib", dirname(path)), { recursive: true })
     await writeFile(join(executables, "lib", path), /\.so(?:\.\d+)*$/.test(path) ? createMinimalLinuxElfFixture("linux-arm64", "codec", path) : `CODEC-${path}\n`, { mode: 0o644 })
   }
-  const builtinApps = await mailFixture(scratch), sliceImage = await sliceImageFixture(scratch, "arm64")
+  const builtinApps = await mailFixture(scratch), gateway = await gatewayFixture(scratch), sliceImage = await sliceImageFixture(scratch, "arm64")
   const version = "0.1.0-arm64.1"
   const releaseBase = "https://setup-assets.example.test/download"
   const control = "https://setup-validation.example.test"
   const run = (...args) => execFileSync(process.execPath, args, { cwd: root, timeout: 120_000 })
   const common = ["--platform", "linux-arm64", "--version", version, "--public-key", pin, "--output", output]
   run("scripts/prepare-linux-setup.mjs", "prepare", ...common, "--platforms", "linux-arm64", "--executables", executables,
-    "--release-base", releaseBase, "--control-plane-url", control, "--builtin-apps-dir", builtinApps, "--slice-image", sliceImage)
+    "--release-base", releaseBase, "--control-plane-url", control, "--agent-trigger-gateway", gateway, "--builtin-apps-dir", builtinApps, "--slice-image", sliceImage)
   const docs = join(output, "signing"), signed = join(scratch, "signed")
   const request = sha256(await readFile(join(docs, "request.json")))
   run("scripts/sign-linux-setup-documents.mjs", docs, request, pem, signed)
@@ -131,7 +141,7 @@ test("a release's installer routes only the Linux platforms it provides, and fin
   const pin = publicKey.export({ format: "der", type: "spki" }).subarray(-32).toString("hex")
   const pem = join(scratch, "test-signing.pem")
   await writeFile(pem, privateKey.export({ format: "pem", type: "pkcs8" }), { mode: 0o600 })
-  const builtinApps = await mailFixture(scratch)
+  const builtinApps = await mailFixture(scratch), gateway = await gatewayFixture(scratch)
   const images = { "linux-x64": await sliceImageFixture(scratch, "amd64"), "linux-arm64": await sliceImageFixture(scratch, "arm64") }
   const version = "0.1.0-staging.99", assets = join(scratch, "release")
   const run = (...args) => execFileSync(process.execPath, args, { cwd: root, timeout: 120_000, stdio: "pipe" })
@@ -145,7 +155,7 @@ test("a release's installer routes only the Linux platforms it provides, and fin
     }
     const common = ["--platform", platform, "--version", version, "--public-key", pin, "--output", output]
     run("scripts/prepare-linux-setup.mjs", "prepare", ...common, "--platforms", platforms, "--executables", executables,
-      "--release-base", "https://setup-assets.example.test/download", "--control-plane-url", "https://setup-validation.example.test", "--builtin-apps-dir", builtinApps, "--slice-image", images[platform])
+      "--release-base", "https://setup-assets.example.test/download", "--control-plane-url", "https://setup-validation.example.test", "--agent-trigger-gateway", gateway, "--builtin-apps-dir", builtinApps, "--slice-image", images[platform])
     const docs = join(output, "signing"), signed = join(scratch, `signed-${platform}-${platforms}`)
     run("scripts/sign-linux-setup-documents.mjs", docs, sha256(await readFile(join(docs, "request.json"))), pem, signed)
     return { common, signed, install: await readFile(join(docs, "install.sh"), "utf8") }
@@ -193,7 +203,7 @@ test("Row 1476: multi-platform Setup release includes signed darwin-arm64, enfor
   const pin = publicKey.export({ format: "der", type: "spki" }).subarray(-32).toString("hex")
   const pem = join(scratch, "test-signing.pem")
   await writeFile(pem, privateKey.export({ format: "pem", type: "pkcs8" }), { mode: 0o600 })
-  const builtinApps = await mailFixture(scratch)
+  const builtinApps = await mailFixture(scratch), gateway = await gatewayFixture(scratch)
   const amd64Image = await sliceImageFixture(scratch, "amd64"), arm64Image = await sliceImageFixture(scratch, "arm64")
   const version = "0.1.0-staging.100", assets = join(scratch, "release")
   const run = (...args) => execFileSync(process.execPath, args, { cwd: root, timeout: 120_000, stdio: "pipe" })
@@ -210,7 +220,7 @@ test("Row 1476: multi-platform Setup release includes signed darwin-arm64, enfor
   run("scripts/prepare-linux-setup.mjs", "prepare", "--platform", "linux-x64", "--platforms", platforms,
     "--version", version, "--public-key", pin, "--executables", x64Exec,
     "--release-base", "https://setup-assets.example.test/download", "--control-plane-url", "https://setup-validation.example.test",
-    "--builtin-apps-dir", builtinApps, "--slice-image", amd64Image, "--output", x64Out)
+    "--agent-trigger-gateway", gateway, "--builtin-apps-dir", builtinApps, "--slice-image", amd64Image, "--output", x64Out)
   const x64Signed = join(scratch, "signed-x64")
   run("scripts/sign-linux-setup-documents.mjs", join(x64Out, "signing"), sha256(await readFile(join(x64Out, "signing/request.json"))), pem, x64Signed)
   run("scripts/prepare-linux-setup.mjs", "assemble", "--platform", "linux-x64", "--version", version, "--public-key", pin, "--output", x64Out, "--signed", x64Signed, "--slice-image", amd64Image, "--assets", assets)
@@ -247,13 +257,13 @@ test("Row 1476: multi-platform Setup release includes signed darwin-arm64, enfor
   assert.throws(() => run("scripts/prepare-linux-setup.mjs", "prepare", "--platform", "darwin-arm64", "--platforms", platforms,
     "--version", version, "--public-key", pin, "--executables", macExec,
     "--release-base", "https://setup-assets.example.test/download", "--control-plane-url", "https://setup-validation.example.test",
-    "--builtin-apps-dir", builtinApps, "--slice-image", arm64Image, "--output", join(scratch, "out-mac-bad")), /macos-signing-receipt/i)
+    "--agent-trigger-gateway", gateway, "--builtin-apps-dir", builtinApps, "--slice-image", arm64Image, "--output", join(scratch, "out-mac-bad")), /macos-signing-receipt/i)
 
   run("scripts/prepare-linux-setup.mjs", "prepare", "--platform", "darwin-arm64", "--platforms", platforms,
     "--version", version, "--public-key", pin, "--executables", macExec,
     "--macos-signing-receipt", macReceipt,
     "--release-base", "https://setup-assets.example.test/download", "--control-plane-url", "https://setup-validation.example.test",
-    "--builtin-apps-dir", builtinApps, "--slice-image", arm64Image, "--output", macOut)
+    "--agent-trigger-gateway", gateway, "--builtin-apps-dir", builtinApps, "--slice-image", arm64Image, "--output", macOut)
 
   const macSigned = join(scratch, "signed-mac")
   run("scripts/sign-linux-setup-documents.mjs", join(macOut, "signing"), sha256(await readFile(join(macOut, "signing/request.json"))), pem, macSigned)

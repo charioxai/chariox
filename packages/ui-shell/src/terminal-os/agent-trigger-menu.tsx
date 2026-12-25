@@ -3,7 +3,7 @@
 import { PhoneSheet } from "./phone-sheet.js"
 import { Fragment, memo, useEffect, useId, useRef, useState, type ReactNode } from "react"
 import { createPortal } from "react-dom"
-import { createAgentHttpTriggerRequest, createAgentScheduleTriggerRequest, readAgentVisitorAccessRequest, visitorPermissions, type AgentRef, type VisitorPermission, type VisitorPermissions } from "@chariox/terminal-domain"
+import { createAgentHttpTriggerRequest, createAgentScheduleTriggerRequest, plainFailureText, readAgentVisitorAccessRequest, visitorPermissions, type AgentRef, type VisitorPermission, type VisitorPermissions } from "@chariox/terminal-domain"
 import { ActionControl } from "./action-control.js"
 import { reportUiError } from "./ui-error.js"
 import { useChoiceMenu } from "./use-choice-menu.js"
@@ -94,15 +94,27 @@ export const AgentTriggerMenu = memo(function AgentTriggerMenu({ kind, anchor, a
   const panel = useRef<HTMLDivElement>(null)
   const compact = useCompact()
   const focusTarget = returnFocus ?? anchor
+  const [error, setError] = useState<string | null>(null)
+  useEffect(() => { setError(null) }, [kind])
   useChoiceMenu(anchor, panel, () => { close(); focusTarget.focus() }, kind, "beside-bottom", false, false, focusTarget)
   useFastTouchTap(panel, compact, "button:not(:disabled)", ".agent-trigger-menu")
-  // A created trigger closes the form and shows in the agent's stripe; as in the Workflows panel, a refusal goes to the console.
+  const fallback = kind === "http"
+    ? "Could not start the HTTP trigger on this machine; check that Chariox is up to date and try again."
+    : "Could not add the schedule trigger; check your settings and try again."
+  // A created trigger closes the form and shows in the agent's stripe; a refusal keeps the form open and explains what to do.
   const add = async (request: Record<string, unknown>) => { await create(request); close() }
-  const run = (action: () => Promise<unknown>) => { void Promise.resolve().then(action).catch(error => reportUiError("agent.trigger", error)) }
+  const run = (action: () => Promise<unknown>) => {
+    setError(null)
+    void Promise.resolve().then(action).catch(cause => {
+      reportUiError("agent.trigger", cause)
+      setError(plainFailureText(cause, fallback))
+    })
+  }
   return createPortal(<div ref={panel} className="provider-menu agent-trigger-menu workflow-settings" role="dialog" aria-label={kind === "http" ? "HTTP trigger" : "Schedule trigger"} tabIndex={-1}>
     <PhoneSheet back={close} opener={anchor} deferFocus={compact} />
     {kind === "http"
       ? <HttpTriggerFields run={run} records={<VisitorAccess agent={agent} ask={ask} />} add={choice => add(createAgentHttpTriggerRequest(agent.sessionId, agent.agentId, choice))} />
       : <ScheduleTriggerFields label="Agent schedule" preview={ask} run={run} add={(trigger, prompt, overlap, maxRuns) => add(createAgentScheduleTriggerRequest(agent.sessionId, agent.agentId, trigger, prompt, overlap, maxRuns))} />}
+    {error ? <p className="agent-trigger-error" role="alert" data-agent-trigger-error>{error}</p> : null}
   </div>, anchor.closest(".shell") ?? anchor.ownerDocument.body)
 })
