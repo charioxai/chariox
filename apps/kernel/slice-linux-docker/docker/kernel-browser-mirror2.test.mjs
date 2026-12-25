@@ -914,6 +914,114 @@ test('a first-paint sheet asks for its keys and its used selectors in one gap of
  assert.equal((await run(new Set(['a sheet of another site']))).gaps,1);
 });
 
+test('row 2285: crossOriginSheet caches sanitized drafts and parsed rules across calls and prunes without re-parsing', async () => {
+  const sheet = `.in{background:url(a.png)}\n.out{color:red}\n`.repeat(2000);
+  const mirror = new Mirror2({ host: { browser: { responseBodies: { async read() { return Buffer.from(sheet); } } } } });
+  const seen = [];
+  mirror.evaluate = pageSheets(seen, undefined, undefined, selector => selector === '.in');
+  const world = { connection: { async send() { throw Error('unexpected'); } }, sessionId: 'S', frame: { id: 'F', url: 'https://site.example/' }, ref: 'observer' };
+  const [full1, used1] = await mirror.crossOriginSheet(world, 'https://cdn.example/a.css', 'n1');
+  assert.equal(mirror.sanitizedSheets.size, 1, 'sanitized draft is cached after first call');
+  const cachedEntry = [...mirror.sanitizedSheets.values()][0];
+  assert.ok(Array.isArray(cachedEntry.rules) && cachedEntry.rules.length > 0, 'parsed rules are cached on the sanitized entry');
+  assert.deepEqual(cachedEntry.selectors, ['.in', '.out']);
+  assert.match(used1, /\.in\{background: ?url\("mr:r1"\)/);
+  assert.doesNotMatch(used1, /\.out/);
+  // Second call reuses the exact cached entry and produces byte-identical output.
+  const [full2, used2] = await mirror.crossOriginSheet(world, 'https://cdn.example/a.css', 'n1');
+  assert.equal(full2, full1);
+  assert.equal(used2, used1);
+  assert.equal([...mirror.sanitizedSheets.values()][0], cachedEntry, 'second call reuses cached sanitized entry');
+});
+
+test('row 2285: sheetOps skips duplicate external sheet delivery when raw bytes are unchanged, and re-delivers when bytes change', async () => {
+  let body = `.in{background:url(a.png)}\n.out{color:red}\n`.repeat(2000);
+  const mirror = new Mirror2({ host: { browser: { responseBodies: { async read() { return Buffer.from(body); } } } } });
+  const seen = [];
+  mirror.evaluate = pageSheets(seen, undefined, undefined, selector => selector === '.in');
+  const world = { connection: { async send() { throw Error('unexpected'); } }, sessionId: 'S', frame: { id: 'F', url: 'https://site.example/' }, ref: 'observer' };
+  const delivered = new Map();
+  const sheet = [{ id: 'n1', url: 'https://cdn.example/a.css', top: true }];
+
+  const first = await mirror.sheetOps(world, sheet, true, false, delivered);
+  assert.equal(first.length, 1, 'first delivery emits css op');
+  const evalsAfterFirst = seen.length;
+
+  // Repeat load event for the exact same sheet id and unchanged bytes: no CDP sheetKeys/usedSelectors, no op.
+  const second = await mirror.sheetOps(world, sheet, true, false, delivered);
+  assert.equal(second.length, 0, 'duplicate load with identical bytes emits no redundant css op');
+  assert.equal(seen.length, evalsAfterFirst, 'duplicate load makes zero renderer evaluate calls');
+
+  // Reload with changed response bytes: re-processes and emits updated op.
+  body = `.in{background:url(b.png)}\n.out{color:blue}\n`.repeat(2000);
+  const third = await mirror.sheetOps(world, sheet, true, false, delivered);
+  assert.equal(third.length, 1, 'changed response bytes still deliver updated css op');
+  assert.ok(seen.length > evalsAfterFirst);
+});
+
+test('row 2285: observer skips redundant external sheet re-read on cosmetic link attr change, but re-reads on href mutation', async () => {
+  const vm = await import('node:vm');
+  const { mirror2ObserverExpression } = await import('./kernel-browser-mirror2-observer.mjs');
+  const observers = [];
+  const makeSheet = href => ({
+    href, disabled: false, media: { mediaText: '' },
+    get cssRules() { throw new Error('SecurityError'); },
+  });
+  const sheet1 = makeSheet('https://cdn.example/base.css');
+  const makeEl = (tag, attrs = {}) => {
+    const el = {
+      nodeType: 1, localName: tag, namespaceURI: 'http://www.w3.org/1999/xhtml', isConnected: true,
+      baseURI: 'https://site.example/', childNodes: [], parentNode: null, ownerDocument: null, shadowRoot: null,
+      rel: attrs.rel ?? '',
+      attributes: Object.entries(attrs).map(([name, value]) => ({ name, value })),
+      getAttribute(name) { return el.attributes.find(a => a.name === name)?.value ?? null; },
+      hasAttribute(name) { return el.attributes.some(a => a.name === name); },
+      getBoundingClientRect() { return { x: 0, y: 0, width: 0, height: 0, left: 0, top: 0, right: 0, bottom: 0 }; },
+      matches() { return false; },
+    };
+    return el;
+  };
+  const html = makeEl('html'), head = makeEl('head'), body = makeEl('body');
+  const link = makeEl('link', { rel: 'stylesheet', href: 'https://cdn.example/base.css' });
+  link.sheet = sheet1;
+  const doc = {
+    nodeType: 9, compatMode: 'CSS1Compat', readyState: 'complete', title: 't',
+    documentElement: html, head, body, childNodes: [html], activeElement: body,
+    styleSheets: [sheet1], adoptedStyleSheets: [], location: { href: 'https://site.example/', hash: '' },
+    fonts: { addEventListener() {}, removeEventListener() {}, [Symbol.iterator]: function* () {} },
+    getElementsByTagName() { return []; }, getSelection() { return null; },
+    addEventListener() {}, removeEventListener() {},
+  };
+  html.ownerDocument = head.ownerDocument = body.ownerDocument = link.ownerDocument = doc;
+  html.parentNode = doc; html.childNodes = [head, body];
+  head.parentNode = body.parentNode = html; head.childNodes = [link]; link.parentNode = head;
+  const win = {
+    document: doc, location: doc.location, scrollX: 0, scrollY: 0, innerWidth: 432, innerHeight: 752,
+    performance: { now: () => 1000, getEntriesByType: () => [] },
+    getComputedStyle: () => ({ display: 'block', visibility: 'visible', content: 'none', fontFamily: 'sans-serif', fontWeight: '400', fontStyle: 'normal', fontStretch: '100%' }),
+    addEventListener() {}, removeEventListener() {},
+    MutationObserver: class { constructor(cb) { this.cb = cb; observers.push(this); } observe() {} disconnect() {} },
+    PerformanceObserver: class { observe() {} disconnect() {} },
+    AbortController, URL, TextEncoder, Map, Set, WeakMap, WeakSet, Promise, RegExp, Math, JSON, Object, Array, Number, String, Boolean, Error,
+    setTimeout: () => 0, clearTimeout() {},
+  };
+  win.window = win; win.top = win; win.globalThis = win; doc.defaultView = win;
+  vm.runInNewContext(mirror2ObserverExpression(), win);
+  const obs = win.__charioxMirror2.get('s1');
+  const snap = obs.snapshot([]);
+  assert.equal(snap.sheets.length, 1, 'initial snapshot queues external stylesheet once');
+
+  // Cosmetic attribute mutation (e.g. data-loaded / class) must NOT re-queue external stylesheet.
+  for (const mo of observers) mo.cb([{ type: 'attributes', target: link, attributeName: 'data-loaded' }]);
+  const afterCosmetic = obs.drain();
+  assert.equal(afterCosmetic.sheets.length, 0, 'cosmetic attribute mutation on link does not re-queue external stylesheet');
+
+  // Explicit href attribute mutation DOES re-queue external stylesheet.
+  for (const mo of observers) mo.cb([{ type: 'attributes', target: link, attributeName: 'href' }]);
+  const afterHref = obs.drain();
+  assert.equal(afterHref.sheets.length, 1, 'href attribute mutation re-queues external stylesheet');
+});
+
 test('Row 342 (b): a sheet prunes from its selector list exactly as usedCss walks its rules',()=>{
  const css=['@charset "utf-8";','@layer base, theme;','.keep { content: "a { b; } c"; }','.drop { color: red; }',
   '@media (max-width: 600px) {\n  .keep { color: blue; }\n  .drop { color: green; }\n}',
