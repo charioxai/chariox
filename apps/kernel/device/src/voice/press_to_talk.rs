@@ -291,16 +291,10 @@ fn is_spelling_intro(word: &str) -> bool {
             | "letters"
             | "letra"
             | "letras"
-            | "with"
-            | "con"
-            | "thats"
-            | "that's"
-            | "its"
-            | "it's"
     )
 }
 
-fn is_spoken_letter_name(word: &str) -> bool {
+fn is_unambiguous_spoken_letter(word: &str) -> bool {
     let lower = word.to_ascii_lowercase();
     matches!(
         lower.as_str(),
@@ -313,41 +307,56 @@ fn is_spoken_letter_name(word: &str) -> bool {
             | "eff"
             | "gee"
             | "aitch"
-            | "eye"
             | "jay"
             | "kay"
-            | "key"
-            | "el"
             | "ell"
             | "em"
             | "en"
-            | "oh"
             | "pee"
-            | "pea"
             | "cue"
-            | "queue"
-            | "are"
-            | "es"
             | "ess"
-            | "sea"
-            | "see"
             | "tee"
-            | "tea"
-            | "you"
             | "vee"
             | "ex"
-            | "why"
             | "zee"
             | "zed"
             | "eme"
             | "ene"
             | "efe"
             | "ele"
-            | "ese"
             | "equis"
             | "jota"
             | "uve"
             | "zeta"
+    )
+}
+
+fn is_homophone_spoken_letter(word: &str) -> bool {
+    let lower = word.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "eye" | "key" | "pea" | "queue" | "sea" | "see" | "tea" | "are" | "you" | "why"
+    )
+}
+
+fn is_non_letter_pronoun(word: &str) -> bool {
+    let lower = word.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "it" | "that"
+            | "this"
+            | "them"
+            | "him"
+            | "her"
+            | "you"
+            | "me"
+            | "us"
+            | "what"
+            | "here"
+            | "eso"
+            | "esto"
+            | "lo"
+            | "la"
     )
 }
 
@@ -367,7 +376,7 @@ fn is_hyphenated_letters(word: &str) -> bool {
         let len = part.chars().count();
         part.chars().all(char::is_alphabetic)
             && (len == 1
-                || (len == 2 && (single_count >= 1 || part.chars().all(char::is_uppercase)))
+                || len == 2
                 || (len == 3 && single_count >= 2 && part.chars().all(char::is_uppercase)))
     });
     valid_parts && single_count >= 1
@@ -427,16 +436,35 @@ pub(crate) fn looks_like_spelling(words: &str) -> bool {
     if prev.is_some_and(is_multiplier) {
         return is_single_letter(last)
             || is_uppercase_letter_pair(last)
-            || is_spoken_letter_name(last);
+            || is_unambiguous_spoken_letter(last)
+            || is_homophone_spoken_letter(last);
     }
     if is_uppercase_letter_pair(last)
         && prev.is_some_and(|p| is_single_letter(p) || is_hyphenated_letters(p))
     {
         return true;
     }
-    if is_spoken_letter_name(last)
+    let has_prior_spelling_cue = trimmed[..trimmed.len() - 1].iter().any(|w| {
+        is_spelling_intro(w)
+            || is_multiplier(w)
+            || is_hyphenated_letters(w)
+            || (is_single_letter(w) && !is_ambiguous_prose_letter(w))
+    });
+    if is_unambiguous_spoken_letter(last)
         && prev.is_some_and(|p| {
-            is_single_letter(p) || is_spelling_intro(p) || is_spoken_letter_name(p)
+            is_single_letter(p) || is_spelling_intro(p) || is_unambiguous_spoken_letter(p)
+        })
+    {
+        return true;
+    }
+    if is_homophone_spoken_letter(last)
+        && prev.is_some_and(|p| {
+            (is_single_letter(p) && !is_ambiguous_prose_letter(p))
+                || is_spelling_intro(p)
+                || (has_prior_spelling_cue
+                    && (is_single_letter(p)
+                        || is_unambiguous_spoken_letter(p)
+                        || is_homophone_spoken_letter(p)))
         })
     {
         return true;
@@ -444,7 +472,8 @@ pub(crate) fn looks_like_spelling(words: &str) -> bool {
     if is_hesitation_or_m_sound(last) {
         return true;
     }
-    if prev.is_some_and(is_spell_verb) && last.chars().count() <= 4 {
+    if prev.is_some_and(is_spell_verb) && last.chars().count() <= 4 && !is_non_letter_pronoun(last)
+    {
         return true;
     }
     if trimmed.len() >= 4
@@ -471,7 +500,7 @@ pub(crate) fn looks_like_spelling(words: &str) -> bool {
             prev_raw.is_some_and(|r| r.ends_with([',', ':', ';', '-', '—', '.', '?', '!']));
         let prev_capitalized_name = prev_word.chars().next().is_some_and(char::is_uppercase)
             && !is_article_or_determiner(prev_word)
-            && trimmed.len() >= 2;
+            && trimmed.len() >= 3;
         if is_single_letter(prev_word)
             || is_hyphenated_letters(prev_word)
             || is_uppercase_letter_pair(prev_word)
