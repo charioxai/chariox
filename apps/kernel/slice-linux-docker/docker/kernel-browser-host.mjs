@@ -242,6 +242,8 @@ export class KernelBrowserHost {
     this.agentBusy = new Map(); this.spin = 0; this.spinner = null; this.groupLabels = null; this.keepTimer = null;
     this.restoring = false;
     this.quarantinedRestoreUrls = new Map();
+    this.deferredRestoreTabs = new Map();
+    this.resumingRestoreTabs = new Map();
     this.rapidCrashes = 0;
     this.lastStartedAtMs = null;
     this.lastCrashAtMs = null;
@@ -263,7 +265,7 @@ export class KernelBrowserHost {
     this.tabHistory = new TabHistoryRegistry();
     this.header = new BrowserHeaderState(() => this.stateSignal.notify(), {
       tabHistory: this.tabHistory,
-      isDeferred: tabId => this.webBotAuthRestoreUrls.has(tabId),
+      isDeferred: tabId => this.webBotAuthRestoreUrls.has(tabId) || this.deferredRestoreTabs.has(tabId),
       onHistoryChanged: () => { if (!this.restoring && this.browser) void this.save().catch(() => {}); },
     });
     this.mirror = new MirrorService(this);
@@ -326,18 +328,24 @@ export class KernelBrowserHost {
     const name = path.join(this.root, "tabs.json");
     const active = [...this.tabs.values()].find(tab => tab.target_id === this.activeTarget);
     const data = { generation: this.generation, active_tab_id: active?.tab_id ?? null, groups: this.savedGroups,
-      tabs: [...this.tabs.values()].slice(0, TAB_LIMIT).map(({ tab_id, url, opener_target_id, muted }) => {
+      tabs: [...this.tabs.values()].slice(0, TAB_LIMIT).map(({ tab_id, url, title, opener_target_id, muted }) => {
         const live = [...this.tabs.values()];
         const opener = live.find(other => other.target_id === opener_target_id)?.tab_id;
         const quarantinedUrl = this.quarantinedRestoreUrls.get(tab_id);
         const deferred = this.webBotAuthRestoreUrls.get(tab_id);
+        const deferredBg = this.deferredRestoreTabs.get(tab_id);
         const projectId = this.webBotAuthProjects.get(tab_id) ?? deferred?.projectId;
-        const restoreUrl = quarantinedUrl ?? deferred?.url ?? url;
+        const restoreUrl = quarantinedUrl ?? deferred?.url ?? deferredBg?.url ?? url;
         const safeUrl = redactObservation(restoreUrl, this.protection.values) === restoreUrl ? restorationUrl(restoreUrl) : "about:blank";
+        const rawTitle = (typeof title === "string" && title && title !== "about:blank" && title !== restoreUrl) ? title : (deferredBg?.title ?? title);
+        const safeTitle = typeof rawTitle === "string" && rawTitle && rawTitle !== "about:blank" && redactObservation(rawTitle, this.protection.values) === rawTitle
+          ? rawTitle.slice(0, 256)
+          : null;
         const serializedHistory = this.tabHistory.serialize(tab_id, safeUrl, this.protection.values);
         return {
           tab_id,
           url: serializedHistory.url,
+          ...(safeTitle ? { title: safeTitle } : {}),
           ...(serializedHistory.back.length ? { history_back: serializedHistory.back } : {}),
           ...(serializedHistory.forward.length ? { history_forward: serializedHistory.forward } : {}),
           ...(opener && opener !== tab_id ? { opener_tab_id: opener } : {}),
@@ -464,6 +472,8 @@ export class KernelBrowserHost {
     this.agentActivity.clear();this.tabUnwatchedAt.clear();this.frozenTargets.clear();this.mediaPausedTargets.clear();this.audioPlayingTargets.clear();
     this.tabs.clear();this.restoredOpeners.clear();this.tabHistory.clear();this.header.clear();this.layouts.clear();this.layoutRevisions.clear();this.windowLayout=null;this.resizeSettled=null;
     this.quarantinedRestoreUrls.clear();
+    this.deferredRestoreTabs.clear();
+    this.resumingRestoreTabs.clear();
     this.popupEvidence.clear();
     this.observed = ++this.observations;
     this.observedDocuments.clear();
@@ -550,6 +560,11 @@ export class KernelBrowserHost {
       if (quarantineIds.size > 0) {
         lifecycleLog(`browser_restore_quarantined scope=${rapidCrashes >= 3 ? "all" : "active"} count=${quarantineIds.size} rapid_crashes=${rapidCrashes}`);
       }
+      // Row 2285: at cold start only the front restored tab loads immediately; background restored tabs
+      // stay inert at about:blank until a person or agent actually opens, subscribes to, or acts on them.
+      const activeRestoreId = (typeof saved.active_tab_id === "string" && restoreTabs.some(t => t.tab_id === saved.active_tab_id))
+        ? saved.active_tab_id
+        : restoreTabs.at(-1)?.tab_id ?? null;
       for (const tab of restoreTabs) {
         if (typeof tab.tab_id !== "string" || !tab.tab_id.startsWith("host-tab-")) throw new Error("MD-2: invalid saved tab identity");
         assertNotCancelled(signal);
@@ -557,18 +572,21 @@ export class KernelBrowserHost {
         const quarantined = quarantineIds.has(tab.tab_id);
         const hasWebBotAuth = tab.web_bot_auth === true && typeof tab.web_bot_auth_project_id === "string" && url !== "about:blank";
         const defer = !quarantined && hasWebBotAuth;
+        const deferBg = !quarantined && !defer && url !== "about:blank" && tab.tab_id !== activeRestoreId;
+        const savedTitle = typeof tab.title === "string" && tab.title ? tab.title.slice(0, 256) : "";
         if (quarantined) this.quarantinedRestoreUrls.set(tab.tab_id, url);
         if (hasWebBotAuth) this.webBotAuthProjects.set(tab.tab_id, tab.web_bot_auth_project_id);
         if (typeof tab.opener_tab_id === "string" && tab.opener_tab_id.startsWith("host-tab-") && tab.opener_tab_id !== tab.tab_id) {
           this.restoredOpeners.set(tab.tab_id, { openerTabId: tab.opener_tab_id, generation: this.generation });
         }
         this.tabHistory.restoreTab(tab.tab_id, tab);
-        await this.createTab(quarantined || defer ? "about:blank" : url, tab.tab_id, {
+        await this.createTab(quarantined || defer || deferBg ? "about:blank" : url, tab.tab_id, {
           signal,
           background: true,
           ...(quarantined ? { quarantinedRestoreUrl: url } : {}),
           ...(tab.muted === true ? { muted: true } : {}),
           ...(defer ? { deferredWebBotAuthRestoreUrl: url, webBotAuthProjectId: tab.web_bot_auth_project_id } : {}),
+          ...(deferBg ? { deferredRestoreUrl: url, deferredRestoreTitle: savedTitle } : {}),
         });
       }
       // MP-08/MP-10: restore the registry in one inventory pass. A loading
@@ -734,7 +752,7 @@ export class KernelBrowserHost {
     this.groupNeeding = new Set(groups.filter(group => group?.needs_person === true && typeof group.label === 'string').map(group => group.label.slice(0, 64)));
     this.groupLabels = labels;
     await this.applyTabGroups();
-    if (!this.restoring) await this.save();
+    if (!this.restoring && !this.stopping) await this.save();
   }
   // Each agent's group carries its status dot, and a spinner while the agent acts in one of its Tabs.
   async applyTabGroups() {
@@ -1150,11 +1168,11 @@ export class KernelBrowserHost {
     await Promise.allSettled([...this.tabs.values()].map(async tab => {
       const { connection, sessionId } = await browser.resolvePageTarget(tab.target_id);
       const history = await connection.send("Page.getNavigationHistory", {}, sessionId);
-      const deferred = this.webBotAuthRestoreUrls.has(tab.tab_id);
+      const deferred = this.webBotAuthRestoreUrls.has(tab.tab_id) || this.deferredRestoreTabs.has(tab.tab_id);
       if (!deferred) {
         const current = Array.isArray(history?.entries) && Number.isInteger(history.currentIndex)
           ? history.entries[history.currentIndex] : null;
-        if (typeof current?.url === "string" && current.url) tab.url = current.url;
+        if (typeof current?.url === "string" && current.url && (current.url !== "about:blank" || !tab.url || tab.url === "about:blank")) tab.url = current.url;
       }
       this.tabHistory.observe(tab.tab_id, history, { deferred });
     }));
@@ -1250,6 +1268,7 @@ export class KernelBrowserHost {
         audible: Boolean(audible) && !Boolean(muted),
         ...(tabIds.has(opener_target_id) ? { opener_tab_id: tabIds.get(opener_target_id) } : this.restoredOpener(tab.tab_id, tabIds)),
         ...this.header.read(tab),
+        ...(this.deferredRestoreTabs.has(tab.tab_id) ? { url: this.deferredRestoreTabs.get(tab.tab_id).url, title: this.deferredRestoreTabs.get(tab.tab_id).title || this.deferredRestoreTabs.get(tab.tab_id).url } : {}),
         ...(this.webBotAuthRestoreUrls.has(tab.tab_id) ? { title: "Web Bot Auth restore requires an agent to resume this tab" } : {}),
         ...(this.quarantinedRestoreUrls.has(tab.tab_id) ? { title: "Tab held back after browser crash (reload to restore)" } : {}),
         ...(this.browser?.rendererRecovery?.isQuarantined?.(target_id) ? { title: "Tab crashed repeatedly (reload or navigate to restore)" } : {}),
@@ -1387,6 +1406,7 @@ export class KernelBrowserHost {
       if (browser !== this.browser || generation !== this.generation) throw new BrowserActionError('browser_unavailable', 'MP-08: browser restarted; interrupted action was not replayed');
       return this.reconcile({ readOnly, focusWindow });
     }
+    if (this.stopping || browser !== this.browser || generation !== this.generation) return this.tabState();
     this.observed = observation;
     const byTarget = new Map([...this.tabs.values()].map(tab => [tab.target_id, tab]));
     this.tabs.clear();
@@ -1410,7 +1430,21 @@ export class KernelBrowserHost {
         continue;
       }
       const old = byTarget.get(tab.target_id);
-      this.tabs.set(old?.tab_id ?? `host-tab-${randomUUID()}`, { ...tab, tab_id: old?.tab_id ?? null, muted: Boolean(old?.muted), audible: Boolean(old?.audible) });
+      const id = old?.tab_id ?? `host-tab-${randomUUID()}`;
+      const deferredBg = this.deferredRestoreTabs.get(id);
+      const merged = { ...tab, tab_id: old?.tab_id ?? null, muted: Boolean(old?.muted), audible: Boolean(old?.audible) };
+      if (deferredBg) {
+        const hasRealTitle = typeof tab.title === "string" && tab.title.length > 0 && tab.title !== "about:blank" && tab.title !== tab.url;
+        const committed = Boolean(tab.url && tab.url !== "about:blank" && (!deferredBg.blankDocId || (tab.document_id && tab.document_id !== deferredBg.blankDocId)));
+        if (committed) {
+          this.deferredRestoreTabs.delete(id);
+          if (!hasRealTitle && deferredBg.title) merged.title = deferredBg.title;
+        } else {
+          merged.url = deferredBg.url;
+          merged.title = deferredBg.title || deferredBg.url;
+        }
+      }
+      this.tabs.set(id, merged);
     }
     const nativeAudio = typeof this.tabGroups?.audioStates === "function"
       ? await this.tabGroups.audioStates().catch(() => null)
@@ -1456,12 +1490,19 @@ export class KernelBrowserHost {
       const current = this.tabs.get(id);
       if (!current || current.url !== "about:blank") this.quarantinedRestoreUrls.delete(id);
     }
+    for (const id of [...this.deferredRestoreTabs.keys()]) {
+      if (!this.tabs.has(id)) this.deferredRestoreTabs.delete(id);
+    }
     this.tabHistory?.prune(this.tabs.keys());
     // A surviving Tab keeps its committed page size; only retired Tabs drop theirs.
     for (const map of [this.layouts, this.layoutRevisions]) for (const id of [...map.keys()]) if (!this.tabs.has(id)) map.delete(id);
     // A Tab that opened in the resized window is laid out at the window's size, not the canonical one.
     // A Tab left at an older size by a resize that failed part-way is laid out again too.
-    if (this.windowLayout) for (const tab of [...this.tabs.values()]) { const l = this.layouts.get(tab.tab_id); if (l?.subscriptionId !== 'resize' || l.width !== this.windowLayout.width || l.height !== this.windowLayout.height) await this.setLayout(tab, 'resize', this.windowLayout); }
+    if (this.windowLayout) for (const tab of [...this.tabs.values()]) {
+      if (this.isDeferredUnloaded(tab.tab_id)) continue;
+      const l = this.layouts.get(tab.tab_id);
+      if (l?.subscriptionId !== 'resize' || l.width !== this.windowLayout.width || l.height !== this.windowLayout.height) await this.setLayout(tab, 'resize', this.windowLayout);
+    }
     const previous = this.activeTarget;
     const intent = this.pendingActive;
     const nativeActive = await this.tabGroups?.active?.().catch(() => null) ?? null;
@@ -1502,11 +1543,14 @@ export class KernelBrowserHost {
       this.holdWatchedBackground(previous);
     }
     const activeId = [...this.tabs.values()].find(tab => tab.target_id === this.activeTarget)?.tab_id ?? null;
+    if (activeId && this.isDeferredUnloaded(activeId) && !this.restoring) {
+      void this.resumeDeferredRestore(activeId).catch(() => {});
+    }
     this.header.update([...this.tabs.values()], activeId, this.browser, this.tabGroups);
     const history = this.header.history(activeId);
     if (history) await withinMs(history, 10);
     const result = this.tabState();
-    if (!this.restoring) await this.save();
+    if (!this.restoring && !this.stopping) await this.save();
     return result;
   }
   /** Review #1016 P1: whether `tab` is Chrome's active Tab right now (live, not the last observation). */
@@ -1572,7 +1616,7 @@ export class KernelBrowserHost {
     const state = await this.reconcile();
     return { ...state, tab_id: tabId, ...(loadError ? { load_error: loadError } : {}) };
   }
-  async createTab(url, tabId, { signal, background = false, muted = false, downloadSession = "browser-viewer", deferredWebBotAuthRestoreUrl, quarantinedRestoreUrl, webBotAuthProjectId, preholdFocus = null, deferSession = false, awaitNavigation = false } = {}) {
+  async createTab(url, tabId, { signal, background = false, muted = false, downloadSession = "browser-viewer", deferredWebBotAuthRestoreUrl, deferredRestoreUrl, deferredRestoreTitle = "", quarantinedRestoreUrl, webBotAuthProjectId, preholdFocus = null, deferSession = false, awaitNavigation = false } = {}) {
     requireBrowserMemory();
     if (this.tabs.size >= TAB_LIMIT) await this.reconcile();
     if (this.tabs.size >= TAB_LIMIT) throw new Error("MD-2: host tab limit reached");
@@ -1580,14 +1624,16 @@ export class KernelBrowserHost {
     const browser = this.browser;
     assertNotCancelled(signal);
     const deferredRestore = typeof deferredWebBotAuthRestoreUrl === "string" ? navigationUrl(deferredWebBotAuthRestoreUrl) : null;
+    const deferredBgRestore = typeof deferredRestoreUrl === "string" ? navigationUrl(deferredRestoreUrl) : null;
     const quarantinedRestore = typeof quarantinedRestoreUrl === "string" ? navigationUrl(quarantinedRestoreUrl) : null;
-    const targetUrl = deferredRestore ? "about:blank" : navigationUrl(url);
+    const targetUrl = deferredRestore || deferredBgRestore ? "about:blank" : navigationUrl(url);
     const { targetId } = await connection.send("Target.createTarget", { url: "about:blank", ...(background ? { background: true } : {}) });
     if (browser !== this.browser) throw new BrowserActionError('browser_unavailable', 'MP-08: browser restarted; interrupted action was not replayed');
-    this.tabs.set(tabId, { tab_id: tabId, target_id: targetId, url, title: "", document_id: "", muted: Boolean(muted), audible: false });
+    this.tabs.set(tabId, { tab_id: tabId, target_id: targetId, url: deferredBgRestore ?? url, title: deferredBgRestore ? (deferredRestoreTitle || deferredBgRestore) : "", document_id: "", muted: Boolean(muted), audible: false });
     if (muted) await this.tabGroups?.setMuted?.(targetId, true).catch(() => {});
-    this.tabHistory.noteTabCreated(tabId, quarantinedRestore ?? targetUrl);
+    this.tabHistory.noteTabCreated(tabId, quarantinedRestore ?? deferredBgRestore ?? targetUrl);
     if (deferredRestore) this.webBotAuthRestoreUrls.set(tabId, { url: deferredRestore, projectId: webBotAuthProjectId });
+    if (deferredBgRestore) this.deferredRestoreTabs.set(tabId, { url: deferredBgRestore, title: deferredRestoreTitle });
     this.downloads.bind(this.tabs.get(tabId), downloadSession);
     this.observed = ++this.observations;
     try {
@@ -1598,11 +1644,11 @@ export class KernelBrowserHost {
         ? (cachedNative ? Promise.resolve(cachedNative) : Promise.resolve(browser.nativeViewport?.(targetId)).catch(() => null))
         : null;
       const needsDeferredLayout = Boolean(!initialLayout && this.windowLayout && !this.restoring);
-      const canPipelineNavigate = typeof browser.configurePageTargetSession === "function" && targetUrl !== "about:blank" && !deferredRestore && !needsDeferredLayout && browser.webBotAuth?.byTab.has(tabId) !== true;
+      const canPipelineNavigate = typeof browser.configurePageTargetSession === "function" && targetUrl !== "about:blank" && !deferredRestore && !deferredBgRestore && !needsDeferredLayout && browser.webBotAuth?.byTab.has(tabId) !== true;
       const sessionPromise = browser.ensureTargetSession(connection, targetId, {
         seedFrame: !this.restoring,
         initialLayout,
-        runObserverImmediately: targetUrl === "about:blank",
+        runObserverImmediately: targetUrl === "about:blank" && !deferredBgRestore,
         ...(canPipelineNavigate ? { navigateUrl: targetUrl, awaitNavigation } : {}),
         ...(preholdFocus ? { preholdFocus } : {}),
       });
@@ -1718,6 +1764,98 @@ export class KernelBrowserHost {
     this.webBotAuthRestoreUrls.delete(tabId);
     tab.url = deferred.url;
     this.stateSignal.notify();
+  }
+  isDeferredUnloaded(tabId) {
+    const entry = this.deferredRestoreTabs?.get(tabId);
+    return Boolean(entry && !entry.navigated);
+  }
+  async waitForDeferredCommit(tabId, signal) {
+    assertNotCancelled(signal);
+    const live = this.tabs.get(tabId);
+    if (!live || !this.browser) return;
+    const deferred = this.deferredRestoreTabs?.get(tabId);
+    const blankDoc = deferred?.blankDocId;
+    const currentDoc = this.browser.documentIdsByTarget?.get(live.target_id) ?? live.document_id;
+    if (deferred && blankDoc && currentDoc === blankDoc && typeof this.browser.whenDocumentMoves === "function") {
+      const watch = this.browser.whenDocumentMoves(live.target_id, blankDoc);
+      let onAbort;
+      const aborted = signal
+        ? new Promise((_, reject) => {
+            onAbort = () => reject(Object.assign(new Error("MD-3: browser action cancelled"), { code: "browser_action_cancelled" }));
+            if (signal.aborted) onAbort();
+            else signal.addEventListener("abort", onAbort, { once: true });
+          })
+        : null;
+      try {
+        await (aborted ? Promise.race([withinMs(watch.promise, 5_000), aborted]) : withinMs(watch.promise, 5_000));
+      } finally {
+        watch.cancel();
+        if (onAbort) signal?.removeEventListener("abort", onAbort);
+      }
+      assertNotCancelled(signal);
+    }
+    const updated = this.tabs.get(tabId) ?? live;
+    const liveDoc = this.browser.documentIdsByTarget?.get(updated.target_id);
+    if (typeof liveDoc === "string" && liveDoc) updated.document_id = liveDoc;
+  }
+  async resumeDeferredRestore(tabId, { waitForCommit = false, signal } = {}) {
+    if (!this.deferredRestoreTabs?.size && !this.resumingRestoreTabs?.size) return false;
+    const pending = this.resumingRestoreTabs?.get(tabId);
+    if (pending) {
+      const done = await pending;
+      if (waitForCommit && done) await this.waitForDeferredCommit(tabId, signal);
+      return done;
+    }
+    const deferred = this.deferredRestoreTabs?.get(tabId);
+    if (!deferred || deferred.navigated) {
+      if (deferred?.navigated && waitForCommit) await this.waitForDeferredCommit(tabId, signal);
+      return false;
+    }
+    const run = (async () => {
+      const tab = this.tabs.get(tabId);
+      if (!tab || !this.browser) {
+        this.deferredRestoreTabs.delete(tabId);
+        return false;
+      }
+      await this.wakeTarget(tab.target_id);
+      const connection = await this.browser.ensureConnection();
+      const sessionId = await this.browser.ensureTargetSession(connection, tab.target_id);
+      if (this.windowLayout) {
+        const l = this.layouts.get(tabId);
+        if (l?.subscriptionId !== 'resize' || l.width !== this.windowLayout.width || l.height !== this.windowLayout.height) {
+          await this.setLayout(tab, 'resize', this.windowLayout).catch(() => {});
+        }
+      }
+      this.tabHistory.noteTabCreated(tabId, deferred.url);
+      deferred.blankDocId ??= tab.document_id ?? this.browser.documentIdsByTarget?.get(tab.target_id) ?? null;
+      let committed = false;
+      if (waitForCommit && typeof this.browser.navigate === "function") {
+        const initialDoc = tab.document_id ?? this.browser.documentIdsByTarget?.get(tab.target_id) ?? "";
+        const navigated = await this.browser.navigate({ target_id: tab.target_id, document_id: initialDoc, url: deferred.url, anyDocument: true }, { signal })
+          .catch(error => { if (navigationStillLoading(error)) return { still_loading: true }; throw error; });
+        committed = navigated?.still_loading !== true;
+        const committedDoc = (typeof navigated?.document_id === "string" && navigated.document_id)
+          ? navigated.document_id
+          : this.browser.documentIdsByTarget?.get(tab.target_id);
+        const live = this.tabs.get(tabId) ?? tab;
+        if (typeof committedDoc === "string" && committedDoc) live.document_id = committedDoc;
+      } else {
+        await sendNavigation(connection, deferred.url, sessionId);
+        const committedDoc = this.browser.documentIdsByTarget?.get(tab.target_id);
+        const live = this.tabs.get(tabId) ?? tab;
+        if (typeof committedDoc === "string" && committedDoc) live.document_id = committedDoc;
+      }
+      // Keep the saved URL/title in deferredRestoreTabs until Chrome commits a non-about:blank URL so a slow load or
+      // crash mid-load can never overwrite tabs.json with about:blank; reconcile() deletes the entry once committed.
+      if (committed) this.deferredRestoreTabs.delete(tabId);
+      else deferred.navigated = true;
+      const live = this.tabs.get(tabId) ?? tab;
+      live.url = deferred.url;
+      this.stateSignal.notify();
+      return true;
+    })().finally(() => { this.resumingRestoreTabs?.delete(tabId); });
+    this.resumingRestoreTabs?.set(tabId, run);
+    return run;
   }
   async resumeQuarantinedRestore(tabId) {
     const url = this.quarantinedRestoreUrls.get(tabId);
@@ -2360,7 +2498,13 @@ export class KernelBrowserHost {
       const binding=stream=>this.displayResumeBinding(stream,signal);
       if (command.op === 'display_resume') {
         const stream = this.displays.get(command.subscription_id);
-        if (stream?.tab_id) await this.wakeTarget(this.tabs.get(stream.tab_id)?.target_id);
+        const subTab = stream?.tab_id ? this.tabs.get(stream.tab_id) : null;
+        if (subTab && this.isForegroundTarget(subTab)) {
+          await this.wakeTarget(subTab.target_id);
+          await this.resumeDeferredRestore(stream.tab_id);
+        } else if (subTab && !this.isDeferredUnloaded(stream.tab_id)) {
+          await this.wakeTarget(subTab.target_id);
+        }
         return this.displaySessions.resume(command.subscription_id,scope,command.generation,binding);
       }
       const stream = this.displays.get(command.subscription_id);
@@ -2386,7 +2530,15 @@ export class KernelBrowserHost {
       else stream.park(command.parked,command.watch===true);
       this.cpuGovernor?.setParked(stream.subscription_id, Boolean(stream.parked));
       if (command.parked) this.noteTabUnwatched(stream.tab_id);
-      else if (stream.tab_id) await this.wakeTarget(this.tabs.get(stream.tab_id)?.target_id);
+      else if (stream.tab_id) {
+        const subTab = this.tabs.get(stream.tab_id);
+        if (subTab && this.isForegroundTarget(subTab)) {
+          await this.wakeTarget(subTab.target_id);
+          await this.resumeDeferredRestore(stream.tab_id);
+        } else if (subTab && !this.isDeferredUnloaded(stream.tab_id)) {
+          await this.wakeTarget(subTab.target_id);
+        }
+      }
       stream.lastCreditAt=Date.now();stream.expires=Date.now()+60_000;this.armDisplayExpiry(stream);
       return {generation:this.generation,parked:Boolean(stream.parked)};
     }
@@ -2402,7 +2554,13 @@ export class KernelBrowserHost {
       return {generation:this.generation,focused:stream.viewFocused};
     }
     if (command.op === 'display_subscribe' && typeof command.tab_id === 'string') {
-      await this.wakeTarget(this.tabs.get(command.tab_id)?.target_id);
+      const subTab = this.tabs.get(command.tab_id);
+      if (subTab && this.isForegroundTarget(subTab)) {
+        await this.wakeTarget(subTab.target_id);
+        await this.resumeDeferredRestore(command.tab_id);
+      } else if (subTab && !this.isDeferredUnloaded(command.tab_id)) {
+        await this.wakeTarget(subTab.target_id);
+      }
     }
     // A Tab display is a crop of the browser's own display. A browser without one would answer with a CDP display at the
     // viewer's layout size, which no viewer accepts as a Tab display: it says once that it never can.
@@ -2428,8 +2586,17 @@ export class KernelBrowserHost {
       return command.op==='display_input_target'?regionInputTarget(this,command,scope,signal):regionInput(this,command,scope,signal);
     }
     if(command.op==='mirror_subscribe') {
-      if (typeof command.tab_id === 'string') await this.wakeTarget(this.tabs.get(command.tab_id)?.target_id);
-      return this.mirror.subscribe(command,scope);
+      let resumed = false;
+      if (typeof command.tab_id === 'string') {
+        const subTab = this.tabs.get(command.tab_id);
+        if (subTab && this.isForegroundTarget(subTab)) {
+          await this.wakeTarget(subTab.target_id);
+          resumed = await this.resumeDeferredRestore(command.tab_id);
+        } else if (subTab && !this.isDeferredUnloaded(command.tab_id)) {
+          await this.wakeTarget(subTab.target_id);
+        }
+      }
+      return this.mirror.subscribe(resumed ? { ...command, _await_navigation: true } : command, scope);
     }
     if(command.op==='mirror_next') return this.mirror.next(command,scope,{signal});
     if(command.op==='mirror_close') {
@@ -2470,6 +2637,7 @@ export class KernelBrowserHost {
         const waitTab = this.tabs.get(command.tab_id);
         this.noteAgentTabActivity(waitTab);
         await this.wakeTarget(waitTab?.target_id);
+        await this.resumeDeferredRestore(command.tab_id);
       }
       return waitForPage(this, command, scope, signal);
     }
@@ -2498,7 +2666,15 @@ export class KernelBrowserHost {
       // Show tab, native mute, and audio subscribe need only the owned Tab under its generation, never a read of every page's renderer.
       : ['show_tab', 'mute', 'audio_subscribe'].includes(command.op) ? this.ownedTab(command) : await this.target(command);
     assertNotCancelled(signal);
-    await this.wakeTarget(tab.target_id);
+    const skipBgDisplayWake = command.op === 'display_subscribe' && !this.isForegroundTarget(tab) && (this.isDeferredUnloaded(tab.tab_id) || this.resumingRestoreTabs?.has(tab.tab_id));
+    if (!skipBgDisplayWake) await this.wakeTarget(tab.target_id);
+    const waitForCommit = ['snapshot', 'screenshot', 'note_selection', 'pointer_cursor', 'save'].includes(command.op);
+    if ((this.isDeferredUnloaded(tab.tab_id) || this.resumingRestoreTabs?.has(tab.tab_id) || (waitForCommit && this.deferredRestoreTabs?.has(tab.tab_id))) && !['close', 'mute', 'resize', 'navigate', 'show_tab', 'display_subscribe'].includes(command.op)) {
+      await this.resumeDeferredRestore(tab.tab_id, { waitForCommit, signal });
+      tab = this.tabs.get(tab.tab_id) ?? tab;
+      const liveDoc = this.browser.documentIdsByTarget?.get(tab.target_id);
+      if (typeof liveDoc === "string" && liveDoc && tab.document_id !== liveDoc) tab.document_id = liveDoc;
+    }
     if (agentRequest && ["input", "navigate"].includes(command.op) && extensionManagementUrl(tab.url)) throw new Error(EXTENSIONS_REFUSED);
     // An agent's Tab runs at full speed behind the shown one; the person's own input to it goes first.
     if (agentRequest) this.noteAgentTabActivity(tab);
@@ -2569,6 +2745,7 @@ export class KernelBrowserHost {
       this.webBotAuthRestoreUrls.delete(tab.tab_id);
       this.restoredOpeners.delete(tab.tab_id);
       this.quarantinedRestoreUrls.delete(tab.tab_id);
+      this.deferredRestoreTabs.delete(tab.tab_id);
       for (const observed of this.observedDocuments.values()) observed.delete(tab.tab_id);
       for (const references of this.cardReferences.values()) references.delete(tab.tab_id);
       for (const [id, anchor] of this.cardAnchors) if (anchor.tab_id === tab.tab_id) forgetCardAnchor(this, id);
@@ -2639,6 +2816,7 @@ export class KernelBrowserHost {
         const previousTarget = this.activeTarget;
         this.activeTarget = tab.target_id; this.observed = ++this.observations;
         this.holdWatchedBackground(previousTarget);
+        await this.resumeDeferredRestore(tab.tab_id);
         void this.save().catch(() => {});
       }
       return this.observe(await withinMs(this.reconcile(), SHOW_TAB_OBSERVE_MS) ?? this.tabState(), null, scope);
@@ -2673,8 +2851,9 @@ export class KernelBrowserHost {
         }
       }
       const requestedUrl = navigationUrl(command.url);
-      // Reloading a held-back tab from the client toolbar sends navigate(about:blank); resume its saved URL instead.
-      const targetUrl = requestedUrl === "about:blank" ? (this.quarantinedRestoreUrls.get(tab.tab_id) ?? requestedUrl) : requestedUrl;
+      // Reloading a held-back or lazily restored tab from the client toolbar sends navigate(about:blank); resume its saved URL instead.
+      const deferredBg = this.deferredRestoreTabs.get(tab.tab_id);
+      const targetUrl = requestedUrl === "about:blank" ? (this.quarantinedRestoreUrls.get(tab.tab_id) ?? deferredBg?.url ?? requestedUrl) : requestedUrl;
       const navigated = await this.browser.navigate({ ...binding, url: targetUrl, anyDocument, reportLoadError: Boolean(agentRequest) }, { signal })
         .catch(error => { if (!navigationStillLoading(error)) throw error; return { still_loading: true }; });
       const loadError = agentRequest ? (navigated?.load_error ?? null) : null;
@@ -2683,18 +2862,19 @@ export class KernelBrowserHost {
       // into attached views and later state reads reconcile its title.
       if (navigated?.download_started) return this.observe(this.tabState(), null, scope);
       const wasDeferred = this.webBotAuthRestoreUrls.delete(tab.tab_id);
+      const wasDeferredBg = this.deferredRestoreTabs.delete(tab.tab_id);
       const wasQuarantined = this.quarantinedRestoreUrls.delete(tab.tab_id);
-      if (wasQuarantined && requestedUrl === "about:blank") {
+      if ((wasQuarantined || wasDeferredBg) && requestedUrl === "about:blank") {
         this.tabHistory.noteTabCreated(tab.tab_id, targetUrl);
       } else {
-        this.tabHistory.noteExplicitNavigate(tab.tab_id, { trimInitialBlank: wasDeferred || wasQuarantined, targetUrl });
+        this.tabHistory.noteExplicitNavigate(tab.tab_id, { trimInitialBlank: wasDeferred || wasDeferredBg || wasQuarantined, targetUrl });
       }
       this.header.invalidate(tab.tab_id);
       this.restoredOpeners.delete(tab.tab_id);
       const stored = this.tabs.get(tab.tab_id);
       // Reading the pages waits for the same server: answer with what is known, later state reads bring the new document.
       if (navigated?.still_loading) {
-        if (stored && (wasDeferred || wasQuarantined)) stored.url = targetUrl;
+        if (stored && (wasDeferred || wasDeferredBg || wasQuarantined)) stored.url = targetUrl;
         return { ...this.observe(this.tabState(), null, scope), still_loading: true };
       }
       if (!stored || typeof navigated?.document_id !== 'string' || !navigated.document_id) return withLoadError(this.observe(await this.reconcile(), null, scope));

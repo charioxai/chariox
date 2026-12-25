@@ -7329,3 +7329,332 @@ test("Row 1764: over the machine's own line a sound request can be cancelled, a 
   input.end();
   await running;
 }));
+
+test("Row 2285: cold start loads only the front saved tab; background saved tabs keep url/title and load on show_tab, mirror_subscribe, or agent snapshot", () => using(async ({ host, sent, pages }, root) => {
+  const frontId = "host-tab-front-cold";
+  const videoId = "host-tab-video-cold";
+  const agentId = "host-tab-agent-cold";
+  const mirrorId = "host-tab-mirror-cold";
+  const closeId = "host-tab-close-cold";
+  await writeFile(path.join(root, "tabs.json"), JSON.stringify({
+    generation: 2,
+    active_tab_id: frontId,
+    tabs: [
+      { tab_id: frontId, url: "https://front.example/page", title: "Front Page" },
+      { tab_id: videoId, url: "https://video.example/watch?v=1", title: "Big Film" },
+      { tab_id: agentId, url: "https://docs.example/ref", title: "Docs Ref" },
+      { tab_id: mirrorId, url: "https://news.example/home", title: "News Home" },
+      { tab_id: closeId, url: "https://unused.example/never", title: "Never Opened" },
+    ],
+  }));
+
+  await host.start();
+  const state = await host.request({ op: "state" });
+  const navUrls = () => sent.filter(m => m.method === "Page.navigate").map(m => m.params.url);
+
+  // 1. Cold start navigates ONLY the front tab; all background saved tabs stay inert at about:blank.
+  assert.deepEqual(navUrls(), ["https://front.example/page"], "only the front restored tab loads at cold start");
+  assert.equal(state.tabs.find(t => t.tab_id === videoId)?.url, "https://video.example/watch?v=1");
+  assert.equal(state.tabs.find(t => t.tab_id === videoId)?.title, "Big Film");
+  assert.equal(state.tabs.find(t => t.tab_id === agentId)?.url, "https://docs.example/ref");
+  assert.equal(state.tabs.find(t => t.tab_id === agentId)?.title, "Docs Ref");
+  // Underlying Chrome pages for background tabs are still about:blank.
+  assert.equal(pages.get(host.tabs.get(videoId).target_id)?.url, "about:blank");
+  assert.equal(pages.get(host.tabs.get(agentId).target_id)?.url, "about:blank");
+  // tabs.json still retains all saved URLs and titles before any background tab is visited.
+  const savedAfterStart = JSON.parse(await readFile(path.join(root, "tabs.json"), "utf8"));
+  assert.equal(savedAfterStart.tabs.find(t => t.tab_id === videoId)?.url, "https://video.example/watch?v=1");
+  assert.equal(savedAfterStart.tabs.find(t => t.tab_id === videoId)?.title, "Big Film");
+
+  // 2. Closing a hidden restored tab never loads its URL.
+  await host.request({ op: "close", tab_id: closeId, generation: state.generation });
+  assert.equal(navUrls().includes("https://unused.example/never"), false, "closing an unvisited restored tab must not load it");
+
+  // 3. Person switches to the video tab via show_tab -> it loads immediately; agentId and mirrorId stay unloaded.
+  await host.request({ op: "show_tab", tab_id: videoId, generation: state.generation });
+  assert.equal(navUrls().includes("https://video.example/watch?v=1"), true, "show_tab loads the restored video tab");
+  assert.equal(pages.get(host.tabs.get(agentId).target_id)?.url, "about:blank", "unvisited sibling tab stays unloaded");
+
+  // 4. Agent reads agentId directly via snapshot -> host resumes and loads it with committed document_id without an extra step.
+  const snapTargetId = host.tabs.get(agentId).target_id;
+  const blankDocId = host.tabs.get(agentId).document_id;
+  let seenBinding = null;
+  const origNav = host.browser.navigate.bind(host.browser);
+  host.browser.navigate = async (...args) => {
+    const res = await origNav(...args);
+    const nextDoc = `${blankDocId}-loaded`;
+    pages.get(snapTargetId).document_id = nextDoc;
+    return { ...res, document_id: nextDoc };
+  };
+  const origSnap = host.browser.snapshot.bind(host.browser);
+  host.browser.snapshot = async binding => { seenBinding = binding; return origSnap(binding); };
+  await host.request({ op: "snapshot", tab_id: agentId, generation: state.generation, _agent_input: true });
+  assert.equal(pages.get(snapTargetId)?.url, "https://docs.example/ref", "agent snapshot loads a lazily restored tab automatically");
+  assert.equal(seenBinding?.document_id, `${blankDocId}-loaded`, "agent snapshot binds to the newly loaded document_id, not about:blank");
+  assert.equal(pages.get(host.tabs.get(mirrorId).target_id)?.url, "about:blank", "other hidden tab stays unloaded");
+
+  // 5. Background prewarm mirror_subscribe on a non-foreground deferred tab MUST NOT wake or load it;
+  //    once it becomes the foreground tab, mirror_subscribe resumes it with _await_navigation: true.
+  let seenMirrorCmd = null;
+  const prevMirror = process.env.CHARIOX_KERNEL_BROWSER_MIRROR;
+  process.env.CHARIOX_KERNEL_BROWSER_MIRROR = "1";
+  const origSub = host.mirror.subscribe.bind(host.mirror);
+  host.mirror.subscribe = async cmd => { seenMirrorCmd = cmd; return { subscription_id: "m-sub-1", generation: state.generation }; };
+  try {
+    await host.request({ op: "mirror_subscribe", tab_id: mirrorId, generation: state.generation, wire: 2, device_scale_factor: 1 });
+    assert.equal(navUrls().includes("https://news.example/home"), false, "background prewarm mirror_subscribe must not wake a deferred restored tab");
+    assert.equal(seenMirrorCmd?._await_navigation, undefined);
+    host.activeTarget = host.tabs.get(mirrorId).target_id;
+    await host.request({ op: "mirror_subscribe", tab_id: mirrorId, generation: state.generation, wire: 2, device_scale_factor: 1 });
+  } finally {
+    host.mirror.subscribe = origSub;
+    if (prevMirror === undefined) delete process.env.CHARIOX_KERNEL_BROWSER_MIRROR;
+    else process.env.CHARIOX_KERNEL_BROWSER_MIRROR = prevMirror;
+  }
+  assert.equal(navUrls().includes("https://news.example/home"), true, "foreground mirror_subscribe loads a lazily restored tab");
+  assert.equal(seenMirrorCmd?._await_navigation, true, "foreground mirror_subscribe sets _await_navigation when resuming a lazy tab");
+}));
+
+test("lazy-restore review fixes: background display_subscribe stays deferred, displayTarget refreshes document_id, failed resume preserves metadata, and native switch unfreezes", () => using(async ({ host, sent, pages, connection }) => {
+  const tFront = "host-tab-10000000-0000-4000-8000-000000000001";
+  const tDisp = "host-tab-10000000-0000-4000-8000-000000000002";
+  const tCursor = "host-tab-10000000-0000-4000-8000-000000000003";
+  const tAbort = "host-tab-10000000-0000-4000-8000-000000000004";
+  const tFrozen = "host-tab-10000000-0000-4000-8000-000000000005";
+  const saved = {
+    generation: 9,
+    active_tab_id: tFront,
+    tabs: [
+      { tab_id: tFront, url: "https://front.example/page", title: "Front" },
+      { tab_id: tDisp, url: "https://bgdisp.example/page", title: "BgDisp" },
+      { tab_id: tCursor, url: "https://bgcursor.example/page", title: "BgCursor" },
+      { tab_id: tAbort, url: "https://bgabort.example/page", title: "BgAbort" },
+      { tab_id: tFrozen, url: "https://bgfrozen.example/page", title: "BgFrozen" },
+    ],
+  };
+  await writeFile(path.join(host.root, "tabs.json"), JSON.stringify(saved));
+  const state = await host.request({ op: "start" });
+  const navUrls = () => sent.filter(c => c.method === "Page.navigate").map(c => c.params?.url);
+  assert.deepEqual(navUrls(), ["https://front.example/page"], "only front tab loads at cold start");
+
+  // 1. Background whole-page display_subscribe (PNG fallback) must NOT wake or load a deferred tab.
+  const dispTab = host.tabs.get(tDisp);
+  host.frozenTargets.set(dispTab.target_id, { connection, sessionId: `session-${dispTab.target_id}`, targetId: dispTab.target_id });
+  const prevDisplay = process.env.CHARIOX_KERNEL_BROWSER_DISPLAY;
+  process.env.CHARIOX_KERNEL_BROWSER_DISPLAY = "1";
+  try {
+    await host.request({ op: "display_subscribe", tab_id: tDisp, generation: state.generation, codecs: ["png"], bitrate: 2_000_000, device_scale_factor: 1 });
+  } finally {
+    if (prevDisplay === undefined) delete process.env.CHARIOX_KERNEL_BROWSER_DISPLAY;
+    else process.env.CHARIOX_KERNEL_BROWSER_DISPLAY = prevDisplay;
+    for (const s of [...host.displays.values()]) await host.removeDisplay(s).catch(() => {});
+  }
+  assert.equal(host.deferredRestoreTabs.has(tDisp), true, "background display_subscribe keeps tab deferred");
+  assert.equal(host.frozenTargets.has(dispTab.target_id), true, "background display_subscribe does not wake frozen deferred tab");
+  assert.equal(pages.get(dispTab.target_id)?.url, "about:blank", "background display_subscribe does not navigate deferred tab");
+
+  // 2. displayTarget shallow-copy path (pointer_cursor) + concurrent snapshot must await in-flight resume and see committed document_id.
+  const cursorTab = host.tabs.get(tCursor);
+  const blankCursorDoc = cursorTab.document_id;
+  let releaseNav;
+  let cursorBinding = null;
+  let snapBinding = null;
+  const origNav = host.browser.navigate.bind(host.browser);
+  host.browser.navigate = async (params, opts) => {
+    if (params.target_id === cursorTab.target_id) {
+      await new Promise(resolve => { releaseNav = resolve; });
+      const res = await origNav(params, opts);
+      const nextDoc = `${blankCursorDoc}-committed`;
+      pages.get(cursorTab.target_id).document_id = nextDoc;
+      host.browser.documentIdsByTarget?.set(cursorTab.target_id, nextDoc);
+      return { ...res, document_id: nextDoc };
+    }
+    return origNav(params, opts);
+  };
+  host.browser.pointerCursor = async binding => { cursorBinding = binding; return "pointer"; };
+  const origSnap = host.browser.snapshot.bind(host.browser);
+  host.browser.snapshot = async binding => { snapBinding = binding; return origSnap(binding); };
+
+  const pCursor = host.request({ op: "pointer_cursor", tab_id: tCursor, generation: state.generation, x: 10, y: 10 });
+  await new Promise(resolve => setTimeout(resolve, 15));
+  assert.equal(host.resumingRestoreTabs.has(tCursor), true, "resume is in flight");
+  // Concurrent reconcile during slow load must NOT overwrite saved URL/title with about:blank.
+  await host.reconcile();
+  assert.equal(host.tabs.get(tCursor).url, "https://bgcursor.example/page", "concurrent reconcile preserves URL while resume is in flight");
+  assert.equal(host.tabs.get(tCursor).title, "BgCursor", "concurrent reconcile preserves title while resume is in flight");
+  const pSnap = host.request({ op: "snapshot", tab_id: tCursor, generation: state.generation, _agent_input: true });
+  await new Promise(resolve => setTimeout(resolve, 10));
+  releaseNav();
+  await Promise.all([pCursor, pSnap]);
+  assert.equal(cursorBinding?.document_id, `${blankCursorDoc}-committed`, "pointer_cursor refreshes displayTarget copy to committed document_id");
+  assert.equal(snapBinding?.document_id, `${blankCursorDoc}-committed`, "concurrent snapshot awaits in-flight resume and binds committed document_id");
+  assert.equal(host.deferredRestoreTabs.has(tCursor), false);
+
+  // 3. Aborted/failed resume keeps deferredRestoreTabs entry intact so reconcile/save never loses URL/title to about:blank.
+  const abortTab = host.tabs.get(tAbort);
+  const origNav2 = host.browser.navigate.bind(host.browser);
+  host.browser.navigate = async (params, opts) => {
+    if (params.target_id === abortTab.target_id) throw new Error("aborted_restore");
+    return origNav2(params, opts);
+  };
+  await assert.rejects(() => host.resumeDeferredRestore(tAbort, { waitForCommit: true }), /aborted_restore/);
+  assert.equal(host.deferredRestoreTabs.has(tAbort), true, "failed resume preserves deferredRestoreTabs entry");
+  await host.reconcile();
+  assert.equal(host.tabs.get(tAbort).url, "https://bgabort.example/page", "reconcile keeps saved URL after failed resume");
+  assert.equal(host.tabs.get(tAbort).title, "BgAbort", "reconcile keeps saved title after failed resume");
+
+  // 4. Native Chrome switch (reconcile) to a frozen deferred background tab unfreezes it and loads its URL.
+  const frozenTab = host.tabs.get(tFrozen);
+  host.frozenTargets.set(frozenTab.target_id, { connection, sessionId: `session-${frozenTab.target_id}`, targetId: frozenTab.target_id });
+  host.tabGroups = {
+    active: async () => frozenTab.target_id,
+    cachedActive: () => frozenTab.target_id,
+    list: async () => [],
+  };
+  await host.reconcile();
+  await host.resumingRestoreTabs.get(tFrozen);
+  assert.equal(host.frozenTargets.has(frozenTab.target_id), false, "native switch to frozen deferred tab unfreezes it");
+  assert.equal(pages.get(frozenTab.target_id)?.url, "https://bgfrozen.example/page", "native switch to frozen deferred tab loads its saved URL");
+
+  // 5. Slow sendNavigation (Chrome still at about:blank when reconcile+save runs) preserves saved URL & title in tabs.json!
+  const slowTarget = abortTab.target_id;
+  const origConnSend = connection.send.bind(connection);
+  connection.send = async (method, params = {}, sessionId) => {
+    if (method === "Page.navigate" && sessionId === `session-${slowTarget}`) {
+      sent.push({ method, params, sessionId });
+      // Do NOT update pages.get(slowTarget).url yet — simulate slow server before first byte.
+      return { frameId: slowTarget, loaderId: "slow-loader" };
+    }
+    return origConnSend(method, params, sessionId);
+  };
+  await host.resumeDeferredRestore(tAbort);
+  assert.equal(pages.get(slowTarget).url, "about:blank", "page has not committed yet");
+  await host.reconcile();
+  let disk = JSON.parse(await readFile(path.join(host.root, "tabs.json"), "utf8"));
+  let savedSlow = disk.tabs.find(t => t.tab_id === tAbort);
+  assert.equal(savedSlow?.url, "https://bgabort.example/page", "tabs.json keeps saved URL while slow navigation has not committed");
+  assert.equal(savedSlow?.title, "BgAbort", "tabs.json keeps saved title while slow navigation has not committed");
+  // Even when Chrome reports pending URL with empty title before document commit AND stop() reads Page.getNavigationHistory=about:blank:
+  const slowBlankDoc = pages.get(slowTarget).document_id;
+  pages.get(slowTarget).url = "https://bgabort.example/page";
+  pages.get(slowTarget).title = "";
+  await host.reconcile();
+  await host.snapshotTabHistories();
+  await host.save();
+  disk = JSON.parse(await readFile(path.join(host.root, "tabs.json"), "utf8"));
+  savedSlow = disk.tabs.find(t => t.tab_id === tAbort);
+  assert.equal(savedSlow?.url, "https://bgabort.example/page", "tabs.json keeps saved URL when stop runs mid-load with pending target URL");
+  assert.equal(savedSlow?.title, "BgAbort", "tabs.json keeps saved title when stop runs mid-load with pending target URL and empty title");
+  // Once Chrome commits a new document_id, reconcile clears the deferred entry.
+  pages.get(slowTarget).document_id = `${slowBlankDoc}-committed`;
+  pages.get(slowTarget).title = "BgAbort Loaded";
+  await host.reconcile();
+  assert.equal(host.deferredRestoreTabs.has(tAbort), false, "deferred entry clears once Chrome commits a new document");
+
+  // 6. A concurrent reconcile finishing while stopNow() is shutting down Chromium (stopping=true) must not drop tabs or overwrite tabs.json.
+  const beforeStopTabs = host.tabs.size;
+  const beforeStopDisk = await readFile(path.join(host.root, "tabs.json"), "utf8");
+  const origReconcile = host.browser.reconcile.bind(host.browser);
+  host.browser.reconcile = async () => ({ tabs: [...host.tabs.values()].slice(0, 1) });
+  host.stopping = true;
+  try {
+    await host.reconcile();
+  } finally {
+    host.stopping = false;
+    host.browser.reconcile = origReconcile;
+  }
+  assert.equal(host.tabs.size, beforeStopTabs, "reconcile during stop must not drop tabs");
+  assert.equal(await readFile(path.join(host.root, "tabs.json"), "utf8"), beforeStopDisk, "reconcile during stop must not overwrite tabs.json");
+}));
+
+test("lazy-restore v5: waitForCommit awaits deferred.navigated commit and pending joiner never stalls after navigate commit", () => using(async ({ host, pages, connection }) => {
+  const tFront = "host-tab-20000000-0000-4000-8000-000000000001";
+  const tNav = "host-tab-20000000-0000-4000-8000-000000000002";
+  const tJoin = "host-tab-20000000-0000-4000-8000-000000000003";
+  await writeFile(path.join(host.root, "tabs.json"), JSON.stringify({
+    generation: 11,
+    active_tab_id: tFront,
+    tabs: [
+      { tab_id: tFront, url: "https://front.example/page", title: "Front" },
+      { tab_id: tNav, url: "https://nav.example/slow", title: "NavSlow" },
+      { tab_id: tJoin, url: "https://join.example/fast", title: "JoinFast" },
+    ],
+  }));
+  const state = await host.request({ op: "start" });
+
+  // Case A: show_tab sends non-commit navigation (deferred.navigated = true), then snapshot arrives before commit.
+  const navTab = host.tabs.get(tNav);
+  const navBlankDoc = navTab.document_id;
+  host.browser.documentIdsByTarget ??= new Map();
+  host.browser.documentIdsByTarget.set(navTab.target_id, navBlankDoc);
+  const origSend = connection.send.bind(connection);
+  connection.send = async (method, params = {}, sessionId) => {
+    if (method === "Page.navigate" && sessionId === `session-${navTab.target_id}`) {
+      return { frameId: navTab.target_id, loaderId: "pending-loader" };
+    }
+    return origSend(method, params, sessionId);
+  };
+  let moveCalls = [];
+  let resolveMove;
+  host.browser.whenDocumentMoves = (targetId, beforeDoc) => {
+    moveCalls.push([targetId, beforeDoc]);
+    return {
+      promise: new Promise(resolve => { resolveMove = resolve; }),
+      cancel() {},
+    };
+  };
+  await host.resumeDeferredRestore(tNav);
+  assert.equal(host.deferredRestoreTabs.get(tNav)?.navigated, true);
+  assert.equal(host.resumingRestoreTabs.has(tNav), false);
+
+  let snapBinding = null;
+  const origSnap = host.browser.snapshot.bind(host.browser);
+  host.browser.snapshot = async binding => { snapBinding = binding; return origSnap(binding); };
+
+  const pSnap = host.request({ op: "snapshot", tab_id: tNav, generation: state.generation, _agent_input: true });
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.deepEqual(moveCalls, [[navTab.target_id, navBlankDoc]], "snapshot must await whenDocumentMoves with blankDocId while deferred.navigated is pending");
+  const navCommittedDoc = `${navBlankDoc}-committed`;
+  pages.get(navTab.target_id).url = "https://nav.example/slow";
+  pages.get(navTab.target_id).document_id = navCommittedDoc;
+  host.browser.documentIdsByTarget.set(navTab.target_id, navCommittedDoc);
+  resolveMove(navCommittedDoc);
+  await pSnap;
+  assert.equal(snapBinding?.document_id, navCommittedDoc, "snapshot binds to committed document_id, not about:blank");
+
+  // Case B: concurrent waitForCommit joiner on a pending browser.navigate() commit must NOT call whenDocumentMoves (0 ms wait).
+  moveCalls = [];
+  const joinTab = host.tabs.get(tJoin);
+  const joinBlankDoc = joinTab.document_id;
+  host.browser.documentIdsByTarget.set(joinTab.target_id, joinBlankDoc);
+  host.browser.pageFramesByTarget ??= new Map();
+  // Leave pageFramesByTarget pointing at about:blank even after browser.navigate commits (mimics CDP race).
+  host.browser.pageFramesByTarget.set(joinTab.target_id, { frame: { url: "about:blank" } });
+  let releaseJoinNav;
+  const origNav = host.browser.navigate.bind(host.browser);
+  host.browser.navigate = async (params, opts) => {
+    if (params.target_id === joinTab.target_id) {
+      await new Promise(resolve => { releaseJoinNav = resolve; });
+      const res = await origNav(params, opts);
+      const committed = `${joinBlankDoc}-committed`;
+      pages.get(joinTab.target_id).document_id = committed;
+      host.browser.documentIdsByTarget.set(joinTab.target_id, committed);
+      return { ...res, document_id: committed };
+    }
+    return origNav(params, opts);
+  };
+  let joinSnapBinding = null;
+  host.browser.snapshot = async binding => { joinSnapBinding = binding; return origSnap(binding); };
+
+  const pFirst = host.resumeDeferredRestore(tJoin, { waitForCommit: true });
+  await new Promise(resolve => setTimeout(resolve, 15));
+  const t0 = Date.now();
+  const pJoin = host.request({ op: "snapshot", tab_id: tJoin, generation: state.generation, _agent_input: true });
+  await new Promise(resolve => setTimeout(resolve, 15));
+  releaseJoinNav();
+  await Promise.all([pFirst, pJoin]);
+  const elapsed = Date.now() - t0;
+  assert.deepEqual(moveCalls, [], "post-commit pending joiner must not wait in whenDocumentMoves");
+  assert.ok(elapsed < 1000, `post-commit pending joiner must not stall 5 s (took ${elapsed} ms)`);
+  assert.equal(joinSnapBinding?.document_id, `${joinBlankDoc}-committed`, "pending joiner observes committed document_id");
+}));
