@@ -30,6 +30,8 @@ pub(super) struct TerminalOwner {
     pub output_changed: Notify,
     pub interactive_wake: Notify,
     pub pump_wake: Notify,
+    #[cfg(test)]
+    pump_ticks: AtomicU64,
 }
 
 pub(super) struct TerminalState {
@@ -37,7 +39,6 @@ pub(super) struct TerminalState {
     pub pty: PtyManager,
     pub waiters: BTreeMap<String, oneshot::Sender<RoomTerminalEvent>>,
     pub next_wait: u64,
-    pub active_until: Instant,
     /// Interactive typing flushes its echo without waiting for `GATHER_FRAME`.
     pub interactive_echo_until: Option<Instant>,
     pub removed: bool,
@@ -63,7 +64,6 @@ impl TerminalOwner {
                 pty,
                 waiters: BTreeMap::new(),
                 next_wait: 0,
-                active_until: Instant::now(),
                 interactive_echo_until: None,
                 removed: false,
                 end_answered: false,
@@ -74,6 +74,8 @@ impl TerminalOwner {
             output_changed: Notify::new(),
             interactive_wake: Notify::new(),
             pump_wake: Notify::new(),
+            #[cfg(test)]
+            pump_ticks: AtomicU64::new(0),
         }
     }
 
@@ -146,6 +148,16 @@ impl TerminalOwner {
         (self.work_state.load(Ordering::Acquire) & BUSY_BIT) != 0
     }
 
+    #[cfg(test)]
+    pub(super) fn record_pump_tick_for_test(&self) {
+        self.pump_ticks.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    pub(super) fn pump_ticks_for_test(&self) -> u64 {
+        self.pump_ticks.load(Ordering::Relaxed)
+    }
+
     /// A busy parser is conservatively work. Checking a managed stop must
     /// never wait for another terminal's parsing or rendering.
     pub fn has_running_work(&self) -> bool {
@@ -167,6 +179,11 @@ impl TerminalOwner {
         if terminal.is_busy(&state.pty) || terminal.driver.has_submission() {
             self.mark_busy();
             return true;
+        }
+        // Once the terminal settled idle with no background jobs, an idle shell
+        // waiting on PTY input cannot create jobs without marking busy again.
+        if !self.is_cached_busy() {
+            return false;
         }
         let sweep = terminal.session_sweep;
         let epoch = self.work_epoch();
