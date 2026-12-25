@@ -453,7 +453,7 @@ test('Rows 1667 & 1768: live region video publishCurrent and layout deltas do no
   const lease = await host.mirror.v2.regions.resolve({
     mirror_subscription_id: m.subscription_id,
     generation: m.generation,
-    document_id: m.document_id,
+    document_id: stream.document_id,
     sequence: stream.issued,
     region_id: regionId,
   }, 'adapter');
@@ -589,7 +589,7 @@ test('Rows 1667 & 1768: clicking playing video region during parked leaving mirr
   const lease = await host.mirror.v2.regions.resolve({
     mirror_subscription_id: m.subscription_id,
     generation: m.generation,
-    document_id: m.document_id,
+    document_id: stream.document_id,
     sequence: stream.issued,
     region_id: regionId,
   }, 'adapter');
