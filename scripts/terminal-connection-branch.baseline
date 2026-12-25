@@ -7,7 +7,6 @@ packages/ui-shell/src/terminal-os/machines/machine-tree.tsx .connectivity 7
 packages/ui-shell/src/terminal-os/machines/process-tree.ts .connectivity 7
 packages/ui-shell/src/terminal-os/machines/process-tree.ts KernelConnectivity 1
 packages/ui-shell/src/terminal-os/machines/use-process-samples.ts .connectivity 1
-packages/ui-shell/src/terminal-os/new-room.tsx kernelConnectivity 2
 packages/ui-shell/src/terminal-os/passkey-hub.ts link.status() 2
 packages/ui-shell/src/terminal-os/prompt-bar.tsx kernelConnectivity 5
 packages/ui-shell/src/terminal-os/prompt-settings.tsx .connectivity 3
