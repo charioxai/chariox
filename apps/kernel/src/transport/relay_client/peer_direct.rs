@@ -1916,6 +1916,7 @@ fn random_token() -> String {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
 }
 
+#[cfg(feature = "test-group-surface")]
 #[cfg(test)]
 mod tests {
     use super::*;

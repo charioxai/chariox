@@ -11,59 +11,6 @@ use crate::managed_context::outbound_service::{
 };
 use crate::transport::relay_client::RelayClientState;
 
-impl crate::managed_context::ManagedContextRuntimePort
-    for crate::runtime::state::KernelRuntimeState
-{
-    fn list_room_list_projects(&self, owner_user_id: &str) -> Vec<crate::session::RuntimeProject> {
-        crate::runtime::state::KernelRuntimeState::list_room_list_projects(self, owner_user_id)
-    }
-
-    fn event_connection_registry(&self) -> crate::event_connection::EventConnectionRegistry {
-        crate::runtime::state::KernelRuntimeState::event_connection_registry(self).clone()
-    }
-
-    fn project_name_for_export(&self, project_id: &str) -> Option<String> {
-        crate::runtime::state::KernelRuntimeState::project_name_for_export(self, project_id)
-    }
-
-    fn review_credential_free_owner_context<'a>(
-        &'a self,
-        development: &'a crate::managed_context::package::ManagedContextDevelopmentSelection,
-        context_id: &'a str,
-        target_machine_id: &'a str,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), DaemonError>> + Send + 'a>>
-    {
-        Box::pin(
-            crate::runtime::state::KernelRuntimeState::review_credential_free_owner_context(
-                self,
-                development,
-                context_id,
-                target_machine_id,
-            ),
-        )
-    }
-
-    fn vault_for_login_export<'a>(
-        &'a self,
-        session_id: Option<&'a str>,
-        launch_id: Option<&'a str>,
-    ) -> std::pin::Pin<
-        Box<
-            dyn std::future::Future<Output = Result<Box<dyn std::any::Any + Send>, DaemonError>>
-                + Send
-                + 'a,
-        >,
-    > {
-        Box::pin(async move {
-            let guard = crate::runtime::state::KernelRuntimeState::vault_for_login_export(
-                self, session_id, launch_id,
-            )
-            .await?;
-            Ok(Box::new(guard) as Box<dyn std::any::Any + Send>)
-        })
-    }
-}
-
 /// Who asked for a transfer, and from which session.
 #[derive(Clone, Copy)]
 pub(crate) struct OutboundRequester<'a> {
@@ -259,6 +206,7 @@ fn authorize_source_user(config: &DaemonConfig, caller_user_id: &str) -> Result<
     Ok(())
 }
 
+#[cfg(feature = "test-group-runtime")]
 #[cfg(test)]
 mod tests {
     use super::*;

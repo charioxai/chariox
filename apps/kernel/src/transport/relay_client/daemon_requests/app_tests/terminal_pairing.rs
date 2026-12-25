@@ -37,6 +37,7 @@ async fn remote(
     serde_json::from_slice(&decrypted.plaintext).unwrap()
 }
 
+#[cfg(feature = "test-group-surface")]
 #[test]
 fn a_second_pairing_link_with_one_cli_key_replaces_the_first_for_relay_admission() {
     std::thread::Builder::new()
@@ -208,6 +209,7 @@ fn a_second_pairing_link_with_one_cli_key_replaces_the_first_for_relay_admission
         .unwrap();
 }
 
+#[cfg(feature = "test-group-surface")]
 #[test]
 fn a_retained_cloud_enrollment_with_a_private_relay_still_renews_through_relay_admission() {
     std::thread::Builder::new()

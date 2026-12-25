@@ -22,6 +22,7 @@ pub(super) fn relay_config_continuity(
     }
 }
 
+#[cfg(feature = "test-group-surface")]
 #[cfg(test)]
 mod tests {
     use super::{relay_config_continuity, RelayConfigContinuity};

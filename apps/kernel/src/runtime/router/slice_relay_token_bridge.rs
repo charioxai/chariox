@@ -25,12 +25,10 @@ pub(crate) struct ManagedSliceRelayTokenInstallRequest {
     pub owner_public_key: String,
 }
 
-pub(crate) struct ManagedSliceRelayIdentity {
-    pub(crate) slice_id: String,
-    pub(crate) relay_subject: String,
-    pub(crate) owner_kernel_id: String,
-    pub(crate) owner_machine_id: String,
-}
+#[cfg(test)]
+use crate::runtime::state::slice_home_pin::managed_slice_relay_identity_for_config;
+pub(in crate::runtime) use crate::runtime::state::slice_home_pin::managed_slice_relay_identity_from_environment;
+pub(crate) use crate::runtime::state::slice_home_pin::ManagedSliceRelayIdentity;
 
 #[derive(Deserialize)]
 struct ManagedSliceRelayTokenClaims {
@@ -271,39 +269,6 @@ impl CommandRouter {
     }
 }
 
-pub(in crate::runtime) fn managed_slice_relay_identity_from_environment(
-    config: &DaemonConfig,
-) -> Option<ManagedSliceRelayIdentity> {
-    managed_slice_relay_identity_for_config(
-        config,
-        std::env::var("CHARIOX_SLICE_ID").ok()?,
-        std::env::var("CHARIOX_SLICE_OWNER_KERNEL_ID").ok()?,
-        std::env::var("CHARIOX_SLICE_OWNER_MACHINE_ID").ok()?,
-    )
-}
-
-fn managed_slice_relay_identity_for_config(
-    config: &DaemonConfig,
-    slice_id: String,
-    owner_kernel_id: String,
-    owner_machine_id: String,
-) -> Option<ManagedSliceRelayIdentity> {
-    if slice_id.trim().is_empty()
-        || owner_kernel_id.trim().is_empty()
-        || owner_machine_id.trim().is_empty()
-        || config.host_machine_id != owner_machine_id
-        || !crate::slice::machine_scoped_slice_worker_ref(&config.daemon_id, &owner_machine_id)
-    {
-        return None;
-    }
-    Some(ManagedSliceRelayIdentity {
-        slice_id,
-        relay_subject: config.daemon_id.clone(),
-        owner_kernel_id,
-        owner_machine_id,
-    })
-}
-
 fn managed_slice_recovery_connection_token_for_config(
     config: &crate::config::DaemonConfig,
     identity: &ManagedSliceRelayIdentity,
@@ -437,6 +402,7 @@ fn slice_token_error(message: impl Into<String>) -> DaemonError {
     }
 }
 
+#[cfg(feature = "test-group-runtime")]
 #[cfg(test)]
 mod tests {
     use base64::Engine;

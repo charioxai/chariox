@@ -2,6 +2,7 @@
 pub use chariox_kernel_base::managed_bootstrap::*;
 
 pub(crate) mod supervisor;
+#[cfg(feature = "test-group-surface")]
 #[cfg(test)]
 mod tests;
 

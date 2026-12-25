@@ -356,6 +356,7 @@ pub fn find_spec() -> RuntimeToolSpec {
     }
 }
 
+#[cfg(feature = "test-group-surface")]
 #[cfg(test)]
 mod tests {
     use super::*;

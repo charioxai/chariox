@@ -7,8 +7,8 @@
  {"path":"apps/kernel/base/src/history/operational_session.rs","count":1,"why":"legacy_fallback_disabled reads the history_session_markers flag of the legacy history fallback"},
  {"path":"apps/kernel/base/src/local/api/types/managed_context.rs","count":3,"why":"three serde aliases equal to their field names, so they accept nothing extra: delete them"},
  {"path":"apps/kernel/base/src/provider/codex_client/notifications.rs","count":2,"why":"legacy_codex_file_change_item and legacy_output_chunk read the older Codex notification payloads (callId and call_id, chunk and delta)"},
- {"path":"apps/kernel/src/runtime/state/mod.rs","count":1,"why":"mod legacy_room_owner treats the enrolled owner and the local owner as one person in a Room made before enrollment"},
- {"path":"apps/kernel/src/runtime/state/room_secret_observation/storage.rs","count":1,"why":"legacy_history_cutoff reads a Room's history marker file for the legacy history cutoff"},
+ {"path":"apps/kernel/state/src/runtime/state/mod.rs","count":1,"why":"mod legacy_room_owner treats the enrolled owner and the local owner as one person in a Room made before enrollment"},
+ {"path":"apps/kernel/state/src/runtime/state/room_secret_observation/storage.rs","count":1,"why":"legacy_history_cutoff reads a Room's history marker file for the legacy history cutoff"},
  {"path":"apps/kernel/base/src/workflow_code/model.rs","count":2,"why":"aliases \"watchdog_ids\", \"javascript\" and \"type_script\" read workflow code written under the old names"},
  {"path":"apps/relay/src/binary_event.rs","count":1,"why":"legacy_client_envelope decodes client_event frames by the older route"}
 ]

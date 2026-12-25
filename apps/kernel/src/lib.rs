@@ -9,6 +9,7 @@ pub mod account_profile {
     pub use chariox_kernel_base::account_profile::*;
     pub mod account_copy {
         pub use chariox_kernel_base::account_profile::account_copy::*;
+        #[cfg(feature = "test-group-surface")]
         mod tests;
     }
 }
@@ -27,6 +28,7 @@ pub use chariox_kernel_device::calls;
 #[cfg(test)]
 pub mod calls {
     pub use chariox_kernel_device::calls::*;
+    #[cfg(feature = "test-group-surface")]
     pub mod owner_voice_tests;
 }
 pub use chariox_kernel_base::capability;
@@ -42,9 +44,17 @@ pub use chariox_kernel_device::device;
 #[cfg(test)]
 pub mod device {
     pub use chariox_kernel_device::device::*;
-    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+    #[cfg(all(
+        feature = "test-group-surface",
+        target_os = "linux",
+        not(chariox_device_unsupported)
+    ))]
     mod address_book_tests;
-    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+    #[cfg(all(
+        feature = "test-group-surface",
+        target_os = "linux",
+        not(chariox_device_unsupported)
+    ))]
     mod lock_tests;
 }
 
@@ -55,9 +65,11 @@ pub use chariox_kernel_device::device_interface;
 #[cfg(test)]
 pub mod dictation {
     pub use chariox_kernel_base::dictation::*;
+    #[cfg(feature = "test-group-surface")]
     mod tests;
     pub mod models {
         pub use chariox_kernel_base::dictation::models::*;
+        #[cfg(feature = "test-group-surface")]
         #[cfg(target_os = "linux")]
         mod tests;
     }
@@ -110,11 +122,13 @@ pub mod provider {
         pub use chariox_kernel_base::provider::antigravity_runtime::*;
         pub mod events {
             pub use chariox_kernel_base::provider::antigravity_runtime::events::*;
+            #[cfg(feature = "test-group-surface")]
             mod tests;
         }
     }
     pub mod claude_runtime {
         pub use chariox_kernel_base::provider::claude_runtime::*;
+        #[cfg(feature = "test-group-surface")]
         #[cfg(unix)]
         #[path = "tests/handover_hooks.rs"]
         mod handover_hooks;
@@ -123,6 +137,7 @@ pub mod provider {
         pub use chariox_kernel_base::provider::codex_runtime::*;
         pub mod prompt {
             pub use chariox_kernel_base::provider::codex_runtime::prompt::*;
+            #[cfg(feature = "test-group-surface")]
             mod cancellation_tests;
         }
     }
@@ -130,6 +145,7 @@ pub mod provider {
         pub use chariox_kernel_base::provider::run_actor::*;
         pub mod runtime_slots {
             pub use chariox_kernel_base::provider::run_actor::runtime_slots::*;
+            #[cfg(feature = "test-group-surface")]
             mod process_identity_tests;
         }
     }
@@ -153,6 +169,7 @@ pub mod scheduler {
         pub use chariox_kernel_base::scheduler::runtime::*;
         pub mod prompt_dispatch {
             pub use chariox_kernel_base::scheduler::runtime::prompt_dispatch::*;
+            #[cfg(feature = "test-group-surface")]
             mod credential_tests;
         }
     }
@@ -163,6 +180,7 @@ pub use chariox_kernel_base::secret;
 #[cfg(test)]
 pub mod secret {
     pub use chariox_kernel_base::secret::*;
+    #[cfg(feature = "test-group-surface")]
     mod tests;
 }
 pub(crate) use chariox_kernel_base::secret_redaction;
@@ -210,8 +228,8 @@ pub fn init_runtime_process_identity() {
     runtime::kernel_process_identity::warm_executable_sha256_async();
 }
 
-#[cfg(test)]
 pub(crate) use chariox_kernel_base::{boundary_constants, boundary_helpers, boundary_stores};
+#[cfg(feature = "test-group-surface")]
 #[cfg(test)]
 mod lib_tests;
 #[cfg(test)]

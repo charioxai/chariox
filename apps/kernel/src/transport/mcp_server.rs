@@ -27,9 +27,10 @@ mod antigravity_names;
 mod antigravity_schemas;
 mod catalog;
 mod catalog_stream;
+#[cfg(feature = "test-group-surface")]
 #[cfg(test)]
 mod catalog_stream_tests;
-mod handover;
+pub(crate) use crate::runtime::state::mcp_handover as handover;
 #[cfg(unix)]
 pub use handover::write_adopted_tool_call_response;
 pub use handover::{current_mcp_call, ConnectionFdGuard, McpCallContext, McpConnectionHandover};
@@ -37,9 +38,9 @@ mod lean_tools;
 
 pub use lean_tools::LeanLoads;
 mod terminal_pane;
+pub(crate) use crate::runtime::state::mcp_tool_content as tool_content;
 #[cfg(test)]
 pub use terminal_pane::test_pause as terminal_pane_test_pause;
-mod tool_content;
 mod tool_loading;
 
 pub fn catalog_changed() {
@@ -894,5 +895,6 @@ fn json_rpc_error_response(id: Option<Value>, code: i64, message: &str) -> Respo
     )
 }
 
+#[cfg(feature = "test-group-surface")]
 #[cfg(test)]
 mod tests;

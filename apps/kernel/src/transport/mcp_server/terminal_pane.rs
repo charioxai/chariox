@@ -750,6 +750,7 @@ pub async fn answer(router: Arc<CommandRouter>, token: &str, payload: &Value) {
     }
 }
 
+#[cfg(feature = "test-group-surface")]
 #[cfg(test)]
 #[path = "terminal_pane_tests.rs"]
 mod tests;

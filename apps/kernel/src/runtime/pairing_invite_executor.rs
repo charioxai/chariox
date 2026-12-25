@@ -672,6 +672,7 @@ fn current_unix_ms() -> u64 {
         .unwrap_or(0)
 }
 
+#[cfg(feature = "test-group-runtime")]
 #[cfg(test)]
 mod self_host_invite_tests {
     use super::*;

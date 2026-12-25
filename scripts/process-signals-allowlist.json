@@ -184,14 +184,14 @@
       "reason": "MP-11 reviewed (mp11a signal-guards G-14, P3): foreground group of the PTY, re-read just before the interrupt."
     },
     {
-      "path": "apps/kernel/src/runtime/app_dev_push/build.rs",
+      "path": "apps/kernel/state/src/runtime/app_dev_push/build.rs",
       "kind": "rust-group",
       "text": "libc::kill(-pid, libc::SIGKILL);",
       "count": 1,
       "reason": "MP-11 reviewed: the App compiler's own private group (`process_group(0)` at spawn), signalled only when pid > 1 and before the leader is reaped."
     },
     {
-      "path": "apps/kernel/src/runtime/browser_controller_process/owned_process_group.rs",
+      "path": "apps/kernel/state/src/runtime/browser_controller_process/owned_process_group.rs",
       "kind": "rust-group",
       "text": "libc::kill(-(self.root as i32), libc::SIGKILL);",
       "count": 1,
@@ -212,14 +212,14 @@
       "reason": "MP-11 reviewed: non-Linux fallback signals the caller's own unreaped child group only when pid > 1 and getpgid(target) == target."
     },
     {
-      "path": "apps/kernel/src/runtime/state/agent_process_group.rs",
+      "path": "apps/kernel/state/src/runtime/state/agent_process_group.rs",
       "kind": "rust-group",
       "text": "let sent = unsafe { libc::kill(-(pid as libc::pid_t), signal) } == 0;",
       "count": 1,
       "reason": "MP-11 reviewed: macOS session signal after held_leader(pid, birth) proves the setsid leader is our unreaped child."
     },
     {
-      "path": "apps/kernel/src/runtime/state/agent_process_group.rs",
+      "path": "apps/kernel/state/src/runtime/state/agent_process_group.rs",
       "kind": "rust-group",
       "text": "unsafe { libc::kill(-(leader.id() as libc::pid_t), libc::SIGKILL) };",
       "count": 1,

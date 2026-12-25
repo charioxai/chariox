@@ -1032,6 +1032,7 @@ pub async fn run_cli_rtc_dial() -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(feature = "test-group-surface")]
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -3,6 +3,7 @@
 #![cfg(unix)]
 
 use super::*;
+use crate::runtime::state::DaemonAppStateExt as _;
 use crate::test_temp_dir::TestTempDir;
 use serde_json::json;
 use std::time::{Duration, Instant};

@@ -708,6 +708,7 @@ pub(crate) fn is_human_frontend_request(request: &LocalDaemonRequest) -> bool {
     )
 }
 
+#[cfg(feature = "test-group-runtime")]
 #[cfg(test)]
 mod user_domain_admission_tests {
     use super::*;
@@ -891,6 +892,7 @@ mod user_domain_admission_tests {
     }
 }
 
+#[cfg(feature = "test-group-runtime")]
 #[cfg(test)]
 mod voice_settings_admission_tests {
     use super::*;

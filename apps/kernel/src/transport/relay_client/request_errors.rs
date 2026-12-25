@@ -349,9 +349,11 @@ pub(super) fn relay_request_kind(request: &LocalDaemonRequest) -> &'static str {
     }
 }
 
+#[cfg(feature = "test-group-surface")]
 #[cfg(test)]
 mod cloud_refusal_tests;
 
+#[cfg(feature = "test-group-surface")]
 #[cfg(test)]
 mod tests {
     use super::*;

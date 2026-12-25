@@ -13,10 +13,12 @@ pub(crate) mod relay_client;
 #[cfg(test)]
 pub mod kernel_protocol {
     pub use chariox_kernel_base::transport::kernel_protocol::*;
+    #[cfg(feature = "test-group-surface")]
     mod tests;
 }
 #[cfg(test)]
 pub mod runtime_tools {
     pub use chariox_kernel_base::transport::runtime_tools::*;
+    #[cfg(feature = "test-group-surface")]
     mod tests;
 }

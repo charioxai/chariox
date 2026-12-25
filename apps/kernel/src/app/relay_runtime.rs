@@ -5,6 +5,7 @@ use crate::error::DaemonError;
 #[cfg(test)]
 use crate::runtime_transport::KERNEL_RUNTIME_THREAD_STACK_SIZE;
 
+#[cfg(feature = "test-group-surface")]
 #[cfg(test)]
 mod tests {
     use super::*;

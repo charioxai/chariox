@@ -67,14 +67,10 @@ impl UnackedWarningLimiter {
     }
 }
 
-#[derive(Debug, Clone, Default)]
-struct EventDeliveryConnectionHealth {
-    connected: bool,
-    last_connected_at_ms: Option<u64>,
-    last_error: Option<String>,
-}
-
-static EVENT_DELIVERY_HEALTH: OnceLock<Mutex<EventDeliveryConnectionHealth>> = OnceLock::new();
+use crate::boundary_stores::{
+    event_delivery_health_snapshot, record_event_delivery_connected,
+    record_event_delivery_disconnected,
+};
 
 /// How long the connector stops reading AEDS frames for one delivery that found the acceptance
 /// queue full. A worker that makes room sooner ends the wait; one stalled for longer costs that
@@ -171,11 +167,7 @@ pub(crate) fn event_delivery_status(
     runtime_state: &KernelRuntimeState,
     config: &crate::config::DaemonConfig,
 ) -> crate::local::EventDeliveryStatus {
-    let health = EVENT_DELIVERY_HEALTH
-        .get_or_init(|| Mutex::new(EventDeliveryConnectionHealth::default()))
-        .lock()
-        .expect("event delivery health lock should not be poisoned")
-        .clone();
+    let health = event_delivery_health_snapshot();
     crate::local::EventDeliveryStatus {
         configured: config.event_delivery_url.is_some(),
         connected: health.connected,
@@ -695,22 +687,11 @@ fn reconcile_one_owner(
 }
 
 fn record_connected() {
-    let mut health = EVENT_DELIVERY_HEALTH
-        .get_or_init(|| Mutex::new(EventDeliveryConnectionHealth::default()))
-        .lock()
-        .expect("event delivery health lock should not be poisoned");
-    health.connected = true;
-    health.last_connected_at_ms = Some(crate::session::unix_epoch_ms());
-    health.last_error = None;
+    record_event_delivery_connected(crate::session::unix_epoch_ms());
 }
 
 fn record_disconnected(error: Option<String>) {
-    let mut health = EVENT_DELIVERY_HEALTH
-        .get_or_init(|| Mutex::new(EventDeliveryConnectionHealth::default()))
-        .lock()
-        .expect("event delivery health lock should not be poisoned");
-    health.connected = false;
-    health.last_error = error;
+    record_event_delivery_disconnected(error);
 }
 
 /// AEDS speaks first: a single-use nonce the hello must sign.
@@ -761,6 +742,7 @@ fn notify_test_rejected_delivery(delivery_id: &str) {
     }
 }
 
+#[cfg(feature = "test-group-surface")]
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -632,6 +632,7 @@ pub(crate) fn extract_sdp_candidate_ips(sdp: &str) -> Vec<IpAddr> {
     out
 }
 
+#[cfg(feature = "test-group-surface")]
 #[cfg(test)]
 mod tests {
     use super::*;

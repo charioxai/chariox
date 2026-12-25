@@ -133,6 +133,28 @@ pub struct CommandRouter {
     local_ui_terminals: Arc<std::sync::Mutex<std::collections::HashMap<String, usize>>>,
 }
 
+impl crate::runtime::state::JobRouterPort for CommandRouter {
+    fn kernel_gateway(&self) -> &Arc<crate::runtime::kernel_gateway::KernelGateway> {
+        CommandRouter::kernel_gateway(self)
+    }
+
+    fn origin_grant(
+        &self,
+        origin: crate::runtime::kernel_gateway::Origin,
+        kernel: &str,
+    ) -> Arc<dyn crate::room_exec::gateway_placement::GrantedSend> {
+        Arc::new(crate::room_exec::origin_grant::OriginGrant::new(
+            self.clone(),
+            origin,
+            kernel,
+        ))
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
 #[cfg(test)]
 impl CommandRouter {
     pub(crate) async fn send_now_order_for_test(
@@ -143,6 +165,7 @@ impl CommandRouter {
     }
 }
 
+#[cfg(feature = "test-group-runtime")]
 #[cfg(test)]
 mod tests {
     mod agent_deadline_owner;

@@ -829,6 +829,7 @@ async fn capture_frame(
     Ok(Some((sequence, encrypted, lease)))
 }
 
+#[cfg(feature = "test-group-surface")]
 #[cfg(test)]
 mod tests {
     use super::*;

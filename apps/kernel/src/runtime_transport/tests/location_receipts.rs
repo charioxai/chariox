@@ -6,6 +6,7 @@ use crate::local::{
     LocationResult,
 };
 use crate::test_support::TestTempDir;
+use chariox_kernel_state::runtime::state::DaemonAppStateExt as _;
 use std::sync::atomic::{AtomicU32, Ordering};
 use zbus::zvariant::{OwnedValue, Value as ZValue};
 

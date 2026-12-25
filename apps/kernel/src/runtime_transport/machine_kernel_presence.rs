@@ -342,6 +342,7 @@ fn prune_old_records(directory: &Path) {
     }
 }
 
+#[cfg(feature = "test-group-surface")]
 #[cfg(test)]
 mod tests {
     use super::*;

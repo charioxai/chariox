@@ -740,6 +740,7 @@ fn relay_error(code: &str, message: &str, retryable: bool) -> RelayError {
     }
 }
 
+#[cfg(feature = "test-group-surface")]
 #[cfg(test)]
 mod tests {
     use super::*;

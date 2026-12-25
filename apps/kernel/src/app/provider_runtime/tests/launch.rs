@@ -10,6 +10,7 @@ use crate::provider::{
 use crate::session::{
     PromptQueueItem, PromptStatus, PromptSubmissionOutcome, SessionAgentDefaults,
 };
+use chariox_kernel_state::runtime::state::DaemonAppStateExt as _;
 
 #[test]
 fn prompt_auto_launch_uses_agent_owner_and_resume_state() {

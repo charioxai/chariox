@@ -695,6 +695,7 @@ fn truncate_description(input: &str, max_chars: usize) -> String {
     format!("{prefix}...")
 }
 
+#[cfg(feature = "test-group-surface")]
 #[cfg(test)]
 mod tests {
     use super::*;

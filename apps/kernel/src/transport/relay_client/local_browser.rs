@@ -29,6 +29,7 @@ pub(super) mod port_mapping;
 pub(super) mod rtc;
 mod session;
 pub(super) mod signal;
+#[cfg(feature = "test-group-surface")]
 #[cfg(test)]
 mod tests;
 

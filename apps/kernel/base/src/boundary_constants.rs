@@ -12,8 +12,16 @@ pub const REACH_PREFIX: &str = "reach:";
 /// `transport::relay_client::peer_client`
 pub const RELAY_PEER_RESPONSE_TIMED_OUT: &str = "timed out waiting for relay peer response";
 
+/// `transport::relay_client::peer_client`
+/// Leased prompt submission can synchronously start or relaunch the worker provider.
+pub const LEASED_PROMPT_SUBMIT_RESPONSE_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(240);
+
 /// `transport::relay_client::peer_replay`
 pub const PEER_ANSWER_DROPPED_CODE: &str = "peer_answer_no_longer_kept";
+
+/// `transport::relay_client::peer_replay`
+pub const PEER_REPLAY_FULL_CODE: &str = "peer_dedup_capacity_exhausted";
 
 /// `transport::relay_client::peer_direct`
 pub const PEER_DIRECT_DISCONNECTED_CODE: &str = "peer_direct_disconnected";

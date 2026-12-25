@@ -36,6 +36,7 @@ fn log_at(last_warning: &Mutex<Option<Instant>>, error: &RelayError, now: Instan
     );
 }
 
+#[cfg(feature = "test-group-surface")]
 #[cfg(test)]
 mod tests {
     use super::*;

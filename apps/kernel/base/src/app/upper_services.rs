@@ -17,8 +17,8 @@ use crate::extension::RemoteExtensionTool;
 use crate::runtime::projection::DaemonConfigProjectionStore;
 use crate::session::SessionService;
 #[cfg(any(test, feature = "test-support"))]
-use crate::transport::relay_ports::NoopRelayPeerPort;
-use crate::transport::relay_ports::RelayPeerPort;
+use crate::transport::relay_ports::{NoopRelayPeerClientPort, NoopRelayPeerPort};
+use crate::transport::relay_ports::{RelayPeerClientPort, RelayPeerPort};
 
 /// Narrow port onto upper `AppControlService` for the three lower callers (`enrollment.rs`,
 /// `joined_accounts.rs`, `remote_agent_binding.rs`).
@@ -66,6 +66,7 @@ impl AppControlPort for NoopAppControlPort {
 
 pub struct UpperAppBundle {
     pub relay_peer_port: Arc<dyn RelayPeerPort>,
+    pub relay_peer_client_port: Arc<dyn RelayPeerClientPort>,
     pub app_control: Arc<dyn AppControlPort>,
     pub kernel_browser_host: Arc<dyn Any + Send + Sync>,
     pub pending_agent_context_handoffs: Arc<dyn Any + Send + Sync>,
@@ -82,6 +83,7 @@ impl UpperAppBundle {
     pub fn noop() -> Self {
         Self {
             relay_peer_port: Arc::new(NoopRelayPeerPort),
+            relay_peer_client_port: Arc::new(NoopRelayPeerClientPort),
             app_control: Arc::new(NoopAppControlPort),
             kernel_browser_host: Arc::new(()),
             pending_agent_context_handoffs: Arc::new(()),

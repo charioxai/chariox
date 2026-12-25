@@ -7,6 +7,7 @@ use super::test_bus::PrivateBus;
 use super::*;
 use crate::error::DaemonError;
 use crate::test_support::TestTempDir;
+use chariox_kernel_state::runtime::state::DaemonAppStateExt as _;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;

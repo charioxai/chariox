@@ -5,16 +5,21 @@ use super::request_errors::map_relay_error;
 mod app_tests;
 #[cfg(test)]
 pub(crate) use app_tests::{forwarded_answer, forwarded_answer_asked};
+#[cfg(feature = "test-group-surface")]
 #[cfg(test)]
 mod call_tests;
+#[cfg(feature = "test-group-surface")]
 #[cfg(test)]
 mod collaborator_gate_tests;
+#[cfg(feature = "test-group-surface")]
 #[cfg(test)]
 mod framed_plaintext_tests;
+#[cfg(feature = "test-group-surface")]
 #[cfg(test)]
 mod placement_tests;
 mod prepare;
 pub(super) mod request_limits;
+#[cfg(feature = "test-group-surface")]
 #[cfg(test)]
 mod unpaged_reply_tests;
 pub(super) use prepare::{prepare_daemon_request, PreparedDaemonRequest};
@@ -849,6 +854,7 @@ fn validate_cli_relay_sender_key(
     ))
 }
 
+#[cfg(feature = "test-group-surface")]
 #[cfg(test)]
 mod cli_relay_sender_tests {
     use super::*;
@@ -1649,10 +1655,12 @@ fn cached_relay_dispatch_outcome(
     RelayDispatchOutcome::Response((*response).unwrap_or(Value::Null))
 }
 
+#[cfg(feature = "test-group-surface")]
 #[cfg(test)]
 #[path = "daemon_requests_browser_import_tests.rs"]
 mod browser_import_tests;
 
+#[cfg(feature = "test-group-surface")]
 #[cfg(test)]
 mod tests {
     use crate::agent::{AgentInstance, GridPosition, RemoteAgentBinding};
@@ -1899,6 +1907,7 @@ mod tests {
     }
 }
 
+#[cfg(feature = "test-group-surface")]
 #[cfg(test)]
 mod reply_ceiling_tests {
     use super::*;

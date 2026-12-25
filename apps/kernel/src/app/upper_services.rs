@@ -12,7 +12,6 @@ use crate::app::DaemonApp;
 use crate::config::DaemonConfig;
 use crate::durable_state::DurableKernelStateStore;
 use crate::error::DaemonError;
-use crate::extension::RemoteExtensionTool;
 use crate::runtime::app_control::AppControlService;
 use crate::runtime::kernel_browser_host::KernelBrowserHost;
 use crate::runtime::projection::DaemonConfigProjectionStore;
@@ -20,58 +19,7 @@ use crate::runtime::state::PendingAgentContextHandoffStore;
 use crate::transport::relay_client::{
     ConnectedRelays, RelayClientState, SlicePrivateRelayConnectors,
 };
-use chariox_kernel_base::app::upper_services::{AppControlPort, UpperAppBundle};
-
-impl AppControlPort for AppControlService {
-    fn enroll_owner(&self, old: &str, new: &str) -> Result<(), DaemonError> {
-        #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
-        {
-            AppControlService::enroll_owner(self, old, new)
-        }
-        #[cfg(not(any(target_os = "macos", all(target_os = "linux", target_env = "gnu"))))]
-        {
-            let _ = (old, new);
-            Ok(())
-        }
-    }
-
-    fn app_extension_tools_for_agent(
-        &self,
-        agent: &AgentInstance,
-        occupied: &BTreeSet<String>,
-    ) -> Result<Vec<RemoteExtensionTool>, DaemonError> {
-        #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
-        {
-            AppControlService::app_extension_tools_for_agent(self, agent, occupied).map_err(
-                |error| DaemonError::LocalTransport {
-                    operation: "remote App tool catalog",
-                    message: error.to_string(),
-                },
-            )
-        }
-        #[cfg(not(any(target_os = "macos", all(target_os = "linux", target_env = "gnu"))))]
-        {
-            let _ = (agent, occupied);
-            Ok(Vec::new())
-        }
-    }
-
-    fn turned_off_for(&self, agent: &AgentInstance) -> Vec<String> {
-        #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
-        {
-            AppControlService::turned_off_for(self, agent)
-        }
-        #[cfg(not(any(target_os = "macos", all(target_os = "linux", target_env = "gnu"))))]
-        {
-            let _ = agent;
-            Vec::new()
-        }
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-}
+use chariox_kernel_base::app::upper_services::UpperAppBundle;
 
 pub(crate) fn upper_app_bootstrap(
     config: &DaemonConfig,
@@ -144,18 +92,23 @@ pub(crate) fn upper_app_bootstrap(
                         operation: "restore workflow publication tunnels",
                         message: error.to_string(),
                     })?;
-            Ok(
-                crate::runtime::state::workflow_publication_endpoint_runtime::restore_durable_workflow_publication_tunnels(
-                    &mut relay_state,
+            let targets =
+                crate::runtime::state::workflow_publication_endpoint_runtime::durable_workflow_publication_tunnels(
                     sessions,
                     now_ms,
-                ),
-            )
+                );
+            let restored = targets.len();
+            for target in targets {
+                relay_state.upsert_display_tunnel(target);
+            }
+            Ok(restored)
         },
     );
 
     Ok(UpperAppBundle {
-        relay_peer_port: connected_relays,
+        relay_peer_port: Arc::clone(&connected_relays)
+            as Arc<dyn chariox_kernel_base::transport::relay_ports::RelayPeerPort>,
+        relay_peer_client_port: connected_relays,
         app_control: Arc::new(app_control),
         kernel_browser_host: Arc::new(kernel_browser_host),
         pending_agent_context_handoffs: Arc::new(PendingAgentContextHandoffStore::default()),
@@ -167,27 +120,61 @@ pub(crate) fn upper_app_bootstrap(
     })
 }
 
-pub fn register_upper_app_bootstrap() {
-    chariox_kernel_base::app::upper_services::register_upper_app_bootstrap(upper_app_bootstrap);
+struct UpperSliceExecutionPort;
+
+impl crate::runtime::state::SliceExecutionPort for UpperSliceExecutionPort {
+    fn register_room_selkies_display_endpoint<'a>(
+        &'a self,
+        relay_peer_client: &'a Arc<
+            dyn chariox_kernel_base::transport::relay_ports::RelayPeerClientPort,
+        >,
+        config_relay_url: Option<String>,
+        slice_id: &'a str,
+        viewer_public_key: String,
+        worker_public_key: String,
+    ) -> crate::runtime::state::SlicePortFuture<
+        'a,
+        Result<crate::slice::SliceDisplayEndpoint, DaemonError>,
+    > {
+        Box::pin(
+            crate::runtime::slice_command_executor::register_room_selkies_display_endpoint_via_port(
+                relay_peer_client,
+                config_relay_url,
+                slice_id,
+                viewer_public_key,
+                worker_public_key,
+            ),
+        )
+    }
+
+    fn delete_agent_slice_if_unused<'a>(
+        &'a self,
+        runtime_state: &'a crate::runtime::state::KernelRuntimeState,
+        config_projection: &'a DaemonConfigProjectionStore,
+        relay_peer_client: Arc<
+            dyn chariox_kernel_base::transport::relay_ports::RelayPeerClientPort,
+        >,
+        slice: &'a crate::slice::SliceRecord,
+    ) -> crate::runtime::state::SlicePortFuture<'a, Result<(), DaemonError>> {
+        Box::pin(
+            crate::runtime::slice_command_executor::delete_agent_slice_if_unused(
+                runtime_state,
+                config_projection,
+                relay_peer_client,
+                slice,
+            ),
+        )
+    }
 }
 
-pub(crate) trait DaemonAppUpperExt {
+pub fn register_upper_app_bootstrap() {
+    chariox_kernel_base::app::upper_services::register_upper_app_bootstrap(upper_app_bootstrap);
+    crate::runtime::state::register_slice_execution_port(Arc::new(UpperSliceExecutionPort));
+}
+
+pub(crate) trait DaemonAppUpperExt: crate::runtime::state::DaemonAppStateExt {
     fn relay_client_state(&self) -> Arc<RwLock<RelayClientState>>;
     fn connected_relays(&self) -> ConnectedRelays;
-    fn app_control_service(&self) -> AppControlService;
-    fn pending_agent_context_handoff_store(&self) -> PendingAgentContextHandoffStore;
-    fn kernel_browser_host(&self) -> KernelBrowserHost;
-    fn calls(&self) -> Arc<crate::calls::CallService>;
-    fn device_services(&self) -> Arc<crate::device::DeviceServices>;
-    fn voice(&self) -> Arc<crate::voice::VoiceService>;
-    #[cfg(all(test, target_os = "linux", not(chariox_device_unsupported)))]
-    fn set_device_services(&mut self, device: Arc<crate::device::DeviceServices>);
-    #[cfg(test)]
-    fn ensure_prompt_provider_run_for_agent(
-        &mut self,
-        session_id: &str,
-        agent_id: &str,
-    ) -> Result<String, crate::error::DaemonError>;
 }
 
 impl DaemonAppUpperExt for DaemonApp {
@@ -201,64 +188,5 @@ impl DaemonAppUpperExt for DaemonApp {
             .downcast_ref::<ConnectedRelays>()
             .expect("DaemonApp relay_peer_port must be ConnectedRelays in chariox-kernel")
             .clone()
-    }
-
-    fn app_control_service(&self) -> AppControlService {
-        self.app_control_port()
-            .as_any()
-            .downcast_ref::<AppControlService>()
-            .expect("DaemonApp app_control_port must be AppControlService in chariox-kernel")
-            .clone()
-    }
-
-    fn pending_agent_context_handoff_store(&self) -> PendingAgentContextHandoffStore {
-        self.pending_agent_context_handoffs_slot()
-            .downcast_ref::<PendingAgentContextHandoffStore>()
-            .expect(
-                "DaemonApp pending_agent_context_handoffs_slot must be PendingAgentContextHandoffStore in chariox-kernel",
-            )
-            .clone()
-    }
-
-    fn kernel_browser_host(&self) -> KernelBrowserHost {
-        self.kernel_browser_host_slot()
-            .downcast_ref::<KernelBrowserHost>()
-            .expect(
-                "DaemonApp kernel_browser_host_slot must be KernelBrowserHost in chariox-kernel",
-            )
-            .clone()
-    }
-
-    fn calls(&self) -> Arc<crate::calls::CallService> {
-        Arc::clone(self.calls_slot())
-            .downcast::<crate::calls::CallService>()
-            .expect("DaemonApp calls_slot must be CallService in chariox-kernel")
-    }
-
-    fn device_services(&self) -> Arc<crate::device::DeviceServices> {
-        Arc::clone(self.device_slot())
-            .downcast::<crate::device::DeviceServices>()
-            .expect("DaemonApp device_slot must be DeviceServices in chariox-kernel")
-    }
-
-    fn voice(&self) -> Arc<crate::voice::VoiceService> {
-        Arc::clone(self.voice_slot())
-            .downcast::<crate::voice::VoiceService>()
-            .expect("DaemonApp voice_slot must be VoiceService in chariox-kernel")
-    }
-
-    #[cfg(all(test, target_os = "linux", not(chariox_device_unsupported)))]
-    fn set_device_services(&mut self, device: Arc<crate::device::DeviceServices>) {
-        self.set_device_slot(device);
-    }
-
-    #[cfg(test)]
-    fn ensure_prompt_provider_run_for_agent(
-        &mut self,
-        session_id: &str,
-        agent_id: &str,
-    ) -> Result<String, crate::error::DaemonError> {
-        let run = self.start_prompt_provider_run_for_agent(session_id, agent_id)?;
-        self.initialize_prompt_provider_run(run)
     }
 }

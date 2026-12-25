@@ -47,7 +47,7 @@ fn managed_activity_http_signed_contract_is_versioned() {
 
 #[test]
 fn managed_activity_http_producer_keeps_timestamp_and_the_one_receiver_route() {
-    let producer = include_str!("../../../../runtime/managed_kernel_activity.rs");
+    let producer = include_str!("../../../../../state/src/runtime/managed_kernel_activity.rs");
     for required in [
         "activity_changed_at: &'a str",
         "canonical_activity_timestamp",

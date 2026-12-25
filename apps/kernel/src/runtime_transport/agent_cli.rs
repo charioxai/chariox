@@ -5,24 +5,19 @@ use hmac::{Hmac, Mac};
 use sha2::Sha256;
 
 use crate::local::{KernelConnectionClass, LocalDaemonRequest};
-use crate::provider::RuntimeProviderRun;
+use crate::provider::{ProviderRunState, RuntimeProviderRun};
 use crate::room_exec::LaunchIntent;
 use crate::runtime::command::{KernelCaller, KernelCallerKind, KernelCommandSource};
 use crate::runtime::router::CommandRouter;
 use crate::transport::kernel_protocol::{KernelOutgoingFrame, KernelTransportError};
 
 const PREFIX: &str = "chx_act_";
-const JOB_PREFIX: &str = "chx_job_";
-const JOB_LABEL: &[u8] = b"chariox-job-cli-v1\0";
+const LABEL: &[u8] = b"chariox-agent-cli-v1\0";
 
-/// The credential of a job no agent run of this kernel stands behind: a job another
-/// kernel placed here. It is signed with this kernel's own key, so nothing about it
-/// crosses kernels, and names the exec, which this kernel checks is still running.
-pub(crate) fn token_for_job(key: &[u8], job: &LaunchIntent) -> Option<String> {
-    let signature = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .encode(job_authenticator(key, job)?.finalize().into_bytes());
-    Some(format!("{JOB_PREFIX}{}.{signature}", job.exec_id))
-}
+pub(crate) use crate::runtime::state::job_kernel_access::{
+    job_authenticator, token_for_job, JOB_PREFIX,
+};
+pub(crate) use chariox_kernel_base::boundary_helpers::agent_cli_token_for_run as token_for_run;
 
 /// Who an admitted credential speaks for.
 #[derive(Clone)]
@@ -218,19 +213,6 @@ impl Live {
         caller.user_id = Some(reach.owner_user_id);
         Ok(caller)
     }
-}
-
-fn job_authenticator(key: &[u8], job: &LaunchIntent) -> Option<Hmac<Sha256>> {
-    let mut mac = Hmac::<Sha256>::new_from_slice(key).ok()?;
-    for component in [
-        JOB_LABEL,
-        job.exec_id.as_bytes(),
-        b"\0",
-        job.session_id.as_bytes(),
-    ] {
-        mac.update(component);
-    }
-    Some(mac)
 }
 
 use chariox_kernel_base::boundary_helpers::agent_cli_authenticator as authenticator;

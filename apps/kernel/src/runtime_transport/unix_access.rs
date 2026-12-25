@@ -1417,6 +1417,7 @@ pub(super) fn serve_gateway(
     });
 }
 
+#[cfg(feature = "test-group-surface")]
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2893,6 +2894,7 @@ mod tests {
     }
 }
 
+#[cfg(feature = "test-group-surface")]
 #[cfg(test)]
 mod no_wait_tests {
     use super::*;

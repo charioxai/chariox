@@ -82,8 +82,8 @@ use cloud_presence::CloudPresencePublisher;
 #[cfg(test)]
 pub(crate) use connected_relays::ConnectedWorkerRig;
 pub(crate) use connected_relays::{
-    relay_peer_port_for_state, ConnectedRelays, SlicePrivateRelayConnector,
-    SlicePrivateRelayConnectors,
+    relay_peer_client_port_for_state, relay_peer_port_for_state, ConnectedRelays,
+    SlicePrivateRelayConnector, SlicePrivateRelayConnectors,
 };
 use connection_config::{relay_config_continuity, RelayConfigContinuity};
 use connection_state::{
@@ -426,7 +426,9 @@ fn relay_envelope_uses_event_lane(envelope: &RelayEnvelope) -> bool {
 
 type RelayCommandResultCache = Arc<CommandResultCache>;
 
+#[cfg(feature = "test-group-surface")]
 #[cfg(test)]
 mod admission_drill;
+#[cfg(feature = "test-group-surface")]
 #[cfg(test)]
 mod tests;

@@ -23,6 +23,7 @@ pub(super) async fn start(
     }
 }
 
+#[cfg(feature = "test-group-surface")]
 #[cfg(test)]
 mod tests {
     use super::super::subscriptions::{

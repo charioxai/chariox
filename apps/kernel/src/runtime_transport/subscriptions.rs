@@ -562,6 +562,7 @@ where
     }
 }
 
+#[cfg(feature = "test-group-surface")]
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
@@ -582,17 +583,7 @@ fn build_session_snapshot(
     snapshot.redacted_for_user(attachment_owner_user_id, &app.durable_state_store())
 }
 
-pub(crate) enum WatchResult {
-    Ok {
-        records: Vec<TerminalOutputRecord>,
-        notices: Vec<RuntimeNoticeRecord>,
-        completions: Vec<AssistantMessageCompletionRecord>,
-        workflow_design_events: Vec<crate::local::WorkflowDesignOpForwarded>,
-        workflow_run_updates: Vec<crate::session::WorkflowRun>,
-        snapshot: Box<Option<SessionSnapshotProjection>>,
-    },
-    Unavailable(String),
-}
+pub(crate) use crate::runtime::state::terminal_subscription_runtime::WatchResult;
 
 #[cfg(test)]
 pub(crate) fn watch_subscription_state(
@@ -1289,6 +1280,7 @@ async fn wait_for_room_list_change(
     }
 }
 
+#[cfg(feature = "test-group-surface")]
 #[cfg(test)]
 #[tokio::test]
 async fn room_list_wait_wakes_for_either_projection_source() {
@@ -1307,6 +1299,7 @@ async fn room_list_wait_wakes_for_either_projection_source() {
     .expect("session activity projection changes should wake room-list inventory");
 }
 
+#[cfg(feature = "test-group-surface")]
 #[cfg(test)]
 #[tokio::test]
 async fn row1625_machine_rename_pushes_relay_status_and_remote_machines_without_heartbeat_wait() {

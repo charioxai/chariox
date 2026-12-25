@@ -1481,3 +1481,44 @@ pub fn lean_tools_find_spec() -> crate::transport::runtime_tools::RuntimeToolSpe
         }),
     }
 }
+
+// ---------------------------------------------------------------------------
+// EventDeliveryConnectionHealth (shared between event_delivery_client & event_catalog_control)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Default)]
+pub struct EventDeliveryConnectionHealth {
+    pub connected: bool,
+    pub last_connected_at_ms: Option<u64>,
+    pub last_error: Option<String>,
+}
+
+static EVENT_DELIVERY_HEALTH: std::sync::OnceLock<Mutex<EventDeliveryConnectionHealth>> =
+    std::sync::OnceLock::new();
+
+pub fn event_delivery_health_snapshot() -> EventDeliveryConnectionHealth {
+    EVENT_DELIVERY_HEALTH
+        .get_or_init(|| Mutex::new(EventDeliveryConnectionHealth::default()))
+        .lock()
+        .expect("event delivery health lock should not be poisoned")
+        .clone()
+}
+
+pub fn record_event_delivery_connected(now_ms: u64) {
+    let mut health = EVENT_DELIVERY_HEALTH
+        .get_or_init(|| Mutex::new(EventDeliveryConnectionHealth::default()))
+        .lock()
+        .expect("event delivery health lock should not be poisoned");
+    health.connected = true;
+    health.last_connected_at_ms = Some(now_ms);
+    health.last_error = None;
+}
+
+pub fn record_event_delivery_disconnected(error: Option<String>) {
+    let mut health = EVENT_DELIVERY_HEALTH
+        .get_or_init(|| Mutex::new(EventDeliveryConnectionHealth::default()))
+        .lock()
+        .expect("event delivery health lock should not be poisoned");
+    health.connected = false;
+    health.last_error = error;
+}

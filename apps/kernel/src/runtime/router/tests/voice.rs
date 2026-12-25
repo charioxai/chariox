@@ -1,4 +1,5 @@
 use base64::Engine as _;
+use chariox_kernel_state::runtime::state::DaemonAppStateExt as _;
 
 use crate::app::DaemonAppUpperExt as _;
 use crate::history::{HistoryEventKind, HistoryEventTurnContext};

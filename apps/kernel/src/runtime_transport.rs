@@ -42,7 +42,7 @@ mod local_presence;
 pub(crate) mod machine_kernel_presence;
 pub(crate) mod unix_access;
 
-pub(crate) mod command_cache;
+pub(crate) use chariox_kernel_state::runtime_transport::command_cache;
 mod outbound;
 mod outgoing;
 mod socket_options;
@@ -900,7 +900,9 @@ where
     let quiescence_task = router
         .runtime_state()
         .spawn_managed_kernel_quiescence(quiescence_shutdown_rx);
-    router.runtime_state().bind_job_recovery(&router);
+    let job_router_port: Arc<dyn crate::runtime::state::JobRouterPort> =
+        Arc::clone(&router) as Arc<dyn crate::runtime::state::JobRouterPort>;
+    router.runtime_state().bind_job_recovery(&job_router_port);
     let launch_admission_state = router.runtime_state();
     launch_admission_state.sample_provider_turn_pressure(
         &crate::runtime::process_resources::LaunchAdmission::default(),
@@ -1067,6 +1069,7 @@ where
     }
 }
 
+#[cfg(feature = "test-group-surface")]
 #[cfg(test)]
 mod tests;
 
@@ -2838,6 +2841,7 @@ impl Drop for KernelBootListener {
     }
 }
 
+#[cfg(feature = "test-group-surface")]
 #[cfg(test)]
 mod boot_listener_tests {
     use super::{
@@ -3054,6 +3058,7 @@ mod boot_listener_tests {
     }
 }
 
+#[cfg(feature = "test-group-surface")]
 #[cfg(all(test, unix))]
 #[test]
 fn mp11_fifo_input_fails_without_waiting_for_a_writer() {

@@ -332,15 +332,7 @@ fn token_renewal_retry_delay(
     cloud_token_refresh_retry_delay(daemon_id, failures).max(hint)
 }
 
-pub(crate) fn cloud_retry_hint(message: &str) -> Option<Duration> {
-    let after = message.split_once("retry in ")?.1;
-    let digits: String = after.chars().take_while(char::is_ascii_digit).collect();
-    let seconds: u64 = digits.parse().ok()?;
-    after[digits.len()..]
-        .trim_start()
-        .starts_with("second")
-        .then(|| Duration::from_secs(seconds.min(3_600)))
-}
+pub(crate) use chariox_kernel_base::boundary_helpers::cloud_retry_hint;
 
 pub(crate) use chariox_kernel_base::boundary_helpers::relay_refused_token;
 
@@ -1892,7 +1884,9 @@ async fn run_daemon_relay_connector_inner(
     local_browser.wait_stopped().await;
 }
 
+#[cfg(feature = "test-group-surface")]
 #[cfg(test)]
 mod refused_token_tests;
+#[cfg(feature = "test-group-surface")]
 #[cfg(test)]
 mod tests;

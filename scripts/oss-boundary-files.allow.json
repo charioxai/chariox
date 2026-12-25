@@ -76,7 +76,7 @@
     "why": "recognizes AI provider billing failures"
   },
   {
-    "path": "apps/kernel/src/runtime/event_catalog_control.rs",
+    "path": "apps/kernel/state/src/runtime/event_catalog_control.rs",
     "why": "publisher metadata of the dummy event generator, an identifier and not a service endpoint"
   },
   {

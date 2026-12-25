@@ -658,6 +658,7 @@ fn attempt_from_name(name: &str) -> Option<u64> {
         .or_else(|| rest.strip_suffix(".json.tmp"))?;
     digits.parse().ok()
 }
+#[cfg(feature = "test-group-runtime")]
 #[cfg(test)]
 mod tests {
     use super::*;

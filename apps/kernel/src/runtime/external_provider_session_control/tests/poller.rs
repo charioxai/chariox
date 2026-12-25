@@ -35,7 +35,7 @@ fn attached_observer_refresh_filters_normalize_provider_ids() {
 fn external_provider_discovery_poller_is_not_demand_gated() {
     let source = fs::read_to_string(
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("src/runtime/external_provider_session_control.rs"),
+            .join("state/src/runtime/external_provider_session_control.rs"),
     )
     .expect("source should be readable");
     let start = source
@@ -148,7 +148,7 @@ fn daemon_run_starts_discovery_but_not_attached_transcript_observation() {
 fn attached_provider_transcript_observation_runtime_loop_is_removed() {
     let source = fs::read_to_string(
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("src/runtime/external_provider_session_control.rs"),
+            .join("state/src/runtime/external_provider_session_control.rs"),
     )
     .expect("source should be readable");
     assert!(
@@ -959,7 +959,7 @@ fn the_observer_target_scan_does_not_wait_for_the_app_lock() {
 fn attached_history_refresh_parks_2s_interval_when_no_responsive_targets_exist() {
     let source = fs::read_to_string(
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("src/runtime/external_provider_session_control.rs"),
+            .join("state/src/runtime/external_provider_session_control.rs"),
     )
     .expect("external_provider_session_control.rs should be readable");
     let start = source

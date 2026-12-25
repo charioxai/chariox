@@ -874,10 +874,14 @@ impl CommandRouter {
             LocalDaemonRequest::RegisterWorkflowPublicationEndpoint(request) => {
                 boxed_handler(|| async move {
                     let caller_user_id = command_caller_user_id(&command);
+                    let relay_peer_client =
+                        crate::transport::relay_client::relay_peer_client_port_for_state(
+                            Arc::clone(&self.relay_state),
+                        );
                     execute_register_workflow_publication_endpoint_request(
                         &self.runtime_state,
                         &self.config_projection,
-                        Arc::clone(&self.relay_state),
+                        relay_peer_client.as_ref(),
                         request,
                         &caller_user_id,
                     )
@@ -898,10 +902,14 @@ impl CommandRouter {
             LocalDaemonRequest::BindWorkflowPublicationDeployment(request) => {
                 boxed_handler(|| async move {
                     let caller_user_id = command_caller_user_id(&command);
+                    let relay_peer_client =
+                        crate::transport::relay_client::relay_peer_client_port_for_state(
+                            Arc::clone(&self.relay_state),
+                        );
                     execute_bind_workflow_publication_deployment_request(
                         &self.runtime_state,
                         &self.config_projection,
-                        Arc::clone(&self.relay_state),
+                        relay_peer_client.as_ref(),
                         request,
                         &caller_user_id,
                     )
@@ -1298,90 +1306,6 @@ impl CommandRouter {
     }
 }
 
-pub(crate) fn scrub_snapshot(call: &mut crate::local::CallSnapshot) {
-    if let crate::local::CallHandler::Agent { instruction, .. } = &mut call.handler {
-        instruction.clear();
-    }
-    call.audit.instruction = None;
-    call.audit.summary = None;
-    call.audit.guidance.clear();
-    call.audit.tools_used.clear();
-    call.text_locked = None;
-}
-
-/// Row 1936: the calls without anything that was said or agreed on them, for an agent the person did not ask. The
-/// call list stays: who, when, how long.
-pub(crate) fn redact_call_words(result: &mut crate::local::CallResult) {
-    match result {
-        crate::local::CallResult::Status { status } => {
-            for open in &mut status.open_calls {
-                open.lines.clear();
-                scrub_snapshot(&mut open.call);
-            }
-        }
-        crate::local::CallResult::Call { call, lines, .. } => {
-            lines.clear();
-            scrub_snapshot(call);
-        }
-        crate::local::CallResult::History { calls } => calls.iter_mut().for_each(scrub_snapshot),
-        // The agent's own request comes back to it with its own words.
-        crate::local::CallResult::CallRequested { .. }
-        | crate::local::CallResult::EmergencyNumber { .. }
-        | crate::local::CallResult::AudioAttached { .. }
-        | crate::local::CallResult::AudioAccepted { .. }
-        | crate::local::CallResult::Deleted { .. } => {}
-    }
-}
-
-/// The same for a receipt on disk, which also keeps nothing of what the agent asked the call agent to say.
-pub(crate) fn redact_call_words_for_receipt(result: &mut crate::local::CallResult) {
-    redact_call_words(result);
-    if let crate::local::CallResult::CallRequested { call, .. } = result {
-        scrub_snapshot(call);
-    }
-}
-
-/// Scrubs private call policy, call-agent settings, agent guidance/instructions, and live
-/// transcript lines from any call response returned to a locked device screen while preserving
-/// active-call controls.
-pub(crate) fn redact_call_result_for_lock(result: &mut crate::local::CallResult) {
-    match result {
-        crate::local::CallResult::Status { status } => {
-            status.policy = crate::calls::CallPolicy::default();
-            status.policy_warning = None;
-            if let Some(agent) = &mut status.call_agent {
-                // Only whether it can take the call: no account, model or name.
-                agent.provider = "hidden".into();
-                agent.model = "hidden".into();
-                agent.account_id = None;
-                agent.name.clear();
-                if let crate::local::CallAgentState::Unavailable { reason, remedy } =
-                    &mut agent.state
-                {
-                    if *remedy != Some(crate::local::CallAgentRemedy::Wifi) {
-                        *reason = "Unlock the phone to see why your agent can’t take over.".into();
-                    }
-                    *remedy = None;
-                }
-            }
-            for open in &mut status.open_calls {
-                open.lines.clear();
-                scrub_snapshot(&mut open.call);
-            }
-        }
-        crate::local::CallResult::Call { call, lines, .. } => {
-            lines.clear();
-            scrub_snapshot(call);
-        }
-        crate::local::CallResult::History { calls } => {
-            calls.clear();
-        }
-        crate::local::CallResult::CallRequested { call, .. } => {
-            scrub_snapshot(call);
-        }
-        crate::local::CallResult::EmergencyNumber { .. }
-        | crate::local::CallResult::AudioAttached { .. }
-        | crate::local::CallResult::AudioAccepted { .. }
-        | crate::local::CallResult::Deleted { .. } => {}
-    }
-}
+pub(crate) use crate::runtime::state::call_texts::{
+    redact_call_result_for_lock, redact_call_words, redact_call_words_for_receipt, scrub_snapshot,
+};

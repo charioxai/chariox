@@ -5,10 +5,10 @@
  {"path":"apps/kernel/base/src/durable_state/agent_lifecycle/types.rs","count":1,"why":"allowed before this check existed; delete the unused item or make it used when touching the file"},
  {"path":"apps/kernel/base/src/durable_state/app_installation_staging.rs","count":3,"why":"allowed before this check existed; delete the unused item or make it used when touching the file"},
  {"path":"apps/kernel/base/src/durable_state/apps.rs","count":7,"why":"allowed before this check existed; delete the unused item or make it used when touching the file"},
- {"path":"apps/kernel/src/runtime/metaagent_command_registry.rs","count":1,"why":"allowed before this check existed; delete the unused item or make it used when touching the file"},
+ {"path":"apps/kernel/state/src/runtime/metaagent_command_registry.rs","count":1,"why":"allowed before this check existed; delete the unused item or make it used when touching the file"},
  {"path":"apps/kernel/src/runtime/router.rs","count":1,"why":"allowed before this check existed; delete the unused item or make it used when touching the file"},
- {"path":"apps/kernel/src/runtime/state/app_control_requests.rs","count":1,"why":"allowed before this check existed; delete the unused item or make it used when touching the file"},
- {"path":"apps/kernel/src/runtime/state/mod.rs","count":1,"why":"allowed before this check existed; delete the unused item or make it used when touching the file"},
+ {"path":"apps/kernel/state/src/runtime/state/app_control_requests.rs","count":1,"why":"allowed before this check existed; delete the unused item or make it used when touching the file"},
+ {"path":"apps/kernel/state/src/runtime/state/mod.rs","count":1,"why":"allowed before this check existed; delete the unused item or make it used when touching the file"},
  {"path":"apps/kernel/src/runtime_transport/outbound.rs","count":6,"why":"allowed before this check existed; delete the unused item or make it used when touching the file"},
  {"path":"apps/kernel/src/transport/relay_client/connection_state.rs","count":1,"why":"allowed before this check existed; delete the unused item or make it used when touching the file"},
  {"path":"apps/kernel/src/transport/relay_client/peer_client.rs","count":1,"why":"allowed before this check existed; delete the unused item or make it used when touching the file"}

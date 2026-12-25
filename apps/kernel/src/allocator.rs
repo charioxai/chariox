@@ -12,6 +12,7 @@ pub(crate) fn configure() {
 #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
 pub(crate) fn configure() {}
 
+#[cfg(feature = "test-group-surface")]
 #[cfg(all(test, target_os = "linux", target_env = "gnu"))]
 mod tests {
     use std::process::Command;

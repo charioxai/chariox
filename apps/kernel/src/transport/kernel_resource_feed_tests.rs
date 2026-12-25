@@ -1,3 +1,4 @@
+use chariox_kernel_state::runtime::state::DaemonAppStateExt as _;
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 use std::path::PathBuf;

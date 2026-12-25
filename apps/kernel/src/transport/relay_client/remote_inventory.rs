@@ -430,6 +430,7 @@ fn requires_peer_probe(is_known: bool, config: &crate::config::DaemonConfig) -> 
     is_known && !crate::runtime::cloud_relay_control::cloud_relay_transport_selected(config)
 }
 
+#[cfg(feature = "test-group-surface")]
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -8,6 +8,8 @@ use crate::durable_state::{
     app_publishers::AppPublisherMutation,
     apps::{AppRegistryMutation, AppRegistryOutcome},
 };
+#[allow(unused_imports)]
+use crate::runtime::state::DaemonAppStateExt as _;
 use chariox_app_runtime::{
     installation::{CapabilityApproval, CapabilityDecision, VerifiedInstallCandidate},
     publisher_trust::TrustDecision,

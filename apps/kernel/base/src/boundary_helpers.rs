@@ -1054,3 +1054,36 @@ impl crate::local::CallCard {
         call_card_copy(card_type, "title", &[("caller", caller)])
     }
 }
+
+// --- transport::relay_client::connector ---
+
+pub fn cloud_retry_hint(message: &str) -> Option<std::time::Duration> {
+    let after = message.split_once("retry in ")?.1;
+    let digits: String = after.chars().take_while(char::is_ascii_digit).collect();
+    let seconds: u64 = digits.parse().ok()?;
+    after[digits.len()..]
+        .trim_start()
+        .starts_with("second")
+        .then(|| std::time::Duration::from_secs(seconds.min(3_600)))
+}
+
+// --- owner_managed_bootstrap ---
+
+pub fn admit_api_url(value: &str) -> Result<String, DaemonError> {
+    let err = || DaemonError::LocalTransport {
+        operation: "owner-managed bootstrap",
+        message: "owner-managed enrollment or bound relay readiness failed".into(),
+    };
+    let url = url::Url::parse(value).map_err(|_| err())?;
+    if !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || !(url.scheme() == "https"
+            || (url.scheme() == "http"
+                && matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"))))
+    {
+        return Err(err());
+    }
+    Ok(value.trim_end_matches('/').into())
+}

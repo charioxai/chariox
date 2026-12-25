@@ -8,7 +8,11 @@ version = "0.1.0"
 edition = "2021"
 
 [features]
-native-display = ["chariox-kernel-display/native-display"]
+default = ["test-group-state", "test-group-runtime", "test-group-surface"]
+test-group-state = []
+test-group-runtime = []
+test-group-surface = []
+native-display = ["chariox-kernel-display/native-display", "chariox-kernel-state/native-display"]
 
 [dependencies]
 pulldown-cmark = { version = "0.13.6", default-features = false }
@@ -51,6 +55,7 @@ chrono-tz = "0.10.4"
 croner = "3.0.1"
 chariox-relay = { path = "../relay" }
 chariox-kernel-base = { path = "base" }
+chariox-kernel-state = { path = "state" }
 chariox-kernel-device = { path = "device" }
 chariox-kernel-display = { path = "display" }
 aes-gcm = "0.10.3"
@@ -82,6 +87,7 @@ chariox-app-package = { path = "../../packages/app-package" }
 
 [dev-dependencies]
 chariox-kernel-base = { path = "base", features = ["test-support"] }
+chariox-kernel-state = { path = "state", features = ["test-support"] }
 chariox-kernel-device = { path = "device", features = ["test-support"] }
 chariox-relay = { path = "../relay", features = ["test-issuer"] }
 wit-component = { version = "=0.262.0", features = ["dummy-module"] }

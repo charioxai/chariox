@@ -230,6 +230,7 @@ pub(super) async fn run_relay_writer<S>(
     }
 }
 
+#[cfg(feature = "test-group-surface")]
 #[cfg(test)]
 mod tests {
     use super::*;

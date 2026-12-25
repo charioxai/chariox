@@ -1,10 +1,10 @@
-use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 #[test]
 fn transport_output_pump_is_ready_run_driven() {
     let source = std::fs::read_to_string(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("src/runtime/state/transport_runtime_state.rs"),
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("state/src/runtime/state/transport_runtime_state.rs"),
     )
     .expect("transport runtime source should be readable");
     let pump = source
@@ -27,7 +27,7 @@ fn transport_output_pump_is_ready_run_driven() {
     }
     let output = std::fs::read_to_string(
         Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("src/runtime/state/provider_output_pump_runtime.rs"),
+            .join("state/src/runtime/state/provider_output_pump_runtime.rs"),
     )
     .expect("independent provider output source should be readable");
     // MP-08 / MP-10 / MP-11: maintenance must not compete for readiness.
@@ -68,7 +68,7 @@ fn provider_run_actors_use_async_mailboxes_and_bounded_blocking_work() {
 /// manifests must not fall back to the 2 MiB default stack.
 #[test]
 fn remote_extension_manifest_sync_threads_use_the_kernel_runtime_stack() {
-    let src_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/runtime/state");
+    let src_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("state/src/runtime/state");
     for (relative, thread) in [
         (
             "room_browser_manifest_sync.rs",
@@ -97,7 +97,7 @@ fn remote_extension_manifest_sync_threads_use_the_kernel_runtime_stack() {
 fn remote_provider_launches_preserve_explicit_adapter_selection() {
     let manifest_root = Path::new(env!("CARGO_MANIFEST_DIR"));
     for relative in [
-        "src/runtime/state/provider_launch_runtime.rs",
+        "state/src/runtime/state/provider_launch_runtime.rs",
         "base/src/local/provider_requests.rs",
     ] {
         let source = std::fs::read_to_string(manifest_root.join(relative))
@@ -121,30 +121,41 @@ fn remote_provider_launches_preserve_explicit_adapter_selection() {
 
 #[test]
 fn runtime_command_paths_do_not_lock_daemon_app() {
-    let src_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let mut paths = BTreeSet::new();
-    for root in [
-        src_root.join("runtime"),
-        src_root.join("runtime_transport"),
-        src_root.join("transport/relay_client"),
+    let manifest_root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let src_root = manifest_root.join("src");
+    let state_src_root = manifest_root.join("state/src");
+    let mut paths: Vec<(PathBuf, PathBuf)> = Vec::new();
+    for (base_root, dir) in [
+        (&src_root, src_root.join("runtime")),
+        (&state_src_root, state_src_root.join("runtime")),
+        (&src_root, src_root.join("runtime_transport")),
+        (&src_root, src_root.join("transport/relay_client")),
     ] {
-        paths.extend(rust_files(&root));
+        for path in rust_files(&dir) {
+            let relative = path
+                .strip_prefix(base_root)
+                .expect("kernel source should live under src")
+                .to_path_buf();
+            paths.push((path, relative));
+        }
     }
     for path in [
         src_root.join("runtime_transport.rs"),
         src_root.join("transport/relay_client.rs"),
     ] {
         if path.exists() {
-            paths.insert(path);
+            let relative = path
+                .strip_prefix(&src_root)
+                .expect("kernel source should live under src")
+                .to_path_buf();
+            paths.push((path, relative));
         }
     }
+    paths.sort();
+    paths.dedup();
 
     let mut violations = Vec::new();
-    for path in paths {
-        let relative = path
-            .strip_prefix(&src_root)
-            .expect("kernel source should live under src")
-            .to_path_buf();
+    for (path, relative) in paths {
         if !scan_runtime_command_path(&relative) {
             continue;
         }

@@ -151,6 +151,7 @@ fn waiting_processes(
         })
 }
 
+#[cfg(feature = "test-group-surface")]
 #[cfg(test)]
 mod tests {
     use super::*;

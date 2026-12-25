@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use crate::app::{DaemonApp, DaemonAppUpperExt as _, RemoteLeaseRuntime};
 use crate::error::DaemonError;
+use crate::runtime::state::DaemonAppStateExt as _;
 
 const REMOTE_EXECUTION_LEASE_RECONCILIATION_INTERVAL: Duration = Duration::from_secs(5);
 
@@ -584,6 +585,7 @@ async fn run_legacy_workflow_history_migration(
     }
 }
 
+#[cfg(feature = "test-group-surface")]
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;

@@ -8,7 +8,7 @@ use crate::error::DaemonError;
 use crate::local::{
     CommandTarget, LocalDaemonResponse, RunCommandOperation, RunCommandRequest, RunCommandResult,
 };
-use crate::room_exec::gateway_placement::OriginGrant;
+use crate::room_exec::origin_grant::OriginGrant;
 use crate::room_exec::{destinations, offer_placement, ExecState};
 use crate::runtime::command::KernelCaller;
 

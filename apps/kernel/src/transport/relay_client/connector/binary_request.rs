@@ -45,6 +45,7 @@ pub(super) fn payload(
     }
 }
 
+#[cfg(feature = "test-group-surface")]
 #[cfg(test)]
 mod tests {
     use super::*;

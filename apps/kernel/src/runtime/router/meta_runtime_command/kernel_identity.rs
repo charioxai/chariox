@@ -106,6 +106,7 @@ impl CommandRouter {
     }
 }
 
+#[cfg(feature = "test-group-runtime")]
 #[cfg(test)]
 mod tests {
     use crate::local::test_support::LocalRouterTestHarness;

@@ -126,6 +126,441 @@ pub(crate) fn relay_peer_port_for_state(
     })
 }
 
+pub(crate) fn relay_peer_client_port_for_state(
+    primary: SharedRelayClientState,
+) -> Arc<dyn crate::transport::relay_ports::RelayPeerClientPort> {
+    Arc::new(ConnectedRelays {
+        primary,
+        slice_private: Arc::default(),
+    })
+}
+
+impl ConnectedRelays {
+    async fn resolve_route_state(
+        &self,
+        route: crate::transport::relay_ports::PeerRelayRoute,
+        config: &crate::config::DaemonConfig,
+        target: &chariox_relay::protocol::ClientTarget,
+    ) -> Result<Option<SharedRelayClientState>, DaemonError> {
+        use crate::transport::relay_ports::PeerRelayRoute;
+        match route {
+            PeerRelayRoute::PrimaryOnly => Ok(Some(Arc::clone(&self.primary))),
+            PeerRelayRoute::ConnectedForConfigOnly => self
+                .state_for_config(config)
+                .await
+                .map(Some)
+                .ok_or_else(|| DaemonError::LocalTransport {
+                    operation: "send relay peer request",
+                    message: "relay is not connected for target configuration".to_string(),
+                }),
+            PeerRelayRoute::ConnectedForConfigOrTemporary => {
+                Ok(self.state_for_config(config).await)
+            }
+            PeerRelayRoute::ConnectedForPeerOrTemporary => {
+                Ok(self.state_for_peer(config, target).await)
+            }
+            PeerRelayRoute::TemporaryOnly => Ok(None),
+        }
+    }
+
+    async fn slice_private_relay_home_is_visible(
+        relay_config: &crate::config::DaemonConfig,
+        home_kernel_id: &str,
+        relay_url: &str,
+        state: &SharedRelayClientState,
+    ) -> bool {
+        if state.read().await.connected_relay_url().as_deref() != Some(relay_url) {
+            return false;
+        }
+        crate::transport::relay_discovery::get_live_kernel(relay_config, home_kernel_id)
+            .await
+            .is_ok()
+    }
+}
+
+impl crate::transport::relay_ports::RelayPeerClientPort for ConnectedRelays {
+    fn is_connected(&self) -> crate::transport::relay_ports::RelayFuture<'_, bool> {
+        Box::pin(async move { self.primary.read().await.connected() })
+    }
+
+    fn is_connected_for_config<'a>(
+        &'a self,
+        config: &'a crate::config::DaemonConfig,
+    ) -> crate::transport::relay_ports::RelayFuture<'a, bool> {
+        Box::pin(async move {
+            match self.state_for_config(config).await {
+                Some(state) => state.read().await.connected(),
+                None => false,
+            }
+        })
+    }
+
+    fn metadata_port(&self) -> Arc<dyn crate::transport::relay_ports::RelayMetadataPort> {
+        Arc::new(super::MainConnection::new(Arc::clone(&self.primary)))
+    }
+
+    fn send_peer_request<'a>(
+        &'a self,
+        route: crate::transport::relay_ports::PeerRelayRoute,
+        config: &'a crate::config::DaemonConfig,
+        target: chariox_relay::protocol::ClientTarget,
+        request: RelayPeerRequest,
+        timeout: crate::transport::relay_ports::PeerRequestTimeout,
+        authorize: Option<&'a (dyn Fn() -> Result<(), DaemonError> + Send + Sync)>,
+    ) -> crate::transport::relay_ports::RelayFuture<
+        'a,
+        Result<crate::transport::relay_peer::RelayPeerResponse, DaemonError>,
+    > {
+        Box::pin(async move {
+            let timeout = timeout.into_optional(config);
+            let auth = || authorize.map_or(Ok(()), |f| f());
+            match self.resolve_route_state(route, config, &target).await? {
+                Some(state) => {
+                    enqueue_peer_request_via_connected_relay_authorized(
+                        config, &state, target, request, timeout, auth,
+                    )
+                    .await?
+                    .await_response()
+                    .await
+                }
+                None => {
+                    super::peer_client::send_peer_request_via_temporary_connection_with_optional_timeout_authorized(
+                        config, target, request, timeout, auth,
+                    )
+                    .await
+                }
+            }
+        })
+    }
+
+    fn send_peer_request_authenticated<'a>(
+        &'a self,
+        route: crate::transport::relay_ports::PeerRelayRoute,
+        config: &'a crate::config::DaemonConfig,
+        target: chariox_relay::protocol::ClientTarget,
+        request: RelayPeerRequest,
+        timeout: Duration,
+    ) -> crate::transport::relay_ports::RelayFuture<
+        'a,
+        Result<
+            (
+                crate::transport::relay_peer::RelayPeerResponse,
+                crate::runtime::relay_peer_authority::RelayPeerAuthority,
+            ),
+            DaemonError,
+        >,
+    > {
+        Box::pin(async move {
+            match self.resolve_route_state(route, config, &target).await? {
+                Some(state) => {
+                    super::send_peer_request_via_connected_relay_authenticated(
+                        config, &state, target, request, timeout,
+                    )
+                    .await
+                }
+                None => {
+                    super::send_peer_request_via_temporary_connection_authenticated(
+                        config, target, request, timeout,
+                    )
+                    .await
+                }
+            }
+        })
+    }
+
+    fn send_peer_request_to_known_kernel<'a>(
+        &'a self,
+        route: crate::transport::relay_ports::PeerRelayRoute,
+        config: &'a crate::config::DaemonConfig,
+        target: chariox_relay::protocol::ClientTarget,
+        target_public_key: &'a str,
+        request: RelayPeerRequest,
+        timeout: crate::transport::relay_ports::PeerRequestTimeout,
+    ) -> crate::transport::relay_ports::RelayFuture<
+        'a,
+        Result<crate::transport::relay_peer::RelayPeerResponse, DaemonError>,
+    > {
+        Box::pin(async move {
+            let state = self
+                .resolve_route_state(route, config, &target)
+                .await?
+                .ok_or_else(|| DaemonError::LocalTransport {
+                    operation: "send peer request to known kernel",
+                    message: "relay is not connected for known-kernel request".to_string(),
+                })?;
+            super::send_peer_request_to_known_kernel_via_relay_with_timeout(
+                config,
+                &state,
+                target,
+                target_public_key,
+                request,
+                timeout.into_optional(config),
+            )
+            .await
+        })
+    }
+
+    fn enqueue_peer_request<'a>(
+        &'a self,
+        route: crate::transport::relay_ports::PeerRelayRoute,
+        config: &'a crate::config::DaemonConfig,
+        target: chariox_relay::protocol::ClientTarget,
+        request: RelayPeerRequest,
+        timeout: crate::transport::relay_ports::PeerRequestTimeout,
+        authorize: Option<&'a (dyn Fn() -> Result<(), DaemonError> + Send + Sync)>,
+    ) -> crate::transport::relay_ports::RelayFuture<'a, Result<RelayPeerResponseWaiter, DaemonError>>
+    {
+        Box::pin(async move {
+            let timeout = timeout.into_optional(config);
+            let auth = || authorize.map_or(Ok(()), |f| f());
+            match self.resolve_route_state(route, config, &target).await? {
+                Some(state) => {
+                    enqueue_peer_request_via_connected_relay_authorized(
+                        config, &state, target, request, timeout, auth,
+                    )
+                    .await
+                }
+                None => {
+                    let response = super::peer_client::send_peer_request_via_temporary_connection_with_optional_timeout_authorized(
+                        config, target, request, timeout, auth,
+                    )
+                    .await?;
+                    Ok(RelayPeerResponseWaiter::ready(response))
+                }
+            }
+        })
+    }
+
+    fn enqueue_connected_for_peer<'a>(
+        &'a self,
+        config: &'a crate::config::DaemonConfig,
+        target: chariox_relay::protocol::ClientTarget,
+        request: RelayPeerRequest,
+        timeout: Duration,
+    ) -> crate::transport::relay_ports::RelayFuture<
+        'a,
+        Result<Option<RelayPeerResponseWaiter>, DaemonError>,
+    > {
+        Box::pin(async move {
+            match self.state_for_peer(config, &target).await {
+                Some(state) => super::enqueue_peer_request_via_connected_relay_with_timeout(
+                    config, &state, target, request, timeout,
+                )
+                .await
+                .map(Some),
+                None => Ok(None),
+            }
+        })
+    }
+
+    fn refresh_remote_inventory_projection<'a>(
+        &'a self,
+        config_projection: crate::runtime::projection::DaemonConfigProjectionStore,
+        projection: crate::runtime::projection::RemoteRelayInventoryProjectionStore,
+    ) -> crate::transport::relay_ports::RelayFuture<'a, Result<(), DaemonError>> {
+        Box::pin(super::refresh_remote_inventory_projection(
+            config_projection,
+            projection,
+            Some(Arc::clone(&self.primary)),
+        ))
+    }
+
+    fn register_publication_display_tunnel<'a>(
+        &'a self,
+        config_projection: &'a crate::runtime::projection::DaemonConfigProjectionStore,
+        target: super::RelayDisplayTunnelTarget,
+        now_ms: u64,
+    ) -> crate::transport::relay_ports::RelayFuture<'a, Option<String>> {
+        Box::pin(async move {
+            let tunnel_id = target.tunnel_id.clone();
+            let registration = target.registration();
+            let (outgoing_tx, relay_url) = {
+                let mut guard = self.primary.write().await;
+                guard.prune_expired_display_tunnels(now_ms);
+                let relay_url = guard
+                    .connected_relay_url()
+                    .or_else(|| config_projection.snapshot().relay_url)?;
+                let valid_scheme = url::Url::parse(&relay_url)
+                    .ok()
+                    .is_some_and(|url| matches!(url.scheme(), "ws" | "wss"));
+                if !valid_scheme {
+                    return None;
+                }
+                let outgoing_tx = guard.outgoing_sender()?;
+                guard.upsert_display_tunnel(target);
+                (outgoing_tx, relay_url)
+            };
+            if outgoing_tx
+                .try_send(
+                    chariox_relay::protocol::RelayEnvelope::DaemonDisplayTunnelRegister {
+                        registration,
+                    },
+                )
+                .is_err()
+            {
+                self.primary.write().await.remove_display_tunnel(&tunnel_id);
+                return None;
+            }
+            Some(relay_url)
+        })
+    }
+
+    fn ensure_slice_private_relay_home_connection<'a>(
+        &'a self,
+        app: Arc<tokio::sync::Mutex<crate::app::DaemonApp>>,
+        config_projection: &'a crate::runtime::projection::DaemonConfigProjectionStore,
+        slice_id: &'a str,
+        relay_url: String,
+        relay_token: String,
+    ) -> crate::transport::relay_ports::RelayFuture<'a, Result<(), DaemonError>> {
+        Box::pin(async move {
+            let mut relay_config = config_projection.snapshot();
+            relay_config.apply_remote_relay_override(relay_url.clone(), relay_token.clone());
+            let home_kernel_id = relay_config.daemon_id.clone();
+            let state = {
+                let mut connectors = self.slice_private.lock().await;
+                if let Some(existing) = connectors.get(slice_id) {
+                    if existing.relay_url == relay_url
+                        && Self::slice_private_relay_home_is_visible(
+                            &relay_config,
+                            &home_kernel_id,
+                            &relay_url,
+                            &existing.state,
+                        )
+                        .await
+                    {
+                        return Ok(());
+                    }
+                    let existing = connectors.remove(slice_id).expect("connector existed");
+                    let _ = existing.shutdown_tx.send(true);
+                }
+
+                let state = Arc::new(RwLock::new(RelayClientState::default()));
+                let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+                let task_state = Arc::clone(&state);
+                let task_slice_id = slice_id.to_string();
+                let task_relay_url = relay_url.clone();
+                let task_relay_token = relay_token;
+                // This thread polls the complete encrypted relay request chain on a
+                // current-thread runtime. The platform default stack is too small for
+                // that chain in debug builds, so match the normal kernel runtime.
+                let task = std::thread::Builder::new()
+                    .name("chariox-slice-private-relay-home".to_string())
+                    .stack_size(if cfg!(debug_assertions) {
+                        crate::runtime_transport::KERNEL_RUNTIME_THREAD_STACK_SIZE * 2
+                    } else {
+                        crate::runtime_transport::KERNEL_RUNTIME_THREAD_STACK_SIZE
+                    })
+                    .spawn(move || {
+                        crate::logging::info_with_fields(
+                            "daemon.slice_private_relay",
+                            "home connector thread starting",
+                            serde_json::json!({
+                                "slice_id": task_slice_id.clone(),
+                                "relay_url": task_relay_url.clone(),
+                            }),
+                        );
+                        let runtime = match tokio::runtime::Builder::new_current_thread()
+                            .enable_all()
+                            .build()
+                        {
+                            Ok(runtime) => runtime,
+                            Err(error) => {
+                                crate::logging::warn_with_fields(
+                                    "slice.private_relay",
+                                    "failed to start private relay runtime",
+                                    serde_json::json!({
+                                        "error": error.to_string(),
+                                    }),
+                                );
+                                return;
+                            }
+                        };
+                        runtime.block_on(super::run_daemon_relay_connector_with_static_relay(
+                            app,
+                            task_state,
+                            shutdown_rx,
+                            task_relay_url.clone(),
+                            task_relay_token,
+                        ));
+                        crate::logging::info_with_fields(
+                            "daemon.slice_private_relay",
+                            "home connector thread exited",
+                            serde_json::json!({
+                                "slice_id": task_slice_id,
+                                "relay_url": task_relay_url.clone(),
+                            }),
+                        );
+                    })
+                    .map_err(|error| DaemonError::LocalTransport {
+                        operation: "start slice private relay home connector",
+                        message: error.to_string(),
+                    })?;
+                connectors.insert(
+                    slice_id.to_string(),
+                    SlicePrivateRelayConnector {
+                        relay_url: relay_url.clone(),
+                        state: Arc::clone(&state),
+                        shutdown_tx,
+                        task,
+                    },
+                );
+                state
+            };
+
+            for _ in 0..150 {
+                if Self::slice_private_relay_home_is_visible(
+                    &relay_config,
+                    &home_kernel_id,
+                    &relay_url,
+                    &state,
+                )
+                .await
+                {
+                    return Ok(());
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            let (state_connected, connector_task_finished) = {
+                let state_connected = state.read().await.connected();
+                let connectors = self.slice_private.lock().await;
+                let connector_task_finished = connectors
+                    .get(slice_id)
+                    .map(|connector| connector.task.is_finished())
+                    .unwrap_or(true);
+                (state_connected, connector_task_finished)
+            };
+            Err(DaemonError::LocalTransport {
+                operation: "slice.private_relay.home_connect",
+                message: format!(
+                    "home kernel did not attach to private relay `{relay_url}` (state_connected={state_connected}, connector_task_finished={connector_task_finished})"
+                ),
+            })
+        })
+    }
+
+    fn stop_slice_private_relay_home_connection<'a>(
+        &'a self,
+        slice_id: &'a str,
+    ) -> crate::transport::relay_ports::RelayFuture<'a, ()> {
+        Box::pin(async move {
+            let connector = {
+                let mut connectors = self.slice_private.lock().await;
+                connectors.remove(slice_id)
+            };
+            let Some(connector) = connector else {
+                return;
+            };
+            let _ = connector.shutdown_tx.send(true);
+            drop(connector.task);
+        })
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
 impl crate::transport::relay_ports::RelayPeerPort for ConnectedRelays {
     fn is_connected(&self) -> crate::transport::relay_ports::RelayFuture<'_, bool> {
         Box::pin(async move { self.primary.read().await.connected() })

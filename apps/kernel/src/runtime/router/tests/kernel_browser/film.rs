@@ -2,6 +2,7 @@
 use super::*;
 use crate::device::{DeviceEnvironment, DeviceServices};
 use crate::local::KernelBrowserFilmSpot;
+use chariox_kernel_state::runtime::state::DaemonAppStateExt as _;
 use std::os::unix::net::UnixListener;
 use std::path::Path;
 

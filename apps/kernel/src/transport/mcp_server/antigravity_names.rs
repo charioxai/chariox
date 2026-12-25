@@ -127,6 +127,7 @@ fn disambiguated_wire_name(canonical: &str, base: &str) -> String {
     }
 }
 
+#[cfg(feature = "test-group-surface")]
 #[cfg(test)]
 mod tests {
     use super::*;

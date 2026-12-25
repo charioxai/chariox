@@ -3129,6 +3129,7 @@ fn selected_home_matches(
             == key_thumbprint
 }
 
+#[cfg(feature = "test-group-surface")]
 #[cfg(test)]
 mod selected_home_tests {
     use super::*;
@@ -3390,6 +3391,7 @@ fn managed_context_request(request: &RelayPeerRequest) -> bool {
     )
 }
 
+#[cfg(feature = "test-group-surface")]
 #[cfg(test)]
 mod tests {
     mod agent_move;
@@ -7399,14 +7401,17 @@ mod tests {
     }
 }
 
+#[cfg(feature = "test-group-surface")]
 #[cfg(test)]
 #[path = "owner_context_drill.rs"]
 mod owner_context_drill;
 
+#[cfg(feature = "test-group-surface")]
 #[cfg(test)]
 #[path = "retained_projects_tests.rs"]
 mod retained_projects_tests;
 
+#[cfg(feature = "test-group-surface")]
 #[cfg(test)]
 mod peer_agent_stamp_tests {
     use super::*;

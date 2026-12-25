@@ -1560,6 +1560,7 @@ fn first_contact_request() -> LocalDaemonRequest {
     })
 }
 
+#[cfg(feature = "test-group-surface")]
 #[cfg(test)]
 #[path = "kernel_resource_feed_tests.rs"]
 mod tests;

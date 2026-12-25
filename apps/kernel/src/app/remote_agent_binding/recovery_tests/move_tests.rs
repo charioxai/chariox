@@ -2,6 +2,7 @@ use super::*;
 use crate::app::DaemonApp;
 use crate::config::DaemonConfig;
 use crate::error::DaemonError;
+use crate::runtime::state::DaemonAppStateExt as _;
 use chariox_relay::protocol::ClientTarget;
 use std::path::PathBuf;
 use std::sync::Arc;

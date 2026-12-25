@@ -1238,6 +1238,7 @@ fn encode(message: Message, pending: &mut VecDeque<Vec<u8>>) {
     }
 }
 
+#[cfg(feature = "test-group-surface")]
 #[cfg(test)]
 mod tests {
     use super::*;

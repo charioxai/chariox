@@ -125,22 +125,22 @@
     "context": "let Ok(event) = decode_inbox(seq, &room, &agent, &source, &occ, &payload) else { continue; }; if delivery::is_timer_event_in(&tx, &event)? { tx.execute( , params![room, agent, seq], ) .map_err(sql)?; } } tx.execute( , params![ INBOX_RENAME_MIGRATION_OWNER, INBOX_INDEX_BACKFILL_KEY, crate::session::unix_epoch_ms() as i64, ], ) .map_err(sql)?; tx.commit().map_err(sql)?; Ok(()) } impl DurableKernelStateStore { pub(crate) fn agent_lifecycle(&self, operation: Operation) -> Result<Outcome, DaemonError> { let step = transition_log::followed_step(&operation); let outcome = self.enqueue_agent_lifecycle(operation)?"
   },
   {
-    "path": "apps/kernel/src/runtime/browser_controller_process/cancellation.rs",
+    "path": "apps/kernel/state/src/runtime/browser_controller_process/cancellation.rs",
     "method": "wait",
     "context": "target_id: &str, document_id: &str, node_ref: &str, action: &BrowserLocatorAction, agent_id: Option<&str>, timeout_ms: u64, ) -> Result<crate::transport::room_browser_controller::RoomBrowserControllerResult, String> { let fingerprint = action_fingerprint( target_id, document_id, node_ref, action, agent_id, timeout_ms, )?; let Some(ownership) = &self.ownership else { return Ok(Response::Action { result: None }); }; let active = match self .executions .register(session_id, execution_id, fingerprint, false)? { ExecutionAdmission::Replay(outcome) => return *outcome, ExecutionAdmission::Wait(record) => return record"
   },
   {
-    "path": "apps/kernel/src/runtime/browser_controller_process/cancellation.rs",
+    "path": "apps/kernel/state/src/runtime/browser_controller_process/cancellation.rs",
     "method": "wait",
     "context": "clippy::too_many_arguments, reason = )] pub(super) fn perform_cancellable_tab_mutation( &self, session_id: &str, execution_id: &str, fingerprint: [u8; 32], unavailable: Response, target_id: &str, method: &str, params: serde_json::Value, finish: impl FnOnce(BrowserControllerRpcResponse) -> ExecutionOutcome, ) -> ExecutionOutcome { let Some(ownership) = &self.ownership else { return Ok(unavailable); }; let active = match self .executions .register(session_id, execution_id, fingerprint, false)? { ExecutionAdmission::Replay(outcome) => return *outcome, ExecutionAdmission::Wait(record) => return record"
   },
   {
-    "path": "apps/kernel/src/runtime/browser_controller_process/cancellation.rs",
+    "path": "apps/kernel/state/src/runtime/browser_controller_process/cancellation.rs",
     "method": "wait",
     "context": "}) } else { result }; active.finish(outcome) } fn perform_cancellable_operation_inner( &self, session_id: &str, execution_id: &str, fingerprint: [u8; 32], unavailable: Response, consume_pending_import_cancellation: bool, operation: impl FnOnce(&mut StdioOwnership) -> ExecutionOutcome, ) -> ExecutionOutcome { let Some(ownership) = &self.ownership else { return Ok(unavailable); }; let active = match self.executions.register( session_id, execution_id, fingerprint, consume_pending_import_cancellation, )? { ExecutionAdmission::Replay(outcome) => return *outcome, ExecutionAdmission::Wait(record) => return record"
   },
   {
-    "path": "apps/kernel/src/runtime/browser_controller_process/cancellation.rs",
+    "path": "apps/kernel/state/src/runtime/browser_controller_process/cancellation.rs",
     "method": "wait",
     "context": "} pub(crate) fn recover_cancellable_browser_upload( &self, session_id: &str, execution_id: &str, target_id: &str, document_id: &str, node_ref: &str, files: &BrowserUploadFiles, ) -> ExecutionOutcome { let fingerprint = upload_fingerprint(target_id, document_id, node_ref, files)?; self.recover_cancellable_operation(session_id, execution_id, fingerprint) } pub(super) fn recover_cancellable_operation( &self, session_id: &str, execution_id: &str, fingerprint: [u8; 32], ) -> ExecutionOutcome { match self .executions .recover(session_id, execution_id, fingerprint)? { RecoveryAdmission::Replay(outcome) => *outcome, RecoveryAdmission::Wait(record) => record"
   },
@@ -160,82 +160,82 @@
     "context": ": message.source_node_run_id(), : message.target_node_id(), : message.message_type(), : trim_meta_text(message.summary(), 512), : !message.handoff_payload().is_empty(), : message.consumed_by_node_run_id(), : message.created_at_ms(), }) } fn summarize_meta_workflow_failure( failure: &crate::session::WorkflowFailureEvent, ) -> serde_json::Value { serde_json::json!({ : failure.kind(), : failure.source_node_run_id(), : failure.edge_ids(), : trim_meta_text(failure.message(), 1024), : failure.timestamp_ms(), }) } fn summarize_meta_workflow_intermediate_output( output: &crate::session::WorkflowIntermediateOutput, ) -> serde_json::Value { serde_json::json!({ : output.id(), : output.source_node_run_id(), : output.valid(), : output.warning(), : output.timestamp_ms(), : summarize_meta_workflow_output_payload(output"
   },
   {
-    "path": "apps/kernel/src/runtime/kernel_browser_host.rs",
+    "path": "apps/kernel/state/src/runtime/kernel_browser_host.rs",
     "method": "wait",
     "context": "&& matches!( params[ ].as_str(), Some( | | | ) ); let display_subscribe = method == && params[ ] == ; let note = method == && matches!( params[ ].as_str(), Some( | | | ) ); let display_release = method == && params[ ] == ; let mut result = if method == { let pending = backend.begin_app_view_request(method, params)?; drop(backend); pending"
   },
   {
-    "path": "apps/kernel/src/runtime/state/metaagent_task_runtime_state.rs",
+    "path": "apps/kernel/state/src/runtime/state/metaagent_task_runtime_state.rs",
     "method": "wait",
     "context": "{ operation: , message: format!( ), }); } let Some(remote_execution) = agent.remote_execution().cloned() else { return Ok(()); }; let mut config = self.config_snapshot().await; if let (Some(relay_url), Some(relay_token)) = ( remote_execution.relay_url.clone(), remote_execution.relay_token.clone(), ) { config.apply_remote_relay_override(relay_url, relay_token); } self.authorize_current_external_command()?; match tokio::time::timeout(std::time::Duration::from_secs(5), async { self.enqueue_leased_worker_request_authorized( &config, chariox_relay::protocol::ClientTarget { daemon_id: Some(remote_execution.worker_kernel_id.clone()), daemon_alias: None, }, crate::transport::relay_peer::RelayPeerRequest::UpdateLeasedAgentMetaMode { leased_agent_id: remote_execution.leased_agent_id.clone(), active, }, std::time::Duration::from_secs(5), || self.authorize_current_external_command(), ) .await?"
   },
   {
-    "path": "apps/kernel/src/runtime/state/provider_launch_runtime.rs",
+    "path": "apps/kernel/state/src/runtime/state/provider_launch_runtime.rs",
     "method": "wait",
     "context": "request.structured_endpoint.clone(), provider_session_id: request.provider_session_id.clone(), required_mcps, remote_extension_manifest: manifest, }; let relay_state = state.transport_for_peer(&relay_config, &target).await; state.authorize_provider_launch_grant(grant_id.as_deref(), &request)?; match relay_state { Some(relay_state) => { crate::transport::relay_client::enqueue_peer_request_via_connected_relay_authorized( &relay_config, &relay_state, target, peer_request, std::time::Duration::from_millis( relay_config.relay_request_timeout_ms, ), || state.authorize_provider_launch_grant(grant_id.as_deref(), &request), ) .await } None => { let response = crate::transport::relay_client::send_peer_request_via_temporary_connection_authorized( &relay_config, target, peer_request, std::time::Duration::from_millis( relay_config.relay_request_timeout_ms, ), || state.authorize_provider_launch_grant(grant_id.as_deref(), &request), ) .await?; Ok(crate::transport::relay_client::RelayPeerResponseWaiter::ready( response, )) } } }, ) .await?"
   },
   {
-    "path": "apps/kernel/src/runtime/state/remote_prompt_lifecycle_runtime.rs",
+    "path": "apps/kernel/state/src/runtime/state/remote_prompt_lifecycle_runtime.rs",
     "method": "wait",
     "context": "completion_worker_run_id = remote_execution .active_worker_provider_run_id .clone() .ok_or_else(|| DaemonError::LocalTransport { operation: , message: .to_string(), })?; let relay_config = self .with_app_side_effect(|app| app.relay_config_for_remote_execution(&remote_execution)) .await; let authorize = || { self.authorize_prompt_command(authority)?; revalidate_receipt() }; authorize()?; let completion_response = match self .enqueue_leased_worker_request_authorized( &relay_config, ClientTarget { daemon_id: Some(remote_execution.worker_kernel_id.clone()), daemon_alias: None, }, RelayPeerRequest::CompleteLeasedPrompt { leased_agent_id: remote_execution.leased_agent_id.clone(), home_prompt_id: completion_prompt.id().to_string(), worker_provider_run_id: completion_worker_run_id, }, std::time::Duration::from_millis(relay_config.relay_request_timeout_ms), authorize, ) .await { Ok(waiter) => waiter"
   },
   {
-    "path": "apps/kernel/src/runtime/state/remote_prompt_worker_submission_runtime.rs",
+    "path": "apps/kernel/state/src/runtime/state/remote_prompt_worker_submission_runtime.rs",
     "method": "wait",
     "context": ", message: .into(), }) }; let waiter = match callback_state .enqueue_leased_worker_request_authorized( &config, target, request, response_timeout, boundary, ) .await { Ok(waiter) => waiter, Err(_) if *decided_send_boundary .lock() .unwrap_or_else(std::sync::PoisonError::into_inner) != RelaySendBoundary::Send => { return Ok(None); } Err(error) => return Err(error), }; Ok(Some(waiter)) }, ) .await; let result = match result { Ok(None) => Ok(None), Ok(Some(waiter)) => { let result = match waiter"
   },
   {
-    "path": "apps/kernel/src/runtime/state/remote_agent_profile_runtime.rs",
+    "path": "apps/kernel/state/src/runtime/state/remote_agent_profile_runtime.rs",
     "method": "wait",
     "context": ".. } => , RelayPeerRequest::Ping { .. } => , _ => , }, }), ); let queued = tokio::time::timeout(REMOTE_PROFILE_QUEUE_DEADLINE, async { match self.transport_for_peer(config, &target).await { Some(relay_state) => crate::transport::relay_client::enqueue_peer_request_via_connected_relay_with_timeout( config, &relay_state, target.clone(), request.clone(), response_timeout, ) .await .map(Some), None => Ok(None), } }) .await .map_err(|_| DaemonError::LocalTransport { operation: , message: format!( , REMOTE_PROFILE_QUEUE_DEADLINE.as_secs() ), })??; match queued { Some(waiter) => waiter"
   },
   {
-    "path": "apps/kernel/src/runtime/state/restart_recovery_runtime.rs",
+    "path": "apps/kernel/state/src/runtime/state/restart_recovery_runtime.rs",
     "method": "wait",
     "context": "DurableRestartRecoveryTask { self.owned.reconcile_inactive_local_steers(); self.drop_cancelled_catalog_continuations(); let recovery_targets = self.durable_restart_recovery_targets(); let queued_recovery_targets = self.durable_restart_queued_recovery_targets(); let idle_queue_agents = self.durable_restart_idle_queue_agents(&queued_recovery_targets); let uncertain_steer_targets = self.durable_restart_uncertain_remote_steer_targets(); let unconfirmed_inbox_steers = self .owned .durable_state_store .agent_unconfirmed_leased_steers() .unwrap_or_else(|error| { crate::logging::warn_with_fields( , , serde_json::json!({ : error.to_string()}), ); Vec::new() }); crate::logging::info_with_fields( , , serde_json::json!({ : recovery_targets.len(), : queued_recovery_targets.len(), : uncertain_steer_targets.len(), : unconfirmed_inbox_steers.len(), }), ); let state = self.clone(); DurableRestartRecoveryTask(tokio::spawn(async move { state.owned.publication_activation"
   },
   {
-    "path": "apps/kernel/src/runtime/state/remote_completion_harvest.rs",
+    "path": "apps/kernel/state/src/runtime/state/remote_completion_harvest.rs",
     "method": "wait",
     "context": "Err(error) => crate::logging::warn_with_fields( , , serde_json::json!({ : remote_execution.worker_kernel_id, : remote_execution.leased_agent_id, : error.to_string(), }), ), } } async fn request_remote_git_observations( &self, remote_execution: &crate::agent::RemoteAgentBinding, provider_run_id: &str, ) -> Result<RelayPeerResponse, DaemonError> { let binding = remote_execution.clone(); let config = self .with_app_side_effect(move |app| app.relay_config_for_remote_execution(&binding)) .await; self.enqueue_leased_worker_request( &config, ClientTarget { daemon_id: Some(remote_execution.worker_kernel_id.clone()), daemon_alias: None, }, RelayPeerRequest::ObserveLeasedGitAfter { leased_agent_id: remote_execution.leased_agent_id.clone(), provider_run_id: provider_run_id.to_string(), }, REMOTE_COMPLETION_HARVEST_RESPONSE_TIMEOUT, ) .await?"
   },
   {
-    "path": "apps/kernel/src/runtime/state/agent_leased_process_home.rs",
+    "path": "apps/kernel/state/src/runtime/state/agent_leased_process_home.rs",
     "method": "wait",
     "context": "Err(ledger::error( , )); } if relation == LeaseRelation::ReplacedSameWorker && matches!(action, Action::Start { .. }) { return Err(ledger::error( , )); } let mut config = self.config_snapshot().await; if let (Some(url), Some(token)) = (remote.relay_url.clone(), remote.relay_token.clone()) { config.apply_remote_relay_override(url, token); } let response = tokio::time::timeout(timeout, async { self.enqueue_leased_worker_request( &config, chariox_relay::protocol::ClientTarget { daemon_id: Some(binding.worker_kernel_id.clone()), daemon_alias: None, }, RelayPeerRequest::LeasedWatchedProcess { leased_agent_id: binding.leased_agent_id.clone(), action, }, timeout, ) .await?"
   },
   {
-    "path": "apps/kernel/src/runtime/state/remote_prompt_dispatch_runtime.rs",
+    "path": "apps/kernel/state/src/runtime/state/remote_prompt_dispatch_runtime.rs",
     "method": "wait",
     "context": "pub(super) async fn send_leased_worker_operation( &self, binding: &crate::agent::RemoteAgentBinding, request: crate::transport::relay_peer::RelayPeerRequest, wait_ms: u64, ) -> Result<crate::transport::relay_peer::RelayPeerResponse, DaemonError> { use std::time::Duration; let mut config = self.owned.config_projection.snapshot(); if let (Some(url), Some(token)) = (&binding.relay_url, &binding.relay_token) { config.apply_remote_relay_override(url.clone(), token.clone()); } let wait = Duration::from_millis(wait_ms).min(crate::room_terminal::MAX_WAIT); let timeout = Duration::from_millis(config.relay_request_timeout_ms) .max(wait + Duration::from_secs(20)); self.enqueue_leased_worker_request_authorized( &config, chariox_relay::protocol::ClientTarget { daemon_id: Some(binding.worker_kernel_id.clone()), daemon_alias: None, }, request, timeout, || self.authorize_current_external_command(), ) .await?"
   },
   {
-    "path": "apps/kernel/src/runtime/state/workflow_completion_snapshot_owned_state.rs",
+    "path": "apps/kernel/state/src/runtime/state/workflow_completion_snapshot_owned_state.rs",
     "method": "output",
     "context": "serde_json::json!({ : session_id, : workflow_run_id, : workflow_node_run_id, : provider_run_id, : error.to_string(), }), ); return None; } }; crate::scheduler::runtime::build_workflow_completion_snapshot_from_history( &session, history, session_id, workflow_run_id, workflow_node_run_id, provider_run_id, ) } pub(super) fn workflow_prompt_has_completion_output( &self, session_id: &str, workflow_run_id: &str, workflow_node_run_id: &str, provider_run_id: &str, ) -> bool { if self.workflow_node_run_has_valid_pending_final_output( session_id, workflow_run_id, workflow_node_run_id, ) { return true; } self.workflow_completion_snapshot( session_id, workflow_run_id, workflow_node_run_id, Some(provider_run_id), ) .and_then(|snapshot| snapshot"
   },
   {
-    "path": "apps/kernel/src/runtime/state/sudo/leased.rs",
+    "path": "apps/kernel/state/src/runtime/state/sudo/leased.rs",
     "method": "wait",
     "context": "= self .owned .agent_store .get_agent(agent_id)? .remote_execution() .cloned() else { return Ok(()); }; let mut config = self.config_snapshot().await; if let (Some(url), Some(token)) = (remote.relay_url.clone(), remote.relay_token.clone()) { config.apply_remote_relay_override(url, token); } let response_timeout = Duration::from_millis(config.relay_request_timeout_ms); let request = RelayPeerRequest::UpdateLeasedSudo { leased_agent_id: remote.leased_agent_id, home_prompt_id: home_prompt_id.into(), grant, }; let target = chariox_relay::protocol::ClientTarget { daemon_id: Some(remote.worker_kernel_id.clone()), daemon_alias: None, }; match self .enqueue_leased_worker_request(&config, target, request, response_timeout) .await?"
   },
   {
-    "path": "apps/kernel/src/runtime/state/agent_deadline_runtime.rs",
+    "path": "apps/kernel/state/src/runtime/state/agent_deadline_runtime.rs",
     "method": "wait",
     "context": "Option<u64>, ) -> Result<(), DaemonError> { let Some(remote_execution) = agent.remote_execution().cloned() else { return Ok(()); }; self.authorize_current_external_command()?; let mut config = self.config_snapshot().await; if let (Some(relay_url), Some(relay_token)) = ( remote_execution.relay_url.clone(), remote_execution.relay_token.clone(), ) { config.apply_remote_relay_override(relay_url, relay_token); } let response = tokio::time::timeout(Duration::from_secs(5), async { self.enqueue_leased_worker_request_authorized( &config, chariox_relay::protocol::ClientTarget { daemon_id: Some(remote_execution.worker_kernel_id.clone()), daemon_alias: None, }, crate::transport::relay_peer::RelayPeerRequest::SetLeasedAgentDeadline { leased_agent_id: remote_execution.leased_agent_id.clone(), deadline_ms, }, Duration::from_secs(5), || self.authorize_current_external_command(), ) .await?"
   },
   {
-    "path": "apps/kernel/src/runtime/state/file_copy_tool.rs",
+    "path": "apps/kernel/state/src/runtime/state/file_copy_tool.rs",
     "method": "wait",
     "context": "} else { push( &local, &args.source.path, &remote, &args.destination.path, &options, ) .await } } } struct LeasedWorkspace<'a> { runtime: &'a KernelRuntimeState, config: crate::config::DaemonConfig, binding: crate::agent::RemoteAgentBinding, } impl LeasedWorkspace<'_> { async fn ask(&self, request: RelayPeerRequest) -> Result<RelayPeerResponse, LinkError> { let response = match self .runtime .enqueue_leased_worker_request( &self.config, chariox_relay::protocol::ClientTarget { daemon_id: Some(self.binding.worker_kernel_id.clone()), daemon_alias: None, }, request, SLICE_TIMEOUT, ) .await { Ok(waiter) => waiter"
   },
   {
-    "path": "apps/kernel/src/runtime/state/user_app_view_runtime.rs",
+    "path": "apps/kernel/state/src/runtime/state/user_app_view_runtime.rs",
     "method": "wait",
     "context": "let (binding, frontend, view) = loop { let (binding, frontend) = match self.user_app_frontend(owner, installation).await { Ok(view) => view, Err(code) => return Ok(Err(code)), }; let handoff = match self.app_control().handoff_handle().get_or_reopen() { Ok(handoff) => handoff, Err(_) => return Ok(Err(AppRequestErrorCode::StorageUnavailable)), }; if handoff .register_installation(owner, installation, binding.generation) .is_err() { return Ok(Err(AppRequestErrorCode::StorageUnavailable)); } match handoff.check_open_admission(owner, installation) { Ok(crate::runtime::client_app_view_handoff::OpenGate::Held { waiter, .. }) => { if waiter"
   },
   {
-    "path": "apps/kernel/src/runtime/app_control.rs",
+    "path": "apps/kernel/state/src/runtime/app_control.rs",
     "method": "wait",
     "context": ") -> Result<crate::local::ClientAppViewResponse, crate::local::AppRequestErrorCode> { if let crate::local::ClientAppViewRequest::Open { installation_id } = request { loop { let permit = self.try_admit()?; let (views, store, owner_owned, inst_owned) = ( self.client_views.clone(), self.store.clone(), owner.to_owned(), installation_id.clone(), ); let step = tokio::task::spawn_blocking(move || { let _permit = permit; views.open_or_held(&store, &owner_owned, &inst_owned) }) .await .map_err(|_| crate::local::AppRequestErrorCode::StorageUnavailable)??; match step { Ok(response) => return Ok(response), Err(waiter) => { waiter"
   }

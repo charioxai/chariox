@@ -13,6 +13,7 @@ use crate::local::{
 use crate::runtime::command::{KernelCaller, KernelCommand, KernelCommandSource};
 use crate::runtime::router::CommandRouter;
 use crate::test_support::TestTempDir;
+use chariox_kernel_state::runtime::state::DaemonAppStateExt as _;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::Duration;

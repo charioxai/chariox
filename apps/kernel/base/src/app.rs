@@ -194,6 +194,7 @@ pub struct DaemonApp {
     pub config: DaemonConfig,
     started_at_ms: u64,
     relay_peer_port: Arc<dyn crate::transport::relay_ports::RelayPeerPort>,
+    relay_peer_client_port: Arc<dyn crate::transport::relay_ports::RelayPeerClientPort>,
     pub agents: AgentServiceStore,
     pub attachments: AttachmentServiceStore,
     pub pty: PtyManager,
@@ -575,6 +576,7 @@ impl DaemonApp {
             turn_substitute_launch: None,
             started_at_ms: crate::session::unix_epoch_ms(),
             relay_peer_port: upper_bundle.relay_peer_port,
+            relay_peer_client_port: upper_bundle.relay_peer_client_port,
             person_inbox_changes: Arc::new(crate::boundary_stores::RuntimeChangeSignal::default()),
             config,
         };
@@ -671,6 +673,12 @@ impl DaemonApp {
 
     pub fn relay_peer_port(&self) -> Arc<dyn crate::transport::relay_ports::RelayPeerPort> {
         Arc::clone(&self.relay_peer_port)
+    }
+
+    pub fn relay_peer_client_port(
+        &self,
+    ) -> Arc<dyn crate::transport::relay_ports::RelayPeerClientPort> {
+        Arc::clone(&self.relay_peer_client_port)
     }
 
     pub fn app_control_port(&self) -> Arc<dyn upper_services::AppControlPort> {
