@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-import { createContext, useContext, useEffect, useRef, useState, type MutableRefObject } from "react"
+import { createContext, useContext, useEffect, useMemo, useRef, useState, type MutableRefObject } from "react"
 import type {
   DictationCapture,
   DictationFailure,
@@ -64,6 +64,11 @@ const abortHandoff = (handoff?: BargeInHandoff) => {
   try { handoff?.takeLiveRecording?.(() => {})?.abort() } catch { /* Handoff may already be aborted. */ }
 }
 
+export interface DictationLevelFeed {
+  snapshot(): readonly number[]
+  subscribe(listener: (levels: readonly number[]) => void): () => void
+}
+
 export function useDictation(
   streaming: StreamingDictationOptions,
   onWords: (words: string) => void,
@@ -74,6 +79,7 @@ export function useDictation(
   readonly phase: DictationPhase
   readonly partialText: string
   readonly levels: readonly number[]
+  readonly levelFeed: DictationLevelFeed
   readonly micMuted: boolean
   readonly canUnmuteMic: boolean
   readonly unmuting: boolean
@@ -85,7 +91,30 @@ export function useDictation(
 } {
   const [phase, setPhase] = useState<DictationPhase>("idle")
   const [partialText, setPartialText] = useState("")
-  const [levels, setLevels] = useState<readonly number[]>(silentLevels)
+  const levelsRef = useRef<readonly number[]>(silentLevels)
+  const levelListenersRef = useRef<Set<(levels: readonly number[]) => void>>(new Set())
+  const publishLevels = (next: readonly number[]) => {
+    levelsRef.current = next
+    for (const listener of levelListenersRef.current) listener(next)
+  }
+  const pushLevel = (raw: number) => {
+    const clamped = Number.isFinite(raw) ? Math.max(0, Math.min(1, raw)) : 0
+    const value = clamped > 0.01 ? Math.round(clamped * 100) / 100 : 0
+    const current = levelsRef.current
+    if (value === 0 && current.every(level => level === 0)) return
+    publishLevels([...current.slice(1), value])
+  }
+  const resetLevels = () => {
+    if (levelsRef.current.every(level => level === 0)) return
+    publishLevels(silentLevels)
+  }
+  const levelFeed = useMemo<DictationLevelFeed>(() => ({
+    snapshot: () => levelsRef.current,
+    subscribe: listener => {
+      levelListenersRef.current.add(listener)
+      return () => { levelListenersRef.current.delete(listener) }
+    },
+  }), [])
   const [micMuted, setMicMuted] = useState(false)
   const [unmuting, setUnmuting] = useState(false)
   const unmutingRef = useRef(false)
@@ -103,7 +132,7 @@ export function useDictation(
     const session = recognition.current
     recognition.current = null
     setPartialText("")
-    setLevels(silentLevels)
+    resetLevels()
     session?.settle({ words: session.words, cancelled: true })
     try { session?.source.abort() } catch { /* Capture may already be released. */ }
   }
@@ -116,7 +145,7 @@ export function useDictation(
     const session = recognition.current
     if (!session || session.stopping) return
     session.stopping = true
-    setLevels(silentLevels)
+    resetLevels()
     setPhase("transcribing")
     try { session.source.stop() } catch { discard(); reportNotice("stopFailed") }
   }
@@ -127,7 +156,7 @@ export function useDictation(
     if (!session.stopping) stop()
     return done
   }
-  useEffect(() => { setPhase("idle"); setPartialText(""); setLevels(silentLevels); setMicMuted(false); return discard }, [target])
+  useEffect(() => { setPhase("idle"); setPartialText(""); resetLevels(); setMicMuted(false); return discard }, [target])
   useEffect(() => {
     if (!screenLocked) return
     discard()
@@ -166,7 +195,7 @@ export function useDictation(
     const done = new Promise<DictationFinishResult>(resolve => { resolveDone = resolve })
     const settle = (result: DictationFinishResult) => { if (!settled) { settled = true; resolveDone(result) } }
     const session: Capture = { stopping: false, words: "", done, settle, source: { start() {}, stop() {}, abort() {} } }
-    recognition.current = session; setPartialText(""); setLevels(silentLevels); setPhase("listening")
+    recognition.current = session; setPartialText(""); resetLevels(); setPhase("listening")
     const onError = (error: DictationFailure | "unsupported", message?: string) => {
       if (recognition.current !== session) return
       session.settle({ words: session.words, cancelled: error === "aborted" })
@@ -190,14 +219,13 @@ export function useDictation(
         onPartial: text => { if (recognition.current === session) setPartialText(text) },
         onLevel: level => {
           if (recognition.current !== session || session.stopping) return
-          const clamped = Number.isFinite(level) ? Math.max(0, Math.min(1, level)) : 0
-          setLevels(current => [...current.slice(1), clamped])
+          pushLevel(level)
         },
         onWords: words => { if (recognition.current === session) { session.words = words; setPartialText(""); callbacks.current.onWords(words) } },
-        onStopping: () => { if (recognition.current === session && !session.stopping) { session.stopping = true; setLevels(silentLevels); setPhase("transcribing") } },
+        onStopping: () => { if (recognition.current === session && !session.stopping) { session.stopping = true; resetLevels(); setPhase("transcribing") } },
         onNotice: notice => { if (recognition.current === session) callbacks.current.notify(messageFor(notice)) },
         onError: error => onError(error, error === "aborted" || error === "modelNeeded" ? undefined : messageFor(error)),
-        onEnd: () => { if (recognition.current === session) { recognition.current = null; setPartialText(""); setLevels(silentLevels); setPhase("idle"); session.settle({ words: session.words, cancelled: false }) } },
+        onEnd: () => { if (recognition.current === session) { recognition.current = null; setPartialText(""); resetLevels(); setPhase("idle"); session.settle({ words: session.words, cancelled: false }) } },
       })
       if (!inner) { abortHandoff(handoff); onError("unsupported", messageFor("unsupported")); return }
       session.source = inner
@@ -232,7 +260,8 @@ export function useDictation(
   return {
     phase,
     partialText,
-    levels,
+    levels: levelsRef.current,
+    levelFeed,
     micMuted,
     canUnmuteMic: micMuted && Boolean(captureKernelId && streaming.navigator.requestKernel),
     unmuting,

@@ -91,7 +91,7 @@ async function waitForUnmutedCaptureStream(stream: MediaStream, graceMs = defaul
   })
 }
 
-const levelMeterIntervalMs = 60
+const levelMeterIntervalMs = 100
 const levelNoiseFloorDbfs = -48
 const levelCeilingDbfs = -10
 

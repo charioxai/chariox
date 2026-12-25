@@ -386,7 +386,7 @@ const CallGuidanceComposer = memo(function CallGuidanceComposer({
               >
                 <Icon name="close" />
               </button>
-              <DictationWaveform phase={dictation.phase} levels={dictation.levels} />
+              <DictationWaveform phase={dictation.phase} levels={dictation.levels} levelFeed={dictation.levelFeed} />
               <span className="prompt-toolbar">
                 {micButton}
                 {sendButton}
@@ -429,7 +429,7 @@ const CallGuidanceComposer = memo(function CallGuidanceComposer({
             >
               <Icon name="close" />
             </button>
-            <DictationWaveform phase={dictation.phase} levels={dictation.levels} />
+            <DictationWaveform phase={dictation.phase} levels={dictation.levels} levelFeed={dictation.levelFeed} />
             {micButton}
             {sendButton}
           </div>
