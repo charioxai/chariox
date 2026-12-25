@@ -276,6 +276,14 @@ impl KernelRuntimeOwnedState {
                     .values()
                     .cloned()
                     .collect::<std::collections::BTreeSet<_>>();
+                for agent_id in &agent_ids {
+                    if self.workflow_runtime_agent_is_processing(session_id, agent_id)? {
+                        return Err(DaemonError::LocalTransport {
+                            operation: "cleanup workflow runtime instance",
+                            message: format!("runtime agent `{agent_id}` remained active"),
+                        });
+                    }
+                }
                 for agent_id in agent_ids {
                     self.workflow_cleanup_runtime_agent(session_id, &agent_id)?;
                 }
@@ -320,11 +328,50 @@ impl KernelRuntimeOwnedState {
         Ok(orphaned_agent_ids.len())
     }
 
+    fn workflow_runtime_agent_is_processing(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+    ) -> Result<bool, DaemonError> {
+        let session = self.session_store.get_session(session_id)?;
+        let has_active_prompt = self
+            .prompt_state_owner
+            .active_prompt_for_agent(&session, agent_id)
+            .is_some_and(|prompt| {
+                matches!(
+                    prompt.status(),
+                    crate::session::PromptStatus::Dispatching
+                        | crate::session::PromptStatus::Running
+                        | crate::session::PromptStatus::Cancelling
+                )
+            });
+        if has_active_prompt {
+            return Ok(true);
+        }
+        Ok(self
+            .active_turns
+            .snapshot()
+            .values()
+            .any(|turn| turn.session_id == session_id && turn.agent_id == agent_id))
+    }
+
     fn workflow_cleanup_runtime_agent(
         &self,
         session_id: &str,
         agent_id: &str,
     ) -> Result<(), DaemonError> {
+        let is_processing = self.workflow_runtime_agent_is_processing(session_id, agent_id)?;
+        if is_processing
+            || self
+                .agent_store
+                .get_agent(agent_id)
+                .is_ok_and(|agent| agent.visible_in_freeform())
+        {
+            return Err(DaemonError::LocalTransport {
+                operation: "cleanup workflow runtime instance",
+                message: format!("runtime agent `{agent_id}` remained active"),
+            });
+        }
         if let Some(run) = self.provider_store.get_run_for_agent(session_id, agent_id) {
             if run.state() != crate::provider::ProviderRunState::Ended {
                 let ended = self
@@ -350,9 +397,11 @@ impl KernelRuntimeOwnedState {
                 .get_session(session_id)?
                 .focused_agent_id()
                 == Some(agent_id);
-        let removed_agent = self
-            .agent_store
-            .destroy_workflow_runtime_agent(agent_id, &mut self.session_store.write())?;
+        let removed_agent = self.agent_store.destroy_workflow_runtime_agent(
+            agent_id,
+            is_processing,
+            &mut self.session_store.write(),
+        )?;
         if let Err(error) = self.durable_state_store.append_event(
             "agent.deleted",
             Some(agent.session_id().to_string()),
@@ -488,7 +537,12 @@ impl KernelRuntimeOwnedState {
         materialized_agents: &[crate::agent::AgentInstance],
     ) {
         for agent in materialized_agents.iter().rev() {
-            let _ = self.agent_store.remove_workflow_runtime_agent(agent.id());
+            let is_processing = self
+                .workflow_runtime_agent_is_processing(session_id, agent.id())
+                .unwrap_or(true);
+            let _ = self
+                .agent_store
+                .remove_workflow_runtime_agent(agent.id(), is_processing);
         }
         let _ = crate::git_worktree_placement::remove_workflow_runtime_worktree(
             source_worktree_id,

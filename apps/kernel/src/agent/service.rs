@@ -445,9 +445,10 @@ impl AgentService {
     pub(crate) fn remove_workflow_runtime_agent(
         &mut self,
         agent_id: &str,
+        is_processing: bool,
     ) -> Option<AgentInstance> {
         let agent = self.store.get(agent_id)?;
-        if agent.visible_in_freeform() || agent.is_processing() {
+        if agent.visible_in_freeform() || is_processing {
             return None;
         }
         self.store.remove(agent_id)
@@ -456,6 +457,7 @@ impl AgentService {
     pub(crate) fn destroy_workflow_runtime_agent(
         &mut self,
         agent_id: &str,
+        is_processing: bool,
         sessions: &mut SessionService,
     ) -> Result<AgentInstance, DaemonError> {
         let agent = self
@@ -464,7 +466,7 @@ impl AgentService {
             .ok_or_else(|| DaemonError::AgentNotFound {
                 agent_id: agent_id.to_string(),
             })?;
-        if agent.visible_in_freeform() || agent.is_processing() {
+        if agent.visible_in_freeform() || is_processing {
             return Err(DaemonError::LocalTransport {
                 operation: "cleanup workflow runtime instance",
                 message: format!("runtime agent `{agent_id}` remained active"),
@@ -1777,7 +1779,7 @@ mod workflow_copy_alias_tests {
             .expect("runtime copy should focus");
 
         service
-            .destroy_workflow_runtime_agent(copy.id(), &mut sessions)
+            .destroy_workflow_runtime_agent(copy.id(), false, &mut sessions)
             .expect("idle runtime copy should be destroyed");
 
         assert_eq!(
@@ -1935,7 +1937,7 @@ mod workflow_copy_alias_tests {
             .expect("runtime agent should focus for the legacy-state fixture");
 
         service
-            .destroy_workflow_runtime_agent(first_hidden.id(), &mut sessions)
+            .destroy_workflow_runtime_agent(first_hidden.id(), false, &mut sessions)
             .expect("focused runtime copy should be destroyed");
 
         assert_eq!(
@@ -1959,6 +1961,45 @@ mod workflow_copy_alias_tests {
                 .state(),
             AgentState::Focused
         );
+    }
+
+    #[test]
+    fn workflow_runtime_agent_removal_and_destruction_respect_live_processing_flag() {
+        let mut service = AgentService::new();
+        let mut sessions = SessionService::new(&DaemonConfig::for_tests());
+        let session = sessions
+            .create_session(CreateSessionRequest::new("workspace", "worktree"))
+            .expect("session should be created");
+        let source = insert_source(&mut service, session.id(), "reviewer");
+        let copy = service.materialize_workflow_runtime_agent(
+            source,
+            session.id(),
+            "runtime-worktree-active",
+        );
+        assert!(
+            !copy.is_processing(),
+            "local workflow copies keep stored is_processing=false"
+        );
+
+        assert!(
+            service
+                .remove_workflow_runtime_agent(copy.id(), true)
+                .is_none(),
+            "active runtime copy must not be removed during rollback"
+        );
+        let err = service
+            .destroy_workflow_runtime_agent(copy.id(), true, &mut sessions)
+            .expect_err("active runtime copy must not be destroyed");
+        assert!(
+            err.to_string().contains("remained active"),
+            "unexpected error: {err}"
+        );
+        assert!(service.get_agent(copy.id()).is_ok());
+
+        service
+            .destroy_workflow_runtime_agent(copy.id(), false, &mut sessions)
+            .expect("idle runtime copy should be destroyed");
+        assert!(service.get_agent(copy.id()).is_err());
     }
 
     #[test]

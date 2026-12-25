@@ -915,3 +915,191 @@ async fn delete_kernel_removes_current_kernel_sessions_from_projection() {
         _ => panic!("unexpected list response"),
     }
 }
+
+#[tokio::test]
+async fn row2348_cold_resolve_session_does_not_clobber_focused_state_in_projection() {
+    let worktree = crate::test_support::TestWorktree::new("row2348-cold-resolve-focused");
+    let mut app = DaemonApp::bootstrap(DaemonConfig::for_tests()).expect("daemon should boot");
+    let (session, agent) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(worktree.session_request().with_alias("cold-resolve-room"))
+        .expect("session should be created");
+    let session_id = session.id().to_string();
+    let agent_id = agent.id().to_string();
+    let workspace_id = session.workspace_id().to_string();
+    assert_eq!(
+        agent.state(),
+        crate::agent::AgentState::Focused,
+        "default room agent should start Focused"
+    );
+
+    let run = app
+        .launch_provider(
+            crate::provider::LaunchProviderRequest::new(
+                &session_id,
+                "dev-stub",
+                "dev-stub",
+                "default",
+                "default",
+            )
+            .with_agent_id(&agent_id),
+        )
+        .expect("provider run should launch");
+    let attachment_id = {
+        let mut sessions = app.sessions_mut();
+        app.attachments()
+            .attach(
+                &mut sessions,
+                crate::attachment::AttachRequest::new(
+                    &session_id,
+                    "cli-row2348-cold-resolve",
+                    crate::attachment::ClientCapabilityLevel::FullTerminal,
+                ),
+            )
+            .expect("attachment should attach")
+            .id()
+            .to_string()
+    };
+    let prepared = crate::session::PromptQueueItem::new(
+        "pending-draft:row2348-cold-resolve",
+        &attachment_id,
+        &agent_id,
+        "run a turn",
+        crate::session::PromptStatus::Queued,
+    );
+    let outcome = app
+        .prompt_owner_submit_prepared_prompt(&session_id, prepared, false)
+        .expect("prompt should submit");
+    let crate::session::PromptSubmissionOutcome::Started { prompt } = outcome else {
+        panic!("expected prompt to start immediately");
+    };
+    app.mark_active_prompt_delivery(
+        &session_id,
+        &agent_id,
+        prompt.id(),
+        crate::session::DurablePromptDeliveryPhase::Delivered,
+        Some(run.id().to_string()),
+        run.provider_session_id().map(str::to_string),
+    )
+    .expect("prompt delivery should record");
+    crate::transport::flow_control::note_prompt_started(&mut app, run.id());
+
+    // Start with a cold CommandRouter whose SessionStateProjectionStore has not seen this Room.
+    let app = Arc::new(Mutex::new(app));
+    let router = CommandRouter::with_interactive_capacity(Arc::clone(&app), 1);
+
+    // 1. Cold ResolveSession while busy must project Working/is_processing=true.
+    let resolve_busy_req = LocalDaemonRequest::ResolveSession(ResolveSessionRequest {
+        session_ref: "cold-resolve-room".to_string(),
+        workspace_id: Some(workspace_id.clone()),
+    });
+    let resolve_busy = router
+        .dispatch(
+            KernelCommand::from_local_request(
+                "cmd-cold-resolve-busy",
+                None,
+                None,
+                &resolve_busy_req,
+            ),
+            resolve_busy_req,
+        )
+        .await
+        .expect("cold ResolveSession while busy should succeed");
+    let LocalDaemonResponse::SessionResolved { session: busy_room } = resolve_busy else {
+        panic!("expected SessionResolved");
+    };
+    let busy_agent = busy_room
+        .agents()
+        .iter()
+        .find(|item| item.id() == agent_id)
+        .expect("agent present in cold ResolveSession");
+    assert!(busy_agent.is_processing());
+    assert_eq!(busy_agent.state(), crate::agent::AgentState::Working);
+
+    // 2. Complete the turn without triggering an agent_store-backed projection rebuild.
+    {
+        let mut guard = app.lock().await;
+        guard
+            .prompt_owner_complete_active_prompt_only(&session_id, &agent_id)
+            .expect("active prompt should complete");
+        crate::transport::flow_control::clear_prompt_activity(&mut guard, run.id());
+    }
+
+    // 3. Subsequent ResolveSession, ListSessions, and ListAgents must preserve Focused (not Idle).
+    let resolve_idle_req = LocalDaemonRequest::ResolveSession(ResolveSessionRequest {
+        session_ref: "cold-resolve-room".to_string(),
+        workspace_id: Some(workspace_id),
+    });
+    let LocalDaemonResponse::SessionResolved { session: idle_room } = router
+        .dispatch(
+            KernelCommand::from_local_request(
+                "cmd-resolve-after-idle",
+                None,
+                None,
+                &resolve_idle_req,
+            ),
+            resolve_idle_req,
+        )
+        .await
+        .expect("ResolveSession after settlement should succeed")
+    else {
+        panic!("expected SessionResolved");
+    };
+    let idle_resolved_agent = idle_room
+        .agents()
+        .iter()
+        .find(|item| item.id() == agent_id)
+        .expect("agent present");
+    assert!(!idle_resolved_agent.is_processing());
+    assert_eq!(
+        idle_resolved_agent.state(),
+        crate::agent::AgentState::Focused,
+        "cold ResolveSession must not overwrite canonical Focused state in session_projection"
+    );
+
+    let list_req = LocalDaemonRequest::ListSessions(ListSessionsRequest);
+    let LocalDaemonResponse::SessionsListed { sessions } = router
+        .dispatch(
+            KernelCommand::from_local_request("cmd-list-after-idle", None, None, &list_req),
+            list_req,
+        )
+        .await
+        .expect("ListSessions after settlement should succeed")
+    else {
+        panic!("expected SessionsListed");
+    };
+    let listed_agent = sessions
+        .iter()
+        .find(|item| item.id() == session_id)
+        .expect("session present")
+        .agents()
+        .iter()
+        .find(|item| item.id() == agent_id)
+        .expect("agent present");
+    assert!(!listed_agent.is_processing());
+    assert_eq!(listed_agent.state(), crate::agent::AgentState::Focused);
+
+    let list_agents_req = LocalDaemonRequest::ListAgents(ListAgentsRequest {
+        session_id: session_id.clone(),
+    });
+    let LocalDaemonResponse::AgentsListed { agents } = router
+        .dispatch(
+            KernelCommand::from_local_request(
+                "cmd-list-agents-after-idle",
+                None,
+                None,
+                &list_agents_req,
+            ),
+            list_agents_req,
+        )
+        .await
+        .expect("ListAgents after settlement should succeed")
+    else {
+        panic!("expected AgentsListed");
+    };
+    let listed_only_agent = agents
+        .iter()
+        .find(|item| item.id() == agent_id)
+        .expect("agent present");
+    assert!(!listed_only_agent.is_processing());
+    assert_eq!(listed_only_agent.state(), crate::agent::AgentState::Focused);
+}

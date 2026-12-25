@@ -116,6 +116,28 @@ pub(crate) fn projected_resolve_session_response(
     None
 }
 
+fn project_session_agent_activity(
+    runtime_state: &KernelRuntimeState,
+    mut session: RuntimeSession,
+) -> RuntimeSession {
+    let activity = runtime_state.agent_activity_status_for_session(&session);
+    session.apply_projected_agent_activity(&activity);
+    session
+}
+
+fn project_and_redact_session_for_list(
+    runtime_state: &KernelRuntimeState,
+    session: RuntimeSession,
+    caller_user_id: &str,
+) -> Result<RuntimeSession, DaemonError> {
+    let member_user_id =
+        runtime_state.room_member_user_id_in(session.owner_user_id(), caller_user_id);
+    project_session_agent_activity(runtime_state, session).redacted_for_user_with_workflow_history(
+        &member_user_id,
+        runtime_state.durable_state_store(),
+    )
+}
+
 pub(crate) async fn projected_list_sessions_response(
     runtime_state: &KernelRuntimeState,
     session_projection: &SessionStateProjectionStore,
@@ -126,12 +148,7 @@ pub(crate) async fn projected_list_sessions_response(
             .into_iter()
             .filter(|session| runtime_state.is_room_member(session, caller_user_id))
             .map(|session| {
-                let member_user_id =
-                    runtime_state.room_member_user_id_in(session.owner_user_id(), caller_user_id);
-                session.redacted_for_user_with_workflow_history(
-                    &member_user_id,
-                    runtime_state.durable_state_store(),
-                )
+                project_and_redact_session_for_list(runtime_state, session, caller_user_id)
             })
             .collect::<Result<Vec<_>, _>>()?;
         return Ok(LocalDaemonResponse::SessionsListed { sessions });
@@ -146,12 +163,7 @@ pub(crate) async fn projected_list_sessions_response(
         sessions: sessions
             .into_iter()
             .map(|session| {
-                let member_user_id =
-                    runtime_state.room_member_user_id_in(session.owner_user_id(), caller_user_id);
-                session.redacted_for_user_with_workflow_history(
-                    &member_user_id,
-                    runtime_state.durable_state_store(),
-                )
+                project_and_redact_session_for_list(runtime_state, session, caller_user_id)
             })
             .collect::<Result<Vec<_>, _>>()?,
     })
@@ -488,17 +500,21 @@ pub(crate) async fn execute_list_sessions_request(
     runtime_state: &KernelRuntimeState,
     _request: ListSessionsRequest,
 ) -> Result<LocalDaemonResponse, DaemonError> {
-    Ok(LocalDaemonResponse::SessionsListed {
-        sessions: runtime_state.list_sessions_for_read(),
-    })
+    let sessions = runtime_state
+        .list_sessions_for_read()
+        .into_iter()
+        .map(|session| project_session_agent_activity(runtime_state, session))
+        .collect();
+    Ok(LocalDaemonResponse::SessionsListed { sessions })
 }
 
 pub(crate) async fn execute_resolve_session_request(
     runtime_state: &KernelRuntimeState,
     request: ResolveSessionRequest,
 ) -> Result<LocalDaemonResponse, DaemonError> {
+    let session = runtime_state.resolve_session_for_read(request)?;
     Ok(LocalDaemonResponse::SessionResolved {
-        session: runtime_state.resolve_session_for_read(request)?,
+        session: project_session_agent_activity(runtime_state, session),
     })
 }
 
@@ -680,7 +696,8 @@ fn redacted_session_resolved_response(
         });
     }
     Ok(LocalDaemonResponse::SessionResolved {
-        session: session.redacted_for_user_with_workflow_history(caller_user_id, history)?,
+        session: project_session_agent_activity(runtime_state, session)
+            .redacted_for_user_with_workflow_history(caller_user_id, history)?,
     })
 }
 
@@ -828,6 +845,261 @@ mod tests {
         assert!(
             owner_sessions.iter().any(|item| item.id() == session_id),
             "cold non-member ListSessions must not poison session_projection and hide owner Rooms"
+        );
+    }
+
+    #[tokio::test]
+    async fn row2348_list_and_resolve_sessions_project_live_processing_without_leaking_to_private_collaborators(
+    ) {
+        let worktree =
+            crate::test_support::TestWorktree::new("session-read-row2348-live-processing");
+        let mut app = DaemonApp::bootstrap(DaemonConfig::for_tests()).expect("daemon should boot");
+        let (session, agent) = KernelSessionService::new(&mut app)
+            .create_session(worktree.session_request().with_alias("row2348-room"))
+            .expect("session should be created");
+        let session_id = session.id().to_string();
+        let agent_id = agent.id().to_string();
+        let workspace_id = session.workspace_id().to_string();
+        let run = app
+            .launch_provider(
+                LaunchProviderRequest::new(
+                    &session_id,
+                    "dev-stub",
+                    "dev-stub",
+                    "default",
+                    "default",
+                )
+                .with_agent_id(&agent_id),
+            )
+            .expect("provider run should launch");
+        let attachment_id = {
+            let mut sessions = app.sessions_mut();
+            app.attachments()
+                .attach(
+                    &mut sessions,
+                    crate::attachment::AttachRequest::new(
+                        &session_id,
+                        "cli-row2348",
+                        crate::attachment::ClientCapabilityLevel::FullTerminal,
+                    ),
+                )
+                .expect("attachment should attach")
+                .id()
+                .to_string()
+        };
+        // Add a private collaborator who cannot view agent trace: must still see idle/not processing.
+        {
+            let mut sessions = app.sessions_mut();
+            sessions
+                .create_session_invite(
+                    &session_id,
+                    "inv-row2348-private".to_string(),
+                    DEFAULT_LOCAL_USER_ID.to_string(),
+                    None,
+                    Some(1),
+                    crate::session::CollaborationLevel::Private,
+                )
+                .expect("private invite should create");
+            sessions
+                .join_session_invite(
+                    &session_id,
+                    "inv-row2348-private",
+                    "collab-private".to_string(),
+                    crate::session::unix_epoch_ms(),
+                )
+                .expect("private collaborator should join");
+        }
+        let prepared = crate::session::PromptQueueItem::new(
+            "pending-draft:row2348",
+            &attachment_id,
+            &agent_id,
+            "run a turn",
+            crate::session::PromptStatus::Queued,
+        );
+        let outcome = app
+            .prompt_owner_submit_prepared_prompt(&session_id, prepared, false)
+            .expect("prompt should submit");
+        let crate::session::PromptSubmissionOutcome::Started { prompt } = outcome else {
+            panic!("expected prompt to start immediately");
+        };
+        app.mark_active_prompt_delivery(
+            &session_id,
+            &agent_id,
+            prompt.id(),
+            crate::session::DurablePromptDeliveryPhase::Delivered,
+            Some(run.id().to_string()),
+            run.provider_session_id().map(str::to_string),
+        )
+        .expect("prompt delivery should record");
+        crate::transport::flow_control::note_prompt_started(&mut app, run.id());
+
+        let app = Arc::new(Mutex::new(app));
+        let runtime = owned_runtime_state(&app).await;
+        let projection = SessionStateProjectionStore::default();
+
+        let assert_agent_state = |room: &RuntimeSession,
+                                  want_processing: bool,
+                                  want_state: crate::agent::AgentState,
+                                  context: &str| {
+            let found = room
+                .agents()
+                .iter()
+                .find(|item| item.id() == agent_id)
+                .unwrap_or_else(|| panic!("{context}: agent missing"));
+            assert_eq!(
+                found.is_processing(),
+                want_processing,
+                "{context}: unexpected is_processing"
+            );
+            assert_eq!(found.state(), want_state, "{context}: unexpected state");
+        };
+
+        // 1. Cold projected ListSessions (populates projection cache without full snapshot builds).
+        let _ = KernelRuntimeState::take_session_snapshot_builds();
+        let LocalDaemonResponse::SessionsListed { sessions } =
+            projected_list_sessions_response(&runtime, &projection, DEFAULT_LOCAL_USER_ID)
+                .await
+                .expect("cold projected ListSessions should succeed")
+        else {
+            panic!("expected SessionsListed");
+        };
+        assert_eq!(KernelRuntimeState::take_session_snapshot_builds(), 0);
+        let cold_room = sessions.iter().find(|s| s.id() == session_id).unwrap();
+        assert_agent_state(
+            cold_room,
+            true,
+            crate::agent::AgentState::Working,
+            "cold projected ListSessions",
+        );
+
+        // 2. Warm projected ListSessions (reads from projection cache).
+        let LocalDaemonResponse::SessionsListed { sessions } =
+            projected_list_sessions_response(&runtime, &projection, DEFAULT_LOCAL_USER_ID)
+                .await
+                .expect("warm projected ListSessions should succeed")
+        else {
+            panic!("expected SessionsListed");
+        };
+        let warm_room = sessions.iter().find(|s| s.id() == session_id).unwrap();
+        assert_agent_state(
+            warm_room,
+            true,
+            crate::agent::AgentState::Working,
+            "warm projected ListSessions",
+        );
+
+        // 3. Direct execute_list_sessions_request.
+        let LocalDaemonResponse::SessionsListed { sessions } =
+            execute_list_sessions_request(&runtime, ListSessionsRequest)
+                .await
+                .expect("execute ListSessions should succeed")
+        else {
+            panic!("expected SessionsListed");
+        };
+        let direct_room = sessions.iter().find(|s| s.id() == session_id).unwrap();
+        assert_agent_state(
+            direct_room,
+            true,
+            crate::agent::AgentState::Working,
+            "execute ListSessions",
+        );
+
+        // 4. Warm projected ResolveSession and direct execute_resolve_session_request.
+        let LocalDaemonResponse::SessionResolved {
+            session: projected_resolved,
+        } = projected_resolve_session_response(
+            &runtime,
+            &projection,
+            &ResolveSessionRequest {
+                session_ref: "row2348-room".to_string(),
+                workspace_id: Some(workspace_id.clone()),
+            },
+            DEFAULT_LOCAL_USER_ID,
+        )
+        .expect("warm projected ResolveSession should hit cache")
+        .expect("warm projected ResolveSession should succeed")
+        else {
+            panic!("expected SessionResolved");
+        };
+        assert_agent_state(
+            &projected_resolved,
+            true,
+            crate::agent::AgentState::Working,
+            "warm projected ResolveSession",
+        );
+
+        let LocalDaemonResponse::SessionResolved {
+            session: direct_resolved,
+        } = execute_resolve_session_request(
+            &runtime,
+            ResolveSessionRequest {
+                session_ref: "row2348-room".to_string(),
+                workspace_id: Some(workspace_id),
+            },
+        )
+        .await
+        .expect("execute ResolveSession should succeed")
+        else {
+            panic!("expected SessionResolved");
+        };
+        assert_agent_state(
+            &direct_resolved,
+            true,
+            crate::agent::AgentState::Working,
+            "execute ResolveSession",
+        );
+
+        // 5. Private collaborator must NOT see owner's agent as processing.
+        let LocalDaemonResponse::SessionsListed {
+            sessions: collab_sessions,
+        } = projected_list_sessions_response(&runtime, &projection, "collab-private")
+            .await
+            .expect("collaborator ListSessions should succeed")
+        else {
+            panic!("expected SessionsListed");
+        };
+        let collab_room = collab_sessions
+            .iter()
+            .find(|s| s.id() == session_id)
+            .unwrap();
+        assert_agent_state(
+            collab_room,
+            false,
+            crate::agent::AgentState::Idle,
+            "private collaborator ListSessions",
+        );
+
+        // 6. Once the turn completes, ListSessions and ResolveSession return to not processing.
+        {
+            let mut guard = app.lock().await;
+            guard
+                .prompt_owner_complete_active_prompt_only(&session_id, &agent_id)
+                .expect("active prompt should complete");
+            crate::transport::flow_control::clear_prompt_activity(&mut guard, run.id());
+        }
+        projection.update_list(runtime.list_sessions_for_read());
+        let LocalDaemonResponse::SessionsListed {
+            sessions: idle_sessions,
+        } = projected_list_sessions_response(&runtime, &projection, DEFAULT_LOCAL_USER_ID)
+            .await
+            .expect("idle projected ListSessions should succeed")
+        else {
+            panic!("expected SessionsListed");
+        };
+        let idle_room = idle_sessions.iter().find(|s| s.id() == session_id).unwrap();
+        let idle_agent = idle_room
+            .agents()
+            .iter()
+            .find(|item| item.id() == agent_id)
+            .expect("idle agent present");
+        assert!(
+            !idle_agent.is_processing(),
+            "settled projected ListSessions must report is_processing = false"
+        );
+        assert_ne!(
+            idle_agent.state(),
+            crate::agent::AgentState::Working,
+            "settled projected ListSessions must not remain Working"
         );
     }
 }
