@@ -1330,3 +1330,84 @@ fn the_speech_library_runs_the_part_for_this_processor() {
         assert!(!has("AVX"), "{runs}");
     }
 }
+
+#[test]
+fn row2441_idle_same_owner_upload_gives_way_without_evicting_active() {
+    use std::time::{Duration, Instant};
+
+    let mut uploads = AudioUploads::default();
+    let t0 = Instant::now();
+    let chunk = pcm_base64(10);
+
+    // 1. Four actively receiving uploads (< 2 s untouched) must still reject a 5th with Busy.
+    for (idx, id) in ["a", "b", "c", "d"].iter().enumerate() {
+        uploads
+            .append_at(
+                OWNER,
+                id,
+                0,
+                &chunk,
+                t0 + Duration::from_millis(idx as u64 * 200),
+            )
+            .unwrap();
+    }
+    assert_eq!(
+        uploads.append_at(OWNER, "active-5", 0, &chunk, t0 + Duration::from_secs(1)),
+        Err(AudioError::Busy),
+        "must never evict uploads that are still actively receiving audio"
+    );
+
+    // 2. Keep "a" actively receiving at t+1.8 s while "b", "c", "d" stay untouched since t+0.2..0.6 s.
+    //    At t+2.7 s, "b" has been untouched longest (2.5 s >= 2 s) while "a" is active (0.9 s).
+    //    A 5th upload must evict "b" (NOT "a"!).
+    uploads
+        .append_at(OWNER, "a", 20, &chunk, t0 + Duration::from_millis(1800))
+        .unwrap();
+    uploads
+        .append_at(OWNER, "e", 0, &chunk, t0 + Duration::from_millis(2700))
+        .expect("oldest untouched same-owner upload must give way");
+    assert_eq!(
+        uploads.take(OWNER, "b"),
+        Err(AudioError::Unknown),
+        "oldest untouched upload 'b' must have been evicted"
+    );
+    assert_eq!(
+        uploads.take(OWNER, "a").map(|bytes| bytes.len()),
+        Ok(40),
+        "active upload 'a' must remain intact"
+    );
+
+    // 3. Another owner's untouched uploads must NEVER be evicted for a different owner.
+    let mut cross_owner = AudioUploads::default();
+    for id in ["o1", "o2", "o3", "o4"] {
+        cross_owner
+            .append_at("other-user", id, 0, &chunk, t0)
+            .unwrap();
+    }
+    assert_eq!(
+        cross_owner.append_at(OWNER, "mine", 0, &chunk, t0 + Duration::from_secs(10)),
+        Err(AudioError::Busy),
+        "must never evict another owner's uploads"
+    );
+
+    // 4. Ten abandoned uploads in a row (each untouched >= 2 s before its slot is needed),
+    //    followed by a good 11th recording: every press succeeds and the 11th holds its full PCM.
+    let mut seq = AudioUploads::default();
+    for i in 0..10u64 {
+        let now = t0 + Duration::from_millis(i * 700);
+        seq.append_at(OWNER, &format!("x-cancel-{i}"), 0, &chunk, now)
+            .unwrap_or_else(|err| panic!("cancel upload #{i} failed unexpectedly: {err:?}"));
+    }
+    let good_time = t0 + Duration::from_millis(10 * 700);
+    seq.append_at(OWNER, "good-final", 0, &chunk, good_time)
+        .expect("good recording after 10 abandoned uploads must succeed");
+    seq.append_at(
+        OWNER,
+        "good-final",
+        20,
+        &chunk,
+        good_time + Duration::from_millis(250),
+    )
+    .expect("subsequent chunk of good recording must succeed");
+    assert_eq!(seq.take(OWNER, "good-final").unwrap().len(), 40);
+}

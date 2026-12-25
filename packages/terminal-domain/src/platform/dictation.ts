@@ -7,7 +7,7 @@ export const DICTATION_MAX_AUDIO_BYTES = DICTATION_MAX_DURATION_SECONDS * 16_000
 export type DictationFailure =
   | "denied" | "microphoneUnavailable" | "micMuted" | "mobileData" | "noKernel" | "kernelUnreachable" | "kernelOutdated" | "modelNeeded"
   | "noKey" | "roomNeeded" | "vaultLocked" | "badKey" | "quota" | "network" | "serviceChanged"
-  | "noSpeech" | "tooLong" | "transcriptionFailed" | "aborted" | "stopped"
+  | "busy" | "noSpeech" | "tooLong" | "transcriptionFailed" | "aborted" | "stopped"
 
 export type DictationNotice =
   | Exclude<DictationFailure, "aborted" | "modelNeeded">
@@ -71,6 +71,7 @@ const messages: Record<DictationNotice, string> = {
   noKernel: "Dictation runs on your machine. Select a Room, or choose a machine in the Prompt bar, then try again.",
   kernelUnreachable: "Dictation could not reach your machine. Check that it is online and try again.",
   kernelOutdated: "This machine is too old for dictation. Update it, then try again.",
+  busy: "Too many recordings are in progress. Try again in a moment.",
   noSpeech: "No speech was heard. Try the microphone again and speak clearly.",
   transcriptionFailed: "Your machine could not transcribe that recording. Try the microphone again.",
   tooLong: "That recording reached the two-minute limit. Dictate in shorter parts.",
