@@ -2146,7 +2146,7 @@ export class KernelBrowserHost {
     if (!tabId) return;
     const tab = this.tabs.get(tabId);
     const hold = tab ? this.backgroundHolds.get(tab.target_id) : null;
-    if (!hold || this.agentBusy.has(tabId) || this.isTabWatched(tabId) || Date.now() - hold.usedAt <= this.backgroundIdleMs) return;
+    if (!hold || this.agentBusy.has(tabId) || this.isTabWatched(tabId) || this.isTabTransferring(tab) || Date.now() - hold.usedAt <= this.backgroundIdleMs) return;
     await this.releaseBackground(tab.target_id);
     if (!this.backgroundHolds.size && this.keepTimer) { clearInterval(this.keepTimer); this.keepTimer = null; }
   }
@@ -2181,7 +2181,7 @@ export class KernelBrowserHost {
     if (!tabId) return;
     const tab = this.tabs.get(tabId);
     if (!tab || tab.target_id === this.activeTarget || !this.backgroundHolds.has(tab.target_id)) return;
-    if (this.isTabWatched(tabId) || this.agentBusy.has(tabId)) return;
+    if (this.isTabWatched(tabId) || this.agentBusy.has(tabId) || this.isTabTransferring(tab)) return;
     const lastAgent = this.agentActivity.get(tabId);
     if (lastAgent !== undefined && now - lastAgent < this.backgroundIdleMs) return;
     void this.releaseBackground(tab.target_id).catch(() => {});
@@ -2241,7 +2241,8 @@ export class KernelBrowserHost {
   // Releases the holds of idle Tabs past the linger and asserts the rest; no timer runs without a hold.
   async keepBackground() {
     for (const [target, hold] of this.backgroundHolds) {
-      if (this.agentBusy.has(hold.tabId)) hold.usedAt = Date.now();
+      const tab = this.tabs.get(hold.tabId);
+      if (this.agentBusy.has(hold.tabId) || this.isTabTransferring(tab)) hold.usedAt = Date.now();
       else if (!this.isTabWatched(hold.tabId) && Date.now() - hold.usedAt > this.backgroundIdleMs) await this.releaseBackground(target);
     }
     if (!this.backgroundHolds.size) { clearInterval(this.keepTimer); this.keepTimer = null; }
@@ -2876,6 +2877,7 @@ export class KernelBrowserHost {
             await this.resumeDeferredRestore(stream.tab_id);
           } else if (subTab && !this.isDeferredUnloaded(stream.tab_id)) {
             await this.wakeForViewer(subTab.target_id);
+            if (subTab.target_id !== this.activeTarget) void this.holdBackground(subTab, { linger: false }).catch(() => {});
           }
         }
         return this.displaySessions.resume(command.subscription_id,scope,command.generation,binding);
@@ -2912,6 +2914,7 @@ export class KernelBrowserHost {
           await this.resumeDeferredRestore(stream.tab_id);
         } else if (subTab && !this.isDeferredUnloaded(stream.tab_id)) {
           await this.wakeForViewer(subTab.target_id);
+          if (subTab.target_id !== this.activeTarget) void this.holdBackground(subTab, { linger: false }).catch(() => {});
         }
       }
       stream.lastCreditAt=Date.now();stream.expires=Date.now()+60_000;this.armDisplayExpiry(stream);
@@ -3017,6 +3020,7 @@ export class KernelBrowserHost {
         await this.wakeTarget(waitTab?.target_id);
         this.resumeDeferredCrash(waitTab?.target_id);
         await this.resumeDeferredRestore(command.tab_id);
+        if (waitTab) await this.holdBackground(waitTab).catch(() => {});
       }
       return waitForPage(this, command, scope, signal);
     }
@@ -3091,6 +3095,7 @@ export class KernelBrowserHost {
       this.cpuGovernor?.register(id, { focused: stream.viewFocused, parked: Boolean(stream.parked) });
       this.timing('display_subscribe_whole_page', timestamp());
       this.armDisplayExpiry(stream);
+      if (tab.target_id !== this.activeTarget && !this.isDeferredUnloaded(tab.tab_id)) void this.holdBackground(tab, { linger: false }).catch(() => {});
       return { generation: this.generation, subscription_id: id, codec, bitrate: command.bitrate, device_scale_factor: scale, css_width: size.width, css_height: size.height };
     }));
     if (command.op === "close") {
