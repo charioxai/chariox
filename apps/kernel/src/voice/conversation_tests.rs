@@ -613,3 +613,144 @@ async fn conversation_end_succeeds_when_duplex_session_is_already_removed() {
         .await
         .expect("ending a conversation whose duplex session was already removed must return Ok");
 }
+
+#[tokio::test]
+async fn response_finished_closes_caption_line_and_returns_speaking_to_listening() {
+    let standin = StandInRealtime::start(&[ScriptMode::Normal]).await;
+    let dir = TestTempDir::new("conv-response-finished");
+    let sessions =
+        DuplexSessionManager::with_test_config(Arc::new(TestKeys), Some(standin.url.clone()), 2, 4);
+    let device = Arc::new(DeviceServices::new(DeviceEnvironment::without_buses(
+        dir.path(),
+    )));
+    let conversations = VoiceConversations::with_reconnect_backoffs(
+        Arc::clone(&sessions),
+        device,
+        vec![Duration::from_millis(10)],
+    );
+    let invoker: Arc<dyn AgentToolInvoker> = Arc::new(SlowPaneAgent {
+        started: Arc::new(Notify::new()),
+        release: Arc::new(Notify::new()),
+        reply: "ok".into(),
+    });
+    let view = conversations
+        .start(NewConversation {
+            owner_id: "owner-1".into(),
+            from_device_screen: false,
+            target: VoiceConversationTarget {
+                session_id: "room-1".into(),
+                agent_id: "agent-1".into(),
+            },
+            agent_name: "Assistant".into(),
+            provider_id: "openai".into(),
+            voice: Some("marin".into()),
+            vault: None,
+            invoker,
+        })
+        .await
+        .unwrap();
+    let mut feed = conversations
+        .subscribe_feed("owner-1", &view.conversation_id)
+        .expect("subscribe_feed returns feed receiver");
+    until("conn 1 ready", || {
+        !standin.received("session.update").is_empty()
+    })
+    .await;
+
+    let delta = base64::engine::general_purpose::STANDARD.encode(vec![0x10u8; 320]);
+    for frame in [
+        json!({ "type": "response.created" }),
+        json!({ "type": "response.output_audio.delta", "delta": delta }),
+        json!({ "type": "response.output_audio_transcript.done", "transcript": "First reply." }),
+        json!({ "type": "response.done" }),
+        json!({ "type": "response.created" }),
+        json!({ "type": "response.output_audio_transcript.done", "transcript": "Second reply." }),
+        json!({ "type": "response.done" }),
+    ] {
+        let _ = standin.send.send(frame);
+    }
+
+    let mut events = Vec::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Ok(event)) = tokio::time::timeout(Duration::from_millis(50), feed.recv()).await {
+            events.push(event);
+            let voice_count = events
+                .iter()
+                .filter(|e| {
+                    matches!(
+                        e,
+                        VoiceConversationFeedEvent::Caption {
+                            speaker: VoiceCaptionSpeaker::Voice,
+                            ..
+                        }
+                    )
+                })
+                .count();
+            if voice_count >= 2
+                && events.iter().any(|e| {
+                    matches!(
+                        e,
+                        VoiceConversationFeedEvent::State {
+                            state: VoiceConversationState::Listening
+                        }
+                    )
+                })
+            {
+                break;
+            }
+        }
+    }
+
+    let speaking_idx = events
+        .iter()
+        .position(|e| {
+            matches!(
+                e,
+                VoiceConversationFeedEvent::State {
+                    state: VoiceConversationState::Speaking
+                }
+            )
+        })
+        .expect("Speaking state emitted");
+    let listening_idx = events
+        .iter()
+        .rposition(|e| {
+            matches!(
+                e,
+                VoiceConversationFeedEvent::State {
+                    state: VoiceConversationState::Listening
+                }
+            )
+        })
+        .expect("Listening state emitted after ResponseFinished");
+    assert!(
+        listening_idx > speaking_idx,
+        "Listening must follow Speaking on ResponseFinished: {events:?}"
+    );
+
+    let voice_captions: Vec<(u64, String)> = events
+        .iter()
+        .filter_map(|e| match e {
+            VoiceConversationFeedEvent::Caption {
+                line,
+                speaker: VoiceCaptionSpeaker::Voice,
+                text,
+            } => Some((*line, text.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        voice_captions,
+        vec![
+            (0, "First reply.".to_owned()),
+            (1, "Second reply.".to_owned()),
+        ],
+        "ResponseFinished must close caption line so consecutive replies do not concatenate"
+    );
+
+    conversations
+        .end("owner-1", &view.conversation_id, "done")
+        .await
+        .unwrap();
+}

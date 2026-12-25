@@ -16,7 +16,9 @@ use super::download::{
 use super::engine::{SynthesizedAudio, TtsEngine};
 use super::pipewire::PipeWirePlayback;
 use super::remote::{CloudVoiceServices, CLOUD_TTS_SAMPLE_RATE_HZ};
-use super::spoken::{prepare_spoken_text, SpokenSummary, DEFAULT_MAX_SPOKEN_CHARS};
+use super::spoken::{
+    prepare_spoken_prose, prepare_spoken_text, SpokenSummary, DEFAULT_MAX_SPOKEN_CHARS,
+};
 use super::*;
 use crate::config::{CredentialVaultBackend, UserCredentialVaultConfig};
 use crate::test_temp_dir::TestTempDir;
@@ -406,6 +408,24 @@ fn spoken_text_cues_code_only_replies_and_keeps_identifiers() {
         let summary = prepare_spoken_text(raw, DEFAULT_MAX_SPOKEN_CHARS);
         assert_eq!(summary.text, "Selected en_US voice with clean emphasis.");
     }
+}
+
+#[test]
+fn spoken_prose_omits_code_tables_and_rules_without_fabricating_fallback() {
+    for raw in [
+        "```rust\nfn main() { println!(\"hi\"); }\n```\n",
+        "---",
+        "| col | val |\n|---|---|\n| a | 1 |",
+    ] {
+        let summary = prepare_spoken_prose(raw, DEFAULT_MAX_SPOKEN_CHARS);
+        assert_eq!(summary.text, "", "chunk {raw:?} should produce empty prose");
+        assert!(!summary.truncated);
+    }
+    let mixed = "Before the snippet.\n```python\ndef x():\n    return 1\n```\nAfter the snippet.";
+    assert_eq!(
+        prepare_spoken_prose(mixed, DEFAULT_MAX_SPOKEN_CHARS).text,
+        "Before the snippet. After the snippet."
+    );
 }
 
 #[test]

@@ -747,6 +747,17 @@ impl VoiceConversations {
             shared: Arc::clone(&conversation.shared),
         })
     }
+
+    /// Passive subscription to a conversation's feed events (does not keep `unwatched_grace` alive).
+    pub fn subscribe_feed(
+        &self,
+        owner_id: &str,
+        conversation_id: &str,
+    ) -> Option<broadcast::Receiver<VoiceConversationFeedEvent>> {
+        self.owned(owner_id, conversation_id)
+            .ok()
+            .map(|conversation| conversation.shared.feed.subscribe())
+    }
 }
 
 pub struct ConversationWatch {
@@ -1230,6 +1241,7 @@ async fn run_live_conversation(
                                     turn_tracker.on_response_started(false);
                                 }
                                 DuplexMark::ResponseFinished => {
+                                    captions.close_line();
                                     turn_tracker.on_response_finished(false);
                                     if shared.in_flight_agent_work.load(Ordering::SeqCst) == 0
                                         && shared.view().state == VoiceConversationState::Speaking
@@ -1383,7 +1395,7 @@ async fn read_aloud(
     mut replies: broadcast::Receiver<crate::voice::replies::ReplyText>,
     shared: Arc<Shared>,
 ) {
-    let mut splitter = crate::voice::replies::SentenceSplitter::default();
+    let mut splitter = crate::voice::replies::SentenceSplitter::starting_early();
     let mut captions = Captions::default();
     let mut unsaid = false;
     let reason = loop {
@@ -1400,11 +1412,21 @@ async fn read_aloud(
         };
         let mut failed = None;
         for sentence in sentences {
-            if let Some(caption) = captions.add(VoiceCaptionSpeaker::Voice, &format!("{sentence} "))
+            let prose = crate::voice::spoken::prepare_spoken_prose(
+                &sentence,
+                crate::voice::spoken::DEFAULT_MAX_SPOKEN_CHARS,
+            );
+            if prose.text.is_empty() {
+                continue;
+            }
+            if let Some(caption) =
+                captions.add(VoiceCaptionSpeaker::Voice, &format!("{} ", prose.text))
             {
                 let _ = shared.feed.send(caption);
             }
-            if let Err(error) = say(&voice, &owner_id, &sentence, vault.clone(), &shared).await {
+            if let Err(error) =
+                say_raw(&voice, &owner_id, &prose.text, vault.clone(), &shared).await
+            {
                 failed = Some(error.to_string());
                 break;
             }
@@ -1435,7 +1457,28 @@ pub(super) async fn say(
     vault: Option<UserCredentialVaultConfig>,
     shared: &Shared,
 ) -> Result<(), DaemonError> {
-    let utterance = voice.speak_text(owner_id, sentence, false, vault).await?;
+    say_with_mode(voice, owner_id, sentence, false, vault, shared).await
+}
+
+async fn say_raw(
+    voice: &Arc<crate::voice::VoiceService>,
+    owner_id: &str,
+    sentence: &str,
+    vault: Option<UserCredentialVaultConfig>,
+    shared: &Shared,
+) -> Result<(), DaemonError> {
+    say_with_mode(voice, owner_id, sentence, true, vault, shared).await
+}
+
+async fn say_with_mode(
+    voice: &Arc<crate::voice::VoiceService>,
+    owner_id: &str,
+    sentence: &str,
+    raw: bool,
+    vault: Option<UserCredentialVaultConfig>,
+    shared: &Shared,
+) -> Result<(), DaemonError> {
+    let utterance = voice.speak_text(owner_id, sentence, raw, vault).await?;
     shared.set_state(VoiceConversationState::Speaking);
     let mut offset = 0;
     loop {
