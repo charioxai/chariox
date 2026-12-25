@@ -1067,7 +1067,6 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringing
       if (phoneAssistant?.focused) return focus(phoneAssistant.key)
       // When a floating phone Assistant opened or sits parked beside the standalone Browser, keep the Browser composer aimed at that Assistant.
       if (phoneAssistant && navTab && featureId(navTab) === "browser") return focus(phoneAssistant.key)
-      return null
     }
     // The focused window's tab (as the navigation signature reads it). A window opened without a choice shows the person's own default;
     // it records that choice (assistants-window.tsx) at once, and never steals another person's assistant when none is marked default.

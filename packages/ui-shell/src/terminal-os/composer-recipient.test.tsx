@@ -61,33 +61,42 @@ test("Row 2401: recipientView keeps newly created assistant row even before list
   assert.equal(loading.kind, "pending")
 })
 
-test("Row 2401: Assistants window focused with stale selected key leaves 'Loading…' once the machine lists assistants without it", async t => {
-  const shell = await mount(t, {
-    shell: openProgram(initialShellState(), { programId: "assistants", kernelId: null, assistantKey: "k1/asst-gone" }),
-  })
-  shell.kernel.assistants = [assistantView(1, "Chief", true)]
-  await settle()
+test("Row 2401: Assistants window focused with stale selected key leaves 'Loading…' once the machine lists assistants without it (desktop and phone)", async t => {
+  for (const compact of [false, true]) {
+    await t.test(compact ? "phone" : "desktop", async st => {
+      const shell = await mount(st, {
+        compact,
+        shell: openProgram(initialShellState(), { programId: "assistants", kernelId: null, assistantKey: "k1/asst-gone" }),
+      })
+      shell.kernel.assistants = [assistantView(1, "Chief", true)]
+      await settle()
 
-  // Before the machine answers, the restored key is genuinely loading.
-  assert.equal(promptBar(shell.doc).dataset.composerRecipient, "pending:k1/asst-gone")
-  assert.equal(promptInput(shell.doc).placeholder, "Loading…")
-  assert.equal(promptInput(shell.doc).readOnly, true)
+      // Before the machine answers, the restored key is genuinely loading.
+      assert.equal(promptBar(shell.doc).dataset.composerRecipient, "pending:k1/asst-gone")
+      assert.equal(promptInput(shell.doc).placeholder, "Loading…")
+      assert.equal(promptInput(shell.doc).readOnly, true)
 
-  // The machine connects and sends its RoomListSnapshot without asst-gone.
-  await act(async () => { shell.kernel.setStatus({ state: "ready", protocol: 1041 }) })
-  await settle()
+      // The machine connects and sends its RoomListSnapshot without asst-gone.
+      await act(async () => { shell.kernel.setStatus({ state: "ready", protocol: 1041 }) })
+      await settle()
 
-  assert.equal(promptBar(shell.doc).dataset.composerRecipient, "removed:k1/asst-gone", "settled missing assistant must leave pending state")
-  assert.equal(promptInput(shell.doc).placeholder, "This assistant was removed")
-  assert.equal(promptInput(shell.doc).readOnly, false)
-  assert.ok(shell.doc.querySelector("[data-recipient-removed]"), "Prompt bar shows removed note")
-  assert.ok(shell.doc.querySelector("[data-assistant-removed]"), "Assistants window agrees the assistant was removed")
+      assert.equal(promptBar(shell.doc).dataset.composerRecipient, "removed:k1/asst-gone", "settled missing assistant must leave pending state")
+      assert.equal(promptInput(shell.doc).placeholder, "", "removed status is shown once in the note, not repeated as placeholder")
+      assert.equal(promptInput(shell.doc).readOnly, false)
+      assert.equal(shell.doc.querySelector("[data-recipient-removed]")?.textContent, "This assistant was removed. Choose another.")
+      assert.ok(shell.doc.querySelector("[data-assistant-removed]"), "Assistants window agrees the assistant was removed")
+      const newButton = shell.doc.querySelector<HTMLButtonElement>('[data-action="create-first-assistant"]')
+      assert.ok(newButton?.classList.contains("button-inverted"), "New assistant button uses DESIGN_SPEC inverted button")
+      assert.equal(newButton?.classList.contains("button-primary"), false, "New assistant button must not use undefined button-primary class")
 
-  // Choosing a live assistant switches cleanly to it.
-  await shell.click('[data-assistant-item="k1/asst-1"]')
-  await settle()
-  assert.equal(promptBar(shell.doc).dataset.composerRecipient, "assistant:k1/asst-1")
-  assert.equal(promptInput(shell.doc).placeholder, "Ask Chief…")
+      // Choosing a live assistant switches cleanly to it and sends to its thread.
+      await shell.click('[data-assistant-item="k1/asst-1"]')
+      await settle()
+      assert.equal(promptBar(shell.doc).dataset.composerRecipient, "assistant:k1/asst-1")
+      assert.equal(promptInput(shell.doc).placeholder, "Ask Chief…")
+      assert.equal(shell.doc.querySelector("[data-recipient-removed]"), null)
+    })
+  }
 })
 
 test("Row 2401: Assistants window focused with stale selected key leaves 'Loading…' even when the machine has zero assistants", async t => {
@@ -111,7 +120,8 @@ test("Row 2401: Assistants window focused with a key from a removed machine sett
   await settle()
 
   assert.equal(promptBar(shell.doc).dataset.composerRecipient, "removed:k-removed/asst-1")
-  assert.equal(promptInput(shell.doc).placeholder, "This assistant was removed")
+  assert.equal(promptInput(shell.doc).placeholder, "")
+  assert.equal(shell.doc.querySelector("[data-recipient-removed]")?.textContent, "This assistant was removed. Choose another.")
   assert.equal(promptInput(shell.doc).readOnly, false)
 })
 

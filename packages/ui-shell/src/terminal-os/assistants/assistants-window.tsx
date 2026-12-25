@@ -281,15 +281,14 @@ export const AssistantsWindow = memo(function AssistantsWindow({
           <div className="assistants-empty-canvas" data-assistants-empty data-assistant-removed={selectedRemoved || undefined}>
             <h2>{selectedRemoved ? "This assistant was removed" : "No assistant selected"}</h2>
             <p>{selectedRemoved ? "Choose another assistant in the list, or create one." : "Create an assistant to orchestrate Rooms, machines, and agents from one conversation."}</p>
-            <button
-              type="button"
-              className="button-primary"
+            <ActionButton
+              kind="inverted"
               data-action="create-first-assistant"
               onClick={() => onCreate((activeMachineFilter as KernelId | null) ?? kernels[0]?.id ?? null)}
             >
               <Icon name="plus" />
               <span>New assistant</span>
-            </button>
+            </ActionButton>
           </div>
         )}
       </div>
