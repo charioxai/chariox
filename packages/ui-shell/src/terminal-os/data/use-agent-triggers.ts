@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-import { useEffect, useMemo, useState } from "react"
+import { useCallback, useEffect, useMemo, useState } from "react"
 import { requestVisitorAccess, type AgentRef, type Navigator, type RoomBanner, type VisitorPermission } from "@chariox/terminal-domain"
 import { useOptimisticAction } from "./use-action.js"
 
@@ -119,5 +119,10 @@ export function useAgentTriggers(navigator: Navigator, agent: AgentRef, banners:
     })
   }, [banners, predictions, allowed])
 
-  return { banners: shownBanners, toggle: toggle.run, remove: remove.run, newKey: newKey.run, allow: allow.run }
+  const ask = useCallback(
+    (request: Record<string, unknown>) => navigator.requestKernel(agent.kernelId, request),
+    [navigator, agent.kernelId],
+  )
+
+  return { banners: shownBanners, toggle: toggle.run, remove: remove.run, newKey: newKey.run, allow: allow.run, ask }
 }
