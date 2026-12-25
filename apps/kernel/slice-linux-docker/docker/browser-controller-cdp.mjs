@@ -2094,6 +2094,32 @@ export class BrowserCdpClient {
   }
 }
 
+// RFC 6455 §5.5: a WebSocket close control frame payload is at most 125 bytes
+// (2-byte status code + up to 123 UTF-8 bytes of reason).
+const WEBSOCKET_CLOSE_NORMAL = 1000;
+const WEBSOCKET_CLOSE_REASON_MAX_BYTES = 123;
+
+function boundedWebSocketCloseReason(reason) {
+  if (reason === undefined || reason === null) {
+    return "";
+  }
+  const text = String(reason);
+  if (Buffer.byteLength(text, "utf8") <= WEBSOCKET_CLOSE_REASON_MAX_BYTES) {
+    return text;
+  }
+  let bounded = "";
+  let bytes = 0;
+  for (const ch of text) {
+    const chBytes = Buffer.byteLength(ch, "utf8");
+    if (bytes + chBytes > WEBSOCKET_CLOSE_REASON_MAX_BYTES) {
+      break;
+    }
+    bounded += ch;
+    bytes += chBytes;
+  }
+  return bounded;
+}
+
 export class CdpConnection {
   constructor(socket, requestTimeoutMs = DEFAULT_REQUEST_TIMEOUT_MS) {
     this.socket = socket;
@@ -2222,7 +2248,12 @@ export class CdpConnection {
     this.closed = true;
     this.failPending("browser_cdp_shutdown", this.closeReason);
     if (this.socket.readyState === 0 || this.socket.readyState === 1) {
-      this.socket.close(this.closeReason);
+      const closeReason = boundedWebSocketCloseReason(this.closeReason);
+      if (closeReason) {
+        this.socket.close(WEBSOCKET_CLOSE_NORMAL, closeReason);
+      } else {
+        this.socket.close(WEBSOCKET_CLOSE_NORMAL);
+      }
     }
   }
 
