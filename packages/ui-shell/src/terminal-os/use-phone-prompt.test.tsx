@@ -44,3 +44,51 @@ test("the page and a window beside the prompt keep its height also when only its
   told.forEach(tell => tell(true, 52)); await settled()
   assert.deepEqual([kept(".desktop"), kept(".panel")], ["52px", "52px"])
 })
+
+test("row 2275: phone window blur clears stale prompt focus while desktop keeps it", async t => {
+  const previousMatchMedia = window.matchMedia
+  t.after(() => { window.matchMedia = previousMatchMedia })
+  const run = async (compact: boolean) => {
+    window.matchMedia = ((media: string) => ({ matches: compact && media.includes("max-width"), media, addEventListener() {}, removeEventListener() {} })) as unknown as typeof window.matchMedia
+    const host = document.body.appendChild(document.createElement("div"))
+    host.className = "shell"
+    const root = createRoot(host)
+    const storage = { read: () => undefined, write: () => ({ saved: true }) } as unknown as ClientStorage
+    const Shell = () => {
+      const prompt = usePhonePrompt(storage, "person-1")
+      return <div className="prompt-bar" ref={prompt.bar}><textarea data-prompt-input="" /><button type="button" className="send-button">Send</button></div>
+    }
+    try {
+      await act(async () => { root.render(<Shell />) })
+      const input = host.querySelector<HTMLTextAreaElement>("[data-prompt-input]")!
+      const send = host.querySelector<HTMLButtonElement>(".send-button")!
+      await act(async () => { input.focus() })
+      assert.equal(document.activeElement, input)
+      await act(async () => { window.dispatchEvent(new window.FocusEvent("blur")) })
+      const afterWindowBlur = document.activeElement
+      // Even if something focuses the field again while the phone window is still blurred,
+      // a pointerdown on Send (outside the textarea) clears that stale focus before window focus returns.
+      let afterBlurredPointerDown = document.activeElement
+      if (compact) {
+        await act(async () => { input.focus() })
+        assert.equal(document.activeElement, input)
+        await act(async () => { send.dispatchEvent(new window.Event("pointerdown", { bubbles: true })) })
+        afterBlurredPointerDown = document.activeElement
+        // A pointerdown directly inside the textarea keeps focus so tapping into text opens the bar.
+        await act(async () => { input.focus() })
+        await act(async () => { input.dispatchEvent(new window.Event("pointerdown", { bubbles: true })) })
+        assert.equal(document.activeElement, input, "tapping into the textarea itself must not blur it")
+        await act(async () => { window.dispatchEvent(new window.FocusEvent("focus")) })
+      }
+      return { afterWindowBlur, afterBlurredPointerDown, input }
+    } finally {
+      await act(async () => { root.unmount() })
+      host.remove()
+    }
+  }
+  const phone = await run(true)
+  assert.notEqual(phone.afterWindowBlur, phone.input, "phone window blur clears stale textarea activeElement")
+  assert.notEqual(phone.afterBlurredPointerDown, phone.input, "pointerdown on Send while phone window is blurred clears stale textarea focus")
+  const desktop = await run(false)
+  assert.equal(desktop.afterWindowBlur, desktop.input, "desktop window blur preserves textarea activeElement for keyboard users")
+})

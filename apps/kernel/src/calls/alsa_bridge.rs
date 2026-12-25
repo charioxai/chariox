@@ -30,6 +30,8 @@ pub const DEFAULT_ALSA_PLAYBACK_BUFFER_US: u32 = 240_000;
 /// Default ALSA playback start delay (120 ms = 6 periods): strictly positive and inside the 160 ms
 /// `PlaybackPacer` pre-fill so `aplay` begins hardware DMA smoothly with 40 ms extra cushion.
 pub const DEFAULT_ALSA_PLAYBACK_START_DELAY_US: u32 = 120_000;
+/// How far ahead of its sound a player of the phone's sound service is.
+const SOUND_SERVICE_LATENCY_MS: u32 = 60;
 /// Maximum queued PCM writes for the dedicated `aplay` OS writer thread (~960 ms of 20 ms frames).
 /// Control commands (`FinishTurn`, `StopImmediate`, `Shutdown`) bypass this cap on an unbounded
 /// channel so barge-in and shutdown can never deadlock behind a wedged ALSA write.
@@ -53,6 +55,9 @@ pub struct AlsaCallConfig {
     pub playback_start_delay_us: u32,
     pub arecord_binary: String,
     pub aplay_binary: String,
+    /// Plays as an ordinary program of the sound service (`pacat`), on whichever output counts there, instead of on
+    /// `playback_device`.
+    pub sound_service_player: Option<String>,
 }
 
 impl AlsaCallConfig {
@@ -127,6 +132,7 @@ impl CallAudioCapture for SliceCallAudioCapture {
 pub struct AlsaCallBridge {
     arecord_binary: String,
     aplay_binary: String,
+    pacat_binary: String,
     capture_period_us: u32,
     capture_buffer_us: u32,
     playback_period_us: u32,
@@ -149,6 +155,7 @@ impl AlsaCallBridge {
         Self {
             arecord_binary: arecord.into(),
             aplay_binary: aplay.into(),
+            pacat_binary: "pacat".to_string(),
             capture_period_us: DEFAULT_ALSA_PERIOD_US,
             capture_buffer_us: DEFAULT_ALSA_CAPTURE_BUFFER_US,
             playback_period_us: DEFAULT_ALSA_PERIOD_US,
@@ -157,7 +164,23 @@ impl AlsaCallBridge {
         }
     }
 
-    pub(super) fn streams(&self, handle: &BridgeHandle) -> Result<AlsaCallConfig, DaemonError> {
+    #[cfg(test)]
+    pub(super) fn with_sound_service_player(mut self, pacat: impl Into<String>) -> Self {
+        self.pacat_binary = pacat.into();
+        self
+    }
+
+    /// The call's format with the sound going to the phone's sound service, like that of any other program.
+    pub(super) fn sound_service_streams(
+        &self,
+        handle: &BridgeHandle,
+    ) -> Result<AlsaCallConfig, DaemonError> {
+        let mut config = self.streams(handle)?;
+        config.sound_service_player = Some(self.pacat_binary.clone());
+        Ok(config)
+    }
+
+    fn streams(&self, handle: &BridgeHandle) -> Result<AlsaCallConfig, DaemonError> {
         let config = AlsaCallConfig {
             capture_device: handle.capture_source.clone(),
             playback_device: handle.playback_target.clone(),
@@ -170,6 +193,7 @@ impl AlsaCallBridge {
             playback_start_delay_us: self.playback_start_delay_us,
             arecord_binary: self.arecord_binary.clone(),
             aplay_binary: self.aplay_binary.clone(),
+            sound_service_player: None,
         };
         config.validate()?;
         Ok(config)
@@ -359,32 +383,47 @@ fn spawn_aplay_process(
     pauses: &Arc<PlaybackPauses>,
     epoch: Instant,
 ) -> Result<ActivePlayback, DaemonError> {
-    let mut command = crate::process_spawn::command(&config.aplay_binary);
+    let (player, output) = match &config.sound_service_player {
+        Some(pacat) => (pacat, "the phone's sound service"),
+        None => (&config.aplay_binary, config.playback_device.as_str()),
+    };
+    let mut command = crate::process_spawn::command(player);
+    if config.sound_service_player.is_some() {
+        // It names no output, so its sound goes where the call goes, also in the middle of a word. Its own volume stays at
+        // full: how loud a call is, the phone sets for everything on that output at once.
+        command
+            .args(["--playback", "--raw", "--format=s16le"])
+            .arg(format!("--rate={}", config.sample_rate_hz))
+            .arg(format!("--channels={}", config.channels))
+            .arg(format!("--latency-msec={SOUND_SERVICE_LATENCY_MS}"))
+            .arg("--volume=65536")
+            .arg("--client-name=Chariox agent in a call")
+            .arg("--property=state.restore-props=false");
+    } else {
+        command
+            .arg("-D")
+            .arg(&config.playback_device)
+            .arg("-t")
+            .arg("raw")
+            .arg("-f")
+            .arg("S16_LE")
+            .arg("-r")
+            .arg(config.sample_rate_hz.to_string())
+            .arg("-c")
+            .arg(config.channels.to_string())
+            .arg(format!("--period-time={}", config.playback_period_us))
+            .arg(format!("--buffer-time={}", config.playback_buffer_us))
+            .arg(format!("--start-delay={}", config.playback_start_delay_us))
+            .arg("-");
+    }
     command
-        .arg("-D")
-        .arg(&config.playback_device)
-        .arg("-t")
-        .arg("raw")
-        .arg("-f")
-        .arg("S16_LE")
-        .arg("-r")
-        .arg(config.sample_rate_hz.to_string())
-        .arg("-c")
-        .arg(config.channels.to_string())
-        .arg(format!("--period-time={}", config.playback_period_us))
-        .arg(format!("--buffer-time={}", config.playback_buffer_us))
-        .arg(format!("--start-delay={}", config.playback_start_delay_us))
-        .arg("-")
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
     let mut child = command.spawn().map_err(|error| {
         super::refuse(
             "calls_audio_playback_failed",
-            format!(
-                "Cannot start call audio playback `{}` on `{}`: {error}.",
-                config.aplay_binary, config.playback_device
-            ),
+            format!("Cannot start call audio playback `{player}` on `{output}`: {error}."),
             true,
         )
     })?;
@@ -423,8 +462,28 @@ fn spawn_aplay_process(
     })
 }
 
-fn kill_active_playback(active: Option<ActivePlayback>) {
+/// The running player's process, so that a stop reaches it while its writer waits for it to take more sound.
+type RunningPlayer = Arc<Mutex<Option<u32>>>;
+
+fn lock_player(player: &RunningPlayer) -> MutexGuard<'_, Option<u32>> {
+    player
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Ends the player at once. Its process is reaped only after `player` was emptied under this lock, so the number is still
+/// its own.
+fn end_player(player: &RunningPlayer) {
+    let running = lock_player(player);
+    if let Some(process) = *running {
+        // SAFETY: plain kill(2) on a child of this process that is not reaped yet.
+        unsafe { libc::kill(process as libc::pid_t, libc::SIGKILL) };
+    }
+}
+
+fn kill_active_playback(active: Option<ActivePlayback>, player: &RunningPlayer) {
     if let Some(mut active) = active {
+        lock_player(player).take();
         drop(active.stdin);
         terminate_and_reap(&mut active.child);
         // Detach the stderr underrun-counter thread on forced stop so a grandchild or plugin
@@ -435,10 +494,13 @@ fn kill_active_playback(active: Option<ActivePlayback>) {
 
 fn drain_active_playback(
     active: Option<ActivePlayback>,
+    player: &RunningPlayer,
     generation: &AtomicU64,
     expected_gen: u64,
 ) {
     if let Some(mut active) = active {
+        // From here on this loop ends it: it looks at `generation` every few milliseconds.
+        lock_player(player).take();
         // Close stdin gracefully so `aplay` finishes playing its buffered tail into the DSP
         // and exits cleanly instead of sitting open to suffer idle-gap ALSA DMA XRUNs.
         drop(active.stdin);
@@ -484,18 +546,28 @@ fn run_aplay_writer(
     epoch: Instant,
     spawns: Arc<AtomicU64>,
     last_error: Arc<Mutex<Option<String>>>,
+    player: RunningPlayer,
 ) {
     let mut active: Option<ActivePlayback> = None;
     let ensure_ready = |active: &mut Option<ActivePlayback>| -> Result<(), String> {
         if let Some(proc) = active.as_mut() {
-            if proc.child.try_wait().ok().flatten().is_some() {
-                kill_active_playback(active.take());
+            let ended = {
+                let mut running = lock_player(&player);
+                let ended = proc.child.try_wait().ok().flatten().is_some();
+                if ended {
+                    running.take();
+                }
+                ended
+            };
+            if ended {
+                kill_active_playback(active.take(), &player);
             }
         }
         if active.is_none() {
             pauses.reset();
             match spawn_aplay_process(&config, &underruns, &pauses, epoch) {
                 Ok(proc) => {
+                    *lock_player(&player) = Some(proc.child.id());
                     *active = Some(proc);
                     spawns.fetch_add(1, Ordering::Relaxed);
                 }
@@ -524,7 +596,7 @@ fn run_aplay_writer(
                 if cmd_gen == generation.load(Ordering::Acquire)
                     && active.as_ref().is_some_and(|proc| proc.written)
                 {
-                    kill_active_playback(active.take());
+                    kill_active_playback(active.take(), &player);
                 }
                 let _ = ack.send(());
             }
@@ -549,11 +621,14 @@ fn run_aplay_writer(
                     })
                 });
                 if let Err(error) = write_result {
-                    kill_active_playback(active.take());
-                    *last_error
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner()) =
-                        Some(format!("Call audio playback write failed: {error}."));
+                    kill_active_playback(active.take(), &player);
+                    // A stop that ended the player in the middle of this write is no failure.
+                    if cmd_gen == generation.load(Ordering::Acquire) {
+                        *last_error
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                            Some(format!("Call audio playback write failed: {error}."));
+                    }
                 }
             }
             WriterCommand::FinishTurn {
@@ -562,19 +637,19 @@ fn run_aplay_writer(
                 if cmd_gen != generation.load(Ordering::Acquire) {
                     continue;
                 }
-                drain_active_playback(active.take(), &generation, cmd_gen);
+                drain_active_playback(active.take(), &player, &generation, cmd_gen);
             }
             WriterCommand::StopImmediate { ack } => {
-                kill_active_playback(active.take());
+                kill_active_playback(active.take(), &player);
                 let _ = ack.send(());
             }
             WriterCommand::Shutdown => {
-                kill_active_playback(active.take());
+                kill_active_playback(active.take(), &player);
                 break;
             }
         }
     }
-    kill_active_playback(active.take());
+    kill_active_playback(active.take(), &player);
 }
 
 /// Outbound [`CallAudioSink`] streaming 16 kHz mono s16le PCM to `aplay` on the DSP uplink port.
@@ -594,6 +669,7 @@ pub struct AlsaCallAudioSink {
     underruns: Arc<AtomicU64>,
     spawns: Arc<AtomicU64>,
     last_error: Arc<Mutex<Option<String>>>,
+    player: RunningPlayer,
 }
 
 impl AlsaCallAudioSink {
@@ -612,6 +688,8 @@ impl AlsaCallAudioSink {
         let thread_pauses = Arc::clone(&pauses);
         let thread_spawns = Arc::clone(&spawns);
         let thread_err = Arc::clone(&last_error);
+        let player = RunningPlayer::default();
+        let thread_player = Arc::clone(&player);
         let writer = std::thread::Builder::new()
             .name("call-aplay-writer".to_string())
             .spawn(move || {
@@ -625,6 +703,7 @@ impl AlsaCallAudioSink {
                     epoch,
                     thread_spawns,
                     thread_err,
+                    thread_player,
                 );
             })
             .ok();
@@ -636,6 +715,7 @@ impl AlsaCallAudioSink {
             underruns,
             spawns,
             last_error,
+            player,
         }
     }
 
@@ -753,6 +833,7 @@ impl CallAudioSink for AlsaCallAudioSink {
 
     fn stop_playback(&self) -> Result<(), DaemonError> {
         self.generation.fetch_add(1, Ordering::AcqRel);
+        end_player(&self.player);
         let _ = self
             .last_error
             .lock()
@@ -783,6 +864,7 @@ impl CallAudioSink for AlsaCallAudioSink {
 impl Drop for AlsaCallAudioSink {
     fn drop(&mut self) {
         self.generation.fetch_add(1, Ordering::AcqRel);
+        end_player(&self.player);
         if let Some(sender) = self.tx_lock().take() {
             let _ = sender.send(WriterCommand::Shutdown);
         }

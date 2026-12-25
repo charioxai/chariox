@@ -867,3 +867,84 @@ test("row 2249: Rooms overview shows the home bar above the sheet and closes on 
   assert.equal(Boolean(doc.querySelector('.service-window-overview [aria-label="Rooms"]')), false, "home swipe closes Rooms overview without pressing Back")
   assert.equal(host.dataset.phoneOverlay, undefined, "overlay marker clears after home swipe")
 })
+
+test("row 2387: memo PhoneStatusBar started locked still runs edge swipes and latest onDesk after unlock", async t => {
+  const { createRoot } = await import("react-dom/client")
+  const { DataProvider } = await import("./data/data-context.js")
+  const { default: PhoneStatusBar } = await import("./phone-status-bar.js")
+  const prevAct = (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT
+  ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
+  const dialogProto = window.HTMLDialogElement?.prototype as (HTMLDialogElement & { showModal?: () => void; close?: () => void }) | undefined
+  const prevShowModal = dialogProto?.showModal
+  const prevClose = dialogProto?.close
+  if (dialogProto && !dialogProto.showModal) {
+    dialogProto.showModal = function showModal() { this.setAttribute("open", "") }
+    dialogProto.close = function close() { this.removeAttribute("open") }
+  }
+  const host = document.createElement("div")
+  host.className = "terminal-os"
+  host.dataset.phoneWindow = "true"
+  host.innerHTML = `<div class="shell" data-phone-window="true"><main class="desktop" data-desk-active="true"><div class="desktop-home" inert></div><div class="window-layer"><section class="window-frame" data-window-id="w-locked"></section></div></main><aside class="dock"></aside><div class="prompt-bar"></div></div>`
+  document.body.appendChild(host)
+  const mountNode = document.createElement("div")
+  host.prepend(mountNode)
+  const root = createRoot(mountNode)
+  t.after(async () => {
+    await act(async () => root.unmount())
+    host.remove()
+    if (dialogProto) {
+      if (prevShowModal) dialogProto.showModal = prevShowModal
+      else delete (dialogProto as Partial<HTMLDialogElement>).showModal
+      if (prevClose) dialogProto.close = prevClose
+      else delete (dialogProto as Partial<HTMLDialogElement>).close
+    }
+    ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = prevAct
+  })
+
+  const none = { state: "missing" as const }
+  const holders: readonly never[] = []
+  const store = { view: () => none, holders: () => holders, subscribe: () => () => {}, put: () => {} } as unknown as Parameters<typeof DataProvider>[0]["store"]
+  const navigator = {
+    kernels: { subscribe: () => () => {}, get: () => ({ byId: {} }) },
+    watchKernelResource: () => () => {},
+    requestKernel: async () => ({ Device: { result: { op: "areas", areas: [] } } }),
+  } as unknown as Parameters<typeof PhoneStatusBar>[0]["navigator"]
+  const kernelId = id("k1")
+
+  let firstDeskCalls = 0
+  let secondDeskCalls = 0
+  const firstDesk = () => { firstDeskCalls += 1 }
+  const secondDesk = () => { secondDeskCalls += 1 }
+
+  const renderBar = (locked: boolean, onDesk: () => void) => (
+    <DataProvider store={store}>
+      <PhoneStatusBar
+        navigator={navigator}
+        kernel={kernelId}
+        height={32}
+        locked={locked}
+        onDesk={onDesk}
+        onSettings={() => {}}
+        cards={[]}
+        openApp={() => {}}
+      />
+    </DataProvider>
+  )
+
+  // First render with locked=true (page started while the phone is locked).
+  await act(async () => { root.render(renderBar(true, firstDesk)) })
+  // Unlock and update onDesk (as happens when the page unlocks or re-renders).
+  await act(async () => { root.render(renderBar(false, secondDesk)) })
+
+  const edge = host.querySelector<HTMLElement>(".phone-home-edge")!
+  const bar = host.querySelector<HTMLElement>(".phone-status-bar")!
+  assert.ok(edge && bar, "PhoneStatusBar mounted edge and status bar")
+  edge.getBoundingClientRect = () => ({ top: 896, bottom: 912, left: 0, right: 432, width: 432, height: 16, x: 0, y: 896, toJSON() {} })
+
+  await act(async () => { swipe(edge, 908, 720) })
+  assert.equal(firstDeskCalls, 0, "stale first onDesk must not be called")
+  assert.equal(secondDeskCalls, 1, "bottom home swipe after unlock must call latest onDesk")
+
+  await act(async () => { swipe(bar, 10, 112) })
+  assert.ok(host.querySelector("dialog[aria-label='Quick settings']"), "top pull-down after unlock must open Quick settings")
+})

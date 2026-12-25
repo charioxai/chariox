@@ -12,7 +12,8 @@ import { id } from "../../shell-test-support.js"
 import { CallVoiceRow } from "./call-voice-row.js"
 
 const settle = () => act(async () => { await new Promise(resolve => setTimeout(resolve, 25)) })
-const noCredit = "Live voice was unavailable: Your OpenAI account has no API credit. Add credit at platform.openai.com, or remove the key in Settings → Voice. The phone's voice was used."
+const reason = "Your OpenAI account has no API credit. Add credit at platform.openai.com or choose Standard."
+const noCredit = `This call used Standard. ${reason}`
 const agentCall = (started_at_ms: number, voice_fallback?: string) => ({
   call_id: `call-${started_at_ms}`, direction: "incoming", number: "+12025550123", state: "ended", handler: { kind: "agent", instruction: "Answer" },
   started_at_ms, answered_at_ms: started_at_ms + 1, audit: { voice_mode: voice_fallback ? "cascade" : "duplex", voice_fallback: voice_fallback ?? null },
@@ -122,7 +123,7 @@ test("only the last call of the agent says that the account has no credit", asyn
   state.calls = [agentCall(2000, noCredit), agentCall(1000)]
   const page = await show()
   assert.equal(page.shown(), "Live (no credit)")
-  assert.equal(page.note(), `Last call: ${noCredit}`)
+  assert.equal(page.note(), `The last call used Standard. ${reason}`)
   await page.close()
   // A later call with the live voice, and an old call without a key that is saved by now, leave nothing to say.
   for (const calls of [[agentCall(3000), agentCall(2000, noCredit)], [agentCall(4000, "Unlock this phone's Vault to use live voice on calls.")]]) {

@@ -402,7 +402,11 @@ def start(command):
     command = list(command)
     window, box = splash()
     proximity = Proximity()
-    screen = ScreenGuard()
+    inset = parse_qs(urlsplit(command[1]).query).get("top_inset", ["0"])[0]
+    screen = ScreenGuard(
+        status_height=int(inset) if inset.isdecimal() and len(inset) <= 3 else 0,
+        page_scale=float(os.getenv("CHARIOX_KIOSK_PAGE_SCALE") or 1),
+    )
     covers = (proximity.window, screen.window)
     offline_at = time.monotonic() + 30
     use_atspi = os.environ.get("CHARIOX_KIOSK_AT_SPI") == "1" or "--force-renderer-accessibility" in command

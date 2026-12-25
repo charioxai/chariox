@@ -154,8 +154,14 @@ test("modal BrowserDialog (confirm) still takes focus and dismisses on backdrop 
     shellRoot.remove()
   })
 
+  let belowPressed = 0
+  const recordBelow = () => { belowPressed += 1 }
   await act(async () => {
-    root.render(<BrowserDialog dialog={dialog} controller={controller} viewport={viewport} />)
+    root.render(
+      <div onClick={recordBelow}>
+        <BrowserDialog dialog={dialog} controller={controller} viewport={viewport} />
+      </div>,
+    )
   })
 
   assert.equal(viewport.querySelector(".kernel-browser-offer-layer"), null)
@@ -166,10 +172,28 @@ test("modal BrowserDialog (confirm) still takes focus and dismisses on backdrop 
 
   const layer = viewport.querySelector<HTMLElement>(".kernel-browser-dialog-layer")
   assert.ok(layer)
-  await act(async () => {
-    layer.dispatchEvent(new window.MouseEvent("pointerdown", { bubbles: true, cancelable: true }))
-  })
-  assert.deepEqual(answers, ["dismiss"])
+  pageControl.addEventListener("click", recordBelow)
+  try {
+    await act(async () => {
+      layer.dispatchEvent(new window.MouseEvent("pointerdown", { bubbles: true, cancelable: true, button: 0, clientX: 10, clientY: 10 }))
+    })
+    assert.deepEqual(answers, [], "backdrop press must not dismiss on pointerdown")
+    assert.equal(layer.isConnected, true, "backdrop must remain mounted on pointerdown")
+    await act(async () => {
+      layer.dispatchEvent(new window.MouseEvent("pointerup", { bubbles: true, cancelable: true, button: 0, clientX: 10, clientY: 10 }))
+    })
+    assert.deepEqual(answers, [], "backdrop press must not dismiss before click")
+    assert.equal(layer.isConnected, true, "backdrop must remain mounted through pointerup so click lands on it")
+    const endClick = new window.MouseEvent("click", { bubbles: true, cancelable: true, button: 0, clientX: 10, clientY: 10 })
+    await act(async () => {
+      layer.dispatchEvent(endClick)
+    })
+    assert.deepEqual(answers, ["dismiss"], "backdrop press must dismiss exactly once at gesture end")
+    assert.equal(endClick.defaultPrevented, true, "backdrop dismissal click must prevent default")
+    assert.equal(belowPressed, 0, "backdrop dismissal must not press controls underneath")
+  } finally {
+    pageControl.removeEventListener("click", recordBelow)
+  }
 })
 
 test("Overlay with beside and deferFocus does not steal focus after animation frame", async (t) => {

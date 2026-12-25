@@ -70,6 +70,7 @@ test("a failed request can be retried and an outside press dismisses the flyout"
   fireEvent.click(await screen.findByText("Try again"))
   await screen.findByText("Ready")
   fireEvent.pointerDown(document.body)
+  fireEvent.click(document.body)
   assert.deepEqual(actions, ["dismiss"])
 })
 

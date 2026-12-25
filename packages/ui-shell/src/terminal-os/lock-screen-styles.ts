@@ -31,7 +31,7 @@ export const lockScreenStyles = `
 .terminal-os .device-lock-screen:focus-visible {
   outline: 0;
 }
-/* The cover needs pointerup for swipe-to-unlock. Only the list should pan vertically; never pinch-zoom the lock screen. */
+/* Keep vertical pan off the cover while allowing horizontal gestures; only the list scrolls vertically, and never pinch-zoom the lock screen. */
 .terminal-os .device-lock-screen[data-lock-stage="cover"] {
   touch-action: pan-x;
 }

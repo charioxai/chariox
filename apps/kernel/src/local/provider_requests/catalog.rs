@@ -3,9 +3,9 @@ use super::super::api::ProviderCatalogExecutionLocation;
 use crate::config::DaemonConfig;
 use crate::error::DaemonError;
 use crate::provider::{
-    claude_provider_catalog_cached, default_provider_command_catalogs, resolve_claude_executable,
-    resolve_opencode_executable, CodexClient, OpenCodeClient, OpenCodeProviderCatalog,
-    OpenCodeProviderInfo, ProviderAuthStatus,
+    claude_provider_catalog_cached_with_max_age, default_provider_command_catalogs,
+    resolve_claude_executable, resolve_opencode_executable, CodexClient, OpenCodeClient,
+    OpenCodeProviderCatalog, OpenCodeProviderInfo, ProviderAuthStatus,
 };
 use crate::runtime::bounded_process::BoundedCommandExt as _;
 use chariox_relay::protocol::RelayMachinePresence;
@@ -27,10 +27,12 @@ mod opencode_model_cache;
 use crate::runtime::bounded_process::capture as probe_capture;
 pub(crate) use opencode_model_cache::prepare_opencode_model_cache;
 
-// Merged provider catalog stays fresh for 5 minutes; explicit login/logout,
-// profile changes, and binary upgrades invalidate it immediately, avoiding
-// repeated background catalog refresh loops every few seconds on idle devices.
-pub(crate) const PROVIDER_CATALOG_CACHE_TTL: Duration = Duration::from_secs(300);
+// Silent/unasked merged provider catalog renewal waits 24 hours; explicit
+// login/logout, profile changes, and binary upgrades invalidate it immediately.
+pub(crate) const PROVIDER_CATALOG_CACHE_TTL: Duration = Duration::from_secs(24 * 3600);
+// Opening the model picker renews lists older than 5 minutes (showing the old
+// list immediately and running one shared refresh per account).
+pub(crate) const PROVIDER_CATALOG_PICKER_FRESH_TTL: Duration = Duration::from_secs(300);
 
 pub(crate) fn provider_command_catalogs_response() -> Result<LocalDaemonResponse, DaemonError> {
     Ok(LocalDaemonResponse::ProviderCommandCatalogs {
@@ -44,10 +46,13 @@ pub(crate) fn provider_command_catalogs_response() -> Result<LocalDaemonResponse
 pub(crate) enum CatalogLoad {
     /// A client (or an explicit account request) reads the catalog.
     Requested,
+    /// Model picker opened: renew provider caches older than this age.
+    RefreshIfOlderThan(Duration),
     /// The kernel warms its own copy before any client asks.
     Warmup,
 }
 
+#[cfg(test)]
 pub(crate) fn load_provider_catalog(
     config: DaemonConfig,
     registry: crate::account_profile::ProviderAccountProfileRegistry,
@@ -86,17 +91,22 @@ pub(crate) fn load_provider_catalog_for(
     }
     check_catalog_load_cancelled()?;
 
+    let max_age = match load {
+        CatalogLoad::RefreshIfOlderThan(limit) => Some(limit),
+        CatalogLoad::Requested | CatalogLoad::Warmup => None,
+    };
     let selected_profiles =
         resolve_catalog_profiles_for(&config, &registry, &owner_user_id, &request, load)?;
     let claude_catalog = if let Some(profile) = selected_profiles.get("claude") {
         let environment =
             registry.resolve_environment(&profile.owner_user_id, "claude", &profile.profile_id)?;
         let cache_root = config.private_runtime_state_root();
-        claude_provider_catalog_cached(
+        claude_provider_catalog_cached_with_max_age(
             &cache_root,
             &profile.owner_user_id,
             &profile.profile_id,
             &environment,
+            max_age,
         )
     } else {
         // Signed-out or unselected Claude keeps its offline provider entries in
@@ -125,11 +135,12 @@ pub(crate) fn load_provider_catalog_for(
         // list just read would count as outdated.
         let result =
             crate::provider::hand_over_opencode_sign_ins(&opencode_environment).and_then(|()| {
-                crate::provider::load_or_fetch_opencode_catalog(
+                crate::provider::load_or_fetch_opencode_catalog_with_max_age(
                     &cache_root,
                     &opencode_profile.owner_user_id,
                     &opencode_profile.profile_id,
                     &opencode_environment,
+                    max_age,
                     || {
                         crate::provider::ensure_opencode_account_endpoint(
                             &opencode_profile.owner_user_id,
@@ -178,11 +189,12 @@ pub(crate) fn load_provider_catalog_for(
             &antigravity_profile.profile_id,
         )?;
         let cache_root = config.private_runtime_state_root();
-        let antigravity_catalog = crate::provider::antigravity_provider_catalog_cached(
+        let antigravity_catalog = crate::provider::antigravity_provider_catalog_cached_with_max_age(
             &cache_root,
             &antigravity_profile.owner_user_id,
             &antigravity_profile.profile_id,
             &antigravity_environment,
+            max_age,
         );
         check_catalog_load_cancelled()?;
         catalogs.push(antigravity_catalog);
@@ -391,7 +403,7 @@ fn resolve_catalog_profiles_for(
             && focus_provider != Some(provider)
             && !overrides.contains_key(provider)
             && !(provider == "opencode"
-                && load == CatalogLoad::Requested
+                && load != CatalogLoad::Warmup
                 && resolve_opencode_executable().is_ok())
         {
             continue;

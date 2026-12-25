@@ -457,7 +457,7 @@ export async function openMirror2RegionSurface(element: HTMLElement, size: [numb
       if (signal?.aborted) { abort(); return }
       iframe.addEventListener('load', ready, { once: true }); signal?.addEventListener('abort', abort, { once: true })
       iframe.setAttribute('sandbox', 'allow-same-origin')
-      iframe.srcdoc = '<!doctype html><meta http-equiv="Content-Security-Policy" content="default-src \'none\'; script-src \'none\'; style-src \'unsafe-inline\'"><style>html,body{margin:0;overflow:hidden;background:transparent}</style><video muted autoplay></video>'
+      iframe.srcdoc = '<!doctype html><meta http-equiv="Content-Security-Policy" content="default-src \'none\'; script-src \'none\'; img-src data:; style-src \'unsafe-inline\'"><style>html,body{margin:0;overflow:hidden;background:transparent}</style><video muted autoplay></video>'
     })
     if (!iframe.contentDocument) throw Error('opaque frame surface unavailable')
     video = iframe.contentDocument.querySelector('video')!

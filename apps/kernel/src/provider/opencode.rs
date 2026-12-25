@@ -19,9 +19,13 @@ mod settings_folder;
 mod sign_ins;
 pub(crate) mod window;
 
+#[cfg(test)]
 pub(crate) use catalog_cache::{
-    get_cached_opencode_skills, load_or_fetch_opencode_catalog, opencode_cache_profile_generation,
-    store_cached_opencode_skills, CachedOpenCodeSkills,
+    age_opencode_catalog_cache_for_test, expire_opencode_catalog_cache_for_test,
+};
+pub(crate) use catalog_cache::{
+    get_cached_opencode_skills, load_or_fetch_opencode_catalog_with_max_age,
+    opencode_cache_profile_generation, store_cached_opencode_skills, CachedOpenCodeSkills,
 };
 pub use catalog_endpoint::opencode_catalog_endpoint;
 pub(super) use catalog_endpoint::OpenCodeCatalogStartup;

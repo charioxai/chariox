@@ -32,7 +32,7 @@ const entry = (id: string) => ({
 }) as unknown as InboxEntry
 
 const quietKernels = new Set<KernelId>(), loadedKernels = new Set(["k1" as KernelId]), targets = {} as BannerTargets
-const waiting = [{ entries: [], loadedKernels, doNotDisturb: false, quietKernels }]
+const waiting = [{ entries: [], loadedKernels, doNotDisturb: false, quietKernels, call: null, hidden: false, unlocked: null }], neverLocked = { current: null }
 
 /** The banners of a page on which each movement ends when the test says so; `moves: false` is a page without movement. */
 async function banners(t: { after(run: () => unknown): void }, moves: boolean) {
@@ -46,7 +46,7 @@ async function banners(t: { after(run: () => unknown): void }, moves: boolean) {
     else delete (window.HTMLElement.prototype as { getAnimations?: unknown }).getAnimations
   })
   return {
-    show: (entries: readonly InboxEntry[], hidden = false) => act(async () => root.render(<NotificationBanners waiting={waiting} entries={entries} loadedKernels={loadedKernels} doNotDisturb={false} quietKernels={quietKernels} hidden={hidden} compact targets={targets} />)),
+    show: (entries: readonly InboxEntry[], hidden = false) => act(async () => root.render(<NotificationBanners waiting={waiting} entries={entries} loadedKernels={loadedKernels} doNotDisturb={false} quietKernels={quietKernels} call={null} unlocked={neverLocked} hidden={hidden} compact targets={targets} />)),
     close: () => act(async () => page.querySelector<HTMLElement>("[data-action='close-notification-banner']")!.click()),
     end: () => act(async () => { for (const end of ends.splice(0)) end() }),
     standing: () => [...page.querySelectorAll("[data-notification-banner] [data-banner-title]")].map(node => node.textContent),
@@ -83,10 +83,10 @@ test("row 1912: the lock screen takes a banner away at once, also one that is le
   await page.show([entry("one")])
   await page.show([entry("one")], true)
   assert.deepEqual([page.standing().length, page.leaving().length], [0, 0])
-  await page.show([entry("one")])
+  await page.show([entry("four")])
   await page.close()
   assert.equal(page.leaving().length, 1)
-  await page.show([entry("one")], true)
+  await page.show([entry("four")], true)
   assert.equal(page.leaving().length, 0)
   await page.show([entry("two"), entry("three")])
   await page.close()
@@ -158,7 +158,7 @@ async function cardAndBanners(t: { after(run: () => unknown): void }, compact = 
   const watch = new window.MutationObserver(changes => { for (const change of changes) for (const added of change.addedNodes) for (const title of (added as Element).querySelectorAll?.("[data-notification-banner] [data-banner-title]") ?? []) seen.push(title.textContent ?? "") })
   watch.observe(page, { childList: true, subtree: true })
   t.after(async () => { watch.disconnect(); await act(async () => root.unmount()); page.remove(); globals.AudioContext = real })
-  const draw = (card: React.ReactNode, entries: readonly InboxEntry[]) => act(async () => root.render(<div className="shell"><div className="shell-overlay" />{card}<NotificationBanners waiting={waiting} entries={entries} loadedKernels={loadedKernels} doNotDisturb={false} quietKernels={quietKernels} hidden={false} compact={compact} targets={targets} /></div>))
+  const draw = (card: React.ReactNode, entries: readonly InboxEntry[]) => act(async () => root.render(<div className="shell"><div className="shell-overlay" />{card}<NotificationBanners waiting={waiting} entries={entries} loadedKernels={loadedKernels} doNotDisturb={false} quietKernels={quietKernels} call={null} unlocked={neverLocked} hidden={false} compact={compact} targets={targets} /></div>))
   return {
     draw, titles, seen,
     show: async (requests: readonly PasskeyPopupEntry[], entries: readonly InboxEntry[], focus: PasskeyPopupState["focus"] = null) => {

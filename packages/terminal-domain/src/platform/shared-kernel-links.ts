@@ -199,13 +199,22 @@ export function shareKernelLinks(open: (kernelId: KernelId) => KernelLink, liven
     }
     const sent = sharedSend(link, new Map())
     const stopEvents = link.onEvent((event, source) => {
+      const locked = deviceLockedIn(event)
+      if (locked === true) {
+        // Locking stops private subscriptions while `kernel_resources` stays open; the lock event proves the link is alive
+        // without broadcasting a `ready` status recovery that would trigger locked RPCs.
+        heard = liveness.now(); proofs++; failedProbes = 0
+        streamInterrupted = false
+        hearLock(true)
+        return
+      }
       // A Room stream can drop while control stays ready. Its next real reply must wake the waiting views too.
-      if (event.event === "transport_closed" && source) streamInterrupted = true
+      // Ending a single subscription on an open lane (e.g. device lock) is not a link interruption and recovers on its own subscription.
+      if (event.event === "transport_closed" && source && (event as { readonly closeReason?: unknown }).closeReason !== "kernel subscription ended") streamInterrupted = true
       // Transport notifications originate in the client and cannot prove the kernel is alive.
       if (!event.event.startsWith("transport_") && event.event !== "display_transport_lost") hear()
       // The kernel's own heartbeat is the presence evidence Cloud itself counts: whoever remembers presence refreshes it here.
       if (event.event === "heartbeat") heartbeat?.(kernelId)
-      const locked = deviceLockedIn(event)
       if (locked !== null) hearLock(locked)
     })
     const stopStatus = link.onStatus(changed => {
@@ -273,8 +282,10 @@ export function shareKernelLinks(open: (kernelId: KernelId) => KernelLink, liven
         const asked = unlocks
         let answer: unknown
         try { answer = await sent(request, options) } catch (error) {
-          if (refusedByKernel(error)) hear()
-          if (withheldByDeviceLock(error)) refusedWhileLocked(asked)
+          if (withheldByDeviceLock(error)) {
+            heard = liveness.now(); proofs++; failedProbes = 0
+            refusedWhileLocked(asked)
+          } else if (refusedByKernel(error)) hear()
           throw error
         }
         hear()

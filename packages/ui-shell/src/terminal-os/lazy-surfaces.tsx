@@ -9,6 +9,7 @@ import { loadCarriedPane } from "./carry-layer.js"
 import { ChunkLoadFailed } from "./chunk-load-failed.js"
 import { withWindowDecoders } from "./data/window-decoders.js"
 import { deferredChunk, useDeferredChunk } from "./deferred-chunk.js"
+import { useOutsidePressDismiss } from "./dismiss-gesture.js"
 import { loadMarkdownLibrary } from "./markdown-library-chunk.js"
 import { loadNotificationCenter } from "./notification-center/notification-center-chunk.js"
 import { loadNotificationBanners } from "./use-notification-banners.js"
@@ -33,13 +34,13 @@ export function openedSurface<M extends object, P extends object>(scope: string,
 
 /** While a popover's code loads it is not drawn yet, but Esc and a click elsewhere already close it (so it never opens after them). */
 export const DismissWhileLoading = memo(function DismissWhileLoading({ anchor, onClose }: { readonly anchor: HTMLElement | null; readonly onClose: () => void }) {
+  useOutsidePressDismiss(() => anchor?.ownerDocument, Boolean(anchor), target => Boolean(anchor?.contains(target)), onClose)
   useEffect(() => {
     const doc = anchor?.ownerDocument
     if (!doc) return
     const key = (event: KeyboardEvent) => { if (event.key === "Escape") onClose() }
-    const down = (event: PointerEvent) => { if (!anchor.contains(event.target as Node)) onClose() }
-    doc.addEventListener("keydown", key); doc.addEventListener("pointerdown", down, { capture: true, passive: true })
-    return () => { doc.removeEventListener("keydown", key); doc.removeEventListener("pointerdown", down, true) }
+    doc.addEventListener("keydown", key)
+    return () => { doc.removeEventListener("keydown", key) }
   }, [anchor, onClose])
   return null
 })

@@ -57,11 +57,22 @@ function joinOrigin(senderLabel: string, machineLabel: string | null): string {
     : senderLabel
 }
 
+/** This device's own machine and when it last unlocked this screen. Only its cards are held back until then, and it shares this page's clock. */
+export interface BannerUnlock { readonly kernel: string; readonly atMs: number }
+
+/**
+ * What the owner's phones do: a call rings, a call rang and is not known to be answered or over yet (`settles`), a call goes on, or none
+ * of it. Every device reads it from the same kernel cards and calls.
+ */
+export type BannerCall = "rings" | "settles" | "runs" | null
+
 export interface BannerQueueState {
   readonly baselinedKernels: ReadonlySet<string>
   /** Each arrival this terminal has seen (`arrivalOf`), and the key of each card it has seen; the queue holds card keys. */
   readonly seenArrivals: ReadonlySet<string>
   readonly queue: readonly string[]
+  /** The queued cards that waited while a call rang: they come once the call is over, without a sound. Never a card that is not queued. */
+  readonly waited: ReadonlySet<string>
 }
 
 /**
@@ -73,7 +84,8 @@ function arrivalOf(entry: InboxEntry): string {
   return `${entry.key}\u0000${raisedAtMs(entry)}`
 }
 
-const raisedAtMs = (entry: InboxEntry) => entry.card.kind === "notice" ? entry.card.notice.createdAtMs : entry.card.interaction.requestedAtMs
+const raisedAtMs = (entry: InboxEntry): number =>
+  entry.card.kind === "notice" ? entry.card.notice.createdAtMs : entry.card.interaction.requestedAtMs
 
 /** The entry raised last; of two raised in the same moment, the one that stands later. */
 export const newestBanner = (entries: readonly InboxEntry[]): InboxEntry | undefined =>
@@ -97,7 +109,7 @@ function seenArrival(entry: InboxEntry, seen: ReadonlySet<string>): boolean {
 }
 
 export function emptyBannerQueueState(): BannerQueueState {
-  return { baselinedKernels: new Set(), seenArrivals: new Set(), queue: [] }
+  return { baselinedKernels: new Set(), seenArrivals: new Set(), queue: [], waited: new Set() }
 }
 
 function explicitAppMode(
@@ -337,6 +349,9 @@ export function bannerContent(entry: InboxEntry, options?: { readonly locked?: b
  * - Enqueues each genuinely new arrival of a banner-worthy card once per terminal (`seenArrivals`, `arrivalOf`).
  * - Drops any queued banner whose card left the Inbox (answered/withdrawn/handled on any client).
  * - Suppresses banners during Do Not Disturb (this device's, or the card's machine's) without replaying them later.
+ * - Raises nothing for what came while this screen was locked (`hidden`), also when the unlocked phone gets to read it only now
+ *   (`unlocked`): the locked phone has lit up and sounded for it already, and it stands in the Notification center.
+ * - Notes which cards waited while a call rang (`waited`).
  */
 export function reconcileBannerQueue(
   state: BannerQueueState,
@@ -347,9 +362,13 @@ export function reconcileBannerQueue(
     readonly quietKernels?: ReadonlySet<string>
     readonly appModes?: ReadonlyMap<string, AppNotificationMode>
     readonly preferences?: NotificationDeliveryPreferences
+    readonly call?: BannerCall
+    readonly hidden?: boolean
+    readonly unlocked?: BannerUnlock | null
   },
 ): BannerQueueState {
-  const quiet = (entry: InboxEntry) => isQuietEntry(entry, options)
+  const quiet = (entry: InboxEntry) => options.hidden === true || isQuietEntry(entry, options)
+  const cameLocked = (entry: InboxEntry) => entry.kernel.id === options.unlocked?.kernel && raisedAtMs(entry) < options.unlocked.atMs
   const worthyKeys = new Set(
     entries
       .filter(entry => !quiet(entry) && isBannerWorthyEntry(entry, options.appModes, options.preferences))
@@ -391,11 +410,12 @@ export function reconcileBannerQueue(
   }
 
   const queuedSet = new Set(queue)
+  const arrived = new Set<string>()
   const additions: string[] = []
   for (const entry of entries) {
     if (!baselinedKernels.has(entry.kernel.id)) continue
     if (seenArrival(entry, seenArrivals)) continue
-    if (quiet(entry)) {
+    if (quiet(entry) || cameLocked(entry)) {
       markSeen(entry)
       changed = true
       continue
@@ -403,6 +423,7 @@ export function reconcileBannerQueue(
     if (!isBannerWorthyEntry(entry, options.appModes, options.preferences)) continue
     markSeen(entry)
     changed = true
+    arrived.add(entry.key)
     if (!queuedSet.has(entry.key)) {
       queuedSet.add(entry.key)
       additions.push(entry.key)
@@ -410,7 +431,18 @@ export function reconcileBannerQueue(
   }
 
   if (additions.length > 0) queue = [...queue, ...additions]
-  return changed ? { baselinedKernels, seenArrivals, queue } : state
+  const waited = new Set(options.call === "rings" ? queue : queue.filter(key => state.waited.has(key) && !arrived.has(key)))
+  if (!changed && waited.size === state.waited.size) return state
+  return { baselinedKernels, seenArrivals, queue, waited }
+}
+
+/**
+ * The queued cards whose banners may come now. While a call rings there is none: the first thing a person sees and hears is the call. Nor
+ * while it settles: the notice of a missed call comes then, and only the end of the call says that it may sound.
+ */
+export function bannerKeysNow(state: BannerQueueState, call: BannerCall): readonly string[] {
+  if (call === "rings" || call === "settles") return []
+  return call === null ? state.queue : state.queue.filter(key => !state.waited.has(key))
 }
 
 /**
@@ -468,9 +500,12 @@ export function bannerToFront(state: BannerQueueState, key: string): BannerQueue
 /** Hides a banner locally on this terminal without removing or marking the card in the center. */
 export function dismissBannerKey(state: BannerQueueState, key: string): BannerQueueState {
   if (!state.queue.includes(key)) return state
+  const waited = new Set(state.waited)
+  waited.delete(key)
   return {
     baselinedKernels: state.baselinedKernels,
     seenArrivals: state.seenArrivals,
     queue: state.queue.filter(item => item !== key),
+    waited,
   }
 }

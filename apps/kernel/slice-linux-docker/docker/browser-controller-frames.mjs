@@ -113,6 +113,13 @@ export class BrowserFrameSessions {
     for (const [id, entry] of this.sessions) if (entry.frameId === frameId && entry.connection === connection) return id;
     return null;
   }
+  sessionsForTarget(targetId, connection) {
+    const sessions = [];
+    for (const [id, entry] of this.sessions) {
+      if (entry.targetId === targetId && (!connection || entry.connection === connection)) sessions.push(id);
+    }
+    return sessions;
+  }
   removeTarget(targetId) {
     return this.removeWhere((entry) => entry.targetId === targetId);
   }
