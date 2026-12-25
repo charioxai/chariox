@@ -62,14 +62,11 @@ fn configured_temp_parent_from(explicit: Option<&str>, tmpdir: Option<&str>) -> 
     None
 }
 
-#[cfg(any(test, feature = "test-support"))]
 fn temp_parent(home: &Path) -> PathBuf {
-    // Unit-test homes own their scratch and remove it with the test fixture.
-    home.to_path_buf()
-}
-
-#[cfg(not(any(test, feature = "test-support")))]
-fn temp_parent(_home: &Path) -> PathBuf {
+    if crate::is_test_harness() {
+        // Unit-test homes own their scratch and remove it with the test fixture.
+        return home.to_path_buf();
+    }
     if let Some(parent) = configured_temp_parent() {
         return parent;
     }

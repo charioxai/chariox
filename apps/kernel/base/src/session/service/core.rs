@@ -8,11 +8,15 @@ mod publication;
 
 impl SessionService {
     pub fn new(config: &DaemonConfig) -> Self {
-        #[cfg(any(test, feature = "test-support"))]
-        let prompt_id_allocator = PromptIdAllocator::default();
-        #[cfg(not(any(test, feature = "test-support")))]
-        let prompt_id_allocator =
-            PromptIdAllocator::persistent(config.kernel_prompt_counter_path());
+        Self::new_with_test_harness(config, crate::is_test_harness())
+    }
+
+    fn new_with_test_harness(config: &DaemonConfig, test_harness: bool) -> Self {
+        let prompt_id_allocator = if test_harness {
+            PromptIdAllocator::default()
+        } else {
+            PromptIdAllocator::persistent(config.kernel_prompt_counter_path())
+        };
         let mut service = Self::for_durable_replay(&config.daemon_id);
         service.host_machine_id.clone_from(&config.host_machine_id);
         service.prompt_id_allocator = prompt_id_allocator;
@@ -2052,4 +2056,45 @@ fn stable_hash(value: &str) -> u64 {
         .fold(0xcbf29ce484222325, |hash, byte| {
             (hash ^ u64::from(*byte)).wrapping_mul(0x100000001b3)
         })
+}
+
+#[cfg(test)]
+mod prompt_allocator_tests {
+    use super::*;
+
+    #[test]
+    fn session_service_persists_prompt_ids_across_restart_when_not_in_test_harness() {
+        let dir = crate::test_temp_dir::TestTempDir::new("session-service-prompt-counter");
+        let mut config = DaemonConfig::new("daemon-restart", "machine", "tester");
+        config.user_config.state.path = Some(dir.path().join("state.db").display().to_string());
+
+        let first = SessionService::new_with_test_harness(&config, false);
+        assert_eq!(first.next_prompt_id(), "prompt-1");
+        assert_eq!(first.next_prompt_id(), "prompt-2");
+        assert!(config.kernel_prompt_counter_path().exists());
+        drop(first);
+
+        let restarted = SessionService::new_with_test_harness(&config, false);
+        let after_restart = restarted.next_prompt_id();
+        let after_restart_number: u64 = after_restart
+            .strip_prefix("prompt-")
+            .expect("prompt prefix")
+            .parse()
+            .expect("numeric prompt id");
+        assert!(
+            after_restart_number > 2,
+            "prompt id after restart must advance past prior block, got {after_restart}"
+        );
+    }
+
+    #[test]
+    fn session_service_keeps_prompt_ids_in_memory_in_test_harness() {
+        let dir = crate::test_temp_dir::TestTempDir::new("session-service-prompt-counter-test");
+        let mut config = DaemonConfig::new("daemon-test", "machine", "tester");
+        config.user_config.state.path = Some(dir.path().join("state.db").display().to_string());
+
+        let service = SessionService::new_with_test_harness(&config, true);
+        assert_eq!(service.next_prompt_id(), "prompt-1");
+        assert!(!config.kernel_prompt_counter_path().exists());
+    }
 }

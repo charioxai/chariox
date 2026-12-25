@@ -12,7 +12,7 @@ impl ProviderRunActorMailbox {
 
     #[cfg(any(test, feature = "test-support"))]
     fn terminate_completion_timeout(&self) -> Duration {
-        if self.production_terminate_wait.load(Ordering::Relaxed) {
+        if !crate::is_test_harness() || self.production_terminate_wait.load(Ordering::Relaxed) {
             PROVIDER_RUN_TERMINATE_COMPLETION_TIMEOUT
         } else {
             PROVIDER_RUN_TERMINATE_COMPLETION_TEST_TIMEOUT

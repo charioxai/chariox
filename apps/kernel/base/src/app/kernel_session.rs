@@ -304,13 +304,19 @@ impl<'a> KernelSessionService<'a> {
             if !self.app.kernel_ref_is_local(&kernel_ref) {
                 // It waits for another machine, which this caller's app lock would then wait
                 // for too: `KernelRuntimeState::spawn_agent` places it without the lock.
-                #[cfg(not(any(test, feature = "test-support")))]
-                let placed = Err(DaemonError::InternalInvariant {
-                    operation: "agent.spawn",
-                    message: "an agent on another kernel is placed by the runtime".to_string(),
-                });
-                #[cfg(any(test, feature = "test-support"))]
-                let placed = self.app.spawn_worker_agent(request, &kernel_ref, authorize);
+                let placed = if crate::is_test_harness() {
+                    #[cfg(any(test, feature = "test-support"))]
+                    {
+                        self.app.spawn_worker_agent(request, &kernel_ref, authorize)
+                    }
+                    #[cfg(not(any(test, feature = "test-support")))]
+                    unreachable!()
+                } else {
+                    Err(DaemonError::InternalInvariant {
+                        operation: "agent.spawn",
+                        message: "an agent on another kernel is placed by the runtime".to_string(),
+                    })
+                };
                 return self.finish_remote_spawn(obligation.as_deref(), &kernel_ref, placed);
             }
         }
