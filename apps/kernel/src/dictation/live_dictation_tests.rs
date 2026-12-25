@@ -1428,7 +1428,7 @@ async fn remote_and_local_linear_gain_lifts_minus_32_dbfs_speech_with_dc_offset_
     let mut local_samples = audio::pcm16_to_f32(&pcm);
     let gain_db = audio::normalize_speech_pcm(&mut local_samples);
     assert!(
-        gain_db >= 11.5 && gain_db <= 12.1,
+        (11.5..=12.1).contains(&gain_db),
         "expected local linear gain of ~+12 dB, got {gain_db:.2} dB"
     );
     let local_rms = (local_samples

@@ -141,6 +141,7 @@ impl DictationService {
         &self.dir
     }
 
+    #[cfg(test)]
     pub(crate) fn new(dir: PathBuf) -> Arc<Self> {
         let better = models::Better::for_this_machine(&dir);
         Self::with_models(
@@ -174,6 +175,7 @@ impl DictationService {
         Self::with_models(dir, spec, engine, None)
     }
 
+    #[cfg(test)]
     fn with_models(
         dir: PathBuf,
         spec: ModelSpec,
@@ -583,18 +585,18 @@ impl DictationService {
                     })?;
                 let languages = remote_languages.clone();
                 kernel
-                    .spawn_blocking(move || {
+                    .spawn_blocking(move || -> Result<String, Box<(bool, DaemonError)>> {
                         let _permit = permit;
                         let key =
                             match read_provider_key(&owner_owned, provider, service.vault.as_ref())
                             {
                                 Ok(key) => key,
-                                Err(error) => return Err((true, error)),
+                                Err(error) => return Err(Box::new((true, error))),
                             };
                         service
                             .services
                             .transcribe_caller(provider, &key, &pcm_owned, &languages)
-                            .map_err(|error| (false, error))
+                            .map_err(|error| Box::new((false, error)))
                     })
                     .await
             };
@@ -605,26 +607,28 @@ impl DictationService {
                         language: remote_languages.label(),
                     });
                 }
-                Ok(Err((true, error))) => {
-                    crate::logging::info_with_fields(
-                        "dictation.caller",
-                        "remote caller speech key unavailable; falling back to local model",
-                        serde_json::json!({
-                            "provider": format!("{provider:?}").to_ascii_lowercase(),
-                            "error_code": error_code_of(&error),
-                        }),
-                    );
-                }
-                Ok(Err((false, error))) => {
-                    crate::logging::warn_with_fields(
-                        "dictation.caller",
-                        "remote caller speech failed; falling back to local model",
-                        serde_json::json!({
-                            "provider": format!("{provider:?}").to_ascii_lowercase(),
-                            "error_code": error_code_of(&error),
-                        }),
-                    );
-                }
+                Ok(Err(boxed)) => match *boxed {
+                    (true, error) => {
+                        crate::logging::info_with_fields(
+                            "dictation.caller",
+                            "remote caller speech key unavailable; falling back to local model",
+                            serde_json::json!({
+                                "provider": format!("{provider:?}").to_ascii_lowercase(),
+                                "error_code": error_code_of(&error),
+                            }),
+                        );
+                    }
+                    (false, error) => {
+                        crate::logging::warn_with_fields(
+                            "dictation.caller",
+                            "remote caller speech failed; falling back to local model",
+                            serde_json::json!({
+                                "provider": format!("{provider:?}").to_ascii_lowercase(),
+                                "error_code": error_code_of(&error),
+                            }),
+                        );
+                    }
+                },
                 Err(_) => {
                     crate::logging::warn_with_fields(
                         "dictation.caller",
