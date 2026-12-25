@@ -333,16 +333,11 @@ export async function beginBrowserBatchDictation(
     stopMeter = () => {}
     stream.getTracks().forEach(track => track.stop())
   }
-  if (await waitForUnmutedCaptureStream(stream)) {
-    release()
-    throw new DictationRecorderError("micMuted")
-  }
   let recorder: BrowserDictationRecorder
   try {
     const mimeType = preferredTypes.find(type => MediaRecorder.isTypeSupported?.(type))
     recorder = new MediaRecorder(stream, mimeType ? { mimeType } : undefined)
   } catch { release(); throw new DictationRecorderError("microphoneUnavailable") }
-  if (onLevel) stopMeter = startStreamLevelMeter(stream, AudioContext, onLevel)
   const parts: Blob[] = []
   let stopped = false
   let emittedBytes = 0
@@ -400,7 +395,17 @@ export async function beginBrowserBatchDictation(
       })
       .finally(() => { prefixDecoding = false })
   }
+  // Start MediaRecorder immediately before awaiting PipeWire's transient track-unmute grace so the
+  // very first unmuted frame is captured without waiting through setup afterwards (row 2449).
   try { recorder.start(batchTimesliceMs) } catch { release(); throw new DictationRecorderError("microphoneUnavailable") }
+  if (await waitForUnmutedCaptureStream(stream)) {
+    stopped = true
+    recorder.ondataavailable = null; recorder.onstop = null; recorder.onerror = null
+    try { recorder.stop() } catch { /* Already inactive. */ }
+    release()
+    throw new DictationRecorderError("micMuted")
+  }
+  if (onLevel) stopMeter = startStreamLevelMeter(stream, AudioContext, onLevel)
   const stopFallbackMs = env.stopFallbackMs ?? 1_500
   return {
     stop() {
