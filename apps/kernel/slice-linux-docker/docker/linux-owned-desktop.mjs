@@ -61,7 +61,14 @@ export function desktopEnvironment(source, runtime, uid = process.getuid?.(), { 
   // Root capture/supervisor helpers share the browser HOME, which cannot supply Python startup code.
   if (process.geteuid?.() === 0) env.PYTHONNOUSERSITE = '1';
   const pulseServer = allowHostAudio ? verifiedPulseServer(source, runtime, uid, { effectiveUid, lstat }) : null;
-  if (pulseServer) env.PULSE_SERVER = pulseServer;
+  if (pulseServer) {
+    env.PULSE_SERVER = pulseServer;
+    // Give the kernel Browser its own PipeWire/PulseAudio application name and tag so
+    // WirePlumber's stream-properties never cross-apply Browser mutes to the phone's
+    // kiosk Chromium UI (Assistant/live voice) and sound_quiet identifies only Browser audio.
+    env.PULSE_PROP_OVERRIDE = 'application.name=chariox-browser chariox.browser=1';
+    env.PIPEWIRE_PROPS = '{ application.name = "chariox-browser" chariox.browser = 1 }';
+  }
   // MP-08 / MP-11: Chromium's native ATK bridge has a separate enablement
   // check from renderer accessibility. Keep both on this owned desktop.
   return { ...env, CHARIOX_OWNED_VIRTUAL_DISPLAY: '1', TMPDIR: runtime, XAUTHORITY: path.join(runtime, 'Xauthority'), XDG_RUNTIME_DIR: runtime, NO_AT_BRIDGE: '0', GTK_A11Y: 'always', ACCESSIBILITY_ENABLED: '1' };

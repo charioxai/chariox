@@ -76,6 +76,9 @@ mod shell;
 mod shell_tests;
 mod signals;
 mod sound;
+mod sound_quiet;
+#[cfg(test)]
+mod sound_quiet_tests;
 #[cfg(test)]
 mod sound_tests;
 mod spoken_turns;
@@ -357,6 +360,7 @@ pub struct DeviceServices {
     connectivity_guard: connectivity_guard::ConnectivityGuard,
     connectivity_persist_lock: tokio::sync::Mutex<()>,
     lock: lock::LockController,
+    call_active_tx: tokio::sync::watch::Sender<bool>,
     camera: std::sync::Arc<camera::CameraController>,
     location: location::Controller,
     panels: Panels,
@@ -383,6 +387,7 @@ const ADDRESS_BOOK: &str = "org.gnome.evolution.dataserver.AddressBook10";
 impl DeviceServices {
     pub fn new(environment: DeviceEnvironment) -> Self {
         let lock = lock::LockController::new(environment.lock_state_path.clone());
+        let (call_active_tx, _) = tokio::sync::watch::channel(false);
         let camera = std::sync::Arc::new(camera::CameraController::for_environment(
             &environment.settings_dir,
             environment.runtime_dir.clone(),
@@ -395,6 +400,7 @@ impl DeviceServices {
             connectivity_guard: connectivity_guard::ConnectivityGuard::new(),
             connectivity_persist_lock: tokio::sync::Mutex::new(()),
             lock,
+            call_active_tx,
             camera,
             environment,
             buses: Arc::new(BusPool::default()),
@@ -412,6 +418,7 @@ impl DeviceServices {
     #[cfg(test)]
     pub(crate) fn with_mock_camera(environment: DeviceEnvironment, save_dir: PathBuf) -> Self {
         let lock = lock::LockController::new(environment.lock_state_path.clone());
+        let (call_active_tx, _) = tokio::sync::watch::channel(false);
         let camera = std::sync::Arc::new(
             camera::CameraController::with_mock_backend(&environment.settings_dir, save_dir)
                 .with_tool_path(environment.tool_path.clone()),
@@ -421,6 +428,7 @@ impl DeviceServices {
             connectivity_guard: connectivity_guard::ConnectivityGuard::new(),
             connectivity_persist_lock: tokio::sync::Mutex::new(()),
             lock,
+            call_active_tx,
             camera,
             environment,
             buses: Arc::new(BusPool::default()),
@@ -442,6 +450,7 @@ impl DeviceServices {
         idle_timeout: Duration,
     ) -> Self {
         let lock = lock::LockController::new(environment.lock_state_path.clone());
+        let (call_active_tx, _) = tokio::sync::watch::channel(false);
         let camera = std::sync::Arc::new(
             camera::CameraController::with_mock_backend(&environment.settings_dir, save_dir)
                 .with_viewfinder_idle_timeout(idle_timeout),
@@ -451,6 +460,7 @@ impl DeviceServices {
             connectivity_guard: connectivity_guard::ConnectivityGuard::new(),
             connectivity_persist_lock: tokio::sync::Mutex::new(()),
             lock,
+            call_active_tx,
             camera,
             environment,
             buses: Arc::new(BusPool::default()),
@@ -772,7 +782,26 @@ impl DeviceServices {
     }
 
     pub(crate) fn set_call_active(&self, active: bool) {
+        let _ = self.call_active_tx.send_if_modified(|current| {
+            if *current == active {
+                false
+            } else {
+                *current = active;
+                true
+            }
+        });
         self.lock.set_call_active(active);
+    }
+
+    pub(crate) async fn watch_quiet_playback(&self) {
+        sound_quiet::watch(
+            self.environment.runtime_dir.as_deref(),
+            self.environment.tool_path.as_deref(),
+            self.environment.waits.call,
+            self.environment.settings_dir.clone(),
+            self.call_active_tx.subscribe(),
+        )
+        .await;
     }
 
     pub(crate) fn subscribe_talk_press(&self) -> tokio::sync::watch::Receiver<Option<u64>> {

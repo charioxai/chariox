@@ -247,7 +247,7 @@ impl Sound {
         Ok(state)
     }
 
-    async fn volume(&self, id: u32) -> Result<(u8, bool), DaemonError> {
+    pub(super) async fn volume(&self, id: u32) -> Result<(u8, bool), DaemonError> {
         let printed = self
             .read(&self.wpctl, &["get-volume", &id.to_string()])
             .await?;
@@ -373,7 +373,7 @@ impl Sound {
     }
 
     /// One change through `wpctl`; what it says when it refuses goes to the log.
-    async fn change(&self, arguments: &[&str]) -> Result<(), DaemonError> {
+    pub(super) async fn change(&self, arguments: &[&str]) -> Result<(), DaemonError> {
         let output = self.tool(&self.wpctl, arguments).await?;
         if output.status.success() {
             return Ok(());
@@ -410,9 +410,9 @@ impl Sound {
     }
 }
 
-const MONITOR_BACKOFF_INITIAL: Duration = Duration::from_millis(500);
-const MONITOR_BACKOFF_MAX: Duration = Duration::from_secs(30);
-const MONITOR_HEALTHY_RUN: Duration = Duration::from_secs(5);
+pub(super) const MONITOR_BACKOFF_INITIAL: Duration = Duration::from_millis(500);
+pub(super) const MONITOR_BACKOFF_MAX: Duration = Duration::from_secs(30);
+pub(super) const MONITOR_HEALTHY_RUN: Duration = Duration::from_secs(5);
 const MONITOR_FRAME_CAP_BYTES: usize = 8 * 1024 * 1024;
 
 /// Says each change of the sound devices, their volume, mute and defaults until the caller
@@ -526,7 +526,7 @@ pub(super) async fn follow(
 
 /// Waits for PipeWire's socket to change before starting another monitor, applying exponential
 /// backoff only when a previous monitor exited quickly so a broken PipeWire cannot spin-respawn.
-async fn wait_for_pipewire_restart(
+pub(super) async fn wait_for_pipewire_restart(
     socket_changes: &mut tokio::sync::mpsc::Receiver<()>,
     backoff: Option<Duration>,
 ) -> bool {
@@ -542,7 +542,7 @@ async fn wait_for_pipewire_restart(
 /// Frames complete top-level JSON arrays from `pw-dump --monitor`'s stdout stream so chunks
 /// split across reads (or multiple arrays per read) are parsed cleanly.
 #[derive(Default)]
-struct SoundMonitorFramer {
+pub(super) struct SoundMonitorFramer {
     buffer: Vec<u8>,
     started: bool,
     depth: usize,
@@ -551,7 +551,7 @@ struct SoundMonitorFramer {
 }
 
 impl SoundMonitorFramer {
-    fn push(&mut self, bytes: &[u8], mut on_frame: impl FnMut(&[u8])) {
+    pub(super) fn push(&mut self, bytes: &[u8], mut on_frame: impl FnMut(&[u8])) {
         for &byte in bytes {
             if !self.started {
                 if byte == b'[' {
@@ -882,7 +882,7 @@ fn default_metadata_state(object: &serde_json::Value) -> TrackedSoundObject {
 impl Sound {
     /// Starts `pw-dump --monitor`, which prints PipeWire's objects and then every change of
     /// them, and hands over what it prints. The monitor is stopped when that is dropped.
-    fn monitor(&self) -> Option<MonitorOutput> {
+    pub(super) fn monitor(&self) -> Option<MonitorOutput> {
         let child = tokio::process::Command::new(&self.pw_dump)
             .arg("--monitor")
             .env("XDG_RUNTIME_DIR", &self.runtime_dir)
@@ -912,13 +912,13 @@ impl Sound {
 }
 
 /// What a running monitor prints; dropping it stops the monitor.
-struct MonitorOutput {
+pub(super) struct MonitorOutput {
     printed: tokio::process::ChildStdout,
     _child: tokio::process::Child,
 }
 
 impl MonitorOutput {
-    async fn read(&mut self, chunk: &mut [u8]) -> std::io::Result<usize> {
+    pub(super) async fn read(&mut self, chunk: &mut [u8]) -> std::io::Result<usize> {
         use tokio::io::AsyncReadExt as _;
         self.printed.read(chunk).await
     }
