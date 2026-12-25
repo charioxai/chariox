@@ -94,6 +94,9 @@ pub(super) struct Peak {
 #[derive(Clone)]
 pub(super) struct Seen {
     pid: u32,
+    /// The sampled process name (`comm`) when `pid` was recognised, so platforms
+    /// that shell out to `ps` re-read argv only when `exec` changes the program.
+    program: Option<String>,
     pub(super) key: String,
     /// The same command line without normalizing its numbers.
     pub(super) exact: u64,
@@ -262,6 +265,7 @@ impl Entry {
             expected: Some(peak),
             seen: Some(Seen {
                 pid,
+                program: None,
                 key: format!("test-{pid}"),
                 exact: 0,
                 line: "child".into(),
@@ -881,19 +885,48 @@ impl Ledger {
             if entry.admitted && entry.wait.is_none() && entry.seen.is_none() {
                 entry.seen = recognise(command.effective);
             }
-            // Until it is decided, follow a shell to the command it runs.
-            if !entry.admitted
-                && entry.wait.is_none()
-                && entry
+            // Until it is decided, follow a shell to the command it runs and
+            // notice when that process replaces itself with `exec` in place.
+            if !entry.admitted && entry.wait.is_none() {
+                let effective_program = observation
+                    .samples
+                    .iter()
+                    .find(|sample| sample.pid == command.effective)
+                    .map(|sample| sample.command.as_str());
+                let pid_changed = entry
                     .seen
                     .as_ref()
-                    .is_none_or(|seen| seen.pid != command.effective)
-            {
-                entry.seen = recognise(command.effective);
-                entry.expected = entry
-                    .seen
-                    .as_ref()
-                    .and_then(|seen| self.peaks.get(&seen.key));
+                    .is_none_or(|seen| seen.pid != command.effective);
+                // Re-read real sampled processes on exec: Linux reads `/proc`
+                // directly (catching same-binary `exec` too), while other
+                // platforms spawn `ps` so they re-read when the program name changes.
+                let exec_changed = !pid_changed
+                    && effective_program.is_some_and(|program| {
+                        cfg!(target_os = "linux")
+                            || entry.seen.as_ref().and_then(|seen| seen.program.as_deref())
+                                != Some(program)
+                    });
+                if pid_changed {
+                    entry.seen = recognise_with_program(command.effective, effective_program);
+                    entry.expected = entry
+                        .seen
+                        .as_ref()
+                        .and_then(|seen| self.peaks.get(&seen.key));
+                } else if exec_changed {
+                    if let Some(fresh) =
+                        recognise_with_program(command.effective, effective_program)
+                    {
+                        let changed = entry.seen.as_ref().is_none_or(|seen| {
+                            seen.key != fresh.key
+                                || seen.exact != fresh.exact
+                                || seen.program != fresh.program
+                        });
+                        if changed {
+                            entry.expected = self.peaks.get(&fresh.key);
+                            entry.seen = Some(fresh);
+                        }
+                    }
+                }
             }
         }
     }
@@ -2085,11 +2118,17 @@ pub(super) fn statvfs(_path: &Path) -> Option<Space> {
 /// Reads a process's argv and cwd. The key ignores numbers and hex runs
 /// (temporary names, ports, ids) so reruns of one command share it.
 fn recognise(pid: u32) -> Option<Seen> {
+    recognise_with_program(pid, None)
+}
+
+fn recognise_with_program(pid: u32, program: Option<&str>) -> Option<Seen> {
     let (argv, cwd) = arguments(pid)?;
     if argv.is_empty() {
         return None;
     }
-    Some(seen_argv(pid, &argv, cwd))
+    let mut seen = seen_argv(pid, &argv, cwd);
+    seen.program = program.map(str::to_owned);
+    Some(seen)
 }
 
 pub(super) fn seen_argv(pid: u32, argv: &[String], cwd: Option<PathBuf>) -> Seen {
@@ -2114,6 +2153,7 @@ pub(super) fn seen_argv(pid: u32, argv: &[String], cwd: Option<PathBuf>) -> Seen
     let exact = exact.finalize();
     Seen {
         pid,
+        program: None,
         key,
         exact: u64::from_le_bytes(exact[..8].try_into().expect("a digest has eight bytes")),
         line: display(argv),

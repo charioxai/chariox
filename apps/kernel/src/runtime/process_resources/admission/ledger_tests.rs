@@ -63,6 +63,7 @@ fn entry(arrived: u64, expected: Peak) -> Entry {
         seen: Some(Seen {
             exact: 0,
             pid: arrived as u32,
+            program: None,
             key: format!("key-{arrived}"),
             line: format!("job {arrived}"),
             cwd: Some(PathBuf::from("/scratch")),
