@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """Control kiosk screen power, power-button lock/wake, and locked idle auto-off (Rows 1385 & 1387)."""
 import errno
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -20,6 +21,8 @@ BTN_TOUCH = 330
 ABS_MT_TRACKING_ID = 57
 ABS_MT_POSITION_X = 53
 INPUT_EVENT = struct.Struct("llHHi")
+# <linux/input.h>: _IOW('E', 0xa0, int) — stamp evdev events with CLOCK_MONOTONIC instead of CLOCK_REALTIME.
+EVIOCSCLOCKID = 0x400445A0
 
 SHORT_PRESS_MAX_SECS = 1.5
 LOCK_IDLE_OFF_SECS = 7.0
@@ -927,15 +930,20 @@ class ScreenController:
         elif not self.pin_configured:
             self._lock_pending = False
 
-    def on_power_key(self, value, now):
+    def on_power_key(self, value, now, *, event_at=None):
+        at = now if event_at is None else event_at
         if value == 1:
             first_ended_at, self._short_press_ended_at = self._short_press_ended_at, None
-            if first_ended_at is not None and now - first_ended_at <= TALK_SECOND_PRESS_SECS and self._may_talk():
+            if (
+                first_ended_at is not None
+                and 0.0 <= (at - first_ended_at) <= TALK_SECOND_PRESS_SECS
+                and self._may_talk()
+            ):
                 self._power_down_at = None
                 self._power_down_screen_off = None
                 self._start_talk(now)
                 return "talk"
-            self._power_down_at = now
+            self._power_down_at = at
             self._power_down_screen_off = self.screen_off
             return None
         if value != 0:
@@ -946,9 +954,9 @@ class ScreenController:
         self._power_down_screen_off = None
         if down_at is None:
             return None
-        if (now - down_at) >= self.short_press_max_secs:
+        if (at - down_at) >= self.short_press_max_secs:
             return "long_press_ignored"
-        self._short_press_ended_at = now
+        self._short_press_ended_at = at
         if not started_off:
             # Press began while awake: even if the kernel persisted device-lock.json and
             # on_lock_changed already started blanking before this release reached kiosk,
@@ -965,7 +973,7 @@ class ScreenController:
             return "blank"
         if (
             self._blanked_by_lock_at is not None
-            and (now - self._blanked_by_lock_at) < self.lock_power_wake_cooldown_secs
+            and (at - self._blanked_by_lock_at) < self.lock_power_wake_cooldown_secs
         ):
             self._blanked_by_lock_at = None
             return "blank"
@@ -1503,6 +1511,12 @@ class ScreenGuard:
                     missing_any = True
                 continue
             buf = bytearray()
+            monotonic = True
+            try:
+                fcntl.ioctl(fd, EVIOCSCLOCKID, struct.pack("i", time.CLOCK_MONOTONIC))
+            except OSError as err:
+                monotonic = False
+                print(f"Cannot set monotonic clock on {path}: {err}", file=sys.stderr)
             source_id = GLib.io_add_watch(
                 fd,
                 GLib.IOCondition.IN | GLib.IOCondition.HUP | GLib.IOCondition.ERR,
@@ -1510,6 +1524,7 @@ class ScreenGuard:
                 path,
                 roles,
                 buf,
+                monotonic,
             )
             self._input_watches[path] = (fd, source_id)
         if missing_any or not power_paths:
@@ -1548,7 +1563,7 @@ class ScreenGuard:
         except OSError:
             pass
 
-    def _on_input_ready(self, fd, condition, path, roles, buf):
+    def _on_input_ready(self, fd, condition, path, roles, buf, monotonic=True):
         GLib = self._GLib
         if condition & (GLib.IOCondition.HUP | GLib.IOCondition.ERR):
             self._detach_input(path, remove_source=False)
@@ -1569,19 +1584,19 @@ class ScreenGuard:
             self._schedule_input_reattach(reset_attempts=True)
             return False
 
-        now = time.monotonic()
         step = INPUT_EVENT.size
         pos = 0
         while pos + step <= len(buf):
-            _sec, _usec, ev_type, code, value = INPUT_EVENT.unpack_from(buf, pos)
+            sec, usec, ev_type, code, value = INPUT_EVENT.unpack_from(buf, pos)
             pos += step
             if "power" in roles and ev_type == EV_KEY and code == KEY_POWER:
-                self.controller.on_power_key(value, now)
+                event_at = sec + usec / 1_000_000.0 if monotonic else None
+                self.controller.on_power_key(value, time.monotonic(), event_at=event_at)
             elif "touch" in roles:
                 if ev_type == EV_KEY and code == BTN_TOUCH:
-                    self.controller.on_touch(value != 0, now)
+                    self.controller.on_touch(value != 0, time.monotonic())
                 elif ev_type == EV_ABS and code == ABS_MT_TRACKING_ID:
-                    self.controller.on_touch(value >= 0, now)
+                    self.controller.on_touch(value >= 0, time.monotonic())
         if pos:
             del buf[:pos]
         return True

@@ -2006,6 +2006,243 @@ class KioskScreenTests(unittest.TestCase):
         finally:
             ks.discover_input_devices = orig_discover
 
+    @staticmethod
+    def _pack_power_events(events):
+        """Pack (timestamp_secs, value) pairs as Linux struct input_event bytes with trailing EV_SYN."""
+        raw = bytearray()
+        for ts, value in events:
+            sec = int(ts)
+            usec = int(round((ts - sec) * 1_000_000))
+            raw.extend(ks.INPUT_EVENT.pack(sec, usec, ks.EV_KEY, ks.KEY_POWER, value))
+            raw.extend(ks.INPUT_EVENT.pack(sec, usec, 0, 0, 0))
+        return bytes(raw)
+
+    def _make_input_guard(self, tmp_path, *, locked=True):
+        class FakeGLib:
+            class IOCondition:
+                IN, ERR, HUP = 1, 8, 16
+
+        guard = ks.ScreenGuard.__new__(ks.ScreenGuard)
+        guard._GLib = FakeGLib
+        guard.screen_state_path = pathlib.Path(tmp_path) / "chariox-kiosk-screen.json"
+        guard._input_watches = {}
+        guard._retry_attempts = 0
+        guard._retry_source = None
+        ctrl, events, _scheduled, _releases = self._make_controller(talk=guard._talk)
+        ctrl.set_initial_lock(locked, True, 0.0)
+        ctrl.on_page_shows((locked, False), 0.0)
+        guard.controller = ctrl
+        guard._write_state(False)
+        return guard, ctrl, events, FakeGLib
+
+    def test_row_2455_double_power_press_read_late_uses_event_time(self):
+        # Proof of Row 2455: on a lit lock screen, the first press's blank/power-off can hold the loop
+        # longer than TALK_SECOND_PRESS_SECS (0.35 s) before the second press is read. Using event time
+        # instead of read time keeps a 140 ms double press working, and keeps two 400 ms presses separate.
+        with tempfile.TemporaryDirectory() as tmp:
+            guard, ctrl, _events, FakeGLib = self._make_input_guard(tmp, locked=True)
+            rfd, wfd = os.pipe()
+            os.set_blocking(rfd, False)
+            self.addCleanup(os.close, rfd)
+            self.addCleanup(os.close, wfd)
+            buf = bytearray()
+            clock = [100.085]
+            orig_monotonic = ks.time.monotonic
+            try:
+                ks.time.monotonic = lambda: clock[0]
+
+                # Press 1: 80 ms press on a lit lock screen -> starts blanking and turns display off.
+                os.write(wfd, self._pack_power_events([(100.000, 1), (100.080, 0)]))
+                self.assertTrue(
+                    guard._on_input_ready(rfd, FakeGLib.IOCondition.IN, pathlib.Path("/dev/input/event0"), {"power"}, buf)
+                )
+                self.assertTrue(ctrl.screen_off)
+                self.assertTrue(ctrl.display_off)
+                self.assertFalse(ctrl.talking)
+                self.assertNotIn("talk_pressed_ms", json.loads(guard.screen_state_path.read_text()))
+
+                # Blanking / display power-off stalls the loop for 470 ms (> TALK_SECOND_PRESS_SECS = 0.35 s).
+                # Press 2 actually happened 140 ms after Press 1 release (100.220 -> 100.300).
+                clock[0] = 100.550
+                os.write(wfd, self._pack_power_events([(100.220, 1), (100.300, 0)]))
+                self.assertTrue(
+                    guard._on_input_ready(rfd, FakeGLib.IOCondition.IN, pathlib.Path("/dev/input/event0"), {"power"}, buf)
+                )
+                self.assertTrue(ctrl.talking, "140 ms double press read late must start listening")
+                self.assertIn("talk_pressed_ms", json.loads(guard.screen_state_path.read_text()))
+                self.assertFalse(ctrl.screen_off)
+                self.assertFalse(ctrl.display_off)
+                # Wake absorb deadline stays anchored to live monotonic time, not the late event timestamp.
+                self.assertAlmostEqual(ctrl._cover_release_deadline, 100.550 + ks.WAKE_ABSORB_SECS, places=3)
+
+                # Negative case: two single presses 400 ms apart (> 0.35 s) read together in one delayed batch
+                # must NOT be mistaken for a double press.
+                guard2, ctrl2, _events2, _ = self._make_input_guard(tmp, locked=True)
+                buf2 = bytearray()
+                clock[0] = 200.600
+                os.write(
+                    wfd,
+                    self._pack_power_events([(200.000, 1), (200.080, 0), (200.480, 1), (200.560, 0)]),
+                )
+                self.assertTrue(
+                    guard2._on_input_ready(rfd, FakeGLib.IOCondition.IN, pathlib.Path("/dev/input/event0"), {"power"}, buf2)
+                )
+                self.assertFalse(ctrl2.talking, "two presses 400 ms apart read together must stay two single presses")
+                self.assertNotIn("talk_pressed_ms", json.loads(guard2.screen_state_path.read_text()))
+                self.assertFalse(ctrl2.screen_off)
+            finally:
+                ks.time.monotonic = orig_monotonic
+
+    def test_row_2455_short_press_limit_uses_event_time(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            guard, ctrl, _events, FakeGLib = self._make_input_guard(tmp, locked=True)
+            rfd, wfd = os.pipe()
+            os.set_blocking(rfd, False)
+            self.addCleanup(os.close, rfd)
+            self.addCleanup(os.close, wfd)
+            buf = bytearray()
+            clock = [300.005]
+            orig_monotonic = ks.time.monotonic
+            try:
+                ks.time.monotonic = lambda: clock[0]
+
+                # Short 80 ms press whose release is read 2.0 s late (> SHORT_PRESS_MAX_SECS = 1.5 s)
+                # must still count as a short press and blank the screen.
+                os.write(wfd, self._pack_power_events([(300.000, 1)]))
+                guard._on_input_ready(rfd, FakeGLib.IOCondition.IN, pathlib.Path("/dev/input/event0"), {"power"}, buf)
+                clock[0] = 302.005
+                os.write(wfd, self._pack_power_events([(300.080, 0)]))
+                guard._on_input_ready(rfd, FakeGLib.IOCondition.IN, pathlib.Path("/dev/input/event0"), {"power"}, buf)
+                self.assertTrue(ctrl.screen_off, "80 ms press read 2 s late must not be ignored as a long press")
+
+                # Long 1.6 s press whose down and up arrive together in one read batch must be ignored as long,
+                # and must not arm a double press for a quick press 100 ms later.
+                guard2, ctrl2, _events2, _ = self._make_input_guard(tmp, locked=True)
+                buf2 = bytearray()
+                clock[0] = 311.750
+                os.write(
+                    wfd,
+                    self._pack_power_events([(310.000, 1), (311.600, 0), (311.700, 1)]),
+                )
+                guard2._on_input_ready(rfd, FakeGLib.IOCondition.IN, pathlib.Path("/dev/input/event0"), {"power"}, buf2)
+                self.assertFalse(ctrl2.screen_off, "1.6 s long press read in one batch must be ignored")
+                self.assertFalse(ctrl2.talking, "a long press must not start a double press")
+            finally:
+                ks.time.monotonic = orig_monotonic
+
+    def test_row_2455_input_attach_requests_monotonic_evdev_clock(self):
+        import contextlib
+        import errno
+        import fcntl
+        import io
+
+        order = []
+        watches = []
+
+        class FakeGLib:
+            class IOCondition:
+                IN, ERR, HUP = 1, 8, 16
+
+            @staticmethod
+            def io_add_watch(fd, condition, fn, *args):
+                order.append(("watch", fd))
+                watches.append((fd, fn, args))
+                return len(watches)
+
+            @staticmethod
+            def timeout_add_seconds(secs, fn):
+                return 99
+
+        guard = ks.ScreenGuard.__new__(ks.ScreenGuard)
+        guard._GLib = FakeGLib
+        guard._input_watches = {}
+        guard._retry_attempts = 0
+        guard._retry_source = None
+
+        pipes = [os.pipe(), os.pipe()]
+        for rfd, wfd in pipes:
+            self.addCleanup(os.close, rfd)
+            self.addCleanup(os.close, wfd)
+        fd_map = {
+            "/dev/input/event0": pipes[0][0],
+            "/dev/input/event1": pipes[1][0],
+        }
+        ioctl_calls = []
+
+        def fake_ioctl(fd, request, arg):
+            order.append(("ioctl", fd))
+            ioctl_calls.append((fd, request, bytes(arg)))
+            if fd == pipes[1][0]:
+                raise OSError(errno.ENOTTY, "Inappropriate ioctl for device")
+            return 0
+
+        orig_discover = ks.discover_input_devices
+        orig_open = ks.os.open
+        orig_ioctl = fcntl.ioctl
+        try:
+            ks.discover_input_devices = lambda: (
+                [pathlib.Path("/dev/input/event0")],
+                [pathlib.Path("/dev/input/event1")],
+            )
+            ks.os.open = lambda path, _flags: fd_map[path]
+            fcntl.ioctl = fake_ioctl
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                guard._attach_input_devices()
+        finally:
+            ks.discover_input_devices = orig_discover
+            ks.os.open = orig_open
+            fcntl.ioctl = orig_ioctl
+
+        expected_arg = struct.pack("i", time.CLOCK_MONOTONIC)
+        self.assertEqual(
+            ioctl_calls,
+            [
+                (pipes[0][0], ks.EVIOCSCLOCKID, expected_arg),
+                (pipes[1][0], ks.EVIOCSCLOCKID, expected_arg),
+            ],
+        )
+        self.assertEqual(
+            order,
+            [
+                ("ioctl", pipes[0][0]),
+                ("watch", pipes[0][0]),
+                ("ioctl", pipes[1][0]),
+                ("watch", pipes[1][0]),
+            ],
+            "evdev clock must be set to CLOCK_MONOTONIC before watching events",
+        )
+        self.assertIn("Cannot set monotonic clock", stderr.getvalue())
+        self.assertEqual(len(watches), 2)
+        # First fd succeeded -> monotonic=True; second fd failed -> monotonic=False.
+        self.assertIs(watches[0][2][-1], True)
+        self.assertIs(watches[1][2][-1], False)
+
+        # When monotonic=False (EVIOCSCLOCKID unsupported), a realtime-epoch timestamp must not be mixed
+        # with monotonic lock cooldowns or timers.
+        with tempfile.TemporaryDirectory() as tmp:
+            guard2, ctrl2, _events2, FakeGLib2 = self._make_input_guard(tmp, locked=False)
+            rfd, wfd = os.pipe()
+            os.set_blocking(rfd, False)
+            self.addCleanup(os.close, rfd)
+            self.addCleanup(os.close, wfd)
+            buf = bytearray()
+            clock = [40.08]
+            orig_monotonic = ks.time.monotonic
+            try:
+                ks.time.monotonic = lambda: clock[0]
+                ctrl2.on_lock_changed(True, True, 40.08)
+                self.assertTrue(ctrl2.screen_off)
+                clock[0] = 40.095
+                # Realtime-epoch timestamp (2026) would falsely exceed the 0.25 s lock cooldown if treated as monotonic.
+                os.write(wfd, self._pack_power_events([(1_798_000_000.0, 1), (1_798_000_000.05, 0)]))
+                guard2._on_input_ready(
+                    rfd, FakeGLib2.IOCondition.IN, pathlib.Path("/dev/input/event0"), {"power"}, buf, False
+                )
+                self.assertTrue(ctrl2.screen_off, "non-monotonic event timestamp must fall back to time.monotonic()")
+            finally:
+                ks.time.monotonic = orig_monotonic
+
 
 if __name__ == "__main__":
     unittest.main()
