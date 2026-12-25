@@ -42,7 +42,9 @@ import { Icon } from "./icon.js"
 import { LiveKernelStatus, useKernelRoster } from "./kernel-status.js"
 import { pickNewRoomOption } from "./new-room-selection.js"
 import { leaveMoving } from "./phone-leave.js"
+import { usePhoneOverlay } from "./phone-overlay.js"
 import { createSheetDrag } from "./phone-sheet-drag.js"
+import { usePhoneScreenBack } from "./use-phone-screen-back.js"
 import { ProviderIcon } from "./provider-icon.js"
 import { reportUiError } from "./ui-error.js"
 import { useFastTouchTap } from "./use-fast-touch-tap.js"
@@ -451,6 +453,8 @@ const SheetBody = memo(function SheetBody({
   }
 
   const target = host ?? (typeof document !== "undefined" ? document.body : null)
+  usePhoneOverlay(() => target, Boolean(target), onClose)
+  usePhoneScreenBack(activeSetting ? () => setSubKey(null) : onClose)
   useFastTouchTap(sheetRef, Boolean(target), ".phone-model-sheet-row, .phone-model-sheet-close", ".phone-model-sheet-body")
   useLayoutEffect(() => {
     ensureHeadStyle(target?.ownerDocument, "phone-model-sheet", phoneModelSheetStyles)

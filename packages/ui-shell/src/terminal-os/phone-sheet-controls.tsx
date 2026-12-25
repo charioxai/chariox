@@ -3,6 +3,7 @@
 import { memo, useEffect, useLayoutEffect, useRef } from "react"
 import { ensureHeadStyle, warmHeadStyle } from "./head-style.js"
 import { leaveMoving, stopLeaving } from "./phone-leave.js"
+import { acquirePhoneOverlay } from "./phone-overlay.js"
 import { createSheetDrag } from "./phone-sheet-drag.js"
 import { ActionControl } from "./action-control.js"
 import { phoneWorkSheetStyles } from "./phone-work-sheet-styles.js"
@@ -65,12 +66,14 @@ const isInert = (node: HTMLElement) => {
 }
 
 /** The existing dialog or picker keeps its contents, actions and caller. Only the top sheet takes keyboard input. */
-const PhoneSheetControls = memo(function PhoneSheetControls({ back, opener, deferFocus = false }: { back?: (() => void) | undefined; opener?: HTMLElement | null; deferFocus?: boolean | undefined }) {
+const PhoneSheetControls = memo(function PhoneSheetControls({ back, onHome, opener, deferFocus = false }: { back?: (() => void) | undefined; onHome?: (() => void) | undefined; opener?: HTMLElement | null; deferFocus?: boolean | undefined }) {
   const grip = useRef<HTMLDivElement>(null)
   const scrimRef = useRef<HTMLDivElement | null>(null)
   const activeAtClose = useRef<Element | null>(null)
   const backRef = useRef(back)
   backRef.current = back
+  const onHomeRef = useRef(onHome)
+  onHomeRef.current = onHome
   const dragRef = useRef<ReturnType<typeof createSheetDrag> | null>(null)
   if (!dragRef.current) {
     dragRef.current = createSheetDrag(
@@ -131,6 +134,11 @@ const PhoneSheetControls = memo(function PhoneSheetControls({ back, opener, defe
     // A nested picker may be a sibling portal. Its layer belongs above its caller's overlay.
     const level = sheets.length
     dress(level)
+    // Standalone sheets (not wrapped in Overlay) register themselves so the home edge lifts above them and home swipe dismisses them.
+    const terminalHost = !overlay ? sheet.closest<HTMLElement>(".terminal-os") : null
+    const releasePhoneOverlay = terminalHost
+      ? acquirePhoneOverlay(terminalHost, () => { (onHomeRef.current ?? backRef.current)?.() })
+      : null
     const shell = sheet.closest<HTMLElement>(".shell")
     let shellObserver: MutationObserver | null = null
     if (shell && sheet.matches(".short-sheet, .provider-menu[role=menu]")) {
@@ -217,6 +225,7 @@ const PhoneSheetControls = memo(function PhoneSheetControls({ back, opener, defe
         } })
       }
       delete sheet.dataset.sheetGone
+      releasePhoneOverlay?.()
       scrim?.remove()
       shellObserver?.disconnect()
       sheets.splice(sheets.indexOf(sheet), 1)

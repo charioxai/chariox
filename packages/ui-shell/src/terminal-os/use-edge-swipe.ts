@@ -107,6 +107,8 @@ export function useEdgeSwipe(
       readonly onRange: boolean
       lastX: number
       lastY: number
+      lastT: number
+      vy: number
       noEndTimer: ReturnType<typeof setTimeout> | null
     } | null = null
     let drag: {
@@ -240,6 +242,8 @@ export function useEdgeSwipe(
         onRange,
         lastX: touch.clientX,
         lastY: touch.clientY,
+        lastT: event.timeStamp,
+        vy: 0,
         noEndTimer: null as ReturnType<typeof setTimeout> | null,
       }
       if (telemetrySurface && isPhoneSwipeTelemetryEnabled()) {
@@ -287,8 +291,11 @@ export function useEdgeSwipe(
       }
       const touch = findTouch(event.touches, start.id) ?? findTouch(event.changedTouches, start.id)
       if (!touch) return cancel()
+      const prevY = start.lastY
+      const prevT = start.lastT
       start.lastX = touch.clientX
       start.lastY = touch.clientY
+      start.lastT = event.timeStamp
       const dx = Math.abs(touch.clientX - start.x)
       const dy = Math.abs(touch.clientY - start.y)
       if (drag) {
@@ -317,12 +324,19 @@ export function useEdgeSwipe(
         if (drag.controls) drag.controls.style.opacity = String(Math.max(0, 1 - progress * 1.6))
         return
       }
+      if (zone === "bottom") {
+        // Commit bottom home swipes on touchend even over overlays (drag === null) so a swipe
+        // that pulls back down leaves the sheet standing, while quick flicks still register.
+        const dt = Math.max(1, event.timeStamp - prevT)
+        start.vy = (prevY - touch.clientY) / dt
+        return
+      }
       if (start.onRange && dx > 12 && dx > dy) return cancel()
       const distance = (touch.clientY - start.y) * dir
       if (distance >= COMMIT_PX && distance > dx * 1.5) {
         const elapsed = monoNow() - start.atMs
         cancel()
-        emitOutcome(zone === "bottom" ? "home_sent" : "quick_opened", distance, dx, elapsed)
+        emitOutcome("quick_opened", distance, dx, elapsed)
         run()
       }
     }
@@ -393,7 +407,12 @@ export function useEdgeSwipe(
         return
       }
       if (active) clearInline(active.home, active.frame, active.controls, active.dock)
-      if (distance < COMMIT_PX || distance <= dx * 1.5) {
+      const rawDt = Math.max(0, event.timeStamp - origin.lastT)
+      const vy = touch.clientY !== origin.lastY ? (origin.lastY - touch.clientY) / Math.max(1, rawDt) : rawDt <= 80 ? origin.vy : 0
+      const committed = zone === "bottom"
+        ? (distance >= COMMIT_PX || (distance >= FLICK_PX && vy >= FLICK_PX_PER_MS)) && distance > dx * 1.5
+        : distance >= COMMIT_PX && distance > dx * 1.5
+      if (!committed) {
         emitOutcome(distance <= dx * 1.5 && dx > 0 ? "sideways" : "short", distance, dx, elapsed)
         return
       }

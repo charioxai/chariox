@@ -83,6 +83,7 @@ import { phoneBarChunk } from "./phone-bar-chunk.js"
 import { roomTerminalChunk } from "./room-terminal-chunk.js"
 import { loadPhoneModelSheet } from "./phone-model-sheet-lazy.js"
 import { loadPhoneSheetControls } from "./phone-sheet.js"
+import { dismissPhoneOverlays, usePhoneOverlay } from "./phone-overlay.js"
 import { loadNotificationCenter } from "./notification-center/notification-center-chunk.js"
 import { openDockApp, openDockApps, type DockAppId } from "./dock-apps.js"
 import { emptyFavoriteEntries, favoriteEntries, sameFavoriteEntries, type FavoriteEntries } from "./favorite-entries.js"
@@ -704,7 +705,10 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringing
       return bringTabForward(switchDesk(current, deskId), windowId, tabId)
     })
   }, [popouts.focus, change])
+  const hostRef = useRef(host)
+  hostRef.current = host
   const returnToDesk = useCallback(() => {
+    dismissPhoneOverlays(hostRef.current)
     setOverlay(null)
     setOverlayQuery(undefined)
     change?.(clearActiveDeskFocus)
@@ -1401,11 +1405,7 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringing
     host.dataset.phoneWindow = "true"
     return () => { delete host.dataset.phoneWindow }
   }, [host, hasPhoneWindow])
-  useLayoutEffect(() => {
-    if (!hasPhoneOverlay) return
-    host.dataset.phoneOverlay = "true"
-    return () => { delete host.dataset.phoneOverlay }
-  }, [host, hasPhoneOverlay])
+  usePhoneOverlay(() => host, hasPhoneOverlay)
 
   return (
     <KioskWifiContext.Provider value={phone?.localWifi && phone.machine === localKernelId ? localKernelId : null}>
