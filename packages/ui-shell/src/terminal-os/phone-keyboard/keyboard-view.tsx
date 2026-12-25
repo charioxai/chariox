@@ -990,8 +990,8 @@ const PhoneKeyboardHost = memo(function PhoneKeyboardHost({ enabled, initialLang
         }
         const doc = rootRef.current?.ownerDocument
         const field = target?.kind === "field" ? target.field : null
-        const micSelector = '[data-action="toggle-microphone"], [data-action="dictate"], [aria-label*="microphone"], [aria-label*="Dictate"]'
-        const ownBtn = field?.closest(".prompt-bar, .messages-compose, .mail-compose")?.querySelector<HTMLButtonElement>(micSelector)
+        const micSelector = '[data-action="toggle-microphone"], [data-action="dictate"], [data-action="messages-compose-mic"], [data-action="messages-reply-mic"], [aria-label*="microphone"], [aria-label*="Dictate"]'
+        const ownBtn = field?.closest(".prompt-bar, [data-messages-compose], .messages-composer, .mail-compose")?.querySelector<HTMLButtonElement>(micSelector)
         if (ownBtn) {
           ownBtn.click()
           break
@@ -999,8 +999,8 @@ const PhoneKeyboardHost = memo(function PhoneKeyboardHost({ enabled, initialLang
         if (field && !field.closest(".prompt-bar")) {
           if (requestPhoneFieldDictation({ kind: "field", field })) {
             closeKeyboard(false)
-            break
           }
+          break
         }
         const promptBtn = doc?.querySelector<HTMLButtonElement>(`.prompt-bar ${micSelector}`)
         if (promptBtn) {

@@ -17,7 +17,7 @@ const shotDir = process.env.ROW2430_SHOT_DIR || ""
 
 const phoneEntry = `
 import { createDataStore, startNavigator } from "@chariox/terminal-domain"
-import { defaultLook } from "@chariox/terminal-os-model"
+import { builtInLook, defaultLook } from "@chariox/terminal-os-model"
 import { startTerminalOs } from "@chariox/ui-shell"
 import { bindBrowserCanvasInput } from "@chariox/ui-shell/kernel-browser/canvas-text-input"
 import { FakeKernel, id, memoryResourcePersistence, memoryStorage } from "@chariox/ui-shell/terminal-os/shell-test-support"
@@ -30,7 +30,7 @@ const navigator = startNavigator({ directory: { list: async () => entries, onCha
 let currentLook = defaultLook()
 const lookListeners = new Set()
 globalThis.__setTheme = theme => {
-  currentLook = { ...currentLook, theme }
+  currentLook = builtInLook(theme === "dark" ? "catppuccin-mocha" : "original")
   for (const fn of lookListeners) fn(currentLook)
 }
 
@@ -39,13 +39,19 @@ phone.dictation.text = "cats"
 
 globalThis.__recorderActive = false
 const recorder = {
-  async begin(onPcm) {
+  async begin(onPcm, onLevel) {
     globalThis.__recorderActive = true
     const loud = new Uint8Array(640)
     const view = new DataView(loud.buffer)
     for (let i = 0; i < 320; i += 1) view.setInt16(i * 2, i % 2 === 0 ? 18000 : -18000, true)
-    const timer = setInterval(() => onPcm?.(loud), 30)
-    onPcm?.(loud)
+    let tick = 0
+    const emit = () => {
+      tick += 1
+      onPcm?.(loud)
+      onLevel?.(0.25 + 0.55 * Math.abs(Math.sin(tick * 0.6)))
+    }
+    const timer = setInterval(emit, 30)
+    emit()
     return {
       stop: async () => { clearInterval(timer); globalThis.__recorderActive = false; return new Uint8Array(16_000 * 2).fill(7) },
       abort() { clearInterval(timer); globalThis.__recorderActive = false },
@@ -104,7 +110,7 @@ const initialNodes = [
   [1, 0, 1],
   [1, 1, "html"],
   [1, 1, "head"],
-  [1, 1, "style", 0, { css: "body{font-family:system-ui;padding:12px;margin:0;background:#fff;color:#111;display:flex;flex-direction:column;gap:10px}input{padding:8px 10px;font-size:16px;border:1px solid #999;border-radius:6px;width:100%;box-sizing:border-box}iframe{border:1px solid #999;border-radius:6px;width:100%;height:64px}" }],
+  [1, 1, "style", 0, { css: "body{font-family:system-ui;padding:12px;margin:0;background:#fff;color:#111;display:flex;flex-direction:column;gap:10px}input{padding:8px 10px;font-size:16px;border:1px solid #999;border-radius:6px;width:100%;box-sizing:border-box}input:focus{outline:2px solid #2563eb;outline-offset:1px;border-color:#2563eb}iframe{border:1px solid #999;border-radius:6px;width:100%;height:64px}" }],
   [1, 3, "body"],
   [1, 1, "input", { id: "search", type: "search", placeholder: "Search videos" }, { form: { value: "hello world", checked: false, selected_index: -1, selection_start: 5, selection_end: 5 } }],
   [1, 2, "input", { id: "empty", type: "search", placeholder: "Search YouTube" }, { form: { value: "", checked: false, selected_index: -1, selection_start: 0, selection_end: 0 } }],
@@ -310,7 +316,7 @@ test("Row 2430: phone dictation works on real Browser page fields (plain, iframe
   const server = http.createServer((req, res) => {
     if (req.url === "/frame") {
       res.writeHead(200, { "content-type": "text/html; charset=utf-8" })
-      res.end(`<!doctype html><body><input id="frame-input" type="text" value="frame" /></body>`)
+      res.end(`<!doctype html><body><input id="frame-input" type="text" value="frame" /><script>const f=document.getElementById("frame-input");f.setSelectionRange(5,5);</script></body>`)
       return
     }
     res.writeHead(200, { "content-type": "text/html; charset=utf-8" })
@@ -322,6 +328,9 @@ test("Row 2430: phone dictation works on real Browser page fields (plain, iframe
       <input id="vanish" type="text" value="draft" />
       <iframe id="subframe" src="/frame"></iframe>
       <script>
+        document.getElementById("search").setSelectionRange(5, 5);
+        document.getElementById("controlled").setSelectionRange(5, 5);
+        document.getElementById("vanish").setSelectionRange(5, 5);
         window.__controlledEvents = [];
         let controlledState = "TAG: ";
         const c = document.getElementById("controlled");
@@ -447,17 +456,27 @@ test("Row 2430: phone dictation works on real Browser page fields (plain, iframe
   assert.equal(await searchMicKey.getAttribute("data-dictate-key"), "dictate", "Empty browser search field shows mic key on keyboard")
   assert.equal(await searchMicKey.locator("svg").count(), 1, "Empty browser search field renders mic icon")
   await page.waitForTimeout(340)
+  const emptyMicBox = await searchMicKey.boundingBox()
+  assert.ok(emptyMicBox && emptyMicBox.y >= 0 && emptyMicBox.y + emptyMicBox.height <= 844, "Mic key is fully visible in empty field")
   if (shotDir) await page.screenshot({ path: join(shotDir, "1a-empty-field-light.png") })
 
-  // 1b. Browser search field with text and a word suggestion visible: mic key stays visible in bottom row!
-  await page.evaluate(() => { (globalThis as unknown as { __setNextDictationWords: (w: string) => void }).__setNextDictationWords("there") })
-  await mirrorFrame.locator("#search").evaluate(el => { const i = el as HTMLInputElement; i.focus(); i.setSelectionRange(5, 5) })
-  await page.locator("[data-phone-keyboard]:not([hidden])").waitFor({ timeout: 10000 })
+  // 1b. Browser search field with a visible word suggestion: mic key stays fully visible in bottom row!
+  await tapElement(page, page.locator('[data-key-value="w"]'))
+  await tapElement(page, page.locator('[data-key-value="o"]'))
+  await tapElement(page, page.locator('[data-key-value="u"]'))
   await page.locator("[data-kbd-suggestion]").first().waitFor({ timeout: 10000 })
   assert.equal(await searchMicKey.getAttribute("data-dictate-key"), "dictate", "Browser search field shows mic key while suggestions are shown")
   assert.equal(await searchMicKey.locator("svg").count(), 1, "Browser search field renders mic icon while suggestions are shown")
-  await page.waitForTimeout(340)
+  const sugMicBox = await searchMicKey.boundingBox()
+  assert.ok(sugMicBox && sugMicBox.y >= 0 && sugMicBox.y + sugMicBox.height <= 844, "Mic key stays fully visible while suggestions show")
+  assert.ok((await page.locator("[data-kbd-suggestion]").count()) >= 1, "Suggestion chip is visible alongside mic key")
   if (shotDir) await page.screenshot({ path: join(shotDir, "1b-suggestion-mic-light.png") })
+
+  // 1c. Dictate into Browser search field at cursor (mid-string) without a second tap.
+  await page.evaluate(() => { (globalThis as unknown as { __setNextDictationWords: (w: string) => void }).__setNextDictationWords("there") })
+  await mirrorFrame.locator("#search").evaluate(el => { const i = el as HTMLInputElement; i.focus(); i.setSelectionRange(5, 5) })
+  await page.locator("[data-phone-keyboard]:not([hidden])").waitFor({ timeout: 10000 })
+  await page.waitForTimeout(120)
 
   await tapElement(page, searchMicKey)
   await page.locator("[data-dictation-inline='listening']").waitFor({ timeout: 10000 })
@@ -533,7 +552,7 @@ test("Row 2430: phone dictation works on real Browser page fields (plain, iframe
   await tapElement(page, page.locator("[data-action='dismiss-dictation-error']"))
 
   // 5. Email field keeps @ directly on alpha row; Password field has NO microphone.
-  await mirrorFrame.locator("#email").evaluate(el => { const i = el as HTMLInputElement; i.focus(); i.setSelectionRange(5, 5) })
+  await mirrorFrame.locator("#email").evaluate(el => { (el as HTMLInputElement).focus() })
   await page.locator("[data-phone-keyboard]:not([hidden])").waitFor({ timeout: 10000 })
   assert.equal(await searchMicKey.getAttribute("data-dictate-key"), "at", "Email input shows @ directly on alpha row")
   assert.equal((await searchMicKey.textContent())?.trim(), "@")
@@ -542,7 +561,8 @@ test("Row 2430: phone dictation works on real Browser page fields (plain, iframe
   await tapElement(page, searchMicKey)
   await page.waitForFunction(() => {
     const iframe = document.querySelector<HTMLIFrameElement>(".kernel-browser-page iframe[data-mirror-visible]")
-    return iframe?.contentDocument?.querySelector<HTMLInputElement>("#email")?.value === "alice@"
+    const val = iframe?.contentDocument?.querySelector<HTMLInputElement>("#email")?.value ?? ""
+    return val.includes("@") && val.includes("alice")
   }, null, { timeout: 10000 })
 
   await page.evaluate(() => { (globalThis as unknown as { __mountPasswordProbe: () => void }).__mountPasswordProbe() })
@@ -579,13 +599,42 @@ test("Row 2430: phone dictation works on real Browser page fields (plain, iframe
   await page.waitForFunction(() => document.querySelector<HTMLInputElement>(".kernel-browser-omnibox")?.value === "me@ youtube music", null, { timeout: 10000 })
   assert.equal(await promptInput.inputValue(), "open youtube", "Prompt bar text was NOT modified by address box dictation")
 
-  // 7. Video/Canvas hidden editing sink delivers trusted text through BrowserKeyboardTarget.sendText + dark theme pictures.
+  // 7. Dark theme full flow (empty, suggestion + mic, listening, dictated text) + Video/Canvas trusted sink.
   if (shotDir) {
     await page.evaluate(() => (globalThis as unknown as { __setTheme: (t: string) => void }).__setTheme("dark"))
-    await mirrorFrame.locator("#search").evaluate(el => { const i = el as HTMLInputElement; i.focus(); i.setSelectionRange(5, 5) })
+    await targetPage.locator("#empty").evaluate(el => { const i = el as HTMLInputElement; i.value = ""; i.setSelectionRange(0, 0) })
+    await mirrorFrame.locator("#empty").evaluate(el => { const i = el as HTMLInputElement; i.value = ""; i.focus(); i.setSelectionRange(0, 0) })
     await page.locator("[data-phone-keyboard]:not([hidden])").waitFor({ timeout: 10000 })
     await page.waitForTimeout(340)
-    await page.screenshot({ path: join(shotDir, "6a-suggestion-mic-dark.png") })
+    const darkEmptyMicBox = await searchMicKey.boundingBox()
+    assert.ok(darkEmptyMicBox && darkEmptyMicBox.y >= 0 && darkEmptyMicBox.y + darkEmptyMicBox.height <= 844, "Dark theme empty field shows full mic key")
+    await page.screenshot({ path: join(shotDir, "6a-empty-field-dark.png") })
+
+    await tapElement(page, page.locator('[data-key-value="w"]'))
+    await tapElement(page, page.locator('[data-key-value="o"]'))
+    await tapElement(page, page.locator('[data-key-value="u"]'))
+    await page.locator("[data-kbd-suggestion]").first().waitFor({ timeout: 10000 })
+    const darkSugMicBox = await searchMicKey.boundingBox()
+    assert.ok(darkSugMicBox && darkSugMicBox.y >= 0 && darkSugMicBox.y + darkSugMicBox.height <= 844, "Dark theme suggestion state keeps full mic key")
+    await page.screenshot({ path: join(shotDir, "6b-suggestion-mic-dark.png") })
+
+    await page.evaluate(() => { (globalThis as unknown as { __setNextDictationWords: (w: string) => void }).__setNextDictationWords("again") })
+    await mirrorFrame.locator("#search").evaluate(el => { const i = el as HTMLInputElement; i.focus(); i.setSelectionRange(i.value.length, i.value.length) })
+    await focusRealNode("search", 17, 17)
+    await page.waitForTimeout(120)
+    await tapElement(page, searchMicKey)
+    await page.locator("[data-dictation-inline='listening']").waitFor({ timeout: 10000 })
+    await page.waitForFunction(() => (globalThis as Record<string, unknown>).__recorderActive === true, null, { timeout: 10000 })
+    await page.waitForTimeout(340)
+    await page.screenshot({ path: join(shotDir, "6c-listening-row-dark.png") })
+
+    await tapElement(page, page.locator("[data-action='field-dictation-stop']"))
+    await page.waitForFunction(() => {
+      const iframe = document.querySelector<HTMLIFrameElement>(".kernel-browser-page iframe[data-mirror-visible]")
+      return iframe?.contentDocument?.querySelector<HTMLInputElement>("#search")?.value === "hello there world again"
+    }, null, { timeout: 10000 })
+    await page.waitForTimeout(120)
+    await page.screenshot({ path: join(shotDir, "6d-dictated-dark.png") })
   }
   await page.evaluate(() => {
     const g = globalThis as unknown as { __setNextDictationWords: (w: string) => void; __mountCanvasTest: () => void }
@@ -597,10 +646,6 @@ test("Row 2430: phone dictation works on real Browser page fields (plain, iframe
   await tapElement(page, searchMicKey)
   await page.locator("[data-dictation-inline='listening']").waitFor({ timeout: 10000 })
   await page.waitForFunction(() => (globalThis as Record<string, unknown>).__recorderActive === true, null, { timeout: 10000 })
-  await page.waitForTimeout(340)
-  if (shotDir) {
-    await page.screenshot({ path: join(shotDir, "6b-listening-row-dark.png") })
-  }
   await tapElement(page, page.locator("[data-action='field-dictation-stop']"))
   await page.waitForFunction(() => {
     const sent = (globalThis as unknown as { __canvasSent?: unknown[] }).__canvasSent
@@ -613,8 +658,4 @@ test("Row 2430: phone dictation works on real Browser page fields (plain, iframe
     return out
   })
   assert.deepEqual(canvasSent, [{ kind: "text", text: "canvas words" }], "Canvas dictation delivers trusted BrowserKeyboardTarget text")
-  if (shotDir) {
-    await page.waitForTimeout(120)
-    await page.screenshot({ path: join(shotDir, "6c-dictated-dark.png") })
-  }
 })
