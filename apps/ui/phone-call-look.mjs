@@ -50,13 +50,13 @@ import { paintTheme } from "@chariox/ui-shell/terminal-os/theme-paint"
 const number = "+358401234567", nothing = () => {}
 const store = { view: () => ({ state: "missing" }), holders: () => [], subscribe: () => () => {} }
 const kernel = { id: "phone-1", name: "Phone", shared: false, connectivity: { state: "connected" }, availability: { listed: true } }
-const interaction = name => ({ id: "call-ring-c1", cardType: "incoming_call", message: "Incoming call", title: "Call", requestedAtMs: 1, call: { number, contactName: name, machineId: "phone", machineName: "Phone" },
+const interaction = (name, number) => ({ id: "call-ring-c1", cardType: "incoming_call", message: "Incoming call", title: "Call", requestedAtMs: 1, call: { number, contactName: name, machineId: "phone", machineName: "Phone" },
   choices: [{ id: "answer", label: "Answer", style: "primary" }, { id: "decline", label: "Decline", style: "danger" }, { id: "agent_answers", label: "Agent answers" }] })
 const call = name => ({ call_id: "c1", state: "active", number, contact_name: name, handler: { kind: "person" }, started_at_ms: 0, answered_at_ms: 0, muted: false, speaker: false })
 const bar = h("div", { className: "phone-status-bar", "data-locked": "true", style: { height: "var(--phone-status-height)" } }, h("span", { className: "phone-status-left" }, h("span", { className: "status-time" }, "12:34")))
 const screens = {
-  ringing: name => h(IncomingCallSurface, { entries: [{ key: "k", kernel, answerable: true, card: { kind: "needs_you", origin: { kind: "chariox" }, interaction: interaction(name) } }], device: { kind: "phone" }, compact: true, locked: true, localKernelId: "phone-1", pendingKeys: new Set(), onAnswer: nothing, onCallScreenDrawn: nothing }),
-  ringing_unknown: () => screens.ringing(null),
+  ringing: (name, caller = number) => h(IncomingCallSurface, { entries: [{ key: "k", kernel, answerable: true, card: { kind: "needs_you", origin: { kind: "chariox" }, interaction: interaction(name, caller) } }], device: { kind: "phone" }, compact: true, locked: true, localKernelId: "phone-1", pendingKeys: new Set(), onAnswer: nothing, onCallScreenDrawn: nothing }),
+  ringing_unknown: caller => screens.ringing(null, caller),
   answered: name => h(CallScreen, { "aria-label": "Phone call" }, h("div", { className: "phone-window" }, h("div", { className: "phone-body", "data-phone-view": "incall" },
     h(PhoneInCall, { call: call(name), contactName: name, photo: null, lines: [], nowMs: 72000, busy: false, onToggleMute: nothing, onToggleSpeaker: nothing, onSendDtmf: nothing, onAnswer: nothing, onDecline: nothing, onHangup: nothing, onTakeOver: nothing })))),
   locked: () => h("div", { className: "device-lock-screen", "data-lock-stage": "cover" }, h("div", { className: "device-lock-cover" }, h("header", { className: "device-lock-hero" }, h("div", { className: "device-lock-date" }, "Friday"), h("h1", { className: "device-lock-time" }, "12:34")))),
@@ -124,17 +124,20 @@ async function paint({ svg, size, colour }) {
 
 const round = number => Number(number.toFixed(3))
 const at = { width: 412, height: 869, status: 32 }
-const twoLines = "Maximiliane Alexandra Example"
+/** Who calls: one that fits on a line, and one that takes two. */
+const callers = { ringing_unknown: ["+358401234567", "+358401234567890123456"] }
+const callersOf = screen => callers[screen] ?? ["Anna Example", "Maximiliane Alexandra Example"]
 
 /** Those of the test's pictures (devices/linux-phone/test/kiosk-own-picture.py). */
 const shotNames = [["", undefined], ["-long", "Maximiliane von Hohenstein"], ["-longest", "Maximiliane Alexandra Philippa von Hohenstein-Example"]]
+const shotsOf = screen => screen === "locked" ? shotNames.slice(0, 1) : screen === "ringing_unknown" ? [["", undefined], ["-long", callers.ringing_unknown[1]]] : shotNames
 
 /** `shot`, when given, is called with each screen as the phone shows it, and `icon` with each icon as a picture. */
 export async function phoneCallLook({ shot, icon } = {}) {
   const script = (await build({ stdin: { contents: page, resolveDir: join(root, "packages/ui-shell") }, bundle: true, write: false, format: "iife", globalName: "phone", platform: "browser", target: "es2022", define: { "import.meta.url": JSON.stringify(origin + "/client.js"), "process.env.NODE_ENV": '"production"' } })).outputFiles[0].text
   const browser = await chromium.launch({ executablePath, headless: true, args: ["--disable-dev-shm-usage"] })
   try {
-    const open = async (screen, base, { width, height, status, name = "Anna Example" }) => {
+    const open = async (screen, base, { width, height, status, name = callersOf(screen)[0] }) => {
       const tab = await browser.newPage({ viewport: { width, height }, deviceScaleFactor: 2, isMobile: true, hasTouch: true })
       await tab.route("**/*", route => {
         const { pathname } = new URL(route.request().url())
@@ -156,10 +159,10 @@ export async function phoneCallLook({ shot, icon } = {}) {
     }
     const look = {}
     await Promise.all(Object.keys(parts).map(async screen => {
-      // Every place is a straight line in the width, the height and the status bar of the phone, and a name
+      // Every place is a straight line in the width, the height and the status bar of the phone, and a caller
       // that takes a second line moves it once more: five pages tell it.
       const [light, dark, wide, high, notch, long] = await Promise.all([
-        read(screen, "light", at), read(screen, "dark", at), read(screen, "light", { ...at, width: at.width - 20 }), read(screen, "light", { ...at, height: at.height - 40 }), read(screen, "light", { ...at, status: at.status + 8 }), read(screen, "light", { ...at, name: twoLines }),
+        read(screen, "light", at), read(screen, "dark", at), read(screen, "light", { ...at, width: at.width - 20 }), read(screen, "light", { ...at, height: at.height - 40 }), read(screen, "light", { ...at, status: at.status + 8 }), read(screen, "light", { ...at, name: callersOf(screen)[1] }),
       ])
       look[screen] = Object.fromEntries(Object.entries(light).map(([name, { box, text, colours, ...rest }]) => {
         const line = edge => {
@@ -183,7 +186,7 @@ export async function phoneCallLook({ shot, icon } = {}) {
     if (icon) for (const screen of Object.values(look)) for (const [name, { svg, box, ...colours }] of Object.entries(screen)) if (svg) for (const base of ["light", "dark"]) {
       await icon(`${name.replaceAll("_", "-")}-${base}`, await tab.evaluate(paint, { svg, size: box.width.at(-1), colour: colours[base].text }))
     }
-    if (shot) await Promise.all(Object.keys(parts).flatMap(screen => ["light", "dark"].flatMap(base => (["ringing", "answered"].includes(screen) ? shotNames : shotNames.slice(0, 1)).map(async ([suffix, name]) =>
+    if (shot) await Promise.all(Object.keys(parts).flatMap(screen => ["light", "dark"].flatMap(base => shotsOf(screen).map(async ([suffix, name]) =>
       shot(`${screen}-${base}${suffix}`, await open(screen, base, { ...at, name }))))))
     const twoDigitCountryCodes = numbers.filter(([, shown]) => /^\+\d\d 555 0101$/.test(shown)).map(([number]) => number.slice(1, 3))
     return { ringing: look.ringing, ringing_unknown: look.ringing_unknown, answered: look.answered, locked: look.locked, twoDigitCountryCodes }
