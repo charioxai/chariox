@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Row 1544: touches on the lock screen's notification cards, sent through the browser's own touch input, so its scrolling takes part.
 import assert from "node:assert/strict"
-import { existsSync } from "node:fs"
+import { existsSync, readFileSync } from "node:fs"
 import { join } from "node:path"
 import test from "node:test"
 import { build } from "esbuild"
@@ -11,21 +11,26 @@ import { chromium } from "playwright-core"
 const executablePath = [process.env.CHROME_PATH, "/usr/bin/google-chrome", "/usr/bin/chromium", chromium.executablePath()].find(path => path && existsSync(path))
 const origin = "http://127.0.0.1:4173"
 
+const phoneTimingScript = readFileSync(join(import.meta.dirname, "../kernel/src/transport/relay_client/local_browser/phone_timing.js"), "utf8")
+
 const lockScreen = `
 import { createElement } from "react"
 import { createRoot } from "react-dom/client"
 import { DataProvider } from "@chariox/ui-shell/terminal-os/data/data-context"
 import DeviceLockScreen from "@chariox/ui-shell/terminal-os/lock-screen"
+import { notePhoneKernelConnected, resetPhoneSwipeTelemetryStateForTest } from "@chariox/ui-shell/terminal-os/phone-swipe-telemetry"
 const none = { state: "missing" }, holders = []
-const store = { view: () => none, holders: () => holders, subscribe: () => () => {} }
+const store = { view: () => none, holders: () => holders, subscribe: () => () => {}, put: () => {} }
 export const sent = []
 let refuses = false, held = null, root = null
 export const refuse = () => { refuses = true }
 export const hold = () => { let free; held = new Promise(done => { free = done }); return () => { free(); held = null } }
-const navigator = { watchKernelResource: () => () => {}, requestKernel: async (kernel, request) => { sent.push([kernel, request]); await held; if (refuses) throw new Error("away") } }
+const navigator = { watchKernelResource: () => () => {}, requestKernel: async (kernel, request) => { sent.push([kernel, request]); await held; if (refuses) throw new Error("away"); return { Device: { result: { op: "lock", lock: { locked: false, chariox_locked: false, shell_locked: false, screen_blanked: false, pin_configured: false, failed_attempts: 0, enforced_for_client: true } } } } } }
 export function show(cardCount, sound, extra = {}) {
+  if (extra.resetTelemetry) resetPhoneSwipeTelemetryStateForTest()
+  if (extra.connected !== undefined) notePhoneKernelConnected(Boolean(extra.connected))
   const cards = Array.from({ length: cardCount }, (_, index) => ({ card_id: "card-" + index, kind: "message", title: "Messages", created_at_ms: 1_700_000_000_000 }))
-  const initialState = { pin_configured: true, locked: true, chariox_locked: true, shell_locked: false, screen_blanked: Boolean(extra.screenBlanked), failed_attempts: 0, enforced_for_client: true, cards, ...(sound ? { sound } : {}) }
+  const initialState = { pin_configured: extra.pinConfigured ?? true, locked: true, chariox_locked: true, shell_locked: false, screen_blanked: Boolean(extra.screenBlanked), failed_attempts: 0, enforced_for_client: true, cards, ...(sound ? { sound } : {}) }
   root ??= createRoot(document.querySelector(".shell"))
   root.render(createElement(DataProvider, { store }, createElement(DeviceLockScreen, { navigator, kernelId: "phone", machineName: "Phone", initialState, callActive: Boolean(extra.callActive), idleBlankMs: extra.idleBlankMs ?? 600_000 })))
 }
@@ -37,16 +42,29 @@ async function openLockScreen(t, cardCount, sound, extra = {}) {
   const browser = await chromium.launch({ executablePath, headless: true, args: ["--disable-dev-shm-usage"] })
   t.after(() => browser.close())
   const page = await (await browser.newContext({ viewport: { width: 412, height: 800 }, isMobile: true, hasTouch: true })).newPage()
-  await page.route("**/*", route => route.fulfill({ contentType: "text/html", body: '<!doctype html><meta name="viewport" content="width=device-width"><style>:root { --px: 1px; --density-gap: 8px }</style><div class="terminal-os"><div class="shell"></div></div>' }))
+  const postedTimings = []
+  await page.route("**/*", route => {
+    const req = route.request()
+    if (req.method() === "POST" && new URL(req.url()).pathname === "/local-ui/v1/phone-timing") {
+      postedTimings.push(JSON.parse(req.postData() || "null"))
+      return route.fulfill({ status: 200, contentType: "text/plain", body: "ok" })
+    }
+    const timingTag = extra.phoneTiming ? `<script type="module">${phoneTimingScript}</script>` : ""
+    return route.fulfill({ contentType: "text/html", body: `<!doctype html><meta name="viewport" content="width=device-width"><style>:root { --px: 1px; --density-gap: 8px }</style><div class="terminal-os"><div class="shell"></div></div>${timingTag}` })
+  })
   await page.goto(origin)
   const bundle = await build({ stdin: { contents: lockScreen, resolveDir: join(import.meta.dirname, "../../packages/ui-shell") }, bundle: true, write: false, format: "iife", globalName: "lock", platform: "browser", target: "es2022", define: { "import.meta.url": JSON.stringify(origin + "/client.js"), "process.env.NODE_ENV": '"production"' } })
   await page.addScriptTag({ content: bundle.outputFiles[0].text })
   await page.evaluate(([count, sound, extra]) => globalThis.lock.show(count, sound, extra), [cardCount, sound, extra])
   await page.locator(extra.screenBlanked ? "[data-device-lock-screen]" : "[data-lock-cover]").waitFor()
   const input = await page.context().newCDPSession(page)
-  const touch = (type, x, y) => input.send("Input.dispatchTouchEvent", { type, touchPoints: type === "touchEnd" ? [] : [{ x, y }] })
+  const touch = (type, x, y) => input.send("Input.dispatchTouchEvent", { type, touchPoints: type === "touchEnd" || type === "touchCancel" ? [] : [{ x, y }] })
   return {
     page,
+    input,
+    touch,
+    postedTimings,
+    swipeReports: () => postedTimings.filter(item => item && item.surface === "lock"),
     stage: () => page.locator("[data-device-lock-screen]").getAttribute("data-lock-stage"),
     blanked: () => page.locator("[data-device-lock-screen]").getAttribute("data-screen-blanked"),
     scrolled: () => page.locator("[data-lock-notifications]").evaluate(list => list.scrollTop),
@@ -265,4 +283,102 @@ test("row 2380: sideways swipes, taps, short moves, active calls, and wake-from-
   assert.equal(await blanked.stage(), "cover", "wake swipe does not unlock")
   await blanked.curvedSwipe(blanked.page.locator('[data-action="lock-swipe-unlock"]'), 20, -10, -240)
   assert.equal(await blanked.stage(), "pin", "second swipe after wake opens even when starting sideways")
+})
+
+test("row 2371: dev phone-timing reports lock swipe outcomes (including sideways starts and no_end) only when enabled", async t => {
+  const allowedKeys = new Set(["surface", "outcome", "upward_px", "sideways_px", "duration_ms", "since_wake_ms", "since_connect_ms", "blank_source"])
+  const checkShape = report => {
+    for (const key of Object.keys(report)) assert.ok(allowedKeys.has(key), `unexpected key ${key}`)
+    assert.equal(report.surface, "lock")
+    assert.ok(Number.isInteger(report.upward_px))
+    assert.ok(Number.isInteger(report.sideways_px) && report.sideways_px >= 0)
+    assert.ok(Number.isInteger(report.duration_ms) && report.duration_ms >= 0)
+    if (report.since_wake_ms !== null) assert.ok(Number.isInteger(report.since_wake_ms) && report.since_wake_ms >= 0)
+    if (report.since_connect_ms !== null) assert.ok(Number.isInteger(report.since_connect_ms) && report.since_connect_ms >= 0)
+  }
+
+  // 1. Switch OFF: nothing listens and nothing is posted.
+  await t.test("switch off posts nothing", async st => {
+    const off = await openLockScreen(st, 1, undefined, { phoneTiming: false, connected: true, resetTelemetry: true })
+    if (!off) return
+    assert.equal(await off.page.evaluate(() => typeof globalThis.__charioxReportPhoneSwipe), "undefined")
+    await off.curvedSwipe(off.page.locator('[data-action="lock-swipe-unlock"]'), 30, 0, -240)
+    assert.equal(await off.stage(), "pin")
+    assert.equal(off.postedTimings.length, 0, "no phone-timing POST when switch is off")
+  })
+
+  // 2. Switch ON (real phone_timing.js injected): every exit + good outcome + no_end is reported.
+  await t.test("switch on reports wake, misses, no_end, and pin_stage_opened", async st => {
+    const on = await openLockScreen(st, 0, undefined, { phoneTiming: true, screenBlanked: true, connected: true, resetTelemetry: true })
+    if (!on) return
+    assert.equal(await on.page.evaluate(() => typeof globalThis.__charioxReportPhoneSwipe), "function")
+
+    // Wake-from-blank starting sideways reports "woke" with blank_source "kernel".
+    await on.curvedSwipe(on.page.locator("[data-device-lock-screen]"), 25, 0, -240)
+    assert.equal(await on.blanked(), null)
+    assert.equal(on.swipeReports().at(-1)?.outcome, "woke")
+    assert.equal(on.swipeReports().at(-1)?.blank_source, "kernel")
+    assert.ok(on.swipeReports().at(-1).upward_px >= 200)
+
+    // Short upward move and sideways swipe.
+    await on.swipe(on.page.locator("[data-lock-cover]"), 0, -20)
+    assert.equal(on.swipeReports().at(-1)?.outcome, "short")
+    await on.swipe(on.page.locator("[data-lock-cover]"), -160, 0)
+    assert.equal(on.swipeReports().at(-1)?.outcome, "sideways")
+
+    // Touch cancelled mid-swipe.
+    const coverBox = await on.page.locator("[data-lock-cover]").boundingBox()
+    const cx = coverBox.x + coverBox.width / 2, cy = coverBox.y + coverBox.height / 2
+    await on.touch("touchStart", cx, cy)
+    await on.touch("touchMove", cx + 20, cy - 40)
+    await on.touch("touchCancel")
+    await on.page.waitForTimeout(150)
+    assert.equal(on.swipeReports().at(-1)?.outcome, "cancelled")
+
+    // Touch started with no touchEnd reports "no_end".
+    await on.touch("touchStart", cx, cy)
+    await on.touch("touchMove", cx + 25, cy - 120)
+    await on.page.waitForTimeout(2_200)
+    assert.equal(on.swipeReports().at(-1)?.outcome, "no_end")
+    assert.ok(on.swipeReports().at(-1).duration_ms >= 1_900)
+    await on.touch("touchCancel")
+    await on.page.waitForTimeout(100)
+
+    // Good swipe starting sideways opens PIN stage and reports "pin_stage_opened".
+    await on.curvedSwipe(on.page.locator('[data-action="lock-swipe-unlock"]'), 30, 0, -240)
+    assert.equal(await on.stage(), "pin")
+    const opened = on.swipeReports().at(-1)
+    assert.equal(opened?.outcome, "pin_stage_opened")
+    assert.ok(opened.upward_px >= 200 && opened.sideways_px >= 25)
+    assert.ok(opened.since_wake_ms !== null && opened.since_connect_ms !== null)
+    for (const report of on.swipeReports()) checkShape(report)
+  })
+
+  // Pinless unlock: submitting while in-flight, unlocked on success, refused on failure, all starting sideways.
+  await t.test("pinless unlock reports submitting, unlocked, and refused", async st => {
+    const pinless = await openLockScreen(st, 0, undefined, { phoneTiming: true, pinConfigured: false, connected: true, resetTelemetry: true })
+    if (!pinless) return
+    await pinless.page.evaluate(() => { globalThis.freeUnlock = globalThis.lock.hold() })
+    await pinless.curvedSwipe(pinless.page.locator('[data-action="lock-swipe-unlock"]'), 25, 0, -240)
+    await pinless.curvedSwipe(pinless.page.locator('[data-action="lock-swipe-unlock"]'), 25, 0, -240)
+    assert.equal(pinless.swipeReports().at(-1)?.outcome, "submitting")
+    await pinless.page.evaluate(() => { globalThis.freeUnlock() })
+    await pinless.page.waitForTimeout(150)
+    assert.equal(pinless.swipeReports().at(-1)?.outcome, "unlocked")
+
+    await pinless.page.evaluate(() => { globalThis.lock.refuse() })
+    await pinless.curvedSwipe(pinless.page.locator('[data-action="lock-swipe-unlock"]'), 25, 0, -240)
+    await pinless.page.waitForTimeout(150)
+    assert.equal(pinless.swipeReports().at(-1)?.outcome, "refused")
+    for (const report of pinless.swipeReports()) checkShape(report)
+  })
+
+  // Active call reports "holding_screen".
+  await t.test("active call reports holding_screen", async st => {
+    const duringCall = await openLockScreen(st, 0, undefined, { phoneTiming: true, callActive: true, connected: true, resetTelemetry: true })
+    if (!duringCall) return
+    await duringCall.curvedSwipe(duringCall.page.locator('[data-action="lock-swipe-unlock"]'), 25, 0, -240)
+    assert.equal(duringCall.swipeReports().at(-1)?.outcome, "holding_screen")
+    for (const report of duringCall.swipeReports()) checkShape(report)
+  })
 })

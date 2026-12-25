@@ -88,6 +88,7 @@ import { openDockApp, openDockApps, type DockAppId } from "./dock-apps.js"
 import { emptyFavoriteEntries, favoriteEntries, sameFavoriteEntries, type FavoriteEntries } from "./favorite-entries.js"
 import type { ShellOpeners } from "./shell-openers.js"
 import { DockLayer } from "./dock-layer.js"
+import { notePhoneKernelConnected } from "./phone-swipe-telemetry.js"
 import { AgentsPanelHost, loadAgentsPanelChunk } from "./agents-panel/agents-panel-host.js"
 import { usePersonAgentTotals } from "./data/use-person-agents.js"
 import { useDock } from "./use-dock.js"
@@ -1080,6 +1081,11 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringing
     ? { kernelId: assistantFocus.row.kernel_id, sessionId: assistantFocus.row.session_id, agentId: assistantFocus.row.agent_id }
     : promptWindow?.kind === "room" && focusedAgentId ? { kernelId: promptWindow.room.kernelId, sessionId: promptWindow.room.sessionId, agentId: focusedAgentId } : null
   useTalkWhileLocked(navigator, kernelChoicesOutline, kiosk ? localKernelId : null, talkingTo)
+  const phoneTelemetryKernelId = enforcedLock?.kernel.id ?? phoneKernel ?? localKernelId ?? null
+  const phoneTelemetryConnected = Boolean(phoneTelemetryKernelId && answering.split("\n").includes(phoneTelemetryKernelId))
+  useEffect(() => {
+    notePhoneKernelConnected(phoneTelemetryConnected)
+  }, [phoneTelemetryConnected])
   const [pendingLockCard, setPendingLockCard] = useState<{
     readonly kernelId: KernelId
     readonly cardId: string
