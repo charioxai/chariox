@@ -74,9 +74,13 @@ impl PhotoExposureSettler {
         mean_luma: Option<f32>,
     ) -> SettleDecision {
         if let Some(luma) = mean_luma {
-            if self
+            let crossed_above_dark_floor = self
                 .prev_luma
-                .is_some_and(|prev| (luma - prev).abs() <= PHOTO_STABLE_DELTA_LUMA)
+                .is_some_and(|prev| prev <= PHOTO_DARK_FLOOR_LUMA && luma > PHOTO_DARK_FLOOR_LUMA);
+            if !crossed_above_dark_floor
+                && self
+                    .prev_luma
+                    .is_some_and(|prev| (luma - prev).abs() <= PHOTO_STABLE_DELTA_LUMA)
             {
                 self.stable_steps = self.stable_steps.saturating_add(1);
             } else {
@@ -317,7 +321,7 @@ pub fn jpeg_mean_luma(bytes: &[u8]) -> Option<f32> {
                 height = u32::from(u16::from_be_bytes([seg[1], seg[2]]));
                 width = u32::from(u16::from_be_bytes([seg[3], seg[4]]));
                 let num_comp = usize::from(seg[5]);
-                if num_comp == 0 || seg.len() < 6 + num_comp * 3 {
+                if num_comp == 0 || num_comp > 4 || seg.len() < 6 + num_comp * 3 {
                     return None;
                 }
                 frame_comps.clear();
@@ -431,7 +435,7 @@ pub fn jpeg_mean_luma(bytes: &[u8]) -> Option<f32> {
                                 return None;
                             }
                             let diff_bits = reader.read_bits(s)?;
-                            let dc = dc_pred[frame_idx] + extend_signed(diff_bits, s);
+                            let dc = dc_pred[frame_idx].wrapping_add(extend_signed(diff_bits, s));
                             dc_pred[frame_idx] = dc;
                             if frame_idx == 0 || (is_rgb && frame_idx < 3) {
                                 let val = ((dc as f32 * q0_by_frame[frame_idx]) / 8.0 + 128.0)

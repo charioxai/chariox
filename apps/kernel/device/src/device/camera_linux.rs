@@ -671,6 +671,8 @@ impl LinuxCameraBackend {
                 match pipe.read(&mut chunk) {
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
+                        // Keep draining stdout to EOF after `frame_rx` drops so `gst-launch-1.0 -e`
+                        // never hits SIGPIPE/EPIPE while `stop_gracefully` tears down `libcamerasrc`.
                         if closed {
                             continue;
                         }
@@ -679,9 +681,6 @@ impl LinuxCameraBackend {
                                 closed = true;
                             }
                         });
-                        if closed {
-                            break;
-                        }
                     }
                 }
             }
@@ -701,6 +700,7 @@ impl LinuxCameraBackend {
         let mut frame_index = 0u32;
         let mut latest_jpeg: Option<Vec<u8>> = None;
         let mut timed_out_without_frame = false;
+        let mut ended_by_eof = false;
 
         loop {
             let now = Instant::now();
@@ -731,13 +731,38 @@ impl LinuxCameraBackend {
                     }
                     break;
                 }
-                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    ended_by_eof = true;
+                    break;
+                }
             }
         }
         drop(frame_rx);
+        let eof_exit_status = if ended_by_eof {
+            // Stream closed before settling: check the child's exit status so an early
+            // pipeline failure after 1..7 dark frames never silently succeeds.
+            let wait_until = Instant::now() + STOP_GRACE;
+            loop {
+                if let Ok(Some(status)) = child.try_wait() {
+                    break Some(status);
+                }
+                if Instant::now() >= wait_until {
+                    break None;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        } else {
+            None
+        };
         stop_gracefully(&mut child);
         let _ = stdout_reader.join();
         let stderr_bytes = stderr_reader.join().unwrap_or_default();
+
+        if ended_by_eof && eof_exit_status.is_some_and(|status| !status.success()) {
+            let detail = String::from_utf8_lossy(&stderr_bytes);
+            self.expire_node_list();
+            return Err(capture_failure("photo", node, detail.trim(), false));
+        }
 
         if let Some(bytes) = latest_jpeg {
             write_photo_atomic(output_path, &bytes)

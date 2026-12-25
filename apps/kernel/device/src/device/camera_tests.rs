@@ -3844,3 +3844,169 @@ fn row2471_libcamerasrc_photo_waits_for_lamplight_settle_end_to_end() {
         "must stop stream as soon as brightness settles instead of waiting for sleep/EOF: {elapsed:?}"
     );
 }
+
+#[test]
+fn row2471_review_regressions_malformed_sof_slow_cross_early_exit_and_epipe_free_teardown() {
+    use super::camera::CameraBackend;
+    use super::camera_linux::LinuxCameraBackend;
+    use super::camera_settle::{jpeg_mean_luma, PhotoExposureSettler, SettleDecision};
+    use std::os::unix::fs::PermissionsExt;
+
+    // 1. P2 #4: malformed SOF0 declaring num_comp = 5 must return None (never panic).
+    let mut bad_sof = vec![0xFF, 0xD8, 0xFF, 0xDB, 0x00, 0x43, 0x00];
+    bad_sof.extend_from_slice(&[1u8; 64]);
+    // SOF0 with 5 components (length = 2 + 6 + 5*3 = 23 = 0x0017)
+    bad_sof.extend_from_slice(&[
+        0xFF, 0xC0, 0x00, 0x17, 0x08, 0x00, 0x08, 0x00, 0x08, 0x05, 1, 0x11, 0, 2, 0x11, 0, 3,
+        0x11, 0, 4, 0x11, 0, 5, 0x11, 0,
+    ]);
+    bad_sof.extend_from_slice(&[0xFF, 0xD9]);
+    assert_eq!(
+        jpeg_mean_luma(&bad_sof),
+        None,
+        "SOF0 with num_comp > 4 must return None without panicking"
+    );
+
+    // 2. P3 #5: slow ramp crossing above PHOTO_DARK_FLOOR_LUMA (20.0) in <2.0 steps must NOT
+    //    carry over dark-floor stability and stop on the first frame > 20.0.
+    let slow_cross = [
+        17.0f32, 17.0, 17.0, 17.0, 17.0, 17.0, 18.5, 20.2, 21.8, 25.0, 35.0, 55.0, 80.0, 100.0,
+        100.5, 100.2, 100.3,
+    ];
+    let mut settler = PhotoExposureSettler::default();
+    let mut chosen = None;
+    for (idx, &luma) in slow_cross.iter().enumerate() {
+        let frame = (idx + 1) as u32;
+        let elapsed = Duration::from_millis(u64::from(frame - 1) * 44);
+        if settler.observe(frame, elapsed, Some(luma)) == SettleDecision::TakeNow {
+            chosen = Some((frame, luma));
+            break;
+        }
+    }
+    let (frame, luma) = chosen.expect("slow-crossing ramp must settle at peak");
+    assert!(
+        luma >= 99.0 && frame >= 16,
+        "must reset dark-floor stability when crossing 20.0/255: stopped early at frame={frame} luma={luma}"
+    );
+
+    // 3. P2 #3: early gst-launch-1.0 failure after emitting 2 dark frames must return Err and NOT save.
+    let temp_err = TestTempDir::new("camera-row2471-early-fail");
+    let led_err = temp_err.path().join("led");
+    std::fs::write(&led_err, "0").unwrap();
+    let (tools_err, _seen) = fake_camera_tools(temp_err.path(), &led_err);
+    let bin_err = std::path::PathBuf::from(&tools_err);
+    std::fs::write(bin_err.join("gst-inspect-1.0"), "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(
+        bin_err.join("gst-inspect-1.0"),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    let dark_two = temp_err.path().join("dark2.mjpg");
+    let mut two_bytes = synthetic_solid_luma_jpeg(17);
+    two_bytes.extend_from_slice(&synthetic_solid_luma_jpeg(17));
+    std::fs::write(&dark_two, &two_bytes).unwrap();
+    let gst_err = bin_err.join("gst-launch-1.0");
+    std::fs::write(
+        &gst_err,
+        format!(
+            "#!/bin/sh\nPATH=\"$PATH:/usr/bin:/bin\"\ncat '{}'\necho 'sensor pipeline error' >&2\nexit 1\n",
+            dark_two.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&gst_err, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let backend_err = LinuxCameraBackend::new(
+        Some(temp_err.path().to_path_buf()),
+        Some(tools_err),
+        Duration::from_secs(10),
+    )
+    .with_quirks(reference_pack_quirks())
+    .with_flash_leds(Vec::new());
+    let front_err = backend_err
+        .discover_cameras()
+        .unwrap()
+        .into_iter()
+        .find(|c| c.name == "Front Camera (imx371)")
+        .unwrap();
+    let err_out = temp_err.path().join("should-not-exist.jpg");
+    let res = backend_err.capture_photo(
+        &front_err,
+        CameraResolution {
+            width: 1280,
+            height: 720,
+        },
+        10,
+        CameraFlashMode::Off,
+        &err_out,
+    );
+    assert!(
+        res.is_err(),
+        "early non-zero gst-launch exit after 2 dark frames must fail, not silently succeed"
+    );
+    assert!(
+        !err_out.exists(),
+        "failed early capture must not leave a saved photo on disk"
+    );
+
+    // 4. P2 #2: stdout_reader keeps draining stdout after TakeNow so child receives clean SIGINT
+    //    instead of dying from SIGPIPE/EPIPE while streaming large frames.
+    let temp_pipe = TestTempDir::new("camera-row2471-graceful-teardown");
+    let led_pipe = temp_pipe.path().join("led");
+    std::fs::write(&led_pipe, "0").unwrap();
+    let (tools_pipe, _seen) = fake_camera_tools(temp_pipe.path(), &led_pipe);
+    let bin_pipe = std::path::PathBuf::from(&tools_pipe);
+    std::fs::write(bin_pipe.join("gst-inspect-1.0"), "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(
+        bin_pipe.join("gst-inspect-1.0"),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    let settled_frame = temp_pipe.path().join("settled.jpg");
+    std::fs::write(&settled_frame, synthetic_solid_luma_jpeg(120)).unwrap();
+    let pad_blob = temp_pipe.path().join("pad256k.bin");
+    std::fs::write(&pad_blob, vec![0xAAu8; 256 * 1024]).unwrap();
+    let signal_log = temp_pipe.path().join("signal.log");
+    let gst_pipe = bin_pipe.join("gst-launch-1.0");
+    std::fs::write(
+        &gst_pipe,
+        format!(
+            "#!/bin/sh\nPATH=\"$PATH:/usr/bin:/bin\"\nSIGLOG='{}'\ntrap 'echo sigint >> \"$SIGLOG\"; exit 0' INT\ntrap 'echo sigpipe >> \"$SIGLOG\"; exit 141' PIPE\ni=0\nwhile [ \"$i\" -lt 8 ]; do cat '{}'; i=$((i+1)); done\n# Keep streaming >256 KiB until SIGINT arrives; an early closed pipe would trigger SIGPIPE.\nwhile :; do cat '{}' || {{ echo write_err >> \"$SIGLOG\"; exit 1; }}; sleep 0.02; done\n",
+            signal_log.display(),
+            settled_frame.display(),
+            pad_blob.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&gst_pipe, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let backend_pipe = LinuxCameraBackend::new(
+        Some(temp_pipe.path().to_path_buf()),
+        Some(tools_pipe),
+        Duration::from_secs(10),
+    )
+    .with_quirks(reference_pack_quirks())
+    .with_flash_leds(Vec::new());
+    let front_pipe = backend_pipe
+        .discover_cameras()
+        .unwrap()
+        .into_iter()
+        .find(|c| c.name == "Front Camera (imx371)")
+        .unwrap();
+    let pipe_out = temp_pipe.path().join("graceful.jpg");
+    backend_pipe
+        .capture_photo(
+            &front_pipe,
+            CameraResolution {
+                width: 1280,
+                height: 720,
+            },
+            10,
+            CameraFlashMode::Off,
+            &pipe_out,
+        )
+        .unwrap();
+    let sigs = std::fs::read_to_string(&signal_log).unwrap_or_default();
+    assert!(
+        sigs.contains("sigint") && !sigs.contains("sigpipe") && !sigs.contains("write_err"),
+        "stdout_reader must keep draining until SIGINT teardown completes without SIGPIPE/EPIPE: {sigs:?}"
+    );
+}
