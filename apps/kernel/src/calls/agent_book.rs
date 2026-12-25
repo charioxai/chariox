@@ -1078,6 +1078,14 @@ impl CallService {
                 () = wait_cancelled(&mut cancel_rx) => {
                     live.close().await;
                 }
+                reason = live.wait_closed() => {
+                    crate::logging::info_with_fields(
+                        "calls.voice",
+                        "outgoing live voice pre-connect closed while ringing; will retry on answer",
+                        serde_json::json!({ "call_id": call_id, "reason": reason }),
+                    );
+                    live.close().await;
+                }
                 reply = &mut claim_rx => match reply {
                     Ok(reply) => {
                         if let Err(Some(live)) = reply.send(Some(live)) {
@@ -1091,14 +1099,6 @@ impl CallService {
                         "calls.voice",
                         "outgoing live voice pre-connect reached ringing limit; closing",
                         serde_json::json!({ "call_id": call_id }),
-                    );
-                    live.close().await;
-                }
-                reason = live.wait_closed() => {
-                    crate::logging::info_with_fields(
-                        "calls.voice",
-                        "outgoing live voice pre-connect closed while ringing; will retry on answer",
-                        serde_json::json!({ "call_id": call_id, "reason": reason }),
                     );
                     live.close().await;
                 }

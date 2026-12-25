@@ -18,7 +18,7 @@ use tokio_tungstenite::tungstenite::{
 };
 
 use crate::error::DaemonError;
-use crate::outbound_dial::{connect_websocket, WebSocket};
+use crate::outbound_dial::{connect_duplex_websocket, WebSocket};
 
 /// The single tool registered on a duplex voice front to invoke the Room's agent.
 pub const DUPLEX_AGENT_TOOL_NAME: &str = "ask_chariox_agent";
@@ -39,6 +39,11 @@ pub const OPENAI_REALTIME_REASONING_EFFORT: &str = "minimal";
 pub(crate) const MAX_TOOL_OUTPUT_CHARS: usize = 1_500;
 pub const MAX_GUIDANCE_CHARS: usize = 1_500;
 const WRITER_CHANNEL_CAPACITY: usize = 256;
+/// Aborts a silently blackholed TCP socket after 5 s of unacked uplink audio (longer than a
+/// healthy ~2.5 s Wi-Fi AP roam that keeps its IP, far shorter than Linux's ~15 min default RTO).
+pub(crate) const DUPLEX_TCP_USER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+/// Bounds a single WebSocket write so a stalled peer/socket cannot block the writer task forever.
+const WRITER_SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Mid-call or mid-session supervision directive injected by the supervising Call Agent.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -114,6 +119,9 @@ pub enum TurnEnd {
     ///
     /// [`DuplexSessionManager::release_reply`]: super::DuplexSessionManager::release_reply
     Early,
+    /// Minimal session setup omitting optional tuning settings (`turn_detection`, `noise_reduction`,
+    /// `reasoning`) so the voice service uses its defaults if a setting is refused.
+    Minimal,
 }
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -355,7 +363,48 @@ pub struct OpenAiRealtimeCodec;
 impl OpenAiRealtimeCodec {
     /// Builds the GA `session.update` frame that registers `ask_chariox_agent` and
     /// configures 24 kHz PCM16 audio with server VAD barge-in and user transcription.
+    /// In [`TurnEnd::Minimal`], optional tuning settings (`turn_detection`, `noise_reduction`,
+    /// `reasoning`) are omitted so the service falls back to its own defaults.
     pub fn session_update_frame(voice: &str, instructions: &str, turn_end: TurnEnd) -> String {
+        let pcm = json!({ "type": "audio/pcm", "rate": OPENAI_REALTIME_SAMPLE_RATE_HZ });
+        let tools = json!([{
+            "type": "function",
+            "name": DUPLEX_AGENT_TOOL_NAME,
+            "description": "Ask the focused Chariox agent to inspect files, run commands, or answer a technical question.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "prompt": {
+                        "type": "string",
+                        "description": "Clear instruction or question for the Chariox agent."
+                    }
+                },
+                "required": ["prompt"]
+            }
+        }]);
+        if turn_end == TurnEnd::Minimal {
+            return json!({
+                "type": "session.update",
+                "session": {
+                    "type": "realtime",
+                    "output_modalities": ["audio"],
+                    "instructions": instructions,
+                    "audio": {
+                        "input": {
+                            "format": pcm,
+                            "transcription": { "model": "gpt-4o-transcribe" },
+                        },
+                        "output": {
+                            "format": pcm,
+                            "voice": voice,
+                        },
+                    },
+                    "tools": tools,
+                    "tool_choice": "auto"
+                }
+            })
+            .to_string();
+        }
         let turn_detection = match turn_end {
             TurnEnd::Certain => json!({
                 "type": "semantic_vad",
@@ -369,8 +418,8 @@ impl OpenAiRealtimeCodec {
                 "create_response": true,
                 "interrupt_response": true,
             }),
+            TurnEnd::Minimal => unreachable!("handled above"),
         };
-        let pcm = json!({ "type": "audio/pcm", "rate": OPENAI_REALTIME_SAMPLE_RATE_HZ });
         json!({
             "type": "session.update",
             "session": {
@@ -390,21 +439,7 @@ impl OpenAiRealtimeCodec {
                         "voice": voice,
                     },
                 },
-                "tools": [{
-                    "type": "function",
-                    "name": DUPLEX_AGENT_TOOL_NAME,
-                    "description": "Ask the focused Chariox agent to inspect files, run commands, or answer a technical question.",
-                    "parameters": {
-                        "type": "object",
-                        "properties": {
-                            "prompt": {
-                                "type": "string",
-                                "description": "Clear instruction or question for the Chariox agent."
-                            }
-                        },
-                        "required": ["prompt"]
-                    }
-                }],
+                "tools": tools,
                 "tool_choice": "auto"
             }
         })
@@ -579,8 +614,31 @@ impl OpenAiRealtimeCodec {
                         .and_then(|err| err.get("type"))
                         .and_then(Value::as_str)
                         .unwrap_or("");
+                    let param = error_obj
+                        .and_then(|err| err.get("param"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .unwrap_or("");
+                    let log_message = if matches!(code, "invalid_api_key" | "authentication_error")
+                        || matches!(kind, "invalid_api_key" | "authentication_error")
+                    {
+                        "[redacted]".to_owned()
+                    } else {
+                        sanitize_close_reason(message)
+                    };
+                    crate::logging::warn_with_fields(
+                        "voice.duplex",
+                        "live voice service error event",
+                        serde_json::json!({
+                            "provider": "openai",
+                            "error_type": kind,
+                            "error_code": code,
+                            "error_param": param,
+                            "error_message": log_message,
+                        }),
+                    );
                     Some(DuplexEvent::SessionClosed {
-                        reason: Some(openai_error_reason(code, kind, message)),
+                        reason: Some(openai_error_reason(code, kind, param, message)),
                     })
                 }
             }
@@ -606,7 +664,7 @@ fn reply_usage(done: &Value) -> ReplyUsage {
 
 /// What the person reads when OpenAI ends a live voice session: the account problems they can fix get a plain
 /// sentence that says how, never OpenAI's raw text (an invalid key error quotes part of the key).
-fn openai_error_reason(code: &str, kind: &str, message: &str) -> String {
+fn openai_error_reason(code: &str, kind: &str, param: &str, message: &str) -> String {
     let known = |name: &str| code == name || kind == name;
     if known("insufficient_quota") {
         "Your OpenAI account has no API credit. Add credit at platform.openai.com or choose Standard."
@@ -618,9 +676,52 @@ fn openai_error_reason(code: &str, kind: &str, message: &str) -> String {
     } else if known("model_not_found") {
         "This OpenAI account cannot use the live voice model. Check its model access at platform.openai.com."
             .to_owned()
+    } else if code != "session_expired"
+        && (matches!(
+            code,
+            "invalid_value"
+                | "unknown_parameter"
+                | "unsupported_value"
+                | "missing_required_parameter"
+        ) || (kind == "invalid_request_error" && param.starts_with("session")))
+    {
+        if param.is_empty() {
+            format!("OpenAI rejected a session setting: {message}")
+        } else {
+            format!("OpenAI rejected a session setting ({param}): {message}")
+        }
     } else {
         format!("OpenAI ended the live voice: {message}")
     }
+}
+
+pub(crate) fn sanitize_close_reason(raw: &str) -> String {
+    let collapsed: String = raw
+        .trim()
+        .chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .take(200)
+        .collect();
+    collapsed.trim().to_owned()
+}
+
+pub(crate) fn log_peer_close(
+    provider: &str,
+    frame: Option<&tokio_tungstenite::tungstenite::protocol::CloseFrame>,
+) {
+    let close_code = frame.map(|close| u16::from(close.code));
+    let close_reason = frame
+        .map(|close| sanitize_close_reason(close.reason.as_ref()))
+        .filter(|reason| !reason.is_empty());
+    crate::logging::warn_with_fields(
+        "voice.duplex",
+        "live voice connection closed by peer",
+        serde_json::json!({
+            "provider": provider,
+            "close_code": close_code,
+            "close_reason": close_reason,
+        }),
+    );
 }
 
 pub(crate) enum WriterCommand {
@@ -722,6 +823,41 @@ impl DuplexFrontUplink for OpenAiRealtimeUplink {
     }
 }
 
+pub(crate) fn ws_error_class(error: &WsError) -> &'static str {
+    match error {
+        WsError::ConnectionClosed => "connection_closed",
+        WsError::AlreadyClosed => "already_closed",
+        WsError::Io(io) => match io.kind() {
+            std::io::ErrorKind::ConnectionReset => "io_connection_reset",
+            std::io::ErrorKind::ConnectionAborted => "io_connection_aborted",
+            std::io::ErrorKind::BrokenPipe => "io_broken_pipe",
+            std::io::ErrorKind::UnexpectedEof => "io_unexpected_eof",
+            std::io::ErrorKind::TimedOut => "io_timed_out",
+            std::io::ErrorKind::NotConnected => "io_not_connected",
+            std::io::ErrorKind::NetworkUnreachable => "io_network_unreachable",
+            std::io::ErrorKind::HostUnreachable => "io_host_unreachable",
+            _ => "io_other",
+        },
+        WsError::Tls(_) => "tls",
+        WsError::Protocol(_) => "protocol",
+        WsError::Http(_) => "http",
+        WsError::Capacity(_) => "capacity",
+        WsError::Utf8 => "utf8",
+        _ => "other",
+    }
+}
+
+async fn send_ws_message(
+    write: &mut SplitSink<WebSocket, Message>,
+    message: Message,
+) -> Result<(), &'static str> {
+    match tokio::time::timeout(WRITER_SEND_TIMEOUT, write.send(message)).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(error)) => Err(ws_error_class(&error)),
+        Err(_) => Err("write_timeout"),
+    }
+}
+
 pub(crate) async fn run_writer_loop(
     mut write: SplitSink<WebSocket, Message>,
     mut rx: mpsc::Receiver<WriterCommand>,
@@ -729,24 +865,43 @@ pub(crate) async fn run_writer_loop(
     while let Some(command) = rx.recv().await {
         match command {
             WriterCommand::Text(frame) => {
-                if write.send(Message::Text(frame.into())).await.is_err() {
+                if let Err(error_kind) =
+                    send_ws_message(&mut write, Message::Text(frame.into())).await
+                {
+                    crate::logging::warn_with_fields(
+                        "voice.duplex",
+                        "live voice connection write failed",
+                        serde_json::json!({ "error_kind": error_kind }),
+                    );
                     break;
                 }
             }
             WriterCommand::TextBatch(frames) => {
                 for frame in frames {
-                    if write.send(Message::Text(frame.into())).await.is_err() {
+                    if let Err(error_kind) =
+                        send_ws_message(&mut write, Message::Text(frame.into())).await
+                    {
+                        crate::logging::warn_with_fields(
+                            "voice.duplex",
+                            "live voice connection write failed",
+                            serde_json::json!({ "error_kind": error_kind }),
+                        );
                         return;
                     }
                 }
             }
             WriterCommand::Pong(payload) => {
-                if write.send(Message::Pong(payload)).await.is_err() {
+                if let Err(error_kind) = send_ws_message(&mut write, Message::Pong(payload)).await {
+                    crate::logging::warn_with_fields(
+                        "voice.duplex",
+                        "live voice connection write failed",
+                        serde_json::json!({ "error_kind": error_kind }),
+                    );
                     break;
                 }
             }
             WriterCommand::Close => {
-                let _ = write.close().await;
+                let _ = tokio::time::timeout(WRITER_SEND_TIMEOUT, write.close()).await;
                 break;
             }
         }
@@ -816,7 +971,7 @@ impl OpenAiRealtimeTransport {
             )
         })?;
         request.headers_mut().insert("Authorization", auth);
-        let (mut ws, _) = connect_websocket(request)
+        let (mut ws, _) = connect_duplex_websocket(request, DUPLEX_TCP_USER_TIMEOUT)
             .await
             .map_err(|error| map_connect_error(&error))?;
         ws.send(Message::Text(
@@ -849,7 +1004,18 @@ impl DuplexFrontTransport for OpenAiRealtimeTransport {
         Box::pin(async move {
             loop {
                 match self.read.next().await {
-                    None => return Ok(None),
+                    None => {
+                        crate::logging::warn_with_fields(
+                            "voice.duplex",
+                            "live voice connection closed by peer",
+                            serde_json::json!({
+                                "provider": "openai",
+                                "close_code": null,
+                                "close_reason": "stream_eof",
+                            }),
+                        );
+                        return Ok(None);
+                    }
                     Some(Ok(Message::Text(text))) => {
                         if let Some(event) = OpenAiRealtimeCodec::parse_server_frame(text.as_str())
                         {
@@ -863,12 +1029,21 @@ impl DuplexFrontTransport for OpenAiRealtimeTransport {
                         continue;
                     }
                     Some(Ok(Message::Close(frame))) => {
+                        log_peer_close("openai", frame.as_ref());
                         let reason = frame
-                            .map(|close| close.reason.trim().to_owned())
+                            .map(|close| sanitize_close_reason(close.reason.as_ref()))
                             .filter(|reason| !reason.is_empty());
                         return Ok(Some(DuplexEvent::SessionClosed { reason }));
                     }
-                    Some(Err(_)) => {
+                    Some(Err(error)) => {
+                        crate::logging::warn_with_fields(
+                            "voice.duplex",
+                            "live voice connection read failed",
+                            serde_json::json!({
+                                "provider": "openai",
+                                "error_kind": ws_error_class(&error),
+                            }),
+                        );
                         return Err(duplex_error(
                             "voice_network",
                             "Live voice connection was interrupted.",
@@ -940,5 +1115,95 @@ pub(crate) fn duplex_error(code: &str, message: &str, retryable: bool) -> Daemon
         code: code.to_owned(),
         message: message.to_owned(),
         retryable,
+    }
+}
+
+#[cfg(test)]
+mod ws_error_class_tests {
+    use super::ws_error_class;
+    use tokio_tungstenite::tungstenite::Error as WsError;
+
+    #[test]
+    fn row2432_ws_error_class_returns_sanitized_kinds() {
+        assert_eq!(
+            ws_error_class(&WsError::ConnectionClosed),
+            "connection_closed"
+        );
+        assert_eq!(ws_error_class(&WsError::AlreadyClosed), "already_closed");
+        assert_eq!(
+            ws_error_class(&WsError::Io(std::io::Error::new(
+                std::io::ErrorKind::ConnectionReset,
+                "secret-free reset",
+            ))),
+            "io_connection_reset"
+        );
+        assert_eq!(
+            ws_error_class(&WsError::Io(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "timed out",
+            ))),
+            "io_timed_out"
+        );
+        assert_eq!(
+            ws_error_class(&WsError::Io(std::io::Error::new(
+                std::io::ErrorKind::NetworkUnreachable,
+                "roaming",
+            ))),
+            "io_network_unreachable"
+        );
+    }
+
+    #[test]
+    fn row2432_minimal_session_setup_omits_optional_tuning_settings() {
+        let frame: serde_json::Value =
+            serde_json::from_str(&super::OpenAiRealtimeCodec::session_update_frame(
+                "marin",
+                "Keep replies short.",
+                super::TurnEnd::Minimal,
+            ))
+            .unwrap();
+        let session = &frame["session"];
+        assert!(session.get("reasoning").is_none());
+        assert!(session["audio"]["input"].get("turn_detection").is_none());
+        assert!(session["audio"]["input"].get("noise_reduction").is_none());
+        assert_eq!(session["audio"]["output"]["voice"], "marin");
+    }
+
+    #[test]
+    fn row2432_session_expired_invalid_request_is_not_classified_as_setting_refusal() {
+        let expired = super::openai_error_reason(
+            "session_expired",
+            "invalid_request_error",
+            "",
+            "Your session hit the maximum duration of 60 minutes.",
+        );
+        assert!(
+            !super::super::reconnect::is_setting_refusal(&expired),
+            "session_expired must not downgrade to minimal setup: {expired}"
+        );
+
+        let generic = super::openai_error_reason(
+            "conversation_already_has_active_response",
+            "invalid_request_error",
+            "",
+            "Conversation already has an active response",
+        );
+        assert!(!super::super::reconnect::is_setting_refusal(&generic));
+
+        let bad_val = super::openai_error_reason(
+            "unsupported_value",
+            "invalid_request_error",
+            "session.audio.input.turn_detection",
+            "Unsupported value: semantic_vad",
+        );
+        assert!(super::super::reconnect::is_setting_refusal(&bad_val));
+
+        let bad_param = super::openai_error_reason(
+            "",
+            "invalid_request_error",
+            "session.turn_detection",
+            "Invalid turn_detection",
+        );
+        assert!(super::super::reconnect::is_setting_refusal(&bad_param));
     }
 }

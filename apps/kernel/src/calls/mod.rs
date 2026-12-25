@@ -498,6 +498,11 @@ impl CallService {
             std::time::Duration::from_millis(10),
             std::time::Duration::from_millis(20),
         ];
+        service.live_voice.mid_call_retry_backoffs = vec![
+            std::time::Duration::from_millis(10),
+            std::time::Duration::from_millis(20),
+            std::time::Duration::from_millis(30),
+        ];
         service.into_arc()
     }
 
@@ -635,6 +640,7 @@ impl CallService {
                 sessions: crate::voice_capabilities::DuplexSessionManager::new(),
                 vault: None,
                 start_retry_backoffs: live_voice::default_start_retry_backoffs(),
+                mid_call_retry_backoffs: live_voice::default_mid_call_retry_backoffs(),
                 early_replies: live_voice::early_replies(),
             },
             openings,
