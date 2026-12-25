@@ -124,6 +124,32 @@ impl CommandRouter {
 
 #[cfg(test)]
 impl CommandRouter {
+    /// Runs the discovery request loop after boot with MIN_DISCOVERY_INTERVAL already elapsed.
+    pub(crate) async fn run_provider_discovery_after_boot_for_test(
+        &self,
+        mut shutdown: watch::Receiver<bool>,
+    ) {
+        let registry = self
+            .runtime_state
+            .provider_account_profile_registry()
+            .clone();
+        let mut seen_auth_revision = registry.auth_revision();
+        loop {
+            tokio::select! {
+                _ = stopped(&mut shutdown) => return,
+                () = registry.wait_for_auth_change_after(seen_auth_revision) => {
+                    seen_auth_revision = registry.auth_revision();
+                    self.publish_account_change().await;
+                }
+                () = registry.wait_for_discovery_request() => {
+                    let target = registry.discovery_request_seq_for_test();
+                    self.discover_machine_providers().await;
+                    registry.mark_discovery_pass_completed_for_test(target);
+                }
+            }
+        }
+    }
+
     /// What a client asking for the default catalog would be answered from memory.
     pub(crate) fn warmed_default_catalog(
         &self,
