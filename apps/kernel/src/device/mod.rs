@@ -798,7 +798,6 @@ impl DeviceServices {
             self.environment.runtime_dir.as_deref(),
             self.environment.tool_path.as_deref(),
             self.environment.waits.call,
-            self.environment.settings_dir.clone(),
             self.call_active_tx.subscribe(),
         )
         .await;

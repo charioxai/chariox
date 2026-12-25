@@ -4,57 +4,57 @@
 //!
 //! One kernel watcher tracks PipeWire's live stream graph via `pw-dump --monitor`:
 //! - Any running non-monitor, non-Browser `Stream/Input/Audio` (kiosk `getUserMedia` or
-//!   `pw-record`) quiets unmuted kernel-Browser `Stream/Output/Audio` streams (`chariox-browser` /
-//!   `chariox.browser=1`, with `/proc/<pid>/cmdline` fallback).
-//! - Streams already muted by the person are left alone and never unmuted on restore.
+//!   `pw-record`) quiets unmuted kernel-Browser `Stream/Output/Audio` streams
+//!   (`application.id=chariox-kernel-browser` / `application.name=chariox-browser`, with
+//!   `/proc/<pid>/cmdline` fallback).
+//! - The Browser is launched with `state.restore-props=false`, so WirePlumber never saves our
+//!   temporary mute to `stream-properties`. At startup, any still-running tagged Browser stream
+//!   left muted by an abrupt kernel exit is lifted immediately with no persisted state file.
+//! - Streams already muted before listening begins (after startup) are left alone and never
+//!   unmuted on restore.
 //! - While a phone call is open or ringing (`call_active`), quieting stays off and any mute we
 //!   applied is restored immediately.
-//! - Muted stream IDs are persisted under `settings_dir` before muting and cleared after unmuting
-//!   so a kernel crash or restart while quiet lifts any leftover Browser mute on the next start
-//!   (including WirePlumber-remembered mute on a newly spawned `chariox-browser` stream).
 use super::sound::{
     wait_for_pipewire_restart, Missing, Sound, SoundMonitorFramer, MONITOR_BACKOFF_INITIAL,
     MONITOR_BACKOFF_MAX, MONITOR_HEALTHY_RUN,
 };
-use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap};
 use std::ffi::OsStr;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Duration;
 
-pub(super) const QUIET_STATE_FILE: &str = "quiet-playback-muted.json";
 const NODE: &str = "PipeWire:Interface:Node";
 const BROWSER_APP_NAME: &str = "chariox-browser";
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-struct PersistedQuiet {
-    ids: Vec<u32>,
-}
+const BROWSER_APP_ID: &str = "chariox-kernel-browser";
 
 #[derive(Debug, Clone, Default)]
 struct StreamNode {
     media_class: Option<String>,
     state: Option<String>,
-    browser_tag: bool,
     app_name: Option<String>,
+    app_id: Option<String>,
     stream_monitor: bool,
     pid: Option<u32>,
 }
 
 impl StreamNode {
+    fn is_browser_tagged(&self) -> bool {
+        self.app_id.as_deref() == Some(BROWSER_APP_ID)
+            || self.app_name.as_deref() == Some(BROWSER_APP_NAME)
+    }
+
     fn is_listening_input(&self) -> bool {
         self.media_class.as_deref() == Some("Stream/Input/Audio")
             && self.state.as_deref() == Some("running")
             && !self.stream_monitor
-            && !self.browser_tag
-            && self.app_name.as_deref() != Some(BROWSER_APP_NAME)
+            && !self.is_browser_tagged()
     }
 
     fn is_browser_playback(&self, is_browser_pid: &impl Fn(u32) -> bool) -> bool {
         if self.media_class.as_deref() != Some("Stream/Output/Audio") {
             return false;
         }
-        if self.browser_tag || self.app_name.as_deref() == Some(BROWSER_APP_NAME) {
+        if self.is_browser_tagged() {
             return true;
         }
         self.pid.is_some_and(is_browser_pid)
@@ -110,11 +110,11 @@ impl StreamGraph {
             {
                 entry.app_name = Some(app.to_owned());
             }
-            if let Some(tag) = props.get("chariox.browser") {
-                entry.browser_tag = matches!(tag, serde_json::Value::Bool(true))
-                    || tag.as_str() == Some("1")
-                    || tag.as_str() == Some("true")
-                    || tag.as_i64() == Some(1);
+            if let Some(app_id) = props
+                .get("application.id")
+                .and_then(serde_json::Value::as_str)
+            {
+                entry.app_id = Some(app_id.to_owned());
             }
             if let Some(mon) = props.get("stream.monitor") {
                 entry.stream_monitor = matches!(mon, serde_json::Value::Bool(true))
@@ -143,6 +143,20 @@ impl StreamGraph {
         ids.sort_unstable();
         ids
     }
+
+    fn tagged_browser_playback_ids(&self) -> Vec<u32> {
+        let mut ids: Vec<u32> = self
+            .nodes
+            .iter()
+            .filter_map(|(&id, node)| {
+                (node.media_class.as_deref() == Some("Stream/Output/Audio")
+                    && node.is_browser_tagged())
+                .then_some(id)
+            })
+            .collect();
+        ids.sort_unstable();
+        ids
+    }
 }
 
 /// Fallback Browser process check when `pipewire-pulse` did not forward `PULSE_PROP_OVERRIDE`:
@@ -155,65 +169,24 @@ fn proc_is_kernel_browser(pid: u32) -> bool {
     cmdline.contains("kernel-browser") && !cmdline.contains("chariox-kiosk")
 }
 
-fn load_persisted(path: &Path) -> Option<PersistedQuiet> {
-    let bytes = std::fs::read(path).ok()?;
-    serde_json::from_slice(&bytes).ok()
-}
-
-fn save_persisted(path: &Path, ids: &BTreeSet<u32>) {
-    if ids.is_empty() {
-        let _ = std::fs::remove_file(path);
-        return;
-    }
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let payload = PersistedQuiet {
-        ids: ids.iter().copied().collect(),
-    };
-    if let Ok(bytes) = serde_json::to_vec(&payload) {
-        let _ = std::fs::write(path, bytes);
-    }
-}
-
 struct QuietSession<'a> {
     sound: &'a Sound,
-    state_path: &'a Path,
     muted_by_us: BTreeSet<u32>,
     /// Browser stream IDs observed already muted before we quieted playback: never unmuted by us.
     user_muted: BTreeSet<u32>,
-    /// True once we muted at least one Browser stream in the current listening episode, so a
-    /// replacement `chariox-browser` stream that inherits WirePlumber's remembered mute is also
-    /// restored when listening ends.
-    quieted_in_episode: bool,
-    /// True after startup found a leftover crash-recovery file until we have lifted any
-    /// WirePlumber-remembered mute on a newly spawned `chariox-browser` stream.
-    pending_startup_browser_unmute: bool,
+    /// True after we have lifted any leftover mute on tagged Browser streams from the initial
+    /// snapshot (e.g. after an abrupt kernel restart while playback was quieted).
+    startup_lifted: bool,
 }
 
 impl<'a> QuietSession<'a> {
-    async fn start(sound: &'a Sound, state_path: &'a Path, call_active: bool) -> Self {
-        let mut session = Self {
+    fn new(sound: &'a Sound) -> Self {
+        Self {
             sound,
-            state_path,
             muted_by_us: BTreeSet::new(),
             user_muted: BTreeSet::new(),
-            quieted_in_episode: false,
-            pending_startup_browser_unmute: false,
-        };
-        if let Some(leftover) = load_persisted(state_path) {
-            if !call_active {
-                for id in leftover.ids {
-                    let _ = sound.change(&["set-mute", &id.to_string(), "0"]).await;
-                }
-                session.pending_startup_browser_unmute = true;
-                let _ = std::fs::remove_file(state_path);
-            } else {
-                // Wait until the active/ringing call finishes before lifting leftover mutes.
-                session.pending_startup_browser_unmute = true;
-            }
+            startup_lifted: false,
         }
-        session
     }
 
     async fn reconcile(
@@ -222,64 +195,45 @@ impl<'a> QuietSession<'a> {
         call_active: bool,
         is_browser_pid: &impl Fn(u32) -> bool,
     ) {
-        let browser_ids = graph.browser_playback_ids(is_browser_pid);
+        let should_quiet = !call_active && graph.has_listening_input();
 
-        if self.pending_startup_browser_unmute && !call_active {
-            if let Some(leftover) = load_persisted(self.state_path) {
-                for id in leftover.ids {
-                    let _ = self.sound.change(&["set-mute", &id.to_string(), "0"]).await;
-                }
-                let _ = std::fs::remove_file(self.state_path);
-            }
-            if !browser_ids.is_empty() {
-                for &id in &browser_ids {
-                    if let Ok((_, true)) = self.sound.volume(id).await {
+        if !self.startup_lifted && !call_active {
+            self.startup_lifted = true;
+            for id in graph.tagged_browser_playback_ids() {
+                if let Ok((_, true)) = self.sound.volume(id).await {
+                    if should_quiet {
+                        // A tagged Browser stream left muted across a kernel restart while a mic
+                        // is still running stays quiet now and is restored when listening ends.
+                        self.muted_by_us.insert(id);
+                    } else {
                         let _ = self.sound.change(&["set-mute", &id.to_string(), "0"]).await;
                     }
                 }
-                self.pending_startup_browser_unmute = false;
             }
         }
 
-        let should_quiet = !call_active && graph.has_listening_input();
         if should_quiet {
-            // Once listening starts, we own the quiet state directly; clear startup flag.
-            self.pending_startup_browser_unmute = false;
+            let browser_ids = graph.browser_playback_ids(is_browser_pid);
             let live: BTreeSet<u32> = browser_ids.iter().copied().collect();
             self.user_muted.retain(|id| live.contains(id));
-            let before_len = self.muted_by_us.len();
             self.muted_by_us.retain(|id| live.contains(id));
-            if self.muted_by_us.len() != before_len {
-                save_persisted(self.state_path, &self.muted_by_us);
-            }
             for id in browser_ids {
                 if self.muted_by_us.contains(&id) || self.user_muted.contains(&id) {
                     continue;
                 }
                 match self.sound.volume(id).await {
                     Ok((_, false)) => {
-                        self.muted_by_us.insert(id);
-                        self.quieted_in_episode = true;
-                        save_persisted(self.state_path, &self.muted_by_us);
                         if self
                             .sound
                             .change(&["set-mute", &id.to_string(), "1"])
                             .await
-                            .is_err()
+                            .is_ok()
                         {
-                            self.muted_by_us.remove(&id);
-                            save_persisted(self.state_path, &self.muted_by_us);
+                            self.muted_by_us.insert(id);
                         }
                     }
-                    Ok((_, true)) if self.quieted_in_episode => {
-                        // Replacement Browser stream during an active quiet episode may have
-                        // inherited WirePlumber's remembered mute from our mute above; track it
-                        // so listening end restores it.
-                        self.muted_by_us.insert(id);
-                        save_persisted(self.state_path, &self.muted_by_us);
-                    }
                     Ok((_, true)) => {
-                        // Already muted by the person before we quieted playback: leave untouched.
+                        // Already muted before we quieted playback: leave untouched.
                         self.user_muted.insert(id);
                     }
                     Err(_) => {}
@@ -292,7 +246,6 @@ impl<'a> QuietSession<'a> {
     }
 
     async fn restore_all(&mut self) {
-        self.quieted_in_episode = false;
         if self.muted_by_us.is_empty() {
             return;
         }
@@ -300,18 +253,16 @@ impl<'a> QuietSession<'a> {
         for id in ids {
             let _ = self.sound.change(&["set-mute", &id.to_string(), "0"]).await;
         }
-        save_persisted(self.state_path, &self.muted_by_us);
     }
 }
 
 /// Runs one PipeWire monitor session until `pw-dump --monitor` ends; exported for unit tests.
 pub(super) async fn run_once(
     sound: &Sound,
-    state_path: &Path,
     call_active: &mut tokio::sync::watch::Receiver<bool>,
     is_browser_pid: impl Fn(u32) -> bool,
 ) {
-    let mut session = QuietSession::start(sound, state_path, *call_active.borrow()).await;
+    let mut session = QuietSession::new(sound);
     let Some(mut printed) = sound.monitor() else {
         return;
     };
@@ -353,14 +304,12 @@ pub(super) async fn watch(
     runtime_dir: Option<&Path>,
     tool_path: Option<&OsStr>,
     call: Duration,
-    settings_dir: PathBuf,
     mut call_active: tokio::sync::watch::Receiver<bool>,
 ) {
     use notify::{EventKind, RecursiveMode, Watcher as _};
     let Some(runtime_dir) = runtime_dir else {
         return;
     };
-    let state_path = settings_dir.join(QUIET_STATE_FILE);
     let (socket_changed, mut socket_changes) = tokio::sync::mpsc::channel(1);
     let watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
         let socket = event.is_ok_and(|event| {
@@ -387,13 +336,7 @@ pub(super) async fn watch(
         match Sound::find(Some(runtime_dir), tool_path, call, None) {
             Ok(sound) => {
                 let started = tokio::time::Instant::now();
-                run_once(
-                    &sound,
-                    &state_path,
-                    &mut call_active,
-                    proc_is_kernel_browser,
-                )
-                .await;
+                run_once(&sound, &mut call_active, proc_is_kernel_browser).await;
                 if started.elapsed() >= MONITOR_HEALTHY_RUN {
                     backoff = None;
                 } else {

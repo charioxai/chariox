@@ -1,9 +1,9 @@
 //! Row 2449 tests against stand-in `pw-dump` and `wpctl` executables: verifies Browser-only stream
 //! quieting during dictation/double-press/live-voice, untouched kiosk UI & volume slider,
 //! preservation of user-muted streams, call-open refusal, new-film-while-quiet muting, and
-//! crash/restart recovery (including WirePlumber-remembered mute on a fresh Browser stream ID).
+//! startup lifting of leftover muted Browser streams after an abrupt kernel restart.
 use super::sound::Sound;
-use super::sound_quiet::{run_once, QUIET_STATE_FILE};
+use super::sound_quiet::run_once;
 use crate::test_support::TestTempDir;
 use std::os::unix::fs::PermissionsExt as _;
 use std::os::unix::net::UnixListener;
@@ -48,7 +48,6 @@ struct QuietHarness {
     runtime_dir: PathBuf,
     bin_dir: PathBuf,
     state_dir: PathBuf,
-    settings_dir: PathBuf,
     fifo_path: PathBuf,
 }
 
@@ -58,8 +57,7 @@ impl QuietHarness {
         let runtime_dir = dir.path().join("run");
         let bin_dir = dir.path().join("bin");
         let state_dir = dir.path().join("state");
-        let settings_dir = dir.path().join("settings");
-        for d in [&runtime_dir, &bin_dir, &state_dir, &settings_dir] {
+        for d in [&runtime_dir, &bin_dir, &state_dir] {
             std::fs::create_dir_all(d).unwrap();
         }
         let sock = UnixListener::bind(runtime_dir.join("pipewire-0")).unwrap();
@@ -83,7 +81,6 @@ impl QuietHarness {
             runtime_dir,
             bin_dir,
             state_dir,
-            settings_dir,
             fifo_path,
         }
     }
@@ -120,10 +117,6 @@ impl QuietHarness {
             .map(ToOwned::to_owned)
             .collect()
     }
-
-    fn state_file(&self) -> PathBuf {
-        self.settings_dir.join(QUIET_STATE_FILE)
-    }
 }
 
 fn browser_out(id: u32) -> serde_json::Value {
@@ -135,7 +128,7 @@ fn browser_out(id: u32) -> serde_json::Value {
             "props": {
                 "media.class": "Stream/Output/Audio",
                 "application.name": "chariox-browser",
-                "chariox.browser": "1"
+                "application.id": "chariox-kernel-browser"
             }
         }
     })
@@ -187,15 +180,14 @@ async fn row_2449_quiets_only_browser_during_listening_preserves_user_mute_kiosk
     let h = QuietHarness::new("row2449-basic");
     h.set_stream(47, "0.25", false); // default Audio/Sink (must never be touched)
     h.set_stream(71, "1.00", false); // playing kernel-Browser film
-    h.set_stream(72, "1.00", true); // already muted by person (must stay muted!)
+    h.set_stream(72, "1.00", false); // second film, muted externally after startup
     h.set_stream(73, "1.00", false); // kiosk UI Chromium (live voice Assistant — must never be muted!)
-    h.set_stream(74, "1.00", false); // second film starting while quiet
+    h.set_stream(74, "1.00", false); // third film starting while quiet
 
     let sound = h.sound();
-    let state_path = h.state_file();
     let (call_tx, mut call_rx) = tokio::sync::watch::channel(false);
     let task = tokio::spawn(async move {
-        run_once(&sound, &state_path, &mut call_rx, |_| false).await;
+        run_once(&sound, &mut call_rx, |_| false).await;
     });
 
     let mut fifo = tokio::fs::OpenOptions::new()
@@ -204,7 +196,7 @@ async fn row_2449_quiets_only_browser_during_listening_preserves_user_mute_kiosk
         .await
         .unwrap();
 
-    // 1. Initial snapshot: film 71 playing, film 72 user-muted, kiosk 73 playing, no mic yet.
+    // 1. Initial snapshot: film 71 & 72 playing, kiosk 73 playing, no mic yet.
     let frame1 = serde_json::json!([browser_out(71), browser_out(72), kiosk_out(73)]);
     fifo.write_all(format!("{frame1}\n").as_bytes())
         .await
@@ -212,9 +204,11 @@ async fn row_2449_quiets_only_browser_during_listening_preserves_user_mute_kiosk
     fifo.flush().await.unwrap();
     tokio::time::sleep(Duration::from_millis(60)).await;
     assert!(!h.is_muted(71), "film stays audible before listening");
-    assert!(h.is_muted(72), "user-muted film stays muted");
     assert!(!h.is_muted(73), "kiosk UI stays audible");
     assert!(!h.is_muted(47), "default sink untouched");
+
+    // Simulate film 72 being muted externally before listening begins (must stay muted after restore).
+    h.set_stream(72, "1.00", true);
 
     // 2. Dictation / live voice / double-press opens a mic stream (id 80, running):
     //    only unmuted Browser stream 71 is muted; kiosk 73 & sink 47 stay untouched.
@@ -230,10 +224,6 @@ async fn row_2449_quiets_only_browser_during_listening_preserves_user_mute_kiosk
         "kiosk UI Assistant voice must NEVER be muted"
     );
     assert!(!h.is_muted(47), "default sink must NEVER be muted");
-    assert!(
-        h.state_file().is_file(),
-        "crash recovery file persisted while quiet"
-    );
 
     // 3. A NEW film stream (id 74) starts while mic is still open -> muted immediately too!
     let frame3 = serde_json::json!([browser_out(74)]);
@@ -256,10 +246,6 @@ async fn row_2449_quiets_only_browser_during_listening_preserves_user_mute_kiosk
         "user-muted film must NOT be unmuted on restore"
     );
     assert!(!h.is_muted(73));
-    assert!(
-        !h.state_file().exists(),
-        "recovery file cleared after restore"
-    );
 
     // 4b. Re-running via partial delta frame mutes again; closing stream (info: null, e.g. page
     //     closed / cancel / error) restores immediately.
@@ -308,23 +294,19 @@ async fn row_2449_quiets_only_browser_during_listening_preserves_user_mute_kiosk
 }
 
 #[tokio::test]
-async fn row_2449_kernel_restart_while_quiet_lifts_leftover_and_remembered_browser_mute() {
+async fn row_2449_kernel_restart_while_quiet_lifts_leftover_browser_mute_without_state_file() {
     use tokio::io::AsyncWriteExt as _;
 
     let h = QuietHarness::new("row2449-restart");
-    // Simulate a previous kernel ending abruptly (e.g. SIGKILL) while film 71 was muted by us,
-    // leaving quiet-playback-muted.json on disk, AND WirePlumber remembering [MUTED] onto a
-    // brand-new Browser stream (id 91) after restart while kiosk UI Chromium (id 92) is unmuted.
-    std::fs::write(h.state_file(), r#"{"ids":[71]}"#).unwrap();
+    // Simulate a previous kernel ending abruptly (e.g. SIGKILL) while tagged Browser stream 71 was
+    // muted. No persisted state file exists; kiosk UI stream 92 stays untouched (even if muted).
     h.set_stream(71, "1.00", true);
-    h.set_stream(91, "1.00", true); // WirePlumber-remembered mute on new Browser stream
-    h.set_stream(92, "1.00", false); // kiosk UI Chromium (separate app name)
+    h.set_stream(92, "1.00", false);
 
     let sound = h.sound();
-    let state_path = h.state_file();
     let (_call_tx, mut call_rx) = tokio::sync::watch::channel(false);
     let task = tokio::spawn(async move {
-        run_once(&sound, &state_path, &mut call_rx, |_| false).await;
+        run_once(&sound, &mut call_rx, |_| false).await;
     });
 
     let mut fifo = tokio::fs::OpenOptions::new()
@@ -332,15 +314,14 @@ async fn row_2449_kernel_restart_while_quiet_lifts_leftover_and_remembered_brows
         .open(&h.fifo_path)
         .await
         .unwrap();
-    let frame = serde_json::json!([browser_out(91), kiosk_out(92)]);
+    let frame = serde_json::json!([browser_out(71), kiosk_out(92)]);
     fifo.write_all(format!("{frame}\n").as_bytes())
         .await
         .unwrap();
     fifo.flush().await.unwrap();
 
-    wait_until(|| !h.is_muted(71) && !h.is_muted(91)).await;
+    wait_until(|| !h.is_muted(71)).await;
     assert!(!h.is_muted(92), "kiosk UI page stays audible after restart");
-    assert!(!h.state_file().exists(), "recovery file removed after lift");
 
     drop(fifo);
     task.await.unwrap();

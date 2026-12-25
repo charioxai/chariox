@@ -278,8 +278,14 @@ test('row 1346: same-UID non-root desktop passes only a verified local PulseAudi
       { effectiveUid: uid, lstat: lstatForUser },
     );
     assert.equal(env.PULSE_SERVER, `unix:${socketPath}`);
-    assert.equal(env.PULSE_PROP_OVERRIDE, 'application.name=chariox-browser chariox.browser=1');
-    assert.equal(env.PIPEWIRE_PROPS, '{ application.name = "chariox-browser" chariox.browser = 1 }');
+    assert.equal(
+      env.PULSE_PROP_OVERRIDE,
+      'application.name=chariox-browser application.id=chariox-kernel-browser state.restore-props=false',
+    );
+    assert.equal(
+      env.PIPEWIRE_PROPS,
+      '{ application.name = chariox-browser application.id = chariox-kernel-browser state.restore-props = false }',
+    );
     assert.equal(env.XDG_RUNTIME_DIR, ownedRuntime, 'XDG_RUNTIME_DIR stays private');
     assert.equal(env.DBUS_SESSION_BUS_ADDRESS, undefined, 'host D-Bus is never inherited');
     assert.equal(env.DISPLAY, undefined, 'host DISPLAY is never inherited');

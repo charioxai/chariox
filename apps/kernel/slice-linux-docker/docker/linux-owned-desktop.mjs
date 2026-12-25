@@ -63,11 +63,12 @@ export function desktopEnvironment(source, runtime, uid = process.getuid?.(), { 
   const pulseServer = allowHostAudio ? verifiedPulseServer(source, runtime, uid, { effectiveUid, lstat }) : null;
   if (pulseServer) {
     env.PULSE_SERVER = pulseServer;
-    // Give the kernel Browser its own PipeWire/PulseAudio application name and tag so
-    // WirePlumber's stream-properties never cross-apply Browser mutes to the phone's
-    // kiosk Chromium UI (Assistant/live voice) and sound_quiet identifies only Browser audio.
-    env.PULSE_PROP_OVERRIDE = 'application.name=chariox-browser chariox.browser=1';
-    env.PIPEWIRE_PROPS = '{ application.name = "chariox-browser" chariox.browser = 1 }';
+    // Give the kernel Browser its own PipeWire/PulseAudio identity and disable
+    // WirePlumber stream-property persistence (`state.restore-props=false`) so
+    // temporary mutes while listening never stick across restarts or cross-apply
+    // to the phone's kiosk Chromium UI (Assistant/live voice).
+    env.PULSE_PROP_OVERRIDE = 'application.name=chariox-browser application.id=chariox-kernel-browser state.restore-props=false';
+    env.PIPEWIRE_PROPS = '{ application.name = chariox-browser application.id = chariox-kernel-browser state.restore-props = false }';
   }
   // MP-08 / MP-11: Chromium's native ATK bridge has a separate enablement
   // check from renderer accessibility. Keep both on this owned desktop.
