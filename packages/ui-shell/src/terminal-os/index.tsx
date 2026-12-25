@@ -160,6 +160,7 @@ import { useTurnOnBatterySaving } from "./data/use-turn-on-battery-saving.js"
 import { PersonNoticesContext, usePersonNotices } from "./data/person-notices.js"
 import { ScreenBlankedContext, ScreenLockedContext } from "./screen-lock-context.js"
 import { setPageScreenBlanked } from "./page-screen-blank.js"
+import type { PageUpdateBusyState, PageUpdateSource, PageUpdateWatcher } from "./page-update.js"
 import { kernelPinsRooms } from "./data/room-pins.js"
 import { awaitsWorkflowRoom, openWorkflowWindow, placeNewWorkflow, selectedWorkflowRoom } from "./workflows/workflow-window-state.js"
 import { newWorkflow, workflowRoomReady, type WorkflowRoom } from "./workflows/new-workflow.js"
@@ -213,6 +214,8 @@ export type TerminalOsOptions = {
   readonly screenLock?: unknown
   /** Optional assistants controller override (used until Row 1134's kernel resource lands). */
   readonly assistants?: AssistantsController
+  /** Optional server-announced web build source for silent auto-updates when idle. */
+  readonly pageUpdate?: PageUpdateSource
 }
 
 export function startTerminalOs(document: Document, options: TerminalOsOptions): () => void {
@@ -258,7 +261,7 @@ export function startTerminalOs(document: Document, options: TerminalOsOptions):
   }
 }
 
-function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringingCalls, assistants: providedAssistants, ownerViewTab, machines, remoteJobs, machineEnrollment, identity, storage, navigator, extensions, shellNotices, roomBrowser, promptCapture, promptNotes, invites, dictation, voicePlayer, voiceAudioDriver, linkCarriers, host, roomViews, onPrepared, href }: TerminalOsOptions & { readonly href: string; readonly host: HTMLElement; readonly roomViews: RoomViewRegistry; readonly onPrepared: () => void }) {
+function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringingCalls, assistants: providedAssistants, pageUpdate, ownerViewTab, machines, remoteJobs, machineEnrollment, identity, storage, navigator, extensions, shellNotices, roomBrowser, promptCapture, promptNotes, invites, dictation, voicePlayer, voiceAudioDriver, linkCarriers, host, roomViews, onPrepared, href }: TerminalOsOptions & { readonly href: string; readonly host: HTMLElement; readonly roomViews: RoomViewRegistry; readonly onPrepared: () => void }) {
   useEffect(() => { prefetchLazySurfaces() }, [])
   useCloseShellRegistries(navigator)
   const filesRegistry = useShellFilesRegistry(navigator, data)
@@ -947,6 +950,50 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringing
   const cancelCreatingMachine = useCallback<CancelCreatingMachine>(creatingId => cancelCreatingMachineRef.current ? cancelCreatingMachineRef.current(creatingId) : Promise.resolve(true), [])
   const registerCancelMachine = useCallback((cancel: CancelCreatingMachine | null) => { cancelCreatingMachineRef.current = cancel }, [])
   const audibleTabs = useAudibleBrowserTabs()
+  const pageUpdateBusy: PageUpdateBusyState = {
+    hasOpenCall: incomingCalls.length > 0
+      || activeAgentCalls.entries.length > 0
+      || activeAgentCalls.answered.length > 0
+      || activeAgentCalls.remoteCalls.length > 0
+      || claimedRemoteCall !== null
+      || startingCalls.entries.length > 0
+      || lockEmergencyCall.placing
+      || lockEmergencyCall.callId !== null,
+    hasAudibleBrowser: audibleTabs.length > 0,
+    hasActiveAgentUi: uiPresence.get().using.length > 0,
+    hasOverlay: overlay !== null || uninstallTarget !== null || windowClose.confirmation !== null || inviteUnavailable,
+  }
+  const pageUpdateBusyRef = useRef<PageUpdateBusyState>(pageUpdateBusy)
+  pageUpdateBusyRef.current = pageUpdateBusy
+  const pageUpdateWatcherRef = useRef<PageUpdateWatcher | null>(null)
+  useEffect(() => {
+    if (popouts.child) return
+    const doc = host.ownerDocument
+    const view = doc.defaultView
+    if (!view) return
+    let cancelled = false
+    let stopPresence: (() => void) | null = null
+    void import("./page-update.js").then(({ createPageUpdateWatcher }) => {
+      if (cancelled) return
+      const watcher = createPageUpdateWatcher({
+        view,
+        document: doc,
+        getBusy: () => ({ ...pageUpdateBusyRef.current, hasActiveAgentUi: uiPresence.get().using.length > 0 }),
+        ...(pageUpdate ? { source: pageUpdate } : {}),
+      })
+      pageUpdateWatcherRef.current = watcher
+      stopPresence = uiPresence.subscribe(() => watcher.notifyBusyChanged())
+    }, () => { /* chunk failed to load; Reload Chariox recovery handles it */ })
+    return () => {
+      cancelled = true
+      stopPresence?.()
+      pageUpdateWatcherRef.current?.dispose()
+      pageUpdateWatcherRef.current = null
+    }
+  }, [host, pageUpdate, popouts.child, uiPresence])
+  useEffect(() => {
+    pageUpdateWatcherRef.current?.notifyBusyChanged()
+  }, [pageUpdateBusy.hasOpenCall, pageUpdateBusy.hasAudibleBrowser, pageUpdateBusy.hasOverlay])
   const audibleSources = useMemo(() => locateAudibleSources(audibleTabs, shown), [audibleTabs, shown])
   const hiddenDeskAudio = useMemo(() => audibleSources.some(source => source.hiddenDesk), [audibleSources])
   const hasDockBrowserAudio = audibleSources.some(source => source.hiddenDesk || source.windowMinimized)

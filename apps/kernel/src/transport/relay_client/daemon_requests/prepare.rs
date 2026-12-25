@@ -167,11 +167,9 @@ pub(in crate::transport::relay_client) fn prepare_daemon_request(
             ))
         })?;
     let message = parse_relay_client_request(&json).map_err(|error| {
-        refusal(relay_error(
-            "invalid_request",
-            &relay_decode_message(&json, &error),
-            false,
-        ))
+        let decode_message = relay_decode_message(&json, &error);
+        note_rejected_ui_surface_decode(router, caller_identity.as_ref(), &json, &decode_message);
+        refusal(relay_error("invalid_request", &decode_message, false))
     })?;
     request_limits::validate_kind(&message, json.len()).map_err(refusal)?;
     drop(json);
@@ -215,6 +213,52 @@ fn relay_decode_message(json: &[u8], error: &serde_json::Error) -> String {
         error,
         Some(payload.get("request").unwrap_or(&payload)),
     )
+}
+
+fn note_rejected_ui_surface_decode(
+    router: &CommandRouter,
+    caller_identity: Option<&RelayCallerIdentity>,
+    json: &[u8],
+    decode_message: &str,
+) {
+    let caller = crate::runtime::command::KernelCaller::for_relay_request(caller_identity.cloned());
+    let Some(client) = crate::runtime::ui_surface::person_client(&caller) else {
+        return;
+    };
+    let Ok(payload) = serde_json::from_slice::<serde_json::Value>(json) else {
+        return;
+    };
+    let Some(register) = payload
+        .get("request")
+        .unwrap_or(&payload)
+        .get("RegisterUiSurface")
+        .and_then(serde_json::Value::as_object)
+    else {
+        return;
+    };
+    let subscription_id = register
+        .get("subscription_request_id")
+        .and_then(serde_json::Value::as_str);
+    let name = register
+        .get("name")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
+    let kind = register
+        .get("kind")
+        .cloned()
+        .and_then(|value| serde_json::from_value::<crate::local::UiSurfaceKind>(value).ok());
+    router
+        .runtime_state()
+        .ui_surfaces()
+        .note_registration_refusal(
+            subscription_id,
+            &client,
+            name,
+            kind,
+            decode_message.to_owned(),
+        );
 }
 
 #[cfg(test)]

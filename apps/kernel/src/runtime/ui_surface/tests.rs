@@ -1482,3 +1482,78 @@ async fn resume_advances_revision_and_delivers_cancellations_from_while_detached
     assert_eq!(snap["revision"], json!(3));
     assert_eq!(snap["state"], json!({"view": "after-resume"}));
 }
+
+#[test]
+fn outdated_open_screen_refusal_names_older_web_version_and_clears_after_reload() {
+    let surfaces = UiSurfaces::default();
+    let _stream = open(&surfaces, "sub-old", "client-a");
+
+    let mut differing = registration("sub-old", "Mac · Chrome", UiSurfaceKind::Desktop, 1);
+    differing.registrations[0].input_schema = json!({"type": "object"});
+    assert_eq!(
+        surfaces
+            .register(&ui_client("client-a"), differing)
+            .unwrap_err()
+            .code,
+        "ui_action_mismatch"
+    );
+
+    // An agent targeting the open older screen gets an honest UI_CLIENT_OUTDATED refusal instead of UI_CLIENT_NOT_OPEN.
+    let error = resolve(&surfaces, &UiTarget::default(), Some("client-a")).unwrap_err();
+    assert_eq!(error.code, "UI_CLIENT_OUTDATED", "{}", error.message);
+    assert!(
+        error.message.contains("older web version") && error.message.contains("reload"),
+        "{}",
+        error.message
+    );
+
+    // Without origin, the person's only open client is still reported as outdated rather than absent.
+    let error = resolve(&surfaces, &UiTarget::default(), None).unwrap_err();
+    assert_eq!(error.code, "UI_CLIENT_OUTDATED", "{}", error.message);
+
+    // chariox.ui_clients reports the open screen as outdated with a clear reason.
+    let listed = clients(&surfaces, Some("client-a"));
+    let rows = listed.as_array().unwrap();
+    assert_eq!(rows.len(), 1, "{listed}");
+    assert_eq!(rows[0]["client"], json!("client-a"));
+    assert_eq!(rows[0]["live"], json!(false));
+    assert_eq!(rows[0]["outdated"], json!(true));
+    assert!(
+        rows[0]["reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("older web version")),
+        "{listed}"
+    );
+
+    // Another person's turn never sees alice's outdated screen.
+    let other_error = surfaces
+        .resolve(
+            &UiTarget::default(),
+            &UiAudience {
+                origin: None,
+                person: &|person: &str| person == "bob",
+            },
+        )
+        .unwrap_err();
+    assert_eq!(other_error.code, "UI_CLIENT_NOT_OPEN");
+    let other_clients = surfaces.clients(&UiAudience {
+        origin: None,
+        person: &|person: &str| person == "bob",
+    });
+    assert_eq!(other_clients, json!([]));
+
+    // Once the page reloads and registers with the matching catalogue, the refusal clears.
+    let surface_id = surfaces
+        .register(
+            &ui_client("client-a"),
+            registration("sub-old", "Mac · Chrome", UiSurfaceKind::Desktop, 2),
+        )
+        .unwrap();
+    assert_eq!(
+        resolve(&surfaces, &UiTarget::default(), Some("client-a")).unwrap(),
+        surface_id
+    );
+    let listed = clients(&surfaces, Some("client-a"));
+    assert_eq!(listed.as_array().unwrap()[0]["live"], json!(true));
+    assert!(listed.as_array().unwrap()[0].get("outdated").is_none());
+}
