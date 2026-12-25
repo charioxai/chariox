@@ -38,7 +38,8 @@ export class MirrorService {
     const waits = [];
     for (const stream of this.streams.values()) {
       if (stream.wire !== 2 || stream.tab_id !== tabId) continue;
-      waits.push(Promise.resolve(this.v2.hurry(stream)).catch(() => {}).then(() => Promise.resolve(stream.chain).catch(() => {})));
+      const inFlight = stream.chain;
+      waits.push(Promise.resolve(this.v2.hurry(stream)).catch(() => {}).then(() => Promise.resolve(inFlight).catch(() => {})));
     }
     return Promise.allSettled(waits);
   }
