@@ -4,7 +4,7 @@
 // -, =, *, 1., >, #, a list item with no text yet ("- ", "- *"), or a fence or <svg being typed.
 const unfinished = /^(?=\s*\S)\s*(?:(?:[-*+>]|\d+[.)])\s+)*(?:[-=*_+]{1,3}|\d+[.)]?|>|#{1,6}|`{1,2}|~{1,2}|<(?:s(?:vg?)?)?)?\s*$/
 
-const fenceMarkerLine = /^\s*(?:(`{3,})|(~{3,}))/
+const fenceMarkerLine = /^\s*(?:(?:[-*+>]|\d+[.)])\s+)*(?:(`{3,})|(~{3,}))/
 
 function isFenceMarkerLine(line: string): boolean {
   const m = fenceMarkerLine.exec(line)
@@ -46,7 +46,12 @@ export function settleStreamingMarkdown(text: string): string {
 
 const topFenceLine = /^\s{0,3}(`{3,}|~{3,})/
 const indentedFenceLine = /^\s*(`{3,}|~{3,})/
-const markerFenceLine = /^\s{0,3}(?:(?:[-*+>]|\d+[.)])\s+)+(`{3,}|~{3,})/
+const topMarkerFenceLine = /^\s{0,3}(?:(?:[-*+>]|\d+[.)])\s+)+(`{3,}|~{3,})/
+const nestedMarkerFenceLine = /^\s*(?:(?:[-*+>]|\d+[.)])\s+)+(`{3,}|~{3,})/
+const topMathFenceLine = /^\s{0,3}\$\$\s*$/
+const indentedMathFenceLine = /^\s*\$\$\s*$/
+const topSvgOpenLine = /^\s{0,3}<svg[\s>]/
+const indentedSvgOpenLine = /^\s*<svg[\s>]/
 const closingFenceLine = /^\s*(?:>\s*)*(`{3,}|~{3,})\s*$/
 const refDefLine = /^\s{0,3}\[[^\]]+\]:/m
 // Matches a list/quote start or an unfinished marker being typed char-by-char (e.g. "-", "*", "+", ">", "2", "2.").
@@ -92,7 +97,7 @@ export function findStableMarkdownSplit(text: string): number {
       offset = nextOffset
       continue
     }
-    const mfm = markerFenceLine.exec(line)
+    const mfm = (inListOrQuote ? nestedMarkerFenceLine : topMarkerFenceLine).exec(line)
     const markerFence = mfm ? validFenceOpening(line, mfm) : null
     if (markerFence) {
       inListOrQuote = true
@@ -108,13 +113,13 @@ export function findStableMarkdownSplit(text: string): number {
       offset = nextOffset
       continue
     }
-    if (/^\s*\$\$\s*$/.test(line) && (!indented || inListOrQuote)) {
+    if ((inListOrQuote ? indentedMathFenceLine : topMathFenceLine).test(line)) {
       inMath = !inMath
       if (!indented) inListOrQuote = false
       offset = nextOffset
       continue
     }
-    if (!inSvg && /^\s*<svg[\s>]/.test(line) && (!indented || inListOrQuote) && !/<\/svg>\s*$/.test(line)) {
+    if (!inSvg && (inListOrQuote ? indentedSvgOpenLine : topSvgOpenLine).test(line) && !/<\/svg>\s*$/.test(line)) {
       inSvg = true
       if (!indented) inListOrQuote = false
       offset = nextOffset

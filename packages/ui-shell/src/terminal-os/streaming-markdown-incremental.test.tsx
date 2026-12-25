@@ -31,13 +31,26 @@ test("Row 2476: findStableMarkdownSplit cuts only after safe blank-line boundari
   const looseList = "Intro.\n\n- item 1\n\n- item 2"
   assert.equal(looseList.slice(0, findStableMarkdownSplit(looseList)), "Intro.\n\n")
 
-  // Display math $$ block must not split inside math
+  // Display math $$ block (including 1-3 space top-level indent) must not split inside math
   const openMath = "Intro.\n\n$$\nx = 1\n\ny = 2"
   assert.equal(openMath.slice(0, findStableMarkdownSplit(openMath)), "Intro.\n\n")
+  const indentedOpenMath = "Intro.\n\nNext.\n\n  $$\nx = 1\n\ny = 2"
+  assert.equal(indentedOpenMath.slice(0, findStableMarkdownSplit(indentedOpenMath)), "Intro.\n\n")
 
-  // Raw <svg> block must not split inside svg
+  // Raw <svg> block (including 1-3 space top-level indent) must not split inside svg
   const openSvg = "Intro.\n\n<svg viewBox=\"0 0 10 10\">\n\n<rect />"
   assert.equal(openSvg.slice(0, findStableMarkdownSplit(openSvg)), "Intro.\n\n")
+  const indentedOpenSvg = "Intro.\n\nNext.\n\n  <svg viewBox=\"0 0 10 10\">\n\n<rect />"
+  assert.equal(indentedOpenSvg.slice(0, findStableMarkdownSplit(indentedOpenSvg)), "Intro.\n\n")
+
+  // Nested 4+ space list marker fence ("    - ```sh") must track open/close properly
+  const openNestedMarkerFence = "Intro.\n\n- Outer:\n    - ```sh\n      echo a\n\nEOF"
+  assert.equal(openNestedMarkerFence.slice(0, findStableMarkdownSplit(openNestedMarkerFence)), "Intro.\n\n")
+  const closedNestedMarkerFence = "Intro.\n\n- Outer:\n    - ```sh\n      echo a\n\n      echo b\n      ```\n\nNext para"
+  assert.equal(
+    closedNestedMarkerFence.slice(0, findStableMarkdownSplit(closedNestedMarkerFence)),
+    "Intro.\n\n- Outer:\n    - ```sh\n      echo a\n\n      echo b\n      ```\n\n",
+  )
 
   // Reference definition detection
   assert.equal(hasMarkdownRefDef("normal text\n\nmore text"), false)
@@ -233,7 +246,51 @@ test("Row 2476: incremental streaming matches unsplit full parse at every single
         "After real fence.",
       ].join("\n"),
     },
+    {
+      name: "nested-list-marker-fence",
+      text: [
+        "Intro paragraph.",
+        "",
+        "- Outer item:",
+        "    - ```sh",
+        "      echo nested one",
+        "",
+        "      echo nested two",
+        "      ```",
+        "",
+        "After nested fence paragraph.",
+        "",
+        "```",
+        "second line 1",
+        "",
+        "second line 2",
+        "```",
+        "",
+        "Final paragraph.",
+      ].join("\n"),
+    },
+    {
+      name: "indented-top-level-math-and-svg",
+      text: [
+        "Lead paragraph.",
+        "",
+        "  $$",
+        "  x = 1",
+        "  $$",
+        "",
+        "Middle paragraph.",
+        "",
+        '  <svg width="20" height="20">',
+        "",
+        '<circle cx="10" cy="10" r="8" />',
+        "  </svg>",
+        "",
+        "Trailing paragraph.",
+      ].join("\n"),
+    },
   ]
+
+  const normHtml = (html: string) => html.replace(/blob:nodedata:[0-9a-f-]+/g, "blob:nodedata:BLOB")
 
   for (const sample of samples) {
     // Remount persistent streaming tree fresh per sample so its prefix cache starts empty.
@@ -260,14 +317,14 @@ test("Row 2476: incremental streaming matches unsplit full parse at every single
         )
       })
       assert.equal(
-        incHost.innerHTML,
-        fullHost.innerHTML,
+        normHtml(incHost.innerHTML),
+        normHtml(fullHost.innerHTML),
         `${sample.name}: mismatch at char ${n}/${sample.text.length} (tail=${JSON.stringify(slice.slice(-28))})`,
       )
     }
 
     // Final settled render must also match full settled render byte-for-byte
-    const incFinalStreaming = incHost.innerHTML
+    const incFinalStreaming = normHtml(incHost.innerHTML)
     await act(async () => {
       incRoot.render(
         <PaneStreamingContext.Provider value={false}>
@@ -275,7 +332,7 @@ test("Row 2476: incremental streaming matches unsplit full parse at every single
         </PaneStreamingContext.Provider>,
       )
     })
-    const settledHtml = incHost.innerHTML
+    const settledHtml = normHtml(incHost.innerHTML)
     assert.equal(incFinalStreaming, settledHtml, `${sample.name}: final streaming HTML must match settled HTML`)
   }
 })
