@@ -2992,33 +2992,34 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     };
     const hasVisibleForeground = (el, view, skip) => {
       const st = view.getComputedStyle(el);
-      if (st.visibility !== 'visible' || Number(st.opacity) === 0) return false;
+      if (st.visibility !== 'visible' || effectiveOpacity(el) === 0) return false;
       if (opaqueElementColor(st.backgroundColor)) return true;
       if (el.namespaceURI === HTML && ['a', 'button', 'input', 'textarea', 'select', 'label', 'summary'].includes(el.localName)) return true;
       const role = el.getAttribute('role');
       if (role === 'button' || role === 'link') return true;
       return hasNonMediaText(el, skip, false);
     };
-    const decorativeBackdropBehindContent = (node, cause = distorted(node)) => {
+    const decorativeBackdropBehindContent = (node, cause) => {
       if (node.namespaceURI !== HTML || (node.localName !== 'canvas' && node.localName !== 'video')) return false;
-      if (!cause) return false;
       const wrapper = decorativeMediaWrapper(node);
       if (!wrapper) return false;
+      if (!(cause === undefined ? distorted(node) : cause)) return false;
       const doc = node.ownerDocument, view = doc?.defaultView;
       if (!view || typeof doc.elementsFromPoint !== 'function') return false;
-      const r = node.getBoundingClientRect();
-      if (!(r.width > 2 && r.height > 2)) return false;
-      const left = Math.max(r.left + 1, 0), top = Math.max(r.top + 1, 0);
-      const right = Math.min(r.right - 1, view.innerWidth - 1), bottom = Math.min(r.bottom - 1, view.innerHeight - 1);
+      const [cx, cy, cw, ch] = clipAncestors(node, box(node));
+      if (!(cw > 2 && ch > 2)) return false;
+      const left = Math.max(cx + 1, 0), top = Math.max(cy + 1, 0);
+      const right = Math.min(cx + cw - 1, view.innerWidth - 1), bottom = Math.min(cy + ch - 1, view.innerHeight - 1);
       if (right <= left || bottom <= top) return false;
       const w = right - left, h = bottom - top;
+      const canFallbackOrder = node.getRootNode() !== doc || styleOf(node).pointerEvents === 'none';
       const points = [[0.5, 0.5], [0.5, 0.3], [0.5, 0.7], [0.3, 0.5], [0.7, 0.5], [0.5, 0.85]];
       let hits = 0, centerHit = false;
       for (let i = 0; i < points.length; i++) {
         const [fx, fy] = points[i];
         const stack = doc.elementsFromPoint(left + w * fx, top + h * fy);
         const at = stack.indexOf(node);
-        if (at === 0) continue;
+        if (at === 0 || (at < 0 && !canFallbackOrder)) continue;
         const candidates = at > 0 ? stack.slice(0, at) : stack;
         const above = candidates.some(e =>
           e !== node && !wrapper.contains(e) && !e.contains(node)

@@ -7973,6 +7973,10 @@ test("decorative distorted backdrop canvas and video behind foreground content s
     #standalone-aria{position:fixed;left:940px;top:280px;width:240px;height:160px;z-index:2}
     #app{position:fixed;left:940px;top:480px;width:240px;height:180px;z-index:2}
     #app-canvas{display:block;width:240px;height:140px}
+    #clip-wrap{position:fixed;left:940px;top:670px;width:240px;height:80px;overflow:hidden;z-index:2}
+    #clipped-aria{display:block;width:240px;height:260px}
+    #below-clip{position:fixed;left:940px;top:750px;width:240px;height:120px;background:#fff;color:#111;z-index:3}
+    #ghost-wrap{position:fixed;left:940px;top:280px;width:240px;height:160px;opacity:0;z-index:4}
   </style>
   <div id="hero-canvas-wrap" aria-hidden="true"><canvas id="bgc" width="900" height="620"></canvas></div>
   <video id="bgv-masked" aria-hidden="true" muted autoplay loop playsinline></video>
@@ -7981,9 +7985,12 @@ test("decorative distorted backdrop canvas and video behind foreground content s
   <video id="bgv-plain" aria-hidden="true" muted autoplay loop playsinline></video>
   <div id="plain-copy"><p>Undistorted video stays in z-order</p></div>
   <canvas id="standalone-aria" aria-hidden="true" width="240" height="160"></canvas>
+  <div id="ghost-wrap"><p>Invisible opacity-0 ancestor text</p></div>
   <div id="app" aria-hidden="true"><p>App shell text</p><canvas id="app-canvas" width="240" height="140"></canvas></div>
+  <div id="clip-wrap"><canvas id="clipped-aria" aria-hidden="true" width="240" height="260"></canvas></div>
+  <div id="below-clip"><p>Later sibling outside overflow clip</p></div>
   <script>
-    for (const [id, fill] of [["bgc", "#2d1e4a"], ["standalone-aria", "#14532d"], ["app-canvas", "#1e3a8a"]]) {
+    for (const [id, fill] of [["bgc", "#2d1e4a"], ["standalone-aria", "#14532d"], ["app-canvas", "#1e3a8a"], ["clipped-aria", "#0f766e"]]) {
       const c = document.getElementById(id), g = c.getContext("2d");
       g.fillStyle = fill; g.fillRect(0, 0, c.width, c.height);
     }
@@ -8010,6 +8017,7 @@ test("decorative distorted backdrop canvas and video behind foreground content s
       bgvPlain: idOf("bgv-plain"),
       standaloneAria: idOf("standalone-aria"),
       appCanvas: idOf("app-canvas"),
+      clippedAria: idOf("clipped-aria"),
     };
     for (const [k, v] of Object.entries(ids)) assert.ok(v, `missing mirrored id for ${k}`);
     for (let i = 0; i < 40; i++) {
@@ -8024,8 +8032,9 @@ test("decorative distorted backdrop canvas and video behind foreground content s
     assert.equal(boxes.includes(ids.bgc), false, "decorative aria-hidden backdrop canvas behind hero text must be excluded from regionBoxes");
     assert.equal(boxes.includes(ids.bgvMasked), false, "decorative aria-hidden masked backdrop video behind hero text must be excluded from regionBoxes");
     assert.equal(boxes.includes(ids.bgvPlain), true, "undistorted video behind text paints in z-order and must stay in regionBoxes");
-    assert.equal(boxes.includes(ids.standaloneAria), true, "standalone aria-hidden canvas without foreground content above it must stay in regionBoxes");
+    assert.equal(boxes.includes(ids.standaloneAria), true, "standalone aria-hidden canvas under an opacity:0 ancestor must stay in regionBoxes");
     assert.equal(boxes.includes(ids.appCanvas), true, "interactive canvas inside aria-hidden app shell with text must stay in regionBoxes");
+    assert.equal(boxes.includes(ids.clippedAria), true, "overflow-clipped aria-hidden canvas with a later sibling outside its clip must stay in regionBoxes");
 
     assert.equal((await host.mirror.v2.regionBox(stream, tab, ids.bgc)).missing, "excluded");
     assert.equal((await host.mirror.v2.regionBox(stream, tab, ids.bgvMasked)).missing, "excluded");
