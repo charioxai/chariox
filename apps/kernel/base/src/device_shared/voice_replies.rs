@@ -121,15 +121,51 @@ impl SentenceSplitter {
         }
         let mut sentences = Vec::new();
         loop {
+            let at_line_start = *handed == 0 || text.as_bytes()[*handed - 1] == b'\n';
             let rest = &text[*handed..];
-            let sentence = sentence_end(rest);
+            if rest.is_empty() {
+                break;
+            }
+            if let Some((fence_start, fence_char, fence_len)) =
+                find_opening_fence(rest, at_line_start)
+            {
+                let before = &rest[..fence_start];
+                if !before.trim().is_empty() {
+                    let sentence = sentence_end(before);
+                    let part = (self.starts_early
+                        && sentence.is_none_or(|end| end > SHORT_SENTENCE))
+                    .then(|| first_part_end(&before[..sentence.unwrap_or(before.len())]))
+                    .flatten();
+                    let end = part.or(sentence).unwrap_or(fence_start);
+                    let chunk = before[..end].trim();
+                    if !chunk.is_empty() {
+                        self.starts_early = false;
+                        sentences.push(chunk.to_owned());
+                    }
+                    *handed += end;
+                    continue;
+                }
+                // Advance past leading whitespace to the opening fence, then skip the entire block
+                // once its closing fence line completes (or wait for more chunks while still open).
+                let after_ws = &rest[fence_start..];
+                if let Some(closed_len) =
+                    find_closing_fence_end(after_ws, fence_char, fence_len, false)
+                {
+                    *handed += fence_start + closed_len;
+                    continue;
+                }
+                break;
+            }
+            let scan_limit = incomplete_fence_tail_start(rest, at_line_start).unwrap_or(rest.len());
+            let scannable = &rest[..scan_limit];
+            let sentence = sentence_end(scannable);
             let part = (self.starts_early && sentence.is_none_or(|end| end > SHORT_SENTENCE))
-                .then(|| first_part_end(&rest[..sentence.unwrap_or(rest.len())]))
+                .then(|| first_part_end(&scannable[..sentence.unwrap_or(scannable.len())]))
                 .flatten();
             let Some(end) = part.or(sentence) else {
                 break;
             };
-            let sentence = text[*handed..*handed + end].trim();
+            let sentence = scannable[..end].trim();
             if !sentence.is_empty() {
                 self.starts_early = false;
                 sentences.push(sentence.to_owned());
@@ -144,27 +180,177 @@ impl SentenceSplitter {
         let mut rest = Vec::new();
         for key in &self.order {
             if let Some((text, handed)) = self.texts.get_mut(key) {
-                let tail = text[*handed..].trim();
-                if !tail.is_empty() {
-                    rest.push(tail.to_owned());
+                loop {
+                    let at_line_start = *handed == 0 || text.as_bytes()[*handed - 1] == b'\n';
+                    let tail = &text[*handed..];
+                    if tail.is_empty() {
+                        break;
+                    }
+                    if let Some((fence_start, fence_char, fence_len)) =
+                        find_opening_fence(tail, at_line_start)
+                    {
+                        let before = tail[..fence_start].trim();
+                        if !before.is_empty() {
+                            rest.push(before.to_owned());
+                        }
+                        let after_ws = &tail[fence_start..];
+                        if let Some(closed_len) =
+                            find_closing_fence_end(after_ws, fence_char, fence_len, true)
+                        {
+                            *handed += fence_start + closed_len;
+                            continue;
+                        }
+                        // Unclosed code fence at EOF: drop it instead of reading raw code aloud.
+                        *handed = text.len();
+                        break;
+                    }
+                    let trimmed = tail.trim();
+                    if !trimmed.is_empty() {
+                        rest.push(trimmed.to_owned());
+                    }
+                    *handed = text.len();
+                    break;
                 }
-                *handed = text.len();
             }
         }
         rest
     }
 }
 
-/// Where the last sentence that ends at or before `limit` ends; 0 when none does.
+/// Where the last sentence (or closed code fence) that ends at or before `limit` ends; 0 when none does.
 fn last_sentence_boundary(text: &str, limit: usize) -> usize {
     let mut boundary = 0;
-    while let Some(end) = sentence_end(&text[boundary..]) {
+    loop {
+        let at_line_start = boundary == 0 || text.as_bytes()[boundary - 1] == b'\n';
+        let rest = &text[boundary..];
+        if let Some((fence_start, fence_char, fence_len)) = find_opening_fence(rest, at_line_start)
+        {
+            if boundary + fence_start <= limit {
+                if let Some(end) = sentence_end(&rest[..fence_start]) {
+                    if boundary + end <= limit {
+                        boundary += end;
+                        continue;
+                    }
+                    break;
+                }
+                let after_ws = &rest[fence_start..];
+                if let Some(closed_len) =
+                    find_closing_fence_end(after_ws, fence_char, fence_len, false)
+                {
+                    if boundary + fence_start + closed_len <= limit {
+                        boundary += fence_start + closed_len;
+                        continue;
+                    }
+                }
+                break;
+            }
+        }
+        let Some(end) = sentence_end(rest) else {
+            break;
+        };
         if boundary + end > limit {
             break;
         }
         boundary += end;
     }
     boundary
+}
+
+/// Finds the byte offset and `(fence_char, fence_len)` of the first complete opening Markdown fence
+/// line (` ``` ` or `~~~`) inside `text`. Only matches lines that have already received a newline
+/// (or complete fence info) so streaming tokens cannot misclassify an inline backtick run.
+fn find_opening_fence(text: &str, at_line_start: bool) -> Option<(usize, char, usize)> {
+    let mut offset = 0;
+    if !at_line_start {
+        offset = text.find('\n').map(|idx| idx + 1)?;
+    }
+    while offset < text.len() {
+        let line_end = text[offset..]
+            .find('\n')
+            .map_or(text.len(), |idx| offset + idx);
+        let line = &text[offset..line_end];
+        let has_newline = line_end < text.len();
+        if let Some((ch, len)) = parse_opening_fence_line(line) {
+            if has_newline {
+                return Some((offset, ch, len));
+            }
+        }
+        if !has_newline {
+            break;
+        }
+        offset = line_end + 1;
+    }
+    None
+}
+
+/// If the trailing unterminated line of `text` could become a fenced code opener once more tokens
+/// arrive (e.g. `` ` ``, ``` `` ```, or ```` ```python ```` without `\n` yet), returns its start byte.
+fn incomplete_fence_tail_start(text: &str, at_line_start: bool) -> Option<usize> {
+    let line_start = match text.rfind('\n') {
+        Some(idx) => idx + 1,
+        None if at_line_start => 0,
+        None => return None,
+    };
+    let tail = text[line_start..].trim_start();
+    if tail.is_empty() {
+        return None;
+    }
+    let first = tail.chars().next()?;
+    if first != '`' && first != '~' {
+        return None;
+    }
+    let count = tail.chars().take_while(|&c| c == first).count();
+    let rest = &tail[count..];
+    if (count < 3 && rest.is_empty()) || (count >= 3 && (first != '`' || !rest.contains('`'))) {
+        return Some(line_start);
+    }
+    None
+}
+
+fn parse_opening_fence_line(line: &str) -> Option<(char, usize)> {
+    let trimmed = line.trim();
+    let first = trimmed.chars().next()?;
+    if first != '`' && first != '~' {
+        return None;
+    }
+    let count = trimmed.chars().take_while(|&c| c == first).count();
+    if count >= 3 {
+        let rest = &trimmed[count..];
+        if first == '`' && rest.contains('`') {
+            return None;
+        }
+        Some((first, count))
+    } else {
+        None
+    }
+}
+
+/// Given `text` starting at an opening fence line, returns the byte length through the matching
+/// closing fence line (including its trailing `\n` if present). When `allow_eof` is false, a
+/// closing fence at the very end without `\n` waits for the newline so a longer fence is not split.
+fn find_closing_fence_end(
+    text: &str,
+    fence_char: char,
+    fence_len: usize,
+    allow_eof: bool,
+) -> Option<usize> {
+    let mut offset = text.find('\n').map(|idx| idx + 1)?;
+    while offset < text.len() {
+        let line_end = text[offset..]
+            .find('\n')
+            .map_or(text.len(), |idx| offset + idx);
+        let has_newline = line_end < text.len();
+        let trimmed = text[offset..line_end].trim();
+        let count = trimmed.chars().take_while(|&c| c == fence_char).count();
+        if count >= fence_len && trimmed[count..].trim().is_empty() && (has_newline || allow_eof) {
+            return Some(if has_newline { line_end + 1 } else { line_end });
+        }
+        if !has_newline {
+            break;
+        }
+        offset = line_end + 1;
+    }
+    None
 }
 
 /// The byte length of the first complete sentence: up to `.`, `!`, `?` or `:` followed by whitespace, or a blank line.

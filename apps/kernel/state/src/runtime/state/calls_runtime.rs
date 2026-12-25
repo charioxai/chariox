@@ -1826,6 +1826,12 @@ impl KernelRuntimeState {
             return;
         }
         self.app_sound_for_calls();
+        if !self.owned.calls.open_calls().is_empty() {
+            self.owned
+                .voice_conversations
+                .end_device_screen_conversations("Ended because a phone call started.")
+                .await;
+        }
         for call in &changed {
             let mut call = call.clone();
             if call.contact_name.is_none() {

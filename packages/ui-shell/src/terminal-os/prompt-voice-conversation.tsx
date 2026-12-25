@@ -1,10 +1,10 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-// Prompt bar live voice conversation entry and floating voice pill (row 1248).
+// Prompt bar live voice conversation entry (row 1248): no floating pill — state lives on the Talk icon,
+// speaker and microphone mute use the Prompt bar's own icons, and errors show in the single banner line above the prompt.
 // Lazy-loaded from prompt-bar.tsx so browser live audio and PCM framing stay in a deferred chunk.
 import { PromptIconButton } from "../design-system/PromptIconButton.js"
 import { useEffect, useMemo, useRef, useState, type MutableRefObject } from "react"
-import { createPortal } from "react-dom"
 import type { AgentRef, Navigator } from "@chariox/terminal-domain"
 import type { VoiceConversationState } from "@chariox/terminal-domain/voice"
 
@@ -17,16 +17,30 @@ export interface PromptVoiceConversationProps {
   readonly phone: boolean
   readonly onBeforeStart: () => void
   readonly onActiveChange?: ((active: boolean) => void) | undefined
+  readonly onSpeakerChange?: ((speaker: boolean | null) => void) | undefined
+  readonly speakerControlRef?: MutableRefObject<((speaker: boolean) => void) | null> | undefined
+  readonly onMicMutedChange?: ((muted: boolean | null) => void) | undefined
+  readonly micMuteControlRef?: MutableRefObject<((muted: boolean) => void) | null> | undefined
+  readonly onProblem?: ((problem: string | null) => void) | undefined
   readonly endRef?: MutableRefObject<(() => void) | null> | undefined
   readonly notify: (message: string) => void
-  readonly host: HTMLElement | null
+  readonly host?: HTMLElement | null | undefined
   readonly audioDriver?: LiveAudioDriver | undefined
 }
 
-function stateLabel(state: VoiceConversationState): string {
-  if (state === "listening") return "Listening"
-  if (state === "thinking") return "Thinking"
-  return "Speaking"
+function stateTooltip(state: VoiceConversationState | "connecting", speakerOn: boolean): string {
+  if (state === "connecting") return "Connecting — press to end"
+  if (state === "listening") return "Listening — press to end"
+  if (state === "thinking") return "Thinking — press to end"
+  return speakerOn ? "Speaking — press to end" : "Speaking (speaker muted) — press to end"
+}
+
+function voiceProblemText(reason: string | null): string | null {
+  if (!reason) return null
+  if (/live voice connection was interrupted/i.test(reason)) {
+    return "The talk ended because the line dropped. Press Talk to go on."
+  }
+  return reason
 }
 
 export default function PromptVoiceConversation({
@@ -35,9 +49,13 @@ export default function PromptVoiceConversation({
   phone,
   onBeforeStart,
   onActiveChange,
+  onSpeakerChange,
+  speakerControlRef,
+  onMicMutedChange,
+  micMuteControlRef,
+  onProblem,
   endRef,
   notify,
-  host,
   audioDriver,
 }: PromptVoiceConversationProps) {
   const driver = useMemo(() => audioDriver ?? createBrowserLiveAudioDriver(), [audioDriver])
@@ -46,7 +64,9 @@ export default function PromptVoiceConversation({
   const startingRef = useRef(false)
   const notifyRef = useRef(notify)
   notifyRef.current = notify
-  const lastEndedRef = useRef<string | null>(null)
+  const problemRef = useRef(onProblem)
+  problemRef.current = onProblem
+  const lastReportedRef = useRef<string | null>(null)
   const active = conversation.active
 
   useEffect(() => {
@@ -55,28 +75,53 @@ export default function PromptVoiceConversation({
   }, [onActiveChange, active, starting])
 
   useEffect(() => {
+    onSpeakerChange?.(active ? active.speaker : null)
+    return () => { onSpeakerChange?.(null) }
+  }, [onSpeakerChange, active?.speaker, active])
+
+  useEffect(() => {
+    if (!speakerControlRef) return
+    speakerControlRef.current = active ? (speaker: boolean) => { void conversation.setSpeaker(speaker) } : null
+    return () => { speakerControlRef.current = null }
+  }, [speakerControlRef, active, conversation.setSpeaker])
+
+  useEffect(() => {
+    onMicMutedChange?.(active ? active.micMuted : null)
+    return () => { onMicMutedChange?.(null) }
+  }, [onMicMutedChange, active?.micMuted, active])
+
+  useEffect(() => {
+    if (!micMuteControlRef) return
+    micMuteControlRef.current = active ? (muted: boolean) => { conversation.setMicMuted(muted) } : null
+    return () => { micMuteControlRef.current = null }
+  }, [micMuteControlRef, active, conversation.setMicMuted])
+
+  useEffect(() => {
     if (!endRef) return
     endRef.current = active || starting ? () => { void conversation.end() } : null
     return () => { endRef.current = null }
   }, [endRef, active, starting, conversation.end])
 
+  const currentProblem = voiceProblemText(active?.micError ?? conversation.ended ?? null)
   useEffect(() => {
-    if (conversation.ended && conversation.ended !== lastEndedRef.current) {
-      lastEndedRef.current = conversation.ended
-      notifyRef.current(conversation.ended)
-    } else if (!conversation.ended) {
-      lastEndedRef.current = null
+    if (currentProblem && currentProblem !== lastReportedRef.current) {
+      lastReportedRef.current = currentProblem
+      if (problemRef.current) problemRef.current(currentProblem)
+      else notifyRef.current(currentProblem)
+    } else if (!currentProblem) {
+      lastReportedRef.current = null
     }
-  }, [conversation.ended])
+  }, [currentProblem])
 
   const toggle = () => {
-    if (active) {
+    if (active || startingRef.current) {
       void conversation.end()
       return
     }
-    if (!target || startingRef.current) return
+    if (!target) return
     startingRef.current = true
     setStarting(true)
+    problemRef.current?.(null)
     onBeforeStart()
     void conversation.start(target.kernelId, target).finally(() => {
       startingRef.current = false
@@ -84,107 +129,43 @@ export default function PromptVoiceConversation({
     })
   }
 
-  const label = active ? "End live voice conversation" : "Talk"
-  const tooltip = active
-    ? "End voice conversation"
+  const voiceState: VoiceConversationState | "connecting" | undefined = active
+    ? active.state
+    : starting
+      ? "connecting"
+      : undefined
+  const speakerOn = active ? active.speaker : true
+  const voiceSpeaker = active ? (active.speaker ? "on" : "muted") : undefined
+  const label = voiceState ? "End live voice conversation" : "Talk"
+  const tooltip = voiceState
+    ? stateTooltip(voiceState, speakerOn)
     : target
       ? "Talk"
       : "Open a Room or Assistant to talk"
 
-  const pillHost = host ?? (typeof document !== "undefined" ? document.querySelector<HTMLElement>(".terminal-os .shell") : null)
-  const pill = active && pillHost ? createPortal(
-    <div
-      className="voice-pill"
-      role="region"
-      aria-label={`Voice conversation with ${active.view.agent_name}`}
-      data-voice-conversation-pill=""
-      data-voice-state={active.state}
-      data-voice-engine={active.view.engine.kind}
-    >
-      <div className="voice-pill-row">
-        <span className="voice-pill-identity">
-          <span className="voice-pill-dot" aria-hidden="true" />
-          <span className="voice-pill-agent">{active.view.agent_name}</span>
-          <span className="voice-pill-state">{stateLabel(active.state)}</span>
-          {active.view.engine.kind === "step_by_step" ? <span className="voice-pill-mode">Step-by-step</span> : null}
-        </span>
-        <span className="voice-pill-actions">
-          <button
-            type="button"
-            className={`voice-pill-icon${active.micMuted ? " muted" : ""}`}
-            data-action="voice-conversation-mute"
-            aria-label={active.micMuted ? "Unmute microphone" : "Mute microphone"}
-            aria-pressed={active.micMuted}
-            data-tooltip={active.micMuted ? "Unmute microphone" : "Mute microphone"}
-            onClick={() => conversation.setMicMuted(!active.micMuted)}
-          >
-            <svg className="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" aria-hidden="true">
-              <rect x="9" y="3" width="6" height="11" rx="3" />
-              <path d="M5 11a7 7 0 0 0 14 0M12 18v3" />
-              {active.micMuted ? <path d="m4 4 16 16" /> : null}
-            </svg>
-          </button>
-          <button
-            type="button"
-            className={`voice-pill-icon${active.speaker ? "" : " muted"}`}
-            data-action="voice-conversation-speaker"
-            aria-label={active.speaker ? "Mute voice speaker" : "Unmute voice speaker"}
-            aria-pressed={!active.speaker}
-            data-tooltip={active.speaker ? "Mute voice speaker" : "Unmute voice speaker"}
-            onClick={() => { void conversation.setSpeaker(!active.speaker) }}
-          >
-            <svg className="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" aria-hidden="true">
-              <path d="M3 9h4l5-4v14l-5-4H3z" />
-              <path d={active.speaker ? "M16 8q5 4 0 8m2-11q8 7 0 14" : "m16 9 5 6m0-6-5 6"} />
-            </svg>
-          </button>
-          <button
-            type="button"
-            className="voice-pill-end"
-            data-action="voice-conversation-end"
-            aria-label="End voice conversation"
-            onClick={() => { void conversation.end() }}
-          >
-            End
-          </button>
-        </span>
-      </div>
-      {active.captions.length > 0 ? (
-        <div className="voice-pill-captions" data-voice-captions="" aria-live="polite">
-          {active.captions.map(caption => (
-            <p key={caption.line} className="voice-pill-caption" data-voice-speaker={caption.speaker}>
-              <strong>{caption.speaker === "person" ? "You" : active.view.agent_name}:</strong> {caption.text}
-            </p>
-          ))}
-        </div>
-      ) : null}
-      {active.micError ? (
-        <p className="voice-pill-error" data-voice-mic-error="" role="status">{active.micError}</p>
-      ) : null}
-    </div>,
-    pillHost,
-  ) : null
-
   return (
-    <>
-      <PromptIconButton
-        className={`${active ? " active" : ""}`}
-        data-action="toggle-voice-conversation"
-        data-voice-state={active?.state}
-        data-tooltip={tooltip}
-        aria-label={label}
-        aria-pressed={Boolean(active)}
-        aria-busy={starting || undefined}
-        disabled={!active && (!target || starting)}
-        onMouseDown={event => { if (phone) event.preventDefault() }}
-        onPointerDown={event => { if (phone) event.preventDefault() }}
-        onClick={toggle}
-      >
-        <svg className="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" aria-hidden="true">
-          <path d="M4 10v4M8 6v12M12 4v16M16 7v10M20 10v4" />
-        </svg>
-      </PromptIconButton>
-      {pill}
-    </>
+    <PromptIconButton
+      className={`${voiceState ? " active" : ""}`}
+      data-action="toggle-voice-conversation"
+      data-voice-state={voiceState}
+      data-voice-speaker={voiceSpeaker}
+      data-voice-engine={active?.view.engine.kind}
+      data-tooltip={tooltip}
+      aria-label={label}
+      aria-pressed={Boolean(voiceState)}
+      aria-busy={starting || undefined}
+      disabled={!voiceState && !target}
+      onMouseDown={event => { if (phone) event.preventDefault() }}
+      onPointerDown={event => { if (phone) event.preventDefault() }}
+      onClick={toggle}
+    >
+      <svg className="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" aria-hidden="true">
+        <line className="voice-bar voice-bar-1" x1="4" y1="10" x2="4" y2="14" />
+        <line className="voice-bar voice-bar-2" x1="8" y1="6" x2="8" y2="18" />
+        <line className="voice-bar voice-bar-3" x1="12" y1="4" x2="12" y2="20" />
+        <line className="voice-bar voice-bar-4" x1="16" y1="7" x2="16" y2="17" />
+        <line className="voice-bar voice-bar-5" x1="20" y1="10" x2="20" y2="14" />
+      </svg>
+    </PromptIconButton>
   )
 }

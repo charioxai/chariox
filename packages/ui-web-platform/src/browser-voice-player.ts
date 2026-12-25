@@ -33,6 +33,7 @@ export interface VoiceAudioContext {
   readonly destination: unknown
   readonly state: string
   resume(): Promise<void>
+  suspend?(): Promise<void>
   close(): Promise<void>
   createBuffer(numberOfChannels: number, length: number, sampleRate: number): VoiceAudioBuffer
   createBufferSource(): VoiceAudioBufferSourceNode
@@ -98,6 +99,10 @@ export function browserVoicePlayer(env: VoicePlayerEnvironment = currentEnvironm
     activeSources.clear()
     for (const resolve of pendingResolvers) resolve()
     pendingResolvers.clear()
+    // Suspend the running AudioContext immediately so OS/PipeWire sink-inputs cork right away (< 0.2 s silence).
+    if (context && context.state === "running" && typeof context.suspend === "function") {
+      void context.suspend().catch(() => {})
+    }
   }
 
   return {
