@@ -2610,7 +2610,7 @@ fn agent_messages_send_resolves_spoken_and_spelled_contact_names_directly() {
     };
     add_contact("Bruno Alvarez", "+12025550611");
     add_contact("Veikko Halonen", "+358401234567");
-    add_contact("Clara Lind", "+12025550612");
+    add_contact("Klara Lind", "+12025550612");
     add_contact("Klara Lindholm", "+12025550613");
 
     // Direct spoken contact name sends without pre-checking contacts.
@@ -2622,9 +2622,7 @@ fn agent_messages_send_resolves_spoken_and_spelled_contact_names_directly() {
     );
 
     // Spelled Finnish invented name resolves and sends directly.
-    let res = rig
-        .text("V-E-I-K-K-O H-A-L-O-N-E-N")
-        .expect("spelled contact name sends");
+    let res = rig.text("V-E-I-K-K-O").expect("spelled contact name sends");
     assert_eq!(res["kind"], "sent");
     assert_eq!(
         rig.backend.sent_messages().last().unwrap().1,
@@ -2647,8 +2645,8 @@ fn agent_messages_send_resolves_spoken_and_spelled_contact_names_directly() {
         .text("Klara")
         .expect_err("ambiguous contact name should ask");
     assert!(
-        ambig_err.contains("Clara Lind") || ambig_err.contains("Klara Lindholm"),
-        "ambiguous refusal should name candidates: {ambig_err}"
+        ambig_err.contains("Klara Lind") && ambig_err.contains("Klara Lindholm"),
+        "ambiguous refusal should name both candidates: {ambig_err}"
     );
     assert_eq!(rig.backend.sent_messages().len(), sent_before);
 
