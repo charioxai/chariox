@@ -596,7 +596,7 @@ test("Setup restores its own Node.js on repair, a second run and upgrade, and on
 })
 
 test("Setup deletes its Node.js with the last install of the user and keeps files it did not put there", async t => {
-  const h = await nodeHarness(t), second = { ...h.options, installId: "second", port: 55239 }
+  const h = await nodeHarness(t), second = { ...h.options, installId: "second", port: await availablePortPair(new Set([h.options.port, h.options.port + 1])) }
   await installLocal(h.options); await installLocal(second)
   await installLocal({ ...h.options, action: "remove" }); await lstat(h.node)
   await installLocal({ ...second, action: "remove" }); await assert.rejects(lstat(h.folder), { code: "ENOENT" })
@@ -645,7 +645,7 @@ async function runningKernel(t) {
     return `LoadState=not-found\nFragmentPath=\nDropInPaths=${(await readdir(dir).catch(() => [])).map(name => join(dir, name)).join(" ")}\nActiveState=inactive\nUnitFileState=disabled\n`
   }
   const options = { ...h.options, control, serviceManager, kernelCommand: async () => ({ connected: true }) }
-  const machine = { action: "inspect", installId: "local", port: 55139, releaseDigest: h.f.digest }
+  const machine = { action: "inspect", installId: "local", port: h.options.port, releaseDigest: h.f.digest }
   return { ...h, control, dir, file, kernelRaises, calls, serviceManager, next, options, inspect: () => runMachine(machine, { home: h.home, control, serviceManager }) }
 }
 test("row 2300: a kernel that raised its own MemoryMin can be repaired, upgraded, removed and installed again", async t => {
