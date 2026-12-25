@@ -9,6 +9,7 @@ import type { DictationRecorder, KernelId, Navigator } from "@chariox/terminal-d
 import {
   notifyBrowserKeyboardFocus,
   registerBrowserKeyboardTarget,
+  requestPhoneFieldDictation,
   type BrowserKeyboardTarget,
 } from "../kernel-browser/phone-keyboard-sink.js"
 import { bindBrowserCanvasInput } from "../kernel-browser/canvas-text-input.js"
@@ -387,4 +388,327 @@ test("Row 2430: Browser page fields dictate via phone keyboard mic -> BrowserKey
   assert.equal(dictateKey().dataset.dictateKey, "at", "Terminal keeps @ on keyboard")
   await tapKey(grid(), win, "dictate")
   assert.deepEqual(termSent, ["@"])
+})
+
+test("Row 2430 review (A): Messages mic routing, non-dictatable fields get no dead mic key, and rejected requests keep keyboard open", async t => {
+  const dom = new JSDOM(`<!doctype html><body><div class="terminal-os"><div class="shell"></div></div></body>`, { url: "https://chariox.test/" })
+  const win = dom.window
+  const doc = win.document
+  const prev = {
+    window: globalThis.window,
+    document: globalThis.document,
+    HTMLElement: globalThis.HTMLElement,
+    HTMLInputElement: globalThis.HTMLInputElement,
+    HTMLTextAreaElement: globalThis.HTMLTextAreaElement,
+    Element: globalThis.Element,
+    Node: globalThis.Node,
+    Event: globalThis.Event,
+    CustomEvent: globalThis.CustomEvent,
+    PointerEvent: globalThis.PointerEvent,
+    InputEvent: globalThis.InputEvent,
+    KeyboardEvent: globalThis.KeyboardEvent,
+    FocusEvent: globalThis.FocusEvent,
+    IS_REACT_ACT_ENVIRONMENT: (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT,
+  }
+  Object.assign(globalThis, {
+    window: win,
+    document: doc,
+    HTMLElement: win.HTMLElement,
+    HTMLInputElement: win.HTMLInputElement,
+    HTMLTextAreaElement: win.HTMLTextAreaElement,
+    Element: win.Element,
+    Node: win.Node,
+    Event: win.Event,
+    CustomEvent: win.CustomEvent,
+    PointerEvent: win.PointerEvent ?? win.MouseEvent,
+    InputEvent: win.InputEvent ?? win.Event,
+    KeyboardEvent: win.KeyboardEvent,
+    FocusEvent: win.FocusEvent,
+    IS_REACT_ACT_ENVIRONMENT: true,
+  })
+  const host = doc.createElement("div")
+  doc.body.appendChild(host)
+  const root = createRoot(host)
+  t.after(() => {
+    act(() => { root.unmount() })
+    Object.assign(globalThis, prev)
+    dom.window.close()
+  })
+
+  const shellEl = doc.querySelector(".shell")!
+  const promptBar = doc.createElement("div")
+  promptBar.className = "prompt-bar"
+  promptBar.setAttribute("data-prompt-bar", "")
+  let promptMicClicks = 0
+  const promptMic = doc.createElement("button")
+  promptMic.type = "button"
+  promptMic.setAttribute("data-action", "toggle-microphone")
+  promptMic.addEventListener("click", () => { promptMicClicks += 1 })
+  promptBar.append(promptMic)
+
+  // Messages compose (<section data-messages-compose>) and reply (<form class="messages-composer">)
+  const composeSection = doc.createElement("section")
+  composeSection.setAttribute("data-messages-compose", "")
+  const composeBody = doc.createElement("textarea")
+  composeBody.setAttribute("data-messages-compose-body", "")
+  let composeMicClicks = 0
+  const composeMic = doc.createElement("button")
+  composeMic.type = "button"
+  composeMic.setAttribute("data-action", "messages-compose-mic")
+  composeMic.addEventListener("click", () => { composeMicClicks += 1 })
+  composeSection.append(composeBody, composeMic)
+
+  const replyForm = doc.createElement("form")
+  replyForm.className = "messages-composer"
+  const replyInput = doc.createElement("input")
+  replyInput.type = "text"
+  replyInput.setAttribute("data-messages-reply-input", "")
+  let replyMicClicks = 0
+  const replyMic = doc.createElement("button")
+  replyMic.type = "button"
+  replyMic.setAttribute("data-action", "messages-reply-mic")
+  replyMic.addEventListener("click", () => { replyMicClicks += 1 })
+  replyForm.append(replyInput, replyMic)
+
+  // Non-dictatable fields: number, tel, key inputs, standalone data-dictation-own
+  const numberInput = doc.createElement("input")
+  numberInput.type = "number"
+  const telInput = doc.createElement("input")
+  telInput.type = "tel"
+  const voiceKeyInput = doc.createElement("input")
+  voiceKeyInput.type = "text"
+  voiceKeyInput.setAttribute("data-voice-key", "")
+  const dictationKeyInput = doc.createElement("input")
+  dictationKeyInput.type = "text"
+  dictationKeyInput.setAttribute("data-dictation-key", "")
+  const ownOptOutInput = doc.createElement("input")
+  ownOptOutInput.type = "text"
+  ownOptOutInput.setAttribute("data-dictation-own", "")
+
+  // Unhandled own-dictation container (e.g. Messages compose with no mic button rendered)
+  const noMicInput = doc.createElement("input")
+  noMicInput.type = "text"
+  noMicInput.setAttribute("data-messages-reply-input", "")
+
+  shellEl.append(promptBar, composeSection, replyForm, numberInput, telInput, voiceKeyInput, dictationKeyInput, ownOptOutInput, noMicInput)
+
+  const deps = makeDictationDeps("words")
+  await act(async () => {
+    root.render(
+      <>
+        <PhoneKeyboardHost enabled={true} />
+        <PhoneFieldDictation navigator={deps.navigator} kernelId={deps.kernelId} dictationRecorder={deps.recorder} />
+      </>,
+    )
+  })
+  await settle()
+
+  const kbd = () => doc.querySelector<HTMLElement>("[data-phone-keyboard]")!
+  const grid = () => doc.querySelector<HTMLElement>(".phone-inapp-kbd-grid")!
+  const dictateKey = () => doc.querySelector<HTMLButtonElement>('[data-key-action="dictate"]')!
+
+  // 1. Messages compose body routes keyboard mic to Messages' own compose mic button.
+  await act(async () => { composeBody.focus(); composeBody.dispatchEvent(new win.FocusEvent("focusin", { bubbles: true })) })
+  await settle()
+  assert.equal(dictateKey().dataset.dictateKey, "dictate")
+  await tapKey(grid(), win, "dictate")
+  assert.equal(composeMicClicks, 1, "Messages compose body taps Messages' own compose mic")
+  assert.equal(promptMicClicks, 0, "Prompt bar mic is not triggered")
+
+  // 2. Messages reply input routes keyboard mic to Messages' own reply mic button.
+  await act(async () => { replyInput.focus(); replyInput.dispatchEvent(new win.FocusEvent("focusin", { bubbles: true })) })
+  await settle()
+  assert.equal(dictateKey().dataset.dictateKey, "dictate")
+  await tapKey(grid(), win, "dictate")
+  assert.equal(replyMicClicks, 1, "Messages reply input taps Messages' own reply mic")
+  assert.equal(promptMicClicks, 0, "Prompt bar mic is not triggered")
+
+  // 3. Number, telephone, voice/dictation key, and standalone opt-out fields offer no dead mic key.
+  for (const [label, el] of [
+    ["number", numberInput],
+    ["tel", telInput],
+    ["data-voice-key", voiceKeyInput],
+    ["data-dictation-key", dictationKeyInput],
+    ["standalone data-dictation-own", ownOptOutInput],
+  ] as const) {
+    await act(async () => { el.focus(); el.dispatchEvent(new win.FocusEvent("focusin", { bubbles: true })) })
+    await settle()
+    const keyBtn = doc.querySelector<HTMLButtonElement>('[data-key-action="dictate"]')
+    if (keyBtn) {
+      assert.equal(keyBtn.dataset.dictateKey, "at", `${label} field must not offer a dead microphone key`)
+    }
+    assert.equal(requestPhoneFieldDictation({ kind: "field", field: el }), false, `requestPhoneFieldDictation rejects non-dictatable ${label} field`)
+  }
+
+  // 4. When a field is rejected by PhoneFieldDictation and has no own mic, keyboard stays open and prompt mic is NOT hijacked.
+  await act(async () => { noMicInput.focus(); noMicInput.dispatchEvent(new win.FocusEvent("focusin", { bubbles: true })) })
+  await settle()
+  assert.equal(kbd().hidden, false)
+  await tapKey(grid(), win, "dictate")
+  await settle()
+  assert.equal(kbd().hidden, false, "Rejected dictation request must NOT close the keyboard")
+  assert.equal(doc.querySelector("[data-dictation-inline='listening']"), null, "Rejected request does not start listening")
+  assert.equal(promptMicClicks, 0, "Rejected request does not fall through to prompt bar mic")
+})
+
+test("Row 2430 review (B): live partials stop on focus loss and restore pre-dictation text before the field-gone banner", async t => {
+  const dom = new JSDOM(`<!doctype html><body><div class="terminal-os"><div class="shell"></div></div></body>`, { url: "https://chariox.test/" })
+  const win = dom.window
+  const doc = win.document
+  const prev = {
+    window: globalThis.window,
+    document: globalThis.document,
+    HTMLElement: globalThis.HTMLElement,
+    HTMLInputElement: globalThis.HTMLInputElement,
+    HTMLTextAreaElement: globalThis.HTMLTextAreaElement,
+    Element: globalThis.Element,
+    Node: globalThis.Node,
+    Event: globalThis.Event,
+    CustomEvent: globalThis.CustomEvent,
+    PointerEvent: globalThis.PointerEvent,
+    InputEvent: globalThis.InputEvent,
+    KeyboardEvent: globalThis.KeyboardEvent,
+    FocusEvent: globalThis.FocusEvent,
+    IS_REACT_ACT_ENVIRONMENT: (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT,
+  }
+  Object.assign(globalThis, {
+    window: win,
+    document: doc,
+    HTMLElement: win.HTMLElement,
+    HTMLInputElement: win.HTMLInputElement,
+    HTMLTextAreaElement: win.HTMLTextAreaElement,
+    Element: win.Element,
+    Node: win.Node,
+    Event: win.Event,
+    CustomEvent: win.CustomEvent,
+    PointerEvent: win.PointerEvent ?? win.MouseEvent,
+    InputEvent: win.InputEvent ?? win.Event,
+    KeyboardEvent: win.KeyboardEvent,
+    FocusEvent: win.FocusEvent,
+    IS_REACT_ACT_ENVIRONMENT: true,
+  })
+  const host = doc.createElement("div")
+  doc.body.appendChild(host)
+  const root = createRoot(host)
+  t.after(() => {
+    act(() => { root.unmount() })
+    Object.assign(globalThis, prev)
+    dom.window.close()
+  })
+
+  const shellEl = doc.querySelector(".shell")!
+  const firstInput = doc.createElement("input")
+  firstInput.type = "text"
+  firstInput.value = "orig"
+  const secondInput = doc.createElement("input")
+  secondInput.type = "text"
+  secondInput.value = "other"
+  shellEl.append(firstInput, secondInput)
+
+  let emitPcm: ((pcm: Uint8Array) => void) | null = null
+  let nextPartial = "first partial"
+  let nextFinal = "final words"
+  const recorder: DictationRecorder = {
+    async begin(onPcm) {
+      emitPcm = onPcm ?? null
+      return {
+        stop: async () => new Uint8Array(16_000 * 2).fill(1),
+        abort() { emitPcm = null },
+      }
+    },
+    async beginLive(onPcm) {
+      emitPcm = onPcm
+      return {
+        stop: async () => {},
+        abort() { emitPcm = null },
+      }
+    },
+  }
+  const fakeLink = {
+    async send(req: { Dictation?: { command?: { op?: string } } }) {
+      const op = req?.Dictation?.command?.op
+      if (op === "append_audio") return { Dictation: { result: { event: "audio_appended" } } }
+      if (op === "transcribe_partial") return { Dictation: { result: { event: "partial_transcript", text: nextPartial, stable_prefix: "", language: "en", processed_bytes: 16_000 } } }
+      if (op === "transcribe") return { Dictation: { result: { event: "transcript", text: nextFinal } } }
+      return { Dictation: { result: { event: "audio_aborted" } } }
+    },
+    async close() {},
+  }
+  const navigator = {
+    dictation: {
+      status: async () => ({
+        configured: true,
+        keyState: "notRequired" as const,
+        service: "local" as const,
+        vaultKey: null,
+        modelId: "whisper-base",
+        languages: ["en"],
+        autoDetect: false,
+        languagesChosen: false,
+        modelSizeBytes: 5,
+        better: null,
+        model: { state: "ready" as const },
+      }),
+      transcribe: async () => nextFinal,
+      unmuteMicrophone: async () => {},
+    },
+    openViewLink: () => fakeLink,
+  } as unknown as Pick<Navigator, "dictation" | "openViewLink">
+
+  await act(async () => {
+    root.render(
+      <>
+        <PhoneKeyboardHost enabled={true} />
+        <PhoneFieldDictation navigator={navigator} kernelId={"k1" as KernelId} dictationRecorder={recorder} />
+      </>,
+    )
+  })
+  await settle()
+
+  const grid = () => doc.querySelector<HTMLElement>(".phone-inapp-kbd-grid")!
+
+  // Case 1: partial written while focused, then focus moves away, then another partial arrives -> field reverts to "orig" and ignores new partial!
+  await act(async () => { firstInput.focus(); firstInput.setSelectionRange(4, 4); firstInput.dispatchEvent(new win.FocusEvent("focusin", { bubbles: true })) })
+  await settle()
+  await tapKey(grid(), win, "dictate")
+  await settle()
+  assert.ok(emitPcm, "Streaming recorder began")
+  await act(async () => { emitPcm?.(new Uint8Array(16_000).fill(2)) })
+  await settle()
+  assert.equal(firstInput.value, "orig first partial", "Live partial writes while target field still holds focus")
+
+  // Focus leaves firstInput for secondInput while still recording.
+  await act(async () => { secondInput.focus(); secondInput.dispatchEvent(new win.FocusEvent("focusin", { bubbles: true })) })
+  await settle()
+  nextPartial = "leaked partial after blur"
+  await act(async () => { emitPcm?.(new Uint8Array(16_000).fill(3)) })
+  await settle()
+  assert.equal(firstInput.value, "orig", "Field reverts to pre-dictation text and refuses live partials after losing focus")
+  assert.equal(secondInput.value, "other", "Other field is untouched")
+
+  await act(async () => { doc.querySelector<HTMLButtonElement>("[data-action='field-dictation-stop']")!.click() })
+  await settle()
+  assert.equal(firstInput.value, "orig", "Original field stays restored after final arrives")
+  assert.equal(secondInput.value, "other", "Second field remains untouched")
+  assert.match(doc.querySelector("[data-dictation-problem]")?.textContent ?? "", /final words/, "Preserved words appear in banner")
+  await act(async () => { doc.querySelector<HTMLButtonElement>("[data-action='dismiss-dictation-error']")!.click() })
+
+  // Case 2: partial written while focused, then focus leaves and user stops immediately (no post-blur partial) -> onFinal restores "orig" before banner!
+  nextPartial = "written before blur"
+  nextFinal = "saved words"
+  await act(async () => { firstInput.focus(); firstInput.setSelectionRange(4, 4); firstInput.dispatchEvent(new win.FocusEvent("focusin", { bubbles: true })) })
+  await settle()
+  await tapKey(grid(), win, "dictate")
+  await settle()
+  await act(async () => { emitPcm?.(new Uint8Array(16_000).fill(4)) })
+  await settle()
+  assert.equal(firstInput.value, "orig written before blur", "Live partial writes while focused")
+
+  await act(async () => { secondInput.focus(); secondInput.dispatchEvent(new win.FocusEvent("focusin", { bubbles: true })) })
+  await settle()
+  await act(async () => { doc.querySelector<HTMLButtonElement>("[data-action='field-dictation-stop']")!.click() })
+  await settle()
+  assert.equal(firstInput.value, "orig", "onFinal restores pre-dictation text before showing the field-gone banner")
+  assert.equal(secondInput.value, "other", "Second field remains untouched")
+  assert.match(doc.querySelector("[data-dictation-problem]")?.textContent ?? "", /saved words/, "Saved words appear in field-gone banner")
 })

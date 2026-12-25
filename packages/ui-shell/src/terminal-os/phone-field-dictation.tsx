@@ -243,8 +243,12 @@ export const PhoneFieldDictation = memo(function PhoneFieldDictation({
       anchorRef.current = null
       const baseText = baseTextRef.current
       baseTextRef.current = null
+      const hadPartial = wrotePartialRef.current
       wrotePartialRef.current = false
       if (!isRecordingTargetAvailable(target, requireFocus)) {
+        if (target?.kind === "field" && hadPartial && target.field.isConnected && baseText !== null) {
+          writeProgrammatic(target.field, baseText)
+        }
         const trimmed = words.trim()
         if (trimmed) {
           setLostWords(trimmed)
@@ -291,7 +295,15 @@ export const PhoneFieldDictation = memo(function PhoneFieldDictation({
     const target = recordingTargetRef.current
     if (!target || target.kind !== "field") return
     const field = target.field
-    if (dictation.partialText && field.isConnected) {
+    if (dictation.partialText) {
+      if (!isRecordingTargetAvailable(target, recordingRequireFocusRef.current)) {
+        if (wrotePartialRef.current) {
+          wrotePartialRef.current = false
+          const base = baseTextRef.current
+          if (field.isConnected && base !== null) writeProgrammatic(field, base)
+        }
+        return
+      }
       const base = baseTextRef.current ?? readFieldValue(field).text
       const saved = anchorRef.current
       const anchor = saved
@@ -319,11 +331,13 @@ export const PhoneFieldDictation = memo(function PhoneFieldDictation({
 
   useEffect(() => subscribePhoneFieldDictation((request: PhoneFieldDictationRequest) => {
     if (request.kind === "browser") {
+      const connected = request.target.isConnected ? request.target.isConnected() : request.target.element.isConnected
+      if (!connected) return false
       const ctx = request.target.readContext?.()
       const keyKind = ctx?.dictationKey ?? request.target.dictationKey ?? "dictate"
-      if (keyKind === "at") return
+      if (keyKind === "at") return false
     } else if (!isDictatableField(request.field)) {
-      return
+      return false
     }
     setProblem(null)
     setLostWords(null)
@@ -347,6 +361,7 @@ export const PhoneFieldDictation = memo(function PhoneFieldDictation({
       }
     }
     toggleDictationRef.current()
+    return true
   }), [])
 
   useEffect(() => {

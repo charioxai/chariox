@@ -41,7 +41,7 @@ type ActiveListener = (active: boolean) => void
 type FocusListener = (target: BrowserKeyboardTarget | null) => void
 type TapListener = (target: BrowserKeyboardTarget | null) => void
 type HardwareKeyListener = (key: string) => void
-type DictationRequestListener = (request: PhoneFieldDictationRequest) => void
+type DictationRequestListener = (request: PhoneFieldDictationRequest) => boolean | void
 
 const registeredTargets = new WeakMap<HTMLElement, BrowserKeyboardTarget>()
 const activeListeners = new Set<ActiveListener>()
@@ -152,11 +152,14 @@ export function subscribeBrowserHardwareKey(listener: HardwareKeyListener): () =
   }
 }
 
-/** Requests shared phone field dictation for the currently focused Chariox or Browser field. */
+/** Requests shared phone field dictation for the currently focused Chariox or Browser field. Returns true only when a listener accepted the request. */
 export function requestPhoneFieldDictation(request: PhoneFieldDictationRequest): boolean {
   if (dictationRequestListeners.size === 0) return false
-  for (const listener of [...dictationRequestListeners]) listener(request)
-  return true
+  let accepted = false
+  for (const listener of [...dictationRequestListeners]) {
+    if (listener(request) === true) accepted = true
+  }
+  return accepted
 }
 
 export function subscribePhoneFieldDictation(listener: DictationRequestListener): () => void {
