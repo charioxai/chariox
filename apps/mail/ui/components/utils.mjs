@@ -757,7 +757,7 @@ export function createRemoteImagePolicy(initialAllowed = []) {
 /** What `mail_draft` takes, from what `mail_draft_get` answered. */
 export function draftInput({ draftId, accountId, identityId, to, cc, bcc, subject, replyTo, inReplyTo, references, textBody, htmlBody, stagedParts }) {
   return {
-    draftId, accountId, identityId, openCompose: false, to, cc, bcc, subject, references, textBody,
+    draftId, accountId, identityId, openCompose: false, resolveContacts: false, to, cc, bcc, subject, references, textBody,
     ...(replyTo ? { replyTo } : {}),
     ...(inReplyTo ? { inReplyTo } : {}),
     ...(htmlBody ? { htmlBody } : {}),

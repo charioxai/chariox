@@ -774,6 +774,7 @@ export function createComposerController({
       accountId: ident.accountId,
       identityId: ident.id,
       openCompose: false,
+      resolveContacts: false,
       ...(ident.replyTo ? { replyTo: ident.replyTo } : {}),
       to: addresses(toField),
       cc: addresses(ccField),
