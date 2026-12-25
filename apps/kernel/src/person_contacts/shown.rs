@@ -236,7 +236,12 @@ impl ShownContacts {
         }
         // Exact full-query match comes first so contacts with initials ("J. R. R. Tolkien",
         // "A. B. C. Plumbing", "a.b.c@foo.com") are never hijacked by spelled-row parsing.
-        if !whole_exact.is_empty() || text.is_empty() || is_number {
+        // Append prefix-only matches behind exact hits so "Ben" still surfaces "Benjamin".
+        if text.is_empty() || is_number {
+            return whole_exact;
+        }
+        if !whole_exact.is_empty() {
+            whole_exact.extend(prefix_only);
             return whole_exact;
         }
         if let Some(spelled) = super::name_match::extract_spelled_query(query) {

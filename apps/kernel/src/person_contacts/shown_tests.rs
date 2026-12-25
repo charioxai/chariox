@@ -473,4 +473,30 @@ fn review_4325_spelled_a_before_double_initials_and_email_word_boundaries() {
         !ann_hits.iter().any(|n| n == "Hannah Berg"),
         "Ann must never reach Hannah Berg even via hannah@example.com: {ann_hits:?}"
     );
+
+    let prefix_contacts = ShownContacts::new(
+        &[
+            contact("1", "Ben Okafor", "+358401001031"),
+            contact("2", "Benjamin Carter", "+358401001032"),
+            contact("3", "Ann Smith", "+358401001033"),
+            contact("4", "Anna Lind", "+358401001034"),
+            with_email("5", "Hannah Berg", "hannah@example.com"),
+            contact("6", "J. R. R. Tolkien", "+358401001036"),
+            contact("7", "Julia Novak", "+358401001037"),
+        ],
+        1,
+    );
+    assert_eq!(
+        names(&prefix_contacts.matching("Ben")),
+        ["Ben Okafor", "Benjamin Carter"]
+    );
+    assert_eq!(
+        names(&prefix_contacts.matching("Ann")),
+        ["Ann Smith", "Anna Lind"]
+    );
+    let j_hits = names(&prefix_contacts.matching("j"));
+    assert!(
+        j_hits.iter().any(|n| n == "J. R. R. Tolkien") && j_hits.iter().any(|n| n == "Julia Novak"),
+        "single-letter prefix j must not drop Julia when J. R. R. Tolkien exists: {j_hits:?}"
+    );
 }
