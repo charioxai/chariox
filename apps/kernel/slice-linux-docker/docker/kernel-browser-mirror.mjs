@@ -38,7 +38,9 @@ export class MirrorService {
     const waits = [];
     for (const stream of this.streams.values()) {
       if (stream.wire !== 2 || stream.tab_id !== tabId) continue;
-      const inFlight = stream.chain;
+      // Wait only for post-guard CDP work already running on this stream, not for later credits
+      // queued on stream.chain (which may be awaiting wakeTarget -> host.freezing).
+      const inFlight = stream.cdpInFlight;
       waits.push(Promise.resolve(this.v2.hurry(stream)).catch(() => {}).then(() => Promise.resolve(inFlight).catch(() => {})));
     }
     return Promise.allSettled(waits);

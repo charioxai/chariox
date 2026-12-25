@@ -1095,10 +1095,6 @@ export class Mirror2 {
     finally { clearTimeout(timer); }
   }
   async build(stream, command, scope, signal, deadline = Date.now(), hurry = stream.hurry) {
-    const started = timestamp(); let stage = started;
-    const mark = name => { this.host.timing?.(`mirror2_${name}`, stage); stage = timestamp(); };
-    const busyMs = this.busyMs ?? BUSY_RENDERER_MS, patience = () => Math.max(Math.min(1000, busyMs), busyMs - (timestamp() - started));
-    const delta = () => Math.max(1000, Math.min(busyMs, CREDIT_PATIENCE_MS) - (timestamp() - started));
     this.service.require(command.subscription_id, scope, command.generation);
     // Row 1484: never poke a frozen/freezing renderer over CDP. Resting/flush/resend credits on a
     // hidden frozen stream answer or park without CDP; any credit that must read the DOM wakes first.
@@ -1118,6 +1114,21 @@ export class Mirror2 {
         assertNotCancelled(signal);
       }
     }
+    let finishCdp;
+    const cdpDone = new Promise(resolve => { finishCdp = resolve; });
+    stream.cdpInFlight = cdpDone;
+    try {
+      return await this.buildLive(stream, command, scope, signal, deadline, hurry);
+    } finally {
+      if (stream.cdpInFlight === cdpDone) stream.cdpInFlight = null;
+      finishCdp();
+    }
+  }
+  async buildLive(stream, command, scope, signal, deadline = Date.now(), hurry = stream.hurry) {
+    const started = timestamp(); let stage = started;
+    const mark = name => { this.host.timing?.(`mirror2_${name}`, stage); stage = timestamp(); };
+    const busyMs = this.busyMs ?? BUSY_RENDERER_MS, patience = () => Math.max(Math.min(1000, busyMs), busyMs - (timestamp() - started));
+    const delta = () => Math.max(1000, Math.min(busyMs, CREDIT_PATIENCE_MS) - (timestamp() - started));
     if (stream.hiddenAt === undefined && !stream.releaseRender) {
       await this.service.ensureRenderHold?.(stream);
       assertNotCancelled(signal);

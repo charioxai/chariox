@@ -6854,6 +6854,70 @@ test("Row 1484 review F2/F3/F4: hidden frozen flush/resend skips CDP, wake durin
   host.mirror.streams.delete("m-bg");
 }, { shownIdleMs: 60_000, unwatchedMediaPauseMs: 20, backgroundFreezeMs: 50, backgroundIdleMs: 30_000 }));
 
+test("Row 1484 review2 F2/F3: freezing awaits releasingBackground by target_id and does not deadlock with queued wakeTarget on stream.chain", () => using(async ({ host, sent, connection }) => {
+  const bg = await host.request({ op: "open", url: "https://bg.example/deadlock" });
+  const fg = await host.request({ op: "open", url: "https://fg.example/front" });
+  const bgTarget = host.tabs.get(bg.tab_id).target_id;
+  const fgTarget = host.tabs.get(fg.tab_id).target_id;
+  host.activeTarget = fgTarget;
+
+  const origSend = connection.send.bind(connection);
+  connection.send = async (method, params = {}, sessionId) => {
+    if (method === "Runtime.evaluate" && typeof params.expression === "string" && params.expression.includes("querySelectorAll('video")) {
+      return { result: { value: { paused: 0, pausedAudible: 0, audioPlaying: 0 } } };
+    }
+    return origSend(method, params, sessionId);
+  };
+
+  // F3: releasingBackground is keyed by target_id (not tab_id). freezeIdleBackground must await it before freezing.
+  let releaseBgLease;
+  const bgLeasePromise = new Promise(resolve => { releaseBgLease = resolve; });
+  host.backgroundHolds.set(bgTarget, { pending: Promise.resolve(), lease: { release: () => bgLeasePromise } });
+  const releaseCall = host.releaseBackground(bgTarget);
+  host.tabUnwatchedAt.set(bg.tab_id, Date.now() - 100);
+
+  const bgStream = host.mirror.v2.stream({ id: "m-bg-dl", scope: "viewer", tab_id: bg.tab_id, expires: Date.now() + 60_000, policy: null, releaseRender: null });
+  bgStream.hiddenAt = 1;
+  host.mirror.streams.set("m-bg-dl", bgStream);
+
+  // Stub Mirror2.world so the queued wake credit completes immediately once wakeTarget unblocks.
+  let worldCalls = 0;
+  host.mirror.v2.world = async () => { worldCalls++; throw new Error("reached-world-after-wake"); };
+
+  // Start freezeIdleShown under host.freezing just like shownTimer does.
+  let enteredFreezing;
+  const freezingEntered = new Promise(resolve => { enteredFreezing = resolve; });
+  const origReleaseHidden = host.mirror.releaseHiddenRender.bind(host.mirror);
+  host.mirror.releaseHiddenRender = async (tabId) => {
+    const out = await origReleaseHidden(tabId);
+    if (tabId === bg.tab_id) enteredFreezing();
+    return out;
+  };
+  host.freezing = host.freezeIdleShown().finally(() => { host.freezing = null; });
+  await freezingEntered;
+  // Yield past releaseHiddenRender resolution into releasingBackground wait.
+  await new Promise(resolve => setTimeout(resolve, 15));
+  assert.equal(host.freezingTargets.has(bgTarget), true, "F3: target stays in freezingTargets while releasingBackground.get(target_id) is pending");
+  const frozenBeforeRelease = sent.filter(c => c.method === "Page.setWebLifecycleState" && c.params?.state === "frozen" && c.session === `session-${bgTarget}`);
+  assert.equal(frozenBeforeRelease.length, 0, "F3: freezeIdleBackground must wait for releasingBackground.get(target_id) before freezing");
+
+  // F2: Queue a reset credit on stream.chain while freezingTargets holds bgTarget and host.freezing is active.
+  // Before the fix, endTabWaits awaits stream.chain while the credit awaits wakeTarget -> host.freezing (cyclic deadlock).
+  const resetCredit = host.mirror.next({ subscription_id: "m-bg-dl", generation: host.generation, after_sequence: 0, wait_ms: 0 }, "viewer").catch(err => err);
+  await new Promise(resolve => setTimeout(resolve, 15));
+  releaseBgLease();
+  await releaseCall;
+
+  const outcome = await Promise.race([
+    Promise.all([host.freezing, resetCredit]).then(([, res]) => ({ ok: true, res })),
+    new Promise(resolve => setTimeout(() => resolve({ ok: false, reason: "deadlock" }), 400)),
+  ]);
+  assert.equal(outcome.ok, true, "F2: freezing and queued wakeTarget credit on stream.chain must not deadlock");
+  assert.equal(host.frozenTargets.has(bgTarget), false, "F2: reset credit wakes bgTarget cleanly after freezing settles");
+  assert.equal(worldCalls, 1, `reset credit wakes target and proceeds to world() after freezing settles (got ${outcome.res?.message ?? outcome.res})`);
+  host.mirror.streams.delete("m-bg-dl");
+}, { shownIdleMs: 60_000, unwatchedMediaPauseMs: 20, backgroundFreezeMs: 50, backgroundIdleMs: 30_000 }));
+
 test("Row 1566: after Home music (<audio> or audible audio-only tab) plays on past idle freezes while <video> pauses, freezes, and clears audible", () => using(async ({ host, sent, connection }) => {
   const musicTab = await host.request({ op: "open", url: "https://music.example/radio" });
   const videoTab = await host.request({ op: "open", url: "https://video.example/watch" });

@@ -2142,6 +2142,7 @@ export class KernelBrowserHost {
           try {
             await this.mirror.releaseHiddenRender?.(tab.tab_id);
             await this.releasingBackground.get(tab.target_id);
+            if (this.running || this.isTabActiveOrProtected(tab) || this.frozenTargets.has(tab.target_id)) continue;
             await this.mirror.endTabWaits?.(tab.tab_id);
             if (this.running || this.isTabActiveOrProtected(tab) || this.frozenTargets.has(tab.target_id)) continue;
             await connection.send('Page.setWebLifecycleState', { state: 'frozen' }, sessionId);
@@ -2197,7 +2198,8 @@ export class KernelBrowserHost {
         this.freezingTargets.add(tab.target_id);
         try {
           await this.mirror.releaseHiddenRender?.(tab.tab_id);
-          await this.releasingBackground.get(tab.tab_id);
+          await this.releasingBackground.get(tab.target_id);
+          if (this.running || tab.target_id === this.activeTarget || this.isTabActiveOrProtected(tab) || this.frozenTargets.has(tab.target_id)) continue;
           await this.mirror.endTabWaits?.(tab.tab_id);
           if (this.running || tab.target_id === this.activeTarget || this.isTabActiveOrProtected(tab) || this.frozenTargets.has(tab.target_id)) continue;
           await connection.send('Page.setWebLifecycleState', { state: 'frozen' }, sessionId);
