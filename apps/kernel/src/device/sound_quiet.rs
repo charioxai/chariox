@@ -175,17 +175,18 @@ struct QuietSession<'a> {
     /// Browser stream IDs observed already muted before we quieted playback: never unmuted by us.
     user_muted: BTreeSet<u32>,
     /// True after we have lifted any leftover mute on tagged Browser streams from the initial
-    /// snapshot (e.g. after an abrupt kernel restart while playback was quieted).
-    startup_lifted: bool,
+    /// snapshot (e.g. after an abrupt kernel restart while playback was quieted). Held outside
+    /// `QuietSession` so a `pw-dump --monitor` reconnect does not re-lift user-muted streams.
+    startup_lifted: &'a mut bool,
 }
 
 impl<'a> QuietSession<'a> {
-    fn new(sound: &'a Sound) -> Self {
+    fn new(sound: &'a Sound, startup_lifted: &'a mut bool) -> Self {
         Self {
             sound,
             muted_by_us: BTreeSet::new(),
             user_muted: BTreeSet::new(),
-            startup_lifted: false,
+            startup_lifted,
         }
     }
 
@@ -197,8 +198,8 @@ impl<'a> QuietSession<'a> {
     ) {
         let should_quiet = !call_active && graph.has_listening_input();
 
-        if !self.startup_lifted && !call_active {
-            self.startup_lifted = true;
+        if !*self.startup_lifted && !call_active {
+            *self.startup_lifted = true;
             for id in graph.tagged_browser_playback_ids() {
                 if let Ok((_, true)) = self.sound.volume(id).await {
                     if should_quiet {
@@ -260,15 +261,17 @@ impl<'a> QuietSession<'a> {
 pub(super) async fn run_once(
     sound: &Sound,
     call_active: &mut tokio::sync::watch::Receiver<bool>,
+    startup_lifted: &mut bool,
     is_browser_pid: impl Fn(u32) -> bool,
 ) {
-    let mut session = QuietSession::new(sound);
+    let mut session = QuietSession::new(sound, startup_lifted);
     let Some(mut printed) = sound.monitor() else {
         return;
     };
     let mut framer = SoundMonitorFramer::default();
     let mut graph = StreamGraph::default();
     let mut chunk = [0u8; 4096];
+    let mut got_initial_frame = false;
     loop {
         tokio::select! {
             read = printed.read(&mut chunk) => {
@@ -281,6 +284,7 @@ pub(super) async fn run_once(
                             saw_frame = true;
                         });
                         if saw_frame {
+                            got_initial_frame = true;
                             let call_open = *call_active.borrow();
                             session.reconcile(&graph, call_open, &is_browser_pid).await;
                         }
@@ -291,8 +295,10 @@ pub(super) async fn run_once(
                 if changed.is_err() {
                     break;
                 }
-                let call_open = *call_active.borrow();
-                session.reconcile(&graph, call_open, &is_browser_pid).await;
+                if got_initial_frame {
+                    let call_open = *call_active.borrow();
+                    session.reconcile(&graph, call_open, &is_browser_pid).await;
+                }
             }
         }
     }
@@ -333,12 +339,19 @@ pub(super) async fn watch(
         return;
     };
     let mut backoff: Option<Duration> = None;
+    let mut startup_lifted = false;
     loop {
         while socket_changes.try_recv().is_ok() {}
         match Sound::find(Some(runtime_dir), tool_path, call, None) {
             Ok(sound) => {
                 let started = tokio::time::Instant::now();
-                run_once(&sound, &mut call_active, proc_is_kernel_browser).await;
+                run_once(
+                    &sound,
+                    &mut call_active,
+                    &mut startup_lifted,
+                    proc_is_kernel_browser,
+                )
+                .await;
                 if started.elapsed() >= MONITOR_HEALTHY_RUN {
                     backoff = None;
                 } else {

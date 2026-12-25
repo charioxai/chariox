@@ -187,7 +187,8 @@ async fn row_2449_quiets_only_browser_during_listening_preserves_user_mute_kiosk
     let sound = h.sound();
     let (call_tx, mut call_rx) = tokio::sync::watch::channel(false);
     let task = tokio::spawn(async move {
-        run_once(&sound, &mut call_rx, |_| false).await;
+        let mut startup_lifted = false;
+        run_once(&sound, &mut call_rx, &mut startup_lifted, |_| false).await;
     });
 
     let mut fifo = tokio::fs::OpenOptions::new()
@@ -306,7 +307,8 @@ async fn row_2449_kernel_restart_while_quiet_lifts_leftover_browser_mute_without
     let sound = h.sound();
     let (_call_tx, mut call_rx) = tokio::sync::watch::channel(false);
     let task = tokio::spawn(async move {
-        run_once(&sound, &mut call_rx, |_| false).await;
+        let mut startup_lifted = false;
+        run_once(&sound, &mut call_rx, &mut startup_lifted, |_| false).await;
     });
 
     let mut fifo = tokio::fs::OpenOptions::new()
@@ -325,4 +327,120 @@ async fn row_2449_kernel_restart_while_quiet_lifts_leftover_browser_mute_without
 
     drop(fifo);
     task.await.unwrap();
+}
+
+#[tokio::test]
+async fn row_2449_early_call_active_change_before_first_frame_keeps_startup_lift() {
+    use tokio::io::AsyncWriteExt as _;
+
+    let h = QuietHarness::new("row2449-early-call");
+    h.set_stream(71, "1.00", true);
+
+    let sound = h.sound();
+    let (call_tx, mut call_rx) = tokio::sync::watch::channel(false);
+    let task = tokio::spawn(async move {
+        let mut startup_lifted = false;
+        run_once(&sound, &mut call_rx, &mut startup_lifted, |_| false).await;
+        startup_lifted
+    });
+
+    let mut fifo = tokio::fs::OpenOptions::new()
+        .write(true)
+        .open(&h.fifo_path)
+        .await
+        .unwrap();
+    call_tx.send(false).unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let frame = serde_json::json!([browser_out(71)]);
+    fifo.write_all(format!("{frame}\n").as_bytes())
+        .await
+        .unwrap();
+    fifo.flush().await.unwrap();
+
+    wait_until(|| !h.is_muted(71)).await;
+    drop(fifo);
+    assert!(task.await.unwrap());
+}
+
+#[tokio::test]
+async fn row_2449_monitor_reconnect_preserves_startup_lifted_and_user_mute() {
+    use tokio::io::AsyncWriteExt as _;
+
+    let h = QuietHarness::new("row2449-reconnect");
+    h.set_stream(71, "1.00", false);
+    h.set_stream(72, "1.00", false);
+
+    let (_call_tx, mut call_rx) = tokio::sync::watch::channel(false);
+    let mut startup_lifted = false;
+
+    // First monitor session reconciles an initial snapshot and sets startup_lifted.
+    let sound1 = h.sound();
+    let mut call_rx1 = call_rx.clone();
+    let task1 = tokio::spawn(async move {
+        run_once(&sound1, &mut call_rx1, &mut startup_lifted, |_| false).await;
+        startup_lifted
+    });
+    let mut fifo1 = tokio::fs::OpenOptions::new()
+        .write(true)
+        .open(&h.fifo_path)
+        .await
+        .unwrap();
+    let init = serde_json::json!([browser_out(71), browser_out(72)]);
+    fifo1
+        .write_all(format!("{init}\n").as_bytes())
+        .await
+        .unwrap();
+    let mic_on = serde_json::json!([mic_in(80, "Chromium", "running")]);
+    fifo1
+        .write_all(format!("{mic_on}\n").as_bytes())
+        .await
+        .unwrap();
+    fifo1.flush().await.unwrap();
+    wait_until(|| h.is_muted(71) && h.is_muted(72)).await;
+    let mic_off = serde_json::json!([{"id": 80, "info": null}]);
+    fifo1
+        .write_all(format!("{mic_off}\n").as_bytes())
+        .await
+        .unwrap();
+    fifo1.flush().await.unwrap();
+    wait_until(|| !h.is_muted(71) && !h.is_muted(72)).await;
+    drop(fifo1);
+    startup_lifted = task1.await.unwrap();
+    assert!(startup_lifted);
+
+    // Person mutes stream 71, then pw-dump --monitor reconnects.
+    h.set_stream(71, "1.00", true);
+    let sound2 = h.sound();
+    let task2 = tokio::spawn(async move {
+        run_once(&sound2, &mut call_rx, &mut startup_lifted, |_| false).await;
+        startup_lifted
+    });
+    let mut fifo2 = tokio::fs::OpenOptions::new()
+        .write(true)
+        .open(&h.fifo_path)
+        .await
+        .unwrap();
+    fifo2
+        .write_all(format!("{init}\n").as_bytes())
+        .await
+        .unwrap();
+    fifo2
+        .write_all(format!("{mic_on}\n").as_bytes())
+        .await
+        .unwrap();
+    fifo2.flush().await.unwrap();
+    wait_until(|| h.is_muted(72)).await;
+    fifo2
+        .write_all(format!("{mic_off}\n").as_bytes())
+        .await
+        .unwrap();
+    fifo2.flush().await.unwrap();
+    wait_until(|| !h.is_muted(72)).await;
+    assert!(
+        h.is_muted(71),
+        "monitor reconnect must not unmute user-muted stream"
+    );
+    drop(fifo2);
+    assert!(task2.await.unwrap());
 }
