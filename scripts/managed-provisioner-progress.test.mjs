@@ -12,7 +12,7 @@ const repositoryRoot = fileURLToPath(new URL("..", import.meta.url))
 const sourceRoot = process.env.CHARIOX_PROVISIONER_PROGRESS_SOURCE ?? repositoryRoot
 const sliceDirectory = join(sourceRoot, "apps/kernel/slice-linux-docker")
 // MP-08/MP-10/MP-11: the synthetic image must declare this selected source's peer contract.
-const relayPeerProtocolVersion = Number((await readFile(join(sourceRoot, "apps/kernel/src/transport/relay_peer.rs"), "utf8"))
+const relayPeerProtocolVersion = Number((await readFile(join(sourceRoot, "apps/kernel/base/src/transport/relay_peer.rs"), "utf8"))
   .match(/RELAY_PEER_PROTOCOL_VERSION: u32 = (\d+)/)?.[1])
 assert.ok(Number.isSafeInteger(relayPeerProtocolVersion) && relayPeerProtocolVersion > 0)
 const digest = `sha256:${"b".repeat(64)}`

@@ -1,0 +1,111 @@
+# SPDX-FileCopyrightText: Chariox contributors
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+license = "AGPL-3.0-only"
+name = "chariox-kernel-base"
+version = "0.1.0"
+edition = "2021"
+
+[features]
+test-support = [
+    "chariox-relay/test-issuer",
+    "tokio/test-util",
+    "chariox-app-runtime/test-fixtures",
+]
+
+[lib]
+name = "chariox_kernel_base"
+path = "src/lib.rs"
+
+[dependencies]
+pulldown-cmark = { version = "0.13.6", default-features = false }
+notify = "8.2.0"
+whisper-rs = "0.16.0"
+portable-pty = "0.8.1"
+rand = "0.8"
+uuid = { version = "1.23.4", features = ["serde", "v4"] }
+regex = "1.12"
+rusqlite = { version = "0.39.0", features = ["bundled", "functions", "hooks"] }
+serde = { version = "1.0.219", features = ["derive", "rc"] }
+serde_json = { version = "1.0.140", features = ["raw_value", "unbounded_depth", "float_roundtrip"] }
+serde_path_to_error = "0.1.20"
+serde_yaml = "0.9.34"
+shell-words = "1.1.1"
+strsim = "0.11.1"
+toml = "0.8.19"
+tempfile = "3"
+thiserror = "2.0.12"
+tokio = { version = "1.44.2", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-tungstenite = { version = "0.26.2", features = ["rustls-tls-webpki-roots"] }
+futures-util = "0.3.31"
+futures-channel = { version = "0.3.31", features = ["sink"] }
+wait-timeout = "0.2.0"
+libc = "0.2.172"
+# Named by portable-pty's MasterPty trait, implemented for adopted PTYs.
+anyhow = "1"
+jsonschema = { version = "0.18.0", features = ["draft202012"] }
+tracing = "0.1.40"
+hyper = { version = "1.6.0", features = ["http1", "server", "client"] }
+hickory-resolver = { version = "=0.26.2", default-features = false, features = ["tokio", "system-config"] }
+rustls = { version = "0.23.41", default-features = false, features = ["ring", "std", "tls12"] }
+tokio-rustls = { version = "0.26.4", default-features = false, features = ["ring", "tls12"] }
+webpki-roots = "1.0.8"
+hyper-util = { version = "0.1.10", features = ["tokio"] }
+http-body-util = "0.1.3"
+bytes = "1.10.1"
+chrono = { version = "0.4.45", default-features = false, features = ["clock", "std"] }
+chrono-tz = "0.10.4"
+croner = "3.0.1"
+chariox-relay = { path = "../../relay" }
+aes-gcm = "0.10.3"
+argon2 = "0.5.3"
+base64 = "0.22.1"
+chariox-device-interface = { path = "../../../packages/device-interface" }
+flate2 = "1.0.35"
+png = "0.17.16"
+rqrr = { version = "0.11.0", default-features = false }
+fs2 = "0.4.3"
+hkdf = "0.12.4"
+hmac = "0.12.1"
+data-encoding = "2.9.0"
+sha1 = "0.10.6"
+p256 = { version = "0.13.2", features = ["ecdh", "ecdsa"] }
+sha2 = "0.10.8"
+tar = "0.4.43"
+ureq = "2.12.1"
+url = "2.5.4"
+unicode-normalization = "0.1.24"
+vt100 = "0.16.2"
+zeroize = { version = "1.8.1", features = ["derive"] }
+ed25519-dalek = "2.1.1"
+chariox-event-protocol = { path = "../../../packages/event-protocol" }
+mimalloc = { version = "0.1", default-features = false }
+str0m = { version = "0.24.1", default-features = false, features = ["rust-crypto"] }
+chariox-app-runtime = { path = "../../../packages/app-runtime" }
+chariox-app-package = { path = "../../../packages/app-package" }
+
+[dev-dependencies]
+chariox-relay = { path = "../../relay", features = ["test-issuer"] }
+wit-component = { version = "=0.262.0", features = ["dummy-module"] }
+wit-parser = "=0.262.0"
+chariox-app-wasm-worker = { path = "../../../packages/app-wasm-worker" }
+chariox-aegs-sdk = { path = "../../../packages/aegs-sdk" }
+tokio = { version = "1.44.2", features = ["test-util"] }
+# Fixed unsandboxed ABI fixtures; excluded from production dependency graphs.
+chariox-app-runtime = { path = "../../../packages/app-runtime", features = ["test-fixtures"] }
+anyhow = "1"
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1.4", features = ["fs"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# Phone device services talk to NetworkManager, BlueZ, ModemManager, UPower and logind over D-Bus.
+zbus = { version = "5.19.0", default-features = false, features = ["tokio"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Threading"] }
+
+[lints.rust]
+# CI sets this cfg to type-check the off-Linux device module on Linux (see src/lib.rs).
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(chariox_device_unsupported)'] }

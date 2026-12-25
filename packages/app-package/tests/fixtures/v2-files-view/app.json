@@ -9,7 +9,7 @@
     "keyId": "developer-1",
     "name": "Developer"
   },
-  "appContractVersion": 2,
+  "appContractVersion": 3,
   "resourcePolicy": "chariox.app.resources.v1",
   "world": "chariox:app/app@1.0.0",
   "requiredFeatures": [
@@ -40,5 +40,35 @@
       "user_selected"
     ]
   },
-  "uiActions": "schemas/ui-actions.json"
+  "uiActions": "schemas/ui-actions.json",
+  "agentActions": [
+    {
+      "id": "read",
+      "name": "See items",
+      "does": "read",
+      "actions": [
+        "read_item"
+      ]
+    },
+    {
+      "id": "change",
+      "name": "Change items",
+      "does": "change",
+      "actions": [
+        "write_item",
+        "update_item"
+      ]
+    },
+    {
+      "id": "delete",
+      "name": "Delete items",
+      "does": "change",
+      "labels": [
+        "permanent"
+      ],
+      "actions": [
+        "delete_item"
+      ]
+    }
+  ]
 }

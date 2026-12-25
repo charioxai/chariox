@@ -152,6 +152,7 @@ impl RefusalBackoff {
     }
 }
 
+#[cfg(feature = "test-group-surface")]
 #[cfg(test)]
 mod tests {
     use super::*;

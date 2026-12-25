@@ -280,14 +280,19 @@ test('BROWSER-UX-05: a failed early packet leaves the first credit to build its 
   assert.equal(resent.resend, true)
 });
 
-test('MP-10: queued credits wait one period each after their predecessor (one heartbeat per wait, capped from arrival)', async () => {
+test('MP-10: queued credits wait one period each after their predecessor (one heartbeat per wait, capped from arrival)', async t => {
+  // Row 2022: the clock moves only when a credit waits, so a busy machine cannot change the numbers.
+  t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 });
   const mirror = new Mirror2({ host: {} }), stream = { chain: Promise.resolve(), issued: 0 }, waits = [];
-  mirror.packet = async (s, command, scope, signal, deadline) => { const start = Date.now(); waits.push(deadline - start); await new Promise(resolve => setTimeout(resolve, Math.max(0, deadline - Date.now()))); return { sequence: ++stream.issued }; };
-  const started = Date.now();
+  mirror.packet = async (s, command, scope, signal, deadline) => {
+    waits.push(deadline - Date.now());
+    await new Promise(setImmediate); // a credit that does not queue behind its predecessor would start here
+    t.mock.timers.setTime(Math.max(Date.now(), deadline));
+    return { sequence: ++stream.issued };
+  };
   await Promise.all([1, 2, 3, 4].map(n => mirror.next(stream, { command_id: `c${n}`, after_sequence: 1, wait_ms: 100 }, 'scope')));
-  assert.ok(waits.slice(0, 3).every(ms => ms >= 90), JSON.stringify(waits));
-  assert.ok(waits[3] <= 10, `the fourth credit is bounded at 3 waits from its arrival: ${waits}`);
-  assert.ok(Date.now() - started >= 290);
+  assert.deepEqual(waits, [100, 100, 100, 0], 'each wait starts when its predecessor is answered; the fourth credit is bounded at 3 waits from its arrival');
+  assert.equal(Date.now(), 1_000_300);
 });
 
 test('MP-10: resources travel in 4-aligned slices within the packet budget (24 KB during input, 256 KB when quiet) and reassemble exactly', async () => {
@@ -732,7 +737,7 @@ test('MP-08/MP-10: a new document is held until its first contentful paint befor
       browser: { connection, appTabs: { async flushDrafts() { calls.push('draft-flush'); } }, documentIdsByTarget: new Map([['T', document]]), sessionsByTarget: new Map([['T', 'S']]) } };
     const mirror = new Mirror2({ host, require: () => stream, assertWebTab: () => {}, streams: new Map([['s', stream]]) });
     mirror.world = async () => world;
-    mirror.evaluate = async (_world, expression) => { calls.push(expression); if (expression.endsWith('customHosts()')) return false; return { ops: [], changed: [], resources: [], sheets: [], scroll: [0, 0], focused: null, selection: null, fragment: null, opaque: false, pressed: 0, nodes: [], root: 'n1' }; };
+    mirror.evaluate = async (_world, expression) => { calls.push(expression); return { ops: [], changed: [], resources: [], sheets: [], scroll: [0, 0], focused: null, selection: null, fragment: null, opaque: false, pressed: 0, nodes: [], root: 'n1' }; };
     mirror.frames = { attach: async () => ({ records: [], ops: [], opaque: [] }), drain: async () => ({ ops: [], resources: [], changed: [] }), project: (_, source) => source };
     await mirror.packet(stream, { subscription_id: 's', generation: 1, after_sequence: after }, 'scope').catch(() => {});
     return calls;
@@ -890,6 +895,23 @@ test('Row 342 F2: a first-paint sheet the viewer retains is not sent to the page
  assert(seen.some(e=>e.includes('.usedSelectors(')),'a sheet the viewer lacks is still pruned, from its selectors');
  assert(!seen.some(e=>e.includes('.usedCss(')),'no whole-sheet prune call');
  assert(!seen.find(e=>e.includes('.usedSelectors(')).includes('color:blue'),'the prune call carries selectors, not declarations');
+});
+
+// A loading page answers between long pieces of work: two questions one after the other wait for two of them.
+test('a first-paint sheet asks for its keys and its used selectors in one gap of the page',async()=>{
+ const sheet=`.in{background:url(a.png)}\n.out{color:red}\n`.repeat(2000);
+ const run=async retainedSheets=>{
+  const mirror=new Mirror2({host:{browser:{responseBodies:{async read(){return Buffer.from(sheet)}}}}}),answer=pageSheets([],undefined,undefined,selector=>selector==='.in'),waiting=[];
+  mirror.evaluate=(world,expression)=>/sheetKeys|usedSelectors/.test(expression)?new Promise(resolve=>waiting.push(()=>resolve(answer(world,expression)))):answer(world,expression);
+  const world={connection:{async send(method){throw Error(`unexpected ${method}`)}},sessionId:'S',frame:{id:'F',url:'https://site.example/'},ref:'observer',retainedSheets};
+  let result,gaps=0;mirror.crossOriginSheet(world,'https://cdn.example/a.css','n1').then(value=>{result=value});
+  while(!result&&gaps<9){await new Promise(resolve=>setTimeout(resolve,5));if(waiting.length){gaps++;for(const reply of waiting.splice(0))reply();}}
+  return {gaps,result};
+ };
+ const first=await run(new Set());
+ assert.equal(first.gaps,1);assert.match(first.result[0],/url\("mr:r1"\)/);assert.match(first.result[1],/\.in\{background: ?url\("mr:r1"\)/);
+ assert.doesNotMatch(first.result[1],/\.out/,'the shortened sheet has the resource keys and only the rules in use');
+ assert.equal((await run(new Set(['a sheet of another site']))).gaps,1);
 });
 
 test('Row 342 (b): a sheet prunes from its selector list exactly as usedCss walks its rules',()=>{
@@ -1098,12 +1120,22 @@ test('MP-08/MP-11 mirrored Ctrl+Z / Ctrl+Shift+Z resolve to modifier chords unde
   const mirror = new Mirror2({ host: { generation: 1, protection: policy, browser: { connection } }, assertWebTab() {}, require: () => stream });
   mirror.world = async () => world;
   for (const [key, expected] of [
+    ['Ctrl+B', { kind: 'key', key: 'b', modifiers: 2 }],
+    ['Ctrl+I', { kind: 'key', key: 'i', modifiers: 2 }],
+    ['Ctrl+U', { kind: 'key', key: 'u', modifiers: 2 }],
+    ['Ctrl+Shift+X', { kind: 'key', key: 'x', modifiers: 10 }],
+    ['Ctrl+/', { kind: 'key', key: '/', modifiers: 2 }],
     ['Ctrl+Z', { kind: 'key', key: 'z', modifiers: 2 }],
     ['Ctrl+Shift+Z', { kind: 'key', key: 'z', modifiers: 10 }],
     ['Ctrl+K', { kind: 'key', key: 'k', modifiers: 2 }],
     ['Ctrl+Enter', { kind: 'key', key: 'Enter', modifiers: 2 }],
     ['Ctrl+W', { kind: 'key', key: 'Ctrl+W' }],
     ['Ctrl+L', { kind: 'key', key: 'Ctrl+L' }],
+    ['Ctrl+R', { kind: 'key', key: 'Ctrl+R' }],
+    ['Ctrl+F', { kind: 'key', key: 'Ctrl+F' }],
+    ['Ctrl+P', { kind: 'key', key: 'Ctrl+P' }],
+    ['Ctrl+Shift+S', { kind: 'key', key: 'Ctrl+Shift+S' }],
+    ['Ctrl+Shift+I', { kind: 'key', key: 'Ctrl+Shift+I' }],
     ['Tab', { kind: 'key', key: 'Tab' }],
     ['constructor', { kind: 'key', key: 'constructor' }],
   ]) {
@@ -1359,6 +1391,21 @@ test('F-5 a page resize during an observation re-snapshots the stream without re
  assert.equal(next.reset,true,'the stream still re-snapshots at the new size');
 });
 
+test('a first copy does not wait for the answer who takes the wheel; the answer wakes the next credit', async () => {
+ const policy={targets:[],values:[]},tab={tab_id:'t',target_id:'T',document_id:'D1'};let answer;const listeners=new Promise(resolve=>{answer=()=>resolve({listeners:[{type:'wheel',passive:false}]});});
+ const connection={isOpen:()=>true,send:async method=>method==='DOMDebugger.getEventListeners'?listeners:{result:{objectId:'o'}}};
+ const world={connection,sessionId:'S',frame:{loaderId:'D1'},ref:'m'};
+ const stream={id:'s',wire:2,chain:Promise.resolve(),tab_id:'t',world,issued:0,document_id:null,policy:null,fallback:null,header:{},resources:new Map(),attrSequence:new Map(),ownScrolls:new Map(),frames:new Map(),frameSlots:new Map(),frameSlot:0,tileKeys:''};
+ const host={protection:policy,generation:1,pageSize,scales:new Map(),tabs:new Map([['t',tab]]),displayTarget:async()=>tab,mirrorTarget:async()=>tab,browser:{connection,documentIdsByTarget:new Map([['T','D1']]),sessionsByTarget:new Map([['T','S']])}};
+ const mirror=new Mirror2({host,streams:new Map([['s',stream]]),require:()=>stream}),asked=[];
+ mirror.evaluate=async(_,expression)=>{asked.push(expression);return expression==='m.snapshot()'?{root:'n1',nodes:[{id:'n1',parent:null,kind:'element',tag:'div',attrs:{}}],sheets:[],resources:[],scroll:[0,0],focused:null,selection:null,fragment:null,snapshot_complete:true}:{ops:[],changed:[],resources:[],sheets:[],scroll:[0,0],focused:null,selection:null};};
+ mirror.frames={attach:async()=>({records:[],ops:[],opaque:[]}),drain:async()=>({ops:[],resources:[],changed:[]}),project:(_,source)=>source,opaqueBoxes:async()=>[]};mirror.materialize=async()=>[];mirror.sheetOps=async()=>[];mirror.tiles=async()=>[];
+ const credit=(command_id,after)=>mirror.next(stream,{subscription_id:'s',generation:1,command_id,after_sequence:after,wait_ms:0},'scope');
+ const first=await credit('c1',0);assert.equal(first.reset,true);assert.equal(first.page_wheel,false);
+ asked.length=0;answer();await new Promise(resolve=>setTimeout(resolve,10));
+ assert.deepEqual(asked,['m.wake()']);assert.equal((await credit('c2',first.sequence)).page_wheel,true);
+});
+
 test('Row 487 protocol 1015: a layout_delta stream follows a page resize by a delta that carries the new size, never a reset', async () => {
  const policy={targets:[],values:[]},tab={tab_id:'t',target_id:'T',document_id:'D1'};
  const connection={isOpen:()=>true,send:async()=>({})};
@@ -1411,6 +1458,63 @@ test('Row 487 protocol 1015: a layout_delta stream follows a page resize by a de
   assert.equal(resized?.reset,true,'the new size arrives with a reset');
   assert.equal(old.snapshots,2);
  }
+});
+
+test('a first copy follows a page that grows while it is read; only a page of another width is read again', async () => {
+ const policy={targets:[],values:[]},tab={tab_id:'t',target_id:'T',document_id:'D1'};
+ const connection={isOpen:()=>true,send:async()=>({})},world={connection,sessionId:'S',frame:{loaderId:'D1'},ref:'m'};
+ const run=async(resized,{complete=false,again=null}={})=>{
+  const stream={id:'s',wire:2,chain:Promise.resolve(),tab_id:'t',world,issued:0,document_id:null,policy:null,fallback:null,header:{},resources:new Map(),attrSequence:new Map(),ownScrolls:new Map(),frames:new Map(),frameSlots:new Map(),frameSlot:0,tileKeys:'',layoutDelta:true};
+  let size={width:768,height:796},revision=0,reads=0;const stills=[];
+  const host={protection:policy,generation:1,pageSize:()=>({...size}),layoutRevision:()=>revision,scales:new Map(),tabs:new Map([['t',tab]]),displayTarget:async()=>tab,mirrorTarget:async()=>tab,browser:{connection,documentIdsByTarget:new Map([['T','D1']]),sessionsByTarget:new Map([['T','S']])}};
+  const mirror=new Mirror2({host,streams:new Map([['s',stream]]),require:()=>stream}),state={sheets:[],resources:[],scroll:[0,0],focused:null,selection:null,fragment:null,snapshot_complete:complete};
+  mirror.evaluate=async(_,expression)=>{
+   if(expression!=='m.snapshot()')return {...state,ops:[],changed:[]};
+   if(!reads++){size=resized;revision++;}
+   return {...state,root:'n1',nodes:[{id:'n1',parent:null,kind:'element',tag:'div',attrs:{}}]};
+  };
+  mirror.frames={attach:async()=>({records:[],ops:[],opaque:[]}),drain:async()=>({ops:[],resources:[],changed:[]}),project:(_,source)=>source,opaqueBoxes:async()=>[]};mirror.materialize=async()=>[];mirror.sheetOps=async()=>[];mirror.markClosedHosts=async()=>{};
+  mirror.tiles=async(_w,_t,_s,refresh)=>{if(refresh)stills.push(size.height);if(again){size=again;again=null;revision++;}return [];};
+  const credit=(command_id,after)=>mirror.next(stream,{subscription_id:'s',generation:1,command_id,after_sequence:after,wait_ms:0},'scope');
+  const first=await credit('c1',0),second=await credit('c2',first.sequence);
+  return {first,second,reads,stills};
+ };
+ const taller=await run({width:768,height:842});
+ assert.deepEqual([taller.first.reset,taller.first.css_width,taller.first.css_height],[true,768,842],'the copy names the size its stills were taken at');
+ assert.equal(taller.reads,1,'the page is read once');assert.notEqual(taller.second.reset,true);
+ const twice=await run({width:768,height:842},{again:{width:768,height:900}});
+ assert.deepEqual([twice.first.css_height,twice.second.css_height,twice.reads],[842,900,1],'a second resize follows in the next delta');assert.deepEqual(twice.stills,[842,900]);
+ const wider=await run({width:1024,height:842});
+ assert.deepEqual([wider.first.css_width,wider.reads],[1024,2],'deferred boxes of another width are not published');
+ assert.equal((await run({width:1024,height:842},{complete:true})).reads,1,'a complete copy has no boxes to keep');
+});
+
+test('the first copy built at registration is handed out when the page grew before the viewer asked for it', async () => {
+ const run=async(resized,when)=>{
+  const policy={targets:[],values:[]},tab={tab_id:'t',target_id:'T',document_id:'D1'};
+  const connection={isOpen:()=>true,send:async()=>({})},world={connection,sessionId:'S',frame:{loaderId:'D1'},ref:'m'};
+  const stream={id:'s',wire:2,chain:Promise.resolve(),tab_id:'t',world,issued:0,document_id:null,policy:null,fallback:null,header:{},resources:new Map(),attrSequence:new Map(),ownScrolls:new Map(),frames:new Map(),frameSlots:new Map(),frameSlot:0,tileKeys:'',layoutDelta:true};
+  let size={width:768,height:796},revision=0,reads=0;const resize=()=>{size=resized;revision++;};
+  const host={protection:policy,generation:1,pageSize:()=>({...size}),layoutRevision:()=>revision,scales:new Map(),tabs:new Map([['t',tab]]),displayTarget:async()=>tab,mirrorTarget:async()=>tab,browser:{connection,documentIdsByTarget:new Map([['T','D1']]),sessionsByTarget:new Map([['T','S']])}};
+  const mirror=new Mirror2({host,streams:new Map([['s',stream]]),require:()=>stream}),state={sheets:[],resources:[],scroll:[0,0],focused:null,selection:null,fragment:null,snapshot_complete:false};
+  mirror.evaluate=async(_,expression)=>{
+   if(expression!=='m.snapshot()')return {...state,ops:[],changed:[]};
+   if(!reads++&&when==='read')resize();
+   return {...state,root:'n1',nodes:[{id:'n1',parent:null,kind:'element',tag:'div',attrs:{}}]};
+  };
+  mirror.frames={clear(){},attach:async()=>({records:[],ops:[],opaque:[]}),drain:async()=>({ops:[],resources:[],changed:[]}),project:(_,source)=>source,opaqueBoxes:async()=>[]};mirror.materialize=async()=>[];mirror.sheetOps=async()=>[];mirror.markClosedHosts=async()=>{};mirror.tiles=async()=>[];
+  mirror.begin(stream,'scope',1);await stream.early;
+  if(when==='wait')resize();
+  const credit=after=>mirror.next(stream,{subscription_id:'s',generation:1,command_id:`c${after}`,after_sequence:after,wait_ms:0},'scope');
+  const first=await credit(0),second=await credit(first.sequence);
+  return {reads,first,second};
+ };
+ for(const when of ['read','wait']){
+  const taller=await run({width:768,height:842},when);
+  assert.equal(taller.reads,1,`${when}: the page is read once`);assert.equal(taller.first.reset,true);
+  assert.equal(when==='read'?taller.first.css_height:taller.second.css_height,842,`${when}: the viewer learns the new size`);assert.notEqual(taller.second.reset,true);
+ }
+ assert.equal((await run({width:1024,height:842},'wait')).reads,2,'a copy with open boxes of another width is read again');
 });
 
 test('Row 487 #1718 review P2: a resize during the region still capture stays due, so the next delta takes the stills again', async () => {
@@ -2143,11 +2247,11 @@ test('T3: a cover skips the region under it only while its sent still is proven 
 });
 
 // YM-C1 review 4: the viewer recognises the kernel's clear still by its exact bytes and paints nothing for it (the author's
-// background shows): the kernel-client's literal is the kernel's CLEAR_STILL.
-test('YM-C1: the kernel-client knows the kernel clear still by its exact bytes', async () => {
+// background shows): the viewer's literal is the kernel's CLEAR_STILL.
+test('YM-C1: the viewer knows the kernel clear still by its exact bytes', async () => {
   const {encodePng} = await import('./kernel-browser-pixels.mjs'), {readFileSync} = await import('node:fs');
   assert.match(readFileSync(new URL('./kernel-browser-mirror2.mjs', import.meta.url), 'utf8'), /^const CLEAR_STILL = encodePng\(1, 1, Buffer\.alloc\(4\)\);$/m);
-  const viewer = readFileSync(new URL('../../../../packages/kernel-client/src/browser-mirror2.ts', import.meta.url), 'utf8');
+  const viewer = readFileSync(new URL('../../../../packages/ui-shell/src/kernel/browser-mirror2.ts', import.meta.url), 'utf8');
   assert.equal(/^const CLEAR_STILL = '([^']+)'$/m.exec(viewer)?.[1], encodePng(1, 1, Buffer.alloc(4)));
 });
 // Row 426: a region operation (a lease check, once per region video frame) ends the mirror's long polls so it is not held
@@ -2459,7 +2563,7 @@ test('mirrorTarget preserves newer reconciled URL after same-document navigation
 
 test('navigation_preview and reset omit oversized redirect URLs (>8192 chars) so client validation succeeds', async () => {
  const { KernelBrowserHost } = await import('./kernel-browser-host.mjs');
- const { validateMirror2Packet } = await import('../../../../packages/kernel-client/dist/browser-mirror2-security.js');
+ const { validateMirror2Packet } = await import('../../../../packages/ui-shell/src/kernel/browser-mirror2-security.ts');
  const longUrl = `https://long.example/?q=${'a'.repeat(9000)}`;
  const host = Object.create(KernelBrowserHost.prototype);
  host.generation = 1;
@@ -2503,31 +2607,25 @@ test('navigation_preview and reset omit oversized redirect URLs (>8192 chars) so
  assert.throws(() => validateMirror2Packet({ ...decodedReset, url: longUrl }, new Map()), /header/i);
 });
 
-test('discoverClosedHosts batches closedChecked and skips idOfNode when no closed shadow roots exist', async () => {
+// Chromium's deep serialization of the candidates: each host's backend node and its shadow root's mode.
+const hostsReply = (objectId, roots) => ({ result: { objectId, deepSerializedValue: { type: 'array', value: roots.map((mode, i) => ({ type: 'node', value: { backendNodeId: 100 + i, shadowRoot: mode ? { type: 'node', value: { backendNodeId: 200 + i, mode } } : null } })) } } });
+
+test('discoverClosedHosts asks a page without closed roots one question and waits for no other', async () => {
  const { discoverClosedHosts } = await import('./kernel-browser-mirror2-closed.mjs');
  const calls = [];
  const connection = {
-  async send(method, params) {
+  send(method, params) {
    calls.push(method);
-   if (method === 'Runtime.evaluate') return { result: { objectId: 'arr-1' } };
-   if (method === 'Runtime.getProperties') return { result: [{ name: '0', value: { objectId: 'h0' } }, { name: '1', value: { objectId: 'h1' } }] };
-   if (method === 'DOM.describeNode') return { node: { shadowRoots: [] } };
-   if (method === 'Runtime.callFunctionOn') {
-    assert.equal(params.objectId, 'arr-1');
-    assert.ok(params.functionDeclaration.includes('closedChecked'));
-    return { result: { value: true } };
-   }
-   return {};
+   if (method === 'Runtime.evaluate') return Promise.resolve(hostsReply('arr-1', [null, 'open']));
+   if (method === 'Runtime.callFunctionOn') assert.ok(params.objectId === 'arr-1' && params.functionDeclaration.includes('closedChecked'));
+   return new Promise(() => {}); // the page is busy with its own scripts again
   },
  };
- let customHostChecks = 0;
- const mirror = { evaluate: async () => { customHostChecks++; return 2; } };
- const published = await discoverClosedHosts(mirror, { connection, sessionId: 's', contextId: 1, ref: 'm' }, { nodes: [] });
- assert.equal(published, 0);
- assert.equal(customHostChecks, 1);
- assert.equal(calls.filter(c => c === 'Runtime.callFunctionOn').length, 1);
- assert.equal(calls.filter(c => c === 'Runtime.releaseObject').length, 0);
- assert.equal(calls.filter(c => c === 'Runtime.releaseObjectGroup').length, 1);
+ const world = { connection, sessionId: 's', contextId: 1, ref: 'm' };
+ assert.equal(await discoverClosedHosts({}, world, { nodes: [], closed_candidates: true }), 0);
+ assert.deepEqual(calls, ['Runtime.evaluate', 'Runtime.callFunctionOn', 'Runtime.releaseObjectGroup']);
+ assert.equal(await discoverClosedHosts({}, world, { nodes: [], closed_candidates: false }), 0);
+ assert.equal(calls.length, 3, 'a page read that found no candidate asks nothing');
 });
 
 test('Row 1449: discoverClosedHosts releases objectGroup on evaluate failure and bounds batch loops', async () => {
@@ -2541,7 +2639,7 @@ test('Row 1449: discoverClosedHosts releases objectGroup on evaluate failure and
   },
  };
  await assert.rejects(
-  discoverClosedHosts({ evaluate: async () => 1 }, { connection: failConn, sessionId: 's', contextId: 1, ref: 'm' }, { nodes: [] }),
+  discoverClosedHosts({}, { connection: failConn, sessionId: 's', contextId: 1, ref: 'm' }, { nodes: [], closed_candidates: true }),
   /closed-root candidates unavailable/,
  );
  assert.equal(released.length, 1);
@@ -2549,59 +2647,68 @@ test('Row 1449: discoverClosedHosts releases objectGroup on evaluate failure and
  const badPropsReleased = [];
  const badPropsConn = {
   async send(method, params) {
-   if (method === 'Runtime.evaluate') return { result: { objectId: 'arr-bad' } };
-   if (method === 'Runtime.getProperties') return { result: null };
+   if (method === 'Runtime.evaluate') return { result: { objectId: 'arr-bad', deepSerializedValue: { type: 'array' } } };
+   
    if (method === 'Runtime.releaseObjectGroup') badPropsReleased.push(params.objectGroup);
    return {};
   },
  };
  await assert.rejects(
-  discoverClosedHosts({ evaluate: async () => 1 }, { connection: badPropsConn, sessionId: 's', contextId: 1, ref: 'm' }, { nodes: [] }),
+  discoverClosedHosts({}, { connection: badPropsConn, sessionId: 's', contextId: 1, ref: 'm' }, { nodes: [], closed_candidates: true }),
   /closed-root candidates unavailable/,
  );
  assert.equal(badPropsReleased.length, 1);
 
  let evalBatches = 0;
- const fullBatch = Array.from({ length: 256 }, (_, i) => ({ name: String(i), value: { objectId: `h${i}` } }));
  const endlessConn = {
   async send(method) {
    if (method === 'Runtime.evaluate') {
     evalBatches++;
     if (evalBatches > 70) throw new Error('unbounded closed-host loop');
-    return { result: { objectId: `arr-${evalBatches}` } };
+    return hostsReply(`arr-${evalBatches}`, Array(256).fill(null));
    }
-   if (method === 'Runtime.getProperties') return { result: fullBatch };
-   if (method === 'DOM.describeNode') return { node: { shadowRoots: [] } };
    if (method === 'Runtime.callFunctionOn') return { result: { value: true } };
    return {};
   },
  };
  await assert.rejects(
-  discoverClosedHosts({ evaluate: async () => 256 }, { connection: endlessConn, sessionId: 's', contextId: 1, ref: 'm' }, { nodes: [] }),
+  discoverClosedHosts({}, { connection: endlessConn, sessionId: 's', contextId: 1, ref: 'm' }, { nodes: [], closed_candidates: true }),
   /closed-root candidate bounds/,
  );
  assert.equal(evalBatches, 64);
+});
+
+test('the question for closed roots waits as long for a busy page as the read before it', async () => {
+ const { discoverClosedHosts } = await import('./kernel-browser-mirror2-closed.mjs');
+ const waits = {};
+ const connection = { async send(method, params, _session, options) {
+  if (method === 'Runtime.releaseObjectGroup') return {};
+  waits[method] = options?.timeoutMs;
+  if (method === 'Runtime.evaluate') return hostsReply('arr', ['closed']);
+  if (method === 'DOM.resolveNode') return { object: { objectId: 'o' } };
+  return { result: { value: params.functionDeclaration.includes('idOfNode') ? ['n1'] : params.functionDeclaration.includes('markClosedHost') ? { removed: [] } : true } };
+ } };
+ await discoverClosedHosts({}, { connection, sessionId: 's', contextId: 1, ref: 'm', patience: () => 14_000 }, { nodes: [{ id: 'n1' }], closed_candidates: true });
+ assert.deepEqual(waits, { 'Runtime.evaluate': 14_000, 'Runtime.callFunctionOn': 14_000, 'DOM.resolveNode': 14_000 });
 });
 
 test('discoverClosedHosts skips scanning and cloning source.nodes and source.ops when no closed shadow roots exist', async () => {
  const { discoverClosedHosts } = await import('./kernel-browser-mirror2-closed.mjs');
  const connection = {
   async send(method) {
-   if (method === 'Runtime.evaluate') return { result: { objectId: 'arr-1' } };
-   if (method === 'Runtime.getProperties') return { result: [{ name: '0', value: { objectId: 'h0' } }] };
-   if (method === 'DOM.describeNode') return { node: { shadowRoots: [{ shadowRootType: 'open', backendNodeId: 11 }] } };
+   if (method === 'Runtime.evaluate') return hostsReply('arr-1', ['open']);
    if (method === 'Runtime.callFunctionOn') return { result: { value: true } };
    return {};
   },
  };
- const mirror = { evaluate: async () => 1 };
+ const mirror = {};
  let nodeIterated = 0;
  const nodes = [{ id: 'n1', tag: 'div' }, { id: 'n2', tag: 'x-open' }];
  Object.defineProperty(nodes, Symbol.iterator, {
   value() { nodeIterated++; return Array.prototype[Symbol.iterator].call(this); },
  });
  const ops = [{ op: 'children', id: 'n1', nodes: [{ id: 'n3' }], children: ['n3'] }];
- const source = { nodes, ops };
+ const source = { nodes, ops, closed_candidates: true };
  const published = await discoverClosedHosts(mirror, { connection, sessionId: 's', contextId: 1, ref: 'm' }, source);
  assert.equal(published, 0);
  assert.equal(nodeIterated, 0, 'source.nodes must not be iterated when no closed shadow roots exist');
@@ -2613,13 +2720,12 @@ test('discoverClosedHosts skips scanning and cloning source.nodes and source.ops
  let freshArg = null;
  const closedConnection = {
   async send(method, params) {
-   if (method === 'Runtime.evaluate') return { result: { objectId: 'arr-2' } };
-   if (method === 'Runtime.getProperties') return { result: [{ name: '0', value: { objectId: 'h0' } }] };
-   if (method === 'DOM.describeNode') return { node: { shadowRoots: [{ shadowRootType: 'closed', backendNodeId: 22 }] } };
-   if (method === 'DOM.resolveNode') return { object: { objectId: 'sr-22' } };
+   if (method === 'Runtime.evaluate') return hostsReply('arr-2', ['closed']);
+   if (method === 'DOM.resolveNode') return { object: { objectId: params.backendNodeId === 200 ? 'root' : 'host' } };
    if (method === 'Runtime.callFunctionOn') {
     if (params.functionDeclaration.includes('idOfNode')) return { result: { value: ['n2'] } };
     if (params.functionDeclaration.includes('markClosedHost')) {
+     assert.equal(params.objectId, 'host'); assert.equal(params.arguments[1].objectId, 'root');
      freshArg = params.arguments[0].value;
      return { result: { value: { record: { id: 'n2', tag: 'x-closed', opaque: true }, removed: ['n3'] } } };
     }
@@ -2629,6 +2735,7 @@ test('discoverClosedHosts skips scanning and cloning source.nodes and source.ops
   },
  };
  const closedSource = {
+  closed_candidates: true,
   nodes: [{ id: 'n1', tag: 'div' }, { id: 'n2', tag: 'x-closed' }, { id: 'n3', tag: 'span' }],
   ops: [{ op: 'children', id: 'n1', nodes: [{ id: 'n3', tag: 'span' }], children: ['n2', 'n3'] }],
  };
@@ -3321,6 +3428,76 @@ test('MP-08/MP-11 mirror click retains live hitCheck fence even when inputCaptur
     assert.equal(evals.filter(e => e.includes('.point(')).length, 1);
     assert.equal(evals.filter(e => e.includes('.hitCheck(')).length, 1, 'held lease still runs hitCheck evaluate');
     await release();
+  } finally {
+    service.clear();
+    clearInterval(service.expiry);
+  }
+});
+
+test('MP-08/MP-11 a plain left click under a held capture asks the page once, directly before the press', async () => {
+  const { MirrorService } = await import('./kernel-browser-mirror.mjs');
+  const asked = [];
+  let gone = false;
+  const connection = {
+    isOpen: () => true,
+    send: async (method, params) => {
+      if (method === 'Page.getFrameTree') return { frameTree: { frame: { id: 'T', loaderId: 'D' } } };
+      if (method !== 'Runtime.evaluate') return {};
+      const question = ['.point(', '.hitCheck('].find(name => params.expression.includes(name));
+      if (!question) return { result: { value: true } };
+      asked.push(question);
+      if (gone) return { exceptionDetails: { exception: { description: 'Error: mirror2 stale node' } } };
+      return { result: { value: question === '.point(' ? { x: 40, y: 20, visible: true } : true } };
+    },
+  };
+  const inputCapture = { displayLeases: new Map([['s1', {}]]), isHeld: () => true };
+  const host = {
+    generation: 1, protection: { unknown: false, targets: [], values: [] }, pageSize, scales: new Map(),
+    viewport: () => ({ device_scale_factor: 1, css_width: 1280, css_height: 800 }),
+    browser: { connection, documentIdsByTarget: new Map([['T', 'D']]), sessionsByTarget: new Map([['T', 's1']]), inputCapture },
+  };
+  const service = new MirrorService(host);
+  const stream = service.v2.stream({
+    id: 'm1', scope: 'owner', audience: 'owner', tab_id: 't1', expires: Date.now() + 60000, policy: host.protection,
+    releaseRender: async () => {}, initialDocument: 'D', density: 1,
+  });
+  Object.assign(stream, { wire: 2, document_id: 'D', issued: 1, resetAt: 1, world: { connection, sessionId: 's1', contextId: 1, ref: 'obs', frame: { id: 'T', loaderId: 'D' } } });
+  service.streams.set('m1', stream);
+  const resolve = (action = {}, signal) => service.resolveInput({ tab_id: 't1', target_id: 'T', document_id: 'D' },
+    { kind: 'mirror', subscription_id: 'm1', sequence: 1, action: { kind: 'click', node_id: 'n1', x: 5, y: 5, ...action } }, 'owner', signal);
+  try {
+    const click = await resolve();
+    assert.deepEqual(asked, [], 'nothing is asked before the press is due');
+    assert.deepEqual(await click.aim(false), { x: 40, y: 20 });
+    await click.guard();
+    assert.deepEqual(asked, ['.point('], 'one question answers where and whether');
+
+    asked.length = 0;
+    const held = await resolve();
+    await held.aim(true);
+    await held.guard();
+    assert.deepEqual(asked, ['.point(', '.hitCheck('], 'a further guard in between brings the second check back');
+
+    const removed = await resolve();
+    gone = true;
+    await assert.rejects(removed.aim(false), /mirror observation unavailable|changed mirror input target|stale/i, 'a removed node is refused');
+    gone = false;
+    const late = await resolve();
+    await late.aim(true);
+    gone = true;
+    await assert.rejects(late.guard(), /mirror observation unavailable|changed mirror input target|stale/i, 'a node removed behind a further guard is refused');
+    gone = false;
+
+    const cancelled = new AbortController(), stopped = await resolve({}, cancelled.signal);
+    asked.length = 0; cancelled.abort();
+    await assert.rejects(stopped.aim(false), { code: 'browser_action_cancelled' });
+    assert.deepEqual(asked, []);
+
+    for (const [name, action, prepare] of [['right button', { button: 'right' }], ['no held capture', {}, () => inputCapture.displayLeases.clear()]]) {
+      prepare?.(); asked.length = 0;
+      assert.equal((await resolve(action)).aim, undefined, `${name} keeps the early question`);
+      assert.equal(asked[0], '.point(', name);
+    }
   } finally {
     service.clear();
     clearInterval(service.expiry);
@@ -4354,7 +4531,7 @@ test('row 1106: mirror2 detects subtree non-passive wheel listeners, emits chari
   const stream = service.v2.stream({ id: 'm1', scope: 'owner', audience: 'owner', tab_id: 't1', expires: Date.now() + 60000, policy: { unknown: false, targets: [], values: [] }, releaseRender: async () => {}, initialDocument: 'D', density: 1 });
   const world = { connection, sessionId: 's1', contextId: 1, ref: 'obs', frame: { id: 'T', loaderId: 'D' } };
   try {
-    await service.v2.askWheel(stream, world, true);
+    await service.v2.askWheel(stream, world);
     assert.equal(sawDepthMinusOne, true, 'askWheel must inspect full document depth (-1) for subtree wheel listeners');
     assert.equal(stream.pageWheel, false, 'subtree wheel listener must not force full-page pageWheel');
     assert.deepEqual([...(stream.wheelNodes ?? [])], ['n5'], 'non-passive subtree wheel target resolved (passive ignored)');
@@ -4388,7 +4565,8 @@ test('row 1106: mirror2 detects subtree non-passive wheel listeners, emits chari
     // Non-passive listener on body/document/html sets pageWheel=true and clears subtree wheelNodes.
     resolvedByBackend.set(131, 'page');
     docListeners = [{ type: 'wheel', passive: false, backendNodeId: 131 }];
-    await service.v2.askWheel(stream, world, true);
+    stream.wheelAt = 0;
+    await service.v2.askWheel(stream, world);
     assert.equal(stream.pageWheel, true, 'body/document/html wheel listener sets pageWheel=true');
     assert.deepEqual([...(stream.wheelNodes ?? [])], [], 'pageWheel=true leaves subtree wheelNodes empty');
     assert.equal(service.v2.wheelNodeOpsDue(stream), true, 'previously sent subtree wheel attr must be cleared');
@@ -4437,7 +4615,7 @@ test('row 1449: pageWheelTargets short-circuits before document depth:-1 walk wh
   stream.world = world;
   try {
     // 1. Short-circuit: active wheel listener on globalThis must not evaluate document or run depth:-1 getEventListeners.
-    await service.v2.askWheel(stream, world, true);
+    await service.v2.askWheel(stream, world);
     assert.equal(stream.pageWheel, true);
     assert.equal(globalCalls, 1);
     assert.equal(docEvals, 0, 'must not evaluate document when globalThis already has an active wheel listener');
@@ -4448,7 +4626,8 @@ test('row 1449: pageWheelTargets short-circuits before document depth:-1 walk wh
     stream.wheelAt = Date.now() - 5000;
     stream.wheelDirty = true;
     stream.scrollInputAt = Date.now();
-    assert.equal(await service.v2.askWheel(stream, world, false), false, 'askWheel must defer during active scroll input');
+    await service.v2.askWheel(stream, world);
+    assert.equal(globalCalls, 0, 'askWheel must defer during active scroll input');
     service.v2.askWheelBackground(stream, world);
     assert.equal(globalCalls, 0, 'askWheelBackground must defer during active scroll input');
     assert.equal(stream.wheelDirty, true, 'deferred refresh must preserve wheelDirty');
@@ -7819,4 +7998,261 @@ test('Row 1449: observer sheetChanged (CSS.enable initial flush / imports) does 
   assert.equal(d4.sheets.length, 1, 'changed href on <link> must re-queue external sheet');
   assert.equal(d4.sheets[0].url, 'https://cdn.example.test/app-v2.css');
   obs.dispose();
+});
+
+// A loading page answers only between long pieces of work. What a message needs besides the read is asked right behind it, so
+// the page's next gap answers all of it; once the visible part is out, a read is a single question again.
+test('until the visible part is out, a message asks the page everything right behind the read', async () => {
+  const run = async (visible, fullPending = 0, closedNow = false) => {
+    const sent = [], waiting = [], tab = { tab_id: 't', target_id: 'T', document_id: 'D1' };
+    const font = 'https://site.invalid/a.woff2';
+    const ops = fullPending || closedNow ? [{ op: 'attr', id: 'n5', name: 'class', value: 'late' }] : [{ op: 'text', id: 'n5', text: 'x' }];
+    const answers = { drain: JSON.stringify({ ops, ...(fullPending || closedNow ? { full_pending: 1 } : {}), changed: [], resources: [{ key: 'r1', kind: 'font', url: font }], sheets: [], scroll: [0, 0], focused: null, selection: null, fragment: null, opaque: false, pressed: 0, loaded: 4, closed_candidates: true, snapshot_complete: false, snapshot_viewport_complete: true }),
+      fullSheet: { id: 'n2', css: '.late{color:red}' }, activeFontKeys: { active: ['r1'] }, loaded: [], textCodePoints: [120] };
+    const connection = { isOpen: () => true, send: (method, params) => {
+      const name = method === 'Runtime.evaluate' ? /m\.(\w+)\(/.exec(params.expression)?.[1] ?? 'other' : method;
+      sent.push(name);
+      const value = name === 'fullSheet' && sent.filter(other => other === name).length > 1 ? null : answers[name] ?? null; // handed out once
+      const reply = method === 'Page.getResourceTree' ? { frameTree: { frame: { id: 'F' }, resources: [] } }
+        : name === 'customCandidates' ? { result: { objectId: 'none', deepSerializedValue: { type: 'array', value: [] } } }
+          : { result: { value } };
+      return method === 'Runtime.releaseObjectGroup' ? Promise.resolve({}) : new Promise(resolve => waiting.push(() => resolve(reply)));
+    } };
+    const world = { connection, sessionId: 'S', frame: { loaderId: 'D1' }, ref: 'm' };
+    const header = { snapshot_complete: 'false', snapshot_viewport_complete: String(visible), font_failures: '[]', scroll: '[0,0]', focused: 'null', focus_visible: 'false', selection: 'null', fragment: 'null', page_wheel: 'false', media_playing: 'false' };
+    const stream = { tab_id: 't', world, fullPending, issued: 1, acked: 1, document_id: 'D1', policy: 'p', fallback: null, viewportFirst: true, fontRequirements: true, header, sentScroll: [0, 0], resources: new Map(), attrSequence: new Map(), ownScrolls: new Map(), frames: new Map(), frameSlots: new Map(), frameSlot: 0, tilesAt: Date.now(), tileKeys: '', chain: Promise.resolve(), movedAt: 0, wheelDirty: false };
+    const host = { protection: 'p', generation: 1, pageSize, scales: new Map(), tabs: new Map([['t', tab]]), displayTarget: async () => tab,
+      browser: { connection, documentIdsByTarget: new Map([['T', 'D1']]), sessionsByTarget: new Map([['T', 'S']]) } };
+    const mirror = new Mirror2({ host, require: () => stream, assertWebTab: () => {}, streams: new Map([['s', stream]]) });
+    mirror.frames = { drain: async () => ({ ops: [], resources: [], changed: [] }), project: (_, source) => source };
+    mirror.syncScriptFonts = async () => {}; mirror.resourceBody = async () => null;
+    if (closedNow) { let marked = 0; mirror.markClosedHosts = async () => marked++ === 0; }
+    const done = mirror.packet(stream, { subscription_id: 's', generation: 1, after_sequence: 1, wait_ms: 1000 }, 'scope', undefined, Date.now() + 1000);
+    let over = false, gaps = 0, asked;
+    done.finally(() => { over = true; }).catch(() => {});
+    while (!over && gaps < 20) { // one gap in the page's work answers what is waiting then
+      await new Promise(resolve => setTimeout(resolve, 5));
+      asked ??= [...sent];
+      if (waiting.length) { gaps++; for (const answer of waiting.splice(0)) answer(); }
+    }
+    const packet = await done;
+    return { ops: packet.ops, asked, gaps, once: ['activeFontKeys', 'loaded', 'customCandidates', 'Page.getResourceTree'].every(name => sent.filter(other => other === name).length === 1) };
+  };
+  const loading = await run(false), after = await run(true);
+  for (const { ops } of [loading, after]) assert.deepEqual(ops, [{ op: 'text', id: 'n5', text: 'x' }]);
+  assert.deepEqual(loading.asked, ['drain', 'activeFontKeys', 'loaded', 'textCodePoints', 'customCandidates', 'Page.getResourceTree']);
+  assert.equal(loading.once, true, 'an answer already asked for is not asked for again');
+  assert.deepEqual(after.asked, ['drain']);
+  assert.deepEqual([loading.gaps, after.gaps], [2, 6], 'one gap for the read and its questions, one for who takes the wheel');
+  // A new class may need rules the first copy left out: the whole sheet travels with it, asked for in the same gap.
+  const styled = await run(false, 1), styledAfter = await run(true, 1);
+  assert.deepEqual(styled.ops.filter(op => op.op === 'css'), [{ op: 'css', id: 'n2', css: '.late{color:red}' }]);
+  assert.deepEqual([styled.gaps, styledAfter.gaps], [2, 7]);
+  // A host already sent turns out to be closed: the message reads twice, and the sheet asked for behind the second read counts.
+  const readTwice = await run(false, 0, true);
+  assert.equal(readTwice.asked.filter(name => name === 'fullSheet').length, 0, 'the first read did not know of the sheet');
+  assert.deepEqual(readTwice.ops.filter(op => op.op === 'css'), [{ op: 'css', id: 'n2', css: '.late{color:red}' }]);
+});
+
+// Row 1448: a byte_budget/node_budget refusal unparks only the refusing viewer's parked Tab display at once.
+test('a size fallback unparks the same viewer\'s parked Tab display without a viewer round trip', () => {
+  const display = (tab_id, observed_by, viewParked, tabDisplay = true) => ({
+    subscription_id: `${tab_id}:${observed_by}:${viewParked}:${tabDisplay}`, tab_id, observed_by, tabDisplay, viewParked, watchParked: false, expires: 0,
+    get parked() { return Boolean(this.viewParked || this.watchParked); },
+    park(parked) { this.viewParked = parked; },
+  });
+  const mine = display('t', 'viewer', true), otherTab = display('u', 'viewer', true), otherViewer = display('t', 'agent', true), region = display('t', 'viewer', true, false);
+  const governed = [], armed = [], timings = [];
+  const host = {
+    displays: new Map([mine, otherTab, otherViewer, region].map(d => [d.subscription_id, d])),
+    cpuGovernor: { setParked: (id, parked) => governed.push([id, parked]) },
+    armDisplayExpiry: d => armed.push(d),
+    timing: name => timings.push(name),
+  };
+  const mirror = new Mirror2({ host });
+  mirror.unparkForFallback('t', 'viewer');
+  assert.equal(mine.parked, false);
+  assert.equal(mine.revealNext, true, 'its first picture may be shown at once');
+  assert.ok(performance.now() - mine.revealedAt < 1000, 'and its first pictures go as video');
+  for (const d of [otherTab, otherViewer, region]) { assert.equal(d.revealNext, undefined); assert.equal(d.revealedAt, undefined); }
+  assert.ok(mine.expires > Date.now());
+  assert.deepEqual(governed, [[mine.subscription_id, false]]);
+  assert.deepEqual(armed, [mine]);
+  assert.deepEqual(timings, ['mirror2_fallback_unpark']);
+  for (const d of [otherTab, otherViewer, region]) assert.equal(d.parked, true);
+  // An already-unparked display is left alone.
+  mirror.unparkForFallback('t', 'viewer');
+  assert.equal(armed.length, 1);
+});
+
+// Row 1448: viewport-first snapshot must reject an over-budget deferred subtree immediately instead of
+// shipping a viewport snapshot + tiles packet that continuation drain() would immediately discard.
+test('viewport_first snapshot rejects deferred display:none text exceeding byte_budget immediately', async () => {
+  const vm = await import('node:vm');
+  const { mirror2ObserverExpression } = await import('./kernel-browser-mirror2-observer.mjs');
+  class FakeMutationObserver { observe() {} disconnect() {} }
+  class FakePerformanceObserver { observe() {} disconnect() {} }
+  const runViewportSnapshot = ({ hiddenTextBytes = 0, hiddenTag = 'div', hiddenStyleTextBytes = 0 }) => {
+    const all = [];
+    const mkEl = (tag, opts = {}) => {
+      const attrs = opts.attrs ?? {};
+      const map = new Map(Object.entries(attrs));
+      const el = {
+        nodeType: 1, localName: tag, namespaceURI: 'http://www.w3.org/1999/xhtml',
+        parentNode: null, childNodes: [], isConnected: true, baseURI: 'https://example.test/',
+        attributes: [...map.entries()].map(([name, value]) => ({ name, value })),
+        getAttribute: n => map.get(n) ?? null,
+        hasAttribute: n => map.has(n),
+        getBoundingClientRect: () => opts.rect ?? { x: 0, y: 0, width: 100, height: 20, top: 0, left: 0, right: 100, bottom: 20 },
+        matches: () => false, addEventListener() {}, removeEventListener() {},
+        scrollLeft: 0, scrollTop: 0, textContent: '',
+        _display: opts.display ?? 'block',
+        get firstChild() { return this.childNodes[0] ?? null; },
+        get nextSibling() { const list = this.parentNode?.childNodes ?? []; const i = list.indexOf(this); return i >= 0 ? list[i + 1] ?? null : null; },
+        get parentElement() { return this.parentNode?.nodeType === 1 ? this.parentNode : null; },
+        getRootNode() { return doc; },
+        appendChild(c) { c.parentNode = this; this.childNodes.push(c); return c; },
+      };
+      all.push(el);
+      return el;
+    };
+    const mkText = data => ({
+      nodeType: 3, data, length: data.length, parentNode: null, isConnected: true,
+      get nextSibling() { const list = this.parentNode?.childNodes ?? []; const i = list.indexOf(this); return i >= 0 ? list[i + 1] ?? null : null; },
+      getRootNode() { return doc; },
+    });
+    const html = mkEl('html'), head = mkEl('head'), body = mkEl('body');
+    html.appendChild(head); html.appendChild(body);
+    const visible = mkEl('p'); visible.appendChild(mkText('visible')); body.appendChild(visible);
+    if (hiddenTextBytes > 0) {
+      const hidden = mkEl(hiddenTag, { attrs: { hidden: '' }, display: 'none', rect: { x: 0, y: 0, width: 0, height: 0, top: 0, left: 0, right: 0, bottom: 0 } });
+      hidden.appendChild(mkText('x'.repeat(hiddenTextBytes)));
+      body.appendChild(hidden);
+    }
+    if (hiddenStyleTextBytes > 0) {
+      const css = 'body{color:red}' + ' '.repeat(hiddenStyleTextBytes);
+      const st = mkEl('style', { display: 'none', rect: { x: 0, y: 0, width: 0, height: 0, top: 0, left: 0, right: 0, bottom: 0 } });
+      st.sheet = { disabled: false, media: { mediaText: '' }, cssRules: [{ cssText: css }] };
+      st.appendChild(mkText(css));
+      head.appendChild(st);
+    }
+    const doc = {
+      nodeType: 9, compatMode: 'CSS1Compat', readyState: 'complete', title: 'test',
+      documentElement: html, head, body, childNodes: [html],
+      fonts: { size: 0, addEventListener() {}, removeEventListener() {}, [Symbol.iterator]: function* () {} },
+      adoptedStyleSheets: [], activeElement: body, location: { origin: 'https://example.test', hash: '' },
+      getElementsByTagName: t => t === '*' ? all : all.filter(e => e.localName === t),
+      querySelectorAll: sel => sel.includes('style') ? all.filter(e => e.localName === 'style') : [],
+      getSelection: () => null, addEventListener() {}, removeEventListener() {},
+      getRootNode() { return doc; },
+    };
+    html.parentNode = doc;
+    for (const n of all) n.ownerDocument = doc;
+    const win = {
+      document: doc, MutationObserver: FakeMutationObserver, PerformanceObserver: FakePerformanceObserver,
+      AbortController, Node: { ELEMENT_NODE: 1, TEXT_NODE: 3 },
+      CSSStyleSheet: class { constructor() { this.cssRules = []; } replaceSync(t) { this.cssRules = [{ cssText: t }]; } },
+      CSSStyleRule: class {},
+      CSSMediaRule: class {},
+      CSSSupportsRule: class {},
+      CSSLayerBlockRule: class {},
+      CSSContainerRule: class {},
+      CSSScopeRule: class {},
+      CSSGroupingRule: class {},
+      CSSLayerStatementRule: class {},
+      devicePixelRatio: 1, innerWidth: 1280, innerHeight: 800, scrollX: 0, scrollY: 0,
+      performance: { now: () => 1000 },
+      getComputedStyle: el => ({ display: el._display ?? 'block', visibility: 'visible', opacity: '1', filter: 'none', transform: 'none', rotate: 'none', scale: 'none', mixBlendMode: 'normal', contentVisibility: 'visible', fontFamily: 'sans-serif', position: 'static', float: 'none', boxSizing: 'content-box', marginTop: '0px', marginBottom: '0px', paddingTop: '0px', paddingBottom: '0px', borderTopWidth: '0px', borderBottomWidth: '0px' }),
+      addEventListener() {}, removeEventListener() {}, URL,
+      setTimeout: () => 1, clearTimeout() {},
+    };
+    win.window = win; win.top = win; win.globalThis = win; doc.defaultView = win;
+    vm.runInNewContext(mirror2ObserverExpression(), win);
+    const obs = win.__charioxMirror2.get('s1');
+    try { return obs.snapshot([], { viewport_first: true }); } finally { obs.dispose(); }
+  };
+
+  assert.throws(
+    () => runViewportSnapshot({ hiddenTextBytes: 1024 * 1024 + 64 }),
+    /mirror2:byte_budget/,
+    'deferred display:none element with > 1 MiB text node must throw mirror2:byte_budget on snapshot()',
+  );
+  // Dropped (<script>), opaque (<canvas>), and <style> elements > 1 MiB must NOT false-trigger byte_budget.
+  assert.ok(runViewportSnapshot({ hiddenTag: 'script', hiddenTextBytes: 2 * 1024 * 1024 }).nodes.length > 0);
+  assert.ok(runViewportSnapshot({ hiddenTag: 'canvas', hiddenTextBytes: 2 * 1024 * 1024 }).nodes.length > 0);
+  assert.ok(runViewportSnapshot({ hiddenStyleTextBytes: 2 * 1024 * 1024 }).nodes.length > 0);
+});
+
+// Row 1448: stale pipelined credits after a size-budget fallback must return a lightweight fallback
+// without re-running mirror2_reset fallback (snapshot + tiles) on the same over-budget document.
+test('stale pipelined credits after byte_budget fallback skip mirror2_reset re-snapshot', async () => {
+  const policy = { id: 'p1' };
+  const tab = { tab_id: 't', target_id: 'T', document_id: 'D1', url: 'https://example.test/' };
+  const stream = {
+    tab_id: 't', scope: 'viewer', issued: 3, resetAt: 1, acked: 2, document_id: 'D1', policy,
+    fallback: 'byte_budget', header: {}, resources: new Map(), attrSequence: new Map(),
+    clickSequence: new Map(), ownScrolls: new Map(), frames: new Map(), frameSlots: new Map(), frameSlot: 0, tileKeys: '',
+  };
+  const timings = [];
+  const host = {
+    generation: 1, pageSize: () => ({ width: 1280, height: 720 }), scales: new Map([['t', 1]]),
+    protection: policy,
+    browser: { connection: { isOpen: () => true, send: async () => ({ frameTree: { frame: { loaderId: 'D1' } } }) }, documentIdsByTarget: new Map([['T', 'D1']]), appTabs: { flushDrafts: async () => false } },
+    mirrorTarget: async () => tab,
+    timing: Object.assign(name => timings.push(name), { event() {} }),
+  };
+  const mirror = new Mirror2({ host, require: () => stream, streams: new Map([['s', stream]]) });
+  const world = { connection: host.browser.connection, sessionId: 'S1', frame: { loaderId: 'D1', url: tab.url }, ref: 'obs' };
+  mirror.world = async () => world;
+  mirror.syncScriptFonts = async () => {};
+  mirror.protectTargets = async () => {};
+  mirror.prefetchSheets = () => {};
+  let snapshots = 0, tileCalls = 0;
+  mirror.snapshotOnce = async () => { snapshots++; throw Object.assign(new Error('should not re-snapshot stale credit'), { mirrorReason: 'byte_budget' }); };
+  mirror.tiles = async () => { tileCalls++; return []; };
+
+  const stale = await mirror.packet(stream, { subscription_id: 's', generation: 1, after_sequence: 2 }, 'viewer');
+  assert.equal(stale.fallback, 'byte_budget');
+  assert.equal(stale.sequence, 4);
+  assert.equal(snapshots, 0, 'stale pipelined credit must not trigger snapshotOnce');
+  assert.equal(tileCalls, 0, 'stale pipelined credit must not capture tiles');
+  assert.ok(!timings.some(t => t.startsWith('mirror2_reset')), 'stale credit must not emit mirror2_reset fallback');
+
+  // A fresh subscription (after_sequence === 0) must still probe the document.
+  await mirror.packet(stream, { subscription_id: 's', generation: 1, after_sequence: 0 }, 'viewer');
+  assert.equal(snapshots, 1, 'fresh subscription (after_sequence 0) must still probe via snapshotOnce');
+});
+
+test('stale pipelined credits after byte_budget fallback wait for mirror_close instead of flooding ahead of video', async () => {
+  const policy = { id: 'p1' };
+  const tab = { tab_id: 't', target_id: 'T', document_id: 'D1', url: 'https://example.test/' };
+  const stream = {
+    id: 's', tab_id: 't', scope: 'viewer', issued: 3, resetAt: 1, acked: 2, document_id: 'D1', policy,
+    fallback: 'byte_budget', header: {}, resources: new Map(), attrSequence: new Map(),
+    clickSequence: new Map(), ownScrolls: new Map(), frames: new Map(), frameSlots: new Map(), frameSlot: 0, tileKeys: '',
+  };
+  let closed = false;
+  const host = {
+    generation: 1, pageSize: () => ({ width: 1280, height: 720 }), scales: new Map([['t', 1]]),
+    protection: policy,
+    browser: { connection: { isOpen: () => true, send: async () => ({ frameTree: { frame: { loaderId: 'D1' } } }) }, documentIdsByTarget: new Map([['T', 'D1']]), appTabs: { flushDrafts: async () => false } },
+    mirrorTarget: async () => tab,
+    timing: Object.assign(() => {}, { event() {} }),
+  };
+  const mirror = new Mirror2({ host, require: () => { if (closed) throw new Error('MP-11: stale or foreign mirror'); return stream; }, streams: new Map([['s', stream]]) });
+  const world = { connection: host.browser.connection, sessionId: 'S1', frame: { loaderId: 'D1', url: tab.url }, ref: 'obs' };
+  mirror.world = async () => world;
+  mirror.syncScriptFonts = async () => {};
+  mirror.protectTargets = async () => {};
+  mirror.prefetchSheets = () => {};
+
+  let settled = false;
+  const pending = mirror.packet(stream, { subscription_id: 's', generation: 1, after_sequence: 2 }, 'viewer', undefined, Date.now() + 5000);
+  pending.then(() => { settled = true; }, () => { settled = true; });
+  await new Promise(resolve => setTimeout(resolve, 25));
+  assert.equal(settled, false, 'stale pipelined credit must hold off the wire while video takes over');
+  closed = true;
+  mirror.dispose(stream);
+  await assert.rejects(pending, /stale or foreign mirror/);
+  assert.equal(stream.issued, 3, 'cancelled stale credit must never issue a duplicate fallback packet');
 });

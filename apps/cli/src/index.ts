@@ -16,6 +16,12 @@ if (argv.length === 1 && argv[0] === "--kiosk-wifi") {
   await kioskWifi()
   process.exit(0)
 }
+// Without arguments: where the web app is, and the help. The person uses Chariox in the browser.
+if (argv.length === 0) {
+  const { webAppSentence } = await import("./web-app-address.js")
+  process.stdout.write(`${webAppSentence()}\n\n${topLevelHelpText()}\n`)
+  process.exit(0)
+}
 if (argv.length === 1 && ["--help", "-h", "help"].includes(argv[0]!)) {
   process.stdout.write(topLevelHelpText())
   process.exit(0)

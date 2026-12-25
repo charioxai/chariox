@@ -17,7 +17,7 @@ import { startKernelToolLoading, type KernelToolLoading } from "../tool-loading/
 import { startKernelDictation, type KernelDictation } from "../dictation/kernel-dictation.js"
 import type { AgentRef } from "../prompt-target.js"
 import { whenKernelReady } from "./kernel-action.js"
-import { deleteUndoMs, startPromptService, StopScopeChanged, StopUnconfirmed, type HeldRoom, type PromptService, type PromptAgentConfiguration } from "../prompt/prompt-service.js"
+import { deleteUndoMs, promptStarting, startPromptService, StopScopeChanged, StopUnconfirmed, type HeldRoom, type PromptService, type PromptAgentConfiguration } from "../prompt/prompt-service.js"
 import { readStopEnds, startStopTurns, type StopEnds, type StopTurns } from "../prompt/stop-turns.js"
 import { promptFailureCause, promptFailureEndsWithConnection, type PromptFailure } from "../prompt/prompt-failure.js"
 import type { SkillCatalogEvent } from "../requests/skills-v2-requests.js"
@@ -25,7 +25,7 @@ import { startRoomSession, type RoomListing, type RoomSession, type RoomViewSnap
 import type { Collaboration, KernelDirectory, PendingKernelRemoval } from "../control-plane/control-plane.js"
 import { readCompletePublicSnapshot, type InventorySessionSource, type ProjectSource, type PublicSnapshot } from "../inventory/public-snapshot.js"
 import { applyConfirmedChange, applyRowsChanged, readRowsChanged, type RowsChange } from "../inventory/rows-delta.js"
-import { announcesMissedEvents, KernelRefusal, refusedByKernel, type KernelRequest, type KernelEventRecord, type KernelId, type KernelLink, type KernelLinkStatus } from "../platform/kernel-link.js"
+import { announcesMissedEvents, KernelRefusal, refusedByKernel, type KernelRequest, type KernelEventRecord, type KernelId, type KernelLink, type KernelLinkStatus, type KernelSendOptions } from "../platform/kernel-link.js"
 import { pageVisibility, shareKernelLinks, type LinkLiveness, type LinkVisibility } from "../platform/shared-kernel-links.js"
 import { kernelLinkRetryDelaysMs, withRetryJitter } from "@chariox/kernel-transport/retry-delays"
 import { acknowledgeAgentOutputSeenRequest } from "@chariox/kernel-transport/agent-output"
@@ -46,7 +46,7 @@ import { applyAssistantResult as applyAssistantStateResult, applyAssistantResult
 import type { AssistantView } from "../assistants/assistants.js"
 import type { AssistantsResult } from "../requests/assistants.js"
 import { agentStatusOnKernel } from "../agent-status.js"
-import { advanceConnectivity, applyDirectory, applyLinkStatus, applyMachinePresence, applyRemoteProtocols, kernelCameBack, kernelConnectivity, kernelPresenceValue, lostRecently, noKernels, rememberedPresence, withRememberedStops, type KernelsState } from "./kernels-store.js"
+import { advanceConnectivity, applyDirectory, applyLinkStatus, applyMachineNames, applyMachinePresence, applyObservedMachineName, applyRemoteProtocols, kernelCameBack, kernelConnectivity, kernelPresenceValue, lostRecently, noKernels, rememberedPresence, withRememberedStops, type KernelsState } from "./kernels-store.js"
 import { startMachinesReader, type MachinesReader } from "./machines-reader.js"
 import { applyMachines, carryMachine, expireCarried, forgetMachineRequest, listMachinesRequest, machineKernelProtocols, nextCarriedExpiry, noMachines, offlineMachines, onlineMachineIds, readMachines, withoutMachine, type MachinesPayload, type MachinesState } from "./machines-store.js"
 import { applySnapshot as applyRooms, forgetKernelRooms, markRoomListFailed, noRooms, pinnedOf, roomsOf, withPinned, type StarTarget, type RoomsState } from "./rooms-store.js"
@@ -155,12 +155,17 @@ export interface Navigator {
   /** Pins a Project to the top of the Sidebar, or unpins it; the pin is the kernel's, so every client sees it. The star shows at once and goes back only if the kernel refuses. */
   pinProject(kernelId: KernelId, projectId: string, pinned: boolean): Promise<KernelChangeResult>
   /** Sends one request on the kernel's shared connection, for views that read and change kernel state without a connection of their own. */
-  requestKernel(kernelId: KernelId, request: KernelRequest): Promise<Record<string, unknown>>
+  requestKernel(kernelId: KernelId, request: KernelRequest, options?: KernelSendOptions): Promise<Record<string, unknown>>
   /** What the person does about a workflow that needs them: settle a run, retry it, name who is responsible. */
   readonly workflows: WorkflowActions
   pinRoom(kernelId: KernelId, roomId: string, pinned: boolean): Promise<KernelChangeResult>
   /** A lease on the shared link for one view of a Room that talks to the kernel itself; the view closes it. */
   openViewLink(kernelId: KernelId): KernelLink
+  /**
+   * Called when events of a kernel may have been missed (`announcesMissedEvents`), so what failed or stopped meanwhile is asked for again.
+   * It follows the Navigator's own link, also after that link was replaced.
+   */
+  onMissedEvents(kernelId: KernelId, listener: (event: KernelEventRecord) => void): () => void
   /** A native Files subscription owns its watch set and closes this dedicated event link. */
   openFileWatchLink(kernelId: KernelId): KernelLink
   /** What this person's client remembers (the data layer); none when nothing is remembered. */
@@ -305,8 +310,9 @@ export function startNavigator(deps: NavigatorDeps): Navigator {
   let machinesFrom: KernelId | null = null
   /** Kernels that refused the machine list: they are not asked again. */
   const machinesRefused = new Set<KernelId>()
+  const missedEventListeners = new Map<KernelId, Set<(event: KernelEventRecord) => void>>()
   /** Every change of the kernels also records what the machine list says of each machine. */
-  const updateKernels = (change: (state: KernelsState) => KernelsState) => kernels.update(state => applyRemoteProtocols(applyMachinePresence(change(state), machines.get(), now()), machineKernelProtocols(machines.get())))
+  const updateKernels = (change: (state: KernelsState) => KernelsState, acceptInventoryTransitions = false) => kernels.update(state => applyRemoteProtocols(applyMachinePresence(applyMachineNames(change(state), machines.get(), acceptInventoryTransitions), machines.get(), now()), machineKernelProtocols(machines.get())))
   const retryDelay = (kernelId: KernelId) => automaticKernelRetryDelay(kernels.get().byId[kernelId])
   const dormant = (kernelId: KernelId) => { const item = kernels.get().byId[kernelId]; return !item || kernelIsDormant(item) }
   /** Remembered Room lists not yet consumed by a kernel's first link open; cleared on first open, removal, owner retirement or close. */
@@ -318,14 +324,19 @@ export function startNavigator(deps: NavigatorDeps): Navigator {
   const assistants = createStore<AssistantsState>(remembered.reduce((state, entry) => entry.snapshot ? applyAssistants(state, entry.kernel.kernelId, entry.snapshot) : state, noAssistants))
   /** What every view reads: an agent of a kernel that is down is offline, never working. The kernel's own report stays in `agents`. */
   const visibleAgents = createStore<AgentsState>(agents.get())
-  let shownAgents: { readonly from: AgentsState; readonly down: string; readonly state: AgentsState } | null = null
+  let shownAgents: { readonly from: AgentsState; readonly down: string; readonly starting: string; readonly state: AgentsState } | null = null
+  /** Agents whose program the kernel starts for a prompt of this client: its list calls them idle until a turn runs. */
+  let startingAgents: ReadonlySet<string> = new Set()
   const publishAgents = () => {
     const state = agents.get()
     const down = kernels.get().order.filter(id => state[id] && kernelPresenceValue(kernels.get().byId[id]!).state === "offline")
     const key = down.join("\n")
-    if (shownAgents?.from !== state || shownAgents.down !== key) {
-      shownAgents = { from: state, down: key, state: down.length === 0 ? state : {
-        ...state,
+    const starting = [...startingAgents].join("\n")
+    if (shownAgents?.from !== state || shownAgents.down !== key || shownAgents.starting !== starting) {
+      const started = startingAgents.size === 0 ? state : Object.fromEntries(Object.entries(state).map(([id, byRoom]) => [id, Object.fromEntries(Object.entries(byRoom).map(([roomId, list]) =>
+        [roomId, list.some(agent => !agent.working && startingAgents.has(JSON.stringify([id, roomId, agent.id]))) ? list.map(agent => agent.working || !startingAgents.has(JSON.stringify([id, roomId, agent.id])) ? agent : { ...agent, status: "working" as const, working: true, waitingOn: null }) : list]))]))
+      shownAgents = { from: state, down: key, starting, state: down.length === 0 ? started : {
+        ...started,
         ...Object.fromEntries(down.map(id => [id, Object.fromEntries(Object.entries(state[id]!).map(([roomId, list]) => [roomId, list.map(agent => ({ ...agent, status: agentStatusOnKernel(agent.status, true), working: false }))]))])),
       } }
     }
@@ -584,7 +595,22 @@ export function startNavigator(deps: NavigatorDeps): Navigator {
       }
     }
     const cached = data?.view(kernelsResource, null, undefined)
-    if (changed && cached?.state === "data") data?.put(kernelsResource, null, undefined, cached.data.map(withPresenceMemory))
+    if (cached?.state === "data") {
+      const live = kernels.get().byId
+      let namesChanged = false
+      const nextEntries = cached.data.map(entry => {
+        const item = live[entry.kernelId]
+        const withPresence = withPresenceMemory(entry)
+        if (!item) return withPresence
+        const nextMachineName = item.machineName ?? withPresence.machineName ?? null
+        if (withPresence.displayName !== item.name || (withPresence.machineName ?? null) !== nextMachineName) {
+          namesChanged = true
+          return { ...withPresence, displayName: item.name, machineName: nextMachineName }
+        }
+        return withPresence
+      })
+      if (changed || namesChanged) data?.put(kernelsResource, null, undefined, nextEntries)
+    }
   }
   /** The kernel's own heartbeat proves it is up now: a link that stays connected keeps its remembered "online" fresh, so a reload finds it inside the window. */
   const confirmOnline = (kernelId: KernelId) => {
@@ -800,11 +826,24 @@ export function startNavigator(deps: NavigatorDeps): Navigator {
   }
 
   // Only changes of the rows the lists show are heard: the Room list reads no relay, machine, terminal or account data.
+  const lastRelayMachineName = new Map<KernelId, string>()
   const onEvent = (kernelId: KernelId, connection: KernelConnection, event: KernelEventRecord) => {
     connection.launch.hear(event)
     if (machinesFrom === kernelId) connection.machines.hear(event)
+    if (event.event === "relay_status_changed") {
+      const status = (event as { readonly status?: { readonly machine_alias?: unknown; readonly os_machine_name?: unknown } }).status
+      const name = [status?.machine_alias, status?.os_machine_name].find((value): value is string => typeof value === "string" && Boolean(value.trim()))?.trim()
+      if (name) {
+        const prior = lastRelayMachineName.get(kernelId)
+        lastRelayMachineName.set(kernelId, name)
+        const priors = prior && prior !== name ? [prior] : []
+        updateKernels(state => applyObservedMachineName(state, kernelId, name, priors))
+      }
+      return
+    }
     if (event.event === "client_catalog_changed" || event.event === "room_list_changed") { connection.inventory.revalidate("changed"); return }
     if (announcesMissedEvents(event)) {
+      for (const listener of [...missedEventListeners.get(kernelId) ?? []]) listener(event)
       connection.staleSnapshot = connection.staleSnapshot ?? connection.snapshot
       connection.snapshot = null
       if (connection.inventory.reading()) connection.readInvalidated = true
@@ -837,15 +876,15 @@ export function startNavigator(deps: NavigatorDeps): Navigator {
 
   let carriedTimer: (() => void) | null = null
   /** Changes the machine list and keeps the clock of its carried machines running. */
-  const updateMachines = (change: (state: MachinesState) => MachinesState) => {
+  const updateMachines = (change: (state: MachinesState) => MachinesState, acceptInventoryTransitions = false) => {
     machines.update(state => expireCarried(change(state), now()))
-    updateKernels(state => state)
+    updateKernels(state => state, acceptInventoryTransitions)
     carriedTimer?.(); carriedTimer = null
     const due = nextCarriedExpiry(machines.get())
     if (!closed && due !== null) carriedTimer = schedule(() => { carriedTimer = null; updateMachines(state => state) }, Math.max(0, due - now()))
   }
 
-  const showMachines = (kernelId: KernelId, payload: MachinesPayload) => updateMachines(state => applyMachines(kernelId, payload, state, now(), kernels.get().byId[kernelId]?.machineId ?? null))
+  const showMachines = (kernelId: KernelId, payload: MachinesPayload) => updateMachines(state => applyMachines(kernelId, payload, state, now(), kernels.get().byId[kernelId]?.machineId ?? null), true)
 
   const openConnection = (kernelId: KernelId) => {
     if (closed || connections.has(kernelId)) return
@@ -1019,7 +1058,7 @@ export function startNavigator(deps: NavigatorDeps): Navigator {
     for (const mine of stars.values()) { mine.cancelRead?.(); for (const done of mine.waiting.splice(0)) done({ changed: false, reason: "This account changed." }) }
     for (const timer of [directoryRetry, statusTimer]) timer?.()
     directoryRetry = null; statusTimer = null
-    retries.clear(); failures.clear(); notBefore.clear(); observedLinks.clear(); stars.clear(); created.clear()
+    retries.clear(); failures.clear(); notBefore.clear(); observedLinks.clear(); stars.clear(); created.clear(); lastRelayMachineName.clear()
     launchWanted.clear(); launchWorkspaces.clear(); launchScopes.clear()
     directoryPolls = 0
     machinesFrom = null
@@ -1195,12 +1234,18 @@ export function startNavigator(deps: NavigatorDeps): Navigator {
     }
   })
 
+  const stopStartingAgents = prompts.pending.subscribe(() => {
+    const next = new Set(prompts.pending.get().filter(row => promptStarting([row], row.agent)).map(row => JSON.stringify([row.agent.kernelId, row.agent.sessionId, row.agent.agentId])))
+    if (next.size === startingAgents.size && [...next].every(key => startingAgents.has(key))) return
+    startingAgents = next
+    publishAgents()
+  })
   const stops = startStopTurns({ request: (agent, scope) => navigator.prompts.stop(agent, scope), prompts, agents, kernels, schedule, ends: stopEnds })
 
-  const requestKernel: Navigator["requestKernel"] = async (kernelId, request) => {
+  const requestKernel: Navigator["requestKernel"] = async (kernelId, request, options) => {
     const connection = connections.get(kernelId)
     if (!connection) throw Error("The machine is not connected.")
-    return connection.link.send<Record<string, unknown>>(request)
+    return connection.link.send<Record<string, unknown>>(request, options)
   }
   const navigator: Navigator = {
     ...(deps.directory.undoRemoval ? {
@@ -1235,6 +1280,13 @@ export function startNavigator(deps: NavigatorDeps): Navigator {
     toolLoading,
     browserH264,
     openViewLink: kernelId => openKernelLink(kernelId),
+    onMissedEvents(kernelId, listener) {
+      // Its own entry per call, so two views that pass the same function do not end each other.
+      const held = (event: KernelEventRecord) => listener(event)
+      const listeners = missedEventListeners.get(kernelId) ?? new Set()
+      missedEventListeners.set(kernelId, listeners.add(held))
+      return () => { listeners.delete(held) }
+    },
     openFileWatchLink: kernelId => deps.openKernelLink(kernelId),
     data,
     watchKernelResource(kernelId, resource, params, feedParams, show) {
@@ -1277,7 +1329,7 @@ export function startNavigator(deps: NavigatorDeps): Navigator {
             const chosen = made?.agents.find(candidate => candidate.id === agent.id)
             return {
               id: agent.id, name: agent.name, provider: chosen?.provider ?? agent.provider ?? "", model: chosen?.model ?? agent.model ?? "",
-              ...(chosen ? { effort: chosen.effort, mode: chosen.mode, permission: chosen.permission } : {}), status: agent.status, unread: agent.unread, hidden: false, banners: [],
+              ...(chosen ? { effort: chosen.effort, mode: chosen.mode, permission: chosen.permission } : {}), status: agent.status, unread: agent.unread, hidden: agent.hidden, banners: [],
             }
           }),
         }
@@ -1615,6 +1667,7 @@ export function startNavigator(deps: NavigatorDeps): Navigator {
       stopWatchingDirectory()
       stopWatchingVisibility?.()
       stopPublishingKernels()
+      stopStartingAgents()
       for (const stop of stopPublishingAgents) stop()
       removals.clear()
       stopOwnerRetirement?.(); stopOwnerSettlement?.(); stopDataLaunch?.()

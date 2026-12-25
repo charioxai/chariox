@@ -1,5 +1,6 @@
 use super::*;
 use crate::local::{EventTarget, OutsideEventValue, SubscribeEventsRequest};
+use crate::test_support::TestWorktreeRuntimeMcpExt as _;
 
 // MP-08 / MP-10: Native display IDs must be translated to a home prompt
 // before this single admission. A stale control must never become a new turn.
@@ -1246,6 +1247,7 @@ fn fork_agent_clones_config_and_launches_provider_inner() {
     };
     let source = match harness
         .dispatch(LocalDaemonRequest::SpawnAgent(SpawnAgentRequest {
+            instructions: None,
             initial_task: None,
             peer_spawn: None,
             max_context_tokens: None,

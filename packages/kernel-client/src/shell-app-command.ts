@@ -7,10 +7,10 @@ import {
   grantAppConnectionRequest, revokeAppConnectionRequest, listAppConnectionsRequest, getAppSetRequest,
   grantAppAccountRequest, revokeAppAccountRequest, listAppAccountsRequest, type AppAccountAllow,
   type AppAccountAuthKind, type AppAccountEndpoint,
-  grantAppStandingRequest, revokeAppStandingRequest, listAppStandingRequest, type AppStandingClass,
+  listAppAgentRulesRequest, setAppAgentSwitchRequest, endAppAgentExceptionRequest,
   revokeAppFileGrantsRequest, inspectAppViewRequest,
 } from "./ipc-app-requests.js"
-import type { AppViewCatalog, AppViewInspection, AppAutomationSummary, AppAccountSummary, AppConnectionSummary, AppStandingSummary, AppCredentialSummary, AppInboxRouteSummary, AppInstallationSummary, AppUpdateSummary, AppWorkerSummary } from "./kernel-types-apps.js"
+import type { AppViewCatalog, AppViewInspection, AppAutomationSummary, AppAccountSummary, AppConnectionSummary, AppAgentRules, AppCredentialSummary, AppInboxRouteSummary, AppInstallationSummary, AppUpdateSummary, AppWorkerSummary } from "./kernel-types-apps.js"
 import { LocalIpcError } from "./local-ipc-error.js"
 import type { ShellCommandResult } from "./shell-core.js"
 
@@ -29,7 +29,7 @@ const usage = [
   "       app inbox test <installation-id> <route-id> <occurrence-id> '<json-payload>'",
   "       app connection list <installation-id> | grant <installation-id> <generator>/<connection-id> | revoke <installation-id> <connection-id>",
   "       app account list <installation-id> | grant <installation-id> <account> <credential> <vault-entry-id> [--allow read|write|destructive] [--auth-kind http_bearer|secret|oauth2] [--tcp-endpoint <host:port>...] | revoke <installation-id> <account>",
-  "       app standing list <installation-id> | grant <installation-id> <account> <owner/repo> <merge|close|delete_branch|review|send_message> [--days <n>|--never] | revoke <installation-id> <standing-id>",
+  "       app agents <installation-id> | allow <installation-id> <group> | ask <installation-id> <group> | off <installation-id> <group> | end <installation-id> <exception-id>",
   "       app file revoke <installation-id> [<operation-id>]",
 ].join("\n")
 
@@ -128,16 +128,12 @@ export async function executeAppCommand(
         ...(parsed.tcpEndpoints.length ? { tcpEndpoints: parsed.tcpEndpoints } : {}),
       })
     } else return { ok: false, message: usage }
-  } else if (action === "standing") {
-    const [verb, installation, account, repo, standingClass, ...flags] = rest
-    const day = 24 * 60 * 60 * 1000
-    // A standing permission ends in 30 days unless the owner says otherwise.
-    const days = flags.length === 0 ? 30 : flags.length === 2 && flags[0] === "--days" && /^[1-9][0-9]{0,3}$/.test(flags[1]!) ? Number(flags[1]) : flags.length === 1 && flags[0] === "--never" ? null : undefined
-    if (verb === "list" && installation && rest.length === 2) request = listAppStandingRequest(installation)
-    else if (verb === "revoke" && installation && account && rest.length === 3) request = revokeAppStandingRequest(installation, account)
-    else if (verb === "grant" && installation && account && repo && days !== undefined && (standingClass === "merge" || standingClass === "close" || standingClass === "delete_branch" || standingClass === "review" || standingClass === "send_message")) {
-      request = grantAppStandingRequest(installation, account, repo, standingClass as AppStandingClass, days === null ? undefined : Date.now() + days * day)
-    } else return { ok: false, message: usage }
+  } else if (action === "agents") {
+    const [verb, installation, name] = rest
+    if (verb && rest.length === 1) request = listAppAgentRulesRequest(verb)
+    else if (installation && name && rest.length === 3 && (verb === "allow" || verb === "ask" || verb === "off")) request = setAppAgentSwitchRequest(installation, name, verb)
+    else if (verb === "end" && installation && name && rest.length === 3) request = endAppAgentExceptionRequest(installation, name)
+    else return { ok: false, message: usage }
   } else if (action === "file" && rest[0] === "revoke" && rest[1] && rest.length <= 3) {
     request = revokeAppFileGrantsRequest(rest[1], rest[2])
   } else if (action === "automation") {
@@ -156,7 +152,7 @@ export async function executeAppCommand(
     const check = action === "uninstall" ? `app status ${rest[0]}` : `app worker ${rest[0]}`
     return { ok: false, message: `The kernel did not answer, so the ${action} may still happen. Check with ${check} before trying again.` }
   }
-  if (hasOwn(response, "AppRequestFailed") && response.AppRequestFailed) return appFailure(response, action === "connection" || action === "account" || action === "standing" || action === "file" ? `${action} ${rest[0]}` : action)
+  if (hasOwn(response, "AppRequestFailed") && response.AppRequestFailed) return appFailure(response, action === "connection" || action === "account" || action === "file" ? `${action} ${rest[0]}` : action)
   if (hasOwn(response, "AppLogs") && response.AppLogs) {
     const data = expect<{ installation_id: string; entries: AppLogEntry[] }>(response, "AppLogs")
     const entries = Array.isArray(data.entries) ? data.entries : []
@@ -173,10 +169,11 @@ export async function executeAppCommand(
     return { ok: true, message: `Uninstalled ${data.installation.installation_id}. ${kept}`, data }
   }
   if (action === "list") {
-    const page = expect<{ installations: AppInstallationSummary[]; next_cursor: string | null }>(response, "AppInstallationsListed")
+    const page = expect<{ installations: AppInstallationSummary[]; next_cursor: string | null; builtin_apps_missing?: string }>(response, "AppInstallationsListed")
     const installations = Array.isArray(page.installations) ? page.installations : []
     const lines = installations.map(formatInstallation)
     if (page.next_cursor) lines.push(`Next page: app list --after ${JSON.stringify(page.next_cursor)}`)
+    if (page.builtin_apps_missing) lines.push(page.builtin_apps_missing)
     return { ok: true, message: lines.join("\n") || "No App installations.", data: page }
   }
   if (action === "status") {
@@ -213,11 +210,17 @@ export async function executeAppCommand(
     })
     return { ok: true, message: [...wants.map((line) => `needs ${line}`), ...bound].join("\n") || "This App declares no credentialed destination.", data }
   }
-  if (hasOwn(response, "AppStanding") && response.AppStanding) {
-    const data = expect<{ installation_id: string; standing: AppStandingSummary[] }>(response, "AppStanding")
-    const standing = Array.isArray(data.standing) ? data.standing : []
-    const lines = standing.map((s) => `${s.standing_id} · ${s.repo} · ${s.class} · account ${s.account} · ${s.expires_at_ms === undefined ? "until revoked" : `until ${formatSafeIsoTimestamp(s.expires_at_ms)}`} · used ${s.uses}×`)
-    return { ok: true, message: lines.join("\n") || "No standing permissions for this App.", data }
+  if (hasOwn(response, "AppAgentRules") && response.AppAgentRules) {
+    const data = expect<AppAgentRules>(response, "AppAgentRules")
+    const groups = Array.isArray(data.groups) ? data.groups : []
+    const exceptions = Array.isArray(data.exceptions) ? data.exceptions : []
+    const switches = groups.map((group) => `${group.id} · ${group.name} · ${group.value}${group.value === group.start ? "" : ` (starts as ${group.start})`}`)
+    const kept = exceptions.map((exception) => {
+      const scope = Object.entries(exception.scope ?? {}).map(([field, value]) => `${field} ${value ?? "not named"}`)
+      const name = groups.find((group) => group.id === exception.group)?.name ?? exception.group
+      return `${exception.exception_id} · always for ${exception.agent_name || exception.agent_id} · ${[name, ...scope].join(" · ")} · used ${exception.uses}×`
+    })
+    return { ok: true, message: [...switches, ...kept].join("\n") || "This App says nothing about what its actions do.", data }
   }
   if (hasOwn(response, "AppFileGrantsRevoked") && response.AppFileGrantsRevoked) {
     const data = expect<{ installation_id: string; requests: number; files: number }>(response, "AppFileGrantsRevoked")
@@ -425,15 +428,12 @@ function appFailure(response: Record<string, unknown>, action?: string): ShellCo
       : action === "inbox" ? "Not found: check the App installation and route."
       : action?.startsWith("connection") ? "Not found: check the App installation and the connection id."
       : action?.startsWith("account") ? "Not found: check the App installation and the account name."
-      : action?.startsWith("standing") ? "Not found: bind the account first (app account grant), and check the App installation and the standing permission id."
       : action === "file revoke" ? "Not found: check the App installation and the file request id."
       : "App installation not found.",
     invalid_request: action === "inbox"
       ? "Invalid App request: the event must be one the App declares as incoming, and a payload must match its schema."
       : action === "account grant"
         ? "Invalid App request: the App must declare this credential, and the Vault entry must be made for HTTP use at its origin (chariox.vault.copy_for_use makes one)."
-      : action === "standing grant"
-        ? "Invalid App request: the repository must be owner/name, the expiry in the future, and the App must declare an action of this class."
       : action === "connection grant"
         ? "Invalid App request: the App's signed manifest must declare this generator under capabilities.connections."
         : "Invalid App request.",
@@ -443,6 +443,7 @@ function appFailure(response: Record<string, unknown>, action?: string): ShellCo
     reserved_publisher: "local_dev is the kernel's own publisher for Apps pushed from a developer Room; it cannot be enrolled.",
     conflict: "The request conflicts with the App's current state (for example a stale revision). Refresh and try again.",
     limit_exceeded: "An App limit was reached.",
+    person_only: "Only the person can allow this. An agent can only make it stricter.",
   }
   const code = typeof failure.code === "string" ? failure.code : ""
   return { ok: false, message: hasOwn(messages, code) ? messages[code]! : "App request failed.", data: failure }
@@ -480,7 +481,7 @@ export function formatAppViewInspection(view: AppViewInspection): string {
   const text = (value: string) => value.replace(/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/gu,
     char => "\\u" + char.charCodeAt(0).toString(16).padStart(4, "0"))
   const lines = [`${view.development ? "DEV " : ""}App ${text(view.installation_id)} · generation ${text(view.generation)} · Tab ${text(view.target_id)}`, "Signed actions:"]
-  for (const action of catalog.actions) lines.push(`${text(action.name)} · ${action.effect} · ${text(action.description)}\n  input: ${text(JSON.stringify(action.inputSchema))}${action.outputSchema ? `\n  output: ${text(JSON.stringify(action.outputSchema))}` : ""}${action.approvalReason ? `\n  approval: ${text(action.approvalReason)}` : ""}${action.confirmationView ? `\n  confirms with the person using: ${text(action.confirmationView)}` : ""}`)
+  for (const action of catalog.actions) lines.push(`${text(action.name)} · ${text(action.description)}\n  input: ${text(JSON.stringify(action.inputSchema))}${action.outputSchema ? `\n  output: ${text(JSON.stringify(action.outputSchema))}` : ""}${action.confirmationView ? `\n  confirms with the person using: ${text(action.confirmationView)}` : ""}`)
   if (!catalog.actions.length) lines.push("No signed UI actions in this release.")
   lines.push("View registrations:", ...catalog.registrations.map(action => text(JSON.stringify(action))))
   lines.push(`State: ${text(JSON.stringify(catalog.state))}`, "Coverage warnings:", ...catalog.warnings.map(warning => `${text(warning.code)}: ${text(warning.message)}`))

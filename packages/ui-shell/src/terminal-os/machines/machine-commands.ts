@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Commands for the Machines & Kernels surfaces (S5 UI actions).
 // Each command runs the component's own real React handler; no synthetic clicks.
-import { useEffect, type RefObject } from "react"
+import { useLayoutEffect, type RefObject } from "react"
 
 export type MachineCommand =
   | {
@@ -151,15 +151,22 @@ export function runMachinesTabCommand(envelope: MachineCommandEnvelope, doc: Doc
     if (window.shown() !== tab) return failMachineEnvelope(envelope, "tab_not_shown", "The tab has not changed: another window is open and asks a question first. The tab opens once it is answered.")
     mergeMachineDetail(envelope, { tab })
     if (!forTable) return
-    const result = await sendMachineCommand(doc, rest)
+    // The tab is drawn a moment before its table listens. A command nobody took changed nothing, so it can be sent again.
+    let result = await sendMachineCommand(doc, rest)
+    for (let turn = 0; turn < 20 && !result.ok && result.code === "not_applicable"; turn++) {
+      await new Promise(resolve => setTimeout(resolve, 50))
+      result = await sendMachineCommand(doc, rest)
+    }
     if (result.ok) mergeMachineDetail(envelope, result.detail ?? {})
     else failMachineEnvelope(envelope, result.code, result.message)
   })())
 }
 
-/** Listens for Machines & Kernels commands on the owning document while the component's element is mounted. */
+/** Listens for Machines & Kernels commands on the owning document while the component's element is mounted.
+ * Attached in the same commit that shows the element: the window hands a command on as soon as it sees the tab. It listens from the moment the
+ * component is on screen: a command that waited for the tab goes to its table right then. */
 export function useMachineCommands(ref: RefObject<HTMLElement | null>, run: (envelope: MachineCommandEnvelope) => void): void {
-  useEffect(() => {
+  useLayoutEffect(() => {
     const doc = ref.current?.ownerDocument
     if (!doc) return
     const listener = (event: Event) => run((event as CustomEvent<MachineCommandEnvelope>).detail)

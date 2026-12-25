@@ -13,11 +13,11 @@ import { checkEmbeddedKernelBrowserAssets } from "./check-kernel-browser-embedde
 
 const exec = promisify(execFile);
 const repoRoot = fileURLToPath(new URL("..", import.meta.url));
-const source = fileURLToPath(new URL("../apps/kernel/src/runtime/kernel_browser_assets.rs", import.meta.url));
+const source = fileURLToPath(new URL("../apps/kernel/state/src/runtime/kernel_browser_assets.rs", import.meta.url));
 
 test("MP-08/MP-09/MP-10/MP-11 embedded upload storage runs without a source checkout", async () => {
   const inventory = await readFile(source, "utf8");
-  const assets = [...inventory.matchAll(/"([^"/]+\.(?:mjs|py))",\s*include_bytes!\("([^"]+)"\)/g)];
+  const assets = [...inventory.matchAll(/"([^"/]+\.(?:mjs|py))",\s*include_bytes!\(\s*"([^"]+)"\s*\)/g)];
   const directory = await mkdtemp(path.join(tmpdir(), "chariox-embedded-upload-"));
   try {
     for (const [, name, relative] of assets) {
@@ -35,7 +35,7 @@ test("MP-08/MP-09/MP-10/MP-11 embedded upload storage runs without a source chec
 
 test("MP-08/MP-10/MP-11 embedded host imports all controller dependencies outside the checkout", async () => {
   const inventory = await readFile(source, "utf8");
-  const assets = [...inventory.matchAll(/"([^"/]+\.(?:mjs|py))",\s*include_bytes!\("([^"]+)"\)/g)];
+  const assets = [...inventory.matchAll(/"([^"/]+\.(?:mjs|py))",\s*include_bytes!\(\s*"([^"]+)"\s*\)/g)];
   assert(assets.length > 0, "native asset inventory must be present");
   const directory = await mkdtemp(path.join(tmpdir(), "chariox-embedded-browser-"));
   try {
@@ -54,7 +54,7 @@ test("MP-08/MP-10/MP-11 embedded host imports all controller dependencies outsid
 
 test("MP-08/MP-10/MP-11 mirror host imports without optional WebCodecs and compositor modules", async () => {
   const inventory = await readFile(source, "utf8");
-  const assets = [...inventory.matchAll(/"([^"/]+\.(?:mjs|py))",\s*include_bytes!\("([^"]+)"\)/g)];
+  const assets = [...inventory.matchAll(/"([^"/]+\.(?:mjs|py))",\s*include_bytes!\(\s*"([^"]+)"\s*\)/g)];
   // Visible-page fallback shares the native capture and display modules.
   const video = new Set(["kernel-browser-webcodecs.mjs", "kernel-browser-compositor.mjs"]);
   const directory = await mkdtemp(path.join(tmpdir(), "chariox-mirror-only-"));
@@ -83,7 +83,7 @@ test("OTA release check passes on complete commit and rejects missing embedded b
     GIT_CONFIG_GLOBAL: "/dev/null",
   };
   try {
-    await mkdir(path.join(fixture, "apps/kernel/src/runtime"), { recursive: true });
+    await mkdir(path.join(fixture, "apps/kernel/state/src/runtime"), { recursive: true });
     await mkdir(path.join(fixture, "apps/kernel/slice-linux-docker/docker"), { recursive: true });
     await mkdir(path.join(fixture, "scripts"), { recursive: true });
     await copyFile(
@@ -99,8 +99,8 @@ test("OTA release check passes on complete commit and rejects missing embedded b
       'import { audioReady } from "./kernel-browser-audio.mjs";\nexport const ready = audioReady;\n',
     );
     await writeFile(
-      path.join(fixture, "apps/kernel/src/runtime/kernel_browser_assets.rs"),
-      'const ASSETS: &[(&str, &[u8])] = &[\n    ("kernel-browser-host.mjs", include_bytes!("../../slice-linux-docker/docker/kernel-browser-host.mjs")),\n];\n',
+      path.join(fixture, "apps/kernel/state/src/runtime/kernel_browser_assets.rs"),
+      'const ASSETS: &[(&str, &[u8])] = &[\n    ("kernel-browser-host.mjs", include_bytes!("../../../slice-linux-docker/docker/kernel-browser-host.mjs")),\n];\n',
     );
     await exec("git", ["init", "-q"], { cwd: fixture, env: gitEnv });
     await exec("git", ["add", "."], { cwd: fixture, env: gitEnv });
@@ -113,13 +113,13 @@ test("OTA release check passes on complete commit and rejects missing embedded b
     );
 
     await writeFile(
-      path.join(fixture, "apps/kernel/src/runtime/kernel_browser_assets.rs"),
+      path.join(fixture, "apps/kernel/state/src/runtime/kernel_browser_assets.rs"),
       'const ASSETS: &[(&str, &[u8])] = &[\n' +
-        '    ("kernel-browser-host.mjs", include_bytes!("../../slice-linux-docker/docker/kernel-browser-host.mjs")),\n' +
-        '    ("kernel-browser-audio.mjs", include_bytes!("../../slice-linux-docker/docker/kernel-browser-audio.mjs")),\n' +
+        '    ("kernel-browser-host.mjs", include_bytes!("../../../slice-linux-docker/docker/kernel-browser-host.mjs")),\n' +
+        '    ("kernel-browser-audio.mjs", include_bytes!("../../../slice-linux-docker/docker/kernel-browser-audio.mjs")),\n' +
         '];\n',
     );
-    await exec("git", ["add", "apps/kernel/src/runtime/kernel_browser_assets.rs"], { cwd: fixture, env: gitEnv });
+    await exec("git", ["add", "apps/kernel/state/src/runtime/kernel_browser_assets.rs"], { cwd: fixture, env: gitEnv });
     await exec("git", ["commit", "-q", "-m", "embed audio asset"], { cwd: fixture, env: gitEnv });
     const fixedRev = (await exec("git", ["rev-parse", "HEAD"], { cwd: fixture, env: gitEnv })).stdout.trim();
 

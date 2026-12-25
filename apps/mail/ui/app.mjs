@@ -4,7 +4,10 @@
  * `chariox.view.beforeUpdate`, `chariox.view.onHandoff`, `chariox.onNavigate`),
  * global keyboard shortcuts, offline/account health banners, Undo toast, and view modules.
  */
+import { ask, closeActionModal, isActionModalOpen, openActionModal, tell } from './components/action-modal.mjs';
 import { createComposerController } from './components/composer.mjs';
+import { describeSending } from './components/outbox-words.mjs';
+import { readLink } from './components/link-address.mjs';
 import { createPhoneController } from './components/phone-controller.mjs';
 import {
   applyFolderSwitch,
@@ -15,16 +18,20 @@ import {
 } from './components/message-list.mjs';
 import { createRailView } from './components/rail.mjs';
 import { createImageLoader } from './components/image-loader.mjs';
+import { saveReceivedFile } from './components/received-files.mjs';
 import { createReaderView } from './components/reader.mjs';
 import { createSettingsController } from './components/settings.mjs';
 import { createTriageDrawerView } from './components/triage-drawer.mjs';
+import { fetchRest, hasRest } from './components/whole-message.mjs';
 import {
+  MAX_QUOTED_BYTES,
+  accountTrouble,
   applyFlagPatchToSelection,
   createRemoteImagePolicy,
-  describeAccountError,
+  draftInput,
   formatCount,
-  pluralize,
   resolveKeyboardShortcut,
+  searchesEverywhere,
 } from './components/utils.mjs';
 
 const el = (id) => document.getElementById(id);
@@ -53,6 +60,7 @@ const storedUi = loadLocalUiPrefs();
 const state = {
   revision: 0,
   offline: false,
+  notOpened: null, // { id, text }: the email pressed last, when it did not open for want of a connection
   accounts: [],
   folders: [],
   messages: [],
@@ -79,7 +87,6 @@ const state = {
     hasAttachment: false,
     sinceMs: null,
     beforeMs: null,
-    includeServer: false,
   },
   preferences: {
     hideUserAgent: true,
@@ -92,9 +99,7 @@ const state = {
     confirmDelete: false,
     undoSendDelaySeconds: 0,
     theme: 'system',
-    disabledAgentActions: [],
   },
-  availableAgentActions: [],
   uiPrefs: {
     threadedView: true,
     fontScale: 'default',
@@ -113,7 +118,7 @@ const state = {
   remoteImagePolicy: createRemoteImagePolicy([]),
   // Remote images the kernel loaded on the person's request, by address (chariox.images.load).
   loadedImages: new Map(),
-  lastUndoToken: null,
+  lastUndo: null,
   hostThemeTokens: null,
   syncing: false,
   syncingAccountId: null,
@@ -165,14 +170,16 @@ function setStatus(text) {
 }
 
 let toastTimer = null;
-function showToast(text, { undoToken = null } = {}) {
+/** `undoToken`: what the machine takes back; `undo`: what this page takes back, and says so itself. */
+function showToast(text, { undoToken = null, undo = null, tone = null } = {}) {
   const bar = el('toast-bar');
   const txt = el('toast-text');
   const undoBtn = el('btn-toast-undo');
   if (!bar || !txt) return;
   txt.textContent = text;
-  state.lastUndoToken = undoToken;
-  undoBtn?.classList.toggle('hidden', !undoToken);
+  bar.classList.toggle('tone-danger', tone === 'danger');
+  state.lastUndo = undo ?? (undoToken ? () => undoOnMachine(undoToken) : null);
+  undoBtn?.classList.toggle('hidden', !state.lastUndo);
   bar.classList.remove('hidden');
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => {
@@ -204,12 +211,27 @@ function showGlobalBanner(text, { tone = 'warn', actionLabel = null, onAction = 
   }
 }
 
+// Without a network a call waits until there is one again. Whoever only wants to look is told after a while; what the
+// person does is left waiting, so it still happens.
+const LOOKING = new Set(['view_state', 'mail_preferences', 'mail_search', 'mail_read', 'mail_draft_get']);
+const LOOKING_ENDS_MS = 8000;
+const LOOKING_ENDS_OFFLINE_MS = 2000;
+
+function withinTime(call) {
+  let timer;
+  const late = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(Object.assign(new Error('There is no connection right now.'), { code: 'OFFLINE' })), state.offline ? LOOKING_ENDS_OFFLINE_MS : LOOKING_ENDS_MS);
+  });
+  return Promise.race([call, late]).finally(() => clearTimeout(timer));
+}
+
 async function callBackend(method, input = {}) {
   if (!window.chariox?.call) {
     throw new Error('Chariox host bridge unavailable');
   }
   try {
-    const res = await window.chariox.call(method, input);
+    const call = window.chariox.call(method, input);
+    const res = await (LOOKING.has(method) ? withinTime(call) : call);
     if (state.offline) {
       state.offline = false;
       updateHealthBanner();
@@ -224,31 +246,38 @@ async function callBackend(method, input = {}) {
   }
 }
 
+/** Says on the pressed row that it did not open: the bar above the list already says why. */
+function answerOnRow(id, text = null) {
+  if (!text && !state.notOpened) return;
+  state.notOpened = text ? { id, text } : null;
+  messageList.render(state);
+}
+
 function updateHealthBanner() {
-  phoneDom?.updateOfflineBanner({ offline: state.offline, outboxPending: state.outboxPending });
+  if (!state.offline) answerOnRow(null);
   if (state.offline) {
-    showGlobalBanner('Offline mode — showing cached mail. Actions and outgoing messages are queued locally.', {
+    showGlobalBanner('You are offline. Emails open again when there is a connection, and what you send goes out then.', {
       tone: 'warn',
-      actionLabel: 'Retry sync',
+      actionLabel: 'Try again',
       onAction: () => void triggerSync(),
     });
     return;
   }
   const errored = state.accounts.find((a) => a.lastErrorCode);
   if (errored) {
-    showGlobalBanner(`${errored.displayName || errored.email}: ${describeAccountError(errored.lastErrorCode)}`, {
+    const { text, action, opens } = accountTrouble(errored);
+    showGlobalBanner(text, {
       tone: 'danger',
-      actionLabel: 'Account settings',
-      onAction: () => settings.open(state, 'accounts'),
+      actionLabel: action,
+      onAction: () => settings.open(state, opens, { account: errored }),
     });
     return;
   }
   const needsOutbox = state.outboxPending.filter((o) =>
-    ['paused_rebind', 'partial_failure', 'uncertain'].includes(o.status),
+    ['paused_rebind', 'partial_failure', 'uncertain', 'failed'].includes(o.status),
   );
   if (needsOutbox.length > 0) {
-    const verb = pluralize(needsOutbox.length, 'requires', 'require');
-    showGlobalBanner(`${formatCount(needsOutbox.length, 'Outbox message')} ${verb} your review before delivery.`, {
+    showGlobalBanner(needsOutbox.length === 1 ? describeSending(needsOutbox[0]).text : `${needsOutbox.length} messages were not sent.`, {
       tone: 'warn',
       actionLabel: 'Open Outbox',
       onAction: () => composer.openOutbox(state.outboxPending),
@@ -271,29 +300,7 @@ function mergeAccountAppearance(accounts) {
   });
 }
 
-// ---- Action Modal helper (Move / Label / Permanent Delete confirm) ----
-function openActionModal({ title, bodyEl, confirmLabel = 'Confirm', danger = false, onConfirm }) {
-  const modal = el('action-modal');
-  const titleEl = el('action-modal-title');
-  const body = el('action-modal-body');
-  const confirmBtn = el('btn-action-confirm');
-  if (!modal || !titleEl || !body || !confirmBtn) return;
-
-  titleEl.textContent = title;
-  body.replaceChildren(bodyEl);
-  confirmBtn.textContent = confirmLabel;
-  confirmBtn.className = danger ? 'btn-danger' : 'btn-primary';
-  confirmBtn.onclick = async () => {
-    modal.classList.add('hidden');
-    await onConfirm();
-  };
-  modal.classList.remove('hidden');
-}
-
-function closeActionModal() {
-  el('action-modal')?.classList.add('hidden');
-}
-
+// ---- Questions about messages ----
 function promptMoveMessages(rawIds) {
   const { messageIds } = partitionSelectionByDraft(state.messages, rawIds);
   if (messageIds.length === 0) return;
@@ -366,11 +373,11 @@ function promptPermanentDelete(rawIds) {
   if (messageIds.length === 0) return;
   const p = document.createElement('p');
   p.style.margin = '0';
-  p.textContent = `Permanently expunge ${formatCount(messageIds.length, 'message')}? This cannot be undone.`;
+  p.textContent = `Delete ${formatCount(messageIds.length, 'message')} for good? This cannot be undone.`;
   openActionModal({
-    title: 'Permanent Delete',
+    title: 'Delete for good',
     bodyEl: p,
-    confirmLabel: 'Delete permanently',
+    confirmLabel: 'Delete for good',
     danger: true,
     onConfirm: async () => {
       await callBackend('mail_delete_permanent', { messageIds });
@@ -378,7 +385,7 @@ function promptPermanentDelete(rawIds) {
       if (state.selectedMessage && messageIds.includes(state.selectedMessage.id)) {
         clearReaderSelection();
       }
-      showToast(`Permanently deleted ${formatCount(messageIds.length, 'message')}`);
+      showToast(`Deleted for good: ${formatCount(messageIds.length, 'message')}`);
       await refreshAll();
     },
   });
@@ -428,7 +435,6 @@ const rail = createRailView({
 
 const messageList = createMessageListView({
   searchInputEl: el('search-input'),
-  searchServerToggleEl: el('toggle-search-server'),
   searchAdvToggleEl: el('btn-search-adv'),
   searchAdvPanelEl: el('search-adv-panel'),
   filterFromEl: el('filter-from'),
@@ -507,14 +513,14 @@ const messageList = createMessageListView({
         if (unreadIds.length > 0) await runFlag(unreadIds, { read: true });
       } else if (action === 'send_queued') {
         await callBackend('mail_outbox_reconcile', {});
-        showToast('Flushed queued Outbox messages');
+        showToast(state.outboxPending.length ? 'Sending the waiting messages' : 'Nothing is waiting to be sent');
         await refreshAll();
       } else if (action === 'empty_trash' || action === 'empty_spam') {
         const folder = action === 'empty_trash' ? 'trash' : 'spam';
         const res = await callBackend('mail_search', { folder, limit: 200 });
         const ids = (res.messages ?? []).map((m) => m.id);
         if (ids.length === 0) {
-          showToast(`${folder} is already empty`);
+          showToast(`${action === 'empty_trash' ? 'Trash' : 'Spam'} is already empty`);
           return;
         }
         promptPermanentDelete(ids);
@@ -531,6 +537,35 @@ const imageLoader = createImageLoader({
   render: () => reader.render(state),
   notify: (text) => showToast(text),
 });
+
+async function openLink(link) {
+  if (link.compose) {
+    composer.open(state, { message: state.selectedMessage, restoreDraft: link.compose, title: 'New Message' });
+    return;
+  }
+  const answer = await window.chariox.call('host.open_link', { url: link.href }).catch(() => null);
+  if (answer?.state !== 'opened') {
+    await tell({ title: 'The link was not opened', text: `Copy this address into a browser:\n${link.href}` });
+  }
+}
+
+/** Reply, forward and edit as new: with everyone the email went to and all of its text that fits a message. */
+async function answer(mode, message) {
+  if (!message) return;
+  if (hasRest(message, ['to', 'cc']) || hasRest(message, ['text'], MAX_QUOTED_BYTES)) {
+    setStatus('Loading the whole email…');
+    try {
+      await fetchRest(callBackend, message, ['to', 'cc']);
+      await fetchRest(callBackend, message, ['text'], MAX_QUOTED_BYTES);
+    } catch (err) {
+      showToast(`The whole email could not be loaded, so nothing was opened. ${err?.message || ''}`.trim(), { tone: 'danger' });
+      return;
+    } finally {
+      setStatus('');
+    }
+  }
+  composer.open(state, { mode, message });
+}
 
 const reader = createReaderView({
   emptyEl: el('reader-empty'),
@@ -554,7 +589,7 @@ const reader = createReaderView({
     },
     onLoadImagesOnce(messageId) {
       // The person asks again: what failed for a passing reason is tried once more.
-      imageLoader.reset();
+      imageLoader.askAgain();
       state.remoteImagePolicy.loadOnce(messageId);
       reader.render(state);
     },
@@ -570,86 +605,82 @@ const reader = createReaderView({
         } else {
           state.remoteImagePolicy.allowSender(senderEmail, acct);
         }
-        showToast(`Always allowing remote images from ${senderEmail}`);
+        showToast(`Pictures from ${senderEmail} are always shown`);
         reader.render(state);
       } catch (err) {
-        showToast(err?.message || 'Failed saving remote image allowlist');
+        showToast(err?.message || 'This was not saved.', { tone: 'danger' });
       }
     },
-    onOpenExternalLink(link) {
+    async onOpenExternalLink(link) {
       if (!link?.href) return;
-      if (
-        link.deceptive &&
-        !window.confirm(
-          `This link displays "${link.text}" but points to "${link.host}". Open ${link.href}?`,
-        )
-      ) {
+      const why = {
+        text: `The link says "${link.text}" but leads to ${link.host}:`,
+        name: `The sender put a name in front of the site to hide it. The link leads to ${link.host}:`,
+        address: `This is not a usual site name. The link leads to ${link.host}:`,
+        letters: `This site's name has letters that look like other letters. The link leads to ${link.host}:`,
+      }[link.ask];
+      if (why && !(await ask({ title: 'Open this link?', text: `${why}\n${link.shown}`, confirmLabel: 'Open link' }))) return;
+      await openLink(link);
+    },
+    // A long press: the person wants to see where a link leads. Mail shows it and opens it only on their word.
+    async onShowLinkAddress(link) {
+      if (await ask({ title: 'Link address', text: link.shown, confirmLabel: 'Open link' })) await openLink(link);
+    },
+    async onLoadRest(messageId) {
+      const message = state.selectedThreadMessages.find((m) => m.id === messageId);
+      if (!message) return;
+      setStatus('Loading the whole email…');
+      try {
+        await fetchRest(callBackend, message, ['to', 'cc', 'files', 'text', 'html']);
+        message.restNotLoaded = null;
+      } catch (err) {
+        message.restNotLoaded = err;
+      } finally {
+        setStatus('');
+        reader.render(state);
+      }
+    },
+    async onSaveFile(messageId, file) {
+      setStatus(`Saving ${file.filename}…`);
+      try {
+        showToast(`Saved ${await saveReceivedFile(callBackend, messageId, file)}`);
+      } catch (err) {
+        showToast(`${file.filename} was not saved. ${err?.message || ''}`.trim(), { tone: 'danger' });
+      } finally {
+        setStatus('');
+      }
+    },
+    async onUnsubscribe({ id: messageId, listUnsubscribe }) {
+      let refused = false;
+      if (listUnsubscribe.oneClick && listUnsubscribe.http) {
+        setStatus('Unsubscribing…');
+        const res = await callBackend('mail_unsubscribe', { messageId }).catch(() => null);
+        setStatus('');
+        if (res?.unsubscribed) {
+          showToast('Unsubscribed. The list took your request.');
+          return;
+        }
+        refused = true;
+      }
+      const link = readLink(listUnsubscribe.http) ?? readLink(listUnsubscribe.mailto);
+      if (link?.compose) {
+        composer.open(state, { message: state.selectedMessage, restoreDraft: link.compose, title: 'Send this to leave the list' });
         return;
       }
-      if (window.chariox?.host?.openLink) {
-        void window.chariox.host.openLink(link.href);
-      } else {
-        showToast(`External link: ${link.href}`);
+      if (!link) {
+        showToast('This mailing list gives no address to unsubscribe.');
+        return;
       }
-    },
-    async onLoadMoreHtml(messageId, nextHtmlOffset) {
-      setStatus('Loading full HTML…');
-      try {
-        const res = await callBackend('mail_read', { messageId, htmlOffset: nextHtmlOffset });
-        const chunk = res.messages?.[0];
-        if (chunk) {
-          const target = state.selectedThreadMessages.find((m) => m.id === messageId);
-          if (target) {
-            target.sanitizedHtmlExcerpt = (target.sanitizedHtmlExcerpt || '') + (chunk.sanitizedHtmlExcerpt || '');
-            target.nextHtmlOffset = chunk.nextHtmlOffset ?? null;
-            target.sanitizedHtmlTruncated = Boolean(chunk.nextHtmlOffset != null);
-          }
-          reader.render(state);
-        }
-      } catch (err) {
-        showToast(err?.message || 'Failed loading remaining HTML');
-      } finally {
-        setStatus('');
-      }
-    },
-    async onLoadMoreBody(messageId, nextBodyOffset) {
-      setStatus('Loading full message…');
-      const res = await callBackend('mail_read', { messageId, bodyOffset: nextBodyOffset });
-      const chunk = res.messages?.[0];
-      if (chunk) {
-        const target = state.selectedThreadMessages.find((m) => m.id === messageId);
-        if (target) {
-          target.textBody = (target.textBody || '') + (chunk.textBody || '');
-          target.nextBodyOffset = chunk.nextBodyOffset;
-        }
-        reader.render(state);
-      }
-      setStatus('');
-    },
-    async onUnsubscribe(messageId) {
-      setStatus('Unsubscribing…');
-      try {
-        const res = await callBackend('mail_unsubscribe', { messageId });
-        if (res.unsubscribed) {
-          showToast('Unsubscribed via RFC 8058 one-click request.');
-        } else if (res.url) {
-          showToast(`Sender requires web unsubscribe: ${res.url}`);
-        } else {
-          showToast('No one-click unsubscribe endpoint available.');
-        }
-      } catch (err) {
-        showToast(err?.message || 'Unsubscribe failed');
-      } finally {
-        setStatus('');
-      }
+      const text = `${refused ? 'The list did not take the request. You can still leave it on its website:' : 'You leave this list on its website:'}\n${link.shown}`;
+      if (await ask({ title: 'Unsubscribe', text, confirmLabel: 'Open website' })) await openLink(link);
     },
     async onReaderAction(action) {
       const msg = state.selectedMessage;
       if (!msg) return;
-      if (action === 'reply') composer.open(state, { mode: 'reply', message: msg });
-      else if (action === 'reply_all') composer.open(state, { mode: 'reply_all', message: msg });
-      else if (action === 'forward') composer.open(state, { mode: 'forward', message: msg });
-      else if (action === 'edit_as_new') composer.open(state, { mode: 'edit_as_new', message: msg });
+      if (action === 'reply') await answer('reply', msg);
+      else if (action === 'reply_all') await answer('reply_all', msg);
+      else if (action === 'forward') await answer('forward', msg);
+      else if (action === 'edit_as_new') await answer('edit_as_new', msg);
       else if (action === 'archive') await runArchive([msg.id]);
       else if (action === 'delete') await runDelete([msg.id]);
       else if (action === 'delete_permanent') promptPermanentDelete([msg.id]);
@@ -687,6 +718,8 @@ const composer = createComposerController({
   readReceiptEl: el('cmp-read-receipt'),
   scheduleInputEl: el('cmp-schedule'),
   autosaveStatusEl: el('compose-autosave'),
+  problemEl: el('compose-problem'),
+  noticeEl: el('toast-bar'),
   correspondentDatalistEl: el('correspondent-list'),
   saveDraftBtnEl: el('btn-save-draft'),
   discardBtnEl: el('btn-discard-draft'),
@@ -716,17 +749,35 @@ const composer = createComposerController({
       showToast('Draft saved');
       void refreshAll();
     },
-    onDraftDiscarded: () => showToast('Draft discarded'),
-    onSent: (res) => {
-      showToast(res?.sent ? 'Message sent' : `Message queued (${res?.status || 'outbox'})`);
-      void refreshAll();
+    onDraftDiscarded: function offer(written) {
+      showToast('Draft discarded', { undo: async () => { if (!(await composer.bringBack(state, written))) offer(written); } });
     },
-    onOutboxUpdated: async () => {
+    onUnsavedChanges: (unsaved) => window.chariox?.view?.setUnsavedChanges?.(unsaved),
+    onSent: async (res) => {
+      const { text } = describeSending(res);
+      const refused = ['partial_failure', 'uncertain', 'failed'].includes(res.status);
+      if (!refused) showToast(text);
+      await refreshAll();
+      // The bar above the list says it and stays; the same words again would only cover the buttons.
+      if (refused && el('global-banner-text').textContent !== text) showToast(text, { tone: 'danger' });
+    },
+    onOutboxUpdated: async (done, { edit = false } = {}) => {
+      if (edit && done?.draftId) {
+        await refreshAll();
+        await openDraftById(done.draftId);
+        return;
+      }
+      if (done?.draftId) showToast('Moved to Drafts');
+      else if (done?.status && done.status !== 'sent') showToast(describeSending(done).text);
+      else if (done?.status) showToast(done.outboxId && done.sent ? 'Message sent' : 'Noted as sent');
       await refreshAll();
       composer.renderOutboxDrawer(state.outboxPending);
     },
   },
 });
+
+// Accounts whose mail server let them in, while their first mail is still coming.
+const letIn = new Set();
 
 const settings = createSettingsController({
   modalEl: el('settings-modal'),
@@ -743,12 +794,14 @@ const settings = createSettingsController({
     onTabChange: () => settings.render(state),
     onAccountsChanged: (detail) => {
       if (detail?.added) {
-        settings.close();
-        state.syncingAccountId = detail.accountId || null;
-        setStatus('Syncing…');
-        renderAll();
+        // The form stays until the mail server has let the account in, or says why not.
+        letIn.delete(detail.accountId);
+        void refreshAll();
+        return;
       }
-      void refreshAll();
+      void refreshAll().then(() => {
+        if (settings.isOpen()) settings.render(state);
+      });
     },
     async onUpdateAccountAppearance(accountId, patch) {
       state.accountAppearance[accountId] = {
@@ -768,14 +821,14 @@ const settings = createSettingsController({
             state.identitiesByAccount[accountId] = [patch.identity];
           }
         } catch (err) {
-          showToast(err?.message || 'Failed saving account identity');
+          showToast(err?.message || 'The account was not saved.', { tone: 'danger' });
           return;
         }
       }
       state.accounts = mergeAccountAppearance(state.accounts);
       persistLocalPrefs();
       renderAll();
-      showToast('Account appearance & identity saved');
+      showToast('Account saved');
     },
     onUpdatePreferences: (patch) => void updatePreferences(patch),
     onUpdateUiPrefs(patch) {
@@ -799,32 +852,13 @@ const settings = createSettingsController({
             state.remoteImagePolicy.revokeSender(senderAddress, accountId);
           }
         } catch (err) {
-          showToast(err?.message || 'Failed updating remote image allowlist');
+          showToast(err?.message || 'This was not saved.', { tone: 'danger' });
           return;
         }
       } else {
         state.remoteImagePolicy.revokeSender(senderAddress);
       }
       reader.render(state);
-    },
-    onExportSettings() {
-      const payload = {
-        schema: 'chariox.mail.settings.v1',
-        exportedAt: new Date().toISOString(),
-        preferences: state.preferences,
-        uiPrefs: state.uiPrefs,
-        accountAppearance: state.accountAppearance,
-        identitiesByAccount: state.identitiesByAccount,
-        allowedImageSenders: state.remoteImagePolicy.listAllowedSenders(),
-      };
-      const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = 'chariox-mail-settings.json';
-      a.click();
-      URL.revokeObjectURL(url);
-      showToast('Exported non-secret settings JSON');
     },
     async onImportSettings(parsed) {
       if (parsed.preferences) await updatePreferences(parsed.preferences);
@@ -838,14 +872,13 @@ const settings = createSettingsController({
       applyDocumentTokens();
       renderAll();
       settings.render(state);
-      showToast('Settings imported (re-authenticate accounts in Vault as needed)');
+      showToast('Settings imported. Sign in to an account again if it asks for it.');
     },
   },
 });
 
 // ---- Core Actions & State Refresh ----
 let phoneController = null;
-let phoneDom = null;
 
 function setMobilePane(pane) {
   if (phoneController) {
@@ -892,8 +925,13 @@ async function updatePreferences(patch) {
     applyDocumentTokens();
     renderAll();
     if (settings.isOpen()) settings.render(state);
-    showToast(`Failed saving preferences: ${err?.message || 'unknown error'}`);
+    showToast(`The setting was not saved. ${err?.message || ''}`.trim(), { tone: 'danger' });
   }
+}
+
+function flagged({ read, starred }) {
+  if (read !== undefined) return read ? 'Marked as read' : 'Marked as unread';
+  return starred ? 'Star added' : 'Star removed';
 }
 
 async function runFlag(rawIds, flagPatch) {
@@ -902,7 +940,7 @@ async function runFlag(rawIds, flagPatch) {
   const res = await callBackend('mail_flag', { messageIds, ...flagPatch });
   applyFlagPatchToSelection(state, messageIds, flagPatch);
   reader.render(state);
-  showToast('Updated message flags', { undoToken: res?.undoToken });
+  showToast(flagged(flagPatch), { undoToken: res?.undoToken });
   await refreshAll();
 }
 
@@ -928,13 +966,16 @@ async function runDelete(rawIds) {
         : draftIds.length > 0
           ? `Discard ${formatCount(draftIds.length, 'draft')}?`
           : `Move ${formatCount(messageIds.length, 'message')} to Trash?`;
-    if (!window.confirm(promptText)) return;
+    const confirmLabel = draftIds.length === 0 ? 'Move to Trash' : messageIds.length === 0 ? 'Discard' : 'Delete';
+    if (!(await ask({ title: 'Delete', text: promptText, confirmLabel, danger: true }))) return;
   }
-  let discarded = 0;
+  const discardedDrafts = [];
   for (const draftId of draftIds) {
+    const draft = await callBackend('mail_draft_get', { draftId }).catch(() => null);
     const res = await callBackend('mail_undo', { undoToken: `draft:${draftId}` });
-    if (res?.undone) discarded += 1;
+    if (res?.undone) discardedDrafts.push(draft);
   }
+  const discarded = discardedDrafts.length;
   let moveRes = null;
   if (messageIds.length > 0) {
     moveRes = await callBackend('mail_delete', { messageIds });
@@ -945,13 +986,20 @@ async function runDelete(rawIds) {
   }
   if (discarded > 0 && messageIds.length > 0) {
     showToast(`Discarded ${formatCount(discarded, 'draft')} and moved ${formatCount(moveRes?.moved ?? messageIds.length, 'message')} to Trash`, {
-      undoToken: moveRes?.undoToken ?? null,
+      undo: () => restoreDrafts(discardedDrafts, moveRes?.undoToken),
     });
   } else if (discarded > 0) {
-    showToast(`Discarded ${formatCount(discarded, 'draft')}`);
+    showToast(`Discarded ${formatCount(discarded, 'draft')}`, { undo: () => restoreDrafts(discardedDrafts) });
   } else if (messageIds.length > 0) {
     showToast(`Moved ${formatCount(moveRes?.moved ?? messageIds.length, 'message')} to Trash`, { undoToken: moveRes?.undoToken });
   }
+  await refreshAll();
+}
+
+async function restoreDrafts(drafts, undoToken = null) {
+  for (const draft of drafts) if (draft) await callBackend('mail_draft', draftInput(draft));
+  if (undoToken) await callBackend('mail_undo', { undoToken });
+  showToast('Undone');
   await refreshAll();
 }
 
@@ -978,13 +1026,14 @@ function advanceAfterRemoval(removedId) {
 
 let lastAppliedAgentComposeKey = null;
 
-async function openDraftById(draftId, { title = null } = {}) {
+async function openDraftById(draftId, { title = null, rowId = null } = {}) {
   if (!draftId) return false;
   let hydrated;
   try {
     hydrated = await callBackend('mail_draft_get', { draftId });
   } catch (err) {
-    showToast(err?.message || 'Draft is no longer available');
+    if (rowId && state.offline) answerOnRow(rowId, 'Not opened: no connection.');
+    else showToast(err?.message || 'Draft is no longer available', { tone: 'danger' });
     return false;
   }
   if (composer.isOpen()) {
@@ -1013,13 +1062,17 @@ async function applyAgentComposeDraft(draftId, draftVersion, { force = false } =
   if (opened) lastAppliedAgentComposeKey = key;
 }
 
+let openingTurn = 0;
+
 async function openConversation(msg) {
   imageLoader.reset();
   if (!msg) return;
+  answerOnRow(msg.id, state.offline ? 'Opening…' : null);
   if (msg.isLocalDraft && msg.draftId) {
-    await openDraftById(msg.draftId);
+    if (await openDraftById(msg.draftId, { rowId: msg.id })) answerOnRow(msg.id);
     return;
   }
+  const turn = ++openingTurn;
   setStatus('Opening…');
   try {
     const isThread = state.uiPrefs.threadedView !== false && Boolean(msg.threadId);
@@ -1030,7 +1083,6 @@ async function openConversation(msg) {
       for (let page = 0; page < 25; page += 1) {
         const res = await callBackend('mail_read', {
           threadId: msg.threadId,
-          markRead: page === 0,
           messageCursor: cursor,
           messageLimit: 20,
         });
@@ -1041,11 +1093,16 @@ async function openConversation(msg) {
         cursor = res.nextMessageCursor;
       }
     } else {
-      const res = await callBackend('mail_read', { messageId: msg.id, markRead: true });
+      const res = await callBackend('mail_read', { messageId: msg.id });
       if (res.threadId) threadId = res.threadId;
       msgs.push(...(res.messages ?? []));
     }
-    if (msgs.length === 0) return;
+    if (msgs.length === 0) {
+      answerOnRow(null);
+      return;
+    }
+    const openedIds = msgs.map((m) => m.id);
+    for (const m of msgs) m.unread = false;
 
     // Sort oldest -> newest so conversation reads chronologically and newest is selected by default.
     msgs.sort((a, b) => (a.dateMs || 0) - (b.dateMs || 0));
@@ -1053,35 +1110,36 @@ async function openConversation(msg) {
     const clicked = msgs.find((m) => m.id === msg.id);
     const selected = isThread ? newest : (clicked || newest);
 
-    // Fetch remaining HTML chunks for the active message up to 512 KiB so newsletters never cut off.
-    let htmlChunksFetched = 0;
-    while (
-      selected.nextHtmlOffset != null &&
-      htmlChunksFetched < 16 &&
-      (selected.sanitizedHtmlExcerpt || '').length < 512 * 1024
-    ) {
-      const more = await callBackend('mail_read', {
-        messageId: selected.id,
-        htmlOffset: selected.nextHtmlOffset,
-      });
-      const chunk = more.messages?.[0];
-      if (!chunk || !chunk.sanitizedHtmlExcerpt) break;
-      selected.sanitizedHtmlExcerpt = (selected.sanitizedHtmlExcerpt || '') + chunk.sanitizedHtmlExcerpt;
-      selected.nextHtmlOffset = chunk.nextHtmlOffset ?? null;
-      selected.sanitizedHtmlTruncated = Boolean(chunk.nextHtmlOffset != null);
-      htmlChunksFetched += 1;
-    }
+    // Everyone it went to, all its files, and enough of the text that a newsletter is never cut off.
+    // When a later piece does not come, the person still gets what is here, and the button for the rest.
+    selected.restNotLoaded = await fetchRest(callBackend, selected, ['to', 'cc', 'files'])
+      .then(() => fetchRest(callBackend, selected, [selected.sanitizedHtmlExcerpt ? 'html' : 'text'], 512 * 1024))
+      .then(() => null, (err) => err);
 
+    // The person has pressed another mail since.
+    if (turn !== openingTurn) return;
+    state.notOpened = null;
     state.selectedThreadId = threadId;
     state.selectedThreadMessages = msgs;
     state.selectedMessage = selected;
     reader.resetOverrides();
     setMobilePane('reader');
     renderAll();
+    // Also the ones already read elsewhere: this is what clears their notifications.
+    try {
+      for (let i = 0; i < openedIds.length; i += 200) {
+        await callBackend('mail_flag', { messageIds: openedIds.slice(i, i + 200), read: true });
+      }
+    } catch (err) {
+      showToast(`This mail was not marked as read. ${err?.message || ''}`.trim(), { tone: 'danger' });
+    }
     void refreshMessages();
     setStatus('');
   } catch (err) {
-    setStatus(err?.message || 'Read error');
+    if (turn !== openingTurn) return;
+    setStatus('');
+    if (state.offline) answerOnRow(msg.id, 'Not opened: no connection.');
+    else showToast(`This mail was not opened. ${err?.message || ''}`.trim(), { tone: 'danger' });
   }
 }
 
@@ -1094,13 +1152,13 @@ async function refreshMessages() {
   const effectiveAccount = f.accountId || (!state.unifiedInbox ? state.selectedAccountId : null);
   const effectiveFolder = f.folder || state.selectedFolder;
   if (effectiveAccount) input.accountId = effectiveAccount;
-  if (effectiveFolder) input.folder = effectiveFolder;
+  if (searchesEverywhere(state)) input.everywhere = true;
+  else if (effectiveFolder) input.folder = effectiveFolder;
   if (f.query) input.query = f.query;
   if (f.from) input.from = f.from;
   if (f.to) input.to = f.to;
   if (f.sinceMs) input.sinceMs = f.sinceMs;
   if (f.beforeMs) input.beforeMs = f.beforeMs;
-  if (f.includeServer) input.includeServer = true;
   if (f.unreadOnly || state.quickFilter === 'unread') input.unreadOnly = true;
   if (f.starredOnly || state.quickFilter === 'starred') input.starredOnly = true;
   if (f.hasAttachment || state.quickFilter === 'attachments') input.hasAttachment = true;
@@ -1137,12 +1195,6 @@ async function refreshAll({ skipAgentCompose = false } = {}) {
     if (Array.isArray(view.remoteImageAllowlist)) {
       state.remoteImagePolicy.replaceAllowedEntries(view.remoteImageAllowlist);
     }
-    if (Array.isArray(view.availableAgentActions)) {
-      state.availableAgentActions = view.availableAgentActions;
-    }
-    if (Array.isArray(view.disabledAgentActions)) {
-      state.preferences = { ...state.preferences, disabledAgentActions: view.disabledAgentActions };
-    }
     if (prefRes?.preferences) {
       state.preferences = { ...state.preferences, ...prefRes.preferences };
       applyDocumentTokens();
@@ -1153,10 +1205,12 @@ async function refreshAll({ skipAgentCompose = false } = {}) {
     if (Array.isArray(prefRes?.remoteImageAllowlist)) {
       state.remoteImagePolicy.replaceAllowedEntries(prefRes.remoteImageAllowlist);
     }
+    composer.accountsLoaded(state);
+    const connected = settings.followNewAccount(state.accounts, letIn);
+    if (connected) showToast(`Connected ${connected}`);
     updateHealthBanner();
     state.syncing = manualSyncInFlight;
     state.syncingAccountId = manualSyncInFlight ? manualSyncAccountId : null;
-    phoneDom?.updateOfflineBanner({ offline: state.offline, outboxPending: state.outboxPending });
     renderAll();
     await refreshMessages();
     if (!skipAgentCompose && view.activeComposeDraft?.draftId) {
@@ -1191,7 +1245,7 @@ async function triggerSync() {
     state.syncing = false;
     state.syncingAccountId = null;
     messageList.render(state);
-    setStatus(err?.message || 'Sync error');
+    setStatus(err?.message || 'The mail could not be fetched.');
   }
 }
 
@@ -1228,14 +1282,18 @@ el('btn-action-cancel')?.addEventListener('click', closeActionModal);
 el('btn-banner-dismiss')?.addEventListener('click', () => showGlobalBanner(''));
 el('btn-toast-close')?.addEventListener('click', () => el('toast-bar')?.classList.add('hidden'));
 el('btn-toast-undo')?.addEventListener('click', async () => {
-  if (!state.lastUndoToken) return;
-  const tok = state.lastUndoToken;
-  state.lastUndoToken = null;
+  const undo = state.lastUndo;
+  if (!undo) return;
+  state.lastUndo = null;
   el('toast-bar')?.classList.add('hidden');
-  await callBackend('mail_undo', { undoToken: tok });
-  showToast('Action undone');
-  await refreshAll();
+  await undo();
 });
+
+async function undoOnMachine(undoToken) {
+  await callBackend('mail_undo', { undoToken });
+  showToast('Undone');
+  await refreshAll();
+}
 
 el('btn-clear-search')?.addEventListener('click', () => {
   el('search-input').value = '';
@@ -1243,11 +1301,10 @@ el('btn-clear-search')?.addEventListener('click', () => {
   el('filter-to').value = '';
   el('filter-after').value = '';
   el('filter-before').value = '';
-  el('toggle-search-server').checked = false;
   state.searchFilters = {
     rawQuery: '', query: '', from: '', to: '', folder: '', accountId: '',
     unreadOnly: false, starredOnly: false, hasAttachment: false,
-    sinceMs: null, beforeMs: null, includeServer: false,
+    sinceMs: null, beforeMs: null,
   };
   void refreshMessages();
 });
@@ -1277,17 +1334,17 @@ document.addEventListener('keydown', (event) => {
     settings.isOpen() ||
     !el('outbox-modal')?.classList.contains('hidden') ||
     !el('raw-headers-modal')?.classList.contains('hidden') ||
-    !el('action-modal')?.classList.contains('hidden');
+    isActionModalOpen();
 
   const action = resolveKeyboardShortcut(event, { modalOpen });
   if (!action) return;
 
   if (action === 'escape') {
-    if (composer.isOpen()) void composer.requestClose();
+    if (isActionModalOpen()) closeActionModal();
+    else if (composer.isOpen()) void composer.requestClose();
     else if (settings.isOpen()) settings.close();
     else if (!el('outbox-modal')?.classList.contains('hidden')) el('outbox-modal')?.classList.add('hidden');
     else if (!el('raw-headers-modal')?.classList.contains('hidden')) el('raw-headers-modal')?.classList.add('hidden');
-    else if (!el('action-modal')?.classList.contains('hidden')) closeActionModal();
     else if (state.selectedIds.size > 0) {
       state.selectedIds.clear();
       messageList.render(state);
@@ -1332,13 +1389,13 @@ document.addEventListener('keydown', (event) => {
       break;
     }
     case 'reply':
-      if (state.selectedMessage) composer.open(state, { mode: 'reply', message: state.selectedMessage });
+      void answer('reply', state.selectedMessage);
       break;
     case 'reply_all':
-      if (state.selectedMessage) composer.open(state, { mode: 'reply_all', message: state.selectedMessage });
+      void answer('reply_all', state.selectedMessage);
       break;
     case 'forward':
-      if (state.selectedMessage) composer.open(state, { mode: 'forward', message: state.selectedMessage });
+      void answer('forward', state.selectedMessage);
       break;
     case 'compose':
       composer.open(state, { mode: 'new' });
@@ -1354,7 +1411,7 @@ document.addEventListener('keydown', (event) => {
       el('search-input')?.select();
       break;
     case 'undo':
-      if (state.lastUndoToken) el('btn-toast-undo')?.click();
+      if (state.lastUndo) el('btn-toast-undo')?.click();
       break;
     case 'help':
       showToast('Shortcuts: j/k next/prev · c compose · r reply · a reply all · f forward · e archive · # delete · s star · / search · u undo');
@@ -1369,6 +1426,12 @@ if (window.chariox?.view?.beforeUpdate) {
     return flushed || undefined;
   });
 }
+
+// What is typed is saved before the window closes, and as soon as the person looks at something else.
+window.chariox?.view?.beforeClose?.(() => composer.saveUnsaved());
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) void composer.saveUnsaved();
+});
 
 function handleHandoffRestore(restore) {
   if (!restore?.draft) return;
@@ -1404,7 +1467,7 @@ if (window.chariox?.onNavigate) {
       settings.open(state, nav.params?.tab || 'setup');
     } else if (nav.route === 'notification_action' && nav.params && phoneController) {
       void phoneController.handleNotificationAction(nav.params).then(() => refreshAll()).catch((err) => {
-        showToast(err?.message || 'Notification action failed');
+        showToast(err?.message || 'That did not work.', { tone: 'danger' });
       });
     }
   });
@@ -1438,6 +1501,7 @@ async function startChangeFeedLoop() {
       errorDelayMs = CHANGE_FEED_ERROR_MIN_MS;
       if (feed?.dropped || (Array.isArray(feed?.changes) && feed.changes.length > 0)) {
         state.revision = feed.latest ?? state.revision;
+        for (const change of feed.changes ?? []) if (change?.delta?.kind === 'account_connected') letIn.add(change.delta.detail?.accountId);
         const composeDelta = Array.isArray(feed.changes)
           ? feed.changes.findLast((c) => c?.delta?.kind === 'open_compose' || c?.delta?.kind === 'close_compose')
           : null;
@@ -1496,12 +1560,11 @@ phoneController = createPhoneController({
   onSwipeExecuted: () => void refreshAll(),
   onToast: (msg, opts) => showToast(msg, opts),
 });
-phoneDom = phoneController.bindDom({
+phoneController.bindDom({
   shellEl: el('mail-shell'),
   fabEl: el('btn-mobile-fab'),
   listScrollEl: el('message-list'),
   pullIndicatorEl: el('ptr-indicator'),
-  offlineBannerEl: el('phone-offline-bar'),
 });
 if (typeof window !== 'undefined') {
   window.addEventListener('online', () => {

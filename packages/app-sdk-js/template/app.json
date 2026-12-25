@@ -9,7 +9,7 @@
     "keyId": "developer-1",
     "name": "Local Developer"
   },
-  "appContractVersion": 2,
+  "appContractVersion": 3,
   "resourcePolicy": "chariox.app.resources.v1",
   "brokerContract": "1.0.0",
   "requiredFeatures": [
@@ -28,5 +28,9 @@
     "entry": "ui/index.html"
   },
   "tools": "schemas/tools.json",
+  "agentActions": [
+    { "id": "read", "name": "See todos", "does": "read", "actions": ["list"] },
+    { "id": "change", "name": "Add todos", "does": "change", "actions": ["add"] }
+  ],
   "capabilities": {}
 }

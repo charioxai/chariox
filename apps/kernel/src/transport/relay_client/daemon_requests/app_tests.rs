@@ -3,6 +3,7 @@ use crate::durable_state::apps::AppRegistryMutation;
 use crate::local::{AppInstallationRequest, ListAppInstallationsRequest, LocalDaemonResponse};
 use chariox_app_runtime::installation::ReleaseMetadata;
 
+#[cfg(feature = "test-group-surface")]
 #[tokio::test]
 async fn request_decode_refusal_uses_existing_relay_message_field() {
     let root = TestRoot::new();
@@ -58,6 +59,7 @@ async fn request_decode_refusal_uses_existing_relay_message_field() {
     }
 }
 
+#[cfg(feature = "test-group-surface")]
 #[tokio::test]
 async fn removed_request_over_relay_returns_decode_refusal_not_decrypt_prefix() {
     let root = TestRoot::new();
@@ -203,6 +205,18 @@ pub(crate) async fn forwarded_answer(
     command_id: &str,
     request: LocalDaemonRequest,
 ) -> Result<serde_json::Value, String> {
+    forwarded_answer_asked(router, owner, grant_id, command_id, false, request).await
+}
+
+/// The same, with the origin's word whether the person asked the agent there.
+pub(crate) async fn forwarded_answer_asked(
+    router: &CommandRouter,
+    owner: &str,
+    grant_id: &str,
+    command_id: &str,
+    person_asked: bool,
+    request: LocalDaemonRequest,
+) -> Result<serde_json::Value, String> {
     let outcome = dispatch_on_behalf_of(
         router,
         &AtomicU64::new(1),
@@ -217,6 +231,7 @@ pub(crate) async fn forwarded_answer(
             grant_id: grant_id.into(),
             harness: "claude".into(),
             assistant: false,
+            person_asked,
         },
         "paired-gateway-key",
     )
@@ -275,6 +290,7 @@ async fn refused(
     );
 }
 
+#[cfg(feature = "test-group-surface")]
 #[tokio::test]
 async fn app_relay_replays_reauthorize_the_owner_and_read_current_installations() {
     let root = TestRoot::new();
@@ -291,6 +307,7 @@ async fn app_relay_replays_reauthorize_the_owner_and_read_current_installations(
     let empty = LocalDaemonResponse::AppInstallationsListed {
         installations: vec![],
         next_cursor: None,
+        builtin_apps_missing: None,
     };
     assert_eq!(
         dispatch(&router, &cache, Some("alice"), list.clone(), "list").await,
@@ -341,6 +358,7 @@ async fn app_relay_replays_reauthorize_the_owner_and_read_current_installations(
     }
 }
 
+#[cfg(feature = "test-group-surface")]
 #[tokio::test]
 async fn app_relay_upload_replays_preserve_owner_offset_and_abort_receipt() {
     use crate::local::{
@@ -438,6 +456,7 @@ async fn app_relay_upload_replays_preserve_owner_offset_and_abort_receipt() {
     );
 }
 
+#[cfg(feature = "test-group-surface")]
 #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
 #[tokio::test]
 async fn app_worker_and_automation_requests_are_owner_scoped_and_need_no_worker() {
@@ -572,6 +591,7 @@ async fn app_worker_and_automation_requests_are_owner_scoped_and_need_no_worker(
     );
 }
 
+#[cfg(feature = "test-group-surface")]
 #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
 #[tokio::test]
 async fn uninstall_is_owner_scoped_generation_checked_and_deactivates() {
@@ -672,6 +692,7 @@ async fn uninstall_is_owner_scoped_generation_checked_and_deactivates() {
     assert!(!worker.enabled);
 }
 
+#[cfg(feature = "test-group-surface")]
 #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
 #[tokio::test]
 async fn app_logs_are_owner_scoped_and_page_by_sequence() {
@@ -731,6 +752,7 @@ async fn app_logs_are_owner_scoped_and_page_by_sequence() {
     refused(&router, &cache, Some("bob"), logs(None), "logs-bob").await;
 }
 
+#[cfg(feature = "test-group-surface")]
 #[test]
 fn app_uninstall_replay_returns_receipt_without_second_generation_change() {
     std::thread::Builder::new()
@@ -839,6 +861,7 @@ async fn uninstall_replay() {
     );
 }
 
+#[cfg(feature = "test-group-surface")]
 #[test]
 fn rejected_app_requests_cannot_exhaust_another_owners_receipts() {
     std::thread::Builder::new()
@@ -914,6 +937,7 @@ async fn rejected_app_requests() {
 
 /// V-RUN-03: exercise durable restart admission through the shared relay status
 /// response without spawning a provider, App worker, or live kernel service.
+#[cfg(feature = "test-group-surface")]
 #[tokio::test]
 async fn app_quarantine_status_survives_the_relay_boundary_and_explicit_start_clears_it() {
     use crate::{
@@ -1061,6 +1085,7 @@ async fn app_quarantine_status_survives_the_relay_boundary_and_explicit_start_cl
     assert!(worker.failure.is_none());
 }
 
+#[cfg(feature = "test-group-surface")]
 #[test]
 fn full_receipt_journal_uninstalls_and_fences_replayed_generation() {
     std::thread::Builder::new()
@@ -1163,6 +1188,7 @@ fn full_receipt_journal_uninstalls_and_fences_replayed_generation() {
         .unwrap();
 }
 
+#[cfg(feature = "test-group-surface")]
 #[tokio::test]
 async fn md3_browser_relay_replay_binds_user_and_rechecks_admission() {
     let root = TestRoot::new();
@@ -1249,6 +1275,7 @@ async fn md3_browser_relay_replay_binds_user_and_rechecks_admission() {
     }
 }
 
+#[cfg(feature = "test-group-surface")]
 #[tokio::test]
 async fn md5_relay_cached_browser_observations_obey_current_vault_policy() {
     for pixels in [false, true] {
@@ -1326,6 +1353,7 @@ async fn md5_relay_cached_browser_observations_obey_current_vault_policy() {
     }
 }
 
+#[cfg(feature = "test-group-surface")]
 #[test]
 fn self_host_pairing_admits_encrypted_requests_without_cloud_and_revokes_the_key() {
     std::thread::Builder::new()
@@ -1513,6 +1541,7 @@ fn self_host_pairing_admits_encrypted_requests_without_cloud_and_revokes_the_key
 
 mod terminal_pairing;
 
+#[cfg(feature = "test-group-surface")]
 #[tokio::test]
 async fn three_megabyte_prompt_attachment_reaches_relay_dispatch() {
     let root = TestRoot::new();
@@ -1557,6 +1586,7 @@ async fn three_megabyte_prompt_attachment_reaches_relay_dispatch() {
     );
 }
 
+#[cfg(feature = "test-group-surface")]
 #[tokio::test]
 async fn oversized_request_is_refused_before_crypto_decode() {
     let root = TestRoot::new();
@@ -1586,6 +1616,7 @@ async fn oversized_request_is_refused_before_crypto_decode() {
 
 // MP-08 / MP-09 / MP-10 / MP-11: a fast successful relay request writes no log line;
 // a failed one writes one.
+#[cfg(feature = "test-group-surface")]
 #[tokio::test]
 async fn relay_requests_log_only_failures_and_slow_successes() {
     let root = TestRoot::new();
@@ -1640,6 +1671,7 @@ async fn relay_requests_log_only_failures_and_slow_successes() {
 
 // MP-08 / MP-10 / MP-11: a terminal paired over a private relay acts for the kernel owner, so
 // the sessions the owner created (under the retained profile's user id) stay visible to it.
+#[cfg(feature = "test-group-surface")]
 #[test]
 fn paired_terminal_on_a_private_relay_lists_and_attaches_the_owners_session() {
     std::thread::Builder::new()
@@ -1813,6 +1845,7 @@ fn paired_terminal_on_a_private_relay_lists_and_attaches_the_owners_session() {
 
 // MP-08 / MP-09 / MP-10 / MP-11: an answer a gateway forwards for an external agent is that
 // agent's, not a paired terminal's, in the audit record and in how the decision closed.
+#[cfg(feature = "test-group-surface")]
 #[tokio::test]
 async fn a_decision_answered_through_the_gateway_is_the_external_agents() {
     let root = TestRoot::new();
@@ -1840,6 +1873,7 @@ async fn a_decision_answered_through_the_gateway_is_the_external_agents() {
         grant_id: "grant-that-lives-at-the-origin".into(),
         harness: "claude".into(),
         assistant: false,
+        person_asked: false,
     };
     let outcome = dispatch_on_behalf_of(
         &router,
@@ -1874,6 +1908,7 @@ async fn a_decision_answered_through_the_gateway_is_the_external_agents() {
 // an agent are that agent's on this kernel, never the person's: refused as from an agent. Only
 // the person's own gateway grant (`owner:`) reaches them as the person. Before, an agent that
 // named another machine ran its App call there as the person, with none of the App's cards.
+#[cfg(feature = "test-group-surface")]
 #[tokio::test]
 async fn the_persons_app_views_forwarded_for_an_agent_are_the_agents() {
     let root = TestRoot::new();
@@ -1889,6 +1924,7 @@ async fn the_persons_app_views_forwarded_for_an_agent_are_the_agents() {
             grant_id: grant_id.into(),
             harness: "codex".into(),
             assistant: false,
+            person_asked: false,
         };
         // The paired gateway's terminal class, as a forwarded request arrives.
         let mut terminal = KernelCaller::for_relay_request(Some(caller(&owner)));
@@ -1938,6 +1974,7 @@ async fn the_persons_app_views_forwarded_for_an_agent_are_the_agents() {
 // one of the owner's assistants, from its own record) is the remote assistant's: admitted to the
 // person's App views, its call through the gated path. The flag from anything but an agent's run
 // (`reach:`) changes nothing.
+#[cfg(feature = "test-group-surface")]
 #[tokio::test]
 async fn the_persons_app_views_forwarded_for_an_assistant_are_the_assistants() {
     let root = TestRoot::new();
@@ -1952,6 +1989,7 @@ async fn the_persons_app_views_forwarded_for_an_assistant_are_the_assistants() {
             grant_id: grant_id.into(),
             harness: "codex".into(),
             assistant,
+            person_asked: false,
         };
         let mut terminal = KernelCaller::for_relay_request(Some(caller(&owner)));
         terminal.connection_class = Some(crate::local::KernelConnectionClass::Terminal);
@@ -2006,6 +2044,7 @@ async fn the_persons_app_views_forwarded_for_an_assistant_are_the_assistants() {
 /// Row 1176 review: a remote assistant's App call runs in the gateway's receipt ledger, so a
 /// retried delivery of one command id is answered from its receipt (one effect) and the origin
 /// can ask what happened.
+#[cfg(feature = "test-group-surface")]
 #[tokio::test]
 async fn a_remote_assistants_app_call_is_one_receipt_in_the_gateway_ledger() {
     let root = TestRoot::new();
@@ -2019,6 +2058,7 @@ async fn a_remote_assistants_app_call_is_one_receipt_in_the_gateway_ledger() {
         grant_id: "reach:provider-run-1".into(),
         harness: "codex".into(),
         assistant: true,
+        person_asked: false,
     };
     let forward = |command_id: &str, request: LocalDaemonRequest| {
         let mut terminal = KernelCaller::for_relay_request(Some(caller(&owner)));
@@ -2075,6 +2115,7 @@ async fn a_remote_assistants_app_call_is_one_receipt_in_the_gateway_ledger() {
     );
 }
 
+#[cfg(feature = "test-group-surface")]
 #[tokio::test]
 async fn gateway_forwarded_agent_texts_need_the_persons_approval_and_rules_stay_theirs() {
     use crate::local::{
@@ -2099,7 +2140,7 @@ async fn gateway_forwarded_agent_texts_need_the_persons_approval_and_rules_stay_
 
     let send_req = LocalDaemonRequest::Messages(MessagesRequest {
         command: MessagesCommand::Send {
-            to: "+15550000999".into(),
+            to: "+12025550999".into(),
             body: "Spoofed over gateway".into(),
         },
     });
@@ -2111,7 +2152,7 @@ async fn gateway_forwarded_agent_texts_need_the_persons_approval_and_rules_stay_
                     instruction: String::new(),
                 },
                 contact_rules: vec![SmsContactRule {
-                    peer: "+15550000999".into(),
+                    peer: "+12025550999".into(),
                     mode: SmsAutoReplyMode::AutoReply,
                     instruction: String::new(),
                 }],
@@ -2129,8 +2170,12 @@ async fn gateway_forwarded_agent_texts_need_the_persons_approval_and_rules_stay_
         },
     });
 
-    // Target half (dispatch_on_behalf_of): an owner's agent without /sudo sends nothing, and no
-    // forwarded agent proposes a text or changes the rules.
+    // Target half (dispatch_on_behalf_of): while the person sets Ask, an owner's agent without
+    // /sudo sends nothing, and no forwarded agent proposes a text or changes the rules.
+    crate::runtime::state::agent_texts::set_for_test(
+        &state,
+        crate::durable_state::app_agent_rules::AgentSwitch::Ask,
+    );
     for grant_id in [
         "reach:remote-run-1",
         "sudo:remote-window-1",
@@ -2142,6 +2187,7 @@ async fn gateway_forwarded_agent_texts_need_the_persons_approval_and_rules_stay_
             grant_id: grant_id.into(),
             harness: "claude".into(),
             assistant: false,
+            person_asked: false,
         };
         for (label, req) in [
             ("send", send_req.clone()),
@@ -2177,6 +2223,7 @@ async fn gateway_forwarded_agent_texts_need_the_persons_approval_and_rules_stay_
                             crate::runtime::kernel_access::Refusal::TextNeedsApproval.message(),
                             "the agent is told how the text can go out"
                         );
+                        assert!(!error.retryable, "{error:?}");
                     }
                 }
                 RelayDispatchOutcome::Response(value) => {
@@ -2191,8 +2238,9 @@ async fn gateway_forwarded_agent_texts_need_the_persons_approval_and_rules_stay_
         "a forwarded text without approval must send 0 SMS"
     );
 
-    // Row 1336: /sudo or an approved grant on the origin kernel is the person's approval. The
-    // text goes out once, as the agent's, and a retried delivery is answered from its receipt.
+    // Row 1336: /sudo on the origin kernel is the person's approval; an outside agent there sends
+    // once the person lets agents text (row 1628). The text goes out once, as the agent's, and a
+    // retried delivery is answered from its receipt.
     for (index, grant_id) in ["sudo:remote-window-1", "grant-that-lives-at-the-origin"]
         .into_iter()
         .enumerate()
@@ -2203,7 +2251,14 @@ async fn gateway_forwarded_agent_texts_need_the_persons_approval_and_rules_stay_
             grant_id: grant_id.into(),
             harness: "claude".into(),
             assistant: false,
+            person_asked: false,
         };
+        if index == 1 {
+            crate::runtime::state::agent_texts::set_for_test(
+                &state,
+                crate::durable_state::app_agent_rules::AgentSwitch::Allow,
+            );
+        }
         for attempt in ["first", "retry"] {
             let outcome = dispatch_on_behalf_of(
                 &router,
@@ -2234,6 +2289,45 @@ async fn gateway_forwarded_agent_texts_need_the_persons_approval_and_rules_stay_
             );
         }
     }
+
+    // The owner's own agent without /sudo follows this phone's switch too: Allow sends its text,
+    // Off says who turned it off.
+    use crate::durable_state::app_agent_rules::AgentSwitch;
+    let own_agent = crate::local::OnBehalfOf {
+        origin_kernel: "origin-kernel".into(),
+        origin_name: None,
+        grant_id: "reach:remote-run-1".into(),
+        harness: "claude".into(),
+        assistant: false,
+        person_asked: false,
+    };
+    for switch in [AgentSwitch::Allow, AgentSwitch::Off] {
+        crate::runtime::state::agent_texts::set_for_test(&state, switch);
+        let outcome = dispatch_on_behalf_of(
+            &router,
+            &AtomicU64::new(1),
+            KernelCaller::for_relay_request(Some(caller(&owner)))
+                .with_connection_class(crate::local::KernelConnectionClass::Terminal),
+            send_req.clone(),
+            Some(format!("gw-own-agent-{switch:?}")),
+            &CommandResultCache::default(),
+            &own_agent,
+            "paired-gateway-key",
+        )
+        .await;
+        match (switch, outcome) {
+            (AgentSwitch::Allow, RelayDispatchOutcome::Response(value)) => {
+                assert_eq!(value["Messages"]["result"]["kind"], "sent", "{value}");
+            }
+            (AgentSwitch::Off, RelayDispatchOutcome::RelayError(error)) => {
+                assert_eq!(error.code, "TURNED_OFF", "{error:?}");
+            }
+            (_, RelayDispatchOutcome::Response(value)) => panic!("{switch:?}: {value}"),
+            (_, RelayDispatchOutcome::RelayError(error)) => panic!("{switch:?}: {error:?}"),
+        }
+        assert_eq!(backend.sent_messages().len(), 3, "{switch:?}");
+    }
+
     let saved_rules = state.messages_service().get_rules(&owner).unwrap();
     assert_eq!(saved_rules.default_rule.mode, SmsAutoReplyMode::Off);
     assert!(saved_rules.contact_rules.is_empty());
@@ -2246,6 +2340,7 @@ async fn gateway_forwarded_agent_texts_need_the_persons_approval_and_rules_stay_
             grant_id: grant_id.into(),
             harness: "claude".into(),
             assistant: false,
+            person_asked: false,
         };
         let status_outcome = dispatch_on_behalf_of(
             &router,
@@ -2329,4 +2424,297 @@ async fn gateway_forwarded_agent_texts_need_the_persons_approval_and_rules_stay_
             "owner gateway grant must remain allowed"
         );
     }
+}
+
+#[cfg(feature = "test-group-surface")]
+#[tokio::test]
+async fn row_1628_forwarded_assistant_origin_is_recorded_on_target_kernel() {
+    crate::test_support::isolated_env_test!();
+    let root = TestRoot::new();
+    let mut config = root.config();
+    config.relay_url = None;
+    config.relay_token = None;
+    let app = crate::test_support::bootstrap_authenticated_app(config).unwrap();
+    let owner = crate::runtime::self_host_terminal_grants::owner_user_id(app.config());
+    let router =
+        CommandRouter::with_interactive_capacity(Arc::new(tokio::sync::Mutex::new(app)), 8);
+
+    let record_req =
+        LocalDaemonRequest::RecordPairedClient(crate::local::RecordPairedClientRequest {
+            client_id: "forwarded-assistant-cli".into(),
+            public_key_thumbprint: "c".repeat(64),
+            alias: Some("Forwarded Phone".into()),
+            paired_at_ms: None,
+            terminal_type: Some(crate::local::TerminalType::Cli),
+        });
+
+    // Ordinary forwarded Room agent (assistant: false) stays refused.
+    let sitter_origin = crate::local::OnBehalfOf {
+        origin_kernel: "kernel-origin".into(),
+        origin_name: Some("Studio/main".into()),
+        grant_id: "reach:run-sitter-1".into(),
+        harness: "claude".into(),
+        assistant: false,
+        person_asked: false,
+    };
+    let refused = dispatch_on_behalf_of(
+        &router,
+        &AtomicU64::new(1),
+        KernelCaller::for_relay_request(Some(caller(&owner)))
+            .with_connection_class(crate::local::KernelConnectionClass::Terminal),
+        record_req.clone(),
+        Some("gw-r1628-sitter".into()),
+        &CommandResultCache::default(),
+        &sitter_origin,
+        "paired-gateway-key",
+    )
+    .await;
+    match refused {
+        RelayDispatchOutcome::RelayError(_) => {}
+        RelayDispatchOutcome::Response(value) => {
+            panic!("ordinary forwarded agent must stay refused RecordPairedClient: {value}");
+        }
+    }
+
+    // Forwarded Assistant (assistant: true) succeeds and stores its forwarded origin on the target kernel.
+    let assistant_origin = crate::local::OnBehalfOf {
+        origin_kernel: "kernel-origin".into(),
+        origin_name: Some("Studio/main".into()),
+        grant_id: "reach:run-assistant-1".into(),
+        harness: "claude".into(),
+        assistant: true,
+        person_asked: false,
+    };
+    let recorded = dispatch_on_behalf_of(
+        &router,
+        &AtomicU64::new(2),
+        KernelCaller::for_relay_request(Some(caller(&owner)))
+            .with_connection_class(crate::local::KernelConnectionClass::Terminal),
+        record_req,
+        Some("gw-r1628-assistant".into()),
+        &CommandResultCache::default(),
+        &assistant_origin,
+        "paired-gateway-key",
+    )
+    .await;
+    let recorded_value = match recorded {
+        RelayDispatchOutcome::Response(value) => value,
+        RelayDispatchOutcome::RelayError(error) => {
+            panic!("forwarded Assistant RecordPairedClient must succeed: {error:?}")
+        }
+    };
+    let approved_by = recorded_value["PairedClientRecorded"]["client"]["approved_by"]
+        .as_str()
+        .expect("forwarded Assistant RecordPairedClient must carry approved_by");
+    assert!(
+        approved_by.contains("Studio/main") && approved_by.contains("reach:run-assistant-1"),
+        "expected forwarded Assistant origin, got: {approved_by}"
+    );
+
+    // Listing paired clients on the target kernel shows the stored forwarded Assistant origin.
+    let listed = dispatch_relay_client_request(
+        &router,
+        &AtomicU64::new(3),
+        KernelCaller::for_relay_request(Some(caller(&owner)))
+            .with_connection_class(crate::local::KernelConnectionClass::Terminal),
+        LocalDaemonRequest::ListPairedClients(crate::local::ListPairedClientsRequest),
+        None,
+        &CommandResultCache::default(),
+        false,
+    )
+    .await;
+    let listed_value = match listed {
+        RelayDispatchOutcome::Response(value) => value,
+        RelayDispatchOutcome::RelayError(error) => {
+            panic!("ListPairedClients must succeed: {error:?}")
+        }
+    };
+    let stored = listed_value["PairedClientsListed"]["clients"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["client_id"] == "forwarded-assistant-cli")
+        .expect("forwarded paired client must be listed on target kernel");
+    assert_eq!(stored["approved_by"].as_str(), Some(approved_by));
+}
+
+/// The notice that a new browser was signed in with the person's phone (row 1926).
+fn sign_in_notice(owner_user_id: &str) -> crate::durable_state::StoredNotice {
+    let created_at_ms = crate::session::unix_epoch_ms();
+    let card_id = format!("phone-sign-in:signed_in:{created_at_ms}:s1");
+    crate::durable_state::StoredNotice {
+        card_id: card_id.clone(),
+        owner_user_id: owner_user_id.into(),
+        session_id: String::new(),
+        agent_id: card_id,
+        title: "Firefox on Windows was signed in with Sam's phone".into(),
+        body: Some("Place: not known. If this was not you, sign it out.".into()),
+        link: None,
+        priority: crate::local::PersonInboxPriority::High,
+        created_at_ms,
+        read: false,
+        seen_at_ms: None,
+        folded: 0,
+    }
+}
+
+/// Row 1926: an agent of another of the person's machines dismisses the notice about a new
+/// sign-in. It stays in the list with that agent's name.
+#[cfg(feature = "test-group-surface")]
+#[tokio::test]
+async fn a_forwarded_dismissal_of_a_sign_in_notice_names_the_agent() {
+    let root = TestRoot::new();
+    let app = crate::DaemonApp::bootstrap(root.config()).unwrap();
+    let router =
+        CommandRouter::with_interactive_capacity(Arc::new(tokio::sync::Mutex::new(app)), 1);
+    let state = router.runtime_state();
+    let owner = state.kernel_owner_user_id();
+    let inbox = state.provider_account_authority_owner_user_id(&owner);
+    let store = state.durable_state_store();
+    let notice = sign_in_notice(&inbox);
+    let card_id = notice.card_id.clone();
+    store.replace_person_notice(notice).unwrap();
+    let dismiss = |grant_id: &str, command_id: &str| {
+        let on_behalf_of = crate::local::OnBehalfOf {
+            origin_kernel: "origin-kernel".into(),
+            origin_name: None,
+            grant_id: grant_id.into(),
+            harness: "Garden/planner (Chariox agent)".into(),
+            assistant: false,
+            person_asked: false,
+        };
+        let request =
+            LocalDaemonRequest::SetInboxCardState(crate::local::SetInboxCardStateRequest {
+                card_ids: vec![card_id.clone()],
+                change: crate::local::InboxCardChange::Dismiss {},
+            });
+        let (router, owner, command_id) = (&router, owner.clone(), command_id.to_owned());
+        async move {
+            let outcome = dispatch_on_behalf_of(
+                router,
+                &AtomicU64::new(1),
+                KernelCaller::for_relay_request(Some(caller(&owner)))
+                    .with_connection_class(crate::local::KernelConnectionClass::Terminal),
+                request,
+                Some(command_id),
+                &CommandResultCache::default(),
+                &on_behalf_of,
+                "paired-gateway-key",
+            )
+            .await;
+            if let RelayDispatchOutcome::RelayError(error) = outcome {
+                panic!("the dismissal is taken, got {error:?}");
+            }
+        }
+    };
+    let shown = || {
+        store
+            .person_inbox_state(&inbox, crate::session::unix_epoch_ms())
+            .unwrap()
+            .notices
+    };
+
+    dismiss("reach:remote-run-1", "gw-agent").await;
+    let kept = shown().remove(0);
+    let body = kept.body.unwrap_or_default();
+    assert!(
+        kept.read && body.ends_with("\nDismissed by Garden/planner."),
+        "{body}"
+    );
+
+    let person = format!(
+        "{}{owner}",
+        crate::runtime::state::reach::OWNER_GRANT_PREFIX
+    );
+    dismiss(&person, "gw-person").await;
+    assert!(
+        shown().is_empty(),
+        "the person's own dismissal takes it away"
+    );
+}
+
+/// Row 1926: the browser that the notice is about cannot pose as an agent to have it read.
+#[cfg(feature = "test-group-surface")]
+#[tokio::test]
+async fn a_browser_that_a_phone_signed_in_cannot_act_for_an_agent() {
+    let root = TestRoot::new();
+    let app = crate::DaemonApp::bootstrap(root.config()).unwrap();
+    let router =
+        CommandRouter::with_interactive_capacity(Arc::new(tokio::sync::Mutex::new(app)), 1);
+    let state = router.runtime_state();
+    let owner = state.kernel_owner_user_id();
+    let inbox = state.provider_account_authority_owner_user_id(&owner);
+    let store = state.durable_state_store();
+    let notice = sign_in_notice(&inbox);
+    let (card_id, body) = (notice.card_id.clone(), notice.body.clone());
+    store.replace_person_notice(notice).unwrap();
+    let receiver =
+        relay_crypto::public_key_from_private_key_base64(&router.relay_private_key()).unwrap();
+
+    let send = |subject: &str, harness: &str, command_id: &str| {
+        let key = relay_crypto::generate_private_key_base64();
+        let payload = serde_json::json!({
+            "command_id": command_id,
+            "on_behalf_of": {
+                "origin_kernel": "invented",
+                "grant_id": "reach:x",
+                "harness": harness,
+            },
+            "request": {"SetInboxCardState": {
+                "card_ids": [card_id.clone()],
+                "change": {"dismiss": {}},
+            }},
+        });
+        let encrypted =
+            relay_crypto::encrypt_payload_for_peer(&key, &receiver, payload.to_string().as_bytes())
+                .unwrap();
+        let mut identity = caller(&owner);
+        identity.subject = subject.into();
+        let router = &router;
+        async move {
+            handle_daemon_request(
+                router,
+                &AtomicU64::new(1),
+                Some(identity),
+                encrypted,
+                &Arc::new(CommandResultCache::default()),
+                &Default::default(),
+                None,
+            )
+            .await
+            .error
+        }
+    };
+    let kept = || {
+        store
+            .person_inbox_state(&inbox, crate::session::unix_epoch_ms())
+            .unwrap()
+            .notices
+            .remove(0)
+    };
+
+    let agent = "Garden/planner (Chariox agent)";
+    let refused = send("phone-browser:sam:0123", agent, "forged").await;
+    assert_eq!(refused.expect("refused").code, "authorization_denied");
+    let after = kept();
+    assert!(!after.read && after.body == body, "{:?}", after.body);
+
+    // The same words from another kernel's gateway are an agent's, also one without a name.
+    let taken = send(
+        "gateway-of-another-machine",
+        " (Chariox agent)",
+        "forwarded",
+    )
+    .await;
+    assert!(taken.is_none(), "{taken:?}");
+    let after = kept();
+    assert!(
+        after.read
+            && after
+                .body
+                .as_deref()
+                .is_some_and(|body| body.ends_with("\nDismissed by an agent.")),
+        "{:?}",
+        after.body
+    );
 }

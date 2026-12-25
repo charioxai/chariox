@@ -94,7 +94,7 @@ for(const kind of ['region','browser_chrome'])test(`MP-08/MP-11 ${kind} resume r
 test('MP-08/MP-11 cancellation of suspend or resume preserves the browser and retained producer',async()=>{
  for(const op of ['display_suspend','display_resume']){
   const host=Object.create(KernelBrowserHost.prototype);let stopped=0;
-  Object.assign(host,{nativeComputer:{held:new Set()},timing:()=>{},protection:{values:[]},request:async()=>{throw Object.assign(Error('cancelled'),{code:'browser_action_cancelled'})},stop:async()=>{stopped++}});
+  Object.assign(host,{nativeComputer:{held:new Set()},timing:()=>{},stalls:{begin(){},end(){}},protection:{values:[]},request:async()=>{throw Object.assign(Error('cancelled'),{code:'browser_action_cancelled'})},stop:async()=>{stopped++}});
   const reply=await host.handle({id:'resume-cancelled',method:'host.browser',params:{op}});
   assert.equal(reply.ok,false);assert.equal(reply.error.code,'browser_action_cancelled');assert.equal(stopped,0,'viewer cancellation does not stop the source');
  }

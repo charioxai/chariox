@@ -2,8 +2,8 @@
 // Review after 2026-12-15: drop a pattern that never fired, or widen the scope if sessions grow a second wire type.
 import { productionSource } from '../lib/rust-production-source.mjs'
 
-const KERNEL = /^apps\/kernel\/src\/.*\.rs$/
-const SESSION_TYPES = /^apps\/kernel\/src\/(session\/|local\/api\/types\/session)/
+const KERNEL = /^apps\/kernel\/(?:[^/]+\/)?src\/.*\.rs$/
+const SESSION_TYPES = /^apps\/kernel\/(?:[^/]+\/)?src\/(session\/|local\/api\/types\/session)/
 // Anywhere in the kernel, a Room's Project is not optional and not built empty or assigned later.
 const EVERYWHERE = [
   [/\bOption<\s*(?:crate::session::)?ProjectId\s*>/g, 'makes the ProjectId optional'],

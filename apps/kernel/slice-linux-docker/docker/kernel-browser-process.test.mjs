@@ -1,7 +1,7 @@
 // MD-DISPLAY-04: repeated failed browser recovery settles its real owned Xvfb.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdtemp,readdir,rm} from 'node:fs/promises';
+import {chmod,mkdir,mkdtemp,readdir,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
 import {LinuxOwnedDesktop} from './linux-owned-desktop.mjs';
@@ -9,6 +9,14 @@ import {HostChromium} from './kernel-browser-process.mjs';
 import {OwnedDisplay,ownsDisplay} from './kernel-browser-owned-display.mjs';
 import {policyNamespaceAvailable} from './kernel-browser-linux.mjs';
 import {pageBound,chromeBandHeight} from './kernel-browser-geometry.mjs';
+
+// A started browser sees its root as /tmp and never the App storage, which the kernel keeps outside that root.
+// So a test that starts one keeps root, browser and storage side by side, and not below the real /tmp.
+const launchFolders=async name=>{
+ const all=await mkdtemp(`/var/tmp/chariox-${name}-`),[root,bin,storage]=['browser','bin','app-wasm-state-test'].map(part=>path.join(all,part));
+ await chmod(all,0o755);await mkdir(root,{mode:0o700});await mkdir(bin);await mkdir(storage,{mode:0o700});
+ return {root,bin,storage,remove:()=>rm(all,{recursive:true,force:true})};
+};
 
 test('MP-08/MP-10 the kernel browser screen fits its largest page and Chrome band',{skip:process.platform!=='linux'},()=>{
  const host=new HostChromium('/unstarted');
@@ -21,14 +29,14 @@ test('MP-08/MP-10 the kernel browser screen fits its largest page and Chrome ban
 const chromium=process.env.CHARIOX_TEST_CHROMIUM;
 test('MP-08/MP-11 managed Chromium starts with its singleton in the held private directory',
  {skip:!chromium||process.platform!=='linux'||process.getuid()===0||!policyNamespaceAvailable()?'needs CHARIOX_TEST_CHROMIUM, a non-root Linux user and the policy namespace':false},async()=>{
- const root=await mkdtemp(tmpdir()+'/chariox-managed-launch-');
- const host=new HostChromium(root,{appStorageRoot:path.join(root,"app-wasm-state-test"),environment:{...process.env,CHARIOX_KERNEL_BROWSER_EXECUTABLE:chromium,CHARIOX_KERNEL_BROWSER_HEADLESS:'1'}});
+ const {root,storage,remove}=await launchFolders('managed-launch');
+ const host=new HostChromium(root,{appStorageRoot:storage,environment:{...process.env,CHARIOX_KERNEL_BROWSER_EXECUTABLE:chromium,CHARIOX_KERNEL_BROWSER_HEADLESS:'1'}});
  try{
   const connection=await host.start();
   assert.equal(host.policy,'managed');
   assert.match((await connection.send('Browser.getVersion')).product,/Chrome/);
   assert((await readdir(root)).some(name=>/^(com\.google\.Chrome|org\.chromium\.Chromium)\./.test(name)),'singleton socket directory in the private directory');
- }finally{await host.stop();await rm(root,{recursive:true,force:true});}
+ }finally{await host.stop();await remove();}
 });
 test('MP-08/MP-11 native window ownership selects the CDP browser only from verified descendants',async()=>{
  const {ownedBrowserPid}=await import('./kernel-browser-process.mjs');
@@ -233,13 +241,14 @@ test('MP-08/10/11 every launch flag states what a page can observe of it',async(
  assert.deepEqual(stale,[],'a removed launch flag must leave the table');
 });
 
+// Chromium's namespace has a /tmp of its own: a stand-in browser there is not found, one here is.
+const browserParent='/var/tmp';
 // MP-08/MP-10 (transport3, 2026-11-13): on a busy host a cold Chromium answered its first CDP
 // command after more than five seconds, the request bound of a running browser, so the first
 // Browser open failed with browser_startup_timeout although the next attempt started fine.
 test('MP-08/MP-10 a cold browser that answers its first command slowly still starts',async()=>{
  const {writeFile,chmod}=await import('node:fs/promises');
- // The browser lives beside, not inside, the root: Chromium's namespace sees no file of the App storage's parents.
- const root=await mkdtemp(tmpdir()+'/chariox-slow-cold-start-'),bin=await mkdtemp(tmpdir()+'/chariox-slow-browser-'),getuid=process.getuid,browser=path.join(bin,'slow-browser');
+ const {root,bin,storage,remove}=await launchFolders('slow-cold-start'),getuid=process.getuid,browser=path.join(bin,'slow-browser');
  await writeFile(browser,`#!${process.execPath}
 const fs=require('node:fs');
 if(process.argv.includes('--version')){console.log('Google Chrome 155.0.8059.79');process.exit(0)}
@@ -250,17 +259,17 @@ fs.createReadStream(null,{fd:3}).on('data',chunk=>{buffer+=chunk;let end;while((
 setInterval(()=>{},1000);
 `);await chmod(browser,0o755);await chmod(bin,0o755);
  process.getuid=()=>1000;
- const host=new HostChromium(root,{appStorageRoot:path.join(root,'app-wasm-state-test'),environment:{...process.env,CHARIOX_KERNEL_BROWSER_EXECUTABLE:browser,CHARIOX_KERNEL_BROWSER_HEADLESS:'1'}});
+ const host=new HostChromium(root,{appStorageRoot:storage,environment:{...process.env,CHARIOX_KERNEL_BROWSER_EXECUTABLE:browser,CHARIOX_KERNEL_BROWSER_HEADLESS:'1'}});
  host.desktop=null;
  try{
   const connection=await host.start();
   assert.match((await connection.send('Browser.getVersion',{},undefined,{timeoutMs:10_000})).product,/Chrome/);
- }finally{process.getuid=getuid;await host.stop();await rm(root,{recursive:true,force:true});await rm(bin,{recursive:true,force:true});}
+ }finally{process.getuid=getuid;await host.stop();await remove();}
 });
 
 test('Row 954: HostChromium logs sanitized exit signal and fatal location on unexpected crash but not on intentional stop',async()=>{
  const {writeFile,chmod}=await import('node:fs/promises');
- const root=await mkdtemp(tmpdir()+'/chariox-exit-reason-'),bin=await mkdtemp(tmpdir()+'/chariox-exit-browser-');
+ const {root,bin,storage,remove}=await launchFolders('exit-reason');
  const getuid=process.getuid,origWrite=process.stderr.write.bind(process.stderr);
  const logged=[];
  process.stderr.write=(chunk,...rest)=>{const text=String(chunk);if(text.includes('CHARIOX-LOG '))logged.push(text.trim());return origWrite(chunk,...rest);};
@@ -276,7 +285,7 @@ fs.createReadStream(null,{fd:3}).on('data',chunk=>{buffer+=chunk;let end;while((
 setInterval(()=>{},1000);
 `);await chmod(browser,0o755);await chmod(bin,0o755);
  process.getuid=()=>1000;
- const host=new HostChromium(root,{appStorageRoot:path.join(root,'app-wasm-state-test'),environment:{...process.env,CHARIOX_KERNEL_BROWSER_EXECUTABLE:browser,CHARIOX_KERNEL_BROWSER_HEADLESS:'1'}});
+ const host=new HostChromium(root,{appStorageRoot:storage,environment:{...process.env,CHARIOX_KERNEL_BROWSER_EXECUTABLE:browser,CHARIOX_KERNEL_BROWSER_HEADLESS:'1'}});
  host.desktop=null;
  try{
   // 1. Intentional stop never logs unexpected browser_exited.
@@ -300,13 +309,13 @@ setInterval(()=>{},1000);
   assert.equal(exitLog.includes('secret.invalid'),false,'never log URLs from stderr');
  }finally{
   process.stderr.write=origWrite;process.getuid=getuid;
-  await host.stop();await rm(root,{recursive:true,force:true});await rm(bin,{recursive:true,force:true});
+  await host.stop();await remove();
  }
 });
 
 test('Row 954: HostChromium logs browser_exited at most once even if Chrome exits long after CDP pipe closes',async()=>{
  const {writeFile,chmod}=await import('node:fs/promises');
- const root=await mkdtemp(tmpdir()+'/chariox-exit-once-'),bin=await mkdtemp(tmpdir()+'/chariox-exit-once-bin-');
+ const {root,bin,storage,remove}=await launchFolders('exit-once');
  const getuid=process.getuid,origWrite=process.stderr.write.bind(process.stderr);
  const logged=[];
  process.stderr.write=(chunk,...rest)=>{const text=String(chunk);if(text.includes('CHARIOX-LOG browser_exited '))logged.push(text.trim());return origWrite(chunk,...rest);};
@@ -321,7 +330,7 @@ fs.createReadStream(null,{fd:3}).on('data',chunk=>{buffer+=chunk;let end;while((
 setInterval(()=>{},1000);
 `);await chmod(browser,0o755);await chmod(bin,0o755);
  process.getuid=()=>1000;
- const host=new HostChromium(root,{appStorageRoot:path.join(root,'app-wasm-state-test'),environment:{...process.env,CHARIOX_KERNEL_BROWSER_EXECUTABLE:browser,CHARIOX_KERNEL_BROWSER_HEADLESS:'1'}});
+ const host=new HostChromium(root,{appStorageRoot:storage,environment:{...process.env,CHARIOX_KERNEL_BROWSER_EXECUTABLE:browser,CHARIOX_KERNEL_BROWSER_HEADLESS:'1'}});
  host.desktop=null;
  try{
   const conn=await host.start();
@@ -330,7 +339,7 @@ setInterval(()=>{},1000);
   assert.equal(logged.length,1,`expected exactly one browser_exited log line, got: ${JSON.stringify(logged)}`);
  }finally{
   process.stderr.write=origWrite;process.getuid=getuid;
-  await host.stop();await rm(root,{recursive:true,force:true});await rm(bin,{recursive:true,force:true});
+  await host.stop();await remove();
  }
 });
 
@@ -346,7 +355,7 @@ test('row 665: headless and headed launches disable background timer and rendere
 
 test('row 532: HostChromium installs screenshot presentationFence on non-desktop OwnedDisplay',async()=>{
  const {writeFile,chmod}=await import('node:fs/promises');
- const root=await mkdtemp(tmpdir()+'/chariox-owned-fence-'),bin=await mkdtemp(tmpdir()+'/chariox-owned-fence-bin-');
+ const {root,bin,storage,remove}=await launchFolders('owned-fence');
  const getuid=process.getuid;
  const browser=path.join(bin,'owned-display-browser');
  await writeFile(browser,`#!${process.execPath}
@@ -360,7 +369,7 @@ setInterval(()=>{},1000);
  process.getuid=()=>1000;
  const env={...process.env,CHARIOX_KERNEL_BROWSER_EXECUTABLE:browser,CHARIOX_KERNEL_BROWSER_HEADLESS:'0',CHARIOX_KERNEL_BROWSER_DISPLAY:'1'};
  delete env.DISPLAY;delete env.XAUTHORITY;
- const host=new HostChromium(root,{appStorageRoot:path.join(root,'app-wasm-state-test'),environment:env});
+ const host=new HostChromium(root,{appStorageRoot:storage,environment:env});
  host.desktop=null;
  try{
   const conn=await host.start();
@@ -368,7 +377,7 @@ setInterval(()=>{},1000);
   assert.ok(conn.presentationFence,'OwnedDisplay must install screenshot presentationFence on CDP connection');
  }finally{
   process.getuid=getuid;
-  await host.stop();await rm(root,{recursive:true,force:true});await rm(bin,{recursive:true,force:true});
+  await host.stop();await remove();
  }
 });
 
@@ -606,4 +615,96 @@ test('Row 448: headless Linux HostChromium creates no LinuxOwnedDesktop and keep
  assert.equal(headed.scale, 1, 'headed Linux owned desktop must stay at 1x');
  const headedHost = new KernelBrowserHost('/nonexistent', { chromium: headed, browserFactory: () => null });
  assert.equal(headedHost.viewport().device_scale_factor, 1, 'headed Linux owned desktop viewport must stay at 1x');
+});
+
+// A Chrome that speaks just enough of its private pipe, under the real supervisor. A helper of its own keeps that pipe open after it.
+async function supervisedChrome(run) {
+ const {writeFile, readFile, chmod} = await import('node:fs/promises');
+ const {processIdentity, descendants} = await import('./linux-owned-process.mjs');
+ // As above: the browser lives beside, not inside, the root. No App storage: hiding one rebuilds its parents, folder by folder,
+ // and a folder of another test that goes away meanwhile ends the launch.
+ // Neither is in /tmp: the confined browser gets a private one, so a program there does not exist for it.
+ const [root, bin] = await Promise.all(['', 'chrome-'].map(name => mkdtemp('/var/tmp/chariox-supervised-' + name)));
+ const chrome = path.join(bin, 'chrome');
+ await writeFile(chrome, `#!${process.execPath}
+const fs=require('node:fs'),helper=require('node:child_process').spawn('/usr/bin/sleep',['60'],{stdio:['ignore','ignore','ignore',3,4]});
+fs.writeFileSync('${bin}/helper',String(helper.pid));process.on('SIGTERM',()=>process.exit(0));
+const out=fs.createWriteStream(null,{fd:4});let buffer='';
+new (require('node:net').Socket)({fd:3,writable:false}).on('data',chunk=>{buffer+=chunk;let end;while((end=buffer.indexOf('\\0'))>=0){const {id,method}=JSON.parse(buffer.slice(0,end));buffer=buffer.slice(end+1);
+ if(method==='Browser.close')process.exit(0);
+ out.write(JSON.stringify({id,result:method==='SystemInfo.getProcessInfo'?{processInfo:[{type:'browser',id:process.pid}]}:{product:'Chrome/155.0.8059.79'}})+'\\0')}});
+setInterval(()=>{},60000);
+`); await chmod(chrome, 0o755);
+ // The confined browser is another user than a host started by root, and it leaves its helper's number here.
+ await chmod(bin, 0o777);
+ const host = new HostChromium(root, {appStorageRoot: '/chariox-no-app-storage', environment: {...process.env, CHARIOX_KERNEL_BROWSER_EXECUTABLE: chrome}});
+ let roots = [], helper = null;
+ host.desktop = {binding: () => ({}), isLive: () => true, runtime: root, start: async () => ({environment: {...process.env}}), stop: async () => {}, stopBrowser: async () => {}, close: async () => {},
+  recordOwned: async child => { roots = [await processIdentity(child.pid)]; }, browserProcesses: () => descendants(roots)};
+ try {
+  const connection = await host.start();
+  helper = Number(await readFile(path.join(bin, 'helper'), 'utf8'));
+  const closed = new Promise(resolve => connection.subscribe(event => { if (event.method === 'Chariox.browserDisconnected') resolve(performance.now()); }));
+  await run({host, identity: (await descendants(roots)).find(item => item.pid === host.browserPid), connection, chrome: host.browserPid, supervisor: host.child.pid, helper, closedWithin: ms => Promise.race([closed, new Promise(resolve => setTimeout(resolve, ms, null))])});
+ } finally {
+  if (helper) try { process.kill(helper, 'SIGKILL'); } catch {}
+  await host.stop().catch(() => {});
+  await Promise.all([root, bin].map(name => rm(name, {recursive: true, force: true})));
+ }
+}
+const linuxOnly = {skip: process.platform !== 'linux'};
+
+test('row 2072 a Chrome that ends is known at once from its supervisor, also while a helper keeps its pipe open', linuxOnly, async () => {
+ const {isOwnedAlive} = await import('./linux-owned-process.mjs');
+ for (const [signal, cause] of [['SIGSEGV', 'browser_crashed_sigsegv'], ['SIGKILL', 'browser_killed_sigkill'], ['SIGTERM', 'browser_exited_cleanly']])
+  await supervisedChrome(async ({host, identity, connection, chrome, closedWithin}) => {
+   await new Promise(resolve => setTimeout(resolve, 30));
+   // Counted from the end itself: writing a crash's memory out comes before it and takes its own time.
+   process.kill(chrome, signal);
+   const sent = performance.now(); let from = sent;
+   while (isOwnedAlive(identity) && from - sent < 5000) { await new Promise(resolve => setTimeout(resolve, 1)); from = performance.now(); }
+   const closed = await closedWithin(3000);
+   assert(closed && closed - from < 250, `${signal}: known after ${closed ? Math.round(closed - from) : 'more than 3000'} ms`);
+   await new Promise(resolve => setTimeout(resolve, 50));
+   assert.equal((await host.awaitExitInfo(80, connection))?.cause, cause);
+  });
+});
+
+test('row 2072 a killed supervisor ends the connection at once', linuxOnly, async () => {
+ await supervisedChrome(async ({chrome, supervisor, closedWithin}) => {
+  const from = performance.now(); process.kill(supervisor, 'SIGKILL');
+  try { const closed = await closedWithin(3000); assert(closed && closed - from < 250, `known after ${closed ? Math.round(closed - from) : 'more than 3000'} ms`); }
+  finally { process.kill(chrome, 'SIGKILL'); }
+ });
+});
+
+test('row 2072 the end of another process of the browser leaves the connection alone', linuxOnly, async () => {
+ await supervisedChrome(async ({connection, helper, closedWithin}) => {
+  process.kill(helper, 'SIGKILL');
+  assert.equal(await closedWithin(700), null); assert.equal(connection.isOpen(), true);
+ });
+});
+
+test('row 2072 a supervisor that reports nothing still leaves the slow look', linuxOnly, async () => {
+ const {spawn} = await import('node:child_process');
+ const {processIdentity} = await import('./linux-owned-process.mjs');
+ const child = spawn('sleep', ['60']), host = new HostChromium('/unused'); let closed = 0;
+ host.connection = {close: async () => { closed++; }};
+ try {
+  host.watchBrowserProcess(host.connection, await processIdentity(child.pid), {interval: 20});
+  await new Promise(resolve => setTimeout(resolve, 100)); assert.equal(closed, 0);
+  child.kill('SIGKILL'); await new Promise(resolve => child.once('exit', resolve));
+  await new Promise(resolve => setTimeout(resolve, 60)); assert.equal(closed, 1);
+ } finally { host.stopWatchingBrowser(); child.kill('SIGKILL'); }
+});
+
+test('row 2072 at rest the host asks its helper threads for nothing', linuxOnly, async () => {
+ const {createHook} = await import('node:async_hooks');
+ await supervisedChrome(async () => {
+  await new Promise(resolve => setTimeout(resolve, 100));
+  const seen = []; const hook = createHook({init(id, type) { if (/^(FSREQ|FILEHANDLE|Timeout)/i.test(type)) seen.push(type); }}).enable();
+  await new Promise(resolve => setTimeout(resolve, 1300)); hook.disable();
+  assert.deepEqual(seen.filter(type => type !== 'Timeout'), [], 'no file is read through the thread pool');
+  assert(seen.length <= 1, `${seen.length - 1} looks in 1.3 seconds`);
+ });
 });

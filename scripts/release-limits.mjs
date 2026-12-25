@@ -4,7 +4,7 @@
 // released. A release that passes half of one fails its build, long before the button refuses it.
 import { readFile } from "node:fs/promises"
 
-const SOURCE = "apps/kernel/src/provider_updates/chariox.rs"
+const SOURCE = "apps/kernel/base/src/provider_updates/chariox.rs"
 const NAMES = {
   manifestBytes: "MAX_MANIFEST_BYTES",
   archiveBytes: "MAX_ARCHIVE_BYTES",

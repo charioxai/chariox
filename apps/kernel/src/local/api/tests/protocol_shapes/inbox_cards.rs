@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Local 1049 (row 1247): the Inbox as the Notification Center lists it, for an agent or the CLI
 //! acting for the person.
 use crate::local::*;
@@ -9,7 +11,7 @@ fn inbox_cards_1049_snapshot_and_hash() {
     let bytes = include_bytes!("inbox-cards-1049.json");
     assert_eq!(
         format!("{:x}", Sha256::digest(bytes)),
-        "de436785308421e494fb526cfbfadca8e9238f637dd2aad1c1bb95890d1d85cd"
+        "bd37d9b195828036b6982774276c8c902638ca6a33c830523fc7792a491e4f71"
     );
 }
 

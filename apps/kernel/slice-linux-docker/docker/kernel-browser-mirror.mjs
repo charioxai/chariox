@@ -26,6 +26,7 @@ function layoutFor({layout_width:width,layout_height:height},viewport) {
   if(!Number.isSafeInteger(width)||!Number.isSafeInteger(height)||width<320||height<200||width>8192||height>8192)throw new Error('MP-11: mirror layout bounds');
   return width>=viewport.css_width?null:{width,height:Math.min(height,viewport.css_height)};
 }
+const MAX_COPIES=8;
 export class MirrorService {
   constructor(host) {this.host=host;this.v2=new Mirror2(this);this.now=()=>performance.now();this.streams=new Map();this.expiry=setInterval(()=>this.expire(),5000);this.expiry.unref?.();}
   invalidate() {for(const stream of this.streams.values()){if(stream.wire===2){this.v2.invalidate(stream);continue;}stream.previous=null;stream.observed=null;stream.resources.clear();stream.cache.clear();stream.policy=null;stream.epochs=[];stream.refinePending=false;}}
@@ -33,6 +34,19 @@ export class MirrorService {
   drop(id) {const stream=this.streams.get(id);this.streams.delete(id);if(stream)this.host.releaseLayout?.(stream.tab_id,id);if(stream?.wire===2){stream.releaseRender?.().catch(()=>{});this.v2.dispose(stream);}else stream?.deflate?.close();}
   // The kernel needs the browser to itself for a moment: every waiting credit answers now and its viewer asks again.
   endWaits() {for(const stream of this.streams.values())if(stream.wire===2)this.v2.hurry(stream);}
+  // Row 1905: viewers keep more Tabs warm than there are places, so a new Tab found every place taken and stayed blank. A
+  // copy nobody sees gives its place up, the one hidden longest ago first; its viewer asks again when it is seen. Then one
+  // that was never seen, and one a person looks at (in a second pane, a card or on another device) only when no other is
+  // left. The Tab in front of the browser's own window keeps its copies.
+  makeRoom() {
+    while(this.streams.size>=MAX_COPIES){
+      const front=this.host.activeTarget,others=front?[...this.streams].filter(([,stream])=>this.host.tabs?.get(stream.tab_id)?.target_id!==front):[];
+      if(!others.length)return false;
+      const turn=stream=>stream.hiddenAt??(stream.wire===2&&!stream.seen?Number.MAX_SAFE_INTEGER:Infinity);
+      this.drop(others.reduce((first,other)=>turn(other[1])<turn(first[1])?other:first)[0]);
+    }
+    return true;
+  }
   removeTab(tabId) {for(const [id,s] of this.streams)if(s.tab_id===tabId)this.drop(id);}
   expire() {for(const [id,s] of this.streams)if(Date.now()>s.expires)this.drop(id);}
   require(id,scope,generation) {
@@ -70,6 +84,7 @@ export class MirrorService {
     if(command.font_absent!==undefined&&(command.font_absent!==true||command.font_requirements!==true))throw new Error('MP-11: mirror font negotiation');
     if(command.viewport_first!==undefined&&(command.viewport_first!==true||command.wire!==2))throw new Error('MP-08: mirror viewport-first negotiation');
     if(command.visited_links!==undefined&&(command.visited_links!==true||command.wire!==2))throw new Error('MP-08: mirror visited-links negotiation');
+    if(command.child_splice!==undefined&&(command.child_splice!==true||command.wire!==2))throw new Error('MP-08: mirror child-list negotiation');
     if(command.layout_delta!==undefined&&(command.layout_delta!==true||command.wire!==2))throw new Error('MP-08: mirror layout-delta negotiation');
     if(command.inline_initial_packet!==undefined&&(command.inline_initial_packet!==true||command.wire!==2))throw new Error('MP-08: mirror inline-initial-packet negotiation');
     if(command.known_sheets!==undefined&&(command.wire!==2||!Array.isArray(command.known_sheets)||command.known_sheets.length>128||command.known_sheets.some(d=>typeof d!=='string'||!/^[a-f0-9]{24}$/.test(d))))throw new Error('MP-11: invalid mirror sheet dictionary');
@@ -77,7 +92,7 @@ export class MirrorService {
     // VAUDIT S3 / AU-03: only the kernel names the owner (typed client commands cannot carry it), as for the desktop.
     if(command.audience!==undefined&&command.audience!=='owner')throw new Error('MP-11: mirror audience is kernel-owned');
     const audience=command.audience==='owner'?'owner':'masked';
-    this.expire();if(this.streams.size>=8||![1,2].includes(command.device_scale_factor)||![undefined,1,2].includes(command.wire))throw new Error('MP-11: mirror negotiation bounds');
+    this.expire();if(![1,2].includes(command.device_scale_factor)||![undefined,1,2].includes(command.wire)||!this.makeRoom())throw new Error('MP-11: mirror negotiation bounds');
     // MP-08/MP-10: a v2 viewer reads only its own Tab's live document; a full all-tab reconcile
     // waits for busy (loading) pages and delayed every new Tab's and Tab switch's first paint.
     const resolveTarget=command.wire===2?(this.host.mirrorTarget??this.host.displayTarget):null;
@@ -106,13 +121,15 @@ export class MirrorService {
       };
       await current();
       const releaseRender=await this.host.browser.inputCapture.hold(connection,sessionId,{knownVisible:command._known_visible===true||tab.target_id===this.host.activeTarget});
-      try{const initialDocument=await current();this.streams.set(subscription_id,this.v2.stream({id:subscription_id,scope,audience,tab_id:tab.tab_id,expires:Date.now()+lifetime,policy:null,releaseRender,initialDocument,density:command.device_scale_factor,fontRequirements:command.font_requirements===true,fontAbsent:command.font_absent===true,viewportFirst:command.viewport_first===true,visitedLinks:command.visited_links===true,layoutDelta:command.layout_delta===true,navigationPreview:command.navigation_preview===true&&featureOn('CHARIOX_KERNEL_BROWSER_DISPLAY')}));}
+      try{const initialDocument=await current();this.streams.set(subscription_id,this.v2.stream({id:subscription_id,scope,audience,tab_id:tab.tab_id,expires:Date.now()+lifetime,policy:null,releaseRender,initialDocument,density:command.device_scale_factor,fontRequirements:command.font_requirements===true,fontAbsent:command.font_absent===true,viewportFirst:command.viewport_first===true,visitedLinks:command.visited_links===true,layoutDelta:command.layout_delta===true,childSplice:command.child_splice===true,navigationPreview:command.navigation_preview===true&&featureOn('CHARIOX_KERNEL_BROWSER_DISPLAY')}));}
 
       catch(error){await releaseRender().catch(()=>{});throw error;}
       const stream=this.streams.get(subscription_id);
       // Row 665: a human viewer watching a background Tab in a second pane or card keeps its hidden renderer scheduling frames.
       if(this.host.activeTarget&&tab.target_id!==this.host.activeTarget)void this.host.holdBackground?.(tab).catch(()=>{});
       this.v2.begin(stream,scope,this.host.generation,{known_sheets:command.known_sheets,known_fonts:command.known_fonts,await_navigation:command._await_navigation===true});
+      // After the first packet, so that it never delays the page's first picture.
+      void Promise.resolve(stream.early).catch(()=>{}).then(()=>this.streams.get(subscription_id)===stream?this.host.popupEvidence?.prepare?.(this.host.browser,tab):undefined);
       let initial_packet;
       if(command.inline_initial_packet===true&&stream.early){
         const early=stream.early;
@@ -121,13 +138,13 @@ export class MirrorService {
         const settled=inlineWaitMs>0?await Promise.race([early.catch(()=>null),new Promise(resolve=>{timer=setTimeout(()=>resolve(null),inlineWaitMs);})]):null;
         clearTimeout(timer);
         if(this.streams.get(subscription_id)!==stream)throw new UserDomainRefusal('stale_reference','mirror_retired');
-        if(settled&&stream.early===early&&stream.earlyPolicy===this.host.protection&&stream.earlyLayout===this.v2.layoutKey(stream.tab_id)){
+        if(settled&&stream.early===early&&this.v2.earlyHolds(stream)){
           stream.early=null;
           initial_packet=settled;
         }
       }
       if(this.streams.get(subscription_id)!==stream)throw new UserDomainRefusal('stale_reference','mirror_retired');
-      return {subscription_id,generation:this.host.generation,tab_id:tab.tab_id,device_scale_factor:scale,wire:2,...(command.font_requirements===true?{font_requirements:true}:{}),...(command.font_absent===true?{font_absent:true}:{}),...(command.viewport_first===true?{viewport_first:true}:{}),...(command.visited_links===true?{visited_links:true}:{}),...(command.layout_delta===true?{layout_delta:true}:{}),...(initial_packet?{initial_packet}:{})};}
+      return {subscription_id,generation:this.host.generation,tab_id:tab.tab_id,device_scale_factor:scale,wire:2,...(command.font_requirements===true?{font_requirements:true}:{}),...(command.font_absent===true?{font_absent:true}:{}),...(command.viewport_first===true?{viewport_first:true}:{}),...(command.visited_links===true?{visited_links:true}:{}),...(command.layout_delta===true?{layout_delta:true}:{}),...(command.child_splice===true?{child_splice:true}:{}),...(initial_packet?{initial_packet}:{})};}
     this.streams.set(subscription_id,{scope,audience,tab_id:tab.tab_id,sequence:0,epochs:[],previous:null,resources:new Map(),cache:new Map(),hasher:new MirrorTreeHasher(),fallback:new Set(),expires:Date.now()+lifetime,policy:null});
     return {subscription_id,generation:this.host.generation,tab_id:tab.tab_id,device_scale_factor:scale};
     } catch(error) {await this.host.releaseLayout?.(tab.tab_id,subscription_id);throw error;}
@@ -291,7 +308,7 @@ export class MirrorService {
   async resolveInput(tab,input,scope,signal) {
     const stream=this.require(input.subscription_id,scope,this.host.generation);
     // MP-08/MP-11: every v2 page call, its guard included, fences the document itself.
-    if(stream.wire===2)return {...await this.v2.resolveInput(stream,tab,input,scope,signal),fenced:true};
+    if(stream.wire===2)return {...await this.v2.resolveInput(stream,tab,input,scope,signal,{late:true}),fenced:true};
     if(stream.tab_id!==tab.tab_id||stream.document_id!==tab.document_id)throw new Error('MP-11: stale mirror input document');
     if(stream.policy!==this.host.protection)throw new Error('MP-11: stale mirror protection policy');
     stream.epochs=stream.epochs.filter(e=>this.now()-e.issuedAt<=2000).slice(-8);

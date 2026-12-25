@@ -32,7 +32,7 @@ test("invokeHttpTrigger guards missing/invalid sync_timeout_ms and poll_ms again
         poll_ms: 0,
       },
     }),
-    invoke: async () => ({ status: "accepted", prompt_id: "p-1", outcome: "started" }),
+    invoke: async () => ({ status: "accepted", prompt_id: "p-1", outcome: "started", visitor: "v-1" }),
     reply: async () => {
       pollCount += 1
       return pollCount >= 2 ? { status: "completed", text: "done" } : { status: "pending" }
@@ -51,7 +51,7 @@ test("invokeHttpTrigger guards missing/invalid sync_timeout_ms and poll_ms again
       enabled: true,
       options: { route: "/run", methods: ["POST"], parser: { kind: "json" }, mode: "async" },
     }),
-    invoke: async () => ({ status: "accepted", prompt_id: "bad-\uD800-id", outcome: "started" }),
+    invoke: async () => ({ status: "accepted", prompt_id: "bad-\uD800-id", outcome: "started", visitor: "v-2" }),
     reply: async () => ({ status: "pending" }),
   }
   const htmlRes = await invokeHttpTrigger(

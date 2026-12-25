@@ -5,8 +5,9 @@ import path from 'node:path';
 export const rasterSlots=6;
 export class SharedRasterPool {
  constructor(root,release,geometry=null){
+  const maxHeight=geometry?.desktop===true?2816:1600;
   if(geometry&&(![geometry.width,geometry.height].every(Number.isSafeInteger)||
-    geometry.width<2||geometry.width>2560||geometry.height<2||geometry.height>1600||
+    geometry.width<2||geometry.width>2560||geometry.height<2||geometry.height>maxHeight||
     geometry.width%2||geometry.height%2))throw Error('MP-11: native region geometry');
   this.geometry=geometry?Object.freeze({width:geometry.width,height:geometry.height}):null;
   this.root=root;this.release=release;this.slots=new Map();

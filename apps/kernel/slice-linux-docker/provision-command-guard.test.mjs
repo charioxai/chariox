@@ -77,6 +77,17 @@ time.sleep(30)
 })
 
 
+test("row 1978: the limit of a guarded step counts from its last output", () => {
+  const step = script => spawnSync("python3", [join(directory, "slice-command-guard.py"), "progress", "2", "--", "bash", "-c", script],
+    { encoding: "utf8", timeout: 20_000 })
+  const working = step("for i in 1 2 3 4 5 6; do sleep 0.5; echo done; done; exit 7")
+  assert.equal(working.status, 7, working.stderr)
+  assert.equal(working.stdout, "done\n".repeat(6))
+  const silent = step("echo done; sleep 30")
+  assert.equal(silent.status, 124)
+  assert.match(silent.stderr, /exceeded its progress deadline/)
+})
+
 test("the actual wrappers preserve binary inherited, file and HERE-string stdin", async () => {
   const root = await mkdtemp(join(tmpdir(), "chariox-command-stdin-"))
   try {

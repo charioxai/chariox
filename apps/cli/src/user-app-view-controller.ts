@@ -3,7 +3,7 @@ import { openUserAppViewRequest, listUserAppViewsRequest, closeUserAppViewReques
 import type { UserAppView } from "@chariox/kernel-client/kernel-types"
 import type { PasskeyPopupKey, PasskeyPopupPaste } from "./passkey-popup-controller.js"
 import { appViewText } from "./user-app-view-outline.js"
-import { appHostOperationId } from "./kernel-approval-controller.js"
+import { appHostOperationId, appRequestCommand } from "./kernel-approval-controller.js"
 
 export type UserAppViewClient = { send(request: any): Promise<any> }
 export type UserAppViewPanel = { open: boolean; text: string }
@@ -135,7 +135,7 @@ export function createUserAppViewController(deps: {
       const result = field(await client.send(subscribeUserAppViewsRequest(undefined, 0)), "UserAppViewsChanged")
       current(client); active = undefined
       if (!Array.isArray(result.interactions)) throw new Error("Invalid App approval list")
-      show(["Kernel approvals · user domain", ...result.interactions.map((item: any) => `${appViewText(item.id)}: ${appViewText(item.title)}\n${appViewText(item.message)}\n${item.level === "critical" ? "Critical: use F8 for the trusted passkey popup" : (Array.isArray(item.choices) ? item.choices : []).map((c: any) => `${appViewText(c.id)}: ${appViewText(c.label)}`).join(" · ")}`)].join("\n\n"))
+      show(["Kernel approvals · user domain", ...result.interactions.map((item: any) => `${appViewText(item.id)}: ${appViewText(item.title)}\n${appViewText(item.message)}\n${appRequestCommand(item) ? `${appViewText(appRequestCommand(item)!)}\n` : ""}${item.level === "critical" ? "Critical: use F8 for the trusted passkey popup" : (Array.isArray(item.choices) ? item.choices : []).map((c: any) => `${appViewText(c.id)}: ${appViewText(c.label)}`).join(" · ")}`)].join("\n\n"))
     } else if (action === "answer" && rest.length === 2) {
       const result = field(await client.send(subscribeUserAppViewsRequest(undefined, 0)), "UserAppViewsChanged")
       current(client)

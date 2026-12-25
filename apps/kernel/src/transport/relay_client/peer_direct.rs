@@ -161,6 +161,10 @@ struct PeerDirectLink {
 /// remembers it longer than this, so it never runs twice.
 pub(super) const PEER_DIRECT_REPLAY_WINDOW: Duration = Duration::from_secs(240);
 const _: () = assert!(PEER_REPLAY_TTL.as_secs() > PEER_DIRECT_REPLAY_WINDOW.as_secs());
+/// The same, too late to send the request again.
+pub(crate) use chariox_kernel_base::boundary_constants::PEER_DIRECT_AMBIGUOUS_CODE;
+/// The direct link dropped while a request waited for its answer.
+pub(crate) use chariox_kernel_base::boundary_constants::PEER_DIRECT_DISCONNECTED_CODE;
 
 struct Dial {
     started: Instant,
@@ -1855,7 +1859,7 @@ async fn run_peer_direct_reader(
                     from_daemon_id: peer_daemon_id.clone(),
                     encrypted_response: None,
                     error: Some(relay_error(
-                        "peer_direct_disconnected",
+                        PEER_DIRECT_DISCONNECTED_CODE,
                         "direct peer channel disconnected; retry over relay",
                         true,
                     )),
@@ -1912,6 +1916,7 @@ fn random_token() -> String {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
 }
 
+#[cfg(feature = "test-group-surface")]
 #[cfg(test)]
 mod tests {
     use super::*;

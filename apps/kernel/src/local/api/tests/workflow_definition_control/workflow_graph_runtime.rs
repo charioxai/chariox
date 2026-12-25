@@ -15,6 +15,7 @@ fn local_request_api_manages_workflows_endpoints_and_graph_edits() {
 
     let agent = match harness
         .dispatch(LocalDaemonRequest::SpawnAgent(SpawnAgentRequest {
+            instructions: None,
             initial_task: None,
             peer_spawn: None,
             max_context_tokens: None,
@@ -127,6 +128,7 @@ fn local_request_api_manages_workflows_endpoints_and_graph_edits() {
 
     let spawned = match harness
         .dispatch(LocalDaemonRequest::SpawnAgent(SpawnAgentRequest {
+            instructions: None,
             initial_task: None,
             peer_spawn: None,
             max_context_tokens: None,
@@ -134,8 +136,8 @@ fn local_request_api_manages_workflows_endpoints_and_graph_edits() {
             account_profile: None,
             session_id: session.id().to_string(),
             alias: Some("reviewer-2".to_string()),
-            provider: Some("opencode".to_string()),
-            model: None,
+            provider: Some("dev-stub".to_string()),
+            model: Some("default".to_string()),
             effort: None,
             service_tier: None,
             execution_mode: None,
@@ -358,6 +360,7 @@ fn local_request_api_materializes_workflow_publication_as_hidden_runtime_session
     };
     let source_agent = match harness
         .dispatch(LocalDaemonRequest::SpawnAgent(SpawnAgentRequest {
+            instructions: None,
             initial_task: None,
             peer_spawn: None,
             max_context_tokens: None,

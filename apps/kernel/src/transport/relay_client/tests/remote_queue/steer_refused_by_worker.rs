@@ -2,11 +2,13 @@
 //! is still starting the turn: the worker refuses it. The message stays queued at the home and
 //! goes out once as the next turn, also when the worker restarts right after its refusal.
 use super::*;
+#[allow(unused_imports)]
+use crate::app::DaemonAppUpperExt as _;
 
 const WAITING: &str = "WAITING_MESSAGE_MARKER\n";
 
 impl RemoteQueueFixture {
-    async fn set_worker_turn(&self, status: PromptStatus) {
+    pub(super) async fn set_worker_turn(&self, status: PromptStatus) {
         let mut worker = self.app_worker.lock().await;
         let leased = RemoteLeaseRuntime::new(&mut worker)
             .leased_agent_snapshot_for_test(&self.leased_agent_id)
@@ -18,6 +20,64 @@ impl RemoteQueueFixture {
         worker
             .prompt_state_owner()
             .set_active_prompt_status_for_test(&session, &leased.backing_agent_id, status);
+    }
+
+    /// The message reaches the worker's provider before the worker has recorded the turn as running.
+    /// A state that a test sets in between is overwritten by that record.
+    async fn wait_for_running_worker_turn(&self) {
+        for _ in 0..400 {
+            let running = {
+                let mut worker = self.app_worker.lock().await;
+                let leased = RemoteLeaseRuntime::new(&mut worker)
+                    .leased_agent_snapshot_for_test(&self.leased_agent_id)
+                    .expect("worker leased agent should exist");
+                worker
+                    .prompt_owner_active_prompt_for_agent(
+                        &leased.backing_session_id,
+                        &leased.backing_agent_id,
+                    )
+                    .expect("worker prompt should load")
+                    .is_some_and(|active| {
+                        active.status() == PromptStatus::Running
+                            && active.durable_delivery_phase()
+                                == Some(DurablePromptDeliveryPhase::Delivered)
+                    })
+            };
+            if running {
+                return;
+            }
+            sleep(Duration::from_millis(25)).await;
+        }
+        panic!("the worker should record its turn as running");
+    }
+
+    /// The worker writes down its own delivery after the home has. That sets a turn that is still
+    /// starting to running, so a test that turns it back must come after it.
+    async fn wait_for_the_workers_own_delivery(&self) {
+        for _ in 0..400 {
+            {
+                let mut worker = self.app_worker.lock().await;
+                let leased = RemoteLeaseRuntime::new(&mut worker)
+                    .leased_agent_snapshot_for_test(&self.leased_agent_id)
+                    .expect("worker leased agent should exist");
+                let session = worker
+                    .sessions()
+                    .get_session(&leased.backing_session_id)
+                    .expect("worker Room should load");
+                if worker
+                    .prompt_state_owner()
+                    .active_prompt_for_agent(&session, &leased.backing_agent_id)
+                    .is_some_and(|prompt| {
+                        prompt.durable_delivery_phase()
+                            == Some(DurablePromptDeliveryPhase::Delivered)
+                    })
+                {
+                    return;
+                }
+            }
+            sleep(Duration::from_millis(25)).await;
+        }
+        panic!("the worker never wrote down that it delivered its turn");
     }
 
     async fn worker_deliveries(&self) -> usize {
@@ -32,7 +92,7 @@ impl RemoteQueueFixture {
     }
 
     /// The worker's process ends and starts again on the same state.
-    async fn restart_worker(&mut self) -> Box<dyn std::any::Any + Send + Sync> {
+    pub(super) async fn restart_worker(&mut self) -> Box<dyn std::any::Any + Send + Sync> {
         let _ = self.shutdown_worker.send(true);
         (&mut self.connector_worker)
             .await
@@ -81,7 +141,7 @@ impl RemoteQueueFixture {
         Box::new(recovery)
     }
 
-    async fn project_first_completion(&self, first: &str, worker_run_id: String) {
+    pub(super) async fn project_first_completion(&self, first: &str, worker_run_id: String) {
         let event = RelayPeerEvent::LeasedRuntimeProjection {
             home_session_id: self.session_id.clone(),
             home_agent_id: self.agent_id.clone(),
@@ -136,6 +196,8 @@ async fn refused_then_delivered_once(name: &str, restart: bool) {
     else {
         panic!("the second message should wait");
     };
+    fixture.wait_for_running_worker_turn().await;
+    fixture.wait_for_the_workers_own_delivery().await;
     fixture.set_worker_turn(PromptStatus::Dispatching).await;
     let request = LocalDaemonRequest::SteerQueuedPrompt(crate::local::SteerQueuedPromptRequest {
         session_id: fixture.session_id.clone(),
@@ -148,12 +210,15 @@ async fn refused_then_delivered_once(name: &str, restart: bool) {
         .router
         .dispatch(command, request)
         .await
-        .expect_err("a worker that is still starting the turn takes no steer")
-        .to_string();
+        .expect_err("a worker that is still starting the turn takes no steer");
+    let DaemonError::RemoteQueuedSteerUnconfirmed { held: true, cause } = &refusal else {
+        panic!("the message must be held at the home: {refusal:?}");
+    };
     assert!(
-        refusal.contains("`prompt_steer_rejected`"),
-        "the worker itself must refuse, by the code that crosses the relay: {refusal}"
+        cause.to_string().contains("`prompt_steer_rejected`"),
+        "the worker itself must refuse, by the code that crosses the relay: {cause}"
     );
+    assert_plain_waiting_words(&refusal);
     assert_eq!(fixture.worker_deliveries().await, 0);
     assert_eq!(
         fixture.queued_prompt_texts().await,

@@ -2,6 +2,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Trusted Chariox App window footer: renders validated declarative JSON items from the App
 // alongside the Chariox-owned Agent Pane toggle, strictly outside the opaque srcdoc iframe.
+import { FileInput } from "../../design-system/FileInput.js"
+import { AppButton } from "../../design-system/AppButton.js"
+import { NavRowButton } from "../../design-system/NavRowButton.js"
 import { memo, useRef, useState } from "react"
 import { DictationMenu } from "../dictation-menu.js"
 import { ActionControl } from "../action-control.js"
@@ -55,9 +58,8 @@ export const AppViewFooter = memo(function AppViewFooter({
           }
           if (item.kind === "toggle") {
             return (
-              <ActionControl key={key} action="room.app_open"><button
-                type="button"
-                className={`app-view-footer-btn${item.pressed ? " pressed" : ""}`}
+              <ActionControl key={key} action="room.app_open"><AppButton
+                className={`${item.pressed ? " pressed" : ""}`}
                 data-footer-action={item.id}
                 aria-pressed={item.pressed}
                 disabled={item.disabled}
@@ -65,48 +67,46 @@ export const AppViewFooter = memo(function AppViewFooter({
               >
                 {item.icon ? <Icon name={item.icon} /> : null}
                 <span>{item.label}</span>
-              </button></ActionControl>
+              </AppButton></ActionControl>
             )
           }
           return (
-            <ActionControl key={key} action="room.app_open"><button
-              type="button"
-              className={`app-view-footer-btn variant-${item.variant ?? "default"}`}
+            <ActionControl key={key} action="room.app_open"><AppButton
+              className={`variant-${item.variant ?? "default"}`}
               data-footer-action={item.id}
               disabled={item.disabled}
               onClick={() => onAction({ id: item.id })}
             >
               {item.icon ? <Icon name={item.icon} /> : null}
               <span>{item.label}</span>
-            </button></ActionControl>
+            </AppButton></ActionControl>
           )
         })}
       </div>
       <div className="app-view-footer-chrome" data-app-view-footer-chrome>
-        {onOpenFiles && <input ref={fileInputRef} type="file" multiple hidden data-app-open-files-input aria-label="Open file in App"
+        {onOpenFiles && <FileInput ref={fileInputRef} multiple hidden data-app-open-files-input aria-label="Open file in App"
           onChange={event => {
             const chosen = Array.from(event.target.files ?? [])
             event.target.value = ""
             if (chosen.length > 0) onOpenFiles(chosen)
           }} />}
-        {(onOpenFiles || onToggleFolders) && <button type="button" className="app-view-footer-btn" data-action="app-more" ref={more}
+        {(onOpenFiles || onToggleFolders) && <AppButton data-action="app-more" ref={more}
           aria-label="More App actions" aria-haspopup="menu" aria-expanded={menu} onClick={() => setMenu(open => !open)}>
           <Icon name="more-vertical" />
-        </button>}
+        </AppButton>}
         {menu && more.current && <DictationMenu trigger={more.current} label="App actions" close={() => setMenu(false)}>
-          {onOpenFiles && <button type="button" role="menuitem" className="nav-row nav-row-primary" data-action="app-open-files"
+          {onOpenFiles && <NavRowButton role="menuitem" className="nav-row-primary" data-action="app-open-files"
             disabled={fileHandoffBusy} onClick={() => { setMenu(false); fileInputRef.current?.click() }}>
             <Icon name="file" />{fileHandoffBusy ? "Opening…" : "Open file"}
-          </button>}
-          {onToggleFolders && <button type="button" role="menuitem" className="nav-row nav-row-primary" data-action="toggle-app-folder-grants"
+          </NavRowButton>}
+          {onToggleFolders && <NavRowButton role="menuitem" className="nav-row-primary" data-action="toggle-app-folder-grants"
             aria-expanded={foldersOpen} onClick={() => { setMenu(false); onToggleFolders() }}>
             <Icon name="folder" />Folders
-          </button>}
+          </NavRowButton>}
         </DictationMenu>}
         {onToggleDevMode ? (
-          <button
-            type="button"
-            className={`app-view-footer-btn${devModeOpen ? " pressed" : ""}`}
+          <AppButton
+            className={`${devModeOpen ? " pressed" : ""}`}
             data-action="toggle-app-dev-mode"
             aria-pressed={devModeOpen}
             aria-label={devModeOpen ? "Hide Developer Mode" : "Show Developer Mode"}
@@ -114,11 +114,10 @@ export const AppViewFooter = memo(function AppViewFooter({
           >
             <Icon name="code" />
             <span>Dev</span>
-          </button>
+          </AppButton>
         ) : null}
-        <ActionControl action="panel.open"><button
-          type="button"
-          className={`app-view-footer-btn app-view-agent-toggle${paneVisible ? " pressed" : ""}`}
+        <ActionControl action="panel.open"><AppButton
+          className={`app-view-agent-toggle${paneVisible ? " pressed" : ""}`}
           data-action="toggle-app-agent-pane"
           aria-pressed={paneVisible}
           aria-label={paneVisible ? "Hide Agent Pane" : "Show Agent Pane"}
@@ -126,7 +125,7 @@ export const AppViewFooter = memo(function AppViewFooter({
         >
           <Icon name="agent" />
           <span>Agent</span>
-        </button></ActionControl>
+        </AppButton></ActionControl>
       </div>
     </footer>
   )

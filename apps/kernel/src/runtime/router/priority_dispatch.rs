@@ -103,6 +103,10 @@ impl CommandRouter {
             LocalDaemonRequest::Call(request) => boxed_handler(|| async move {
                 let locked_screen =
                     self.is_device_screen_locked(&command.caller, command.same_computer);
+                let texts = self
+                    .runtime_state
+                    .call_texts_for_request(&command, &request.command);
+                texts.admit(&request.command)?;
                 let mut result = self
                     .runtime_state
                     .call_request(&command, &command_caller_user_id(&command), request.command)
@@ -110,6 +114,9 @@ impl CommandRouter {
                 if locked_screen {
                     redact_call_result_for_lock(&mut result);
                 }
+                texts.redact(&mut result);
+                self.runtime_state
+                    .show_calls_read_by_request(&command.caller.caller_id, &result);
                 Ok(LocalDaemonResponse::Call { result })
             }),
             LocalDaemonRequest::Dictation(request) => boxed_handler(|| async move {
@@ -129,6 +136,44 @@ impl CommandRouter {
             LocalDaemonRequest::Device(request) => boxed_handler(|| async move {
                 let from_device_screen =
                     self.is_device_screen_caller(&command.caller, command.same_computer);
+                let sound_press = match &request.command {
+                    crate::local::DeviceCommand::Lock(crate::local::LockCommand::PauseSound) => {
+                        Some(false)
+                    }
+                    crate::local::DeviceCommand::Lock(crate::local::LockCommand::ResumeSound) => {
+                        Some(true)
+                    }
+                    _ => None,
+                };
+                if let Some(plays) = sound_press {
+                    self.runtime_state
+                        .press_sound_on_lock_screen(&command.caller, from_device_screen, plays)
+                        .await?;
+                }
+                // Only the person in front of the locked screen turns its microphone on or off there.
+                if matches!(
+                    request.command,
+                    crate::local::DeviceCommand::Lock(crate::local::LockCommand::Talk { .. })
+                ) && !self.is_device_screen_locked(&command.caller, command.same_computer)
+                {
+                    return Err(crate::voice::refuse(
+                        "device_not_locked",
+                        "Talking to the locked device starts on its own locked screen.",
+                        false,
+                    ));
+                }
+                // Which agent the person sees is said by the device's own screen, and only while they can use it.
+                if matches!(
+                    request.command,
+                    crate::local::DeviceCommand::Lock(crate::local::LockCommand::TalkTo { .. })
+                ) && !from_device_screen
+                {
+                    return Err(crate::voice::refuse(
+                        "device_screen_only",
+                        "Only the device's own screen says which agent is open on it.",
+                        false,
+                    ));
+                }
                 let mut result = self
                     .runtime_state
                     .device_request_for_caller_arc(
@@ -147,6 +192,9 @@ impl CommandRouter {
                 if let crate::local::DeviceResult::Lock { lock } = &mut result {
                     lock.enforced_for_client =
                         self.is_device_screen_caller(&command.caller, command.same_computer);
+                    if lock.locked && lock.enforced_for_client {
+                        lock.talk = self.runtime_state.device_services().talk();
+                    }
                     if lock.locked && command.is_terminal_caller() {
                         let locked_since_ms =
                             self.runtime_state.device_services().locked_since_ms();
@@ -164,6 +212,9 @@ impl CommandRouter {
                     self.runtime_state
                         .populate_lock_screen_cards(lock, is_owner_terminal)
                         .await;
+                    if lock.locked && from_device_screen {
+                        lock.sound = self.runtime_state.lock_screen_sound(&command.caller);
+                    }
                 }
                 Ok(LocalDaemonResponse::Device { result })
             }),
@@ -281,6 +332,11 @@ impl CommandRouter {
                     .await
                 })
             }
+            LocalDaemonRequest::NativeProviderServer(request) => boxed_handler(|| async move {
+                self.runtime_state
+                    .native_provider_server_for_client(&command_caller_user_id(&command), request)
+                    .await
+            }),
             LocalDaemonRequest::LaunchProviderRun(request) => boxed_handler(|| async move {
                 execute_provider_launch_command(&self.runtime_state, &command, request).await
             }),
@@ -542,6 +598,8 @@ impl CommandRouter {
             request @ (LocalDaemonRequest::CloudRelayStatus(_)
             | LocalDaemonRequest::StartCloudRelayLogin(_)
             | LocalDaemonRequest::PollCloudRelayLogin(_)
+            | LocalDaemonRequest::ApproveCloudRelayLogin(_)
+            | LocalDaemonRequest::ListCloudRelayLoginApprovals(_)
             | LocalDaemonRequest::LogoutCloudRelay(_)
             | LocalDaemonRequest::ConnectCloudRelay(_)
             | LocalDaemonRequest::IssueCloudRelayClientToken(_)
@@ -553,6 +611,7 @@ impl CommandRouter {
                         &self.provider_catalog_projection,
                         &self.remote_relay_inventory_projection,
                         Arc::clone(&self.relay_state),
+                        &command,
                         request,
                     )
                     .await
@@ -619,7 +678,7 @@ impl CommandRouter {
                     // Keep it outside the session command lane, like ordinary history reads.
                     let caller = command_caller_user_id(&command);
                     self.runtime_state
-                        .read_agent_trigger_transcript(request, &caller, self.history_store.clone())
+                        .read_agent_trigger_transcript(request, &caller)
                         .await
                 })
             }
@@ -628,6 +687,23 @@ impl CommandRouter {
                 let caller = command_caller_user_id(&command);
                 self.runtime_state
                     .read_agent_trigger_reply(request, &caller)
+                    .await
+            }),
+            LocalDaemonRequest::ReadAgentVisitorAccess(request) => boxed_handler(|| async move {
+                let caller = command_caller_user_id(&command);
+                self.runtime_state
+                    .read_agent_visitor_access(request, &caller)
+            }),
+            LocalDaemonRequest::OpenAgentTriggerVisitor(request) => boxed_handler(|| async move {
+                let caller = command_caller_user_id(&command);
+                self.runtime_state
+                    .open_agent_trigger_visitor(request, &caller)
+            }),
+            LocalDaemonRequest::ReadAgentTriggerPicture(request) => boxed_handler(|| async move {
+                let caller = command_caller_user_id(&command);
+                self.runtime_state
+                    .read_agent_trigger_picture(request, &caller)
+                    .await
             }),
             LocalDaemonRequest::ReadAgentTriggerHttpOptions(request) => {
                 boxed_handler(|| async move {
@@ -642,20 +718,39 @@ impl CommandRouter {
                 )
             }
             LocalDaemonRequest::GetPersonInbox(_) => boxed_handler(|| async move {
-                crate::runtime::person_inbox::execute_person_inbox_request(
+                let mut response = crate::runtime::person_inbox::execute_person_inbox_request(
                     &self.runtime_state,
                     &command.caller,
-                )
+                )?;
+                if let LocalDaemonResponse::PersonInbox { cards, .. } = &mut response {
+                    self.runtime_state.redact_calls_in_inbox(
+                        self.runtime_state.call_texts_for(&command),
+                        cards.iter_mut(),
+                    );
+                }
+                Ok(response)
             }),
             LocalDaemonRequest::ListInboxCards(request) => boxed_handler(|| async move {
-                crate::runtime::person_inbox::listing::execute_list_inbox_cards(
+                let mut response = crate::runtime::person_inbox::listing::execute_list_inbox_cards(
                     &self.runtime_state,
                     request,
                     &command.caller,
                     self.local_daemon_id(),
                     self.kernel_gateway.own_name(),
-                )
+                )?;
+                if let LocalDaemonResponse::InboxCards { entries, .. } = &mut response {
+                    self.runtime_state.redact_calls_in_inbox(
+                        self.runtime_state.call_texts_for(&command),
+                        entries.iter_mut().map(|entry| &mut entry.card),
+                    );
+                }
+                Ok(response)
             }),
+            LocalDaemonRequest::PersonContacts(request) => {
+                boxed_handler(
+                    || async move { self.person_contacts(&command, request.command).await },
+                )
+            }
             LocalDaemonRequest::SyncPersonDoc(request) => {
                 boxed_handler(|| async move { self.sync_person_doc(&command, request) })
             }
@@ -672,11 +767,12 @@ impl CommandRouter {
                 boxed_handler(|| async move { self.write_person_asset(&command, request).await })
             }
             LocalDaemonRequest::SetInboxCardState(request) => boxed_handler(|| async move {
-                crate::runtime::person_inbox::execute_set_inbox_card_state(
+                crate::runtime::person_inbox::phone_sign_in::set_inbox_card_state(
                     &self.runtime_state,
                     request,
                     &command.caller,
                 )
+                .await
             }),
             LocalDaemonRequest::SetInboxMute(request) => boxed_handler(|| async move {
                 crate::runtime::person_inbox::execute_set_inbox_mute(
@@ -778,10 +874,14 @@ impl CommandRouter {
             LocalDaemonRequest::RegisterWorkflowPublicationEndpoint(request) => {
                 boxed_handler(|| async move {
                     let caller_user_id = command_caller_user_id(&command);
+                    let relay_peer_client =
+                        crate::transport::relay_client::relay_peer_client_port_for_state(
+                            Arc::clone(&self.relay_state),
+                        );
                     execute_register_workflow_publication_endpoint_request(
                         &self.runtime_state,
                         &self.config_projection,
-                        Arc::clone(&self.relay_state),
+                        relay_peer_client.as_ref(),
                         request,
                         &caller_user_id,
                     )
@@ -802,10 +902,14 @@ impl CommandRouter {
             LocalDaemonRequest::BindWorkflowPublicationDeployment(request) => {
                 boxed_handler(|| async move {
                     let caller_user_id = command_caller_user_id(&command);
+                    let relay_peer_client =
+                        crate::transport::relay_client::relay_peer_client_port_for_state(
+                            Arc::clone(&self.relay_state),
+                        );
                     execute_bind_workflow_publication_deployment_request(
                         &self.runtime_state,
                         &self.config_projection,
-                        Arc::clone(&self.relay_state),
+                        relay_peer_client.as_ref(),
                         request,
                         &caller_user_id,
                     )
@@ -887,10 +991,12 @@ impl CommandRouter {
             | LocalDaemonRequest::ListPairedClients(_)
             | LocalDaemonRequest::RecordPairedClient(_)
             | LocalDaemonRequest::RevokePairedClient(_)) => boxed_handler(|| async move {
+                let approved_by = self.runtime_state.assistant_approval_origin(&command);
                 execute_pairing_request(
                     &self.runtime_state,
                     &self.config_projection,
                     &self.provider_catalog_projection,
+                    approved_by,
                     request,
                 )
                 .await
@@ -1200,41 +1306,4 @@ impl CommandRouter {
     }
 }
 
-/// Scrubs private call policy, call-agent settings, agent guidance/instructions, and live
-/// transcript lines from any call response returned to a locked device screen while preserving
-/// active-call controls.
-pub(crate) fn redact_call_result_for_lock(result: &mut crate::local::CallResult) {
-    fn scrub_snapshot(call: &mut crate::local::CallSnapshot) {
-        if let crate::local::CallHandler::Agent { instruction, .. } = &mut call.handler {
-            instruction.clear();
-        }
-        call.audit.instruction = None;
-        call.audit.summary = None;
-        call.audit.guidance.clear();
-        call.audit.tools_used.clear();
-    }
-    match result {
-        crate::local::CallResult::Status { status } => {
-            status.policy = crate::calls::CallPolicy::default();
-            status.policy_warning = None;
-            status.call_agent = None;
-            for open in &mut status.open_calls {
-                open.lines.clear();
-                scrub_snapshot(&mut open.call);
-            }
-        }
-        crate::local::CallResult::Call { call, lines, .. } => {
-            lines.clear();
-            scrub_snapshot(call);
-        }
-        crate::local::CallResult::History { calls } => {
-            calls.clear();
-        }
-        crate::local::CallResult::CallRequested { call, .. } => {
-            scrub_snapshot(call);
-        }
-        crate::local::CallResult::EmergencyNumber { .. }
-        | crate::local::CallResult::AudioAttached { .. }
-        | crate::local::CallResult::AudioAccepted { .. } => {}
-    }
-}
+pub(crate) use crate::runtime::state::call_texts::redact_call_result_for_lock;

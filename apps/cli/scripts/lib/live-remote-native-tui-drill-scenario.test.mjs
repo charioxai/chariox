@@ -28,7 +28,7 @@ test("remote native drills launch the explicitly requested provider models", () 
     "--model", "gpt-5.6-luna", "--effort", "medium", "--server-in-kernel",
   ])
   assert.deepEqual(nativeProviderLaunchArgs("opencode", options), [
-    "--model", "opencode/kimi-k2.7-code", "--server-in-kernel",
+    "--model", "opencode/kimi-k2.7-code",
   ])
   assert.deepEqual(nativeProviderLaunchArgs("claude", options), ["--model", "sonnet"])
   assert.equal(nativeProviderSelectedModel("codex", options), "gpt-5.6-luna")

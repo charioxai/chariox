@@ -1,0 +1,4 @@
+[
+  {"id":"read","name":"Read notes","does":"read","actions":["list_notes"]},
+  {"id":"write","name":"Write notes","does":"change","actions":["add_note"]}
+]

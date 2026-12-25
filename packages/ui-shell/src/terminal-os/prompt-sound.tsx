@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Prompt bar mute/unmute control (P1 Speak + P2 Conversation Barge-In): lazy-loaded so the initial bundle stays within budget.
 // Reuses the exact mobile mute button (`data-action="toggle-mute"`, exact SVG paths) from phone-prompt-sound.tsx.
+import { PromptIconButton } from "../design-system/PromptIconButton.js"
 import { memo, useEffect, useMemo, useRef, useState, type MutableRefObject } from "react"
 import {
   type AgentRef,
@@ -356,10 +357,9 @@ const PromptSound = memo(function PromptSound({
   }
 
   return <>
-    <button
+    <PromptIconButton
       ref={button}
-      type="button"
-      className={`prompt-icon-button${muted ? " muted" : ""}`}
+      className={`${muted ? " muted" : ""}`}
       data-action="toggle-mute"
       data-tooltip={muted ? "Unmute" : "Mute"}
       aria-label={muted ? "Unmute" : "Mute"}
@@ -369,7 +369,7 @@ const PromptSound = memo(function PromptSound({
       <svg className="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" aria-hidden="true">
         <path d="M3 9h4l5-4v14l-5-4H3z" /><path d={muted ? "m16 9 5 6m0-6-5 6" : "M16 8q5 4 0 8m2-11q8 7 0 14"} />
       </svg>
-    </button>
+    </PromptIconButton>
     {menuKernel && button.current ? (
       <VoiceModelMenu
         trigger={button.current}

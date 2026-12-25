@@ -9,7 +9,7 @@
     "keyId": "developer-1",
     "name": "Developer"
   },
-  "appContractVersion": 2,
+  "appContractVersion": 3,
   "resourcePolicy": "chariox.app.resources.v1",
   "world": "chariox:app/app@1.1.0",
   "requiredFeatures": [
@@ -100,5 +100,53 @@
     "workspace": {
       "credential": "service"
     }
-  }
+  },
+  "agentActions": [
+    {
+      "id": "read",
+      "name": "See items",
+      "does": "read",
+      "actions": [
+        "list_items"
+      ]
+    },
+    {
+      "id": "change",
+      "name": "Add items",
+      "does": "change",
+      "actions": [
+        "create_item"
+      ]
+    },
+    {
+      "id": "review",
+      "name": "Open and approve pull requests",
+      "does": "change",
+      "labels": [
+        "reaches_people"
+      ],
+      "actions": [
+        "open_pull_request",
+        "approve_pull_request"
+      ]
+    },
+    {
+      "id": "merge",
+      "name": "Merge, close and delete branches",
+      "does": "change",
+      "labels": [
+        "reaches_people",
+        "permanent"
+      ],
+      "per": [
+        "repo",
+        "account"
+      ],
+      "actions": [
+        "merge_pull_request",
+        "close_pull_request",
+        "delete_branch"
+      ]
+    }
+  ]
 }

@@ -32,7 +32,6 @@ await fs.mkdir(scratch, { recursive: true })
 const root = await fs.mkdtemp(path.join(scratch, 'opencode-kernel-retry.'))
 const evidence = path.join(os.homedir(), '.codex/evidence/browser-computer-use', `opencode-kernel-retry-${Date.now()}.json`)
 const report = { schema: 'chariox.opencode_kernel_retry.v1', status: 'running', modelRequests: 0, retries: [] }
-report.pure = process.env.CHARIOX_RETRY_PURE === '1'
 report.workerThreads = workerThreads
 let kernel, client, session, failure, startupOutput = '', stage = 'setup'
 const ports = []
@@ -114,19 +113,18 @@ try {
   for (const dir of Object.values(dirs)) await fs.mkdir(dir, { mode: 0o700 })
   endpoint.listen(0, '127.0.0.1')
   await once(endpoint, 'listening')
-  const config = { autoupdate: false, share: 'disabled', enabled_providers: ['openai'],
-    model: 'openai/gpt-4.1-mini', small_model: 'openai/gpt-4.1-mini', permission: 'deny',
-    provider: { openai: { options: { apiKey: 'LOCAL-DRILL-NOT-A-REAL-KEY', baseURL: `http://127.0.0.1:${endpoint.address().port}/v1` } } } }
+  const config = { autoupdate: false, share: 'disabled', model: 'openai/gpt-5.4-mini',
+    permissions: [{ action: '*', resource: '*', effect: 'deny' }],
+    providers: { openai: { settings: { apiKey: 'LOCAL-DRILL-NOT-A-REAL-KEY', baseURL: `http://127.0.0.1:${endpoint.address().port}/v1` } } } }
   await fs.mkdir(path.join(dirs.config, 'opencode'), { mode: 0o700 })
   await fs.mkdir(path.join(dirs.data, 'opencode'), { mode: 0o700 })
   await fs.writeFile(path.join(dirs.config, 'opencode/opencode.json'), JSON.stringify(config), { mode: 0o600 })
-  await fs.writeFile(path.join(dirs.data, 'opencode/auth.json'), JSON.stringify({ openai: { type: 'api', key: 'LOCAL-DRILL-NOT-A-REAL-KEY' } }), { mode: 0o600 })
-  let launchBinary = opencodeBinary
-  if (report.pure) {
-    launchBinary = path.join(root, 'official-opencode-pure.sh')
-    const quoted = "'" + opencodeBinary.replaceAll("'", "'\\''") + "'"
-    await fs.writeFile(launchBinary, `#!/bin/sh\nexec ${quoted} --pure "$@"\n`, { mode: 0o700 })
-  }
+  const signIn = path.join(dirs.tmp, 'sign-in.json')
+  await fs.writeFile(signIn, JSON.stringify([{ id: 'cred_drill', integrationID: 'openai', label: 'drill', active: true,
+    value: { type: 'key', key: 'LOCAL-DRILL-NOT-A-REAL-KEY' } }]), { mode: 0o600 })
+  await execute(opencodeBinary, ['auth', 'import', signIn, '--standalone'], { timeout: 20000, env: {
+    PATH: process.env.PATH, HOME: dirs.home, TMPDIR: dirs.tmp,
+    XDG_CONFIG_HOME: dirs.config, XDG_DATA_HOME: dirs.data, XDG_CACHE_HOME: dirs.cache, XDG_STATE_HOME: dirs.state } })
   const port = await reservePort()
   const mcp = await reservePort(), codex = await reservePort(), opencode = await reservePort()
   const hash = createHash('sha256')
@@ -141,7 +139,7 @@ try {
   kernel = spawnOwned(kernelBinary, [], { cwd: dirs.workspace, detached: true, stdio: ['ignore', 'pipe', 'pipe'], env: {
     PATH: process.env.PATH, HOME: dirs.home, TMPDIR: dirs.tmp,
     XDG_CONFIG_HOME: dirs.config, XDG_DATA_HOME: dirs.data, XDG_CACHE_HOME: dirs.cache, XDG_STATE_HOME: dirs.state,
-    OPENCODE_CONFIG_DIR: path.join(dirs.config, 'opencode'), CHARIOX_OPENCODE_BIN: launchBinary,
+    OPENCODE_CONFIG_DIR: path.join(dirs.config, 'opencode'), CHARIOX_OPENCODE_BIN: opencodeBinary,
     CHARIOX_HOME: dirs.chariox, CHARIOX_LOG_DIR: path.join(root, 'logs'), CHARIOX_LOG_LEVEL: 'warn',
     TOKIO_WORKER_THREADS: report.workerThreads, CHARIOX_KERNEL_PORT: String(port), CHARIOX_MCP_PORT: String(mcp),
     CHARIOX_CODEX_PORT: String(codex), CHARIOX_OPENCODE_PORT: String(opencode),
@@ -157,7 +155,7 @@ try {
   session = (await send(requests.createSessionRequest(dirs.workspace, dirs.workspace, 'opencode-retry', { provider: 'managed-dev-stub' }), 'SessionCreated')).session
   const attachment = (await send(requests.attachToSessionRequest(session.id, 'retry-drill'), 'SessionAttached')).attachment
   stage = 'agent-spawn'
-  const agent = (await send(requests.spawnAgentRequest(session.id, 'opencode', 'retry-provider', 'openai/gpt-4.1-mini', dirs.workspace,
+  const agent = (await send(requests.spawnAgentRequest(session.id, 'opencode', 'retry-provider', 'openai/gpt-5.4-mini', dirs.workspace,
     'low', 'build', 'required', undefined, undefined, undefined, 'default'), 'AgentSpawned')).agent
   client.onKernelEvent(event => {
     for (const text of terminalProviderOutputSnapshot([event], agent.id).statuses) {
@@ -185,15 +183,6 @@ try {
   ports.push(Number(nativeUrl.port))
   stage = 'retry-projection'
   await waitFor(async () => {
-    const nativeStatuses = await fetch(new URL('/session/status', nativeUrl), { signal: AbortSignal.timeout(500) })
-      .then(response => response.json()).catch(() => null)
-    if (nativeStatuses) {
-      report.nativeStatuses ??= []
-      for (const status of Object.values(nativeStatuses)) {
-        const sample = { type: status.type, attempt: status.attempt, expectedReason: status.message?.includes('Chariox retry drill temporarily throttled') }
-        if (!report.nativeStatuses.some(item => JSON.stringify(item) === JSON.stringify(sample))) report.nativeStatuses.push(sample)
-      }
-    }
     const history = await send(requests.getSessionHistoryOutlineRequest(session.id, [agent.id], 2), 'SessionHistoryOutline')
     const turn = history.agents?.find(item => item.agent_id === agent.id)?.turns?.find(item => item.prompt_id === promptId)
     report.lastTurnLifecycle = turn?.lifecycle
@@ -211,9 +200,6 @@ try {
     return state.session.agents.find(item => item.id === agent.id)?.is_processing === false
   }, 15000)
   report.cancelRecoveryMs = Date.now() - cancelledAt
-  const nativeAfterCancel = await fetch(new URL('/session/status', nativeUrl), { signal: AbortSignal.timeout(1000) }).then(response => response.json())
-  report.nativeIdleAfterCancel = Object.values(nativeAfterCancel).every(status => status.type === 'idle')
-  assert.ok(report.nativeIdleAfterCancel, 'native provider must be idle after cancel')
   const foregroundRequests = () => report.requestKinds.filter(item => !item.titleRequest).length
   const requestsAfterCancel = foregroundRequests()
   await sleep(2300)

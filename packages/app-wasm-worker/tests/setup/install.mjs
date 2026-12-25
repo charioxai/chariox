@@ -5,6 +5,7 @@ import { chmod, copyFile, mkdir, readFile, readlink, writeFile } from 'node:fs/p
 import { createServer } from 'node:http';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { writeSliceImageFixture } from '../../../../scripts/lib/slice-image-fixture.mjs';
 import { assemble, PLATFORMS, SLICE_PROVISIONER } from '../../../../scripts/release-bundle.mjs';
 import { createMinimalLinuxElfFixture } from '../../../../scripts/lib/linux-elf-fixture.mjs';
 import { SLICE_DOCKERFILE } from '../../../../scripts/slice-build-context.mjs';
@@ -91,7 +92,8 @@ for (const rel of PLATFORMS[platform]?.lib ?? []) {
 }
 const name = `chariox-${version}-${platform}`, bundle = join(root, name);
 const keys = generateKeyPairSync('ed25519');
-const options = { platform, version, sourceCommit: 'a'.repeat(40), executables, sliceBuildContext, sourceRoot, output: bundle };
+const sliceImage = await writeSliceImageFixture(join(root, 'slice-image'), sliceBuildContext, PLATFORMS[platform].sliceArchitecture);
+const options = { platform, version, sourceCommit: 'a'.repeat(40), executables, sliceBuildContext, sliceImage, releaseBase: 'https://releases.example.test/download', sourceRoot, output: bundle };
 if (platform === 'darwin-arm64') {
   const { createHash } = await import('node:crypto');
   const files = [];
@@ -121,7 +123,7 @@ try {
     publicKeyHex: Buffer.from(keys.publicKey.export({ format: 'jwk' }).x, 'base64url').toString('hex'),
     releaseBase: `http://127.0.0.1:${server.address().port}`, apiUrl: 'http://127.0.0.1:1',
     extractorSource: await readFile(join(sourceRoot, 'deploy/runtime-release/extract-release.py'), 'utf8'),
-    servicePersistence: async () => {}, serviceManager: async () => 'LoadState=not-found\nFragmentPath=\nDropInPaths=\nActiveState=inactive\nUnitFileState=disabled\n',
+    hostPreparation: async () => {}, serviceManager: async () => 'LoadState=not-found\nFragmentPath=\nDropInPaths=\nActiveState=inactive\nUnitFileState=disabled\n',
   });
   const install = join(home, '.local/share/chariox/machines/local');
   process.stdout.write(join(install, await readlink(join(install, 'current')), 'bin/chariox-app-wasm-worker'));

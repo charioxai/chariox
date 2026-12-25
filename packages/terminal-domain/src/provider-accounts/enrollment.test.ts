@@ -10,6 +10,7 @@ import {
   providerLoginVaultEntries,
   providerLoginVaultOrigin,
 } from "./enrollment.js"
+import { providerAccountFailure } from "./failure.js"
 import type { VaultEntry } from "../vault/entries.js"
 
 test("enrollment starts login for the exact newly created profile and chosen method", async () => {
@@ -52,6 +53,8 @@ test("enrollment never sends a created profile id to a replacement machine", asy
 
 test("Claude has one sign-in: the account's own login runs all of its agents", () => {
   assert.deepEqual(providerLoginMethodOptions("claude").map((option) => option.value), ["terminal"])
+  assert.deepEqual(providerLoginMethodOptions("claude", "setup_token").map((option) => option.value), ["setup_token", "terminal"])
+  assert.deepEqual(providerLoginMethodOptions("claude", "terminal").map((option) => option.value), ["terminal", "setup_token"])
   assert.deepEqual(providerLoginMethodOptions("codex").map((option) => option.value), ["device_code"])
   assert.equal(providerLoginMethodOptions("opencode")[0]?.value, "opencode_go_api_key")
   assert.deepEqual(providerLoginMethodOptions("acme"), [{ value: "terminal", label: "Provider sign-in" }])
@@ -93,4 +96,11 @@ test("the offered Vault entries are the owner's secrets bound to exactly that si
     entry("agent-made", { ownerCreated: false, kind: "Generated password" }), entry("card", { kind: "Payment card", usage: "Asks before every payment" }),
   ], "https://opencode.ai")
   assert.deepEqual(offered.map(item => item.id), ["key", "password"])
+})
+
+test("row 1809: providerAccountFailure preserves plain-word provider_account_in_use refusal naming the Room", () => {
+  const message = "An agent in Room Design still uses this account. Choose another account for it or delete the agent first."
+  assert.equal(providerAccountFailure({ code: "provider_account_in_use", message }), message)
+  // The kernel link adds its own code behind the sentence.
+  assert.equal(providerAccountFailure({ code: "provider_account_in_use", message: `${message} (code=provider_account_in_use retryable=false)` }), message)
 })

@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
+import { Checkbox } from "../../design-system/Checkbox.js"
 import { memo, type CSSProperties, type ReactElement, useLayoutEffect, useRef } from "react"
 import {
   IconChevronDown,
@@ -500,7 +501,7 @@ function DeleteWorktreeDialog({ dialog }: { readonly dialog: WorkspaceActionDial
       ) : null}
       <label className="workspace-action-check">
         {/* ds-allowlist: type="checkbox" */}
-        <input type="checkbox" data-workspace-action-checkbox="forceDelete" key={`force:${dialog.selectedWorktreePath}:${dialog.forceDelete}`} defaultChecked={dialog.forceDelete} />
+        <Checkbox data-workspace-action-checkbox="forceDelete" key={`force:${dialog.selectedWorktreePath}:${dialog.forceDelete}`} defaultChecked={dialog.forceDelete} />
         <span>force git removal if the worktree has local changes</span>
       </label>
     </>

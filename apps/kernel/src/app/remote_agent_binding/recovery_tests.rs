@@ -1,8 +1,15 @@
-use super::*;
+use crate::agent::RemoteAgentBinding;
+use crate::app::DaemonApp;
+use crate::app::DaemonAppUpperExt as _;
+use crate::config::DaemonConfig;
 use crate::session::CreateSessionRequest;
 use crate::transport::relay_peer::RELAY_PEER_PROTOCOL_VERSION;
+use chariox_relay::protocol::RelayKernelPresence;
 use chariox_relay::{RelayConfig, RelayServer};
 use sha2::{Digest, Sha256};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::{watch, Mutex};
 
 struct Fixture {
@@ -1098,10 +1105,7 @@ async fn stale_steer_binding_refresh_commits_dropped_inherited_service_tier_befo
             ..Default::default()
         };
         worker.provider_catalog_projection_store().update_scoped(
-            &crate::runtime::provider_catalog_control::provider_catalog_cache_key(
-                owner,
-                &cache_request,
-            ),
+            &crate::boundary_helpers::provider_catalog_cache_key(owner, &cache_request),
             stage1_catalog,
         );
     }

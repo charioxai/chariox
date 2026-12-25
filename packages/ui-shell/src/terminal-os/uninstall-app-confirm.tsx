@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Shared confirmation dialog for uninstalling a Chariox App from Desktop, Launcher, Dock, Phone, or Settings > Apps.
 // Always calls the existing UninstallApp kernel request via terminal-domain with expected_generation and optional delete_data.
+import { Checkbox } from "../design-system/Checkbox.js"
+import { ActionButton } from "../design-system/ActionButton.js"
 import { memo, useState } from "react"
 import { uninstallInstalledApp, type KernelId, type Navigator } from "@chariox/terminal-domain"
 import { appInstallationsResource } from "@chariox/terminal-domain/dist/data/app-dev-mode-resource.js"
@@ -73,13 +75,13 @@ const UninstallAppConfirm = memo(function UninstallAppConfirm({ navigator, targe
         <p className="uninstall-app-title">Uninstall {target.name}?</p>
         <p className="uninstall-app-note">Removes {target.name} from {target.kernelName}.</p>
         <label className="uninstall-app-checkbox">
-          <input type="checkbox" data-uninstall-delete-data checked={deleteData} disabled={busy} onChange={event => setDeleteData(event.currentTarget.checked)} />
+          <Checkbox data-uninstall-delete-data checked={deleteData} disabled={busy} onChange={event => setDeleteData(event.currentTarget.checked)} />
           <span>Also delete its data</span>
         </label>
         {error ? <p className="uninstall-app-error" role="alert">{error}</p> : null}
         <div className="dialog-actions">
-          <button type="button" className="button-secondary" data-autofocus data-action="cancel-uninstall-app" disabled={busy} onClick={onClose}>Cancel</button>
-          <button type="button" className="button-danger" data-solid="true" data-action="confirm-uninstall-app" disabled={busy} onClick={() => void confirm()}>{busy ? "Uninstalling…" : "Uninstall"}</button>
+          <ActionButton kind="secondary" data-autofocus data-action="cancel-uninstall-app" disabled={busy} onClick={onClose}>Cancel</ActionButton>
+          <ActionButton kind="danger" data-solid="true" data-action="confirm-uninstall-app" disabled={busy} onClick={() => void confirm()}>{busy ? "Uninstalling…" : "Uninstall"}</ActionButton>
         </div>
       </div>
     </Overlay>

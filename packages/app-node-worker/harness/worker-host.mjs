@@ -1170,11 +1170,13 @@ const folders = Object.freeze({
     });
     return Array.isArray(res?.entries) ? res.entries : [];
   },
-  async read(grantId, relPath) {
+  /** The whole file, or with `{ offset, length }` a part of it. */
+  async read(grantId, relPath, part = null) {
     requireContract11('folders');
     const res = await brokerCall('folders.read', {
       grantId: String(grantId),
       path: String(relPath),
+      ...(part ? { offset: toSafeInt(part.offset ?? 0, 'read.offset'), length: toSafeInt(part.length, 'read.length') } : {}),
     });
     return new Uint8Array(Buffer.from(String(res?.bytesBase64 ?? ''), 'base64'));
   },
@@ -1653,6 +1655,16 @@ const tcp = Object.freeze({
     requireContract12('tcp');
     return brokerCall('tcp.connect_calendar', input);
   },
+  /** Starts one of the App's own sign-ins, inside an action the person confirmed. */
+  async startSignIn({ signIn, account, email }) {
+    requireContract12('tcp');
+    return brokerCall('tcp.start_sign_in', { signIn, account, email });
+  },
+  /** Answers when the sign-in ends, or after about 20 s with `waiting`. Outlives the call that started it. */
+  async signInResult(flowId) {
+    requireContract12('tcp');
+    return brokerCallDetached('tcp.sign_in_result', { flowId }).promise;
+  },
   async disconnectCalendar(account, expected) {
     requireContract12('tcp');
     return brokerCall('tcp.disconnect_calendar', { account, expected });
@@ -1893,6 +1905,31 @@ const deviceCamera = Object.freeze({
   },
 });
 
+const deviceSound = Object.freeze({
+  async call(command) {
+    return brokerCall('device.sound', { command });
+  },
+  async waitChange(sinceRevision, timeoutMs = 25000) {
+    return brokerCall('device.sound', {
+      waitChangeSince: Number(sinceRevision) || 0,
+      timeoutMs: Number(timeoutMs) || 25000,
+    });
+  },
+});
+
+// The person's contacts, read only (`capabilities.contacts: "read"`).
+const contacts = Object.freeze({
+  async search(query, limit) {
+    return (await brokerCall('contacts.search', { query: String(query ?? ''), limit })).people;
+  },
+  async get(id) {
+    return (await brokerCall('contacts.get', { id: String(id ?? '') })).person ?? null;
+  },
+  async lookup({ email, number } = {}) {
+    return (await brokerCall('contacts.lookup', { email, number })).people;
+  },
+});
+
 const agents = Object.freeze({
   async list() {
     const res = await brokerCall('agents.list', {});
@@ -1907,10 +1944,14 @@ const agents = Object.freeze({
     };
     if (opts?.kind !== undefined && opts?.kind !== null) payload.kind = String(opts.kind);
     if (opts?.roomId !== undefined && opts?.roomId !== null) payload.roomId = String(opts.roomId);
+    // An agent on another machine, as `chariox.ui.pickAgent` named it.
+    if (opts?.machineId !== undefined && opts?.machineId !== null) payload.machineId = String(opts.machineId);
+    // The same key again is the same prompt: an App that stopped before it noted the answer may repeat it.
+    if (opts?.idempotencyKey !== undefined && opts?.idempotencyKey !== null) {
+      payload.idempotencyKey = String(opts.idempotencyKey);
+    }
     const res = await brokerCall('agents.prompt', payload);
-    const answer = { ok: Boolean(res?.ok), promptId: String(res?.promptId ?? '') };
-    // Held for the person's first-use answer: nothing was sent yet, and the App must not say it was.
-    return res?.awaiting === 'person' ? { ...answer, awaiting: 'person' } : answer;
+    return { ok: Boolean(res?.ok), promptId: String(res?.promptId ?? '') };
   },
 });
 
@@ -1940,6 +1981,8 @@ const broker = Object.freeze({
   tcp,
   dns,
   deviceCamera,
+  deviceSound,
+  contacts,
   fetch: brokeredFetch,
 });
 
@@ -2018,6 +2061,7 @@ const VIRTUAL_MODULES_1_2 = {
     prop: 'tcp',
     exports: [
       'BrokerSocket', 'connect', 'upgradeTls', 'bindAccount', 'calendarAccounts', 'connectCalendar', 'disconnectCalendar',
+      'startSignIn', 'signInResult',
       'write', 'read', 'close', 'createConnection', 'connectTls',
     ],
   },
@@ -2029,6 +2073,11 @@ const VIRTUAL_MODULES_1_2 = {
     prop: 'deviceCamera',
     exports: ['call', 'previewFrame', 'readMediaPreview', 'waitChange'],
   },
+  'chariox:app/device-sound@1.2.0': {
+    prop: 'deviceSound',
+    exports: ['call', 'waitChange'],
+  },
+  'chariox:app/contacts@1.2.0': { prop: 'contacts', exports: ['search', 'get', 'lookup'] },
 };
 
 function virtualModuleSource(specifier) {

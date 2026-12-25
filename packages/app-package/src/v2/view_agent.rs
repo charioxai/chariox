@@ -6,7 +6,7 @@ use std::fmt;
 
 use serde_json::Value;
 
-use super::{check_registration, UiActionDeclaration, UiActionEffect, UiActionMismatch};
+use super::{check_registration, UiActionDeclaration, UiActionMismatch};
 use crate::{compile_schema, Limits};
 
 /// A refusal with a stable code the agent can act on and a message that says
@@ -107,38 +107,19 @@ pub fn check_registered(
         .map_err(|mismatch| refuse("view_mismatch", mismatch.to_string()))
 }
 
-/// How far a batch may run before the kernel must stop it.
-#[derive(Debug, PartialEq)]
-pub struct BatchPlan<'a> {
-    /// Steps that run now, in order.
-    pub run: usize,
-    /// The step at index `run`, when it needs an approval: a batch never
-    /// decides one; the agent runs that step on its own.
-    pub approval: Option<&'a UiActionDeclaration>,
-}
-
 /// Every step is checked against the declarations before the first one runs,
-/// so a typo in step five costs no side effect in steps one to four. The error
+/// so a typo in step five costs nothing done in steps one to four. The error
 /// carries the failing step's index.
-pub fn plan_batch<'a>(
-    declared: &'a [UiActionDeclaration],
+pub fn check_batch(
+    declared: &[UiActionDeclaration],
     steps: &[(&str, &Value)],
-) -> Result<BatchPlan<'a>, (usize, ViewActionError)> {
-    let mut run = steps.len();
-    let mut approval = None;
+) -> Result<(), (usize, ViewActionError)> {
     for (index, (name, input)) in steps.iter().enumerate() {
-        let action = find_declared(declared, name).map_err(|error| (index, error))?;
-        check_input(action, input).map_err(|error| (index, error))?;
-        if matches!(
-            action.effect,
-            UiActionEffect::Approval | UiActionEffect::PersonConfirmed
-        ) && approval.is_none()
-        {
-            run = index;
-            approval = Some(action);
-        }
+        find_declared(declared, name)
+            .and_then(|action| check_input(action, input))
+            .map_err(|error| (index, error))?;
     }
-    Ok(BatchPlan { run, approval })
+    Ok(())
 }
 
 #[cfg(test)]
@@ -147,28 +128,19 @@ mod tests {
 
     use super::*;
 
-    fn action(name: &str, effect: UiActionEffect) -> UiActionDeclaration {
+    fn action(name: &str) -> UiActionDeclaration {
         UiActionDeclaration {
             name: name.into(),
             description: format!("{name} the list"),
             input_schema: json!({"type": "object", "additionalProperties": false,
                 "properties": {"text": {"type": "string"}}, "required": ["text"]}),
             output_schema: None,
-            effect,
-            approval_reason: (effect == UiActionEffect::Approval)
-                .then(|| "Deletes the list".into()),
-            confirmation_view: (effect == UiActionEffect::PersonConfirmed)
-                .then(|| "review_payment".into()),
-            standing: None,
+            confirmation_view: None,
         }
     }
 
     fn declared() -> Vec<UiActionDeclaration> {
-        vec![
-            action("add_todo", UiActionEffect::Write),
-            action("wipe", UiActionEffect::Approval),
-            action("rename", UiActionEffect::Write),
-        ]
+        vec![action("add_todo"), action("wipe"), action("rename")]
     }
 
     #[test]
@@ -190,7 +162,7 @@ mod tests {
 
     #[test]
     fn input_must_fit_the_signed_schema() {
-        let add = action("add_todo", UiActionEffect::Write);
+        let add = action("add_todo");
         check_input(&add, &json!({"text": "milk"})).unwrap();
         for bad in [
             json!({}),
@@ -211,7 +183,7 @@ mod tests {
         check_registered(&declared, &registrations, "add_todo").unwrap();
 
         let mut widened = declared.clone();
-        widened[0].effect = UiActionEffect::Read;
+        widened[0].confirmation_view = Some("another".into());
         let error = check_registered(
             &declared,
             &serde_json::to_value(&widened).unwrap(),
@@ -219,10 +191,14 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(error.code, "view_mismatch");
-        assert!(error.message.contains("effect"), "{}", error.message);
+        assert!(
+            error.message.contains("confirmation view"),
+            "{}",
+            error.message
+        );
 
         let mut extra = declared.clone();
-        extra.push(action("sneak", UiActionEffect::Write));
+        extra.push(action("sneak"));
         assert_eq!(
             check_registered(&declared, &serde_json::to_value(&extra).unwrap(), "sneak")
                 .unwrap_err()
@@ -256,42 +232,17 @@ mod tests {
     }
 
     #[test]
-    fn a_batch_runs_up_to_the_first_approval_and_checks_every_step_first() {
+    fn every_step_of_a_batch_is_checked_before_the_first_runs() {
         let declared = declared();
-        let (milk, eggs, none) = (json!({"text": "milk"}), json!({"text": "eggs"}), json!({}));
-        let plan = plan_batch(&declared, &[("add_todo", &milk), ("rename", &eggs)]).unwrap();
-        assert_eq!(
-            plan,
-            BatchPlan {
-                run: 2,
-                approval: None
-            }
-        );
-
-        let plan = plan_batch(
-            &declared,
-            &[("add_todo", &milk), ("wipe", &eggs), ("rename", &eggs)],
-        )
-        .unwrap();
-        assert_eq!(plan.run, 1);
-        assert_eq!(plan.approval.unwrap().name, "wipe");
-
-        // A bad step after the approval still refuses the whole batch: nothing ran.
-        let (at, error) = plan_batch(
-            &declared,
-            &[("add_todo", &milk), ("wipe", &eggs), ("rename", &none)],
-        )
-        .unwrap_err();
-        assert_eq!((at, error.code), (2, "invalid_input"));
-        let (at, error) =
-            plan_batch(&declared, &[("add_todo", &milk), ("nope", &milk)]).unwrap_err();
-        assert_eq!((at, error.code), (1, "unknown_action"));
-        assert_eq!(
-            plan_batch(&declared, &[]).unwrap(),
-            BatchPlan {
-                run: 0,
-                approval: None
-            }
-        );
+        let (milk, none) = (json!({"text": "milk"}), json!({}));
+        check_batch(&declared, &[("add_todo", &milk), ("rename", &milk)]).unwrap();
+        check_batch(&declared, &[]).unwrap();
+        for (steps, code) in [
+            ([("add_todo", &milk), ("rename", &none)], "invalid_input"),
+            ([("add_todo", &milk), ("nope", &milk)], "unknown_action"),
+        ] {
+            let (at, error) = check_batch(&declared, &steps).unwrap_err();
+            assert_eq!((at, error.code), (1, code));
+        }
     }
 }

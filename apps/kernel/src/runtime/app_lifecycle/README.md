@@ -1,6 +1,6 @@
 # Kernel-owned App lifecycle
 
-MP-08 / MP-09 / MP-10 / MP-11. Installed Apps use contract 2 WASM components.
+MP-08 / MP-09 / MP-10 / MP-11. Installed Apps use contract 3 WASM components.
 `start.rs` opens `chariox-app-wasm-worker` beside the kernel, retains verified
 release bytes and the trust binding, prepares the installation's private data,
 and starts the worker on the bounded blocking service. Unsupported stored

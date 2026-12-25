@@ -10,17 +10,19 @@ export type AgentHttpOptions = {
   poll_ms?: number
   input_schema?: unknown
 }
-export type Invocation = { status: "accepted"; prompt_id: string; outcome: "started" | "queued" | "steered" }
-  | { status: "offline" | "disabled" | "busy" | "payload_too_large" }
+/** `visitor` names whoever sent the request: the kernel answers a read about it only to them. */
+export type Invocation = { status: "accepted"; prompt_id: string; outcome: "started" | "queued" | "steered"; visitor: string }
+  | { status: "offline" | "disabled" | "busy" | "payload_too_large" | "visitors_refused" }
   | { status: "invalid_input"; message: string }
-export type TriggerReply = { status: "pending" } | { status: "completed"; text: string } | { status: "failed"; message: string }
+export type TriggerReply = { status: "pending" } | { status: "completed"; text: string } | { status: "answered_elsewhere"; text: string } | { status: "failed"; message: string }
 export type HttpBody = { body_base64: string; content_type: string }
 
 /** What a gateway asks the kernel for one firing; the local gateway and the hosted ingress both answer it. */
 export type HttpTriggerKernel = {
   options(): Promise<{ enabled: boolean; options: AgentHttpOptions }>
-  invoke(input: unknown, http: HttpBody | null): Promise<Invocation>
-  reply(promptId: string): Promise<TriggerReply>
+  /** Without `visitor` a program calls, and the kernel answers it alone; a page sends the value it has, or an empty one. */
+  invoke(input: unknown, http: HttpBody | null, visitor?: string): Promise<Invocation>
+  reply(promptId: string, visitor: string): Promise<TriggerReply>
 }
 
 /** A request below the trigger's base address; `path` starts with `/`. */
@@ -33,8 +35,42 @@ export type HttpTriggerRequest = {
   body: unknown
   raw: Buffer
   contentType: string
+  /** The visitor a browser is known as, if it is. */
+  visitor?: string
+  /** The gateway cannot say that the owner's program sent this: whatever it looks like, it is a visitor's request. */
+  stranger?: boolean
 }
-export type HttpTriggerResponse = { status: number; headers: Record<string, string>; body: unknown }
+/** `visitor` is for the browser or stranger that sent the request; it never stands in the body. */
+export type HttpTriggerResponse = { status: number; headers: Record<string, string>; body: unknown; visitor?: string }
+
+const VISITOR_COOKIE = "chariox_visitor"
+
+/** The value the kernel gave this browser. It stays in the cookie: the page's own script never sees it. */
+export function visitorOfCookies(cookies: string | undefined): string | undefined {
+  for (const pair of (cookies ?? "").split(";")) {
+    const [name, value] = pair.trim().split("=", 2)
+    if (name === VISITOR_COOKIE && value && /^[\w.-]{1,256}$/.test(value)) return value
+  }
+  return undefined
+}
+
+/** The cookies of a request without that value, for whoever else reads them. */
+export function cookiesWithoutVisitor(cookies: string): string {
+  return cookies.split(";").map(pair => pair.trim()).filter(pair => pair && pair.split("=", 1)[0]!.trim() !== VISITOR_COOKIE).join("; ")
+}
+
+/**
+ * Keeps the value for one address and a year. Lax: a link to the page still opens the visitor's own conversation;
+ * another website's request does not carry it. An address on the internet is `secure`: only HTTPS carries it.
+ */
+export function visitorCookie(visitor: string, path: string, secure = false): string {
+  return `${VISITOR_COOKIE}=${visitor}; Path=${path}; Max-Age=31536000; HttpOnly;${secure ? " Secure;" : ""} SameSite=Lax`
+}
+
+/** The answer, or what is left of it, belongs to somebody else's conversation. */
+export function answeredElsewhere(text: string): string {
+  return [text.trimEnd(), "Answered in another conversation."].filter(Boolean).join("\n\n")
+}
 
 /** The path under the base that takes requests: the route, or its path prompt template. */
 export function invocationPath(options: AgentHttpOptions): string {
@@ -50,13 +86,16 @@ export function matchesInvocationPath(path: string, options: AgentHttpOptions): 
 const json = (status: number, body: unknown, headers: Record<string, string> = {}): HttpTriggerResponse =>
   ({ status, headers: { "cache-control": "no-store", ...headers }, body })
 
-const refusals = { offline: [503, "agent offline"], disabled: [403, "trigger disabled"], busy: [429, "agent busy; retry shortly"], payload_too_large: [413, "payload too large"] } as const
+const refusals = { offline: [503, "agent offline"], disabled: [403, "trigger disabled"], busy: [429, "agent busy; retry shortly"], payload_too_large: [413, "payload too large"],
+  visitors_refused: [403, "this page takes no messages"] } as const
 
-/** One HTTP firing: method, route and parser as configured, then an async or sync response. */
-/** A gateway's rate limit. It counts requests that reach the kernel; an offline agent gives the request back. */
+/** A gateway's rate limit. It counts requests an agent gets: one that is offline or takes no visitors gives the request back,
+ * so nobody uses up the owner's program's share at a closed page. */
 export type RateLimit = { admit(): boolean; refund(): void }
 const unlimited: RateLimit = { admit: () => true, refund: () => {} }
+export const givesBack = (status: Invocation["status"]): boolean => status === "offline" || status === "visitors_refused"
 
+/** One HTTP firing: method, route and parser as configured, then an async or sync response. */
 export async function invokeHttpTrigger(request: HttpTriggerRequest, kernel: HttpTriggerKernel, base: string, limit: RateLimit = unlimited,
   sleep: (ms: number) => Promise<void> = ms => new Promise(resolve => setTimeout(resolve, ms))): Promise<HttpTriggerResponse> {
   const { enabled, options } = await kernel.options()
@@ -64,16 +103,21 @@ export async function invokeHttpTrigger(request: HttpTriggerRequest, kernel: Htt
   if (!(options.methods as string[]).includes(request.method)) return json(405, { error: `use ${options.methods.join(" or ")}` }, { allow: options.methods.join(", ") })
   if (!enabled) return json(403, { error: "trigger disabled" })
   let input: unknown
+  // A webhook's headers are part of what the agent reads; a browser's cookies say who it is and are not.
+  const { cookie: _cookie, ...headers } = request.headers
   try {
-    input = await parseAndValidateRequest({ method: request.method, url: request.path + request.search, headers: request.headers, body: request.body, query: request.query, raw: request.raw }, { parser: options.parser })
+    input = await parseAndValidateRequest({ method: request.method, url: request.path + request.search, headers, body: request.body, query: request.query, raw: request.raw }, { parser: options.parser })
   } catch (error) {
     return json(400, { error: error instanceof Error ? error.message : "invalid request" })
   }
   if (!limit.admit()) return json(429, { error: "too many requests; retry shortly" }, { "retry-after": "10" })
   const http = request.method === "POST" ? { body_base64: request.raw.toString("base64"), content_type: request.contentType } : null
-  const result = await kernel.invoke(input, http)
-  if (result.status === "offline") limit.refund()
-  return answer(result, options, kernel, request, base, sleep)
+  // A browser that opens the address reads the answer on the page, so its request belongs to the page's visitor.
+  const visits = request.stranger === true || acceptsHtml(request.headers.accept)
+  const result = await kernel.invoke(input, http, visits ? request.visitor ?? "" : undefined)
+  if (givesBack(result.status)) limit.refund()
+  const response = await answer(result, options, kernel, request, base, sleep)
+  return visits && result.status === "accepted" ? { ...response, visitor: result.visitor } : response
 }
 
 /** The body of a request as the parsers read it: JSON, form or plain text; GET has none. */
@@ -89,9 +133,10 @@ export function decodeBody(method: string, raw: Buffer, contentType: string): { 
 }
 
 /** The trigger page's own message box: its text is the input, whatever the route and parser are. */
-export async function sendPageMessage(prompt: string, kernel: HttpTriggerKernel): Promise<HttpTriggerResponse> {
-  const result = await kernel.invoke({ prompt }, null)
-  return result.status === "accepted" ? json(202, { firing_id: result.prompt_id, prompt_id: result.prompt_id, outcome: result.outcome }) : refusal(result)
+export async function sendPageMessage(prompt: string, kernel: HttpTriggerKernel, visitor = "", limit: RateLimit = unlimited): Promise<HttpTriggerResponse> {
+  const result = await kernel.invoke({ prompt }, null, visitor)
+  if (givesBack(result.status)) limit.refund()
+  return result.status === "accepted" ? { ...json(202, { firing_id: result.prompt_id, prompt_id: result.prompt_id, outcome: result.outcome }), visitor: result.visitor } : refusal(result)
 }
 
 const DEFAULT_SYNC_TIMEOUT_MS = 300_000
@@ -133,8 +178,9 @@ async function answer(result: Invocation, options: AgentHttpOptions, kernel: Htt
     : DEFAULT_POLL_MS
   const deadline = Date.now() + timeout
   for (;;) {
-    const reply = await kernel.reply(result.prompt_id)
+    const reply = await kernel.reply(result.prompt_id, result.visitor)
     if (reply.status === "completed") return json(200, { ...firing, status: "completed", reply: reply.text })
+    if (reply.status === "answered_elsewhere") return json(200, { ...firing, status: "answered_elsewhere", reply: answeredElsewhere(reply.text) })
     if (reply.status === "failed") return json(502, { ...firing, status: "failed", error: reply.message })
     const left = deadline - Date.now()
     if (left <= 0) return json(202, { ...firing, status: "timeout", error: `no reply within ${timeout} ms; the agent keeps working` })

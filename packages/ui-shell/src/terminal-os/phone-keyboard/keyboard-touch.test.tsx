@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import "../test-dom.js"
 import assert from "node:assert/strict"
@@ -5,7 +6,9 @@ import test from "node:test"
 import { act } from "react"
 import { createRoot } from "react-dom/client"
 import { computeKeyRects } from "./hit-resolver.js"
+import { phoneKeyboardStyles } from "./keyboard-styles.js"
 import PhoneKeyboardHost from "./keyboard-view.js"
+import { registerBrowserKeyboardTarget } from "../../kernel-browser/phone-keyboard-sink.js"
 
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
 
@@ -89,4 +92,104 @@ test("1365 Wave 10: control keys (backspace, shift, symbols, alpha) and touch di
   assert.equal(kbd.hidden, true)
   await act(async () => { dismiss.click() })
   assert.equal(kbd.hidden, true)
+})
+
+test("row 1394: a keyboard above a dialog goes down where it stands and only then goes back to the page", async t => {
+  const host = document.createElement("div"), dialog = document.createElement("dialog")
+  dialog.setAttribute("open", ""); dialog.setAttribute("aria-modal", "true"); dialog.innerHTML = "<textarea></textarea>"; document.body.append(host, dialog)
+  const root = createRoot(host)
+  t.after(async () => { await act(async () => root.unmount()); host.remove(); dialog.remove() })
+  await act(async () => root.render(<PhoneKeyboardHost enabled initialLang="en" />))
+  await act(async () => { dialog.querySelector("textarea")!.focus() })
+  const keyboard = dialog.querySelector<HTMLElement>("[data-phone-keyboard]")!
+  assert.equal(keyboard.hidden, false); assert.equal(dialog.dataset.phoneKbdOpen, "true")
+  t.mock.timers.enable({ apis: ["setTimeout"] })
+  await act(async () => { keyboard.querySelector<HTMLElement>("[data-action=kbd-dismiss]")!.click() })
+  assert.equal(dialog.querySelector("[data-phone-keyboard]"), keyboard, "the same keys move down"); assert.equal(keyboard.hidden, true)
+  assert.equal(dialog.dataset.phoneKbdOpen, undefined, "the dialog has its whole height again at once")
+  await act(async () => { t.mock.timers.tick(600) })
+  assert.equal(dialog.querySelector("[data-phone-keyboard]"), null); assert.equal(host.querySelector<HTMLElement>("[data-phone-keyboard]")!.hidden, true)
+
+  await act(async () => { dialog.querySelector("textarea")!.blur(); dialog.querySelector("textarea")!.focus() })
+  dialog.dataset.leaving = ""
+  await act(async () => { dialog.dispatchEvent(new window.Event("close")) })
+  assert.equal(dialog.dataset.phoneKbdOpen, "true", "the keyboard leaves with its dialog"); assert.equal(dialog.querySelector<HTMLElement>("[data-phone-keyboard]")!.hidden, true)
+  assert.match(phoneKeyboardStyles, /dialog\[data-leaving\]\[data-phone-kbd-open\] > \.phone-inapp-kbd\[hidden\] \{ animation: phone-kbd-leaves/)
+  await act(async () => { t.mock.timers.tick(600) })
+  assert.equal(dialog.dataset.phoneKbdOpen, undefined); assert.equal(dialog.querySelector("[data-phone-keyboard]"), null)
+})
+
+test("row 2249: swiping up from the bottom of the keyboard in Terminal goes home without typing a letter", async t => {
+  const termHost = document.createElement("div")
+  termHost.innerHTML = `<div data-room-terminal-screen="term-1"><textarea></textarea></div>`
+  const host = document.createElement("div")
+  document.body.append(termHost, host)
+  const root = createRoot(host)
+  const textarea = termHost.querySelector<HTMLTextAreaElement>("textarea")!
+  const typed: string[] = []
+  let dismissed = 0
+  let homeEvents = 0
+  const onHome = () => { homeEvents += 1 }
+  document.addEventListener("chariox:phone-home", onHome)
+  const unregister = registerBrowserKeyboardTarget(textarea, {
+    element: textarea,
+    sendText: text => { typed.push(text) },
+    sendKey: key => { typed.push(`<${key}>`) },
+    isConnected: () => textarea.isConnected,
+    dismiss: () => { dismissed += 1; textarea.blur() },
+  })
+  t.after(async () => {
+    document.removeEventListener("chariox:phone-home", onHome)
+    unregister()
+    await act(async () => root.unmount())
+    host.remove()
+    termHost.remove()
+  })
+
+  await act(async () => root.render(<PhoneKeyboardHost enabled initialLang="en" />))
+  await act(async () => { textarea.focus() })
+
+  const kbd = host.querySelector<HTMLElement>("[data-phone-keyboard]")!
+  const grid = host.querySelector<HTMLElement>("[data-kbd-grid]")!
+  const kbdRect = new window.DOMRect(0, 600, 360, 284)
+  const gridRect = new window.DOMRect(0, 640, 360, 238)
+  kbd.getBoundingClientRect = () => kbdRect
+  grid.getBoundingClientRect = () => gridRect
+  assert.equal(kbd.hidden, false, "keyboard opens for focused terminal")
+
+  // Swipe steeply upward from the bottom row (space) up into the letter rows.
+  const fire = async (el: HTMLElement, type: string, x: number, y: number) => {
+    await act(async () => {
+      const ev = new window.MouseEvent(type, { clientX: x, clientY: y, bubbles: true, cancelable: true })
+      Object.defineProperty(ev, "pointerId", { value: 7 })
+      el.dispatchEvent(ev)
+    })
+  }
+  await fire(grid, "pointerdown", 180, 865)
+  await fire(grid, "pointermove", 182, 825)
+  await fire(grid, "pointermove", 184, 780)
+  await fire(grid, "pointerup", 184, 770)
+
+  assert.deepEqual(typed, [], "home swipe over the keyboard must never type a letter or space")
+  assert.equal(homeEvents, 1, "bottom-edge upward swipe requests home")
+  assert.equal(kbd.hidden, true, "keyboard closes on home swipe")
+  assert.equal(dismissed, 1, "terminal target is dismissed on home swipe")
+
+  // Also test starting in the bottom padding below [data-kbd-grid].
+  await act(async () => { textarea.focus() })
+  assert.equal(kbd.hidden, false)
+  await fire(kbd, "pointerdown", 180, 882)
+  await fire(kbd, "pointermove", 180, 820)
+  await fire(kbd, "pointerup", 180, 810)
+  assert.deepEqual(typed, [], "bottom-padding home swipe types nothing")
+  assert.equal(homeEvents, 2, "bottom-padding upward swipe requests home")
+  assert.equal(kbd.hidden, true)
+
+  // A fast 30 px upward flick without intermediate pointermove still cancels typing at the same 24 px threshold.
+  await act(async () => { textarea.focus() })
+  assert.equal(kbd.hidden, false)
+  await fire(grid, "pointerdown", 180, 865)
+  await fire(grid, "pointerup", 182, 835)
+  assert.deepEqual(typed, [], "fast 30 px upward flick without pointermove cancels typing")
+  assert.equal(homeEvents, 2, "short 30 px flick cancels typing without triggering home")
 })

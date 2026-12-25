@@ -385,3 +385,46 @@ describe('Row 1158: Mail phone font-size floor (phone readable >=14-16px, deskto
     await ctx.close();
   });
 });
+
+describe('Row 1877: an empty list', () => {
+  it('has every line in the middle', async (t) => {
+    const chromeBin = findChromeBinary();
+    const pw = await loadPlaywright();
+    if (!chromeBin || !pw) {
+      t.skip('headless Chrome / playwright-core not installed in this environment');
+      return;
+    }
+    const { server, url } = await startUiServer();
+    t.after(() => server.close());
+    const browser = await pw.chromium.launch({ executablePath: chromeBin, headless: true });
+    t.after(() => browser.close());
+    for (const viewport of [{ width: 390, height: 760 }, { width: 1280, height: 800 }]) {
+      const page = await browser.newPage({ viewport });
+      await page.route('**/app.mjs', (route) => route.fulfill({ status: 200, contentType: 'text/javascript', body: '' }));
+      await page.goto(url, { waitUntil: 'domcontentloaded' });
+      const lines = await page.evaluate(async () => {
+        const { createMessageListView } = await import('/components/message-list.mjs');
+        const listEl = document.createElement('ul');
+        listEl.style.cssText = 'width:340px;margin:0;padding:0';
+        document.body.replaceChildren(listEl);
+        const found = [];
+        for (const accounts of [[{ id: 'a', email: 'anna@example.test', status: 'syncing' }], []]) {
+          createMessageListView({ listEl, statusEl: document.createElement('span'), callbacks: {} }).render({
+            accounts, messages: [], selectedIds: new Set(), selectedFolder: 'inbox', unifiedInbox: true, selectedAccountId: null,
+            searchFilters: { rawQuery: '', includeServer: false }, quickFilter: 'all', preferences: {}, uiPrefs: { threadedView: true },
+            sortBy: 'date', sortDir: 'desc', syncing: false,
+          });
+          const box = listEl.getBoundingClientRect();
+          for (const line of listEl.querySelectorAll('.list-empty > *')) {
+            const own = line.getBoundingClientRect();
+            found.push([line.textContent, Math.round(own.left + own.width / 2 - box.left - box.width / 2)]);
+          }
+        }
+        return found;
+      });
+      assert.ok(lines.some(([text]) => text.startsWith('Your messages will appear')));
+      assert.deepEqual(lines.filter(([, off]) => Math.abs(off) > 1), [], `${viewport.width} px wide`);
+      await page.close();
+    }
+  });
+});

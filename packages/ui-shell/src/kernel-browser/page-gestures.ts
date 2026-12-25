@@ -49,6 +49,8 @@ export function bindPageGestures(canvas: HTMLCanvasElement, send: (input: Kernel
   const finish = (event: PointerEvent) => {
     const start = pressed, page = viewport(); pressed = null
     if (start) releaseCapture(start.pointerId)
+    // The page copy took this canvas's place while the button was down: no click follows, and a hidden canvas has no place.
+    if (start && canvas.hidden) { if (Math.hypot(event.clientX - start.clientX, event.clientY - start.clientY) < 5) send({ kind: "click", x: start.x, y: start.y }); return }
     if (!start || !page || Math.hypot(event.clientX - start.clientX, event.clientY - start.clientY) < 5) return
     const bounds = canvas.getBoundingClientRect()
     const geometry = roomDisplayGeometry(bounds, page, page)

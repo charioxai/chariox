@@ -1,4 +1,5 @@
 use super::*;
+use crate::app::DaemonApp;
 
 #[allow(clippy::enum_variant_names)]
 #[derive(Clone, Copy)]

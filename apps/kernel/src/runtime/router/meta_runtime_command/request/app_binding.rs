@@ -44,6 +44,7 @@ pub(in crate::runtime::router::meta_runtime_command) fn meta_app_binding_request
     }
 }
 
+#[cfg(feature = "test-group-runtime")]
 #[cfg(test)]
 mod tests {
     use super::*;

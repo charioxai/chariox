@@ -1,6 +1,6 @@
 {
-  "local": 1051,
-  "relayPeer": 469,
+  "local": 1100,
+  "relayPeer": 481,
   "retired_session_field": "max_agents",
   "requests": [
     { "GetRoomListSnapshot": null },

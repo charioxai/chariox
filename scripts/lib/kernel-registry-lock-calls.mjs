@@ -1,12 +1,12 @@
 import { closing, inside, lineOf } from './rust-scan.mjs'
 
-const processResources = 'apps/kernel/src/runtime/process_resources.rs'
-const processControl = 'apps/kernel/src/runtime/process_resources/control.rs'
-const handover = 'apps/kernel/src/runtime/process_resources/handover.rs'
-const projection = 'apps/kernel/src/runtime/process_resources/projection.rs'
-const launch = 'apps/kernel/src/runtime/process_resources/launch.rs'
-const providerProcesses = 'apps/kernel/src/app/provider_processes.rs'
-const ptyManager = 'apps/kernel/src/pty/manager.rs'
+const processResources = 'apps/kernel/base/src/runtime/process_resources.rs'
+const processControl = 'apps/kernel/base/src/runtime/process_resources/control.rs'
+const handover = 'apps/kernel/base/src/runtime/process_resources/handover.rs'
+const projection = 'apps/kernel/base/src/runtime/process_resources/projection.rs'
+const launch = 'apps/kernel/base/src/runtime/process_resources/launch.rs'
+const providerProcesses = 'apps/kernel/base/src/app/provider_processes.rs'
+const ptyManager = 'apps/kernel/base/src/pty/manager.rs'
 
 // Entry points that take the process-resources registry mutex, directly (`via: 'registry()'`) or through the entry
 // point or private helper named in `via`. `form` is how a caller names it: a method (`x.call(..)`), a path
@@ -21,6 +21,7 @@ export const registryLockCalls = [
   { call: 'samples_for_key', form: 'path', defined: processResources, via: 'registry()' },
   { call: 'submit_line_for_key', form: 'path', defined: processResources, via: 'observation_for_key(' },
   { call: 'outside_ended_for_key', form: 'path', defined: processControl, via: 'registry()' },
+  { call: 'lists_process', form: 'path', defined: processControl, via: 'registry()' },
   { call: 'stop_for_key', form: 'path', defined: processControl, via: 'ask(' },
   { call: 'start_now_for_key', form: 'path', defined: processControl, via: 'ask(' },
   { call: 'end_owner', form: 'path', defined: processControl, via: 'registry()' },
@@ -60,7 +61,8 @@ const spansOf = (code, pattern) => [...code.matchAll(pattern)]
 // so does the body of the attempt closure given to `retry_process_retirement` (each attempt runs through
 // `with_app_side_effect_blocking`; checked below), but not the setup an argument block runs before returning it.
 // The innermost span wins.
-const retryDefined = 'apps/kernel/src/runtime/state/local_prompt_dispatch_runtime.rs'
+export const retryDefined = 'apps/kernel/state/src/runtime/state/local_prompt_dispatch_runtime.rs'
+export const registryLockTablePaths = [...new Set([retryDefined, ...registryLockCalls.map(row => row.defined)])]
 function runtimeSpans(code) {
   const runtime = [
     ...spansOf(code, /\basync\s+fn\s+\w+\b[^{;]*\{/g),

@@ -60,3 +60,17 @@ test("capabilities.tcp and capabilities.deviceCamera report actual access in pla
   const camera = appInstallSummary(installPrompt({ deviceCamera: true }))
   assert.deepEqual(camera.access, ["Use this machine's camera"])
 })
+
+test("an App that acts by itself or as its owner never reads as having no access", () => {
+  const lines = (capabilities: Record<string, unknown>) => appInstallSummary(installPrompt(capabilities)).access
+  assert.deepEqual(lines({ schedules: { incoming: ["digest"], maxSchedules: 4 } }), ["Runs by itself on a schedule"])
+  assert.deepEqual(lines({ eventRouting: { generator: "dev.chariox.github", incoming: ["pull"], maxRoutes: 10 } }), ["Receives events from GitHub"])
+  assert.deepEqual(
+    lines({ eventRouting: { generator: "com.example.github", incoming: ["pull"], maxRoutes: 10 } }),
+    ["Receives events from com.example.github"],
+    "another publisher's generator keeps its full id",
+  )
+  assert.deepEqual(lines({ workspace: { credential: "github" } }), ["Commits and pushes code with your GitHub account"])
+  assert.deepEqual(lines({ harnesses: { scope: "app_data", providers: ["claude", "codex"] } }), ["Runs its own agents (claude, codex)"])
+  assert.deepEqual(lines({ schedules: null, eventRouting: null }), ["No access beyond its own data"])
+})

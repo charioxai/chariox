@@ -4,26 +4,30 @@
 // so Notification center's `.prompt-box.center-prompt` stays untouched. No font-size declarations (TS1).
 export const promptBarStyles = `
 .terminal-os .variant-a:not(.browser-popout-shell) { grid-template-rows: var(--system-row-h) minmax(0, 1fr) auto; }
-.terminal-os .variant-a:not(.browser-popout-shell)[data-has-toast="true"] { grid-template-rows: var(--system-row-h) auto minmax(0, 1fr) auto; }
+.terminal-os .variant-a:not(.browser-popout-shell)[data-local-restarted="true"] { grid-template-rows: var(--system-row-h) auto minmax(0, 1fr) auto; }
 @media (max-width: 920px) {
 .terminal-os .variant-a:not(.browser-popout-shell) { grid-template-rows: var(--top-h) minmax(0, 1fr) auto; }
-.terminal-os .variant-a:not(.browser-popout-shell)[data-has-toast="true"] { grid-template-rows: var(--system-row-h) auto minmax(0, 1fr) auto; }
+.terminal-os .variant-a:not(.browser-popout-shell)[data-local-restarted="true"] { grid-template-rows: var(--system-row-h) auto minmax(0, 1fr) auto; }
 }
 .terminal-os .prompt-bar { background: transparent; border-top: 0; padding: var(--density-pad-block) var(--density-gap) var(--density-gap); gap: 0; }
-.terminal-os .prompt-bar .prompt-box { position: relative; display: flex; flex-direction: column; gap: 6px; height: auto; min-height: 0; padding: 10px 10px 8px 12px; border: var(--rule); border-radius: 14px; background: var(--panel); box-shadow: 0 2px 10px color-mix(in srgb, var(--ink) 8%, transparent), 0 1px 2px color-mix(in srgb, var(--ink) 5%, transparent) !important; }
+.terminal-os .prompt-bar .prompt-box { position: relative; display: flex; flex-direction: column; gap: var(--size-6); height: auto; min-height: 0; padding: var(--size-10) var(--size-10) var(--size-8) var(--size-12); border: var(--rule); border-radius: calc(var(--px) * 14); background: var(--panel); box-shadow: 0 2px 10px color-mix(in srgb, var(--ink) 8%, transparent), 0 1px 2px color-mix(in srgb, var(--ink) 5%, transparent) !important; }
 .terminal-os .prompt-bar .prompt-resize-handle { position: absolute; top: calc(-5 * var(--px)); left: calc(18 * var(--px)); right: calc(18 * var(--px)); height: calc(12 * var(--px)); display: flex; align-items: center; justify-content: center; cursor: var(--cursor-ns-resize); touch-action: none; z-index: var(--z-raised); border-radius: calc(999 * var(--px)); outline: none; }
 .terminal-os .prompt-bar .prompt-resize-handle::before { content: ""; width: calc(32 * var(--px)); height: calc(3 * var(--px)); border-radius: calc(999 * var(--px)); background: color-mix(in srgb, var(--ink) 18%, transparent); transition: opacity calc(var(--desk-slide-duration) / 2) ease, transform calc(var(--desk-slide-duration) / 2) ease; opacity: 0.72; }
 .terminal-os .prompt-bar .prompt-resize-handle:hover::before, .terminal-os .prompt-bar .prompt-resize-handle[data-dragging="true"]::before, .terminal-os .prompt-bar .prompt-resize-handle:focus-visible::before { transform: scaleX(1.35); opacity: 1; background: color-mix(in srgb, var(--ink) 48%, transparent); }
 .terminal-os .prompt-bar .prompt-resize-handle:focus-visible { outline: calc(2 * var(--px)) solid var(--accent); outline-offset: var(--px); }
-.terminal-os .prompt-bar .prompt-box > .prompt-files { height: auto; padding-bottom: 2px; }
-.terminal-os .prompt-bar .prompt-box > .skill-chips { padding: 0 0 2px; }
+.terminal-os .prompt-bar .prompt-box > .prompt-files { height: auto; padding-bottom: var(--size-2); }
+.terminal-os .prompt-bar .prompt-box > .skill-chips { padding: 0 0 var(--size-2); }
 .terminal-os .prompt-bar .prompt-box > .prompt-bar-note { margin: 0; padding: 0; }
 .terminal-os .prompt-bar .prompt-box > .prompt-composer { grid-column: auto; grid-row: auto; align-self: stretch; width: 100%; min-width: 0; min-height: 0; }
-.terminal-os .prompt-bar .prompt-controls { display: flex; align-items: center; gap: 4px; min-width: 0; }
+.terminal-os .prompt-bar .prompt-controls { display: flex; align-items: center; gap: var(--size-4); min-width: 0; }
 .terminal-os .prompt-bar .prompt-controls > .prompt-plus { grid-column: auto; grid-row: auto; flex: 0 0 auto; margin-left: -3px; }
 .terminal-os .prompt-bar .prompt-controls-settings { display: flex; flex: 1 1 auto; min-width: 0; align-items: center; container-type: inline-size; }
-.terminal-os .prompt-bar[data-dictating="true"] .prompt-controls-settings, .terminal-os .prompt-bar[data-dictating="true"] [data-action="toggle-mute"], .terminal-os .prompt-bar[data-dictating="true"] [data-action="toggle-voice-conversation"], .terminal-os .prompt-bar[data-dictating="true"] .prompt-context-ring { display: none; }
-.terminal-os .prompt-bar .prompt-controls > .prompt-toolbar { grid-column: auto; grid-row: auto; flex: 0 0 auto; gap: 2px; }
+.terminal-os .prompt-bar[data-dictating="true"] .prompt-box { gap: 4px; padding: 8px 10px 6px 10px; border-color: color-mix(in srgb, var(--ink) 16%, transparent); background: var(--lens, color-mix(in srgb, var(--panel) 88%, transparent)); backdrop-filter: var(--frost, none); }
+.terminal-os .prompt-bar[data-dictating="true"] .prompt-controls-settings, .terminal-os .prompt-bar[data-dictating="true"] [data-action="toggle-mute"], .terminal-os .prompt-bar[data-dictating="true"] [data-action="toggle-voice-conversation"] { display: none; }
+.terminal-os .prompt-plus-menu .prompt-context-ring { margin: 0; flex: 0 0 auto; }
+.terminal-os .prompt-bar[data-dictating="true"] [data-action="cancel-dictation"] { background: color-mix(in srgb, var(--ink) 7%, transparent); color: var(--ink); border: var(--rule); border-color: color-mix(in srgb, var(--ink) 16%, transparent); border-radius: calc(999 * var(--px)); margin-left: 0; }
+.terminal-os .prompt-bar[data-dictating="true"] [data-action="cancel-dictation"]:hover:not(:disabled), .terminal-os .prompt-bar[data-dictating="true"] [data-action="cancel-dictation"]:active:not(:disabled) { background: color-mix(in srgb, var(--ink) 12%, transparent); }
+.terminal-os .prompt-bar .prompt-controls > .prompt-toolbar { grid-column: auto; grid-row: auto; flex: 0 0 auto; gap: var(--size-2); }
 .terminal-os .prompt-bar .prompt-setting > :is(.icon, .provider-icon, .kernel-status-dot) { flex: 0 0 auto; }
 .terminal-os .prompt-bar .prompt-setting > .provider-icon:empty { display: none; }
 .terminal-os .prompt-bar .prompt-setting > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
@@ -55,9 +59,9 @@ export const promptBarStyles = `
 .terminal-os .prompt-bar .prompt-icon-button[data-dictation-phase="listening"] { background: color-mix(in srgb, var(--ink) 8%, transparent); color: var(--ink); border: var(--rule); border-color: color-mix(in srgb, var(--ink) 16%, transparent); }
 .terminal-os .prompt-bar .prompt-icon-button[data-dictation-phase="listening"]:hover:not(:disabled), .terminal-os .prompt-bar .prompt-icon-button[data-dictation-phase="listening"]:active:not(:disabled) { background: color-mix(in srgb, var(--ink) 12%, transparent); }
 .terminal-os .prompt-bar .prompt-icon-button[data-dictation-phase="transcribing"] { background: color-mix(in srgb, var(--ink) 6%, transparent); color: var(--muted); border: var(--rule); border-color: color-mix(in srgb, var(--ink) 14%, transparent); }
-.terminal-os .prompt-bar .send-button { width: var(--density-row); height: var(--density-row); border-radius: 999px; }
+.terminal-os .prompt-bar .send-button { width: var(--density-row); height: var(--density-row); border-radius: var(--radius-999); }
 .terminal-os .prompt-bar .send-button:disabled { border: var(--rule); background: color-mix(in srgb, var(--ink) 12%, var(--panel)); color: var(--muted); opacity: 1; }
-.terminal-os .prompt-bar .phone-model-trigger { max-width: 100%; min-width: 0; gap: var(--density-gap); height: var(--density-row); padding: 0 var(--density-pad-inline); border-radius: 999px; }
+.terminal-os .prompt-bar .phone-model-trigger { max-width: 100%; min-width: 0; gap: var(--density-gap); height: var(--density-row); padding: 0 var(--density-pad-inline); border-radius: var(--radius-999); }
 .terminal-os .prompt-bar .phone-model-trigger-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .terminal-os .prompt-bar .phone-model-summary { color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 0 1 auto; }
 .terminal-os .prompt-bar .prompt-icon-button[data-action="toggle-voice-conversation"].active { background: color-mix(in srgb, var(--accent) 16%, transparent); color: var(--accent); border: var(--rule); border-color: color-mix(in srgb, var(--accent) 34%, transparent); }
@@ -83,9 +87,8 @@ export const promptBarStyles = `
 .terminal-os .voice-pill { bottom: calc(var(--touch-target) * 2 + var(--density-row-compact) + env(safe-area-inset-bottom)); width: calc(100vw - var(--density-gap) * 2); }
 .terminal-os .voice-pill-icon { width: var(--touch-target); height: var(--touch-target); }
 .terminal-os .voice-pill-end { height: var(--touch-target); padding: 0 var(--glass-pane-curve); }
-.terminal-os .prompt-bar { padding: 4px 8px max(8px, env(safe-area-inset-bottom)); }
-.terminal-os .prompt-bar .prompt-context-ring { display: none; }
-.terminal-os .prompt-bar :is(.prompt-icon-button, .send-button) .icon { width: 20px; height: 20px; }
+.terminal-os .prompt-bar { padding: var(--size-4) var(--size-8) max(var(--size-8), env(safe-area-inset-bottom)); }
+.terminal-os .prompt-bar :is(.prompt-icon-button, .send-button) .icon { width: var(--size-20); height: var(--size-20); }
 .terminal-os .prompt-bar .prompt-icon-button, .terminal-os .prompt-bar .send-button { width: var(--touch-target); height: var(--touch-target); border-radius: calc(999 * var(--px)); flex: 0 0 auto; }
 .terminal-os .prompt-bar[data-phone-expanded="false"] .prompt-box { display: flex; flex-flow: row nowrap; align-items: center; gap: calc(2 * var(--px)); padding: calc(3 * var(--px)) calc(4 * var(--px)); border-radius: calc(26 * var(--px)); }
 .terminal-os .prompt-bar[data-phone-expanded="false"] .prompt-controls { display: contents; }
@@ -94,7 +97,10 @@ export const promptBarStyles = `
 .terminal-os .prompt-composer[data-composer-collapsed="true"]::placeholder { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .terminal-os .prompt-bar[data-phone-expanded="false"] .prompt-controls-settings { display: none; }
 .terminal-os .prompt-bar[data-phone-expanded="false"] .prompt-toolbar { flex-wrap: nowrap; }
-.terminal-os .prompt-bar[data-phone-expanded="true"] .prompt-box { display: flex; flex-direction: column; gap: 8px; padding: 10px 8px 7px 12px; border-radius: 16px; }
+.terminal-os .prompt-bar[data-phone-expanded="true"] .prompt-box { display: flex; flex-direction: column; gap: var(--size-8); padding: var(--size-10) var(--size-8) var(--size-7) var(--size-12); border-radius: calc(var(--px) * 16); }
+.terminal-os .prompt-bar[data-dictating="true"] .prompt-box { display: flex; flex-direction: column; gap: 6px; padding: 8px 8px 6px 10px; border-radius: 16px; }
+.terminal-os .prompt-bar[data-dictating="true"] .prompt-controls { display: flex; align-items: center; gap: 4px; width: 100%; }
+.terminal-os .prompt-bar[data-dictating="true"] .prompt-composer { min-height: calc(var(--prompt-composer-line-height) + 4px); padding: 2px 4px; white-space: pre-wrap; }
 .terminal-os .prompt-bar[data-phone-expanded="true"] .prompt-resize-handle { top: calc(-7 * var(--px)); height: calc(18 * var(--px)); }
 .terminal-os .prompt-bar[data-phone-expanded="true"] .prompt-plus { margin-left: -2px; }
 .terminal-os .prompt-bar .phone-model-trigger:has(> .prompt-model-mode) { display: grid; grid-template-columns: auto minmax(0, 1fr); grid-template-rows: auto auto; align-items: center; align-content: center; column-gap: var(--density-gap); row-gap: 0; padding: 0 var(--density-pad-block); border-radius: var(--density-radius); text-align: left; }

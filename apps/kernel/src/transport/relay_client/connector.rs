@@ -12,6 +12,7 @@ mod managed_slice_activation;
 mod network_path;
 mod registration;
 mod socket_thread;
+mod web_older;
 mod writer;
 #[cfg(test)]
 use managed_slice_activation::{
@@ -209,6 +210,11 @@ fn grant_to_replace<'a>(
         .then_some(saved)
 }
 
+/// How soon a kernel whose Cloud profile gave no relay asks again.
+const CLOUD_RELAY_CONFIG_RETRY: Duration = Duration::from_secs(1);
+/// A kernel without a relay still ages the machines it remembers: minutes until one is offline.
+const IDLE_PASS_INTERVAL: Duration = Duration::from_secs(60);
+
 fn missing_relay_config_disposition(
     config: &crate::config::DaemonConfig,
 ) -> MissingRelayConfigDisposition {
@@ -326,31 +332,9 @@ fn token_renewal_retry_delay(
     cloud_token_refresh_retry_delay(daemon_id, failures).max(hint)
 }
 
-pub(crate) fn cloud_retry_hint(message: &str) -> Option<Duration> {
-    let after = message.split_once("retry in ")?.1;
-    let digits: String = after.chars().take_while(char::is_ascii_digit).collect();
-    let seconds: u64 = digits.parse().ok()?;
-    after[digits.len()..]
-        .trim_start()
-        .starts_with("second")
-        .then(|| Duration::from_secs(seconds.min(3_600)))
-}
+pub(crate) use chariox_kernel_base::boundary_helpers::cloud_retry_hint;
 
-/// The relay refused the request outright, so nothing reached the other kernel.
-pub(crate) fn relay_refusal(error: &DaemonError) -> bool {
-    relay_refused_token(&error.to_string())
-}
-
-/// The relay says this token is no good; the kernel does not present it again.
-fn relay_refused_token(message: &str) -> bool {
-    let message = message.to_ascii_lowercase();
-    message.contains("invalid relay token")
-        || (message.contains("relay token")
-            && (message.contains("expired")
-                || message.contains("revoked")
-                || message.contains("does not allow")
-                || message.contains("does not match")))
-}
+pub(crate) use chariox_kernel_base::boundary_helpers::relay_refused_token;
 
 /// The token and the relay that refused it. The refusal ends when either the
 /// token or the relay changes: a private relay corrected to another URL must
@@ -841,6 +825,12 @@ async fn run_daemon_relay_connector_inner(
                 return;
             }
         };
+    // Opened with every start, not with the first forwarded request: that also takes the words of calls out of the
+    // receipts an older version left (row 1936).
+    let ledger_owner = Arc::clone(&router);
+    tokio::task::spawn_blocking(move || {
+        ledger_owner.kernel_gateway().ledger();
+    });
     let command_sequence = Arc::new(AtomicU64::new(1));
     let local_browser = LocalBrowserDirect::new(
         Arc::clone(&router),
@@ -862,12 +852,23 @@ async fn run_daemon_relay_connector_inner(
             shutdown.clone(),
         ));
     }
+    // Row 2074: without a relay there is nothing to do until the settings change.
+    let settings_changed = Arc::new(tokio::sync::Notify::new());
+    if static_relay.is_none() {
+        let changed = Arc::downgrade(&settings_changed);
+        router.observe_relay_config_updates(move |_| {
+            if let Some(changed) = changed.upgrade() {
+                changed.notify_one();
+            }
+        });
+    }
     let mut missing_relay_config_reported = false;
     let mut reconnect_attempt = 0_u32;
     let mut token_refresh_failures = 0_u32;
     let mut refused: Option<RefusedCredentials> = None;
     let mut refused_failures = 0_u32;
     let mut refresh_error: Option<String> = None;
+    let mut web_older = web_older::WebOlderWatch::default();
     let mut fetch_lease_key = true;
     let mut drop_backoff = DropBackoff::default();
     let mut registration_backoff = registration::RefusalBackoff::default();
@@ -921,6 +922,7 @@ async fn run_daemon_relay_connector_inner(
                 {
                     CloudRelayRefreshResult::Refreshed => {
                         refresh_error = None;
+                        web_older.ended(&router, &state).await;
                         crate::logging::info_with_fields(
                             "daemon.startup",
                             "cloud relay profile hydrated",
@@ -951,6 +953,8 @@ async fn run_daemon_relay_connector_inner(
                         );
                     }
                 }
+            } else {
+                web_older.ended(&router, &state).await;
             }
             let config = router.relay_config_snapshot();
             if let Some(problem) =
@@ -977,6 +981,13 @@ async fn run_daemon_relay_connector_inner(
                         "failures": token_refresh_failures,
                     }),
                 );
+                // Recorded before the offline report, which carries it to the web.
+                if refresh_error
+                    .as_deref()
+                    .is_some_and(web_older::says_web_is_older)
+                {
+                    web_older.stands(&router, &state, &relay_url, delay).await;
+                }
                 if token_refresh_failures == 0 {
                     disconnect_relay(&state, problem.reason(), presence).await;
                 }
@@ -1047,7 +1058,12 @@ async fn run_daemon_relay_connector_inner(
                         } else {
                             super::connection_state::set_disconnected(&state).await;
                         }
-                        let wait = sleep(Duration::from_secs(1));
+                        let wait = sleep(match missing_relay_config_disposition(&config) {
+                            MissingRelayConfigDisposition::CloudUnavailable => {
+                                CLOUD_RELAY_CONFIG_RETRY
+                            }
+                            MissingRelayConfigDisposition::LocalIdle => IDLE_PASS_INTERVAL,
+                        });
                         tokio::pin!(wait);
                         tokio::select! {
                             changed = shutdown.changed() => {
@@ -1062,6 +1078,8 @@ async fn run_daemon_relay_connector_inner(
                                 }
                             }
                             _ = &mut wait => {}
+                            // A change made since this pass read the settings is kept for here.
+                            () = settings_changed.notified() => {}
                         }
                         continue;
                     }
@@ -1340,9 +1358,10 @@ async fn run_daemon_relay_connector_inner(
                 }
                 let mut cloud_presence_schedule =
                     CloudPresencePublishSchedule::new(Instant::now(), &daemon_id);
-                // A rename of the computer reaches Cloud and the relay at the next heartbeat tick,
-                // not at the next 30 s presence refresh.
+                // Row 1625: a rename of the computer wakes the connector immediately so the new
+                // machine name reaches the relay and Cloud without waiting for the next heartbeat.
                 let mut published_machine_name = router.machine_name();
+                let mut config_change_sequence = router.config_change_sequence();
                 let refresh_remote_inventory = owns_remote_inventory(&router, &static_relay);
                 if refresh_remote_inventory {
                     router.remote_relay_inventory_link_up();
@@ -1578,6 +1597,53 @@ async fn run_daemon_relay_connector_inner(
                                     }),
                                 );
                                 let _ = reconnect_gate.request_reconnect(&outgoing_tx, reason);
+                            }
+                        }
+                        _ = router.wait_for_config_change_after(config_change_sequence) => {
+                            config_change_sequence = router.config_change_sequence();
+                            let current_machine_name = router.machine_name();
+                            if current_machine_name != published_machine_name
+                                && registration_refresh.is_empty()
+                            {
+                                let accounts = router.provider_account_generation();
+                                let router = Arc::clone(&router);
+                                registration_refresh.spawn_blocking(move || {
+                                    (router.relay_registration(), accounts, current_machine_name)
+                                });
+                            }
+                        }
+                        Some(refreshed) = registration_refresh.join_next(), if !registration_refresh.is_empty() => {
+                            match refreshed {
+                                Ok((registration, generation, name)) => {
+                                    published_accounts = generation;
+                                    published_machine_name = name;
+                                    if registration_changed(&registration_template, &registration) {
+                                        registration_template = registration;
+                                        if let Some(presence) = presence {
+                                            presence.update_registration(&registration_template);
+                                            presence.publish(true, "relay registration changed");
+                                        }
+                                        let mut pushed = registration_template.clone();
+                                        pushed.auth_token = active_relay_token.clone();
+                                        if send_outgoing_envelope(
+                                            &outgoing_tx,
+                                            RelayEnvelope::DaemonHeartbeat {
+                                                daemon_id: daemon_id.clone(),
+                                                registration: Some(pushed),
+                                            },
+                                        )
+                                        .is_err()
+                                        {
+                                            abort_leased_projection_pump_task(&mut leased_projection_pump_task);
+                                            abort_inventory_refresh_task(&mut inventory_refresh_task);
+                                            break Ok("relay heartbeat channel closed");
+                                        }
+                                    }
+                                }
+                                Err(error) => crate::logging::warn_with_fields(
+                                    "daemon.relay_client", "relay registration refresh failed; retrying",
+                                    serde_json::json!({ "error": error.to_string() }),
+                                ),
                             }
                         }
                         _ = heartbeat_interval.tick() => {
@@ -1818,7 +1884,9 @@ async fn run_daemon_relay_connector_inner(
     local_browser.wait_stopped().await;
 }
 
+#[cfg(feature = "test-group-surface")]
 #[cfg(test)]
 mod refused_token_tests;
+#[cfg(feature = "test-group-surface")]
 #[cfg(test)]
 mod tests;

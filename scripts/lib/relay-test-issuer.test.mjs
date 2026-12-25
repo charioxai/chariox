@@ -28,5 +28,15 @@ test("isolated relay drills sign account grants and expose only public settings"
     allowed_actions: ["client.metadata.read", "packet.route"], allowed_targets: ["home"],
     iat: 10, exp: 111, jti: "grant", aud: "ws://127.0.0.1:8123/",
   })
-  assert.notEqual(relayTestIssuer().env.CHARIOX_RELAY_ISSUER_PUBLIC_KEYS, x)
+  assert.notEqual(relayTestIssuer({ audience: "ws://127.0.0.1:8123" }).env.CHARIOX_RELAY_ISSUER_PUBLIC_KEYS, x)
+})
+
+test("a check that has not named its relay stops at once, and a named one is used everywhere", () => {
+  const issuer = relayTestIssuer()
+  assert.throws(() => issuer.env, /has not named its relay/)
+  assert.throws(() => issuer.sign({ sub: "home" }), /has not named its relay/)
+  issuer.useRelay("ws://127.0.0.1:8124")
+  assert.equal(issuer.env.CHARIOX_RELAY_PUBLIC_URL, "ws://127.0.0.1:8124/")
+  const [, payload] = issuer.sign({ sub: "home" }).split(".")
+  assert.equal(JSON.parse(Buffer.from(payload, "base64url")).aud, "ws://127.0.0.1:8124/")
 })

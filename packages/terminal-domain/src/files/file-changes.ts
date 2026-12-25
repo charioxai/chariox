@@ -67,6 +67,11 @@ export class FileChanges {
     return link.onEvent(event => {
       // A new binding of the feed's subscription starts with no watch set: it is sent again.
       if (event.event === "transport_resumed" && (event as { readonly session_id?: unknown }).session_id === kernelResourcesSentinel) { this.send(); return }
+      // The machine ended the feed subscription after reconnect; reopen it with the watch set after a pause.
+      if (event.event === "transport_subscription_dropped" && (event as { readonly session_id?: unknown }).session_id === kernelResourcesSentinel) {
+        if (this.paths.size > 0) this.scheduleRetry()
+        return
+      }
       const change = event as unknown as { event: string; resource?: string; revision?: string; body?: { snapshot?: { data?: { error?: string | null } } } }
       if (change.event !== "kernel_resource_changed" || change.resource !== "file_changes") return
       if (change.body?.snapshot?.data?.error) {
@@ -114,6 +119,11 @@ export class FileChanges {
       callbacks.delete(changed)
       if (!callbacks.size && this.paths.get(path) === callbacks) { this.paths.delete(path); this.waiting.delete(path); this.substituted.delete(path); this.changed() }
     }
+  }
+
+  /** The kernel dropped the watch set: it goes out again at once, and its first event has every window read what changed meanwhile. */
+  renew(): void {
+    if (!this.closed && this.paths.size) this.send()
   }
 
   /** The watch set changed: it goes out now, unless an attempt is waiting out its pause, which sends the set as it is by then. */

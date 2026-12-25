@@ -23,20 +23,7 @@ fn error() -> DaemonError {
         message: "owner-managed enrollment or bound relay readiness failed".into(),
     }
 }
-pub(crate) fn admit_api_url(value: &str) -> Result<String, DaemonError> {
-    let url = url::Url::parse(value).map_err(|_| error())?;
-    if !url.username().is_empty()
-        || url.password().is_some()
-        || url.query().is_some()
-        || url.fragment().is_some()
-        || !(url.scheme() == "https"
-            || (url.scheme() == "http"
-                && matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"))))
-    {
-        return Err(error());
-    }
-    Ok(value.trim_end_matches('/').into())
-}
+pub(crate) use crate::boundary_helpers::admit_api_url;
 fn public_identity(config: &DaemonConfig) -> Result<Value, DaemonError> {
     let profile = config.cloud_relay.as_ref().ok_or_else(error)?;
     let thumbprint =
@@ -369,6 +356,7 @@ async fn ready_once(config: &DaemonConfig) -> Result<(), DaemonError> {
     Err(error())
 }
 
+#[cfg(feature = "test-group-surface")]
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -387,6 +375,7 @@ mod tests {
     }
 }
 
+#[cfg(feature = "test-group-surface")]
 #[cfg(test)]
 mod enrollment_transport_tests {
     use super::*;
@@ -493,6 +482,7 @@ mod enrollment_transport_tests {
     }
 }
 
+#[cfg(feature = "test-group-surface")]
 #[cfg(test)]
 mod self_setup_tests {
     use super::*;
@@ -563,6 +553,7 @@ mod self_setup_tests {
     }
 }
 
+#[cfg(feature = "test-group-surface")]
 #[cfg(test)]
 mod review_contract_tests {
     use super::*;
@@ -639,6 +630,7 @@ mod review_contract_tests {
     }
 }
 
+#[cfg(feature = "test-group-surface")]
 #[cfg(test)]
 mod home_folder_tests {
     use super::require_home_folder;

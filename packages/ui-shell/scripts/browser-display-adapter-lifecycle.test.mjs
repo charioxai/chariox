@@ -196,11 +196,54 @@ test("Row 1449: display_suspend and display_park pass expectedFailure for retire
 
   await transport.request({ KernelBrowser: { command: { op: "display_suspend", subscription_id: "sub-1", generation: 1 } } })
   await transport.request({ KernelBrowser: { command: { op: "display_park", subscription_id: "sub-1", generation: 1, parked: true } } })
-  for (const op of ["display_suspend", "display_park"]) {
+  await transport.request({ KernelBrowser: { command: { op: "display_film", subscription_id: "sub-1", generation: 1 } } })
+  for (const op of ["display_suspend", "display_park", "display_film"]) {
     const call = sent.find(s => s.op === op)
     assert.ok(call, `expected ${op} request`)
     assert.equal(typeof call.options.expectedFailure, "function", `${op} must pass expectedFailure`)
     assert.equal(call.options.expectedFailure("display_retired", "user_domain_stale_reference"), true)
   }
   await handle.close()
+})
+
+test("Row 2033: in the dark the kernel is told of no pause, so the sound of a page shown as video goes on", async () => {
+  const { attachBrowserDisplay } = await loadDisplayModule()
+  const sent = []
+  let request, dark = false
+  const client = { localDaemonProtocolVersion: 1055, onKernelEvent: () => () => {}, send: async value => { sent.push(value.KernelBrowser.command); return { KernelBrowser: { result: { push: "running" } } } } }
+  const attach = callbacks => attachBrowserDisplay(client, { tab_id: "tab-1", generation: 1, device_scale_factor: 1 }, makeFakeCanvas(), async () => ({
+    async attachBrowserDisplay(_canvas, adapter) { request = adapter.request; return { start() {}, async close() {}, binding: {} } },
+  }), callbacks)
+  const pause = { op: "display_ack", subscription_id: "s", generation: 1, sequence: 7, lost: false, paused: true }, { paused: _paused, ...plain } = pause
+  const page = await attach({ keptInDark: () => dark })
+  await request({ KernelBrowser: { command: pause } })
+  dark = true
+  const answer = await request({ KernelBrowser: { command: pause } })
+  assert.deepEqual(sent, [pause, plain], "only the pause of the page kept in the dark changes")
+  assert.equal(answer.KernelBrowser.result.push, "running", "the answer reaches the presenter as before")
+  // A picture that was being drawn as the screen went dark is acknowledged after the pause. That is nobody watching again: the
+  // pause said now would stop the sound for the whole dark.
+  sent.length = 0
+  await request({ KernelBrowser: { command: plain } })
+  assert.deepEqual(sent, [plain], "a late acknowledgement in the dark does not say the pause")
+  // The kernel holds bursts nobody took. The pause it hears of now makes it forget them, so the picture comes at once.
+  sent.length = 0; dark = false
+  const wake = { ...plain, lost: true }
+  await Promise.all([request({ KernelBrowser: { command: wake } }), request({ KernelBrowser: { command: plain } })])
+  assert.deepEqual(sent.filter(command => command.paused), [pause], "the screen is on again: the pause is said once")
+  assert.ok(sent.indexOf(pause) < sent.indexOf(wake), "before the picture is asked for, also with another acknowledgement beside it")
+  sent.splice(0, sent.length, pause, wake)
+  await request({ KernelBrowser: { command: plain } })
+  assert.deepEqual(sent.slice(2), [plain], "and only once")
+  sent.length = 0; dark = true
+  await request({ KernelBrowser: { command: pause } })
+  dark = false
+  await request({ KernelBrowser: { command: pause } })
+  await request({ KernelBrowser: { command: wake } })
+  assert.deepEqual(sent, [plain, pause, wake], "out of view when the screen comes on: it pauses as before, nothing is said twice")
+  await page.close(); sent.length = 0
+  const other = await attach({})
+  await request({ KernelBrowser: { command: pause } })
+  assert.deepEqual(sent, [pause], "a part of the page or Chrome's bar pauses as before")
+  await other.close()
 })

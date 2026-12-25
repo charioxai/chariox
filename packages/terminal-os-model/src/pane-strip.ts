@@ -271,6 +271,26 @@ export function reconcileStrip(layout: StripLayout, agents: readonly string[], f
   return { ...next, columns }
 }
 
+/** A pane that takes another's place: the same column, stack place and height. When both are there already, the one that is replaced leaves. */
+export function replacePane(layout: StripLayout, from: string, to: string): StripLayout {
+  const panes = stripPanes(layout)
+  if (from === to || !panes.includes(from)) return layout
+  const kept = panes.includes(to) ? takePane(layout, to) : layout
+  return { ...kept, columns: kept.columns.map(each => each.panes.includes(from) ? { ...each, panes: each.panes.map(pane => pane === from ? to : pane) } : each) }
+}
+
+/** The layout without one pane; its column goes with its last pane. */
+function takePane(layout: StripLayout, gone: string): StripLayout {
+  const at = columnIndexOf(layout, gone)
+  const columns = layout.columns.flatMap(each => {
+    if (!each.panes.includes(gone)) return [each]
+    const panes = each.panes.filter(pane => pane !== gone)
+    return panes.length === 0 ? [] : [{ ...each, panes, heights: even(panes.length) }]
+  })
+  const first = columns.length < layout.columns.length && at < layout.first ? layout.first - 1 : layout.first
+  return { ...layout, columns, first: clamp(first, 0, Math.max(0, columns.length - 1)) }
+}
+
 // ---- Moving the view and the focus ----
 
 /** The view one whole column over. */

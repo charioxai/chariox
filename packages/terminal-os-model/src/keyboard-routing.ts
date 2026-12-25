@@ -52,3 +52,11 @@ export function shouldFocusPromptForKey(event: KeyFacts, activeElement: FocusedE
   if (event.metaKey || event.ctrlKey) return !event.altKey && (key === "v" || key === "V")
   return key.length === 1 || key === "Backspace" || key === "Delete" || key === "Dead" || key === "Process"
 }
+
+/** Row 1808: Ctrl/Cmd+A outside a text field targets the prompt instead of selecting all shell chrome. */
+export function shouldSelectPromptForKey(event: KeyFacts, activeElement: FocusedElementFacts | null | undefined, { modalOpen = false, shortcut = false }: PromptRoutingContext = {}): boolean {
+  if (event.defaultPrevented || modalOpen || shortcut || isTextEntry(activeElement)) return false
+  if (!(event.metaKey || event.ctrlKey) || event.altKey || event.shiftKey) return false
+  const key = event.key || ""
+  return key === "a" || key === "A"
+}

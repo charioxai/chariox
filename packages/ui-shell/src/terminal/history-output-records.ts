@@ -6,9 +6,11 @@ import { terminalPromptAttachmentKind } from "./prompt-attachment-controller.js"
 import {
   terminalRuntimeNoticeEntryKey,
   terminalRuntimeNoticeEntryRole,
+  terminalRuntimeNoticeIsPromptDelivery,
   terminalRuntimeNoticeIsSteerDelivery,
   terminalRuntimeNoticeIsTaskStatus,
   terminalRuntimeNoticeShouldRenderInAgentPane,
+  terminalRuntimeNoticeText,
 } from "../terminal-runtime-notice.js"
 import type {
   TerminalOutputEntry,
@@ -140,7 +142,8 @@ export function projectTerminalHistoryEntry(
   const deadlineRefusal = outputKind === "notice"
     && readStringField(record, "notice_reason") === "agent_deadline_reached"
   const noticeReason = deadlineRefusal ? "agent_deadline_reached" as const
-    : outputKind === "notice" && terminalRuntimeNoticeIsSteerDelivery(text) ? "steer_unconfirmed" as const : undefined
+    : outputKind === "notice" && terminalRuntimeNoticeIsSteerDelivery(text) ? "steer_unconfirmed" as const
+    : outputKind === "notice" && terminalRuntimeNoticeIsPromptDelivery(text) ? "prompt_unconfirmed" as const : undefined
   const transcriptProjection = outputKind === "notice"
     ? null
     : terminalRecordTranscriptProjection(record, text)
@@ -194,12 +197,13 @@ export function projectTerminalHistoryEntry(
     append,
     replace,
   })
+  const shownText = outputKind === "notice" ? terminalRuntimeNoticeText(entryText) : entryText
   return {
     state: "projected",
     key,
     outputKind,
     role,
-    text: entryText,
+    text: shownText,
     agentId,
     providerRunId,
     mergeKey,
@@ -215,7 +219,7 @@ export function projectTerminalHistoryEntry(
       agentId,
       // The "history" fallback scopes cache keys, never a kernel run identity.
       ...(header.providerRunId ? { providerRunId: header.providerRunId } : {}),
-      text: entryText,
+      text: shownText,
       ...(promptAuthor ? { promptAuthor } : {}),
       ...(transcriptProjection?.steeringPrompt ? { promptRole: "steering" as const } : {}),
       sourceText: role === "tool" ? text : undefined,
@@ -262,6 +266,8 @@ function terminalHistoryEntryPromptOrigin(
   sourceAttachmentId: string | null | undefined,
   text: string,
 ): string | null {
+  // An outside request may quote any of the words below.
+  if (record.prompt_origin === "http") return "http"
   if (terminalSourceAttachmentImpliesCharioxPromptOrigin(sourceAttachmentId)) {
     return CHARIOX_PROMPT_ORIGIN
   }

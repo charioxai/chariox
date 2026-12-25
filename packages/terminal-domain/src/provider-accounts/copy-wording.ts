@@ -16,6 +16,8 @@ export const copyWording = {
     dialog: "Vault passphrase",
     unavailable: "The Vault could not be unlocked. Try again.",
   },
+  /** Unlock or create was pressed with nothing in the field. */
+  emptyPassphrase: "Enter a passphrase.",
   /** The Vault panel's own unlock, with no login to copy. */
   panelUnlock: { label: "Enter the Vault passphrase", action: "Unlock", dialog: "Vault passphrase", kernel: "this machine" },
   /** A machine with no Vault: the owner gives it one right in the popup. */

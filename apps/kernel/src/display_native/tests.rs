@@ -160,6 +160,46 @@ fn mp11_codec_lease_prevents_reuse_and_keeps_mapping_alive_after_owner_drop() {
     std::fs::remove_dir(root).unwrap();
 }
 #[test]
+fn mp08_warm_slots_take_no_page_fault_on_the_first_readback() {
+    use std::os::unix::fs::DirBuilderExt;
+    let root =
+        std::env::temp_dir().join(format!("chariox-mp08-warm-{:032x}", rand::random::<u128>()));
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&root)
+        .unwrap();
+    let length = 1920 * 1080 * 4;
+    let slots: Vec<_> = (0..3)
+        .map(|i| raster::Slot::create(&root, i, length).unwrap())
+        .collect();
+    raster::Slot::warm(&slots[1..]);
+    let resident = |slot: &raster::Slot| {
+        let mut pages = vec![0u8; length.div_ceil(4096)];
+        assert_eq!(
+            unsafe { libc::mincore(slot.pixels.cast(), length, pages.as_mut_ptr()) },
+            0
+        );
+        pages.iter().filter(|p| **p & 1 == 1).count()
+    };
+    let total = length.div_ceil(4096);
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while (resident(&slots[1]) < total
+        || resident(&slots[2]) < total
+        || !slots[1..].iter().all(|s| s.available()))
+        && std::time::Instant::now() < end
+    {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(resident(&slots[0]), 0, "only the named slots take memory");
+    assert_eq!([resident(&slots[1]), resident(&slots[2])], [total; 2]);
+    assert!(
+        slots.iter().all(|s| s.available() && s.bytes()[0] == 0),
+        "warmed slots stay free and blank"
+    );
+    drop(slots);
+    std::fs::remove_dir(root).unwrap();
+}
+#[test]
 fn mp08_native_damage_covers_disjoint_changes_since_the_exact_base_and_rejects_dense_tiles() {
     let (w, h) = (1280, 800);
     let base = vec![255; w * h * 4];
@@ -473,10 +513,17 @@ fn mp08_native_retina_sparse_damage_scales_physical_tiles_and_rejects_dense_moti
     assert_eq!(motion_height, 1600);
 }
 
-#[test]
-fn mp08_native_recovery_keys_fit_the_paced_link_before_any_rate_feedback() {
-    let (w, h) = (1920, 1080);
-    let mut source = vec![0u8; w * h * 4];
+/// The largest full picture an encoder may send (codec.c): 45,000 bytes, and with the shipped OpenH264 five frames of
+/// the rate plus a quarter for its estimate, where that is more. x264 (CI) keeps to 45,000 at every rate.
+fn largest_key(codec: &Codec, bitrate: usize) -> usize {
+    match unsafe { ffi::cx_codec_openh264(codec.0) } {
+        1 => (bitrate * 5 / 60 * 5 / 4 / 8).max(45_000),
+        _ => 45_000,
+    }
+}
+
+fn full_hd_noise() -> Vec<u8> {
+    let mut source = vec![0u8; 1920 * 1080 * 4];
     let mut noise = 17u32;
     for pixel in source.chunks_exact_mut(4) {
         noise ^= noise << 13;
@@ -484,8 +531,48 @@ fn mp08_native_recovery_keys_fit_the_paced_link_before_any_rate_feedback() {
         noise ^= noise << 5;
         pixel.copy_from_slice(&[noise as u8, (noise >> 8) as u8, (noise >> 16) as u8, 255]);
     }
+    source
+}
+
+#[test]
+fn row1707_a_weak_links_first_picture_stays_within_45_000_bytes() {
+    let source = full_hd_noise();
+    let codec = Codec(unsafe { ffi::cx_codec_open(1920, 1080, 8_000_000, 1, 0) });
+    assert!(!codec.0.is_null());
+    let mut rows = [RowResult::default(); 8];
+    // The encoder runs at 8 Mbit/s, the link turns out to be weak, and a new page starts from a full picture. The last
+    // round asks once more, whether the one before it was refused or sent at a smaller size.
+    for (bitrate, resets) in [(8_000_000, 0), (2_000_000, 255), (2_000_000, 255)] {
+        assert_eq!(unsafe { ffi::cx_codec_rate(codec.0, bitrate) }, 0);
+        let made = unsafe {
+            ffi::cx_codec_encode(
+                codec.0,
+                source.as_ptr(),
+                resets,
+                std::ptr::null(),
+                0,
+                rows.as_mut_ptr(),
+            )
+        };
+        let largest = largest_key(&codec, bitrate as usize);
+        assert!(bitrate != 2_000_000 || largest == 45_000);
+        // Refused (-2): the page's exact picture goes instead.
+        assert!(made == 1 || made == -2 && resets != 0, "{made}");
+        assert!(
+            made != 1 || rows[0].key != 0 && rows[0].length <= largest,
+            "row 1707: first picture at {bitrate}: {}",
+            rows[0].length
+        );
+    }
+}
+
+#[test]
+fn mp08_native_recovery_keys_fit_the_paced_link_before_any_rate_feedback() {
+    let (w, h) = (1920, 1080);
+    let source = full_hd_noise();
     let codec = Codec(unsafe { ffi::cx_codec_open(w as i32, h as i32, 8000000, 1, 0) });
     assert!(!codec.0.is_null());
+    let largest = largest_key(&codec, 8_000_000);
     for cycle in 0..3 {
         let mut rows = [RowResult::default(); 8];
         assert_eq!(
@@ -509,9 +596,10 @@ fn mp08_native_recovery_keys_fit_the_paced_link_before_any_rate_feedback() {
             if reduced { (1280, 720) } else { (1920, 1088) },
             "MP-08/MP-10: only admitted motion geometry"
         );
-        // Twice the 50ms VBV budget leaves headers room without a 300ms key.
+        // x264: twice the 50ms VBV budget leaves headers room without a 300ms key. OpenH264 spends more on a page's first
+        // picture, which could not be read otherwise, and slows down with the link (row 1707).
         assert!(
-            rows[0].length <= 45000,
+            rows[0].length <= largest,
             "MP-08/MP-10: unpaced recovery key: {}",
             rows[0].length
         );
@@ -1905,5 +1993,251 @@ fn mp08_v4l2m2m_sessions_arms_idle_refine_on_eagain_and_clears_after_final_drain
         driver.sent,
         vec![(0, true)],
         "idle drain must not submit duplicate frames"
+    );
+}
+
+#[test]
+fn mp08_hardware_path_falls_back_cleanly_to_software_with_masked_decode_check() {
+    // The codec reads its encoder switch from the environment: each case runs in a child process of its own.
+    const CASE: &str = "CHARIOX_TEST_CODEC_FALLBACK_CASE";
+    let Some(case) = std::env::var_os(CASE) else {
+        for (case, software) in [("default", None), ("software", Some("1"))] {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child
+                .args(["--exact", "--nocapture"])
+                .arg("display_native::tests::mp08_hardware_path_falls_back_cleanly_to_software_with_masked_decode_check")
+                .env(CASE, case)
+                .env_remove("CHARIOX_BROWSER_DISPLAY_SOFTWARE");
+            if let Some(value) = software {
+                child.env("CHARIOX_BROWSER_DISPLAY_SOFTWARE", value);
+            }
+            let output = child.output().unwrap();
+            let text = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && text.contains("1 passed"),
+                "{case}: {text}{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        return;
+    };
+
+    let (w, h) = (320usize, 240usize);
+    let regions = [Rect {
+        left: 32,
+        top: 24,
+        right: 96,
+        bottom: 88,
+    }];
+
+    // 1. Default mode (hardware requested): on a host without VAAPI or V4L2 M2M hardware,
+    //    opening must fall back cleanly to software, preserve diagnostics, encode masked
+    //    keyframes and deltas, and pass the independent H.264 decode check.
+    if case == "software" {
+        return software_only_codec_checks(w, h, &regions);
+    }
+    let hw_requested = Codec(unsafe { ffi::cx_codec_open(w as i32, h as i32, 800_000, 1, 0) });
+    assert!(!hw_requested.0.is_null());
+    let backend = unsafe { ffi::cx_codec_backend(hw_requested.0) };
+    let hw_backend = unsafe { ffi::cx_codec_hardware_backend(hw_requested.0) };
+    if hw_backend == 0 {
+        assert_eq!(
+            backend, 2,
+            "without a hardware encoder, default open must report software fallback (2)"
+        );
+        let diagnostic =
+            unsafe { std::ffi::CStr::from_ptr(ffi::cx_codec_diagnostic(hw_requested.0)) }
+                .to_string_lossy();
+        assert!(
+            !diagnostic.is_empty(),
+            "software fallback must retain hardware probe diagnostics"
+        );
+    } else {
+        // A chip that is there may hold its first pictures back, so what follows holds for the software only. The V4L2 tests
+        // above cover the chip's own way.
+        assert_eq!(backend, 1);
+        return;
+    }
+    let mut prev_guards = unsafe { ffi::cx_codec_guard_decodes(hw_requested.0) };
+    for cycle in 0..3u8 {
+        let source = vec![if cycle % 2 == 0 { 210 } else { 140 }; w * h * 4];
+        let before = source.clone();
+        let mut rows = [RowResult::default(); 8];
+        let count = unsafe {
+            ffi::cx_codec_encode(
+                hw_requested.0,
+                source.as_ptr(),
+                if cycle == 0 { 255 } else { 0 },
+                regions.as_ptr(),
+                regions.len(),
+                rows.as_mut_ptr(),
+            )
+        };
+        assert_eq!(
+            source, before,
+            "fallback masking must not mutate source frame"
+        );
+        assert_eq!(count, 1, "fallback must emit one whole-frame H.264 packet");
+        assert!(rows[0].length > 0 && rows[0].length < 1024 * 1024);
+        assert_eq!(rows[0].key != 0, cycle == 0);
+        assert_eq!(rows[0].sequence, (cycle as u64) + 1);
+        let guards = unsafe { ffi::cx_codec_guard_decodes(hw_requested.0) };
+        assert!(
+            guards > prev_guards,
+            "masked frame on software fallback must run the independent decode check"
+        );
+        prev_guards = guards;
+        assert_eq!(unsafe { ffi::cx_codec_pending_hardware(hw_requested.0) }, 0);
+    }
+}
+
+/// CHARIOX_BROWSER_DISPLAY_SOFTWARE=1 disables hardware probing and encodes through the same masked
+/// independent-decode path.
+fn software_only_codec_checks(w: usize, h: usize, regions: &[Rect]) {
+    let sw_only = Codec(unsafe { ffi::cx_codec_open(w as i32, h as i32, 800_000, 1, 0) });
+    assert!(!sw_only.0.is_null());
+    assert_eq!(unsafe { ffi::cx_codec_backend(sw_only.0) }, 0);
+    assert_eq!(unsafe { ffi::cx_codec_hardware_backend(sw_only.0) }, 0);
+    let source = vec![180u8; w * h * 4];
+    let mut rows = [RowResult::default(); 8];
+    let count = unsafe {
+        ffi::cx_codec_encode(
+            sw_only.0,
+            source.as_ptr(),
+            255,
+            regions.as_ptr(),
+            regions.len(),
+            rows.as_mut_ptr(),
+        )
+    };
+    assert_eq!(count, 1);
+    assert!(rows[0].length > 0 && rows[0].key != 0);
+    assert!(unsafe { ffi::cx_codec_guard_decodes(sw_only.0) } >= 1);
+}
+
+#[test]
+fn mp08_unprotected_low_bitrate_idr_avoids_vbv_grey_blanking_and_reuses_encoder() {
+    let (w, h) = (1920, 1080);
+    // High-contrast document + 12 px alternating black/white marker stripe (WP33 shape).
+    let mut source = vec![255u8; w * h * 4];
+    // Sparse enough for a key picture below 45 KB: a larger one is encoded again at 1280x720.
+    for y in (40..900).step_by(60) {
+        for x in (80..1820).step_by(14) {
+            for dy in 0..10 {
+                for dx in 0..7 {
+                    let o = ((y + dy) * w + x + dx) * 4;
+                    source[o..o + 4].copy_from_slice(&[0, 0, 0, 255]);
+                }
+            }
+        }
+    }
+    for j in 0..24 {
+        let v = if j % 2 == 0 { 255u8 } else { 0u8 };
+        for dy in 0..24 {
+            for dx in 0..12 {
+                let o = ((560 + dy) * w + 600 + j * 12 + dx) * 4;
+                source[o..o + 4].copy_from_slice(&[v, v, v, 255]);
+            }
+        }
+    }
+    // At 1 Mbit/s, x264 without qpmax=51 enters emergency QP 52..69 and zeroes
+    // coefficients to solid grey (Y=128 -> repair bounds cover the entire marker).
+    let codec = Codec(unsafe { ffi::cx_codec_open(w as i32, h as i32, 1_000_000, 1, 0) });
+    assert!(!codec.0.is_null());
+    for reset in [255u32, 0, 255] {
+        let mut rows = [RowResult::default(); 8];
+        let count = unsafe {
+            ffi::cx_codec_encode(
+                codec.0,
+                source.as_ptr(),
+                reset,
+                std::ptr::null(),
+                0,
+                rows.as_mut_ptr(),
+            )
+        };
+        assert_eq!(count, 1);
+        assert_eq!(rows[0].key != 0, reset != 0);
+        assert_eq!(
+            unsafe { ffi::cx_codec_reduced(codec.0) },
+            0,
+            "the page must fit at full size"
+        );
+        if reset != 0 {
+            assert_eq!(rows[0].sequence, 1);
+            assert!(rows[0].length <= 45000, "IDR length {}", rows[0].length);
+        }
+    }
+    if unsafe { ffi::cx_codec_openh264(codec.0) } == 0 {
+        let white_y = unsafe { ffi::cx_codec_recon_luma(codec.0, 40, 40) };
+        let mark_w = unsafe { ffi::cx_codec_recon_luma(codec.0, 606, 570) };
+        let mark_b = unsafe { ffi::cx_codec_recon_luma(codec.0, 618, 570) };
+        assert!(
+            white_y >= 200,
+            "unprotected IDR top slice must stay bright white, got Y={white_y} (QP>51 blanking gives 128)"
+        );
+        assert!(
+            (mark_w - mark_b).abs() >= 140,
+            "unprotected IDR marker stripe must keep contrast, got [{mark_w}, {mark_b}]"
+        );
+    }
+}
+
+#[test]
+fn mp08_x264_capped_crf_avoids_abr_overshoot_on_sparse_page_motion_and_reconfigs_rate() {
+    let (w, h) = (1920, 1080);
+    let codec = Codec(unsafe { ffi::cx_codec_open(w as i32, h as i32, 8_000_000, 1, 0) });
+    assert!(!codec.0.is_null());
+    if unsafe { ffi::cx_codec_openh264(codec.0) } != 0 {
+        return;
+    }
+    let mut frame = vec![255u8; w * h * 4];
+    let mut p_sizes = Vec::new();
+    for tick in 0..12usize {
+        // Static white page with a moving 900x420 box (WP33 shape) + moving colored bars.
+        for y in 169..589 {
+            for x in 28..928 {
+                let o = (y * w + x) * 4;
+                frame[o..o + 4].copy_from_slice(&[251, 233, 220, 255]);
+            }
+        }
+        for row in 0..10 {
+            let bx = 28 + (tick * 8 + row * 71) % 750;
+            let by = 169 + row * 38;
+            let color: [u8; 4] = match row % 3 {
+                0 => [188, 77, 22, 255],
+                1 => [47, 99, 24, 255],
+                _ => [87, 34, 179, 255],
+            };
+            for dy in 0..26 {
+                for dx in 0..120 {
+                    let o = ((by + dy) * w + bx + dx) * 4;
+                    frame[o..o + 4].copy_from_slice(&color);
+                }
+            }
+        }
+        let mut rows = [RowResult::default(); 8];
+        let count = unsafe {
+            ffi::cx_codec_encode(
+                codec.0,
+                frame.as_ptr(),
+                if tick == 0 { 255 } else { 0 },
+                std::ptr::null(),
+                0,
+                rows.as_mut_ptr(),
+            )
+        };
+        assert_eq!(count, 1);
+        if tick >= 2 {
+            p_sizes.push(rows[0].length);
+        }
+        if tick == 6 {
+            assert_eq!(unsafe { ffi::cx_codec_rate(codec.0, 2_000_000) }, 0);
+        }
+    }
+    let avg = p_sizes.iter().sum::<usize>() / p_sizes.len();
+    assert!(
+        avg < 3500,
+        "capped CRF 25 must avoid 8 Mbit/s ABR low-QP overshoot on sparse box motion (got avg={avg}B, sizes={p_sizes:?})"
     );
 }

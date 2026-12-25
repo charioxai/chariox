@@ -1,5 +1,7 @@
 #![allow(unused_imports)]
 use super::support::*;
+#[allow(unused_imports)]
+use crate::app::DaemonAppUpperExt as _;
 use crate::session::PromptSubmissionOutcome;
 use futures_util::{SinkExt, StreamExt};
 use tokio::time::timeout;
@@ -2909,19 +2911,13 @@ async fn remote_machine_agents_execute_prompts_through_the_home_session_async(
             "ordinary completion must leave the reserved queued prompt for the steer reply"
         );
         if fail_queued_prompt_reply {
-            let rejection = match dispatch_result {
-                Err(DaemonError::RelayTransport {
-                    operation: "read temporary relay peer response",
-                    code,
-                    retryable: false,
-                    ..
-                }) => code,
-                other => panic!("expected a terminal explicit worker rejection, got {other:?}"),
-            };
-            assert_eq!(
-                rejection, "no_active_provider_run",
-                "the worker must return its validated terminal rejection code"
-            );
+            // The turn it was meant for is over and the message goes out next: no refusal.
+            match dispatch_result {
+                Ok(LocalDaemonResponse::QueuedPromptSteered { prompt, .. }) => {
+                    assert_eq!(prompt.id(), queued_prompt_id)
+                }
+                other => panic!("the press is accepted, got {other:?}"),
+            }
             // MP-08/MP-10: rejection advances home admission synchronously,
             // but worker delivery runs in another task. Wait on its
             // session changes instead of racing a two-second polling budget
@@ -3004,15 +3000,15 @@ async fn remote_machine_agents_execute_prompts_through_the_home_session_async(
             return;
         }
         if lose_queued_prompt_reply {
-            let uncertain_error = match dispatch_result {
-                Err(DaemonError::LocalTransport { message, .. }) => message,
-                other => panic!("expected a diagnostic for the lost worker receipt, got {other:?}"),
-            };
+            let error = dispatch_result.expect_err("the worker's receipt was lost");
             assert!(
-                uncertain_error.contains("remote steer outcome is uncertain")
-                    && uncertain_error.contains(queued_prompt_id.as_str()),
-                "lost reply should explain the exact queued prompt is held pending a worker receipt: {uncertain_error}"
+                matches!(
+                    &error,
+                    DaemonError::RemoteQueuedSteerUnconfirmed { held: true, .. }
+                ),
+                "a lost reply holds the exact queued prompt until the worker's receipt: {error:?}"
             );
+            assert_plain_waiting_words(&error);
 
             let mut worker_deliveries = 0;
             for _ in 0..80 {
@@ -3919,16 +3915,16 @@ async fn remote_machine_agents_cancel_prompts_through_the_home_session_async() {
         crate::session::PromptSubmissionOutcome::Started { .. }
     ));
 
-    assert_eq!(cancellation.prompt.target_agent_id(), remote_agent_id);
-    assert_eq!(
-        cancellation.prompt.status(),
-        crate::session::PromptStatus::Cancelling
-    );
-
-    assert_eq!(
-        forced_cancellation.prompt.status(),
-        crate::session::PromptStatus::Cancelling
-    );
+    // The worker may end the turn between the two requests: the one it then answers with "no
+    // running turn" finds the turn over, the other one was told that it is stopping.
+    for cancellation in [&cancellation, &forced_cancellation] {
+        assert_eq!(cancellation.prompt.id(), prompt.id());
+        assert_eq!(cancellation.prompt.target_agent_id(), remote_agent_id);
+        assert!(matches!(
+            cancellation.prompt.status(),
+            crate::session::PromptStatus::Cancelling | crate::session::PromptStatus::Cancelled
+        ));
+    }
     {
         let mut worker = app_worker.lock().await;
         let leased = crate::app::RemoteLeaseRuntime::new(&mut worker)

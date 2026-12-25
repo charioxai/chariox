@@ -21,6 +21,7 @@ export * from "./ipc-managed-context-requests.js"
 export * from "./ipc-project-environment-requests.js"
 export * from "./ipc-config-requests.js"
 export * from "./ipc-own-machine-enrollment-requests.js"
+export * from "./ipc-native-provider-server-requests.js"
 export * from "./ipc-room-terminal-requests.js"
 
 export { controlRoomWorkflowRunsRequest } from "./room-workflows.js"

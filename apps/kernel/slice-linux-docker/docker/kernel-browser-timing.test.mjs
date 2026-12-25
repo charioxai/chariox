@@ -1,7 +1,7 @@
 // MP-08/MP-10/MP-11: bounded timing records must survive batching/shutdown.
 import test from 'node:test';import assert from 'node:assert/strict';
 import {mkdtempSync,readFileSync,existsSync,rmSync,statSync,writeFileSync} from 'node:fs';import {tmpdir} from 'node:os';import path from 'node:path';
-import {displayTiming,slowMark,roomDisplayTiming,timedHostRequests} from './kernel-browser-timing.mjs';
+import {displayTiming,slowMark,roomDisplayTiming,stallWatch,timedHostRequests} from './kernel-browser-timing.mjs';
 test('MP-08/MP-10 native diagnostics batch without losing order or final shutdown records',()=>{
  const root=mkdtempSync(path.join(tmpdir(),'chariox-mp24-timing-')),old=process.env.CHARIOX_BROWSER_DISPLAY_TIMING;
  const timing=displayTiming(root),file=path.join(root,'display-timing.jsonl');
@@ -187,4 +187,38 @@ test('row-1449 batched timing flushes within small maxBytes caps and timing.even
     else process.env.CHARIOX_BROWSER_DISPLAY_TIMING = old;
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test('row 2073 the stall timer runs only while a request is open, and only when timing is on',async()=>{
+ const marks=[],old=process.env.CHARIOX_BROWSER_DISPLAY_TIMING;
+ const block=ms=>{const end=performance.now()+ms;while(performance.now()<end);};
+ const watch=stallWatch((stage,at)=>marks.push([stage,at]),{every:10,late:60});
+ try{
+  delete process.env.CHARIOX_BROWSER_DISPLAY_TIMING;
+  watch.begin();assert.equal(watch.active(),false,'nothing would be written');watch.end();
+  process.env.CHARIOX_BROWSER_DISPLAY_TIMING='1';
+  assert.equal(watch.active(),false);block(100);await new Promise(resolve=>setTimeout(resolve,30));
+  assert.deepEqual(marks,[],'at rest nothing looks');
+  watch.begin();watch.begin();assert.equal(watch.active(),true);
+  await new Promise(resolve=>setTimeout(resolve,30));assert.deepEqual(marks,[]);
+  const from=performance.timeOrigin+performance.now();block(150);await new Promise(resolve=>setTimeout(resolve,20));
+  assert.equal(marks.length,1);assert.equal(marks[0][0],'node_loop_stall');assert(Math.abs(marks[0][1]-from)<30);
+  watch.end();assert.equal(watch.active(),true,'the other request is still open');
+  // A stall that lasts until the last request ends is still named.
+  block(150);watch.end();assert.equal(watch.active(),false);assert.equal(marks.length,2);
+ }finally{watch.end();watch.end();if(old===undefined)delete process.env.CHARIOX_BROWSER_DISPLAY_TIMING;else process.env.CHARIOX_BROWSER_DISPLAY_TIMING=old;}
+});
+
+test('row 2073 a browser host at rest has no stall timer; a request has one until it ends',async()=>{
+ const {KernelBrowserHost}=await import('./kernel-browser-host.mjs'),old=process.env.CHARIOX_BROWSER_DISPLAY_TIMING;
+ const root=mkdtempSync(path.join(tmpdir(),'chariox-row2073-'));process.env.CHARIOX_BROWSER_DISPLAY_TIMING='1';
+ const every=[],real=globalThis.setInterval;globalThis.setInterval=(run,ms,...rest)=>{every.push(ms);return real(run,ms,...rest);};
+ try{
+  const host=new KernelBrowserHost(root,{chromium:{stop:async()=>{}},browserFactory:()=>null});
+  assert(!every.some(ms=>ms<1000),`timers at rest: ${every}`);
+  let seen=null;host.wakeShown=async()=>{};host.handleNow=async request=>{seen=host.stalls.active();if(request.fail)throw new Error('failed');};
+  await host.handle({method:'host.browser',params:{op:'observe'}});assert.equal(seen,true);assert.equal(host.stalls.active(),false);
+  await assert.rejects(host.handle({method:'host.browser',params:{op:'observe'},fail:true}));assert.equal(host.stalls.active(),false);
+  await host.handle({method:'host.downloads.wait',params:{}});assert.equal(seen,false,'a wait that stays open at rest counts as rest');
+ }finally{globalThis.setInterval=real;if(old===undefined)delete process.env.CHARIOX_BROWSER_DISPLAY_TIMING;else process.env.CHARIOX_BROWSER_DISPLAY_TIMING=old;rmSync(root,{recursive:true,force:true});}
 });

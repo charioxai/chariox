@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 use crate::error::DaemonError;
 use crate::local::{LocalDaemonRequest, LocalDaemonResponse};
 use crate::runtime::command::KernelCommand;
@@ -20,7 +22,8 @@ impl CommandRouter {
         command: KernelCommand,
         request: LocalDaemonRequest,
     ) -> Result<LocalDaemonResponse, DaemonError> {
-        self.dispatch_inner(command, request, true).await
+        // Boxed: callers hold this future inside their own, which must stay small.
+        Box::pin(self.dispatch_inner(command, request, true)).await
     }
 
     /// Dispatches a read request on behalf of `kernel_resource_feed`.
@@ -31,7 +34,7 @@ impl CommandRouter {
         command: KernelCommand,
         request: LocalDaemonRequest,
     ) -> Result<LocalDaemonResponse, DaemonError> {
-        self.dispatch_inner(command, request, false).await
+        Box::pin(self.dispatch_inner(command, request, false)).await
     }
 
     async fn dispatch_inner(
@@ -42,6 +45,7 @@ impl CommandRouter {
     ) -> Result<LocalDaemonResponse, DaemonError> {
         self.authorize_external_request(&command, &request)?;
         self.authorize_device_lock(&command, &request)?;
+        crate::runtime::phone_let_in::authorize_let_in_by_phone(&command.caller, &request)?;
         let mut router = self.clone();
         router.runtime_state = self
             .runtime_state
@@ -71,6 +75,14 @@ impl CommandRouter {
                 &follow_request,
                 accepted,
             );
+            if matches!(
+                follow_request,
+                LocalDaemonRequest::SubmitPrompt(_)
+                    | LocalDaemonRequest::SubmitPrompts(_)
+                    | LocalDaemonRequest::SteerActivePrompt(_)
+            ) {
+                router.runtime_state.note_sound_place(&response_command);
+            }
         }
         if let (Some(grant_id), Ok(response)) =
             (response_command.external_grant_id(), &mut response)
@@ -130,6 +142,11 @@ impl CommandRouter {
         {
             self.kernel_resource_changes.notify();
         }
+        let response = response.map_err(|error| {
+            router
+                .runtime_state
+                .saving_stopped_refusal_for(&response_command.caller, error)
+        });
         crate::runtime::external_response::finish_response(&response_command, response)
     }
 
@@ -140,19 +157,8 @@ impl CommandRouter {
         caller: &crate::runtime::command::KernelCaller,
         same_computer: bool,
     ) -> bool {
-        let is_terminal = matches!(
-            caller.connection_class,
-            None | Some(crate::local::KernelConnectionClass::Terminal)
-        );
-        if !is_terminal {
-            return false;
-        }
-        let device = self.runtime_state.device_services();
-        same_computer
-            || caller
-                .public_key_thumbprint
-                .as_deref()
-                .is_some_and(|thumbprint| device.is_device_screen_thumbprint(thumbprint))
+        self.runtime_state
+            .is_device_screen_caller(caller, same_computer)
     }
 
     /// True when `caller` comes from this device's own screen (loopback/local direct transport or
@@ -181,7 +187,10 @@ impl CommandRouter {
                     | crate::local::DeviceCommand::Lock(
                         crate::local::LockCommand::Status
                         | crate::local::LockCommand::Lock
-                        | crate::local::LockCommand::Unlock { .. },
+                        | crate::local::LockCommand::Unlock { .. }
+                        | crate::local::LockCommand::PauseSound
+                        | crate::local::LockCommand::ResumeSound
+                        | crate::local::LockCommand::Talk { .. },
                     )
                     | crate::local::DeviceCommand::Power(crate::local::PowerCommand::Status)
                     | crate::local::DeviceCommand::Mobile(crate::local::MobileCommand::Status)
@@ -208,7 +217,12 @@ impl CommandRouter {
                 crate::local::CallCommand::Answer {
                     handler: crate::local::CallHandlerChoice::Agent { instruction },
                     ..
-                } => instruction.trim().is_empty(),
+                }
+                | crate::local::CallCommand::HandToAgent { instruction, .. } => {
+                    instruction.trim().is_empty()
+                }
+                // Whoever hands the call over on the locked phone can take it back there.
+                crate::local::CallCommand::TakeOver { .. } => true,
                 crate::local::CallCommand::Place {
                     number,
                     handler: crate::local::CallHandlerChoice::Person,
@@ -236,7 +250,7 @@ impl CommandRouter {
         }
         Err(DaemonError::MachineRequest {
             code: "device_locked".into(),
-            message: "This device is locked. Enter your PIN to unlock.".into(),
+            message: self.runtime_state.device_services().locked_message().into(),
         })
     }
 
@@ -588,6 +602,7 @@ impl CommandRouter {
         }
 
         let session_refresh = session_projection_refresh(&request);
+        let reader = self.answer_reader(&command);
         let result = self.dispatch_refresh_tracked(command, request).await;
         refresh_command_response_state(
             CommandResponseRefreshContext {
@@ -606,7 +621,7 @@ impl CommandRouter {
             &result,
         )
         .await;
-        let result = self.redact_result_for_user(result, &view_user_id, &caller_user_id);
+        let result = self.redact_result_for_user(result, &view_user_id, &caller_user_id, reader);
         log_command_completed(&command_trace, &result);
         result
     }

@@ -146,12 +146,12 @@ fn run_managed_context_outbound_request(
             };
             let status = start_managed_context_outbound_operation(
                 config,
-                relay_state,
+                crate::transport::relay_client::relay_peer_port_for_state(relay_state),
                 store,
                 provider_account_profiles,
                 ticket,
                 Some(ManagedContextOutboundCaller {
-                    runtime,
+                    runtime: Arc::new(runtime),
                     user_id: caller_user_id.to_string(),
                     session_id: requester.session_id.map(str::to_owned),
                     launch_id: request.launch_id,
@@ -206,6 +206,7 @@ fn authorize_source_user(config: &DaemonConfig, caller_user_id: &str) -> Result<
     Ok(())
 }
 
+#[cfg(feature = "test-group-runtime")]
 #[cfg(test)]
 mod tests {
     use super::*;

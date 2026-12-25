@@ -13,9 +13,11 @@ import { usePanelResize } from "./use-panel-resize.js"
 import { Icon } from "./icon.js"
 import { TabArrangementPopover } from "./lazy-surfaces.js"
 import type { TabDragView } from "./use-tab-drag.js"
-import { windowIcon, windowTitle } from "./window-title.js"
+import { WindowIcon } from "./window-icon.js"
+import { windowTitle } from "./window-title.js"
 import { AgentDot } from "./agent-dot.js"
 import { markWindowScrollTracked, rememberWindowScrollOffset } from "./window-scroll-memory.js"
+import { outOfReach } from "./out-of-reach.js"
 
 export type WindowActions = {
   readonly popOutWindow: (windowId: string) => void
@@ -137,8 +139,10 @@ export const WindowView = memo(function WindowView({ phone, hidden, putAway = fa
     // A view can claim its own keyboard target on reveal, including a document nested inside an iframe.
     if (!revealed || !control?.isConnected) return
     const restoreFocus = () => {
-      if (!control.isConnected || control.closest("[inert]")) return
-      if (!control.closest("[data-window-id]")?.contains(control.ownerDocument.activeElement)) control.focus({ preventScroll: true })
+      if (!control.isConnected || control.closest(outOfReach)) return
+      const frame = control.closest(".window-frame"), at = control.ownerDocument.activeElement
+      // The frame alone only keeps the keyboard in the window until the control the person was in has it again.
+      if (at === frame || !frame?.contains(at)) control.focus({ preventScroll: true })
     }
     const view = control.ownerDocument.defaultView
     if (phone && typeof view?.requestAnimationFrame === "function") {
@@ -227,14 +231,16 @@ export const WindowView = memo(function WindowView({ phone, hidden, putAway = fa
     <section ref={frameRef} hidden={hidden} inert={hidden} className={`window-frame tiled-window window-${windowKind(active)}${actions.returnWindow ? " browser-popout-window" : ""}${focused ? " focused" : ""}`} data-window-id={frame.id} data-window-feature={activeFeature} data-has-app-view={preserveAppLayout ? "" : undefined} data-floating={frame.float ? true : undefined} data-put-away={putAway ? "true" : undefined} data-focused={deskActive && focused} data-desktop-drop={splitting ? "split" : undefined} data-desktop-drop-axis={splitting?.axis} tabIndex={-1} aria-label={`Window ${windowTitle(frame)}`}
       style={{ display: hidden && !preserveAppLayout && !phone ? "none" : undefined, left: `calc(${rect.x * 100}% + var(--desktop-tile-gap, 4px))`, top: `calc(${rect.y * 100}% + var(--desktop-tile-gap, 4px))`, width: `calc(${rect.w * 100}% - var(--desktop-tile-gap, 4px) * 2)`, height: `calc(${rect.h * 100}% - var(--desktop-tile-gap, 4px) * 2)`, zIndex: hidden && (preserveAppLayout || phone) ? -1 : placed.z }}
       onPointerDown={() => { if (!focused) actions.focusWindow(frame.id) }}
-      onFocus={event => { if (phone) lastControl.current = event.target; if (!focused) actions.focusWindow(frame.id) }}>
+      // A tap beside every control leaves the field the person was in.
+      onMouseDown={event => { if (phone && (event.target as Element).closest("button, a[href], input, textarea, select, summary, [contenteditable], [tabindex]") === event.currentTarget) lastControl.current = null }}
+      onFocus={event => { if (phone && event.target !== event.currentTarget) lastControl.current = event.target; if (!focused) actions.focusWindow(frame.id) }}>
       {!phone && <header className={`window-header${receiving ? " window-drop-target" : ""}`} data-drag-window={frame.id} onPointerDown={event => frame.float ? beginFloat(event) : beginSwap(frame.id, event)}>
         {/* A Room always reads as a tab, with its All agents and close controls, even when it is the window's only one. */}
         {tabs.length > 1 || receiving || active.kind === "room" ? (
           <div role="group" className={`window-tabs${receiving ? " tab-preview-strip" : ""}`} aria-label="Window tabs">
             {entries.map(entry => entry === "placeholder"
               ? <div key="placeholder" className="window-tab tab-drop-placeholder" data-tab-placeholder>
-                <span className="window-tab-main"><span className="window-tab-icon"><Icon name={windowIcon(dragged!)} /></span><span className="window-tab-label">{String(dragged!.title ?? dragged!.id)}</span></span>
+                <span className="window-tab-main"><span className="window-tab-icon"><WindowIcon tab={dragged!} /></span><span className="window-tab-label">{String(dragged!.title ?? dragged!.id)}</span></span>
               </div>
               : (() => {
                 const title = String(entry.title ?? entry.id)
@@ -247,7 +253,7 @@ export const WindowView = memo(function WindowView({ phone, hidden, putAway = fa
                       <button type="button" className="window-tab-main" data-action="select-tab" data-tab-id={entry.id} aria-current={entry.id === active.id ? "true" : undefined} aria-label={tabLabel(entry)} data-tooltip={tabLabel(entry)} data-tooltip-overflow=".window-tab-label"
                         onPointerDown={event => tabDrag.begin(frame.id, entry.id, event)}
                         onClick={() => { if (!tabDrag.consumeClick(entry.id)) actions.selectTab(frame.id, entry.id) }}>
-                        <span className="window-tab-icon"><Icon name={windowIcon(entry)} /></span>
+                        <span className="window-tab-icon"><WindowIcon tab={entry} /></span>
                         <span className="window-tab-label">{title}</span>
                         {entry.id !== active.id && status ? <AgentDot status={status} role="img" aria-hidden={false} aria-label={status === "waiting" ? "Waiting" : "Unread reply"} data-tab-unread={status === "unread" ? "" : undefined} data-tab-waiting={status === "waiting" ? "" : undefined} /> : null}
                       </button>
@@ -260,10 +266,12 @@ export const WindowView = memo(function WindowView({ phone, hidden, putAway = fa
           </div>
         ) : (() => {
           const audio = tabAudio?.(active) ?? null
+          const status = tabStatus(active)
           return (
             <div className="window-single-title" data-window-audio={audio?.playing ? "playing" : undefined}>
-              <span className="window-kind"><Icon name={windowIcon(active)} /></span>
+              <span className="window-kind"><WindowIcon tab={active} /></span>
               <div className="window-title" data-tooltip={windowTitle(frame)} data-tooltip-overflow="strong"><strong>{windowTitle(frame)}</strong></div>
+              {status === "waiting" ? <AgentDot status="waiting" role="img" aria-hidden={false} aria-label="Waiting" data-tab-waiting="" /> : null}
               {audio?.playing ? <button type="button" className="window-tab-action window-tab-audio" data-action="mute-window-audio" aria-label={`Mute audio in ${windowTitle(frame)}`} data-tooltip="Mute audio" onPointerDown={event => event.stopPropagation()} onClick={event => { event.stopPropagation(); audio.mute() }}><Icon name="speaker" /></button> : null}
             </div>
           )

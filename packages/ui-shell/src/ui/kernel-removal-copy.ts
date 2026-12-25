@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-import { formatElapsed } from "@chariox/terminal-domain"
+import { exactDateTime, formatElapsed } from "@chariox/terminal-domain"
 
 export const kernelLastSeenText = (heartbeat: number | null, now: number) =>
   `Last seen ${heartbeat === null ? "unknown" : `${formatElapsed(heartbeat, now)} ago`}`
@@ -11,7 +11,7 @@ export const shortKernelId = (kernelId: string) => kernelId.replace(/^kernel-/, 
 export const kernelRemovalIdentityText = (kernelId: string, connected: boolean, heartbeat: number | null, now: number) =>
   `Machine ${shortKernelId(kernelId)} · ${connected ? "Connected" : "Offline"} · last active ${heartbeat === null ? "unknown" : `${formatElapsed(heartbeat, now)} ago`}`
 
-export const kernelUndoUntilText = (undoUntil: string) => `Undo until ${new Date(undoUntil).toLocaleString()}`
+export const kernelUndoUntilText = (undoUntil: string) => `Undo until ${exactDateTime(Date.parse(undoUntil))}`
 
 export function kernelRemovalNoticeText(kernel: string, undoable: boolean): string {
   const action = undoable ? "Use Undo Remove in Settings to reconnect." : "Run /cloud link on that machine to reconnect."

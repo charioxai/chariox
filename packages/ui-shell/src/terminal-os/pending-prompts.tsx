@@ -79,10 +79,10 @@ export function placePendingPrompts(rows: readonly PendingUserPrompt[], turns: r
 /**
  * The person's own prompt, from Enter until the Room's transcript has its turn, drawn as that turn's prompt
  * so the hand-off changes nothing on screen.
- * `stopping`: the person asked to stop it.
+ * `starting`: the kernel has it and starts the agent's program. `stopping`: the person asked to stop it.
  */
-export const PendingPrompts = memo(function PendingPrompts({ rows, stopping = false }: { readonly rows: readonly PendingUserPrompt[]; readonly stopping?: boolean }) {
-  return <>{rows.map(row => <PendingTurn key={row.id} row={row} stopping={stopping} />)}</>
+export const PendingPrompts = memo(function PendingPrompts({ rows, starting = false, stopping = false }: { readonly rows: readonly PendingUserPrompt[]; readonly starting?: boolean; readonly stopping?: boolean }) {
+  return <>{rows.map(row => <PendingTurn key={row.id} row={row} starting={starting} stopping={stopping} />)}</>
 })
 
 const picture = (file: PromptAttachment) => file.mime.startsWith("image/")
@@ -91,7 +91,9 @@ const picture = (file: PromptAttachment) => file.mime.startsWith("image/")
 const sendingSayMs = 2_000
 
 // Nothing says "sent" before the kernel took the prompt.
-const pendingMeta = (row: PendingUserPrompt, slow: boolean) => row.state === "waiting" || row.state === "sending" ? (slow ? "sending…" : "") : `sent at ${formatSentAt(row.sentAtMs)}`
+const pendingMeta = (row: PendingUserPrompt, slow: boolean, starting: boolean, stopping: boolean) => row.state === "waiting" || row.state === "sending"
+  ? (stopping ? "stopping…" : slow ? (starting ? "agent is starting…" : "sending…") : "")
+  : `sent at ${formatSentAt(row.sentAtMs)}${stopping ? ", stopping…" : ""}`
 
 /** Whether the prompt has been on its way for more than two seconds; it redraws when that time passes. */
 function useSlow(row: PendingUserPrompt): boolean {
@@ -106,13 +108,13 @@ function useSlow(row: PendingUserPrompt): boolean {
   return slow
 }
 
-const PendingTurn = memo(function PendingTurn({ row, stopping }: { readonly row: PendingUserPrompt; readonly stopping: boolean }) {
+const PendingTurn = memo(function PendingTurn({ row, starting, stopping }: { readonly row: PendingUserPrompt; readonly starting: boolean; readonly stopping: boolean }) {
   const slow = useSlow(row)
   // The transcript's own markup for a person's prompt, so the turn that takes its place draws the same bubble.
   return <article className="terminal-os-turn ap-turn live" data-pending-prompt={row.id} data-prompt-state={row.state} aria-busy="true">
     <div className="pane-transcript-prompt"><div data-entry-key={`pending:${row.id}`}><section className="freeform-message freeform-user-prompt">{!row.attachments.length && promptHasCode(row.text) ? <PromptWithCode text={row.text.trim()} /> : <p>{row.text.trim()}</p>}</section></div>{row.attachments.filter(file => !picture(file)).map(file => <small key={file.url}>{file.filename ?? "Attachment"} </small>)}</div>
     {/* A sent picture is drawn where and as the Room's turn draws it, so the hand-off moves nothing. */}
     {row.attachments.some(picture) ? <div className="ap-prompt-images">{row.attachments.filter(picture).map(file => <PaneImage key={file.url} src={file.contents_base64 ? `data:${file.mime};base64,${file.contents_base64}` : undefined} caption={file.filename ?? "Image"} showCaption={false} />)}</div> : null}
-    <TurnMeta><span className="ap-meta-text">{pendingMeta(row, slow)}{stopping ? ", stopping…" : ""}</span></TurnMeta>
+    <TurnMeta><span className="ap-meta-text">{pendingMeta(row, slow, starting, stopping)}</span></TurnMeta>
   </article>
 })

@@ -796,6 +796,7 @@ fn default_gateway_v4() -> Option<Ipv4Addr> {
     None
 }
 
+#[cfg(feature = "test-group-surface")]
 #[cfg(test)]
 mod tests {
     use super::*;

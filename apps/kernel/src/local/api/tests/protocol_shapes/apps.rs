@@ -35,6 +35,7 @@ fn app_installation_protocol_shapes_are_versioned_and_preserve_generations() {
         LocalDaemonResponse::AppInstallationsListed {
             installations: vec![],
             next_cursor: None,
+            builtin_apps_missing: None,
         },
         LocalDaemonResponse::AppInstallation {
             installation: AppInstallationSummary {
@@ -42,7 +43,7 @@ fn app_installation_protocol_shapes_are_versioned_and_preserve_generations() {
                 dev_room_id: None,
                 installation_id: "todo".into(),
                 events: vec![],
-                standing_permissions: 0,
+                agent_groups: Vec::new(),
                 app_id: "com.chariox.todo".into(),
                 generation: "9223372036854775807".into(),
                 active_release: Some(release.clone()),
@@ -1097,7 +1098,7 @@ fn app_summaries_pin_the_signed_display_name_and_icon_fields() {
         dev_room_id: None,
         installation_id: "todo".into(),
         events: vec![],
-        standing_permissions: 0,
+        agent_groups: Vec::new(),
         app_id: "com.chariox.todo".into(),
         generation: "1".into(),
         active_release: Some(release.clone()),
@@ -1160,7 +1161,7 @@ fn app_summaries_round_trip_signed_window_mode_and_links() {
         dev_room_id: None,
         installation_id: "github".into(),
         events: vec![],
-        standing_permissions: 0,
+        agent_groups: Vec::new(),
         app_id: "com.chariox.github".into(),
         generation: "1".into(),
         active_release: Some(release.clone()),
@@ -1205,7 +1206,7 @@ fn app_summaries_round_trip_headless_has_view_false() {
         dev_room_id: None,
         installation_id: "github-events".into(),
         events: vec![],
-        standing_permissions: 0,
+        agent_groups: Vec::new(),
         app_id: "com.chariox.github-events".into(),
         generation: "1".into(),
         active_release: Some(release.clone()),

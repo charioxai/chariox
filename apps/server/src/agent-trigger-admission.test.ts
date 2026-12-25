@@ -33,6 +33,7 @@ test("self-hosted admission fires a trigger for the holder of its access token a
     assert.equal(fired.statusCode, 202); assert.equal(fired.json().prompt_id, "prompt-1")
     const request = (sent[0] as {InvokeAgentTrigger: {session_id: string; trigger_id: string; input: unknown}}).InvokeAgentTrigger
     assert.ok(request.session_id === "session-1" && request.trigger_id === "trigger-1" && request.input === "run the nightly check")
+    assert.ok(!("visitor" in request), "row 1999: the holder of the address's own key is a program of the owner")
     assert.deepEqual((bootstraps[0] as {target: unknown}).target, {daemonId: "kernel-1", kernelRef: "kernel-1"})
     assert.ok(!fired.body.includes("relay-secret") && !JSON.stringify(fired.headers).includes("relay-secret"), "the relay credential never reaches the caller")
   } finally {await app.close()}

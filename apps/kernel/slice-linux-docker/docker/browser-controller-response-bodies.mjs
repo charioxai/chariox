@@ -153,6 +153,18 @@ export class BrowserResponseBodies {
     }
     return out;
   }
+  // The renderer answers a body between two pieces of the page's own work. The fonts a loading document has finished are asked
+  // for ahead, so `read` finds the answer there instead of waiting for another gap.
+  askFonts(world, limit = 16) {
+    const documentId = world.documentId ?? world.frame?.loaderId;
+    let asked = 0;
+    for (const entry of this.loaded.values()) {
+      if (entry.type !== 'Font' || entry.sessionId !== world.sessionId || entry.frameId !== world.frame?.id || entry.loaderId !== documentId) continue;
+      if (++asked > limit) break;
+      entry.ahead ??= world.connection.send('Network.getResponseBody', { requestId: entry.requestId }, world.sessionId).catch(() => null);
+    }
+  }
+  forgetFonts(world) { for (const entry of this.loaded.values()) if (entry.sessionId === world.sessionId) entry.ahead = undefined; }
   async read(world, address, maxBytes = MAX_RESPONSE_BODY_BYTES) {
     const documentId = world.documentId ?? world.frame?.loaderId;
     if (!documentId || typeof world.frame?.id !== 'string') return null;
@@ -161,7 +173,7 @@ export class BrowserResponseBodies {
       const lookup = key(world.sessionId, candidate.frameId, candidate.loaderId, address), entry = this.loaded.get(lookup);
       if (!entry) continue;
       try {
-        const reply = await world.connection.send('Network.getResponseBody', { requestId: entry.requestId }, world.sessionId);
+        const reply = await entry.ahead ?? await world.connection.send('Network.getResponseBody', { requestId: entry.requestId }, world.sessionId);
         if (this.loaded.get(lookup) !== entry || typeof reply.body !== 'string') continue;
         const encoding = reply.base64Encoded ? 'base64' : 'utf8';
         if (Buffer.byteLength(reply.body, encoding) > maxBytes) return null;

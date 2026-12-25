@@ -398,7 +398,7 @@ test('a planted control-plane path is red until it is listed with a caller, and 
 
 test('a planted Cloud-shaped request or kernel-client builder is red until it is justified', () => {
   const files = {
-    'apps/kernel/src/local/api/types/request.rs': 'pub enum LocalDaemonRequest {\n    ListSlices(A),\n    CloudMachine(B),\n}\n',
+    'apps/kernel/base/src/local/api/types/request.rs': 'pub enum LocalDaemonRequest {\n    ListSlices(A),\n    CloudMachine(B),\n}\n',
     'packages/kernel-client/src/ipc-cloud-ledger-requests.ts': 'export {}\n',
   }
   assert.deepEqual(problemsOf(files).sort(), ['unlisted Cloud-shaped request: packages/kernel-client/src/ipc-cloud-ledger-requests.ts', 'unlisted Cloud-shaped request: scripts/control-plane-requests.allow.json'].sort())
@@ -452,11 +452,11 @@ test('a planted-violation commit turns the guard CLI red and removing it turns i
     mkdirSync(join(root, 'scripts/lib'))
     copyFileSync(fileURLToPath(new URL('./lib/ratchet.mjs', import.meta.url)), join(root, 'scripts/lib/ratchet.mjs'))
     for (const name of ['oss-boundary-leaks', 'oss-boundary-files', 'control-plane-paths', 'control-plane-requests']) write(`scripts/${name}.allow.json`, '[]')
-    write('apps/kernel/src/local/api/types/request.rs', 'pub enum LocalDaemonRequest {\n    ListSlices(A),\n}\n')
+    write('apps/kernel/base/src/local/api/types/request.rs', 'pub enum LocalDaemonRequest {\n    ListSlices(A),\n}\n')
     git('add', '-A'); git('commit', '-q', '-m', 'clean')
     const clean = guard()
     assert.equal(clean.status, 0, clean.stderr)
-    write('apps/kernel/src/local/api/types/request.rs', 'pub enum LocalDaemonRequest {\n    ListSlices(A),\n    RentManagedMachine(B),\n}\n')
+    write('apps/kernel/base/src/local/api/types/request.rs', 'pub enum LocalDaemonRequest {\n    ListSlices(A),\n    RentManagedMachine(B),\n}\n')
     write('apps/kernel/src/runtime/rental_quote.rs', 'const SERVER_TYPE: &str = "cpx21";\nconst QUOTE_PATH: &str = "/v1/rentals/quote";\n// A Hetzner host with an auto-stop deadline.\n')
     write('apps/cli/src/camel-plants.ts', 'export interface RentalQuote {}\nexport type HetznerServer = number\nexport interface AutoStopPolicy {}\nexport const rentManagedMachine = () => 1\n')
     git('add', '-A'); git('commit', '-q', '-m', 'planted violation')
@@ -497,9 +497,28 @@ test('server entry points and helpers cannot add an unlisted admission path', ()
 })
 
 test('enrollment authority policy cannot return to the kernel bootstrap implementation', () => {
+  const dir = 'apps/kernel/base/src/managed_bootstrap/state.rs'
   for (const field of ['provider_rebuild_action_id', 'expected_data_volume_serial', 'expected_data_volume_size_gb', 'freshness_evidence']) {
-    const findings = vocabularyFindings('apps/kernel/src/managed_bootstrap/state.rs', `pub ${field}: String,`)
-    assert.ok(findings.some(row => row.kind === 'enrollment authority policy'), `${field} escaped the bootstrap boundary`)
+    const findings = vocabularyFindings(dir, `pub ${field}: String,`)
+    assert.ok(findings.some(row => row.kind === 'enrollment authority policy'), `${field} escaped ${dir}`)
   }
-  assert.deepEqual(vocabularyFindings('apps/kernel/src/managed_bootstrap/state.rs', 'pub confirmation_evidence: Option<serde_json::Value>,'), [])
+  assert.deepEqual(vocabularyFindings(dir, 'pub confirmation_evidence: Option<serde_json::Value>,'), [])
+})
+
+test('an unlisted control-plane path in apps/kernel/base/src or apps/kernel/state/src is caught', () => {
+  for (const planted of [
+    'apps/kernel/base/src/runtime/cloud_api_client/new_endpoint.rs',
+    'apps/kernel/state/src/runtime/state/new_endpoint.rs',
+  ]) {
+    const repo = baselineRepo({}, [])
+    try {
+      repo.git('update-ref', 'refs/remotes/origin/main', repo.base)
+      repo.write(planted, 'const URL: &str = "/v1/rentals/secret-endpoint";\n')
+      repo.git('add', '-A')
+      repo.git('commit', '-q', '-m', 'plant split-crate control-plane path')
+      const red = repo.guard({})
+      assert.equal(red.status, 1, red.stdout + red.stderr)
+      assert.ok(red.stderr.includes(`${planted}:1: unlisted control-plane path: /v1/rentals/secret-endpoint`), red.stderr)
+    } finally { repo.done() }
+  }
 })

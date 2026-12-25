@@ -3,6 +3,9 @@
 // Settings > Wi-Fi (lazy-loaded chunk, row 1040):
 // Debian / GNOME Mobile Wi-Fi structure in Chariox's shared components on top of o#2103 (`Device` Wi-Fi)
 // and o#2110 (`device_areas` / `device_area` kernel resource feed, zero polling).
+import { TextField } from "../design-system/TextField.js"
+import { SelectField } from "../design-system/SelectField.js"
+import { ActionButton } from "../design-system/ActionButton.js"
 import { Fragment, memo, useEffect, useMemo, useRef, useState, type FormEvent } from "react"
 import type { WifiJoinChoice, WifiNetwork } from "@chariox/kernel-client/device"
 import { exceedsVaultSecretLimit } from "@chariox/terminal-domain"
@@ -26,6 +29,9 @@ function securityLabel(security: WifiNetwork["security"]): string {
 
 interface ActionError {
   readonly message: string
+  readonly ssid?: string
+  readonly allowWhileConnected?: boolean
+  readonly connectedAtError?: string | null
   readonly retry?: () => void
   readonly checkStatus?: boolean
   readonly unlock?: boolean
@@ -59,6 +65,13 @@ export const WifiSettingsPage = memo(function WifiSettingsPage({
     previousOrderRef.current = merged.map(entry => entry.ssid)
     return merged
   }, [wifi.state, wifi.joiningSsid])
+
+  const connectedSsid = useMemo(
+    () => wifi.state?.networks.find(entry => entry.connected)?.ssid ?? null,
+    [wifi.state],
+  )
+  const connectedSsidRef = useRef<string | null>(connectedSsid)
+  connectedSsidRef.current = connectedSsid
 
   const [actionError, setActionError] = useState<ActionError | null>(null)
   const [detailSsid, setDetailSsid] = useState<string | null>(null)
@@ -94,11 +107,31 @@ export const WifiSettingsPage = memo(function WifiSettingsPage({
 
   useEffect(() => {
     clearPasswordInput()
+    setActionError(null)
     setPasswordTarget(null)
     setPasswordError(null)
     setSelectedId("")
     return () => clearPasswordInput()
   }, [kernelId])
+
+  useEffect(() => {
+    if (!actionError) return
+    if (actionError.ssid && (!wifi.state?.enabled || !wifi.state.radio_available)) {
+      setActionError(null)
+      return
+    }
+    if (actionError.ssid && !actionError.allowWhileConnected && connectedSsid === actionError.ssid) {
+      setActionError(null)
+      return
+    }
+    if (
+      connectedSsid !== null
+      && actionError.connectedAtError !== undefined
+      && connectedSsid !== actionError.connectedAtError
+    ) {
+      setActionError(null)
+    }
+  }, [actionError, connectedSsid, wifi.state?.enabled, wifi.state?.radio_available])
 
   useEffect(() => {
     if (passwordTarget) passwordInputRef.current?.focus({ preventScroll: true })
@@ -118,28 +151,42 @@ export const WifiSettingsPage = memo(function WifiSettingsPage({
   )
 
   const handleToggle = async (enabled: boolean) => {
+    const connectedAtError = connectedSsidRef.current
     setActionError(null)
     const outcome = await wifi.setEnabled(enabled)
     if (!outcome.ok) {
-      setActionError({ message: outcome.message, retry: () => { void handleToggle(enabled) } })
+      setActionError({
+        message: outcome.message,
+        connectedAtError,
+        retry: () => { void handleToggle(enabled) },
+      })
     }
   }
 
   const handleScan = async () => {
+    const connectedAtError = connectedSsidRef.current
     setActionError(null)
     const outcome = await wifi.scan()
     if (!outcome.ok) {
-      setActionError({ message: outcome.message, retry: () => { void handleScan() } })
+      setActionError({
+        message: outcome.message,
+        connectedAtError,
+        retry: () => { void handleScan() },
+      })
     }
   }
 
   const checkStatus = async () => {
+    const connectedAtError = connectedSsidRef.current
     setActionError(null)
     const result = await wifi.refresh()
-    if (!result.ok) setActionError({ message: result.message, checkStatus: true })
+    if (!result.ok) {
+      setActionError({ message: result.message, connectedAtError, checkStatus: true })
+    }
   }
 
   const join = async (ssid: string, choice?: WifiJoinChoice) => {
+    const connectedAtError = connectedSsidRef.current
     setActionError(null)
     setChooseSsid(null)
     setDetailSsid(null)
@@ -151,17 +198,19 @@ export const WifiSettingsPage = memo(function WifiSettingsPage({
       setSelectedId("")
       setChooseSsid(ssid)
     } else if (recovery === "unlock") {
-      setActionError({ message: outcome.message, unlock: true, retry: () => { void join(ssid, choice) } })
+      setActionError({ message: outcome.message, ssid, connectedAtError, unlock: true, retry: () => { void join(ssid, choice) } })
     } else if (recovery === "correct" || outcome.code === "wifi_password_required") {
       setActionError({
         message: outcome.message,
+        ssid,
+        connectedAtError,
         correct: () => { openPasswordForm(ssid, choice?.password_ref ?? null, outcome.code === "wifi_password_wrong") },
       })
     } else if (recovery === "check") {
       // A link change can lose the join reply. Only check status until the owner acts again.
-      setActionError({ message: `Could not confirm the connection to ${ssid}.`, checkStatus: true })
+      setActionError({ message: `Could not confirm the connection to ${ssid}.`, ssid, connectedAtError, checkStatus: true })
     } else {
-      setActionError({ message: outcome.message })
+      setActionError({ message: outcome.message, ssid, connectedAtError })
     }
   }
 
@@ -184,14 +233,17 @@ export const WifiSettingsPage = memo(function WifiSettingsPage({
       return
     }
     const replaceId = target.replaceId ?? (target.update && vaultEntries.length === 1 ? vaultEntries[0]!.id : null)
+    const connectedAtError = connectedSsidRef.current
     closePasswordForm()
     setActionError(null)
     const outcome = await wifi.connectWithPassword(target.ssid, raw, replaceId)
     if (outcome.ok) return
+    const meta = { ssid: target.ssid, allowWhileConnected: target.update === true, connectedAtError }
     const recovery = wifiRecovery(outcome.code)
     if (recovery === "unlock") {
       setActionError({
         message: outcome.message,
+        ...meta,
         unlock: true,
         retry: () => {
           if (outcome.passwordRef) void join(target.ssid, { password_ref: outcome.passwordRef })
@@ -201,13 +253,15 @@ export const WifiSettingsPage = memo(function WifiSettingsPage({
     } else if (recovery === "correct") {
       setActionError({
         message: outcome.message,
+        ...meta,
         correct: () => { openPasswordForm(target.ssid, outcome.passwordRef ?? replaceId, true) },
       })
     } else if (recovery === "check") {
-      setActionError({ message: `Could not confirm the connection to ${target.ssid}.`, checkStatus: true })
+      setActionError({ message: `Could not confirm the connection to ${target.ssid}.`, ...meta, checkStatus: true })
     } else {
       setActionError({
         message: outcome.message,
+        ...meta,
         retry: () => { openPasswordForm(target.ssid, outcome.passwordRef ?? replaceId, target.update) },
       })
     }
@@ -216,6 +270,7 @@ export const WifiSettingsPage = memo(function WifiSettingsPage({
   const confirmForget = async () => {
     if (!forgetTarget) return
     const target = forgetTarget
+    const connectedAtError = connectedSsidRef.current
     setActionError(null)
     const outcome = await wifi.forget(target.ssid)
     if (outcome.ok) {
@@ -224,7 +279,7 @@ export const WifiSettingsPage = memo(function WifiSettingsPage({
       return
     }
     setForgetTarget(null)
-    setActionError({ message: outcome.message, retry: () => setForgetTarget(target) })
+    setActionError({ message: outcome.message, connectedAtError, retry: () => setForgetTarget(target) })
   }
 
   const state = wifi.state
@@ -237,14 +292,13 @@ export const WifiSettingsPage = memo(function WifiSettingsPage({
       {unavailableReason !== null ? (
         <div className="status-row settings-kernel settings-kernel-management-row" data-wifi-unavailable>
           <span>Wi-Fi isn't available on this machine.</span>
-          <button
-            type="button"
-            className="button-secondary"
+          <ActionButton
+            kind="secondary"
             data-action="wifi-area-retry"
             onClick={() => { void refreshAreas() }}
           >
             Try again
-          </button>
+          </ActionButton>
         </div>
       ) : !state ? (
         <div className="status-row settings-kernel" role="status" data-wifi-loading>
@@ -270,27 +324,26 @@ export const WifiSettingsPage = memo(function WifiSettingsPage({
             <p className="workflow-settings-notice error" role="alert" data-wifi-action-error>
               <span>{actionError.message}</span>
               {actionError.unlock ? (
-                <button type="button" className="button-secondary" data-action="wifi-unlock-vault" onClick={openVault}>
+                <ActionButton kind="secondary" data-action="wifi-unlock-vault" onClick={openVault}>
                   Unlock Vault
-                </button>
+                </ActionButton>
               ) : null}
               {actionError.correct ? (
-                <button type="button" className="button-secondary" data-action="wifi-update-password" onClick={actionError.correct}>
+                <ActionButton kind="secondary" data-action="wifi-update-password" onClick={actionError.correct}>
                   Update password
-                </button>
+                </ActionButton>
               ) : null}
               {actionError.retry || actionError.checkStatus ? (
                 <>
                   {" "}
-                  <button
-                    type="button"
-                    className="button-secondary"
+                  <ActionButton
+                    kind="secondary"
                     data-action="wifi-retry"
                     disabled={wifi.busy}
                     onClick={actionError.checkStatus ? () => { void checkStatus() } : actionError.retry}
                   >
                     {actionError.checkStatus ? "Check status" : "Try again"}
-                  </button>
+                  </ActionButton>
                 </>
               ) : null}
             </p>
@@ -300,15 +353,14 @@ export const WifiSettingsPage = memo(function WifiSettingsPage({
             <>
               <div className="wifi-section-bar">
                 <h4 className="settings-window-section">Visible networks</h4>
-                <button
-                  type="button"
-                  className="button-secondary"
+                <ActionButton
+                  kind="secondary"
                   data-action="wifi-scan"
                   disabled={changesDisabled}
                   onClick={() => { void handleScan() }}
                 >
                   {wifi.scanning ? "Scanning…" : "Scan"}
-                </button>
+                </ActionButton>
               </div>
 
               <div className="settings-kernels" aria-label="Visible networks">
@@ -331,9 +383,8 @@ export const WifiSettingsPage = memo(function WifiSettingsPage({
                           <small className="nav-row-count">{network.caption}</small>
                         </span>
                         {network.canJoin ? (
-                          <button
-                            type="button"
-                            className="button-secondary"
+                          <ActionButton
+                            kind="secondary"
                             data-action="wifi-join"
                             aria-label={`Join ${network.ssid}`}
                             disabled={changesDisabled}
@@ -343,19 +394,18 @@ export const WifiSettingsPage = memo(function WifiSettingsPage({
                             }}
                           >
                             {joiningThis ? "Joining…" : "Join"}
-                          </button>
+                          </ActionButton>
                         ) : null}
                         {network.connected || network.saved ? (
-                          <button
-                            type="button"
-                            className="button-secondary"
+                          <ActionButton
+                            kind="secondary"
                             data-action="wifi-details"
                             aria-label={`Details for ${network.ssid}`}
                             disabled={changesDisabled}
                             onClick={() => setDetailSsid(network.ssid)}
                           >
                             Details
-                          </button>
+                          </ActionButton>
                         ) : null}
                       </div>
                       {askingPassword ? (
@@ -367,9 +417,8 @@ export const WifiSettingsPage = memo(function WifiSettingsPage({
                         >
                           <label className="work-editor-field">
                             <span>{passwordTarget.update ? `New password for ${network.ssid}` : `Password for ${network.ssid}`}</span>
-                            <input
+                            <TextField
                               ref={passwordInputRef}
-                              className="ui-input"
                               type="password"
                               autoComplete="off"
                               disabled={changesDisabled}
@@ -381,8 +430,7 @@ export const WifiSettingsPage = memo(function WifiSettingsPage({
                           {vaultEntries.length > 0 && !passwordTarget.update ? (
                             <label className="work-editor-field">
                               <span>Or use a saved Vault password</span>
-                              <select
-                                className="ui-select"
+                              <SelectField
                                 data-wifi-vault-entry
                                 disabled={changesDisabled}
                                 value={selectedEntry?.id ?? ""}
@@ -390,28 +438,26 @@ export const WifiSettingsPage = memo(function WifiSettingsPage({
                               >
                                 <option value="">Type a password above</option>
                                 {vaultEntries.map(entry => <option key={entry.id} value={entry.id}>{entry.name}</option>)}
-                              </select>
+                              </SelectField>
                             </label>
                           ) : null}
                           {passwordError ? <p className="workflow-settings-notice error" role="alert" data-wifi-password-error>{passwordError}</p> : null}
                           <footer className="dialog-actions">
-                            <button
-                              type="button"
-                              className="button-secondary"
+                            <ActionButton
+                              kind="secondary"
                               data-action="wifi-cancel-password"
                               disabled={changesDisabled}
                               onClick={closePasswordForm}
                             >
                               Cancel
-                            </button>
-                            <button
+                            </ActionButton>
+                            <ActionButton kind="inverted"
                               type="submit"
-                              className="button-inverted"
                               data-action="wifi-submit-password"
                               disabled={changesDisabled}
                             >
                               Join
-                            </button>
+                            </ActionButton>
                           </footer>
                         </form>
                       ) : null}
@@ -436,30 +482,28 @@ export const WifiSettingsPage = memo(function WifiSettingsPage({
               <div><dt>Network</dt><dd>{detailNetwork.ssid}</dd></div>
               <div><dt>Status</dt><dd>{detailNetwork.connected ? "Connected" : "Saved"}</dd></div>
               <div><dt>Security</dt><dd>{securityLabel(detailNetwork.security)}</dd></div>
-              <div><dt>Signal</dt><dd>{detailNetwork.strength}%</dd></div>
+              <div><dt>Signal</dt><dd>{detailNetwork.strength > 0 ? `${detailNetwork.strength}%` : "Not known"}</dd></div>
             </dl>
             <footer className="dialog-actions">
               {detailNetwork.saved && detailNetwork.security === "password" ? (
-                <button
-                  type="button"
-                  className="button-secondary"
+                <ActionButton
+                  kind="secondary"
                   data-action="wifi-update-password"
                   disabled={changesDisabled}
                   onClick={() => { openPasswordForm(detailNetwork.ssid, null, true) }}
                 >
                   Update password
-                </button>
+                </ActionButton>
               ) : null}
               {detailNetwork.saved ? (
-                <button
-                  type="button"
-                  className="button-danger"
+                <ActionButton
+                  kind="danger"
                   data-action="wifi-forget"
                   disabled={changesDisabled}
                   onClick={() => { setDetailSsid(null); setForgetTarget(detailNetwork) }}
                 >
                   Forget network
-                </button>
+                </ActionButton>
               ) : null}
             </footer>
           </div>
@@ -481,8 +525,7 @@ export const WifiSettingsPage = memo(function WifiSettingsPage({
             }}>
               <label className="work-editor-field">
                 <span>Choose a Vault password for {chooseSsid} on {kernelName}</span>
-                <select
-                  className="ui-select"
+                <SelectField
                   data-wifi-vault-entry
                   data-autofocus
                   value={selectedEntry?.id ?? ""}
@@ -490,15 +533,15 @@ export const WifiSettingsPage = memo(function WifiSettingsPage({
                 >
                   <option value="">Choose an entry</option>
                   {vaultEntries.map(entry => <option key={entry.id} value={entry.id}>{entry.name}</option>)}
-                </select>
+                </SelectField>
               </label>
               <footer className="dialog-actions">
-                <button type="button" className="button-secondary" data-action="wifi-cancel-password" onClick={() => setChooseSsid(null)}>
+                <ActionButton kind="secondary" data-action="wifi-cancel-password" onClick={() => setChooseSsid(null)}>
                   Cancel
-                </button>
-                <button type="submit" className="button-inverted" data-action="wifi-submit-password" disabled={!selectedEntry || wifi.busy}>
+                </ActionButton>
+                <ActionButton kind="inverted" type="submit" data-action="wifi-submit-password" disabled={!selectedEntry || wifi.busy}>
                   Join
-                </button>
+                </ActionButton>
               </footer>
             </form>
           </div>
@@ -516,25 +559,23 @@ export const WifiSettingsPage = memo(function WifiSettingsPage({
           <div className="app-popup-body" data-wifi-forget-sheet={forgetTarget.ssid}>
             <p>Forget &ldquo;{forgetTarget.ssid}&rdquo;? {kernelName} will no longer join it automatically. The Vault entry stays saved.</p>
             <footer className="dialog-actions">
-              <button
-                type="button"
-                className="button-secondary"
+              <ActionButton
+                kind="secondary"
                 data-action="wifi-cancel-forget"
                 disabled={changesDisabled}
                 onClick={() => setForgetTarget(null)}
               >
                 Cancel
-              </button>
-              <button
-                type="button"
-                className="button-danger"
+              </ActionButton>
+              <ActionButton
+                kind="danger"
                 data-solid="true"
                 data-action="wifi-confirm-forget"
                 disabled={changesDisabled}
                 onClick={() => { void confirmForget() }}
               >
                 Forget
-              </button>
+              </ActionButton>
             </footer>
           </div>
         </Overlay>

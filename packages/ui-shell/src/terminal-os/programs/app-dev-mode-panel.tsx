@@ -3,6 +3,7 @@
 // Chariox Desktop App Developer Mode panel (Stage 1 Plan Section 4.4):
 // headerless popup/panel (Esc or outside click closes), two font sizes only (--ui-text & <small>),
 // reading kernel state strictly through `useAppDevMode` & `useOptionalResource(roomListResource)` (`useResource` / `useAction`).
+import { AppButton } from "../../design-system/AppButton.js"
 import { memo, useEffect, useRef, useState, type FormEvent } from "react"
 import { roomListResource, type KernelId, type Navigator } from "@chariox/terminal-domain"
 
@@ -234,9 +235,8 @@ export const AppDevModePanel = memo(function AppDevModePanel({
       ) : null}
 
       <div className="app-dev-mode-row">
-        <button
-          type="button"
-          className={`app-view-footer-btn${state.enabled ? " pressed" : ""}`}
+        <AppButton
+          className={`${state.enabled ? " pressed" : ""}`}
           data-dev-action="toggle-enabled"
           aria-pressed={state.enabled}
           disabled={!canAct}
@@ -248,53 +248,47 @@ export const AppDevModePanel = memo(function AppDevModePanel({
         >
           <Icon name="code" />
           <span>{state.enabled ? "Dev Mode on" : "Dev Mode off"}</span>
-        </button>
+        </AppButton>
         <div className="app-dev-mode-group" role="group" aria-label="Machine target">
-          <button
-            type="button"
-            className={`app-view-footer-btn${state.mode === "local" ? " pressed" : ""}`}
+          <AppButton
+            className={`${state.mode === "local" ? " pressed" : ""}`}
             data-dev-mode-choice="local"
             aria-pressed={state.mode === "local"}
             disabled={!canAct}
             onClick={() => dev.setMode("local")}
           >
             <span>Local</span>
-          </button>
-          <button
-            type="button"
-            className={`app-view-footer-btn${state.mode === "remote" ? " pressed" : ""}`}
+          </AppButton>
+          <AppButton
+            className={`${state.mode === "remote" ? " pressed" : ""}`}
             data-dev-mode-choice="remote"
             aria-pressed={state.mode === "remote"}
             disabled={!canAct}
             onClick={() => dev.setMode("remote")}
           >
             <span>Remote</span>
-          </button>
+          </AppButton>
         </div>
         <small className="app-dev-mode-meta" data-dev-status={state.pushStatus}>
           {state.activeGeneration ? `Gen ${state.activeGeneration} · ${state.pushStatus}` : state.pushStatus}
         </small>
         {state.pendingOperation ? (
           <div className="app-dev-mode-group">
-            <button
-              type="button"
-              className="app-view-footer-btn"
+            <AppButton
               data-dev-action="resume-pending"
               disabled={!canAct || dev.busy}
               onClick={() => { void dev.resumePending.run() }}
             >
               <span>Check status</span>
-            </button>
+            </AppButton>
             {state.pushStatus === "awaiting_approval" ? (
-              <button
-                type="button"
-                className="app-view-footer-btn variant-danger"
+              <AppButton className="variant-danger"
                 data-dev-action="cancel-pending"
                 disabled={!canAct || dev.busy}
                 onClick={() => { void dev.cancelPending.run() }}
               >
                 <span>Cancel</span>
-              </button>
+              </AppButton>
             ) : null}
           </div>
         ) : null}
@@ -312,14 +306,13 @@ export const AppDevModePanel = memo(function AppDevModePanel({
           onChange={event => dev.setDirectory(event.target.value)}
           onKeyDown={event => { if (event.key === "Escape") { event.stopPropagation(); onClose() } }}
         />
-        <button type="submit" className="app-view-footer-btn variant-primary" data-dev-action="push" disabled={!canAct || !state.directory.trim() || dev.busy}>
+        <AppButton className="variant-primary" type="submit" data-dev-action="push" disabled={!canAct || !state.directory.trim() || dev.busy}>
           <Icon name="upload" />
           <span>Push</span>
-        </button>
+        </AppButton>
         {state.mode === "remote" && onWatchRemoteFolder ? (
-          <button
-            type="button"
-            className={`app-view-footer-btn${watching ? " pressed" : ""}`}
+          <AppButton
+            className={`${watching ? " pressed" : ""}`}
             data-dev-action="toggle-watch"
             aria-pressed={watching}
             disabled={!canAct || !state.directory.trim()}
@@ -330,11 +323,9 @@ export const AppDevModePanel = memo(function AppDevModePanel({
             }}
           >
             <span>{watching ? "Stop watch" : "Watch"}</span>
-          </button>
+          </AppButton>
         ) : null}
-        <button
-          type="button"
-          className="app-view-footer-btn"
+        <AppButton
           data-dev-action="register"
           disabled={!canAct || !state.directory.trim() || dev.busy}
           onClick={() => {
@@ -353,7 +344,7 @@ export const AppDevModePanel = memo(function AppDevModePanel({
           }}
         >
           <span>Register .cxapp</span>
-        </button>
+        </AppButton>
       </form>
 
       {state.mode === "remote" && !onPackRemoteFolder ? (
@@ -371,16 +362,14 @@ export const AppDevModePanel = memo(function AppDevModePanel({
       <div className="app-dev-mode-inspector" data-dev-inspector>
         <div className="app-dev-mode-row">
           <span>As the agent sees it</span>
-          <button
-            type="button"
-            className="app-view-footer-btn"
+          <AppButton
             data-dev-action="inspect"
             disabled={!canAct || dev.busy}
             onClick={() => { void dev.refreshInspector.run(inspectTarget) }}
           >
             <Icon name="search" />
             <span>Inspect</span>
-          </button>
+          </AppButton>
         </div>
         {inspector ? (
           <div className="app-dev-mode-sections">
@@ -389,7 +378,6 @@ export const AppDevModePanel = memo(function AppDevModePanel({
               {inspector.uiActions.map(action => (
                 <div key={action.name} className="app-dev-mode-item" data-dev-ui-action={action.name}>
                   <span>{action.name}</span>
-                  <small>{action.effect}</small>
                 </div>
               ))}
             </div>

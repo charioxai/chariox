@@ -186,3 +186,46 @@ test('hasVisibleMirrorContent sees text and colour of the body itself, where the
   ;(withText.doc.body as unknown as FakeNode).style = { opacity: '0' }
   assert.equal(hasVisibleMirrorContent(withText.doc), false)
 })
+
+for (const end of ['close', 'preserve'] as const) {
+  test(`Mirror2Navigation shows nothing and adds no frame after ${end}()`, async () => {
+    const block = makeElement('div', { backgroundColor: 'rgb(51, 102, 153)' }, { left: 0, top: 0, right: 800, bottom: 600, width: 800, height: 600 })
+    const { doc } = makeDoc(() => block, [block])
+    ;(doc.scrollingElement as unknown as FakeNode).scrollHeight = 1600
+    const frames: Array<{ style: Record<string, string> }> = []
+    const container = {
+      ownerDocument: {
+        createElement: () => {
+          const loads = new Set<() => void>()
+          const frame = {
+            tagName: 'IFRAME', style: { visibility: 'hidden' } as Record<string, string>, inert: false, contentDocument: doc,
+            setAttribute() {}, removeAttribute() {}, hasAttribute: () => false,
+            addEventListener(_type: string, load: () => void) { loads.add(load); queueMicrotask(() => { if (loads.has(load)) load() }) },
+            removeEventListener(_type: string, load: () => void) { loads.delete(load) },
+            remove() { const at = frames.indexOf(frame); if (at >= 0) frames.splice(at, 1) },
+          }
+          return frame
+        },
+      },
+      append(frame: (typeof frames)[number]) { frames.push(frame) },
+      get children() { return frames },
+      toggleAttribute() {},
+    } as unknown as HTMLElement
+    const nav = new Mirror2Navigation(container)
+    nav.hold()
+    nav.present(true)
+    assert.equal(nav.readyToPresent, true, 'ready while the page before it stays on screen')
+    nav[end]()
+    const left = [...frames]
+    assert.equal(left.length, end === 'close' ? 0 : 1)
+    try {
+      assert.equal(nav.viewportFilled(), false)
+      nav.release()
+      nav.present(true)
+      await nav.prepare('no-quirks')
+      assert.deepEqual(frames, left, 'no frame came or went')
+      assert.equal(nav.frame.style.visibility, 'hidden')
+      assert.equal(nav.painted, false)
+    } finally { nav.close() }
+  })
+}

@@ -53,7 +53,7 @@ export const phoneMaterial = `
   ${shell} .settings-shell .nav-row-count { color: color-mix(in srgb, var(--ink) 35%, var(--glass-secondary)); }
   ${shell} .app-view-footer-chrome .app-view-footer-btn { min-height: var(--touch-target); min-width: var(--touch-target); justify-content: center; }
   ${shell} .app-view-footer-chrome .icon { width: var(--nav-icon-size); height: var(--nav-icon-size); }
-  ${shell} :is(.settings-shell,.shell-overlay) :is(input,textarea)::placeholder { color: var(--ink); opacity: 1; }
+  ${shell} :is(.settings-shell,.shell-overlay) :is(input,textarea)::placeholder { color: var(--muted); opacity: 1; }
   ${shell} :is(.carry-panel,.app-view-agent-pane.placement-floating) {
     --phone-prompt-reserve: var(--density-gap);
     --muted: var(--glass-secondary);
@@ -70,7 +70,6 @@ export const phoneMaterial = `
     .appearance-phone-scrim,
     .customize-pick-bar,
     .app-popup-layer,
-    .carry-token,
     .window-list-overlay,
     .phone-bottom-pill,
     .phone-bottom-search,

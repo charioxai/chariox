@@ -24,7 +24,7 @@ export type DownloadAnnouncements = {
 
 export const DownloadAnnouncementContext = createContext<DownloadAnnouncements | null>(null)
 
-/** The shell's queue of download notices: one toast at a time, eight seconds each, a notice never shown twice. */
+/** The shell's queue of download notices: one toast at a time, each until its toast closes, a notice never shown twice. */
 export function useDownloadQueue() {
   const [downloads, setDownloads] = useState<readonly DownloadAnnouncement[]>([])
   const announced = useRef(new Set<string>())
@@ -43,11 +43,6 @@ export function useDownloadQueue() {
   }, [])
   const dismiss = useCallback((key: string) => setDownloads(current => current.filter(item => item.key !== key)), [])
   const current = downloads[0]
-  useEffect(() => {
-    if (!current) return
-    const timeout = setTimeout(() => dismiss(current.key), 8000)
-    return () => clearTimeout(timeout)
-  }, [current, dismiss])
   const api = useMemo<DownloadAnnouncements>(() => ({ announce, retract }), [announce, retract])
   return { current, dismiss, api }
 }

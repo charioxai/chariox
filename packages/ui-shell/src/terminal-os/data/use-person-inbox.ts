@@ -7,6 +7,8 @@ import {
   desktopAppsResource,
   personInboxResource,
   setInboxCardStateRequest,
+  savingStopped,
+  savingStoppedNotice,
   type AppNotificationRule,
   type AppNotificationRuleEntry,
   type DesktopApp,
@@ -18,7 +20,7 @@ import {
   type PersonInboxCard,
 } from "@chariox/terminal-domain"
 
-import type { ActionFailureNotifier } from "./data-context.js"
+import { useActionFailureNotice, type ActionFailureNotifier } from "./data-context.js"
 import { useOptimisticMultiResourceAction } from "./use-action.js"
 import { useOptionalHolders } from "./use-resource.js"
 import { useMinuteNow } from "../minute-tick.js"
@@ -44,7 +46,13 @@ export interface InboxEntry {
   readonly appIcon?: string | null
   /** Additional duplicate kernel card_ids collapsed into this entry so dismiss/read/snooze clears all of them together. */
   readonly duplicateCardIds?: readonly string[]
+  /** The person's other connected machines that show the same card, so a change clears it on all of them. */
+  readonly alsoOn?: readonly KernelId[]
 }
+
+/** The question whether to turn battery saving on belongs to the device whose battery is short: no other screen that shows its machine asks it. */
+export const askedOnThisDevice = (entry: InboxEntry, localKernelId: KernelId | null): boolean =>
+  entry.card.kind !== "notice" || entry.card.notice.action?.kind !== "turn_on_battery_saving" || entry.kernel.id === localKernelId
 
 /** Needs-you cards that are not snoozed. */
 export const needsYouCount = (entries: readonly InboxEntry[]): number => entries.filter(entry => entry.card.kind === "needs_you").length
@@ -60,9 +68,14 @@ export const unreadNotices = (entries: readonly InboxEntry[]): readonly InboxEnt
 export const unreadAppNotifications = (entries: readonly InboxEntry[]): readonly InboxEntry[] =>
   entries.filter(entry => !entry.reconnecting && isAppNotification(entry) && entry.card.kind === "notice" && !entry.card.notice.read)
 
-/** A kernel notice that asks the person to act (sign in to an account): a person action, so it waits for them as a needs-you card does. */
+/** The notice of a machine that can no longer save (row 2135): it stands first until the machine saves again, whatever is pressed. */
+export const isSavingStopped = (entry: InboxEntry): boolean =>
+  entry.card.kind === "notice" && entry.card.notice.origin === "kernel" && savingStoppedNotice(entry.card.cardId)
+
+/** A kernel notice that asks the person to act (sign in to an account, a machine that can no longer save): a person action, so it waits for them as a needs-you card does. */
 export const isPersonAction = (entry: InboxEntry): boolean =>
-  entry.card.kind === "notice"
+  isSavingStopped(entry)
+  || entry.card.kind === "notice"
   && entry.card.notice.origin === "kernel"
   && entry.card.notice.action?.kind === "provider_sign_in"
   && !entry.card.notice.read
@@ -118,6 +131,8 @@ export function sameInboxKernelInputs(
 export function usePersonInboxWithLoaded(navigator: Navigator, kernels: readonly OutlineKernel[]): {
   readonly entries: readonly InboxEntry[]
   readonly loadedKernels: ReadonlySet<KernelId>
+  /** Each kernel's Inbox as it was last served; a new one is a new object. */
+  readonly served: ReadonlyMap<KernelId, PersonInbox>
 } {
   const holders = useOptionalHolders(personInboxResource)
   const appHolders = useOptionalHolders(desktopAppsResource)
@@ -171,7 +186,7 @@ export function usePersonInboxWithLoaded(navigator: Navigator, kernels: readonly
     cachedRef.current = { kernels, byKernel, now, appsByKernel, entries: next }
     return next
   }, [kernels, byKernel, now, appsByKernel])
-  return { entries, loadedKernels }
+  return { entries, loadedKernels, served: byKernel }
 }
 
 export function usePersonInbox(navigator: Navigator, kernels: readonly OutlineKernel[]): readonly InboxEntry[] {
@@ -201,6 +216,9 @@ function stableJson(value: unknown): string {
   const entries = Object.entries(value as Record<string, unknown>).sort(([a], [b]) => a.localeCompare(b))
   return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${stableJson(v)}`).join(",")}}`
 }
+
+/** A device signed in with a phone is told on every machine of the person, as one card with one id. */
+const toldOnEveryMachine = (card: PersonInboxCard): boolean => card.kind === "notice" && card.notice.agentId.startsWith("phone-sign-in:")
 
 function noticeDedupeKey(kernelId: KernelId, card: PersonInboxCard): string | null {
   if (card.kind !== "notice") return null
@@ -278,7 +296,7 @@ export function inboxEntries(
         : rawCard
       const appMode = resolveKernelAppMode(card, inbox?.appRules)
       return {
-        key: `${kernel.id}\u0000${card.roomId}\u0000${card.cardId}`,
+        key: toldOnEveryMachine(card) ? card.cardId : `${kernel.id}\u0000${card.roomId}\u0000${card.cardId}`,
         kernel,
         card,
         roomTitle: card.roomId === "kernel-access" ? null : card.origin?.roomTitle ?? rooms.find(entry => entry.room.id === card.roomId)?.room.title ?? null,
@@ -289,11 +307,17 @@ export function inboxEntries(
         ...(matchedApp?.icon ? { appIcon: matchedApp.icon } : {}),
       } satisfies InboxEntry
     })
-  }).sort((a, b) => high(b) - high(a) || cardTime(b.card) - cardTime(a.card) || a.key.localeCompare(b.key))
+  }).sort((a, b) => Number(isSavingStopped(b)) - Number(isSavingStopped(a)) || high(b) - high(a) || cardTime(b.card) - cardTime(a.card) || a.key.localeCompare(b.key) || Number(b.answerable) - Number(a.answerable))
 
   const deduped: InboxEntry[] = []
   const byNoticeOrigin = new Map<string, number>()
   for (const entry of sorted) {
+    if (toldOnEveryMachine(entry.card)) {
+      const at = deduped.findIndex(told => told.key === entry.key), told = deduped[at]
+      if (!told) deduped.push(entry)
+      else if (entry.answerable) deduped[at] = { ...told, alsoOn: [...(told.alsoOn ?? []), entry.kernel.id] }
+      continue
+    }
     const dedupeKey = noticeDedupeKey(entry.kernel.id, entry.card)
     if (dedupeKey === null) {
       deduped.push(entry)
@@ -316,18 +340,21 @@ export function inboxEntries(
 
 const inboxChangeFailure = (update: InboxCardChange): string =>
   "dismiss" in update ? "Couldn’t dismiss notification"
+    : "signOut" in update ? "Couldn’t sign the device out"
     : "seen" in update ? "Couldn’t record seen notifications"
       : "snoozeUntilMs" in update ? "Couldn’t snooze notification"
         : update.read ? "Couldn’t mark notification read" : "Couldn’t mark notification unread"
 
-/** Read, seen, snooze and dismiss apply optimistically on each card's machine and roll back visibly on refusal. */
-export function useInboxCardState(navigator: Navigator, notify?: ActionFailureNotifier) {
-  const changeKernel = useOptimisticMultiResourceAction<PersonInbox, undefined, [KernelId, readonly string[], InboxCardChange]>("inbox.change", {
+/** One change on one machine's cards: applied optimistically, rolled back visibly on refusal. */
+function useInboxChange(navigator: Navigator, notify?: ActionFailureNotifier) {
+  return useOptimisticMultiResourceAction<PersonInbox, undefined, [KernelId, readonly string[], InboxCardChange]>("inbox.change", {
     resource: personInboxResource,
     target: kernelId => ({ kernel: kernelId, params: undefined }),
     itemKey: (_kernelId, cardIds) => `cards:${[...cardIds].sort().join(",")}`,
     predict: (previous, _kernelId, cardIds, update) => {
       if (!previous) return undefined
+      // The card stays until the machine confirms that the device is signed out.
+      if ("signOut" in update) return previous
       const ids = new Set(cardIds)
       if ("dismiss" in update && update.dismiss) {
         return { ...previous, cards: previous.cards.filter(card => !ids.has(card.cardId)) }
@@ -347,7 +374,12 @@ export function useInboxCardState(navigator: Navigator, notify?: ActionFailureNo
       }
     },
     send: async (kernelId, cardIds, update) => {
-      const response = await navigator.requestKernel(kernelId, setInboxCardStateRequest(cardIds, update))
+      const response = await navigator.requestKernel(kernelId, setInboxCardStateRequest(cardIds, update)).catch((error: unknown) => {
+        // Seen is recorded by looking, not by a press: a machine that can no longer save has its own notice, and no second one follows from reading it.
+        if ("seen" in update && savingStopped(error)) return null
+        throw error
+      })
+      if (response === null && "seen" in update) return
       if (!response || typeof response !== "object" || !("PersonInbox" in response)) throw new Error("The machine did not confirm the change.")
       return (response as { PersonInbox: PersonInbox }).PersonInbox
     },
@@ -355,17 +387,33 @@ export function useInboxCardState(navigator: Navigator, notify?: ActionFailureNo
     failureDetails: (_previous, kernelId) => ({ machineName: navigator.kernels?.get().byId[kernelId]?.name }),
     ...(notify ? { notify } : {}),
   })
-  const runKernelRef = useRef(changeKernel.run)
-  runKernelRef.current = changeKernel.run
+}
+
+/** Read, seen, snooze, dismiss and sign out, on every machine that shows the card. */
+export function useInboxCardState(navigator: Navigator, notify?: ActionFailureNotifier) {
+  const changeOn = useInboxChange(navigator, notify)
+  // Any one machine signs a device out for all of them, so a machine that cannot is told only when none could.
+  const notSignedOut = useRef<string[]>([])
+  const signOutOn = useInboxChange(navigator, message => { notSignedOut.current.push(message) })
+  const shellNotify = useActionFailureNotice()
+  const actions = { changeOn: changeOn.run, signOutOn: signOutOn.run, notify: notify ?? shellNotify }
+  const actionsRef = useRef(actions)
+  actionsRef.current = actions
   const change = useMemo(() => ({
     run: async (entries: readonly InboxEntry[], update: InboxCardChange): Promise<boolean> => {
       const byKernel = new Map<KernelId, string[]>()
       for (const entry of entries) {
         const ids = [entry.card.cardId, ...(entry.duplicateCardIds ?? [])]
-        byKernel.set(entry.kernel.id, [...(byKernel.get(entry.kernel.id) ?? []), ...ids])
+        for (const kernelId of [entry.kernel.id, ...(entry.alsoOn ?? [])]) byKernel.set(kernelId, [...(byKernel.get(kernelId) ?? []), ...ids])
       }
-      const results = await Promise.all([...byKernel].map(([kernelId, cardIds]) => runKernelRef.current(kernelId, cardIds, update)))
-      return results.every(Boolean)
+      const signOut = "signOut" in update
+      const results = await Promise.all([...byKernel].map(([kernelId, cardIds]) =>
+        actionsRef.current[signOut ? "signOutOn" : "changeOn"](kernelId, cardIds, update)))
+      if (!signOut) return results.every(Boolean)
+      const [reason] = notSignedOut.current.splice(0)
+      if (results.some(Boolean)) return true
+      if (reason) actionsRef.current.notify?.(reason)
+      return false
     },
   }), [])
   return { change }

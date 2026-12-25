@@ -100,6 +100,7 @@ fn run(args: &[String], protocol: u32) -> Result<ExitCode, String> {
     }
 }
 
+#[cfg(feature = "test-group-surface")]
 #[cfg(test)]
 mod tests {
     use super::*;

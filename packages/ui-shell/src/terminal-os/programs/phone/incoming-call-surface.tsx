@@ -9,11 +9,11 @@
 //   - On every other device: a floating banner with the same choices and guidance.
 // - Agent-placed / agent-handled call (from the kernel's live `calls` feed):
 //   - Show the destination and who is calling, then the elapsed time once connected.
-//     - On the phone itself: full-screen with red Hang up / dark Take over + normal phone prompt area with dictation mic.
+//     - On the phone itself: full-screen with dark Take over / red Hang up + normal phone prompt area with dictation mic.
 //     - On every other device: floating banner with live guidance, Hang up and desktop audio takeover
 //       + one compact prompt line with dictation mic directly beneath.
-import { CallerAvatar, CallerHeading, HangUpButton, conversationMaterial, displayParty } from "./caller-heading.js"
-import { CallVoiceFallbackBanner, callVoiceFallbackStyles } from "./call-voice-fallback-banner.js"
+import { CallerAvatar, CallerHeading, HangUpButton, conversationMaterial, displayParty, muteLabel } from "./caller-heading.js"
+import { CallAgentWhy, callAgentWhyStyles } from "./call-agent-why.js"
 import { useMachinePhoneClient } from "../../data/use-phone-client.js"
 import { useCallTranscript } from "../../data/use-call-transcript.js"
 import { CallTranscript } from "./call-transcript.js"
@@ -31,7 +31,10 @@ import {
   type Navigator,
   type OutlineKernel,
   type PersonDocDevice,
+  type RoomInteraction,
+  type RoomInteractionChoice,
 } from "@chariox/terminal-domain"
+import { runtimeCardCopy } from "@chariox/kernel-client/runtime-card-copy"
 import { formatCallDuration, formatDialNumber, kernelSupportsRemoteCallAudio } from "@chariox/terminal-domain/phone"
 import { agentCallAudioPendingKey, type ActiveAgentCallEntry, type ActivePersonCallEntry, type ActiveRemoteCallEntry } from "../../data/use-active-agent-calls.js"
 import type { InboxEntry } from "../../data/use-person-inbox.js"
@@ -78,6 +81,12 @@ export function isRingingOnThisDevice({
 const offersCallAgent = (interaction: { readonly choices: readonly { readonly id: string }[] }) =>
   interaction.choices.some(choice => choice.id === "agent_answers")
 
+/** The card's choices; "Let agent answer" keeps its place, greyed out, while the machine says the agent cannot. */
+const callChoices = (interaction: RoomInteraction): readonly RoomInteractionChoice[] =>
+  interaction.call?.agentUnavailable && !offersCallAgent(interaction)
+    ? [...interaction.choices, { id: "agent_answers", label: runtimeCardCopy.incoming_call.agent_answers, style: null, requiresPasskey: false, unlock: null }]
+    : interaction.choices
+
 /** Extract the call id from an `incoming_call` interaction id (`call-ring-<call_id>`), when present. */
 export function callIdFromIncomingInteraction(interactionId: string): string | null {
   const match = /^call-ring-(.+)$/.exec(interactionId.trim())
@@ -86,9 +95,11 @@ export function callIdFromIncomingInteraction(interactionId: string): string | n
 
 function agentCallHeading({ call, agentName }: ActiveAgentCallEntry, nowMs: number) {
   const primary = displayParty(call.contact_name, call.number)
+  // The phone names the agent it set up "Call agent"; on a call it is "your agent", as in every other sentence.
+  const who = agentName.toLowerCase() === "call agent" ? "Your agent" : agentName
   const status = call.state === "active"
-    ? `${agentName} on call · ${formatCallDuration(call.answered_at_ms ?? call.started_at_ms, nowMs)}`
-    : `${agentName} is calling`
+    ? `${who} on call · ${formatCallDuration(call.answered_at_ms ?? call.started_at_ms, nowMs)}`
+    : `${who} is calling`
   return { primary, status }
 }
 
@@ -100,27 +111,22 @@ const noopActions: InteractionActions = {
 
 export const incomingCallStyles = `
 .terminal-os dialog.call-layer { position: fixed; inset: 0 auto auto 0; width: 100%; height: 100%; max-width: none; max-height: none; margin: 0; padding: 0; border: 0; color: var(--ink); background: var(--paper); }
+.terminal-os dialog.call-layer:focus { outline: none; }
 .terminal-os dialog.call-layer.incoming-call-screen[open] { display: flex; flex-direction: column; align-items: center; justify-content: space-between; box-sizing: border-box; padding: calc(var(--density-gap) * 2 + env(safe-area-inset-top, 0px)) calc(var(--density-gap) * 2.5) calc(var(--density-gap) * 2 + env(safe-area-inset-bottom)); background: var(--paper); color: var(--ink); }
 .terminal-os .incoming-call-screen-top { flex: 0 1 46%; min-height: 0; overflow: auto; width: 100%; display: grid; grid-template-columns: minmax(0, 1fr); align-content: safe center; gap: calc(var(--density-gap) * 2.5); justify-items: center; text-align: center; }
 .terminal-os .incoming-call-screen-badge { display: grid; place-items: center; width: calc(var(--px) * 64); height: calc(var(--px) * 64); border-radius: calc(var(--px) * 999); border: var(--rule); background: var(--panel); color: var(--ink); }
 .terminal-os .incoming-call-screen-badge > .icon { width: calc(var(--px) * 28); height: calc(var(--px) * 28); }
 .terminal-os .incoming-call-screen-head { display: grid; width: 100%; min-width: 0; gap: var(--density-gap); }
 .terminal-os .incoming-call-screen-kicker { color: var(--ink); font-weight: 500; }
+.terminal-os dialog.call-layer.incoming-call-screen[data-agent-call-fullscreen][open] { padding-inline: calc(var(--density-gap) * 2); padding-bottom: calc(24 * var(--px) + env(safe-area-inset-bottom, 0px)); }
 .terminal-os [data-agent-call-fullscreen][data-has-transcript="true"] .incoming-call-screen-top { flex-basis: 32%; }
 .terminal-os [data-agent-call-fullscreen] .phone-transcript { box-sizing: border-box; width: 100%; max-width: calc(var(--px) * 420); flex: 1 1 0; max-height: none; margin-block: calc(var(--density-gap) * 2); }
 .terminal-os .incoming-call-screen-bottom { flex-shrink: 0; width: 100%; max-width: calc(var(--px) * 360); display: flex; flex-direction: column; gap: calc(var(--density-gap) * 2); }
-.terminal-os .incoming-call-screen-audio { width: 100%; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: calc(var(--density-gap) * 1.5); }
-.terminal-os .incoming-call-audio-btn { display: inline-flex; align-items: center; justify-content: center; gap: var(--density-gap); width: 100%; min-height: calc(var(--px) * 48); padding: 0 calc(var(--density-pad-inline) * 1.25); border: var(--rule); border-radius: calc(var(--density-radius) * 1.5); background: var(--panel); color: var(--ink); font: inherit; font-weight: 600; cursor: var(--cursor-pointer); }
-.terminal-os .incoming-call-audio-btn > .icon { width: calc(var(--px) * 20); height: calc(var(--px) * 20); flex: 0 0 auto; }
-.terminal-os .incoming-call-audio-btn:hover:not(:disabled, [aria-pressed="true"]) { background: var(--surface-hover); }
-.terminal-os .incoming-call-audio-btn[aria-pressed="true"] { border-color: var(--accent); background: var(--accent); color: var(--action-label); }
-.terminal-os .incoming-call-audio-btn:disabled { opacity: 0.5; cursor: var(--cursor-default); }
-.terminal-os .incoming-call-audio-btn:focus-visible { outline: calc(var(--px) * 2) solid var(--pane-focus-border); outline-offset: var(--px); }
 .terminal-os .incoming-call-screen-actions { width: 100%; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: calc(var(--density-gap) * 1.5); }
 .terminal-os .incoming-call-screen-actions > button,
 .terminal-os .incoming-call-screen-actions > button.button-danger.button-danger,
 .terminal-os .incoming-call-screen-actions > button.button-success.button-success,
-.terminal-os .incoming-call-screen-actions > button.button-secondary.button-secondary { width: 100%; height: auto; min-height: calc(var(--px) * 54); justify-content: center; border-radius: calc(var(--density-radius) * 1.5); font-weight: 600; }
+.terminal-os .incoming-call-screen-actions > button.button-secondary.button-secondary { width: 100%; height: auto; min-height: calc(var(--px) * 54); justify-content: center; border-radius: calc(var(--density-radius) * 1.5); corner-shape: round; font-weight: 600; }
 .terminal-os .incoming-call-screen-actions > button.button-danger.button-danger[data-solid="true"],
 .terminal-os .center-view.incoming-call-banners :is(.center-card-actions, [data-call-actions]) > .button-danger.button-danger[data-solid="true"] { background: var(--call-decline-fill); color: var(--call-action-label); }
 .terminal-os .incoming-call-screen-actions > button.button-danger.button-danger[data-solid="true"]:hover:not(:disabled),
@@ -146,6 +152,7 @@ export const incomingCallStyles = `
 .terminal-os .incoming-call-screen .call-phone-prompt .prompt-icon-button[data-action="cancel-call-dictation"],
 .terminal-os .center-view.incoming-call-banners .call-banner-guidance .prompt-icon-button[data-action="cancel-call-dictation"] { border: var(--rule); border-color: color-mix(in srgb, var(--ink) 16%, transparent); background: color-mix(in srgb, var(--ink) 8%, transparent); color: var(--ink); }
 .terminal-os .call-guidance-note { margin: var(--density-pad-block) 0 0; color: var(--muted); text-align: center; }
+.terminal-os .call-guidance-note[role="alert"] { color: var(--danger); font-weight: 500; }
 
 .terminal-os .center-view.incoming-call-banners { --call-banners-top: calc(var(--system-row-h) + var(--density-gap) * 1.5); position: fixed; margin: 0; padding: 0; border: 0; inset: auto; overflow-x: visible; overflow-y: auto; overscroll-behavior: contain; max-height: calc(100dvh - var(--call-banners-top) - var(--density-gap) * 1.5); background: transparent; color: var(--ink); z-index: calc(var(--z-toast) + 1); top: var(--call-banners-top); right: calc(var(--density-gap) * 1.5); display: grid; align-content: start; gap: var(--density-gap); width: min(calc(var(--px) * 380), calc(100vw - var(--density-gap) * 3)); pointer-events: none; }
 .terminal-os .shell[data-has-call-dock="true"] .center-view.incoming-call-banners,
@@ -197,6 +204,9 @@ export function formatRemoteCallCopy(call: CallSnapshot): { readonly primary: st
   return { primary: formattedNumber || "Unknown caller", subtitle: null }
 }
 
+/** How long the "Sent to call agent." confirmation stays before clearing (row 2241). */
+export const callGuidanceNoteDismissMs = 4_000
+
 const CallGuidanceComposer = memo(function CallGuidanceComposer({
   variant,
   targetKey,
@@ -226,6 +236,11 @@ const CallGuidanceComposer = memo(function CallGuidanceComposer({
   const latestTextRef = useRef(text)
   latestTextRef.current = text
   useEffect(() => { setDictationProblem(null) }, [targetKey])
+  useEffect(() => {
+    if (note !== "Sent to call agent.") return
+    const timer = setTimeout(() => setNote(current => current === "Sent to call agent." ? null : current), callGuidanceNoteDismissMs)
+    return () => clearTimeout(timer)
+  }, [note])
 
   const dictation = useDictation(
     {
@@ -451,9 +466,9 @@ const ActiveAgentCallScreen = memo(function ActiveAgentCallScreen({
   onAgentCallAudioRoute,
   onAgentCallAction,
   onGuideAgentCall,
-  onMinimize,
+  locked,
 }: {
-  readonly onMinimize: () => void
+  readonly locked: boolean
   readonly entry: ActiveAgentCallEntry
   readonly currentMs: number
   readonly pending: boolean
@@ -470,7 +485,8 @@ const ActiveAgentCallScreen = memo(function ActiveAgentCallScreen({
 }) {
   const copy = agentCallHeading(entry, currentMs)
   const client = useMachinePhoneClient(openViewLink, entry.kernel.id)
-  const lines = useCallTranscript(client, entry.call)
+  // The kernel gives a locked phone no words of a call; they are read once it is unlocked.
+  const lines = useCallTranscript(locked ? null : client, locked ? null : entry.call)
   return (
     <CallScreen
       className="incoming-call-screen"
@@ -478,6 +494,7 @@ const ActiveAgentCallScreen = memo(function ActiveAgentCallScreen({
       aria-modal="true"
       aria-label={copy.primary}
       data-agent-call-fullscreen={entry.call.call_id}
+      data-over-lock={locked ? "true" : undefined}
       data-reconnecting={reconnecting ? "true" : undefined}
       data-has-transcript={lines.length > 0 ? "true" : undefined}
     >
@@ -488,32 +505,25 @@ const ActiveAgentCallScreen = memo(function ActiveAgentCallScreen({
           <small className="incoming-call-screen-kicker" data-call-status-line>{copy.status}</small>
           {reconnecting ? <small className="call-banner-reconnecting" data-call-reconnecting>Reconnecting</small> : null}
         </div>
-        <CallVoiceFallbackBanner
-          voiceFallback={entry.call.voice_fallback}
-          onOpenVoiceSettings={onOpenDictationSettings ? () => {
-            onMinimize()
-            onOpenDictationSettings(entry.kernel.id)
-          } : undefined}
-        />
       </div>
       <CallTranscript lines={lines} />
       <div className="incoming-call-screen-bottom">
         {handover}
-        <div className="incoming-call-screen-audio" role="group" aria-label="In-call controls">
+        <div className="phone-incall-controls" role="group" aria-label="In-call controls">
           <button
             type="button"
-            className="incoming-call-audio-btn"
+            className="phone-control-btn"
             data-action="phone-mute"
             aria-pressed={entry.call.muted}
             disabled={audioDisabled}
             onClick={() => onAgentCallAudioRoute?.(entry, !entry.call.muted, entry.call.speaker)}
           >
             <Icon name={entry.call.muted ? "mic-off" : "mic"} />
-            <span>{entry.call.muted ? "Muted" : "Mute"}</span>
+            <span>{muteLabel(entry.call)}</span>
           </button>
           <button
             type="button"
-            className="incoming-call-audio-btn"
+            className="phone-control-btn"
             data-action="phone-speaker"
             aria-pressed={entry.call.speaker}
             disabled={audioDisabled}
@@ -533,9 +543,19 @@ const ActiveAgentCallScreen = memo(function ActiveAgentCallScreen({
             {entry.audioError}
           </p>
         ) : null}
+        {locked ? null : <CallGuidanceComposer
+          variant="phone"
+          targetKey={`agent-phone:${entry.key}`}
+          placeholder="Guide your agent…"
+          disabled={pending}
+          kernelId={entry.kernel.id}
+          navigator={dictationNavigator}
+          dictationRecorder={dictationRecorder}
+          onOpenDictationSettings={onOpenDictationSettings}
+          onSubmit={text => onGuideAgentCall?.(entry, text)}
+        />}
         <div className="incoming-call-screen-actions phone-conversation-actions" data-incoming-call-actions>
-          <HangUpButton busy={pending} onHangup={() => onAgentCallAction?.(entry, "hangup", true)} />
-          {!entry.handover ? <button
+          {!handover ? <button
             type="button"
             className="button-inverted"
             data-choice-id="take_over"
@@ -544,24 +564,15 @@ const ActiveAgentCallScreen = memo(function ActiveAgentCallScreen({
           >
             Take over
           </button> : null}
+          {/* On the right in every state of a call: a second press in the same place never ends it. */}
+          <HangUpButton busy={pending} onHangup={() => onAgentCallAction?.(entry, "hangup", true)} />
         </div>
-        <CallGuidanceComposer
-          variant="phone"
-          targetKey={`agent-phone:${entry.key}`}
-          placeholder="Guide the call agent…"
-          disabled={pending}
-          kernelId={entry.kernel.id}
-          navigator={dictationNavigator}
-          dictationRecorder={dictationRecorder}
-          onOpenDictationSettings={onOpenDictationSettings}
-          onSubmit={text => onGuideAgentCall?.(entry, text)}
-        />
       </div>
     </CallScreen>
   )
 })
 
-const incomingCallSurfaceStyles = notificationCenterStyles + incomingCallStyles + conversationMaterial + personCallBannerStyles + callVoiceFallbackStyles
+const incomingCallSurfaceStyles = notificationCenterStyles + incomingCallStyles + conversationMaterial + personCallBannerStyles + callAgentWhyStyles
 warmHeadStyle("incoming-call-surface", incomingCallSurfaceStyles)
 
 export const IncomingCallSurface = memo(function IncomingCallSurface({
@@ -579,6 +590,7 @@ export const IncomingCallSurface = memo(function IncomingCallSurface({
   lockPlacingEmergency = false,
   localKernelId = null,
   pendingKeys,
+  incomingActionErrors,
   pendingAgentCallKeys = new Set(),
   navigator,
   dictationRecorder,
@@ -607,6 +619,7 @@ export const IncomingCallSurface = memo(function IncomingCallSurface({
   readonly lockPlacingEmergency?: boolean | undefined
   readonly localKernelId?: KernelId | null | undefined
   readonly pendingKeys: ReadonlySet<string>
+  readonly incomingActionErrors?: ReadonlyMap<string, string> | undefined
   readonly pendingAgentCallKeys?: ReadonlySet<string> | undefined
   readonly navigator?: Partial<Pick<Navigator, "dictation" | "openViewLink" | "requestKernel" | "watchKernelFeed" | "kernels">> | undefined
   readonly dictationRecorder?: DictationRecorder | undefined
@@ -687,15 +700,30 @@ export const IncomingCallSurface = memo(function IncomingCallSurface({
     bannerRemoteCalls.push(entry)
   }
 
-  const [minimizedAgentCallId, setMinimizedAgentCallId] = useState<string | null>(null)
   const [minimizedPersonCallId, setMinimizedPersonCallId] = useState<string | null>(null)
-  const activeAgentCallIdsKey = agentCalls.map(entry => entry.call.call_id).join("\n")
+  // A ringing call whose reason led to a settings page rings on as a banner above it.
+  const [minimizedIncomingKey, setMinimizedIncomingKey] = useState<string | null>(null)
+  const [revealedWhyKeys, setRevealedWhyKeys] = useState<ReadonlySet<string>>(() => new Set())
+  const incomingKeys = entries.map(entry => entry.key).join("\n")
+  const unavailableIncomingKeys = entries
+    .filter(entry => entry.card.kind === "needs_you" && Boolean(entry.card.interaction.call?.agentUnavailable))
+    .map(entry => entry.key)
+    .join("\n")
   useEffect(() => {
-    if (!minimizedAgentCallId) return
-    if (!activeAgentCallIdsKey.split("\n").includes(minimizedAgentCallId)) {
-      setMinimizedAgentCallId(null)
-    }
-  }, [minimizedAgentCallId, activeAgentCallIdsKey])
+    if (minimizedIncomingKey && !incomingKeys.split("\n").includes(minimizedIncomingKey)) setMinimizedIncomingKey(null)
+  }, [minimizedIncomingKey, incomingKeys])
+  useEffect(() => {
+    const stillUnavailable = new Set(unavailableIncomingKeys.split("\n").filter(Boolean))
+    setRevealedWhyKeys(current => {
+      if (current.size === 0) return current
+      let changed = false
+      for (const key of current) if (!stillUnavailable.has(key)) { changed = true; break }
+      if (!changed) return current
+      const next = new Set<string>()
+      for (const key of current) if (stillUnavailable.has(key)) next.add(key)
+      return next
+    })
+  }, [unavailableIncomingKeys])
   const allAnsweredCallIdsKey = answered.map(entry => entry.callId).join("\n")
   useEffect(() => {
     if (!minimizedPersonCallId) return
@@ -707,7 +735,7 @@ export const IncomingCallSurface = memo(function IncomingCallSurface({
   const fullScreenAgentCalls: ActiveAgentCallEntry[] = []
   const bannerAgentCalls: ActiveAgentCallEntry[] = []
   for (const entry of agentCalls) {
-    if (onThisDevice(entry.kernel) && minimizedAgentCallId !== entry.call.call_id) {
+    if (onThisDevice(entry.kernel)) {
       fullScreenAgentCalls.push(entry)
     } else if (!seenBannerCallIds.has(entry.call.call_id)) {
       seenBannerCallIds.add(entry.call.call_id)
@@ -734,7 +762,7 @@ export const IncomingCallSurface = memo(function IncomingCallSurface({
   const fullScreenIncoming: InboxEntry[] = []
   const bannerIncoming: InboxEntry[] = []
   for (const entry of entries) {
-    if (onThisDevice(entry.kernel)) {
+    if (onThisDevice(entry.kernel) && (locked || minimizedIncomingKey !== entry.key)) {
       fullScreenIncoming.push(entry)
     } else {
       const cid = entry.card.kind === "needs_you" ? callIdFromIncomingInteraction(entry.card.interaction.id) : null
@@ -834,12 +862,14 @@ export const IncomingCallSurface = memo(function IncomingCallSurface({
   return (
     <>
       {answeredHere && dictationNavigator && !activeFullIncoming && !activeFullAgent ?
-        <CallScreen aria-label="Phone call">
+        <CallScreen aria-label="Phone call" data-over-lock={locked ? "true" : undefined}>
           <PhoneWindow
             navigator={dictationNavigator}
             initial={answeredHere.kernel.id}
             kernels={[answeredHere.kernel]}
             liveCallId={answeredHere.callId}
+            locked={locked}
+            onLeaveCall={() => setMinimizedPersonCallId(answeredHere.callId)}
             onOpenVoiceSettings={onOpenDictationSettings ? kernelId => {
               setMinimizedPersonCallId(answeredHere.callId)
               onOpenDictationSettings(kernelId)
@@ -852,7 +882,8 @@ export const IncomingCallSurface = memo(function IncomingCallSurface({
         const pending = pendingKeys.has(activeFullIncoming.key) || !activeFullIncoming.answerable
         const decline = interaction.choices.find(choice => choice.id === "decline" || choice.style === "danger")
         const answer = interaction.choices.find(choice => choice.id === "answer" || choice.style === "primary")
-        const extras = interaction.choices.filter(choice =>
+        const why = interaction.call?.agentUnavailable
+        const extras = callChoices(interaction).filter(choice =>
           choice.id !== decline?.id
           && choice.id !== answer?.id
           && (!locked || choice.id === "agent_answers"),
@@ -881,6 +912,11 @@ export const IncomingCallSurface = memo(function IncomingCallSurface({
               </div>
             </div>
             <div className="incoming-call-screen-bottom">
+              {incomingActionErrors?.get(activeFullIncoming.key) ? (
+                <p className="call-guidance-note" role="alert" data-call-action-error>
+                  {incomingActionErrors.get(activeFullIncoming.key)}
+                </p>
+              ) : null}
               <div className="incoming-call-screen-actions" data-incoming-call-actions>
                 {ordered.map(choice => {
                   const isDanger = choice.style === "danger" || choice.id === "decline"
@@ -894,7 +930,13 @@ export const IncomingCallSurface = memo(function IncomingCallSurface({
                       data-solid={isDanger || isPrimary ? "true" : undefined}
                       data-choice-id={choice.id}
                       disabled={pending}
-                      onClick={() => onAnswer(activeFullIncoming, choice.id, true)}
+                      onClick={() => {
+                        if (choice.id === "agent_answers" && why) {
+                          setRevealedWhyKeys(current => current.has(activeFullIncoming.key) ? current : new Set(current).add(activeFullIncoming.key))
+                          return
+                        }
+                        onAnswer(activeFullIncoming, choice.id, true)
+                      }}
                     >
                       {choice.label}
                     </button>
@@ -905,7 +947,7 @@ export const IncomingCallSurface = memo(function IncomingCallSurface({
                 <CallGuidanceComposer
                   variant="phone"
                   targetKey={`incoming-phone:${activeFullIncoming.key}`}
-                  placeholder="Tell the call agent…"
+                  placeholder="Tell your agent…"
                   disabled={pending}
                   kernelId={activeFullIncoming.kernel.id}
                   navigator={dictationNavigator}
@@ -917,6 +959,15 @@ export const IncomingCallSurface = memo(function IncomingCallSurface({
                       : onAnswer(activeFullIncoming, "agent_answers", true)
                   }
                 />
+              ) : why && revealedWhyKeys.has(activeFullIncoming.key) ? (
+                <CallAgentWhy
+                  unavailable={locked ? { reason: why.reason } : why}
+                  kind="ringing"
+                  kernelId={activeFullIncoming.kernel.id}
+                  onLeave={locked ? undefined : () => setMinimizedIncomingKey(activeFullIncoming.key)}
+                />
+              ) : why ? (
+                <div className="incoming-call-why-slot" aria-hidden="true" />
               ) : null}
             </div>
           </CallScreen>
@@ -933,14 +984,15 @@ export const IncomingCallSurface = memo(function IncomingCallSurface({
         const audioDisabled = controlsDisabled || pendingAgentCallKeys.has(agentCallAudioPendingKey(activeFullAgent.key)) || !audioSupported
         return (
           <ActiveAgentCallScreen
+            locked={locked}
             key={activeFullAgent.key}
             entry={activeFullAgent}
             currentMs={currentMs}
             pending={controlsDisabled}
             reconnecting={reconnecting}
             audioDisabled={audioDisabled}
-            onMinimize={() => setMinimizedAgentCallId(activeFullAgent.call.call_id)}
-            handover={handoverCard(activeFullAgent, true)}
+            // A locked phone cannot answer the card; its own Take over button does the same.
+            handover={locked ? null : handoverCard(activeFullAgent, true)}
             openViewLink={navigator?.openViewLink}
             dictationNavigator={dictationNavigator}
             dictationRecorder={dictationRecorder}
@@ -987,17 +1039,25 @@ export const IncomingCallSurface = memo(function IncomingCallSurface({
             const caller = displayParty(interaction.call?.contactName, interaction.call?.number)
             const machine = interaction.call?.machineName ?? entry.kernel.name
             const status = `${interaction.message} on ${machine}`
+            const why = interaction.call?.agentUnavailable
             const pending = pendingKeys.has(entry.key) || !entry.answerable
+            const actionError = incomingActionErrors?.get(entry.key)
             return (
               <div key={entry.key} className="incoming-call-banner-wrap" data-incoming-call-banner={interaction.id}>
                 {renderCenterInteractionCard(
                   {
-                    interaction: { ...interaction, title: caller, customChoice: null },
+                    interaction: { ...interaction, choices: callChoices(interaction), title: caller, customChoice: null },
                     failed: null,
                     now: currentMs,
                     pending,
                     onRead: () => {},
-                    onSend: choice => onAnswer(entry, choice.id, false),
+                    onSend: choice => {
+                      if (choice.id === "agent_answers" && why) {
+                        setRevealedWhyKeys(current => current.has(entry.key) ? current : new Set(current).add(entry.key))
+                        return
+                      }
+                      onAnswer(entry, choice.id, onThisDevice(entry.kernel))
+                    },
                     onChooseFiles: () => {},
                   },
                   {
@@ -1012,22 +1072,31 @@ export const IncomingCallSurface = memo(function IncomingCallSurface({
                         <small className="call-banner-status">{status}</small>
                       </span>
                     ),
-                    footer: offersCallAgent(interaction) ? (
-                      <CallGuidanceComposer
-                        variant="banner"
-                        targetKey={`incoming-banner:${entry.key}`}
-                        placeholder="Tell the call agent…"
-                        disabled={pending}
-                        kernelId={entry.kernel.id}
-                        navigator={dictationNavigator}
-                        dictationRecorder={dictationRecorder}
-                        onOpenDictationSettings={onOpenDictationSettings}
-                        onSubmit={text =>
-                          onGuideIncoming
-                            ? onGuideIncoming(entry, text, false)
-                            : onAnswer(entry, "agent_answers", false)
-                        }
-                      />
+                    footer: (actionError || (why && revealedWhyKeys.has(entry.key)) || offersCallAgent(interaction)) ? (
+                      <>
+                        {actionError ? (
+                          <p className="call-guidance-note" role="alert" data-call-action-error>
+                            {actionError}
+                          </p>
+                        ) : null}
+                        {offersCallAgent(interaction) ? (
+                          <CallGuidanceComposer
+                            variant="banner"
+                            targetKey={`incoming-banner:${entry.key}`}
+                            placeholder="Tell your agent…"
+                            disabled={pending}
+                            kernelId={entry.kernel.id}
+                            navigator={dictationNavigator}
+                            dictationRecorder={dictationRecorder}
+                            onOpenDictationSettings={onOpenDictationSettings}
+                            onSubmit={text =>
+                              onGuideIncoming
+                                ? onGuideIncoming(entry, text, false)
+                                : onAnswer(entry, "agent_answers", false)
+                            }
+                          />
+                        ) : why && revealedWhyKeys.has(entry.key) ? <CallAgentWhy unavailable={why} kind="ringing" kernelId={entry.kernel.id} /> : null}
+                      </>
                     ) : null,
                   },
                 )}
@@ -1058,16 +1127,8 @@ export const IncomingCallSurface = memo(function IncomingCallSurface({
                   {reconnecting ? <small className="call-banner-reconnecting" data-call-reconnecting>Reconnecting</small> : null}
                   {!reconnecting && !canTakeOver && <small className="call-banner-note" data-agent-call-takeover-hint>{takeOverHint}</small>}
                 </span>
-                <CallVoiceFallbackBanner
-                  voiceFallback={entry.call.voice_fallback}
-                  onOpenVoiceSettings={onOpenDictationSettings ? () => onOpenDictationSettings(entry.kernel.id) : undefined}
-                />
                 {handoverCard(entry, localCall)}
                 <div data-call-actions>
-                  {localCall ? (
-                    <button type="button" className="button-secondary" data-action="expand-agent-call"
-                      disabled={pending} onClick={() => setMinimizedAgentCallId(null)}>Full screen</button>
-                  ) : null}
                   {canTakeOver && <button type="button" className="button-inverted" data-choice-id="take_over"
                     disabled={controlsDisabled} onClick={() => onAgentCallAction?.(entry, "take_over", localCall)}>Take over</button>}
                   <button type="button" className="button-danger" data-solid="true" data-choice-id="hangup"
@@ -1082,7 +1143,7 @@ export const IncomingCallSurface = memo(function IncomingCallSurface({
                 <CallGuidanceComposer
                   variant="banner"
                   targetKey={`agent-banner:${entry.key}`}
-                  placeholder="Guide the call agent…"
+                  placeholder="Guide your agent…"
                   disabled={controlsDisabled}
                   kernelId={entry.kernel.id}
                   navigator={dictationNavigator}

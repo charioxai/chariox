@@ -288,6 +288,7 @@ fn room_list_agent_workspace_update_drill_updates_public_projection_inner() {
     harness
         .dispatch(LocalDaemonRequest::UpdateAgentConfig(
             UpdateAgentConfigRequest {
+                instructions: None,
                 max_context_tokens: None,
                 clear_max_context_tokens: false,
                 session_id: session.id().to_string(),
@@ -370,6 +371,7 @@ fn room_list_snapshot_includes_public_workflow_summaries() {
         };
         let second_agent = match harness
             .dispatch(LocalDaemonRequest::SpawnAgent(SpawnAgentRequest {
+                instructions: None,
                 initial_task: None,
                 peer_spawn: None,
                 max_context_tokens: None,
@@ -531,6 +533,7 @@ fn room_list_snapshot_includes_public_session_activity_counts() {
         };
         let idle_agent = match harness
             .dispatch(LocalDaemonRequest::SpawnAgent(SpawnAgentRequest {
+                instructions: None,
                 initial_task: None,
                 peer_spawn: None,
                 max_context_tokens: None,

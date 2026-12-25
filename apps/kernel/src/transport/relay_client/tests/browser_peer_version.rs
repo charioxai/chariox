@@ -205,7 +205,7 @@ async fn check_versions(advertisements: &[u32]) {
                         .unwrap();
                     if advertised >= minimum {
                         assert_eq!(binding.relay_peer_protocol_version, Some(advertised));
-                        app.ensure_remote_agent_binding_protocol(binding).unwrap();
+                        assert!(binding.relay_peer_protocol_compatible());
                     }
                 }
                 result

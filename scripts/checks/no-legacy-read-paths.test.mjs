@@ -3,7 +3,7 @@ import { test } from 'node:test'
 import { makeRepo } from '../lib/check-fixture.mjs'
 import check from './no-legacy-read-paths.mjs'
 
-const KIND = 'apps/kernel/src/session/kind.rs'
+const KIND = 'apps/kernel/base/src/session/kind.rs'
 const aliased = 'pub enum Origin {\n    #[serde(alias = "arroba")]\n    Chariox,\n}\n'
 const plain = 'pub enum Origin {\n    Chariox,\n}\n'
 const listed = (path, count) => `${JSON.stringify([{ path, count, why: 'reads the name from before the rename' }])}\n`

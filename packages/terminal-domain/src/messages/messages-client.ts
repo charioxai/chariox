@@ -1,14 +1,13 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The Messages window's side of cellular SMS (row 1039), loaded with the window: typed thread and message requests with strict reply
-// reading, thread and message actions, incoming-SMS rules, and memory-only contacts lookup via Device.Contacts (o#2105). What the shell
-// reads from its first frame (the types and the `messages` feed's status) is in `kernel-messages.ts`.
+// reading, thread and message actions, and incoming-SMS rules. What the shell reads from its first frame (the types and the `messages` feed's status) is in `kernel-messages.ts`.
 // No SMS text, phone number, or contact name is ever written to browser storage.
 import { flag, given, isRecord, listOf, nullable, oneOf, whole, words, type Read } from "../data/sanitize.js"
+import { deviceLockRefusal } from "../device/kernel-lock.js"
 import { plainFailureText } from "../failure/plain-kernel-failure.js"
 import type { KernelId, KernelLink, KernelRequest } from "../platform/kernel-link.js"
-import { contactsListRequest, contactsSearchRequest, readContactsResponse } from "../phone/phone-client.js"
-import type { PhoneContact } from "../phone/kernel-phone.js"
+import { callTextLockOf } from "../phone/kernel-phone.js"
 import {
   messagesRulesOf, messagesStatusOf,
   type MessagesRules, type MessagesSentOutcome, type MessagesStatus, type MessagesThreadDetail, type MessagesThreadsPage, type SmsDeliveryState,
@@ -42,6 +41,7 @@ export const smsMessageOf: Read<SmsMessageRecord> = value => {
     ...given("error_code", value.error_code ?? undefined),
     ...given("error_message", value.error_message ?? undefined),
     sent_by: value.sent_by,
+    ...given("text_locked", callTextLockOf(value.text_locked)),
   }
 }
 
@@ -60,6 +60,7 @@ export const smsThreadOf: Read<SmsThreadSummary> = value => {
     last_message_at_ms: value.last_message_at_ms,
     unread_count: value.unread_count,
     last_message_direction: value.last_message_direction,
+    ...given("text_locked", callTextLockOf(value.text_locked)),
   }
 }
 
@@ -93,11 +94,16 @@ export interface KernelMessagesClient {
   deleteThread(threadId: string): Promise<{ readonly id: string; readonly unread_count: number }>
   getRules(): Promise<MessagesRules>
   setRules(rules: MessagesRules): Promise<MessagesRules>
-  listContacts(query?: string, limit?: number): Promise<readonly PhoneContact[]>
 }
 
+// The kernel's own refusal arrives inside the sentence; the error itself then only says that a transport failed.
+const relayedRefusal = /relay transport `messages` failed with code `([a-z_]+)`/
+
+/** The sentence a person reads, with the machine's own code beside it: the caller tells a refusal by a lock from a failure. */
 function normalizeFailure(error: unknown): Error {
-  return new Error(plainFailureText(error, "The Messages request failed."))
+  const failure = new Error(plainFailureText(error, "The Messages request failed."))
+  const code = (error instanceof Error ? relayedRefusal.exec(error.message)?.[1] : undefined) ?? deviceLockRefusal(error).code
+  return code ? Object.assign(failure, { code }) : failure
 }
 
 export function createKernelMessagesClient(kernelId: KernelId, link: Pick<KernelLink, "send">): KernelMessagesClient {
@@ -185,14 +191,5 @@ export function createKernelMessagesClient(kernelId: KernelId, link: Pick<Kernel
       if (!saved) throw new Error("The machine returned invalid Messages rules.")
       return saved
     }),
-    listContacts: async (query, limit = 200) => {
-      try {
-        const request = query && query.trim() ? contactsSearchRequest(query.trim(), limit) : contactsListRequest(limit)
-        const response = await link.send<unknown>(request)
-        return readContactsResponse(response)
-      } catch {
-        return []
-      }
-    },
   }
 }

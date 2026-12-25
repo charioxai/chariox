@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
+import { OpenArea } from "../design-system/OpenArea.js"
 import { memo, useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react"
 import type { PersonAgentTotals } from "@chariox/terminal-domain"
 import { activeTabForFrame, visibleDeskWindows, type Desk, type WindowTab } from "@chariox/terminal-os-model"
@@ -7,8 +8,10 @@ import { ActionControl } from "./action-control.js"
 import { Icon } from "./icon.js"
 import { Overlay } from "./overlay.js"
 import { StartButton } from "./start-button.js"
-import { windowIcon, windowTitle } from "./window-title.js"
+import { WindowIcon } from "./window-icon.js"
+import { windowTitle } from "./window-title.js"
 import { usePhoneScreenBack } from "./use-phone-screen-back.js"
+import { leaveMoving } from "./phone-leave.js"
 import { useFastTouchTap } from "./use-fast-touch-tap.js"
 import { useWindowPreviews } from "./use-window-previews.js"
 import { isDeliberateSwipeUp, isUpwardSwipeLock, SWIPE_CANCEL_X_PX, useOverviewSwipeClose } from "./use-overview-swipe-close.js"
@@ -174,6 +177,11 @@ export const PhoneWindowSwitcher = memo(function PhoneWindowSwitcher({ desk, nam
       setSelected(centered()?.card.dataset.phoneCard ?? null)
     }
   }, [windows, selected, prewarm])
+  // A chosen card has already moved into its window.
+  useLayoutEffect(() => {
+    const layer = prewarm ? null : surface.current?.closest<HTMLElement>(".phone-switcher-layer")
+    return () => { if (layer && !closingRef.current) leaveMoving(layer) }
+  }, [prewarm])
 
   const swallowed = useRef(false)
 
@@ -266,12 +274,12 @@ export const PhoneWindowSwitcher = memo(function PhoneWindowSwitcher({ desk, nam
           const detail = win.minimized ? "Minimized" : status(tab)
           return <article className="phone-card" key={win.id} data-phone-card={win.id} data-origin={win.id === initial.current || undefined}>
             <header className="phone-card-head" onClick={event => chooseCard(win.id, tab.id, event.currentTarget.closest<HTMLElement>("[data-phone-card]"))}>
-              <span className="phone-card-icon" aria-hidden="true"><Icon name={windowIcon(tab)} /></span>
+              <span className="phone-card-icon" aria-hidden="true"><WindowIcon tab={tab} /></span>
               <span className="phone-card-title"><strong>{title}</strong>{detail ? <small>{detail}</small> : null}</span>
             </header>
             <div className="phone-card-screen">
-              <div className="phone-card-preview" inert aria-hidden="true"><Icon name={windowIcon(tab)} /><div data-preview-window={win.id} /></div>
-              <ActionControl action="window.focus"><button type="button" className="phone-card-open" data-autofocus={win.id === desk.focusedWindowId || undefined} data-reveal-window={win.id} aria-label={detail ? `${title}, ${detail}` : title} aria-current={win.id === selected || undefined}
+              <div className="phone-card-preview" inert aria-hidden="true"><WindowIcon tab={tab} /><div data-preview-window={win.id} /></div>
+              <ActionControl action="window.focus"><OpenArea className="phone-card-open" data-autofocus={win.id === desk.focusedWindowId || undefined} data-reveal-window={win.id} aria-label={detail ? `${title}, ${detail}` : title} aria-current={win.id === selected || undefined}
                 onClick={event => chooseCard(win.id, tab.id, event.currentTarget.closest<HTMLElement>("[data-phone-card]"))}
                 onKeyDown={event => { if (event.key === "Delete" || event.key === "Backspace") { event.preventDefault(); closeWindow(win.id) } }} /></ActionControl>
             </div>

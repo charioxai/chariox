@@ -748,6 +748,16 @@ test('Row 1347 offscreen capture preserves host speaker playback via AudioContex
   assert.equal(h.getTrackStopped(), 1);
 });
 
+test('Row 1764 a sound that a screen elsewhere hears stays off the speaker of this machine', async () => {
+  const h = await runOffscreenCaptureHarness({ audioFrames: [{ planes: [new Float32Array([0.2, -0.2]), new Float32Array([0.2, -0.2])] }] });
+  const run = h.dispatch({ op: 'start', target: 'keep', streamId: 'stream-1', sampleRate: 48_000, channels: 2, bitrate: 64_000, speaker: false });
+  await new Promise(resolve => setTimeout(resolve, 25));
+  assert.equal(h.posted.filter(m => m.op === 'frame').length, 1);
+  assert.equal(h.audioContexts.length, 0);
+  await h.dispatch({ op: 'stop', target: 'keep' });
+  await run;
+});
+
 test('Row 1347 offscreen frameHasSignal checks all stereo channels (encodes right-channel-only audio and gates only all-channel silence)', async () => {
   const silent = () => ({ planes: [new Float32Array([0, 0, 0, 0]), new Float32Array([0, 0, 0, 0])] });
   const rightOnly = () => ({ planes: [new Float32Array([0, 0, 0, 0]), new Float32Array([0.3, -0.3, 0.25, -0.25])] });

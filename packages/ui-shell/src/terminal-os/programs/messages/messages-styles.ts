@@ -44,6 +44,7 @@ export const messagesProgramStyles = `
 .terminal-os .messages-bubble-wrap[data-direction="inbound"] { align-self: flex-start; align-items: flex-start; }
 .terminal-os .messages-bubble-wrap[data-direction="outbound"] { align-self: flex-end; align-items: flex-end; }
 .terminal-os .messages-bubble { padding: calc(var(--px) * 10) calc(var(--px) * 14); border-radius: calc(var(--px) * 14); line-height: 1.4; white-space: pre-wrap; word-break: break-word; }
+.terminal-os .messages-bubble:focus-visible, .terminal-os .messages-bubble[data-menu-open] { outline: calc(var(--px) * 2) solid var(--pane-focus-border); outline-offset: calc(var(--px) * 2); }
 .terminal-os .messages-bubble-wrap[data-direction="inbound"] .messages-bubble { background: var(--panel); border: var(--rule); color: var(--ink); }
 .terminal-os .messages-bubble-wrap[data-direction="outbound"] .messages-bubble { background: var(--ink); color: var(--paper); }
 .terminal-os .messages-bubble-wrap[data-state="failed"] .messages-bubble { background: color-mix(in srgb, var(--danger) 10%, var(--panel)); border: var(--px) solid color-mix(in srgb, var(--danger) 36%, var(--line)); color: var(--ink); }
@@ -58,6 +59,8 @@ export const messagesProgramStyles = `
 .terminal-os .messages-panel .messages-dictation-slot { padding: 0; border-top: 0; background: transparent; }
 .terminal-os .messages-input { flex: 1 1 auto; min-width: 0; box-sizing: border-box; min-height: calc(var(--px) * 44); padding: calc(var(--px) * 10) calc(var(--px) * 12); border-radius: var(--density-radius); border: var(--rule); background: var(--paper); color: var(--ink); font: inherit; }
 .terminal-os .messages-readonly-bar { padding: calc(var(--density-gap) * 1.5); border-top: var(--rule); background: var(--panel); color: var(--muted); text-align: center; }
+.terminal-os .messages-locked-bar { display: flex; align-items: center; justify-content: space-between; gap: var(--density-gap); padding: var(--density-gap) calc(var(--density-gap) * 2); border-bottom: var(--rule); background: var(--panel); color: var(--muted); }
+.terminal-os .messages-bubble[data-text-locked] { opacity: .7; }
 .terminal-os .messages-panel { flex: 1 1 auto; min-height: 0; overflow-y: auto; padding: calc(var(--density-gap) * 2); display: flex; flex-direction: column; gap: calc(var(--density-gap) * 1.5); }
 .terminal-os .messages-field { display: flex; flex-direction: column; gap: var(--density-pad-block); }
 .terminal-os .messages-label { font-weight: 600; color: var(--muted); }
@@ -68,6 +71,9 @@ export const messagesProgramStyles = `
 .terminal-os .messages-empty { padding: calc(var(--px) * 28) calc(var(--px) * 18); text-align: center; color: var(--muted); }
 .terminal-os .messages-rule-card { border: var(--rule); border-radius: var(--density-radius); background: var(--panel); padding: calc(var(--px) * 12); display: flex; flex-direction: column; gap: var(--density-gap); }
 .terminal-os .messages-rule-row { display: flex; align-items: center; justify-content: space-between; gap: var(--density-gap); flex-wrap: wrap; }
+@media (pointer: coarse) {
+  .terminal-os .messages-bubble { user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }
+}
 @media (max-width: 700px) {
   .terminal-os .messages-composer { padding-bottom: calc(var(--density-gap) + var(--phone-prompt-reserve, var(--prompt-h))); }
   .terminal-os :is(.messages-panel,.messages-sidebar) { padding-bottom: calc(var(--density-gap) * 2 + var(--phone-prompt-reserve, var(--prompt-h))); }

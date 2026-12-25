@@ -13,6 +13,7 @@ test("readAppConfirmation validates frames and preview rows without Object.keys/
     publisher_id: "com.chariox",
     publisher_name: "Chariox",
     action_name: "pay",
+    group_name: "Pay for campaigns",
     input: "{\"amount\":1200}",
     preview: [
       { label: "Repository", value: "o/r" },

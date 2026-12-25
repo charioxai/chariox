@@ -81,6 +81,7 @@ fn local_daemon_protocol_kernel_targeted_spawn_shape_is_versioned() {
     );
 
     let request = LocalDaemonRequest::SpawnAgent(SpawnAgentRequest {
+        instructions: None,
         initial_task: Some("Inspect the current change and report.".to_string()),
         peer_spawn: None,
         max_context_tokens: None,
@@ -127,6 +128,7 @@ fn local_daemon_protocol_slice_targeted_spawn_shape_is_versioned() {
     );
 
     let request = LocalDaemonRequest::SpawnAgent(SpawnAgentRequest {
+        instructions: None,
         initial_task: None,
         peer_spawn: None,
         max_context_tokens: None,
@@ -175,6 +177,7 @@ fn local_daemon_protocol_batch_spawn_shape_is_versioned() {
         no_subscribe: false,
         session_id: "session-1".to_string(),
         agents: vec![SpawnAgentsRequestItem {
+            instructions: None,
             max_context_tokens: None,
             account_profile: None,
             alias: Some("worker-1".to_string()),

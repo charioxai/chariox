@@ -48,6 +48,7 @@ fn local_request_api_rejects_config_updates_for_native_tui_provider_agents() {
     let config_error = harness
         .dispatch(LocalDaemonRequest::UpdateAgentConfig(
             UpdateAgentConfigRequest {
+                instructions: None,
                 max_context_tokens: None,
                 clear_max_context_tokens: false,
                 session_id: session.id().to_string(),
@@ -203,6 +204,7 @@ fn focusing_another_agent_during_a_prompt_keeps_the_working_run_active() {
 
     let spawned = match harness
         .dispatch(LocalDaemonRequest::SpawnAgent(SpawnAgentRequest {
+            instructions: None,
             initial_task: None,
             peer_spawn: None,
             max_context_tokens: None,
@@ -400,6 +402,7 @@ fn spawning_agent_during_active_prompt_keeps_snapshot_on_working_run() {
         .expect("prompt should start");
     let spawned = match harness
         .dispatch(LocalDaemonRequest::SpawnAgent(SpawnAgentRequest {
+            instructions: None,
             initial_task: None,
             peer_spawn: None,
             max_context_tokens: None,

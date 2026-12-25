@@ -46,6 +46,31 @@ fn stage_trusted_node_worker(scratch_dir: &Path) -> PathBuf {
     dest
 }
 
+/// The built App worker, staged under `dir`, and the Node.js a release would find for it.
+pub(crate) fn trusted_node_runtime(dir: &Path) -> (PathBuf, PathBuf) {
+    let worker = stage_trusted_node_worker(dir);
+    let node = chariox_app_runtime::worker_process::node::NodeRuntime::open_beside_dir(
+        worker.parent().unwrap(),
+        None,
+        std::env::var_os("PATH").as_deref(),
+    )
+    .expect("a supported Node.js on PATH")
+    .node_binary()
+    .to_path_buf();
+    (worker, node)
+}
+
+fn one_group(actions: &[&str]) -> Vec<chariox_app_package::v2::AgentActionGroup> {
+    vec![chariox_app_package::v2::AgentActionGroup {
+        id: "all".into(),
+        name: "Use this App".into(),
+        does: chariox_app_package::v2::ActionDoes::Change,
+        labels: Default::default(),
+        per: Vec::new(),
+        actions: actions.iter().map(|name| name.to_string()).collect(),
+    }]
+}
+
 fn signed_node_v2_package() -> (Vec<u8>, TrustedPublisher) {
     let key = SigningKey::from_bytes(&[73; 32]);
     let publisher = TrustedPublisher {
@@ -64,7 +89,7 @@ fn signed_node_v2_package() -> (Vec<u8>, TrustedPublisher) {
             key_id: publisher.key_id.clone(),
             name: "Node Test Publisher".into(),
         },
-        app_contract_version: 2,
+        app_contract_version: chariox_app_package::v2::APP_CONTRACT_VERSION_V2,
         resource_policy: "chariox.app.resources.v1".into(),
         world: None,
         broker_contract: Some("1.1.0".into()),
@@ -87,6 +112,7 @@ fn signed_node_v2_package() -> (Vec<u8>, TrustedPublisher) {
         events: None,
         actions: None,
         ui_actions: None,
+        agent_actions: one_group(&["add", "list", "host_check"]),
         capabilities: Capabilities::default(),
         migrations: None,
         idempotent_tools: vec!["list".into()],
@@ -446,7 +472,7 @@ fn node_v2_app_exercises_brokered_folders_and_harnesses_with_revocation() {
             key_id: publisher.key_id.clone(),
             name: "Harness Test Publisher".into(),
         },
-        app_contract_version: 2,
+        app_contract_version: chariox_app_package::v2::APP_CONTRACT_VERSION_V2,
         resource_policy: "chariox.app.resources.v1".into(),
         world: None,
         broker_contract: Some("1.1.0".into()),
@@ -469,6 +495,13 @@ fn node_v2_app_exercises_brokered_folders_and_harnesses_with_revocation() {
         events: None,
         actions: None,
         ui_actions: None,
+        agent_actions: one_group(&[
+            "folder_ops",
+            "harness_ops",
+            "launch_sleep",
+            "wait_run",
+            "check_revoked",
+        ]),
         capabilities: Capabilities {
             external_files: vec![chariox_app_package::ExternalFileAccess::UserFolder],
             harnesses: Some(chariox_app_package::HarnessAccess {

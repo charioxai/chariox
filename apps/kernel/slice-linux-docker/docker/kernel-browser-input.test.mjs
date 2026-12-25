@@ -188,7 +188,7 @@ test('MP-08/MP-10 r67 a known page focus does not wait for a busy renderer',asyn
     if(method==='Page.createIsolatedWorld')return {executionContextId:7};
     if(method==='Runtime.evaluate'){await delay(400);return {result:{value:true}};}
     return {};}};
-  const browser={resolvePageTarget:async()=>({connection,sessionId:'s'}),inputCapture:{run:async(_c,_s,fn)=>fn()}};
+  const browser={chariox_window_keys:new Set(['t']),resolvePageTarget:async()=>({connection,sessionId:'s'}),inputCapture:{run:async(_c,_s,fn)=>fn()}};
   const press=async(chromeFocused=()=>false)=>{
     const keys=[],at=performance.now();
     await inputHostTab(browser,{target_id:'t',document_id:state.documentId},{kind:'key',key:'a'},{nativeKey:(...a)=>{keys.push(a);return true},chromeFocused});
@@ -202,21 +202,42 @@ test('MP-08/MP-10 r67 a known page focus does not wait for a busy renderer',asyn
   state.documentId='doc2';
   assert.ok(await press()>=380,'the proof is for one document');
 });
+// Row 1743: after an address opened a page, Chrome's address field still holds the window's keyboard, while the page
+// says that it has the focus: Enter pressed on the window loaded the page again and dropped what was typed.
+test('a key goes straight to the page until a click pressed on the window gave the page its keyboard',async()=>{
+  const {browser,sent}=fixture(),pressed=[];
+  const {connection}=await browser.resolvePageTarget(),send=connection.send;
+  connection.send=async(m,p)=>m==='Runtime.evaluate'&&p.expression==='document.hasFocus()'?{result:{value:true}}:send(m,p);
+  const key=(name,modifiers)=>inputHostTab(browser,tab,{kind:'key',key:name,...(modifiers?{modifiers}:{})},{nativeKey:(...a)=>{pressed.push(a);return true}});
+  const toPage=()=>sent.filter(x=>x.method==='Input.dispatchKeyEvent'&&x.params.type==='keyDown').map(x=>[x.params.key,x.params.modifiers??0]);
+  await key('Enter');await key('Enter',8);await key('ArrowLeft',8);
+  assert.deepEqual([pressed,toPage()],[[],[['Enter',0],['Enter',8],['ArrowLeft',8]]]);
+  await inputHostTab(browser,tab,{kind:'click',x:10,y:20},{nativeClick:()=>false});
+  await key('Enter');assert.equal(pressed.length,0,'a click that did not reach the window changes nothing');
+  await inputHostTab(browser,tab,{kind:'click',x:10,y:20},{nativeClick:()=>true});
+  await key('Enter');assert.deepEqual(pressed,[[0xff0d,false]]);assert.equal(toPage().length,4);
+});
 // MP-08/MP-10: viewer keys on the owned display use XTest after the document,
 // and focus fences; anything else stays on CDP.
 test('MP-08/MP-10 viewer keys route to the owned display only for a focused page',async()=>{
-  const run=async({focused=true,native=()=>true,key='a',raw=false})=>{
+  const run=async({focused=true,native=()=>true,key='a',modifiers,raw=false})=>{
     const sent=[],keys=[];let dispatched=0;
     const connection={send:async(method,params)=>{sent.push({method,params});
       if(method==='Page.getFrameTree')return {frameTree:{frame:{id:'f',loaderId:'doc'}}};
       if(method==='Page.createIsolatedWorld')return {executionContextId:7};
       if(method==='Runtime.evaluate')return {result:{value:focused}};
       return {};}};
-    const browser={resolvePageTarget:async()=>({connection,sessionId:'s'}),inputCapture:{run:async(_c,_s,fn)=>fn()}};
-    const result=await inputHostTab(browser,tab,{kind:'key',key},{nativeKey:(...a)=>{keys.push(a);return native(...a)},onDispatch:()=>{dispatched++;}}).then(()=>'ok',e=>e.code??e.message);
+    const browser={chariox_window_keys:new Set([tab.target_id]),resolvePageTarget:async()=>({connection,sessionId:'s'}),inputCapture:{run:async(_c,_s,fn)=>fn()}};
+    const result=await inputHostTab(browser,tab,{kind:'key',key,...(modifiers===undefined?{}:{modifiers})},{nativeKey:(...a)=>{keys.push(a);return native(...a)},onDispatch:()=>{dispatched++;}}).then(()=>'ok',e=>e.code??e.message);
     return {result,keys,dispatched,cdp:sent.filter(x=>x.method==='Input.dispatchKeyEvent').length,...(raw?{sent}:{})};
   };
   assert.deepEqual(await run({}),{result:'ok',keys:[[97,false]],dispatched:1,cdp:0});
+  // Row 2099: the display adds the Shift its own key for a character needs; told twice, "<" becomes ">" and "/" becomes "?".
+  for(const [key,modifiers] of [['<'],['<',8],['A'],['A',8],['/',8],['1',8]])assert.deepEqual((await run({key,modifiers})).keys,[[key.charCodeAt(0),false]],key);
+  for(const [key,shift] of [['A',8],['<',8],['/',undefined],['a',undefined]]){
+    const {sent}=await run({key,focused:false,raw:true});
+    assert.deepEqual(sent.filter(x=>x.method==='Input.dispatchKeyEvent').map(x=>[x.params.type,x.params.key,x.params.modifiers]),[['keyDown',key,shift],['keyUp',key,shift]],'the page sees Shift on a letter or sign that needs it');
+  }
   assert.deepEqual(await run({key:'Shift+Tab'}),{result:'ok',keys:[[0xff09,true]],dispatched:1,cdp:0});
   assert.deepEqual(await run({key:'Shift+Space'}),{result:'ok',keys:[[0x20,true]],dispatched:1,cdp:0},'Row 1106: Shift+Space scrolls up natively via XTest');
   {
@@ -313,6 +334,25 @@ test('MP-08/MP-10/MP-11: a fenced mirror click leaves its document fence to the 
     assert.equal(guardAt, first, 'nothing separates the guard from the press');
     assert.equal(sent.slice(0, first).filter(call => call.method === 'Page.getFrameTree').length, fenced ? 0 : 2);
   }
+});
+
+test('MP-08/MP-11: a late mirror click takes its point inside the capture; a refusal or cancellation presses nothing', async () => {
+  const run = async ({ aim, inputGuard, signal }) => {
+    const { browser, sent } = fixture(), order = [];
+    browser.inputCapture.run = async (_c, _s, operation) => { order.push('capture'); return operation(); };
+    const click = { input: { kind: 'click' }, fenced: true, guard: async () => { order.push('guard'); }, aim: async again => { order.push(`aim ${again}`); return aim(); } };
+    const error = await inputHostTab(browser, tab, { kind: 'mirror' }, { signal, resolveMirror: async () => click, ...(inputGuard ? { inputGuard: async () => { order.push('further guard'); } } : {}) }).then(() => null, value => value);
+    return { order, error, mouse: sent.filter(call => call.method === 'Input.dispatchMouseEvent').map(({ params }) => [params.type, params.x, params.y]) };
+  };
+  const pressed = [['mousePressed', 10, 20], ['mouseReleased', 10, 20]], at = async () => ({ x: 10, y: 20 });
+  assert.deepEqual(await run({ aim: at }), { order: ['capture', 'aim false', 'guard'], error: null, mouse: pressed });
+  assert.deepEqual(await run({ aim: at, inputGuard: true }), { order: ['capture', 'aim true', 'further guard', 'guard'], error: null, mouse: pressed });
+  const refused = await run({ aim: async () => { throw new Error('MP-11: changed mirror input target'); } });
+  assert.match(refused.error.message, /changed mirror input target/); assert.deepEqual(refused.mouse, []);
+  const outside = await run({ aim: async () => ({ x: 100000, y: 20 }) });
+  assert(outside.error); assert.deepEqual(outside.mouse, []);
+  const stop = new AbortController(), cancelled = await run({ signal: stop.signal, aim: async () => { stop.abort(); return at(); } });
+  assert.equal(cancelled.error?.code, 'browser_action_cancelled'); assert.deepEqual(cancelled.mouse, []);
 });
 
 test('MP-08/MP-11: a mirror click without a guard still fences navigation during capture before press', async () => {
@@ -792,6 +832,7 @@ test('mirrored BrowserBack preserves resolved guard, stale revision reads live, 
 test('Row 924: PageUp and PageDown (plain and Shift+) dispatch via native XTest keysym and CDP virtual key codes', async () => {
   const keys = [];
   const { browser, sent } = fixture();
+  browser.chariox_window_keys = new Set([tab.target_id]);
   const { connection } = await browser.resolvePageTarget();
   const origSend = connection.send;
   connection.send = async (m, p) => m === 'Runtime.evaluate' && p.expression === 'document.hasFocus()' ? { result: { value: true } } : origSend(m, p);
@@ -1090,7 +1131,7 @@ test('PageDown and PageUp (including Shift variants) dispatch via CDP keycodes a
   // Native X11 fast path maps PageUp/PageDown to XK_Page_Up (0xff55) and XK_Page_Down (0xff56).
   const nativeCalls = [];
   const conn = { send: async method => method === 'Page.getFrameTree' ? { frameTree: { frame: { id: 'f', loaderId: 'doc' } } } : method === 'Page.createIsolatedWorld' ? { executionContextId: 7 } : method === 'Runtime.evaluate' ? { result: { value: true } } : {} };
-  const nBrowser = { resolvePageTarget: async () => ({ connection: conn, sessionId: 's' }), inputCapture: { run: async (_c, _s, fn) => fn() } };
+  const nBrowser = { chariox_window_keys: new Set([tab.target_id]), resolvePageTarget: async () => ({ connection: conn, sessionId: 's' }), inputCapture: { run: async (_c, _s, fn) => fn() } };
   const nativeKey = (keysym, shift) => { nativeCalls.push([keysym, shift]); return true; };
   await inputHostTab(nBrowser, tab, { kind: 'key', key: 'PageDown' }, { nativeKey });
   await inputHostTab(nBrowser, tab, { kind: 'key', key: 'PageUp' }, { nativeKey });
@@ -1103,4 +1144,29 @@ test('PageDown and PageUp (including Shift variants) dispatch via CDP keycodes a
 
   // Unsupported keys remain rejected.
   await assert.rejects(inputHostTab(f.browser, tab, { kind: 'key', key: 'F12' }), /MD-2: unsupported key/);
+});
+
+test('row 2099: a mirror input whose copy ended is refused before anything of it is sent, so the viewer may send it again', async () => {
+  const refusal = 'MP-11: stale mirror protection policy or admitted input';
+  const inputs = {
+    click: guard => ({ input: { kind: 'click', x: 10, y: 20 }, fenced: true, guard }),
+    middle: guard => ({ input: { kind: 'click', x: 10, y: 20, button: 'middle' }, fenced: true, guard }),
+    key: guard => ({ input: { kind: 'key', key: 'a' }, guard }),
+    Enter: guard => ({ input: { kind: 'key', key: 'Enter' }, guard }),
+    text: guard => ({ guard, perform: async send => { await guard(); return send('Input.insertText', { text: 'ü' }); } }),
+  };
+  for (const [name, resolved] of Object.entries(inputs)) {
+    let checks = 0, refusedAt = 0;
+    const physical = sent => sent.filter(call => call.method.startsWith('Input.')).length;
+    const attempt = async endsAt => {
+      const { browser, sent } = fixture(); checks = 0;
+      const guard = async () => { assert.equal(physical(sent), 0, `${name}: no check after the first event`); if (++checks === endsAt) throw new Error(refusal); };
+      const outcome = await inputHostTab(browser, tab, { kind: 'mirror' }, { resolveMirror: async () => resolved(guard) }).then(() => 'sent', error => error.message);
+      return { outcome, physical: physical(sent) };
+    };
+    const whole = await attempt(0), all = checks;
+    assert.equal(whole.outcome, 'sent'); assert(whole.physical > 0); assert(all > 0, `${name}: checked at least once`);
+    for (let endsAt = 1; endsAt <= all; endsAt++) { assert.deepEqual(await attempt(endsAt), { outcome: refusal, physical: 0 }, `${name}: refused at check ${endsAt} of ${all}`); refusedAt = endsAt; }
+    assert.equal(refusedAt, all);
+  }
 });

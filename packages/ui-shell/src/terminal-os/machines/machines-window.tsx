@@ -3,7 +3,7 @@
 // Pure OSS Machines window: one tree from each connected machine down to its kernels, Rooms, agents, terminals and processes,
 // plus offline and recently removed machines. Cloud-only tabs and actions (Images, managed machine launch, offload) are contributed
 // through `extensions.machines.renderWindow`.
-import { memo, useEffect, useRef, useState, useSyncExternalStore } from "react"
+import { memo, useContext, useEffect, useRef, useState, useSyncExternalStore } from "react"
 import { useScreenBlanked } from "../screen-lock-context.js"
 import { kernelRemovalActivity, offlineMachines, type Navigator, type OutlineKernel } from "@chariox/terminal-domain"
 import { cachedViewMarks } from "../../platform/os-view-cache-window.js"
@@ -24,6 +24,8 @@ import { machineTree, TreeOrder, type MachineNode } from "./process-tree.js"
 import { RemovedKernels } from "./removed-kernels.js"
 import { useProcessSamples } from "./use-process-samples.js"
 import { ActionControl } from "../action-control.js"
+import { useRelayRefusal } from "../data/use-relay-refusal.js"
+import { LocalDeviceKernelContext } from "../use-dictation.js"
 
 type Confirmation =
   | { readonly kind: "own"; readonly row: OfflineRow }
@@ -84,6 +86,7 @@ export const MachinesWindow = memo(function MachinesWindow({ navigator, outline,
   const rows = rowOrder.current.arrange(machineRows(nodes))
   const screenBlanked = useScreenBlanked()
   const machinesLive = active && !screenBlanked
+  const relayRefusal = useRelayRefusal(navigator, useContext(LocalDeviceKernelContext), machinesLive)
   const machines = useSyncExternalStore(machinesLive ? navigator.machines.subscribe : noopSubscribe, navigator.machines.get)
   const kernels = feed.kernels
   const machineNames = new Map<string, string>()
@@ -124,6 +127,7 @@ export const MachinesWindow = memo(function MachinesWindow({ navigator, outline,
         />
         {rows.length === 0 && offline.length === 0 && <div className="placeholder-view"><strong>No machines</strong></div>}
       </div>
+      {relayRefusal && <p className="machines-no-remote" role="status" data-machines-no-remote><strong>This device has no remote connection.</strong> {relayRefusal}</p>}
       <RemovedKernels navigator={navigator} notify={notify} />
       {confirm && (
         <Overlay label="Confirm action" className="app-popup" layer="app-popup-layer" deferFocus={compact ? "after-transition" : false} onClose={() => setConfirm(null)}>

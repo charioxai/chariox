@@ -57,6 +57,7 @@ export const iconShapes: Readonly<Record<string, string>> = {
   check: `<path d="m5 12.5 4.5 4.5L19 7"/>`,
   logout: `<path d="M10 4H5a1 1 0 0 0-1 1v14a1 1 0 0 0 1 1h5M9 12h12M17 8l4 4-4 4"/>`,
   mic: `<rect x="8" y="3" width="8" height="12" rx="4"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3M8 21h8"/>`,
+  battery: `<rect x="2" y="7" width="17" height="10" rx="2.5"/><path d="M22 11v2M6 10.5v3M10 10.5v3"/>`,
   bolt: `<path d="m13 2-8 12h7l-1 8 8-12h-7l1-8Z"/>`,
   grid: `<rect x="3" y="3" width="7" height="7" rx="1.4"/><rect x="14" y="3" width="7" height="7" rx="1.4"/><rect x="3" y="14" width="7" height="7" rx="1.4"/><rect x="14" y="14" width="7" height="7" rx="1.4"/>`,
   agent: `<circle cx="12" cy="8" r="4"/><path d="M4 21c.6-5 3.2-7 8-7s7.4 2 8 7"/>`,

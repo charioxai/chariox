@@ -167,8 +167,6 @@
             "inbound_mode": "ask_owner",
             "allowed_numbers": [],
             "blocked_numbers": [],
-            "outbound_requires_confirmation": true,
-            "outbound_allowed_numbers": [],
             "max_call_duration_secs": 600,
             "quiet_hours": null,
             "call_agent": {
@@ -211,8 +209,6 @@
             "inbound_mode": "ask_owner",
             "allowed_numbers": [],
             "blocked_numbers": [],
-            "outbound_requires_confirmation": true,
-            "outbound_allowed_numbers": [],
             "max_call_duration_secs": 600,
             "quiet_hours": null,
             "call_agent": {
@@ -240,8 +236,6 @@
               "inbound_mode": "ask_owner",
               "allowed_numbers": [],
               "blocked_numbers": [],
-              "outbound_requires_confirmation": true,
-              "outbound_allowed_numbers": [],
               "max_call_duration_secs": 600,
               "quiet_hours": null
             },
@@ -293,8 +287,6 @@
               "inbound_mode": "ask_owner",
               "allowed_numbers": [],
               "blocked_numbers": [],
-              "outbound_requires_confirmation": true,
-              "outbound_allowed_numbers": [],
               "max_call_duration_secs": 600,
               "quiet_hours": null
             },
@@ -486,8 +478,6 @@
               "inbound_mode": "ask_owner",
               "allowed_numbers": [],
               "blocked_numbers": [],
-              "outbound_requires_confirmation": true,
-              "outbound_allowed_numbers": [],
               "max_call_duration_secs": 600,
               "quiet_hours": null,
               "call_agent": {
@@ -600,8 +590,6 @@
               "inbound_mode": "ask_owner",
               "allowed_numbers": [],
               "blocked_numbers": [],
-              "outbound_requires_confirmation": true,
-              "outbound_allowed_numbers": [],
               "max_call_duration_secs": 600,
               "quiet_hours": null,
               "call_agent": {
@@ -640,8 +628,6 @@
               "inbound_mode": "ask_owner",
               "allowed_numbers": [],
               "blocked_numbers": [],
-              "outbound_requires_confirmation": true,
-              "outbound_allowed_numbers": [],
               "max_call_duration_secs": 600,
               "quiet_hours": null,
               "call_agent": {

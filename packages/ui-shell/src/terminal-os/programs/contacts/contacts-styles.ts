@@ -180,6 +180,11 @@ export const contactsProgramStyles = `
   display: grid;
   gap: calc(var(--px) * 2);
 }
+/* The menu opens into the window: to the right of a button at the left edge, to the left of one at the right edge. */
+.terminal-os .contacts-header-left .contacts-menu-popover {
+  right: auto;
+  left: 0;
+}
 .terminal-os .contacts-menu-item {
   display: flex;
   align-items: center;
@@ -215,6 +220,12 @@ export const contactsProgramStyles = `
   border-color: var(--edge);
   box-shadow: var(--glass-shine-top);
   flex: none;
+}
+.terminal-os .contacts-notice:is([data-contacts-book], [data-contacts-put-back-confirm]) {
+  flex-wrap: wrap;
+}
+.terminal-os .contacts-notice:is([data-contacts-book], [data-contacts-put-back-confirm]) > span {
+  flex: 1 1 calc(var(--px) * 220);
 }
 .terminal-os .contacts-notice[data-tone="danger"] {
   border-color: color-mix(in srgb, var(--danger) 36%, var(--line));
@@ -642,6 +653,9 @@ ${contactAvatarStyles}
   gap: var(--density-gap);
   padding: calc(var(--px) * 10) calc(var(--px) * 14);
   background: color-mix(in srgb, var(--danger) 8%, var(--panel));
+}
+.terminal-os [data-contact-pair] > .contacts-confirm-row {
+  background: transparent;
 }
 /* Editor form */
 .terminal-os .contacts-field-input,

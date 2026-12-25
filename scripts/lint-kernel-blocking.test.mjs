@@ -5,44 +5,69 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
-import { blockingViolations } from './lint-kernel-blocking.mjs'
+import { blockingViolations, loopFunctions, missingConfiguredPaths } from './lint-kernel-blocking.mjs'
+import { registryLockCalls, retryDefined } from './lib/kernel-registry-lock-calls.mjs'
 import { lockAcrossAwait } from './lib/kernel-lock-across-await.mjs'
 import { loopWaits } from './lib/kernel-loop-waits.mjs'
 import { productionSource } from './lib/rust-production-source.mjs'
 
-const path = 'apps/kernel/src/provider/example.rs'
+const path = 'apps/kernel/base/src/provider/example.rs'
 test('raw child waits and process output fail the gate', () => {
   assert.equal(blockingViolations('fn stop() { child.wait(); command.output(); }', path).length, 2)
 })
 test('comments, strings and test-only items do not enter production checks', () => {
-  assert.deepEqual(blockingViolations('// child.wait();\nfn run() { let x = "command.output()"; }\n#[cfg(test)] mod tests { fn test() { child.wait(); } }', path), [])
+  assert.deepEqual(blockingViolations('// child.wait();\nfn run() { let x = "command.output()"; }\n#[cfg(test)] mod tests { fn test() { child.wait(); } }\n#[cfg(all(any(test, feature = "test-support"), target_os = "linux"))]\nimpl Drop for Guard { fn drop(&mut self) { let _ = self.child.wait(); } }', path), [])
+  assert.equal(blockingViolations('#[cfg(all(any(test, feature = "native-display"), target_os = "linux"))]\nfn prod() { child.wait(); }', path).length, 1)
 })
 test('production environment lock and store-held connect fail the gate', () => {
-  assert.equal(blockingViolations('fn start() { env_lock::lock(); self.write().start_run_provider_only(request); }', 'apps/kernel/src/provider/service/store.rs').length, 2)
+  assert.equal(blockingViolations('fn start() { env_lock::lock(); self.write().start_run_provider_only(request); }', 'apps/kernel/base/src/provider/service/store.rs').length, 2)
 })
 test('bounded methods and helper implementation are admitted', () => {
   assert.deepEqual(blockingViolations('fn stop() { child.bounded_wait(); command.bounded_output(); }', path), [])
-  assert.deepEqual(blockingViolations('fn output() { child.wait(); }', 'apps/kernel/src/runtime/bounded_process.rs'), [])
+  assert.deepEqual(blockingViolations('fn output() { child.wait(); }', 'apps/kernel/base/src/runtime/bounded_process.rs'), [])
 })
 
 test('receipt modules do not exempt new child waits or process output', () => {
-  assert.equal(blockingViolations('fn stop() { child.wait(); command.output(); }', 'apps/kernel/src/room_terminal/store.rs').length, 2)
+  assert.equal(blockingViolations('fn stop() { child.wait(); command.output(); }', 'apps/kernel/base/src/room_terminal/store.rs').length, 2)
 })
+
+function configuredTableStubs() {
+  const stubs = {}
+  for (const [file, fns] of Object.entries(loopFunctions)) {
+    stubs[file] = fns.map(name => `async fn ${name}() {}`).join('\n') + '\n'
+  }
+  stubs[retryDefined] = 'fn retry_process_retirement() { with_app_side_effect_blocking(move || {}); }\n'
+  for (const entry of registryLockCalls) {
+    const via = [entry.via].flat()[0]
+    const call = via.endsWith('(') ? `${via})` : via
+    stubs[entry.defined] = `${stubs[entry.defined] ?? ''}fn ${entry.call}() { ${call}; }\n`
+  }
+  return stubs
+}
 
 test('the gate runs without ripgrep on PATH and still flags a planted violation', () => {
   const script = fileURLToPath(new URL('./lint-kernel-blocking.mjs', import.meta.url))
   const root = mkdtempSync(join(tmpdir(), 'blocking-lint-'))
   try {
-    mkdirSync(join(root, 'apps/kernel/src/provider'), { recursive: true })
-    writeFileSync(join(root, 'apps/kernel/src/provider/clean.rs'), 'fn run() {}\n')
+    const stubs = configuredTableStubs()
+    for (const [file, source] of Object.entries(stubs)) {
+      mkdirSync(join(root, file, '..'), { recursive: true })
+      writeFileSync(join(root, file), source)
+    }
+    mkdirSync(join(root, 'apps/kernel/base/src/provider'), { recursive: true })
+    mkdirSync(join(root, 'apps/kernel/src/runtime'), { recursive: true })
+    writeFileSync(join(root, 'apps/kernel/base/src/provider/clean.rs'), 'fn run() {}\n')
+    writeFileSync(join(root, 'apps/kernel/src/runtime/clean.rs'), 'fn run() {}\n')
     const run = () => spawnSync(process.execPath, [script], { cwd: root, encoding: 'utf8', env: { PATH: join(root, 'no-binaries') } })
     const clean = run()
     assert.ok(clean.status === 0, `clean tree: ${clean.stderr}`)
-    assert.match(clean.stdout, /1 files checked, 0 violations/)
-    writeFileSync(join(root, 'apps/kernel/src/provider/planted.rs'), 'fn stop() { child.wait(); }\n')
+    assert.match(clean.stdout, new RegExp(`${Object.keys(stubs).length + 2} files checked, 0 violations`))
+    writeFileSync(join(root, 'apps/kernel/base/src/provider/planted.rs'), 'fn stop() { child.wait(); }\n')
+    writeFileSync(join(root, 'apps/kernel/src/runtime/planted_upper.rs'), 'fn stop() { command.output(); }\n')
     const planted = run()
     assert.ok(planted.status === 1, `planted tree exit ${planted.status}`)
-    assert.match(planted.stderr, /planted\.rs:1: raw subprocess call/)
+    assert.match(planted.stderr, /apps\/kernel\/base\/src\/provider\/planted\.rs:1: raw subprocess call/)
+    assert.match(planted.stderr, /apps\/kernel\/src\/runtime\/planted_upper\.rs:1: raw subprocess call/)
   } finally {
     rmSync(root, { recursive: true, force: true })
   }
@@ -72,7 +97,7 @@ test('a reviewed guard site is admitted only with its path, name and initializer
   assert.equal(lockRule(source, [{ ...site, path: 'apps/kernel/src/other.rs' }]).length, 1)
 })
 
-const schedulerPath = 'apps/kernel/src/runtime/state/agent_wake_scheduler.rs'
+const schedulerPath = 'apps/kernel/state/src/runtime/state/agent_wake_scheduler.rs'
 const loopRule = (source, allowed = []) => loopWaits(productionSource(source, schedulerPath), schedulerPath, ['run_agent_wake_scheduler'], allowed)
 // The shape of agent_wake_scheduler.rs before the sweep moved to its own task: cleanup awaited inline in the loop.
 const unboundedSweep = 'async fn run_agent_wake_scheduler(&self) { loop { self.end_orphaned_sub_agents().await; tokio::time::sleep(TICK).await; } }'
@@ -121,14 +146,15 @@ test('only the attempt closure given to retry_process_retirement runs on a block
 })
 
 // End to end: the gate as `pnpm lint` runs it, on a throwaway tree that carries its own copy of the scripts.
-function fixtureRoot(sources, allowed) {
+function fixtureRoot(sources, allowed, { includeTableStubs = true } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'registry-lint-'))
   const scripts = fileURLToPath(new URL('.', import.meta.url))
   mkdirSync(join(root, 'scripts'), { recursive: true })
   for (const entry of readdirSync(scripts)) if (/^kernel-.*\.json$|^lint-kernel-blocking\.mjs$/.test(entry)) cpSync(join(scripts, entry), join(root, 'scripts', entry))
   cpSync(join(scripts, 'lib'), join(root, 'scripts/lib'), { recursive: true })
   if (allowed) writeFileSync(join(root, 'scripts/kernel-registry-lock-calls.json'), JSON.stringify(allowed))
-  for (const [file, source] of Object.entries(sources)) {
+  const files = includeTableStubs ? { ...configuredTableStubs(), ...sources } : sources
+  for (const [file, source] of Object.entries(files)) {
     mkdirSync(join(root, file, '..'), { recursive: true })
     writeFileSync(join(root, file), source)
   }
@@ -163,7 +189,7 @@ test('a reviewed registry lock site is keyed by path, enclosing fn and call', ()
   }
 })
 test('a registry lock entry point that was renamed or no longer takes the lock fails the gate', () => {
-  const definition = 'apps/kernel/src/runtime/process_resources.rs'
+  const definition = 'apps/kernel/base/src/runtime/process_resources.rs'
   const renamed = blockingViolations('pub(crate) fn unbind_key_v2(&self, key: &str) { registry().lock(); }', definition)
   assert.equal(renamed.filter(v => /unbind_key.*no longer/.test(v.rule)).length, 1)
   const unlocked = blockingViolations('pub(crate) fn unbind_key(&self, key: &str) { forget(key); }', definition)
@@ -174,12 +200,12 @@ test('a registry lock entry point that was renamed or no longer takes the lock f
 // Entry points the healthguard review found missing from the table: `end_owner` takes the registry mutex itself,
 // `keys_for_session` / `for_session` reach it through listed_keys / observed_keys_for_session, and the sweep of
 // process_resources/ adds every other pub / pub(crate) function that locks it directly or through a private helper.
-const processResources = 'apps/kernel/src/runtime/process_resources.rs'
-const processControl = 'apps/kernel/src/runtime/process_resources/control.rs'
-const handover = 'apps/kernel/src/runtime/process_resources/handover.rs'
-const projection = 'apps/kernel/src/runtime/process_resources/projection.rs'
-const launch = 'apps/kernel/src/runtime/process_resources/launch.rs'
-const ptyManager = 'apps/kernel/src/pty/manager.rs'
+const processResources = 'apps/kernel/base/src/runtime/process_resources.rs'
+const processControl = 'apps/kernel/base/src/runtime/process_resources/control.rs'
+const handover = 'apps/kernel/base/src/runtime/process_resources/handover.rs'
+const projection = 'apps/kernel/base/src/runtime/process_resources/projection.rs'
+const launch = 'apps/kernel/base/src/runtime/process_resources/launch.rs'
+const ptyManager = 'apps/kernel/base/src/pty/manager.rs'
 const viaPath = (call, args) => `crate::runtime::process_resources::${call}(${args})`
 const sweptEntryPoints = [
   { call: 'end_owner', defined: processControl, via: 'registry()', plant: viaPath('end_owner', 'None, None') },
@@ -236,4 +262,24 @@ test('a swept entry point that was renamed or no longer takes the lock fails the
     const intact = blockingViolations(`pub(crate) fn ${call}(&self) { ${via}; }`, defined)
     assert.deepEqual(intact.filter(v => v.rule.includes(`\`${call}\``)), [], `${call} intact`)
   }
+})
+test('a loop or registry-lock file that moved or vanished fails the gate instead of silently disabling the rule', () => {
+  const stubs = configuredTableStubs()
+  const missingLoop = Object.fromEntries(Object.entries(stubs).filter(([file]) => file !== schedulerPath))
+  const missingRetry = Object.fromEntries(Object.entries(stubs).filter(([file]) => file !== retryDefined))
+  const loopRoot = fixtureRoot(missingLoop, null, { includeTableStubs: false })
+  const retryRoot = fixtureRoot(missingRetry, null, { includeTableStubs: false })
+  try {
+    const loopRun = runGate(loopRoot)
+    assert.equal(loopRun.status, 1, 'a missing loop file must fail closed')
+    assert.match(loopRun.stderr, /agent_wake_scheduler\.rs:1: loop file named in lint-kernel-blocking\.mjs no longer exists/)
+    const retryRun = runGate(retryRoot)
+    assert.equal(retryRun.status, 1, 'a missing retryDefined file must fail closed')
+    assert.match(retryRun.stderr, /local_prompt_dispatch_runtime\.rs:1: registry lock definition file named in lib\/kernel-registry-lock-calls\.mjs no longer exists/)
+  } finally {
+    rmSync(loopRoot, { recursive: true, force: true })
+    rmSync(retryRoot, { recursive: true, force: true })
+  }
+  assert.equal(missingConfiguredPaths(Object.keys(stubs)).length, 0)
+  assert.equal(blockingViolations('fn retry_process_retirement() { inline(); }', retryDefined).length, 1)
 })

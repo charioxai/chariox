@@ -390,5 +390,6 @@ pub(super) fn project_payload(mut value: Value) -> Result<Value, DaemonError> {
     Ok(value)
 }
 
+#[cfg(feature = "test-group-surface")]
 #[cfg(test)]
 mod tests;

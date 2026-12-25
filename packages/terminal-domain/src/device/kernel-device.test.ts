@@ -51,14 +51,12 @@ test("kernelSupportsDevice gates on connected protocol >= 1040", () => {
   assert.equal(kernelSupportsDevice(fakeKernel(1041, true)), true)
 })
 
-test("all Phone Settings device resources use kernel-feed (zero polling) and exclude Contacts", () => {
+test("all Phone Settings device resources use kernel-feed (zero polling)", () => {
   assert.equal(deviceResources.length, 11)
   for (const resource of deviceResources) {
     assert.equal(resource.revision, "kernel-feed", `${resource.name} must use kernel-feed`)
     assert.ok(resource.feed === "device_areas" || resource.feed === "device_area", `${resource.name} feed`)
-    assert.notEqual(resource.name, "device.contacts", "Contacts stays an App, not a Settings resource")
   }
-  assert.equal(hasAvailablePhoneSettings([{ area: "contacts", availability: { state: "available", service: "EDS" } }]), false)
   assert.equal(hasAvailablePhoneSettings([{ area: "network", availability: { state: "absent", reason: "No NM" } }]), false)
   assert.equal(hasAvailablePhoneSettings([{ area: "network", availability: { state: "available", service: "NetworkManager" } }]), true)
 })
@@ -198,10 +196,8 @@ test("wire contract matches OSS Device and SIM PUK fixtures at protocol 1040", {
   await check("sound_set_volume_request", "sound_state", () => device.sound.setVolume(kernelId, "output", 40))
   await check("sound_set_muted_request", "sound_state", () => device.sound.setMuted(kernelId, "input", true))
   await check("sound_set_default_request", "sound_state", () => device.sound.setDefault(kernelId, "output", 46))
-  if (fixture.sound_set_ringer_volume_request && fixture.sound_set_ringer_muted_request && fixture.sound_state_with_ringer) {
-    await check("sound_set_ringer_volume_request", "sound_state_with_ringer", () => device.sound.setVolume(kernelId, "ringer", 35))
-    await check("sound_set_ringer_muted_request", "sound_state_with_ringer", () => device.sound.setMuted(kernelId, "ringer", true))
-  }
+  await check("sound_set_ringer_volume_request", "sound_state_with_ringer", () => device.sound.setVolume(kernelId, "ringer", 35))
+  await check("sound_set_ringer_muted_request", "sound_state_with_ringer", () => device.sound.setMuted(kernelId, "ringer", true))
   await check("display_status_request", "display_state", () => device.display.status(kernelId))
   await check("display_set_brightness_request", "display_state", () => device.display.setBrightness(kernelId, 50))
   await check("power_status_request", "power_state", () => device.power.status(kernelId))
@@ -253,30 +249,29 @@ test("1090 airplane and notification states decode strictly from status, writes 
   }
 })
 
-test("deviceCameraResource unpacks live camera feed envelopes and startKernelDevice.camera updates policy", async () => {
+test("deviceCameraResource unpacks live camera feed envelopes and startKernelDevice.camera answers with the state", async () => {
   const state = {
     revision: 4,
     cameras: [{ id: "back-main", name: "Back Camera", facing: "back", resolutions: [{ width: 1280, height: 720 }], has_flash: true, min_zoom_tenths: 10, max_zoom_tenths: 40, rotation_degrees: 90 }],
     settings: { camera_id: "back-main", resolution: { width: 1280, height: 720 }, flash: "on", timer_seconds: 3, zoom_tenths: 15, mode: "photo" },
     active: { in_use: true, recording: false, viewfinder_open: true, active_camera_id: "back-main", actor: "agent:assistant", since_ms: 42 },
-    policy: { allow_agents: "ask" },
     save_dir: "/home/mobian/Pictures/Camera",
     gallery: [],
+    deleted: [],
   }
   const unpacked = deviceCameraResource.sanitize({ result: { op: "camera", camera: { kind: "state", state } } })
   assert.ok(unpacked)
   assert.equal(unpacked.active.in_use, true)
   assert.equal(unpacked.active.actor, "agent:assistant")
-  assert.equal(unpacked.policy.allow_agents, "ask")
 
   const sent: unknown[] = []
   const dev = startKernelDevice(async (_id, req) => {
     sent.push(req)
     return { Device: { result: { op: "camera", camera: { kind: "state", state } } } }
   })
-  const reply = await dev.camera.setPolicy(kernelId, "ask")
-  assert.equal(reply.policy.allow_agents, "ask")
-  assert.deepEqual(sent[0], { Device: { command: { op: "camera", action: "set_policy", allow_agents: "ask" } } })
+  const reply = await dev.camera.status(kernelId)
+  assert.equal(reply.revision, 4)
+  assert.deepEqual(sent[0], { Device: { command: { op: "camera", action: "status" } } })
 })
 
 test("Mobile keeps the reported number only for a ready SIM in memory", () => {
@@ -322,15 +317,28 @@ test("default input mute helpers read status, tolerate unavailable sound service
 })
 
 test("the device feed keeps lock alongside Location and the other system areas", () => {
-  const areas = ["network", "bluetooth", "modem", "sound", "display", "power", "contacts", "lock", "airplane", "notifications", "camera", "location"]
+  const areas = ["network", "bluetooth", "modem", "sound", "display", "power", "lock", "airplane", "notifications", "camera", "location"]
     .map(area => ({ area, availability: { state: "available", service: area } }))
   assert.deepEqual(deviceAreasResource.sanitize({ result: { op: "areas", areas } }), areas)
 })
 
-test("power reports why charging paused and rejects an unknown reason", () => {
-  const power = { battery_percent: 74, on_external_power: true, warning: "none", state: "not_charging", not_charging_reason: "thermal" }
-  assert.deepEqual(devicePowerResource.sanitize({ result: { op: "power", power } }), power)
-  assert.equal(devicePowerResource.sanitize({ ...power, not_charging_reason: "invalid" }), undefined)
+test("row 1399: powerStateOf decodes all not_charging_reason values and ignores unknown future reasons without dropping PowerState", () => {
+  const base = { battery_percent: 74, on_external_power: true, warning: "none", state: "not_charging" }
+  assert.deepEqual(devicePowerResource.sanitize({ result: { op: "power", power: base } }), base)
+  for (const reason of ["thermal", "charge_limit", "paused", "weak_charger", "full"] as const) {
+    assert.deepEqual(
+      devicePowerResource.sanitize({ result: { op: "power", power: { ...base, not_charging_reason: reason } } }),
+      { ...base, not_charging_reason: reason },
+    )
+  }
+  assert.deepEqual(
+    devicePowerResource.sanitize({ result: { op: "power", power: { ...base, not_charging_reason: "future_reason" } } }),
+    base,
+  )
+  assert.deepEqual(
+    devicePowerResource.sanitize({ result: { op: "power", power: { ...base, not_charging_reason: null } } }),
+    base,
+  )
 })
 
 test("soundStateOf decodes optional ringer state strictly and startKernelDevice.sound targets ringer", async () => {

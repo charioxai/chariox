@@ -18,7 +18,8 @@ const NOTCH_DURATION_MS = 160
 const notch = (delta: number): boolean => delta !== 0 && (delta % 120 === 0 || Math.abs(delta) >= 50)
 
 type Axis = 'x' | 'y'
-type Glide = { el: Element; x: number; y: number; rx: number; ry: number; tau: number; last: number; end?: number; start?: number }
+// `at`: where the scroller stood after the glide's last write, as Chrome rounded it.
+type Glide = { el: Element; at: [number, number]; x: number; y: number; rx: number; ry: number; tau: number; last: number; end?: number; start?: number; grown: number; shrunk: number }
 
 const root = (el: Element): boolean => el === el.ownerDocument.scrollingElement || el === el.ownerDocument.documentElement || el === el.ownerDocument.body
 const view = (el: Element): Window => el.ownerDocument.defaultView!
@@ -137,7 +138,35 @@ export class Mirror2Wheel {
   private steps = new WeakMap<Element, number>() // the previous step's time per scroller
   private frame = 0
   private readonly onTick: FrameRequestCallback = () => this.tick()
-  constructor(private request: (fn: FrameRequestCallback) => number, private cancelFrame: (handle: number) => void) {}
+  // `anchored`: Chrome itself keeps the place of this document's own scroller when its content changes (scroll anchoring).
+  constructor(private request: (fn: FrameRequestCallback) => number, private cancelFrame: (handle: number) => void, private anchored: (doc: Document) => boolean = () => false) {}
+  private write(glide: Glide): void {
+    const { el } = glide, options = { left: glide.x, top: glide.y, behavior: 'instant' as ScrollBehavior }
+    if (root(el)) view(el).scrollTo(options); else el.scrollTo(options)
+    glide.at = position(el)
+  }
+  // False when a native keyboard, scrollbar or layout move owns the position now. A page Chrome held in place under the glide
+  // goes on from there with its remaining travel.
+  private follows(glide: Glide): boolean {
+    const [x, y] = position(glide.el)
+    if (!root(glide.el) || !this.anchored(glide.el.ownerDocument)) return Math.abs(x - glide.x) < 1 && Math.abs(y - glide.y) < 1
+    if (x !== glide.at[0] || y !== glide.at[1]) this.displace(glide, x - glide.at[0], y - glide.at[1])
+    return true
+  }
+  private displace(glide: Glide, dx: number, dy: number): void {
+    if (dy > 0) glide.grown += dy; else glide.shrunk -= dy
+    const [mx, my] = limit(glide.el)
+    glide.x = Math.min(mx, Math.max(0, glide.x + dx))
+    glide.y = Math.min(my, Math.max(0, glide.y + dy))
+    glide.rx = Math.min(mx, Math.max(0, glide.x + glide.rx)) - glide.x
+    glide.ry = Math.min(my, Math.max(0, glide.y + glide.ry)) - glide.y
+    glide.at = position(glide.el)
+  }
+  // Chrome keeps the place in whole pixels, so something above that grows and shrinks again can leave one over: the glide ends without it.
+  private dropRemainder(glide: Glide): void {
+    const over = glide.grown - glide.shrunk
+    if (glide.grown && glide.shrunk && Math.abs(over) <= 1) glide.y = Math.min(limit(glide.el)[1], Math.max(0, glide.y - over))
+  }
   // 'scrolled': taken here (the caller prevents its default); 'native': the viewer's own wheel default
   // applies; 'page': nothing scrolls, so only the kernel's page can react (the caller forwards it).
   take(event: WheelEvent, target: Element | null, now = performance.now(), topDoc?: Document): 'scrolled' | 'native' | 'page' {
@@ -154,9 +183,9 @@ export class Mirror2Wheel {
     const zoom = scrollZoom(el)
     const dx = picked.dx / zoom, dy = picked.dy / zoom
     let glide = this.glides.get(el)
-    if (glide) { const [x, y] = position(el); if (Math.abs(x - glide.x) >= 1 || Math.abs(y - glide.y) >= 1) { this.glides.delete(el); glide = undefined } }
+    if (glide && !this.follows(glide)) { this.glides.delete(el); glide = undefined }
     const fresh = !glide
-    if (!glide) { const [x, y] = position(el); glide = { el, x, y, rx: 0, ry: 0, tau: 0, last: now - 16 }; this.glides.set(el, glide) }
+    if (!glide) { const [x, y] = position(el); glide = { el, at: [x, y], x, y, rx: 0, ry: 0, tau: 0, last: now - 16, grown: 0, shrunk: 0 }; this.glides.set(el, glide) }
     // Spacing distinguishes a notch from a large frame-rate trackpad delta (classify raw delta before CSS zoom scaling).
     const interval = now - (this.steps.get(el) ?? -Infinity)
     const isNotch = interval > 32 && (notch(rawDx) || notch(rawDy))
@@ -173,10 +202,7 @@ export class Mirror2Wheel {
       }
       const [ix, rx] = applyAxis(dx, glide.rx), [iy, ry] = applyAxis(dy, glide.ry)
       glide.x = Math.min(mx, Math.max(0, glide.x + ix)); glide.y = Math.min(my, Math.max(0, glide.y + iy))
-      if (ix || iy) {
-        const options = { left: glide.x, top: glide.y, behavior: 'instant' as ScrollBehavior }
-        if (root(el)) view(el).scrollTo(options); else el.scrollTo(options)
-      }
+      if (ix || iy) this.write(glide)
       const [x, y] = position(el); glide.x = x; glide.y = y
       glide.rx = Math.min(mx, Math.max(0, x + rx)) - x; glide.ry = Math.min(my, Math.max(0, y + ry)) - y
       if (glide.rx || glide.ry) this.frame ||= this.request(this.onTick)
@@ -219,10 +245,10 @@ export class Mirror2Wheel {
     for (const glide of this.glides.values()) {
       const { el } = glide
       if (!el.isConnected) continue
-      const [x, y] = position(el)
-      if (Math.abs(x - glide.x) >= 1 || Math.abs(y - glide.y) >= 1) continue // moved by something else: not ours to finish
-      const options = { left: glide.x + glide.rx, top: glide.y + glide.ry, behavior: 'instant' as ScrollBehavior }
-      if (root(el)) view(el).scrollTo(options); else el.scrollTo(options)
+      if (!this.follows(glide)) continue // moved by something else: not ours to finish
+      glide.x += glide.rx; glide.y += glide.ry
+      this.dropRemainder(glide)
+      this.write(glide)
       moved.push(el)
     }
     this.glides.clear()
@@ -235,11 +261,7 @@ export class Mirror2Wheel {
     if (!dx && !dy) return
     for (const glide of this.glides.values()) {
       if (glide.el.ownerDocument !== doc || !root(glide.el)) continue
-      const [mx, my] = limit(glide.el)
-      glide.x = Math.min(mx, Math.max(0, glide.x + dx))
-      glide.y = Math.min(my, Math.max(0, glide.y + dy))
-      glide.rx = Math.min(mx, Math.max(0, glide.x + glide.rx)) - glide.x
-      glide.ry = Math.min(my, Math.max(0, glide.y + glide.ry)) - glide.y
+      this.displace(glide, dx, dy)
     }
   }
   // Stops active glides in place without jumping to their unelapsed target; returns the stopped scrollers.
@@ -253,9 +275,7 @@ export class Mirror2Wheel {
   private step(glide: Glide, now: number): void {
     const { el } = glide
     if (!el.isConnected) { this.glides.delete(el); return }
-    // A native keyboard/scrollbar/layout move owns the position before our write.
-    const [liveX, liveY] = position(el)
-    if (Math.abs(liveX - glide.x) >= 1 || Math.abs(liveY - glide.y) >= 1) { this.glides.delete(el); return }
+    if (!this.follows(glide)) { this.glides.delete(el); return }
     // Retarget the remaining distance, keeping it available to settle() if the next
     // step belongs to the page. A quadratic ease-out finishes at a fixed deadline
     // instead of extending the tail until exponential decay reaches half a pixel.
@@ -273,10 +293,10 @@ export class Mirror2Wheel {
     glide.last = now
     const mx = Math.abs(glide.rx * (1 - k)) < 0.5 ? glide.rx : glide.rx * k, my = Math.abs(glide.ry * (1 - k)) < 0.5 ? glide.ry : glide.ry * k
     glide.x += mx; glide.y += my; glide.rx -= mx; glide.ry -= my
-    const options = { left: glide.x, top: glide.y, behavior: 'instant' as ScrollBehavior }
-    if (root(el)) view(el).scrollTo(options); else el.scrollTo(options)
+    if (!glide.rx && !glide.ry) this.dropRemainder(glide)
+    this.write(glide)
     // Something else moved it (a boundary, layout, the page): continue from where it is.
-    const [x, y] = position(el)
+    const [x, y] = glide.at
     if (Math.abs(x - glide.x) >= 1) { glide.x = x; glide.rx = 0 }
     if (Math.abs(y - glide.y) >= 1) { glide.y = y; glide.ry = 0 }
     if (!glide.rx && !glide.ry) this.glides.delete(el)

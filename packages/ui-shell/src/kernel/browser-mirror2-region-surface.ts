@@ -1,9 +1,11 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import type { Mirror2RegionGeometry, Mirror2RegionSurface } from './browser-mirror2-regions.js'
+import { FILM_BELOW_ATTRIBUTE, FILM_KEY_COLOUR, type FilmHole, type FilmSpot } from './browser-mirror2-film-below.js'
 import {regionVideoWriter} from './browser-mirror2-region-video.js'
 import {browserDisplayTiming} from '@chariox/kernel-transport/browser-room-display-timing'
-import { ancestorClipRect, rootRect, type RegionClipBounds } from './browser-mirror2-region-composite.js'
+import { withoutLayersFilter } from './browser-mirror2-region-layers.js'
+import { ancestorClipRect, dropLayersFilter, putLayersFilter, rootRect, type RegionClipBounds } from './browser-mirror2-region-composite.js'
 import { keepTileInkLayout, paddingOrigin, registerTileInkPositionGuard, tileInkSlot } from './browser-mirror2-tile-ink.js'
 
 // A composited patch that just closed keeps its last frame for a moment: a retire and reopen (a fade, a scroll, a
@@ -244,6 +246,146 @@ function letScreenSleep(this: HTMLVideoElement): void {
   this.dispatchEvent(new (this.ownerDocument.defaultView ?? globalThis).Event('pause'))
 }
 
+/** Row 1363: how a point of this mirror document lies in the whole page of the window, or undefined where nobody can tell. */
+const inWindow = (doc: Document): { x: number; y: number; scale: number; top: Window; docs: Document[]; outermost?: Element } | undefined => {
+  let x = 0, y = 0, scale = 1, view = doc.defaultView, outermost: Element | undefined
+  const docs = [doc]
+  for (let hop = 0; view && hop < 16; hop++) {
+    let frame: HTMLElement | null
+    try { frame = view.frameElement as HTMLElement | null } catch { return undefined }
+    if (!frame) return view.parent === view ? { x, y, scale, top: view, docs, outermost } : undefined
+    const outer = frame.ownerDocument.defaultView, box = frame.getBoundingClientRect(), style = outer?.getComputedStyle(frame)
+    const by = frame.offsetWidth > 0 ? box.width / frame.offsetWidth : 0
+    if (!outer || !style || by <= 0 || Math.abs(box.height - frame.offsetHeight * by) > 1) return undefined
+    x = box.x + (frame.clientLeft + (parseFloat(style.paddingLeft) || 0) + x) * by
+    y = box.y + (frame.clientTop + (parseFloat(style.paddingTop) || 0) + y) * by
+    scale *= by; view = outer; outermost = frame
+    docs.push(outer.document)
+  }
+  return undefined
+}
+/** Row 1363: whether something painted lies over this place of the window: a menu, a sheet, the shade behind a dialog. Where
+ * that is see-through it mixes with the hole's colour, and the screen program then shows a dark patch in place of the film. */
+const coveredAt = (frame: Element, [x, y, width, height]: readonly [number, number, number, number]): boolean => {
+  const doc = frame.ownerDocument, view = doc.defaultView
+  if (!view || !doc.elementFromPoint) return false
+  const below = new Set<Element>(), seen = new Set<Element>()
+  for (let at: Element | null = frame; at; at = at.parentElement ?? (at.getRootNode() as ShadowRoot).host ?? null) below.add(at)
+  const across = 8, down = 5
+  for (let column = 0; column <= across; column++) for (let row = 0; row <= down; row++) {
+    const hit = doc.elementFromPoint(x + 1 + (width - 2) * column / across, y + 1 + (height - 2) * row / down)
+    if (!hit || seen.has(hit)) continue
+    seen.add(hit)
+    let painted = false
+    for (let at: Element | null = hit; at && !below.has(at); at = at.parentElement) {
+      const style = view.getComputedStyle(at)
+      if (style.opacity === '0') { painted = false; break }
+      painted ||= style.backgroundImage !== 'none' || !/^transparent$|[,/] 0\)$/.test(style.backgroundColor) || (style.backdropFilter || 'none') !== 'none'
+    }
+    if (painted) return true
+  }
+  return false
+}
+/** A window that puts no frame together for this long is not looked at either: its film may go. */
+const NO_FRAME_MS = 800
+/** From the last counted frame until a busy phone's glass surely shows it. */
+const ON_GLASS_MS = 200
+/**
+ * Row 1363: the hole over a video's pixels, in the one colour the screen program leaves out. It is a root patch above the
+ * video, because the film below already shows whatever the page paints over its video; the video keeps its last picture.
+ */
+const filmHole = (element: HTMLElement, owner: Document, video: () => HTMLVideoElement, shown: () => Mirror2RegionGeometry | undefined): FilmHole => {
+  let node: HTMLElement | undefined, root: Element | undefined
+  const where = (): { spot: FilmSpot; box: PatchBox; doc: Document; root: Element } | undefined => {
+    const g = shown()
+    if (!g || !element.isConnected) return undefined
+    const r = rootRect(element, owner), view = r.doc.defaultView, at = inWindow(r.doc)
+    if (!view || !at || !(r.width > 0 && r.height > 0)) return undefined
+    // A page someone zoomed with two fingers lies elsewhere than its layout says.
+    for (const { defaultView } of at.docs) if (Math.abs((defaultView?.visualViewport?.scale ?? 1) - 1) > 0.001) return undefined
+    const x = r.x + g.x, y = r.y + g.y
+    // Whole points of the screen, inwards: a half covered edge would be a mixed colour that hides the film.
+    const dot = at.scale * at.top.devicePixelRatio
+    const inwards = (start: number, length: number, origin: number): [number, number] => {
+      const from = Math.ceil((start * at.scale + origin) * at.top.devicePixelRatio - 0.01), to = Math.floor(((start + length) * at.scale + origin) * at.top.devicePixelRatio + 0.01)
+      return [(from - origin * at.top.devicePixelRatio) / dot, Math.max(0, to - from) / dot]
+    }
+    const [left, width] = inwards(x, g.width, at.x), [top, height] = inwards(y, g.height, at.y)
+    const box = patchBox(element, owner, r.doc.documentElement, view, left, top, width, height)
+    if (!box.shown || width <= 0 || height <= 0) return undefined
+    const place: FilmSpot['place'] = [at.x + x * at.scale, at.y + y * at.scale, g.width * at.scale, g.height * at.scale]
+    if (at.outermost && coveredAt(at.outermost, place)) return undefined
+    return { box, doc: r.doc, root: at.top.document.documentElement, spot: { place, view: [at.top.innerWidth, at.top.innerHeight] } }
+  }
+  let gone = Promise.resolve()
+  const close = () => {
+    if (!node) return gone
+    node.remove(); node = undefined
+    root?.removeAttribute(FILM_BELOW_ATTRIBUTE); root = undefined
+    // The frame without it is put together at once, but on a busy phone it reaches the glass well after the frames that
+    // are counted here. A film that goes sooner leaves the hole dark; one that stays lies unseen below the closed page.
+    return gone = new Promise<void>(resolve => {
+      let frames = 3
+      const timer = setTimeout(resolve, owner.hidden ? 120 : NO_FRAME_MS)
+      const next = () => { if (--frames) owner.defaultView?.requestAnimationFrame(next); else { clearTimeout(timer); setTimeout(resolve, ON_GLASS_MS) } }
+      owner.defaultView?.requestAnimationFrame(next)
+    })
+  }
+  return {
+    spot: () => where()?.spot,
+    open() {
+      void close()
+      const at = where()
+      if (!at) return
+      node = at.doc.createElement('div')
+      for (const [name, value] of PATCH_STYLE_ENTRIES) node.style.setProperty(name, value, 'important')
+      node.style.setProperty('forced-color-adjust', 'none', 'important')
+      node.style.setProperty('background-color', FILM_KEY_COLOUR, 'important')
+      node.setAttribute('data-chariox-region-video', '')
+      writePatchBox(node, at.box)
+      patchBackdrop(at.doc); at.doc.documentElement.append(node); raisePatch(node)
+      correctPatchBox(node, at.box)
+      root = at.root; root.setAttribute(FILM_BELOW_ATTRIBUTE, '')
+    },
+    close,
+    painted: () => new Promise(resolve => {
+      const media = video(), view = owner.defaultView
+      let callback: number | undefined
+      // One more frame of the window: the callback comes while that picture is being put together.
+      const done = () => { clearTimeout(timer); if (callback !== undefined) media.cancelVideoFrameCallback?.(callback); resolve() }
+      const timer = setTimeout(done, 120)
+      callback = media.requestVideoFrameCallback?.(() => { callback = undefined; if (view) view.requestAnimationFrame(done); else done() })
+    }),
+    watch(moved, scrolls) {
+      const root = rootRect(element, owner).doc, docs = inWindow(root)?.docs ?? [root]
+      const inner = new Set<Document>(docs)
+      for (let doc: Document | undefined = element.ownerDocument; doc && !inner.has(doc); doc = doc.defaultView?.frameElement?.ownerDocument) inner.add(doc)
+      const offs = [watchOverlayMovement(element, root, owner, moved, true)]
+      const on = (target: EventTarget | null | undefined, type: string, heard: (event: Event) => void) => {
+        target?.addEventListener(type, heard, { capture: true, passive: true })
+        offs.push(() => target?.removeEventListener(type, heard, true))
+      }
+      // Only a scroll that carries the video along; a list beside it may roll on.
+      const carries = (target: EventTarget | null) => {
+        const node = target as Node | null
+        if (!node || node.nodeType === 9 || node.contains(element)) return true
+        for (let view = element.ownerDocument.defaultView; view?.frameElement; view = view.frameElement.ownerDocument.defaultView) if (node.contains(view.frameElement)) return true
+        return (element.getRootNode() as ShadowRoot).host !== undefined && node.contains((element.getRootNode() as ShadowRoot).host)
+      }
+      for (const doc of inner) {
+        on(doc, 'scroll', event => { if (carries(event.target)) scrolls() })
+        on(doc, 'touchmove', scrolls); on(doc, 'wheel', scrolls); on(doc, 'visibilitychange', scrolls)
+        on(doc.defaultView, 'resize', moved)
+        on(doc.defaultView?.visualViewport, 'resize', moved); on(doc.defaultView?.visualViewport, 'scroll', moved)
+      }
+      // A menu opens with a press or a key and is there one frame later.
+      const outermost = docs.at(-1), opens = () => { outermost?.defaultView?.requestAnimationFrame(() => moved()) }
+      on(outermost, 'click', opens); on(outermost, 'keydown', opens)
+      return () => { for (const off of offs) off() }
+    },
+  }
+}
+
 // the mirror forbids scripts. Chromium does not paint
 // video nested in a canvas. Canvas pixels use the existing root patch, with
 // input still hitting the original canvas; other opaque tags host their video.
@@ -284,6 +426,22 @@ export async function openMirror2RegionSurface(element: HTMLElement, size: [numb
     crispRendering = wantCrisp
     if (wantCrisp) video.style.setProperty('image-rendering', 'pixelated', 'important')
     else restoreImageRendering(video)
+  }
+  // Inside the page the mirrored layers above the video are drawn over it again: a picture that already holds them loses their share.
+  let layersAt = -Infinity, layersTimer: ReturnType<typeof setTimeout> | undefined
+  const takeLayersOut = (layered: boolean | undefined) => {
+    if (closed || overlay || !originalVideo?.style?.getPropertyValue) return
+    clearTimeout(layersTimer); layersTimer = undefined
+    // Once more after the last picture: a layer can come or go in the page a moment after it, and one picture alone can come before the video shows it.
+    if (layered) layersTimer = setTimeout(() => { layersAt = -Infinity; applyLayers(true) }, 250)
+    if (video.readyState >= 2 && performance.now() - layersAt >= 120) applyLayers(layered)
+  }
+  const applyLayers = (layered: boolean | undefined) => {
+    if (closed || video.readyState < 2) return
+    layersAt = performance.now()
+    const next = layered ? withoutLayersFilter(originalVideo!) : null
+    if (next) putLayersFilter(originalVideo!, driver, next)
+    else dropLayersFilter(originalVideo!)
   }
   if (overlay) {
     // The patch is a child of the mirror's root document at the element's on-screen rect, never of the transformed element.
@@ -444,6 +602,8 @@ export async function openMirror2RegionSurface(element: HTMLElement, size: [numb
   // corrects whatever offset the containing block adds. Avoid forcing synchronous layout on every video frame:
   // re-place only on initial mount, geometry change, scroll, or element resize.
   let placed = false, validPlacement = false, clip: Mirror2RegionGeometry | undefined, placeDirty = true, lastClipKey = '', lastPlaceKey = '', lastPlacedAt = 0, holdVideoStill = false
+  let shownAt: Mirror2RegionGeometry | undefined
+  const hole = originalVideo ? filmHole(element, owner, () => video, () => closed ? undefined : shownAt) : undefined
   let lastSource: HTMLCanvasElement | undefined, paintHasFrame = false, lastVideoFrame: VideoFrame | undefined
   let lastSnapshot: ((context: CanvasRenderingContext2D) => boolean | void) | undefined, lastWidth = 0, lastHeight = 0, lastOffsetX = 0, lastOffsetY = 0
   let watchingPlacement = false
@@ -488,7 +648,7 @@ export async function openMirror2RegionSurface(element: HTMLElement, size: [numb
   }
   const close = (preserveFrame = false) => {
     if (closed) return
-    closed = true; wakeAckWaiters(); off(); placeWatchOff()
+    closed = true; wakeAckWaiters(); off(); placeWatchOff(); hole?.close(); clearTimeout(layersTimer)
     if (workerCallback !== undefined) video.cancelVideoFrameCallback?.(workerCallback)
     workerCallback = undefined
     const holdDirectVideo = Boolean(holdVideoStill && originalVideo && stream && element.isConnected)
@@ -546,6 +706,8 @@ export async function openMirror2RegionSurface(element: HTMLElement, size: [numb
     if (originalVideo) {
       Object.assign(originalVideo, previous)
       if (crispRendering) { crispRendering = false; restoreImageRendering(originalVideo) }
+      // The picture that stays in a retiring mirror keeps its filter too.
+      if (!preserveFrame) dropLayersFilter(originalVideo, driver)
     }
     if (video !== element) video.remove()
     lastVideoFrame = undefined; lastSnapshot = undefined
@@ -611,12 +773,14 @@ export async function openMirror2RegionSurface(element: HTMLElement, size: [numb
     composited,
     ...(sinkFactory ? { sinkFactory } : {}),
     ...(beforeAck ? { beforeAck } : {}),
+    ...(hole ? { hole } : {}),
     present(source: HTMLCanvasElement, g: Mirror2RegionGeometry, presentation) {
       if (closed || !element.isConnected) return
       // A composited box can span a huge clipped SVG canvas. Allocate only the kernel-admitted visible crop.
       const w = Math.ceil((composited ? g.width : width) * g.scale), h = Math.ceil((composited ? g.height : height) * g.scale)
       if (!Number.isSafeInteger(w) || w <= 0 || !Number.isSafeInteger(h) || h <= 0 || w * h > 16_777_216 || source.width !== g.width * g.scale || source.height !== g.height * g.scale) throw Error('opaque surface geometry mismatch')
       lastSource = source
+      shownAt = g
       const vf = presentation?.videoFrame
       // Borrow the presenter's retained VideoFrame without cloning per frame; close() materializes from the sink snapshot on demand.
       lastVideoFrame = vf
@@ -635,6 +799,7 @@ export async function openMirror2RegionSurface(element: HTMLElement, size: [numb
         lastOffsetX = g.x * g.scale
         lastOffsetY = g.y * g.scale
       }
+      takeLayersOut(g.layered)
       syncImageRendering(presentation?.exact ?? (presentation?.writtenAt === undefined && presentation?.videoFrame === undefined), g.scale)
       if (workerTrack) {
         if (!overlay && !fitsUnclippedVideo(g, width, height)) {

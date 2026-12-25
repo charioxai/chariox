@@ -1,18 +1,96 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { PhoneSheet } from "./phone-sheet.js"
-import { memo, useRef } from "react"
+import { Fragment, memo, useEffect, useId, useRef, useState, type ReactNode } from "react"
 import { createPortal } from "react-dom"
-import { createAgentHttpTriggerRequest, createAgentScheduleTriggerRequest, type AgentRef } from "@chariox/terminal-domain"
+import { createAgentHttpTriggerRequest, createAgentScheduleTriggerRequest, readAgentVisitorAccessRequest, visitorPermissions, type AgentRef, type VisitorPermission, type VisitorPermissions } from "@chariox/terminal-domain"
+import { ActionControl } from "./action-control.js"
 import { reportUiError } from "./ui-error.js"
 import { useChoiceMenu } from "./use-choice-menu.js"
 import { useCompact } from "./use-compact.js"
 import { useFastTouchTap } from "./use-fast-touch-tap.js"
 import { HttpTriggerFields, ScheduleTriggerFields } from "./workflows/endpoint-trigger.js"
 
+type Ask = (request: Record<string, unknown>) => Promise<unknown>
+
+/** What the owner should know before people use the address: each has an agent of their own, or none is answered. */
+const VisitorAccess = memo(function VisitorAccess({ agent, ask, choices }: { readonly agent: AgentRef; readonly ask: Ask; /** What the owner can allow; shown once the machine says that people are answered. */ readonly choices?: ReactNode }) {
+  // Undefined until the machine has answered.
+  const [refused, setRefused] = useState<string | null | undefined>(undefined), [failed, setFailed] = useState(false)
+  const { sessionId, agentId } = agent
+  const request = useRef(ask)
+  request.current = ask
+  useEffect(() => {
+    let open = true
+    request.current(readAgentVisitorAccessRequest(sessionId, agentId)).then(response => {
+      const access = (response as { AgentVisitorAccessRead?: { refused: string | null } }).AgentVisitorAccessRead
+      if (!access) throw Error("The machine did not say who can use this address.")
+      if (open) { setRefused(access.refused); setFailed(false) }
+    }).catch(error => {
+      if (open) setFailed(true)
+      reportUiError("agent.trigger", error)
+    })
+    return () => { open = false }
+  }, [sessionId, agentId])
+  const text = failed ? "Chariox could not check who can use this address."
+    : refused === undefined ? ""
+    : refused !== null ? `Only programs can use this address: ${refused}.`
+    // Above the switches it is true whatever they say, so pressing one moves nothing.
+    : `Each person who uses this address gets their own agent. ${choices
+      ? "These agents can read this folder, and anything more only if you turn it on here."
+      : "These agents can read this folder but not change it, and they cannot see each other's files."} Programs that call this address share one agent.`
+  return <><p className="workflow-settings-muted" data-visitor-access aria-live="polite">{text}</p>{refused === null && !failed ? choices ?? null : null}</>
+})
+
+/** Each choice with what it means for the owner, in one sentence. */
+const permissionWords: Readonly<Record<VisitorPermission, readonly [name: string, meaning: string]>> = {
+  change_files: ["Change files", "Visitors can have files in this folder changed, and see what others left there."],
+  apps: ["Apps", "Visitors can see and change what is in the Apps this agent uses."],
+  connectors: ["Connectors", "Visitors can act through your accounts at the services this agent is connected to."],
+  mcp_servers: ["MCP servers", "Visitors can use every tool of this agent's MCP servers."],
+  browser: ["Browser", "Visitors can use this agent's Browser, also on websites where you are signed in."],
+  vault: ["Vault", "Visitors can have this agent's passwords used while your Vault is unlocked."],
+  other_rooms: ["Other Rooms", "Visitors can read your other Rooms and give work to the agents there."],
+  other_machines: ["Other machines", "Visitors can have work done on your other machines."],
+}
+
+type Allow = (permission: VisitorPermission, allowed: boolean) => void
+
+/** Everything is off until the owner turns it on; a machine that cannot keep to a choice does not offer it. */
+const VisitorSwitches = memo(function VisitorSwitches({ access, allow }: { readonly access: VisitorPermissions; readonly allow: Allow }) {
+  const id = useId()
+  return <div role="group" className="visitor-permissions" aria-label="Visitors’ agents may use">
+    {visitorPermissions.filter(permission => access[permission] !== undefined).map(permission => {
+      const [name, meaning] = permissionWords[permission]
+      const on = access[permission] === true
+      return <Fragment key={permission}>
+        <ActionControl action="agent.trigger"><button type="button" role="switch" aria-checked={on} aria-describedby={`${id}${permission}`} className="inner-list-row nav-row nav-row-compact" data-visitor-permission={permission} onClick={() => allow(permission, !on)}>
+          <span className="settings-kernel-name">{name}</span><small className="nav-row-count">{on ? "On" : "Off"}</small></button></ActionControl>
+        <p id={`${id}${permission}`} className="settings-accounts-note">{meaning}</p>
+      </Fragment>
+    })}
+  </div>
+})
+
+type AddressVisitorsProps = { readonly agent: AgentRef; readonly ask: Ask; readonly access: VisitorPermissions; readonly allow: Allow }
+
+/** Who answers the people who use an address, and what those agents may use. On a phone it lies in the address's own sheet. */
+export const AddressVisitors = memo(function AddressVisitors({ agent, ask, access, allow }: AddressVisitorsProps) {
+  return <VisitorAccess agent={agent} ask={ask} choices={<VisitorSwitches access={access} allow={allow} />} />
+})
+
+/** The same beside the address's row. */
+export const AddressVisitorsMenu = memo(function AddressVisitorsMenu({ anchor, address, close, ...visitors }: AddressVisitorsProps & { readonly anchor: HTMLElement; readonly address: string; readonly close: () => void }) {
+  const panel = useRef<HTMLDivElement>(null)
+  useChoiceMenu(anchor, panel, () => { close(); anchor.focus() }, address, "auto", true, true)
+  return createPortal(<div ref={panel} className="provider-menu agent-trigger-menu workflow-settings" role="dialog" aria-label={`Visitors of ${address}`} tabIndex={-1}>
+    <AddressVisitors {...visitors} />
+  </div>, anchor.closest(".shell") ?? anchor.ownerDocument.body)
+})
+
 /** the + menu's HTTP and Schedule rows open the Workflows panel's trigger fields beside the menu.
  * The prompt bar sends the requests, as it does for the Notifications row. */
-export const AgentTriggerMenu = memo(function AgentTriggerMenu({ kind, anchor, agent, create, preview, close, returnFocus }: { readonly kind: "http" | "schedule"; readonly anchor: HTMLElement; readonly agent: AgentRef; readonly create: (request: Record<string, unknown>) => Promise<void>; readonly preview: (request: Record<string, unknown>) => Promise<unknown>; readonly close: () => void; readonly returnFocus?: HTMLElement | null }) {
+export const AgentTriggerMenu = memo(function AgentTriggerMenu({ kind, anchor, agent, create, ask, close, returnFocus }: { readonly kind: "http" | "schedule"; readonly anchor: HTMLElement; readonly agent: AgentRef; readonly create: (request: Record<string, unknown>) => Promise<void>; /** Any other request to the agent's machine. */ readonly ask: Ask; readonly close: () => void; readonly returnFocus?: HTMLElement | null }) {
   const panel = useRef<HTMLDivElement>(null)
   const compact = useCompact()
   const focusTarget = returnFocus ?? anchor
@@ -24,7 +102,7 @@ export const AgentTriggerMenu = memo(function AgentTriggerMenu({ kind, anchor, a
   return createPortal(<div ref={panel} className="provider-menu agent-trigger-menu workflow-settings" role="dialog" aria-label={kind === "http" ? "HTTP trigger" : "Schedule trigger"} tabIndex={-1}>
     <PhoneSheet back={close} opener={anchor} deferFocus={compact} />
     {kind === "http"
-      ? <HttpTriggerFields run={run} add={choice => add(createAgentHttpTriggerRequest(agent.sessionId, agent.agentId, choice))} />
-      : <ScheduleTriggerFields label="Agent schedule" preview={preview} run={run} add={(trigger, prompt, overlap, maxRuns) => add(createAgentScheduleTriggerRequest(agent.sessionId, agent.agentId, trigger, prompt, overlap, maxRuns))} />}
+      ? <HttpTriggerFields run={run} records={<VisitorAccess agent={agent} ask={ask} />} add={choice => add(createAgentHttpTriggerRequest(agent.sessionId, agent.agentId, choice))} />
+      : <ScheduleTriggerFields label="Agent schedule" preview={ask} run={run} add={(trigger, prompt, overlap, maxRuns) => add(createAgentScheduleTriggerRequest(agent.sessionId, agent.agentId, trigger, prompt, overlap, maxRuns))} />}
   </div>, anchor.closest(".shell") ?? anchor.ownerDocument.body)
 })

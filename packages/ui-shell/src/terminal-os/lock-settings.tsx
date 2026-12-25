@@ -3,8 +3,12 @@
 // Settings → Lock screen page (Row 1013 / plan 3c).
 // Lazy-loaded when a connected >= 1035 kernel exists and the person opens Lock screen.
 // PIN inputs are uncontrolled refs cleared immediately on submit — never stored in React state, DataStore, or browser storage.
+import { TextField } from "../design-system/TextField.js"
+import { ActionButton } from "../design-system/ActionButton.js"
 import { memo, useEffect, useRef, useState, type FormEvent } from "react"
-import type { ClientStorage, Navigator, OutlineKernel } from "@chariox/terminal-domain"
+import { kernelTalksWhileLocked, type ClientStorage, type Navigator, type OutlineKernel } from "@chariox/terminal-domain"
+import { kioskWindow } from "./kiosk-links.js"
+import { talkWhileLockedRisk, talkWhileLockedUse } from "./talk-while-locked.js"
 import { ChoiceRow } from "./choice-row.js"
 import { useHeadStyle, warmHeadStyle } from "./head-style.js"
 import { Overlay } from "./overlay.js"
@@ -18,6 +22,11 @@ const lockSettingsStyles = `
 .terminal-os .vault-unlock-form > .device-lock-sheet-notice { min-height: calc(var(--ui-text) * 3); margin: 0; color: var(--danger); }
 `
 warmHeadStyle("lock-settings", lockSettingsStyles)
+
+const talkOptions = [
+  { value: "off", label: "Off" },
+  { value: "on", label: "On" },
+] as const
 
 const autoLockOptions = [
   { value: "off", label: "Off" },
@@ -79,6 +88,8 @@ export const LockSettingsPage = memo(function LockSettingsPage({
   }
 
   const state = lock.state
+  // The start address says that this is the phone's own screen; the window remembers it, so no address is needed here.
+  const onPhoneScreen = kioskWindow(window, "")
   const pinConfigured = state?.pin_configured ?? false
 
   const closeSheet = () => {
@@ -152,6 +163,12 @@ export const LockSettingsPage = memo(function LockSettingsPage({
     }
   }
 
+  const handleTalkChange = async (value: string) => {
+    setStatusNote(null)
+    const result = await lock.setTalkWhileLocked(value === "on")
+    if (!result.ok && result.refusal) setStatusNote(result.refusal.message)
+  }
+
   const handleAutoLockChange = async (value: string) => {
     setStatusNote(null)
     const seconds = value === "off" ? null : Number(value)
@@ -180,9 +197,9 @@ export const LockSettingsPage = memo(function LockSettingsPage({
             <span className="settings-kernel-name">Lock status unavailable</span>
             <span className="device-lock-settings-meta">{lock.error}</span>
           </div>
-          <button type="button" className="button-secondary" disabled={lock.busy} onClick={() => { void lock.refresh() }}>
+          <ActionButton kind="secondary" disabled={lock.busy} onClick={() => { void lock.refresh() }}>
             Try again
-          </button>
+          </ActionButton>
         </div>
       ) : null}
 
@@ -204,35 +221,32 @@ export const LockSettingsPage = memo(function LockSettingsPage({
         <div className="device-lock-settings-actions">
           {pinConfigured ? (
             <>
-              <button
-                type="button"
-                className="button-secondary"
+              <ActionButton
+                kind="secondary"
                 data-action="lock-change-pin"
                 disabled={lock.busy}
                 onClick={() => setSheet("change")}
               >
                 Change PIN
-              </button>
-              <button
-                type="button"
-                className="button-danger"
+              </ActionButton>
+              <ActionButton
+                kind="danger"
                 data-action="lock-clear-pin"
                 disabled={lock.busy}
                 onClick={() => setSheet("clear")}
               >
                 Remove PIN
-              </button>
+              </ActionButton>
             </>
           ) : (
-            <button
-              type="button"
-              className="button-inverted"
+            <ActionButton
+              kind="inverted"
               data-action="lock-set-pin"
               disabled={lock.busy || lock.loading}
               onClick={() => setSheet("set")}
             >
               Set PIN
-            </button>
+            </ActionButton>
           )}
         </div>
       </div>
@@ -245,6 +259,19 @@ export const LockSettingsPage = memo(function LockSettingsPage({
         change={value => { void handleAutoLockChange(value) }}
       />
 
+      {kernelTalksWhileLocked(host.kernel) && (state?.talk_while_locked !== undefined || onPhoneScreen) ? <>
+        <ChoiceRow
+          label="Talk while locked"
+          value={state?.talk_while_locked ? "on" : "off"}
+          options={talkOptions}
+          disabled={lock.busy || lock.loading}
+          change={value => { void handleTalkChange(value) }}
+        />
+        <p className="settings-note" data-lock-talk-note>
+          {talkWhileLockedUse} {talkWhileLockedRisk}
+        </p>
+      </> : null}
+
       <div className="device-lock-settings-row">
         <div className="device-lock-settings-copy">
           <span className="settings-kernel-name">Lock this device</span>
@@ -254,15 +281,14 @@ export const LockSettingsPage = memo(function LockSettingsPage({
               : "Locks this device's screen now. Swipe up to unlock, or set a PIN above."}
           </span>
         </div>
-        <button
-          type="button"
-          className="button-secondary"
+        <ActionButton
+          kind="secondary"
           data-action="lock-now"
           disabled={lock.busy || lock.loading}
           onClick={() => { void handleLockNow() }}
         >
           Lock now
-        </button>
+        </ActionButton>
       </div>
 
       {statusNote ? <p className="settings-note" role="status" data-lock-settings-note>{statusNote}</p> : null}
@@ -279,13 +305,12 @@ export const LockSettingsPage = memo(function LockSettingsPage({
             {sheet !== "set" ? (
               <label className="work-editor-field">
                 <span>Current PIN</span>
-                <input
+                <TextField
                   ref={currentPinRef}
                   type="password"
                   inputMode="numeric"
                   pattern="[0-9]*"
                   autoComplete="off"
-                  className="ui-input"
                   data-lock-current-pin
                   disabled={lock.busy}
                 />
@@ -296,26 +321,24 @@ export const LockSettingsPage = memo(function LockSettingsPage({
               <>
                 <label className="work-editor-field">
                   <span>New PIN (4–12 digits)</span>
-                  <input
+                  <TextField
                     ref={newPinRef}
                     type="password"
                     inputMode="numeric"
                     pattern="[0-9]*"
                     autoComplete="off"
-                    className="ui-input"
                     data-lock-new-pin
                     disabled={lock.busy}
                   />
                 </label>
                 <label className="work-editor-field">
                   <span>Confirm new PIN</span>
-                  <input
+                  <TextField
                     ref={confirmPinRef}
                     type="password"
                     inputMode="numeric"
                     pattern="[0-9]*"
                     autoComplete="off"
-                    className="ui-input"
                     data-lock-confirm-pin
                     disabled={lock.busy}
                   />
@@ -330,9 +353,9 @@ export const LockSettingsPage = memo(function LockSettingsPage({
             </p>
 
             <div className="dialog-actions">
-              <button type="button" className="button-secondary" disabled={lock.busy} onClick={closeSheet}>
+              <ActionButton kind="secondary" disabled={lock.busy} onClick={closeSheet}>
                 Cancel
-              </button>
+              </ActionButton>
               <button
                 type="submit"
                 className={sheet === "clear" ? "button-danger" : "button-inverted"}

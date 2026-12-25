@@ -98,12 +98,13 @@ function CachedTranscript(props:{view:Pick<CliCachedView,'alias'|'entries'|'fram
  const removeTiming=recordPaneFirstFrame(renderer,()=>Boolean((props.view.frame || box?.getChildren().length) && box && box.width > 0 && box.height > 0),()=>props.view.entries,props.requests?"preview":true,undefined,undefined,props.requests)
  useKeyboard(key=>{if(key.ctrl&&key.name==='c')process.exit(0)})
  onMount(()=>{
-  if (props.view.frame) return
+  if (props.view.frame || renderer.isDestroyed || !box || box.isDestroyed) return
   for(const entry of props.view.entries.filter(entry=>!entry.hidden)){
+   if (renderer.isDestroyed || box.isDestroyed) return
    const rendered=buildTranscriptEntryRenderable(renderer,entry,syntax,()=>{},()=>{})
-   box?.add(rendered.wrapper)
+   box.add(rendered.wrapper)
   }
-  timer=setTimeout(()=>{scrollbox?.scrollTo({x:0,y:Math.max(0,scrollbox.scrollHeight-scrollbox.height)});renderer.requestRender()},0)
+  timer=setTimeout(()=>{if(renderer.isDestroyed||scrollbox?.isDestroyed)return;scrollbox?.scrollTo({x:0,y:Math.max(0,scrollbox.scrollHeight-scrollbox.height)});renderer.requestRender()},0)
  })
  onCleanup(()=>{removeTiming();if(timer)clearTimeout(timer);syntax.destroy()})
  return <box width="100%" height="100%" flexDirection="column" backgroundColor={theme.background}>

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { useLayoutEffect, useRef, useState } from "react"
 import { clientStorageChoiceKey, type ClientStorage } from "@chariox/terminal-domain"
+import { isPhoneKeyboardActive, isPhoneKeyboardVisible, subscribePhoneKeyboardActive, subscribePhoneKeyboardVisible } from "../kernel-browser/phone-keyboard-sink.js"
 import { useCompact } from "./use-compact.js"
 import { reportUiError } from "./ui-error.js"
 
@@ -17,54 +18,9 @@ export function usePhonePrompt(storage: ClientStorage, principal: string) {
   const bar = useRef<HTMLDivElement>(null)
   const phone = useCompact()
   const [focused, setFocused] = useState(false)
-  const focusedRef = useRef(false)
-  focusedRef.current = focused
+  const [keyboardOpen, setKeyboardOpen] = useState(() => !isPhoneKeyboardActive() || isPhoneKeyboardVisible())
   const visibility = clientStorageChoiceKey(`chariox.os.v1.phone-prompt.${principal}`, ["shown", "folded"])
   const [folded, setFolded] = useState(() => storage.read(visibility) === "folded")
-
-  useLayoutEffect(() => {
-    const element = bar.current, view = element?.ownerDocument.defaultView
-    const shell = element?.closest<HTMLElement>(".shell")
-    if (!phone || !element || !view || !shell) return
-    const target = shell.querySelector<HTMLElement>(":scope > .desktop") ?? shell
-    let lastHeight = ""
-    let pendingFrame = 0
-    const applyHeight = (px: number) => {
-      // Avoid mutating inherited --phone-prompt-height while typing/keyboard is up;
-      // background scroll reserve stays at its resting height so focus/blur never invalidates all descendants.
-      if (focusedRef.current) return
-      const next = Math.round(px) + "px"
-      if (next === lastHeight) return
-      lastHeight = next
-      target.style.setProperty("--phone-prompt-height", next)
-    }
-    const measure = () => applyHeight(element.offsetHeight)
-    const observer = typeof view.ResizeObserver === "function" ? new view.ResizeObserver(entries => {
-      if (focusedRef.current) return
-      const box = entries?.[entries.length - 1]?.borderBoxSize
-      const block = Array.isArray(box) ? box[0]?.blockSize : (box as unknown as ResizeObserverSize | undefined)?.blockSize
-      // Coalesce collapse/expand transitions into the next frame so intermediate expanded heights during blur are skipped.
-      const commit = () => {
-        pendingFrame = 0
-        if (focusedRef.current) return
-        if (typeof block === "number" && block > 0) applyHeight(block)
-        else measure()
-      }
-      if (typeof view.requestAnimationFrame === "function") {
-        if (pendingFrame) view.cancelAnimationFrame(pendingFrame)
-        pendingFrame = view.requestAnimationFrame(commit)
-      } else {
-        commit()
-      }
-    }) : null
-    if (observer) observer.observe(element)
-    else measure()
-    return () => {
-      if (pendingFrame) view.cancelAnimationFrame(pendingFrame)
-      observer?.disconnect()
-      if (lastHeight) target.style.removeProperty("--phone-prompt-height")
-    }
-  }, [phone])
 
   useLayoutEffect(() => {
     const shell = bar.current?.closest<HTMLElement>(".shell")
@@ -93,9 +49,22 @@ export function usePhonePrompt(storage: ClientStorage, principal: string) {
     // so prompt focus/blur never triggers a full-DOM style recalculation.
     const dock = shell.querySelector<HTMLElement>(":scope > .dock")
     const homeEdge = shell.parentElement?.querySelector<HTMLElement>(":scope > .phone-home-edge") ?? null
-    if (dock) dock.dataset.phoneTyping = "true"
-    if (homeEdge) homeEdge.dataset.phoneTyping = "true"
+    // Hide the dock and home bar on prompt focus only while the keyboard is open; once the in-app keyboard closes, keep prompt, dock, and home bar in sync (row 2249).
+    const syncTypingChrome = () => {
+      const open = !isPhoneKeyboardActive() || isPhoneKeyboardVisible()
+      setKeyboardOpen(open)
+      for (const node of [dock, homeEdge]) {
+        if (!node) continue
+        if (open) node.dataset.phoneTyping = "true"
+        else delete node.dataset.phoneTyping
+      }
+    }
+    syncTypingChrome()
+    const stopKeyboardActive = subscribePhoneKeyboardActive(syncTypingChrome)
+    const stopKeyboardVisible = subscribePhoneKeyboardVisible(syncTypingChrome)
     if (!viewport) return () => {
+      stopKeyboardActive()
+      stopKeyboardVisible()
       if (dock) delete dock.dataset.phoneTyping
       if (homeEdge) delete homeEdge.dataset.phoneTyping
     }
@@ -118,6 +87,8 @@ export function usePhonePrompt(storage: ClientStorage, principal: string) {
     viewport.addEventListener("scroll", onViewport, { passive: true })
     view.addEventListener("resize", onViewResize)
     return () => {
+      stopKeyboardActive()
+      stopKeyboardVisible()
       if (dock) delete dock.dataset.phoneTyping
       if (homeEdge) delete homeEdge.dataset.phoneTyping
       viewport.removeEventListener("resize", onViewport)
@@ -160,7 +131,7 @@ export function usePhonePrompt(storage: ClientStorage, principal: string) {
     }
   }, [phone, focused])
 
-  return { bar, active: phone, focused, setFocused, folded,
+  return { bar, active: phone, focused, typing: phone && focused && keyboardOpen, setFocused, folded,
     fold(value: boolean) {
       setFolded(value)
       const saved = storage.write(visibility, value ? "folded" : "shown")

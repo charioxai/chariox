@@ -16,7 +16,7 @@ import type {
   DeploymentAudienceGrantKind,
   DeploymentAudienceJsonWebKey,
   DeploymentAudienceMode,
-  DeploymentAudiencePolicySummary,
+  DeploymentAudienceResult,
 } from "./deployed-workflow-types.js"
 import type { RelayCloudProfile } from "./preferences.js"
 
@@ -49,7 +49,7 @@ export async function executeDeploymentAudienceCommand(
     const projectId = requiredArg(argv[1], deploymentAudienceUsage)
     const environmentId = requiredArg(argv[2], deploymentAudienceUsage)
     const result = await getDeploymentAudience(profile, projectId, environmentId)
-    return audienceOutput(result.audience)
+    return audienceOutput(result)
   }
   if (action === "policy") {
     const projectId = requiredArg(argv[1], deploymentAudienceUsage)
@@ -66,7 +66,7 @@ export async function executeDeploymentAudienceCommand(
       defaultRoles: mode === "public" ? roles : [],
     })
     return {
-      notice: formatDeploymentAudience(result.audience),
+      notice: formatDeploymentAudience(result),
       footer: `deployment audience ${mode}`,
     }
   }
@@ -86,20 +86,21 @@ export async function executeDeploymentAudienceCommand(
     const expectedLength = action === "accept" ? 2 : 3
     if (argv.length > expectedLength) throw new Error(deploymentAudienceUsage)
     const token = requiredArg(action === "accept" ? argv[1] : argv[2], deploymentAudienceUsage)
-    const result = await acceptDeploymentAudienceInvitation(profile, token)
+    const { audience } = await acceptDeploymentAudienceInvitation(profile, token)
     return {
-      notice: formatDeploymentAudience(result.audience),
+      notice: formatDeploymentAudience({ audience }), // the warnings speak to the owner, not to the invited person
       footer: "deployment audience invitation accepted",
     }
   }
   throw new Error(deploymentAudienceUsage)
 }
 
-export function formatDeploymentAudience(audience: DeploymentAudiencePolicySummary): string {
+export function formatDeploymentAudience({ audience, warnings }: DeploymentAudienceResult): string {
   return [
     `audience project=${audience.projectId} environment=${audience.environmentId}`,
     `mode ${audience.mode}`,
     `default_roles ${audience.defaultRoles.join(",") || "none"}`,
+    ...(warnings ?? []).map((warning) => `warning ${warning.code}: ${warning.message}`),
     ...audience.routes.map((route) => [
       `route ${route.id} ${route.transport ?? "http"}`,
       `  path ${route.path ?? "none"}`,
@@ -169,7 +170,7 @@ async function executeAudienceGrantCommand(
     })
     return {
       notice: [
-        formatDeploymentAudience(result.audience),
+        formatDeploymentAudience(result),
         ...(result.grantToken ? [`invitation_token ${result.grantToken}`] : []),
       ].join("\n"),
       footer: result.grantToken
@@ -184,7 +185,7 @@ async function executeAudienceGrantCommand(
     const grantId = requiredArg(argv[3], deploymentAudienceUsage)
     const result = await revokeDeploymentAudienceGrant(profile, projectId, environmentId, grantId)
     return {
-      notice: formatDeploymentAudience(result.audience),
+      notice: formatDeploymentAudience(result),
       footer: "deployment audience grant revoked",
     }
   }
@@ -210,7 +211,7 @@ async function executeAudienceApiKeyCommand(
       ...(options.expiresInSeconds !== undefined ? { expiresInSeconds: options.expiresInSeconds } : {}),
     })
     return {
-      notice: `${formatDeploymentAudience(result.audience)}\napi_key_secret ${result.apiKey}`,
+      notice: `${formatDeploymentAudience(result)}\napi_key_secret ${result.apiKey}`,
       footer: "deployment audience API key created; secret shown once",
     }
   }
@@ -221,7 +222,7 @@ async function executeAudienceApiKeyCommand(
     const apiKeyId = requiredArg(argv[3], deploymentAudienceUsage)
     const result = await revokeDeploymentAudienceApiKey(profile, projectId, environmentId, apiKeyId)
     return {
-      notice: formatDeploymentAudience(result.audience),
+      notice: formatDeploymentAudience(result),
       footer: "deployment audience API key revoked",
     }
   }
@@ -250,7 +251,7 @@ async function executeAudienceJwtCommand(
       ...(options.expiresInSeconds !== undefined ? { expiresInSeconds: options.expiresInSeconds } : {}),
     })
     return {
-      notice: formatDeploymentAudience(result.audience),
+      notice: formatDeploymentAudience(result),
       footer: "deployment audience JWT issuer created",
     }
   }
@@ -279,7 +280,7 @@ async function executeAudienceWebhookCommand(
       ...(options.expiresInSeconds !== undefined ? { expiresInSeconds: options.expiresInSeconds } : {}),
     })
     return {
-      notice: `${formatDeploymentAudience(result.audience)}\nwebhook_secret ${result.webhookSecret}`,
+      notice: `${formatDeploymentAudience(result)}\nwebhook_secret ${result.webhookSecret}`,
       footer: "deployment audience webhook key created; secret shown once",
     }
   }
@@ -300,7 +301,7 @@ async function revokeMachineCredential(
   const credentialId = requiredArg(argv[3], deploymentAudienceUsage)
   const result = await revokeDeploymentAudienceMachineCredential(profile, projectId, environmentId, credentialId)
   return {
-    notice: formatDeploymentAudience(result.audience),
+    notice: formatDeploymentAudience(result),
     footer: `deployment audience ${label} revoked`,
   }
 }
@@ -503,10 +504,10 @@ function parseGrantKind(value: string): DeploymentAudienceGrantKind {
   throw new Error("deployment audience grant kind must be email, email-domain, or account")
 }
 
-function audienceOutput(audience: DeploymentAudiencePolicySummary): DeploymentAudienceCommandOutput {
+function audienceOutput(result: DeploymentAudienceResult): DeploymentAudienceCommandOutput {
   return {
-    notice: formatDeploymentAudience(audience),
-    footer: `deployment audience ${audience.mode}`,
+    notice: formatDeploymentAudience(result),
+    footer: `deployment audience ${result.audience.mode}`,
   }
 }
 

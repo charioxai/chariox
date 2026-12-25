@@ -1,6 +1,6 @@
 /**
  * Normalizes an email address into a kernel-valid App account name matching
- * `apps/kernel/src/runtime/state/app_account_runtime.rs::account_name`:
+ * `apps/kernel/state/src/runtime/state/app_account_runtime.rs::account_name`:
  * 1..=32 ASCII lowercase letters, digits, or `-`.
  */
 export function normalizeAccountSlug(email) {

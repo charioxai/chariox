@@ -1,8 +1,9 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
+import { clockTime } from "@chariox/terminal-domain"
+
 let shortDateFormatter: Intl.DateTimeFormat | undefined
 let fullDateFormatter: Intl.DateTimeFormat | undefined
-let clockTimeFormatter: Intl.DateTimeFormat | undefined
 
 const sameLocalDay = (left: Date, right: Date) =>
   left.getFullYear() === right.getFullYear() && left.getMonth() === right.getMonth() && left.getDate() === right.getDate()
@@ -25,8 +26,7 @@ export function localDay(stamp: number, now = new Date()) {
 export function localTime(stamp: number, now = new Date(), compact = false) {
   const date = new Date(stamp)
   const day = dayLabel(date, now)
-  clockTimeFormatter ??= new Intl.DateTimeFormat(undefined, { hour: "2-digit", minute: "2-digit", hourCycle: "h23" })
-  const time = clockTimeFormatter.format(date)
+  const time = clockTime(date)
   if (compact) return day === "Today" ? time : `${day} ${time}`
   return `${day}, ${time}`
 }

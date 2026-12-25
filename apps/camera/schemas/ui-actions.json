@@ -3,19 +3,16 @@
     {
       "name": "camera_status",
       "description": "Read camera state",
-      "effect": "read",
       "inputSchema": { "type": "object", "additionalProperties": false, "properties": {} }
     },
     {
       "name": "camera_list",
       "description": "List available cameras",
-      "effect": "read",
       "inputSchema": { "type": "object", "additionalProperties": false, "properties": {} }
     },
     {
       "name": "camera_set_settings",
       "description": "Update active camera settings",
-      "effect": "write",
       "inputSchema": {
         "type": "object",
         "additionalProperties": false,
@@ -41,7 +38,6 @@
     {
       "name": "camera_viewfinder_start",
       "description": "Open camera viewfinder",
-      "effect": "write",
       "inputSchema": {
         "type": "object",
         "additionalProperties": false,
@@ -54,19 +50,16 @@
     {
       "name": "camera_viewfinder_stop",
       "description": "Close camera viewfinder",
-      "effect": "write",
       "inputSchema": { "type": "object", "additionalProperties": false, "properties": {} }
     },
     {
       "name": "camera_preview_frame",
       "description": "Fetch live viewfinder frame",
-      "effect": "read",
       "inputSchema": { "type": "object", "additionalProperties": false, "properties": {} }
     },
     {
       "name": "camera_capture_photo",
       "description": "Take a photo saved to Files",
-      "effect": "write",
       "inputSchema": {
         "type": "object",
         "additionalProperties": false,
@@ -91,7 +84,6 @@
     {
       "name": "camera_capture_video",
       "description": "Record a short video saved to Files",
-      "effect": "write",
       "inputSchema": {
         "type": "object",
         "additionalProperties": false,
@@ -116,7 +108,6 @@
     {
       "name": "camera_gallery",
       "description": "List saved camera photos and videos",
-      "effect": "read",
       "inputSchema": {
         "type": "object",
         "additionalProperties": false,
@@ -128,7 +119,6 @@
     {
       "name": "camera_open_view",
       "description": "Show the viewfinder or the album (saved photos and videos) in the open Camera window",
-      "effect": "write",
       "inputSchema": {
         "type": "object",
         "additionalProperties": false,
@@ -139,7 +129,6 @@
     {
       "name": "camera_read_media",
       "description": "Read a captured file for gallery preview",
-      "effect": "read",
       "inputSchema": {
         "type": "object",
         "required": ["path"],
@@ -152,8 +141,7 @@
     },
     {
       "name": "camera_delete_media",
-      "description": "Delete a captured file",
-      "effect": "write",
+      "description": "Delete a captured file. camera_undo_delete brings it back for 24 hours",
       "inputSchema": {
         "type": "object",
         "required": ["path"],
@@ -162,14 +150,13 @@
       }
     },
     {
-      "name": "camera_set_policy",
-      "description": "Update agent camera access rule",
-      "effect": "write",
+      "name": "camera_undo_delete",
+      "description": "Bring back a file deleted in the last 24 hours",
       "inputSchema": {
         "type": "object",
-        "required": ["allow_agents"],
+        "required": ["path"],
         "additionalProperties": false,
-        "properties": { "allow_agents": { "type": "string", "enum": ["allow", "ask", "deny"] } }
+        "properties": { "path": { "type": "string", "minLength": 1 } }
       }
     }
   ]

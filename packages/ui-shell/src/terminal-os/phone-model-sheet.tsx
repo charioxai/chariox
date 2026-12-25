@@ -1,5 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
+import { ToolbarButton } from "../design-system/ToolbarButton.js"
+import { SheetRow } from "../design-system/SheetRow.js"
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react"
 import { createPortal } from "react-dom"
 import {
@@ -38,6 +40,7 @@ import { ensureHeadStyle, warmHeadStyle } from "./head-style.js"
 import { Icon } from "./icon.js"
 import { LiveKernelStatus, useKernelRoster } from "./kernel-status.js"
 import { pickNewRoomOption } from "./new-room-selection.js"
+import { leaveMoving } from "./phone-leave.js"
 import { createSheetDrag } from "./phone-sheet-drag.js"
 import { ProviderIcon } from "./provider-icon.js"
 import { reportUiError } from "./ui-error.js"
@@ -112,7 +115,7 @@ export type PhoneModelSheetProps =
       readonly onClose: () => void
     }
 
-const phoneModelSheetStyles = `
+export const phoneModelSheetStyles = `
 .terminal-os .phone-model-sheet-scrim {
   position: fixed;
   inset: 0;
@@ -138,13 +141,16 @@ const phoneModelSheetStyles = `
 }
 .terminal-os .phone-model-sheet {
   position: relative;
-  width: 100%;
+  flex: none;
+  width: calc(100% + var(--px) * 2);
   max-width: calc(var(--px) * 540);
   max-height: min(84dvh, 92%);
   display: flex;
   flex-direction: column;
   padding: calc(var(--px) * 10) calc(var(--px) * 16) max(calc(var(--px) * 18), env(safe-area-inset-bottom));
-  border-top: var(--rule);
+  /* The same width all around, or each picture of the sheet takes extra drawing passes; the sides stand just outside the screen. */
+  border: var(--rule);
+  border-bottom-color: transparent !important;
   border-radius: calc(var(--px) * 24) calc(var(--px) * 24) 0 0;
   background: var(--paper);
   color: var(--ink);
@@ -172,16 +178,21 @@ const phoneModelSheetStyles = `
   touch-action: none;
 }
 @media (prefers-reduced-motion: no-preference) {
-  .terminal-os .phone-model-sheet { will-change: transform; }
+  .terminal-os .phone-model-sheet { --sheet-way: 100%; will-change: transform, opacity; animation: phone-sheet-comes var(--move-duration) cubic-bezier(0.22, 1, 0.36, 1); }
   .terminal-os .phone-model-sheet:not([data-sheet-dragging]) {
-    transition: transform calc(var(--desk-slide-duration) * 0.18) cubic-bezier(0.22, 1, 0.36, 1);
-    @starting-style { transform: translate3d(0, 100%, 0); }
+    transition: transform var(--move-duration) cubic-bezier(0.22, 1, 0.36, 1);
   }
   .terminal-os .phone-model-sheet-backdrop { will-change: opacity; }
   .terminal-os .phone-model-sheet-backdrop:not([data-sheet-dragging]) {
-    transition: opacity calc(var(--desk-slide-duration) * 0.18) ease-out;
+    transition: opacity var(--move-duration) ease-out;
     @starting-style { opacity: 0; }
   }
+  @keyframes phone-model-sheet-stays { from, to { opacity: 1; } }
+  @keyframes phone-model-sheet-leaves { to { transform: translate3d(0, 100%, 0); } }
+  @keyframes phone-model-shade-leaves { to { opacity: 0; } }
+  .terminal-os .phone-model-sheet-scrim[data-leaving] { pointer-events: none; animation: phone-model-sheet-stays var(--move-duration) forwards; }
+  .terminal-os .phone-model-sheet-scrim[data-leaving] > .phone-model-sheet { transition: none; animation: phone-model-sheet-leaves var(--move-duration) cubic-bezier(0.3, 0.2, 0.6, 0.9) forwards; }
+  .terminal-os .phone-model-sheet-scrim[data-leaving] > .phone-model-sheet-backdrop { transition: none; animation: phone-model-shade-leaves var(--move-duration) cubic-bezier(0.3, 0.2, 0.6, 0.9) forwards; }
 }
 .terminal-os .phone-model-sheet-close {
   display: grid;
@@ -302,18 +313,18 @@ const WorkspaceSubView = memo(function WorkspaceSubView({ editor, onDone }: { re
       {canCreate || options.length > 0 ? (
         <div role="menu" aria-label="Workspace directories">
           {canCreate ? (
-            <button type="button" role="menuitem" className="phone-model-sheet-row" data-sheet-choice={createDirectory} onClick={() => apply(path, true)}>
+            <SheetRow role="menuitem" data-sheet-choice={createDirectory} onClick={() => apply(path, true)}>
               <span className="phone-model-sheet-row-copy">
                 <span className="phone-model-sheet-model-name"><Icon name="folder" /><strong>{`Create directory: ${path}`}</strong></span>
               </span>
-            </button>
+            </SheetRow>
           ) : null}
           {options.map(option => (
-            <button key={option} type="button" role="menuitemradio" className={`phone-model-sheet-row${option === editor.currentPath ? " selected" : ""}`} data-sheet-choice={option} aria-checked={option === editor.currentPath} onClick={() => apply(option, false)}>
+            <SheetRow key={option} role="menuitemradio" className={`${option === editor.currentPath ? " selected" : ""}`} data-sheet-choice={option} aria-checked={option === editor.currentPath} onClick={() => apply(option, false)}>
               <span className="phone-model-sheet-row-copy">
                 <span className="phone-model-sheet-model-name"><Icon name="folder" /><strong>{option}</strong></span>
               </span>
-            </button>
+            </SheetRow>
           ))}
         </div>
       ) : null}
@@ -444,6 +455,17 @@ const SheetBody = memo(function SheetBody({
     ensureHeadStyle(target?.ownerDocument, "phone-model-sheet", phoneModelSheetStyles)
   }, [target])
 
+  // Before the fit below lets go of the scrim's size: on its way out the sheet keeps the place it had.
+  useLayoutEffect(() => {
+    const scrim = scrimRef.current, sheet = sheetRef.current
+    if (!scrim || !sheet) return
+    return () => {
+      const place = scrim.getAttribute("style"), body = sheet.querySelector<HTMLElement>(".phone-model-sheet-body")
+      if (sheet.dataset.sheetGone !== undefined) { delete sheet.dataset.sheetGone; return }
+      leaveMoving(scrim, { ...(body ? { scroller: body } : {}), dress: () => { if (place) scrim.setAttribute("style", place); return () => {} } })
+    }
+  }, [target])
+
   // Size the fixed scrim directly to the visual viewport so the bottom-aligned sheet (and its workspace path input) stays above
   // the on-screen keyboard under both resizes-visual and kiosk resizes-content (where .shell has contain: layout and .terminal-os
   // stays locked at its pre-keyboard height). Skip redundant Frame-1 inline writes only when the actual containing block matches
@@ -559,13 +581,13 @@ const SheetBody = memo(function SheetBody({
             onLostPointerCapture={dragRef.current.onLostPointerCapture}
           >
             {activeSetting ? (
-              <button type="button" className="phone-model-sheet-close phone-model-sheet-back" data-action="back-phone-model-sheet" aria-label="Back" onClick={() => setSubKey(null)}>
+              <ToolbarButton className="phone-model-sheet-close phone-model-sheet-back" data-action="back-phone-model-sheet" label="Back" onClick={() => setSubKey(null)}>
                 <Icon name="chevron" />
-              </button>
+              </ToolbarButton>
             ) : (
-              <button type="button" className="phone-model-sheet-close" data-action="close-phone-model-sheet" aria-label="Close" onClick={onClose}>
+              <ToolbarButton className="phone-model-sheet-close" data-action="close-phone-model-sheet" label="Close" onClick={onClose}>
                 <Icon name="close" />
-              </button>
+              </ToolbarButton>
             )}
             <span className="phone-model-sheet-title">{activeSetting ? activeSetting.label : "Select model"}</span>
             <span aria-hidden="true" />
@@ -582,13 +604,12 @@ const SheetBody = memo(function SheetBody({
                   ) : (
                     <>
                       {activeSetting.choices?.map(option => (
-                        <button
+                        <SheetRow
                           key={option.value}
-                          type="button"
                           role="menuitemradio"
                           aria-checked={option.selected}
                           data-sheet-choice={option.value}
-                          className={`phone-model-sheet-row${option.selected ? " selected" : ""}`}
+                          className={`${option.selected ? " selected" : ""}`}
                           disabled={option.disabled}
                           onClick={() => {
                             activeSetting.onChoose?.(option.value)
@@ -603,14 +624,12 @@ const SheetBody = memo(function SheetBody({
                             </span>
                             {option.caption ? <small className="phone-model-sheet-caption">{option.caption}</small> : null}
                           </span>
-                        </button>
+                        </SheetRow>
                       ))}
                       {activeSetting.footerAction ? (
-                        <button
-                          type="button"
+                        <SheetRow
                           role="menuitem"
                           data-action={activeSetting.footerAction.action}
-                          className="phone-model-sheet-row"
                           onClick={activeSetting.footerAction.onClick}
                         >
                           <span className="phone-model-sheet-row-copy">
@@ -620,7 +639,7 @@ const SheetBody = memo(function SheetBody({
                             </span>
                             {activeSetting.footerAction.caption ? <small className="phone-model-sheet-caption">{activeSetting.footerAction.caption}</small> : null}
                           </span>
-                        </button>
+                        </SheetRow>
                       ) : null}
                     </>
                   )}
@@ -641,16 +660,15 @@ const SheetBody = memo(function SheetBody({
                           const isSelected = choice.provider === selectedBackend && (choice.model === selectedModel || choice.catalogId === selectedModel)
                           const caption = modelCaption(choice)
                           return (
-                            <button
+                            <SheetRow
                               key={choice.key}
-                              type="button"
                               role="menuitemradio"
                               aria-checked={isSelected}
                               data-sheet-model={choice.model}
                               data-provider={choice.provider}
                               data-service={choice.serviceId}
                               data-catalog-id={choice.catalogId}
-                              className={`phone-model-sheet-row${isSelected ? " selected" : ""}`}
+                              className={`${isSelected ? " selected" : ""}`}
                               onMouseDown={event => event.preventDefault()}
                               onClick={() => {
                                 onChooseModel({ provider: choice.provider, model: choice.model, catalogId: choice.catalogId })
@@ -664,7 +682,7 @@ const SheetBody = memo(function SheetBody({
                                 </span>
                                 {caption ? <small className="phone-model-sheet-caption">{caption}</small> : null}
                               </span>
-                            </button>
+                            </SheetRow>
                           )
                         })}
                       </div>
@@ -674,20 +692,20 @@ const SheetBody = memo(function SheetBody({
                 {primarySettings.length > 0 ? (
                   <div className="phone-model-sheet-card">
                     {primarySettings.map(row => (
-                      <button key={row.key} type="button" className="phone-model-sheet-row" data-sheet-setting={row.key} disabled={row.disabled} onClick={() => openSetting(row)}>
+                      <SheetRow key={row.key} data-sheet-setting={row.key} disabled={row.disabled} onClick={() => openSetting(row)}>
                         <span>{row.label}</span>
                         <span className="phone-model-sheet-setting-right"><span className="phone-model-sheet-value">{row.value}</span><Icon name="chevron" /></span>
-                      </button>
+                      </SheetRow>
                     ))}
                   </div>
                 ) : null}
                 {contextSettings.length > 0 ? (
                   <div className="phone-model-sheet-card">
                     {contextSettings.map(row => (
-                      <button key={row.key} type="button" className="phone-model-sheet-row" data-sheet-setting={row.key} disabled={row.disabled} onClick={() => openSetting(row)}>
+                      <SheetRow key={row.key} data-sheet-setting={row.key} disabled={row.disabled} onClick={() => openSetting(row)}>
                         <span>{row.label}</span>
                         <span className="phone-model-sheet-setting-right"><span className="phone-model-sheet-value">{row.value}</span><Icon name="chevron" /></span>
-                      </button>
+                      </SheetRow>
                     ))}
                   </div>
                 ) : null}

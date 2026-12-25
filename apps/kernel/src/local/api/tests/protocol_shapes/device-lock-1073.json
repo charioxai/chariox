@@ -1,0 +1,41 @@
+{
+  "lock_state_locked_with_sound": {
+    "Device": {
+      "result": {
+        "op": "lock",
+        "lock": {
+          "pin_configured": true,
+          "pin_length": 4,
+          "locked": true,
+          "chariox_locked": true,
+          "shell_locked": false,
+          "screen_blanked": false,
+          "failed_attempts": 0,
+          "enforced_for_client": true,
+          "do_not_disturb": false,
+          "sound": {
+            "title": "One",
+            "line": "The Tones",
+            "playing": true
+          }
+        }
+      }
+    }
+  },
+  "pause_request": {
+    "Device": {
+      "command": {
+        "op": "lock",
+        "action": "pause_sound"
+      }
+    }
+  },
+  "resume_request": {
+    "Device": {
+      "command": {
+        "op": "lock",
+        "action": "resume_sound"
+      }
+    }
+  }
+}

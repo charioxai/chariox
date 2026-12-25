@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Restart a kernel (row 551): the button and its confirmation, shared by every Machines list (Cloud inventory and the self-hosted paired rows).
+import { ActionButton } from "../design-system/ActionButton.js"
 import { memo, useState } from "react"
 import { kernelSupportsKernelRestart, type KernelId, type OutlineKernel } from "@chariox/terminal-domain"
 import { ActionControl } from "./action-control.js"
@@ -16,14 +17,14 @@ export const KernelRestartButton = memo(function KernelRestartButton({ kernel, r
   const notRestarted = state.refused.has(kernel.id) && !busy
   if (!busy && !kernelSupportsKernelRestart(kernel)) return null
   return <>
-    <ActionControl action="kernel.restart"><button type="button" className="button-secondary" data-action="restart-kernel" data-restart={busy ? "restarting" : "idle"} disabled={busy} aria-label={`Restart ${kernel.name}`} onClick={() => setAsking(true)}>{busy ? "Restarting…" : "Restart"}</button></ActionControl>
+    <ActionControl action="kernel.restart"><ActionButton kind="secondary" data-action="restart-kernel" data-restart={busy ? "restarting" : "idle"} disabled={busy} aria-label={`Restart ${kernel.name}`} onClick={() => setAsking(true)}>{busy ? "Restarting…" : "Restart"}</ActionButton></ActionControl>
     {notRestarted ? <small data-restart-outcome="not-restarted">Not restarted. It keeps running.</small> : null}
     {asking ? <Overlay label="Confirm restart" className="app-popup" layer="app-popup-layer" deferFocus={compact ? "after-transition" : false} onClose={() => setAsking(false)}>
       <div className="app-popup-body">
         <p>Restart {kernel.name}? Its terminals and running agents carry on and its Vault keeps its unlock; open views reconnect.</p>
         <div className="dialog-actions">
-          <ActionControl action="kernel.restart"><button type="button" className="button-secondary" data-action="cancel-restart-kernel" onClick={() => setAsking(false)}>Cancel</button></ActionControl>
-          <ActionControl action="kernel.restart"><button type="button" className="button-inverted" data-action="confirm-restart-kernel" onClick={() => { setAsking(false); void state.restart(kernel.id) }}>Restart</button></ActionControl>
+          <ActionControl action="kernel.restart"><ActionButton kind="secondary" data-action="cancel-restart-kernel" onClick={() => setAsking(false)}>Cancel</ActionButton></ActionControl>
+          <ActionControl action="kernel.restart"><ActionButton kind="inverted" data-action="confirm-restart-kernel" onClick={() => { setAsking(false); void state.restart(kernel.id) }}>Restart</ActionButton></ActionControl>
         </div>
       </div>
     </Overlay> : null}

@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
@@ -178,20 +180,26 @@ function protocolJobs(source) {
       assertNoMasking(kernelCommands, `${job.platform} App routing step`);
       assert.ok(
         kernelCommands.includes(
-          'node scripts/ci-app-summary.mjs --step "Test kernel App routing and durable writer (compile)" --kind cargo -- cargo test --locked -p chariox-kernel --lib --no-run',
+          'node scripts/ci-app-summary.mjs --step "Test kernel App routing and durable writer (compile)" --kind cargo -- cargo test --locked -p chariox-kernel-base -p chariox-kernel-state --lib --no-run',
         ),
-        `${job.platform} must compile kernel libtest in the App routing step`,
+        `${job.platform} must compile kernel-base and kernel-state libtests in the App routing step`,
       );
       assert.ok(
         kernelCommands.includes('scripts/ci/delegated.sh "$@"'),
         `${job.platform} App routing step must delegate Linux kernel tests through scripts/ci/delegated.sh`,
       );
-      assert.ok(
-        kernelCommands.includes(
-          'if ! run_kernel_test node scripts/ci-app-summary.mjs --step "Test kernel App routing and durable writer" --kind cargo --filter "$app_kernel_filter" -- cargo test --locked -p chariox-kernel --lib "$app_kernel_filter" -- --test-threads=1; then',
-        ),
-        `${job.platform} must execute each filtered kernel App routing and durable-writer suite`,
-      );
+      for (const expectedLoopCmd of [
+        'if ! run_kernel_test node scripts/ci-app-summary.mjs --step "Test kernel-base App routing and durable writer" --kind cargo --filter "$app_kernel_filter" -- cargo test --locked -p chariox-kernel-base --lib "$app_kernel_filter" -- --test-threads=1; then',
+        'if ! run_kernel_test node scripts/ci-app-summary.mjs --step "Test kernel-state App routing and durable writer" --kind cargo --filter "$app_kernel_filter" -- cargo test --locked -p chariox-kernel-state --lib "$app_kernel_filter" -- --test-threads=1; then',
+        'if ! run_kernel_test node scripts/ci-app-summary.mjs --step "Test kernel App routing and durable writer (state group)" --kind cargo --filter "$app_kernel_filter" -- cargo test --locked -p chariox-kernel --lib --no-default-features --features test-group-state "$app_kernel_filter" -- --test-threads=1; then',
+        'if ! run_kernel_test node scripts/ci-app-summary.mjs --step "Test kernel App routing and durable writer (runtime group)" --kind cargo --filter "$app_kernel_filter" -- cargo test --locked -p chariox-kernel --lib --no-default-features --features test-group-runtime "$app_kernel_filter" -- --test-threads=1; then',
+        'if ! run_kernel_test node scripts/ci-app-summary.mjs --step "Test kernel App routing and durable writer (surface group)" --kind cargo --filter "$app_kernel_filter" -- cargo test --locked -p chariox-kernel --lib --no-default-features --features test-group-surface "$app_kernel_filter" -- --test-threads=1; then',
+      ]) {
+        assert.ok(
+          kernelCommands.includes(expectedLoopCmd),
+          `${job.platform} must execute each filtered kernel App routing and durable-writer suite: ${expectedLoopCmd}`,
+        );
+      }
       for (const filter of ['runtime::app_control::', 'runtime::app_files_broker::tests::', 'durable_state::']) {
         assert.ok(
           kernelCommands.some(line => line.includes(filter)),
@@ -205,17 +213,17 @@ function protocolJobs(source) {
       const swapIndex = job.steps.findIndex(step => step.name === 'Add swap for the kernel test build');
       assert.ok(swapIndex >= 0 && swapIndex < kernelIndex, 'Linux components job must add swap before kernel libtest');
       assert.ok(contract, `${job.platform} must run protocol and catalog assertions`);
-      const summaryRun = (filter, command) =>
-        `if ! run_kernel_test node scripts/ci-app-summary.mjs --step "Check shared protocol snapshots and terminal catalog" --kind cargo --filter "${filter}" -- cargo test --locked -p chariox-kernel --lib ${command} -- --test-threads=1; then`;
+      const summaryRun = (pkg, filter, command) =>
+        `if ! run_kernel_test node scripts/ci-app-summary.mjs --step "Check shared protocol snapshots and terminal catalog" --kind cargo --filter "${filter}" -- cargo test --locked -p ${pkg} --lib ${command} -- --test-threads=1; then`;
       assert.deepEqual(
         logicalCommands(contract),
         [
           ...RUN_KERNEL_TEST,
           'app_protocol_failures=0',
-          summaryRun('protocol_shapes', 'protocol_shapes'),
+          summaryRun('chariox-kernel', 'protocol_shapes', '--no-default-features --features test-group-surface protocol_shapes'),
           'app_protocol_failures=1',
           'fi',
-          summaryRun('terminal_command_catalog::tests::', 'terminal_command_catalog::tests::'),
+          summaryRun('chariox-kernel-state', 'terminal_command_catalog::tests::', 'terminal_command_catalog::tests::'),
           'app_protocol_failures=1',
           'fi',
           'exit "$app_protocol_failures"',
@@ -270,6 +278,7 @@ test('App components workflow runs on pushes to main as well as pull requests', 
     'docker/publication/Dockerfile',
     'fixtures/**',
     'patches/**',
+    '.cargo/**',
     'rust-toolchain.toml',
     'scripts/ci/delegated.sh',
     'scripts/generate-protocol-versions.mjs',
@@ -311,8 +320,8 @@ test('App components workflow runs on pushes to main as well as pull requests', 
     'fixtures/protocol-hash-pins.json',
     'docker/publication/Dockerfile',
     'packages/kernel-client/src/kernel-types.ts',
-    'apps/kernel/src/local/api/types.rs',
-    'apps/kernel/src/transport/relay_peer.rs',
+    'apps/kernel/base/src/local/api/types.rs',
+    'apps/kernel/base/src/transport/relay_peer.rs',
   ]);
   for (const match of generatorSource.matchAll(/"((?:fixtures|apps\/kernel|packages\/kernel-client|docker)\/[^"]+)"/g)) {
     checkedPaths.add(match[1]);
@@ -398,6 +407,11 @@ if (process.env.CI_TEST_CARGO_FAIL_FILTER && args.includes(process.env.CI_TEST_C
   process.stdout.write('failures:\\n    ' + testName + '\\n\\n');
   process.stdout.write('test result: FAILED. 0 passed; 1 failed; 0 ignored\\n');
   process.exit(101);
+}
+if (!args.includes('--no-run')) {
+  process.stdout.write('running 1 test\\n');
+  process.stdout.write('test stub_ok ... ok\\n\\n');
+  process.stdout.write('test result: ok. 1 passed; 0 failed; 0 ignored\\n');
 }
 `;
   const delegatedStub = `#!/usr/bin/env node
@@ -570,21 +584,21 @@ test('a failing protocol_shapes test still runs terminal_command_catalog and rec
     failingTest: 'local::api::tests::protocol_shapes::snapshot_matches',
   });
   assert.notEqual(result.status, 0);
-  const filtersRun = calls.map(args => args[args.indexOf('--lib') + 1]);
+  const filtersRun = calls.map(args => args[args.indexOf('--') - 1]);
   assert.deepEqual(filtersRun, ['protocol_shapes', 'terminal_command_catalog::tests::']);
   assert.match(summaryText, /local::api::tests::protocol_shapes::snapshot_matches/);
 });
 
 test('masking filtered kernel test failures with || true is detected', t => {
-  const target = 'if ! run_kernel_test node scripts/ci-app-summary.mjs --step "Test kernel App routing and durable writer" --kind cargo --filter "$app_kernel_filter" -- cargo test --locked -p chariox-kernel --lib "$app_kernel_filter" -- --test-threads=1; then';
+  const target = 'if ! run_kernel_test node scripts/ci-app-summary.mjs --step "Test kernel-state App routing and durable writer" --kind cargo --filter "$app_kernel_filter" -- cargo test --locked -p chariox-kernel-state --lib "$app_kernel_filter" -- --test-threads=1; then';
   const wrong = workflow.replace(
     target,
-    'if ! (run_kernel_test node scripts/ci-app-summary.mjs --step "Test kernel App routing and durable writer" --kind cargo --filter "$app_kernel_filter" -- cargo test --locked -p chariox-kernel --lib "$app_kernel_filter" -- --test-threads=1 || true); then',
+    'if ! (run_kernel_test node scripts/ci-app-summary.mjs --step "Test kernel-state App routing and durable writer" --kind cargo --filter "$app_kernel_filter" -- cargo test --locked -p chariox-kernel-state --lib "$app_kernel_filter" -- --test-threads=1 || true); then',
   );
   assert.notEqual(wrong, workflow);
-  const { result } = runRoutingStepWithStubCargo(t, wrong, 'runtime::app_control::');
+  const { result } = runRoutingStepWithStubCargo(t, wrong, 'runtime::app_publisher_control::');
   assert.equal(result.status, 0, 'the mutated workflow silently masks failure');
-  const { result: realResult } = runRoutingStepWithStubCargo(t, workflow, 'runtime::app_control::');
+  const { result: realResult } = runRoutingStepWithStubCargo(t, workflow, 'runtime::app_publisher_control::');
   assert.notEqual(realResult.status, 0, 'the real workflow fails nonzero on the same failing filter');
 });
 
@@ -614,8 +628,8 @@ test('excluding the macOS native job is detected', () => {
 for (const [label, command, validate] of [
   ['non-test kernel binaries', 'cargo check --locked -p chariox-kernel --bin chariox-kernel --bin chariox-cli', nativeJobs],
   ['native dispatch', 'run_kernel_test node scripts/ci-app-summary.mjs --step "Test native CLI developer dispatch" --kind cargo -- cargo test --locked -p chariox-kernel --bin chariox-cli app_developer::tests::', nativeJobs],
-  ['protocol snapshots', 'if ! run_kernel_test node scripts/ci-app-summary.mjs --step "Check shared protocol snapshots and terminal catalog" --kind cargo --filter "protocol_shapes" -- cargo test --locked -p chariox-kernel --lib protocol_shapes -- --test-threads=1; then', protocolJobs],
-  ['terminal catalog', 'if ! run_kernel_test node scripts/ci-app-summary.mjs --step "Check shared protocol snapshots and terminal catalog" --kind cargo --filter "terminal_command_catalog::tests::" -- cargo test --locked -p chariox-kernel --lib terminal_command_catalog::tests:: -- --test-threads=1; then', protocolJobs],
+  ['protocol snapshots', 'if ! run_kernel_test node scripts/ci-app-summary.mjs --step "Check shared protocol snapshots and terminal catalog" --kind cargo --filter "protocol_shapes" -- cargo test --locked -p chariox-kernel --lib --no-default-features --features test-group-surface protocol_shapes -- --test-threads=1; then', protocolJobs],
+  ['terminal catalog', 'if ! run_kernel_test node scripts/ci-app-summary.mjs --step "Check shared protocol snapshots and terminal catalog" --kind cargo --filter "terminal_command_catalog::tests::" -- cargo test --locked -p chariox-kernel-state --lib terminal_command_catalog::tests:: -- --test-threads=1; then', protocolJobs],
 ]) {
   test(`commenting out ${label} is detected`, () => {
     const wrong = workflow.replace(command, `# ${command}`);
@@ -648,7 +662,7 @@ test('masking the native dispatch, protocol snapshots, terminal catalog or kerne
     'terminal catalog',
   );
   assert.throws(
-    () => protocolJobs(appendToCommand(workflow, 'cargo test --locked -p chariox-kernel --lib --no-run', ' || true')),
+    () => protocolJobs(appendToCommand(workflow, 'cargo test --locked -p chariox-kernel-base -p chariox-kernel-state --lib --no-run', ' || true')),
     'kernel compile',
   );
   assert.throws(

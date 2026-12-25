@@ -79,7 +79,7 @@ export const RoomWorkflowRows = memo(function RoomWorkflowRows({ controller, lis
     return () => host.removeEventListener("workflow-command", onCommand)
   })
   return <div ref={rowsRef} className="inner-panel-content room-section-items" role="group" aria-label="Room workflows" data-room-workflow-rows>
-    {bridgeLoadFailed ? <div className="workflow-settings"><ChunkLoadFailed message="Workflows did not load." /></div> : null}
+    {bridgeLoadFailed ? <div className="workflow-settings" data-chunk-failed><ChunkLoadFailed message="Workflows did not load." /></div> : null}
     {rows.map(workflow => <ActionControl key={workflow.id} action="workflow.select"><button type="button" className={`inner-list-row nav-row nav-row-compact room-workflow-row${workflowId === workflow.id ? " active" : ""}`} aria-label={workflow.alias || workflow.id} data-phone-section={`workflow:${workflow.id}`} data-room-workflow={workflow.id} onClick={() => choose(workflow.id)}>
       <span className="compact-item-initial" aria-hidden="true">{(workflow.alias || workflow.id)[0]?.toUpperCase()}</span>
       <span className="room-workflow-content"><span className="room-workflow-primary"><strong>{workflow.alias || workflow.id}</strong></span><span className="room-workflow-stats">{read && "nodes" in workflow ? `${countLabel(workflow.nodes?.length ?? 0, "node")} · ${countLabel(workflow.edges?.length ?? 0, "edge")} · ${countLabel(workflow.endpoints?.length ?? 0, "entry point")}` : "\u00a0"}</span></span>

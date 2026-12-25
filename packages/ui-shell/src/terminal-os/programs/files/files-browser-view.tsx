@@ -21,7 +21,7 @@ export const FilesBrowserView = memo(function FilesBrowserView(props: FilesBrows
       : <DelayedLoadingMark />
   }
   if (state === "failed") {
-    return <div className="workflow-settings" {...(props.ownWindow ? cachedViewMarks("files", true) : {})}><ChunkLoadFailed message="This window did not load." /></div>
+    return <div className="workflow-settings" data-chunk-failed {...(props.ownWindow ? cachedViewMarks("files", true) : {})}><ChunkLoadFailed message="This window did not load." /></div>
   }
   return <state.FilesBrowser {...props} />
 })

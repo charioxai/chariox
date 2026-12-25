@@ -2,11 +2,13 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import test from "node:test"
 import assert from "node:assert/strict"
+import { RelayAccessEndedError } from "@chariox/terminal-domain"
 import {
   bootstrapLocalUiSession,
   connectLocalUi,
   createLocalUiSocketOpener,
   extractAndStripLocalUiTicket,
+  mintLocalUiWsNonce,
   reportCallScreenDrawn,
   type LocalUiHistoryLike,
 } from "./local-ui-session.js"
@@ -119,6 +121,49 @@ test("bootstrapLocalUiSession redeems ticket via POST /v1/local-ui/session and r
   assert.equal(calls.length, 2)
   assert.equal(calls[1]!.method, "GET")
   assert.equal(calls[1]!.url, "http://127.0.0.1:44123/v1/local-ui/session")
+})
+
+const lostOrAnswered = (outcomes: readonly ("lost" | "cut" | number)[]) => {
+  const sent: string[] = []
+  const fetchImpl: typeof fetch = async (_input, init) => {
+    sent.push(`${init?.method} ${typeof init?.body === "string" ? init.body : ""}`.trim())
+    const outcome = outcomes[sent.length - 1] ?? "lost"
+    if (outcome === "lost") throw new TypeError("Failed to fetch")
+    if (outcome === "cut") return new Response("{\"kernel_id\":", { status: 200 })
+    return new Response(JSON.stringify({ kernel_id: "k", daemon_public_key: "p", endpoint_epoch: "e", ws_url: "ws://127.0.0.1:44123/v1/browser", ws_nonce: `nonce-${sent.length}`, cloud_origin: null }), { status: outcome })
+  }
+  return { sent, fetchImpl }
+}
+
+test("row 1708: a sign-in answer the network lost is asked for again with the same ticket", async () => {
+  const { sent, fetchImpl } = lostOrAnswered(["lost", "cut", 200])
+  const replaced: string[] = []
+  const boot = await bootstrapLocalUiSession(makeLocation("http://127.0.0.1:44123/terminal?local_ui=1#local_ui_ticket=boot-1"), { replaceState: (_d, _u, url) => { replaced.push(String(url)) } }, fetchImpl, [0, 0, 0])
+  assert.equal(boot.wsNonce, "nonce-3")
+  assert.deepEqual(sent, Array(3).fill('POST {"ticket":"boot-1"}'))
+  assert.ok(replaced.every(url => !url.includes("boot-1")), "the ticket stays out of the address")
+})
+
+test("row 1708: when every answer is lost, Reload finds the ticket in the hash again", async () => {
+  const { sent, fetchImpl } = lostOrAnswered([])
+  // As in a page: the location follows the history.
+  let location = makeLocation("http://127.0.0.1:44123/terminal?local_ui=1#local_ui_ticket=boot-2")
+  const live = new Proxy({} as LocalUiLocationLike, { get: (_t, key) => location[key as keyof LocalUiLocationLike] })
+  const history: LocalUiHistoryLike = { replaceState: (_d, _u, url) => { location = makeLocation(new URL(String(url), location.origin).href) } }
+  await assert.rejects(bootstrapLocalUiSession(live, history, fetchImpl, [0]), /Failed to fetch/)
+  assert.equal(sent.length, 2)
+  assert.equal(location.hash, "#local_ui_ticket=boot-2")
+  assert.equal(location.search, "?local_ui=1", "never in the part the server sees")
+  assert.equal((await bootstrapLocalUiSession(live, history, lostOrAnswered([200]).fetchImpl, [])).kernelId, "k")
+  assert.equal(location.hash, "")
+})
+
+test("row 1708: a refusal is an answer: it is not asked for again and the used ticket does not come back", async () => {
+  const { sent, fetchImpl } = lostOrAnswered([403])
+  const replaced: string[] = []
+  await assert.rejects(bootstrapLocalUiSession(makeLocation("http://127.0.0.1:44123/terminal?local_ui=1#local_ui_ticket=boot-3"), { replaceState: (_d, _u, url) => { replaced.push(String(url)) } }, fetchImpl, [0, 0]), /403/)
+  assert.equal(sent.length, 1)
+  assert.ok(replaced.every(url => !url.includes("boot-3")))
 })
 
 test("reportCallScreenDrawn posts the card and its age to the page's own kernel and never fails a call", async t => {
@@ -344,11 +389,80 @@ test("the local connection supplies one direct machine and no hosted identity", 
   assert.equal(await connection.identity.principal(), "local-ui:local-machine")
   assert.equal(connection.localKernelId, "local-machine")
   assert.deepEqual(await connection.directory.list(), [
-    { kernelId: "local-machine", displayName: "This device", issuer: "kernel", presence: "online" },
+    { kernelId: "local-machine", displayName: "This device", issuer: "local", presence: "online" },
   ])
   assert.equal(connection.linkCarriers.snapshot()[0]?.carrier, "direct")
   assert.deepEqual(requests, [location.origin + "/v1/local-ui/session"])
 })
+
+test("the calls and the lock of the page's first answer go to the shell, and an older kernel names neither", async t => {
+  const document = { defaultView: { location: new URL("http://127.0.0.1:44123/terminal?local_ui=1") } } as unknown as Document
+  const answer = { kernel_id: "local-machine", daemon_public_key: "test-public-key", endpoint_epoch: "first", ws_url: "ws://127.0.0.1:44123/v1/browser", cloud_origin: null }
+  const openLink = (() => { throw new Error("no link is needed to know of a call") }) as unknown as NonNullable<Parameters<typeof connectLocalUi>[1]>
+  for (const named of [[{ card_id: "call-ring-c1" }], [], undefined]) {
+    t.mock.method(globalThis, "fetch", async () => Response.json({ ...answer, ringing_calls: named }))
+    assert.deepEqual((await connectLocalUi(document, openLink)).ringingCalls, named)
+  }
+  for (const lock of [{ locked: true }, undefined]) {
+    t.mock.method(globalThis, "fetch", async () => Response.json({ ...answer, screen_lock: lock }))
+    assert.deepEqual((await connectLocalUi(document, openLink)).screenLock, lock)
+  }
+})
+
+test("the page works on over the connection that named its account, and later links get their own", async t => {
+  const location = new URL("http://127.0.0.1:44123/terminal?local_ui=1")
+  t.mock.method(globalThis, "fetch", async () => Response.json({
+    kernel_id: "local-machine", daemon_public_key: "test-public-key", endpoint_epoch: "first", ws_url: "ws://127.0.0.1:44123/v1/browser", cloud_origin: null,
+  }))
+  const opened: { asked: number; closed: boolean }[] = []
+  const openLink = (() => {
+    const state = { asked: 0, closed: false }
+    opened.push(state)
+    return {
+      send: async () => { state.asked++; return { CloudRelayStatus: { profile: { user_id: "person-1" } } } },
+      status: () => ({ state: "ready" }), onStatus: () => () => {}, onEvent: () => () => {},
+      close: async () => { state.closed = true },
+    }
+  }) as unknown as NonNullable<Parameters<typeof connectLocalUi>[1]>
+  const connection = await connectLocalUi({ defaultView: { location } } as unknown as Document, openLink)
+  await connection.identity.principal()
+  await new Promise(resolve => setTimeout(resolve, 0))
+  assert.deepEqual(opened, [{ asked: 1, closed: false }], "one connection asks whose page it is and stays open")
+  const working = connection.openKernelLink(connection.localKernelId)
+  assert.equal(opened.length, 1, "the page works on over the same connection")
+  connection.openKernelLink(connection.localKernelId)
+  assert.equal(opened.length, 2, "a further link is a connection of its own")
+  await working.close()
+  assert.deepEqual(opened.map(link => link.closed), [true, false])
+  connection.openKernelLink(connection.localKernelId)
+  assert.equal(opened.length, 3, "a closed first connection is not handed out again")
+})
+
+for (const [state, kept] of [["connecting", true], ["ready", true], ["reconnecting", true], ["needs-update", true], ["unreachable", false], ["access-expired", false]] as const) {
+  test(`a first connection that is ${state} when the shell opens is ${kept ? "handed on" : "closed and replaced by a new one"}`, async t => {
+    const location = new URL("http://127.0.0.1:44123/terminal?local_ui=1")
+    t.mock.method(globalThis, "fetch", async () => Response.json({
+      kernel_id: "local-machine", daemon_public_key: "test-public-key", endpoint_epoch: "first", ws_url: "ws://127.0.0.1:44123/v1/browser", cloud_origin: null,
+    }))
+    const opened: { state: string; closed: boolean }[] = []
+    const openLink = (() => {
+      const link = { state: opened.length === 0 ? state : "ready", closed: false }
+      opened.push(link)
+      return {
+        send: async () => { if (!kept && link === opened[0]) throw new Error("connection refused"); return { CloudRelayStatus: { profile: null } } },
+        status: () => ({ state: link.state }), onStatus: () => () => {}, onEvent: () => () => {},
+        close: async () => { link.closed = true },
+      }
+    }) as unknown as NonNullable<Parameters<typeof connectLocalUi>[1]>
+    const connection = await connectLocalUi({ defaultView: { location } } as unknown as Document, openLink)
+    await connection.identity.principal()
+    const link = connection.openKernelLink(connection.localKernelId)
+    assert.deepEqual(opened, kept ? [{ state, closed: false }] : [{ state, closed: true }, { state: "ready", closed: false }])
+    assert.deepEqual(await link.send({ RelayStatus: null }), { CloudRelayStatus: { profile: null } }, "the shell's connection answers")
+    connection.openKernelLink(connection.localKernelId)
+    assert.equal(opened.length, kept ? 2 : 3, "a further link is a connection of its own")
+  })
+}
 
 test("row 1374: the local page's Browser connects straight to this device's kernel and asks no other site", async t => {
   const kernelKeys = await createRelayKeypair()
@@ -388,4 +502,24 @@ test("row 1374: the local page's Browser connects straight to this device's kern
   } finally {
     globalThis.WebSocket = before
   }
+})
+
+test("row 1782: mintLocalUiWsNonce throws RelayAccessEndedError when restarted Chariox rejects stale cookie with 403", async () => {
+  const staleFetch: typeof fetch = async () => new Response("missing or invalid local ui session", { status: 403 })
+  await assert.rejects(
+    () => mintLocalUiWsNonce("http://127.0.0.1:44123", staleFetch),
+    error => error instanceof RelayAccessEndedError && /Chariox was restarted/.test(error.message),
+  )
+
+  const originFetch: typeof fetch = async () => new Response("origin is not the local ui origin", { status: 403 })
+  await assert.rejects(
+    () => mintLocalUiWsNonce("http://127.0.0.1:44123", originFetch),
+    error => error instanceof Error && !(error instanceof RelayAccessEndedError),
+  )
+
+  const unavailableFetch: typeof fetch = async () => new Response("unavailable", { status: 503 })
+  await assert.rejects(
+    () => mintLocalUiWsNonce("http://127.0.0.1:44123", unavailableFetch),
+    error => error instanceof Error && !(error instanceof RelayAccessEndedError),
+  )
 })

@@ -2,10 +2,15 @@
 // resolves against the home's name view and the lease's verified cache.
 use super::skill_hook_fakes::{DeliverSkill, PassthroughPolicy, TypedReceipt, TYPED_RECEIPTS};
 use super::*;
+use crate::app::DaemonApp;
+use crate::provider::RuntimeProviderRun;
+use crate::session::unix_epoch_ms;
 use crate::skill::{
     leased_names::{LeasedSkillName, LeasedSkillNames},
     v2::{SkillScope, SkillState, SkillTransferEntry, SkillTransferManifest},
 };
+use chariox_kernel_base::app::provider_output_claude_native::permission::timestamp_millis;
+use std::fs;
 
 const BODY_MARKER: &str = "WORKER-TYPED-BODY-MARKER-31";
 

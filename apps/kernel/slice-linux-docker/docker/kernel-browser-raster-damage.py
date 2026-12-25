@@ -20,11 +20,16 @@ class RasterComparison:
     # Keep both immutable byte strings alive across the synchronous C compares.
     # Avoid copying two complete rasters into Python row/band slices.
     def __init__(self, previous, raw):
+        if not isinstance(previous, bytes) or not isinstance(raw, bytes) or len(previous) != len(raw):
+            raise ValueError('raster comparison buffers')
         self.previous, self.raw = previous, raw
+        self.length = len(raw)
         self.before = ctypes.cast(ctypes.c_char_p(previous), ctypes.c_void_p).value
         self.after = ctypes.cast(ctypes.c_char_p(raw), ctypes.c_void_p).value
 
     def equal(self, start, end):
+        if start < 0 or end < start or end > self.length:
+            raise ValueError('raster comparison bounds')
         return _memcmp(self.before+start, self.after+start, end-start) == 0
 
 
@@ -33,6 +38,8 @@ class RasterFingerprint:
     # never authorize reuse. A collision cannot suppress change: changed_bands
     # drives publication; this signature is only a scheduling hint.
     def __init__(self, width, height):
+        if type(width) is not int or type(height) is not int or width <= 0 or height <= 0:
+            raise ValueError('fingerprint raster geometry')
         self.width, self.height = width, height
         self.band = width*4*64
         self.previous = None
@@ -41,7 +48,7 @@ class RasterFingerprint:
         self.changed_bands = []
 
     def update(self, raw):
-        if len(raw) != self.width*self.height*4:
+        if not isinstance(raw, bytes) or len(raw) != self.width*self.height*4:
             raise ValueError('fingerprint raster size')
         compare = RasterComparison(self.previous, raw) if self.previous is not None else None
         digests = []
@@ -65,7 +72,12 @@ class RasterFingerprint:
 def raster_payload(previous, raw, width, height, event_area, fingerprint=None):
     # XDamage wakes capture only. A paint can land after draining those events
     # but before XShmGetImage, so event_area cannot bound this raster's changes.
-    if previous is None or len(previous) != len(raw):
+    if type(width) is not int or type(height) is not int or width <= 0 or height <= 0:
+        raise ValueError('raster payload geometry')
+    expected = width*height*4
+    if not isinstance(raw, bytes) or len(raw) != expected:
+        raise ValueError('raster payload size')
+    if previous is None or not isinstance(previous, bytes) or len(previous) != expected:
         return None, raw
     stride = width*4
     compare = RasterComparison(previous, raw)
@@ -139,8 +151,28 @@ def raster_payload(previous, raw, width, height, event_area, fingerprint=None):
 
 
 # MP-10/MP-11: private native geometry, no arbitrary desktop allocation.
-def capture_geometry_allowed(width, height):
-    return type(width) is int and type(height) is int and (width, height) in ((1280,800),(2560,1600),(1920,1080))
+def capture_geometry_allowed(width, height, desktop=False):
+    if type(width) is not int or type(height) is not int:
+        return False
+    if desktop:
+        return 2 <= width <= 2560 and 2 <= height <= 2816 and width % 2 == 0 and height % 2 == 0
+    return (width, height) in ((1280,800),(2560,1600),(1920,1080))
+
+
+def clip_desktop_masks(raw_masks, width, height, root_width, root_height):
+    """Validate masks against root geometry and clip them to the even capture rectangle."""
+    clipped = []
+    for mask in raw_masks:
+        if not isinstance(mask, (list, tuple)) or len(mask) != 4:
+            raise ValueError('fill geometry unavailable')
+        rx, ry, rw, rh = mask
+        if any(type(v) is not int for v in (rx, ry, rw, rh)) or rx < 0 or ry < 0 or rw < 1 or rh < 1 or rx + rw > root_width or ry + rh > root_height:
+            raise ValueError('fill geometry unavailable')
+        x1 = min(rx + rw, width)
+        y1 = min(ry + rh, height)
+        if x1 > rx and y1 > ry:
+            clipped.append([rx, ry, x1 - rx, y1 - ry])
+    return clipped
 
 # MP-08/MP-10: an admitted input wake changes cadence only. No damage, no
 # readback; expiry prevents one key from disabling normal frame coalescing.

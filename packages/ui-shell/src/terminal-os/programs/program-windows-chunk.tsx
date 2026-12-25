@@ -14,8 +14,8 @@ import { filesBrowserChunk } from "./files/files-browser-chunk.js"
 
 type Windows = typeof import("./program-windows.js")
 type SettingsEntry = typeof import("./settings-window-entry.js")
-const windows = deferredChunk("windows", () => withWindowDecoders(import("./program-windows.js")))
-const settings = deferredChunk("settings", () => withWindowDecoders(import("./settings-window-entry.js")))
+const windows = deferredChunk("windows", () => import("./program-windows.js"), withWindowDecoders)
+const settings = deferredChunk("settings", () => import("./settings-window-entry.js"), withWindowDecoders)
 export const loadWindows = windows.load
 export const loadSettingsWindow = settings.load
 
@@ -58,7 +58,7 @@ export function useCloseShellRegistries(navigator: Navigator): void {
 
 function renderChunk<M>(state: M | "loading" | "failed", cached: CachedWindowKind | undefined, render: (module: M) => ReactNode): ReactNode {
   if (state === "loading") return <LoadingMark {...(cached ? cachedViewMarks(cached, false) : {})} />
-  if (state === "failed") return <div className="workflow-settings" {...(cached ? cachedViewMarks(cached, true) : {})}><ChunkLoadFailed message="This window did not load." /></div>
+  if (state === "failed") return <div className="workflow-settings" data-chunk-failed {...(cached ? cachedViewMarks(cached, true) : {})}><ChunkLoadFailed message="This window did not load." /></div>
   return render(state)
 }
 

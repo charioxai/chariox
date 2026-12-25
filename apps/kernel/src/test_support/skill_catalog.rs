@@ -6,7 +6,7 @@ use crate::skill::v2::{
 
 /// Installs one Chariox skill through the same Preview and Mutate requests a
 /// client sends, and returns the published catalog revision.
-pub(crate) async fn install_skill_through_requests(
+pub async fn install_skill_through_requests(
     router: &CommandRouter,
     name: &str,
     expected_revision: u64,

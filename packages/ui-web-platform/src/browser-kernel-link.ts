@@ -7,6 +7,8 @@ import type { KernelEventContext } from "@chariox/kernel-transport/browser-kerne
 /** The part of `BrowserKernelClient` a link uses; tests stand in for the transport with it. */
 export interface KernelLinkClient {
   readonly localDaemonProtocolVersion: number | undefined
+  /** The kernel's machine display name, known once protocol discovery answers `RelayStatus`. */
+  readonly machineName?: string | null
   /** The kernel's relay public key, known once the control connection is open. */
   readonly relayPublicKey?: string | null
   connect(): Promise<void>
@@ -75,6 +77,7 @@ export function openBrowserKernelLink<TClient extends KernelLinkClient>(kernelId
   readonly publicKeyThumbprint: () => Promise<string>
   readonly createClient: (bootstrap: BrowserKernelBootstrap, refreshBootstrap: () => Promise<BrowserKernelBootstrap>) => TClient
   readonly reconnectDelayMs?: number
+  readonly reconnectCeilingMs?: number
   /** Spreads the pauses so links that lost the relay together do not come back together; a fraction in [0, 1). */
   readonly random?: () => number
   /**
@@ -160,18 +163,25 @@ export function openBrowserKernelLink<TClient extends KernelLinkClient>(kernelId
     if (!deps.pairing) requireWebKernelProtocol(transport.localDaemonProtocolVersion)
   }
   const reconnect = (transport: KernelLinkClient) => {
+    if (reconnectTimer) clearTimeout(reconnectTimer)
     reconnectTimer = null
     if (closed || attempting) return
     attempting = true
     connect(transport).then(
-      () => { attempting = false; failedReconnects = 0; setStatus({ state: "ready", protocol: transport.localDaemonProtocolVersion ?? null }) },
+      () => {
+        attempting = false; failedReconnects = 0
+        const protocol = transport.localDaemonProtocolVersion ?? null
+        const machineName = transport.machineName
+        if (current.state !== "ready" || current.protocol !== protocol || (current.machineName ?? null) !== (machineName ?? null)) setStatus({ state: "ready", protocol, ...(machineName ? { machineName } : {}) })
+      },
       error => {
         attempting = false
         if (closed) return
         if (error instanceof KernelNeedsUpdate || error instanceof RelayAccessEndedError) { setStatus(lost(error)); return }
-        setStatus({ state: "reconnecting", reason: errorReason(error), attemptFailed: true, ...offline() })
+        // A machine slow to answer over a connection that still stands is asked again; its views keep what they have.
+        if (current.state !== "ready") setStatus({ state: "reconnecting", reason: errorReason(error), attemptFailed: true, ...offline() })
         if (closed || attempting || reconnectTimer !== null) return
-        const pause = Math.min((deps.reconnectDelayMs ?? controlReconnectDelayMs) * 2 ** Math.min(failedReconnects++, 10), controlReconnectCeilingMs)
+        const pause = Math.min((deps.reconnectDelayMs ?? controlReconnectDelayMs) * 2 ** Math.min(failedReconnects++, 10), deps.reconnectCeilingMs ?? controlReconnectCeilingMs)
         reconnectTimer = setTimeout(() => reconnect(transport), withRetryJitter(pause, deps.random))
       },
     )
@@ -189,9 +199,11 @@ export function openBrowserKernelLink<TClient extends KernelLinkClient>(kernelId
     transport.onKernelEvent((event, context) => {
       const source = context?.scope === "session" ? { attachmentId: context.attachmentId } : undefined
       for (const handler of eventHandlers) handler(event, source)
+      // The machine's own subscriptions start over when its kernel restarted behind a relay that stayed up: it may be another version now.
+      if (event.event === "transport_resumed" && !source && current.state === "ready") reconnect(transport)
     })
     transport.onControlTransportLost(() => {
-      if (closed || reconnectTimer || attempting) return
+      if (closed || (current.state !== "ready" && (reconnectTimer || attempting))) return
       setStatus({ state: "reconnecting", reason: "The connection to the relay was lost.", ...offline() })
       reconnect(transport)
     })
@@ -200,7 +212,7 @@ export function openBrowserKernelLink<TClient extends KernelLinkClient>(kernelId
   })()
   void client.catch(refuseOpen)
   client.then(
-    connected => setStatus({ state: "ready", protocol: connected.localDaemonProtocolVersion ?? null }),
+    connected => setStatus({ state: "ready", protocol: connected.localDaemonProtocolVersion ?? null, ...(connected.machineName ? { machineName: connected.machineName } : {}) }),
     error => {
       setStatus(lost(error))
       const transport = created
@@ -215,7 +227,6 @@ export function openBrowserKernelLink<TClient extends KernelLinkClient>(kernelId
       return
     }
     if (attempting || current.state !== "reconnecting") return
-    if (reconnectTimer) clearTimeout(reconnectTimer)
     reconnect(created)
   })
   return {

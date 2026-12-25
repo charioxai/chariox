@@ -4,6 +4,7 @@
 // The kernel browser draws it over a page; the shell draws it over the screen while an agent uses the person's UI.
 import { memo } from "react"
 import { IconPointerFilled } from "@tabler/icons-react"
+import "../kernel-browser/browser-styles.js"
 
 export const AgentPointerMark = memo(function AgentPointerMark({ name, color, dimmed = false, left, top, nodeRef }: {
   readonly name: string

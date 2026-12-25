@@ -88,6 +88,7 @@ function token(subject, kind, actions, target, thumbprint) {
 let cloud
 try {
   const relayPort = await freePort()
+  testIssuer.useRelay(`ws://127.0.0.1:${relayPort}`)
   const cloudEnv = await startOwnerCloud({
     realm, relayPort,
     onServer: server => { cloud = server },

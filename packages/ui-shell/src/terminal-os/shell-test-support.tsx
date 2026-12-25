@@ -177,6 +177,10 @@ export class FakeKernel implements KernelLink {
   attachRefusal: string | null = null
   /** The prompt the kernel starts for SubmitPrompt, and (once `openTurn` is set) the open turn its history shows. */
   startedPromptId: string | null = null
+  /** When set, SubmitPrompt returns a Queued outcome (as when the agent is already working). */
+  queuedPromptId: string | null = null
+  /** Shared machine-local UI continuity store (row 1439 / row 1786) for ReadLocalUiState / SaveLocalUiState. */
+  localUiState: { revision: number; state: Record<string, unknown> | null; saves: Record<string, unknown>[] } | null = null
   openTurn: { readonly id: string; readonly text: string } | null = null
   /** What the agent last answered, and the worktree the Room's agents work in. */
   answer = "Real answer with **markdown**"
@@ -228,9 +232,11 @@ export class FakeKernel implements KernelLink {
   /** A Room the kernel created that its Room list does not show yet, as in the moment after creation. */
   lateRoom: { readonly id: string; readonly alias: string; readonly agentId: string; listed: boolean; readonly pinned?: boolean } | null = null
   /** A listed Room nobody works in yet (a shared Room before its first agent). */
-  emptyRoom: { readonly id: string; readonly alias: string } | null = null
+  emptyRoom: { readonly id: string; readonly alias: string; readonly pinned?: boolean } | null = null
   /** Kernel dictation: the model state, what a transcription answers and the audio the kernel received, and a gate that holds transcriptions until it resolves. */
   dictation: { configured: boolean; keyState: "not_required" | "locked" | "missing" | "saved"; service: "local" | "openai" | "elevenlabs"; failure: string | null; partialFailure: string | null; partialTexts: string[]; partialCalls: number; model: "not_downloaded" | "downloading" | "ready" | "failed"; receivedBytes: number; reason: string; text: string; audioBytes: number; transcribeGate: Promise<void> | null; statusGate: Promise<void> | null } = { configured: true, keyState: "missing", service: "local", failure: null, partialFailure: null, partialTexts: [], partialCalls: 0, model: "ready", receivedBytes: 0, reason: "", text: "", audioBytes: 0, transcribeGate: null, statusGate: null }
+  /** The better speech model a phone offers (row 1974); null on a machine with one model. */
+  betterDictation: { state: "not_downloaded" | "downloading" | "unpacking" | "ready" | "failed"; inUse: boolean; smallReady: boolean; onWifi: boolean } | null = null
   /** Kernel voice (P1 Speak): model state, spoken audio bytes, chunk size, and gates for testing mute/cancel. */
   voice: { configured: boolean; keyState: "not_required" | "locked" | "missing" | "saved"; service: "local" | "openai" | "elevenlabs"; localSupported: boolean; failure: string | null; model: "not_downloaded" | "downloading" | "ready" | "failed"; receivedBytes: number; modelSizeBytes: number; reason: string; voice: string | null; language: string | null; sampleRateHz: number; spokenText: string; pcm: Uint8Array; chunkSize: number; speakGate: Promise<void> | null; chunkGate: Promise<void> | null; statusGate: Promise<void> | null; nextUtteranceSeq: number } = { configured: false, keyState: "missing", service: "local", localSupported: true, failure: null, model: "not_downloaded", receivedBytes: 0, modelSizeBytes: 90_177_536, reason: "", voice: "en_US-ljspeech-medium", language: "en", sampleRateHz: 22050, spokenText: "Done.", pcm: new Uint8Array([1, 0, 2, 0, 3, 0, 4, 0]), chunkSize: 128 * 1024, speakGate: null, chunkGate: null, statusGate: null, nextUtteranceSeq: 0 }
   voiceCapabilities: readonly { readonly id: string; readonly display_name: string; readonly capabilities: readonly string[]; readonly configured?: boolean }[] = [
@@ -287,7 +293,7 @@ export class FakeKernel implements KernelLink {
       schema_version: 14, inventory_version: "v", structural_version: "s", activity_revision: "a",
       launch_target: { workspace_id: "workspace-1", worktree_id: "worktree-1", directory: "/work/studio", worktree_label: "studio / main", repository_state: this.launchRepository, git_available: this.gitAvailable },
       projects: [{ id: "p1", name: "Main", kind: "default", workspace_id: "workspace-1", ...(this.mainSecondWorkspace ? { workspace_ids: ["workspace-1", "workspace-2"] } : {}), status: "active", pinned: this.projectPinned }, ...(this.docsProject ? [{ id: "p2", name: "Docs", kind: "named", workspace_id: "workspace-1", status: "active" }] : [])],
-      sessions: [...(this.emptyRoom ? [{ id: this.emptyRoom.id, alias: this.emptyRoom.alias, project_id: "p1", status: "Active", last_activity_at_ms: 4, workflows: [], agents: [] }] : []), ...(this.lateRoom?.listed ? [{ id: this.lateRoom.id, ...(this.lateRoom.pinned === undefined ? {} : { pinned: this.lateRoom.pinned }), alias: this.lateRoom.alias, project_id: "p1", status: "Active", last_activity_at_ms: 6, workflows: [], agents: [{ id: this.lateRoom.agentId, alias: "starter", created_at_ms: 1, activity: { unread_idle_output: false } }] }] : []), {
+      sessions: [...(this.emptyRoom ? [{ ...this.emptyRoom, project_id: "p1", status: "Active", last_activity_at_ms: 4, workflows: [], agents: [] }] : []), ...(this.lateRoom?.listed ? [{ id: this.lateRoom.id, ...(this.lateRoom.pinned === undefined ? {} : { pinned: this.lateRoom.pinned }), alias: this.lateRoom.alias, project_id: "p1", status: "Active", last_activity_at_ms: 6, workflows: [], agents: [{ id: this.lateRoom.agentId, alias: "starter", created_at_ms: 1, activity: { unread_idle_output: false } }] }] : []), {
         id: "room-1", ...(this.roomPinned === null ? {} : { pinned: this.roomPinned }), alias: this.renamedTo ?? "Release", project_id: this.createdProjectId ?? "p1", status: "Active", last_activity_at_ms: 5, repository_state: this.place.repository ?? null,
         activity: { pending_interaction_count: this.pendingInteractions },
         workflows: [{ id: "w1", alias: "Ship it" }],
@@ -618,7 +624,21 @@ export class FakeKernel implements KernelLink {
       // Unfenced with no turn running, the kernel ends the agent's parked tasks and what they hold.
       if (cancel.expected_prompt_id === undefined) { this.agentLiveness = null; return { AgentTaskUpdated: { session_id: cancel.session_id, task: { task_id: "task-1", agent_id: cancel.target_agent_id, state: "cancelled" } } } as T }
       return { PromptCancelled: { cancellation: { prompt: { id: "prompt-1", target_agent_id: (request.CancelActivePrompt as { target_agent_id: string }).target_agent_id, status: "Cancelling" }, started_next: this.stopStartsNext ? { id: "queued-1" } : null } } } as T }
+    if ("SubmitPrompt" in request && this.queuedPromptId) return { PromptSubmitted: { session_id: (request.SubmitPrompt as { session_id: string }).session_id, outcome: { Queued: { prompt: { id: this.queuedPromptId } } } } } as T
     if ("SubmitPrompt" in request && this.startedPromptId) return { PromptSubmitted: { session_id: (request.SubmitPrompt as { session_id: string }).session_id, outcome: { Started: { prompt: { id: this.startedPromptId } } } } } as T
+    if ("ReadLocalUiState" in request && this.localUiState) {
+      return { LocalUiStateSnapshot: { revision: this.localUiState.revision, state: this.localUiState.state ? structuredClone(this.localUiState.state) : null } } as T
+    }
+    if ("SaveLocalUiState" in request && this.localUiState) {
+      const body = request.SaveLocalUiState as { expected_revision: number; state: Record<string, unknown> }
+      if (body.expected_revision !== this.localUiState.revision) {
+        throw Object.assign(new Error("conflict"), { code: "local_ui_state_conflict" })
+      }
+      this.localUiState.revision += 1
+      this.localUiState.state = structuredClone(body.state)
+      this.localUiState.saves.push(structuredClone(body.state))
+      return { LocalUiStateSaved: { revision: this.localUiState.revision } } as T
+    }
     if ("ListKernelAccessGrants" in request) return { KernelAccessGrantsListed: { grants: this.accessGrants, sudo_turns: this.sudoWindows } } as T
     if ("ExtendKernelSudo" in request) { this.sudoWindows = this.sudoWindows.map(item => ({ ...(item as object), revision: 8, duration_minutes: 120 })); return { KernelSudoExtended: {} } as T }
     if ("RevokeKernelAccessGrant" in request) {
@@ -721,7 +741,7 @@ export class FakeKernel implements KernelLink {
         return { Assistants: { result: { kind: "created", assistant: created } } }
       }
       case "ensure_default": {
-        const existing = this.assistants.find(item => item.is_default) ?? this.assistants[0]
+        const existing = this.assistants.find(item => item.is_default)
         if (existing) return { Assistants: { result: { kind: "ensured", assistant: existing, created: false } } }
         const created = makeAssistant(command, true)
         this.assistants = [...this.assistants, created]
@@ -763,11 +783,16 @@ export class FakeKernel implements KernelLink {
     }
   }
   private async answerDictation(command: Record<string, unknown>) {
-    const state = this.dictation
-    const status = () => ({ Dictation: { result: { event: "status", status: { configured: state.configured, key_state: state.service === "local" ? "not_required" : state.keyState, service: state.service, vault_key: state.service === "local" ? null : `dictation-user-${state.service}`, model_id: "whisper-base-q5_1", model_size_bytes: 59_707_625, languages: ["en"], auto_detect: false, languages_chosen: false, model: state.model === "downloading" ? { state: "downloading", received_bytes: state.receivedBytes, total_bytes: 59_707_625 } : state.model === "failed" ? { state: "failed", reason: state.reason } : { state: state.model } } } } })
+    const state = this.dictation, better = this.betterDictation
+    const status = () => ({ Dictation: { result: { event: "status", status: { configured: state.configured, key_state: state.service === "local" ? "not_required" : state.keyState, service: state.service, vault_key: state.service === "local" ? null : `dictation-user-${state.service}`, model_id: "whisper-base-q5_1", model_size_bytes: 59_707_625, languages: ["en"], auto_detect: false, languages_chosen: false, model: state.model === "downloading" ? { state: "downloading", received_bytes: state.receivedBytes, total_bytes: 59_707_625 } : state.model === "failed" ? { state: "failed", reason: state.reason } : { state: state.model }, ...(better ? { better: { model_id: "parakeet-tdt-0.6b-v3-int8", size_bytes: 522_887_288, free_bytes_needed: 2_460_000_000, memory_bytes: 1_140_000_000, in_use: better.inUse, small_model_ready: better.smallReady, model: better.state === "downloading" || better.state === "unpacking" ? { state: "downloading", received_bytes: better.state === "unpacking" ? 522_887_288 : 130_721_822, total_bytes: 522_887_288 } : better.state === "failed" ? { state: "failed", reason: "The download stopped for a call. Start it again to go on." } : { state: better.state } } } : {}) } } } })
     switch (command.op) {
       case "set_service": state.configured = true; state.service = command.service as typeof state.service; return status()
       case "clear_service": state.configured = false; state.service = "local"; return status()
+      case "download_better_model":
+        if (!better!.onWifi && command.mobile_data !== true) throw new KernelRefusal("This phone is not on Wi-Fi. (code=dictation_mobile_data)")
+        better!.state = "downloading"
+        return status()
+      case "use_better_model": better!.inUse = command.on === true; return status()
       case "download_model": if (state.model === "not_downloaded" || state.model === "failed") state.model = "downloading"; return status()
       case "append_audio": state.audioBytes += atob(command.pcm_base64 as string).length; return { Dictation: { result: { event: "audio_accepted", upload_id: command.upload_id, received_bytes: state.audioBytes } } }
       case "transcribe_partial": {
@@ -804,6 +829,8 @@ export class FakeKernel implements KernelLink {
   emitVoiceConversation(conversationId: string, data: Record<string, unknown>) {
     this.emit({ event: "kernel_resource_changed", resource: "voice_conversation", params: { conversation_id: conversationId }, revision: JSON.stringify(data), body: { snapshot: { data } } } as unknown as KernelEventRecord)
   }
+  /** The person's own voice on this machine; undefined on one that cannot check it. */
+  ownerVoice: { recorded_at_ms: number | null; failure?: string } | undefined
   private async answerVoice(command: Record<string, unknown>) {
     if (this.statusValue.state === "ready" && this.statusValue.protocol !== null && this.statusValue.protocol < 603) {
       throw new Error("unknown variant `Voice`")
@@ -828,11 +855,17 @@ export class FakeKernel implements KernelLink {
               : state.model === "failed"
                 ? { state: "failed", reason: state.reason }
                 : { state: state.model },
+            ...(this.ownerVoice ? { owner_voice: { recorded_at_ms: this.ownerVoice.recorded_at_ms } } : {}),
           },
         },
       },
     })
     switch (command.op) {
+      case "record_owner_voice":
+        if (this.ownerVoice?.failure) throw new Error(`refused (code=${this.ownerVoice.failure})`)
+        this.ownerVoice = { recorded_at_ms: Date.UTC(2026, 11, 22, 12) }
+        return status()
+      case "delete_owner_voice": this.ownerVoice = { recorded_at_ms: null }; return status()
       case "set_service": state.configured = true; state.service = command.service as typeof state.service; return status()
       case "clear_service": state.configured = false; state.service = "local"; return status()
       case "set_voice": state.voice = (command.voice as string | null) ?? null; return status()
@@ -874,7 +907,7 @@ export class FakeKernel implements KernelLink {
   async watchRoomList() {}
   /** The kernel resource feed as the kernel serves it: each new watch is read with the request it replaces and pushed, and pushed again after a change. */
   resourceWatches: readonly KernelResourceWatch[] = []
-  async watchResources(watches: readonly KernelResourceWatch[]) {
+  async watchResources(watches: readonly KernelResourceWatch[]): ReturnType<KernelLink["watchResources"]> {
     const known = new Set(this.resourceWatches.map(watch => JSON.stringify([watch.resource, watch.params])))
     this.resourceWatches = watches
     const fresh = watches.filter(watch => !known.has(JSON.stringify([watch.resource, watch.params])))
@@ -962,7 +995,7 @@ export function arrangement(windows: readonly number[], desks = 1): ShellState {
 /** A kernel whose configured default provider is Codex: what a person who set it up with Codex has. */
 export const codexConfigured = ({ kernel }: { readonly kernel: FakeKernel }) => { kernel.userConfig = { provider: "codex", model: "demo-model", effort: "high" } }
 
-export async function mount(t: { after(fn: () => Promise<void>): void }, options: { kernels?: readonly FakeKernel[]; localKernelId?: KernelId | null; callScreenDrawn?: Parameters<typeof startTerminalOs>[1]["callScreenDrawn"]; machines?: Parameters<typeof startTerminalOs>[1]["machines"]; remoteJobs?: Parameters<typeof startTerminalOs>[1]["remoteJobs"] | null; now?: NavigatorDeps["now"]; schedule?: NavigatorDeps["schedule"]; /** How the page's link to the kernel checks it is alive; the browser clock when absent. */ liveness?: NavigatorDeps["liveness"]; directory?: KernelDirectory; collaboration?: Collaboration; clipboard?: ClipboardPort; /** The address the page is served from. */ url?: string; dictation?: Parameters<typeof startTerminalOs>[1]["dictation"]; voicePlayer?: Parameters<typeof startTerminalOs>[1]["voicePlayer"]; voiceAudioDriver?: Parameters<typeof startTerminalOs>[1]["voiceAudioDriver"]; shell?: ShellState; roomBrowser?: Parameters<typeof startTerminalOs>[1]["roomBrowser"]; entries?: KernelEntry[]; extensions?: Parameters<typeof startTerminalOs>[1]["extensions"]; signInHref?: string | (() => string); compact?: boolean; machineEnrollment?: Parameters<typeof startTerminalOs>[1]["machineEnrollment"]; promptCapture?: Parameters<typeof startTerminalOs>[1]["promptCapture"]; promptNotes?: Parameters<typeof startTerminalOs>[1]["promptNotes"]; invites?: Parameters<typeof startTerminalOs>[1]["invites"]; identity?: Parameters<typeof startTerminalOs>[1]["identity"]; principal?: string; /** What an earlier page remembered; a fresh, empty store when absent. */ data?: DataStore; /** Where the data layer keeps its records between pages; a new in-memory one when absent. */ persistence?: ResourcePersistence; /** The id the shell's viewer has for kernels. */ principalReady?: Promise<string>; principalDelay?: Promise<void>; storage?: ReturnType<typeof memoryStorage>; linkCarriers?: Parameters<typeof startTerminalOs>[1]["linkCarriers"]; assistants?: Parameters<typeof startTerminalOs>[1]["assistants"]; beforeStart?: (parts: { readonly doc: Document; readonly kernel: FakeKernel }) => void; afterStart?: (doc: Document) => void; /** Changes the navigator before the shell draws, so what the first frame opens on it goes through the change. */ navigatorReady?: (navigator: Navigator) => void; /** The `navigator.platform` the page reports; a Mac unless a test says otherwise. */ platform?: string; /** Where this browser keeps its person document copy; a new in-memory one when absent. */ personDoc?: PersonDocPersistence; /** The person-doc client (which loads after the first render) starts once this settles. */ personDocLoaded?: Promise<void> } = {}) {
+export async function mount(t: { after(fn: () => Promise<void>): void }, options: { kernels?: readonly FakeKernel[]; localKernelId?: KernelId | null; callScreenDrawn?: Parameters<typeof startTerminalOs>[1]["callScreenDrawn"]; ringingCalls?: unknown; screenLock?: unknown; machines?: Parameters<typeof startTerminalOs>[1]["machines"]; remoteJobs?: Parameters<typeof startTerminalOs>[1]["remoteJobs"] | null; now?: NavigatorDeps["now"]; schedule?: NavigatorDeps["schedule"]; /** How the page's link to the kernel checks it is alive; the browser clock when absent. */ liveness?: NavigatorDeps["liveness"]; directory?: KernelDirectory; collaboration?: Collaboration; clipboard?: ClipboardPort; /** The address the page is served from. */ url?: string; dictation?: Parameters<typeof startTerminalOs>[1]["dictation"]; voicePlayer?: Parameters<typeof startTerminalOs>[1]["voicePlayer"]; voiceAudioDriver?: Parameters<typeof startTerminalOs>[1]["voiceAudioDriver"]; shell?: ShellState; roomBrowser?: Parameters<typeof startTerminalOs>[1]["roomBrowser"]; entries?: KernelEntry[]; extensions?: Parameters<typeof startTerminalOs>[1]["extensions"]; signInHref?: string | (() => string); compact?: boolean; machineEnrollment?: Parameters<typeof startTerminalOs>[1]["machineEnrollment"]; promptCapture?: Parameters<typeof startTerminalOs>[1]["promptCapture"]; promptNotes?: Parameters<typeof startTerminalOs>[1]["promptNotes"]; invites?: Parameters<typeof startTerminalOs>[1]["invites"]; identity?: Parameters<typeof startTerminalOs>[1]["identity"]; principal?: string; /** What an earlier page remembered; a fresh, empty store when absent. */ data?: DataStore; /** Where the data layer keeps its records between pages; a new in-memory one when absent. */ persistence?: ResourcePersistence; /** The id the shell's viewer has for kernels. */ principalReady?: Promise<string>; principalDelay?: Promise<void>; storage?: ReturnType<typeof memoryStorage>; linkCarriers?: Parameters<typeof startTerminalOs>[1]["linkCarriers"]; assistants?: Parameters<typeof startTerminalOs>[1]["assistants"]; beforeStart?: (parts: { readonly doc: Document; readonly kernel: FakeKernel }) => void; afterStart?: (doc: Document) => void; /** Changes the navigator before the shell draws, so what the first frame opens on it goes through the change. */ navigatorReady?: (navigator: Navigator) => void; /** The `navigator.platform` the page reports; a Mac unless a test says otherwise. */ platform?: string; /** Where this browser keeps its person document copy; a new in-memory one when absent. */ personDoc?: PersonDocPersistence; /** The person-doc client (which loads after the first render) starts once this settles. */ personDocLoaded?: Promise<void> } = {}) {
   const dom = new JSDOM('<!doctype html><html data-theme="dark"><body><div id="app"></div></body></html>', { pretendToBeVisual: true, ...(options.url ? { url: options.url } : {}) })
   dom.window.HTMLElement.prototype.scrollIntoView = () => {}
   Object.defineProperty(dom.window.navigator, "platform", { value: options.platform ?? "MacIntel", configurable: true })
@@ -1021,7 +1054,7 @@ export async function mount(t: { after(fn: () => Promise<void>): void }, options
       navigator,
       data,
       ...(options.localKernelId !== undefined ? { localKernelId: options.localKernelId } : {}),
-      ...(options.callScreenDrawn ? { callScreenDrawn: options.callScreenDrawn } : {}),
+      ...(options.callScreenDrawn ? { callScreenDrawn: options.callScreenDrawn } : {}), ringingCalls: options.ringingCalls, screenLock: options.screenLock,
       ...(options.machines ? { machines: options.machines } : {}),
       ...(options.clipboard ? { clipboard: options.clipboard } : {}),
       ...(options.roomBrowser ? { roomBrowser: options.roomBrowser } : {}),

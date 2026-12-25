@@ -59,7 +59,7 @@ test("the next person who signs in on the device sees no prompt text of the one 
   assert.equal((await phone.open("user-a")).prompt.text, "the first person's", "the first person's text came back")
   assert.equal((await phone.open("user-c")).prompt.text, "")
   assert.equal((await phone.open("user-b")).prompt.text, "the second person's")
-  assert.deepEqual(phone.links, { opened: 8, closed: 8 }, "each page asked once and closed its connection")
+  assert.deepEqual(phone.links, { opened: 8, closed: 0 }, "each page asked over the one connection it then works on")
 })
 
 function browser(people?: string) {
@@ -104,7 +104,7 @@ test("a stored value nobody can read counts as nobody signed in yet", async () =
   }
 })
 
-test("asking who is signed in leaves the account's other machines to the page's own connection", async t => {
+test("one connection names the person and lists the account's other machines, whichever is asked first", async t => {
   t.mock.method(globalThis, "fetch", async () => Response.json({
     kernel_id: "phone", daemon_public_key: "key", endpoint_epoch: "first", ws_url: "ws://127.0.0.1:44123/v1/browser", cloud_origin: "https://cloud.example.test",
   }))
@@ -132,9 +132,8 @@ test("asking who is signed in leaves the account's other machines to the page's 
     openKernelLink(localKernelId)
     if (!askedFirst) await identity.principal()
     await new Promise(resolve => setTimeout(resolve, 0))
-    const question = links[askedFirst ? 0 : 1]!, own = links[askedFirst ? 1 : 0]!
-    assert.deepEqual(question, { asked: ["CloudRelayStatus"], closed: true })
-    assert.deepEqual(own, { asked: ["ListRemoteMachines"], closed: false })
+    const asked = ["CloudRelayStatus", "ListRemoteMachines"]
+    assert.deepEqual(links, [{ asked: askedFirst ? asked : asked.reverse(), closed: false }])
     assert.deepEqual((await directory.list()).map(entry => entry.kernelId), ["phone", "studio-kernel"])
   }
 })

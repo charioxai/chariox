@@ -4,9 +4,22 @@ export type DeviceLockCommand =
   | { readonly action: "status" }
   | { readonly action: "lock" }
   | { readonly action: "unlock"; readonly pin: string }
+  /** Starts or stops listening on this device's own locked screen. */
+  | { readonly action: "talk"; readonly on: boolean }
+  /** Which agent the person sees on this device's own screen: a double press of the power key talks to it. */
+  | { readonly action: "talk_to"; readonly agent?: LockTalkAgent }
+  | { readonly action: "set_talk_while_locked"; readonly on: boolean }
   | { readonly action: "set_pin"; readonly current_pin?: string; readonly new_pin: string }
   | { readonly action: "clear_pin"; readonly current_pin: string }
   | { readonly action: "set_auto_lock"; readonly seconds?: number }
+  /** Protocol 1073: what `DeviceLockState.sound` shows, from the device's own screen only, also while locked. */
+  | { readonly action: "pause_sound" }
+  | { readonly action: "resume_sound" }
+
+export interface LockTalkAgent {
+  readonly session_id: string
+  readonly agent_id: string
+}
 
 export interface DeviceLockRequest {
   readonly Device: {
@@ -35,6 +48,13 @@ export interface LockScreenCard {
   readonly created_at_ms: number
 }
 
+/** What an App plays on this device's own speaker. */
+export interface LockScreenSound {
+  readonly title: string
+  readonly line?: string
+  readonly playing: boolean
+}
+
 export interface DeviceLockState {
   readonly pin_configured: boolean
   readonly pin_length?: number
@@ -49,6 +69,40 @@ export interface DeviceLockState {
   readonly do_not_disturb?: boolean
   readonly notifications?: readonly LockNotificationSummary[]
   readonly cards?: readonly LockScreenCard[]
+  readonly sound?: LockScreenSound
+  readonly talk?: LockTalk
+  /** Whether a double press of the power key talks to an agent. Absent: the person was not asked yet. */
+  readonly talk_while_locked?: boolean
+}
+
+/** `listening` alone means that the microphone records. */
+export type LockTalkState =
+  | "listening"
+  | "understanding"
+  | "heard"
+  | "thinking"
+  | "answering"
+  | "answered"
+  | "waits_for_unlock"
+  | "nothing_heard"
+  | "no_microphone"
+  | "no_speech_model"
+  | "no_agent"
+  | "turned_off"
+  | "voice_not_recorded"
+  | "another_voice"
+  | "failed"
+
+/** What the phone hears after a double press of its power key. Sent only to the phone's own locked screen. */
+export interface LockTalk {
+  readonly state: LockTalkState
+  readonly words?: string
+  /** How loud it was, 0 to 100, the newest last. Absent in silence and when the microphone is off. */
+  readonly levels?: readonly number[]
+  /** The name of the agent that listens and answers. */
+  readonly agent?: string
+  /** What it has answered so far. */
+  readonly answer?: string
 }
 
 export interface DeviceLockResponse {

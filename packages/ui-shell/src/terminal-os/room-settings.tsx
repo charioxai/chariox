@@ -3,6 +3,7 @@
 // The gear at the end of a Room window's footer: Add to (or Remove from) favorites, then Edit name, Archive and Delete, as the
 // prototype's footer menu lists them.
 // The kernel does the work; archiving and deleting ask twice, as the classic terminal does, so one stray press changes nothing.
+import { ToolbarButton } from "../design-system/ToolbarButton.js"
 import { memo, useCallback, useEffect, useRef, useState } from "react"
 
 import type { KernelId, Navigator, RoomChange } from "@chariox/terminal-domain"
@@ -28,7 +29,7 @@ export const RoomSettings = memo(function RoomSettings({ title, change, deskActi
   useEffect(() => { if (!deskActive) setOpen(false) }, [deskActive])
   return (
     <>
-      <ActionControl action="room.rename"><button ref={trigger} type="button" className="pane-action room-footer-settings" data-action="room-settings" data-tooltip={`${subject} settings`} aria-label={`${subject} settings`} aria-haspopup="menu" aria-expanded={open} onClick={() => setOpen(value => !value)}><Icon name="settings" /></button></ActionControl>
+      <ActionControl action="room.rename"><ToolbarButton ref={trigger} className="pane-action room-footer-settings" data-action="room-settings" data-tooltip={`${subject} settings`} label={`${subject} settings`} aria-haspopup="menu" aria-expanded={open} onClick={() => setOpen(value => !value)}><Icon name="settings" /></ToolbarButton></ActionControl>
       {open && deskActive && trigger.current ? <RoomSettingsMenu subject={subject} title={title} trigger={trigger.current} change={change} {...(favorite ? { favorite } : {})} {...(remoteJobs ? { remoteJobs } : {})} onClose={close} /> : null}
     </>
   )

@@ -129,6 +129,7 @@ test('Row 1449: KernelBrowserHost.stopNow() closes spareRegionEncoder and region
     nativeComputer: { async close() {} },
     mirror: { clear() {} },
     audio: { async retireAll() {} },
+    sound: { lost() {} },
     downloads: { async close() {} },
     timing: Object.assign(() => {}, { flush() {} }),
     lastStartedAtMs: null,

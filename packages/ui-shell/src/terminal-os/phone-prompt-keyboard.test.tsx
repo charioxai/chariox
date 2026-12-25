@@ -8,6 +8,7 @@ import assert from "node:assert/strict"
 import { existsSync } from "node:fs"
 import test from "node:test"
 import { act } from "react"
+import { appears } from "./appears-test-support.js"
 import { mount } from "./shell-test-support.js"
 import { terminalOsStyles } from "./styles.js"
 
@@ -17,6 +18,7 @@ async function phoneRoom(t: import("node:test").TestContext, compact = true) {
   const shell = await mount(t, { compact })
   await act(async () => { shell.kernel.setStatus({ state: "ready", protocol: 1026 }) })
   await shell.openRoom()
+  if (compact) await appears(() => shell.doc.querySelector(".nav-row-count"), "the Room lists its counts")
   const sheets = () => [...shell.doc.querySelectorAll("head style")].map(style => style.textContent ?? "")
   for (let tries = 0; compact && tries < 50 && !sheets().some(text => text.includes("--phone-prompt-reserve")); tries++) await act(async () => { await new Promise(resolve => setTimeout(resolve, 10)) })
   return shell
@@ -39,6 +41,7 @@ test("row 1070: the focused phone prompt is the field alone, then + and the mode
   await act(async () => { field(shell).focus() })
   const bar = shell.doc.querySelector<HTMLElement>(".prompt-bar")!
   assert.equal(bar.dataset.phoneTyping, "true")
+  for (const action of ["toggle-mute", "toggle-voice-conversation"]) await appears(() => bar.querySelector(`.prompt-toolbar [data-action='${action}']`), `the toolbar shows ${action}`)
   const { box, controls, chip, actions } = rows(shell)
   assert.deepEqual(box, ["prompt-composer", "prompt-controls"], "row 1 is the text field only, row 2 its controls")
   assert.deepEqual(controls, ["plus", "prompt-controls-settings", "prompt-toolbar"], "+ first, the model chip next, the actions last")

@@ -6,7 +6,7 @@ import { homedir } from "node:os"
 import { join } from "node:path"
 import test from "node:test"
 import {
-  MAX_CAPTURED_IMAGE_LAYERS, captureContainerImage, captureNeedsFlatten, flattenContainerImage, flattenedConfigMismatches,
+  MAX_BUILT_IMAGE_LAYERS, MAX_CAPTURED_IMAGE_LAYERS, captureContainerImage, captureNeedsFlatten, flattenContainerImage, flattenedConfigMismatches,
   flattenedImageId, importChanges,
 } from "./captured-image-depth.mjs"
 import { recordCapturedImageProof, recordFlattenedImageProof, recordManagedImageProof } from "./protected-image-proof.mjs"
@@ -27,8 +27,19 @@ test("captures flatten exactly when the parent reaches the depth bound", () => {
   for (const invalid of [undefined, 0, -1, 1.5, "100"]) assert.throws(() => captureNeedsFlatten(invalid), /depth is unavailable/)
 })
 
+test("the slice image stays far enough below the depth bound to be captured by a commit", async () => {
+  assert.ok(MAX_BUILT_IMAGE_LAYERS <= MAX_CAPTURED_IMAGE_LAYERS - 10)
+  const dockerfile = await readFile(new URL("./docker/Dockerfile", import.meta.url), "utf8")
+  const steps = dockerfile.replace(/\\\n/g, " ").split("\n")
+  const stage = steps.slice(steps.findLastIndex(step => step.startsWith("FROM ")))
+  // Every one of these steps is a layer, on top of the five of the pinned node:22-bookworm-slim.
+  assert.match(stage[0], /^FROM node:22-bookworm-slim@sha256:/)
+  const layers = 5 + stage.filter(step => /^(RUN|COPY|ADD|WORKDIR) /.test(step)).length
+  assert.ok(layers <= MAX_BUILT_IMAGE_LAYERS, `the slice image has ${layers} layers, at most ${MAX_BUILT_IMAGE_LAYERS} are allowed: join steps in its final stage`)
+})
+
 test("the kernel and the brokers share one depth bound", async () => {
-  const kernel = await readFile(new URL("../src/slice/local_docker/capture_depth.rs", import.meta.url), "utf8")
+  const kernel = await readFile(new URL("../base/src/slice/local_docker/capture_depth.rs", import.meta.url), "utf8")
   assert.equal(Number(kernel.match(/const MAX_CAPTURED_IMAGE_LAYERS: usize = (\d+);/)[1]), MAX_CAPTURED_IMAGE_LAYERS)
   const broker = await readFile(new URL("./managed-docker-broker.mjs", import.meta.url), "utf8")
   assert.match(broker, /flattenCapture = captureNeedsFlatten\(commitParent\.RootFS\?\.Layers\?\.length\)/)

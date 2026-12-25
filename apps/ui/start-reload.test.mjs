@@ -45,10 +45,12 @@ test.describe("row 1623", { concurrency: 4, skip }, () => {
 test.before(async () => { browser = await chromium.launch({ executablePath, headless: true, args: ["--disable-dev-shm-usage"] }) })
 test.after(() => browser?.close())
 
-/** Opens the built page. `answer(file, load)` may answer a request of the load-th load itself: "abort", a status, or a wait in ms. */
+/** Opens the built page. `answer(file, load)` may answer a request of the load-th load itself: "abort", a status, a wait in ms, or a promise of one of them. */
 async function open(t, answer = () => undefined, path = "/terminal", prepare = async () => {}) {
   const page = await browser.newPage({ viewport: { width: 360, height: 760 } })
   t.after(() => page.close())
+  // Chrome keeps 250 entries by itself, fewer than a started page has: a part that comes late would be missing.
+  await page.addInitScript(() => performance.setResourceTimingBufferSize(2_000))
   await prepare(page)
   const loads = [], logs = []
   page.on("console", message => logs.push(message.text()))
@@ -56,7 +58,7 @@ async function open(t, answer = () => undefined, path = "/terminal", prepare = a
     const request = route.request(), url = new URL(request.url())
     if (request.isNavigationRequest()) loads.push(Date.now())
     const file = url.pathname === "/terminal" ? "index.html" : url.pathname.slice(1)
-    const own = answer(file.replace("assets/", ""), loads.length, request)
+    const own = await answer(file.replace("assets/", ""), loads.length, request)
     if (own === "abort") return route.abort("connectionaborted")
     if (own >= 200 && own < 600) return route.fulfill({ status: own, body: "" })
     if (own) await new Promise(done => setTimeout(done, own).unref())
@@ -111,27 +113,36 @@ test("a slow start is not reloaded", async t => {
   assert.equal(loads.length, 1)
 })
 
-test("a refused sign-in is not reloaded, a sign-in the network cut off is, and the ticket is in no log", async t => {
+test("a refused sign-in is not repeated or reloaded, a sign-in the network cut off is, and the ticket is in no log", async t => {
   const address = "/terminal?local_ui=1#local_ui_ticket=secret-of-this-test"
-  const refused = await open(t, file => file.startsWith("v1/") ? 403 : undefined, address)
+  let refusals = 0
+  const refused = await open(t, file => { if (!file.startsWith("v1/")) return undefined; refusals += 1; return 403 }, address)
   await refused.page.locator('[data-terminal-boot="error"]').waitFor({ state: "attached" })
   await quiet(refused.page)
   assert.equal(refused.loads.length, 1)
+  assert.deepEqual(await refused.page.evaluate(() => {
+    const alert = document.querySelector('[role="alert"]'), link = alert.querySelector("a"), light = color => { const [r, g, b] = color.match(/[\d.]+/g).map(Number); return (r + g + b) / 3 }
+    const inside = element => { const at = element.getBoundingClientRect(); return at.height > 0 && at.top >= 0 && at.bottom <= innerHeight && at.left >= 0 && at.right <= innerWidth }
+    const look = getComputedStyle(alert), middle = link.getBoundingClientRect()
+    return { text: inside(alert), link: inside(link), onTop: document.elementFromPoint(middle.x + middle.width / 2, middle.y + middle.height / 2) === link, readable: Math.abs(light(look.color) - light(look.backgroundColor)) > 100 }
+  }), { text: true, link: true, onTop: true, readable: true }, "row 1793: the person sees why it did not start, and Reload")
+  assert.equal(refusals, 1, "a refusal is an answer: it is not asked for again")
   const methods = []
   const cut = await open(t, (file, load, request) => {
     if (!file.startsWith("v1/")) return undefined
     methods.push(request.method())
     return load === 1 ? "abort" : 401
   }, address)
-  await until(() => methods.length > 1)
+  await until(() => cut.loads.length > 1 && methods.length > 4)
   await quiet(cut.page)
-  assert.deepEqual(methods, ["POST", "GET"], "the ticket is used once; the reloaded page asks with its cookie")
+  assert.deepEqual(methods, ["POST", "POST", "POST", "POST", "POST"], "four tries for a lost answer, then one on the reloaded page, which still has the ticket; the refusal ends it")
   assert.equal(cut.loads.length, 2)
+  const asked = methods.length
   const early = await open(t, (file, load, request) => {
     if (file.startsWith("v1/")) { methods.push(request.postData()); return 403 }
     return file === fixedPart && load === 1 ? "abort" : undefined
   }, address)
-  await until(() => methods.length > 2)
+  await until(() => methods.length > asked)
   await quiet(early.page)
   assert.equal(methods.at(-1), JSON.stringify({ ticket: "secret-of-this-test" }), "a ticket not used yet is still in the address")
   for (const { logs } of [refused, cut, early]) assert.doesNotMatch(logs.join("\n"), /secret-of-this-test/)
@@ -186,6 +197,26 @@ test("a device's own page starts without a part it draws on demand after five re
     assert.equal(logs.filter(line => line.includes("started without a part")).length, 1)
     assert.ok(await page.evaluate(() => document.querySelector("[data-terminal-os]")?.childElementCount) > 0, "the page is empty")
     assert.equal(await page.evaluate(() => Object.keys(sessionStorage).filter(key => key.startsWith("chariox.start-reloads")).length), 0)
+  }))
+})
+
+for (const end of ["arrives", "fails"]) test(`a device's own page starts without a part it draws on demand that hangs, and stands when it ${end} later`, async t => {
+  await Promise.all([[callScreen, phonePage], [keyboard, phonePage], [simSheet, phonePage], [lockScreen, devicePage]].map(async ([part, path]) => {
+    assert.ok(part, path)
+    let release
+    const hanging = new Promise(resolve => { release = resolve })
+    const { page, loads, logs, started } = await open(t, file => file === part ? hanging : undefined, path, hurry)
+    const said = text => logs.filter(line => line.includes(text)).length
+    const arrived = () => page.evaluate(name => performance.getEntriesByType("resource").some(entry => entry.name.endsWith(name) && entry.responseStatus === 200), part)
+    await started()
+    assert.ok(Date.now() - loads[0] >= 1_000, "it waits its time first")
+    assert.deepEqual([said("still loading after 10 s"), await arrived()], [1, false], part)
+    release(end === "fails" ? "abort" : undefined)
+    if (end === "fails") await until(() => said("did not load after the start either") > 0)
+    else await page.waitForFunction(name => performance.getEntriesByType("resource").some(entry => entry.name.endsWith(name) && entry.responseStatus === 200), part)
+    await quiet(page)
+    assert.deepEqual([loads.length, said("did not load after the start either")], [1, end === "fails" ? 1 : 0], part)
+    assert.ok(await page.evaluate(() => document.querySelector("[data-terminal-os]")?.childElementCount) > 0, "the page is empty")
   }))
 })
 

@@ -11,6 +11,7 @@ use tokio::time::{timeout, Duration};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn kernel_websocket_reports_replay_gap_when_resume_cursor_is_not_retained() {
+    chariox_kernel::register_upper_app_bootstrap();
     let workspace = ExecutionWorkspace::directory("kernel-replay-gap");
     let mut config = DaemonConfig::for_tests();
     let (kernel_websocket_port, kernel_websocket_listener) = reserved_kernel_listener();
@@ -129,6 +130,7 @@ async fn kernel_websocket_reports_replay_gap_when_resume_cursor_is_not_retained(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn kernel_websocket_replays_persisted_events_after_server_restart() {
+    chariox_kernel::register_upper_app_bootstrap();
     let workspace = ExecutionWorkspace::directory("event-replay-restart");
     let mut config = DaemonConfig::for_tests();
     let (kernel_websocket_port, kernel_websocket_listener) = reserved_kernel_listener();
@@ -204,6 +206,7 @@ async fn kernel_websocket_replays_persisted_events_after_server_restart() {
             "type": "request",
             "request_id": "spawn-agent-for-persisted-replay",
             "request": LocalDaemonRequest::SpawnAgent(SpawnAgentRequest {
+                instructions: None,
                 initial_task: None,
                 peer_spawn: None,
                 max_context_tokens: None,

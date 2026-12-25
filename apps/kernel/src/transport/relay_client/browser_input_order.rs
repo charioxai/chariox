@@ -1,128 +1,17 @@
-//! MP-08/MP-10/MP-11: reserve browser input order before concurrent task polling.
-//! This is scheduling only; the normal kernel caller/document admission remains.
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
-use tokio::sync::oneshot;
+//! Re-export of `chariox_kernel_base::transport::browser_input_order`; unit tests stay here so
+//! test paths remain unchanged.
+#[cfg(all(test, feature = "test-group-surface"))]
+use chariox_kernel_base::transport::browser_input_order::{release_input_turn, LIMIT};
+pub(crate) use chariox_kernel_base::transport::browser_input_order::{
+    send_now_key, serve_holding, BrowserInputOrder,
+};
 
-const LIMIT: usize = 128;
-#[derive(Default)]
-pub(super) struct BrowserInputOrder(Arc<Mutex<State>>);
-#[derive(Default)]
-struct State {
-    tails: HashMap<String, (u64, oneshot::Receiver<()>)>,
-    next: u64,
-    pending: usize,
-}
-impl std::fmt::Debug for BrowserInputOrder {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("BrowserInputOrder").finish_non_exhaustive()
-    }
-}
-pub(super) struct Turn {
-    order: Arc<Mutex<State>>,
-    key: String,
-    id: u64,
-    previous: Option<oneshot::Receiver<()>>,
-    done: Option<oneshot::Sender<()>>,
-}
-impl BrowserInputOrder {
-    pub(super) fn reserve(&self, key: String) -> Option<Turn> {
-        self.reserve_with_limit(key, LIMIT)
-    }
-
-    // The connector already caps pending payloads. The handler applies the
-    // separate browser input limit when it admits the request.
-    pub(super) fn reserve_payload(&self, key: String) -> Turn {
-        self.reserve_with_limit(key, usize::MAX)
-            .expect("payload dispatch has no input limit")
-    }
-
-    fn reserve_with_limit(&self, key: String, limit: usize) -> Option<Turn> {
-        let mut state = self.0.lock().expect("browser input order poisoned");
-        if state.pending >= limit {
-            return None;
-        }
-        state.next = state.next.wrapping_add(1);
-        let id = state.next;
-        let (done, ready) = oneshot::channel();
-        let previous = state
-            .tails
-            .insert(key.clone(), (id, ready))
-            .map(|(_, ready)| ready);
-        state.pending += 1;
-        Some(Turn {
-            order: self.0.clone(),
-            key,
-            id,
-            previous,
-            done: Some(done),
-        })
-    }
-}
-tokio::task_local! {
-    /// The relay input turn of the browser input this task serves (none on other transports).
-    static INPUT_TURN: std::cell::RefCell<Option<Turn>>;
-}
-/// Serve one request while holding its input turn; the turn ends with the request unless
-/// `release_input_turn` gives it back earlier.
-pub(super) async fn serve_holding<F: std::future::Future>(
-    turn: Option<Turn>,
-    request: F,
-) -> F::Output {
-    INPUT_TURN
-        .scope(std::cell::RefCell::new(turn), request)
-        .await
-}
-/// PERF_AUDIT 4.2.2: what is left of this browser input only reads (its Chrome window follow), so
-/// later input on its lane may start; a typed burst no longer waits one window read per key.
-pub(crate) fn release_input_turn() {
-    let _ = INPUT_TURN.try_with(|turn| drop(turn.borrow_mut().take()));
-}
-impl Turn {
-    /// Wait for earlier input on this key. A mirror read then gives its turn back
-    /// before it runs, so later input never waits for it (protocol 516).
-    pub(super) async fn enter(mut self, read: bool) -> Option<Self> {
-        self.ready().await;
-        (!read).then_some(self)
-    }
-    pub(super) async fn ready(&mut self) {
-        if let Some(previous) = self.previous.as_mut() {
-            let _ = previous.await;
-        }
-        self.previous = None;
-    }
-}
-impl Drop for Turn {
-    fn drop(&mut self) {
-        let order = self.order.clone();
-        let key = std::mem::take(&mut self.key);
-        let id = self.id;
-        let done = self.done.take();
-        let finish = move || {
-            let mut state = order.lock().expect("browser input order poisoned");
-            state.pending -= 1;
-            if state.tails.get(&key).is_some_and(|(tail, _)| *tail == id) {
-                state.tails.remove(&key);
-            }
-            drop(done);
-        };
-        // Cancelling a queued turn cannot release its successor ahead of the
-        // still-active predecessor. Keep that chain and its capacity accounted.
-        if let Some(previous) = self.previous.take() {
-            tokio::spawn(async move {
-                let _ = previous.await;
-                finish();
-            });
-        } else {
-            finish();
-        }
-    }
-}
-
+#[cfg(feature = "test-group-surface")]
 #[cfg(test)]
 mod tests {
     use super::*;
     use tokio::time::{timeout, Duration};
+
     #[tokio::test]
     async fn mp08_reservation_order_survives_reverse_task_polling() {
         let order = BrowserInputOrder::default();
@@ -144,9 +33,10 @@ mod tests {
         drop(second);
         third.ready().await;
         drop(third);
-        assert_eq!(order.0.lock().unwrap().pending, 0);
-        assert!(order.0.lock().unwrap().tails.is_empty());
+        assert_eq!(order.test_pending_count(), 0);
+        assert!(order.test_tails_empty());
     }
+
     #[tokio::test]
     async fn mp11_cancelled_queued_turn_cannot_skip_an_active_predecessor() {
         let order = BrowserInputOrder::default();
@@ -158,31 +48,49 @@ mod tests {
         assert!(timeout(Duration::from_millis(5), third.ready())
             .await
             .is_err());
-        assert_eq!(order.0.lock().unwrap().pending, 3);
+        assert_eq!(order.test_pending_count(), 3);
         drop(first);
         third.ready().await;
         drop(third);
-        assert_eq!(order.0.lock().unwrap().pending, 0);
+        assert_eq!(order.test_pending_count(), 0);
     }
+
     #[tokio::test]
     async fn mp08_a_released_input_turn_lets_the_next_key_enter_during_its_follow() {
         let order = BrowserInputOrder::default();
         let mut first = order.reserve("tab".into()).unwrap();
         first.ready().await;
         let mut second = order.reserve("tab".into()).unwrap();
-        serve_holding(Some(first), async {
-            assert!(timeout(Duration::from_millis(5), second.ready())
-                .await
-                .is_err());
-            release_input_turn();
-            timeout(Duration::from_millis(50), second.ready())
-                .await
-                .expect("the next key enters while the first input's follow still runs");
-        })
+        serve_holding(
+            Some(first),
+            Box::pin(async {
+                assert!(timeout(Duration::from_millis(5), second.ready())
+                    .await
+                    .is_err());
+                release_input_turn();
+                timeout(Duration::from_millis(50), second.ready())
+                    .await
+                    .expect("the next key enters while the first input's follow still runs");
+            }),
+        )
         .await;
         drop(second);
-        assert_eq!(order.0.lock().unwrap().pending, 0);
+        assert_eq!(order.test_pending_count(), 0);
     }
+
+    #[tokio::test]
+    async fn row_1770_a_large_request_stays_off_the_stack_of_its_connection() {
+        let request = Box::pin(async {
+            let large = [7_u8; 256 * 1024];
+            tokio::task::yield_now().await;
+            large.iter().map(|byte| usize::from(*byte)).sum::<usize>()
+        });
+        let served = serve_holding(None, request);
+        let bytes = std::mem::size_of_val(&served);
+        assert!(bytes <= 1024, "serving takes {bytes} bytes of stack");
+        assert_eq!(served.await, 7 * 256 * 1024);
+    }
+
     #[tokio::test]
     async fn mp08_a_released_read_turn_never_holds_later_input() {
         let order = BrowserInputOrder::default();
@@ -200,8 +108,9 @@ mod tests {
             .await
             .unwrap();
         drop(next);
-        assert_eq!(order.0.lock().unwrap().pending, 0);
+        assert_eq!(order.test_pending_count(), 0);
     }
+
     #[tokio::test]
     async fn mp08_other_tabs_and_noninput_work_stay_independent() {
         let order = BrowserInputOrder::default();
@@ -213,6 +122,7 @@ mod tests {
         drop(held);
         drop(other);
     }
+
     #[tokio::test]
     async fn mp11_bounded_queue_releases_capacity_after_settlement() {
         let order = BrowserInputOrder::default();

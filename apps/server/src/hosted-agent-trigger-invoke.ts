@@ -1,5 +1,5 @@
 import type { FastifyReply, FastifyRequest } from "fastify"
-import { decodeBody, invokeHttpTrigger, sendPageMessage, type AgentHttpOptions, type HttpTriggerKernel, type HttpTriggerResponse, type Invocation, type TriggerReply } from "@chariox/agent-trigger-gateway/http-trigger"
+import { decodeBody, invokeHttpTrigger, sendPageMessage, visitorCookie, visitorOfCookies, type AgentHttpOptions, type HttpTriggerKernel, type HttpTriggerResponse, type Invocation, type TriggerReply } from "@chariox/agent-trigger-gateway/http-trigger"
 import { agentTriggerErrorPage } from "@chariox/agent-trigger-gateway/page"
 export type AgentTriggerBinding = {kernelId: string; sessionId: string; triggerId: string}
 
@@ -13,20 +13,22 @@ function ingressKernel(kernel: TriggerIngressConnection, binding: AgentTriggerBi
   const trigger = {session_id: binding.sessionId, trigger_id: binding.triggerId}
   return {
     options: async () => (await kernel.send<{AgentTriggerHttpOptionsRead: {enabled: boolean; options: AgentHttpOptions}}>({ReadAgentTriggerHttpOptions: trigger})).AgentTriggerHttpOptionsRead,
-    invoke: async (input, http) => (await kernel.send<{AgentTriggerInvoked: {invocation: Invocation}}>({InvokeAgentTrigger: {...trigger, input, ...(http ? {http} : {})}})).AgentTriggerInvoked.invocation,
-    reply: async promptId => (await kernel.send<{AgentTriggerReplyRead: {reply: TriggerReply}}>({ReadAgentTriggerReply: {...trigger, prompt_id: promptId}})).AgentTriggerReplyRead.reply,
+    invoke: async (input, http, visitor) => (await kernel.send<{AgentTriggerInvoked: {invocation: Invocation}}>({InvokeAgentTrigger: {...trigger, input, ...(http ? {http} : {}), ...(visitor === undefined ? {} : {visitor})}})).AgentTriggerInvoked.invocation,
+    reply: async (promptId, visitor) => (await kernel.send<{AgentTriggerReplyRead: {reply: TriggerReply}}>({ReadAgentTriggerReply: {...trigger, prompt_id: promptId, visitor}})).AgentTriggerReplyRead.reply,
   }
 }
 
 // MP-08 / MP-09 / MP-10 / MP-11: ingress accepts work and reads only its own firing's reply; it never attaches to output.
 // `path` is the request path below the trigger's base; "send" is the trigger page's own message box.
+// `program` is asked after the last admission check, which `connect` makes.
 export async function invokeAgentTrigger(request: FastifyRequest, reply: FastifyReply, binding: AgentTriggerBinding,
-  base: string, path: string, connect: () => Promise<TriggerIngressConnection>): Promise<unknown> {
+  base: string, path: string, connect: () => Promise<TriggerIngressConnection>, program: () => boolean): Promise<unknown> {
   const raw = request.body instanceof Buffer ? request.body : Buffer.alloc(0)
   const contentType = String(request.headers["content-type"] ?? "text/plain")
   const decoded = decodeBody(request.method, raw, contentType)
   reply.header("Cache-Control", "no-store")
   if ("status" in decoded) return reply.code(decoded.status).send(decoded.body)
+  const visitor = visitorOfCookies(request.headers.cookie)
   let kernel: TriggerIngressConnection | undefined
   try {
     kernel = await connect()
@@ -35,14 +37,16 @@ export async function invokeAgentTrigger(request: FastifyRequest, reply: Fastify
     if (path === "send") {
       const prompt = (decoded.body as {prompt?: unknown} | null)?.prompt
       if (request.method !== "POST" || typeof prompt !== "string" || !prompt.trim()) return reply.code(400).send({error: "invalid request body"})
-      result = await sendPageMessage(prompt, operations)
+      result = await sendPageMessage(prompt, operations, visitor)
     } else {
       const queryIdx = request.url.indexOf("?")
       const search = queryIdx === -1 ? "" : request.url.slice(queryIdx)
       result = await invokeHttpTrigger({method: request.method, path: `/${path}`, search, query: request.query as Record<string, unknown>,
-        headers: request.headers, body: decoded.body, raw, contentType}, operations, base)
+        headers: request.headers, body: decoded.body, raw, contentType, ...(visitor === undefined ? {} : {visitor}), stranger: !program()}, operations, base)
     }
     if (result.status !== 503) {
+      // The kernel says who the visitor is; the browser keeps the value for this address alone, with or without the last slash.
+      if (result.visitor && result.visitor !== visitor) reply.header("set-cookie", visitorCookie(result.visitor, base.slice(0, -1), true))
       reply.code(result.status)
       for (const [name, value] of Object.entries(result.headers)) reply.header(name, value)
       return reply.send(result.body)

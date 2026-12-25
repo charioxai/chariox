@@ -3,7 +3,7 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 
-import { appInstallAccounts, appInstallFromWire, appInstallSummary } from "./app-install.js"
+import { appInstallAccounts, appInstallDisplayName, appInstallFromWire, appInstallNoticeSummary, appInstallSummary } from "./app-install.js"
 import { appAccountGranted, appInstallFailureReason, grantAppAccountRequest, readAppInstallOperation, readRaisedAccountBindings } from "./app-install-follow.js"
 import { appInstallVoiceAccess, appInstallVoiceCapabilities, appVoiceProviderBound, appVoiceProviderFailureReason, bindAppVoiceProviderRequest, filterVoiceProvidersForApp, parseVoiceCapabilitiesFromWire } from "./app-install-voice.js"
 import { passkeyPromptsFromEvent } from "./passkey-prompts.js"
@@ -84,7 +84,36 @@ test("row 1390: network permissions use plain words without raw HTTP verbs for k
 test("an update and a reinstall say so, and an App with no capabilities says it needs none", () => {
   assert.equal(appInstallSummary(appInstallFromWire({ ...wire, operation: "update" })!).heading, "Update dev.acme.notes")
   assert.equal(appInstallSummary(appInstallFromWire({ ...wire, operation: "reinstall" })!).heading, "Reinstall dev.acme.notes")
+  assert.equal(appInstallSummary(appInstallFromWire(wire)!).data, null)
+  assert.equal(appInstallSummary(appInstallFromWire({ ...wire, operation: "update" })!).data, "Its data is kept.")
+  assert.match(appInstallSummary(appInstallFromWire({ ...wire, operation: "reinstall" })!).data!, /automations, inbox routes and connection grants are not restored/)
   assert.deepEqual(appInstallSummary(appInstallFromWire({ ...wire, review: { ...review, capabilities: {} } })!).access, ["No access beyond its own data"])
+})
+
+test("row 1668: appInstallDisplayName and appInstallNoticeSummary use human names and plain capability text for install, update and reinstall", () => {
+  const mailReview = {
+    appId: "com.chariox.mail",
+    version: "0.1.1",
+    publisherName: "Chariox",
+    capabilities: { tcp: { allowedPorts: [143, 443, 465, 587, 993, 2525], allowDynamicHosts: true } },
+  }
+  assert.equal(appInstallDisplayName(mailReview), "Mail")
+  assert.equal(appInstallDisplayName({ ...mailReview, displayName: "Chariox Mail" }), "Chariox Mail")
+  assert.equal(appInstallDisplayName({ ...mailReview, displayName: "Chariox Mail" }, "Mail"), "Mail")
+  assert.equal(appInstallDisplayName({ appId: "com.example.my-notes" }), "My Notes")
+
+  const installNotice = appInstallNoticeSummary(appInstallFromWire({ request_id: "i1", operation: "install", review: mailReview })!)
+  assert.equal(installNotice.heading, "Install Mail?")
+  assert.equal(installNotice.summary, "Connects to any server (ports 143, 443, 465, 587, 993, 2525).")
+  assert.equal(installNotice.oneLine, "Install Mail? Connects to any server (ports 143, 443, 465, 587, 993, 2525).")
+
+  const updateNotice = appInstallNoticeSummary(appInstallFromWire({ request_id: "i2", operation: "update", review: mailReview })!)
+  assert.equal(updateNotice.heading, "Update Mail?")
+  assert.equal(updateNotice.oneLine, "Update Mail? Connects to any server (ports 143, 443, 465, 587, 993, 2525).")
+
+  const reinstallNotice = appInstallNoticeSummary(appInstallFromWire({ request_id: "i3", operation: "reinstall", review: { appId: "com.chariox.camera", capabilities: { deviceCamera: true } } })!)
+  assert.equal(reinstallNotice.heading, "Reinstall Camera?")
+  assert.equal(reinstallNotice.oneLine, "Reinstall Camera? Use this machine's camera.")
 })
 
 test("capabilities.tcp and capabilities.deviceCamera report actual access in plain words", () => {
@@ -149,14 +178,16 @@ test("the operation's outcome: running until it commits, is cancelled, or fails 
 })
 
 test("a rejected runtime names the repair and never suggests repeating the same install", () => {
-  for (const code of ["app_install_node_runtime_unavailable", "app_wasm_runtime"]) {
-    assert.equal(appInstallFailureReason(code), "The App runtime on this machine isn't installed correctly. Reinstall Chariox.")
-  }
+  assert.equal(appInstallFailureReason("app_wasm_runtime"), "The App runtime on this machine isn't installed correctly. Reinstall Chariox.")
+  assert.equal(appInstallFailureReason("app_install_node_runtime_unavailable"), "This machine has no Node.js that Chariox can use. Install Node.js 22 or newer with this machine's package manager, then try again.")
+  assert.equal(appInstallFailureReason("app_install_node_configured_unusable"), "Chariox is set to use a Node.js that is gone from this machine or not accepted. Install Node.js 22 or newer with this machine's package manager, then reinstall Chariox.")
 })
 
 test("install refusals give a specific next step without exposing codes", () => {
   for (const [code, action] of [
     ["app_install_node_package_requires_rebuild", /publisher/i],
+    ["app_install_agents_right_reserved", /only Apps from Chariox.*publisher/i],
+    ["app_install_chariox_key_unknown", /Update Chariox, then install the App again from the Store/],
     ["app_install_package_invalid_signature", /publisher/i],
     ["app_install_package_incompatible_protocol", /update Chariox/i],
     ["app_install_package_integrity_mismatch", /new copy/i],
@@ -289,4 +320,19 @@ test("parseVoiceCapabilitiesFromWire and voice provider binding helpers validate
   )
   assert.equal(appVoiceProviderBound({ AppRequestFailed: { code: "invalid_request" } }, "app_1", "gemini"), false)
   assert.match(appVoiceProviderFailureReason("gemini"), /gemini.*Settings → Voice/)
+})
+
+test("an App that acts by itself or as its owner never reads as having no access", () => {
+  const lines = (capabilities: Record<string, unknown>) =>
+    appInstallSummary(appInstallFromWire({ ...wire, review: { ...review, capabilities } })!).access
+  assert.deepEqual(lines({ schedules: { incoming: ["digest"], maxSchedules: 4 } }), ["Runs by itself on a schedule"])
+  assert.deepEqual(lines({ eventRouting: { generator: "dev.chariox.github", incoming: ["pull"], maxRoutes: 10 } }), ["Receives events from GitHub"])
+  assert.deepEqual(
+    lines({ eventRouting: { generator: "com.example.github", incoming: ["pull"], maxRoutes: 10 } }),
+    ["Receives events from com.example.github"],
+    "another publisher's generator keeps its full id",
+  )
+  assert.deepEqual(lines({ workspace: { credential: "github" } }), ["Commits and pushes code with your GitHub account"])
+  assert.deepEqual(lines({ harnesses: { scope: "app_data", providers: ["claude", "codex"] } }), ["Runs its own agents (claude, codex)"])
+  assert.deepEqual(lines({ schedules: null, eventRouting: null }), ["No access beyond its own data"])
 })

@@ -1,7 +1,7 @@
 // MP-08 / MP-10 / MP-11: desktop viewer leases use shared codecs and frame transport.
 import {timestamp} from './kernel-browser-timing.mjs';
 import { randomUUID } from 'node:crypto';
-import { DesktopSource, nativeDesktopWorker } from './kernel-desktop-source.mjs';
+import { DesktopSource, desktopCaptureSize, nativeDesktopWorker } from './kernel-desktop-source.mjs';
 import { DisplayStream, PortableEncoder, exactPatchLimit } from './kernel-browser-display.mjs';
 import { NativeRefiner } from './kernel-browser-refiner.mjs';
 import { MotionEncoder } from './kernel-browser-motion.mjs';
@@ -64,16 +64,17 @@ export class DesktopDisplay {
       await this.ensureSource(codec);
       if(this.host.chromium.desktop?.binding()!==binding||codec===H264&&this.host.h264===false)throw new UserDomainRefusal('stale_reference');
       if(this.host.displays.size>=8)throw new UserDomainRefusal('not_granted');
+      const capture=desktopCaptureSize(binding);
       const id='host-display-'+randomUUID();
       const stream=new DisplayStream({subscription_id:id,tab_id:binding.surface_id,desktop_generation:binding.generation,
         source_kind:'desktop',observed_by:scope,codec,bitrate:command.bitrate,device_scale_factor:command.device_scale_factor,
-        css_width:binding.width/command.device_scale_factor,css_height:binding.height/command.device_scale_factor,
+        css_width:capture.width/command.device_scale_factor,css_height:capture.height/command.device_scale_factor,
         dependencies:command.codecs.includes('chariox-video-dependencies-v1'),
         pngBootstrap:command.codecs.includes('png'),stripes:command.codecs.includes('chariox-stripes-v1')&&['avc1.420033','vp8'].includes(codec),relay_binary:command.codecs.includes('chariox-relay-binary-v96')},{timing:this.host.timing});
       stream.audience=command.audience??'masked';
       this.host.displays.set(id,stream);this.host.armDisplayExpiry(stream);
       added=true;
-      return {generation:this.host.generation,subscription_id:id,codec,bitrate:command.bitrate,device_scale_factor:command.device_scale_factor,source:{kind:'desktop',surface_id:binding.surface_id,generation:binding.generation,width:binding.width,height:binding.height}};
+      return {generation:this.host.generation,subscription_id:id,codec,bitrate:command.bitrate,device_scale_factor:command.device_scale_factor,source:{kind:'desktop',surface_id:binding.surface_id,generation:binding.generation,width:capture.width,height:capture.height}};
     }finally{
       this.pendingSubscribes--;
       if(!added&&!this.pendingSubscribes&&this.streams().every(other=>other.parked))await this.retireSource();

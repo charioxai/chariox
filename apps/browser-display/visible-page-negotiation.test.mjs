@@ -27,6 +27,24 @@ for(const version of [636,720])test(`MP-08/MP-10 a Tab display is negotiated onl
   else await assert.rejects(stream.park(true),/not a Tab display/);
  }finally{await stream.close();}
 });
+// Row 1363: only a page region of a kernel that says it can put a film below the page has the request for one.
+for(const [capabilities,kind] of [[['display_film_v1'],'region'],[['display_film_v1'],'page'],[[],'region']])test(`row 1363: a film below the page is offered only for a region of a kernel that can (${JSON.stringify(capabilities)}, ${kind})`,async()=>{
+ const commands=[],document=Object.assign(new EventTarget(),{hidden:false});
+ const canvas={ownerDocument:document,width:1,height:1,getContext:()=>({})};
+ const target=kind==='region'?{kind,mirror_subscription_id:'m',document_id:'doc',sequence:1,region_id:'r'}:undefined;
+ const region={...result,source_kind:'region',binding_id:'b',document_id:'doc',sequence:1,region_offset:{x:0,y:0}};
+ const transport={kernelProtocolVersion:1067,kernelCapabilities:capabilities,displayEventEncoding:'CXD1',onEvent:()=>()=>{},subscribeDisplay:async()=>{},unsubscribeDisplay:async()=>{},
+  request:async({KernelBrowser:{command}})=>{commands.push(command);return {KernelBrowser:{result:command.op==='display_subscribe'?(target?region:result):command.op==='display_film'?{film:Boolean(command.spot),pictures:3}:command.op==='display_ack'?{push:'running'}:{}}}}};
+ const stream=await attachBrowserDisplay(canvas,transport,{tab_id:'t',generation:2,...(target?{target}:{})},{codec:'avc1.420033',...(target?{target}:{})});
+ try{
+  if(!target||!capabilities.length){assert.equal(stream.film,undefined);return;}
+  const spot={place:[0,1,2,3],view:[4,5]};
+  assert.deepEqual(await stream.film(spot),{film:true,pictures:3});
+  assert.deepEqual(commands.at(-1),{op:'display_film',subscription_id:'s',generation:2,spot});
+  assert.deepEqual(await stream.film(),{film:false,pictures:3});
+  assert.deepEqual(commands.at(-1),{op:'display_film',subscription_id:'s',generation:2});
+ }finally{await stream.close();}
+});
 // Row 341: a DPR2 viewer's whole-page subscribe asks for stills at its own density only of a kernel that advertises them;
 // its protocol number alone does not (another change can carry the same number).
 for(const [capabilities,dpr,expected] of [[undefined,2,undefined],[[],2,undefined],[['viewer_density_stills_v1'],2,true],[['viewer_density_stills_v1'],1,undefined]])test(`row 341: viewer-density stills are asked for with capabilities ${JSON.stringify(capabilities)}, DPR${dpr}`,async()=>{

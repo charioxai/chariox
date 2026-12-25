@@ -6,13 +6,12 @@ import { useLayoutEffect, useRef, type RefObject } from "react"
 import { reportUiError } from "./ui-error.js"
 import type { RoomSession } from "@chariox/terminal-domain"
 
-export function useOutputPresentation({ session, agentId, revision, unread, focused, refreshing, tail }: {
+export function useOutputPresentation({ session, agentId, revision, unread, focused, tail }: {
   readonly session: RoomSession
   readonly agentId: string
   readonly revision: string
   readonly unread: boolean
   readonly focused: boolean
-  readonly refreshing: boolean
   readonly tail: RefObject<HTMLDivElement | null>
 }): void {
   const acknowledged = useRef<{ readonly session: RoomSession; readonly agentId: string; readonly revision: string } | null>(null)
@@ -32,6 +31,7 @@ export function useOutputPresentation({ session, agentId, revision, unread, focu
       if (stopped) return
       stopped = true
       observer.disconnect()
+      stopReads()
       view.cancelAnimationFrame(frame)
       doc.removeEventListener("visibilitychange", schedule)
       doc.removeEventListener("pointerup", schedule)
@@ -58,9 +58,12 @@ export function useOutputPresentation({ session, agentId, revision, unread, focu
     const schedule = () => { if (stopped) return; view.cancelAnimationFrame(frame); frame = view.requestAnimationFrame(present) }
     const observer = new view.IntersectionObserver(entries => { visible = entries.some(entry => entry.target === target && entry.isIntersecting); schedule() }, { threshold: 0 })
     observer.observe(target)
+    // The Room acknowledges nothing while it reads, so the end of a read is another moment to ask.
+    let refreshing = session.state.get().refreshing
+    const stopReads = session.state.subscribe(() => { const now = session.state.get().refreshing; if (now !== refreshing) { refreshing = now; schedule() } })
     doc.addEventListener("visibilitychange", schedule)
     doc.addEventListener("pointerup", schedule, { passive: true })
     doc.addEventListener("keyup", schedule)
     return stop
-  }, [session, agentId, revision, unread, focused, refreshing, tail])
+  }, [session, agentId, revision, unread, focused, tail])
 }

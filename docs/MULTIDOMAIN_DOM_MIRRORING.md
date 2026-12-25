@@ -46,8 +46,9 @@ v2 follows rrweb's model instead of a per-credit computed-style dump:
   and kernel epoch, identity and protection checks are unchanged.
   A structural mutation or changed protection kind
   restarts a bounded current prefix instead of resuming a stale traversal.
-  Closed roots are discovered with bounded `DOM.describeNode` batches on
-  serialized host identities, including open roots and same-origin frames;
+  Closed roots are discovered in bounded batches: one evaluation answers with
+  the possible hosts' node identities and the mode of each one's root,
+  including open roots and same-origin frames;
   no whole-document `DOMSnapshot` reply precedes first paint. Unpublished
   hosts become opaque before their packet leaves, with their light descendants
   removed. Published hosts retain ordinary replacement/identity fences.

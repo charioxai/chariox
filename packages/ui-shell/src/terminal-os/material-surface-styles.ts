@@ -4,40 +4,49 @@
 // each scrollable row. Menus and sheets need a stronger wash over text.
 const host = ".terminal-os[data-look]"
 const shell = ".terminal-os[data-look] .shell"
+const lockedCall = ".terminal-os[data-look] > dialog.call-layer"
 const overlays = ':is(dialog,[role="dialog"],[role="menu"],[role="listbox"],[role="tooltip"],.toast,.provider-menu,.app-popup,.sub-agents-popup,.desk-arrangement-popover,.phone-model-sheet,.phone-room-menu,.incoming-call-banner-wrap > :where(.center-card))'
 const cards = ':is(.theme-card,.desk-card,.desk-card-preview,.phone-card-preview,.phone-model-sheet-card,.window-card,.phone-card,.app-view-agent-turn,.room-history-card,.files-viewer-card,.app-folder-grant-card,.agent-work-item,.settings-account-output,.settings-notif-card,.work-choice:not(:where(.primary)),.messages-rule-card,.messages-contact-list,.phone-transcript,.center-card,.center-talk,.center-preview,.center-example,.store-card,.store-detail-section)'
 const controls = ':is(.ui-input,.ui-select,.ui-textarea,.window-action,.window-tab-action,.app-view-footer-btn,.phone-sheet-controls,button.secondary-button,button.primary-button,.button-secondary,.button-danger,.button-success,.button-inverted,.work-choice:where(.primary),.button-ghost,.view-tab,.center-filter-pill,.kernel-browser-tab,.kernel-browser-omnibox,.kernel-browser-tool,.phone-switch-desk,.phone-switcher-start,.phone-key,.phone-control-btn,.phone-tab,.phone-search,.messages-input,.messages-btn,.person-call-control,.person-call-banner-collapse,.incoming-call-audio-btn,.store-machine-trigger)'
 
-export const materialSurfaces = `
+/** Row 1363: a film below the page shows only where the page has exactly one colour. A soft shadow changes that colour and
+ * would leave a black edge beside the menu until the page shows its own pictures again. */
+const filmBelow = `
+:root[data-chariox-film-below] .terminal-os.terminal-os.terminal-os :is(${overlays},.notification-banner,.live-call-panel,.person-call-banner,.center-card,.session-flyout-panel,[data-phone-sheet]) { box-shadow: none !important; }
+`
+
+export const materialSurfaces = filmBelow + `
 ${shell} ${overlays},
 ${shell} .notification-banner,
 ${shell} .center-view.incoming-call-banners > :is(.live-call-panel,.person-call-banner),
 ${host} .center-view.incoming-call-banners > :is(.live-call-panel,.person-call-banner),
 ${host} .center-view.incoming-call-banners > .incoming-call-banner-wrap > .center-card,
-${shell} dialog.call-layer.incoming-call-screen[open],
 ${shell} .shell-overlay > [data-phone-sheet],
 ${shell} :is(.provider-menu,.session-flyout-panel)[data-phone-sheet] {
   border-radius: var(--pane-curve);
   corner-shape: var(--cut, round);
   background: var(--lens);
+  color: var(--ink);
   border-color: var(--edge);
   box-shadow: var(--lift) !important;
   backdrop-filter: var(--frost);
 }
-/* A menu that holds a second list beside it must not blur by itself: a filter makes it the frame its fixed list is placed in and cut off by. A layer behind its rows blurs instead. */
-${shell} :is(.provider-menu,.session-flyout-panel)[data-has-list]:not([data-phone-sheet]) { backdrop-filter: none; }
-${shell} :is(.provider-menu,.session-flyout-panel)[data-has-list]:not([data-phone-sheet])::before {
+/* A menu that holds a second list beside it must not blur by itself: a filter makes it the frame its fixed list is placed in and cut off by.
+   A layer behind its rows blurs instead, and draws the bright line at the top, which it would blur away otherwise. */
+${shell} :is(.provider-menu,.session-flyout-panel[role="menu"])[data-has-list]:not([data-phone-sheet]) { backdrop-filter: none; }
+${shell} .provider-menu[data-has-list]:not([data-phone-sheet]) { box-shadow: var(--window-shadow) !important; }
+${shell} :is(.provider-menu,.session-flyout-panel[role="menu"])[data-has-list]:not([data-phone-sheet])::before {
   content: "";
   position: absolute;
   z-index: calc(var(--z-raised) * -1);
   inset: 0;
-  border-radius: inherit;
+  border-radius: calc(var(--pane-curve) - var(--px));
   corner-shape: inherit;
+  box-shadow: var(--glass-shine-top) !important;
   backdrop-filter: var(--frost);
 }
-${shell} dialog.call-layer.incoming-call-screen[open] { border-radius: 0; border: 0; box-shadow: none !important; }
-${shell} dialog.call-layer.incoming-call-screen::backdrop { background: transparent; }
-${shell} :is(.ui-input,.ui-select,.ui-textarea,.agents-search,.command-search,.store-search,.store-machine-trigger,.store-filter-chip,.center-filter-pill,.center-card-label,.center-card-preview,.center-card-details-task,.center-card-reply input,.center-card-body code,.notification-banner-icon,.incoming-call-screen-badge,.incoming-call-audio-btn,.call-banner-guidance,.person-call-control,.person-call-banner-collapse,.env-script,.phone-switch-desk,.phone-switcher-start,.button-secondary,.kernel-browser-omnibox):not(:hover,:focus,[aria-pressed=true]) {
+${lockedCall} .incoming-call-audio-btn:not(:hover,:focus,[aria-pressed=true]),
+${shell} :is(.ui-input,.ui-select,.ui-textarea,.agents-search,.command-search,.store-search,.store-machine-trigger,.store-filter-chip,.center-filter-pill,.center-card-label,.center-card-preview,.center-card-details-task,.center-card-reply input,.center-card-body code,.notification-banner-icon,.incoming-call-audio-btn,.call-banner-guidance,.person-call-control,.person-call-banner-collapse,.env-script,.phone-switch-desk,.phone-switcher-start,.button-secondary,.kernel-browser-omnibox):not(:hover,:focus,[aria-pressed=true]) {
   background: var(--mist);
   border-color: var(--edge);
 }
@@ -45,6 +54,7 @@ ${shell} .phone-controls > :not(.phone-switch-edge) {
   border-radius: var(--pane-curve);
   corner-shape: var(--cut, round);
   background: var(--lens);
+  color: var(--ink);
   border-color: var(--edge);
   box-shadow: var(--lift) !important;
 }
@@ -59,7 +69,6 @@ ${shell} .window-header {
   border-color: var(--edge);
   box-shadow: var(--glass-shine-top) !important;
 }
-${shell} .toast { color: var(--ink); }
 ${shell} .app-view-agent-prompt-input {
   background: var(--card-glass);
   border-radius: var(--button-curve);
@@ -67,15 +76,18 @@ ${shell} .app-view-agent-prompt-input {
 }
 ${shell} .app-view-agent-prompt-input::placeholder { opacity: 1; color: var(--muted); }
 ${shell} .window-frame :is(.workflow-stage,.workflow-workbench) { background-color: var(--body-glass); }
+${lockedCall} :is(.phone-transcript,.center-card),
 ${shell} ${cards} {
   border-radius: var(--pane-curve);
   corner-shape: var(--cut, round);
   border-color: var(--edge);
   box-shadow: var(--glass-card-shadow) !important;
 }
+${lockedCall} :is(.phone-transcript,.center-card):not(:hover,.active,.selected,[aria-checked="true"]),
 ${shell} ${cards}:not(:hover,.active,.selected,[aria-checked="true"]) {
   background: var(--card-glass);
 }
+${lockedCall} :is(.button-secondary,.button-danger,.button-success,.button-inverted,.phone-key,.phone-control-btn,.incoming-call-audio-btn),
 ${shell} ${controls} {
   border-radius: var(--button-curve);
   corner-shape: var(--cut, round);
@@ -86,6 +98,7 @@ ${shell} :is(.files-switch,.workspace-related-header,.phone-sheet-controls,.view
   border-color: var(--edge);
   box-shadow: var(--glass-shine-top) !important;
 }
+${lockedCall} .button-danger[data-solid=true],
 ${shell} :is(.phone-window,.call-layer,[data-phone-sheet]) .button-danger[data-solid=true] {
   background: var(--call-decline-fill);
   color: var(--call-action-label);
@@ -105,18 +118,19 @@ ${shell} :is(.tab-subwindow,.app-dev-mode-panel,.app-view-agent-pane.placement-f
   border-radius: var(--pane-curve);
   corner-shape: var(--cut, round);
   background: var(--lens);
+  color: var(--ink);
   border-color: var(--edge);
   box-shadow: var(--lift) !important;
 }
 /* New & late-mounted surfaces: keep glass parity above lazy <style> blocks. */
-${shell} .center-view .center-card .work-icon-action.work-choice:not(.primary):not(:hover):not(:focus-visible) {
+${shell} :is(.center-view .center-card, .notification-banner) .work-icon-action.work-choice:not(.primary):not(:hover):not(:focus-visible) {
   background: var(--mist);
   border-color: var(--edge);
   border-radius: var(--button-curve);
   corner-shape: var(--cut, round);
   box-shadow: var(--glass-shine-top);
 }
-${shell} .center-view .center-card .work-icon-action.work-choice {
+${shell} :is(.center-view .center-card, .notification-banner) .work-icon-action.work-choice {
   border-radius: var(--button-curve);
   corner-shape: var(--cut, round);
 }
@@ -155,8 +169,18 @@ ${host} .person-call-banner-actions > .person-call-control[aria-pressed="true"] 
   background: color-mix(in srgb, var(--accent) 18%, var(--mist));
   border-color: color-mix(in srgb, var(--accent) 45%, var(--edge));
 }
-${shell} .prompt-bar .prompt-icon-button[data-dictation-phase="listening"] {
+${shell} .prompt-bar[data-dictating="true"] .prompt-box,
+${shell} .prompt-bar[data-dictating="true"] .prompt-box:focus-within {
+  border-color: var(--edge);
+  box-shadow: var(--glass-shine-top), var(--window-shadow) !important;
+}
+${shell} .prompt-bar .prompt-icon-button[data-dictation-phase="listening"],
+${shell} .prompt-bar[data-dictating="true"] [data-action="cancel-dictation"] {
   border-color: var(--edge);
   box-shadow: var(--glass-shine-top);
+}
+${shell} .dictation-inline {
+  border-color: var(--edge);
+  box-shadow: var(--glass-shine-top), var(--window-shadow);
 }
 `

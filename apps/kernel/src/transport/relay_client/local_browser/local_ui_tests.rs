@@ -106,6 +106,19 @@ async fn mint_ticket(port: u16, secret: &str) -> String {
     body["ticket"].as_str().expect("ticket").to_owned()
 }
 
+/// Sends a boot ticket as the page does.
+async fn post_ticket(port: u16, ticket: &str) -> String {
+    let body = serde_json::json!({ "ticket": ticket }).to_string();
+    raw_http(
+        port,
+        &format!(
+            "POST {LOCAL_UI_SESSION_PATH} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        ),
+    )
+    .await
+}
+
 async fn redeem_ticket(port: u16, ticket: &str) -> (String, serde_json::Value) {
     let body = serde_json::json!({ "ticket": ticket }).to_string();
     let req = format!(
@@ -245,18 +258,6 @@ fn unified_mode_a_works_with_zero_cloud_enrollment_and_supports_reload() {
         let daemon_pub = bootstrap["daemon_public_key"].as_str().unwrap().to_owned();
         let kernel_id = bootstrap["kernel_id"].as_str().unwrap().to_owned();
 
-        // Ticket cannot be reused.
-        let reuse_body = serde_json::json!({ "ticket": ticket }).to_string();
-        let reuse_resp = raw_http(
-            port,
-            &format!(
-                "POST {LOCAL_UI_SESSION_PATH} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reuse_body}",
-                reuse_body.len()
-            ),
-        )
-        .await;
-        assert_eq!(parse_http_status(&reuse_resp), 403, "{reuse_resp}");
-
         // Page reload check: GET /v1/local-ui/session with cookie succeeds.
         let reload_resp = raw_http(
             port,
@@ -269,6 +270,18 @@ fn unified_mode_a_works_with_zero_cloud_enrollment_and_supports_reload() {
         let reload_json: serde_json::Value =
             serde_json::from_str(parse_http_body(&reload_resp)).unwrap();
         assert_eq!(reload_json["kernel_id"], kernel_id);
+
+        // Ticket cannot be reused: the page has its session.
+        let reuse_body = serde_json::json!({ "ticket": ticket }).to_string();
+        let reuse_resp = raw_http(
+            port,
+            &format!(
+                "POST {LOCAL_UI_SESSION_PATH} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reuse_body}",
+                reuse_body.len()
+            ),
+        )
+        .await;
+        assert_eq!(parse_http_status(&reuse_resp), 403, "{reuse_resp}");
 
         // Upgrade ws://127.0.0.1:<port>/v1/browser and dispatch an encrypted ListSessions RPC.
         let browser = Browser::new();
@@ -729,6 +742,22 @@ async fn get_session_without_cookie(port: u16) -> String {
     .await
 }
 
+async fn get_session_with_cookie(port: u16, cookie: &str) -> String {
+    raw_http(
+        port,
+        &format!(
+            "GET {LOCAL_UI_SESSION_PATH} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {cookie}\r\nSec-Fetch-Site: same-origin\r\nConnection: close\r\n\r\n"
+        ),
+    )
+    .await
+}
+
+fn bootstrap_field(answer: &str, name: &str) -> String {
+    let bootstrap: serde_json::Value =
+        serde_json::from_str(parse_http_body(answer)).expect("bootstrap json");
+    bootstrap[name].as_str().expect(name).to_owned()
+}
+
 async fn arm_launch(port: u16, extra_headers: &str) -> String {
     raw_http(
         port,
@@ -800,10 +829,6 @@ fn armed_launch_signs_in_a_same_user_page_once_with_no_secret_in_the_url() {
             .expect("daemon key")
             .to_owned();
 
-        // Single use: a second cookie-less page gets nothing.
-        let again = get_session_without_cookie(port).await;
-        assert_eq!(parse_http_status(&again), 401, "{again}");
-
         // The claimed session reloads and connects like a redeemed ticket.
         let reload = raw_http(
             port,
@@ -813,6 +838,10 @@ fn armed_launch_signs_in_a_same_user_page_once_with_no_secret_in_the_url() {
         )
         .await;
         assert_eq!(parse_http_status(&reload), 200, "{reload}");
+
+        // Single use: the page has its session, so a second cookie-less page gets nothing.
+        let again = get_session_without_cookie(port).await;
+        assert_eq!(parse_http_status(&again), 401, "{again}");
         let browser = Browser::new();
         let (_socket, verdict) =
             connect_mode_a_ws(port, &cookie, &ws_nonce, &browser, &daemon_pub).await;
@@ -875,9 +904,140 @@ fn cli_launch_url_carries_no_ticket_and_signs_in_once() {
 
         let claimed = get_session_without_cookie(port).await;
         assert_eq!(parse_http_status(&claimed), 200, "{claimed}");
+        let used = get_session_with_cookie(port, &parse_cookie(&claimed)).await;
+        assert_eq!(parse_http_status(&used), 200, "{used}");
         let again = get_session_without_cookie(port).await;
         assert_eq!(parse_http_status(&again), 401, "{again}");
     });
+}
+
+// Row 1626: the network can cut off the answer to the page's first sign-in. The page reloads and
+// asks again without a cookie; before, the launch was gone and the screen stayed on an error.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_page_whose_first_sign_in_answer_was_lost_signs_in_when_it_asks_again() {
+    large_stack(async {
+        let kernel = Kernel::new();
+        kernel.clear_cloud_pairing();
+        let ui_dir = make_ui_dir();
+        let endpoint_dir = tempfile::tempdir().expect("endpoint tempdir");
+        let handle = kernel
+            .direct
+            .enable_local_ui(
+                ui_dir.path().to_path_buf(),
+                endpoint_dir.path().join("local-ui.json"),
+            )
+            .await
+            .expect("enable local ui");
+        let port = handle.port();
+        let owner = format!("{LOCAL_UI_OWNER_HEADER}: {}\r\n", handle.owner_secret());
+        let armed = arm_launch(port, &owner).await;
+        assert_eq!(parse_http_status(&armed), 200, "{armed}");
+
+        // The kernel answers, the page never sees it.
+        let lost = get_session_without_cookie(port).await;
+        assert_eq!(parse_http_status(&lost), 200, "{lost}");
+        let lost_cookie = parse_cookie(&lost);
+        let lost_nonce = bootstrap_field(&lost, "ws_nonce");
+
+        let second = get_session_without_cookie(port).await;
+        assert_eq!(parse_http_status(&second), 200, "{second}");
+        let cookie = parse_cookie(&second);
+        assert_ne!(cookie, lost_cookie);
+
+        // One launch, one live session: the lost one opens nothing any more, with its nonce or without.
+        let browser = Browser::new();
+        let daemon_pub = bootstrap_field(&second, "daemon_public_key");
+        let (_socket, stolen) =
+            connect_mode_a_ws(port, &cookie, &lost_nonce, &browser, &daemon_pub).await;
+        assert_ne!(stolen["kind"], "local_connected", "{stolen}");
+        let after_use = get_session_without_cookie(port).await;
+        assert_eq!(parse_http_status(&after_use), 401, "{after_use}");
+        let revoked = get_session_with_cookie(port, &lost_cookie).await;
+        assert_eq!(parse_http_status(&revoked), 401, "{revoked}");
+
+        let nonce = bootstrap_field(&second, "ws_nonce");
+        let (_socket, verdict) =
+            connect_mode_a_ws(port, &cookie, &nonce, &browser, &daemon_pub).await;
+        assert_eq!(verdict["kind"], "local_connected", "{verdict}");
+    });
+}
+
+// Row 1708: the desktop app opens the page with a boot ticket. The network can cut off the answer to
+// it; before, the ticket was gone and the app stayed on an error until it was opened again.
+#[test]
+fn a_page_whose_ticket_answer_was_lost_signs_in_when_it_sends_the_ticket_again() {
+    large_stack(async {
+        let kernel = Kernel::new();
+        kernel.clear_cloud_pairing();
+        let ui_dir = make_ui_dir();
+        let endpoint_dir = tempfile::tempdir().expect("endpoint tempdir");
+        let handle = kernel
+            .direct
+            .enable_local_ui(
+                ui_dir.path().to_path_buf(),
+                endpoint_dir.path().join("local-ui.json"),
+            )
+            .await
+            .expect("enable local ui");
+        let port = handle.port();
+        let ticket = mint_ticket(port, handle.owner_secret()).await;
+
+        // The kernel answers, the page never sees it.
+        let lost = post_ticket(port, &ticket).await;
+        assert_eq!(parse_http_status(&lost), 200, "{lost}");
+        let lost_cookie = parse_cookie(&lost);
+        let lost_nonce = bootstrap_field(&lost, "ws_nonce");
+
+        let second = post_ticket(port, &ticket).await;
+        assert_eq!(parse_http_status(&second), 200, "{second}");
+        let cookie = parse_cookie(&second);
+        assert_ne!(cookie, lost_cookie);
+
+        // One ticket, one live session: the lost one opens nothing any more.
+        let revoked = get_session_with_cookie(port, &lost_cookie).await;
+        assert_eq!(parse_http_status(&revoked), 401, "{revoked}");
+        let browser = Browser::new();
+        let daemon_pub = bootstrap_field(&second, "daemon_public_key");
+        let (_socket, stolen) =
+            connect_mode_a_ws(port, &cookie, &lost_nonce, &browser, &daemon_pub).await;
+        assert_ne!(stolen["kind"], "local_connected", "{stolen}");
+
+        // The page's first request with its session used the ticket up; the session itself stays.
+        let after_use = post_ticket(port, &ticket).await;
+        assert_eq!(parse_http_status(&after_use), 403, "{after_use}");
+        let nonce = bootstrap_field(&second, "ws_nonce");
+        let (_socket, verdict) =
+            connect_mode_a_ws(port, &cookie, &nonce, &browser, &daemon_pub).await;
+        assert_eq!(verdict["kind"], "local_connected", "{verdict}");
+    });
+}
+
+#[test]
+fn a_ticket_stays_open_until_its_session_is_used_and_never_longer_than_its_time() {
+    let state = LocalUiState::new(PathBuf::from("/nonexistent"), 9, "epoch".to_owned());
+    let now_ms = 1_000_000;
+    let end_ms = now_ms + TICKET_TTL_MS;
+    let offer = |ticket: &str| {
+        let mut tickets = state.tickets.lock().unwrap();
+        tickets.insert(ticket.to_owned(), armed_until(end_ms));
+    };
+    offer("one");
+    offer("two");
+    assert!(super::redeem_ticket(&state, "unknown", now_ms).is_none());
+
+    // Sending it again takes the place of the unused session before it, and does not buy more time.
+    let first = super::redeem_ticket(&state, "one", now_ms).expect("first");
+    let second = super::redeem_ticket(&state, "one", end_ms - 1).expect("second");
+    assert!(!state.accept_session(&first));
+    // The session's first request uses up its own ticket and no other.
+    assert!(state.accept_session(&second));
+    assert!(super::redeem_ticket(&state, "one", end_ms - 1).is_none());
+    assert!(state.accept_session(&second));
+    let other = super::redeem_ticket(&state, "two", end_ms - 1).expect("other ticket");
+    assert!(super::redeem_ticket(&state, "two", end_ms).is_none());
+    // The time ended the ticket, not the session it had already opened.
+    assert!(state.accept_session(&other));
 }
 
 // Launches need loopback peer owners (/proc/net/tcp): elsewhere arming is refused and nothing is claimable.
@@ -912,12 +1072,47 @@ fn launch_claim_expires_and_ignores_sockets_of_other_users() {
     let now_ms = 1_000_000;
     // A peer socket that is not in this machine's TCP tables (no owner) never claims, nor spends.
     let unknown_peer = std::net::SocketAddr::from(([127, 0, 0, 1], 1));
-    *state.launch.lock().unwrap() = Some(now_ms + TICKET_TTL_MS);
-    assert!(!claim_launch(&state, unknown_peer, now_ms));
+    *state.launch.lock().unwrap() = Some(armed_until(now_ms + TICKET_TTL_MS));
+    assert!(claim_launch(&state, unknown_peer, now_ms).is_none());
     assert!(state.launch.lock().unwrap().is_some());
     // Expired: cleared, nothing claimed.
-    assert!(!claim_launch(&state, unknown_peer, now_ms + TICKET_TTL_MS));
+    assert!(claim_launch(&state, unknown_peer, now_ms + TICKET_TTL_MS).is_none());
     assert!(state.launch.lock().unwrap().is_none());
+}
+
+fn armed_until(expires_at_ms: u64) -> ArmedLaunch {
+    ArmedLaunch::until(expires_at_ms)
+}
+
+#[test]
+fn a_launch_stays_open_until_its_session_is_used_and_never_longer_than_its_time() {
+    let state = LocalUiState::new(PathBuf::from("/nonexistent"), 9, "epoch".to_owned());
+    let now_ms = 1_000_000;
+    let end_ms = now_ms + TICKET_TTL_MS;
+    let sessions = || state.sessions.lock().unwrap().len();
+    *state.launch.lock().unwrap() = Some(armed_until(end_ms));
+
+    // Each claim takes the place of the unused session before it, and does not buy more time.
+    let first = claim_launch_as(&state, now_ms, || true).expect("first claim");
+    let second = claim_launch_as(&state, end_ms - 1, || true).expect("second claim");
+    assert_eq!(sessions(), 1);
+    assert!(!state.accept_session(&first));
+    // Another OS user neither gets a session nor ends the one that is waiting for its page.
+    assert!(claim_launch_as(&state, end_ms - 1, || false).is_none());
+    assert_eq!(sessions(), 1);
+    assert!(claim_launch_as(&state, end_ms, || true).is_none());
+    // The time ended the launch, not the session it had already opened.
+    assert!(state.accept_session(&second));
+
+    // The session's first request uses the launch up; the session itself stays.
+    *state.launch.lock().unwrap() = Some(armed_until(end_ms));
+    let used = claim_launch_as(&state, now_ms, || true).expect("claim");
+    // Another live session says nothing about this launch.
+    assert!(state.accept_session(&second));
+    assert!(state.launch.lock().unwrap().is_some());
+    assert!(state.accept_session(&used));
+    assert!(claim_launch_as(&state, now_ms, || true).is_none());
+    assert!(state.accept_session(&used));
 }
 
 /// The page opens the account's other machines over the account's relay, and only that relay,
@@ -1195,6 +1390,136 @@ fn a_call_screen_report_needs_this_pages_origin_and_session_and_answers_the_same
                 "{origin} {body}"
             );
         }
+    });
+}
+
+/// A page that starts while a call rings: its connection brings the Inbox seconds later.
+#[test]
+fn a_starting_page_is_told_of_the_ringing_call_and_of_no_other_card() {
+    use crate::calls::watcher::ModemSignal;
+    large_stack(async {
+        let kernel = Kernel::new();
+        let ui_dir = make_ui_dir();
+        let endpoint_dir = tempfile::tempdir().unwrap();
+        let handle = kernel
+            .direct
+            .enable_local_ui(
+                ui_dir.path().to_path_buf(),
+                endpoint_dir.path().join("local-ui.json"),
+            )
+            .await
+            .unwrap();
+        let port = handle.port();
+        let (cookie, quiet) =
+            redeem_ticket(port, &mint_ticket(port, handle.owner_secret()).await).await;
+        assert_eq!(quiet["ringing_calls"], serde_json::json!([]));
+        assert!(quiet.get("screen_lock").is_none(), "{quiet}");
+
+        let runtime = kernel.direct.router.runtime_state();
+        runtime.reconcile_calls(ModemSignal::Modems).await;
+        let (modem, _) = runtime.calls().test_parts();
+        let ring = || async {
+            let call = modem.simulate_incoming_call("0", "+491701234567").unwrap();
+            runtime.reconcile_calls(ModemSignal::Calls).await;
+            call.id
+        };
+        let first = ring().await;
+
+        // The kernel knows the call, and its card may still be on its way up: the answer waits for it.
+        // Reloaded and newly signed in: the same card its Inbox would bring, with the choices of a locked screen.
+        let reloaded = get_session_with_cookie(port, &cookie).await;
+        assert_eq!(parse_http_status(&reloaded), 200, "{reloaded}");
+        let reloaded: serde_json::Value = serde_json::from_str(parse_http_body(&reloaded)).unwrap();
+        let (_, opened) =
+            redeem_ticket(port, &mint_ticket(port, handle.owner_secret()).await).await;
+        let cards =
+            |answer: &serde_json::Value| answer["ringing_calls"].as_array().unwrap().clone();
+        assert_eq!(cards(&reloaded).len(), 1, "{reloaded}");
+        assert_eq!(cards(&reloaded), cards(&opened));
+        let interaction = &cards(&reloaded)[0]["body"]["needs_you"]["interaction"];
+        assert_eq!(interaction["card_type"], "incoming_call", "{interaction}");
+        let choices = interaction["choices"].as_array().unwrap();
+        assert!(!choices.is_empty(), "{interaction}");
+        for choice in choices {
+            let id = choice["id"].as_str().unwrap();
+            assert!(["answer", "decline", "agent_answers"].contains(&id), "{id}");
+        }
+
+        // Nobody without the page's session learns of the call, and the connection's own request does not repeat it.
+        let stranger = get_session_without_cookie(port).await;
+        assert_eq!(parse_http_status(&stranger), 401, "{stranger}");
+        assert!(!stranger.contains("4567"), "{stranger}");
+        let nonce = raw_http(
+            port,
+            &format!(
+                "POST {LOCAL_UI_WS_NONCE_PATH} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\nCookie: {cookie}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .await;
+        assert_eq!(parse_http_status(&nonce), 200, "{nonce}");
+        assert!(!nonce.contains("ringing_calls"), "{nonce}");
+        assert!(!nonce.contains("screen_lock"), "{nonce}");
+
+        // Locked: the page gets its lock with the call, before it draws anything.
+        for lock in [
+            crate::local::LockCommand::SetPin {
+                current_pin: None,
+                new_pin: crate::local::DevicePin::new("2580"),
+            },
+            crate::local::LockCommand::Lock,
+        ] {
+            use crate::runtime::command::{KernelCommand, KernelCommandSource};
+            let request = crate::local::LocalDaemonRequest::Device(crate::local::DeviceRequest {
+                command: crate::local::DeviceCommand::Lock(lock),
+            });
+            let router = &kernel.direct.router;
+            let terminal = router
+                .local_terminal_caller(KernelCommandSource::LocalCli, "phone-terminal")
+                .await;
+            let command = KernelCommand::from_local_request_with_caller(
+                "lock",
+                KernelCommandSource::LocalCli,
+                terminal,
+                None,
+                None,
+                &request,
+            );
+            router.dispatch(command, request).await.unwrap();
+        }
+        let locked = get_session_with_cookie(port, &cookie).await;
+        let locked: serde_json::Value = serde_json::from_str(parse_http_body(&locked)).unwrap();
+        let lock = &locked["screen_lock"];
+        for held in [
+            "locked",
+            "chariox_locked",
+            "pin_configured",
+            "enforced_for_client",
+        ] {
+            assert_eq!(lock[held], true, "{held}: {locked}");
+        }
+        // What waits behind the lock comes only with the live state.
+        assert!(lock.get("cards").is_none(), "{locked}");
+        assert!(lock.get("notifications").is_none(), "{locked}");
+        assert_eq!(cards(&locked), cards(&reloaded));
+
+        // The caller gives up: a missed call waits in the Inbox, and a starting page hears of no call.
+        modem.remote_hangup("0", &first).unwrap();
+        runtime.reconcile_calls(ModemSignal::Calls).await;
+        let ended = get_session_with_cookie(port, &cookie).await;
+        let ended: serde_json::Value = serde_json::from_str(parse_http_body(&ended)).unwrap();
+        assert_eq!(ended["ringing_calls"], serde_json::json!([]), "{ended}");
+        let caller = crate::runtime::command::KernelCaller::from_relay_identity(
+            page_identity(&kernel.direct, "test").0,
+        );
+        let LocalDaemonResponse::PersonInbox { cards: inbox, .. } =
+            crate::runtime::person_inbox::execute_person_inbox_request(&runtime, &caller).unwrap()
+        else {
+            panic!("no inbox");
+        };
+        assert!(
+            !inbox.is_empty(),
+            "the missed call is a card of another kind"
+        );
     });
 }
 

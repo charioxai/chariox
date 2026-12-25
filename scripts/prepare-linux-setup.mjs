@@ -1,11 +1,12 @@
 #!/usr/bin/env node
 import { execFileSync } from "node:child_process"
 import { createHash, verify } from "node:crypto"
-import { copyFile, lstat, mkdir, readFile, readdir, writeFile } from "node:fs/promises"
+import { copyFile, link, lstat, mkdir, readFile, readdir, writeFile } from "node:fs/promises"
 import { join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 import { renderInstallScript, routedSetupPlatforms } from "./build-chariox-setup.mjs"
-import { assemble, exportSliceBuildContext, PLATFORMS, publicKeyFromHex, verifyBundle } from "./release-bundle.mjs"
+import { assemble, exportSliceBuildContext, PLATFORMS, publicKeyFromHex, SLICE_CONTEXT, verifyBundle } from "./release-bundle.mjs"
+import { ARCHIVE, DESCRIPTOR, fileSha256, releaseArchive } from "./slice-image-archive.mjs"
 
 const root = fileURLToPath(new URL("../", import.meta.url))
 const SUPPORTED_PLATFORMS = ["linux-x64", "linux-arm64", "darwin-arm64"]
@@ -31,6 +32,7 @@ export async function prepareLinuxSetup({
   releaseBase,
   controlPlaneUrl,
   builtinAppsDir,
+  sliceImage,
   macosSigningReceipt,
   output,
   platform: requestedPlatform,
@@ -88,6 +90,8 @@ export async function prepareLinuxSetup({
     sourceCommit,
     executables,
     sliceBuildContext: context,
+    sliceImage,
+    releaseBase,
     builtinAppsDir,
     ...(macosSigningReceipt ? { macosSigningReceipt } : {}),
     output: bundle,
@@ -104,7 +108,7 @@ export async function prepareLinuxSetup({
 
 const sha256 = bytes => createHash("sha256").update(bytes).digest("hex")
 
-export async function assembleLinuxSetup({ version, pin, output, signed, platform: requestedPlatform, assets = join(output, "assets") }) {
+export async function assembleLinuxSetup({ version, pin, output, signed, sliceImage, platform: requestedPlatform, assets = join(output, "assets") }) {
   const platform = resolveSetupPlatform(requestedPlatform)
   const name = `chariox-${version}-${platform}`
   const bundle = join(output, name)
@@ -123,6 +127,9 @@ export async function assembleLinuxSetup({ version, pin, output, signed, platfor
     }
     signatures[file] = signature
   }
+  const { archive } = JSON.parse(await readFile(join(bundle, SLICE_CONTEXT, DESCRIPTOR), "utf8"))
+  const picture = join(sliceImage, ARCHIVE)
+  if ((await lstat(picture)).size !== archive.size || await fileSha256(picture) !== archive.sha256) throw new Error(`${picture} is not the slice image this bundle names`)
   await writeFile(join(bundle, "manifest.sig"), signatures["manifest.json"])
   const receipt = await verifyBundle(bundle, pin)
   if (receipt.version !== version || receipt.platform !== platform) throw new Error("unexpected Setup bundle")
@@ -131,6 +138,11 @@ export async function assembleLinuxSetup({ version, pin, output, signed, platfor
   const existing = await readFile(join(assets, "install.sh")).catch(() => null)
   if (existing && !existing.equals(install)) throw new Error("this platform's install.sh differs from the release's; prepare every platform with the same --platforms")
   if (!existing) await writeFile(join(assets, "install.sh"), install)
+  // linux-arm64 and darwin-arm64 machines load the same archive.
+  const released = join(assets, releaseArchive(version, PLATFORMS[platform].sliceArchitecture))
+  const present = await lstat(released).catch(() => null)
+  if (!present) await link(picture, released).catch(() => copyFile(picture, released))
+  else if (await fileSha256(released) !== archive.sha256) throw new Error(`${released} is another slice image; prepare every platform with the image of its architecture`)
   await copyFile(join(bundle, "bin/chariox-setup"), join(assets, setup))
   await writeFile(join(assets, setup + ".sig"), signatures.setup)
   await writeFile(join(assets, name + ".manifest.json"), manifest)
@@ -145,7 +157,7 @@ export async function finishLinuxSetup({ version, pin, assets }) {
   const key = publicKeyFromHex(pin)
   for (const platform of routed) {
     const name = `chariox-${version}-${platform}`, setup = `chariox-setup-${version}-${platform}`
-    const files = [setup, setup + ".sig", name + ".manifest.json", name + ".manifest.sig", name + ".tar.gz"]
+    const files = [setup, setup + ".sig", name + ".manifest.json", name + ".manifest.sig", name + ".tar.gz", releaseArchive(version, PLATFORMS[platform].sliceArchitecture)]
     const missing = []
     for (const file of files) if (!(await lstat(join(assets, file)).catch(() => null))?.isFile()) missing.push(file)
     if (missing.length) {
@@ -162,7 +174,7 @@ export async function finishLinuxSetup({ version, pin, assets }) {
   for (const name of ["LICENSE", "THIRD_PARTY_LICENSES.md"]) await copyFile(join(root, name), join(assets, name))
   const names = (await readdir(assets)).filter(file => file !== "SHA256SUMS").sort()
   const sums = []
-  for (const file of names) sums.push(`${sha256(await readFile(join(assets, file)))}  ${file}`)
+  for (const file of names) sums.push(`${await fileSha256(join(assets, file))}  ${file}`)
   await writeFile(join(assets, "SHA256SUMS"), sums.join("\n") + "\n")
   return { platforms: routed }
 }
@@ -170,8 +182,8 @@ export async function finishLinuxSetup({ version, pin, assets }) {
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const [action, ...args] = process.argv.slice(2)
   const required = {
-    prepare: ["version", "public-key", "platforms", "executables", "release-base", "control-plane-url", "builtin-apps-dir", "output"],
-    assemble: ["version", "public-key", "output", "signed"],
+    prepare: ["version", "public-key", "platforms", "executables", "release-base", "control-plane-url", "builtin-apps-dir", "slice-image", "output"],
+    assemble: ["version", "public-key", "output", "signed", "slice-image"],
     finish: ["version", "public-key", "assets"],
   }[action] ?? []
   const allowed = [
@@ -187,8 +199,8 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     options[field] = args[i + 1]
   }
   if (!required.length || !required.every(field => options[field])) {
-    throw new Error("Usage: prepare-linux-setup.mjs prepare --platforms linux-x64,linux-arm64[,darwin-arm64] [--platform P] [--macos-signing-receipt FILE] --version V --public-key K --executables DIR --release-base URL --control-plane-url URL --builtin-apps-dir DIR --output DIR\n"
-      + "       prepare-linux-setup.mjs assemble [--platform P] [--assets DIR] --version V --public-key K --output DIR --signed DIR\n"
+    throw new Error("Usage: prepare-linux-setup.mjs prepare --platforms linux-x64,linux-arm64[,darwin-arm64] [--platform P] [--macos-signing-receipt FILE] --version V --public-key K --executables DIR --release-base URL --control-plane-url URL --builtin-apps-dir DIR --slice-image DIR --output DIR\n"
+      + "       prepare-linux-setup.mjs assemble [--platform P] [--assets DIR] --version V --public-key K --output DIR --signed DIR --slice-image DIR\n"
       + "       prepare-linux-setup.mjs finish --version V --public-key K --assets DIR")
   }
   if (!/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(options.version)) throw new Error("invalid Setup version")
@@ -196,7 +208,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     const { platforms } = await finishLinuxSetup({ version: options.version, pin: options["public-key"], assets: resolve(options.assets) })
     console.log(`Setup ${options.version} is complete for ${platforms.join(", ")}; SHA256SUMS written.`)
   } else {
-    const common = { version: options.version, pin: options["public-key"], output: resolve(options.output), platform: resolveSetupPlatform(options.platform) }
+    const common = { version: options.version, pin: options["public-key"], output: resolve(options.output), sliceImage: resolve(options["slice-image"]), platform: resolveSetupPlatform(options.platform) }
     if (action === "prepare") {
       const sourceCommit = execFileSync("git", ["rev-parse", "HEAD"], { cwd: root, encoding: "utf8" }).trim()
       await prepareLinuxSetup({

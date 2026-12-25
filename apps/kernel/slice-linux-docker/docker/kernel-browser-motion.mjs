@@ -19,7 +19,7 @@ export function areaBitrate(ceiling,width,height){
 }
 export class MotionEncoder {
  constructor(source,encoder,{bitrate,codec,areaRate=false,independent=false,stripes=false,bootstrapExact=false,latest=false,valid=()=>true,shouldEncode=()=>true,minIntervalMs=()=>0,onEncode=()=>{},timing=()=>{},now=()=>performance.now()}={}){
-  Object.assign(this,{source,encoder,bitrate,codec,areaRate,independent,stripes,bootstrapExact,latest,valid,shouldEncode,minIntervalMs,onEncode,timing,now});this.frames=[];this.pending=null;this.active=null;this.key=true;this.resetRows=new Set();this.rate=new CreditBudget(bitrate,now);this.revision=0;this.lastSerial=-1;this.closed=false;this.readyWaiters=new Set();this.lastEncodedAt=undefined;this.paceTimer=null;
+  Object.assign(this,{source,encoder,bitrate,codec,areaRate,independent,stripes,bootstrapExact,latest,valid,shouldEncode,minIntervalMs,onEncode,timing,now});this.frames=[];this.pending=null;this.later=null;this.active=null;this.key=true;this.resetRows=new Set();this.rate=new CreditBudget(bitrate,now);this.revision=0;this.lastSerial=-1;this.closed=false;this.readyWaiters=new Set();this.lastEncodedAt=undefined;this.paceTimer=null;
   this.off=source.subscribe(sample=>this.offer(sample));this.offer(source.sample());
  }
  wakeReady(){for(const wake of [...this.readyWaiters])wake();}
@@ -33,7 +33,12 @@ export class MotionEncoder {
  // MP-08/MP-10: encode a sample previously skipped as a lossless candidate.
  // Nothing was encoded for it, so no reference chain is retired.
  retry(sample){if(sample?.serial===this.lastSerial&&!this.pending&&!this.closed){this.lastSerial=sample.serial-1;this.offer(sample)}}
- offer(sample){if(!sample||this.closed||!this.valid()||sample.serial<=this.lastSerial)return;this.lastSerial=sample.serial;if(!this.shouldEncode(sample,this)){this.wakeReady();return;}if(this.pending)this.source.rejected?.('serial_skipped',sample);this.pending?.raw?.release?.();sample.raw?.retain?.();this.pending={...sample,offeredAt:this.now()};
+ offer(sample){if(!sample||this.closed||!this.valid()||sample.serial<=this.lastSerial)return;this.lastSerial=sample.serial;if(!this.shouldEncode(sample,this)){this.wakeReady();return;}
+  const next={...sample,offeredAt:this.now()};sample.raw?.retain?.();
+  // The worker may have encoded the waiting picture already (raw.auto, at most one at a time): the picture after it then
+  // refers to it, and leaving it out costs a key. It keeps its place and only what waits behind it is replaced.
+  if(this.pending?.raw?.auto&&!this.key&&!this.independent){if(this.later)this.source.rejected?.('serial_skipped',sample);this.later?.raw?.release?.();this.later=next;}
+  else{if(this.pending)this.source.rejected?.('serial_skipped',sample);this.releasePending();this.pending=next;}
   // PERF_AUDIT 4.2.1: Chrome UI (band, popups) shows the newest sample rather than deltas queued behind a
   // closed ACK gate; the next encode is a key (a band crop IDR is cheap). Page streams keep every delta.
   if(this.latest&&this.frames.length>=2){for(const frame of this.frames)this.encoder.discard?.(frame.encoded);this.frames=[];this.keyed('latest');this.revision++;this.timing('motion_stale_dropped',performance.timeOrigin+this.now());}
@@ -63,7 +68,7 @@ export class MotionEncoder {
   while(this.pending&&!this.closed&&!this.failure&&this.frames.length<this.maxFrames()){
    const minGap=this.minIntervalMs();
    if(minGap>0&&this.lastEncodedAt!==undefined&&this.now()<this.lastEncodedAt+minGap)break;
-   const sample=this.pending;this.pending=null;this.activeSerial=sample.serial;this.native=Boolean(sample.raw?.nativeEncode);const rowMode=Boolean(this.stripes&&sample.raw&&!denseNative(sample.raw));if(this.rowMode!==rowMode)this.keyed('row_mode');this.rowMode=rowMode;const revision=this.revision,key=this.independent||this.key;this.key=false;this.activeKey=key;this.activeDocumentId=sample.document_id;const reset=key?true:[...this.resetRows];this.resetRows.clear();const at=performance.timeOrigin+this.now();
+   const sample=this.pending;this.pending=this.later;this.later=null;this.activeSerial=sample.serial;this.native=Boolean(sample.raw?.nativeEncode);const rowMode=Boolean(this.stripes&&sample.raw&&!denseNative(sample.raw));if(this.rowMode!==rowMode)this.keyed('row_mode');this.rowMode=rowMode;const revision=this.revision,key=this.independent||this.key;this.key=false;this.activeKey=key;this.activeDocumentId=sample.document_id;const reset=key?true:[...this.resetRows];this.resetRows.clear();const at=performance.timeOrigin+this.now();
    try{
    // MP-08/MP-10/MP-11: one small protected native PNG establishes the
    // canvas without eight cold decoder-worker fetches. Motion stays video.
@@ -148,10 +153,11 @@ export class MotionEncoder {
  }
  // Video queued or encoding: retiring it costs a key.
  get holdsVideo(){return Boolean(this.frames.length||this.active);}
+ releasePending(){this.pending?.raw?.release?.();this.later?.raw?.release?.();this.pending=this.later=null;}
  // Drop only an unencoded pending raw sample without advancing or resetting the encoder reference chain.
- dropPending(){this.pending?.raw?.release?.();this.pending=null;this.lastSerial=Math.max(this.lastSerial,this.source.sample()?.serial??-1);}
- invalidateRows(reoffer=true,cause){if(!this.rowMode||this.frames.some(frame=>!frame.encoded?.stripes))return this.invalidate(reoffer,cause);for(const frame of this.frames)for(const row of frame.encoded.stripes)this.resetRows.add(row.row);this.revision++;for(const frame of this.frames)this.encoder.discard?.(frame.encoded);this.frames=[];this.pending?.raw?.release?.();this.pending=null;if(reoffer){this.lastSerial=-1;if(!this.closed)this.offer(this.source.sample())}else this.lastSerial=Math.max(this.lastSerial,this.source.sample()?.serial??-1);}
- invalidate(reoffer=true,cause='invalidated'){this.revision++;this.keyed(cause);for(const frame of this.frames)this.encoder.discard?.(frame.encoded);this.frames=[];this.pending?.raw?.release?.();this.pending=null;if(reoffer){this.lastSerial=-1;if(!this.closed)this.offer(this.source.sample())}else this.lastSerial=Math.max(this.lastSerial,this.source.sample()?.serial??-1);}
+ dropPending(){this.releasePending();this.lastSerial=Math.max(this.lastSerial,this.source.sample()?.serial??-1);}
+ invalidateRows(reoffer=true,cause){if(!this.rowMode||this.frames.some(frame=>!frame.encoded?.stripes))return this.invalidate(reoffer,cause);for(const frame of this.frames)for(const row of frame.encoded.stripes)this.resetRows.add(row.row);this.revision++;for(const frame of this.frames)this.encoder.discard?.(frame.encoded);this.frames=[];this.releasePending();if(reoffer){this.lastSerial=-1;if(!this.closed)this.offer(this.source.sample())}else this.lastSerial=Math.max(this.lastSerial,this.source.sample()?.serial??-1);}
+ invalidate(reoffer=true,cause='invalidated'){this.revision++;this.keyed(cause);for(const frame of this.frames)this.encoder.discard?.(frame.encoded);this.frames=[];this.releasePending();if(reoffer){this.lastSerial=-1;if(!this.closed)this.offer(this.source.sample())}else this.lastSerial=Math.max(this.lastSerial,this.source.sample()?.serial??-1);}
  // Diagnostics: the first reason a key was asked for since the last one shipped (display_key timing label).
  keyed(cause){this.key=true;this.keyCause??=cause;}
  close(){if(this.closing)return this.closing;this.closed=true;clearTimeout(this.paceTimer);this.paceTimer=null;this.wakeReady();this.off?.();this.invalidate(false);return this.closing=(async()=>{await this.active;})();}

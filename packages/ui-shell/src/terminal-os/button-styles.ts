@@ -5,7 +5,12 @@ import { promptBarStyles } from "./prompt-bar-styles.js"
 // Light skins invert ink/panel; dark skins choose a palette fill and base label.
 // Canonical standalone button, form control, tab and status primitives shared across terminal-os.
 // Repeated class selectors raise specificity to beat scoped element resets (e.g. .workflow-inspector button, .ap-preview-actions button, .workflow-settings input).
+// Every control answers a press at once, whatever its action takes (`data-pressed` is a finger's press, press-feedback.ts): the shade lies over the control's own surface, so no control needs a
+// pressed rule of its own and none changes size. It must win over each control's own and hover surface. A field takes it as an inner shadow:
+// its background may hold the arrow of a select.
 export const buttonStyles = `
+.terminal-os :is(button, summary, a[href], [role="button"], [role="menuitem"], [role="menuitemradio"], [role="menuitemcheckbox"], [role="option"], [role="tab"], [role="switch"], [role="row"][tabindex]):is(:active, [data-pressed]):not(:disabled, [aria-disabled="true"], :has(:is(button, a[href], [role="button"]):active)) { background-image: linear-gradient(var(--press-shade), var(--press-shade)) !important; }
+.terminal-os :is(input, textarea, select)[data-pressed]:not(:disabled) { box-shadow: var(--press-shade-inset) !important; }
 .terminal-os .button-inverted.button-inverted { display: inline-flex; flex: 0 0 auto; align-items: center; justify-content: center; gap: calc(var(--px) * 6); height: calc(var(--px) * 28); min-height: calc(var(--px) * 28); padding: calc(var(--px) * 4) calc(var(--px) * 10); border: var(--px) solid transparent; border-radius: var(--density-radius); background: var(--action-fill); color: var(--action-label); font: inherit; font-weight: 500 !important; line-height: 1.43; text-decoration: none; white-space: nowrap; cursor: var(--cursor-pointer); }
 .terminal-os .button-inverted.button-inverted:hover:not(:disabled) { background: color-mix(in srgb, var(--action-fill) 92%, var(--action-label)); }
 .terminal-os .button-inverted.button-inverted:active:not(:disabled) { background: color-mix(in srgb, var(--action-fill) 84%, var(--action-label)); }
@@ -38,6 +43,21 @@ export const buttonStyles = `
 .terminal-os .ui-input, .terminal-os .ui-select, .terminal-os .ui-textarea { width: 100%; min-width: 0; }
 .terminal-os .ui-input.ui-input.ui-input, .terminal-os .ui-select.ui-select, .terminal-os .ui-textarea.ui-textarea { min-height: calc(var(--px) * 28); padding: calc(var(--px) * 4) calc(var(--px) * 8); border: var(--rule); border-color: color-mix(in srgb, var(--line) 84%, var(--ink)); border-radius: var(--density-radius); background: var(--paper); color: var(--ink); font: inherit; line-height: 1.43; }
 .terminal-os :is(.ui-input, .ui-textarea)::placeholder { color: var(--muted); }
+.terminal-os .secret-key-field { display: flex; align-items: center; gap: var(--density-pad-block); width: 100%; min-width: 0; }
+.terminal-os .secret-key-field > .ui-input.ui-input.ui-input.secret-key-input { flex: 1 1 0; min-width: 0; font-family: var(--font-mono); }
+.terminal-os .secret-key-icon-btn { flex: 0 0 auto; width: calc(var(--px) * 28); height: calc(var(--px) * 28); display: inline-grid; place-items: center; padding: 0; border: var(--rule); border-color: color-mix(in srgb, var(--line) 84%, var(--ink)); border-radius: var(--density-radius); background: var(--panel); color: var(--ink); cursor: var(--cursor-pointer); }
+.terminal-os .secret-key-icon-btn:hover:not(:disabled) { background: var(--surface-hover); }
+.terminal-os .secret-key-icon-btn:disabled { opacity: .45; cursor: var(--cursor-default); }
+.terminal-os .secret-key-paste { min-width: calc(var(--px) * 76); }
+/* Offer Paste once: when the phone in-app keyboard is open, its strip owns Paste. */
+.terminal-os .shell[data-inapp-keyboard="true"] .secret-key-paste.button-secondary.button-secondary,
+dialog.ds-modal[data-phone-kbd-open="true"] .secret-key-paste.button-secondary.button-secondary { display: none; }
+@media (max-width: 700px) {
+  .terminal-os .secret-key-field { flex-wrap: wrap; gap: var(--density-pad-block); }
+  .terminal-os .secret-key-field > .ui-input.ui-input.ui-input.secret-key-input { flex: 1 0 100%; min-height: var(--touch-target); height: var(--touch-target); }
+  .terminal-os .secret-key-icon-btn { width: var(--touch-target); height: var(--touch-target); min-width: var(--touch-target); min-height: var(--touch-target); }
+  .terminal-os .secret-key-paste.button-secondary.button-secondary { min-height: var(--touch-target); height: var(--touch-target); min-width: calc(var(--px) * 84); padding-inline: var(--density-pad-inline); }
+}
 .terminal-os .ui-input.ui-input.ui-input.ui-input-compact, .terminal-os .ui-select.ui-select.ui-select-compact { min-height: calc(var(--px) * 24); padding: calc(var(--px) * 2) calc(var(--px) * 7); }
 .terminal-os .ui-textarea.ui-textarea { min-height: calc(var(--px) * 68); resize: vertical; }
 .terminal-os :is(.ui-input.ui-input.ui-input, .ui-select.ui-select, .ui-textarea.ui-textarea):focus-visible { outline: calc(var(--px) * 2) solid var(--pane-focus-border); outline-offset: var(--px); }
@@ -80,7 +100,7 @@ export const buttonStyles = `
 .terminal-os .room-history-card small, .terminal-os .room-history-card time { color: var(--muted); }
 .terminal-os .room-history-card time { flex: none; font-variant-numeric: tabular-nums; }
 .terminal-os .room-history-card p { margin: calc(var(--px) * 4) 0 0; }
-.terminal-os .pane-operation-status { display: flex; flex-wrap: wrap; align-items: center; gap: var(--density-gap); padding: var(--density-gap) calc(var(--density-gap) + var(--density-pad-block)); border-top: var(--rule); background: var(--pane-surface); }
+.terminal-os .pane-operation-status { display: flex; flex: none; max-height: 60%; overflow-y: auto; overflow-wrap: anywhere; flex-wrap: wrap; align-items: center; gap: var(--density-gap); padding: var(--density-gap) calc(var(--density-gap) + var(--density-pad-block)); border-top: var(--rule); background: var(--pane-surface); }
 .terminal-os .pane-operation-status form { display: flex; align-items: center; gap: calc(var(--px) * 6); flex: 1 1 calc(var(--px) * 180); min-width: 0; }
 .terminal-os .apply-to-all-machines-row { display: flex; flex-wrap: wrap; align-items: center; gap: var(--density-gap); justify-content: flex-end; padding: var(--density-pad-block) 0; }
 .terminal-os .machine-settings-rows > .nav-row { padding-inline-start: calc(3 * var(--px)); }

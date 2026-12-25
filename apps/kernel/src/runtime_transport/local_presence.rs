@@ -242,6 +242,7 @@ fn now_unix_ms() -> u64 {
         .unwrap_or(0)
 }
 
+#[cfg(feature = "test-group-surface")]
 #[cfg(test)]
 mod tests {
     use super::{local_connect_host, LocalKernelPresenceRecord};

@@ -19,11 +19,15 @@ const release = (display_name?: string, icon?: string, extra: Record<string, unk
 const installation = (installation_id: string, app_id: string, active_release: unknown, extra: Record<string, unknown> = {}) => ({ channel: "release", dev_room_id: null, installation_id, app_id, generation: "1", active_release, pending_generation: null, admission_paused: false, data_kept: !active_release, events: [], ...extra })
 const todo = installation("inst-todo", "com.chariox.todo", release("Todo", svg("#2a7")), { display_name: "Todo", icon: svg("#2a7") })
 
+const noStore = { Store: { result: { kind: "not_configured", message: "No Store is set up on this machine." } } }
+
 /** What ListAppInstallations answers on a kernel, and the view OpenUserAppView opens. */
 function scriptApps(kernel: FakeKernel, answer: () => unknown[]) {
   const original = kernel.send.bind(kernel)
   kernel.send = async <T,>(request: Parameters<typeof original>[0]): Promise<T> => {
     if ("ListAppInstallations" in request) return { AppInstallationsListed: { installations: answer(), next_cursor: null } } as T
+    // A machine without a Store says so; the page asks it for the Store icon.
+    if ("Store" in request) return noStore as T
     if ("OpenUserAppView" in request) {
       kernel.requests.push(request)
       const { installation_id } = request.OpenUserAppView as { installation_id: string }
@@ -222,6 +226,7 @@ test("Row 1152: clicking Update in an outdated machine's App window opens Settin
   const original = shell.kernel.send.bind(shell.kernel)
   shell.kernel.send = async <T,>(request: Parameters<typeof original>[0]): Promise<T> => {
     if ("ListAppInstallations" in request) return { AppInstallationsListed: { installations: [todo], next_cursor: null } } as T
+    if ("Store" in request) return noStore as T
     if ("OpenUserAppView" in request) {
       return {
         UserAppViewOpened: {

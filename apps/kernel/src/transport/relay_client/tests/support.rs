@@ -230,6 +230,7 @@ pub(super) fn approve_test_terminal(config: &DaemonConfig, public_key: &str) {
         crate::session::unix_epoch_ms() + 60_000,
         "cli",
         None,
+        None,
     )
     .expect("owner fixture should issue a pairing link");
     crate::runtime::self_host_terminal_grants::redeem(
@@ -662,4 +663,23 @@ pub(super) fn isolate_test_config(
     config.user_config.artifacts.operational.index_path =
         Some(state_root.join("artifact-index.db").display().to_string());
     config.with_session_history_root(state_root.join("sessions"))
+}
+
+/// One short sentence that the message waits, without ids, for every client of this kernel.
+pub(in crate::transport::relay_client) fn assert_plain_waiting_words(error: &DaemonError) {
+    let told = "The other machine has not confirmed this message yet. It still waits in the queue and goes out by itself; do not send it again.";
+    let local = crate::transport::kernel_protocol::map_kernel_error(error);
+    let relayed = crate::transport::relay_client::request_errors::map_relay_error(error);
+    assert_eq!(
+        (local.code.as_str(), local.message.as_str(), local.retryable),
+        ("prompt_steer_waiting", told, false)
+    );
+    assert_eq!(
+        (
+            relayed.code.as_str(),
+            relayed.message.as_str(),
+            relayed.retryable
+        ),
+        ("prompt_steer_waiting", told, false)
+    );
 }

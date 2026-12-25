@@ -2,7 +2,8 @@
 import test from 'node:test';
 import { DisplaySessions } from './kernel-display-resumption.mjs';
 import assert from 'node:assert/strict';
-import {subscribeVisiblePage} from './kernel-browser-page-display.mjs';
+import {rebindVisiblePage,subscribeVisiblePage} from './kernel-browser-page-display.mjs';
+import {regionInput} from './kernel-browser-display-regions.mjs';
 import {NativeTabState,nativeWindowChangedBinding} from './kernel-browser-native-tab-state.mjs';
 import {visiblePageGeometry} from './kernel-browser-visible-page.mjs';
 import {BrowserCdpClient} from './browser-controller-cdp.mjs';
@@ -83,6 +84,22 @@ test('MP-08/MP-10/MP-11 a Tab display lease follows the committed document and u
  assert.equal(await stream.regionCurrent(),false);
  await stream.close();
 });
+// Row 1448: the page committed its next document after the source was attested and before the display listened. The video
+// showed the new page while the binding stayed on the old document, and every click on it was refused as region_retired.
+test('MP-08/MP-10/MP-11 a document committed while the Tab display is being built is followed too',async()=>{
+ const f=fixture();let committed={document_id:'doc',sessionId:'page'},follow=null;
+ f.host.browser.committedPageDocument=()=>({connection:f.host.browser.connection,...committed});
+ class Capture extends f.Capture{
+  async start(){const source=await super.start();committed={document_id:'doc2',sessionId:'page'};this.tab={...this.tab,document_id:'doc2'};return source;}
+  onDocument(fn){follow=fn;return()=>{};}
+ }
+ const result=await subscribeVisiblePage(f.host,{...f.command,tab_display:true},'terminal:a',undefined,{Capture});
+ const stream=f.host.displays.get(result.subscription_id);
+ assert.equal(stream.regionLease.document_id,'doc2','clicks name the document the pictures show');
+ assert.equal(await stream.regionCurrent(),true);assert.equal(stream.parked,false);
+ committed={document_id:'doc3',sessionId:'page'};follow('doc3');assert.equal(stream.regionLease.document_id,'doc3');
+ await stream.close();
+});
 // Review (PR 1219): the pump's pause of an unwatched display is its own hold; a navigation commit clears only the
 // viewer's park, so native capture stays paused through redirects and reloads.
 test('MP-08/MP-10/MP-11 a document commit during an unwatched interval keeps native capture paused',async()=>{
@@ -116,6 +133,39 @@ test('MP-08/MP-10/MP-11 a resumed Tab display stays a Tab display: it parks and 
  assert.equal(resumed.tab_display,true);assert.equal(f.host.displays.get('resumed'),stream);
  stream.park(true);committed={document_id:'doc2',sessionId:'page'};follow('doc2');
  assert.deepEqual(parks,[true,false]);assert.equal(stream.regionLease.document_id,'doc2');
+ await stream.close();
+});
+// Row 2099: the Tab commits its next document between the source's admission and the end of the display's set-up. The
+// source follows that commit at once; the lease must name the same document, or every later input is refused.
+for(const moment of ['subscribe','rebind'])test('MP-08/MP-10/MP-11 a Tab display takes input on the document committed while it was set up: '+moment,async()=>{
+ const f=fixture();let committed={document_id:'doc',sessionId:'page'},commitDuring=moment==='subscribe';const sources=[],parks=[];
+ f.host.browser.committedPageDocument=()=>({connection:f.host.browser.connection,...committed});
+ class Capture extends f.Capture{
+  constructor(options){super(options);this.tab=options.tab;this.attested=true;this.followers=new Set();sources.push(this);}
+  onDocument(fn){this.followers.add(fn);return()=>this.followers.delete(fn);}
+  followDocument(id){this.tab={...this.tab,document_id:id};for(const fn of [...this.followers])fn(id);}
+  commit(id){committed={document_id:id,sessionId:'page'};f.host.tabs.get('tab').document_id=id;this.followDocument(id);}
+  valid(){return true;}park(parked){parks.push(parked);}
+  // Admitted: the commit arrives while the display still checks its lease.
+  async start(){if(commitDuring){commitDuring=false;queueMicrotask(()=>this.commit('doc2'));}return this;}
+ }
+ const requests=[],marks=[];f.host.timing=name=>marks.push(name);f.host.downloads={bind(){}};f.host.request=async command=>{requests.push(command);return{};};
+ const result=await subscribeVisiblePage(f.host,{...f.command,tab_display:true,...(moment==='rebind'?{resize_rebind:true}:{})},'terminal:a',undefined,{Capture});
+ const stream=f.host.displays.get(result.subscription_id);
+ if(moment==='rebind'){
+  // The renderer answers the layout read of the new window.
+  f.host.browser.connection.send=async()=>({cssLayoutViewport:{clientWidth:1265,clientHeight:800},cssVisualViewport:{zoom:1,scale:1}});
+  commitDuring=true;stream.rebinding={settled:false,done:Promise.resolve(true),settle(){}};stream.invalidate=()=>{};
+  await rebindVisiblePage(f.host,stream,undefined,{Capture});
+ }else assert.equal(result.document_id,'doc2','the viewer is told the document its frames show');
+ const source=sources.at(-1);assert.equal(stream.regionSource,source);assert.equal(source.tab.document_id,'doc2');
+ assert.equal(stream.regionLease.document_id,'doc2');
+ const press=document_id=>regionInput(f.host,{op:'input',tab_id:'tab',generation:1,document_id,binding_id:stream.binding_id,sequence:stream.regionLease.sequence,input:{kind:'click',x:10,y:10}},'terminal:a');
+ await press('doc2');assert.equal(requests.length,1,'the press reaches the page');assert.equal(requests[0].document_id,'doc2');
+ await assert.rejects(press('doc'),error=>error.race==='region_retired','a press for the page before is still refused');
+ assert.equal(marks.filter(name=>name==='native_followed during_setup').length,1,'the mark names the moment for a trace');
+ // Later commits are followed once each.
+ source.commit('doc3');assert.equal(stream.regionLease.document_id,'doc3');await press('doc3');assert.equal(requests.length,2);
  await stream.close();
 });
 test('MP-11 without the Tab display binding a commit still retires the page display',async()=>{

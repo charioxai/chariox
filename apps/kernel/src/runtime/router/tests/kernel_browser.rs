@@ -5,6 +5,8 @@ use serde_json::{json, Value};
 mod agent_reads;
 mod capability_grants;
 mod computer;
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+mod film;
 mod implicit_start;
 mod screenshot;
 mod secret_fill;

@@ -1,0 +1,752 @@
+//! Durable ownership before slow preparation and exact human decision fencing.
+#[cfg(test)]
+mod tests;
+use super::{store::*, *};
+use chariox_app_runtime::{
+    installation::{
+        CapabilityDecision, InstallationError, InstallationRegistry, VerifiedStageError,
+    },
+    publisher_trust::PublisherTrustRegistry,
+};
+use rusqlite::{params, OptionalExtension, TransactionBehavior};
+
+pub struct InstallApprovalChallenge {
+    owner: String,
+    request_id: String,
+    interaction_id: String,
+    binding: StageTrustBinding,
+    trust: TrustedPublisherSnapshot,
+    capabilities_digest: String,
+    review: serde_json::Value,
+    reinstall: bool,
+    /// The deployment a copy installation serves, named in its prompt.
+    #[cfg(any(test, feature = "test-support"))]
+    deployment_id: Option<String>,
+}
+impl InstallApprovalChallenge {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn deployment_id(&self) -> Option<&str> {
+        self.deployment_id.as_deref()
+    }
+    pub fn installation_id(&self) -> &str {
+        &self.binding.token().installation_id
+    }
+    /// A local update of an installed App rather than a first install.
+    pub fn is_update(&self) -> bool {
+        self.binding.token().base_generation > 0
+    }
+    /// An update of an uninstalled installation into its kept data.
+    pub fn is_reinstall(&self) -> bool {
+        self.reinstall
+    }
+    pub fn interaction_id(&self) -> &str {
+        &self.interaction_id
+    }
+    /// The operation a client reads for the outcome after the owner approves.
+    pub fn request_id(&self) -> &str {
+        &self.request_id
+    }
+    pub fn review(&self) -> &serde_json::Value {
+        &self.review
+    }
+}
+#[allow(
+    clippy::large_enum_variant,
+    reason = "Preserve the existing InstallReviewDisposition typed actor payload layout"
+)]
+pub enum InstallReviewDisposition {
+    Prompt(InstallApprovalChallenge),
+    Approved,
+    Terminal,
+}
+#[allow(
+    clippy::large_enum_variant,
+    reason = "Preserve the existing PublicCommand typed actor payload layout"
+)]
+pub enum PublicCommand {
+    Reserve {
+        owner: String,
+        request_id: String,
+        input: InstallInput,
+        digest: String,
+        budget: AppOperationBudget,
+    },
+    Prepared {
+        owner: String,
+        request_id: String,
+        candidate: VerifiedInstallCandidate,
+        budget: AppOperationBudget,
+    },
+    Arm {
+        owner: String,
+        request_id: String,
+        interaction_id: String,
+        budget: AppOperationBudget,
+    },
+    Decide {
+        challenge: Arc<InstallApprovalChallenge>,
+        accepted: bool,
+        budget: AppOperationBudget,
+    },
+    Fail {
+        owner: String,
+        request_id: String,
+        code: String,
+        budget: AppOperationBudget,
+    },
+}
+impl DurableKernelStateStore {
+    pub fn replay_public_app_install(
+        &self,
+        owner: &str,
+        request_id: &str,
+        budget: AppOperationBudget,
+    ) -> Result<InstallOperation> {
+        let prior = self.first_app_install_status(owner, request_id)?;
+        self.replay_first_app_install(owner, request_id, &prior.package_digest, budget)
+    }
+
+    pub fn reserve_app_install(
+        &self,
+        owner: &str,
+        request_id: &str,
+        input: InstallInput,
+        digest: &str,
+        budget: AppOperationBudget,
+    ) -> Result<InstallOperation> {
+        self.public_install(PublicCommand::Reserve {
+            owner: owner.into(),
+            request_id: request_id.into(),
+            input,
+            digest: digest.into(),
+            budget,
+        })
+    }
+    pub fn complete_app_install_preparation(
+        &self,
+        owner: &str,
+        request_id: &str,
+        candidate: VerifiedInstallCandidate,
+        budget: AppOperationBudget,
+    ) -> Result<InstallOperation> {
+        self.public_install(PublicCommand::Prepared {
+            owner: owner.into(),
+            request_id: request_id.into(),
+            candidate,
+            budget,
+        })
+    }
+    pub fn arm_app_install_review(
+        &self,
+        owner: &str,
+        request_id: &str,
+        interaction_id: &str,
+        budget: AppOperationBudget,
+    ) -> Result<InstallReviewDisposition> {
+        match self.first_install(Command::Public(PublicCommand::Arm {
+            owner: owner.into(),
+            request_id: request_id.into(),
+            interaction_id: interaction_id.into(),
+            budget,
+        }))? {
+            Reply::Review(value) => Ok(value),
+            _ => Err(InstallOperationError::Storage),
+        }
+    }
+    /// Caller consumes the authenticated generic interaction result. The approval itself never expires; the
+    /// budget bounds only this decision, from the moment the owner answered, and carries its cancellation.
+    pub fn decide_app_install(
+        &self,
+        challenge: Arc<InstallApprovalChallenge>,
+        accepted: bool,
+        budget: AppOperationBudget,
+    ) -> Result<InstallOperation> {
+        self.public_install(PublicCommand::Decide {
+            challenge,
+            accepted,
+            budget,
+        })
+    }
+    pub fn fail_app_install(
+        &self,
+        owner: &str,
+        request_id: &str,
+        code: &str,
+        budget: AppOperationBudget,
+    ) -> Result<InstallOperation> {
+        self.public_install(PublicCommand::Fail {
+            owner: owner.into(),
+            request_id: request_id.into(),
+            code: code.into(),
+            budget,
+        })
+    }
+    fn public_install(&self, command: PublicCommand) -> Result<InstallOperation> {
+        match self.first_install(Command::Public(command))? {
+            Reply::Operation(value) => Ok(value),
+            _ => Err(InstallOperationError::Storage),
+        }
+    }
+    pub fn pending_public_app_installs(
+        &self,
+        after: Option<(&str, &str)>,
+    ) -> Result<Vec<(String, String)>> {
+        let connection = self
+            .lock_connection("durable_state.pending_app_installs")
+            .map_err(|_| InstallOperationError::Storage)?;
+        let mut statement = sql(connection.prepare(
+            "SELECT owner_id,request_id FROM app_installation_operations
+            WHERE session_id IS NOT NULL AND phase IN ('preparing','approval','starting')
+            AND (?1 IS NULL OR (owner_id,request_id)>(?1,?2)) ORDER BY owner_id,request_id LIMIT 8",
+        ))?;
+        let rows = sql(statement
+            .query_map(params![after.map(|v| v.0), after.map(|v| v.1)], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            }))?;
+        sql(rows.collect())
+    }
+}
+/// The capabilities digest of the installation's active release.
+fn active_capabilities(
+    tx: &rusqlite::Transaction<'_>,
+    installation: &str,
+) -> Result<Option<String>> {
+    let active: Option<String> = sql(tx.query_row(
+        "SELECT active_json FROM app_installations WHERE installation_id=?1",
+        [installation],
+        |r| r.get(0),
+    ))?;
+    active
+        .map(|json| {
+            serde_json::from_str::<chariox_app_runtime::installation::ActiveGeneration>(&json)
+                .map(|active| active.release.capabilities_digest)
+                .map_err(|_| InstallOperationError::Storage)
+        })
+        .transpose()
+}
+/// An update targets the owner's installation at its current generation, with
+/// no other unfinished install or update operation. The installation is active,
+/// or uninstalled with its data kept: then the update is a reinstall.
+fn require_updatable(
+    tx: &rusqlite::Transaction<'_>,
+    owner: &str,
+    target: &UpdateTarget,
+) -> Result<()> {
+    identity(&target.installation_id)?;
+    let row: Option<(String, i64, bool, bool)> = sql(tx
+        .query_row(
+            "SELECT owner_id,generation,pending_generation IS NOT NULL,
+                active_json IS NOT NULL OR retained_json IS NOT NULL
+             FROM app_installations WHERE installation_id=?1",
+            [&target.installation_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional())?;
+    let Some((installed_by, generation, pending, has_data)) = row else {
+        return Err(InstallOperationError::NotFound);
+    };
+    if installed_by != owner {
+        return Err(InstallOperationError::NotFound);
+    }
+    let unfinished: bool = sql(tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM app_installation_operations WHERE installation_id=?1
+         AND phase IN ('preparing','approval','starting'))",
+        [&target.installation_id],
+        |r| r.get(0),
+    ))?;
+    if !has_data || pending || unfinished || generation != target.expected_generation as i64 {
+        return Err(InstallOperationError::Conflict);
+    }
+    Ok(())
+}
+/// A plain install of an App whose uninstalled installation kept its data is
+/// that installation's reinstall: one installation per App and owner. Returns
+/// whether the operation now targets the kept installation.
+fn reattach_kept_installation(
+    tx: &rusqlite::Transaction<'_>,
+    owner: &str,
+    request_id: &str,
+    release: &chariox_app_runtime::installation::ReleaseMetadata,
+) -> Result<bool> {
+    let kept: Option<(String, i64, String)> = sql(tx
+        .query_row(
+            "SELECT installation_id,generation,json_extract(retained_json,'$.release.publisher_id')
+             FROM app_installations
+             WHERE owner_id=?1 AND app_id=?2 AND channel='release'
+               AND active_json IS NULL AND retained_json IS NOT NULL
+               AND pending_generation IS NULL",
+            params![owner, release.app_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional())?;
+    let Some((installation, generation, publisher)) = kept else {
+        return Ok(false);
+    };
+    if publisher != release.publisher_id {
+        return Err(InstallOperationError::PublisherConflict);
+    }
+    sql(tx.execute(
+        "UPDATE app_installation_operations SET installation_id=?1,base_generation=?2,generation=0
+         WHERE owner_id=?3 AND request_id=?4",
+        params![installation, generation, owner, request_id],
+    ))?;
+    Ok(true)
+}
+fn commit(
+    tx: rusqlite::Transaction<'_>,
+    budget: &AppOperationBudget,
+    operation: InstallOperation,
+) -> Result<Reply> {
+    limit(budget)?;
+    tx.commit().map_err(commit_failed)?;
+    Ok(Reply::Operation(operation))
+}
+pub fn apply(connection: &mut Connection, command: PublicCommand) -> Result<Reply> {
+    match command {
+        PublicCommand::Reserve {
+            owner,
+            request_id,
+            input,
+            digest,
+            budget,
+        } => {
+            identity(&owner)?;
+            identity(&request_id)?;
+            let roomless_library = input.session_id.is_empty()
+                && input.source
+                    == chariox_app_runtime::installation::channel::AcquisitionSource::Library;
+            if !roomless_library {
+                identity(&input.session_id)?;
+            }
+            let source_valid = match &input.deployment {
+                // A deployment copy installs a stored release; it updates
+                // only an installation of its own deployment (below).
+                Some(deployment) => {
+                    identity(&deployment.consent)?;
+                    identity(&deployment.deployment_id)?;
+                    input.upload_handle.is_empty()
+                }
+                None => {
+                    input.upload_handle.len() == 71 && input.upload_handle.starts_with("upload_")
+                }
+            };
+            let dev = input.source
+                == chariox_app_runtime::installation::channel::AcquisitionSource::DevPush;
+            if dev != input.expected_upload_digest.is_some()
+                || (dev && input.expected_upload_digest.as_deref() != Some(&digest))
+            {
+                return Err(InstallOperationError::Invalid);
+            }
+            if !source_valid
+                || digest.len() != 71
+                || !digest.strip_prefix("sha256:").is_some_and(|v| {
+                    v.bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                })
+            {
+                return Err(InstallOperationError::Invalid);
+            }
+            limit(&budget)?;
+            let tx = sql(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
+            if let Some(old) = load(&tx, &owner, &request_id)? {
+                if old
+                    .input
+                    .as_ref()
+                    .and_then(|input| input.expected_upload_digest.as_deref())
+                    .unwrap_or(&old.package_digest)
+                    != digest
+                    || old.input.as_ref() != Some(&input)
+                {
+                    return Err(InstallOperationError::Conflict);
+                }
+                sql(tx.execute("UPDATE app_installation_operations SET updated_ms=?1 WHERE owner_id=?2 AND request_id=?3",params![now()?,owner,request_id]))?;
+                return commit(tx, &budget, old);
+            }
+            admit(&tx, &owner)?;
+            let (id, base, generation) = match &input.update {
+                None => (format!("app_{:032x}", rand::random::<u128>()), 0, 1),
+                Some(target) => {
+                    require_updatable(&tx, &owner, target)?;
+                    let (channel,room): (String,Option<String>) = sql(tx.query_row("SELECT channel,dev_room_id FROM app_installations WHERE installation_id=?1 AND owner_id=?2",params![target.installation_id,owner], |r| Ok((r.get(0)?,r.get(1)?))))?;
+                    let dev = input.source
+                        == chariox_app_runtime::installation::channel::AcquisitionSource::DevPush;
+                    if dev != (channel == "dev")
+                        || (dev && room.as_deref() != Some(&input.session_id))
+                    {
+                        return Err(InstallOperationError::Conflict);
+                    }
+                    if let Some(deployment) = &input.deployment {
+                        super::deployment_consent::require_copy_of(
+                            &tx,
+                            &owner,
+                            &target.installation_id,
+                            &deployment.deployment_id,
+                        )?;
+                    }
+                    (
+                        target.installation_id.clone(),
+                        target.expected_generation,
+                        0,
+                    )
+                }
+            };
+            let time = now()?;
+            let deployment = input.deployment.as_ref();
+            sql(tx.execute("INSERT INTO app_installation_operations(owner_id,request_id,installation_id,package_digest,phase,session_id,upload_handle,created_ms,updated_ms,base_generation,generation,deployment_consent,deployment_id)
+                VALUES(?1,?2,?3,?4,'preparing',?5,?6,?7,?7,?8,?9,?10,?11)", params![owner,request_id,id,digest,input.session_id,input.upload_handle,time,base as i64,generation,deployment.map(|d| &d.consent),deployment.map(|d| &d.deployment_id)]))?;
+            let input_json =
+                serde_json::to_string(&input).map_err(|_| InstallOperationError::Storage)?;
+            sql(tx.execute("UPDATE app_installation_operations SET input_json=?1 WHERE owner_id=?2 AND request_id=?3",params![input_json,owner,request_id]))?;
+            let value = load(&tx, &owner, &request_id)?.ok_or(InstallOperationError::Storage)?;
+            commit(tx, &budget, value)
+        }
+        PublicCommand::Prepared {
+            owner,
+            request_id,
+            candidate,
+            budget,
+        } => {
+            limit(&budget)?;
+            let review = serde_json::to_string(candidate.review_metadata())
+                .map_err(|_| InstallOperationError::Storage)?;
+            if review.len() > 128 * 1024 {
+                return Err(InstallOperationError::Limit);
+            }
+            let tx = sql(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
+            let mut current =
+                load(&tx, &owner, &request_id)?.ok_or(InstallOperationError::NotFound)?;
+            let input = current
+                .input
+                .as_ref()
+                .ok_or(InstallOperationError::Storage)?;
+            let dev = input.source
+                == chariox_app_runtime::installation::channel::AcquisitionSource::DevPush;
+            if current.phase == InstallPhase::Preparing
+                && !dev
+                && input.update.is_none()
+                && input.deployment.is_none()
+                && reattach_kept_installation(
+                    &tx,
+                    &owner,
+                    &request_id,
+                    candidate.release_metadata(),
+                )?
+            {
+                current = load(&tx, &owner, &request_id)?.ok_or(InstallOperationError::NotFound)?;
+            }
+            let input = current
+                .input
+                .as_ref()
+                .ok_or(InstallOperationError::Storage)?;
+            use chariox_app_runtime::installation::{
+                activation::check_source,
+                channel::{AcquisitionSource, InstallationChannel},
+            };
+            let signer = candidate.signer_principal();
+            check_source(
+                input.source,
+                if dev {
+                    InstallationChannel::Dev
+                } else {
+                    InstallationChannel::Release
+                },
+                &signer,
+            )
+            .map_err(|_| InstallOperationError::Conflict)?;
+            if input.source == AcquisitionSource::Register {
+                super::registration::check_in(
+                    &tx,
+                    &owner,
+                    candidate.release_metadata(),
+                    &signer,
+                    current.token.base_generation == 0,
+                )?;
+            }
+            if !dev && current.package_digest != candidate.release_metadata().package_digest {
+                return Err(InstallOperationError::Conflict);
+            }
+            if current.phase != InstallPhase::Preparing {
+                return commit(tx, &budget, current);
+            }
+            let time = now()?;
+            let installation = &current.token.installation_id;
+            let staged = match current.token.base_generation {
+                0 if dev => candidate.stage_dev_first_in(
+                    &tx,
+                    &owner,
+                    installation,
+                    &input.session_id,
+                    time as u64,
+                ),
+                0 => candidate.stage_first_in(&tx, &owner, installation, time as u64),
+                expected_generation => {
+                    // A reinstall inherits no automations or routes.
+                    crate::durable_state::apps::forget_uninstalled(&tx, &owner, installation)
+                        .map_err(|_| InstallOperationError::Storage)?;
+                    candidate.stage_update_in(
+                        &tx,
+                        &owner,
+                        installation,
+                        expected_generation,
+                        time as u64,
+                    )
+                }
+            }
+            .map_err(|error| match error {
+                VerifiedStageError::Installation(InstallationError::Invalid(
+                    "data schema downgrade",
+                )) => InstallOperationError::SchemaDowngrade,
+                VerifiedStageError::Installation(InstallationError::Invalid(
+                    "immutable release version",
+                )) => InstallOperationError::ImmutableVersion,
+                _ => InstallOperationError::Stale,
+            })?;
+            if let Some(deployment) = current
+                .input
+                .as_ref()
+                .and_then(|input| input.deployment.as_ref())
+            {
+                super::deployment_consent::tag_installation(
+                    &tx,
+                    &owner,
+                    installation,
+                    &deployment.deployment_id,
+                )?;
+            }
+            sql(tx.execute("UPDATE app_installation_operations SET phase='approval',review_json=?1,updated_ms=?2,generation=?3,package_digest=?6 WHERE owner_id=?4 AND request_id=?5",params![review,time,staged.token.generation as i64,owner,request_id,candidate.release_metadata().package_digest]))?;
+            let result = load(&tx, &owner, &request_id)?.ok_or(InstallOperationError::Storage)?;
+            commit(tx, &budget, result)
+        }
+        PublicCommand::Arm {
+            owner,
+            request_id,
+            interaction_id,
+            budget,
+        } => {
+            identity(&interaction_id)?;
+            limit(&budget)?;
+            let current =
+                load(connection, &owner, &request_id)?.ok_or(InstallOperationError::NotFound)?;
+            if !matches!(
+                current.phase,
+                InstallPhase::AwaitingApproval | InstallPhase::Starting
+            ) {
+                return Ok(Reply::Review(InstallReviewDisposition::Terminal));
+            }
+            let binding = InstallationRegistry::new(connection)
+                .staged_trust(&owner, &current.token)
+                .map_err(|_| InstallOperationError::Stale)?;
+            let trust = PublisherTrustRegistry::new(connection)
+                .trusted_publisher(&owner, binding.publisher_id(), binding.key_id())
+                .map_err(|_| InstallOperationError::Stale)?;
+            let tx = sql(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
+            let same = load(&tx, &owner, &request_id)?.ok_or(InstallOperationError::NotFound)?;
+            if same != current {
+                return Err(InstallOperationError::Conflict);
+            }
+            let update = binding
+                .review_in(&tx, &owner, &trust)
+                .map_err(|_| InstallOperationError::Stale)?;
+            if matches!(update.decision, CapabilityDecision::Approved { .. }) {
+                limit(&budget)?;
+                tx.commit().map_err(commit_failed)?;
+                return Ok(Reply::Review(InstallReviewDisposition::Approved));
+            }
+            if update.decision != CapabilityDecision::Pending {
+                return Err(InstallOperationError::Conflict);
+            }
+            // Protocol 367: a deployment copy's install of exactly a release
+            // the owner consented to for this deployment, with capabilities
+            // the owner approved interactively before, needs no new decision.
+            // Anything else asks the owner as usual.
+            if let Some(deployment) = current
+                .input
+                .as_ref()
+                .and_then(|input| input.deployment.as_ref())
+            {
+                if super::deployment_consent::approves(
+                    &tx,
+                    &owner,
+                    &deployment.consent,
+                    &deployment.deployment_id,
+                    &update.release,
+                    binding.public_key_fingerprint(),
+                )? {
+                    binding
+                        .decide_in(
+                            &tx,
+                            &owner,
+                            &trust,
+                            CapabilityDecision::Approved {
+                                approval: CapabilityApproval {
+                                    decision_id: request_id.clone(),
+                                    authority_ref: format!(
+                                        "kernel_deployment_consent:{}",
+                                        deployment.consent
+                                    ),
+                                },
+                            },
+                            now()? as u64,
+                        )
+                        .map_err(|_| InstallOperationError::Stale)?;
+                    limit(&budget)?;
+                    tx.commit().map_err(commit_failed)?;
+                    return Ok(Reply::Review(InstallReviewDisposition::Approved));
+                }
+            }
+            // Consent covers capabilities: a local update of the same App,
+            // publisher and exactly the approved capabilities needs no new
+            // decision. Any capability change asks the owner again, and so does
+            // a reinstall, which has no active release.
+            let active = match current.token.base_generation {
+                0 => None,
+                _ => active_capabilities(&tx, &current.token.installation_id)?,
+            };
+            let reinstall = current.token.base_generation > 0 && active.is_none();
+            let normalized_reuse = if current.token.base_generation > 0 && active.is_some() {
+                super::authority::reuses_in(&tx, &current.token)?
+            } else {
+                false
+            };
+            if normalized_reuse
+                || active.as_deref() == Some(update.release.capabilities_digest.as_str())
+            {
+                binding
+                    .decide_in(
+                        &tx,
+                        &owner,
+                        &trust,
+                        CapabilityDecision::Approved {
+                            approval: CapabilityApproval {
+                                // The authority names the policy; the request id
+                                // (<= 128 bytes) identifies this decision.
+                                decision_id: request_id.clone(),
+                                authority_ref: if normalized_reuse {
+                                    "kernel_approved_authority"
+                                } else {
+                                    "kernel_unchanged_capabilities"
+                                }
+                                .into(),
+                            },
+                        },
+                        now()? as u64,
+                    )
+                    .map_err(|_| InstallOperationError::Stale)?;
+                limit(&budget)?;
+                tx.commit().map_err(commit_failed)?;
+                return Ok(Reply::Review(InstallReviewDisposition::Approved));
+            }
+            let review = current.review.ok_or(InstallOperationError::Storage)?;
+            if review.get("capabilitiesDigest").and_then(|v| v.as_str())
+                != Some(update.release.capabilities_digest.as_str())
+            {
+                return Err(InstallOperationError::Storage);
+            }
+            #[cfg(any(test, feature = "test-support"))]
+            let deployment_id: Option<String> = sql(tx
+                .query_row(
+                    "SELECT deployment_id FROM app_installation_deployments WHERE owner_id=?1 AND installation_id=?2",
+                    params![owner, current.token.installation_id],
+                    |row| row.get(0),
+                )
+                .optional())?;
+            sql(tx.execute("UPDATE app_installation_operations SET interaction_id=?1,updated_ms=?2 WHERE owner_id=?3 AND request_id=?4",params![interaction_id,now()?,owner,request_id]))?;
+            limit(&budget)?;
+            tx.commit().map_err(commit_failed)?;
+            Ok(Reply::Review(InstallReviewDisposition::Prompt(
+                InstallApprovalChallenge {
+                    owner,
+                    request_id,
+                    interaction_id,
+                    binding,
+                    trust,
+                    capabilities_digest: update.release.capabilities_digest,
+                    review,
+                    reinstall,
+                    #[cfg(any(test, feature = "test-support"))]
+                    deployment_id,
+                },
+            )))
+        }
+        PublicCommand::Decide {
+            challenge,
+            accepted,
+            budget,
+        } => {
+            limit(&budget)?;
+            let tx = sql(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
+            let current = load(&tx, &challenge.owner, &challenge.request_id)?
+                .ok_or(InstallOperationError::NotFound)?;
+            if current.phase != InstallPhase::AwaitingApproval
+                || current.interaction_id.as_deref() != Some(challenge.interaction_id.as_str())
+            {
+                return Err(InstallOperationError::Conflict);
+            }
+            let record = challenge
+                .binding
+                .review_in(&tx, &challenge.owner, &challenge.trust)
+                .map_err(|_| InstallOperationError::Stale)?;
+            if record.release.capabilities_digest != challenge.capabilities_digest {
+                return Err(InstallOperationError::Conflict);
+            }
+            let decision = if accepted {
+                CapabilityDecision::Approved {
+                    approval: CapabilityApproval {
+                        decision_id: challenge.interaction_id.clone(),
+                        authority_ref: "kernel_operation_human".into(),
+                    },
+                }
+            } else {
+                CapabilityDecision::Declined {
+                    decision_id: challenge.interaction_id.clone(),
+                    authority_ref: "kernel_operation_human".into(),
+                }
+            };
+            challenge
+                .binding
+                .decide_in(
+                    &tx,
+                    &challenge.owner,
+                    &challenge.trust,
+                    decision,
+                    now()? as u64,
+                )
+                .map_err(|_| InstallOperationError::Stale)?;
+            sql(tx.execute("UPDATE app_installation_operations SET phase=?1,interaction_id=NULL,cleanup_pending=?2,updated_ms=?3 WHERE owner_id=?4 AND request_id=?5",
+                params![if accepted {"approval"} else {"cancelled"},!accepted,now()?,challenge.owner,challenge.request_id]))?;
+            let result = load(&tx, &challenge.owner, &challenge.request_id)?
+                .ok_or(InstallOperationError::Storage)?;
+            commit(tx, &budget, result)
+        }
+        PublicCommand::Fail {
+            owner,
+            request_id,
+            code,
+            budget,
+        } => {
+            identity(&code)?;
+            if code.len() > 96 || !code.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                return Err(InstallOperationError::Invalid);
+            }
+            limit(&budget)?;
+            let tx = sql(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
+            let current = load(&tx, &owner, &request_id)?.ok_or(InstallOperationError::NotFound)?;
+            if matches!(
+                current.phase,
+                InstallPhase::Committed | InstallPhase::Cancelled | InstallPhase::Failed
+            ) {
+                return commit(tx, &budget, current);
+            }
+            if current.phase != InstallPhase::Preparing {
+                let binding = StageTrustBinding::staged_in(&tx, &owner, &current.token)
+                    .map_err(|_| InstallOperationError::Stale)?;
+                binding
+                    .abort_in(&tx, &owner, &code, now()? as u64)
+                    .map_err(|_| InstallOperationError::Conflict)?;
+            }
+            sql(tx.execute("UPDATE app_installation_operations SET phase='failed',failure=?1,interaction_id=NULL,cleanup_pending=1,updated_ms=?2 WHERE owner_id=?3 AND request_id=?4",params![code,now()?,owner,request_id]))?;
+            let result = load(&tx, &owner, &request_id)?.ok_or(InstallOperationError::Storage)?;
+            commit(tx, &budget, result)
+        }
+    }
+}

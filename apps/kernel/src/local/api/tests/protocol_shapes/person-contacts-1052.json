@@ -1,0 +1,548 @@
+{
+  "list_request": {
+    "PersonContacts": {
+      "command": {
+        "action": "list"
+      }
+    }
+  },
+  "list_page_request": {
+    "PersonContacts": {
+      "command": {
+        "action": "list",
+        "query": "612 345",
+        "limit": 100,
+        "offset": 100
+      }
+    }
+  },
+  "get_request": {
+    "PersonContacts": {
+      "command": {
+        "action": "get",
+        "id": "contact-1"
+      }
+    }
+  },
+  "by_number_request": {
+    "PersonContacts": {
+      "command": {
+        "action": "by_number",
+        "number": "+34612345678"
+      }
+    }
+  },
+  "create_request": {
+    "PersonContacts": {
+      "command": {
+        "action": "create",
+        "contact": {
+          "name": "Ana García",
+          "phones": [
+            {
+              "number": "+34 612 345 678",
+              "label": "mobile"
+            },
+            {
+              "number": "956 000 111"
+            }
+          ],
+          "emails": [
+            {
+              "address": "ana@example.org",
+              "label": "home"
+            }
+          ],
+          "aliases": [
+            "Anita"
+          ],
+          "handles": [
+            {
+              "namespace": "example.chat",
+              "value": "ana1"
+            }
+          ],
+          "note": "met at the harbour",
+          "organization": "Harbour Ltd",
+          "photo": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "favorite": true,
+          "is_me": false
+        }
+      }
+    }
+  },
+  "update_request": {
+    "PersonContacts": {
+      "command": {
+        "action": "update",
+        "id": "contact-2",
+        "was": {
+          "name": "Ana",
+          "phones": [
+            {
+              "number": "+34 612 345 678"
+            }
+          ],
+          "favorite": false,
+          "is_me": false
+        },
+        "now": {
+          "name": "Ana García",
+          "phones": [
+            {
+              "number": "+34 612 345 678"
+            }
+          ],
+          "favorite": false,
+          "is_me": false
+        }
+      }
+    }
+  },
+  "update_without_was_request": {
+    "PersonContacts": {
+      "command": {
+        "action": "update",
+        "id": "contact-2",
+        "now": {
+          "name": "Ana",
+          "phones": [
+            {
+              "number": "+34 612 345 678"
+            }
+          ],
+          "favorite": false,
+          "is_me": false
+        }
+      }
+    }
+  },
+  "delete_request": {
+    "PersonContacts": {
+      "command": {
+        "action": "delete",
+        "id": "contact-1"
+      }
+    }
+  },
+  "maybe_one_request": {
+    "PersonContacts": {
+      "command": {
+        "action": "maybe_one"
+      }
+    }
+  },
+  "answer_maybe_one_request": {
+    "PersonContacts": {
+      "command": {
+        "action": "answer_maybe_one",
+        "one": "contact-1",
+        "other": "contact-2",
+        "same": true
+      }
+    }
+  },
+  "preview_import_request": {
+    "PersonContacts": {
+      "command": {
+        "action": "preview_import",
+        "path": "/home/person/contacts.vcf"
+      }
+    }
+  },
+  "import_request": {
+    "PersonContacts": {
+      "command": {
+        "action": "import_vcard",
+        "vcard_text": "BEGIN:VCARD\r\nFN:Ana\r\nEND:VCARD"
+      }
+    }
+  },
+  "undo_import_request": {
+    "PersonContacts": {
+      "command": {
+        "action": "undo_import",
+        "batch_id": "imp-1"
+      }
+    }
+  },
+  "export_request": {
+    "PersonContacts": {
+      "command": {
+        "action": "export_vcard"
+      }
+    }
+  },
+  "export_part_request": {
+    "PersonContacts": {
+      "command": {
+        "action": "export_vcard",
+        "ids": [
+          "contact-1"
+        ],
+        "offset": 1
+      }
+    }
+  },
+  "book_status_request": {
+    "PersonContacts": {
+      "command": {
+        "action": "book_status"
+      }
+    }
+  },
+  "take_book_over_request": {
+    "PersonContacts": {
+      "command": {
+        "action": "take_book_over"
+      }
+    }
+  },
+  "put_book_back_request": {
+    "PersonContacts": {
+      "command": {
+        "action": "put_book_back"
+      }
+    }
+  },
+  "answer_book_gone_request": {
+    "PersonContacts": {
+      "command": {
+        "action": "answer_book_gone",
+        "deleted": false
+      }
+    }
+  },
+  "watch_request": {
+    "WatchKernelResources": {
+      "subscription_request_id": "sub-1",
+      "watches": [
+        {
+          "resource": "person_contacts",
+          "params": {},
+          "known_revision": null
+        }
+      ]
+    }
+  },
+  "list": {
+    "PersonContacts": {
+      "contacts": {
+        "kind": "list",
+        "contacts": [
+          {
+            "id": "contact-1",
+            "details": {
+              "name": "Ana García",
+              "phones": [
+                {
+                  "number": "+34 612 345 678",
+                  "label": "mobile"
+                },
+                {
+                  "number": "956 000 111"
+                }
+              ],
+              "emails": [
+                {
+                  "address": "ana@example.org",
+                  "label": "home"
+                }
+              ],
+              "aliases": [
+                "Anita"
+              ],
+              "handles": [
+                {
+                  "namespace": "example.chat",
+                  "value": "ana1"
+                }
+              ],
+              "note": "met at the harbour",
+              "organization": "Harbour Ltd",
+              "photo": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "favorite": true,
+              "is_me": false
+            }
+          },
+          {
+            "id": "contact-2",
+            "details": {
+              "name": "Ana",
+              "phones": [
+                {
+                  "number": "+34 612 345 678"
+                }
+              ],
+              "favorite": false,
+              "is_me": false
+            }
+          }
+        ],
+        "total": 3,
+        "next_offset": 2
+      }
+    }
+  },
+  "contact": {
+    "PersonContacts": {
+      "contacts": {
+        "kind": "contact",
+        "contact": {
+          "id": "contact-1",
+          "details": {
+            "name": "Ana García",
+            "phones": [
+              {
+                "number": "+34 612 345 678",
+                "label": "mobile"
+              },
+              {
+                "number": "956 000 111"
+              }
+            ],
+            "emails": [
+              {
+                "address": "ana@example.org",
+                "label": "home"
+              }
+            ],
+            "aliases": [
+              "Anita"
+            ],
+            "handles": [
+              {
+                "namespace": "example.chat",
+                "value": "ana1"
+              }
+            ],
+            "note": "met at the harbour",
+            "organization": "Harbour Ltd",
+            "photo": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "favorite": true,
+            "is_me": false
+          }
+        }
+      }
+    }
+  },
+  "deleted": {
+    "PersonContacts": {
+      "contacts": {
+        "kind": "deleted",
+        "id": "contact-1"
+      }
+    }
+  },
+  "maybe_one": {
+    "PersonContacts": {
+      "contacts": {
+        "kind": "maybe_one",
+        "pairs": [
+          {
+            "one": {
+              "id": "contact-1",
+              "details": {
+                "name": "Ana García",
+                "phones": [
+                  {
+                    "number": "+34 612 345 678",
+                    "label": "mobile"
+                  },
+                  {
+                    "number": "956 000 111"
+                  }
+                ],
+                "emails": [
+                  {
+                    "address": "ana@example.org",
+                    "label": "home"
+                  }
+                ],
+                "aliases": [
+                  "Anita"
+                ],
+                "handles": [
+                  {
+                    "namespace": "example.chat",
+                    "value": "ana1"
+                  }
+                ],
+                "note": "met at the harbour",
+                "organization": "Harbour Ltd",
+                "photo": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "favorite": true,
+                "is_me": false
+              }
+            },
+            "other": {
+              "id": "contact-2",
+              "details": {
+                "name": "Ana",
+                "phones": [
+                  {
+                    "number": "+34 612 345 678"
+                  }
+                ],
+                "favorite": false,
+                "is_me": false
+              }
+            }
+          }
+        ]
+      }
+    }
+  },
+  "import_preview": {
+    "PersonContacts": {
+      "contacts": {
+        "kind": "import_preview",
+        "total_in_file": 2,
+        "new_count": 0,
+        "merge_count": 1,
+        "unchanged_count": 0,
+        "skipped_count": 1,
+        "items": [
+          {
+            "action": "merge",
+            "name": "Ana García",
+            "existing_id": "contact-2",
+            "existing_name": "Ana",
+            "phones": [
+              {
+                "number": "+34 612 345 678"
+              }
+            ],
+            "emails": [],
+            "has_photo": true
+          }
+        ]
+      }
+    }
+  },
+  "imported": {
+    "PersonContacts": {
+      "contacts": {
+        "kind": "imported",
+        "batch_id": "imp-1",
+        "total_in_file": 2,
+        "created": 0,
+        "merged": 1,
+        "unchanged": 0,
+        "skipped": 1
+      }
+    }
+  },
+  "import_undone": {
+    "PersonContacts": {
+      "contacts": {
+        "kind": "import_undone",
+        "batch_id": "imp-1",
+        "removed": 0,
+        "restored": 1,
+        "kept": 0
+      }
+    }
+  },
+  "exported": {
+    "PersonContacts": {
+      "contacts": {
+        "kind": "exported",
+        "vcard_text": "BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Ana\r\nEND:VCARD\r\n",
+        "count": 1,
+        "next_offset": 1
+      }
+    }
+  },
+  "book_no_address_book": {
+    "PersonContacts": {
+      "contacts": {
+        "kind": "book",
+        "book": {
+          "state": "no_address_book"
+        }
+      }
+    }
+  },
+  "book_not_taken_over": {
+    "PersonContacts": {
+      "contacts": {
+        "kind": "book",
+        "book": {
+          "state": "not_taken_over"
+        }
+      }
+    }
+  },
+  "book_taking_over": {
+    "PersonContacts": {
+      "contacts": {
+        "kind": "book",
+        "book": {
+          "state": "taking_over"
+        }
+      }
+    }
+  },
+  "book_take_over_failed": {
+    "PersonContacts": {
+      "contacts": {
+        "kind": "book",
+        "book": {
+          "state": "take_over_failed"
+        }
+      }
+    }
+  },
+  "book_put_back": {
+    "PersonContacts": {
+      "contacts": {
+        "kind": "book",
+        "book": {
+          "state": "put_back"
+        }
+      }
+    }
+  },
+  "book_taken_over": {
+    "PersonContacts": {
+      "contacts": {
+        "kind": "book",
+        "book": {
+          "state": "taken_over",
+          "since_ms": 1797970000000
+        }
+      }
+    }
+  },
+  "book_many_gone": {
+    "PersonContacts": {
+      "contacts": {
+        "kind": "book",
+        "book": {
+          "state": "many_gone",
+          "since_ms": 1797970000000,
+          "known": 40,
+          "gone": 31
+        }
+      }
+    }
+  },
+  "person_contacts_changed_event": {
+    "event": "kernel_resource_changed",
+    "resource": "person_contacts",
+    "params": {},
+    "revision": "r1",
+    "body": {
+      "snapshot": {
+        "data": {
+          "sequence": 7,
+          "photos": 0,
+          "book": {
+            "state": "no_address_book"
+          }
+        }
+      }
+    }
+  }
+}

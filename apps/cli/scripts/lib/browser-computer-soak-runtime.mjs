@@ -1526,7 +1526,7 @@ async function captureProvenance({ options, repoRoot, source }) {
     signatureKey: options.imageSignatureKey,
     engine: options.containerEngine,
   })
-  const protocolSource = await readFile(path.join(repoRoot, "apps", "kernel", "src", "local", "api", "types.rs"), "utf8")
+  const protocolSource = await readFile(path.join(repoRoot, "apps", "kernel", "base", "src", "local", "api", "types.rs"), "utf8")
   const protocol = Number(protocolSource.match(/LOCAL_DAEMON_PROTOCOL_VERSION:\s*u32\s*=\s*(\d+)/)?.[1])
   if (!Number.isSafeInteger(protocol)) throw new Error("could not identify the local daemon protocol version")
   assertCurrentContainerIdentity(options.runtimeContainerId)

@@ -1,3 +1,5 @@
+# SPDX-FileCopyrightText: Chariox contributors
+# SPDX-License-Identifier: AGPL-3.0-only
 """Loopback-first kiosk bootstrap target resolution and readiness probe."""
 import http.client
 import json

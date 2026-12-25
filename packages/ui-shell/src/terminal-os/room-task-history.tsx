@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
+import { ActionButton } from "../design-system/ActionButton.js"
 import { memo, useMemo } from "react"
 import type { Navigator } from "@chariox/terminal-domain"
 import { useRoomTaskHistory, type TaskHistoryRoom } from "./data/use-room-task-history.js"
@@ -30,7 +31,7 @@ export const RoomTaskHistory = memo(function RoomTaskHistory({ navigator, room, 
         </header>
         {task.reason ? <p>{task.reason}</p> : null}
       </article>)}
-      {failed ? <button type="button" className="button-secondary" onClick={retry}>Retry loading history</button>
+      {failed ? <ActionButton kind="secondary" onClick={retry}>Retry loading history</ActionButton>
         : loading ? <p role="status">Loading history…</p>
         : tasks.length === 0 ? <p>No finished work</p> : null}
     </div>

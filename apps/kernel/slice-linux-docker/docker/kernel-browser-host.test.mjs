@@ -10,12 +10,13 @@ import { CompositorSource } from "./kernel-browser-compositor.mjs";
 import { PassThrough } from "node:stream";
 import readline from "node:readline";
 import { BrowserInputCapture } from './browser-controller-input.mjs';
-import { BrowserCdpClient } from "./browser-controller-cdp.mjs";
+import { BrowserCdpClient, BrowserControllerError } from "./browser-controller-cdp.mjs";
 import { BrowserMemory } from "./browser-memory.mjs";
 import { BrowserControllerStdioServer } from "./browser-controller.mjs";
 import path from "node:path";
 import { encodePng, decodePng, maskPng } from "./kernel-browser-pixels.mjs";
 import { BACKGROUND_FREEZE_MS, KernelBrowserHost, SHOWN_IDLE_MS, UNWATCHED_MEDIA_PAUSE_MS, navigationUrl, scheduleHostRequest } from "./kernel-browser-host.mjs";
+import { browserUserMessages } from './kernel-browser-error-label.mjs';
 import { candidates as macCandidates, launchEnvironment as macEnvironment } from "./kernel-browser-macos.mjs";
 import { launchEnvironment as linuxEnvironment } from "./kernel-browser-linux.mjs";
 import { launchArguments, HostChromium, chromiumTemporaryEnvironment } from "./kernel-browser-process.mjs";
@@ -1340,6 +1341,48 @@ test('MP-08/MP-10 an address typed while the home page commits during the page r
   assert.equal(pages.get(host.tabs.get(opened.tab_id).target_id).url, 'https://example.com/typed');
 }));
 
+// Chrome answers an address once its server did. A server slower than the request limit is still loading.
+for (const agent of [false, true]) test(`an address whose server answers late is still loading for ${agent ? 'an agent' : 'the person'}`, () => using(async ({ host, pages, connection, handlers }) => {
+  const opened = await host.request({ op: 'open', url: 'about:blank' }), send = connection.send, target = host.tabs.get(opened.tab_id).target_id;
+  let slow = ['Page.navigate'];
+  connection.send = async (method, params, session) => {
+    if (slow.length && method === 'Page.navigate') slow = ['Page.navigate', 'Page.getFrameTree', 'Runtime.evaluate'];
+    if (slow.includes(method)) throw new BrowserControllerError('browser_cdp_timeout', `browser CDP method ${method} timed out after 5000ms`);
+    return send(method, params, session);
+  };
+  const navigate = () => host.request({ op: 'navigate', tab_id: opened.tab_id, generation: opened.generation, url: 'https://slow.example/', ...(agent ? { focused_agent: true } : {}) });
+  const reply = await navigate();
+  assert.equal(reply.still_loading, true);
+  assert.equal(reply.tabs[0].tab_id, opened.tab_id);
+  slow = [];
+  pages.set(target, { url: 'https://slow.example/', document_id: 'doc-slow' });
+  for (const handler of [...handlers]) handler({ method: 'Page.frameNavigated', sessionId: `session-${target}`, params: { frame: { id: 'frame', url: 'https://slow.example/', loaderId: 'doc-slow' } } });
+  assert.equal((await host.request({ op: 'state' })).tabs[0].url, 'https://slow.example/', 'the page appears by itself once its server answered');
+  // Another request that timed out never reached the page: that stays a failure.
+  host.browser.navigate = async () => { throw new BrowserControllerError('browser_cdp_timeout', 'browser CDP method Page.getFrameTree timed out after 5000ms'); };
+  await assert.rejects(navigate(), { code: 'browser_cdp_timeout' });
+}, { realCdp: true }));
+
+test('Back to a slow page of a restored tab keeps the browser running', () => using(async ({ host, connection }) => {
+  const other = await host.request({ op: 'open', url: 'https://example.com/other' });
+  const opened = await host.request({ op: 'open', url: 'https://example.com/current' });
+  const tab = host.tabs.get(opened.tab_id), generation = host.generation, send = connection.send;
+  host.tabHistory.restoreTab(tab.tab_id, { history_back: ['https://slow.example/'], history_forward: [] });
+  host.tabHistory.noteTabCreated(tab.tab_id, 'https://example.com/current');
+  let asked = 0;
+  connection.send = async (method, params, session) => {
+    if (method === 'Page.getNavigationHistory') return { currentIndex: 0, entries: [{ id: 1, url: 'https://example.com/current' }] };
+    if (method === 'Page.navigate') { asked++; throw new BrowserControllerError('browser_cdp_timeout', 'browser CDP method Page.navigate timed out after 5000ms'); }
+    return send(method, params, session);
+  };
+  const reply = await host.request({ op: 'input', tab_id: tab.tab_id, generation, document_id: tab.document_id, input: { kind: 'key', key: 'BrowserBack' } });
+  assert.equal(reply.still_loading, true);
+  assert.equal(asked, 1);
+  assert.equal(host.generation, generation, 'a slow server never restarts the browser');
+  assert.ok(host.tabs.has(other.tab_id));
+  assert.deepEqual(host.tabHistory.serialize(tab.tab_id, 'https://slow.example/').forward, ['https://example.com/current'], 'the step back counts');
+}, { realCdp: true }));
+
 // MP-08/MP-10 (review #1009 @ec754ee48 P2): a redirect commits another address; the navigation reply,
 // the saved Tab and later tab-scoped reads report the committed URL, not the requested one.
 test('MP-08/MP-10 navigate reports the committed URL after a redirect', () => using(async ({ host, pages }) => {
@@ -1994,6 +2037,7 @@ test('MP-08/MP-10/MP-11 visible-page wheel reaches its admitted native source',(
 test('MP-08/MP-10/MP-11 warm visible-page keys avoid duplicate loader queries in host and input helper',()=>using(async({host,sent,connection})=>{
  const {inputVisiblePage}=await import('./kernel-browser-page-display.mjs');
  const opened=await host.request({op:'open',url:'https://example.com/'}),tab=host.tabs.get(opened.tab_id),keys=[];
+ host.browser.chariox_window_keys=new Set([tab.target_id]);
  const source={native:true,attested:true,valid:()=>true,key:(...args)=>{keys.push(args);return true},wake(){}};
  const stream={close:async()=>{},subscription_id:'key-crop',regionTarget:{kind:'visible_page'},tab_id:tab.tab_id,generation:host.generation,observed_by:'terminal:a',expires:Date.now()+60000,
   regionLease:{document_id:tab.document_id},regionWindow:{isCurrent:()=>true},regionSource:source,regionCurrent:async()=>true,css_width:1280,css_height:712};
@@ -2013,6 +2057,7 @@ test('MP-08/MP-10/MP-11 warm visible-page keys avoid duplicate loader queries in
 // vidlat r34: a warm native key admits from the event-bound owner snapshot; coordinate input still reads its region live.
 function keyAdmission(host,tab,connection,{cachedActive}={}){
  const keys=[],reads={fresh:0,key:0,active:0};
+ host.browser.chariox_window_keys=new Set([tab.target_id]);
  const source={native:true,attested:true,valid:()=>true,key:(...args)=>{keys.push(args);return true},click:(...args)=>{keys.push(['click',...args]);return true},wheel:(...args)=>{keys.push(['wheel',...args]);return true},wake(){}};
  const stream={close:async()=>{},subscription_id:'key-admit',regionTarget:{kind:'visible_page'},tab_id:tab.tab_id,generation:host.generation,observed_by:'terminal:a',expires:Date.now()+60000,
   regionLease:{document_id:tab.document_id},regionWindow:{isCurrent:()=>true},regionSource:source,css_width:1280,css_height:712,
@@ -2406,6 +2451,10 @@ test('MP-08/MP-10/MP-11 inputLane separates Chrome band input from page input', 
   assert.equal(host.inputLane({ op: 'input', binding_id: 'b3', input: { kind: 'scroll' } }), 'wheel', 'r67: a parked wheel does not hold the keys behind it');
   assert.equal(host.inputLane({ op: 'input', binding_id: 'b3', input: { kind: 'key' } }), 'page');
   assert.equal(host.inputLane({ op: 'input', binding_id: 'b1', input: { kind: 'scroll' } }), 'band');
+  // Row 1835: a page copy scrolls in the scroll queue, and one Tab never waits for another.
+  const lane = (tab_id, kind) => host.inputLane({ op: 'input', tab_id, input: { kind: 'mirror', action: { kind } } });
+  assert.equal(lane('a', 'scroll'), lane('a', 'scroll_to')); assert.notEqual(lane('a', 'scroll_to'), lane('a', 'click')); assert.equal(lane('a', 'set'), lane('a', 'click'));
+  assert.notEqual(lane('a', 'click'), lane('b', 'click')); assert.notEqual(lane('a', 'scroll_to'), lane('b', 'scroll_to'));
   host.displays.clear();
 }));
 
@@ -4157,6 +4206,28 @@ test('row 548: three launches in a row that fail continue on a new Chromium obje
   chromium.start = start;
 }));
 
+test('row 2089: while the machine cannot start its browser every screen reads the reason, not that the browser was lost', () => using(async ({ host, chromium }) => {
+  const start = chromium.start;
+  const lasting = [
+    ...Object.values(browserUserMessages).map(message => Object.assign(new Error(message), { code: 'browser_user_unavailable' })),
+    new Error('MD-2: install native Chromium or set CHARIOX_KERNEL_BROWSER_EXECUTABLE'),
+    Object.assign(new Error('MD-2: host Chromium launch failed'), { code: 'browser_sandbox_unavailable' }),
+  ];
+  for (const failure of lasting) {
+    host.launchFailures = 0;
+    chromium.start = async () => { throw failure; };
+    await assert.rejects(host.start(), error => error === failure);
+    assert.equal(host.recovery.waiting(), true);
+    await assert.rejects(host.start({ allowStart: false }), error => error === failure, 'the read of another screen');
+  }
+  chromium.start = async () => { throw new Error('MD-2: host Chromium launch failed'); };
+  await assert.rejects(host.start());
+  await assert.rejects(host.start({ allowStart: false }), /was lost and restarts/, 'another failure does not keep the old reason');
+  chromium.start = start;
+  await host.start();
+  assert.equal(host.startRefusal, null);
+}));
+
 test("row 74: stop is idempotent when already stopped and still stops after preserveDesktop or restart", () => using(async ({ host, chromium }) => {
   let chromiumStops = 0;
   const originalStop = chromium.stop;
@@ -5873,6 +5944,24 @@ test("row 663: crash-quarantined tab resumed via toolbar Reload (navigate about:
   assert.equal(afterFwd2.tabs.find(t => t.tab_id === tabId)?.url, "https://example.test/next", "toolbar Reload on a quarantined tab must preserve restored forward history");
 }));
 
+for (const way of ["the reload button", "Ctrl+R"]) test(`${way} brings back a held-back tab whose server answers late`, { timeout: 10000 }, () => using(async (ctx, root) => {
+  const { host, connection } = ctx, tabId = "host-tab-held-slow";
+  await setupQuarantinedHistoryTab(ctx, root, tabId);
+  const before = await host.request({ op: "state" }), send = connection.send;
+  connection.send = async (method, params, session) => {
+    if (["Page.navigate", "Page.getFrameTree", "Runtime.evaluate"].includes(method)) throw new BrowserControllerError("browser_cdp_timeout", `browser CDP method ${method} timed out after 5000ms`);
+    return send(method, params, session);
+  };
+  const target = { tab_id: tabId, generation: before.generation };
+  const reply = await host.request(way === "Ctrl+R"
+    ? { ...target, op: "input", document_id: before.tabs.find(tab => tab.tab_id === tabId).document_id, input: { kind: "key", key: "r", modifiers: 2 } }
+    : { ...target, op: "navigate", url: "about:blank" });
+  assert.equal(reply.still_loading, true);
+  assert.equal(reply.tabs.find(tab => tab.tab_id === tabId).url, "https://example.test/crashed", "the tab keeps the address it loads");
+  assert.equal(host.quarantinedRestoreUrls.has(tabId), false);
+  assert.equal(host.generation, before.generation);
+}, { realCdp: true }));
+
 test("row 663: pressing Back while a tab is still crash-quarantined preserves the held-back URL in forward history and tabs.json", { timeout: 10000 }, () => using(async (ctx, root) => {
   const { host } = ctx;
   const { tabId } = await setupQuarantinedHistoryTab(ctx, root, "host-tab-q-back-first");
@@ -6454,7 +6543,7 @@ test("unwatched hidden video tab pauses media and freezes after grace, then wake
   let mediaPlaying = true;
   const origSend = connection.send.bind(connection);
   connection.send = async (method, params = {}, sessionId) => {
-    if (method === "Runtime.evaluate" && typeof params.expression === "string" && params.expression.includes("querySelectorAll('video, audio')")) {
+    if (method === "Runtime.evaluate" && typeof params.expression === "string" && params.expression.includes("querySelectorAll('video')")) {
       sent.push({ method, params, sessionId });
       const paused = mediaPlaying ? 1 : 0;
       mediaPlaying = false;
@@ -6464,7 +6553,7 @@ test("unwatched hidden video tab pauses media and freezes after grace, then wake
   };
 
   const lifecycleStates = () => sent.filter(c => c.method === "Page.setWebLifecycleState").map(c => c.params.state);
-  const pauseCalls = () => sent.filter(c => c.method === "Runtime.evaluate" && String(c.params?.expression || "").includes("querySelectorAll('video, audio')")).length;
+  const pauseCalls = () => sent.filter(c => c.method === "Runtime.evaluate" && String(c.params?.expression || "").includes("querySelectorAll('video')")).length;
 
   // While watched by a person viewer, media is NEVER paused or frozen.
   host.mirror.streams.set("viewer-1", { tab_id: tabId });
@@ -6502,7 +6591,7 @@ test("off-screen agent task and projected browser_region card are NEVER paused o
 
   const origSend = connection.send.bind(connection);
   connection.send = async (method, params = {}, sessionId) => {
-    if (method === "Runtime.evaluate" && typeof params.expression === "string" && params.expression.includes("querySelectorAll('video, audio')")) {
+    if (method === "Runtime.evaluate" && typeof params.expression === "string" && params.expression.includes("querySelectorAll('video')")) {
       sent.push({ method, params, sessionId });
       return { result: { value: 1 } };
     }
@@ -6514,7 +6603,7 @@ test("off-screen agent task and projected browser_region card are NEVER paused o
   assert.equal(host.watched(), false);
   await new Promise(resolve => setTimeout(resolve, 80));
   await host.freezeIdleShown();
-  const pauseCalls = sent.filter(c => c.method === "Runtime.evaluate" && String(c.params?.expression || "").includes("querySelectorAll('video, audio')"));
+  const pauseCalls = sent.filter(c => c.method === "Runtime.evaluate" && String(c.params?.expression || "").includes("querySelectorAll('video')"));
   const frozenCalls = sent.filter(c => c.method === "Page.setWebLifecycleState" && c.params?.state === "frozen");
   assert.equal(pauseCalls.length, 0, "must never pause media on an agent-driven or card-anchored tab");
   assert.equal(frozenCalls.length, 0, "must never freeze an agent-driven or card-anchored tab");
@@ -6541,7 +6630,7 @@ test("Computer desktop viewer protects visible browser video and delayed autopla
   let mediaPlaying = true;
   const origSend = connection.send.bind(connection);
   connection.send = async (method, params = {}, sessionId) => {
-    if (method === "Runtime.evaluate" && typeof params.expression === "string" && params.expression.includes("querySelectorAll('video, audio')")) {
+    if (method === "Runtime.evaluate" && typeof params.expression === "string" && params.expression.includes("querySelectorAll('video')")) {
       sent.push({ method, params, sessionId });
       const paused = mediaPlaying ? 1 : 0;
       mediaPlaying = false;
@@ -6583,7 +6672,7 @@ test("Row 1484: non-active unwatched background tabs freeze after backgroundFree
 
   const origSend = connection.send.bind(connection);
   connection.send = async (method, params = {}, sessionId) => {
-    if (method === "Runtime.evaluate" && typeof params.expression === "string" && params.expression.includes("querySelectorAll('video, audio')")) {
+    if (method === "Runtime.evaluate" && typeof params.expression === "string" && params.expression.includes("querySelectorAll('video')")) {
       sent.push({ method, params, sessionId });
       return { result: { value: 0 } };
     }
@@ -6602,9 +6691,9 @@ test("Row 1484: non-active unwatched background tabs freeze after backgroundFree
   assert.equal(host.frozenTargets.has(fgTarget), false, "watched foreground tab stays active");
 
   // Already-frozen background tab is not poked again by subsequent pauseUnwatchedMedia ticks.
-  const evalsBefore = sent.filter(c => c.method === "Runtime.evaluate" && String(c.params?.expression || "").includes("querySelectorAll('video, audio')")).length;
+  const evalsBefore = sent.filter(c => c.method === "Runtime.evaluate" && String(c.params?.expression || "").includes("querySelectorAll('video')")).length;
   await host.pauseUnwatchedMedia();
-  const evalsAfter = sent.filter(c => c.method === "Runtime.evaluate" && String(c.params?.expression || "").includes("querySelectorAll('video, audio')")).length;
+  const evalsAfter = sent.filter(c => c.method === "Runtime.evaluate" && String(c.params?.expression || "").includes("querySelectorAll('video')")).length;
   assert.equal(evalsAfter, evalsBefore, "already-frozen background tab is not woken by media checks");
 
   // Focusing/subscribing to the frozen background tab wakes it immediately.
@@ -6613,6 +6702,135 @@ test("Row 1484: non-active unwatched background tabs freeze after backgroundFree
   const lifecycle = sent.filter(c => c.method === "Page.setWebLifecycleState").map(c => c.params.state);
   assert.deepEqual(lifecycle, ["frozen", "active"]);
 }, { shownIdleMs: 60_000, unwatchedMediaPauseMs: 20, backgroundFreezeMs: 50 }));
+
+test("Row 1566: after Home music (<audio> or audible audio-only tab) plays on past idle freezes while <video> pauses, freezes, and clears audible", () => using(async ({ host, sent, connection }) => {
+  const musicTab = await host.request({ op: "open", url: "https://music.example/radio" });
+  const videoTab = await host.request({ op: "open", url: "https://video.example/watch" });
+  const musicEntry = host.tabs.get(musicTab.tab_id);
+  const videoEntry = host.tabs.get(videoTab.tab_id);
+  musicEntry.audible = true;
+  videoEntry.audible = true;
+  host.activeTarget = musicEntry.target_id;
+
+  let videoPaused = false;
+  let audioPaused = false;
+  const origSend = connection.send.bind(connection);
+  connection.send = async (method, params = {}, sessionId) => {
+    if (method === "Runtime.evaluate" && typeof params.expression === "string" && params.expression.includes("querySelectorAll('video")) {
+      sent.push({ method, params, sessionId });
+      // Evaluate the real selector logic against simulated DOM elements so the test fails if <audio> is paused.
+      const pausesAudio = params.expression.includes("video, audio");
+      if (sessionId === `session-${musicEntry.target_id}`) {
+        if (pausesAudio) {
+          audioPaused = true;
+          return { result: { value: 1 } };
+        }
+        return { result: { value: { paused: 0, audioPlaying: 1 } } };
+      }
+      if (sessionId === `session-${videoEntry.target_id}`) {
+        const paused = videoPaused ? 0 : 1;
+        videoPaused = true;
+        return { result: { value: pausesAudio ? paused : { paused, audioPlaying: 0 } } };
+      }
+    }
+    return origSend(method, params, sessionId);
+  };
+
+  const signalBefore = host.stateSignal.count;
+  // Go to Home: zero viewers watching either tab.
+  host.noteTabUnwatched(musicTab.tab_id);
+  host.noteTabUnwatched(videoTab.tab_id);
+  await new Promise(resolve => setTimeout(resolve, 110));
+  await host.freezeIdleShown();
+
+  // Video tab MUST pause, freeze, and clear audible (and notify Home so the speaker sign clears).
+  assert.equal(videoPaused, true, "video must pause after Home");
+  assert.equal(host.frozenTargets.has(videoEntry.target_id), true, "paused video tab must freeze to stop 30fps rendering");
+  assert.equal(videoEntry.audible, false, "paused video tab must clear audible for the Home speaker sign");
+  assert.ok(host.stateSignal.count > signalBefore, "clearing audible on paused video must notify stateSignal");
+
+  // Music tab MUST keep playing and stay unfrozen past unwatchedMediaPauseMs, backgroundFreezeMs, AND shownIdleMs!
+  assert.equal(audioPaused, false, "music (<audio>) must never be paused after Home");
+  assert.equal(host.frozenTargets.has(musicEntry.target_id), false, "music tab must stay unfrozen on Home");
+  assert.equal(host.frozen, null, "active music tab must stay unfrozen past shownIdleMs");
+  assert.equal(musicEntry.audible, true, "music tab stays audible so Home speaker sign stays active");
+
+  // Once muted (e.g. from Home's speaker sign), music protection ends and the tab freezes cleanly once idle.
+  host.tabGroups = { setMuted: async () => true };
+  await host.request({ op: "mute", tab_id: musicTab.tab_id, generation: host.generation, muted: true });
+  assert.equal(musicEntry.muted, true);
+  assert.equal(musicEntry.audible, false);
+  host.usedAt = Date.now() - 200;
+  await host.freezeIdleShown();
+  assert.equal(host.frozenTargets.has(musicEntry.target_id), true, "muted music tab freezes once idle");
+}, { shownIdleMs: 60, unwatchedMediaPauseMs: 20, backgroundFreezeMs: 40 }));
+
+test("Row 1566: background music tab behind another active tab stays unfrozen while silent background tab freezes", () => using(async ({ host, connection }) => {
+  const musicTab = await host.request({ op: "open", url: "https://music.example/web-audio" });
+  const silentTab = await host.request({ op: "open", url: "https://silent.example/article" });
+  const fgTab = await host.request({ op: "open", url: "https://fg.example/reading" });
+  const musicEntry = host.tabs.get(musicTab.tab_id);
+  const silentEntry = host.tabs.get(silentTab.tab_id);
+  const fgEntry = host.tabs.get(fgTab.tab_id);
+  musicEntry.audible = true; // e.g. Web Audio API (no <audio> element, audible reported by Chrome)
+  host.activeTarget = fgEntry.target_id;
+  host.mirror.streams.set("viewer-fg", { tab_id: fgTab.tab_id });
+
+  const origSend = connection.send.bind(connection);
+  connection.send = async (method, params = {}, sessionId) => {
+    if (method === "Runtime.evaluate" && typeof params.expression === "string" && params.expression.includes("querySelectorAll('video")) {
+      return { result: { value: { paused: 0, audioPlaying: 0 } } };
+    }
+    return origSend(method, params, sessionId);
+  };
+
+  await host.freezeIdleShown();
+  await new Promise(resolve => setTimeout(resolve, 75));
+  await host.freezeIdleShown();
+
+  assert.equal(host.frozenTargets.has(musicEntry.target_id), false, "audible Web Audio music tab behind another tab stays unfrozen");
+  assert.equal(host.frozenTargets.has(silentEntry.target_id), true, "silent background tab still freezes cleanly");
+  assert.equal(host.frozenTargets.has(fgEntry.target_id), false, "watched foreground tab stays active");
+}, { shownIdleMs: 60_000, unwatchedMediaPauseMs: 20, backgroundFreezeMs: 40 }));
+
+test("Row 1566: music tab keeps audio playing while pausing a delayed <video> started later", () => using(async ({ host, connection }) => {
+  const musicTab = await host.request({ op: "open", url: "https://music.example/playlist" });
+  const musicEntry = host.tabs.get(musicTab.tab_id);
+  musicEntry.audible = true;
+  host.activeTarget = musicEntry.target_id;
+
+  let delayedVideoPlaying = false;
+  let delayedVideoPaused = 0;
+  const origSend = connection.send.bind(connection);
+  connection.send = async (method, params = {}, sessionId) => {
+    if (method === "Runtime.evaluate" && typeof params.expression === "string" && params.expression.includes("querySelectorAll('video")) {
+      if (sessionId === `session-${musicEntry.target_id}`) {
+        if (delayedVideoPlaying) {
+          delayedVideoPlaying = false;
+          delayedVideoPaused += 1;
+          return { result: { value: { paused: 1, pausedAudible: 1, audioPlaying: 1 } } };
+        }
+        return { result: { value: { paused: 0, pausedAudible: 0, audioPlaying: 1 } } };
+      }
+    }
+    return origSend(method, params, sessionId);
+  };
+
+  // First pass detects background music and protects the tab from freezing.
+  host.noteTabUnwatched(musicTab.tab_id);
+  await new Promise(resolve => setTimeout(resolve, 40));
+  await host.pauseUnwatchedMedia();
+  assert.equal(host.audioPlayingTargets.has(musicEntry.target_id), true, "music tab recorded as playing background audio");
+  assert.equal(host.frozenTargets.has(musicEntry.target_id), false, "music tab stays unfrozen");
+
+  // Later on the same unwatched tab, a delayed <video> (e.g. ad) starts playing alongside the music.
+  delayedVideoPlaying = true;
+  await host.pauseUnwatchedMedia();
+  assert.equal(delayedVideoPaused, 1, "delayed <video> on music tab must still be paused");
+  assert.equal(delayedVideoPlaying, false);
+  assert.equal(host.frozenTargets.has(musicEntry.target_id), false, "music tab stays unfrozen while audio keeps playing");
+  assert.equal(musicEntry.audible, true, "music tab stays audible");
+}, { shownIdleMs: 60_000, unwatchedMediaPauseMs: 15, backgroundFreezeMs: 40 }));
 
 test("Row 1484: stale audio subscription is reaped on idle tick so active tab can freeze", () => using(async ({ host, sent }) => {
   const shown = await host.request({ op: "open", url: "https://example.com/audio" });
@@ -6766,7 +6984,7 @@ test("audio_unsubscribe immediately marks the tab unwatched when the last viewer
   let mediaPlaying = true;
   const origSend = connection.send.bind(connection);
   connection.send = async (method, params = {}, sessionId) => {
-    if (method === "Runtime.evaluate" && typeof params.expression === "string" && params.expression.includes("querySelectorAll('video, audio')")) {
+    if (method === "Runtime.evaluate" && typeof params.expression === "string" && params.expression.includes("querySelectorAll('video')")) {
       sent.push({ method, params, sessionId });
       const paused = mediaPlaying ? 1 : 0;
       mediaPlaying = false;
@@ -7041,4 +7259,73 @@ test("row 1462: agent open and navigate report DNS, connection, and HTTP load fa
   assert.equal(humanOpen.result.load_failed, undefined);
   assert.ok(pageNavigateCount >= 4);
   releaseSlowHumanNavigate?.();
+}));
+
+test("Row 1764: an App's sound starts the browser, plays in its keepalive window and uses no Tab", () => using(async ({ host, connection }) => {
+  const started = [], send = connection.send;
+  connection.send = async (method, params, session) => {
+    if (method === "Runtime.evaluate" && params.expression.startsWith("charioxSound.")) { started.push([session, params.expression.split("(")[0]]); return { result: { value: { state: "playing", position_ms: 0, duration_ms: null } } }; }
+    return send(method, params, session);
+  };
+  let id = 0;
+  const ask = params => host.handle({ id: ++id, method: "host.sound", params });
+  const source = { kind: "stream", url: "https://radio.example.test/live" };
+  assert.deepEqual((await ask({ action: "wait", after: null, wait_ms: 0 })).result.state, "stopped", "asking starts no browser");
+  assert.equal(host.browser, null);
+  const usedAt = host.usedAt, played = await ask({ action: "play", source, volume: 0.15 });
+  assert.equal(played.ok, true, JSON.stringify(played));
+  assert.equal(played.result.state, "playing");
+  assert.deepEqual(started, [[`session-${host.keepaliveTarget}`, "charioxSound.start"]]);
+  assert.equal(host.tabState().tabs.length, 0);
+  assert.equal(host.usedAt, usedAt, "sound does not keep the shown Tab awake");
+  assert.equal(host.watched(), false);
+  assert.deepEqual(scheduleHostRequest({ method: "host.sound", params: { action: "play" } }), { kind: "bridge" });
+  host.tabGroups = { startAudioCapture: async () => null, stopAudioCapture: async () => {} };
+  assert.equal((await ask({ action: "play", source, volume: 0.15, listener: true })).result.state, "playing");
+  assert.deepEqual([host.audio.size, host.watched()], [1, false], "nor does the recording for a screen elsewhere");
+  assert.equal((await ask({ action: "play", source, volume: 0.15 })).result.state, "playing");
+  assert.equal(host.audio.size, 0);
+
+  const now = await ask({ action: "wait", after: null, wait_ms: 0 });
+  const waiting = ask({ action: "wait", after: now.result.signal, wait_ms: 5_000 });
+  await host.request({ op: "stop" });
+  const { result } = await waiting;
+  assert.deepEqual([result.state, result.reason], ["failed", "browser_stopped"], "a stopped browser is told at once");
+  assert.equal((await ask({ action: "resume" })).result.state, "playing", "and Play starts it again");
+
+  assert.equal((await ask({ action: "play", source: { kind: "file", path: "/nonexistent/song.mp3", type: "audio/mpeg" } })).error.code, "sound_file_missing");
+  assert.equal((await ask({ action: "open" })).ok, false);
+  const cancelled = new AbortController(), browser = host.browser;
+  cancelled.abort();
+  assert.equal((await host.handle({ id: ++id, method: "host.sound", params: { action: "play", source } }, { signal: cancelled.signal })).ok, false);
+  assert.equal(host.browser, browser, "a cancelled Play leaves the browser alone");
+}));
+
+test("Row 1764: over the machine's own line a sound request can be cancelled, a wait and a slow Play", () => using(async ({ host, connection }) => {
+  let started, stops = 0;
+  const starting = new Promise(resolve => { started = resolve; }), send = connection.send;
+  connection.send = async (method, params, session) => {
+    const [, call] = /^charioxSound\.(\w+)/.exec(method === "Runtime.evaluate" ? params.expression : "") ?? [];
+    if (call === "start") { started(); return new Promise(() => {}); }
+    if (call) { stops++; return { result: { value: { position_ms: 0, duration_ms: null } } }; }
+    return send(method, params, session);
+  };
+  const input = new PassThrough(), output = new PassThrough(), answers = new Map();
+  let text = "";
+  output.on("data", chunk => { text += chunk; for (let end; (end = text.indexOf("\n")) >= 0; text = text.slice(end + 1)) { const reply = JSON.parse(text.slice(0, end)); answers.get(reply.id)(reply); } });
+  const running = new BrowserControllerStdioServer({ input, output, scheduleRequest: scheduleHostRequest, handleRequest: (request, options) => host.handle(request, options) }).run();
+  const ask = (id, method, params) => { const reply = new Promise(resolve => answers.set(id, resolve)); input.write(`${JSON.stringify({ id, method, params })}\n`); return reply; };
+  const { signal } = host.sound;
+  const waiting = ask(1, "host.sound", { action: "wait", after: signal.count, wait_ms: 10_000 });
+  while (!signal.waiters.size) await new Promise(setImmediate);
+  assert.equal((await ask(2, "browser.cancel", { request_id: 1 })).result.accepted, true);
+  assert.equal((await waiting).result.state, "stopped", "a cancelled wait ends at once");
+  const playing = ask(3, "host.sound", { action: "play", source: { kind: "stream", url: "https://radio.example.test/slow" } });
+  await starting;
+  const browser = host.browser;
+  assert.equal((await ask(4, "browser.cancel", { request_id: 3 })).result.accepted, true);
+  assert.equal((await playing).error.code, "browser_action_cancelled");
+  assert.deepEqual([host.sound.status().state, stops, host.browser === browser], ["paused", 1, true]);
+  input.end();
+  await running;
 }));

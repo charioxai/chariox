@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
+import { exactDateTime } from "./clock-time.js"
 import assert from "node:assert/strict"
 import test from "node:test"
 import { createStore } from "./store.js"
@@ -516,8 +517,8 @@ test("row 1095: provider usage tracks per-account observedAtMs, monotonic revisi
   assert.equal(isAccountUsageStale(accountUsageFreshness(makeAccount(8, twoHoursAgo)) ?? undefined, now), false)
   assert.equal(isAccountUsageStale(accountUsageFreshness(makeAccount(8, sixHoursAgo)) ?? undefined, now), true)
   assert.equal(accountUsageFreshness(makeAccount(8, undefined)), null)
-  assert.deepEqual(view(makeAccount(8, twoHoursAgo)), { summaryText: "8% of 5-hour limit used", ageText: "2 h ago", stale: false, title: `Observed ${new Date(twoHoursAgo).toLocaleString()}` })
-  assert.deepEqual(view(makeAccount(8, sixHoursAgo)), { summaryText: "8% of 5-hour limit used", ageText: "6 h ago", stale: true, title: `Observed ${new Date(sixHoursAgo).toLocaleString()} · Stale reading` })
+  assert.deepEqual(view(makeAccount(8, twoHoursAgo)), { summaryText: "8% of 5-hour limit used", ageText: "2 h ago", stale: false, title: `Observed ${exactDateTime(twoHoursAgo)}` })
+  assert.deepEqual(view(makeAccount(8, sixHoursAgo)), { summaryText: "8% of 5-hour limit used", ageText: "6 h ago", stale: true, title: `Observed ${exactDateTime(sixHoursAgo)} · Stale reading` })
   assert.deepEqual(view(makeAccount(8, undefined)), { summaryText: "8% of 5-hour limit used", ageText: null, stale: false, title: undefined })
   assert.equal(view(makeAccount(42, now - 15_000))?.ageText, "just now")
 

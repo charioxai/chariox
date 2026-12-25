@@ -276,6 +276,7 @@ async fn request_remote_relay_inventory_projection_refresh(
     });
 }
 
+#[cfg(feature = "test-group-runtime")]
 #[cfg(test)]
 mod renewal_tests {
     use super::*;
@@ -362,6 +363,7 @@ mod renewal_tests {
     }
 }
 
+#[cfg(feature = "test-group-runtime")]
 #[cfg(test)]
 mod renewal_findings {
     use super::*;
@@ -436,6 +438,7 @@ mod renewal_findings {
     }
 }
 
+#[cfg(feature = "test-group-runtime")]
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 use crate::error::DaemonError;
 use crate::local::{LocalDaemonRequest, LocalDaemonResponse};
 use crate::runtime::command::KernelCommand;
@@ -107,7 +109,12 @@ impl CommandRouter {
         .await
         {
             return self
-                .redact_result_for_user(response, view_user_id, caller_user_id)
+                .redact_result_for_user(
+                    response,
+                    view_user_id,
+                    caller_user_id,
+                    self.answer_reader(command),
+                )
                 .map(Some);
         }
         let event_user_id = crate::event_connection::event_connection_user_id(
@@ -195,6 +202,17 @@ impl CommandRouter {
                 hot_reload: true,
             }));
         }
+        if let LocalDaemonRequest::AccountJoin(request) = request {
+            return crate::runtime::account_join::execute(
+                &self.runtime_state,
+                &self.config_projection,
+                &self.account_approvals,
+                restart_requester(&command.caller),
+                request.clone(),
+            )
+            .await
+            .map(Some);
+        }
         if let LocalDaemonRequest::SkillsV2(skills_request) = request {
             return self
                 .dispatch_skills_v2(command, skills_request.clone(), caller_user_id)
@@ -234,7 +252,12 @@ impl CommandRouter {
                 .dispatch_prompt_complete(command, request.clone())
                 .await?;
             return self
-                .redact_result_for_user(Ok(response), view_user_id, caller_user_id)
+                .redact_result_for_user(
+                    Ok(response),
+                    view_user_id,
+                    caller_user_id,
+                    self.answer_reader(command),
+                )
                 .map(Some);
         }
         if is_workflow_command(request) {
@@ -248,6 +271,7 @@ impl CommandRouter {
                     Ok(response),
                     view_user_id,
                     caller_user_id,
+                    self.answer_reader(command),
                     request,
                 )
                 .map(Some);

@@ -9,15 +9,19 @@ use crate::runtime::browser_controller_process::{DirectFrame, DirectFrames};
 use crate::runtime::state::{KernelBrowserDisplayRequest, KernelBrowserPushCredit};
 use std::collections::VecDeque;
 
-/// Legacy clients have no receiver hold clock. Timed acknowledgements use
-/// an observed frame interval plus RTT jitter instead of this allowance.
-const GATE_ALLOWANCE: Duration = Duration::from_millis(100);
+/// After Selkies BACKPRESSURE_ALLOWED_DESYNC_MS, tightened from its 2 s: absorb a
+/// single-packet TCP loss retransmit (~200-450 ms) without closing the gate, while a
+/// shaped link cannot queue seconds of frames behind a navigation's first frame.
+const ALLOWED_DESYNC: Duration = Duration::from_millis(500);
+/// Selkies BACKPRESSURE_LATENCY_FORGIVENESS_MAX_MS: cap RTT forgiveness so a growing
+/// queue cannot inflate the RTT floor and loosen its own trigger.
+const RTT_FORGIVENESS_MAX: Duration = Duration::from_millis(1_000);
 /// Selkies STALLED_CLIENT_TIMEOUT_SECONDS / STALLED_CLIENT_REPROBE_SECONDS.
 const STALL: Duration = Duration::from_secs(4);
 const REPROBE: Duration = Duration::from_secs(2);
 const RTT_WINDOW: Duration = Duration::from_secs(10);
 /// Two gate closures within this window lower the motion bitrate.
-const CONGESTION_WINDOW: Duration = Duration::from_secs(2);
+const CONGESTION_WINDOW: Duration = Duration::from_secs(6);
 /// Consecutive host failures before the pump stops and the client resubscribes.
 const FAILURE_LIMIT: u32 = 5;
 /// Stale-document refusals that last this long mean the bound document is gone for good.
@@ -38,9 +42,6 @@ struct PumpState {
     sent: VecDeque<(u64, Instant)>,
     rtt: VecDeque<(Instant, Duration)>,
     timed_ack: bool,
-    presentation_hold: Duration,
-    last_frame_at: Option<Instant>,
-    frame_interval: Option<Duration>,
     gated_at: Option<Instant>,
     /// Gate closures in the congestion window, with the oldest unacked frame that closed each.
     closes: VecDeque<(Instant, u64)>,
@@ -54,9 +55,6 @@ struct PumpState {
     route: Option<Arc<PumpRoute>>,
     /// A route just claimed waits for its registration response before frames flow on it.
     held: bool,
-    /// True only for paced region delivery (VideoSink sustained-motion pacer); unpaced lanes
-    /// (such as the Chrome UI band) keep the tighter wire allowance during admission.
-    paced: bool,
 }
 
 /// What the host display was last told: its source reads nothing while parked, and each hold renews its 60 s expiry.
@@ -95,62 +93,14 @@ impl PumpState {
             .min()
             .unwrap_or_default()
     }
-    // MP-08/MP-10/MP-11: sparse idle gaps are not frame intervals. Observe
-    // the source cadence while it is moving; bootstrap at 30fps until learned.
+    fn rtt_forgiveness(&self) -> Duration {
+        self.rtt_floor().min(RTT_FORGIVENESS_MAX)
+    }
     fn sent_frame(&mut self, sequence: u64, now: Instant) {
-        if let Some(previous) = self.last_frame_at {
-            let interval = now.saturating_duration_since(previous);
-            if interval > Duration::ZERO && interval < Duration::from_millis(250) {
-                let sample = interval.max(Duration::from_millis(8));
-                self.frame_interval = Some(
-                    self.frame_interval
-                        .map_or(sample, |old| (old * 3 + sample) / 4),
-                );
-            }
-        }
-        self.last_frame_at = Some(now);
         self.sent.push_back((sequence, now));
     }
-    fn rtt_jitter(&self) -> Duration {
-        let mut samples: Vec<_> = self.rtt.iter().map(|(_, sample)| *sample).collect();
-        samples.sort_unstable();
-        let p95 = samples[(samples.len() * 95).div_ceil(100) - 1];
-        p95.saturating_sub(self.rtt_floor())
-    }
-    fn wire_allowance(&self) -> Duration {
-        if !self.timed_ack || self.rtt.is_empty() {
-            return GATE_ALLOWANCE;
-        }
-        let interval = self
-            .frame_interval
-            .unwrap_or(Duration::from_nanos(1_000_000_000 / 30));
-        interval.max(Duration::from_nanos(1_000_000_000 / 30))
-            + self.rtt_jitter()
-            + Duration::from_millis(5)
-    }
-    fn gate_allowance(&self) -> Duration {
-        if !self.timed_ack || self.rtt.is_empty() {
-            return GATE_ALLOWANCE;
-        }
-        let interval = self
-            .frame_interval
-            .unwrap_or(Duration::from_nanos(1_000_000_000 / 30));
-        // At 60fps (~16.7ms interval), VideoSink's sustained-motion pacer on paced region
-        // delivery holds up to three frames (~50ms) ahead of presentation before acknowledging;
-        // give sustained paced 25-60fps lanes 60ms of pacing headroom so brief dips (e.g.
-        // 40-50fps during quality changes or heavy scenes) never slam the ACK gate shut into
-        // recurring 1s stalls, while unpaced lanes (e.g. Chrome UI band) and wire congestion
-        // checks stay on the tighter wire allowance.
-        let pacing = if self.paced && interval < Duration::from_millis(40) {
-            // Sustained paced playback can hold a frame up to ~150 ms in the viewer
-            // decode/present pipeline while ACKs keep arriving at 60 Hz. Bound the
-            // last measured hold to [60 ms, 160 ms] so one slow presentation cannot
-            // disable backpressure or raise wire_allowance.
-            Duration::from_millis(60).max(self.presentation_hold.min(Duration::from_millis(160)))
-        } else {
-            interval.max(Duration::from_nanos(1_000_000_000 / 30))
-        };
-        pacing + self.rtt_jitter() + Duration::from_millis(5)
+    fn gate_limit(&self) -> Duration {
+        self.rtt_forgiveness() + ALLOWED_DESYNC
     }
     fn admit(&mut self, now: Instant) -> Gate {
         if self.paused {
@@ -175,7 +125,7 @@ impl PumpState {
                 }
                 self.sent.clear();
                 self.reset = true;
-            } else if age > self.rtt_floor() + self.gate_allowance() {
+            } else if age > self.gate_limit() {
                 self.mark("push_oldest_unacked", oldest);
                 if self.gated_at.is_none() {
                     self.mark("push_gate_closed", oldest);
@@ -217,7 +167,6 @@ impl PumpState {
         self.paused = true;
         self.pauses += 1;
         self.sent.clear();
-        self.presentation_hold = Duration::ZERO;
         self.gated_at = None;
         self.synced_at = None;
         self.reset = true;
@@ -267,14 +216,13 @@ impl PumpState {
                     None => None,
                 };
                 if let Some(sample) = sample {
-                    if let Some(held) = held_ms {
+                    if held_ms.is_some() {
                         // Old, untimed samples include decoder/ACK hold. Once
                         // the receiver supplies a clock, use only wire samples.
                         if !self.timed_ack {
                             self.rtt.clear();
                         }
                         self.timed_ack = true;
-                        self.presentation_hold = Duration::from_millis(u64::from(held));
                         self.mark(
                             "push_ack_rtt",
                             Instant::now().checked_sub(sample).unwrap_or(now),
@@ -284,10 +232,7 @@ impl PumpState {
                     // allowance was the receiver's own decode/present hold (a navigation's
                     // tiles and mirror on the viewer's main thread), not congestion: it must
                     // not lower the motion bitrate. Untimed ACKs keep every closure.
-                    if held_ms.is_some()
-                        && !self.rtt.is_empty()
-                        && sample <= self.rtt_floor() + self.wire_allowance()
-                    {
+                    if held_ms.is_some() && !self.rtt.is_empty() && sample <= self.gate_limit() {
                         self.closes.retain(|&(_, closed)| closed != sequence);
                     }
                     self.rtt.push_back((now, sample));
@@ -351,11 +296,7 @@ pub(super) struct DisplayPump {
 impl DisplayPump {
     /// A new pump (also a re-subscription after a dropped relay socket, whose
     /// in-flight frames were lost) starts with an independent frame.
-    #[cfg(test)]
     pub(super) fn new(generation: u64, display_id: &str) -> Arc<Self> {
-        Self::new_with_pacing(generation, display_id, false)
-    }
-    pub(super) fn new_with_pacing(generation: u64, display_id: &str, paced: bool) -> Arc<Self> {
         Arc::new(Self {
             state: std::sync::Mutex::new(PumpState {
                 display: display_id
@@ -368,7 +309,6 @@ impl DisplayPump {
                     .collect(),
                 generation,
                 reset: true,
-                paced,
                 ..Default::default()
             }),
             wake: tokio::sync::Notify::new(),
@@ -464,24 +404,6 @@ impl DisplayPump {
     #[cfg(test)]
     pub(super) fn is_stopped(&self) -> bool {
         self.with(|state| state.stopped)
-    }
-    #[cfg(test)]
-    pub(super) fn admits_at_60fps_after_delay(
-        &self,
-        rtt: Duration,
-        in_flight_age: Duration,
-    ) -> bool {
-        let start = Instant::now();
-        self.with(|state| {
-            state.sent_frame(1, start);
-            state.acknowledge(1, false, start + rtt, Some(0));
-            state.sent_frame(2, start + Duration::from_millis(100));
-            state.frame_interval = Some(Duration::from_millis(17));
-            matches!(
-                state.admit(start + Duration::from_millis(100) + in_flight_age),
-                Gate::Open(_)
-            )
-        })
     }
     pub(super) fn release(&self) {
         self.with(|state| state.held = false);
@@ -907,6 +829,7 @@ async fn capture_frame(
     Ok(Some((sequence, encrypted, lease)))
 }
 
+#[cfg(feature = "test-group-surface")]
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -981,12 +904,16 @@ mod tests {
         let mut state = PumpState::default();
         state.acknowledge(0, false, now, None);
         assert!(matches!(state.admit(now), Gate::Open(_)));
-        state.sent.push_back((1, now - Duration::from_millis(200)));
+        state
+            .sent
+            .push_back((1, now - Duration::from_millis(2_200)));
         assert_eq!(state.admit(now), Gate::Closed);
         assert_eq!(state.admit(now), Gate::Closed);
         state.acknowledge(1, false, now, None);
         assert!(matches!(state.admit(now), Gate::Open(_)));
-        state.sent.push_back((2, now - Duration::from_millis(400)));
+        state
+            .sent
+            .push_back((2, now - Duration::from_millis(2_400)));
         assert_eq!(state.admit(now), Gate::Closed);
     }
 
@@ -1001,7 +928,7 @@ mod tests {
         }
         for sequence in 1..=3 {
             page.sent
-                .push_back((sequence, now - Duration::from_millis(300)));
+                .push_back((sequence, now - Duration::from_millis(2_300)));
         }
         assert_eq!(page.admit(now), Gate::Closed);
         assert!(matches!(band.admit(now), Gate::Open(_)));
@@ -1021,19 +948,19 @@ mod tests {
         for sequence in 1..=3 {
             state.sent.push_back((sequence, start));
         }
-        // Outstanding frames within the allowance keep streaming.
+        // Outstanding frames within the desync window keep streaming.
         assert!(matches!(
-            state.admit(start + Duration::from_millis(50)),
+            state.admit(start + Duration::from_millis(500)),
             Gate::Open(_)
         ));
-        // A client lagging past RTT floor + allowance stops new frames.
+        // A client lagging past RTT forgiveness + allowed desync stops new frames.
         assert_eq!(
-            state.admit(start + Duration::from_millis(150)),
+            state.admit(start + Duration::from_millis(2_150)),
             Gate::Closed
         );
-        state.acknowledge(3, false, start + Duration::from_millis(160), None);
-        assert_eq!(state.rtt_floor(), Duration::from_millis(160));
-        let Gate::Open(credit) = state.admit(start + Duration::from_millis(161)) else {
+        state.acknowledge(3, false, start + Duration::from_millis(2_160), None);
+        assert_eq!(state.rtt_floor(), Duration::from_millis(2_160));
+        let Gate::Open(credit) = state.admit(start + Duration::from_millis(2_161)) else {
             panic!("acknowledged client must reopen the gate");
         };
         assert!(!credit.reset && !credit.congested);
@@ -1171,25 +1098,25 @@ mod tests {
     fn mp10_repeated_gate_closure_reports_congestion() {
         let start = Instant::now();
         let mut state = PumpState::default();
-        // A 5 ms RTT floor: 150 ms of lag exceeds floor + allowance.
+        // A 5 ms RTT floor: 2150 ms of lag exceeds floor + allowed desync.
         state.sent.push_back((0, start));
         state.acknowledge(0, false, start + Duration::from_millis(5), None);
         for round in 0..2u64 {
-            let at = start + Duration::from_millis(10 + 400 * round);
+            let at = start + Duration::from_millis(10 + 2_500 * round);
             state.sent.push_back((round + 1, at));
-            assert_eq!(state.admit(at + Duration::from_millis(150)), Gate::Closed);
-            state.acknowledge(round + 1, false, at + Duration::from_millis(160), None);
+            assert_eq!(state.admit(at + Duration::from_millis(2_150)), Gate::Closed);
+            state.acknowledge(round + 1, false, at + Duration::from_millis(2_160), None);
             // The pump re-admits after every ack; that ends the closure.
             assert!(matches!(
-                state.admit(at + Duration::from_millis(161)),
+                state.admit(at + Duration::from_millis(2_161)),
                 Gate::Open(_)
             ));
         }
-        let Gate::Open(credit) = state.admit(start + Duration::from_millis(600)) else {
+        let Gate::Open(credit) = state.admit(start + Duration::from_millis(4_800)) else {
             panic!()
         };
         assert!(credit.congested);
-        let Gate::Open(credit) = state.admit(start + Duration::from_secs(3)) else {
+        let Gate::Open(credit) = state.admit(start + Duration::from_secs(12)) else {
             panic!()
         };
         assert!(!credit.congested, "congestion decays after the window");
@@ -1198,15 +1125,15 @@ mod tests {
     // browserperf r4: a viewer busy presenting a navigation (late ACK, short wire time) is not congested.
     #[test]
     fn mp10_receiver_hold_closures_do_not_report_congestion() {
-        // Two closures 0.9 s apart over an 80 ms wire floor; `wire` decides where each ACK's delay was.
+        // Two closures 2.5 s apart over an 80 ms wire floor; `wire` decides where each ACK's delay was.
         let run = |wire: bool| {
             let start = Instant::now();
             let mut state = PumpState::default();
             state.sent_frame(0, start);
             state.acknowledge(0, false, start + Duration::from_millis(80), Some(0));
             let mut congested = false;
-            for (round, delay) in [(1u64, 260u64), (2, 700)] {
-                let at = start + Duration::from_millis(100 + 900 * (round - 1));
+            for (round, delay) in [(1u64, 2_260u64), (2, 2_700)] {
+                let at = start + Duration::from_millis(100 + 2_500 * (round - 1));
                 state.sent_frame(round, at);
                 assert_eq!(
                     state.admit(at + Duration::from_millis(delay - 10)),
@@ -1279,260 +1206,34 @@ mod tests {
     }
 
     #[test]
-    fn mp10_timed_ack_gate_follows_frame_interval_and_wire_jitter() {
-        eprintln!("case mp10_timed_ack_gate_uses_frame_interval_instead_of_fixed_100ms");
-        {
-            let start = Instant::now();
-            let mut state = PumpState::default();
-            state.sent.push_back((1, start));
-            state.acknowledge(1, false, start + Duration::from_millis(90), Some(0));
-            state
-                .sent
-                .push_back((2, start + Duration::from_millis(100)));
-            assert_eq!(
-                state.admit(start + Duration::from_millis(240)),
-                Gate::Closed
-            );
-        }
-        eprintln!("case mp10_timed_gate_allows_observed_wire_jitter");
-        {
-            let start = Instant::now();
-            let mut state = PumpState::default();
-            state.sent_frame(1, start);
-            state.acknowledge(1, false, start + Duration::from_millis(90), Some(0));
-            state.sent_frame(2, start + Duration::from_millis(100));
-            state.acknowledge(2, false, start + Duration::from_millis(220), Some(0));
-            state.frame_interval = Some(Duration::from_millis(33));
-            state
-                .sent
-                .push_back((3, start + Duration::from_millis(300)));
-            assert!(
-                matches!(
-                    state.admit(start + Duration::from_millis(440)),
-                    Gate::Open(_)
-                ),
-                "a 30ms wire RTT excursion must not close a healthy 30fps lane"
-            );
-        }
-    }
-
-    #[test]
-    fn mp10_timed_gate_does_not_treat_idle_gaps_as_frame_intervals() {
-        let start = Instant::now();
-        let mut state = PumpState::default();
-        state.sent_frame(1, start);
-        state.acknowledge(1, false, start + Duration::from_millis(90), Some(0));
-        state.sent_frame(2, start + Duration::from_secs(10));
-        assert!(state.gate_allowance() < Duration::from_millis(50));
-    }
-
-    #[test]
-    fn mp10_paced_receiver_hold_never_closes_the_gate() {
-        eprintln!("case mp10_30fps_90ms_wire_rtt_with_receiver_hold_never_closes_the_gate");
-        {
-            let start = Instant::now();
-            let mut state = PumpState::default();
-            state.acknowledge(0, false, start, None);
-            let mut arrivals = VecDeque::new();
-            let mut closures = 0;
-            let mut sequence = 0;
-            for ms in 0..2000u64 {
-                let now = start + Duration::from_millis(ms);
-                while arrivals.front().is_some_and(|(at, _)| *at <= ms) {
-                    let (_, sequence) = arrivals.pop_front().unwrap();
-                    state.acknowledge(sequence, false, now, Some(5));
-                }
-                if matches!(state.admit(now), Gate::Closed) {
-                    closures += 1;
-                } else if ms % 33 == 0 {
-                    sequence += 1;
-                    state.sent_frame(sequence, now);
-                    arrivals.push_back((ms + 95, sequence));
-                }
-            }
-            assert_eq!(closures, 0);
-            assert_eq!(state.rtt_floor(), Duration::from_millis(90));
-        }
-        eprintln!("case mp10_60fps_sustained_paced_receiver_hold_never_closes_the_gate");
-        {
-            let start = Instant::now();
-            let mut state = PumpState {
-                paced: true,
-                ..Default::default()
-            };
-            state.acknowledge(0, false, start, None);
-            let mut arrivals = VecDeque::new();
-            let mut closures = 0;
-            let mut sequence = 0;
-            for ms in 0..2000u64 {
-                let now = start + Duration::from_millis(ms);
-                while arrivals.front().is_some_and(|(at, _)| *at <= ms) {
-                    let (_, sequence) = arrivals.pop_front().unwrap();
-                    let hold = if sequence > 8 { 50 } else { 8 };
-                    state.acknowledge(sequence, false, now, Some(hold));
-                }
-                if matches!(state.admit(now), Gate::Closed) {
-                    closures += 1;
-                } else if ms % 17 == 0 {
-                    sequence += 1;
-                    state.sent_frame(sequence, now);
-                    let hold = if sequence > 8 { 50 } else { 8 };
-                    arrivals.push_back((ms + 62 + hold, sequence));
-                }
-            }
-            assert_eq!(closures, 0);
-            assert_eq!(state.rtt_floor(), Duration::from_millis(62));
-        }
-    }
-
-    #[test]
-    fn mp10_sustained_wire_delay_closes_the_gate_on_its_wire_allowance() {
-        eprintln!("case mp10_unpaced_60fps_lane_closes_gate_on_sustained_wire_delay");
-        {
-            let start = Instant::now();
-            let mut state = PumpState {
-                paced: false,
-                ..Default::default()
-            };
-            state.sent_frame(1, start);
-            state.acknowledge(1, false, start + Duration::from_millis(62), Some(0));
-            state.frame_interval = Some(Duration::from_millis(17));
-            assert!(
-                state.gate_allowance() < Duration::from_millis(45),
-                "unpaced 60fps lane must stay on the tighter wire allowance"
-            );
-            // Sustained 50ms wire delay (112ms age vs 62ms floor + ~38ms allowance) closes the gate.
-            state.sent_frame(2, start + Duration::from_millis(100));
-            assert!(matches!(
-                state.admit(start + Duration::from_millis(212)),
-                Gate::Closed
-            ));
-            assert_eq!(state.closes.len(), 1);
-        }
-        eprintln!(
-            "case mp10_60fps_wire_congestion_closure_uses_wire_allowance_not_pacing_allowance"
-        );
-        {
-            let start = Instant::now();
-            let mut state = PumpState {
-                paced: true,
-                ..Default::default()
-            };
-            state.sent_frame(1, start);
-            state.acknowledge(1, false, start + Duration::from_millis(62), Some(0));
-            state.frame_interval = Some(Duration::from_millis(17));
-            assert!(state.gate_allowance() > Duration::from_millis(60));
-            assert!(state.wire_allowance() < Duration::from_millis(45));
-            // Frame 2 closes the gate due to total age, then arrives with 50ms of wire bloat
-            // (112ms wire sample after subtracting 30ms receiver hold): > wire_allowance (~38ms),
-            // even though < gate_allowance (~65ms). The closure must remain counted as congestion.
-            state.sent_frame(2, start + Duration::from_millis(100));
-            assert!(matches!(
-                state.admit(start + Duration::from_millis(240)),
-                Gate::Closed
-            ));
-            assert_eq!(state.closes.len(), 1);
-            state.acknowledge(2, false, start + Duration::from_millis(242), Some(30));
-            assert_eq!(
-                state.closes.len(),
-                1,
-                "wire congestion above wire_allowance must not be forgiven by 60fps receiver pacing headroom"
-            );
-        }
-    }
-
-    #[test]
-    fn row1218_paced_40fps_dip_keeps_pacing_headroom_without_gate_stall() {
-        let start = Instant::now();
-        let mut state = PumpState {
-            paced: true,
-            ..Default::default()
-        };
-        state.acknowledge(0, false, start, None);
-        let mut arrivals = VecDeque::new();
-        let mut closures = 0;
-        let mut sequence = 0;
-        // 40fps (25ms frame interval) with 62ms RTT and 50ms VideoSink pacing hold:
-        // previously 25ms >= 22ms dropped gate_allowance to ~38ms and closed the gate on every burst.
-        for ms in 0..2000u64 {
-            let now = start + Duration::from_millis(ms);
-            while arrivals.front().is_some_and(|(at, _)| *at <= ms) {
-                let (_, seq) = arrivals.pop_front().unwrap();
-                let hold = if seq > 4 { 50 } else { 8 };
-                state.acknowledge(seq, false, now, Some(hold));
-            }
-            if matches!(state.admit(now), Gate::Closed) {
-                closures += 1;
-            } else if ms % 25 == 0 {
-                sequence += 1;
-                state.sent_frame(sequence, now);
-                let hold = if sequence > 4 { 50 } else { 8 };
-                arrivals.push_back((ms + 62 + hold, sequence));
-            }
-        }
-        assert_eq!(
-            closures, 0,
-            "paced 40fps video must retain 60ms VideoSink pacing headroom without spurious ACK gate closures"
-        );
-    }
-
-    fn paced_video_with_viewer_hold(wire_ms: u64) {
+    fn selkies_backpressure_survives_tcp_loss_retransmits_and_caps_rtt_forgiveness() {
         let start = Instant::now();
         let ms = Duration::from_millis;
-        let mut state = PumpState {
-            paced: true,
-            ..Default::default()
-        };
-        // The viewer holds 150 ms of video, but ACKs keep arriving one frame apart.
-        for n in 0..10 {
-            state.sent_frame(n + 1, start + ms(17 * n));
+        // 50 ms and 100 ms RTT links with 250-450 ms TCP retransmit excursions stay open and uncongested.
+        for rtt_ms in [50u64, 100u64] {
+            let mut state = PumpState::default();
+            state.sent_frame(1, start);
+            state.acknowledge(1, false, start + ms(rtt_ms), Some(0));
+            state.sent_frame(2, start + ms(100));
+            let Gate::Open(credit) = state.admit(start + ms(100 + rtt_ms + 450)) else {
+                panic!("a 450ms TCP loss retransmit at {rtt_ms}ms RTT must not close the gate");
+            };
+            assert!(!credit.congested);
+            assert!(state.closes.is_empty());
+            // Exceeding rtt_floor + ALLOWED_DESYNC closes the gate cleanly.
+            assert_eq!(state.admit(start + ms(100 + rtt_ms + 501)), Gate::Closed);
         }
-        for n in 0..8 {
-            let at = start + ms(wire_ms + 150 + 17 * n);
-            state.acknowledge(n + 1, false, at, Some(150));
-            assert_eq!(state.rtt_floor(), ms(wire_ms));
-            assert!(state.wire_allowance() < ms(45));
-            assert!(matches!(state.admit(at), Gate::Open(_)));
-        }
-        // The next missing ACK still closes the gate.
-        assert_eq!(state.admit(start + ms(136 + wire_ms + 185)), Gate::Closed);
-        state.acknowledge(9, false, start + ms(136 + wire_ms + 800), Some(800));
-        assert_eq!(state.gate_allowance(), ms(165));
-        state.sent_frame(11, start + ms(1300));
-        state.acknowledge(11, false, start + ms(1300 + wire_ms), Some(0));
-        assert_eq!(state.gate_allowance(), ms(65));
-        // Pausing clears the last measured viewer hold so resume starts from the 60 ms floor.
-        state.sent_frame(12, start + ms(1317));
-        state.acknowledge(12, false, start + ms(1317 + wire_ms + 150), Some(150));
-        assert_eq!(state.gate_allowance(), ms(155));
-        state.pause();
-        assert_eq!(state.gate_allowance(), ms(65));
-    }
-
-    #[test]
-    fn row1218_paced_hold_at_30ms_rtt() {
-        paced_video_with_viewer_hold(30);
-    }
-
-    #[test]
-    fn row1218_paced_hold_at_180ms_rtt() {
-        paced_video_with_viewer_hold(180);
-    }
-
-    #[test]
-    fn row1218_unpaced_lane_ignores_viewer_hold_headroom() {
-        let start = Instant::now();
-        let ms = Duration::from_millis;
-        let mut state = PumpState {
-            paced: false,
-            ..Default::default()
-        };
-        for n in 0..4 {
-            state.sent_frame(n + 1, start + ms(17 * n));
-        }
-        let at = start + ms(30 + 150);
-        state.acknowledge(1, false, at, Some(150));
-        assert!(state.gate_allowance() < ms(45));
-        assert_eq!(state.admit(at), Gate::Closed);
+        // Capped RTT forgiveness: a 1500 ms queue-bloated RTT floor caps at 1000 ms, so the gate
+        // still closes at 1501 ms rather than loosening to 2001 ms.
+        let mut bloated = PumpState::default();
+        bloated.sent_frame(1, start);
+        bloated.acknowledge(1, false, start + ms(1_500), Some(0));
+        assert_eq!(bloated.rtt_forgiveness(), RTT_FORGIVENESS_MAX);
+        bloated.sent_frame(2, start + ms(2_000));
+        assert!(matches!(
+            bloated.admit(start + ms(2_000 + 1_500)),
+            Gate::Open(_)
+        ));
+        assert_eq!(bloated.admit(start + ms(2_000 + 1_501)), Gate::Closed);
     }
 }

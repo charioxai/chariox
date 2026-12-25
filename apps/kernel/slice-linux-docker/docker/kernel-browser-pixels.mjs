@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 import {displayGeometry as geometry,pageLimit} from './kernel-browser-geometry.mjs';
 // MP-08/MP-11: exact Vault fill masks through the shared trusted collector.
 // Unavailable/racing geometry refuses capture for retry. No generic masks.
@@ -240,6 +242,17 @@ export async function captureProtectedPage(browser, tab, values, targets, captur
     onMaskedRegions(before);
     return masked;
   } catch { throw Error("MP-11: fill target capture unavailable; retry"); }
+}
+
+// The picture below even see-through layers ([red, green, blue, alpha], lowest first): each layer's share is taken out again.
+export function withoutLayers({ width, height, pixels }, layers) {
+  const maps = [0, 1, 2].map(channel => Uint8Array.from({ length: 256 }, (_, value) => {
+    for (const layer of [...layers].reverse()) value = (value - layer[channel] * layer[3]) / (1 - layer[3]);
+    return Math.min(255, Math.max(0, Math.round(value)));
+  }));
+  const out = Buffer.from(pixels);
+  for (let i = 0; i < out.length; i += 4) for (let channel = 0; channel < 3; channel++) out[i + channel] = maps[channel][out[i + channel]];
+  return { width, height, pixels: out };
 }
 
 // MP-10: a still past its byte budget travels at half the pixel density (2x2 average), drawn at the same CSS box.

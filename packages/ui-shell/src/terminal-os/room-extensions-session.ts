@@ -18,6 +18,7 @@ import {
   type Store,
   type AgentExtensionGrant,
   type ExtensionKind,
+  type RoomExtensions,
   readAgentExtensionGrants,
   activeHomeProxyGrantConfirmationMessage,
   activeHomeProxyGrantNeedsConfirmation,
@@ -54,6 +55,8 @@ export interface RoomExtensionsState {
   readonly agents: readonly { readonly id: string; readonly label: string }[]
   readonly agentId: string | null
   readonly rows: readonly ExtensionRow[]
+  /** The rows are this agent's: read now, or remembered while they are read again. */
+  readonly listed: boolean
   /** What the kernel says the chosen agent may use now. */
   readonly applied: readonly string[]
   /** What the person has ticked; differs from `applied` until Apply. */
@@ -86,12 +89,21 @@ const sameSet = (a: readonly string[], b: readonly string[]) => {
 }
 export const extensionsChanged = (state: Pick<RoomExtensionsState, "applied" | "draft">) => !sameSet(state.applied, state.draft)
 
+/** The data layer's copy of what each agent of the Room has: on screen while the machine is asked again, and replaced by every answer. */
+export interface RememberedExtensions {
+  read(agentId: string): RoomExtensions | null
+  save(agentId: string, extensions: RoomExtensions): void
+}
+
 /** `changed` runs when the kernel has accepted at least one grant or revoke. */
-export function startRoomExtensions(link: KernelLink, roomId: string, preferredAgentId: string | null, changed: () => void, fixedAgent = false): RoomExtensionsSession {
-  const state = createStore<RoomExtensionsState>({ phase: "loading", reason: "", agents: [], agentId: null, rows: [], applied: [], draft: [], search: "", applying: false, notice: null })
+export function startRoomExtensions(link: KernelLink, roomId: string, preferredAgentId: string | null, changed: () => void, fixedAgent = false, remembered?: RememberedExtensions): RoomExtensionsSession {
+  const before = preferredAgentId === null ? null : remembered?.read(preferredAgentId) ?? null
+  const state = createStore<RoomExtensionsState>({ phase: "loading", reason: "", agents: before?.agents ?? [], agentId: before ? preferredAgentId : null, rows: before?.rows ?? [], listed: before !== null, applied: before?.applied ?? [], draft: before?.applied ?? [], search: "", applying: false, notice: null })
   let closed = false
   let agents: readonly ScopeAgent[] = []
   let generation = 0
+  /** The agent whose list the machine has not given yet: what the person ticks for it meanwhile stays, also when a read fails and is made again. */
+  let unanswered = before ? preferredAgentId : null
   // Counts the times the link announced it is ready; a read that failed while one passed is read again.
   let readyAnnouncements = 0
   let environments: ReturnType<typeof extensionEnvironmentListFromResponse> = []
@@ -99,13 +111,21 @@ export function startRoomExtensions(link: KernelLink, roomId: string, preferredA
   let connectors: ReturnType<typeof extensionConnectorListFromResponse> = []
   let scripts: ReturnType<typeof extensionScriptListFromResponse> = []
   const set = (update: Partial<RoomExtensionsState>) => { if (!closed) state.update(previous => ({ ...previous, ...update })) }
+  const keep = (agentId: string) => { const { agents, rows, applied } = state.get(); if (!closed) remembered?.save(agentId, { agents, rows, applied }) }
   const chosen = () => agents.find(agent => agent.id === state.get().agentId) ?? null
 
   async function listFor(agent: ScopeAgent): Promise<void> {
     const mine = ++generation
     const announced = readyAnnouncements
     const initial = agent.extensionGrants.map(grantKey)
-    set({ phase: "loading", reason: "", rows: [], applied: initial, draft: initial, notice: null })
+    const current = state.get(), known = remembered?.read(agent.id) ?? null
+    // What the person changed over the remembered list of this agent is changed in the machine's answer too, and nothing else is.
+    const draft = unanswered !== agent.id ? initial : [
+      ...initial.filter(key => !current.applied.includes(key) || current.draft.includes(key)),
+      ...current.draft.filter(key => !current.applied.includes(key) && !initial.includes(key)),
+    ]
+    unanswered = agent.id
+    set({ phase: "loading", reason: "", rows: known?.rows ?? [], listed: known !== null, applied: initial, draft, notice: null })
     try {
       if (agent.directory === "") throw new Error("The machine names no workspace for this agent, so its extensions cannot be listed.")
       const [mcpResponse, scriptResponse, connectorResponse, environmentResponse, credentialResponse] = await Promise.all([
@@ -125,7 +145,11 @@ export function startRoomExtensions(link: KernelLink, roomId: string, preferredA
         ...scripts.map((script): ExtensionRow => ({ key: `script:${script.name}`, kind: "script", name: script.name, detail: script.description ?? script.runtime ?? "", credentialRequired: false, runtime: script.runtime ?? null })),
         ...connectors.map((connector): ExtensionRow => ({ key: `connector:${connector.name}`, kind: "connector", name: connector.name, detail: connector.description ?? "", credentialRequired: connector.credential?.required === true, runtime: null })),
       ]
-      set({ phase: "ready", rows })
+      // A tick on something that is no longer installed has no row any more and cannot be applied.
+      const { applied, draft } = state.get()
+      unanswered = null
+      set({ phase: "ready", rows, listed: true, draft: draft.filter(key => applied.includes(key) || rows.some(row => row.key === key)) })
+      keep(agent.id)
     } catch (error) {
       if (closed || mine !== generation) return
       set({ phase: "failed", reason: failure(error) })
@@ -146,13 +170,13 @@ export function startRoomExtensions(link: KernelLink, roomId: string, preferredA
       const selected = agents.find(agent => agent.id === (state.get().agentId ?? preferredAgentId))
       // A node inspector hides the agent picker: its grants must never drift to another agent.
       if (fixedAgent && (!selected || selected.id !== preferredAgentId)) {
-        set({ agentId: null, rows: [], applied: [], draft: [] })
+        set({ agentId: null, rows: [], listed: false, applied: [], draft: [] })
         throw new Error("This workflow node's agent is no longer in the Room. Reopen its workflow.")
       }
       const first = selected ?? agents[0] ?? null
       set({ agents: agents.map(agent => ({ id: agent.id, label: agent.alias ?? agent.id })), agentId: first?.id ?? null })
       if (first) await listFor(first)
-      else set({ phase: "ready", rows: [], applied: [], draft: [] })
+      else set({ phase: "ready", rows: [], listed: true, applied: [], draft: [] })
     } catch (error) {
       if (closed) return
       set({ phase: "failed", reason: failure(error) })
@@ -219,6 +243,7 @@ export function startRoomExtensions(link: KernelLink, roomId: string, preferredA
       const after = latest ? readAgentExtensionGrants(latest).map(grantKey) : current.draft
       agents = agents.map(candidate => candidate.id === agent.id ? { ...candidate, extensionGrants: readAgentExtensionGrants(latest) } : candidate)
       set({ applying: false, applied: after, draft: after, notice: { message: `${done} change${done === 1 ? "" : "s"} applied to ${agent.alias ?? agent.id}.`, phase: "ready" } })
+      if (state.get().agentId === agent.id) keep(agent.id)
       changed()
     } catch (error) {
       // What the kernel accepted before the failure is real: read the agent again, then say what happened.
@@ -242,10 +267,17 @@ export function startRoomExtensions(link: KernelLink, roomId: string, preferredA
     state,
     chooseAgent(agentId) {
       if (fixedAgent && agentId !== preferredAgentId) return
+      if (agentId === state.get().agentId) return
       const agent = agents.find(candidate => candidate.id === agentId)
-      if (!agent || agentId === state.get().agentId) return
-      set({ agentId })
-      void listFor(agent)
+      if (agent) {
+        set({ agentId })
+        void listFor(agent)
+      } else if (agents.length === 0 && state.get().agents.some(candidate => candidate.id === agentId)) {
+        // Chosen among the remembered agents before the machine answered: its answer then lists this one.
+        const known = remembered?.read(agentId) ?? null
+        unanswered = agentId
+        set({ agentId, rows: known?.rows ?? [], listed: known !== null, applied: known?.applied ?? [], draft: known?.applied ?? [], notice: null })
+      }
     },
     toggle(key) { set({ draft: state.get().draft.includes(key) ? state.get().draft.filter(candidate => candidate !== key) : [...state.get().draft, key], notice: null }) },
     search(text) { if (text !== state.get().search) set({ search: text }) },

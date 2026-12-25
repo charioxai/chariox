@@ -1241,6 +1241,7 @@ fn managed_context_authorization_error(message: impl Into<String>) -> DaemonErro
     }
 }
 
+#[cfg(feature = "test-group-runtime")]
 #[cfg(test)]
 mod tests {
     use super::*;

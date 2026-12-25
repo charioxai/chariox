@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 import { parseTriggerAdd, TRIGGER_ADD_USAGE, type AddTriggerAction } from "./trigger-add-command.js"
 import { tokenizeShellLine } from "@chariox/kernel-client/shell-core"
 
@@ -14,7 +16,7 @@ export type TriggerCommandAction =
       busyPolicy: "queue" | "steer"
       prompt: string
     }
-  | { type: "update"; triggerId: string; change: "on" | "off" | "queue" | "steer" }
+  | { type: "update"; triggerId: string; change: "on" | "off" | "queue" | "steer" | "new-key" }
   | { type: "remove"; triggerId: string }
   | { type: "resend"; promptId: string }
   | { type: "notification"; words: string[] }
@@ -461,7 +463,7 @@ export function sharedShellCommandForSlashCommand(input: string): string | null 
 }
 
 export const TRIGGER_USAGE =
-  `usage: /trigger [list] | every|in <minutes> [--steer|--queue] <prompt> | notification <source> [prompt] | on|off|queue|steer <id> | remove <id> | resend <prompt-id> · ${TRIGGER_ADD_USAGE}`
+  `usage: /trigger [list] | every|in <minutes> [--steer|--queue] <prompt> | notification <source> [prompt] | on|off|queue|steer|new-key <id> | remove <id> | resend <prompt-id> · ${TRIGGER_ADD_USAGE}`
 
 function parseTriggerCommand(command: string): Extract<ParsedSlashCommand, { kind: "trigger" }> {
   const [verb = "list", ...rest] = command.slice("/trigger".length).trim().split(/\s+/).filter(Boolean)
@@ -483,7 +485,7 @@ function parseTriggerCommand(command: string): Extract<ParsedSlashCommand, { kin
     if (verb === "resend") {
       return { kind: "trigger", raw: command, action: { type: "resend", promptId: triggerId }, error: null }
     }
-    if (verb === "on" || verb === "off" || verb === "queue" || verb === "steer") {
+    if (verb === "on" || verb === "off" || verb === "queue" || verb === "steer" || verb === "new-key") {
       return { kind: "trigger", raw: command, action: { type: "update", triggerId, change: verb }, error: null }
     }
     if (verb === "remove") {

@@ -22,8 +22,8 @@ import { loadPhoneModelSheet } from "./phone-model-sheet-lazy.js"
  * failed, its place says so and offers a reload while the workspace around it stays (a lazy() rejection would unmount the shell),
  * and the next open asks again.
  */
-export function openedSurface<M extends object, P extends object>(scope: string, importChunk: () => Promise<M>, draw: (module: M, props: P) => ReactNode, failed: (props: P) => ReactNode, pending: (props: P) => ReactNode = () => null) {
-  const chunk = deferredChunk(scope, importChunk)
+export function openedSurface<M extends object, P extends object>(scope: string, importChunk: () => Promise<M>, draw: (module: M, props: P) => ReactNode, failed: (props: P) => ReactNode, pending: (props: P) => ReactNode = () => null, wrap?: (loading: Promise<M>) => Promise<M>) {
+  const chunk = deferredChunk(scope, importChunk, wrap)
   const Surface = memo(function Surface(props: P) {
     const state = useDeferredChunk(chunk)
     return state === "loading" ? pending(props) : state === "failed" ? failed(props) : draw(state, props)
@@ -137,6 +137,8 @@ type InteractionCardsProps = ComponentProps<typeof import("./interaction-cards.j
 type OfferNoticesProps = ComponentProps<typeof import("./offer-notices.js")["OfferNotices"]>
 type NoticeRowProps = ComponentProps<typeof import("./notification-center/notice-row.js")["NoticeRow"]>
 type AgentTriggerMenuProps = ComponentProps<typeof import("./agent-trigger-menu.js")["AgentTriggerMenu"]>
+type AddressVisitorsProps = ComponentProps<typeof import("./agent-trigger-menu.js")["AddressVisitors"]>
+type AddressVisitorsMenuProps = ComponentProps<typeof import("./agent-trigger-menu.js")["AddressVisitorsMenu"]>
 type RoomContentsFlyoutProps = ComponentProps<typeof import("./room-contents-flyout.js")["RoomContentsFlyout"]>
 type ModelChooserProps = ComponentProps<typeof import("./model-chooser.js")["ModelChooser"]>
 type VariantChooserProps = ComponentProps<typeof import("./variant-chooser.js")["VariantChooser"]>
@@ -148,6 +150,8 @@ const interactionCards = openedSurface("interaction-cards.load", () => import(".
 const offerNotices = openedSurface("offer-notices.load", () => import("./offer-notices.js"), (module, props: OfferNoticesProps) => <module.OfferNotices {...props} />, () => null)
 const noticeRow = openedSurface("notice-row.load", () => import("./notification-center/notice-row.js"), (module, props: NoticeRowProps) => <module.NoticeRow {...props} />, () => null)
 const agentTriggerMenu = openedSurface("agent-trigger-menu.load", () => import("./agent-trigger-menu.js"), (module, props: AgentTriggerMenuProps) => <module.AgentTriggerMenu {...props} />, props => failedOverlay("Trigger", props.close), props => <DismissWhileLoading anchor={props.anchor} onClose={props.close} />)
+const addressVisitors = openedSurface("address-visitors.load", () => import("./agent-trigger-menu.js"), (module, props: AddressVisitorsProps) => <module.AddressVisitors {...props} />, () => <ChunkLoadFailed message="Visitors did not load." />)
+const addressVisitorsMenu = openedSurface("address-visitors-menu.load", () => import("./agent-trigger-menu.js"), (module, props: AddressVisitorsMenuProps) => <module.AddressVisitorsMenu {...props} />, props => failedOverlay("Visitors", props.close), props => <DismissWhileLoading anchor={props.anchor} onClose={props.close} />)
 const roomContentsFlyout = openedSurface("room-contents-flyout.load", () => import("./room-contents-flyout.js"), (module, props: RoomContentsFlyoutProps) => <module.RoomContentsFlyout {...props} />, () => null, props => <DismissWhileLoading anchor={props.anchor} onClose={props.close} />)
 const modelChooser = openedSurface("model-chooser.load", () => import("./model-chooser.js"), (module, props: ModelChooserProps) => <module.ModelChooser {...props} />, props => failedOverlay("Model", props.onClose), props => <DismissWhileLoading anchor={props.anchor} onClose={props.onClose} />)
 const variantChooser = openedSurface("variant-chooser.load", () => import("./variant-chooser.js"), (module, props: VariantChooserProps) => <module.VariantChooser {...props} />, props => failedOverlay("Effort", props.onClose), props => <DismissWhileLoading anchor={props.anchor} onClose={props.onClose} />)
@@ -156,7 +160,7 @@ const optionChooser = openedSurface("option-chooser.load", () => import("./optio
 const ownerViewIndicator = openedSurface("owner-view-indicator.load", () => import("./owner-view-indicator.js"), (module, props: OwnerViewIndicatorProps) => <module.OwnerViewIndicator {...props} />, () => null)
 
 type IncomingCallSurfaceProps = ComponentProps<typeof import("./programs/phone/incoming-call-surface.js")["IncomingCallSurface"]>
-const incomingCallSurface = openedSurface("incoming-call-surface.load", () => withWindowDecoders(import("./programs/phone/incoming-call-surface.js")), (module, props: IncomingCallSurfaceProps) => <module.IncomingCallSurface {...props} />, () => <ChunkLoadFailed message="The call screen did not load." />)
+const incomingCallSurface = openedSurface("incoming-call-surface.load", () => import("./programs/phone/incoming-call-surface.js"), (module, props: IncomingCallSurfaceProps) => <module.IncomingCallSurface {...props} />, () => <ChunkLoadFailed message="The call screen did not load." />, undefined, withWindowDecoders)
 export const IncomingCallSurface = incomingCallSurface.Surface
 
 type PhoneSimUnlockPromptProps = ComponentProps<typeof import("./sim-unlock-sheet.js")["default"]>
@@ -167,6 +171,8 @@ export const InteractionCards = interactionCards.Surface
 export const OfferNotices = offerNotices.Surface
 export const NoticeRow = noticeRow.Surface
 export const AgentTriggerMenu = agentTriggerMenu.Surface
+export const AddressVisitors = addressVisitors.Surface
+export const AddressVisitorsMenu = addressVisitorsMenu.Surface
 export const RoomContentsFlyout = roomContentsFlyout.Surface
 export const ModelChooser = modelChooser.Surface
 export const VariantChooser = variantChooser.Surface
@@ -175,8 +181,8 @@ export const OptionChooser = optionChooser.Surface
 export const LazyOwnerViewIndicator = ownerViewIndicator.Surface
 export const loadOwnerViewIndicator = ownerViewIndicator.load
 
-const roomSurfaceLoaders: readonly (() => Promise<unknown>)[] = [roomWork.load, interactionCards.load, offerNotices.load, usageLimitStripe.load, noticeRow.load, loadMarkdownLibrary]
-const prefetchLoaders: readonly (() => Promise<unknown>)[] = [interactionCards.load, offerNotices.load, usageLimitStripe.load, noticeRow.load, loadNotificationCenter, loadNotificationBanners, agentTriggerMenu.load, roomContentsFlyout.load, modelChooser.load, variantChooser.load, kernelChooser.load, optionChooser.load, ownerViewIndicator.load, deskOverview.load, paneFind.load, dictationMenu.load, tabArrangement.load, roomWindows.load, workflowWindows.load, shortcutHelp.load, loadCarriedPane, appsLauncher.load, roomWork.load, roomExtensions.load, filesRoomView.load, loadFilesBrowser, loadNewRoomDialog, roomAgentMenu.load, promptNotificationSourceMenu.load, loadPhoneModelSheet, skillPickerMenu.load, settingRefusalNotice.load, promptOptionsMenu.load, incomingCallSurface.load]
+const roomSurfaceLoaders: readonly (() => Promise<unknown>)[] = [roomWindow.load, roomWork.load, interactionCards.load, offerNotices.load, usageLimitStripe.load, noticeRow.load, loadMarkdownLibrary]
+const prefetchLoaders: readonly (() => Promise<unknown>)[] = [interactionCards.load, offerNotices.load, usageLimitStripe.load, noticeRow.load, loadNotificationCenter, loadNotificationBanners, agentTriggerMenu.load, roomContentsFlyout.load, modelChooser.load, variantChooser.load, kernelChooser.load, optionChooser.load, ownerViewIndicator.load, deskOverview.load, paneFind.load, dictationMenu.load, tabArrangement.load, roomWindows.load, roomWindow.load, workflowWindows.load, shortcutHelp.load, loadCarriedPane, appsLauncher.load, roomWork.load, roomExtensions.load, filesRoomView.load, loadFilesBrowser, loadNewRoomDialog, roomAgentMenu.load, promptNotificationSourceMenu.load, loadPhoneModelSheet, skillPickerMenu.load, settingRefusalNotice.load, promptOptionsMenu.load, incomingCallSurface.load, loadMarkdownLibrary]
 let roomSurfacesPrefetched = false
 
 /** Starts the Room stripe and markdown chunks immediately when a Room opens or warms, so stripes never pop in behind history waiting for browser idle. */
@@ -231,3 +237,19 @@ type LocalUiContinuityProps = ComponentProps<typeof import("./data/use-local-ui-
 const localUiContinuity = openedSurface("local-ui-continuity.load", () => import("./data/use-local-ui-continuity.js"), (module, props: LocalUiContinuityProps) => <module.LocalUiContinuity {...props} />, () => null)
 /** Keeps the Desk and drafts on the page's own machine; a page without one never loads it. */
 export const LocalUiContinuity = localUiContinuity.Surface
+
+type AgentUsageMenuProps = ComponentProps<typeof import("./agent-usage-menu.js")["AgentUsageMenu"]>
+type AccountMenuProps = ComponentProps<typeof import("./settings-account-menu.js")["AccountMenu"]>
+type UninstallAppConfirmProps = ComponentProps<typeof import("./uninstall-app-confirm.js")["default"]>
+type OwnerVoiceSettingsProps = ComponentProps<typeof import("./owner-voice-settings.js")["OwnerVoiceSettings"]>
+type VoiceCallsSettingsProps = ComponentProps<typeof import("./voice-calls-settings.js")["VoiceCallsSettings"]>
+const agentUsageMenu = openedSurface("agent-usage-menu.load", () => import("./agent-usage-menu.js"), (module, props: AgentUsageMenuProps) => <module.AgentUsageMenu {...props} />, props => failedOverlay("Usage", props.onClose), props => <DismissWhileLoading anchor={props.anchor} onClose={props.onClose} />)
+const accountMenu = openedSurface("account-menu.load", () => import("./settings-account-menu.js"), (module, props: AccountMenuProps) => <module.AccountMenu {...props} />, props => failedOverlay("Account", props.onClose), props => <DismissWhileLoading anchor={props.trigger} onClose={props.onClose} />)
+const uninstallAppConfirm = openedSurface("uninstall-app-confirm.load", () => import("./uninstall-app-confirm.js"), (module, props: UninstallAppConfirmProps) => <module.default {...props} />, props => failedOverlay("Uninstall", props.onClose))
+const ownerVoiceSettings = openedSurface("owner-voice-settings.load", () => import("./owner-voice-settings.js"), (module, props: OwnerVoiceSettingsProps) => <module.OwnerVoiceSettings {...props} />, () => <ChunkLoadFailed message="Your voice settings did not load." />)
+const voiceCallsSettings = openedSurface("voice-calls-settings.load", () => import("./voice-calls-settings.js"), (module, props: VoiceCallsSettingsProps) => <module.VoiceCallsSettings {...props} />, () => <ChunkLoadFailed message="Voice call settings did not load." />)
+export const AgentUsageMenu = agentUsageMenu.Surface
+export const AccountMenu = accountMenu.Surface
+export const UninstallAppConfirm = uninstallAppConfirm.Surface
+export const OwnerVoiceSettings = ownerVoiceSettings.Surface
+export const VoiceCallsSettings = voiceCallsSettings.Surface

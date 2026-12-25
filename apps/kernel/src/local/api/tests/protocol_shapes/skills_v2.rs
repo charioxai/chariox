@@ -22,7 +22,7 @@ fn skills_v2_protocol_allocation_and_contract_hash() {
     assert_eq!(
         format!(
             "{:x}",
-            Sha256::digest(include_str!("../../../../skill/v2.rs"))
+            Sha256::digest(include_str!("../../../../../base/src/skill/v2.rs"))
         ),
         "52c4e247258375ae914b4067d70d843c9a921112c617f935e360d3c927322a50"
     );

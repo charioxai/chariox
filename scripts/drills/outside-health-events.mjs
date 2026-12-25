@@ -159,6 +159,7 @@ try {
   note("binaries", Object.fromEntries([binary, cliBinary, relayBinary].map(p => [p, createHash("sha256").update(readFileSync(p)).digest("hex")])))
   note("build-heads", { kernel: manifest.kernel.head, cli: manifest.cli.head, relay: manifest.relay.head })
   const relayPort = await freePort(), relayUrl = `ws://127.0.0.1:${relayPort}`
+  testIssuer.useRelay(relayUrl)
   mkdirSync(join(root, "relay"), { mode: 0o700 })
   start(relayBinary, { HOME: root, CHARIOX_HOME: join(root, "relay"), CHARIOX_RELAY_HOST: "127.0.0.1", CHARIOX_RELAY_PORT: String(relayPort), CHARIOX_RELAY_SCOPED_ISSUER: issuer, ...testIssuer.env }, "relay")
   const home = await role("home"), worker = await role("worker")

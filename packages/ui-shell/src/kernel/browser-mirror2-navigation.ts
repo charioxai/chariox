@@ -151,6 +151,8 @@ export class Mirror2Navigation {
   private filled = false
   private filledAt = 0
   private deferred = false
+  // After close() or preserve() a late call shows nothing and adds no frame.
+  private closed = false
   private held: HTMLIFrameElement | undefined
   private history = new Map<string, HistoryEntry>()
   private historyFrames = new WeakSet<HTMLIFrameElement>()
@@ -370,6 +372,7 @@ export class Mirror2Navigation {
     }
   }
   async prepare(mode: Mirror2DocumentMode, save?: Mirror2HistorySave): Promise<void> {
+    if (this.closed) return
     this.cancelEmpty(); this.cancelSparse()
     this.cancelLoad?.()
     if (save) this.evictMismatchedHistory(save.width, save.height)
@@ -393,6 +396,7 @@ export class Mirror2Navigation {
     await this.loaded
   }
   present(complete = false): void {
+    if (this.closed) return
     if (!complete) this.cancelEmpty()
     // Native video owns paint while incomplete continuation records arrive.
     // Defer visibility/layout until completion can actually release that view.
@@ -427,6 +431,7 @@ export class Mirror2Navigation {
   // A held, still-parsing document is ready once content continues below the fold (so the viewport is fully
   // serialized, in document order) and covers the viewport. Evaluated at most every 250 ms: it lays out a growing tree.
   viewportFilled(): boolean {
+    if (this.closed) return false
     if (this.filled) return true
     const doc = this.frame.contentDocument, view = doc?.defaultView, now = performance.now()
     if (!this.deferred || !doc || !view || now - this.filledAt < 250) return false
@@ -443,6 +448,7 @@ export class Mirror2Navigation {
   hold(): void { this.deferred = true }
   release(): void { this.deferred = false; if (this.readyToPresent) this.reveal() }
   private reveal(): void {
+    if (this.closed) return
     this.readyToPresent = true
     if (this.deferred) return
     this.cancelEmpty(); this.cancelSparse()
@@ -459,6 +465,7 @@ export class Mirror2Navigation {
     this.spare?.[0].remove(); this.spare = undefined
   }
   preserve(): void {
+    this.closed = true
     this.dropSpare()
     this.cancelEmpty(); this.cancelSparse()
     this.cancelLoad?.()
@@ -468,6 +475,7 @@ export class Mirror2Navigation {
     this.syncBusyCursor()
   }
   close(): void {
+    this.closed = true
     this.dropSpare(); this.cancelEmpty(); this.cancelSparse(); this.cancelLoad?.(); this.clearHistory()
     this.releaseFrame(this.frame)
     if (this.held) this.releaseFrame(this.held)

@@ -21,8 +21,11 @@ already have as external agents. This note fixes the shape the kernel, the deskt
 | `created_at_ms` | |
 
 The person's default assistant is the one with the newest `default_since_ms` among the machines a client sees. Making an
-assistant the default stamps it on its own machine and clears the flag of the other assistants there; nothing is written
-to other machines, so no machine depends on another (AGENTS.md rule 8).
+assistant the default stamps it on its own machine and clears the flag of the person's other assistants there; nothing is
+written to other machines, so no machine depends on another (AGENTS.md rule 8). When a machine's account changes, each
+person keeps a default of their own: one whose thread they can prompt. The list names every assistant of the machine and
+marks only the caller's default (falling back to the caller's first visible assistant when their stored default is hidden
+or deleted, without clobbering a hidden default's stored flag).
 
 ## Hosting: one machine, one hidden thread
 
@@ -47,25 +50,34 @@ An assistant acts as the person through the same path the person's own agents us
 (KERNEL_ACCESS.md "The owner's agents act as the owner", row 405: `reach:<run>`, `chariox_kernel_request`, the `chariox`
 CLI in its shell, `--kernel` through the gateway):
 
-- Allowed: everything the person's own client can do, on every machine and Room (row 1162). An assistant works above
-  Rooms, so the Room confinement of Room agents (room admission, `authorize_room_agent_request`, and the workflow
-  control guard) does not apply to its thread's agent; the reach refusal list below runs first and still applies. A rule
-  the person's own client meets (deleting a Room, moving the default) meets the assistant the same way, itself included.
+- Allowed: everything the person's own client can do, on every machine and Room (row 1162, row 1628 / tracker #388). An
+  assistant works above Rooms, so the Room confinement of Room agents (room admission, `authorize_room_agent_request`,
+  and the workflow control guard) does not apply to its thread's agent; the person-only refusals below still apply. A
+  rule the person's own client meets (deleting a Room, moving the default) meets the assistant the same way, itself
+  included. Specifically, an assistant may approve a machine or device sign-in to the person's account as a request
+  (`ApproveCloudRelayLogin` / `chariox.kernels.enroll`, without a browser page), approve or create pairings (except
+  accepting an external agent), and generate and use Vault passwords for one stated purpose through the Vault tools
+  (never exposing the value to the model, logs or history). Every such approval records the assistant as its origin so
+  the person can inspect it (`ListCloudRelayLoginApprovals`, `ListPairedClients`, `ListTerminals`,
+  `ListGatewayKernels`, `ListCredentials`) and revoke or remove it.
 - Other assistants: it lists the person's assistants on each machine (`Assistants { action: list }`), talks to one with
   `chariox.send_agent_message` (its thread's agent and Room, with `kernel` on another machine), and creates, renames,
   re-defaults and deletes assistants as the person would.
-- Refused (unchanged lists, `restricted_request` and `sudo_request_forbidden`): payments, opening or unlocking the Vault and
-  anything else that needs its passphrase, raw credentials and secrets, pairing and relay identity, access grants, sudo.
+- Refused (person-only): ONLY payments (including spend/rental auto-approval toggles and payment cards), accepting an
+  external agent (`RequestKernelAccess`, `CoverKernelAccessProcess`, `CoverKernelAccessJob`, `/sudo` and external-agent
+  access cards), and unlocking or revealing the Vault (passphrase entry, raw credential/secret reads and Vault-unlock
+  cards) stay with the person. Everything else an assistant may do as the person.
 - Cards: it answers the person's cards exactly as an external agent may (`interaction list` / `RespondToInteraction`);
-  person-only cards stay the person's: payments, Vault unlock, secret input, passkey approvals, agent time limits,
-  critical decisions.
+  person-only cards stay the person's: payments, accepting an external agent (access grants and `/sudo`), Vault unlock,
+  secret input, passkey approvals, agent time limits, critical decisions.
 - Events: it registers for any agent's events with the Room agent tools (`chariox.events.subscribe` with `room` and
   `kernel`, `chariox.events.yield`) and wakes when they fire, exactly as an agent does.
 
 ## Default selection
 
 A prompt sent with nothing focused goes to the default assistant. If the person has none, the client asks the machine
-chosen in the composer to make one: `EnsureDefaultAssistant` returns the machine's default or creates it (with the
+chosen in the composer to make one: `EnsureDefaultAssistant` returns the person's default there, else makes their first
+assistant there the default, else creates one (with the
 composer's machine, provider, model and account) and makes it the default, atomically, so two clients never make two.
 The client then submits the prompt to its thread. The person can create more assistants and change the default.
 

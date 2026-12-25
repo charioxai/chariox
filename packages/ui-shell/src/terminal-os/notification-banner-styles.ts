@@ -7,6 +7,9 @@ export const notificationBannerStyles = `
   from { opacity: 0; transform: translate3d(0, calc(var(--px) * -18), 0); }
   to { opacity: 1; transform: translate3d(0, 0, 0); }
 }
+@keyframes notification-banner-slide-out {
+  to { opacity: 0; transform: translate3d(0, calc(var(--px) * -18), 0); }
+}
 .terminal-os .notification-banner-layer {
   position: fixed;
   z-index: calc(var(--z-toast) * 8);
@@ -15,14 +18,14 @@ export const notificationBannerStyles = `
   left: auto;
   width: min(calc(var(--px) * 392), calc(100vw - var(--density-gap) * 3));
   pointer-events: none;
-  animation: notification-banner-slide-in calc(var(--ms) * 180) cubic-bezier(0.2, 0.8, 0.2, 1) both;
+  animation: notification-banner-slide-in var(--move-duration, calc(var(--ms) * 180)) cubic-bezier(0.2, 0.8, 0.2, 1) both;
 }
 .terminal-os .notification-banner-layer[data-compact="true"] {
   top: calc(max(var(--phone-status-height, 0px), env(safe-area-inset-top, 0px)) + var(--system-row-h, 0px) + var(--density-gap));
   left: var(--density-gap);
   right: var(--density-gap);
   width: auto;
-  animation: notification-banner-slide-in calc(var(--ms) * 180) cubic-bezier(0.2, 0.8, 0.2, 1) both;
+  animation: notification-banner-slide-in var(--move-duration, calc(var(--ms) * 180)) cubic-bezier(0.2, 0.8, 0.2, 1) both;
 }
 .terminal-os .notification-banner {
   pointer-events: auto;
@@ -75,6 +78,10 @@ export const notificationBannerStyles = `
   object-fit: cover;
   display: block;
 }
+.terminal-os .notification-banner-app-icon.app-icon-monochrome {
+  width: 72%;
+  height: 72%;
+}
 .terminal-os .notification-banner-copy {
   display: grid;
   gap: calc(var(--px) * 2);
@@ -84,9 +91,10 @@ export const notificationBannerStyles = `
   display: flex;
   flex-wrap: wrap;
   align-items: baseline;
-  column-gap: calc(var(--density-gap) * 0.6);
+  column-gap: calc(var(--density-gap) * 1.2);
   row-gap: calc(var(--px) * 1);
   min-width: 0;
+  overflow: hidden;
   line-height: 1.25;
 }
 .terminal-os .notification-banner-sender {
@@ -97,13 +105,54 @@ export const notificationBannerStyles = `
   overflow-wrap: anywhere;
 }
 .terminal-os .notification-banner-machine {
+  position: relative;
   color: var(--muted);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
   flex: 0 1 auto;
   min-width: 0;
   max-width: 100%;
+}
+.terminal-os .notification-banner-machine > span {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+/* The dot stands in the gap before the name, so it is outside the line when the name begins one. */
+.terminal-os .notification-banner-machine::before {
+  content: "·" / "";
+  position: absolute;
+  right: 100%;
+  width: calc(var(--density-gap) * 1.2);
+  text-align: center;
+}
+.terminal-os .notification-banner-answers {
+  grid-column: 1 / -1;
+  display: flex;
+  gap: calc(var(--density-gap) * 0.75);
+}
+/* The answers look as they do on the card in the notification center. */
+.terminal-os .notification-banner .work-icon-action.work-choice {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: auto;
+  height: var(--density-row-compact);
+  padding: 0 calc(var(--density-pad-inline) + var(--density-pad-block) / 4);
+  border-radius: calc(var(--density-radius) * 0.75);
+}
+.terminal-os .notification-banner .work-icon-action.work-choice.primary {
+  border-color: var(--ink);
+  background: var(--ink);
+  color: var(--paper);
+}
+.terminal-os .notification-banner .work-icon-action.work-choice.primary:is(:hover, :focus-visible) {
+  background: color-mix(in srgb, var(--ink) 85%, var(--paper));
+  color: var(--paper);
+  opacity: 1;
+}
+.terminal-os .notification-banner-layer[data-compact="true"] .work-icon-action.work-choice {
+  min-height: var(--touch-target);
+  flex: 1 1 0;
 }
 .terminal-os .notification-banner-title {
   color: var(--ink);
@@ -146,9 +195,12 @@ export const notificationBannerStyles = `
   color: var(--ink);
   outline: 0;
 }
+.terminal-os .notification-banner-layer[data-leaving] {
+  animation: notification-banner-slide-out var(--move-duration, calc(var(--ms) * 180)) cubic-bezier(0.3, 0.2, 0.6, 0.9) both;
+}
 @media (prefers-reduced-motion: reduce) {
   .terminal-os .notification-banner-layer,
-  .terminal-os .notification-banner-layer[data-compact="true"] {
+  .terminal-os .notification-banner-layer:is([data-compact="true"], [data-leaving]) {
     animation: none;
   }
 }

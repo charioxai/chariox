@@ -5,13 +5,13 @@ use std::sync::{LazyLock, Mutex};
 use tokio::sync::oneshot;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) enum Point {
+pub enum Point {
     AnswerTaken,
     FeedReadBehindOffer,
     OwnerBeforeFeedRead,
 }
 
-pub(crate) fn offer_is_open(run_id: &str) -> bool {
+pub fn offer_is_open(run_id: &str) -> bool {
     let panes = super::RUN_PANES.lock().unwrap();
     let pane = panes.get(run_id).expect("the live run has pane state");
     let state = pane.state.lock().unwrap();
@@ -26,13 +26,13 @@ struct Pause {
 type Key = (String, Point);
 static PAUSES: LazyLock<Mutex<HashMap<Key, Pause>>> = LazyLock::new(Default::default);
 
-pub(crate) struct Guard {
+pub struct Guard {
     key: Key,
     reached: Option<oneshot::Receiver<()>>,
     resume: Option<oneshot::Sender<()>>,
 }
 
-pub(crate) fn pause(id: &str, point: Point) -> Guard {
+pub fn pause(id: &str, point: Point) -> Guard {
     let key = (id.to_string(), point);
     let (reached, ready) = oneshot::channel();
     let (resume, wait) = oneshot::channel();
@@ -55,7 +55,7 @@ pub(crate) fn pause(id: &str, point: Point) -> Guard {
 }
 
 impl Guard {
-    pub(crate) async fn reached(&mut self) {
+    pub async fn reached(&mut self) {
         tokio::time::timeout(
             std::time::Duration::from_secs(3),
             self.reached.take().unwrap(),
@@ -75,7 +75,7 @@ impl Drop for Guard {
     }
 }
 
-pub(crate) async fn at(id: &str, point: Point) {
+pub async fn at(id: &str, point: Point) {
     let pause = PAUSES.lock().unwrap().remove(&(id.to_string(), point));
     if let Some(pause) = pause {
         let _ = pause.reached.send(());

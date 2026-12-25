@@ -47,6 +47,7 @@ import {
   BrowserCompatibilityError,
   classifyNavigationLoadError,
   navigateBrowser,
+  navigationStillLoading,
   waitForBrowserState,
 } from "./browser-controller-compatibility.mjs";
 import {
@@ -104,6 +105,21 @@ function targetGone(error) {
 }
 
 const WEDGED_POPUP_READS = 5;
+// Row 2059: how long a read of the state waits for a page that is being left for another one.
+const LEAVING_READ_MS = 250;
+
+// Row 1742: while Chrome takes a still it lays the page out for that still, and when it is done it puts back the metrics from
+// before it. A size set in between is lost for good, although Chrome said yes to it. So a change made during a still is made
+// once more after it, unless a newer one has come.
+export async function setMetrics(connection, sessionId, send) {
+  const turn = {}, stills = connection.stillsRunning?.(sessionId);
+  connection.metricsTurns?.set(sessionId, turn);
+  await send();
+  const last = () => connection.metricsTurns?.get(sessionId) === turn;
+  if (stills) stills.then(() => { if (last() && connection.isOpen()) return setMetrics(connection, sessionId, send); }).catch(() => {});
+  else if (last()) connection.metricsTurns.delete(sessionId);
+}
+
 export class BrowserCdpClient {
   constructor({
     debuggerEndpoint = DEFAULT_DEBUGGER_ENDPOINT,
@@ -171,6 +187,10 @@ export class BrowserCdpClient {
     this.pageFramesByTarget = new Map();
     // Records that loading start retired until a same-document navigation proves the document unchanged.
     this.suspendedPageFrames = new Map();
+    // Targets whose next page has been asked for and has not arrived; until it does, reads of the page may not answer.
+    this.arrivingTargets = new Set();
+    // Whether a page was visible when it last answered.
+    this.visibleByTarget = new Map();
     // Destination URL reported by Page.navigate before Page.frameNavigated seeds pageFramesByTarget.
     this.pendingNavigationByTarget = new Map();
     // Unsent deferred Open session setup (retained across a failed initial attach until Page.navigate is dispatched).
@@ -317,10 +337,11 @@ export class BrowserCdpClient {
       // A home kernel before protocol 379 sends no flag; a 379 worker behind it
       // defaults it to hidden (fullscreen), the new default.
       this.appliedViewport = appliedReconcileKey(viewport, browserBarVisible);
-      const focused = inspected.find((tab) => tab.focused)?.target_id ?? null;
+      // What a page answered now counts before what a page being left said last.
+      const focused = (inspected.find((tab) => tab.focused && !tab.leaving) ?? inspected.find((tab) => tab.focused))?.target_id ?? null;
       return {
         browser_generation: this.browserGeneration,
-        tabs: inspected.map(({ focused: _focused, ...tab }) => tab),
+        tabs: inspected.map(({ focused: _focused, leaving: _leaving, ...tab }) => tab),
         focused_target_id: focused,
         viewport,
         event_cursor: this.eventJournal.cursor(),
@@ -458,7 +479,7 @@ export class BrowserCdpClient {
     this.downloadCancellationReasons.clear();
     this.downloadDiskCheckPending = false;
     this.downloadDiskCheckRequested = false;
-    this.documentIdsByTarget.clear(); this.pageFramesByTarget.clear(); this.suspendedPageFrames.clear(); this.pendingNavigationByTarget.clear();
+    this.documentIdsByTarget.clear(); this.pageFramesByTarget.clear(); this.suspendedPageFrames.clear(); this.arrivingTargets.clear(); this.visibleByTarget.clear(); this.pendingNavigationByTarget.clear();
     this.fillTargets.clear();
     this.snapshotStateByTarget.clear();
     this.pagePermissions?.clear();
@@ -647,7 +668,7 @@ export class BrowserCdpClient {
           load_error: loadError,
         });
       } catch (error) {
-        this.openNavigationOutcomesByTarget.set(targetId, {
+        this.openNavigationOutcomesByTarget.set(targetId, navigationStillLoading(error) ? { loader_id: null, still_loading: true } : {
           loader_id: null,
           load_error: classifyNavigationLoadError({
             errorText: error?.message || "navigation_failed",
@@ -802,7 +823,7 @@ export class BrowserCdpClient {
     this.responseBodies.drop(sessionId);
     this.sessionsByTarget.delete(targetId);
     this.viewportByTarget.delete(targetId); this.layoutByTarget.delete(targetId); this.layoutQueue.delete(targetId);
-    this.documentIdsByTarget.delete(targetId); this.pageFramesByTarget.delete(targetId); this.suspendedPageFrames.delete(targetId); this.pendingNavigationByTarget.delete(targetId);
+    this.documentIdsByTarget.delete(targetId); this.pageFramesByTarget.delete(targetId); this.suspendedPageFrames.delete(targetId); this.arrivingTargets.delete(targetId); this.visibleByTarget.delete(targetId); this.pendingNavigationByTarget.delete(targetId);
     this.documentHttpStatusByTarget.delete(targetId); this.openNavigationOutcomesByTarget.delete(targetId);
     if (deleteDeferredOpen) this.deferredOpenOptionsByTarget.delete(targetId);
     this.historyEntryDocumentsByTarget?.delete(targetId);
@@ -858,7 +879,7 @@ export class BrowserCdpClient {
       if (!connection) return;
       const sessionId = await this.ensureTargetSession(connection, targetId);
       this.viewportByTarget.delete(targetId);
-      await connection.send('Emulation.clearDeviceMetricsOverride', {}, sessionId);
+      await setMetrics(connection, sessionId, () => connection.send('Emulation.clearDeviceMetricsOverride', {}, sessionId));
     });
   }
 
@@ -943,15 +964,17 @@ export class BrowserCdpClient {
         height: Math.min(metrics.height, Math.floor(visibleHeight / metrics.deviceScaleFactor)),
       };
     }
-    await connection.send("Emulation.setDeviceMetricsOverride", metrics, sessionId);
-    // Headed emulation leaves the visible area at CSS size even when the
-    // image scale is larger. Keep it large enough for the physical raster.
-    if (this.applyCanonicalDisplay) {
-      await connection.send("Emulation.setVisibleSize", {
-        width: Math.round(metrics.width * metrics.deviceScaleFactor),
-        height: Math.round(metrics.height * metrics.deviceScaleFactor),
-      }, sessionId);
-    }
+    await setMetrics(connection, sessionId, async () => {
+      await connection.send("Emulation.setDeviceMetricsOverride", metrics, sessionId);
+      // Headed emulation leaves the visible area at CSS size even when the
+      // image scale is larger. Keep it large enough for the physical raster.
+      if (this.applyCanonicalDisplay) {
+        await connection.send("Emulation.setVisibleSize", {
+          width: Math.round(metrics.width * metrics.deviceScaleFactor),
+          height: Math.round(metrics.height * metrics.deviceScaleFactor),
+        }, sessionId);
+      }
+    });
     return metrics;
   }
 
@@ -996,6 +1019,34 @@ export class BrowserCdpClient {
     }
     const metadata = nativeStatePage(this, connection, sessionId, target, visibleTargetId, configured);
     if (metadata) return metadata;
+    const reading = this.readPage(connection, target, sessionId);
+    // Row 2059: Chrome answers nothing about a page once it loads another document in its place, until that document is there.
+    // Such a page keeps its last committed document, so one slow address never holds up the state of every other Tab.
+    for (;;) {
+      let timer;
+      const page = await Promise.race([reading, new Promise(resolve => { timer = setTimeout(resolve, LEAVING_READ_MS, null); })]).finally(() => clearTimeout(timer));
+      if (page) return page;
+      const left = this.leavingPage(target.targetId, connection, sessionId);
+      if (!left) continue;
+      reading.catch(() => {});
+      return { target_id: target.targetId,
+        ...(typeof target.openerId === "string" ? { opener_target_id: target.openerId } : {}),
+        document_id: left.frame.loaderId,
+        url: typeof target.url === "string" ? target.url : "",
+        title: typeof target.title === "string" ? target.title : "",
+        focused: this.visibleByTarget.get(target.targetId) === true, leaving: true };
+    }
+  }
+
+  // The record of the document a page still shows while a navigation to another one is under way.
+  leavingPage(targetId, connection, sessionId) {
+    const left = this.suspendedPageFrames.get(targetId);
+    return left && !this.pageFramesByTarget.has(targetId) && left.connection === connection && this.connection === connection
+      && left.sessionId === sessionId && this.sessionsByTarget.get(targetId) === sessionId
+      && left.frame.loaderId === this.documentIdsByTarget.get(targetId) ? left : null;
+  }
+
+  async readPage(connection, target, sessionId) {
     const frameTree = await connection.send("Page.getFrameTree", {}, sessionId);
     const frame = frameTree?.frameTree?.frame;
     const documentId = frame?.loaderId;
@@ -1016,6 +1067,7 @@ export class BrowserCdpClient {
     if (frames.status === "rejected") throw frames.reason;
     observation.assertCurrent();
     this.documentIdsByTarget.set(target.targetId, documentId);
+    this.visibleByTarget.set(target.targetId, focus.value === true);
     if (!observation.owner) this.pageFramesByTarget.set(target.targetId, { connection, sessionId, frame });
     return {
       target_id: target.targetId,
@@ -1900,9 +1952,14 @@ export class BrowserCdpClient {
       const navType = message.params?.navigationType;
       if (navType !== "sameDocument" && navType !== "historySameDocument") {
         const targetId = this.targetsBySession.get(message.sessionId), entry = this.pageFramesByTarget.get(targetId);
+        if (targetId && targetId === message.params?.frameId) this.arrivingTargets.add(targetId);
         if (entry?.frame.id === message.params?.frameId) { this.pageFramesByTarget.delete(targetId); this.suspendedPageFrames.set(targetId, entry); }
+        // After a load that came to nothing the record is still here: a new one stands for the new navigation (row 1768).
+        else { const left = this.suspendedPageFrames.get(targetId); if (!entry && left?.frame.id === message.params?.frameId) this.suspendedPageFrames.set(targetId, { ...left }); }
       }
     }
+    // Without a commit before it (a download, an empty answer, a stop) the page that was there stays.
+    if (message?.method === "Page.frameStoppedLoading") this.arrivingTargets.delete(message.params?.frameId);
     if (message?.method === "Page.navigatedWithinDocument") {
       // A history traversal inside the document starts navigating but never commits one: the record it retired is still current.
       const targetId = this.targetsBySession.get(message.sessionId);
@@ -1926,6 +1983,7 @@ export class BrowserCdpClient {
       if (targetId && typeof documentId === "string" && documentId) {
         this.documentIdsByTarget.set(targetId, documentId);
         this.suspendedPageFrames.delete(targetId);
+        this.arrivingTargets.delete(targetId);
         this.pendingNavigationByTarget.delete(targetId);
         this.navigationHistoryByTarget?.delete(targetId);
         (this.historyRevisionByTarget ??= new Map()).set(targetId, (this.historyRevisionByTarget?.get(targetId) ?? 0) + 1);
@@ -2042,6 +2100,8 @@ export class CdpConnection {
     this.requestTimeoutMs = requestTimeoutMs;
     this.nextRequestId = 1;
     this.pending = new Map();
+    this.stills = new Map();
+    this.metricsTurns = new Map();
     this.eventWaiters = new Map();
     this.eventListeners = new Set();
     this.disconnectEventSent = false;
@@ -2101,12 +2161,27 @@ export class CdpConnection {
       signal?.addEventListener("abort", onAbort, { once: true });
       try {
         this.socket.send(JSON.stringify(payload));
+        if (method === "Page.captureScreenshot") {
+          const still = { sessionId };
+          still.ended = new Promise(end => { still.end = end; });
+          this.stills.set(id, still);
+        }
       } catch (error) {
         this.pending.delete(id);
         cleanup();
         reject(normalizeControllerError(error));
       }
     });
+  }
+
+  // Ends with the next of the stills Chrome is still working on, also those whose caller has given up; null when there is none.
+  stillsRunning(sessionId) {
+    const running = [...this.stills.values()].filter(still => still.sessionId === sessionId);
+    return running.length ? Promise.race(running.map(still => still.ended)) : null;
+  }
+
+  endStills(sessionId) {
+    for (const [id, still] of this.stills) if (still.sessionId === sessionId) { this.stills.delete(id); still.end(); }
   }
 
   waitForEvent(method, timeoutMs, sessionId) {
@@ -2165,11 +2240,14 @@ export class CdpConnection {
       if (message.method === "Inspector.targetCrashed") this.failSession(message.sessionId);
       if (message.method === "Page.frameNavigated" && !message.params?.frame?.parentId) {
         this.failSessionMethods(message.sessionId, "Page.captureScreenshot", "Inspected target navigated or closed");
+        this.endStills(message.sessionId);
       }
     }
     if (!Number.isSafeInteger(message?.id)) {
       return;
     }
+    this.stills.get(message.id)?.end();
+    this.stills.delete(message.id);
     const pending = this.pending.get(message.id);
     if (!pending) {
       return;
@@ -2192,6 +2270,8 @@ export class CdpConnection {
   // closed): fail those at once instead of at their timeout.
   failSession(sessionId) {
     if (typeof sessionId !== "string") return;
+    this.endStills(sessionId);
+    this.metricsTurns.delete(sessionId);
     for (const [id, pending] of this.pending) {
       if (pending.sessionId !== sessionId) continue;
       this.pending.delete(id);

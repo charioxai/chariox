@@ -19,6 +19,7 @@ use support::runtime_integration::{
 
 #[test]
 fn end_session_aborts_active_opencode_session_before_cleanup() {
+    chariox_kernel::register_upper_app_bootstrap();
     let _guard = opencode_env_guard();
     let workspace = ExecutionWorkspace::new();
     let fixture_path = create_opencode_fixture_script();
@@ -91,10 +92,11 @@ fn end_session_aborts_active_opencode_session_before_cleanup() {
 
 #[test]
 fn clearing_runtime_during_slow_opencode_submit_does_not_restore_state() {
+    chariox_kernel::register_upper_app_bootstrap();
     let _guard = opencode_env_guard();
     let workspace = ExecutionWorkspace::new();
     let mock_server = MockOpenCodeServer::start(Duration::from_millis(50));
-    mock_server.set_prompt_async_response_delay(Duration::from_millis(500));
+    mock_server.set_prompt_response_delay(Duration::from_millis(500));
     let endpoint = format!("http://127.0.0.1:{}", mock_server.port());
 
     let mut app =
@@ -151,10 +153,11 @@ fn clearing_runtime_during_slow_opencode_submit_does_not_restore_state() {
 
 #[test]
 fn clearing_runtime_during_slow_opencode_abort_does_not_restore_state() {
+    chariox_kernel::register_upper_app_bootstrap();
     let _guard = opencode_env_guard();
     let workspace = ExecutionWorkspace::new();
     let mock_server = MockOpenCodeServer::start(Duration::from_millis(1_000));
-    mock_server.set_prompt_async_response_delay(Duration::from_millis(100));
+    mock_server.set_prompt_response_delay(Duration::from_millis(100));
     mock_server.set_abort_response_delay(Duration::from_millis(500));
     let endpoint = format!("http://127.0.0.1:{}", mock_server.port());
 
@@ -211,10 +214,11 @@ fn clearing_runtime_during_slow_opencode_abort_does_not_restore_state() {
 
 #[test]
 fn clearing_runtime_during_slow_opencode_output_poll_does_not_restore_state() {
+    chariox_kernel::register_upper_app_bootstrap();
     let _guard = opencode_env_guard();
     let workspace = ExecutionWorkspace::new();
     let mock_server = MockOpenCodeServer::start(Duration::from_millis(50));
-    mock_server.set_prompt_async_response_delay(Duration::from_millis(100));
+    mock_server.set_prompt_response_delay(Duration::from_millis(100));
     let endpoint = format!("http://127.0.0.1:{}", mock_server.port());
 
     let mut app =
@@ -284,6 +288,7 @@ fn clearing_runtime_during_slow_opencode_output_poll_does_not_restore_state() {
 
 #[test]
 fn session_error_completes_the_active_prompt_and_advances_the_queue() {
+    chariox_kernel::register_upper_app_bootstrap();
     let _guard = opencode_env_guard();
     let workspace = ExecutionWorkspace::new();
     let fixture_path = create_opencode_fixture_script();
@@ -393,6 +398,7 @@ fn session_error_completes_the_active_prompt_and_advances_the_queue() {
 
 #[test]
 fn cancelling_active_opencode_prompt_waits_for_provider_confirmation_before_advancing_queue() {
+    chariox_kernel::register_upper_app_bootstrap();
     let _guard = opencode_env_guard();
     let workspace = ExecutionWorkspace::new();
     let fixture_path = create_opencode_fixture_script();
@@ -489,6 +495,7 @@ fn cancelling_active_opencode_prompt_waits_for_provider_confirmation_before_adva
 
 #[test]
 fn cancelling_active_opencode_prompt_without_queue_clears_the_active_prompt() {
+    chariox_kernel::register_upper_app_bootstrap();
     let _guard = opencode_env_guard();
     let workspace = ExecutionWorkspace::new();
     let fixture_path = create_opencode_fixture_script();

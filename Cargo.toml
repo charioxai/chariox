@@ -5,6 +5,9 @@
 resolver = "2"
 members = [
     "apps/kernel",
+    "apps/kernel/base",
+    "apps/kernel/state",
+    "apps/kernel/device",
     "apps/kernel/display",
     "apps/relay",
     "apps/aegs-dummy",
@@ -51,6 +54,15 @@ opt-level = 3
 # seconds on unoptimized crypto. The KDF parameters and checks stay the same.
 [profile.dev.package.argon2]
 opt-level = 3
+
+# The speech library takes its processor settings from .cargo/config.toml, which Cargo does not watch: a build folder from before
+# would keep a library for one processor. A level of its own gives the library a new build folder; CMake compiles the C++ code with
+# its release settings at either level. Choose another level when those settings change.
+[profile.release.package.whisper-rs-sys]
+opt-level = 2
+
+[profile.dev.package.whisper-rs-sys]
+opt-level = 1
 
 [patch.crates-io]
 ureq = { path = "patches/ureq" }

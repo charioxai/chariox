@@ -804,6 +804,8 @@ async fn row_1247_app_confirmation_is_person_only_for_notifications_and_inbox_cl
         publisher_id: "com.chariox".into(),
         publisher_name: "Chariox".into(),
         action_name: "send_wire".into(),
+        group_name: "Send wire transfers".into(),
+        labels: Default::default(),
         input: "{\n  \"amount\": 1200\n}".into(),
         preview: None,
     });

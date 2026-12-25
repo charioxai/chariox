@@ -29,6 +29,7 @@ pub(super) mod port_mapping;
 pub(super) mod rtc;
 mod session;
 pub(super) mod signal;
+#[cfg(feature = "test-group-surface")]
 #[cfg(test)]
 mod tests;
 
@@ -615,18 +616,7 @@ fn current_authority(config: &crate::config::DaemonConfig) -> Option<LocalBrowse
 
 /// The exact web Origin of the paired Cloud: HTTPS, or HTTP on loopback for
 /// local development. Anything else is not a browser origin we admit.
-pub(crate) fn paired_cloud_origin(api_url: &str) -> Option<String> {
-    let url = url::Url::parse(api_url).ok()?;
-    let loopback = matches!(
-        url.host(),
-        Some(url::Host::Ipv4(ip)) if ip.is_loopback()
-    ) || url.host_str() == Some("localhost");
-    if url.scheme() != "https" && !(url.scheme() == "http" && loopback) {
-        return None;
-    }
-    let origin = url.origin();
-    origin.is_tuple().then(|| origin.ascii_serialization())
-}
+pub(crate) use chariox_kernel_base::boundary_helpers::paired_cloud_origin;
 
 /// Ephemeral by default so every kernel on a machine gets its own endpoint;
 /// the grant carries the bound URL.

@@ -2420,8 +2420,8 @@ async function currentRuntimeSourceRevision() {
 
 async function currentProtocolVersions() {
   const [localTypes, relayPeer] = await Promise.all([
-    readFile(path.join(repoRoot, "apps", "kernel", "src", "local", "api", "types.rs"), "utf8"),
-    readFile(path.join(repoRoot, "apps", "kernel", "src", "transport", "relay_peer.rs"), "utf8"),
+    readFile(path.join(repoRoot, "apps", "kernel", "base", "src", "local", "api", "types.rs"), "utf8"),
+    readFile(path.join(repoRoot, "apps", "kernel", "base", "src", "transport", "relay_peer.rs"), "utf8"),
   ])
   const local = Number(localTypes.match(/LOCAL_DAEMON_PROTOCOL_VERSION:\s*u32\s*=\s*(\d+)/)?.[1])
   const relay = Number(relayPeer.match(/RELAY_PEER_PROTOCOL_VERSION:\s*u32\s*=\s*(\d+)/)?.[1])

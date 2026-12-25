@@ -679,7 +679,7 @@
         "provider_accounts": "<provider-accounts-revision>",
         "provider_catalog": "015233c0ba386f9099e1fbbb3ec7228bb97f71c1ad697788beba7f23e758c2ee",
         "provider_commands": "5c6e99bf7485e323f7c84249278fc7a42a89b228b37ea07e0947ec6a5141b48e",
-        "terminal_commands": "sha256:7746987a2a487be6028adf70d53bb4923d857451f7c7feeaed9b91a80c41603d"
+        "terminal_commands": "sha256:2e86ae892fc2ae956e54a906cb2441a9163a85d179a6d8e6bf46497e33e3e059"
       },
       "terminal_commands": {
         "nodes": [
@@ -6191,52 +6191,64 @@
               {
                 "children": [
                   {
-                    "description": "List the standing permissions you gave an App",
+                    "description": "Let agents use a group of an App's actions",
                     "execution_target": "kernel",
-                    "id": "app-standing-list",
+                    "id": "app-agents-allow",
                     "kind": "group",
-                    "label": "list",
+                    "label": "allow",
                     "surfaces": [
                       "session",
                       "room_list"
                     ],
-                    "value": "/app standing list "
+                    "value": "/app agents allow "
                   },
                   {
-                    "description": "Skip the card for an action class in a repository (ACCOUNT OWNER/REPO CLASS)",
+                    "description": "Ask you before an agent uses a group of an App's actions",
                     "execution_target": "kernel",
-                    "id": "app-standing-grant",
+                    "id": "app-agents-ask",
                     "kind": "group",
-                    "label": "grant",
+                    "label": "ask",
                     "surfaces": [
                       "session",
                       "room_list"
                     ],
-                    "value": "/app standing grant "
+                    "value": "/app agents ask "
                   },
                   {
-                    "description": "End a standing permission",
+                    "description": "Turn a group of an App's actions off for agents",
                     "execution_target": "kernel",
-                    "id": "app-standing-revoke",
+                    "id": "app-agents-off",
                     "kind": "group",
-                    "label": "revoke",
+                    "label": "off",
                     "surfaces": [
                       "session",
                       "room_list"
                     ],
-                    "value": "/app standing revoke "
+                    "value": "/app agents off "
+                  },
+                  {
+                    "description": "End an Always for one agent",
+                    "execution_target": "kernel",
+                    "id": "app-agents-end",
+                    "kind": "group",
+                    "label": "end",
+                    "surfaces": [
+                      "session",
+                      "room_list"
+                    ],
+                    "value": "/app agents end "
                   }
                 ],
-                "description": "Decide once that an action needs no card in one repository",
+                "description": "See what agents may do with an App",
                 "execution_target": "kernel",
-                "id": "app-standing",
+                "id": "app-agents",
                 "kind": "group",
-                "label": "standing",
+                "label": "agents",
                 "surfaces": [
                   "session",
                   "room_list"
                 ],
-                "value": "/app standing "
+                "value": "/app agents "
               },
               {
                 "children": [
@@ -6298,7 +6310,7 @@
             "value": "/app"
           }
         ],
-        "revision": "sha256:7746987a2a487be6028adf70d53bb4923d857451f7c7feeaed9b91a80c41603d"
+        "revision": "sha256:2e86ae892fc2ae956e54a906cb2441a9163a85d179a6d8e6bf46497e33e3e059"
       }
     }
   }

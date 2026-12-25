@@ -3,33 +3,49 @@
 // Top-of-screen notification banner rendered over any desktop or phone screen (Row 1226 / plan §17.5).
 // The shell loads this chunk at idle or with the first Inbox change (use-notification-banners.ts); tap opens its target, close or auto-hide
 // hides only the banner while the card stays in the Notification center.
-import { memo, useCallback, useEffect, useRef, useState } from "react"
+import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react"
 import type { KernelId } from "@chariox/terminal-domain"
 import type { NotificationDeliveryPreferences } from "@chariox/terminal-os-model"
-import type { InboxEntry } from "./data/use-person-inbox.js"
+import { isSavingStopped, type InboxEntry } from "./data/use-person-inbox.js"
+import { ActionControl } from "./action-control.js"
+import type { OpenAppItem } from "./pane-turn-info.js"
+import { AppIconArtwork } from "./app-icon.js"
 import { Icon } from "./icon.js"
-import { BANNER_AUTO_HIDE_MS, bannerContent, dismissBannerKey, emptyBannerQueueState, hasSeenBannerArrival, isQuietEntry, reconcileBannerQueue, recordBannerArrival, shouldPlayNotificationSound } from "./notification-banner-state.js"
+import { BANNER_AUTO_HIDE_MS, bannerContent, bannerToFront, dismissBannerKey, emptyBannerQueueState, hasSeenBannerArrival, isQuietEntry, isUrgentBanner, newestBanner, reconcileBannerQueue, recordBannerArrival, shouldPlayNotificationSound } from "./notification-banner-state.js"
 import { useHeadStyle, warmHeadStyle } from "./head-style.js"
 import { notificationBannerStyles } from "./notification-banner-styles.js"
 
 warmHeadStyle("notification-banner", notificationBannerStyles)
 import type { RoomLaunch } from "./prepared-rooms.js"
+import { CARD_OPENING_WAIT_MS, cardOnScreen, isInCard } from "./passkey-card-on-screen.js"
 import { reportUiError } from "./ui-error.js"
 import type { InboxSnapshot } from "./use-notification-banners.js"
+import { isAppOwnRequest } from "./app-requests.js"
+import { useStore } from "./use-store.js"
 
 /** Where a tapped banner leads: the shell's own openers. */
 export interface BannerTargets {
   readonly openMessages: (kernelId: KernelId, threadId?: string) => void
   readonly openPhone?: (kernelId: KernelId, tab?: "keypad" | "recents" | "contacts") => void
-  readonly openApp?: (kernelId: KernelId, appId: string, item?: { readonly itemId?: string | null; readonly itemData?: unknown }) => boolean | void
+  readonly openApp?: (kernelId: KernelId, appId: string, item?: OpenAppItem) => boolean | void
   readonly openAssistant?: (kernelId: KernelId, sessionId: string | null) => boolean | Promise<boolean> | void
   readonly openAccounts: (kernelId: KernelId) => void
+  readonly openSoftwareUpdate: (kernelId: KernelId) => void
   readonly openRoom: (room: RoomLaunch) => Promise<void>
   readonly openNotifications: () => void
   readonly onMarkRead?: (entry: InboxEntry) => void
+  /** Dismisses the card itself, not only its banner. */
+  readonly onDismiss?: (entry: InboxEntry) => void
+  /** True once the machine has turned battery saving on. */
+  readonly turnOnBatterySaving?: (kernelId: KernelId) => Promise<boolean>
 }
 
 function openBannerTarget(entry: InboxEntry, targets: BannerTargets): void {
+  const { appName } = entry.card.origin
+  if (isSavingStopped(entry)) {
+    targets.openSoftwareUpdate(entry.kernel.id)
+    return
+  }
   const markRead = () => {
     if (entry.card.kind === "notice" && !entry.card.notice.read) targets.onMarkRead?.(entry)
   }
@@ -65,7 +81,7 @@ function openBannerTarget(entry: InboxEntry, targets: BannerTargets): void {
       return
     }
     if (action?.kind === "open_app" && targets.openApp) {
-      if (targets.openApp(action.kernelId as KernelId, action.appId, { itemId: action.itemId, itemData: action.itemData }) !== false) markRead()
+      if (targets.openApp(action.kernelId as KernelId, action.appId, { itemId: action.itemId, itemData: action.itemData, appName }) !== false) markRead()
       return
     }
     if (action?.kind === "provider_sign_in") {
@@ -73,10 +89,15 @@ function openBannerTarget(entry: InboxEntry, targets: BannerTargets): void {
       return
     }
   }
+  // An App's request is answered on its card. The center has every such card; the App's own window has only its files, links and copied texts.
+  if (entry.card.kind === "needs_you" && entry.card.origin.itemTarget?.kind === "open_app" && (entry.card.roomId === "" || !isAppOwnRequest(entry.card.interaction))) {
+    targets.openNotifications()
+    return
+  }
   const itemTarget = entry.card.origin.itemTarget
   if (itemTarget) {
     if (itemTarget.kind === "open_app" && targets.openApp) {
-      if (targets.openApp(itemTarget.kernelId as KernelId, itemTarget.appId, { itemId: itemTarget.itemId, itemData: itemTarget.itemData }) !== false) markRead()
+      if (targets.openApp(itemTarget.kernelId as KernelId, itemTarget.appId, { itemId: itemTarget.itemId, itemData: itemTarget.itemData, appName }) !== false) markRead()
       return
     }
     if (itemTarget.kind === "open_phone" && targets.openPhone) {
@@ -111,13 +132,13 @@ function openBannerTarget(entry: InboxEntry, targets: BannerTargets): void {
       markRead()
       return
     } else if (appId && targets.openApp) {
-      if (targets.openApp(entry.kernel.id, appId) !== false) markRead()
+      if (targets.openApp(entry.kernel.id, appId, { appName }) !== false) markRead()
       return
     }
     if (entry.card.notice.agentId.startsWith("app-notify:") && targets.openApp) {
       const installationId = entry.card.notice.agentId.slice("app-notify:".length).trim()
       if (installationId) {
-        if (targets.openApp(entry.kernel.id, `install:${installationId}`) !== false) markRead()
+        if (targets.openApp(entry.kernel.id, `install:${installationId}`, { appName }) !== false) markRead()
         return
       }
     }
@@ -186,6 +207,19 @@ export function playNotificationChime(closeFallbackMs = 600): void {
   }
 }
 
+/** A banner that has gone moves out the way it came, as a picture: it takes no press, no focus and has no name. `leaving` holds what takes it away at once until it has gone. */
+function moveOut(layer: HTMLElement, host: Element, leaving: Set<() => void>): void {
+  layer.inert = true
+  layer.setAttribute("aria-hidden", "true")
+  layer.dataset.leaving = ""
+  for (const node of [layer, ...layer.querySelectorAll<HTMLElement>("*")]) for (const name of ["data-notification-banner-layer", "data-notification-banner", "data-action"]) node.removeAttribute(name)
+  host.append(layer)
+  const gone = () => { layer.remove(); leaving.delete(gone) }, movements = layer.getAnimations?.() ?? []
+  leaving.add(gone)
+  if (movements.length === 0) gone()
+  else void Promise.allSettled(movements.map(movement => movement.finished)).then(gone)
+}
+
 export const NotificationBanners = memo(function NotificationBanners({ waiting, entries, loadedKernels, doNotDisturb, quietKernels, preferences, hidden, compact, targets }: {
   readonly waiting: readonly InboxSnapshot[]
   readonly entries: readonly InboxEntry[]
@@ -205,20 +239,53 @@ export const NotificationBanners = memo(function NotificationBanners({ waiting, 
     setQueue(previous => reconcileBannerQueue(previous, entries, loadedKernels, { doNotDisturb, quietKernels, preferences }))
   }, [entries, loadedKernels, doNotDisturb, quietKernels, preferences])
   const dismiss = useCallback((key: string) => { setQueue(previous => dismissBannerKey(previous, key)) }, [])
-  const entry = entries.find(item => item.key === queue.queue[0])
+  // On the phone the approval card fills the screen, so a banner would lie over the machine and the requester a person reads before Approve.
+  // While the card stands every banner makes its sound at once and waits; a request the card shows or leads to needs none, and of the rest
+  // only the newest comes when the card is closed. All stay in the Inbox. On the desktop card and banner stand apart.
+  const card = useStore(cardOnScreen), [late, setLate] = useState<string | null>(null)
+  const holding = compact && !hidden && card !== null && (card.open || late !== card.key)
+  const queued = queue.queue.flatMap(key => entries.find(item => item.key === key) ?? [])
+  const held = holding ? queued.filter(item => !isUrgentBanner(item)) : []
+  const entry = queued.find(item => !held.includes(item))
   const quiet = !entry || isQuietEntry(entry, { doNotDisturb, quietKernels })
   const audible = Boolean(entry && !hidden && !quiet && shouldPlayNotificationSound(entry, preferences, { doNotDisturb, quietKernels }))
   const soundedArrivals = useRef<Set<string>>(new Set())
   useEffect(() => {
-    if (hidden || !entry || quiet) return
-    if (hasSeenBannerArrival(entry, soundedArrivals.current)) return
-    recordBannerArrival(entry, soundedArrivals.current)
-    if (audible) playNotificationChime()
-  }, [hidden, entry, quiet, audible])
+    if (hidden) return
+    let sounds = false
+    for (const item of [...held, entry]) {
+      if (!item || isQuietEntry(item, { doNotDisturb, quietKernels }) || hasSeenBannerArrival(item, soundedArrivals.current)) continue
+      recordBannerArrival(item, soundedArrivals.current)
+      if (shouldPlayNotificationSound(item, preferences, { doNotDisturb, quietKernels })) sounds = true
+    }
+    if (sounds) playNotificationChime()
+  }, [hidden, holding, queue, entries, entry, doNotDisturb, quietKernels, preferences])
+  // After the sound above. A request leaves the queue only when its card stands: one whose card does not load still gets its banner.
+  const waits = held.filter(item => !card || !isInCard(card, item)), newest = newestBanner(waits)
+  const done = held.filter(item => waits.includes(item) ? item !== newest : card?.open)
+  useEffect(() => { for (const item of done) dismiss(item.key) }, [done.map(item => item.key).join("\n"), dismiss])
+  const overCard = holding && entry ? entry.key : null
+  useEffect(() => { if (overCard !== null) setQueue(previous => bannerToFront(previous, overCard)) }, [overCard])
+  const opening = card && !card.open ? card.key : null
+  useEffect(() => {
+    if (opening === null) return
+    const timer = window.setTimeout(() => setLate(opening), CARD_OPENING_WAIT_MS)
+    return () => window.clearTimeout(timer)
+  }, [opening])
+  const standing = useRef<HTMLElement | null>(null), place = useRef<Element | null>(null), leaving = useRef(new Set<() => void>())
+  const shown = hidden || !entry || quiet ? null : entry.key
+  useLayoutEffect(() => {
+    const before = standing.current, host = place.current
+    standing.current = shown === null ? null : document.querySelector<HTMLElement>("[data-notification-banner-layer]")
+    place.current = standing.current?.parentElement ?? null
+    // What the lock screen covers is gone at once.
+    if (hidden) for (const gone of leaving.current) gone()
+    else if (before && host?.isConnected && !before.isConnected) moveOut(before, host, leaving.current)
+  }, [hidden, shown])
   const openEntry = useCallback((item: InboxEntry) => openBannerTarget(item, targets), [targets])
   // Checked again as the banner draws: the queue catches up with a Do Not Disturb change one render later.
   if (hidden || !entry || quiet) return null
-  return <NotificationBanner entry={entry} compact={compact} audible={audible} onOpen={openEntry} onClose={dismiss} />
+  return <NotificationBanner entry={entry} compact={compact} audible={audible} onOpen={openEntry} onClose={dismiss} targets={targets} />
 })
 
 export const NotificationBanner = memo(function NotificationBanner({
@@ -228,6 +295,7 @@ export const NotificationBanner = memo(function NotificationBanner({
   autoHideMs = BANNER_AUTO_HIDE_MS,
   onOpen,
   onClose,
+  targets,
 }: {
   readonly entry: InboxEntry
   readonly compact: boolean
@@ -235,20 +303,24 @@ export const NotificationBanner = memo(function NotificationBanner({
   readonly autoHideMs?: number
   readonly onOpen: (entry: InboxEntry) => void
   readonly onClose: (key: string) => void
+  readonly targets?: Pick<BannerTargets, "onDismiss" | "turnOnBatterySaving">
 }) {
+  const [answering, setAnswering] = useState(false)
   const [paused, setPaused] = useState(false)
   useHeadStyle("notification-banner", notificationBannerStyles)
   const content = bannerContent(entry)
+  const action = entry.card.kind === "notice" ? entry.card.notice.action : null
+  const question = action?.kind === "turn_on_battery_saving" && targets?.onDismiss && targets.turnOnBatterySaving ? action : null
 
   useEffect(() => {
     setPaused(false)
   }, [entry.key])
 
   useEffect(() => {
-    if (paused || autoHideMs <= 0) return
+    if (paused || answering || autoHideMs <= 0) return
     const timer = window.setTimeout(() => onClose(entry.key), autoHideMs)
     return () => window.clearTimeout(timer)
-  }, [entry.key, paused, autoHideMs, onClose])
+  }, [entry.key, paused, answering, autoHideMs, onClose])
 
   return (
     <div
@@ -284,13 +356,13 @@ export const NotificationBanner = memo(function NotificationBanner({
           >
             <span className="notification-banner-icon" aria-hidden="true">
               {entry.card.origin.kind === "app" && entry.appIcon
-                ? <img src={entry.appIcon} alt="" className="notification-banner-app-icon" draggable={false} />
+                ? <AppIconArtwork src={entry.appIcon} className="notification-banner-app-icon" />
                 : <Icon name={content.icon} />}
             </span>
             <span className="notification-banner-copy">
               <span className="notification-banner-origin" data-banner-origin>
                 <span className="notification-banner-sender" data-banner-sender>{content.senderLabel}</span>
-                {content.machineLabel ? <small className="notification-banner-machine" data-banner-machine>{`· ${content.machineLabel}`}</small> : null}
+                {content.machineLabel ? <small className="notification-banner-machine" data-banner-machine><span>{content.machineLabel}</span></small> : null}
               </span>
               <span className="notification-banner-title" data-banner-title>{content.title}</span>
               {content.preview ? <small className="notification-banner-preview" data-banner-preview>{content.preview}</small> : null}
@@ -305,6 +377,16 @@ export const NotificationBanner = memo(function NotificationBanner({
           >
             <Icon name="close" />
           </button>
+          {question ? <div className="notification-banner-answers" data-banner-answers>
+            <ActionControl action="notifications.card"><button type="button" className="work-icon-action work-choice primary" data-action="notice-action" disabled={answering || !entry.answerable} onClick={() => {
+              setAnswering(true)
+              void targets?.turnOnBatterySaving?.(entry.kernel.id).then(done => { if (done) onClose(entry.key) }).finally(() => setAnswering(false))
+            }}>{question.label}</button></ActionControl>
+            <ActionControl action="notifications.card"><button type="button" className="work-icon-action work-choice" data-action="dismiss-notice" disabled={answering || !entry.answerable} onClick={() => {
+              targets?.onDismiss?.(entry)
+              onClose(entry.key)
+            }}>{question.dismissLabel}</button></ActionControl>
+          </div> : null}
         </div>
       </div>
   )

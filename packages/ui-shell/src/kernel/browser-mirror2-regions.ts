@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import type { BrowserBinding } from '../kernel-browser/display.js'
 import type { KernelBrowserInput } from './kernel-types-kernel-browser.js'
+import { Mirror2FilmBelow, type FilmAnswer, type FilmHole, type FilmSpot } from './browser-mirror2-film-below.js'
 import { Mirror2VideoMotion } from './browser-mirror2-video-motion.js'
 
 const isStaleDisplayReference = (error: unknown): boolean => {
@@ -22,7 +23,7 @@ const isLocalSurfaceReopen = (error: unknown): boolean =>
 export const pageRegionMinimumProtocolVersion = 529
 /** Sends a claimed region input; resolves with the kernel's acceptance, rejects when it is refused. */
 export type Mirror2RegionSend = () => Promise<void>
-export type Mirror2RegionGeometry = { x: number; y: number; width: number; height: number; scale: 1 | 2 }
+export type Mirror2RegionGeometry = { x: number; y: number; width: number; height: number; scale: 1 | 2; layered?: true }
 export type Mirror2RegionPresentation = {sequence:number;stream:number;exact?:boolean;receivedAt?:number;decodedAt?:number;writtenAt?:number;mediaTimestamp?:number;videoFrame?:VideoFrame;snapshot?:(context:CanvasRenderingContext2D)=>boolean|void;writeFrame?:(frame:VideoFrame)=>void}
 export type Mirror2RegionSurface = {
   canvas: HTMLCanvasElement
@@ -34,6 +35,8 @@ export type Mirror2RegionSurface = {
   readonly sinkFactory?:()=>WritableStream<VideoFrame>
   /** Optional compositor backpressure hook for high-density pushed region streams. */
   readonly beforeAck?:()=>Promise<void>|void
+  /** Row 1363: the hole through which a film below the page shows, in place of this surface. */
+  readonly hole?: FilmHole
   close(preserveFrame?: boolean): void
 }
 export type Mirror2RegionSlot = {
@@ -45,11 +48,14 @@ export type Mirror2RegionSlot = {
 export type Mirror2RegionBinding = {
   source_kind: string; binding_id: string; generation: number; document_id: string; sequence: number
   device_scale_factor: number; css_width: number; css_height: number; region_offset?: { x: number; y: number }
+  /** The pixels are cut out of the screen: what the page draws over the region is in them. */
+  layers_included?: boolean
 }
 type RegionDisplay = {
   readonly region?: Mirror2RegionBinding
   input(input: KernelBrowserInput): Promise<unknown>
   next?(): Promise<unknown>
+  film?(spot?: FilmSpot): Promise<FilmAnswer>
   close(options?: { skipRemote?: boolean }): Promise<void>
 }
 /** Row 497: a refusal no retry can change: the kernel's browser has no display of its own, or its native codec library
@@ -61,7 +67,7 @@ export const regionNeverBinds = (error: unknown): boolean =>
 export const tabVideoIsOff = (error: unknown): boolean => error instanceof Error && /\btab_video_h264_off\b/.test(error.message)
 const hostNeverBinds = (error: unknown): boolean =>
   error instanceof Error && /\bnative_worker_native_codec_incompatible\b/.test(error.message)
-type Entry = { abort: AbortController; slot: Mirror2RegionSlot; sequence: number; surface?: Mirror2RegionSurface; display?: RegionDisplay; geometry?: Mirror2RegionGeometry; done: Promise<void>; retryAt: number; retired: boolean; presented: boolean }
+type Entry = { abort: AbortController; slot: Mirror2RegionSlot; sequence: number; surface?: Mirror2RegionSurface; display?: RegionDisplay; film?: Mirror2FilmBelow; geometry?: Mirror2RegionGeometry; done: Promise<void>; retryAt: number; retired: boolean; presented: boolean }
 
 function geometry(binding: Mirror2RegionBinding | undefined, entry: Entry, tab: BrowserBinding): Mirror2RegionGeometry {
   const offset = binding?.region_offset, [width, height] = entry.slot.size
@@ -70,7 +76,7 @@ function geometry(binding: Mirror2RegionBinding | undefined, entry: Entry, tab: 
       !offset || !Number.isFinite(offset.x) || !Number.isFinite(offset.y) || !Number.isFinite(binding.css_width) || !Number.isFinite(binding.css_height) || offset.x < 0 || offset.y < 0 ||
       binding.css_width <= 0 || binding.css_height <= 0 || offset.x + binding.css_width > width || offset.y + binding.css_height > height)
     throw Error('invalid page region placement')
-  return { x: offset.x, y: offset.y, width: binding.css_width, height: binding.css_height, scale: entry.slot.device_scale_factor }
+  return { x: offset.x, y: offset.y, width: binding.css_width, height: binding.css_height, scale: entry.slot.device_scale_factor, ...(binding.layers_included ? { layered: true as const } : {}) }
 }
 
 export class Mirror2RegionConsumer {
@@ -200,10 +206,13 @@ export class Mirror2RegionConsumer {
         entry.geometry = geometry(binding ?? entry.display?.region, entry, this.tab)
         entry.surface!.present(entry.surface!.canvas, entry.geometry,presentation)
         if (slot.video) this.motion.frame(slot, entry.geometry)
+        entry.film?.presented()
       }, entry.surface.sinkFactory, slot.device_scale_factor > 1 ? entry.surface.beforeAck : undefined)
       attaching = false
       if (!this.current(entry)) return
       entry.geometry = geometry(entry.display.region, entry, this.tab)
+      const { hole } = entry.surface, { film } = entry.display
+      if (slot.video && hole && film) entry.film = new Mirror2FilmBelow(hole, spot => film(spot), () => { if (entry.geometry) this.motion.frame(slot, entry.geometry) })
       if (entry.display.next) {
         const read=async()=>{while(this.current(entry))await entry.display!.next!()}
         await (entry.surface.failed?Promise.race([read(),entry.surface.failed]):read())
@@ -265,12 +274,15 @@ export class Mirror2RegionConsumer {
   }
   private release(entry: Entry, { preserveFrame = false, skipRemote = false }: { preserveFrame?: boolean; skipRemote?: boolean } = {}): Promise<void> {
     this.motion.drop(entry.slot)
+    const film = entry.film?.close(); entry.film = undefined
     const display = entry.display; entry.display = undefined; entry.geometry = undefined
     // Stop presenting immediately, including while unsubscribe is in flight.
     const surface = entry.surface; entry.surface = undefined
     if (!display && !surface) return Promise.resolve()
     const task = (async () => {
       try { surface?.close(preserveFrame && entry.presented) } catch { /* surface teardown errors never block display close */ }
+      // The film stays below the page until the hole has left the screen.
+      await film
       await display?.close(skipRemote ? { skipRemote: true } : undefined).catch(() => {})
     })()
     this.retiring.add(task)

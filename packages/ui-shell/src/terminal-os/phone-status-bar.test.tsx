@@ -4,8 +4,9 @@ import "./test-dom.js"
 import assert from "node:assert/strict"
 import test from "node:test"
 import { act } from "react"
-import { deviceMobileResource } from "@chariox/terminal-domain"
-import { FakeKernel, id, mount } from "./shell-test-support.js"
+import { createDataStore, deviceAreasResource, deviceMobileResource } from "@chariox/terminal-domain"
+import { appears } from "./appears-test-support.js"
+import { FakeKernel, id, memoryResourcePersistence, mount } from "./shell-test-support.js"
 
 const url = "https://app.test/terminal?kiosk=1&top_inset=32&machine=k1"
 const entries = [{ kernelId: id("k1"), machineId: "machine-1", displayName: "Phone", issuer: "cloud", presence: "online" }] as const
@@ -13,8 +14,7 @@ const entries = [{ kernelId: id("k1"), machineId: "machine-1", displayName: "Pho
 test("the kiosk follows its own machine's device feed across windows and hides missing areas", async t => {
   const { doc, kernel, openRoom } = await mount(t, { compact: true, url, entries: [...entries] })
   await act(async () => kernel.setStatus({ state: "ready", protocol: 1040 }))
-  const bar = doc.querySelector(".phone-status-bar")
-  assert.ok(bar)
+  const bar = await appears(() => doc.querySelector(".phone-status-bar"), "the phone status bar shows")
   assert.match(bar.querySelector("time")!.textContent!, /^\d\d:\d\d$/)
   const push = async (area: string, result: unknown) => {
     const data = { result }
@@ -32,7 +32,7 @@ test("the kiosk follows its own machine's device feed across windows and hides m
   const bluetooth = (enabled: boolean) => push("bluetooth", { op: "bluetooth", bluetooth: { enabled, devices: [], discovering: false } })
   await bluetooth(true)
   const has = (label: string) => !!bar.querySelector(`[aria-label="${label}"]`)
-  for (const label of ["Battery 76 percent, charging", "Mobile signal 52 percent, 3 of 4 bars", "Mobile data on", "Wi-Fi 89 percent", "Bluetooth on", "Sound muted"]) assert.ok(has(label), label)
+  for (const label of ["Battery 76 percent, charging", "Mobile signal 52 percent, 3 of 4 bars", "Mobile data on", "Wi-Fi 89 percent, 4 of 4 bars", "Bluetooth on", "Sound muted"]) assert.ok(has(label), label)
   await openRoom()
   assert.ok(doc.querySelector(".phone-status-bar") === bar)
   await battery("discharging")
@@ -41,8 +41,29 @@ test("the kiosk follows its own machine's device feed across windows and hides m
   assert.ok(has("Battery 76 percent"))
   assert.ok(!has("Bluetooth on") && !has("Mobile data on"))
   await areas(["network"])
-  assert.ok(!has("Battery 76 percent") && has("Wi-Fi 89 percent"))
+  assert.ok(!has("Battery 76 percent") && has("Wi-Fi 89 percent, 4 of 4 bars"))
   assert.deepEqual(kernel.resourceWatches.filter(w => w.resource === "device_area").map(w => w.params.area).sort(), ["lock", "network"])
+})
+
+test("the Wi-Fi bars follow the link: full from about -67 dBm, and no weak bar while the strength is not measured", async t => {
+  const { doc, kernel } = await mount(t, { compact: true, url, entries: [...entries] })
+  await act(async () => kernel.setStatus({ state: "ready", protocol: 1041 }))
+  const push = async (area: string, result: unknown) => {
+    const data = { result }
+    await act(async () => kernel.emit({ event: "kernel_resource_changed", resource: area ? "device_area" : "device_areas",
+      params: area ? { area } : {}, revision: JSON.stringify(data), body: { snapshot: { data } } } as never))
+  }
+  await push("", { op: "areas", areas: [{ area: "network", availability: { state: "available", service: "test" } }] })
+  const drawn = async (strength: number) => {
+    await push("network", { op: "wifi", wifi: { enabled: true, radio_available: true, networks: [{ ssid: "Home", connected: true, saved: true, security: "password", strength }] } })
+    const icon = doc.querySelector(".phone-status-bar [aria-label^='Wi-Fi']")!
+    return [icon.getAttribute("aria-label"), ...[...icon.querySelectorAll("path")].map(arc => Number(arc.getAttribute("opacity")))]
+  }
+  assert.deepEqual(await drawn(53), ["Wi-Fi 53 percent, 4 of 4 bars", 1, 1, 1])
+  assert.deepEqual(await drawn(52), ["Wi-Fi 52 percent, 3 of 4 bars", 1, 1, .25])
+  assert.deepEqual(await drawn(44), ["Wi-Fi 44 percent, 2 of 4 bars", 1, .25, .25])
+  assert.deepEqual(await drawn(37), ["Wi-Fi 37 percent, 1 of 4 bars", .25, .25, .25])
+  assert.deepEqual(await drawn(0), ["Wi-Fi connected", .6, .6, .6])
 })
 
 for (const [name, compact, address] of [
@@ -56,14 +77,59 @@ for (const [name, compact, address] of [
 
 test("the kiosk ignores a different machine even when it is the only one", async t => {
   const { doc, kernel } = await mount(t, { compact: true, url: url.replace("machine=k1", "machine=other"), entries: [...entries] })
-  assert.ok(doc.querySelector(".phone-status-bar time"))
+  await appears(() => doc.querySelector(".phone-status-bar time"), "the phone status bar shows")
   assert.ok(!kernel.resourceWatches.some(w => w.resource.startsWith("device_")))
+})
+
+test("a modem that stopped for good asks for a restart until it is back", async t => {
+  const { doc, kernel } = await mount(t, { compact: true, url, entries: [...entries] })
+  await act(async () => kernel.setStatus({ state: "ready", protocol: 1041 }))
+  const modem = async (availability: object) => {
+    const data = { result: { op: "areas", areas: [{ area: "modem", availability }] } }
+    await act(async () => kernel.emit({ event: "kernel_resource_changed", resource: "device_areas", params: {},
+      revision: JSON.stringify(data), body: { snapshot: { data } } } as never))
+  }
+  const notice = () => doc.querySelector("[data-modem-stopped]")?.textContent
+  await modem({ state: "available", service: "ModemManager" })
+  assert.equal(notice(), undefined)
+  await modem({ state: "absent", reason: "ModemManager is not running on this machine." })
+  assert.equal(notice(), undefined, "a modem that restarts comes back by itself")
+  await modem({ state: "absent", reason: "Calls and Wi-Fi stopped. Restart your phone." })
+  assert.equal(notice(), "Calls and Wi-Fi stopped. Restart your phone.")
+  const lock = async (locked: boolean, screen_blanked = false) => {
+    const data = { result: { op: "lock", lock: { pin_configured: true, locked, chariox_locked: locked, shell_locked: false, screen_blanked, failed_attempts: 0, enforced_for_client: true } } }
+    await act(async () => kernel.emit({ event: "kernel_resource_changed", resource: "device_area", params: { area: "lock" },
+      revision: JSON.stringify(data), body: { snapshot: { data } } } as never))
+  }
+  await lock(true)
+  assert.equal(doc.querySelector(".phone-status-bar")?.getAttribute("data-locked"), "true")
+  assert.equal(notice(), "Calls and Wi-Fi stopped. Restart your phone.", "the locked phone says the same")
+  assert.equal(doc.querySelector("[data-modem-stopped]")?.closest("[aria-hidden],[inert]"), null, "and it is read aloud")
+  await lock(true, true)
+  assert.equal(notice(), undefined, "a dark screen stays dark")
+  await lock(false)
+  await modem({ state: "available", service: "ModemManager" })
+  assert.equal(notice(), undefined)
+})
+
+test("after a restart the page does not repeat the stopped modem it remembers", async t => {
+  const areas = [{ area: "modem", availability: { state: "absent", reason: "Calls and Wi-Fi stopped. Restart your phone." } }]
+  const persistence = memoryResourcePersistence()
+  await persistence.write([{ kind: "put", record: { principal: "person-1", kernel: id("k1"), resource: "device.areas", params: "", data: areas, revision: "r1", fetchedAt: 1, confirmedAt: 1, schema: 1 } }])
+  const data = createDataStore({ principal: "person-1", persistence, remembered: await persistence.readAll("person-1") })
+  assert.equal(data.view(deviceAreasResource, id("k1"), undefined).state, "data")
+  const { doc, kernel } = await mount(t, { compact: true, url, entries: [...entries], data, persistence })
+  assert.ok(doc.querySelector(".phone-status-bar"))
+  assert.equal(doc.querySelector("[data-modem-stopped]"), null)
+  await act(async () => kernel.setStatus({ state: "ready", protocol: 1041 }))
+  await act(async () => kernel.emit({ event: "kernel_resource_changed", resource: "device_areas", params: {}, revision: "r2", body: { snapshot: { data: { result: { op: "areas", areas } } } } } as never))
+  assert.ok(doc.querySelector("[data-modem-stopped]"), "until the kernel says it again")
 })
 
 for (const gap of [false, true]) test(`SIM removal and insertion update the phone status bar ${gap ? "across modem restarts" : "immediately"}`, async t => {
   const { doc, kernel, navigator } = await mount(t, { compact: true, url, entries: [...entries] })
   await act(async () => kernel.setStatus({ state: "ready", protocol: 1041 }))
-  const bar = doc.querySelector(".phone-status-bar")!
+  const bar = await appears(() => doc.querySelector(".phone-status-bar"), "the phone status bar shows")
   const push = async (area: string, result: unknown) => {
     const data = { result }
     await act(async () => kernel.emit({

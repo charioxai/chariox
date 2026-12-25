@@ -4,8 +4,9 @@
 // Consumes the kernel's PersonInbox projection directly: once per terminal and card, hides on close/auto-hide
 // without touching the center, and hides everywhere when answered/withdrawn/handled.
 import type { PersonInboxCard } from "@chariox/terminal-domain"
+import { appInstallNoticeSummary } from "@chariox/terminal-domain/passkeys/app-install"
 import type { NotificationDeliveryPreferences } from "@chariox/terminal-os-model"
-import type { InboxEntry } from "./data/use-person-inbox.js"
+import { isSavingStopped, type InboxEntry } from "./data/use-person-inbox.js"
 
 export const BANNER_AUTO_HIDE_MS = 6_000
 
@@ -69,9 +70,21 @@ export interface BannerQueueState {
  * again. Each new event gets a new `createdAtMs` (a needs-you card a new `requestedAtMs`), while read, dismiss, snooze and rewording keep it.
  */
 function arrivalOf(entry: InboxEntry): string {
-  const raisedAtMs = entry.card.kind === "notice" ? entry.card.notice.createdAtMs : entry.card.interaction.requestedAtMs
-  return `${entry.key}\u0000${raisedAtMs}`
+  return `${entry.key}\u0000${raisedAtMs(entry)}`
 }
+
+const raisedAtMs = (entry: InboxEntry) => entry.card.kind === "notice" ? entry.card.notice.createdAtMs : entry.card.interaction.requestedAtMs
+
+/** The entry raised last; of two raised in the same moment, the one that stands later. */
+export const newestBanner = (entries: readonly InboxEntry[]): InboxEntry | undefined =>
+  entries.reduce<InboxEntry | undefined>((newest, entry) => newest && raisedAtMs(newest) > raisedAtMs(entry) ? newest : entry, undefined)
+
+/**
+ * A banner that waits for nothing, not even for an open approval card on a phone: the machine is about to run out of power. A ringing call
+ * has its own surface (`IncomingCallSurface`) and never comes here; an alarm or a timer that rings belongs here once there is one.
+ */
+export const isUrgentBanner = (entry: InboxEntry): boolean =>
+  entry.card.kind === "notice" && entry.card.notice.origin === "kernel" && entry.card.notice.agentId === "device:battery_low"
 
 /**
  * Whether this terminal has seen this arrival. A folded notice (`folded > 0`) is the kernel's rate limit at work: past five notices a minute an
@@ -153,6 +166,19 @@ export function bannerContent(entry: InboxEntry, options?: { readonly locked?: b
 
   if (entry.card.kind === "needs_you") {
     const { interaction } = entry.card
+    if (interaction.appInstall) {
+      const installNotice = appInstallNoticeSummary(interaction.appInstall, projected.originName)
+      const appMeta = appSenderMeta(projected.appId ?? "app", installNotice.displayName)
+      return {
+        icon: appMeta.icon,
+        senderLabel: appMeta.label,
+        machineLabel: machine,
+        originLabel: joinOrigin(appMeta.label, machine),
+        title: installNotice.heading,
+        preview: installNotice.summary || null,
+        kindLabel: "Needs you",
+      }
+    }
     const isSmsReply = interaction.id.startsWith("sms-reply-")
     // Only an access request comes from an external agent; the kernel-wide board also holds this machine's own cards.
     const isExternalAccess = interaction.cardType === "kernel_access_grant"
@@ -307,7 +333,7 @@ export function bannerContent(entry: InboxEntry, options?: { readonly locked?: b
 
 /**
  * Pure per-terminal banner queue reconciliation:
- * - Baselines cards present in each kernel's first loaded snapshot (no reload storm).
+ * - Baselines cards present in each kernel's first loaded snapshot (no reload storm), except the one of a machine that can no longer save.
  * - Enqueues each genuinely new arrival of a banner-worthy card once per terminal (`seenArrivals`, `arrivalOf`).
  * - Drops any queued banner whose card left the Inbox (answered/withdrawn/handled on any client).
  * - Suppresses banners during Do Not Disturb (this device's, or the card's machine's) without replaying them later.
@@ -356,7 +382,8 @@ export function reconcileBannerQueue(
 
   if (newlyBaselined.size > 0) {
     for (const entry of entries) {
-      if (newlyBaselined.has(entry.kernel.id) && !seenArrival(entry, seenArrivals)) {
+      // A machine that can no longer save says so also to a page that is opened later.
+      if (newlyBaselined.has(entry.kernel.id) && !seenArrival(entry, seenArrivals) && !isSavingStopped(entry)) {
         markSeen(entry)
         changed = true
       }
@@ -431,6 +458,11 @@ export function hasSeenBannerArrival(entry: InboxEntry, seen: ReadonlySet<string
 export function recordBannerArrival(entry: InboxEntry, seen: Set<string>): void {
   seen.add(arrivalOf(entry))
   seen.add(entry.key)
+}
+
+/** Puts a banner that came over an open card before those that wait, so that it keeps its place when they are let go. */
+export function bannerToFront(state: BannerQueueState, key: string): BannerQueueState {
+  return state.queue[0] === key || !state.queue.includes(key) ? state : { ...state, queue: [key, ...state.queue.filter(item => item !== key)] }
 }
 
 /** Hides a banner locally on this terminal without removing or marking the card in the center. */

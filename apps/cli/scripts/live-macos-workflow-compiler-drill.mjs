@@ -117,7 +117,7 @@ async function connectAutomation(socketPath) {
       if (frame.ok) waiter?.resolve(frame.data); else {
         const detail = JSON.stringify(frame.error ?? frame.message ?? '')
         report.automationCompilerStartupFailed = /Cannot load external builtin|node_builtins|SIGABRT|Aborted|134/i.test(detail)
-        report.automationCompilerFailed = /compiler failed|workflow-code compiler/i.test(detail)
+        report.automationCompilerFailed = /compiler failed|workflow-code compiler|Node stopped before|memory limit/i.test(detail)
         waiter?.reject(new Error(stage))
       }
     }

@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
+import { CardButton } from "../design-system/CardButton.js"
 import { ShellLink, KioskLinkContext } from "./shell-link.js"
 import { runtimeCardClass } from "@chariox/kernel-client/runtime-card-types"
 // What an App's offer left behind when the browser could not carry it out: the payload with a control that works on a fresh click.
@@ -31,11 +32,11 @@ export const OfferNotices = memo(function OfferNotices({ notices, onDismiss, cop
           </span>
           <span className="work-actions">
             {notice.kind === "open_link" && (kioskLink
-              ? <ActionControl action="room.offer"><button type="button" className="work-icon-action work-choice primary" data-action="open-offered-link" onClick={async () => { if (await kioskLink(notice.url)) onDismiss(notice.id) }}>Copy link</button></ActionControl>
+              ? <ActionControl action="room.offer"><CardButton className="primary" data-action="open-offered-link" onClick={async () => { if (await kioskLink(notice.url)) onDismiss(notice.id) }}>Copy link</CardButton></ActionControl>
               : <ShellLink className="work-icon-action work-choice primary" data-action="open-offered-link" href={notice.url} target="_blank" rel="noopener noreferrer">Open link</ShellLink>)}
-            {notice.kind === "clipboard_write" ? <ActionControl action="room.offer"><button type="button" className="work-icon-action work-choice primary" data-action="copy-offered-text" onClick={() => copy(notice.text)}>Copy text</button></ActionControl> : null}
+            {notice.kind === "clipboard_write" ? <ActionControl action="room.offer"><CardButton className="primary" data-action="copy-offered-text" onClick={() => copy(notice.text)}>Copy text</CardButton></ActionControl> : null}
             {notice.kind === "file" ? <FileLink notice={notice} /> : null}
-            <ActionControl action="room.offer"><button type="button" className="work-icon-action work-choice" data-action="dismiss-offer-notice" onClick={() => onDismiss(notice.id)}>Dismiss</button></ActionControl>
+            <ActionControl action="room.offer"><CardButton data-action="dismiss-offer-notice" onClick={() => onDismiss(notice.id)}>Dismiss</CardButton></ActionControl>
           </span>
         </Row>
       })}

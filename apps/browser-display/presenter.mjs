@@ -1,4 +1,4 @@
-import {displayGeometryMatches,reboundBinding,regionBindingCurrent,regionInputBinding,regionMinimumProtocolVersion,resizeRebindCapability,tabDisplayMinimumProtocolVersion,viewerDensityStillsCapability,visiblePageMinimumProtocolVersion,wholePageBindingCurrent} from './region-binding.mjs';
+import {displayGeometryMatches,filmCapability,reboundBinding,regionBindingCurrent,regionInputBinding,regionMinimumProtocolVersion,resizeRebindCapability,tabDisplayMinimumProtocolVersion,viewerDensityStillsCapability,visiblePageMinimumProtocolVersion,wholePageBindingCurrent} from './region-binding.mjs';
 import {StripePresenter,independentStripeCover} from './stripe-presenter.mjs';
 import {ScrollPrediction} from './scroll-prediction.mjs';
 import {WorkerVideoDecoder} from './decoder-worker.mjs';
@@ -63,8 +63,8 @@ export class BrowserDisplayPresenter {
     this.busy = false; this.closed = false;
     this.onTiming = onTiming;
     // MP-08/MP-10/MP-11: request the low-latency compositor path before the
-    // first Chrome UI draw. Paced page crops and full-page/desktop streams stay vsync-synchronized.
-    if(videoOptions.direct&&!videoOptions.paced&&!videoOptions.skipDraw)canvas.getContext?.('2d',{desynchronized:true});
+    // first Chrome UI draw. Paced page crops, worker-canvas Tab displays and full-page/desktop streams stay vsync-synchronized.
+    if(videoOptions.direct&&!videoOptions.paced&&!videoOptions.skipDraw&&!videoOptions.offscreen)canvas.getContext?.('2d',{desynchronized:true});
     this.videoSink=new VideoSink(canvas,onTiming,videoOptions);this.prepared=new WeakMap();this.outcomes=new WeakMap();this.deferredVideo=new WeakMap();
     // Start the single module fetch while source navigation/capture is pending.
     if(warmDecoder&&!warmDecoder.closed)this.workerDecoder=warmDecoder;
@@ -187,7 +187,8 @@ export class BrowserDisplayPresenter {
         } else if (!this.decoder || frame.key) {
           if (this.decoder?.state !== 'closed') this.decoder?.close();
           this.decoder = new VideoDecoder({ output: value => (this.decoded ? this.decoded.resolve(value) : value.close()), error: error => this.decoded?.reject(error) });
-          this.decoder.configure({ codec:frame.codec, codedWidth:frame.width, codedHeight:frame.height, optimizeForLatency:true, ...(frame.codec.startsWith('avc1.')?{colorSpace:{primaries:'bt709',transfer:'bt709',matrix:'smpte170m',fullRange:false}}:{}) });
+          const colorSpace=frame.codec.startsWith('avc1.')?{primaries:'bt709',transfer:'bt709',matrix:'smpte170m',fullRange:false}:frame.codec==='vp8'?{primaries:'bt709',transfer:'bt709',matrix:'bt709',fullRange:false}:undefined;
+          this.decoder.configure({ codec:frame.codec, codedWidth:frame.width, codedHeight:frame.height, optimizeForLatency:true, ...(colorSpace?{colorSpace}:{}) });
           this.videoSequence = null;
         }
         if (!frame.key && (this.videoSequence === null || this.sequence !== frame.sequence-1 || !nextBinding.tab_display && this.documentId !== frame.document_id)) { this.discardPrepared(frame); throw Error('MD-DISPLAY: video base lost; subscribe afresh'); }
@@ -352,10 +353,13 @@ export async function attachBrowserDisplay(canvas, transport, tab, options = {})
   const onTiming = options.onTiming ?? (() => {});
   // MP-08/MP-10/MP-11: crops, Chrome UI and Tab navigation previews paint into their actual canvas.
   // Avoid an intermediate media-track compositor and another rAF for interactive displays.
+  const tabDisplay = Boolean(options.tabDisplay) || binding.tab_display === true;
   const presenter = new BrowserDisplayPresenter(canvas, binding, onTiming, warmDecoder,
-    {direct:!options.desktop&&(Boolean(options.tabDisplay)||binding.source_kind==='region'||['region','browser_chrome','browser_auxiliary'].includes(options.target?.kind)),
-     // The Chrome UI band keeps its immediate draw (keyboard echo); only the page crop is paced.
-     paced:!options.desktop&&(options.target?options.target.kind==='region':binding.source_kind==='region'),
+    {direct:!options.desktop&&(tabDisplay||binding.source_kind==='region'||['region','browser_chrome','browser_auxiliary'].includes(options.target?.kind)),
+     // Interactive Tab displays and Chrome UI bands draw immediately (no 3-frame rAF FIFO queue);
+     // only embedded mirror region crops and legacy non-Tab visible page crops stay paced.
+     paced:!options.desktop&&!tabDisplay&&(options.target?options.target.kind==='region':binding.source_kind==='region'),
+     offscreen:!options.desktop&&tabDisplay,
      skipDraw:options.skipDraw===true,
      ...(options.sinkWritable?{sinkWritable:options.sinkWritable}:{}),
      ...(options.sinkFactory?{sinkFactory:options.sinkFactory}:{})});
@@ -514,7 +518,7 @@ export async function attachBrowserDisplay(canvas, transport, tab, options = {})
 // they are produced; the viewer acknowledges each presented sequence (plus a
 // heartbeat), which drives the kernel's ACK gate (after Selkies' frame ACK).
 function pushDisplay(presenter, transport, request, binding, actorCommand, options) {
-  const {onTiming = () => {}, idleMs = 400, heartbeatMs = 1000, gapMs = Math.min(250, heartbeatMs)} = options;
+  const {onTiming = () => {}, idleMs = 400, heartbeatMs = 1000, gapMs = Math.min(250, heartbeatMs), quietMs = Math.min(250, heartbeatMs), quietAgainMs = Math.min(500, heartbeatMs)} = options;
   const held = new Map(), unread = [], waiters = new Set();
   const presentationQueue=new PresentationQueue(presenter,frame=>!recovering||independent(frame));
   let nextSequence = presenter.sequence + 1, ackableSequence = presenter.sequence, heldBytes = 0, failure = null, running = false, closed = false, ackedAt = 0, predictionEpoch = 0;
@@ -541,8 +545,21 @@ function pushDisplay(presenter, transport, request, binding, actorCommand, optio
         if(!closed&&!failure&&queuedAck){const latest=queuedAck;queuedAck=null;ack(latest.sequence,latest.lost);}
       });
   };
+  // Only the reply to an acknowledgement says that the kernel has ended the stream. When pictures stop, or after an input, ask
+  // soon and then every half second: otherwise a page that changed just after an answer stays on screen for up to two seconds
+  // (the heartbeat skips its turn when the last question is less than a second old), and what is clicked there is lost.
+  // Nobody clicks on a hidden page: there the heartbeat is enough.
+  let quietTimer = null;
+  const askWhenQuiet = (afterMs = quietMs) => {
+    clearTimeout(quietTimer);
+    quietTimer = setTimeout(() => {
+      quietTimer = null;
+      if (closed || failure || paused || document?.hidden) return;
+      ack(currentAckSequence(), recovering); askWhenQuiet(quietAgainMs);
+    }, afterMs);
+  };
   const currentAckSequence = () => options.beforeAck ? ackableSequence : presenter.sequence;
-  const visibilityChanged=()=>{if(!document.hidden&&!paused)ack(currentAckSequence(),queuedAck?.lost??false)};
+  const visibilityChanged=()=>{if(!document.hidden&&!paused){ack(currentAckSequence(),queuedAck?.lost??false);askWhenQuiet(quietAgainMs)}};
   document?.addEventListener('visibilitychange',visibilityChanged);
   // MP-08/MP-10 (1.5): a lost base, decode failure or receive gap keeps the
   // canvas, asks for an independent frame and drops dependent frames until
@@ -587,6 +604,7 @@ function pushDisplay(presenter, transport, request, binding, actorCommand, optio
       if (failure || closed) return;
       ackableSequence = Math.max(ackableSequence, frame.sequence);
       ack(frame.sequence);
+      askWhenQuiet();
       unread.push(frame); if (unread.length > 64) unread.shift();
       for (const wake of waiters) wake();
     }).catch(fail);
@@ -637,7 +655,7 @@ function pushDisplay(presenter, transport, request, binding, actorCommand, optio
       .then(reply => { if (reply?.push !== 'running') fail(Error('MD-DISPLAY: push pump ' + (reply?.push ?? 'unavailable'))); }, fail);
   };
   const halt = () => {
-    paused = true; clearTimeout(gapTimer); gapTimer = null; held.clear(); heldBytes = 0; queuedAck = null;
+    paused = true; clearTimeout(gapTimer); gapTimer = null; clearTimeout(quietTimer); held.clear(); heldBytes = 0; queuedAck = null;
     if (pauseTimer === null) { pauseKernel(); pauseTimer = setInterval(pauseKernel, options.pauseKeepaliveMs ?? 20_000); }
   };
   const resume = () => { if (paused && options.watched?.value !== false) { paused = false; clearInterval(pauseTimer); pauseTimer = null; resync = true; keyRequestedAt = -Infinity; recover(); } };
@@ -660,10 +678,12 @@ function pushDisplay(presenter, transport, request, binding, actorCommand, optio
     // P1 (protocol 720): a Tab display sends nothing while parked; the Tab's next commit unparks it in the kernel,
     // so its first frame arrives without a request. Reception keeps running.
     park: parked => binding.tab_display === true ? request({ op: 'display_park', subscription_id: binding.subscription_id, generation: binding.generation, parked }) : Promise.reject(Error('MP-08: not a Tab display')),
-    input: async input => {presenter.prediction?.restore();const submitted={...input},sequence=presenter.sequence,epoch=++predictionEpoch;const reply=await request(presenter.input(submitted));if(!closed&&epoch===predictionEpoch&&presenter.sequence===sequence)presenter.prediction?.predict(submitted,options.deviceScaleFactor??1);return reply;},
+    ...(options.target?.kind === 'region' && binding.source_kind === 'region' && transport.kernelCapabilities?.includes?.(filmCapability)
+      ? { film: spot => request({ op: 'display_film', subscription_id: binding.subscription_id, generation: binding.generation, ...(spot ? { spot } : {}) }) } : {}),
+    input: async input => {presenter.prediction?.restore();const submitted={...input},sequence=presenter.sequence,epoch=++predictionEpoch;askWhenQuiet();const reply=await request(presenter.input(submitted));if(!closed&&epoch===predictionEpoch&&presenter.sequence===sequence)presenter.prediction?.predict(submitted,options.deviceScaleFactor??1);return reply;},
     takeover: () => {predictionEpoch++;presenter.prediction?.restore();return request(actorCommand('takeover'));},
     release: () => {predictionEpoch++;presenter.prediction?.restore();return request(actorCommand('release'));},
     actors: () => request(actorCommand('actors')),
-    async close(closeOptions) { closed = true; running = false; const cancel = cancelBeforeAck; cancelBeforeAck = null; cancel?.(); queuedAck=null;receiptTimes.clear();document?.removeEventListener('visibilitychange',visibilityChanged); clearInterval(heartbeat); clearInterval(pauseTimer); clearTimeout(gapTimer); unwatch?.(); off(); presentationQueue.cancel(); presenter.close(closeOptions); await presentationQueue.tail.catch(() => {}); await options.releaseDisplay(closeOptions?.preserveFrame); },
+    async close(closeOptions) { closed = true; running = false; const cancel = cancelBeforeAck; cancelBeforeAck = null; cancel?.(); queuedAck=null;receiptTimes.clear();document?.removeEventListener('visibilitychange',visibilityChanged); clearInterval(heartbeat); clearInterval(pauseTimer); clearTimeout(gapTimer); clearTimeout(quietTimer); unwatch?.(); off(); presentationQueue.cancel(); presenter.close(closeOptions); await presentationQueue.tail.catch(() => {}); await options.releaseDisplay(closeOptions?.preserveFrame); },
   };
 }

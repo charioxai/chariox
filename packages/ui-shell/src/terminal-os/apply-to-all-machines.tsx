@@ -3,6 +3,7 @@
 // The shared "Apply to all machines" action of a machine setting's row. The row calls `offer()` right after the person changed the value; the
 // button then shows until it is used, and sends that value once to every other machine where the setting exists (`appliesOn`). The others are
 // skipped. A failure keeps the action available for the machines that missed the change.
+import { ActionButton } from "../design-system/ActionButton.js"
 import { useCallback, useRef, useState, type ReactNode } from "react"
 import { applyToMachines, type KernelId, type OutlineKernel } from "@chariox/terminal-domain"
 import { reportUiError } from "./ui-error.js"
@@ -46,7 +47,7 @@ export function useApplyToAllMachines({ setting, kernels, appliesOn, apply }: {
   const control = offered
     ? <div className="apply-to-all-machines-row" data-apply-to-all-slot>
         {missed.length > 0 && <span role="status">Not applied to {missed.length} {missed.length === 1 ? "machine" : "machines"}</span>}
-        <button type="button" className="button-secondary apply-to-all-machines" data-action="apply-to-all-machines" disabled={busy} onClick={() => { void run() }}>{missed.length ? "Try again" : `Apply ${setting} to all machines`}</button>
+        <ActionButton kind="secondary" className="apply-to-all-machines" data-action="apply-to-all-machines" disabled={busy} onClick={() => { void run() }}>{missed.length ? "Try again" : `Apply ${setting} to all machines`}</ActionButton>
       </div>
     : null
   return { offer, control }

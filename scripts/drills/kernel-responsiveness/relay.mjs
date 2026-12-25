@@ -26,6 +26,7 @@ export async function disconnectPeer({ binary, relayBinary, env, root, evidence,
     for(const sub of ['chariox','home','config','cache','state','tmp','history','work','logs']) mkdirSync(join(peerRoot,sub))
     writeFileSync(join(peerRoot,'chariox/config.toml'),`[credential_vault]\nbackend = "chariox_encrypted"\npath = "${peerRoot}/chariox/vault.json"\nunlock_policy = "kernel_init"\n[state]\npath = "${peerRoot}/chariox/state.db"\n`,{mode:0o600})
     const relayPort = await freePort(), ports = await Promise.all(Array.from({length:4},freePort)), url = `ws://127.0.0.1:${relayPort}`
+    testIssuer.useRelay(url)
     start(relayBinary,{HOME:relayRoot,CHARIOX_HOME:relayRoot,CHARIOX_RELAY_HOST:'127.0.0.1',CHARIOX_RELAY_PORT:String(relayPort),CHARIOX_RELAY_SCOPED_ISSUER:issuer,...testIssuer.env},'relay')
     const peerEnv = {...env,HOME:join(peerRoot,'home'),CHARIOX_HOME:join(peerRoot,'chariox'),TMPDIR:join(peerRoot,'tmp'),XDG_CONFIG_HOME:join(peerRoot,'config'),XDG_CACHE_HOME:join(peerRoot,'cache'),XDG_STATE_HOME:join(peerRoot,'state'),CHARIOX_SESSION_HISTORY_DIR:join(peerRoot,'history'),CHARIOX_LOG_DIR:join(peerRoot,'logs'),CHARIOX_DAEMON_SOCKET:join(peerRoot,'daemon.sock'),CHARIOX_DAEMON_ALIAS:'responsiveness-peer',CHARIOX_MACHINE_ALIAS:'responsiveness-peer',CHARIOX_KERNEL_PORT:String(ports[0]),CHARIOX_MCP_PORT:String(ports[1]),CHARIOX_OPENCODE_PORT:String(ports[2]),CHARIOX_CODEX_PORT:String(ports[3]),CHARIOX_SYNC_STALL_ROOT:peerRoot}
     const peer = start(binary,peerEnv,'relay-peer')

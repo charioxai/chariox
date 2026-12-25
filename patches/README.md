@@ -30,3 +30,14 @@ parser alike. A new ESC and the pending-byte bound still recover malformed input
 `apps/cli/src/tui-mouse-acquisition.bun-test.ts`
 covers delayed reports through the real renderer and parser. Keep it on OpenTUI
 upgrades.
+
+Row 1520: `Renderable.destroy()` frees its Yoga WASM node, but `add()` and
+`insertBefore()` only checked `child.isDestroyed` and not `this._isDestroyed`
+or `this._ctx?.isDestroyed`. If a late render or teardown callback appends to a
+destroyed container after Yoga's allocator reuses that WASM slot for a
+`TextRenderable` (which has a measure function), Yoga aborts with
+`Cannot add child: Nodes with measure functions cannot have children. Aborted()`.
+The patch guards `add()` and `insertBefore()` on destroyed parents/renderers
+and skips `yogaNode.removeChild()` once `yogaNode.free()` has run.
+`apps/cli/src/cli-close-destroyed-renderable.bun-test.ts` covers this with the
+real renderer and Yoga runtime. Keep it on OpenTUI upgrades.

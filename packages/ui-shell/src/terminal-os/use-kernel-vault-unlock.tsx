@@ -27,13 +27,13 @@ export function useOpenVaults(vaults: Pick<ProviderAccountsRegistry, "vaultForKe
 }
 
 /**
- * `ask` opens the popup for `kernel` after reading the Vault's status again, since a cached lock may have been undone by another client; a Vault found unlocked opens nothing and tells the caller, which may still show it locked.
+ * `ask` opens the popup for `kernel` at once when the Vault was last known locked, and reads its status again, since that lock may have been undone by another client: a Vault found unlocked closes the popup and tells the caller, which may still show it locked. With no status known it is read first.
  * A status read that answers after the surface is gone, or after it moved to another kernel, changes nothing.
  * A retained phone window releases its request when it leaves the foreground.
  * Surfaces of one kernel share the model: only the one that asked draws the popup, and it goes with that surface.
  * A machine with no Vault gets the creation form; `others` are the machines that can lend it their passphrase.
  */
-export function useKernelVaultUnlock(vaults: Pick<ProviderAccountsRegistry, "vaultForKernel" | "createVaultLike">, kernel: Machine, surface: VaultUnlockSurface, unlocked?: () => void, others: readonly Machine[] = [], active = true): { readonly ask: () => void; readonly popup: ReactNode } {
+export function useKernelVaultUnlock(vaults: Pick<ProviderAccountsRegistry, "vaultForKernel" | "createVaultLike">, kernel: Machine, surface: VaultUnlockSurface, unlocked?: () => void, others: readonly Machine[] = [], active = true): { readonly ask: () => Promise<void>; readonly popup: ReactNode } {
   const model = vaults.vaultForKernel(kernel.id)
   const me = useId()
   // Subscribe only to this surface's active prompt state so background Vault refreshes never re-render idle surfaces.
@@ -63,13 +63,16 @@ export function useKernelVaultUnlock(vaults: Pick<ProviderAccountsRegistry, "vau
     })
     return () => { stop(); lifetime.current = null; model.release(me) }
   }, [model, me, surface, active])
-  const ask = () => {
+  const ask = async (): Promise<void> => {
     if (!lifetime.current) return
     const mine = lifetime.current = {}
-    void model.refresh().then(() => {
+    // What the machine last said is on screen at once; the read behind it only corrects it.
+    const known = model.state.get(), shown = known.locked === true && known.options !== null && known.options !== undefined
+    if (shown) model.ask(me)
+    await model.refresh().then(() => {
       if (lifetime.current !== mine) return
-      if (model.state.get().locked === false) unlocked?.()
-      else model.ask(me)
+      if (model.state.get().locked === false) { model.release(me); unlocked?.() }
+      else if (!shown) model.ask(me)
     }, error => reportUiError("vault.unlock", error))
   }
   const done = async <T extends { readonly ok: boolean }>(work: Promise<T>): Promise<T> => {

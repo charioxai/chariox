@@ -1,12 +1,16 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 // MP-07 / MP-08 / MP-11: target-side per-user installation. Enrollment is a separate gate.
 import { spawn } from "node:child_process"
 import { createHash } from "node:crypto"
-import { lstat, mkdir, mkdtemp, readFile, readdir, readlink, realpath, rename, rm, symlink, writeFile } from "node:fs/promises"
+import { lstat, mkdir, mkdtemp, readFile, readdir, readlink, realpath, rename, rm, rmdir, symlink, writeFile } from "node:fs/promises"
 import { createServer } from "node:net"
 import { userInfo } from "node:os"
 import { dirname, join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 
+import { prepareHost } from "./host.mjs"
+import { requireUnlocked, takeLock } from "./lock.mjs"
 import { recoverUpgrade, upgradeRelease } from "./upgrade.mjs"
 
 const FORMAT = "chariox.machine-install.v1"
@@ -19,12 +23,6 @@ export function validateRequest(r) {
   if (!/^[a-z][a-z0-9-]{0,47}$/.test(r.installId ?? "")) fail("install ID must be 1-48 lowercase letters, digits or hyphens")
   if (!Number.isInteger(r.port) || r.port < 1024 || r.port > 65534 || [43117, 43118, 43119, 43120].includes(r.port)) fail("choose a distinct unprivileged loopback port, other than the ordinary 43118 default")
   if (!/^sha256:[a-f0-9]{64}$/.test(r.releaseDigest ?? "")) fail("a pinned signed release digest is required")
-}
-function installLockDiagnostic(lock) {
-  return `another install operation owns this install ID: ${lock}; wait for it to finish. If interrupted, first confirm no installer for this install ID is running, then remove only this empty lock directory and retry the same Setup command.`
-}
-function installLocked(lock) {
-  throw Object.assign(new Error(installLockDiagnostic(lock)), { exitCode: 75 })
 }
 async function metadata(path) {
   return lstat(path).catch(e => e.code === "ENOENT" ? null : Promise.reject(e))
@@ -91,38 +89,6 @@ export async function requireUserManager(invoke = command, uid = process.getuid(
     : `${user} has no systemd user session (${run} does not exist) and lingering is off`
   fail(`Setup cannot install the Chariox service: ${missing}, so a user service could not run or survive logout. Nothing was changed. Log in through a session that has a user manager (for example an ssh or console login), or ask the host administrator to run "loginctl enable-linger ${user}", then run Setup again.`)
 }
-// MP-07/MP-08: an enabled user unit must survive the login session that installs it.
-// logind permits users to enable their own lingering where host policy allows it.
-// Never elevate privileges or claim readiness if that prerequisite is refused.
-export async function ensureSystemdUserPersistence(invoke = command, uid = process.getuid()) {
-  if (!Number.isSafeInteger(uid) || uid < 0) fail("cannot identify the user service owner")
-  const user = String(uid)
-  const lingering = async () => (await invoke("loginctl", ["show-user", user, "--property=Linger", "--value"], true)).trim() === "yes"
-  try {
-    if (await lingering()) return
-    await invoke("loginctl", ["enable-linger", user])
-    if (await lingering()) return
-  } catch { /* Keep host/service diagnostics bounded and value-free. */ }
-  fail(`The user service would stop after logout. Ask the host administrator to run sudo loginctl enable-linger ${user}, then retry Setup. No enrollment code was consumed.`)
-}
-// The kernel starts agents only inside Bubblewrap, so they cannot read its secrets. Setup adds the
-// bubblewrap package when it runs as root; otherwise it names the administrator command. It never elevates.
-export async function ensureBubblewrap(invoke = command, uid = process.getuid()) {
-  const confines = () => invoke("bwrap", ["--dev-bind", "/", "/", "--", "/bin/true"]).then(() => true, () => false)
-  if (await confines()) return
-  if (await invoke("bwrap", ["--version"]).then(() => true, () => false)) {
-    fail("Bubblewrap cannot make a mount namespace for this user, and agents run inside it. Ask the host administrator to allow unprivileged user namespaces for bwrap, then retry Setup. No enrollment code was consumed.")
-  }
-  if (uid !== 0) {
-    fail("Agents run inside Bubblewrap, which is not installed. Ask the host administrator to run sudo apt-get install -y bubblewrap (or sudo dnf install -y bubblewrap), then retry Setup. No enrollment code was consumed.")
-  }
-  const env = { ...process.env, DEBIAN_FRONTEND: "noninteractive" }
-  for (const steps of [[["apt-get", ["update"]], ["apt-get", ["install", "-y", "--no-install-recommends", "bubblewrap"]]], [["dnf", ["install", "-y", "bubblewrap"]]]]) {
-    try { for (const [program, args] of steps) await invoke(program, args, false, undefined, env) } catch { continue }
-    if (await confines()) return
-  }
-  fail("Agents run inside Bubblewrap, and Setup could not install it with apt-get or dnf. Install the bubblewrap package, then retry Setup. No enrollment code was consumed.")
-}
 function quote(value) {
   if (typeof value !== "string" || /[\x00-\x1f\x7f]/.test(value)) fail("invalid user service environment")
   return `"${value.replaceAll("%", "%%").replaceAll("\\", "\\\\").replaceAll('"', '\\"')}"`
@@ -131,9 +97,11 @@ function quote(value) {
 export const isolatedKernelEnvironment = ["CHARIOX_MANAGED_PROVIDER_TOPOLOGY", "CHARIOX_MANAGED_BOOTSTRAP_RECEIPT", "CHARIOX_CAPABILITY_ISOLATION_ROOT", "CHARIOX_MANAGED_PROVIDER_ISOLATION", "CHARIOX_MANAGED_PROVIDER_ISOLATION_ACTIVE", "CHARIOX_MANAGED_PROVIDER_BWRAP", "CHARIOX_MANAGED_PROVIDER_HOME", "CHARIOX_SLICE_ROOT", "CHARIOX_SLICE_DOCKER_BROKER_SOCKET", "CHARIOX_SLICE_DOCKER_BROKER_FD", "CHARIOX_SLICE_DOCKER_BROKER_REQUIRED", "CHARIOX_RELAY_TOKEN", "CHARIOX_CLOUD_RELAY_CONFIG_JSON", "CHARIOX_CLOUD_RELAY_CONFIG_PATH", "CHARIOX_DAEMON_ID", "CHARIOX_MACHINE_ID", "CHARIOX_DAEMON_ALIAS", "CHARIOX_MACHINE_ALIAS", "CHARIOX_KERNEL_LOCAL_AUTH_TOKEN", "CHARIOX_KERNEL_LOCAL_AUTH_TOKEN_FILE", "CHARIOX_LOG_DIR", "CHARIOX_PUBLICATION_CONTROL_STATE_DIR", "CHARIOX_DAEMON_SOCKET", "CHARIOX_SESSION_HISTORY_DIR", "CHARIOX_RELAY_URL", "CHARIOX_MANAGED_SLICE_RELAY_OWNER_PUBLIC_KEY", "CHARIOX_KERNEL_RUNTIME_ROLE", "CHARIOX_REMOTE_LEASE_CAPACITY", "CHARIOX_LEASE_WORKER_HOME_CALLER", "CHARIOX_SLICE_OWNER_MACHINE_ID", "CHARIOX_AEDS_URL", "CHARIOX_EVENT_ENVIRONMENT_ID", "CHARIOX_EVENT_REGISTRY_URL", "CHARIOX_AEGS_MANAGEMENT_TARGETS_FILE", "CHARIOX_AEGS_MANAGEMENT_TARGETS_JSON"]
 // The stop deadline's SIGKILL completes a stop systemd asked for (never restarted); any other
 // SIGKILL is a failure, restarted (deploy/local-linux/chariox-kernel.service).
+// Stop signals the kernel only: its shutdown stops Apps as stopped, so they come back after a
+// restart. App programs that systemd ends itself count as failed and stay down.
 export function unitFor(home, r, root, kernelPath = "usr/local/bin/chariox-kernel", serviceEnvironment = {}) {
   const additionalEnvironment = Object.entries(serviceEnvironment).map(([key, value]) => `Environment=${quote(`${key}=${value}`)}\n`).join("")
-  return `[Unit]\nDescription=Chariox machine ${r.installId}\n\n[Service]\nType=simple\nEnvironment=${quote(`HOME=${home}`)}\nEnvironment=${quote(`CHARIOX_HOME=${home}/.chariox/dev/machines/${r.installId}`)}\nEnvironment=${quote(`PATH=${process.env.PATH}`)}\nEnvironment=CHARIOX_KERNEL_HOST=127.0.0.1\nEnvironment=CHARIOX_KERNEL_PORT=${r.port}\nEnvironment=CHARIOX_MCP_HOST=127.0.0.1\nEnvironment=CHARIOX_MCP_PORT=${r.port + 1}\n${additionalEnvironment}UnsetEnvironment=${isolatedKernelEnvironment.join(" ")}\nExecStart=${quote(`${root}/current/${kernelPath}`)}\nDelegate=yes\nDelegateSubgroup=kernel\nSuccessExitStatus=SIGKILL\nRestartForceExitStatus=SIGKILL\nMemoryMin=2G\nRestart=on-failure\nRestartSec=3\n\n[Install]\nWantedBy=default.target\n`
+  return `[Unit]\nDescription=Chariox machine ${r.installId}\n\n[Service]\nType=simple\nEnvironment=${quote(`HOME=${home}`)}\nEnvironment=${quote(`CHARIOX_HOME=${home}/.chariox/dev/machines/${r.installId}`)}\nEnvironment=${quote(`PATH=${process.env.PATH}`)}\nEnvironment=CHARIOX_KERNEL_HOST=127.0.0.1\nEnvironment=CHARIOX_KERNEL_PORT=${r.port}\nEnvironment=CHARIOX_MCP_HOST=127.0.0.1\nEnvironment=CHARIOX_MCP_PORT=${r.port + 1}\n${additionalEnvironment}UnsetEnvironment=${isolatedKernelEnvironment.join(" ")}\nExecStart=${quote(`${root}/current/${kernelPath}`)}\nDelegate=yes\nDelegateSubgroup=kernel\nKillMode=mixed\nSuccessExitStatus=SIGKILL\nRestartForceExitStatus=SIGKILL\nMemoryMin=2G\nRestart=on-failure\nRestartSec=3\n\n[Install]\nWantedBy=default.target\n`
 }
 async function verifyImage(image, digest, pins, stage) {
   await command("node", [join(stage, "verify-rootfs.mjs"), image, digest, join(pins, "release-public-pin"), join(pins, "builder-public-pin")])
@@ -171,6 +139,26 @@ async function serviceState(serviceManager, service) {
   if (!["active", "inactive", "failed"].includes(fields.ActiveState) || !["enabled", "disabled", "not-found", ""].includes(fields.UnitFileState)) fail("cannot prove prior service state")
   return { active: fields.ActiveState === "active", enabled: fields.UnitFileState === "enabled" }
 }
+// The running kernel raises its own MemoryMin with `systemctl --user set-property --runtime`, and systemd keeps that in this
+// one file until the machine restarts. Setup accepts exactly that addition to its service, and no other.
+const userControl = () => `/run/user/${process.getuid()}/systemd/user.control`
+const ownMemoryMin = (control, service) => join(control, `${service}.d`, "50-MemoryMin.conf")
+async function onlyOwnMemoryMin(paths, control, service) {
+  if (!paths) return
+  const own = ownMemoryMin(control, service)
+  const accepted = paths === own && await (async () => {
+    await directory(control, false); await directory(dirname(own), false)
+    return /^(#[^\n\\]*\n)*\[Service\]\nMemoryMin=\d+\n+$/.test((await regular(own, 4096)).toString())
+  })().catch(() => false)
+  if (!accepted) fail(`${service} has settings that Setup did not write: ${paths}. Move them away, run "systemctl --user daemon-reload" and start Setup again`)
+}
+async function removeOwnMemoryMin(control, service) {
+  const own = ownMemoryMin(control, service)
+  if (!await metadata(own)) return
+  await onlyOwnMemoryMin(own, control, service)
+  await rm(own)
+  await rmdir(dirname(own)).catch(error => { if (error.code !== "ENOTEMPTY") throw error })
+}
 // A durable removal intent is written only after validating and stopping the owned install.
 async function pendingRemoval(root, marker, serviceManager) {
   const path = join(root, "removal.json")
@@ -181,15 +169,16 @@ async function pendingRemoval(root, marker, serviceManager) {
   return true
 }
 // MP-08 / MP-11: absence is a read-only target fact, never inferred from a connection failure.
-async function inspectMachine(r, home, stage, serviceManager) {
+async function inspectMachine(r, home, stage, serviceManager, control) {
   const parent = await existingTree(home, ".local/share/chariox/machines")
-  if (parent && await metadata(join(parent, `.${r.installId}.lock`))) installLocked(join(parent, `.${r.installId}.lock`))
+  if (parent) await requireUnlocked(join(parent, `.${r.installId}.lock`))
   const unitDir = await existingTree(home, ".config/systemd/user")
   const root = parent ? join(parent, r.installId) : null
   const service = `chariox-machine-${r.installId}.service`, unit = unitDir ? join(unitDir, service) : null
   const info = await serviceManager(["show",service,"--property=LoadState","--property=FragmentPath","--property=DropInPaths"],true)
   const fields = Object.fromEntries(info.trim().split("\n").map(line => line.split(/=(.*)/s).slice(0,2)))
-  if (!Object.hasOwn(fields,"DropInPaths") || !Object.hasOwn(fields,"FragmentPath") || fields.DropInPaths) fail("cannot prove install ownership")
+  if (!Object.hasOwn(fields,"DropInPaths") || !Object.hasOwn(fields,"FragmentPath")) fail("cannot prove install ownership")
+  await onlyOwnMemoryMin(fields.DropInPaths, control, service)
   if (!root || !await metadata(root)) {
     if (fields.LoadState !== "not-found" || fields.FragmentPath || (unit && await metadata(unit))) foreignUnit()
     return { installId:r.installId,status:"absent" }
@@ -214,13 +203,13 @@ async function portsFree(r) {
   try { await portFree(r.port + 1) }
   catch (error) { if (error.exitCode === 76) error.exitCode = 78; throw error }
 }
-async function preflightMachine(r, home, stage, serviceManager) {
-  const prior = await inspectMachine(r, home, stage, serviceManager)
+async function preflightMachine(r, home, stage, serviceManager, control) {
+  const prior = await inspectMachine(r, home, stage, serviceManager, control)
   if (prior.status === "absent") await portsFree(r)
   return prior
 }
-// serviceManager is a test seam, never supplied by serialized requests or environment flags.
-export async function runMachine(r, { home = process.env.HOME, stage = here, enrollment, enrollKernel, kernelCommand, releaseAdapter, serviceDefinition, prepareServiceEnvironment, servicePersistence = ensureSystemdUserPersistence, agentConfinement = ensureBubblewrap, serviceManager = (args, capture) => command("systemctl", ["--user", ...args], capture) } = {}) {
+// serviceManager and control are test seams, never supplied by serialized requests or environment flags.
+export async function runMachine(r, { home = process.env.HOME, stage = here, enrollment, enrollKernel, kernelCommand, releaseAdapter, serviceDefinition, prepareServiceEnvironment, hostPreparation = prepareHost, control = userControl(), serviceManager = (args, capture) => command("systemctl", ["--user", ...args], capture) } = {}) {
   validateRequest(r)
   const verify = releaseAdapter?.verify ?? verifyImage
   const kernelPath = releaseAdapter?.kernelPath ?? "usr/local/bin/chariox-kernel"
@@ -232,11 +221,10 @@ export async function runMachine(r, { home = process.env.HOME, stage = here, enr
   await directory(home, false)
   if (["inspect", "preflight"].includes(r.action)) {
     if (releaseAdapter || serviceDefinition) fail("inspection requires the original image/service contract")
-    return r.action === "preflight" ? preflightMachine(r, home, stage, serviceManager) : inspectMachine(r, home, stage, serviceManager)
+    return r.action === "preflight" ? preflightMachine(r, home, stage, serviceManager, control) : inspectMachine(r, home, stage, serviceManager, control)
   }
   if (!serviceDefinition && ["start", "upgrade", "repair"].includes(r.action)) {
-    await servicePersistence()
-    await agentConfinement()
+    await hostPreparation()
   }
   const service = serviceDefinition?.name ?? `chariox-machine-${r.installId}.service`
   const renderUnit = environment => serviceDefinition?.render(home, r, root, kernelPath) ?? unitFor(home, r, root, kernelPath, environment)
@@ -254,15 +242,18 @@ export async function runMachine(r, { home = process.env.HOME, stage = here, enr
     if (binding.format !== FORMAT || binding.installId !== r.installId || binding.port !== r.port || binding.service !== service) fail("kernel state belongs to another installation")
   }
   const lock = join(installParent, `.${r.installId}.lock`)
-  await mkdir(lock, { mode: 0o700 }).catch(error => {
-    if (error.code !== "EEXIST") throw error
-    installLocked(lock)
-  })
+  await takeLock(lock)
   let scratch
   try {
-    const info = await serviceManager(["show", service, "--property=LoadState", "--property=FragmentPath", "--property=DropInPaths"], true)
-    const fields = Object.fromEntries(info.trim().split("\n").map(line => line.split(/=(.*)/s).slice(0, 2)))
-    if (!["not-found", "loaded"].includes(fields.LoadState) || !Object.hasOwn(fields, "FragmentPath") || !Object.hasOwn(fields, "DropInPaths") || fields.DropInPaths) fail("working systemd --user with no unit overrides is required")
+    const show = async () => Object.fromEntries((await serviceManager(["show", service, "--property=LoadState", "--property=FragmentPath", "--property=DropInPaths"], true)).trim().split("\n").map(line => line.split(/=(.*)/s).slice(0, 2)))
+    let fields = await show()
+    // A removal cut off before systemd's reload leaves it a setting whose file is already gone.
+    if (fields.DropInPaths === ownMemoryMin(control, service) && !await metadata(fields.DropInPaths)) {
+      await serviceManager(["daemon-reload"])
+      fields = await show()
+    }
+    if (!["not-found", "loaded"].includes(fields.LoadState) || !Object.hasOwn(fields, "FragmentPath") || !Object.hasOwn(fields, "DropInPaths")) fail("a working systemd --user is required")
+    await onlyOwnMemoryMin(fields.DropInPaths, control, service)
     const rootMeta = await metadata(root)
     let marker, removing = false
     if (rootMeta) {
@@ -314,6 +305,7 @@ export async function runMachine(r, { home = process.env.HOME, stage = here, enr
           await writeFile(join(root, "removal.json"), JSON.stringify(marker), { mode: 0o600, flag: "wx" })
         }
         if (await metadata(unitPath)) await rm(unitPath)
+        await removeOwnMemoryMin(control, service)
         await serviceManager(["daemon-reload"])
         // This marked root contains release bytes/public pins only; mutable runtime state is separate and retained.
         await rm(root, { recursive: true })

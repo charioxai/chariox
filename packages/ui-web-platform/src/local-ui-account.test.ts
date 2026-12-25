@@ -12,14 +12,17 @@ const refusal = (message: string) => new Error(`local transport \`sign in from t
 /** An account whose kernel gives `answers` in turn; the page's waits end when `tick` is called. `link`: how the way to the kernel is. */
 function page(answers: unknown[], link: { linkUp?: () => Promise<void>; ready?: () => Promise<void> } = {}) {
   const sent: Record<string, unknown>[] = []
+  const looks: Record<string, unknown>[] = []
   const waits: { readonly ms: number; readonly end: () => void }[] = []
   const ended: string[] = []
   let time = 0
   const account = localUiAccount({
-    cloudOrigin, now: () => time, changed: account => { ended.push(account) },
+    cloudOrigin, now: () => time, changed: (account, bringAlong) => { ended.push(bringAlong ? `${account}, everything along` : account) },
     wait: ms => new Promise(end => { waits.push({ ms, end }) }),
     linkUp: link.linkUp ?? (async () => {}), ready: link.ready ?? (async () => {}),
     async request(request) {
+      // What other accounts have here is asked beside the sign-in and has its own tests.
+      if ("AccountJoin" in request) { looks.push(request); throw new Error("unknown variant `AccountJoin`") }
       sent.push(request)
       const next = answers.shift()
       if (next instanceof Error) throw next
@@ -27,7 +30,7 @@ function page(answers: unknown[], link: { linkUp?: () => Promise<void>; ready?: 
     },
   })
   const settle = () => new Promise(resolve => setTimeout(resolve, 0))
-  return { account, sent, waits, ended, reloads: () => ended.length, setTime: (value: number) => { time = value }, tick: async () => { waits.shift()!.end(); await settle() }, settle }
+  return { account, sent, looks, waits, ended, reloads: () => ended.length, setTime: (value: number) => { time = value }, tick: async () => { waits.shift()!.end(); await settle() }, settle }
 }
 const signedOut = async (answers: unknown[]) => { const open = page([refusal("not linked"), ...answers]); await open.account.read(); return open }
 
@@ -143,4 +146,19 @@ test("an account that never connected is connected once", async () => {
   await open.account.read()
   assert.deepEqual(open.sent[1], { ConnectCloudRelay: null })
   assert.equal(open.account.state.get().phase, "signed-in")
+})
+
+test("the wish to bring everything along goes with the sign-in it was made for", async () => {
+  const open = await signedOut([started, started, polled("approved")])
+  assert.deepEqual(open.looks, [{ AccountJoin: { action: "look" } }], "asked once it is known who is signed in")
+  await open.account.signIn(true)
+  open.account.cancel()
+  await open.account.signIn()
+  await open.tick()
+  await open.tick()
+  assert.deepEqual(open.ended, ["signed-in"], "a cancelled one leaves nothing behind")
+  const along = await signedOut([started, polled("approved")])
+  await along.account.signIn(true)
+  await along.tick()
+  assert.deepEqual(along.ended, ["signed-in, everything along"])
 })

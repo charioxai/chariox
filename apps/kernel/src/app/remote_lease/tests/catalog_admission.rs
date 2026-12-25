@@ -1,8 +1,12 @@
 use super::*;
+use crate::app::DaemonApp;
+use crate::error::DaemonError;
+use crate::execution_lease::LeasedAgent;
 use crate::extension::{
     ExtensionAuthority, ExtensionDefinitionOrigin, ExtensionExecutionLocation, ExtensionKind,
     RemoteExtensionManifest, RemoteExtensionTool,
 };
+use crate::provider::ProviderRunState;
 use crate::provider::{LaunchProviderRequest, RuntimeProviderRun};
 
 fn catalog(revision: &str) -> RemoteExtensionManifest {
@@ -114,7 +118,7 @@ fn changed_catalog_does_not_queue_a_prompt_on_the_busy_old_provider() {
     assert!(matches!(
         result,
         Err(DaemonError::LocalTransport {
-            operation: "remote runtime tool catalog reload",
+            operation: crate::transport::relay_peer::LEASED_TURN_STILL_RUNNING_OPERATION,
             ..
         })
     ));

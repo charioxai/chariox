@@ -14,7 +14,7 @@ import {
   startKernelDeviceLock,
   type DeviceLockRequest,
 } from "./kernel-lock.js"
-import { parseLockScreenCards } from "./lock-screen-cards.js"
+import { parseLockScreenCards, parseLockScreenSound } from "./lock-screen-cards.js"
 
 const kernel = (connectivity: unknown) => ({ id: "k-phone", name: "mobian", connectivity }) as unknown as OutlineKernel
 
@@ -193,4 +193,12 @@ test("parseDeviceLockState parses protocol 1041 do_not_disturb and keeps LockSta
   assert.deepEqual(parseLockScreenCards(dnd.cards), [])
   assert.deepEqual(parseLockScreenCards(undefined), [])
   assert.deepEqual(parseLockScreenCards({ card_id: "not-a-list" }), [])
+})
+
+test("LockState.sound (protocol 1073) reaches the lock screen as sent, and only a named sound is shown", () => {
+  const lock = { pin_configured: true, locked: true, chariox_locked: true, shell_locked: false, screen_blanked: false, failed_attempts: 0, enforced_for_client: true }
+  const heard = (sound: unknown) => parseLockScreenSound(deviceLockResource.sanitize({ result: { op: "lock", lock: { ...lock, sound } } })?.sound)
+  assert.deepEqual(heard({ title: "One", line: "The Tones", playing: true }), { title: "One", line: "The Tones", playing: true })
+  assert.deepEqual(heard({ title: "One", playing: false }), { title: "One", playing: false })
+  for (const wrong of [undefined, null, "One", { title: " ", playing: true }, { title: "One" }]) assert.equal(heard(wrong), null)
 })

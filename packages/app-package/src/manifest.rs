@@ -164,6 +164,11 @@ pub struct Capabilities {
     /// Requires Node broker contract 1.2.0 (`RequiredFeature::TcpTls`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tcp: Option<TcpAccess>,
+    /// The provider sign-ins the App offers, each with the only rights it asks
+    /// for and the only servers it is used with. Whoever starts one names it by
+    /// its id and brings nothing else than the account.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sign_in: Vec<SignIn>,
     /// Voice capabilities the App requires (for example `duplex`). Omitted when
     /// empty so manifests without voice requirements stay byte-identical.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -171,6 +176,31 @@ pub struct Capabilities {
     /// Access to this machine's kernel Camera device service (built-in Camera App).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub device_camera: bool,
+    /// Plays songs of a chosen folder and internet stations on this machine (built-in Music App).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub device_sound: bool,
+    /// The person's contacts, which the App reads through the kernel and never changes. Omitted when absent, so
+    /// older manifests stay byte-identical.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contacts: Option<ContactsAccess>,
+}
+
+/// What an App may do with the person's contacts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ContactsAccess {
+    Read,
+}
+
+impl Capabilities {
+    /// A signed way to reach something outside this machine: a website, a mail server, a
+    /// connected service, or a push to a remote repository.
+    pub fn leaves_the_machine(&self) -> bool {
+        !self.network.is_empty()
+            || !self.connections.is_empty()
+            || self.tcp.is_some()
+            || self.workspace.is_some()
+    }
 }
 
 /// Orthogonal voice capabilities a provider can advertise and an App can require.
@@ -224,6 +254,34 @@ pub struct TcpAccess {
     #[serde(default)]
     pub allow_start_tls: bool,
 }
+
+/// One provider sign-in of an App (`capabilities.signIn`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SignIn {
+    pub id: String,
+    /// The provider whose page the person signs in on, for example `google`.
+    pub provider: String,
+    /// The App's label for the account the sign-in connects.
+    pub credential: String,
+    pub scopes: Vec<String>,
+    pub endpoints: Vec<SignInEndpoint>,
+}
+
+/// A server a sign-in is used with. TLS always: from the start, or after the
+/// greeting with `starttls`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SignInEndpoint {
+    pub host: String,
+    pub port: u16,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub starttls: bool,
+}
+
+const MAX_SIGN_INS: usize = 16;
+const MAX_SIGN_IN_SCOPES: usize = 16;
+const MAX_SIGN_IN_ENDPOINTS: usize = 8;
 
 fn default_true() -> bool {
     true
@@ -636,6 +694,7 @@ impl Capabilities {
         if let Some(tcp) = &self.tcp {
             tcp.validate()?;
         }
+        self.validate_sign_ins()?;
         if self.network.len() > 64 {
             return Err(invalid_manifest("too many network destinations"));
         }
@@ -652,6 +711,76 @@ impl Capabilities {
         }
         Ok(())
     }
+
+    fn validate_sign_ins(&self) -> Result<()> {
+        if self.sign_in.is_empty() {
+            return Ok(());
+        }
+        let Some(tcp) = &self.tcp else {
+            return Err(invalid_manifest("signIn requires the tcp capability"));
+        };
+        let label = |text: &str| {
+            !text.is_empty()
+                && text.len() <= 64
+                && text
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        };
+        let mut ids = BTreeSet::new();
+        for sign_in in &self.sign_in {
+            if !label(&sign_in.id)
+                || !label(&sign_in.provider)
+                || !label(&sign_in.credential)
+                || !ids.insert(&sign_in.id)
+                || self.sign_in.len() > MAX_SIGN_INS
+            {
+                return Err(invalid_manifest(
+                    "signIn must hold up to 16 entries with unique ids and lowercase labels",
+                ));
+            }
+            unique(&sign_in.scopes)?;
+            if sign_in.scopes.is_empty()
+                || sign_in.scopes.len() > MAX_SIGN_IN_SCOPES
+                || !sign_in.scopes.iter().all(|scope| {
+                    !scope.is_empty()
+                        && scope.len() <= 256
+                        && scope.bytes().all(|b| b.is_ascii_graphic())
+                })
+            {
+                return Err(invalid_manifest("signIn.scopes must hold 1 to 16 rights"));
+            }
+            unique(&sign_in.endpoints)?;
+            if sign_in.endpoints.is_empty()
+                || sign_in.endpoints.len() > MAX_SIGN_IN_ENDPOINTS
+                || !sign_in.endpoints.iter().all(|endpoint| {
+                    server_name(&endpoint.host)
+                        && tcp.allowed_ports.contains(&endpoint.port)
+                        && (!endpoint.starttls || tcp.allow_start_tls)
+                })
+            {
+                return Err(invalid_manifest(
+                    "signIn.endpoints must hold 1 to 8 full server names on tcp.allowedPorts",
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A full lowercase DNS name: no address, no wildcard, no single label.
+fn server_name(host: &str) -> bool {
+    host.len() <= 253
+        && host.contains('.')
+        && host.bytes().any(|b| b.is_ascii_lowercase())
+        && host.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        })
 }
 
 impl Migrations {
@@ -1008,6 +1137,9 @@ impl Manifest {
         }
         if !self.capabilities.voice.is_empty() {
             return Err(invalid("voice needs a v2 App"));
+        }
+        if self.capabilities.contacts.is_some() {
+            return Err(invalid("contacts needs a v2 App"));
         }
         if let Some(migrations) = &self.migrations {
             migrations.validate(limits, javascript_path)?;
@@ -1552,6 +1684,48 @@ mod ui_and_harness_tests {
     }
 
     #[test]
+    fn sign_ins_name_full_servers_on_allowed_ports() {
+        let base = serde_json::json!({
+            "tcp": {"allowedPorts": [465, 993], "allowDynamicHosts": true},
+            "signIn": [{
+                "id": "google", "provider": "google", "credential": "mail-account",
+                "scopes": ["https://mail.google.com/"],
+                "endpoints": [{"host": "imap.gmail.com", "port": 993}]
+            }]
+        });
+        let check = |path: &str, value: serde_json::Value| {
+            let mut capabilities = base.clone();
+            *capabilities.pointer_mut(path).unwrap() = value;
+            serde_json::from_value::<Capabilities>(capabilities)
+                .unwrap()
+                .validate()
+                .is_ok()
+        };
+        assert!(check("/signIn/0/id", "google".into()));
+        for (path, value) in [
+            ("/tcp", serde_json::Value::Null),
+            ("/signIn/0/id", "".into()),
+            ("/signIn/0/provider", "Google".into()),
+            ("/signIn/0/scopes", serde_json::json!([])),
+            ("/signIn/0/scopes/0", "two rights".into()),
+            ("/signIn/0/endpoints", serde_json::json!([])),
+            ("/signIn/0/endpoints/0/host", "*.gmail.com".into()),
+            ("/signIn/0/endpoints/0/host", "127.0.0.1".into()),
+            ("/signIn/0/endpoints/0/host", "localhost".into()),
+            ("/signIn/0/endpoints/0/port", 25.into()),
+        ] {
+            assert!(!check(path, value.clone()), "{path} {value}");
+        }
+        let mut twice = base.clone();
+        let entry = twice["signIn"][0].clone();
+        twice["signIn"].as_array_mut().unwrap().push(entry);
+        assert!(serde_json::from_value::<Capabilities>(twice)
+            .unwrap()
+            .validate()
+            .is_err());
+    }
+
+    #[test]
     fn ui_links_validate_routes_https_matchers_and_bound_params() {
         let valid = Ui {
             entry: "ui/index.html".into(),
@@ -1731,6 +1905,26 @@ mod voice_capability_tests {
     fn an_app_without_voice_keeps_its_manifest_bytes() {
         let json = serde_json::to_string(&Capabilities::default()).unwrap();
         assert!(!json.contains("voice"), "{json}");
+    }
+
+    #[test]
+    fn contacts_can_only_be_read_and_only_by_a_v2_app() {
+        let json = serde_json::to_string(&Capabilities::default()).unwrap();
+        assert!(!json.contains("contacts"), "{json}");
+        let read: Capabilities =
+            serde_json::from_value(serde_json::json!({ "contacts": "read" })).unwrap();
+        assert_eq!(read.contacts, Some(ContactsAccess::Read));
+        for more in ["write", "readwrite", ""] {
+            let more = serde_json::json!({ "contacts": more });
+            assert!(serde_json::from_value::<Capabilities>(more).is_err());
+        }
+        let mut manifest = v1_manifest(Vec::new());
+        manifest.capabilities = read;
+        let error = manifest.validate(&Limits::default()).unwrap_err();
+        assert!(
+            error.message.contains("contacts needs a v2 App"),
+            "{error:?}"
+        );
     }
 }
 

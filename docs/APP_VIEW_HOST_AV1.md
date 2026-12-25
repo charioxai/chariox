@@ -256,6 +256,23 @@ non-configurable guest APIs validated at both the guest boundary and the trusted
     CSS pixel size (`120..1200`), sending `chariox.ui.setAgentPane` over the private
     port (rejecting invalid hints with `INVALID_AGENT_PANE`). Trusted chrome enforces
     user override precedence outside the iframe.
+- **Choosing one of the person's agents (`window.chariox.ui`):**
+  - `pickAgent()` asks the client to show the person its own agent list over the App's
+    window (the same rows, search and filters as the agents panel, for the person's own
+    machines). It resolves with the one chosen agent
+    (`{id, kind: "assistant" | "agent", name, roomId, roomName}`, and `machineId` and
+    `machineName` when the agent is on another machine than the App) or `null` when the
+    person closed the list. The App passes `machineId` and `roomId` on to `agents.prompt`,
+    which answers `MACHINE_UNREACHABLE` (retryable, safe to repeat under one
+    `idempotencyKey`) while that machine is off. The page never gets the list. Only trusted Apps may ask
+    (`AGENT_PICK_NOT_ALLOWED`); one list is open at a time (`AGENT_PICK_OPEN`).
+    The first time the person chooses an agent for this App, the client also asks whether
+    the App may message it (`SetAppAgentPermission`) and returns the agent only after
+    Allow, so `agents.prompt` to it does not ask again later. An App that messages an agent
+    it got another way still raises the first-use card.
+    `pickAgent({ id, machineId? })` asks about one agent the App already has, for example
+    after `PERMISSION_REQUIRED`: the question comes without the list, an agent that is
+    already allowed comes back at once, and the list opens when that agent isn't there.
 - **Deep-link navigation (`window.chariox.onNavigate`):**
   - `onNavigate(fn)` delivers frozen `{route, params}` payloads from host
     `chariox.app-view.navigate` messages, buffering initial route(s) emitted before the

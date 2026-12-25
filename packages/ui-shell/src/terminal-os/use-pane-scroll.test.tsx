@@ -1,0 +1,374 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+import "./test-dom.js"
+import assert from "node:assert/strict"
+import test, { type TestContext } from "node:test"
+import { act, useRef } from "react"
+import { createRoot } from "react-dom/client"
+import { usePaneScroll } from "./use-pane-scroll.js"
+
+;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
+
+interface LayoutModel {
+  paneTop: number
+  clientWidth: number
+  clientHeight: number
+  paddingTop: number
+  paddingBottom: number
+  turnOffsetTop: number
+  turnHeight: number
+}
+
+function box(top: number, width: number, height: number): DOMRect {
+  return {
+    x: 0,
+    y: top,
+    top,
+    left: 0,
+    width,
+    height,
+    right: width,
+    bottom: top + height,
+    toJSON: () => ({ x: 0, y: top, top, left: 0, width, height, right: width, bottom: top + height }),
+  }
+}
+
+function installFrameStub(t: TestContext) {
+  const view = document.defaultView as Window & {
+    requestAnimationFrame?: (cb: FrameRequestCallback) => number
+    cancelAnimationFrame?: (id: number) => void
+  }
+  const prevRaf = view.requestAnimationFrame
+  const prevCancel = view.cancelAnimationFrame
+  let nextId = 1
+  const queue = new Map<number, FrameRequestCallback>()
+  view.requestAnimationFrame = cb => {
+    const id = nextId++
+    queue.set(id, cb)
+    return id
+  }
+  view.cancelAnimationFrame = id => { queue.delete(id) }
+  t.after(() => {
+    view.requestAnimationFrame = prevRaf
+    view.cancelAnimationFrame = prevCancel
+  })
+  return {
+    flush: () => {
+      const pending = [...queue.values()]
+      queue.clear()
+      for (const cb of pending) cb(0)
+    },
+  }
+}
+
+interface PaneController {
+  readonly layout: LayoutModel
+  scrollTop: number
+  pane: HTMLDivElement | null
+  attachPane: (node: HTMLDivElement | null) => void
+  attachTurn: (node: HTMLElement | null) => void
+  attachPrompt: (node: HTMLElement | null) => void
+}
+
+function createPaneController(layout: LayoutModel): PaneController {
+  const ctrl: PaneController = {
+    layout,
+    scrollTop: 0,
+    pane: null,
+    attachPane(node) {
+      if (!node || node === ctrl.pane) return
+      ctrl.pane = node
+      const reserveHeight = () => {
+        const reserve = node.querySelector<HTMLElement>(".ap-reserve")
+        return Number.parseFloat(reserve?.style.height || "0") || 0
+      }
+      Object.defineProperty(node, "clientWidth", { configurable: true, get: () => ctrl.layout.clientWidth })
+      Object.defineProperty(node, "clientHeight", { configurable: true, get: () => ctrl.layout.clientHeight })
+      Object.defineProperty(node, "scrollHeight", {
+        configurable: true,
+        get: () => {
+          const turn = node.querySelector(".ap-turn")
+          if (!turn) return ctrl.layout.clientHeight
+          const content = ctrl.layout.turnOffsetTop + ctrl.layout.turnHeight + reserveHeight() + ctrl.layout.paddingBottom
+          return Math.max(ctrl.layout.clientHeight, content)
+        },
+      })
+      Object.defineProperty(node, "scrollTop", {
+        configurable: true,
+        get: () => ctrl.scrollTop,
+        set: (value: number) => {
+          const max = Math.max(0, node.scrollHeight - node.clientHeight)
+          ctrl.scrollTop = Math.max(0, Math.min(Number(value) || 0, max))
+        },
+      })
+      node.scrollTo = ((arg?: ScrollToOptions | number, y?: number) => {
+        const top = typeof arg === "number" ? (y ?? 0) : (arg?.top ?? 0)
+        node.scrollTop = top
+      }) as HTMLElement["scrollTo"]
+      node.style.paddingTop = `${ctrl.layout.paddingTop}px`
+      node.style.paddingBottom = `${ctrl.layout.paddingBottom}px`
+      node.getBoundingClientRect = () => box(ctrl.layout.paneTop, ctrl.layout.clientWidth, ctrl.layout.clientHeight)
+    },
+    attachTurn(node) {
+      if (!node) return
+      Object.defineProperty(node, "offsetHeight", { configurable: true, get: () => ctrl.layout.turnHeight })
+      node.getBoundingClientRect = () => box(ctrl.layout.paneTop + ctrl.layout.turnOffsetTop - ctrl.scrollTop, ctrl.layout.clientWidth, ctrl.layout.turnHeight)
+    },
+    attachPrompt(node) {
+      if (!node) return
+      node.getBoundingClientRect = () => box(ctrl.layout.paneTop + ctrl.layout.turnOffsetTop + 8 - ctrl.scrollTop, ctrl.layout.clientWidth, Math.min(ctrl.layout.turnHeight, 44))
+    },
+  }
+  return ctrl
+}
+
+function Harness(props: {
+  readonly revision: string
+  readonly turnId: string | undefined
+  readonly live: boolean
+  readonly onlyTurn: boolean
+  readonly showPrompt: boolean
+  readonly ctrl: PaneController
+}) {
+  const area = useRef<HTMLDivElement | null>(null)
+  const follow = usePaneScroll(area, props.revision, props.turnId, props.live, props.revision, props.onlyTurn)
+  return (
+    <div
+      ref={node => { area.current = node; props.ctrl.attachPane(node) }}
+      className="agent-terminal ap"
+      {...follow.events}
+    >
+      <p className="ap-start">Start of conversation</p>
+      {props.turnId ? (
+        <article ref={props.ctrl.attachTurn} className="ap-turn live latest" data-turn-id={props.turnId}>
+          {props.showPrompt ? <div ref={props.ctrl.attachPrompt} className="pane-transcript-prompt" data-turn-prompt>First message</div> : null}
+        </article>
+      ) : null}
+      <div className="ap-reserve" aria-hidden="true" />
+    </div>
+  )
+}
+
+test("Row 1647: first message stays unclipped when prompt renders after turn opens and pane resizes after 2s", async t => {
+  const frames = installFrameStub(t)
+  const realNow = Date.now
+  let now = 1_000_000
+  Date.now = () => now
+  t.after(() => { Date.now = realNow })
+
+  const container = document.createElement("div")
+  document.body.append(container)
+  const root = createRoot(container)
+  t.after(async () => { await act(async () => root.unmount()); container.remove() })
+
+  const ctrl = createPaneController({
+    paneTop: 112,
+    clientWidth: 1000,
+    clientHeight: 657,
+    paddingTop: 4,
+    paddingBottom: 12,
+    turnOffsetTop: 46,
+    turnHeight: 116,
+  })
+
+  // 1. Empty new conversation: wasAtEnd becomes true.
+  await act(async () => {
+    root.render(<Harness revision="r0" turnId={undefined} live={false} onlyTurn={false} showPrompt={false} ctrl={ctrl} />)
+    frames.flush()
+  })
+
+  // 2. First turn opens before [data-turn-prompt] is mounted (exact live sequence).
+  await act(async () => {
+    root.render(<Harness revision="r1" turnId="turn-1" live={true} onlyTurn={true} showPrompt={false} ctrl={ctrl} />)
+    frames.flush()
+  })
+
+  // 3. Prompt mounts near top of pane (turnOffsetTop = 46 < clientHeight / 3).
+  await act(async () => {
+    root.render(<Harness revision="r2" turnId="turn-1" live={true} onlyTurn={true} showPrompt={true} ctrl={ctrl} />)
+    frames.flush()
+  })
+
+  // 4. More than 2s passes (scrollingUntil expires) and composer shrinks pane (attachment staged / message queued).
+  now += 3_000
+  ctrl.layout.clientHeight = 618
+  await act(async () => {
+    root.render(<Harness revision="r3" turnId="turn-1" live={true} onlyTurn={true} showPrompt={true} ctrl={ctrl} />)
+    frames.flush()
+  })
+
+  const reserve = ctrl.pane!.querySelector<HTMLElement>(".ap-reserve")
+  const prompt = ctrl.pane!.querySelector<HTMLElement>("[data-turn-prompt]")
+  assert.equal(reserve?.style.height ?? "", "", "first turn already near top must not reserve artificial spacer height")
+  assert.equal(ctrl.scrollTop, 0, "pane must stay at top instead of scrolling first message under header")
+  assert.ok(prompt!.getBoundingClientRect().top >= ctrl.pane!.getBoundingClientRect().top, "first message top must remain below pane top")
+})
+
+test("Row 1647: first turn does not cache stays=false when pane has zero height on initial send", async t => {
+  const frames = installFrameStub(t)
+  const realNow = Date.now
+  let now = 2_000_000
+  Date.now = () => now
+  t.after(() => { Date.now = realNow })
+
+  const container = document.createElement("div")
+  document.body.append(container)
+  const root = createRoot(container)
+  t.after(async () => { await act(async () => root.unmount()); container.remove() })
+
+  const ctrl = createPaneController({
+    paneTop: 112,
+    clientWidth: 0,
+    clientHeight: 0,
+    paddingTop: 4,
+    paddingBottom: 12,
+    turnOffsetTop: 46,
+    turnHeight: 292,
+  })
+
+  await act(async () => {
+    root.render(<Harness revision="r0" turnId={undefined} live={false} onlyTurn={false} showPrompt={false} ctrl={ctrl} />)
+    frames.flush()
+  })
+
+  // Send while pane still has 0x0 box.
+  await act(async () => {
+    root.render(<Harness revision="r1" turnId="turn-1" live={true} onlyTurn={true} showPrompt={true} ctrl={ctrl} />)
+    frames.flush()
+  })
+
+  // Layout arrives (long 12-line first message that fits in 657px pane).
+  ctrl.layout.clientWidth = 1000
+  ctrl.layout.clientHeight = 657
+  now += 3_000
+  await act(async () => {
+    root.render(<Harness revision="r2" turnId="turn-1" live={true} onlyTurn={true} showPrompt={true} ctrl={ctrl} />)
+    frames.flush()
+  })
+
+  const reserve = ctrl.pane!.querySelector<HTMLElement>(".ap-reserve")
+  assert.equal(reserve?.style.height ?? "", "", "zero-box send must not lock stays=false once laid out")
+  assert.equal(ctrl.scrollTop, 0, "long first message fitting in pane must stay at scrollTop 0")
+})
+
+test("Row 1647: reserved spacer never lets stale wasAtEnd resume tail-following and clip prompt top", async t => {
+  const frames = installFrameStub(t)
+  const realNow = Date.now
+  let now = 3_000_000
+  Date.now = () => now
+  t.after(() => { Date.now = realNow })
+
+  const container = document.createElement("div")
+  document.body.append(container)
+  const root = createRoot(container)
+  t.after(async () => { await act(async () => root.unmount()); container.remove() })
+
+  // Tall leading notices push turn below clientHeight / 3 so .ap-reserve is legitimately used.
+  const ctrl = createPaneController({
+    paneTop: 112,
+    clientWidth: 1000,
+    clientHeight: 657,
+    paddingTop: 4,
+    paddingBottom: 12,
+    turnOffsetTop: 320,
+    turnHeight: 120,
+  })
+
+  await act(async () => {
+    root.render(<Harness revision="r0" turnId={undefined} live={false} onlyTurn={false} showPrompt={false} ctrl={ctrl} />)
+    frames.flush()
+  })
+
+  await act(async () => {
+    root.render(<Harness revision="r1" turnId="turn-1" live={true} onlyTurn={true} showPrompt={true} ctrl={ctrl} />)
+    frames.flush()
+  })
+
+  now += 3_000
+  ctrl.layout.clientHeight = 618
+  await act(async () => {
+    root.render(<Harness revision="r2" turnId="turn-1" live={true} onlyTurn={true} showPrompt={true} ctrl={ctrl} />)
+    frames.flush()
+  })
+
+  const prompt = ctrl.pane!.querySelector<HTMLElement>("[data-turn-prompt]")
+  assert.ok(
+    prompt!.getBoundingClientRect().top >= ctrl.pane!.getBoundingClientRect().top,
+    `prompt top (${prompt!.getBoundingClientRect().top}) must not clip above pane top (${ctrl.pane!.getBoundingClientRect().top}) while .ap-reserve is active`,
+  )
+})
+
+test("Row 1647: compact phone pane keeps first message unclipped under Start of conversation", async t => {
+  const frames = installFrameStub(t)
+  const realNow = Date.now
+  let now = 4_000_000
+  Date.now = () => now
+  t.after(() => { Date.now = realNow })
+
+  const container = document.createElement("div")
+  document.body.append(container)
+  const root = createRoot(container)
+  t.after(async () => { await act(async () => root.unmount()); container.remove() })
+
+  // Compact phone height with keyboard open: clientHeight 171px, Start of conversation pushes turn to 60px (> 171/3 = 57px).
+  const ctrl = createPaneController({
+    paneTop: 92,
+    clientWidth: 374,
+    clientHeight: 171,
+    paddingTop: 4,
+    paddingBottom: 12,
+    turnOffsetTop: 60,
+    turnHeight: 96,
+  })
+
+  await act(async () => {
+    root.render(<Harness revision="r0" turnId={undefined} live={false} onlyTurn={false} showPrompt={false} ctrl={ctrl} />)
+    frames.flush()
+  })
+
+  await act(async () => {
+    root.render(<Harness revision="r1" turnId="turn-1" live={true} onlyTurn={true} showPrompt={true} ctrl={ctrl} />)
+    frames.flush()
+  })
+
+  now += 3_000
+  await act(async () => {
+    root.render(<Harness revision="r2" turnId="turn-1" live={true} onlyTurn={true} showPrompt={true} ctrl={ctrl} />)
+    frames.flush()
+  })
+
+  const prompt = ctrl.pane!.querySelector<HTMLElement>("[data-turn-prompt]")
+  assert.equal(ctrl.scrollTop, 0, "compact phone first turn must stay at scrollTop 0")
+  assert.ok(prompt!.getBoundingClientRect().top >= ctrl.pane!.getBoundingClientRect().top, "phone first prompt must stay unclipped")
+})
+
+test("Row 1647: a running turn that already fills the pane opens at its end while its prompt is not drawn yet", async t => {
+  const container = document.createElement("div")
+  document.body.append(container)
+  const root = createRoot(container)
+  // Hooks run in this order: the page is taken down while the frame stub is still there.
+  t.after(async () => { await act(async () => root.unmount()); container.remove() })
+  const frames = installFrameStub(t)
+
+  const ctrl = createPaneController({ paneTop: 112, clientWidth: 1000, clientHeight: 657, paddingTop: 4, paddingBottom: 12, turnOffsetTop: 46, turnHeight: 2400 })
+  const atEnd = () => ctrl.pane!.scrollHeight - ctrl.pane!.clientHeight
+
+  // A reloaded page mounts the pane before the transcript is read, then draws the newest parts of the turn without its prompt.
+  await act(async () => {
+    root.render(<Harness revision="r0" turnId={undefined} live={false} onlyTurn={false} showPrompt={false} ctrl={ctrl} />)
+    frames.flush()
+  })
+  await act(async () => {
+    root.render(<Harness revision="r1" turnId="turn-1" live={true} onlyTurn={true} showPrompt={false} ctrl={ctrl} />)
+    frames.flush()
+  })
+  assert.equal(ctrl.scrollTop, atEnd(), "the first drawn parts must show the end of the reply")
+
+  // The rest of the turn and its prompt arrive above.
+  ctrl.layout.turnHeight = 3000
+  await act(async () => {
+    root.render(<Harness revision="r2" turnId="turn-1" live={true} onlyTurn={true} showPrompt={true} ctrl={ctrl} />)
+    frames.flush()
+  })
+  assert.equal(ctrl.scrollTop, atEnd(), "the pane must stay at the end when the prompt is drawn")
+})

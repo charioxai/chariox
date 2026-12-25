@@ -20,6 +20,7 @@ BARE_URL_ERROR_GRACE_SECS = 5.0
 GLASS_REPORT_MARK = "\u2061"
 GLASS_LOCK_MARK = "\u2062"
 GLASS_CALL_MARK = "\u2063"
+GLASS_LISTENS_MARK = "\u2064"
 
 _ERROR_SUBSTRINGS = (
     "chrome-error:",
@@ -329,6 +330,13 @@ class ToplevelWatcher:
         if not titles:
             return None
         return any(GLASS_LOCK_MARK in t for t in titles), any(GLASS_CALL_MARK in t for t in titles)
+
+    def page_listens(self):
+        """Whether the Chariox page says that its lock screen shows "Listening"."""
+        return self._drain() and any(
+            h["done"] and GLASS_REPORT_MARK in h["title"] and GLASS_LISTENS_MARK in h["title"]
+            for h in self._handles.values()
+        )
 
     def browser_status(self):
         """Return True when Chromium maps a valid page, False on error/stuck page, None while loading."""

@@ -60,7 +60,7 @@ await window.chariox.call('probe', { results, violations });
 
 async function runHarness(t, { hostHtml, allowedOrigins, targets }) {
   const keyPair = await crypto.subtle.generateKey('Ed25519', true, ['sign', 'verify']);
-  const packed = await packView({ schema: 'chariox.app.v2', appContractVersion: 2, publisher: { id: 'com.chariox', keyId: 'builtin-1' }, ui: { entry: 'ui/index.html' } },
+  const packed = await packView({ schema: 'chariox.app.v2', appContractVersion: 3, publisher: { id: 'com.chariox', keyId: 'builtin-1' }, ui: { entry: 'ui/index.html' } },
     { schema: 'chariox.app-view-source.v1', rootId: 'app', script: probeScript(targets), style: '' }, keyPair);
   const [clientSrc, bridgeSrc] = await Promise.all(['client.mjs', 'call-bridge.mjs'].map(file => readFile(join(pkgRoot, file), 'utf8')));
   const harness = `<!doctype html><meta charset="utf-8"><body><div id="mount"></div><script type="module">

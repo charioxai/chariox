@@ -1,6 +1,6 @@
 {
-  "local_protocol": 1051,
-  "peer_protocol": 469,
+  "local_protocol": 1100,
+  "peer_protocol": 481,
   "requests": [
     {
       "InspectAppView": {
@@ -20,7 +20,7 @@
       "target_id": "tab-2",
       "generation": "9007199254740993",
       "development": true,
-      "catalog_json": "{\"actions\":[],\"registrations\":[],\"state\":{\"ok\":true,\"value\":{\"count\":1}},\"warnings\":[{\"code\":\"undeclared_control\",\"message\":\"Visible control 'button#missing' has no matching declared action\"}]}"
+      "catalog_json": "{\"actions\":[],\"groups\":[],\"registrations\":[],\"state\":{\"ok\":true,\"value\":{\"count\":1}},\"warnings\":[{\"code\":\"undeclared_control\",\"message\":\"Visible control 'button#missing' has no matching declared action\"}]}"
     }
   }
 }

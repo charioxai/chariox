@@ -95,7 +95,8 @@ function cleanObject(obj) {
 
 export default {
   tools: {
-    view_actions: async () => ({ actions: uiActions }),
+    // The list itself: the kernel compares it with the signed declarations before an agent's action runs.
+    view_actions: async () => uiActions,
     view_state: async () => {
       const res = await camera({ action: 'status' });
       return {
@@ -108,10 +109,12 @@ export default {
       // Keep worker RPC non-blocking: return immediately if already changed, or wait briefly.
       const waitMs = Math.max(0, Math.min(Number(input?.waitMs ?? 0), 250));
       const res = await deviceCamera.waitChange(since, waitMs);
+      const latest = res?.revision ?? since;
       return {
-        latest: res?.revision ?? since,
-        dropped: false,
-        changes: res?.changed ? [{ kind: 'camera_state', revision: res.revision }] : [],
+        latest,
+        // Revisions start again with the kernel: a reader from before that has to read the state again.
+        dropped: latest < since,
+        changes: res?.changed ? [{ seq: latest, delta: { kind: 'camera_state' } }] : [],
       };
     },
     camera_status: async () => camera({ action: 'status' }),
@@ -160,6 +163,8 @@ export default {
     },
     camera_delete_media: async (input) =>
       deviceCamera.call({ action: 'delete_media', path: String(input?.path ?? '') }),
+    camera_undo_delete: async (input) =>
+      deviceCamera.call({ action: 'undo_delete', path: String(input?.path ?? '') }),
     camera_open_view: async (input) => {
       const view = typeof input?.view === 'string' ? input.view : '';
       if (!VIEWS.has(view)) {
@@ -170,8 +175,6 @@ export default {
       viewRequest = { run_id: RUN_ID, seq: (viewRequest?.seq ?? 0) + 1, view, at: Date.now() };
       return { ok: true, view };
     },
-    camera_set_policy: async (input) =>
-      deviceCamera.call({ action: 'set_policy', allow_agents: input?.allow_agents }),
   },
   events: {},
   lifecycle: {

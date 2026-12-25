@@ -3,12 +3,12 @@ import { readFile } from "node:fs/promises"
 import test from "node:test"
 
 const providerAuthControl = await readFile(
-  new URL("../apps/kernel/src/runtime/provider_auth_control.rs", import.meta.url),
+  new URL("../apps/kernel/state/src/runtime/provider_auth_control.rs", import.meta.url),
   "utf8",
 )
 
 const terminalLogin = await readFile(
-  new URL("../apps/kernel/src/runtime/provider_login_terminal.rs", import.meta.url),
+  new URL("../apps/kernel/state/src/runtime/provider_login_terminal.rs", import.meta.url),
   "utf8",
 )
 

@@ -22,7 +22,7 @@ use std::{
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite},
-    sync::{mpsc, oneshot, watch, Semaphore},
+    sync::{mpsc, oneshot, watch, Notify, Semaphore},
     task::JoinHandle,
     time::Instant,
 };
@@ -238,6 +238,8 @@ struct Control {
     sequence: AtomicU64,
     slots: Arc<Semaphore>,
     commands: mpsc::Sender<Call>,
+    /// Wakes the actor after a caller dropped its `CallResponse`.
+    dropped_callers: Arc<Notify>,
     stopped: watch::Sender<bool>,
     limits: PeerLimits,
 }
@@ -272,12 +274,14 @@ impl WorkerPeer {
         let (commands, receiver) = mpsc::channel(limits.pending_calls + limits.queued_calls);
         let (events, event_receiver) = mpsc::channel(limits.queued_frames);
         let (stopped, stop_receiver) = watch::channel(false);
+        let dropped_callers = Arc::new(Notify::new());
         let peer = Self {
             control: Arc::new(Control {
                 generation: generation.clone(),
                 sequence: AtomicU64::new(0),
                 slots: Arc::new(Semaphore::new(limits.pending_calls + limits.queued_calls)),
                 commands,
+                dropped_callers: dropped_callers.clone(),
                 stopped: stopped.clone(),
                 limits,
             }),
@@ -288,6 +292,7 @@ impl WorkerPeer {
             broker,
             limits,
             receiver,
+            dropped_callers,
             events,
             stopped,
             stop_receiver,

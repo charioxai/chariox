@@ -15,9 +15,9 @@ use crate::runtime::router::CommandRouter;
 #[cfg(test)]
 use crate::transport::relay_peer::RelayPeerRequest;
 
-use chariox_relay::protocol::{
-    RelayDisplayTunnelRegistration, RelayDisplayTunnelStreamChunk, RelayEnvelope, RelayError,
-};
+#[cfg(test)]
+use chariox_relay::protocol::RelayDisplayTunnelRegistration;
+use chariox_relay::protocol::{RelayDisplayTunnelStreamChunk, RelayEnvelope, RelayError};
 
 use super::peer_client::RelayPeerResponseEnvelope;
 use super::request_errors::relay_error;
@@ -169,6 +169,10 @@ impl RelayClientState {
         self.registration_refused = Some((relay_url.into(), refusal));
     }
 
+    pub(super) fn clear_registration_refusal(&mut self) {
+        self.registration_refused = None;
+    }
+
     pub(crate) fn connection_changes(&self) -> watch::Receiver<bool> {
         self.connection_changes.subscribe()
     }
@@ -191,7 +195,9 @@ impl RelayClientState {
             self.connected_since = None;
         }
         self.connected = connected;
-        self.connection_changes.send_replace(connected);
+        // Row 2074: told only when it changes. Whoever follows it writes files at each one.
+        self.connection_changes
+            .send_if_modified(|told| std::mem::replace(told, connected) != connected);
     }
 
     pub(crate) fn startup_probe_connection(&self) -> (u64, Option<tokio::time::Instant>) {
@@ -641,45 +647,9 @@ impl RelayClientState {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct RelayDisplayTunnelTarget {
-    pub(crate) tunnel_id: String,
-    pub(crate) slice_id: String,
-    pub(crate) kind: RelayDisplayTunnelTargetKind,
-    pub(crate) expires_at_ms: u64,
-    pub(crate) capabilities: Vec<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum RelayDisplayTunnelTargetKind {
-    HttpProxy {
-        local_base_url: String,
-    },
-    Selkies {
-        viewer_public_key: String,
-        command_program: String,
-        command_args: Vec<String>,
-    },
-}
-
-impl RelayDisplayTunnelTargetKind {
-    pub(crate) fn local_base_url(&self) -> Option<&str> {
-        match self {
-            Self::HttpProxy { local_base_url } => Some(local_base_url),
-            Self::Selkies { .. } => None,
-        }
-    }
-}
-
-impl RelayDisplayTunnelTarget {
-    fn registration(&self) -> RelayDisplayTunnelRegistration {
-        RelayDisplayTunnelRegistration {
-            tunnel_id: self.tunnel_id.clone(),
-            expires_at_ms: self.expires_at_ms,
-            capabilities: self.capabilities.clone(),
-        }
-    }
-}
+pub(crate) use chariox_kernel_base::transport::relay_ports::{
+    RelayDisplayTunnelTarget, RelayDisplayTunnelTargetKind,
+};
 
 #[derive(Debug, Clone)]
 pub(crate) enum RelayDisplayTunnelClientEvent {
@@ -862,6 +832,7 @@ pub(super) async fn set_disconnected(state: &Arc<RwLock<RelayClientState>>) -> b
     was_connected
 }
 
+#[cfg(feature = "test-group-surface")]
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -893,6 +864,27 @@ mod tests {
         state.write().await.set_connection(true);
         assert!(set_disconnected(&state).await);
         assert!(!set_disconnected(&state).await);
+    }
+
+    #[tokio::test]
+    async fn row_2074_the_connection_is_told_only_when_it_changes() {
+        let state = Arc::new(RwLock::new(RelayClientState::default()));
+        let mut changes = state.read().await.connection_changes();
+        let _ = set_disconnected(&state).await;
+        assert!(
+            !changes.has_changed().unwrap(),
+            "it was not connected before"
+        );
+        state.write().await.set_connection(true);
+        assert!(changes.has_changed().unwrap());
+        assert!(*changes.borrow_and_update());
+        state.write().await.set_connection(true);
+        assert!(!changes.has_changed().unwrap());
+        // A link that drops and returns before anyone looks is still told.
+        let _ = set_disconnected(&state).await;
+        state.write().await.set_connection(true);
+        assert!(changes.has_changed().unwrap());
+        assert!(*changes.borrow_and_update());
     }
 
     #[tokio::test]
@@ -1182,6 +1174,7 @@ mod tests {
     }
 }
 
+#[cfg(feature = "test-group-surface")]
 #[test]
 fn peer_response_fault_waits_for_the_intended_request() {
     let mut state = RelayClientState::default();

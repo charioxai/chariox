@@ -1,4 +1,6 @@
 use super::*;
+#[allow(unused_imports)]
+use crate::app::DaemonAppUpperExt as _;
 use crate::error::DaemonError;
 use crate::session::{PromptQueueItem, PromptStatus, PromptSubmissionOutcome};
 use crate::test_support::TestTempDir;
@@ -399,8 +401,8 @@ fn bootstrap_restores_unexpired_workflow_publication_tunnel_intent() {
             .expect("restored publication source should hash"),
         source_digest
     );
-    let relay_state = app
-        .relay_client_state
+    let relay_state_lock = app.relay_client_state();
+    let relay_state = relay_state_lock
         .try_read()
         .expect("bootstrap should release relay state");
     let target = relay_state

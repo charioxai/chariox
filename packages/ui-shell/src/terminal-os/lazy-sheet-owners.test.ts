@@ -7,6 +7,7 @@ import "./test-dom.js"
 import assert from "node:assert/strict"
 import test from "node:test"
 
+import { stylesheet } from "../styles.js"
 import { mountShellSheets } from "./shell-sheets.js"
 
 const styled = (selector: string) => [...document.head.querySelectorAll("style")].some(sheet => sheet.textContent?.includes(selector))
@@ -25,5 +26,15 @@ test("the notification rules the Settings switch rows and the prompt bar use are
   const unmount = mountShellSheets(document)
   assert.ok(styled(".notification-exit-switch label"), "Bluetooth, Sound and Mobile switch rows keep their layout")
   assert.ok(styled(".notification-menu-label"), "the prompt bar's Triggers heading is styled")
+  unmount()
+})
+
+test("the Browser's rules come with the code that draws a tab, before every rule of the shell", async () => {
+  assert.doesNotMatch(stylesheet, /\.kernel-browser-/, "a page that shows no Browser does not load them")
+  const unmount = mountShellSheets(document)
+  assert.equal(styled(".kernel-browser-tab-title"), false)
+  await import("../kernel-browser/tab-text.js")
+  assert.ok(styled(".kernel-browser-tab-title"), "a Room terminal's tabs are styled once their chunk loads")
+  assert.match([...document.head.querySelectorAll("style")].at(0)?.textContent ?? "", /\.kernel-browser-tab-title/)
   unmount()
 })

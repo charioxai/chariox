@@ -105,3 +105,12 @@ test('L3 an auto reply arriving after close is discarded, not thrown',()=>{
  assert.doesNotThrow(()=>autoReply(3,1,late));
  assert.ok(gone(late.packet),'the late packet is deleted');
 });
+
+test('row 1448 a parked display lets the worker encode nothing ahead, and starts again when it is watched',async()=>{
+ const {writes,manual,bridge,raw,encoder}=rig();let parked=false;encoder.aheadPaused=()=>parked;
+ manual.push(reply(1,true));await encoder.encode(raw(1),8e6,true,'avc1.420033');assert.equal(writes.filter(w=>w.state).length,1);
+ parked=true;bridge.retireState(encoder.nativeSession);bridge.retiredAt=-Infinity;
+ manual.push(reply(2));assert.equal((await encoder.encode(raw(2),8e6,false,'avc1.420033')).key,false,'the reference chain goes on');
+ assert.equal(writes.filter(w=>w.state).length,1);assert.equal(bridge.auto,null);
+ parked=false;manual.push(reply(3));await encoder.encode(raw(3),8e6,false,'avc1.420033');assert.equal(writes.filter(w=>w.state).at(-1).state.generation,2);
+});

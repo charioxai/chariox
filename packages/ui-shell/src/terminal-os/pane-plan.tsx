@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
+import { PaneButton } from "../design-system/PaneButton.js"
 import { createContext, memo, useContext, useRef, useState } from "react"
 import { ActionControl } from "./action-control.js"
 import { useAgentPaneCommands } from "./agent-pane-commands.js"
@@ -68,9 +69,9 @@ export const PlanCard = memo(function PlanCard({ plan, live = false }: { readonl
   return <section ref={section} className="ap-plan" aria-label="Plan">
     <PaneMarkdown text={plan} />
     {live ? null : <div className="ap-actions">
-      {clipboard ? <ActionControl action="agent.plan"><button type="button" className="ap-btn" data-action="copy-plan" onClick={() => { void clipboard.writeText(plan).then(() => setCopied(true), error => reportUiError("plan.copy", error)) }}>{copied ? "Copied" : "Copy"}</button></ActionControl> : null}
-      <ActionControl action="agent.plan"><button type="button" className="ap-btn" data-action="save-plan" onClick={event => save(event.currentTarget)}>Save</button></ActionControl>
-      {actions ? <ActionControl action="agent.plan"><button type="button" className="ap-btn primary" data-action="implement-plan" disabled={implementing} onClick={() => { setImplementing(true); void actions.implement(plan).catch(error => { reportUiError("plan.implement", error); setImplementing(false) }) }}>Implement</button></ActionControl> : null}
+      {clipboard ? <ActionControl action="agent.plan"><PaneButton data-action="copy-plan" onClick={() => { void clipboard.writeText(plan).then(() => setCopied(true), error => reportUiError("plan.copy", error)) }}>{copied ? "Copied" : "Copy"}</PaneButton></ActionControl> : null}
+      <ActionControl action="agent.plan"><PaneButton data-action="save-plan" onClick={event => save(event.currentTarget)}>Save</PaneButton></ActionControl>
+      {actions ? <ActionControl action="agent.plan"><PaneButton className="primary" data-action="implement-plan" disabled={implementing} onClick={() => { setImplementing(true); void actions.implement(plan).catch(error => { reportUiError("plan.implement", error); setImplementing(false) }) }}>Implement</PaneButton></ActionControl> : null}
     </div>}
   </section>
 })

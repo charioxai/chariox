@@ -31,13 +31,18 @@ export const VaultUnlockPopup = memo(function VaultUnlockPopup({ machine, option
     if (outcome.ok) { onClose(); return }
     setNotice(outcome.message); setBusy(false)
   }
+  const close = () => { dismissed.current = true; onClose() }
+  const cancel = <button type="button" className="button-secondary" data-vault-cancel onClick={close}>Cancel</button>
   const form = creation
     ? <VaultUnlockForm label={copyWording.create.label(machine)} action={copyWording.create.action} busy={busy} notice={notice} focus={!compact || notice !== null} create={{ confirm: copyWording.create.confirm, mismatch: copyWording.create.mismatch, onCreate: passphrase => void settle(creation.create(passphrase)) }}>
       {creation.sources.map(source => <button key={source.machine} type="button" className="button-secondary" data-vault-same-passphrase disabled={busy} onClick={() => void settle(source.use())}>{copyWording.create.samePassphrase(source.machine)}</button>)}
+      {cancel}
     </VaultUnlockForm>
-    : <VaultUnlockForm options={options} label={label} action={copyWording.panelUnlock.action} busy={busy} notice={notice} focus={!compact || notice !== null} onUnlock={(passphrase, duration) => void settle(unlock(passphrase, duration))} />
+    : <VaultUnlockForm options={options} label={label} action={copyWording.panelUnlock.action} busy={busy} notice={notice} focus={!compact || notice !== null} onUnlock={(passphrase, duration) => void settle(unlock(passphrase, duration))}>
+      {cancel}
+    </VaultUnlockForm>
   return (
-    <Overlay label={dialog} className="app-popup work-editor-popup" layer="app-popup-layer" deferFocus={compact ? "after-transition" : false} onClose={() => { dismissed.current = true; onClose() }}>
+    <Overlay label={dialog} className="app-popup work-editor-popup" layer="app-popup-layer" deferFocus={compact ? "after-transition" : false} onClose={close}>
       <div className="app-popup-body">{form}</div>
     </Overlay>
   )

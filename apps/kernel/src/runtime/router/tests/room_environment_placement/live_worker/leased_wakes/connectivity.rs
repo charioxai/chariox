@@ -1,3 +1,5 @@
+#[allow(unused_imports)]
+use crate::app::DaemonAppUpperExt as _;
 // MP-08 / MP-10 / MP-11 G03: a short connection loss is visible without
 // changing the home task, its source, or the worker's lease. A10-S04: a worker
 // the relay reports offline for the grace period ends its turn as failed.
@@ -233,7 +235,7 @@ async fn offline_worker_ends_the_leased_turn_failed_and_wakes_the_delegator() {
     let attachment = owner_attachment(&fixture, &room).await;
     run_turn(&fixture, &room, &attachment, &agent, "A10-S04 hold").await;
     let store = store(&fixture).await;
-    let delegator = dev_stub_local_agent(&fixture, &room, &agent).await;
+    let delegator = local_agent(&fixture, &room, &agent).await;
     delegator_waiting_on(&store, &room, &delegator, &agent);
     let running = eventually("the leased turn runs", || {
         store
@@ -369,16 +371,6 @@ struct RelayCut {
     room_removal: Option<RoomRemoval>,
 }
 
-/// The Room's local agent on the dev stub: its wake starts no provider installed on this machine.
-async fn dev_stub_local_agent(fixture: &LiveWorker, room: &str, leased: &str) -> String {
-    let agent = local_agent(fixture, room, leased).await;
-    let app = fixture.home.app.lock().await;
-    app.agents()
-        .update_agent_profile(&agent, Some("dev-stub".into()), None, None)
-        .unwrap();
-    agent
-}
-
 /// The worker's relay link drops past the grace period while its provider keeps
 /// running. The delegator is woken in bounded time, but the loss is not proof
 /// that the worker stopped: when the worker is reachable again the home cancels
@@ -394,7 +386,7 @@ async fn relay_cut_then_reconnect(cut: RelayCut) {
     let attachment = owner_attachment(&fixture, &room).await;
     run_turn(&fixture, &room, &attachment, &agent, "A10-S04 relay cut").await;
     let mut store = store(&fixture).await;
-    let delegator = dev_stub_local_agent(&fixture, &room, &agent).await;
+    let delegator = local_agent(&fixture, &room, &agent).await;
     delegator_waiting_on(&store, &room, &delegator, &agent);
     let running = eventually("the leased turn runs", || {
         store
@@ -528,15 +520,20 @@ async fn relay_cut_then_reconnect(cut: RelayCut) {
         stop,
         task,
     };
-    for step in 1..=12 {
+    // Advance directly to each stored obligation's due time so backoff from offline sweeps
+    // (e.g. +60 s after the lease-ceiling sweep) is exercised deterministically without sleeps.
+    for _ in 0..6 {
+        let Some(due_at) = runtime.next_unstopped_worker_attempt_ms_for_test() else {
+            break;
+        };
+        resume_at = resume_at.max(due_at);
         runtime
-            .sweep_agent_lifecycle_at_for_test(resume_at + step * 30_000)
+            .sweep_agent_lifecycle_at_for_test(resume_at)
             .await
             .unwrap();
         if runtime.unstopped_worker_runs_for_test() == 0 {
             break;
         }
-        tokio::time::sleep(Duration::from_millis(250)).await;
     }
     eventually_async(
         "the worker turn is cancelled after it reconnected",

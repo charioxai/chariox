@@ -677,7 +677,7 @@ async fn every_provider_lists_each_runtime_tool_once_by_its_canonical_name() {
 }
 
 /// The raw reply of a tool call: it is an event stream when the call changed the listing.
-pub(super) async fn call_text(
+pub async fn call_text(
     router: &Arc<CommandRouter>,
     token: &str,
     name: &str,
@@ -2014,4 +2014,129 @@ async fn room_agent_tool_loading_setting_switches_between_on_demand_and_upfront(
             .iter()
             .any(|name| name == find_name));
     }
+}
+
+#[tokio::test]
+async fn row_1584_granted_extension_tools_appear_in_lean_listing_without_growing_upfront_list() {
+    use crate::extension::{
+        ExtensionAuthority, ExtensionDefinitionOrigin, ExtensionExecutionLocation, ExtensionGrant,
+        ExtensionKind, RemoteExtensionManifest, RemoteExtensionTool,
+    };
+
+    let token = "row-1584-granted-extensions-token";
+    let test_router = provider_router("claude", "sonnet", false, token);
+    let router = &test_router.router;
+
+    // 1. With no grants, the initial upfront tool list must stay unchanged (no growth).
+    let (_, initial_tools) = listing(router, token).await;
+    let initial_names = listed_names(&initial_tools);
+    assert_eq!(
+        initial_names,
+        core_tools("claude", "agent"),
+        "initial upfront tool list must not grow when nothing is granted"
+    );
+
+    // 2. Grant a real script in the session workspace and an App + connector in the run's
+    // remote extension manifest (same granted-extension catalog path), then call tools/list
+    // WITHOUT calling chariox.tools.find.
+    let (agent_id, run_id, workspace_root) = router
+        .runtime_state()
+        .with_app_side_effect(|app| {
+            let run = app
+                .providers()
+                .get_runs_by_runtime_mcp_auth_token(token)
+                .into_iter()
+                .next()
+                .expect("run registered");
+            let agent_id = run.agent_instance_id().expect("agent id").to_string();
+            let session = app.sessions().get_session(run.session_id()).unwrap();
+            (
+                agent_id,
+                run.id().to_string(),
+                std::path::PathBuf::from(session.workspace_id()),
+            )
+        })
+        .await;
+
+    let environment = crate::script::CharioxEnvironmentConfig {
+        name: "row1584_python".into(),
+        runtime: crate::script::CharioxEnvironmentRuntime::Python {
+            python: "/usr/bin/python3".into(),
+        },
+    };
+    let registry = crate::script::CharioxScriptRegistry::new(vec![
+        crate::script::CharioxScriptRegistry::project_root(&workspace_root),
+    ]);
+    let source = workspace_root.join("row1584_fixture.py");
+    std::fs::write(
+        &source,
+        "def run() -> dict:\n    \"\"\"Row 1584 script fixture.\"\"\"\n    return {'ok': True}\n\ndef test_run():\n    assert run()['ok'] is True\n",
+    )
+    .unwrap();
+    registry
+        .install(&source, Some("row1584_script_tool"), &environment)
+        .unwrap();
+
+    router
+        .runtime_state()
+        .with_app_side_effect(move |app| {
+            app.agents()
+                .grant_extension(
+                    &agent_id,
+                    ExtensionGrant::script("row1584_script_tool", "row1584_python"),
+                )
+                .unwrap();
+            let manifest = RemoteExtensionManifest {
+                tools: vec![
+                    RemoteExtensionTool {
+                        kind: ExtensionKind::App,
+                        name: "row1584_app".into(),
+                        tool_name: "row1584_app_echo".into(),
+                        description: "Row 1584 granted App tool".into(),
+                        input_schema: serde_json::json!({"type": "object"}),
+                        authority: ExtensionAuthority::Home,
+                        definition_origin: ExtensionDefinitionOrigin::Home,
+                        execution_location: ExtensionExecutionLocation::Home,
+                        safety: None,
+                        timeout_sec: Some(30),
+                        version_hash: Some("v1".into()),
+                    },
+                    RemoteExtensionTool {
+                        kind: ExtensionKind::Connector,
+                        name: "row1584_conn".into(),
+                        tool_name: "connector_row1584_conn_read".into(),
+                        description: "Row 1584 granted Connector tool".into(),
+                        input_schema: serde_json::json!({"type": "object"}),
+                        authority: ExtensionAuthority::Home,
+                        definition_origin: ExtensionDefinitionOrigin::Home,
+                        execution_location: ExtensionExecutionLocation::Home,
+                        safety: Some("read".into()),
+                        timeout_sec: Some(30),
+                        version_hash: Some("v1".into()),
+                    },
+                ],
+                room_browser_available: false,
+            };
+            app.providers()
+                .update_run_remote_extension_manifest(&run_id, manifest)
+                .unwrap();
+        })
+        .await;
+
+    let (_, after_grant) = listing(router, token).await;
+    let after_names = listed_names(&after_grant);
+    for expected in [
+        "row1584_script_tool",
+        "row1584_app_echo",
+        "connector_row1584_conn_read",
+    ] {
+        assert!(
+            after_names.iter().any(|name| name == expected),
+            "granted extension tool `{expected}` must appear in lean tools/list without tools.find; got {after_names:?}"
+        );
+    }
+    assert!(
+        !after_names.iter().any(|name| name == "chariox.ui_invoke"),
+        "unrelated built-in on-demand tools must remain hidden: {after_names:?}"
+    );
 }

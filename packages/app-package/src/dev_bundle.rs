@@ -212,7 +212,7 @@ mod tests {
             "appId": "com.example.voice.devbundle",
             "version": "1.0.0",
             "publisher": { "id": "com.example", "keyId": "publisher-1", "name": "Example" },
-            "appContractVersion": 2,
+            "appContractVersion": 3,
             "resourcePolicy": "chariox.app.resources.v1",
             "brokerContract": "1.0.0",
             "requiredFeatures": ["node-v8", "voice"],

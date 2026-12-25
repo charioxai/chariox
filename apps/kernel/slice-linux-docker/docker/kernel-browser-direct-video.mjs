@@ -173,7 +173,7 @@ function installDirectVideoController(world, args) {
       return Number.isFinite(q?.totalVideoFrames) && Number.isFinite(q.droppedVideoFrames)
         ? q.totalVideoFrames - q.droppedVideoFrames : null;
     };
-    const samplePlayback = args.mac && typeof el.getVideoPlaybackQuality === 'function' && presented() !== null;
+    const samplePlayback = typeof el.getVideoPlaybackQuality === 'function' && presented() !== null;
     let sampleTimer = null, lastPresented = -1;
     let hwWatchdog = null, gotChunkForCurrentEncoder = false, lastEncodedAt = 0;
     const clearWatchdog = () => { if (hwWatchdog !== null) { clearTimeout(hwWatchdog); hwWatchdog = null; } };
@@ -288,8 +288,8 @@ function installDirectVideoController(world, args) {
 
     const arm = () => {
       if (closed || paused) return;
-      // Headless Chrome on macOS coalesces video callbacks even when the decoder
-      // presents 60 distinct frames/s. Read the counter between compositor ticks.
+      // Chrome coalesces video callbacks even when the decoder presents 60 distinct
+      // frames/s (macOS and Linux). Read the counter between compositor ticks.
       if (samplePlayback) {
         if (sampleTimer !== null) return;
         const sample = () => {

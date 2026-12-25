@@ -417,3 +417,35 @@ fn a_sub_agent_decision_has_its_shapes() {
         serde_json::json!({"type": "interaction", "value": {"state": "resolved", "resolution": {"via": "parent_agent", "choice_id": "allow"}}})
     );
 }
+
+/// A client tells a run that stopped with its Room from any other stopped run by
+/// `cause`, never by the English message.
+#[test]
+fn a_run_stopped_with_its_room_names_the_cause() {
+    let new_run = || {
+        crate::session::WorkflowRun::new(
+            "run",
+            "definition",
+            "endpoint",
+            "node",
+            None,
+            None,
+            vec![],
+            vec![],
+        )
+    };
+    let mut run = new_run();
+    assert!(run.stop_with_ended_room());
+    let event = &serde_json::to_value(&run).unwrap()["failure_events"][0];
+    assert_eq!(event["kind"], "run_stopped");
+    assert_eq!(event["cause"], "room_ended");
+
+    let other = crate::session::WorkflowFailureEvent::new(
+        crate::session::WorkflowFailureKind::RunStopped,
+        "step",
+        vec![],
+        "the run was stopped",
+    );
+    let other = serde_json::to_value(other).unwrap();
+    assert!(other.get("cause").is_none());
+}

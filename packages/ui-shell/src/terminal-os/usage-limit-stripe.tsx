@@ -6,6 +6,7 @@ import { memo } from "react"
 import type { AgentRef, Navigator, RoomAgent, RoomSession, RoomUsageLimit, UsageLimitAction } from "@chariox/terminal-domain"
 import { usageLimitWording } from "@chariox/terminal-domain"
 import { ActionControl } from "./action-control.js"
+import { localTime } from "./local-time.js"
 import { useUsageLimitAlternatives, useUsageLimitDecision } from "./data/use-usage-limit.js"
 
 /** `askedBy` names a sub-agent whose stop shows in its room agent's pane. */
@@ -15,9 +16,10 @@ export const UsageLimitStripe = memo(function UsageLimitStripe({ navigator, sess
   const button = (action: UsageLimitAction, label: string, primary = false) => (
     <ActionControl key={action.action === "continue_on" ? `continue_on:${action.account_profile}` : action.action} action="agent.usage_limit"><button type="button" className={primary ? "button-inverted button-compact" : "button-secondary button-compact"} data-usage-limit-action={action.action} data-usage-limit-account={action.action === "continue_on" ? action.account_profile : undefined} disabled={decision.busy} onClick={() => { void decision.run(action) }}>{label}</button></ActionControl>
   )
-  const text = askedBy ? `${askedBy}: ${usageLimitWording(limit)}` : usageLimitWording(limit)
+  const wording = usageLimitWording(limit, localTime)
+  const text = askedBy ? `${askedBy}: ${wording}` : wording
   return (
-    <div className="agent-work-item" role="status" data-work-choice="true" data-usage-limit-stripe={limit.decision.state}>
+    <div className="agent-work-item" role="status" data-work-choice={limit.decision.state === "asking" ? "true" : undefined} data-usage-limit-stripe={limit.decision.state}>
       <span className="work-kind">Limit</span>
       <span className="work-copy" data-tooltip={text} data-tooltip-overflow="span"><span>{text}</span></span>
       <span className="work-actions">

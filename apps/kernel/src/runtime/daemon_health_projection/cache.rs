@@ -78,7 +78,7 @@ impl DaemonHealthCache {
 }
 
 async fn collect(input: DaemonHealthProjectionInput) -> DaemonHealthProjection {
-    #[cfg(test)]
+    #[cfg(all(test, feature = "test-group-runtime"))]
     tests::COLLECT_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let runtime = tokio::runtime::Handle::current();
     tokio::task::spawn_blocking(move || {
@@ -89,6 +89,7 @@ async fn collect(input: DaemonHealthProjectionInput) -> DaemonHealthProjection {
     .expect("daemon health collector panicked")
 }
 
+#[cfg(feature = "test-group-runtime")]
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};

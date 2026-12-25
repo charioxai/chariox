@@ -43,8 +43,8 @@ export interface PromptContext {
   readonly remembered?: AgentRef | null
 }
 
-/** The agents of a Room as the kernel last reported them; "loading" while its kernel is still sending them, "gone" when the kernel listed its Rooms and this one is no longer among them (deleted or archived), undefined when not loaded or unreachable. */
-export type RoomAgents = (room: RoomRef) => readonly string[] | "loading" | "gone" | undefined
+/** The agents of a Room as the kernel last reported them; "hidden" when it has agents and every one is hidden ("one hidden" when that is a single agent), "loading" while its kernel is still sending them, "gone" when the kernel listed its Rooms and this one is no longer among them (deleted or archived), undefined when not loaded or unreachable. */
+export type RoomAgents = (room: RoomRef) => readonly string[] | "hidden" | "one hidden" | "loading" | "gone" | undefined
 
 export type PromptTarget =
   | { readonly kind: "agent"; readonly agent: AgentRef; readonly source: "explicit" | "carried" | "window" | "remembered" }
@@ -57,13 +57,16 @@ export type PromptTarget =
   | { readonly kind: "none"; readonly reason: string }
 
 const roomLoading = { kind: "none", reason: "This Room is loading." } as const
+// The phone shows only the first words of a reason.
+const roomHidden = { kind: "none", reason: "Agents hidden. Unhide one to write to it." } as const
+const roomOneHidden = { kind: "none", reason: "Agent hidden. Unhide it to write to it." } as const
 const roomGone = { kind: "none", reason: "This Room no longer exists." } as const
 const roomNotLoaded = { kind: "none", reason: "This Room is not loaded. Its machine may be offline." } as const
 
 function rememberedTarget(agent: AgentRef, roomAgents: RoomAgents): PromptTarget {
   const listed = roomAgents(agent)
   if (listed === "loading") return roomLoading
-  if (listed === "gone") return { kind: "newRoom", kernelId: null }
+  if (listed === "gone" || listed === "hidden" || listed === "one hidden") return { kind: "newRoom", kernelId: null }
   if (!listed) return roomNotLoaded
   return listed.includes(agent.agentId) ? { kind: "agent", agent, source: "remembered" } : { kind: "newRoom", kernelId: null }
 }
@@ -93,6 +96,8 @@ export function resolvePromptTarget(context: PromptContext, roomAgents: RoomAgen
       if (window.activeAgentId !== null) {
         return { kind: "agent", agent: { ...window.room, agentId: window.activeAgentId }, source: "window" }
       }
+      if (agents === "hidden") return roomHidden
+      if (agents === "one hidden") return roomOneHidden
       const first = agents[0]
       return first === undefined
         ? { kind: "none", reason: "This Room has no agent yet. Add one to start." }

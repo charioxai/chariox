@@ -3,8 +3,9 @@
 // Row 1268: compact desktop/non-phone banner for an active person call on another machine (phone).
 // Shows caller, live timer, origin phone name, and direct Mute / Speaker / Hang up controls without covering the workspace;
 // expands in place on click to reuse the full PhoneWindow / PhoneInCall view (glass c#1557).
-import { memo, useEffect, useState } from "react"
+import { memo, useEffect, useRef, useState } from "react"
 import {
+  callHandOverUnavailable,
   type CallSnapshot,
   type KernelId,
   type KernelsState,
@@ -13,12 +14,15 @@ import {
   type PhoneActionOutcome,
   type Store,
 } from "@chariox/terminal-domain"
-import { formatCallDuration, isCallMovedOn, matchContactForNumber } from "@chariox/terminal-domain/phone"
+import { formatCallDuration, isCallMovedOn } from "@chariox/terminal-domain/phone"
 import { useAction } from "../../data/use-action.js"
 import { useCallBannerActions, usePhoneData } from "../../data/use-phone-client.js"
 import { Icon } from "../../icon.js"
-import { displayParty } from "./caller-heading.js"
-import { PhoneWindow } from "./phone-window.js"
+import { displayParty, muteLabel } from "./caller-heading.js"
+import { CallAgentConnecting, CallAgentWhy } from "./call-agent-why.js"
+import { handOverInstructionMaxLength } from "./phone-in-call.js"
+import { audioRouteFailureMessage, callActionErrorDismissMs, isStickyCallAudioWarning, PhoneWindow } from "./phone-window.js"
+import { useHandOver } from "./use-hand-over.js"
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
@@ -26,13 +30,10 @@ function errorMessage(error: unknown): string {
 
 export const personCallBannerStyles = `
 .terminal-os .shell.variant-a:not(.browser-popout-shell)[data-has-call-dock="true"] { grid-template-areas: "system system" "dock call-bar" "dock desktop" "dock prompt"; grid-template-rows: var(--system-row-h) auto minmax(0, 1fr) auto; }
-.terminal-os .shell.variant-a:not(.browser-popout-shell)[data-has-toast="true"][data-has-call-dock="true"] { grid-template-areas: "system system" "dock notice" "dock call-bar" "dock desktop" "dock prompt"; grid-template-rows: var(--system-row-h) auto auto minmax(0, 1fr) auto; }
 .terminal-os .shell.browser-popout-shell[data-has-call-dock="true"] { grid-template: "call-bar" auto "desktop" minmax(0, 1fr) "prompt" auto / minmax(0, 1fr); }
-.terminal-os .shell.browser-popout-shell[data-has-toast="true"][data-has-call-dock="true"] { grid-template: "notice" auto "call-bar" auto "desktop" minmax(0, 1fr) "prompt" auto / minmax(0, 1fr); }
 .terminal-os .shell.self-hosted[data-has-call-dock="true"] { grid-template: "system" var(--system-row-h) "call-bar" auto "desktop" minmax(0, 1fr) / minmax(0, 1fr); }
 @media (max-width: 680px) {
   .terminal-os .shell.variant-a[data-has-call-dock="true"] { grid-template: "system" var(--system-row-h) "call-bar" auto "desktop" minmax(0, 1fr) "prompt" auto / minmax(0, 1fr); }
-  .terminal-os .shell.variant-a[data-has-toast="true"][data-has-call-dock="true"] { grid-template: "system" var(--system-row-h) "notice" auto "call-bar" auto "desktop" minmax(0, 1fr) "prompt" auto / minmax(0, 1fr); }
 }
 .terminal-os .person-call-dock { grid-area: call-bar; min-height: calc(var(--density-row-compact) + var(--density-gap) * 1.2 + var(--px)); min-width: 0; pointer-events: none; }
 .terminal-os .person-call-dock-layer { position: fixed; inset: auto; margin: 0; padding: 0; border: 0; top: var(--system-row-h); left: 0; right: 0; z-index: calc(var(--z-toast) + var(--z-raised)); display: grid; gap: var(--px); min-width: 0; overflow: visible; background: var(--line); border-bottom: var(--rule); color: var(--ink); }
@@ -59,6 +60,16 @@ export const personCallBannerStyles = `
 .terminal-os .person-call-banner-actions > .person-call-control > .icon,
 .terminal-os .person-call-banner-actions > .button-danger > .icon { width: calc(var(--px) * 14); height: calc(var(--px) * 14); flex: 0 0 auto; }
 .terminal-os .person-call-banner-actions > .button-danger[data-solid="true"] .icon-phone { transform: rotate(135deg); }
+.terminal-os .person-call-banner-hand-over { flex: 1 1 calc(var(--px) * 180); max-width: calc(var(--px) * 420); min-width: 0; }
+/* The caller and the line for the agent share what the buttons leave. Why the agent cannot take over stands in the
+   line's place; when it does not fit it hangs below the bar as a bubble, so the desk never moves. */
+.terminal-os .person-call-banner-lead { display: flex; flex: 1 1 calc(var(--px) * 410); flex-wrap: wrap; align-items: center; gap: calc(var(--density-gap) * 0.5) calc(var(--density-gap) * 1.25); min-width: 0; }
+.terminal-os .person-call-banner-row[data-hand-over-blocked] { container: person-call-row / inline-size; }
+.terminal-os .person-call-banner-lead[data-hand-over-blocked] { height: var(--density-row-compact); row-gap: calc(var(--density-gap) * 1.2); }
+.terminal-os .person-call-banner-lead > .call-agent-why { flex: 0 1 auto; width: auto; max-width: 100%; min-height: var(--density-row-compact); margin-inline-start: auto; padding-block: 0; background: var(--panel); }
+.terminal-os .person-call-banner-lead > button.call-agent-why:hover { background: linear-gradient(var(--surface-hover), var(--surface-hover)), var(--panel); }
+@container person-call-row (max-width: 870px) { .terminal-os .person-call-banner-lead > .call-agent-why { position: absolute; top: calc(100% + var(--density-gap) * 0.6 + var(--px) * 2); right: 0; } }
+.terminal-os .person-call-banner-actions > .person-call-control[data-action="phone-hand-to-agent"]:disabled { opacity: 0.5; cursor: var(--cursor-default); }
 .terminal-os .person-call-banner-error { display: block; margin: 0; color: var(--danger); line-height: 1.3; }
 .terminal-os .person-call-banner-expanded-bar { display: flex; align-items: center; justify-content: space-between; gap: var(--density-gap); padding-bottom: calc(var(--density-gap) * 0.6); border-bottom: var(--rule); }
 .terminal-os .person-call-banner-expanded-origin { display: inline-flex; align-items: center; gap: calc(var(--px) * 6); min-width: 0; color: var(--muted); font-weight: 600; }
@@ -99,47 +110,73 @@ export const CompactPersonCallBanner = memo(function CompactPersonCallBanner({
     if (onExpandedChange) onExpandedChange(next)
     else setUncontrolledExpanded(next)
   }
-  const [actionError, setActionError] = useState<string | null>(null)
+  const [actionError, setActionError] = useState<{ readonly message: string; readonly nonce: number } | null>(null)
+  const showActionError = (message: string) => setActionError(current => ({ message, nonce: (current?.nonce ?? 0) + 1 }))
+  const [showHandOverWhy, setShowHandOverWhy] = useState(false)
+  const [endedCallId, setEndedCallId] = useState<string | null>(null)
+  const [waitingAudio, setWaitingAudio] = useState<"mute" | "speaker" | null>(null)
   const {
     client,
     status,
     activeCall: liveCall,
-    contacts,
     applyOutcome,
     resync,
     syncCount,
   } = usePhoneData(navigator, kernel.id, [kernel], undefined, callId)
   const bannerActions = useCallBannerActions(requestKernel, kernelsStore, kernel.id, client)
-  const canHandToAgent = Boolean(status?.policy?.call_agent || status?.call_agent)
+  const [instruction, setInstruction] = useState("")
+  const handOverUnavailable = callHandOverUnavailable(status)
 
-  const activeCall = liveCall ?? initialCall ?? null
+  const activeCall = endedCallId === callId ? null : (liveCall ?? initialCall ?? null)
   const activeCallId = activeCall?.call_id ?? null
+  const shownCallRef = useRef<string | null>(activeCallId)
+  shownCallRef.current = activeCallId
+
+  useEffect(() => {
+    setEndedCallId(null)
+  }, [callId])
 
   useEffect(() => {
     setActionError(null)
+    setShowHandOverWhy(false)
   }, [activeCallId, syncCount])
 
-  const callAction = useAction("phone.banner-action", async (action: () => Promise<PhoneActionOutcome>) => {
+  useEffect(() => {
+    if (!handOverUnavailable) setShowHandOverWhy(false)
+  }, [handOverUnavailable])
+
+  useEffect(() => {
+    if (!actionError || isStickyCallAudioWarning(actionError.message)) return
+    const timer = setTimeout(() => setActionError(null), callActionErrorDismissMs)
+    return () => clearTimeout(timer)
+  }, [actionError])
+
+  const perform = async (action: () => Promise<PhoneActionOutcome>, stillShown = () => true) => {
     setActionError(null)
     try {
       const outcome = await action()
+      if (!stillShown()) return
+      if (outcome.detail.call.state === "ended") setEndedCallId(outcome.detail.call.call_id)
       const notice = applyOutcome(outcome)
-      if (notice) setActionError(notice)
+      if (notice) showActionError(notice)
     } catch (err) {
+      if (!stillShown()) return
       if (isCallMovedOn(err)) {
         await bannerActions.resyncStatus().catch(() => {})
         await resync()
         return
       }
-      setActionError(errorMessage(err))
+      showActionError(errorMessage(err))
       throw err
     }
-  })
+  }
+  const callAction = useAction("phone.banner-action", (action: () => Promise<PhoneActionOutcome>, stillShown?: () => boolean) => perform(action, stillShown))
+  const hangupAction = useAction("phone.banner-hangup", (action: () => Promise<PhoneActionOutcome>, stillShown?: () => boolean) => perform(action, stillShown))
+  const handOverAction = useHandOver(activeCallId, perform)
 
   if (!activeCall) return null
 
-  const contactName = matchContactForNumber(activeCall.number, contacts)?.name ?? null
-  const caller = displayParty(activeCall.contact_name?.trim() || contactName, activeCall.number)
+  const caller = displayParty(activeCall.contact_name, activeCall.number)
   const statusLine = activeCall.state === "dialing"
     ? "Calling…"
     : activeCall.state === "ringing_out"
@@ -147,6 +184,20 @@ export const CompactPersonCallBanner = memo(function CompactPersonCallBanner({
       : formatCallDuration(activeCall.answered_at_ms ?? activeCall.started_at_ms, nowMs)
   // Row 1268: compact banner controls stay enabled while reconnecting so useCallBannerActions queues them until the link recovers.
   const controlsDisabled = callAction.busy
+  const personTalks = activeCall.state === "active" && activeCall.handler.kind === "person"
+  const canHandOver = personTalks && handOverUnavailable === null
+  const lineIsText = personTalks && ((showHandOverWhy && Boolean(handOverUnavailable)) || handOverAction.busy)
+  const handOver = () => {
+    if (controlsDisabled || handOverAction.busy) return
+    if (handOverUnavailable) {
+      setActionError(null)
+      setShowHandOverWhy(true)
+      return
+    }
+    if (!canHandOver) return
+    // The words stay for the next press when the agent could not start.
+    void handOverAction.run(() => bannerActions.handToAgent(activeCall.call_id, instruction.trim() || undefined)).then(done => { if (done) setInstruction("") })
+  }
 
   if (expanded) {
     return (
@@ -181,6 +232,7 @@ export const CompactPersonCallBanner = memo(function CompactPersonCallBanner({
           kernels={[kernel]}
           liveCallId={callId}
           now={now}
+          onLeaveCall={() => setExpanded(false)}
           onOpenVoiceSettings={onOpenVoiceSettings ? kernelId => {
             setExpanded(false)
             onOpenVoiceSettings(kernelId)
@@ -199,37 +251,47 @@ export const CompactPersonCallBanner = memo(function CompactPersonCallBanner({
       data-call-banner-mode="compact"
       data-reconnecting={reconnecting ? "true" : undefined}
     >
-      <div className="person-call-banner-row">
-        <button
-          type="button"
-          className="person-call-banner-head"
-          data-action="expand-call-banner"
-          aria-expanded="false"
-          aria-label={`Expand call with ${caller} on ${kernel.name}`}
-          title="Expand call controls and keypad"
-          onClick={() => setExpanded(true)}
-        >
-          <span className="person-call-banner-badge" aria-hidden="true">
-            <Icon name="phone" />
-          </span>
-          <span className="person-call-banner-copy">
-            <strong className="person-call-banner-caller">{caller}</strong>
-            <small className="person-call-banner-meta">
-              <span className="person-call-banner-timer" data-call-status-line>{statusLine}</span>
-              <span aria-hidden="true">·</span>
-              <span className="person-call-banner-origin" data-call-origin={kernel.name}>On {kernel.name}</span>
-              {reconnecting ? (
-                <>
-                  <span aria-hidden="true">·</span>
-                  <span data-call-reconnecting>Reconnecting</span>
-                </>
-              ) : null}
-            </small>
-          </span>
-          <span className="person-call-banner-chevron" aria-hidden="true">
-            <Icon name="down" />
-          </span>
-        </button>
+      <div className="person-call-banner-row" data-hand-over-blocked={lineIsText ? "" : undefined}>
+        <div className="person-call-banner-lead" data-hand-over-blocked={lineIsText ? "" : undefined}>
+          <button
+            type="button"
+            className="person-call-banner-head"
+            data-action="expand-call-banner"
+            aria-expanded="false"
+            aria-label={`Expand call with ${caller} on ${kernel.name}`}
+            title="Expand call controls and keypad"
+            onClick={() => setExpanded(true)}
+          >
+            <span className="person-call-banner-badge" aria-hidden="true">
+              <Icon name="phone" />
+            </span>
+            <span className="person-call-banner-copy">
+              <strong className="person-call-banner-caller">{caller}</strong>
+              <small className="person-call-banner-meta">
+                <span className="person-call-banner-timer" data-call-status-line>{statusLine}</span>
+                <span aria-hidden="true">·</span>
+                <span className="person-call-banner-origin" data-call-origin={kernel.name}>On {kernel.name}</span>
+                {reconnecting ? (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <span data-call-reconnecting>Reconnecting</span>
+                  </>
+                ) : null}
+              </small>
+            </span>
+            <span className="person-call-banner-chevron" aria-hidden="true">
+              <Icon name="down" />
+            </span>
+          </button>
+
+          {canHandOver && handOverAction.busy ? <CallAgentConnecting /> : canHandOver ? (
+            <form className="person-call-banner-hand-over" onSubmit={event => { event.preventDefault(); handOver() }}>
+              <input type="text" data-hand-over-instruction maxLength={handOverInstructionMaxLength} value={instruction}
+                placeholder="Tell your agent what to do (optional)" aria-label="Tell your agent what to do (optional)" enterKeyHint="go"
+                onChange={event => setInstruction(event.currentTarget.value)} />
+            </form>
+          ) : personTalks && showHandOverWhy && handOverUnavailable ? <CallAgentWhy unavailable={handOverUnavailable} kind="active" kernelId={kernel.id} /> : null}
+        </div>
 
         <div className="person-call-banner-actions" role="group" aria-label="Call controls">
           <button
@@ -237,32 +299,64 @@ export const CompactPersonCallBanner = memo(function CompactPersonCallBanner({
             className="person-call-control"
             data-action="phone-mute"
             aria-pressed={activeCall.muted}
+            aria-busy={waitingAudio === "mute" || undefined}
             disabled={controlsDisabled}
-            onClick={() => { void callAction.run(() => bannerActions.setAudioRoute(activeCall.call_id, !activeCall.muted, activeCall.speaker)) }}
+            onClick={() => {
+              const targetId = activeCall.call_id
+              void callAction.run(async () => {
+                setWaitingAudio("mute")
+                try {
+                  return await bannerActions.setAudioRoute(targetId, !activeCall.muted, activeCall.speaker)
+                } catch (err) {
+                  if (isCallMovedOn(err)) throw err
+                  const fresh = await bannerActions.resyncStatus().catch(() => null)
+                  const actual = fresh?.open_calls.find(call => call.call_id === targetId) ?? activeCall
+                  throw new Error(audioRouteFailureMessage(err, "mute", actual))
+                } finally {
+                  setWaitingAudio(current => current === "mute" ? null : current)
+                }
+              }, () => shownCallRef.current === targetId)
+            }}
           >
             <Icon name={activeCall.muted ? "mic-off" : "mic"} />
-            <span>{activeCall.muted ? "Muted" : "Mute"}</span>
+            <span>{muteLabel(activeCall)}</span>
           </button>
           <button
             type="button"
             className="person-call-control"
             data-action="phone-speaker"
             aria-pressed={activeCall.speaker}
+            aria-busy={waitingAudio === "speaker" || undefined}
             disabled={controlsDisabled}
-            onClick={() => { void callAction.run(() => bannerActions.setAudioRoute(activeCall.call_id, activeCall.muted, !activeCall.speaker)) }}
+            onClick={() => {
+              const targetId = activeCall.call_id
+              void callAction.run(async () => {
+                setWaitingAudio("speaker")
+                try {
+                  return await bannerActions.setAudioRoute(targetId, activeCall.muted, !activeCall.speaker)
+                } catch (err) {
+                  if (isCallMovedOn(err)) throw err
+                  const fresh = await bannerActions.resyncStatus().catch(() => null)
+                  const actual = fresh?.open_calls.find(call => call.call_id === targetId) ?? activeCall
+                  throw new Error(audioRouteFailureMessage(err, "speaker", actual))
+                } finally {
+                  setWaitingAudio(current => current === "speaker" ? null : current)
+                }
+              }, () => shownCallRef.current === targetId)
+            }}
           >
             <Icon name="speaker" />
             <span>Speaker</span>
           </button>
-          {activeCall.state === "active" && activeCall.handler.kind === "person" && canHandToAgent ? (
+          {personTalks && handOverUnavailable !== undefined ? (
             <button
               type="button"
               className="person-call-control"
               data-action="phone-hand-to-agent"
-              disabled={controlsDisabled}
-              onClick={() => { void callAction.run(() => bannerActions.handToAgent(activeCall.call_id)) }}
+              disabled={controlsDisabled || handOverAction.busy}
+              onClick={handOver}
             >
-              <span>Assistant takes over</span>
+              <span>Let agent take over</span>
             </button>
           ) : null}
           <button
@@ -270,8 +364,12 @@ export const CompactPersonCallBanner = memo(function CompactPersonCallBanner({
             className="button-danger"
             data-solid="true"
             data-action="phone-hangup"
-            disabled={controlsDisabled}
-            onClick={() => { void callAction.run(() => bannerActions.hangup(activeCall.call_id)) }}
+            aria-busy={hangupAction.busy || undefined}
+            disabled={hangupAction.busy}
+            onClick={() => {
+              const targetId = activeCall.call_id
+              void hangupAction.run(() => bannerActions.hangup(targetId), () => shownCallRef.current === targetId)
+            }}
           >
             <Icon name="phone" />
             <span>Hang up</span>
@@ -279,7 +377,7 @@ export const CompactPersonCallBanner = memo(function CompactPersonCallBanner({
         </div>
       </div>
 
-      {actionError ? <small className="person-call-banner-error" role="alert">{actionError}</small> : null}
+      {actionError ? <small className="person-call-banner-error" role="alert">{actionError.message}</small> : null}
     </div>
   )
 })

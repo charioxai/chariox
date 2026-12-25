@@ -1,5 +1,7 @@
 // MP-08/MP-10: presentation hints only; these reads never admit input or pixels.
 const empty = () => ({ can_go_back: null, can_go_forward: null, back_url: null, forward_url: null, favicon_png_base64: null });
+const FIRST_RETRY_MS = 50;
+const MAX_RETRY_MS = 5000;
 const MAX_ENTRY_DOC_TARGETS = 64;
 const MAX_ENTRY_DOCS_PER_TARGET = 128;
 
@@ -60,6 +62,18 @@ export class BrowserHeaderState {
     const changed = Object.entries(patch).some(([key, value]) => entry.value[key] !== value);
     Object.assign(entry.value, patch); if (changed) this.changed();
   }
+  // Chrome refuses the history of a page it is just putting in place ("Not attached to an active page"), and a
+  // change during the read retires its answer. The event for that page has already woken the viewer, so without
+  // this its Back button stays grey until something else happens in the browser.
+  askAgain(id, entry) {
+    entry.retry = setTimeout(() => {
+      if (this.tabs.get(id) !== entry) return;
+      entry.checked = -Infinity;
+      this.changed();
+    }, entry.retryMs);
+    entry.retry.unref();
+    entry.retryMs = Math.min(entry.retryMs * 2, MAX_RETRY_MS);
+  }
   update(tabs, active, browser, groups) {
     const live = new Set(tabs.map(tab => tab.tab_id));
     for (const id of this.tabs.keys()) if (!live.has(id)) this.tabs.delete(id);
@@ -67,7 +81,7 @@ export class BrowserHeaderState {
     for (const tab of tabs) {
       const key = JSON.stringify([tab.target_id, tab.document_id, tab.url]);
       let entry = this.tabs.get(tab.tab_id);
-      if (entry?.key !== key) { entry = { key, checked: -Infinity, iconChecked: -Infinity, historyPending: false, iconPending: false, value: empty() }; this.tabs.set(tab.tab_id, entry); }
+      if (entry?.key !== key) { entry = { key, checked: -Infinity, iconChecked: -Infinity, historyPending: false, iconPending: false, retry: null, retryMs: FIRST_RETRY_MS, value: empty() }; this.tabs.set(tab.tab_id, entry); }
       const interval = tab.tab_id === active ? 250 : 5000;
       const now = performance.now();
       // History is independent of a slow icon. Retired documents discard late
@@ -80,6 +94,7 @@ export class BrowserHeaderState {
         } else {
           entry.historyPending = true;
           entry.checked = now;
+          let unanswered = false;
           entry.history = Promise.resolve().then(() => browser.resolvePageTarget(tab.target_id)).then(async ({ connection, sessionId }) => {
             const h = await connection.send('Page.getNavigationHistory', {}, sessionId);
             if (this.tabs.get(tab.tab_id) !== entry) return;
@@ -88,6 +103,7 @@ export class BrowserHeaderState {
             if ((browser.historyRevisionByTarget?.get(tab.target_id) ?? 0) !== revision
               || (liveAfter && liveAfter !== tab.document_id)) {
               entry.checked = -Infinity;
+              unanswered = true;
               return;
             }
             const known = Array.isArray(h?.entries) && Number.isInteger(h.currentIndex) && h.currentIndex >= 0 && h.currentIndex < h.entries.length;
@@ -121,10 +137,18 @@ export class BrowserHeaderState {
             if ((browser.historyRevisionByTarget?.get(tab.target_id) ?? 0) !== revision
               || (liveAfter && liveAfter !== tab.document_id)) {
               entry.checked = -Infinity;
+              unanswered = true;
               return;
             }
+            unanswered = true;
             this.commit(tab.tab_id, entry, { can_go_back: null, can_go_forward: null, back_url: null, forward_url: null });
-          }).finally(() => { entry.historyPending = false; });
+          }).finally(() => {
+            entry.historyPending = false;
+            // One waiting question per Tab: another event may have asked before the last one was due.
+            clearTimeout(entry.retry);
+            if (!unanswered) entry.retryMs = FIRST_RETRY_MS;
+            else if (tab.tab_id === active) this.askAgain(tab.tab_id, entry);
+          });
         }
       }
       if (!entry.iconPending && now - entry.iconChecked >= interval) {

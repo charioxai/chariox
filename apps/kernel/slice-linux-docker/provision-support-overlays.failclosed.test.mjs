@@ -119,6 +119,13 @@ test("recovery fails closed on representative required overlay errors before sta
       assert.equal(await runtimeStarted(root), false, "runtime startup must follow successful overlay refresh");
     });
 
+    await t.test("a copy step that is ended names the copy it stopped at", async () => {
+      const result = await recover(root, { endStepAtCopy: "chariox-slice-fixture:/opt/chariox-slice/start-runtime.sh" });
+      assert.notEqual(result.status, 0, result.stdout + result.stderr);
+      assert.match(result.stderr, /support overlays \(status \d+\) at \/opt\/chariox-slice\/start-runtime\.sh/);
+      assert.equal(await runtimeStarted(root), false);
+    });
+
     await t.test("browser import directory failure", async () => {
       const result = await recover(root, { failImportDirectory: true });
       assert.notEqual(result.status, 0, result.stdout + result.stderr);
@@ -149,6 +156,39 @@ test("recovery fails closed on representative required overlay errors before sta
   }
 });
 
+test("row 1978: all support files are copied under one guard", async () => {
+  const root = await mkdtemp(join(tmpdir(), "chariox-one-guard-"));
+  try {
+    await writeFakeDocker(root);
+    const real = spawnSync("python3", ["-c", "import sys; print(sys.executable)"], { encoding: "utf8" }).stdout.trim();
+    await writeFile(join(root, "python3"), `#!/bin/sh
+case "$1" in */slice-command-guard.py) printf '%s\\n' "$2" >> '${join(root, "guards")}' ;; esac
+exec '${real}' "$@"
+`, { mode: 0o700 });
+    const result = await recover(root);
+    assert.equal(result.status, 0, result.stderr);
+    assert.doesNotMatch(result.stdout, /^done$/m, "the step's own progress lines stay inside");
+    const copies = (await readFile(join(root, "docker-calls"), "utf8")).split("\n").filter(call => call.startsWith("cp\0"));
+    assert.ok(copies.length > 100, `${copies.length} copies`);
+    const guards = (await readFile(join(root, "guards"), "utf8")).trim().split("\n");
+    assert.equal(guards.filter(mode => mode === "progress").length, 1);
+    assert.ok(guards.length < 40, `${guards.length} guards for ${copies.length} copies`);
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+test("row 1978: the copy step ends when only the script itself is killed", async () => {
+  const root = await mkdtemp(join(tmpdir(), "chariox-copy-step-parent-"));
+  try {
+    await writeFakeDocker(root);
+    const last = "chariox-slice-fixture:/opt/chariox-slice/start-runtime.sh";
+    // Returns once the step has ended too: it holds the script's error output open.
+    const result = await recover(root, { killScriptAtCopy: last });
+    assert.equal(result.signal, "SIGKILL", result.stderr);
+    const copies = (await readFile(join(root, "docker-calls"), "utf8")).split("\n").filter(call => call.startsWith("cp\0"));
+    assert.equal(copies.at(-1).split("\0").at(-2), last, "no copy follows");
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
 // MP-08 / MP-10 / MP-11: a failed native dependency overlay blocks recovery.
 test("native dependency copy failures stop recovery before runtime startup", async () => {
   const root = await mkdtemp(join(tmpdir(), "chariox-native-overlay-"))
@@ -169,7 +209,7 @@ async function recover(root, options = {}) {
   await Promise.all([rm(log, { force: true }), rm(started, { force: true })]);
   const inherited = Object.fromEntries(Object.entries(process.env).filter(([name]) =>
     !name.startsWith("CHARIOX_SLICE_") && !name.startsWith("CHARIOX_TEST_")));
-  const result = spawnSync("bash", [provisioner, "recover"], {
+  const result = spawnSync("bash", ["-c", 'echo $$ > "$HOME/script-pid"; exec bash "$0" recover', provisioner], {
     encoding: "utf8",
     timeout: 60_000,
     env: {
@@ -180,6 +220,8 @@ async function recover(root, options = {}) {
       CHARIOX_TEST_DOCKER_LOG: log,
       CHARIOX_TEST_RUNTIME_STARTED: started,
       CHARIOX_TEST_FAIL_COPY_DESTINATION: options.failCopyDestination ?? "",
+      CHARIOX_TEST_END_STEP_AT_COPY: options.endStepAtCopy ?? "",
+      CHARIOX_TEST_KILL_SCRIPT_AT_COPY: options.killScriptAtCopy ?? "",
       CHARIOX_TEST_FAIL_IMPORT_DIRECTORY: options.failImportDirectory ? "1" : "0",
       CHARIOX_TEST_FAIL_REQUIRED_CHMOD: options.failRequiredChmod ? "1" : "0",
       CHARIOX_TEST_BROWSER_DISPOSITION: options.browserDisposition ?? "clear",
@@ -239,6 +281,8 @@ if [[ "\${1:-}" == inspect ]]; then
 fi
 if [[ "\${1:-}" == cp ]]; then
   target="\${@: -1}"
+  if [ "\${!#}" = "\${CHARIOX_TEST_END_STEP_AT_COPY:-}" ]; then kill -KILL "$PPID"; exit 1; fi
+  if [ "\${!#}" = "\${CHARIOX_TEST_KILL_SCRIPT_AT_COPY:-}" ]; then kill -KILL "$(cat "$HOME/script-pid")"; sleep 5; fi
   IFS='|' read -ra rejected <<< "\${CHARIOX_TEST_FAIL_COPY_DESTINATION:-}"
   for destination in "\${rejected[@]}"; do
     if [[ "$target" == "$destination" ]]; then

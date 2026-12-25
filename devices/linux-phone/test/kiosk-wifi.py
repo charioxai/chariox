@@ -152,6 +152,53 @@ class Panel(unittest.TestCase):
         self.assertEqual(self.joined, [True])
         self.assertEqual(self.replies, [None, "first", "second"])
 
+    def test_password_field_opens_at_once_while_the_join_prepares(self):
+        self.receive({"state": "networks", "available": True, "enabled": True,
+                      "rows": [{"ssid": "Cafe", "caption": "Password", "canJoin": True, "asks": True}]})
+
+        def labels():
+            return [w.get_text() for w in widgets(self.panel) if isinstance(w, Gtk.Label)]
+
+        # The question comes while the person types: nothing typed is lost.
+        self.click("Cafe\nPassword")
+        self.assertEqual(self.commands[-1], {"action": "connect", "ssid": "Cafe"})
+        self.assertNotIn("Joining…", labels())
+        self.entry().set_text("first")
+        self.receive({"state": "password"})
+        self.assertEqual(self.entry().get_text(), "first")
+        self.click("Join")
+        self.assertIn("Joining…", labels())
+        self.assertEqual(self.replies, ["first"])
+
+        # Typed before the question: it goes out once the question is there.
+        self.receive({"state": "correct"})
+        self.click("Update password")
+        self.assertNotIn("Joining…", labels())
+        self.entry().set_text("second")
+        self.click("Join")
+        self.assertIn("Joining…", labels())
+        self.assertEqual(self.replies, ["first"])
+        self.receive({"state": "password"})
+        self.assertEqual(self.replies, ["first", "second"])
+        self.receive({"state": "correct"})
+
+        # Cancelled before the question: the join ends and nothing is sent.
+        self.click("Update password")
+        self.entry().set_text("discard")
+        self.click("Cancel")
+        self.assertEqual(self.commands[-1]["action"], "status")
+        self.assertEqual(self.replies, ["first", "second"])
+
+        # The network went away meanwhile: a waiting password is not kept.
+        self.receive({"state": "networks", "available": True, "enabled": True,
+                      "rows": [{"ssid": "Cafe", "caption": "Password", "canJoin": True, "asks": True}]})
+        self.click("Cafe\nPassword")
+        self.entry().set_text("discard")
+        self.click("Join")
+        self.receive({"state": "missing"})
+        self.assertIsNone(self.panel.typed)
+        self.assertEqual(self.replies, ["first", "second"])
+
     def test_first_start_requires_matching_masked_passphrases(self):
         self.click("Cafe\nPassword")
         self.receive({"state": "setup"})

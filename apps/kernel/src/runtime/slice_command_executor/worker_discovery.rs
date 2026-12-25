@@ -60,6 +60,7 @@ pub(super) async fn discover_started_slice_worker(
     }))
 }
 
+#[cfg(feature = "test-group-runtime")]
 #[cfg(test)]
 mod tests {
     use std::io::{Read, Write};

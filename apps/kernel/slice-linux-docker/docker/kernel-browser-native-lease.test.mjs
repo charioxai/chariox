@@ -5,6 +5,7 @@ import {tmpdir} from 'node:os';import path from 'node:path';
 import {NativeWorkerControl,retireNativeStates} from './kernel-browser-native-worker.mjs';
 import {DisplayStream,PortableEncoder,directLease} from './kernel-browser-display.mjs';
 import {displayMaskRegions,displayUnprotected} from './kernel-browser-pixels.mjs';
+import {KernelBrowserHost} from './kernel-browser-host.mjs';
 
 const root=mkdtempSync(path.join(process.env.TMPDIR??tmpdir(),'lease-packets-'));
 process.env.CHARIOX_BROWSER_DISPLAY_PACKET_ROOT=root;
@@ -45,6 +46,15 @@ test('L3 only an unprotected auto frame with no protected target anywhere offers
  r.manual.push(reply(4));assert.equal((await r.encoder.encode(r.raw(4,{regions:[{x:0,y:0,width:2,height:2}]}),8e6,false,'avc1.420033')).lease,undefined);
  const targeted=rig({targets:true});
  assert.equal((await autoFrame(targeted)).lease.current(),false,'a protected target elsewhere on the page refuses the grant');
+});
+
+test('row 1518 records follow the clock the worker reads, also after the phone slept or its clock was set',async t=>{
+ const r=rig(),real=Date.now;
+ t.mock.method(Date,'now',()=>real()+13_000);
+ const {lease}=await autoFrame(r);lease.renew();
+ const records=r.writes.filter(entry=>entry.state).map(entry=>entry.state.until_ms-Date.now());
+ assert.ok(records.length>=2);
+ assert.ok(records.every(left=>left>0&&left<=250),`the records end in ${records} ms`);
 });
 
 test('MP-11 every retire event writes the retire pipe synchronously and spends the grant',async()=>{
@@ -139,6 +149,41 @@ test('MP-11 the lease renews only while the frame binding still holds',async()=>
  }finally{await s.close()}
 });
 
+// A held lease sends no credit through Node: the display's 60 s end has to follow the lease, not the last credit.
+test('row 2141: a display outlives its 60 s while its lease is renewed, and ends 60 s after the lease did',async t=>{
+ t.mock.timers.enable({apis:['setTimeout','setInterval','Date'],now:1_000_000});
+ const {s}=stream('visible_page');let held=true,renewed=0;const removed=[];
+ const host=Object.assign(Object.create(KernelBrowserHost.prototype),{displays:new Map([['s',s]]),removeDisplay:async stream=>{removed.push(Date.now());host.displays.delete(stream.subscription_id);}});
+ try{
+  s.lastCreditAt=Date.now();s.expires=Date.now()+60_000;host.armDisplayExpiry(s);
+  const lease=offer([],()=>held);lease.renew=()=>renewed++;
+  const first=await s.frame(source(lease,true,true),'d',0,async()=>true,()=>true);
+  assert.ok(first[directLease]());
+  // Five minutes of video that never touches Node.
+  for(let i=0;i<3000;i++)t.mock.timers.tick(100);
+  assert.ok(renewed>=2990);
+  assert.deepEqual(removed,[],'the display is still there after five minutes');
+  assert.ok(s.expires>Date.now()+59_000,'no other look at expires finds it over');
+  assert.ok(Date.now()-s.lastCreditAt<=100,'an interruption now may still resume it');
+  held=false;const ended=Date.now();
+  for(let i=0;i<590;i++)t.mock.timers.tick(100);
+  assert.deepEqual(removed,[],'a viewer has its whole 60 s after the lease');
+  for(let i=0;i<20;i++)t.mock.timers.tick(100);
+  assert.equal(removed.length,1,'nobody watches: it ends');
+  assert.ok(removed[0]-ended<=60_100);
+ }finally{t.mock.timers.reset();await s.close()}
+});
+
+test('row 2141: a display nobody asks for still ends after 60 s without a lease',t=>{
+ t.mock.timers.enable({apis:['setTimeout','setInterval','Date'],now:1_000_000});
+ const {s}=stream('visible_page');const removed=[];
+ const host=Object.assign(Object.create(KernelBrowserHost.prototype),{displays:new Map([['s',s]]),removeDisplay:async()=>{removed.push(Date.now());}});
+ s.expires=Date.now()+60_000;host.armDisplayExpiry(s);
+ t.mock.timers.tick(59_900);assert.deepEqual(removed,[]);
+ t.mock.timers.tick(200);assert.equal(removed.length,1);
+ t.mock.timers.reset();
+});
+
 test('L3 a retire storm neither re-arms nor grants until the retires have been quiet',()=>{
  const r=rig(),record={encoder:'e',bitrate:8e6,reduced:false,until_ms:Date.now()+1e6};
  assert.ok(r.bridge.arm(record),'the first record arms at once');
@@ -166,13 +211,50 @@ test('L3 only sustained motion is offered a lease; a lease end starts the count 
  try{
   let sequence=0,offered=0;
   const frame=async()=>{const f=await defaults.frame(source(offer(granted),true,true),'d',sequence++);if(f[directLease])offered++;return f;};
-  for(let n=0;n<29;n++){clock+=16;await frame();}
-  assert.equal(offered,0,'29 consecutive frames are not yet sustained motion (a typed key, a scroll notch)');
-  clock+=16;await frame();assert.equal(offered,1,'the 30th consecutive frame is');
+  for(let n=0;n<11;n++){clock+=16;await frame();}
+  assert.equal(offered,0,'11 consecutive frames are not yet sustained motion (a typed key, a scroll notch)');
+  clock+=16;await frame();assert.equal(offered,1,'the 12th consecutive frame is');
   clock+=500;await frame();assert.equal(offered,1,'a pause restarts the count');
-  for(let n=0;n<29;n++){clock+=16;await frame();}
-  assert.equal(offered,2,'30 consecutive frames after the pause');
+  for(let n=0;n<11;n++){clock+=16;await frame();}
+  assert.equal(offered,2,'12 consecutive frames after the pause');
   defaults.adoptLease(0);defaults.leased=true;
   defaults.adoptLease(sequence);clock+=16;await frame();assert.equal(offered,2,'the end of a lease restarts the count');
  }finally{await defaults.close()}
+});
+
+test('L3 unprotected Tab display keeps continuous H.264 chain across clean adoptLease without forcing an IDR',async()=>{
+ const {s}=stream();let invalidated=0,droppedStale=0;
+ s.tabDisplay=true;s.compositorMasks='[]';
+ s.encoder.chainSequence=9;
+ s.producer={holdsVideo:true,invalidate(){invalidated++},dropPending(){},async close(){}};
+ s.regionSource={dropStale(){droppedStale++}};
+ try{
+  const first=await s.frame(source(offer([]),true,true),'d',0);
+  assert.ok(first[directLease](),'lease granted');
+  // Worker sent leased frames 2..6 cleanly (5 frames); adoptLease advances encoder.chainSequence by 5 (9 -> 14)
+  // so PortableEncoder.nativeEncode accepts the post-lease delta without native_chain_gap.
+  const next=await s.frame(source(null,true,false),'d',6);
+  assert.ok(next,'delta frame after clean Tab lease end must ship without being discarded for an IDR');
+  assert.equal(next.sequence,7);
+  assert.equal(next.key,false);
+  assert.equal(s.encoder.chainSequence,14,'encoder.chainSequence must advance by leased frames count');
+  assert.equal(invalidated,0,'producer must not be invalidated for a 26 KB lease IDR');
+  assert.equal(droppedStale,0,'fresh post-unpark sample in producer must not be dropped by adoptLease');
+  // Unparking a Tab display refreshes keyAt so nativePatchable keeps video chain during settling instead of auto_retired IDR.
+  s.producer.holdsVideo=false;s.keyAt=0;
+  s.park(true);s.park(false);
+  assert.ok(s.keyAt>0,'unparking Tab display refreshes keyAt for settling window');
+ }finally{await s.close()}
+});
+
+test('row 1448 only the first picture after the kernel\'s own switch to video is marked, and no lease repeats the mark',async()=>{
+ const {s}=stream('visible_page');const granted=[];s.tabDisplay=true;s.producer={holdsVideo:false,dropPending(){},invalidate(){},retireUnsent(){},async close(){}};
+ try{
+  assert.equal('reveal' in await s.frame(source(null,true,true),'d',0),false,'an ordinary picture');
+  s.revealNext=true;
+  const first=await s.frame(source(offer(granted)),'d',1);assert.equal(first.reveal,true);
+  assert.ok(first[directLease]());assert.equal('reveal' in granted[0].template,false,'the worker sends later pictures from this template');
+  assert.equal(s.revealNext,false);assert.equal('reveal' in await s.frame(source(null),'d',2),false);
+  s.viewParked=false;s.revealNext=true;s.park(true);assert.equal(s.revealNext,false,'a page shown as a copy again is not switched');
+ }finally{await s.close()}
 });

@@ -4,7 +4,7 @@
 import { closing, lineOf } from '../lib/rust-scan.mjs'
 import { productionSource } from '../lib/rust-production-source.mjs'
 
-const SCOPE = /^apps\/kernel\/src\/.*\.rs$/
+const SCOPE = /^apps\/kernel\/(?:[^/]+\/)?src\/.*\.rs$/
 // What builds a child process. bounded_process and the receipt waits all take a Command built by one of these.
 const SPAWN = /\b(?:process_spawn::command|Command::new)\s*\(/g
 // What makes a loop periodic: it waits on a clock between turns.

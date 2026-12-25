@@ -232,6 +232,11 @@ fn a_restart_of_the_creators_kernel_keeps_the_peers_of_a_creator_that_is_still_t
 
 /// `kernel` acts on every request, but its answer to a spawn is lost on the way back.
 fn link_dropping_after_the_spawn(kernel: &Kernel) {
+    link_losing_the_answer(kernel, "target_disconnected");
+}
+
+/// `kernel` acts on every request, but a spawn or a message gets `code` in place of its answer.
+fn link_losing_the_answer(kernel: &Kernel, code: &'static str) {
     let router = kernel.router.clone();
     peer_agent_link_for_tests::register(
         &kernel.id,
@@ -240,10 +245,14 @@ fn link_dropping_after_the_spawn(kernel: &Kernel) {
             move |from: String, owner: String, request: RelayPeerRequest| {
                 let router = router.clone();
                 Box::pin(async move {
-                    let spawn = matches!(request, RelayPeerRequest::SpawnRoomPeer { .. });
+                    let loses = matches!(
+                        request,
+                        RelayPeerRequest::SpawnRoomPeer { .. }
+                            | RelayPeerRequest::PeerAgentMessage { .. }
+                    );
                     let answer = router.relay_peer_agent(&from, &owner, request).await;
-                    if spawn {
-                        return Err(relay_error("target_disconnected"));
+                    if loses {
+                        return Err(relay_error(code));
                     }
                     answer
                 })
@@ -287,6 +296,63 @@ fn a_peer_ends_when_the_room_of_its_creator_ends_and_a_lost_spawn_answer_leaves_
         );
         unlink(&[&a, &b]);
     });
+}
+
+/// The other kernel ran the request, but this one never gets the answer: the caller is told so,
+/// and the same call again lands once.
+fn a_lost_answer_is_uncertain_and_the_same_call_lands_once(test: &'static str, code: &'static str) {
+    run_peer_test(test, move || async move {
+        let (a, b) = two_kernels(test, AgentPermissionLevel::Yolo, AgentPermissionLevel::Yolo);
+        let spawn = format!(
+            "agent spawn reviewer --room {} --kernel {} --no-follow",
+            b.room, b.name
+        );
+        let message = serde_json::json!({
+            "agent": "worker",
+            "room": b.room,
+            "kernel": b.name,
+            "message": "parser.rs is mine for the next hour",
+            "idempotency_key": "message-1",
+        });
+        link_losing_the_answer(&b, code);
+        for lost in [
+            a.command(spawn.clone()).await.unwrap_err(),
+            a.send(message.clone()).await.unwrap_err(),
+        ] {
+            assert!(lost.contains("uncertain"), "{code}: {lost}");
+            assert!(lost.contains("make the same call again"), "{code}: {lost}");
+        }
+        assert_eq!(links(&a).await, 1, "{code}: the peer stays its creator's");
+
+        link(&b);
+        a.command(spawn)
+            .await
+            .expect("the same spawn finds its peer");
+        a.send(message)
+            .await
+            .expect("the same message is taken as sent");
+        let reviewers = aliases(&b, &b.room).await;
+        let reviewers = reviewers.iter().filter(|alias| *alias == "reviewer");
+        assert_eq!(reviewers.count(), 1, "{code}: one peer");
+        assert_eq!(b.messages(b.agent.id()).await.len(), 1, "{code}");
+        unlink(&[&a, &b]);
+    });
+}
+
+#[test]
+fn an_answer_the_other_kernel_no_longer_keeps_is_uncertain() {
+    a_lost_answer_is_uncertain_and_the_same_call_lands_once(
+        "peer-answer-dropped",
+        "peer_answer_no_longer_kept",
+    );
+}
+
+#[test]
+fn an_answer_lost_with_the_direct_link_is_uncertain() {
+    a_lost_answer_is_uncertain_and_the_same_call_lands_once(
+        "peer-answer-direct",
+        "peer_direct_disconnected",
+    );
 }
 
 async fn set_room_alias(kernel: &Kernel, alias: &str) {

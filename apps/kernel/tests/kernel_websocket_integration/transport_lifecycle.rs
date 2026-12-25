@@ -18,6 +18,7 @@ use tokio_tungstenite::tungstenite::Message;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn kernel_websocket_replies_to_client_ping() {
+    chariox_kernel::register_upper_app_bootstrap();
     let mut config = DaemonConfig::for_tests();
     let (kernel_websocket_port, kernel_websocket_listener) = reserved_kernel_listener();
     config.kernel_websocket_port = kernel_websocket_port;
@@ -69,6 +70,7 @@ async fn kernel_websocket_replies_to_client_ping() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn kernel_websocket_pongs_while_event_writer_is_delayed() {
+    chariox_kernel::register_upper_app_bootstrap();
     let workspace = ExecutionWorkspace::directory("delayed-pong");
     let mut config = DaemonConfig::for_tests();
     let (kernel_websocket_port, kernel_websocket_listener) = reserved_kernel_listener();
@@ -160,6 +162,7 @@ async fn kernel_websocket_pongs_while_event_writer_is_delayed() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn kernel_websocket_detaches_terminal_attachment_on_connection_close() {
+    chariox_kernel::register_upper_app_bootstrap();
     let workspace = ExecutionWorkspace::directory("close-detach");
     let mut config = DaemonConfig::for_tests();
     let (kernel_websocket_port, kernel_websocket_listener) = reserved_kernel_listener();
@@ -264,6 +267,7 @@ async fn kernel_websocket_detaches_terminal_attachment_on_connection_close() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn kernel_websocket_closes_slow_consumers_when_the_outgoing_queue_overflows() {
+    chariox_kernel::register_upper_app_bootstrap();
     let workspace = ExecutionWorkspace::directory("kernel-overflow");
     let mut config = DaemonConfig::for_tests();
     let (kernel_websocket_port, kernel_websocket_listener) = reserved_kernel_listener();
@@ -378,6 +382,7 @@ async fn kernel_websocket_closes_slow_consumers_when_the_outgoing_queue_overflow
 
 #[test]
 fn kernel_websocket_rejects_requests_when_inbound_admission_is_full() {
+    chariox_kernel::register_upper_app_bootstrap();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(4)
         .thread_stack_size(KERNEL_RUNTIME_THREAD_STACK_SIZE)

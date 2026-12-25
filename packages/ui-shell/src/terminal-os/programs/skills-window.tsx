@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
+import { useKeptTab } from "../use-kept-tab.js"
 import { ServicePage } from "../service-inspector.js"
 // The Skills program: the skills of one Project on one kernel, in the scopes the kernel keeps them (Chariox, this Project) and the provider's own.
 // The kernel is the authority; every change is previewed by it, confirmed here and published at the catalog revision the person saw.
@@ -31,6 +32,7 @@ import { packageNameFor, updateSource } from "./skills-text.js"
 const emptyAgents: readonly AgentSummary[] = []
 
 type Tab = "chariox" | "project" | "providers"
+const skillTabs: readonly Tab[] = ["chariox", "project", "providers"]
 type Form = { readonly kind: "install" | "update"; readonly preset: InstallPreset } | { readonly kind: "repository" } | { readonly kind: "package" } | { readonly kind: "native"; readonly selection: Extract<SkillSelection, { source: "native" }> } | null
 
 export const SkillsWindow = memo(function SkillsWindow({ navigator, shell, kernelId, title, current, cachedKind = "skills" }: { readonly navigator: Navigator; readonly shell: ShellState; readonly kernelId: KernelId; readonly title: string; /** The window is showing and focused: only then does it read. */ readonly current: boolean; readonly cachedKind?: "skills" | "settings" }) {
@@ -56,7 +58,7 @@ export const SkillsWindow = memo(function SkillsWindow({ navigator, shell, kerne
   const { catalog, runtime, reload } = useSkillsCatalog(navigator, target, current)
   const loads = useSkillLoads(navigator, target, current && catalog !== null)
   const management = useSkillsManagement(navigator, target, catalog, reload)
-  const [chosen, setTab] = useState<Tab>("chariox")
+  const [chosen, setTab] = useKeptTab<Tab>("skills", skillTabs)
   const [form, setForm] = useState<Form>(null)
   // Every installed provider's own skills, whichever agent is focused; the tab exists while the kernel lists any.
   const hasProviders = (catalog?.native.length ?? 0) > 0

@@ -30,6 +30,7 @@ use support::runtime_integration::{
 
 #[test]
 fn session_lifecycle_round_trip_cleans_runtime_state() {
+    chariox_kernel::register_upper_app_bootstrap();
     let workspace = ExecutionWorkspace::new();
     let mut app =
         DaemonApp::bootstrap(DaemonConfig::for_tests()).expect("daemon bootstrap should succeed");
@@ -78,6 +79,7 @@ fn session_lifecycle_round_trip_cleans_runtime_state() {
 
 #[test]
 fn attachments_can_queue_prompts_and_receive_queue_notifications() {
+    chariox_kernel::register_upper_app_bootstrap();
     let workspace = ExecutionWorkspace::new();
     let mut app =
         DaemonApp::bootstrap(DaemonConfig::for_tests()).expect("daemon bootstrap should succeed");
@@ -150,6 +152,7 @@ fn attachments_can_queue_prompts_and_receive_queue_notifications() {
 
 #[test]
 fn detaching_attachment_preserves_queued_prompts_and_promotes_via_remaining_attachment() {
+    chariox_kernel::register_upper_app_bootstrap();
     let workspace = ExecutionWorkspace::new();
     let mut app =
         DaemonApp::bootstrap(DaemonConfig::for_tests()).expect("daemon bootstrap should succeed");
@@ -241,6 +244,7 @@ fn detaching_attachment_preserves_queued_prompts_and_promotes_via_remaining_atta
 
 #[test]
 fn completing_a_prompt_without_provider_completion_still_emits_a_terminal_completion_record() {
+    chariox_kernel::register_upper_app_bootstrap();
     let workspace = ExecutionWorkspace::new();
     let mut app =
         DaemonApp::bootstrap(DaemonConfig::for_tests()).expect("daemon bootstrap should succeed");
@@ -292,6 +296,7 @@ fn completing_a_prompt_without_provider_completion_still_emits_a_terminal_comple
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn workflow_runs_progress_without_terminal_pumps() {
+    chariox_kernel::register_upper_app_bootstrap();
     let workspace = ExecutionWorkspace::new();
     let mut config = DaemonConfig::for_tests();
     let (kernel_websocket_port, kernel_websocket_listener) = reserved_kernel_listener();
@@ -432,6 +437,7 @@ async fn workflow_runs_progress_without_terminal_pumps() {
 
 #[test]
 fn provider_run_switching_parks_previous_run_and_records_terminal_input() {
+    chariox_kernel::register_upper_app_bootstrap();
     let workspace = ExecutionWorkspace::new();
     let mut app =
         DaemonApp::bootstrap(DaemonConfig::for_tests()).expect("daemon bootstrap should succeed");
@@ -508,6 +514,7 @@ fn local_request_surface_supports_prompt_queue_and_config_updates() {
 }
 
 fn local_request_surface_supports_prompt_queue_and_config_updates_inner() {
+    chariox_kernel::register_upper_app_bootstrap();
     let workspace = ExecutionWorkspace::new();
     let app =
         DaemonApp::bootstrap(DaemonConfig::for_tests()).expect("daemon bootstrap should succeed");
@@ -642,6 +649,7 @@ fn local_request_surface_supports_prompt_queue_and_config_updates_inner() {
 
 #[test]
 fn prompt_queue_advances_after_provider_output_goes_idle() {
+    chariox_kernel::register_upper_app_bootstrap();
     let workspace = ExecutionWorkspace::new();
     let mut app =
         DaemonApp::bootstrap(DaemonConfig::for_tests()).expect("daemon bootstrap should succeed");
@@ -703,6 +711,7 @@ fn prompt_queue_advances_after_provider_output_goes_idle() {
 
 #[test]
 fn parked_provider_runs_should_not_produce_unexpected_exit_notices() {
+    chariox_kernel::register_upper_app_bootstrap();
     let workspace = ExecutionWorkspace::new();
     let mut app =
         DaemonApp::bootstrap(DaemonConfig::for_tests()).expect("daemon bootstrap should succeed");
@@ -818,6 +827,7 @@ fn parked_provider_runs_should_not_produce_unexpected_exit_notices() {
 
 #[test]
 fn create_session_persists_and_reuses_provider_launch_defaults_from_user_config() {
+    chariox_kernel::register_upper_app_bootstrap();
     let path = std::env::temp_dir().join(format!(
         "chariox-provider-launch-defaults-test-{}.toml",
         std::process::id()

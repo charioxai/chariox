@@ -60,7 +60,7 @@ fn row487_display_resize_rebind_1015_shape_is_pinned() {
     let bytes = include_bytes!("browser-display-resize-rebind-1015.json");
     assert_eq!(
         format!("{:x}", Sha256::digest(bytes)),
-        "f13ee2084a3f287664798fcbcea320dd6e99bc3a1a9834836f50c5dbd4dd3a3b"
+        "4f06a6c6c31ca697e5e0022d73721f0567f4d8534504b6d348b81bf56a15e2af"
     );
     let fixture: serde_json::Value = serde_json::from_slice(bytes).unwrap();
     assert_eq!(fixture["local_protocol"], LOCAL_DAEMON_PROTOCOL_VERSION);
@@ -79,4 +79,37 @@ fn row487_display_resize_rebind_1015_shape_is_pinned() {
     assert_eq!(serde_json::to_value(typed).unwrap(), wire);
     assert_eq!(fixture["rebound_frame"]["binding_sequence"], 3);
     assert!(crate::local::RUNTIME_CONTROL_CAPABILITIES.contains(&"display_resize_rebind_v1"));
+}
+
+#[test]
+fn row1363_display_film_names_a_place_and_never_a_screen() {
+    let spot = serde_json::json!({"place": [0.0, 130.2, 432.0, 242.4], "view": [432.0, 912.0]});
+    for film in [
+        serde_json::json!({"op":"display_film","subscription_id":"s","generation":7,"spot":spot}),
+        serde_json::json!({"op":"display_film","subscription_id":"s","generation":7}),
+    ] {
+        let parsed: KernelBrowserCommand = serde_json::from_value(film.clone()).unwrap();
+        assert_eq!(serde_json::to_value(parsed).unwrap(), film);
+    }
+    for (field, forged) in [
+        ("screen", serde_json::json!("/run/user/1000/wayland-0")),
+        ("observed_by", serde_json::json!("forged")),
+        (
+            "spot",
+            serde_json::json!({"place": [0, 0, 1], "view": [1, 1]}),
+        ),
+        (
+            "spot",
+            serde_json::json!({"place": [0, 0, 1, 1], "view": [1, 1], "screen": "/x"}),
+        ),
+    ] {
+        let mut film =
+            serde_json::json!({"op":"display_film","subscription_id":"s","generation":7});
+        film[field] = forged;
+        assert!(
+            serde_json::from_value::<KernelBrowserCommand>(film).is_err(),
+            "{field}"
+        );
+    }
+    assert!(crate::local::RUNTIME_CONTROL_CAPABILITIES.contains(&"display_film_v1"));
 }

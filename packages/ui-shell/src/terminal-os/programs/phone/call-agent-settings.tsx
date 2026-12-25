@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-import { memo, useState } from "react"
+import { memo, useEffect, useRef, useState, type ReactNode } from "react"
 import { useHeadStyle, warmHeadStyle } from "../../head-style.js"
 import {
   validateCallAgentPromptAdditions,
@@ -16,6 +16,7 @@ import {
   type CallAgentOption,
   type CallAgentSettingsModel,
 } from "../../data/use-call-agent-settings.js"
+import { CallVoiceRow } from "./call-voice-row.js"
 
 const callAgentSettingsStyles = `
 .terminal-os .call-agent-settings-header { display: grid; gap: calc(var(--density-pad-block) * 0.75); }
@@ -57,11 +58,16 @@ export const CallAgentSettingsView = memo(function CallAgentSettingsView({
   model,
   machineName,
   openVault,
+  focus = false,
+  voiceRow,
 }: {
   readonly model: CallAgentSettingsModel
   readonly machineName?: string | null | undefined
   /** Opens this machine's Vault ready to unlock; none when the machine cannot be found. */
   readonly openVault?: (() => void) | undefined
+  /** Opened from a call whose agent needs a setting here: the page starts at the call agent. */
+  readonly focus?: boolean | undefined
+  readonly voiceRow?: ReactNode
 }) {
   // Undefined follows the phone's saved choice. Null is an unsaved choice of Off.
   useHeadStyle("phone-call-agent-settings", callAgentSettingsStyles)
@@ -69,6 +75,12 @@ export const CallAgentSettingsView = memo(function CallAgentSettingsView({
   const [promptTarget, setPromptTarget] = useState<string>("")
   const [defaultPromptDraft, setDefaultPromptDraft] = useState<string | undefined>()
   const [agentPromptDrafts, setAgentPromptDrafts] = useState<Readonly<Record<string, string>>>({})
+  const section = useRef<HTMLElement>(null)
+  useEffect(() => {
+    if (!focus || !model.voiceCapable) return
+    section.current?.scrollIntoView?.({ block: "start" })
+    section.current?.querySelector<HTMLElement>("button")?.focus({ preventScroll: true })
+  }, [focus, model.voiceCapable])
   if (!model.voiceCapable) return null
 
   const selection = draft === undefined ? model.callAgent : draft
@@ -186,8 +198,8 @@ export const CallAgentSettingsView = memo(function CallAgentSettingsView({
   const failed = reason !== null && !preparing
   // The phone names the step that stopped the agent in registered words; match them exactly.
   const needsVault = reason === runtimeCardCopy.vault_unlock.phone_start_locked
-  const removed = reason === "The call agent was removed. Choose it again in Phone settings to set it up again."
-  const description = preparing ? "Getting ready…" : removed ? "The call agent was removed."
+  const removed = /^(Your|The call) agent was removed\./.test(reason ?? "")
+  const description = preparing ? "Getting ready…" : removed ? "Your agent was removed."
     : failed ? reason.replace(/\bkernel\b/gi, "phone")
     : availability?.state === "busy" ? "Busy" : "Ready"
 
@@ -204,7 +216,7 @@ export const CallAgentSettingsView = memo(function CallAgentSettingsView({
   const canResetActiveAdditions = canEditActiveAdditions && (activeAdditionsText.length > 0 || activeSavedAdditions.length > 0)
 
   return (
-    <section className="settings-window" data-call-agent-settings aria-label="Call agent">
+    <section ref={section} className="settings-window" data-call-agent-settings aria-label="Call agent">
       {machineName ? (
         <h3 className="settings-window-section" data-call-agent-machine-heading>{machineName}</h3>
       ) : null}
@@ -239,6 +251,8 @@ export const CallAgentSettingsView = memo(function CallAgentSettingsView({
       {missingModels.length > 0 ? (
         <p className="call-agent-settings-note">No models available for {missingModels.map(option => option.label).join(", ")}.</p>
       ) : null}
+
+      {voiceRow}
 
       {showPromptSection ? (
         <div className="call-agent-prompt-section" data-call-agent-prompt-section>
@@ -365,13 +379,17 @@ export const CallAgentSettings = memo(function CallAgentSettings({
   machineName,
   openVault,
   agents = [],
+  focus = false,
 }: {
   readonly navigator: Pick<Navigator, "launch" | "watchKernelResource" | "requestKernel">
   readonly kernelId: KernelId | null
   readonly machineName?: string | null | undefined
   readonly openVault?: (() => void) | undefined
   readonly agents?: readonly CallAgentOption[] | undefined
+  readonly focus?: boolean | undefined
 }) {
   const model = useCallAgentSettings(navigator, kernelId, agents)
-  return <CallAgentSettingsView key={kernelId} model={model} machineName={machineName} openVault={openVault} />
+  return <CallAgentSettingsView key={kernelId} model={model} machineName={machineName} openVault={openVault} focus={focus} voiceRow={kernelId
+    ? <CallVoiceRow navigator={navigator} kernelId={kernelId} machineName={machineName} openVault={openVault} openCalls={model.openCalls ?? 0} />
+    : null} />
 })

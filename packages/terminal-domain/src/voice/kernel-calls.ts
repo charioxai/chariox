@@ -35,9 +35,7 @@ export interface CallPolicy {
   readonly agent_prompt_additions?: Readonly<Record<string, string>>
   readonly allowlist: readonly string[]
   readonly blocklist: readonly string[]
-  readonly outbound_allowed_numbers?: readonly string[]
   readonly quiet_hours: QuietHours | null
-  readonly outbound_requires_confirmation: boolean
   readonly max_call_duration_secs: number
 }
 
@@ -76,9 +74,7 @@ export const DEFAULT_CALL_POLICY: CallPolicy = Object.freeze({
   inbound_rule: "reject_all",
   allowlist: Object.freeze([]),
   blocklist: Object.freeze([]),
-  outbound_allowed_numbers: Object.freeze([]),
   quiet_hours: null,
-  outbound_requires_confirmation: true,
   max_call_duration_secs: DEFAULT_CALL_DURATION_SECS,
 })
 
@@ -182,8 +178,6 @@ export function validateCallPolicy(policy: CallPolicy): ValidationResult<CallPol
   if (!allowlist.ok) return allowlist
   const blocklist = normalizeNumberList(policy.blocklist, "Blocklist")
   if (!blocklist.ok) return blocklist
-  const outboundAllowed = normalizeNumberList(policy.outbound_allowed_numbers ?? [], "Outbound allowlist")
-  if (!outboundAllowed.ok) return outboundAllowed
   let quietHours: QuietHours | null = null
   if (policy.quiet_hours !== null) {
     const valid = validateQuietHours(policy.quiet_hours)
@@ -196,9 +190,7 @@ export function validateCallPolicy(policy: CallPolicy): ValidationResult<CallPol
       ...policy,
       allowlist: allowlist.value,
       blocklist: blocklist.value,
-      outbound_allowed_numbers: outboundAllowed.value,
       quiet_hours: quietHours,
-      outbound_requires_confirmation: Boolean(policy.outbound_requires_confirmation),
       max_call_duration_secs: policy.max_call_duration_secs,
     },
   }
@@ -301,8 +293,7 @@ function parseAgentPromptAdditions(value: unknown): Readonly<Record<string, stri
 
 function parsePolicy(value: unknown): CallPolicy {
   const policy = asRecord(value)
-  if (!policy || typeof policy.max_call_duration_secs !== "number"
-    || typeof policy.outbound_requires_confirmation !== "boolean") invalidStatus()
+  if (!policy || typeof policy.max_call_duration_secs !== "number") invalidStatus()
   const mode = policy.inbound_mode
   if (mode !== "auto_answer_allowed" && mode !== "ask_owner" && mode !== "reject_all") invalidStatus()
   const country = policy.default_country_code
@@ -311,8 +302,6 @@ function parsePolicy(value: unknown): CallPolicy {
     inbound_rule: mode === "auto_answer_allowed" ? "allowlist_auto_answer" : mode,
     allowlist: numbers(policy.allowed_numbers),
     blocklist: numbers(policy.blocked_numbers),
-    outbound_allowed_numbers: numbers(policy.outbound_allowed_numbers),
-    outbound_requires_confirmation: policy.outbound_requires_confirmation,
     max_call_duration_secs: policy.max_call_duration_secs,
     quiet_hours: parseQuietHours(policy.quiet_hours),
     default_country_code: country,
@@ -368,8 +357,6 @@ function serializePolicyForWire(policy: CallPolicy): Record<string, unknown> {
     ...(policy.default_country_code && { default_country_code: policy.default_country_code }),
     allowed_numbers: [...policy.allowlist],
     blocked_numbers: [...policy.blocklist],
-    outbound_requires_confirmation: policy.outbound_requires_confirmation,
-    outbound_allowed_numbers: [...(policy.outbound_allowed_numbers ?? [])],
     max_call_duration_secs: policy.max_call_duration_secs,
     quiet_hours: policy.quiet_hours === null
       ? null

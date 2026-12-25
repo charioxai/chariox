@@ -136,3 +136,35 @@ test("Row 1477 phone blocked goal sheet shows why it blocked and lets the Room o
   assert.ok(detail.querySelector("[data-action='edit-goal']"))
   assert.ok(detail.querySelector("[data-action='cancel-goal']"))
 })
+
+test("Row 1728 phone goal sheet says why Resume was refused, where the person pressed it", async t => {
+  const shell = await mount(t, { compact: true })
+  await act(async () => { shell.kernel.setStatus({ state: "ready", protocol: 1041 }) })
+  await shell.openRoom()
+  await act(async () => {
+    shell.kernel.emit({
+      event: "agent_work_updated",
+      session_id: "room-1",
+      work: { work_id: "task-1", revision: 7, agent_id: "agent-1", state: "blocked", reason: "Paused by you.", goal: { id: "goal:task-1", objective: "Finish the audit", paused: true } },
+    })
+  })
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 25)) })
+  await shell.click("[data-banner-id='goal:goal:task-1'] [data-action='inspect-work']")
+  const detail = () => shell.doc.querySelector("[data-work-detail='goal:goal:task-1']")!
+  const press = async () => {
+    await shell.click("[data-work-detail] [data-action='resume-goal']")
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 25)) })
+  }
+  assert.ok(!detail().querySelector("[data-goal-problem]"))
+  shell.kernel.submitRefusal = "The agent is still starting. Wait until it has started, then press Resume again"
+  await press()
+  const problem = detail().querySelector("[data-goal-problem]")
+  assert.equal(problem?.textContent, "Couldn’t resume goal: The agent is still starting. Wait until it has started, then press Resume again.")
+  assert.equal(problem?.getAttribute("role"), "alert")
+  assert.ok(detail().querySelector(".work-actions")!.compareDocumentPosition(problem!) & 4, "below the buttons, so they stay where they are")
+  assert.equal((shell.doc.body.textContent ?? "").split("still starting").length - 1, 1, "said once, not also behind the sheet")
+  shell.kernel.submitRefusal = null
+  shell.kernel.startedPromptId = "prompt-2"
+  await press()
+  assert.ok(!shell.doc.querySelector("[data-goal-problem]"), "gone once Resume is accepted")
+})

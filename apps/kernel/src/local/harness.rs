@@ -235,6 +235,7 @@ fn wait_for_output(
     }
 }
 
+#[cfg(feature = "test-group-surface")]
 #[cfg(test)]
 mod tests {
     use crate::{DaemonApp, DaemonConfig};

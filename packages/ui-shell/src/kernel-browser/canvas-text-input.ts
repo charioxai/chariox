@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { excludeCaptureNode } from "../screenshot/capture-exclusions.js"
 import { browserKeyboardModifiersMinimumProtocol } from "@chariox/kernel-transport/multidomain-protocol"
-import { browserKeyInput } from "./input.js"
+import { browserKeyInput, browserLetterKey } from "./input.js"
+import { mirrorPageShortcut } from "./page-shortcuts.js"
 import { isPaneKey, leavePageByPaneKey, pageKeyExit } from "./page-key-exit.js"
 import { isPhoneKeyboardActive, notifyBrowserKeyboardTap, registerBrowserKeyboardTarget, subscribePhoneKeyboardActive, type BrowserKeyboardTarget } from "./phone-keyboard-sink.js"
 import type { KernelBrowserInput } from "../kernel/kernel-types-kernel-browser.js"
@@ -22,8 +23,9 @@ const canvasInputs = new WeakMap<HTMLCanvasElement, () => {focused:boolean;compo
 export function browserCanvasInputState(canvas:HTMLCanvasElement):{focused:boolean;composing:boolean} {return canvasInputs.get(canvas)?.()??{focused:canvas.ownerDocument?.activeElement===canvas,composing:false}}
 
 /** Canvas is a replaced element: contentEditable does not give it native text
- * events. Its owned editing sink supplies IME, dictation and clipboard ingress. */
-export function bindBrowserCanvasInput(canvas: HTMLCanvasElement, send: (input: KernelBrowserInput) => void, protocolVersion = 0): () => void {
+ * events. Its owned editing sink supplies IME, dictation and clipboard ingress. `letterKeys`: a
+ * letter goes to the page as a key press, as from the page copy; Chrome's own bar and a Room's desktop type text. */
+export function bindBrowserCanvasInput(canvas: HTMLCanvasElement, send: (input: KernelBrowserInput) => void, protocolVersion = 0, letterKeys = false): () => void {
   const retainedFocus = canvas.ownerDocument.activeElement === canvas
   const sink = canvas.ownerDocument.createElement("textarea")
   sink.className = "sr-only"
@@ -35,7 +37,7 @@ export function bindBrowserCanvasInput(canvas: HTMLCanvasElement, send: (input: 
   sink.spellcheck = false
   sink.tabIndex = -1
   canvas.after(sink)
-  let composing = false, composition = ""
+  let composing = false, composition = "", unnamed = false
   const ownsFocus = () => {
     const active = canvas.ownerDocument.activeElement
     return active === canvas || active === sink
@@ -43,10 +45,29 @@ export function bindBrowserCanvasInput(canvas: HTMLCanvasElement, send: (input: 
   canvasInputs.set(canvas, () => ({ focused: ownsFocus(), composing }))
   const admitted = (event: Event) => event.isTrusted && ownsFocus()
   const text = (value: string | null) => { if (value && value.length <= 16384) send({kind:"text",text:value}) }
-  const focus = () => { sink.value = ""; sink.focus({preventScroll:true}) }
+  const letter = (value: string) => letterKeys ? browserLetterKey(value) : null
+  const typed = (value: string) => { for (const point of value) { const press = letter(point); if (press) send(press); else text(point) } }
+  // macOS offers a held key's other letters (é for e) and replaces the letter before the caret with the chosen one: the sink
+  // keeps the last letter it sent for that, and nothing else.
+  const mac = MAC_PLATFORM.test(canvas.ownerDocument.defaultView?.navigator.platform ?? "")
+  let last = ""
+  const keep = (value = "") => { last = value; sink.value = value }
+  const replaceLast = () => { if (last) send({ kind: "key", key: "Backspace" }) }
+  let committed = "", commitTimer: ReturnType<typeof setTimeout> | undefined
+  let committedReplaces = false
+  const commit = () => {
+    clearTimeout(commitTimer)
+    const value = committed, replaces = committedReplaces; committed = ""; committedReplaces = false
+    if (value && ownsFocus()) { if (replaces) replaceLast(); text(value) }
+    if (value) keep()
+  }
+  const focus = () => { keep(); sink.focus({preventScroll:true}) }
+  /** What is composed took the place of the letter kept in the sink. */
+  const replacing = () => !!last && !sink.value.startsWith(last)
   const leavesPage = pageKeyExit()
   const keydown = (event: KeyboardEvent) => {
-    if (!admitted(event)) return
+    if (!admitted(event) || event.defaultPrevented) return
+    commit()
     if (isPaneKey(event)) { event.preventDefault(); leavePageByPaneKey(canvas); return }
     if (leavesPage(event)) return
     const chord = event.ctrlKey || event.metaKey || event.altKey
@@ -55,46 +76,77 @@ export function bindBrowserCanvasInput(canvas: HTMLCanvasElement, send: (input: 
     if ((event.ctrlKey || event.metaKey) && !event.altKey && (event.key === "v" || event.key === "V")) return
     if (composing && event.key === "Enter") {
       // Enter commits the native IME candidate, without also submitting the page.
-      event.preventDefault(); composing = false; text(composition); composition = ""; sink.value = ""; return
+      event.preventDefault(); composing = false; if (replacing()) replaceLast(); text(composition); composition = ""; keep(); return
     }
+    unnamed = event.key === "Unidentified" || event.keyCode === 229
     if (event.isComposing || composing || event.key === "Process" || event.keyCode === 229) return
     const platform = canvas.ownerDocument.defaultView?.navigator.platform ?? globalThis.window?.navigator.platform ?? ""
     if (isAltCharacterInput(event, platform)) return
+    // On macOS, Cmd page shortcuts (Cmd+B/I/U/Z/K/...) target Linux Chromium as Ctrl chords.
+    if (MAC_PLATFORM.test(platform) && event.metaKey && !event.ctrlKey && !event.altKey) {
+      const macChord = mirrorPageShortcut(event, platform)
+      if (macChord) { event.preventDefault(); send(macChord); return }
+    }
     const modifiers = (event.altKey?1:0) | (event.ctrlKey?2:0) | (event.metaKey?4:0) | (event.shiftKey?8:0)
     // Route Space through the key path so non-editable pages scroll on Space/Shift+Space while editable fields still insert a space.
     const key = event.key === " " ? "Space" : event.key
     const input = protocolVersion >= browserKeyboardModifiersMinimumProtocol && (chord || (event.shiftKey && key.length>1))
       ? browserKeyInput(key, modifiers)
       : browserKeyInput(key === "Tab" && event.shiftKey ? "Shift+Tab" : key)
-    if (input?.kind === "key") { event.preventDefault(); send(input) }
+    // Without the person's own Shift: another layout gives "/" with it, and the browser's US keys would make "?" of that. The
+    // kernel adds the Shift its own keys need.
+    const press = input?.kind === "text" ? letter(key) : input
+    // While macOS shows those letters it types no repeats: only a repeat that it does type goes out (beforeinput).
+    if (mac && event.repeat && input?.kind === "text" && press) { unnamed = true; return }
+    if (press?.kind === "key") { event.preventDefault(); send(press) }
+    if (event.key.length === 1 || press) keep(mac && input?.kind === "text" && press ? key : "")
   }
   const beforeinput = (event: InputEvent) => {
+    commit()
     if (!admitted(event) || composing || event.isComposing) return
-    if (event.inputType.startsWith("insert") && event.data !== null) { event.preventDefault(); text(event.data) }
+    if (event.inputType.startsWith("insert") && event.data !== null) {
+      event.preventDefault()
+      if (last && sink.selectionStart === 0 && sink.selectionEnd === last.length) replaceLast()
+      // A phone's own keyboard names no key for a letter it does not compose: the letter comes only here.
+      const press = unnamed && event.inputType === "insertText" ? letter(event.data) : null
+      if (press) send(press); else text(event.data)
+      keep(mac && press ? event.data : "")
+    }
     else if (event.inputType === "deleteContentBackward" || event.inputType === "deleteContentForward") {
-      event.preventDefault(); send({kind:"key",key:event.inputType === "deleteContentBackward" ? "Backspace" : "Delete"})
+      event.preventDefault(); keep(); send({kind:"key",key:event.inputType === "deleteContentBackward" ? "Backspace" : "Delete"})
     }
   }
   const input = (event: Event) => {
     if (!admitted(event) || composing) return
-    text(sink.value); sink.value = ""
+    text(sink.value.startsWith(last) ? sink.value.slice(last.length) : sink.value); keep()
   }
-  const start = (event: CompositionEvent) => { if (admitted(event)) {composing = true;composition = ""} }
+  const start = (event: CompositionEvent) => { commit(); if (admitted(event)) {composing = true;composition = ""} }
   const update = (event: CompositionEvent) => { if (admitted(event) && composing && event.data.length <= 16384) composition = event.data }
   const end = (event: CompositionEvent) => {
-    if (!event.isTrusted || !composing) return
-    const stillFocused = ownsFocus()
-    composing = false; composition = ""; sink.value = ""
-    if (stillFocused) text(event.data)
+    if (!composing) return
+    // Chrome does not mark the end of a composition as trusted when the input method commits it (é, 東京), nor when leaving
+    // the page breaks it off. Only trusted events come this far, so what was composed last is what the person typed; it goes
+    // out unless the focus leaves in the same moment.
+    const own = event.isTrusted || event.data === composition, replaced = own && replacing()
+    composing = false; composition = ""
+    if (!event.isTrusted) {
+      if (own) { committed = event.data; committedReplaces = replaced; commitTimer = setTimeout(commit, 0) }
+      if (!replaced) keep()
+      return
+    }
+    if (ownsFocus()) { if (replaced) replaceLast(); text(event.data) }
+    keep()
   }
   const onSinkBlur = () => {
-    if (!composing || ownsFocus()) return
-    composing = false; composition = ""; sink.value = ""
+    if (!ownsFocus()) { committed = ""; clearTimeout(commitTimer) }
+    if (ownsFocus()) return
+    composing = false; composition = ""; keep()
   }
   const paste = (event: ClipboardEvent) => {
+    commit()
     if (!admitted(event) || composing) return
     event.preventDefault(); text(event.clipboardData?.getData("text/plain") ?? null)
-    sink.value = ""
+    keep()
   }
   const listeners: ReadonlyArray<readonly [string, EventListener]> = [
     ["keydown", keydown as EventListener],
@@ -118,7 +170,7 @@ export function bindBrowserCanvasInput(canvas: HTMLCanvasElement, send: (input: 
   })
   const phoneTarget: BrowserKeyboardTarget = {
     element: sink,
-    sendText: value => text(value),
+    sendText: value => letterKeys ? typed(value) : text(value),
     sendKey: key => send({ kind: "key", key }),
     isConnected: () => sink.isConnected,
     dismiss: () => { sink.blur(); canvas.blur() },
@@ -133,6 +185,7 @@ export function bindBrowserCanvasInput(canvas: HTMLCanvasElement, send: (input: 
   const unregisterCanvasTarget = registerBrowserKeyboardTarget(canvas, phoneTarget)
   if (retainedFocus) focus()
   return () => {
+    clearTimeout(commitTimer)
     canvas.removeEventListener("pointerdown", onCanvasPointerDown)
     unregisterCanvasTarget()
     unregisterPhoneTarget()

@@ -131,3 +131,32 @@ fn local_daemon_protocol_slice_audit_shape_is_versioned() {
         "b5e42a56330b7236af80d55b41820bea7a6acb850e07607078041fe1915b3eb0"
     );
 }
+
+#[test]
+fn slices_listed_carries_the_progress_of_a_start_only_while_one_runs() {
+    let listed = |starts| {
+        serde_json::to_value(LocalDaemonResponse::SlicesListed {
+            slices: Vec::new(),
+            starts,
+        })
+        .expect("slice list should encode")
+    };
+    assert_eq!(
+        listed(vec![crate::slice::SliceStartProgress {
+            slice_id: "slice-1".to_string(),
+            step: crate::slice::SliceStartStep::BuildingImage,
+            running_ms: 4_320_000,
+            activity: Some("Compiling chrono v0.4.45".to_string()),
+        }]),
+        serde_json::json!({ "SlicesListed": { "slices": [], "starts": [{
+            "slice_id": "slice-1",
+            "step": "building_image",
+            "running_ms": 4_320_000,
+            "activity": "Compiling chrono v0.4.45"
+        }] } })
+    );
+    assert_eq!(
+        listed(Vec::new()),
+        serde_json::json!({ "SlicesListed": { "slices": [] } })
+    );
+}

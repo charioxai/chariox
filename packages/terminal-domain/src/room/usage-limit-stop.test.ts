@@ -11,7 +11,7 @@ const snapshot = (usage_limit_stop?: unknown) => ({ SessionState: { session: { i
 
 test("an agent the kernel stopped on a usage limit carries what the stripe shows", () => {
   const asking = readRoomSnapshot(snapshot(stop({ state: "asking" })), "r").agents[0]!.usageLimit
-  assert.deepEqual(asking, { provider: "codex", accountProfile: "work", accountLabel: "Work", resumesAtMs: Date.UTC(2026, 10, 15, 14, 5), decision: { state: "asking" } })
+  assert.deepEqual(asking, { promptId: "p1", provider: "codex", accountProfile: "work", accountLabel: "Work", resumesAtMs: Date.UTC(2026, 10, 15, 14, 5), decision: { state: "asking" } })
   const armed = readRoomSnapshot(snapshot(stop({ state: "armed", at_ms: Date.UTC(2026, 10, 15, 14, 6) })), "r").agents[0]!.usageLimit
   assert.deepEqual(armed?.decision, { state: "armed", atMs: Date.UTC(2026, 10, 15, 14, 6) })
 })
@@ -23,13 +23,17 @@ test("a stop the person left paused still says paused; a resuming one, a missing
   assert.equal(readUsageLimit(stop({ state: "asking" }, { resumes_at_ms: null }))?.resumesAtMs, null)
 })
 
-const limit = (decision: RoomUsageLimit["decision"], resumesAtMs: number | null = Date.UTC(2026, 10, 15, 14, 5)): RoomUsageLimit => ({ provider: "codex", accountProfile: "work", accountLabel: "Work", resumesAtMs, decision })
+const limit = (decision: RoomUsageLimit["decision"], resumesAtMs: number | null = Date.UTC(2026, 10, 15, 14, 5)): RoomUsageLimit => ({ promptId: "p1", provider: "codex", accountProfile: "work", accountLabel: "Work", resumesAtMs, decision })
 
-test("the row says paused and when usage resets, in UTC with the date when it is not today", () => {
-  assert.equal(usageLimitWording(limit({ state: "asking" })), "Paused, Work hit its usage limit, resets Nov 15 14:05 UTC")
-  assert.equal(usageLimitWording(limit({ state: "asking" }, null)), "Paused, Work hit its usage limit")
-  assert.equal(usageLimitWording(limit({ state: "armed", atMs: Date.UTC(2026, 10, 16, 0, 7) })), "Paused, resets Nov 16 00:07 UTC")
-  assert.equal(usageLimitWording(limit({ state: "declined" })), "Paused, left paused: resume with `agent resume`")
+test("the row says paused and when usage resets, in the time form the client gives it", () => {
+  const time = (atMs: number) => `<${atMs}>`
+  assert.equal(usageLimitWording(limit({ state: "asking" }, 5), time), "Paused, Work hit its usage limit, resets <5>")
+  assert.equal(usageLimitWording(limit({ state: "asking" }, null), time), "Paused, Work hit its usage limit")
+  const at = Date.UTC(2026, 10, 16, 0, 7)
+  assert.equal(usageLimitWording(limit({ state: "armed", atMs: at }), time, at - 1), `Resets <${at}>`)
+  assert.equal(usageLimitWording(limit({ state: "armed", atMs: at }), time, at), "Usage back: goes on soon", "an account renewed early shows no old date")
+  assert.equal(usageLimitWording(limit({ state: "declined" }), time, at), "Paused, left paused: resume with `agent resume`")
+  assert.equal(usageLimitWording(limit({ state: "declined" }, at), time, at - 1), `Paused, left paused, resets <${at}>: resume with \`agent resume\``, "the turn itself no longer says when")
 })
 
 const profile = (profile_id: string, label: string, extra: Partial<ProviderAccountProfile> = {}): ProviderAccountProfile => ({ owner_user_id: "u", provider: "codex", profile_id, label, origin: "linked", is_default: false, auth_state: "authenticated", ...extra })

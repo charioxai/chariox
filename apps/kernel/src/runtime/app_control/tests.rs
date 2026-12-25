@@ -75,6 +75,7 @@ fn app_control_shared_router_projects_only_the_authenticated_owners_installation
     let LocalDaemonResponse::AppInstallationsListed {
         installations,
         next_cursor,
+        ..
     } = local
     else {
         panic!("wrong response")

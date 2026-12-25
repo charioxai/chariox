@@ -14,17 +14,9 @@ export async function resolveActiveOpenCodePermissionInteraction(
 
 export function openCodeNativePermissionChoice(body: Record<string, unknown>): string | null {
   if (!body || typeof body !== "object" || Array.isArray(body)) return null
-  const raw = [
-    body.reply,
-    body.response,
-    body.decision,
-    body.choice,
-    body.action,
-    body.status,
-  ].find((value): value is string => typeof value === "string" && value.trim().length > 0)
-  const value = raw ? raw.trim().toLowerCase() : ""
-  if (["always", "session", "allow_session"].includes(value)) return "allow_session"
-  if (["reject", "deny", "decline"].includes(value)) return "deny"
-  if (["once", "allow_once", "allow", "approve", "approved"].includes(value)) return "allow_once"
+  const value = typeof body.decision === "string" ? body.decision.trim().toLowerCase() : ""
+  if (value === "always") return "allow_session"
+  if (value === "reject") return "deny"
+  if (value === "once") return "allow_once"
   return null
 }

@@ -8,7 +8,6 @@ import test from "node:test"
 import { packAppPackage, runAppDeveloperCommand } from "./app-developer.js"
 import { openExternalUrl } from "./external-url.js"
 import { defaultKernelEndpoint } from "./native-tui/launch-environment.js"
-import { startOpenCodeServer } from "./native-tui/opencode-launcher.js"
 import {
   localAttachmentPath,
   preparePromptAttachmentsForSubmit,
@@ -38,35 +37,6 @@ test("openExternalUrl rejects non-http(s) schemes, leading-dash flags, and contr
   } finally {
     if (prevPath === undefined) delete process.env.PATH
     else process.env.PATH = prevPath
-    await rm(dir, { recursive: true, force: true })
-  }
-})
-
-test("startOpenCodeServer rejects non-http(s) schemes, missing ports, and missing binary cleanly without uncaught exception", async () => {
-  const dir = await mkdtemp(join(tmpdir(), "chariox-cli-w2-opencode-"))
-  const prevBin = process.env.CHARIOX_OPENCODE_BIN
-  try {
-    await assert.rejects(
-      () => startOpenCodeServer("ftp://localhost:43199", dir),
-      /must use http or https/,
-    )
-    await assert.rejects(
-      () => startOpenCodeServer("file://localhost/etc/passwd", dir),
-      /must use http or https/,
-    )
-    await assert.rejects(
-      () => startOpenCodeServer("http://127.0.0.1", dir),
-      /must include a TCP port/,
-    )
-
-    process.env.CHARIOX_OPENCODE_BIN = join(dir, "does-not-exist-opencode")
-    await assert.rejects(
-      () => startOpenCodeServer("http://127.0.0.1:43199", dir),
-      /failed to start/,
-    )
-  } finally {
-    if (prevBin === undefined) delete process.env.CHARIOX_OPENCODE_BIN
-    else process.env.CHARIOX_OPENCODE_BIN = prevBin
     await rm(dir, { recursive: true, force: true })
   }
 })

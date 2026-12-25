@@ -1,4 +1,5 @@
 use super::*;
+use crate::app::DaemonApp;
 use crate::durable_state::worker_prompt_receipts::WorkerPromptReceiptPhase;
 use crate::transport::relay_peer::RemoteGitTurnContext;
 

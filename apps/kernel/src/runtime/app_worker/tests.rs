@@ -4,11 +4,14 @@ use crate::durable_state::{
     DurableKernelStateStore,
 };
 use chariox_app_package::{verify, VerificationPolicy};
+use chariox_app_runtime::app_outbox::EventCatalog;
 use chariox_app_runtime::{
     worker_peer::{Broker, BrokerFuture, BrokerRequest, ControlEvent, PeerLimits},
     worker_process::test_fixture::{Fixture as NativeFixture, Mode},
 };
 use serde_json::Value;
+use std::sync::Arc;
+use std::sync::Mutex;
 use std::{
     path::PathBuf,
     sync::{
@@ -28,9 +31,9 @@ mod drain;
 mod identity;
 mod residency;
 mod tools;
-pub(super) struct Scratch(PathBuf);
+pub struct Scratch(PathBuf);
 impl Scratch {
-    pub(super) fn new() -> Self {
+    pub fn new() -> Self {
         let path = PathBuf::from("/tmp").join(format!(
             "chariox-worker-owner-{:016x}",
             rand::random::<u64>()
@@ -38,7 +41,7 @@ impl Scratch {
         std::fs::create_dir(&path).unwrap();
         Self(path)
     }
-    pub(super) fn store(&self) -> DurableKernelStateStore {
+    pub fn store(&self) -> DurableKernelStateStore {
         DurableKernelStateStore::open_owned(self.0.join("kernel.sqlite")).unwrap()
     }
 }
@@ -47,7 +50,7 @@ impl Drop for Scratch {
         let _ = std::fs::remove_dir_all(&self.0);
     }
 }
-pub(super) fn runtime() -> Runtime {
+pub fn runtime() -> Runtime {
     Builder::new_multi_thread()
         .worker_threads(1)
         .enable_io()
@@ -61,12 +64,12 @@ impl<F: Fn(BrokerRequest) -> BrokerFuture + Send + Sync + 'static> Broker for Ha
         (self.0)(request)
     }
 }
-pub(super) fn broker(
+pub fn broker(
     f: impl Fn(BrokerRequest) -> BrokerFuture + Send + Sync + 'static,
 ) -> Arc<dyn Broker> {
     Arc::new(Handler(f))
 }
-pub(super) fn start(
+pub fn start(
     fixture: &NativeFixture,
     mode: Mode,
     runtime: &Runtime,

@@ -43,8 +43,10 @@ mod summary;
 mod workflow_responsible;
 mod workflow_start;
 
+#[cfg(feature = "test-group-runtime")]
 #[cfg(test)]
 mod tests;
 
+#[cfg(feature = "test-group-runtime")]
 #[cfg(test)]
 mod room_admission_tests;

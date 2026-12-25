@@ -65,7 +65,7 @@ function countTaskStates(root) {
   const db = new DatabaseSync(join(root, 'chariox/state.db'), { readOnly: true })
   try { return Object.fromEntries(db.prepare('SELECT state, count(*) AS n FROM agent_tasks GROUP BY state').all().map(row => [row.state ?? 'unreadable', row.n])) } finally { db.close() }
 }
-// The stall watchdog's line (apps/kernel/src/runtime/stall_watchdog.rs) in every kernel log file of the run.
+// The stall watchdog's line (apps/kernel/base/src/runtime/stall_watchdog.rs) in every kernel log file of the run.
 function countStalls(path) {
   try {
     const stat = statSync(path)

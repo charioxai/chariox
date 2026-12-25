@@ -39,6 +39,8 @@ pub struct FakeState {
     pub inbox: Vec<sms::Message>,
     pub sent: Vec<sms::SendParams>,
     pub next_sms: u64,
+    /// The modem is not there or not ready yet.
+    pub sms_missing: bool,
     pub call_audio: BTreeMap<String, audio::Handle>,
     pub routes: BTreeMap<String, audio::Route>,
     pub audio_log: Vec<String>,
@@ -174,6 +176,12 @@ impl FakePack {
 
     /// A text arrives.
     pub fn receive_sms(&self, number: &str, text: &str) {
+        let at = 1_700_000_000_001 + self.state().next_sms;
+        self.receive_sms_at(number, text, at);
+    }
+
+    /// A text arrives with this time; 0 when the modem gives none.
+    pub fn receive_sms_at(&self, number: &str, text: &str, timestamp_ms: u64) {
         let message = {
             let mut state = self.state();
             state.next_sms += 1;
@@ -181,7 +189,7 @@ impl FakePack {
                 handle: format!("in/{}", state.next_sms),
                 number: number.into(),
                 text: text.into(),
-                timestamp_ms: 1_700_000_000_000 + state.next_sms,
+                timestamp_ms,
                 received: true,
             };
             state.inbox.push(message.clone());
@@ -192,6 +200,11 @@ impl FakePack {
             sms::EVENT_RECEIVED,
             serde_json::to_value(message).unwrap_or(Value::Null),
         );
+    }
+
+    pub fn set_sms_capable(&self, capable: bool) {
+        self.state().sms_missing = !capable;
+        self.emit(Service::Sms, sms::EVENT_MODEM, Value::Null);
     }
 
     pub fn set_proximity(&self, near: bool) {
@@ -307,7 +320,7 @@ impl FakePack {
     fn sms(&self, method: &str, params: &Value) -> Result<Value, ErrorBody> {
         match method {
             sms::STATUS => Ok(json!(sms::Status {
-                sms_capable: true,
+                sms_capable: !self.state().sms_missing,
                 modem_name: Some("Fake modem".into()),
                 reason: None,
             })),

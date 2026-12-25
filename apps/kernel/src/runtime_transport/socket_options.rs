@@ -12,6 +12,7 @@ pub(super) fn configure(stream: TcpStream) -> Option<TcpStream> {
     Some(stream)
 }
 
+#[cfg(feature = "test-group-surface")]
 #[cfg(test)]
 mod tests {
     use super::configure;

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict"
+import { execFileSync } from "node:child_process"
 import test from "node:test"
 import MarkdownIt from "markdown-it"
 import { renderDiffHtml, renderPatchFilesDiffHtml, renderUnifiedDiffHtml } from "../markdown/diff-render.js"
@@ -86,4 +87,15 @@ test("turn-renderer handles out-of-range Date timestamps and non-finite duration
   assert.equal(formatTurnDuration(Number.NaN, 1000), "0s")
   assert.equal(formatDurationMs(500), "<1s")
   assert.equal(formatDurationMs(3_665_000), "1h 01m 05s")
+})
+
+// The language is fixed when a process starts, so each language is its own process.
+test("a morning turn is sent at 08:05:07, also in a language that writes 8:05:07", () => {
+  const written = (language: string) => execFileSync(process.execPath, ["--input-type=module", "-e", `
+    const { formatSystemDateTime } = await import(${JSON.stringify(new URL("./turn-renderer.js", import.meta.url).href)})
+    process.stdout.write(formatSystemDateTime(new Date(2026, 11, 23, 8, 5, 7).getTime()))
+  `], { encoding: "utf8", env: { ...process.env, LC_ALL: language } })
+  assert.equal(written("en_US.UTF-8"), "12/23/2026, 08:05:07")
+  assert.equal(written("es_ES.UTF-8"), "23/12/2026, 08:05:07")
+  assert.equal(written("ja_JP.UTF-8"), "2026/12/23 08:05:07")
 })

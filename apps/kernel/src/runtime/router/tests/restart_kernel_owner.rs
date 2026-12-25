@@ -135,3 +135,36 @@ async fn an_agent_of_another_person_is_refused_at_the_restart_gate() {
         }
     }
 }
+
+// Row 1900: the same people as for a restart; even the look says what other accounts have here.
+#[tokio::test]
+async fn row1900_only_the_owner_and_the_owners_agents_see_or_join_accounts() {
+    let router = router();
+    let look = || LocalDaemonRequest::AccountJoin(crate::local::AccountJoinRequest::Look {});
+    let agent = crate::local::KernelConnectionClass::KernelAgent;
+    let terminal = crate::local::KernelConnectionClass::Terminal;
+    for (class, user, admitted) in [
+        (terminal, crate::session::DEFAULT_LOCAL_USER_ID, true),
+        (agent, crate::session::DEFAULT_LOCAL_USER_ID, true),
+        (terminal, "someone-else", false),
+        (agent, "someone-else", false),
+    ] {
+        let request = look();
+        let mut command = KernelCommand::from_local_request("accounts-look", None, None, &request);
+        command.caller = command.caller.with_connection_class(class);
+        command.caller.user_id = Some(user.into());
+        match router.dispatch(command, request).await {
+            Ok(LocalDaemonResponse::AccountJoin { .. }) => assert!(admitted, "{class:?} {user}"),
+            Ok(other) => panic!("unexpected answer {other:?}"),
+            Err(refused) => {
+                assert!(!admitted, "{class:?} {user}: {refused}");
+                assert!(
+                    refused
+                        .to_string()
+                        .contains("bring the accounts on it together"),
+                    "{refused}"
+                );
+            }
+        }
+    }
+}

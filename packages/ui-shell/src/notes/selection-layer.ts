@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import type { NoteAnchor, NoteBox, NoteWindow } from "@chariox/kernel-client/notes"
 import { privateOverlaySelector } from "../screenshot/protection.js"
-import { readDomNoteTarget, type DomNoteTarget } from "./dom-selection.js"
+import { hasOpenNoteBlockingModal, readDomNoteTarget, type DomNoteTarget } from "./dom-selection.js"
 import { hasNoteSurfaces, visibleNoteSurfaces, type NativeSelection, type NoteSurface } from "./registry.js"
 
 function sameNoteWindow(a: NoteWindow | undefined, b: NoteWindow | undefined): boolean {
@@ -57,9 +57,10 @@ export class NoteSelectionLayer {
     return this.native !== null || this.pending !== null
   }
   surface(): NoteSurface | null {
+    if (hasOpenNoteBlockingModal()) { this.native = null; return null }
     const targets = hasNoteSurfaces() ? visibleNoteSurfaces() : [], active = document.activeElement
     // Frame gestures stay inside their document. Parent selectionchange cannot
-    // retire an address-field target when the user moves into a streamed page.
+    // retire a parent target when the user moves into a streamed page.
     const focused = active?.tagName === "IFRAME" ? targets.find(t => t.element.contains(active)) : undefined
     if(focused) {this.native=null;this.preferred=focused.element}
     if (this.pending) return null
@@ -67,7 +68,7 @@ export class NoteSelectionLayer {
       || this.native.scope !== this.deps.scope?.() || this.native.session !== this.deps.sessionId?.())) this.native = null
     if (this.native) {
       const element = this.native.target.element
-      // A warm Browser keeps its fields mounted while another main view is shown.
+      // A warm Browser keeps its bars mounted while another main view is shown.
       if (!element.isConnected || !element.getClientRects().length || element.closest('[aria-hidden="true"], [inert]')
         || getComputedStyle(element).visibility === "hidden") this.native = null
     }

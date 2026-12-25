@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
+import { Switch } from "../design-system/Switch.js"
 import { memo } from "react"
 import { IconMoon, IconPlane } from "@tabler/icons-react"
 import type { KernelId, Navigator } from "@chariox/terminal-domain"
@@ -22,7 +23,7 @@ export const PhoneModePage = memo(function PhoneModePage({ mode, enabled, naviga
       <h2 className="settings-window-section" data-owner-view-row>{mode.label}</h2>
       <div className="notification-exit-switch device-switch-row">
         <label><span className="settings-kernel-name">{mode.label}</span>
-          <input className="device-switch" type="checkbox" role="switch" checked={enabled} disabled={change.busy}
+          <Switch className="device-switch" checked={enabled} disabled={change.busy}
             onChange={event => { void change.run(event.currentTarget.checked) }} />
         </label>
       </div>

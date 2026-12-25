@@ -1,6 +1,14 @@
 use super::*;
+use crate::account_profile::ProviderAccountProfileRegistry;
+use crate::error::DaemonError;
+use crate::managed_context::development::DevelopmentRepositoryRole;
+use crate::managed_context::development::DevelopmentSourceRepositoryBinding;
+use crate::managed_context::event_connections;
+use crate::managed_context::event_connections::ManagedContextEventConnectionImportTarget;
+use std::fs;
+use std::path::Path;
+use std::path::PathBuf;
 
-mod all_providers;
 mod vault_login;
 
 use crate::managed_context::kernel::{
@@ -930,7 +938,7 @@ fn provider_account_rollback_attempts_every_import_after_one_failure() {
     let mut materializations = Vec::new();
     for (provider, environment_key, relative_path) in [
         ("codex", "CODEX_HOME", "auth.json"),
-        ("opencode", "XDG_DATA_HOME", "opencode/auth.json"),
+        ("opencode", "XDG_DATA_HOME", "opencode/credentials.json"),
     ] {
         let profile = source
             .create_managed("owner-a", provider, provider)

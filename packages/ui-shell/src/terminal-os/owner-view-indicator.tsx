@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
+import { ActionButton } from "../design-system/ActionButton.js"
 import { memo, useCallback, useContext } from "react"
 import type { KernelId, Navigator } from "@chariox/terminal-domain"
 import { ActionControl } from "./action-control.js"
@@ -23,7 +24,7 @@ export const OwnerViewIndicator = memo(function OwnerViewIndicator({ navigator, 
       {watching.map(watcher => (
         <div key={`${watcher.kernelId}:${watcher.agentId}`}>
           <span role="status">{watcher.name} is watching</span>
-          <ActionControl action="owner_view.end"><button type="button" className="button-secondary button-compact" aria-label={`End view for ${watcher.name}`} onClick={() => { void end(watcher) }}>End view</button></ActionControl>
+          <ActionControl action="owner_view.end"><ActionButton kind="secondary" compact aria-label={`End view for ${watcher.name}`} onClick={() => { void end(watcher) }}>End view</ActionButton></ActionControl>
         </div>
       ))}
     </aside>

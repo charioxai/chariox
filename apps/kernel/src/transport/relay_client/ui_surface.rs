@@ -218,5 +218,6 @@ pub(super) fn answer(
     Some(answered.map_err(relay_refusal))
 }
 
+#[cfg(feature = "test-group-surface")]
 #[cfg(test)]
 mod tests;

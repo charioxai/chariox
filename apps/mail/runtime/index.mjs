@@ -1,5 +1,6 @@
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import contacts from 'chariox:app/contacts@1.2.0';
 import dns from 'chariox:app/dns@1.2.0';
 import events from 'chariox:app/events@1.0.0';
 import log from 'chariox:app/log@1.0.0';
@@ -10,7 +11,8 @@ import { brokerHttpsFetch } from './broker-transport.mjs';
 import { MailDatabase } from './db.mjs';
 import { MailOutboxService } from './outbox.mjs';
 import { createStandingRulesEngine } from './standing-rules.mjs';
-import { MailSyncEngine } from './sync-engine.mjs';
+import { ReceivedFiles } from './received-files.mjs';
+import { MailSyncEngine, syncWhole } from './sync-engine.mjs';
 
 const BROKER = globalThis[Symbol.for('chariox.app.broker.v1')];
 const APP_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -36,11 +38,15 @@ const sync = new MailSyncEngine({
   },
 });
 
+const files = new ReceivedFiles({ db, sync, log });
+
 const outbox = new MailOutboxService({
   db,
   tcp,
   log,
   onChange: (kind, detail) => actions?.recordChange(kind, detail),
+  // What was just sent is there when the person looks into Sent.
+  onSent: (accountId) => void sync.syncAccount(accountId, 'sent').catch(() => {}),
 });
 
 actions = new MailActions({
@@ -53,11 +59,11 @@ actions = new MailActions({
   notifications,
   log,
   uiActions,
+  contacts,
 });
 
 rules = createStandingRulesEngine({
   db: db.db,
-  listAccounts: () => db.listAccounts(),
   executors: {
     mail_label: (input) => actions.mailLabel(input),
     mail_move: (input) => actions.mailMove(input),
@@ -84,6 +90,8 @@ export default {
     mail_connect_caldav: (input) => actions.mailConnectCalDav(input),
     mail_accounts: () => actions.mailAccounts(),
     mail_account_register: (input) => actions.mailAccountRegister(input),
+    mail_sign_in: (input) => actions.mailSignIn(input),
+    mail_sign_in_status: () => actions.mailSignInStatus(),
     mail_open_add_account: (input) => actions.mailOpenAddAccount(input),
     mail_account_remove: async (input) => {
       const account = db.getAccount(input.accountId);
@@ -94,9 +102,12 @@ export default {
     },
     mail_folders: (input) => actions.mailFolders(input),
     mail_sync: (input) => actions.mailSync(input),
+    mail_people: (input) => actions.mailPeople(input),
     mail_search: (input) => actions.mailSearch(input),
     mail_read: (input) => actions.mailRead(input),
     mail_attachment_stage: (input) => actions.mailAttachmentStage(input),
+    mail_attachment_fetch: (input) => files.fetch(input),
+    mail_attachment_read: (input) => files.read(input),
     mail_draft: (input) => actions.mailDraft(input),
     mail_open_compose: (input) => actions.mailOpenCompose(input),
     mail_draft_get: (input) => actions.mailDraftGet(input),
@@ -117,11 +128,15 @@ export default {
     mail_rule_save: (input) => rules.mail_rule_save(input),
     mail_rule_delete: (input) => rules.mail_rule_delete(input),
     mail_activity_log: (input) => rules.mail_activity_log(input),
-    mail_send_permission_status: (input) => rules.mail_send_permission_status(input),
   },
   events: {},
   lifecycle: {
     async startup() {
+      try {
+        files.prune();
+      } catch (err) {
+        log.write('warn', 'unused files were not cleared', JSON.stringify({ error: err?.message ?? String(err) }));
+      }
       try {
         db.recoverInterruptedPendingOps();
       } catch (err) {
@@ -136,10 +151,11 @@ export default {
       const accounts = db.listAccounts();
       for (const acc of accounts) {
         sync.startIdle(acc.id);
-        sync.syncAccount(acc.id).catch((err) => {
+        syncWhole(sync, acc.id).catch((err) => {
           log.write('debug', 'startup catch-up sync failed', JSON.stringify({ accountId: acc.id, error: err?.message ?? String(err) }));
         });
       }
+      actions.resumeSignIns();
       outbox.startAutoReconcile();
       sync.startPeriodicPoll();
       return { started: true, accounts: accounts.length };
@@ -148,6 +164,7 @@ export default {
       return { status: 'ok', accounts: db.listAccounts().length };
     },
     async shutdown() {
+      actions.stopSignIns();
       outbox.stopScheduledTimer();
       outbox.stopAutoReconcile();
       sync.stopPeriodicPoll();

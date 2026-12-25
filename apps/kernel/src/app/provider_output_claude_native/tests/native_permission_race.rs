@@ -1,5 +1,9 @@
 //! MP-08 / MP-10 / MP-11: real permission race's reversed arrival order.
 use super::*;
+use crate::app::DaemonApp;
+use crate::provider::ProviderNativeInteractionBridge;
+use crate::provider::RuntimeProviderRun;
+use std::fs;
 
 #[test]
 fn official_permission_hook_owns_the_decision_when_rendered_frame_arrives_first() {

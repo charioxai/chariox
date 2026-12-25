@@ -11,10 +11,6 @@ use crate::{
 use chariox_app_runtime::wire::Message;
 use std::{
     collections::{BTreeSet, HashMap, VecDeque},
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc,
-    },
     time::Duration,
 };
 use tokio::sync::mpsc;
@@ -23,7 +19,9 @@ use wasmtime::{
     Engine, Store,
 };
 
+pub(crate) mod clock;
 mod dispatch;
+use clock::Clock;
 use dispatch::{serve, Active, Operation};
 const TICK: Duration = Duration::from_millis(5);
 #[derive(Clone, Default)]
@@ -41,9 +39,8 @@ pub struct WorkerEngine {
     engine: Engine,
     gate: bool,
     #[cfg(target_os = "macos")]
-    code: Arc<crate::macos_code::JitCode>,
-    stop: Arc<AtomicBool>,
-    ticker: Option<std::thread::JoinHandle<()>>,
+    code: std::sync::Arc<crate::macos_code::JitCode>,
+    clock: Clock,
 }
 impl WorkerEngine {
     pub fn new() -> wasmtime::Result<Self> {
@@ -66,27 +63,23 @@ impl WorkerEngine {
             crate::macos_code::engine()?
         };
         let ticking = engine.clone();
-        let stop = Arc::new(AtomicBool::new(false));
-        let stopped = stop.clone();
-        let ticker = std::thread::Builder::new()
-            .name("app-epoch".into())
-            .spawn(move || {
-                while !stopped.load(Ordering::Relaxed) {
-                    std::thread::sleep(TICK);
-                    ticking.increment_epoch();
-                }
-            })?;
+        let clock = Clock::start(move || ticking.increment_epoch())?;
         Ok(Self {
             engine,
             gate,
             #[cfg(target_os = "macos")]
             code,
-            stop,
-            ticker: Some(ticker),
+            clock,
         })
     }
+    /// Whoever runs guest code in a store of this engine must hold
+    /// `clock().running()` or drive it with `clock().during()`; without that
+    /// the epoch stands still and no time limit applies.
     pub fn engine(&self) -> &Engine {
         &self.engine
+    }
+    pub(crate) fn clock(&self) -> &Clock {
+        &self.clock
     }
     pub fn compile(&self, bytes: &[u8], world: &str) -> wasmtime::Result<Component> {
         wasmtime::ensure!(
@@ -139,14 +132,6 @@ impl WorkerEngine {
         );
         chariox_app_wit::check_component(bytes, world)?;
         self.engine.precompile_component(bytes)
-    }
-}
-impl Drop for WorkerEngine {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        if let Some(ticker) = self.ticker.take() {
-            let _ = ticker.join();
-        }
     }
 }
 
@@ -236,7 +221,7 @@ impl AppWorker {
         loop {
             let startup = tokio::time::timeout(
                 Duration::from_millis(self.limits.call_ms),
-                self.instantiate(ipc.clone()),
+                self.engine.clock.during(self.instantiate(ipc.clone())),
             )
             .await
             .unwrap_or_else(|_| {
@@ -332,8 +317,10 @@ impl AppWorker {
                     }
                 }
             }
-            let result = store
-                .run_concurrent(async |accessor| {
+            let result = self
+                .engine
+                .clock
+                .during(store.run_concurrent(async |accessor| {
                     let dispatch = serve(
                         accessor,
                         &worker,
@@ -355,7 +342,7 @@ impl AppWorker {
                     } else {
                         dispatch.await
                     }
-                })
+                }))
                 .await;
             let mut cause = None;
             let mut loss = match result {

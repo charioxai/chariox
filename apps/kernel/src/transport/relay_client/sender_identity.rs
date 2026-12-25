@@ -247,6 +247,7 @@ fn unauthorized(message: &str) -> RelayError {
     relay_error("unauthorized", message, false)
 }
 
+#[cfg(feature = "test-group-surface")]
 #[cfg(test)]
 mod tests {
     use super::*;

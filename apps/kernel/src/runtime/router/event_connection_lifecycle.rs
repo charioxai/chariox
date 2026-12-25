@@ -407,6 +407,7 @@ impl CommandRouter {
     }
 }
 
+#[cfg(feature = "test-group-runtime")]
 #[cfg(test)]
 mod tests {
     use super::{Arc, Mutex, ReadyRefreshCursor, READY_REFRESH_BATCH_SIZE};

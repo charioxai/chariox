@@ -110,3 +110,42 @@ test('the runner fetches missing origin/main and uses its merge base with the to
   assert.equal(git('rev-parse', 'refs/heads/main'), upstream.base)
   assert.match(run().text, new RegExp(`lint:rules: baseline ${merged}`))
 })
+
+test('a 1-to-1 directory move keeps its allowlist ceiling and cannot raise count, keep the old entry, or swap filenames', () => {
+  const r = repo()
+  r.write('moved/.keep', '')
+  execFileSync('git', ['mv', 'run/a.log', 'moved/a.log'], { cwd: r.root })
+  r.write('scripts/checks/tracked-state.allow.json', list([entry('moved/a.log'), entry('run/b.log')]))
+  const renamed = r.run('tracked-state')
+  assert.equal(renamed.status, 0, renamed.text)
+
+  // Raising count across a move stays red
+  r.write('scripts/checks/tracked-state.allow.json', list([entry('moved/a.log', 2), entry('run/b.log')]))
+  const raised = r.run('tracked-state')
+  assert.equal(raised.status, 1)
+  assert.match(raised.text, /moved\/a\.log allows 2 but the merge base allows 1/)
+
+  // Keeping the old path alongside the new path stays red
+  r.write('scripts/checks/tracked-state.allow.json', list([entry('run/a.log'), entry('moved/a.log'), entry('run/b.log')]))
+  const both = r.run('tracked-state')
+  assert.equal(both.status, 1)
+  assert.match(both.text, /run\/a\.log is not in the list at the merge base/)
+
+  // Changing the file's basename (swap) stays red
+  execFileSync('git', ['mv', 'moved/a.log', 'moved/other.log'], { cwd: r.root })
+  r.write('scripts/checks/tracked-state.allow.json', list([entry('moved/other.log'), entry('run/b.log')]))
+  const swap = r.run('tracked-state')
+  assert.equal(swap.status, 1)
+  assert.match(swap.text, /moved\/other\.log is not in the list at the merge base/)
+  r.dispose()
+})
+
+test('copying an allowlisted file without deleting the old path is rejected as a new entry', () => {
+  const r = repo()
+  r.write('run/a-copy.log', 'x')
+  r.write('scripts/checks/tracked-state.allow.json', list([entry('run/a.log'), entry('run/a-copy.log'), entry('run/b.log')]))
+  const copied = r.run('tracked-state')
+  assert.equal(copied.status, 1)
+  assert.match(copied.text, /run\/a-copy\.log is not in the list at the merge base/)
+  r.dispose()
+})

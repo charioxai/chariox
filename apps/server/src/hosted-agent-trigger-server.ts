@@ -1,10 +1,11 @@
 import Fastify, {type FastifyRequest, type FastifyReply} from "fastify"
 import {AgentTriggerIngressClient, type AgentTriggerRelayBootstrap} from "@chariox/kernel-client/agent-trigger-ingress-client"
 import {agentTriggerPage} from "@chariox/agent-trigger-gateway/page"
+import {cookiesWithoutVisitor} from "@chariox/agent-trigger-gateway/http-trigger"
 import {invokeAgentTrigger, type TriggerIngressConnection} from "./hosted-agent-trigger-invoke.js"
 import type {TriggerAdmission, TriggerDeployment} from "./agent-trigger-admission.js"
 
-type Admission = {deployment: TriggerDeployment; bootstrap?: AgentTriggerRelayBootstrap}
+type Admission = {deployment: TriggerDeployment; caller?: unknown; bootstrap?: AgentTriggerRelayBootstrap}
 type Options = {
   publicOrigin: string
   admission: TriggerAdmission
@@ -29,7 +30,7 @@ export function buildHostedAgentTriggerServer(options: Options) {
   const app = Fastify({logger: false, bodyLimit: 65_536})
   app.removeAllContentTypeParsers()
   app.addContentTypeParser("*", {parseAs: "buffer"}, (_request, body, done) => done(null, body))
-  const admitted = new WeakMap<FastifyRequest, {row: TriggerDeployment; headers: Record<string, string>; setCookies: string[]}>()
+  const admitted = new WeakMap<FastifyRequest, {row: TriggerDeployment; program: boolean; headers: Record<string, string>; setCookies: string[]}>()
   const limits = new Map<string, {tokens: number; at: number}>()
   // Reading the page at the base is "read"; any other request may fire the trigger.
   const access = (request: FastifyRequest) => {
@@ -41,6 +42,8 @@ export function buildHostedAgentTriggerServer(options: Options) {
     const saved = admitted.get(request)
     const headers: Record<string, string> = saved?.headers ?? {}
     if (!saved) for (const name of options.admission.forwardedHeaders) {const value = request.headers[name]; if (typeof value === "string") headers[name] = value}
+    // Which visitor a browser is stays between it and the kernel.
+    if (!saved && headers.cookie !== undefined) {headers.cookie = cookiesWithoutVisitor(headers.cookie); if (!headers.cookie) delete headers.cookie}
     const id = (request.params as {id: string}).id
     // Only authentication and binding metadata cross this boundary.
     const response = await options.admission.admit({deploymentId: id, access: access(request), method: request.method, headers, ...(thumbprint ? {thumbprint} : {})})
@@ -70,7 +73,9 @@ export function buildHostedAgentTriggerServer(options: Options) {
     const value = response.value
     if (!value?.deployment || value.deployment.id !== id || ![value.deployment.kernelId, value.deployment.sessionId, value.deployment.triggerId].every(item => typeof item === "string" && item.length > 0 && item.length < 256)) throw Error("admission returned an invalid agent binding")
     if (saved && JSON.stringify(saved.row) !== JSON.stringify(value.deployment)) throw Error("Agent deployment changed; reopen its address")
-    admitted.set(request, {row: value.deployment, headers, setCookies: saved ? saved.setCookies : [...response.cookies]})
+    // Every check of the request has to say it: one that does not makes the caller a visitor.
+    const program = value.caller === "program" && (saved?.program ?? true)
+    admitted.set(request, {row: value.deployment, program, headers, setCookies: saved ? saved.setCookies : [...response.cookies]})
     return value as Admission
   }
   app.addHook("onClose", async () => {limits.clear()})
@@ -81,7 +86,7 @@ export function buildHostedAgentTriggerServer(options: Options) {
       const row = admitted.get(request)!.row, base = `/agent-triggers/${encodeURIComponent(row.id)}/`
       const path = (request.params as {"*"?: string})["*"] ?? ""
       if (["events", "history", "resend"].includes(path)) return reply.code(410).send({error: "Runtime history uses the browser's encrypted kernel connection"})
-      if (access(request) === "read") return reply.header("Cache-Control", "private, no-cache").type("text/html; charset=utf-8").send(agentTriggerPage({alias: "Chariox", online: false, busy: false, enabled: true, entries: [], turns: [], nextCursor: null, unconfirmed: []}, base, undefined, {scriptUrl: "/assets/agent-trigger-viewer.js", deploymentId: row.id}))
+      if (access(request) === "read") return reply.header("Cache-Control", "private, no-cache").type("text/html; charset=utf-8").send(agentTriggerPage({alias: "Chariox", online: false, enabled: true, takesVisitors: true, activity: "idle", entries: [], turns: [], nextBefore: null, unconfirmed: [], pictures: []}, base, undefined, {scriptUrl: "/assets/agent-trigger-viewer.js", deploymentId: row.id}))
       const now = performance.now(), limit = limits.get(row.id) ?? {tokens: 3, at: now}
       limit.tokens = Math.min(3, limit.tokens + Math.max(0, now - limit.at) / 10_000); limit.at = now
       if (!limits.has(row.id) && limits.size >= MAX_LIMIT_BUCKETS) {
@@ -106,7 +111,7 @@ export function buildHostedAgentTriggerServer(options: Options) {
         }, publicOrigin.origin)
         try { await metadata(request, reply); return client }
         catch (error) { await client.close(); throw error }
-      })
+      }, () => admitted.get(request)?.program === true)
     },
   })
   app.setErrorHandler((error, request, reply) => {

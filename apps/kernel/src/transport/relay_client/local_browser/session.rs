@@ -275,13 +275,13 @@ async fn handle_client_frame(
             // Reserve in socket order, with the same authenticated preparation as WSS.
             let prepared =
                 prepare_daemon_request(&direct.router, Some(identity.clone()), encrypted_request);
-            let (turn, read) = match prepared.as_ref().ok().and_then(|p| p.browser_input_key()) {
+            let (turn, read) = match prepared.as_ref().ok().and_then(|p| p.order_key()) {
                 Some((key, read)) => {
                     let Some(turn) = input_order.reserve(key) else {
                         return respond(
                             outgoing_tx,
                             request_id,
-                            relay_error("request_busy", "MP-08: browser input queue full", false),
+                            relay_error("request_busy", "MP-08: input queue full", false),
                         );
                     };
                     (Some(turn), read)
@@ -305,19 +305,20 @@ async fn handle_client_frame(
                     Some(turn) => turn.enter(read).await,
                     None => None,
                 };
-                let mut outcome = match prepared {
-                    Ok(prepared) => handle_prepared_daemon_request(
-                        &direct.router,
-                        &direct.command_sequence,
-                        prepared,
-                        &direct.command_result_cache,
-                        &subscription_tasks,
-                        None,
-                        same_computer,
-                    ).await,
-                    Err(outcome) => *outcome,
-                };
-                drop(turn);
+                let mut outcome = super::super::serve_holding(turn, Box::pin(async {
+                    match prepared {
+                        Ok(prepared) => handle_prepared_daemon_request(
+                            &direct.router,
+                            &direct.command_sequence,
+                            prepared,
+                            &direct.command_result_cache,
+                            &subscription_tasks,
+                            None,
+                            same_computer,
+                        ).await,
+                        Err(outcome) => *outcome,
+                    }
+                })).await;
                 if let Some((display_id, event_id, encrypted_event)) = outcome.display_event {
                     if let Some(subscription_id) = super::super::browser_display::browser_display_delivery_id(
                         &subscription_tasks, &display_id, &sender,
@@ -372,7 +373,11 @@ async fn handle_client_frame(
                     request_id,
                     relay_error(
                         "device_locked",
-                        "This device is locked. Enter your PIN to unlock.",
+                        direct
+                            .router
+                            .runtime_state()
+                            .device_services()
+                            .locked_message(),
                         false,
                     ),
                 );
@@ -501,6 +506,7 @@ where
     }
 }
 
+#[cfg(feature = "test-group-surface")]
 #[cfg(test)]
 mod tests {
     use super::*;

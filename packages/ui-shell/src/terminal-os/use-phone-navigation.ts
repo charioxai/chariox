@@ -1,11 +1,12 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-import { useEffect, useRef, useState } from "react"
+import { useLayoutEffect, useRef, useState } from "react"
+import { flushSync } from "react-dom"
 import { activeTabForFrame, tabsForFrame, type WindowFrame } from "@chariox/terminal-os-model"
 
 const attributes = ["data-phone-service-menu", "data-phone-section", "data-machines-tab", "data-center-tab", "data-room-panel", "data-room-agent", "data-room-action", "data-settings-section", "data-terminal-tab", "data-files-view-toggle", "data-files-tab", "data-tab-id"]
 const selector = attributes.map(attr => `button[${attr}]`).join(",")
-export type PhoneChoice = { attribute: string; value: string; id: string; tabId?: string; label: string; selected: boolean; open: () => void }
+export type PhoneChoice = { attribute: string; value: string; id: string; tabId?: string; label: string; selected: boolean; open: () => void; remove?: { label: string; run: () => void } }
 const serviceMarkers = "[data-phone-service-subtitle],button[data-phone-service-back],button[data-phone-service-forward],button[data-phone-service-action]"
 /** An action a window hands to the shell's Window menu because it draws its own header (the Browser's Tabs and Reload). */
 export type PhoneServiceAction = { label: string; disabled: boolean; run: () => void }
@@ -96,7 +97,9 @@ export function usePhoneNavigation(frame: WindowFrame | undefined, onTab: (id: s
   const [snapshots, setSnapshots] = useState<ReadonlyMap<string, NavSnapshot>>(() => new Map())
   const snapshotsRef = useRef(snapshots)
   snapshotsRef.current = snapshots
-  useEffect(() => {
+  // Before the first picture: a window that brings its own controls (the Browser) puts them into the bar in its first picture too, and a
+  // bar that folded its title away one picture later would push them aside.
+  useLayoutEffect(() => {
     if (!navKey || !frameId || !tabId) return
     const source = findWindowElement(frameId)
     if (!source) {
@@ -114,7 +117,7 @@ export function usePhoneNavigation(frame: WindowFrame | undefined, onTab: (id: s
     trails.current.set(frameId, trail)
     let lastSnap: NavSnapshot = snapshotsRef.current.get(navKey) ?? emptySnapshot
     let hasSubtitle = false
-    const refresh = () => {
+    const refresh = (watched = false) => {
       let subtitle: string | undefined
       const firstSubtitle = source.querySelector<HTMLElement>("[data-phone-service-subtitle]")
       hasSubtitle = firstSubtitle !== null
@@ -157,6 +160,8 @@ export function usePhoneNavigation(frame: WindowFrame | undefined, onTab: (id: s
           if (button.disabled || button.getAttribute("aria-disabled") === "true" || source.contains(button.closest("[inert]"))) continue
           if (choiceAttr !== undefined) {
             const value = button.getAttribute(choiceAttr)!
+            // The narrow Room bar does not show an opened view's own "Close" button; the Room menu lists it instead.
+            const closer = choiceAttr === "data-room-panel" ? button.closest(".room-view-closable")?.querySelector<HTMLButtonElement>("[data-action='close-room-view']") : undefined
             nextButtons.push(button)
             next.push({
               attribute: choiceAttr,
@@ -165,6 +170,7 @@ export function usePhoneNavigation(frame: WindowFrame | undefined, onTab: (id: s
               label: readButtonLabel(button),
               selected: button.getAttribute("aria-current") === "true" || button.getAttribute("aria-selected") === "true",
               open: () => button.click(),
+              ...(closer ? { remove: { label: readButtonLabel(closer), run: () => closer.click() } } : {}),
             })
           }
           if (windowActionValue !== null) {
@@ -227,8 +233,9 @@ export function usePhoneNavigation(frame: WindowFrame | undefined, onTab: (id: s
           serviceActionButtons: sameService ? lastSnap.serviceActionButtons : (actionButtons.length === 0 ? emptyButtons : actionButtons),
           pageBack: nextPageBack,
         }
+        const folds = (lastSnap.service.actions.length > 0) !== (updated.service.actions.length > 0)
         lastSnap = updated
-        setSnapshots(previous => {
+        const keep = () => setSnapshots(previous => {
           const copy = new Map(previous)
           copy.delete(navKey)
           copy.set(navKey, updated)
@@ -238,6 +245,8 @@ export function usePhoneNavigation(frame: WindowFrame | undefined, onTab: (id: s
           }
           return copy
         })
+        if (watched && folds) flushSync(keep)
+        else keep()
       }
     }
     refresh()
@@ -266,15 +275,15 @@ export function usePhoneNavigation(frame: WindowFrame | undefined, onTab: (id: s
           const hit = target.localName === "button"
             ? target.matches(watch) || target.hasAttribute("data-room-view")
             : target.hasAttribute("data-phone-service-subtitle") || target.hasAttribute("data-room-view")
-          if (hit) { refresh(); return }
+          if (hit) { refresh(true); return }
           continue
         }
         if (change.type === "characterData") {
-          if (hasSubtitle && target?.closest("[data-phone-service-subtitle]")) { refresh(); return }
+          if (hasSubtitle && target?.closest("[data-phone-service-subtitle]")) { refresh(true); return }
           continue
         }
         if ((hasSubtitle && target?.closest("[data-phone-service-subtitle]")) || listMatches(change.addedNodes) || listMatches(change.removedNodes)) {
-          refresh(); return
+          refresh(true); return
         }
       }
     })

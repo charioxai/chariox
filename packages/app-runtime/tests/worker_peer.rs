@@ -1,6 +1,8 @@
 use chariox_app_runtime::{
     wire::{Channel, Message, Outcome, Sender, Success, WIRE_VERSION},
-    worker_peer::{Broker, BrokerFuture, BrokerRequest, PeerError, PeerLimits, WorkerPeer},
+    worker_peer::{
+        Broker, BrokerFuture, BrokerRequest, CallResponse, PeerError, PeerLimits, WorkerPeer,
+    },
 };
 use serde_json::{json, Value};
 use std::{
@@ -16,6 +18,8 @@ use tokio::{
 const BUDGET: Duration = Duration::from_secs(2);
 #[path = "worker_peer/queues.rs"]
 mod queues;
+#[path = "worker_peer/rest.rs"]
+mod rest;
 struct Handler<F>(F);
 impl<F> Broker for Handler<F>
 where

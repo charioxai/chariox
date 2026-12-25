@@ -1,7 +1,9 @@
 mod display_endpoint;
 mod lifecycle;
+#[cfg(feature = "test-group-runtime")]
 #[cfg(test)]
 mod local_api_tests;
+#[cfg(feature = "test-group-runtime")]
 #[cfg(test)]
 mod owner_provider_install_tests;
 mod provider_auth;
@@ -21,7 +23,7 @@ use std::sync::Arc;
 use tokio::sync::RwLock;
 
 use display_endpoint::execute_get_slice_display_endpoint_request;
-pub(crate) use display_endpoint::register_room_selkies_display_endpoint;
+pub(crate) use display_endpoint::register_room_selkies_display_endpoint_via_port;
 pub(crate) use lifecycle::delete_agent_slice_if_unused;
 use lifecycle::{
     execute_create_slice_backup_request, execute_create_slice_request,
@@ -52,7 +54,7 @@ pub(crate) async fn execute_slice_request(
         .unwrap_or(crate::session::DEFAULT_LOCAL_USER_ID);
     match request {
         LocalDaemonRequest::ListSlices(request) => {
-            execute_list_slices_request(runtime_state, request).await
+            execute_list_slices_request(runtime_state, config_projection, request).await
         }
         LocalDaemonRequest::CreateSlice(request) => {
             let mut request = request;
@@ -551,6 +553,7 @@ fn resolve_local_docker_provider_account(
     })
 }
 
+#[cfg(feature = "test-group-runtime")]
 #[cfg(test)]
 mod tests {
     use super::*;

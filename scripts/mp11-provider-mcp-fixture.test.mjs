@@ -12,7 +12,7 @@ import { callRuntimeMcp } from '../apps/cli/scripts/lib/runtime-mcp-assertions.m
 import { callRuntimeMcp as hostedCall } from '../apps/cli/scripts/lib/hosted-cloud-runtime-helpers.mjs'
 
 const fixtureSource = ['runtime_mcp_client.cjs', 'runtime_mcp_fixture.cjs']
-  .map(file => readFileSync(new URL(`../apps/kernel/src/provider/registry/dev_stub_adapter/${file}`, import.meta.url), 'utf8'))
+  .map(file => readFileSync(new URL(`../apps/kernel/base/src/provider/registry/dev_stub_adapter/${file}`, import.meta.url), 'utf8'))
   .join('\n')
 const fixtureSecret = 'mp11-synthetic-binding-only'
 

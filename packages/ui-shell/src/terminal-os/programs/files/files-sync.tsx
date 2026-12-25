@@ -2,8 +2,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Generic plain-folder sync badge and panel for Files (desktop popover + phone sheet).
 // Targets peers strictly by machine name, never raw kernel IDs.
+import { MenuChoice } from "../../../design-system/MenuChoice.js"
+import { ActionButton } from "../../../design-system/ActionButton.js"
 import { memo, useState, type FormEvent } from "react"
-import type { CreateFolderSyncInput, FolderSync, FolderSyncState } from "@chariox/terminal-domain"
+import { plainKernelFailure, type CreateFolderSyncInput, type FolderSync, type FolderSyncState } from "@chariox/terminal-domain"
 
 import { nameOf } from "./files-paths.js"
 
@@ -84,6 +86,7 @@ export interface FilesSyncPanelProps {
   readonly revealFile: (path: string) => void
   readonly keepConflict: (conflictPath: string, originalName: string) => Promise<void>
   readonly trashConflict: (conflictPath: string) => Promise<void>
+  readonly close?: () => void
 }
 
 export const FilesSyncPanel = memo(function FilesSyncPanel({
@@ -98,6 +101,7 @@ export const FilesSyncPanel = memo(function FilesSyncPanel({
   revealFile,
   keepConflict,
   trashConflict,
+  close,
 }: FilesSyncPanelProps) {
   const defaultMachine = peerMachines[0] ?? ""
   const defaultRemotePath = folder ? `~/${nameOf(folder)}` : "~/Synced"
@@ -114,7 +118,7 @@ export const FilesSyncPanel = memo(function FilesSyncPanel({
   const run = async (task: () => Promise<void>) => {
     setBusy(true)
     setError(null)
-    try { await task() } catch (err) { setError(err instanceof Error ? err.message : String(err)) } finally { setBusy(false) }
+    try { await task() } catch (err) { setError(plainKernelFailure(err instanceof Error ? err.message : String(err))) } finally { setBusy(false) }
   }
 
   const submitCreate = (event: FormEvent) => {
@@ -145,9 +149,9 @@ export const FilesSyncPanel = memo(function FilesSyncPanel({
               <span className="files-name">{rel}</span>
             </button>
             <div className="files-sync-conflict-actions">
-              <button type="button" className="button-secondary button-compact" data-files-sync-conflict-open={rel} disabled={busy} onClick={() => revealFile(fullPath)}>Open</button>
-              {originalName ? <button type="button" className="button-secondary button-compact" data-files-sync-conflict-keep={rel} disabled={busy} onClick={() => void run(() => keepConflict(fullPath, originalName))}>Keep this one</button> : null}
-              <button type="button" className="button-secondary button-compact" data-files-sync-conflict-trash={rel} disabled={busy} onClick={() => void run(() => trashConflict(fullPath))}>Move to Trash</button>
+              <ActionButton kind="secondary" compact data-files-sync-conflict-open={rel} disabled={busy} onClick={() => revealFile(fullPath)}>Open</ActionButton>
+              {originalName ? <ActionButton kind="secondary" compact data-files-sync-conflict-keep={rel} disabled={busy} onClick={() => void run(() => keepConflict(fullPath, originalName))}>Keep this one</ActionButton> : null}
+              <ActionButton kind="secondary" compact data-files-sync-conflict-trash={rel} disabled={busy} onClick={() => void run(() => trashConflict(fullPath))}>Move to Trash</ActionButton>
             </div>
           </div>
         })}
@@ -155,20 +159,20 @@ export const FilesSyncPanel = memo(function FilesSyncPanel({
       {confirmingStop ? <div className="files-sync-confirm" data-files-sync-stop-confirm>
         <span className="files-sync-note">Stop syncing? Files stay on disk.</span>
         <div className="files-sync-actions">
-          <button type="button" className="button-secondary button-compact" data-files-sync-remove-confirm disabled={busy} onClick={() => void run(async () => { await removeSync(activeSync.syncId); setConfirmStopId(null) })}>
+          <ActionButton kind="secondary" compact data-files-sync-remove-confirm disabled={busy} onClick={() => void run(async () => { await removeSync(activeSync.syncId); setConfirmStopId(null) })}>
             Stop syncing
-          </button>
-          <button type="button" className="button-ghost button-compact" data-files-sync-remove-cancel disabled={busy} onClick={() => setConfirmStopId(null)}>
+          </ActionButton>
+          <ActionButton kind="ghost" compact data-files-sync-remove-cancel disabled={busy} onClick={() => setConfirmStopId(null)}>
             Cancel
-          </button>
+          </ActionButton>
         </div>
       </div> : <div className="files-sync-actions">
-        <button type="button" className="button-secondary button-compact" data-files-sync-pause disabled={busy} onClick={() => void run(() => setPaused(activeSync.syncId, !activeSync.paused))}>
+        <ActionButton kind="secondary" compact data-files-sync-pause disabled={busy} onClick={() => void run(() => setPaused(activeSync.syncId, !activeSync.paused))}>
           {activeSync.paused ? "Resume" : "Pause"}
-        </button>
-        <button type="button" className="button-secondary button-compact" data-files-sync-remove disabled={busy} onClick={() => setConfirmStopId(activeSync.syncId)}>
+        </ActionButton>
+        <ActionButton kind="secondary" compact data-files-sync-remove disabled={busy} onClick={() => setConfirmStopId(activeSync.syncId)}>
           Stop syncing
-        </button>
+        </ActionButton>
       </div>}
     </div> : folder ? <form className="files-sync-section files-sync-form" data-files-sync-form onSubmit={submitCreate}>
       {peerMachines.length > 0 ? <>
@@ -183,20 +187,26 @@ export const FilesSyncPanel = memo(function FilesSyncPanel({
           <input type="text" value={remotePath} onChange={event => setRemotePath(event.target.value)} placeholder="~/Notes" data-files-sync-remote-path disabled={busy} />
         </label>
         <div className="files-sync-actions">
-          <button type="submit" className="button-inverted button-compact" data-files-sync-create disabled={busy || !remotePath.trim()}>Sync folder</button>
+          <ActionButton kind="inverted" compact type="submit" data-files-sync-create disabled={busy || !remotePath.trim()}>Sync folder</ActionButton>
+          {close ? <button type="button" className="button-ghost button-compact" data-files-sync-create-cancel disabled={busy} onClick={close}>Cancel</button> : null}
         </div>
-      </> : <p className="files-sync-note">Pair another machine to sync this folder.</p>}
+      </> : <>
+        <p className="files-sync-note">Pair another machine to sync this folder.</p>
+        {close ? <div className="files-sync-actions">
+          <button type="button" className="button-ghost button-compact" data-files-sync-close onClick={close}>Close</button>
+        </div> : null}
+      </>}
     </form> : null}
 
     {otherSyncs.length > 0 ? <div className="files-sync-section files-sync-list" data-files-sync-list>
       <span className="files-sync-note">Synced folders</span>
-      {otherSyncs.map(sync => <button key={sync.syncId} type="button" className="agent-option-choice files-sync-list-item" data-files-sync-item={sync.syncId} onClick={() => openFolder(sync.path)}>
+      {otherSyncs.map(sync => <MenuChoice key={sync.syncId} className="files-sync-list-item" data-files-sync-item={sync.syncId} onClick={() => openFolder(sync.path)}>
         <span className="files-name" title={sync.path}>{sync.name}</span>
         <span className={`files-sync-badge ${syncToneClass(sync.state)}`}>
           <span className="files-sync-dot" aria-hidden="true" />
           <span>{syncPillLabel(sync)}</span>
         </span>
-      </button>)}
+      </MenuChoice>)}
     </div> : null}
 
     {error ? <p className="files-refusal" role="alert">{error}</p> : null}

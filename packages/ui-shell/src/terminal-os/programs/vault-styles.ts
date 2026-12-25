@@ -38,14 +38,15 @@ export const vaultStyles = `
 .terminal-os .vault-entry-detail dt, .terminal-os .vault-delete-confirm dt { color: var(--muted); }
 .terminal-os .vault-entry-detail dd, .terminal-os .vault-delete-confirm dd { margin: 0; display: flex; flex-wrap: wrap; align-items: center; gap: var(--density-gap); line-height: 1.45; overflow-wrap: anywhere; }
 .terminal-os .vault-secret-line { display: grid; grid-template-columns: minmax(0, 1fr) var(--density-row-compact) repeat(4, auto); grid-template-rows: auto; min-width: 0; align-items: center; gap: var(--density-pad-block) var(--density-gap); padding-top: calc(var(--density-gap) * 1.25); border-top: var(--rule); text-align: left; }
+.terminal-os .vault-secret-line[data-vault-editing="true"] { grid-template-columns: minmax(0, 1fr) repeat(3, auto); }
 .terminal-os .vault-secret-line > label { color: var(--muted); grid-column: 1 / -1; text-align: left; }
 .terminal-os .vault-secret-line > button:not(.vault-reveal) { height: var(--density-row-compact); min-height: var(--density-row-compact); padding: 0 calc(var(--density-pad-inline) + var(--density-pad-block)); border-radius: var(--density-radius); white-space: nowrap; font-weight: 500; }
 .terminal-os .vault-secret-line > [data-vault-copy] { background: var(--action-fill); border: var(--px) solid var(--action-fill); color: var(--action-label); }
 .terminal-os .vault-entry-detail :is(.vault-change-use, [data-vault-activity], [data-vault-replace]) { background: transparent; border: var(--rule); border-color: color-mix(in srgb, var(--line) 86%, var(--ink)); color: var(--ink); font-weight: 500; }
 .terminal-os .vault-entry-detail :is(.vault-change-use, [data-vault-activity], [data-vault-replace]):hover:not(:disabled) { background: var(--surface-hover); }
-.terminal-os .vault-value-field { flex: 1 1 calc(var(--px) * 144); min-width: 0; height: var(--density-row-compact); display: flex; align-items: center; }
-.terminal-os .vault-value-field input { width: 100%; height: 100%; }
-.terminal-os .vault-value-field input[readonly] { border: var(--rule); background: var(--panel); padding-inline: var(--density-pad-inline); color: var(--ink); }
+.terminal-os .vault-value-field { flex: 1 1 calc(var(--px) * 144); min-width: 0; min-height: var(--density-row-compact); display: flex; align-items: center; }
+.terminal-os .vault-value-field > input { width: 100%; height: var(--density-row-compact); }
+.terminal-os .vault-value-field input.ui-input.ui-input.ui-input[readonly], .terminal-os .vault-value-field input[readonly] { border: var(--rule); background: var(--panel); padding-inline: var(--density-pad-inline); color: var(--ink); font-family: var(--font-mono); }
 .terminal-os .vault-entry-actions { display: flex; gap: var(--density-gap); align-items: center; margin-top: calc(var(--density-gap) * 1.5); }
 .terminal-os .agent-option-choice.vault-danger { color: var(--danger); }
 .terminal-os .workflow-settings .vault-danger { color: var(--danger); height: var(--density-row-compact); min-height: var(--density-row-compact); border-radius: var(--density-radius); padding: 0 calc(var(--density-pad-inline) + var(--density-pad-block)); font-weight: 500 !important; }
@@ -64,6 +65,8 @@ export const vaultStyles = `
 .terminal-os .vault-locked-line { max-width: calc(var(--px) * 304); }
 .terminal-os .vault-unlock-button { margin-top: var(--density-pad-block); }
 .terminal-os .vault-secret-line > .vault-reveal { width: var(--density-row-compact); height: var(--density-row-compact); border: var(--rule); border-color: color-mix(in srgb, var(--line) 86%, var(--ink)); border-radius: var(--density-radius); padding: 0; color: var(--ink); }
+/* While a value is replaced, the buttons for the saved one can do nothing: the new field brings its own. */
+.terminal-os .vault-secret-line[data-vault-editing="true"] > :is(.vault-reveal, [data-vault-copy], [data-vault-activity]) { display: none; }
 .terminal-os .vault-secret-line > .vault-reveal:hover:not(:disabled) { background: var(--surface-hover); }
 .terminal-os .vault-reveal > .icon { width: var(--nav-compact-icon-size); height: var(--nav-compact-icon-size); }
 .terminal-os [data-vault-reveal] { user-select: none; }
@@ -73,7 +76,7 @@ export const vaultStyles = `
 .terminal-os .vault-change-use { margin-left: var(--density-pad-block); height: calc(var(--density-row-compact) - var(--density-pad-block)); min-height: 0; padding: 0 var(--density-pad-inline); border-radius: var(--density-radius); }
 .terminal-os .vault-phone-meta { display: none; }
 .terminal-os .vault-new-form { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: calc(var(--density-gap) * 1.75) calc(var(--density-gap) * 1.5); margin: var(--density-gap) 0; padding: calc(var(--density-gap) * 1.75) calc(var(--density-gap) * 2); border: var(--rule); border-radius: var(--density-radius); background: var(--paper); text-align: left; }
-.terminal-os .vault-new-form label { display: grid; align-content: start; gap: var(--density-pad-block); color: var(--muted); font-weight: 500; text-align: left; }
+.terminal-os .vault-new-form label, .terminal-os .vault-new-form .vault-new-field { display: grid; align-content: start; gap: var(--density-pad-block); color: var(--muted); font-weight: 500; text-align: left; }
 .terminal-os .vault-new-value { grid-column: span 2; }
 .terminal-os .vault-new-form .card-note { grid-column: span 2; align-self: end; margin: 0; }
 .terminal-os .vault-new-actions { display: flex; align-items: flex-end; justify-content: flex-end; gap: var(--density-gap); }
@@ -103,6 +106,7 @@ export const vaultStyles = `
   .terminal-os .vault-new-actions > button:last-child { margin-right: 0; order: 2; }
   .terminal-os .vault-new-actions > [data-vault-create-save] { order: 3; }
   .terminal-os .vault-secret-line { grid-template-columns: minmax(0, 1fr) var(--density-row-compact) repeat(4, auto); gap: var(--density-pad-block); }
+  .terminal-os .vault-secret-line[data-vault-editing="true"] { grid-template-columns: minmax(0, 1fr) repeat(3, auto); }
   .terminal-os .vault-secret-line > button:not(.vault-reveal) { padding-inline: var(--density-pad-inline); }
 }
 @container (max-width: 560px) {
@@ -128,7 +132,9 @@ export const vaultStyles = `
   .terminal-os .vault-phone-detail .vault-new-form { grid-template-columns: minmax(0, 1fr); }
   .terminal-os .vault-phone-detail .vault-new-form > * { grid-column: 1; }
   .terminal-os .vault-phone-detail .vault-secret-line { display: flex; flex-wrap: wrap; }
-  .terminal-os .vault-phone-detail .vault-secret-line input { min-width: 0; flex: 1 1 100%; }
+  .terminal-os .vault-phone-detail .vault-secret-line > .vault-value-field { flex: 1 1 calc(100% - var(--touch-target) - var(--density-gap)); min-height: var(--touch-target); }
+  .terminal-os .vault-phone-detail .vault-secret-line[data-vault-editing="true"] > .vault-value-field { flex-basis: 100%; }
+  .terminal-os .vault-phone-detail .vault-secret-line > .vault-value-field > input { min-width: 0; flex: 1 1 100%; height: var(--touch-target); }
   .terminal-os .vault-phone-detail :is(input, select, button), .terminal-os .vault-entry, .terminal-os .vault-secret-line > button:not(.vault-reveal), .terminal-os .vault-new-actions > button { min-height: var(--touch-target); height: auto; }
   .terminal-os .vault-secret-line > .vault-reveal { flex: 0 0 var(--touch-target); width: var(--touch-target); height: var(--touch-target); }
 }

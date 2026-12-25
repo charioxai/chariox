@@ -72,6 +72,25 @@ export function recordFlattenedImageProof(root, sourceDigest, parent, container,
     sourceDigest, parentImageId: parent.Id, layers: flattened.RootFS.Layers, kernelHash: prior.kernelHash})
 }
 
+// An update keeps the slice's container and exchanges Chariox's folders in it for those of `updated`, which the signed
+// provisioner has just proven. The kept image's lineage stays; the worker its container runs is the updated one.
+export function carryImageProofToUpdatedSlice(root, sourceDigest, keptImageId, updatedImageId) {
+  const kernelHash = requireManagedRuntimeHash(root, sourceDigest, updatedImageId)
+  const prior = readProtectedLayoutReceipt(root, identity(keptImageId))
+  if (prior.imageId !== keptImageId || !Array.isArray(prior.layers)) refuse()
+  writeProtectedLayoutReceipt(root, identity(keptImageId), {...prior, sourceDigest, kernelHash})
+}
+
+if (process.argv[2] === "--carry-to-updated-slice") {
+  try {
+    carryImageProofToUpdatedSlice(process.env.CHARIOX_SLICE_PROTECTED_IMAGE_PROOF_ROOT,
+      process.env.CHARIOX_SLICE_BUILD_CONTEXT_DIGEST, process.argv[3], process.argv[4])
+  } catch {
+    process.stderr.write("Slice capture build proof could not be carried over; the slice is unchanged\n")
+    process.exitCode = 1
+  }
+}
+
 if (process.argv[2] === "--record-standard-build") {
   try {
     const root = process.env.CHARIOX_SLICE_PROTECTED_IMAGE_PROOF_ROOT

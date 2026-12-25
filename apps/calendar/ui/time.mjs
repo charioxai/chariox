@@ -1,4 +1,9 @@
 export const systemZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+// Times read as everywhere in Chariox: 08:55, 21:05.
+const clockParts = { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' };
+export const clock = (ms) => new Date(ms).toLocaleTimeString(undefined, clockParts);
+export const moment = (ms) =>
+  new Date(ms).toLocaleString(undefined, { year: 'numeric', month: 'short', day: 'numeric', ...clockParts });
 export function wall(ms, timeZone) {
   const parts = new Intl.DateTimeFormat('en-CA', {
     timeZone,

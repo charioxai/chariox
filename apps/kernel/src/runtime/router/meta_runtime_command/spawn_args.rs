@@ -68,6 +68,7 @@ pub(super) struct MetaAgentSpawnArgs {
     pub(super) model: Option<String>,
     pub(super) effort: Option<String>,
     pub(super) max_context_tokens: Option<u64>,
+    pub(super) instructions: Option<String>,
     pub(super) worktree_id: Option<String>,
     pub(super) kernel_ref: Option<String>,
     pub(super) slice_ref: Option<String>,
@@ -113,6 +114,7 @@ pub(super) fn parse_meta_agent_spawn_args(
     let mut explicit_model = None;
     let mut effort = None;
     let mut max_context_tokens = None;
+    let mut instructions = None;
     let mut directory = None;
     let mut git_worktree = None;
     let mut branch = None;
@@ -184,6 +186,16 @@ pub(super) fn parse_meta_agent_spawn_args(
                 max_context_tokens = Some(
                     crate::agent::parse_max_context_tokens(value).map_err(meta_command_error)?,
                 );
+                index += 2;
+            }
+            "--instructions" => {
+                let value = args
+                    .get(index + 1)
+                    .filter(|value| !value.starts_with("--"))
+                    .ok_or_else(|| {
+                        meta_command_error("usage: agent spawn --instructions <text>")
+                    })?;
+                instructions = Some(value.clone());
                 index += 2;
             }
             "--dir" | "--directory" => {
@@ -444,6 +456,11 @@ pub(super) fn parse_meta_agent_spawn_args(
             )));
         }
     }
+    if room.is_some() && kernel_ref.is_some() && instructions.is_some() {
+        return Err(meta_command_error(
+            "an agent in another machine's Room does not take --instructions; put them in its --task",
+        ));
+    }
     if let Some(mode) = slice_display_mode {
         let Some(create) = slice_create.as_mut() else {
             return Err(meta_command_error(
@@ -466,6 +483,7 @@ pub(super) fn parse_meta_agent_spawn_args(
         model: explicit_model.or_else(|| positional.get(1).cloned()),
         effort,
         max_context_tokens,
+        instructions,
         worktree_id,
         kernel_ref,
         slice_ref,

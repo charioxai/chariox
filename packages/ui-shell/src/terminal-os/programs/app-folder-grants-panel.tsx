@@ -4,6 +4,7 @@
 // Strictly reads via `useAppFolderGrants` (`useResource` + `useAction`), closes on Esc / outside click,
 // renders kernel-owned folder-request `RoomInteraction` cards verbatim through `<InteractionCards>` (never fabricating card text),
 // and provides direct owner controls (`GrantAppFolder`, `DeclineAppFolderRequest`, `RevokeAppFolderGrant`).
+import { AppButton } from "../../design-system/AppButton.js"
 import { memo, useEffect, useMemo, useRef, useState } from "react"
 import type { AppFolderAccessMode, KernelId, Navigator, RoomInteraction } from "@chariox/terminal-domain"
 
@@ -149,25 +150,23 @@ export const AppFolderGrantsPanel = memo(function AppFolderGrantsPanel({
                 const modeValue = requestModes[operationId] ?? interaction.folderPick?.requestedMode ?? req?.requestedMode ?? "read_only"
                 return (
                   <>
-                    <button
-                      type="button"
-                      className={`app-view-footer-btn${modeValue === "read_only" ? " pressed" : ""}`}
+                    <AppButton
+                      className={`${modeValue === "read_only" ? " pressed" : ""}`}
                       data-folder-pending-mode="read_only"
                       data-folder-pending={operationId}
                       aria-pressed={modeValue === "read_only"}
                       onClick={() => setRequestModes(current => ({ ...current, [operationId]: "read_only" }))}
                     >
                       <span>Read-only</span>
-                    </button>
-                    <button
-                      type="button"
-                      className={`app-view-footer-btn${modeValue === "read_write" ? " pressed" : ""}`}
+                    </AppButton>
+                    <AppButton
+                      className={`${modeValue === "read_write" ? " pressed" : ""}`}
                       data-folder-pending-mode="read_write"
                       aria-pressed={modeValue === "read_write"}
                       onClick={() => setRequestModes(current => ({ ...current, [operationId]: "read_write" }))}
                     >
                       <span>Read &amp; write</span>
-                    </button>
+                    </AppButton>
                   </>
                 )
               }}
@@ -214,41 +213,36 @@ export const AppFolderGrantsPanel = memo(function AppFolderGrantsPanel({
                   />
                 </div>
                 <div className="app-dev-mode-row">
-                  <button
-                    type="button"
-                    className={`app-view-footer-btn${modeValue === "read_only" ? " pressed" : ""}`}
+                  <AppButton
+                    className={`${modeValue === "read_only" ? " pressed" : ""}`}
                     data-folder-pending-mode="read_only"
                     aria-pressed={modeValue === "read_only"}
                     onClick={() => setRequestModes(current => ({ ...current, [request.operationId]: "read_only" }))}
                   >
                     <span>Read-only</span>
-                  </button>
-                  <button
-                    type="button"
-                    className={`app-view-footer-btn${modeValue === "read_write" ? " pressed" : ""}`}
+                  </AppButton>
+                  <AppButton
+                    className={`${modeValue === "read_write" ? " pressed" : ""}`}
                     data-folder-pending-mode="read_write"
                     aria-pressed={modeValue === "read_write"}
                     onClick={() => setRequestModes(current => ({ ...current, [request.operationId]: "read_write" }))}
                   >
                     <span>Read &amp; write</span>
-                  </button>
-                  <button
+                  </AppButton>
+                  <AppButton className="variant-primary"
                     type="submit"
-                    className="app-view-footer-btn variant-primary"
                     data-folder-action="approve-pending"
                     disabled={busy || pathValue.trim().length === 0}
                   >
                     <span>Approve</span>
-                  </button>
-                  <button
-                    type="button"
-                    className="app-view-footer-btn"
+                  </AppButton>
+                  <AppButton
                     data-folder-action="decline-pending"
                     disabled={busy}
                     onClick={() => void declineFolderRequest(request.operationId)}
                   >
                     <span>Decline</span>
-                  </button>
+                  </AppButton>
                 </div>
               </form>
             )
@@ -277,32 +271,29 @@ export const AppFolderGrantsPanel = memo(function AppFolderGrantsPanel({
           onChange={event => setNewPath(event.currentTarget.value)}
         />
         <div className="app-dev-mode-row">
-          <button
-            type="button"
-            className={`app-view-footer-btn${newMode === "read_only" ? " pressed" : ""}`}
+          <AppButton
+            className={`${newMode === "read_only" ? " pressed" : ""}`}
             data-folder-mode="read_only"
             aria-pressed={newMode === "read_only"}
             onClick={() => setNewMode("read_only")}
           >
             <span>Read-only</span>
-          </button>
-          <button
-            type="button"
-            className={`app-view-footer-btn${newMode === "read_write" ? " pressed" : ""}`}
+          </AppButton>
+          <AppButton
+            className={`${newMode === "read_write" ? " pressed" : ""}`}
             data-folder-mode="read_write"
             aria-pressed={newMode === "read_write"}
             onClick={() => setNewMode("read_write")}
           >
             <span>Read &amp; write</span>
-          </button>
-          <button
+          </AppButton>
+          <AppButton className="variant-primary"
             type="submit"
-            className="app-view-footer-btn variant-primary"
             data-folder-action="grant"
             disabled={busy || newPath.trim().length === 0}
           >
             <span>Approve folder</span>
-          </button>
+          </AppButton>
         </div>
       </form>
 
@@ -323,16 +314,14 @@ export const AppFolderGrantsPanel = memo(function AppFolderGrantsPanel({
                       {!grant.pinnedIdentityValid ? " · Moved or unavailable" : ""}
                     </small>
                   </div>
-                  <button
-                    type="button"
-                    className="app-view-footer-btn variant-danger"
+                  <AppButton className="variant-danger"
                     data-folder-action="revoke"
                     data-revoke-grant-id={grant.grantId}
                     disabled={busy || grant.status === "revoking"}
                     onClick={() => void revokeFolderGrant(grant.grantId)}
                   >
                     <span>{grant.status === "revoking" ? "Revoking…" : "Revoke"}</span>
-                  </button>
+                  </AppButton>
                 </div>
               ))
             )}

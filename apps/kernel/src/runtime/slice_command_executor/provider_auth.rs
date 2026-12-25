@@ -20,8 +20,9 @@ pub(super) async fn install_owner_provider_accounts_on_local_docker_slice(
 ) -> Result<(), DaemonError> {
     let owner = runtime_state.provider_account_authority_owner_user_id(owner_user_id);
     let registry = runtime_state.provider_account_profile_registry().clone();
-    let accounts =
-        crate::runtime::provider_account_portability::all_owner_accounts(&registry, &owner)?;
+    let accounts = crate::runtime::provider_account_portability::all_authenticated_owner_accounts(
+        &registry, &owner,
+    )?;
     if accounts.is_empty() {
         return Ok(());
     }
@@ -296,6 +297,7 @@ pub(super) fn slice_auth_summary_matches_provider(
     summary_provider == requested_provider
 }
 
+#[cfg(feature = "test-group-runtime")]
 #[cfg(test)]
 mod tests {
     use crate::slice_provider_auth::{SliceProviderAuthState, SliceProviderAuthSummary};

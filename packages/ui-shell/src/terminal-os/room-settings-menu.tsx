@@ -1,5 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
+import { NavRowButton } from "../design-system/NavRowButton.js"
+import { TextField } from "../design-system/TextField.js"
 import { memo, useEffect, useRef, useState } from "react"
 import { createPortal } from "react-dom"
 
@@ -55,15 +57,15 @@ export const RoomSettingsMenuBody = memo(function RoomSettingsMenuBody({ title, 
     <div ref={menu} className="session-flyout-panel room-window-settings-menu" data-remote-jobs={remoteJobs ? true : undefined} role="menu" aria-label={`${title} settings`}>
       {editing ? (
         <form className="room-name-form" onSubmit={event => { event.preventDefault(); const alias = (event.currentTarget.elements.namedItem("alias") as HTMLInputElement).value.trim(); if (alias) void run({ kind: "rename", alias }) }}>
-          <input className="ui-input ui-input-compact" name="alias" defaultValue={title} aria-label={`${subject} name`} maxLength={80} autoFocus disabled={busy} />
+          <TextField compact name="alias" defaultValue={title} aria-label={`${subject} name`} maxLength={80} autoFocus disabled={busy} />
         </form>
       ) : (
         <>
-          {favorite ? <ActionControl action="room.star"><button type="button" className="nav-row nav-row-primary" role="menuitem" data-room-settings-action="favorite" aria-pressed={favorite.on} onClick={() => { onClose(); favorite.toggle() }}><Icon name="star" /><span>{favorite.on ? "Remove from favorites" : "Add to favorites"}</span></button></ActionControl> : null}
-          <ActionControl action="room.rename"><button type="button" className="nav-row nav-row-primary" role="menuitem" data-room-settings-action="edit" onClick={() => setEditing(true)}><Icon name="edit" /><span>Edit name</span></button></ActionControl>
+          {favorite ? <ActionControl action="room.star"><NavRowButton className="nav-row-primary" role="menuitem" data-room-settings-action="favorite" aria-pressed={favorite.on} onClick={() => { onClose(); favorite.toggle() }}><Icon name="star" /><span>{favorite.on ? "Remove from favorites" : "Add to favorites"}</span></NavRowButton></ActionControl> : null}
+          <ActionControl action="room.rename"><NavRowButton className="nav-row-primary" role="menuitem" data-room-settings-action="edit" onClick={() => setEditing(true)}><Icon name="edit" /><span>Edit name</span></NavRowButton></ActionControl>
           {remoteJobs ? <div className="room-settings-section"><RemoteJobPolicyOption navigator={remoteJobs.navigator} kernelId={remoteJobs.kernelId} scope={{ sessionId: remoteJobs.sessionId }} /></div> : null}
-          <ActionControl action="room.archive"><button type="button" className="nav-row nav-row-primary" role="menuitem" data-room-settings-action="archive" disabled={busy || subject === "Workflow"} data-tooltip={subject === "Workflow" ? "This machine does not support archiving workflows." : undefined} onClick={() => confirmed("archive")}><Icon name="archive" /><span>{armed === "archive" ? "Confirm archive" : "Archive"}</span></button></ActionControl>
-          <ActionControl action="room.delete"><button type="button" className="nav-row nav-row-primary danger" role="menuitem" data-room-settings-action="delete" disabled={busy} onClick={() => confirmed("delete")}><Icon name="trash" /><span>{armed === "delete" ? "Confirm delete" : "Delete"}</span></button></ActionControl>
+          <ActionControl action="room.archive"><NavRowButton className="nav-row-primary" role="menuitem" data-room-settings-action="archive" disabled={busy || subject === "Workflow"} data-tooltip={subject === "Workflow" ? "This machine does not support archiving workflows." : undefined} onClick={() => confirmed("archive")}><Icon name="archive" /><span>{armed === "archive" ? "Confirm archive" : "Archive"}</span></NavRowButton></ActionControl>
+          <ActionControl action="room.delete"><NavRowButton className="nav-row-primary danger" role="menuitem" data-room-settings-action="delete" disabled={busy} onClick={() => confirmed("delete")}><Icon name="trash" /><span>{armed === "delete" ? "Confirm delete" : "Delete"}</span></NavRowButton></ActionControl>
         </>
       )}
     </div>,

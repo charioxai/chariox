@@ -1,0 +1,99 @@
+{
+  "schema": "chariox.app.v2",
+  "appId": "com.chariox.music",
+  "version": "0.1.0",
+  "displayName": "Music",
+  "icon": "ui/icon.svg",
+  "publisher": {
+    "id": "com.chariox",
+    "keyId": "builtin-1",
+    "name": "Chariox"
+  },
+  "appContractVersion": 3,
+  "resourcePolicy": "chariox.app.resources.v1",
+  "brokerContract": "1.2.0",
+  "requiredFeatures": [
+    "node-v8",
+    "ui-actions",
+    "directed-events"
+  ],
+  "runtime": {
+    "engine": "node",
+    "entry": "runtime/index.mjs"
+  },
+  "build": {
+    "language": "javascript",
+    "toolchain": "node-lts@24",
+    "sdkVersion": "0.1.0"
+  },
+  "ui": {
+    "entry": "ui/index.html"
+  },
+  "tools": "schemas/tools.json",
+  "events": "schemas/events.json",
+  "uiActions": "schemas/ui-actions.json",
+  "agentActions": [
+    {
+      "id": "read",
+      "name": "See music",
+      "does": "read",
+      "actions": [
+        "music_now",
+        "music_songs",
+        "music_stations",
+        "music_find_station"
+      ]
+    },
+    {
+      "id": "change",
+      "name": "Play music",
+      "does": "change",
+      "actions": [
+        "music_play",
+        "music_pause",
+        "music_next",
+        "music_previous",
+        "music_volume",
+        "music_star",
+        "music_choose_folder"
+      ]
+    }
+  ],
+  "capabilities": {
+    "network": [
+      {
+        "origin": "https://de1.api.radio-browser.info",
+        "methods": [
+          "GET"
+        ]
+      },
+      {
+        "origin": "https://de2.api.radio-browser.info",
+        "methods": [
+          "GET"
+        ]
+      },
+      {
+        "origin": "https://fi1.api.radio-browser.info",
+        "methods": [
+          "GET"
+        ]
+      }
+    ],
+    "externalFiles": [
+      "user_folder"
+    ],
+    "deviceSound": true
+  },
+  "idempotentTools": [
+    "music_find_station",
+    "music_now",
+    "music_pause",
+    "music_songs",
+    "music_stations",
+    "music_volume",
+    "view_actions",
+    "view_changes",
+    "view_state"
+  ]
+}

@@ -8,7 +8,7 @@ const policy = Object.fromEntries((await readFile(new URL('deploy/runtime-releas
   .trim().split('\n').map(line => line.split('=')))
 const providers = {
   '@openai/codex': 'CHARIOX_CODEX_VERSION',
-  'opencode-ai': 'CHARIOX_OPENCODE_VERSION',
+  '@opencode/cli': 'CHARIOX_OPENCODE_VERSION',
   '@anthropic-ai/claude-code': 'CHARIOX_CLAUDE_VERSION',
 }
 assert.deepEqual(Object.keys(policy).sort(), Object.values(providers).sort())
@@ -32,7 +32,7 @@ for (const [name, directory, dockerfilePath] of [
     assert.match(dockerfile, /\. \.\/provider-versions\.env/)
     for (const [cli, key, prefix, suffix] of [
       ['codex', 'CHARIOX_CODEX_VERSION', 'codex-cli ', ''],
-      ['opencode', 'CHARIOX_OPENCODE_VERSION', '', ''],
+      ['opencode', 'CHARIOX_OPENCODE_VERSION', 'opencode v', ''],
       ['claude', 'CHARIOX_CLAUDE_VERSION', '', ' (Claude Code)'],
     ]) {
       assert.ok(dockerfile.includes(`test "$(node_modules/.bin/${cli} --version)" = "${prefix}\${${key}}${suffix}"`), `${name} ${cli} build must verify the policy version`)
@@ -46,7 +46,7 @@ for (const [name, directory, dockerfilePath] of [
 }
 
 test('Claude Code pin satisfies the version the kernel credential check requires', async () => {
-  const probe = await readFile(new URL('apps/kernel/src/provider/claude/usage_probe.rs', root), 'utf8')
+  const probe = await readFile(new URL('apps/kernel/base/src/provider/claude/usage_probe.rs', root), 'utf8')
   const required = probe.match(/CLAUDE_CREDENTIAL_CHECK_MIN_CODE_VERSION: &str = "(\d+\.\d+\.\d+)"/)?.[1]
   assert.ok(required, 'usage_probe.rs declares the minimum Claude Code version')
   const parts = version => version.split('.').map(Number)

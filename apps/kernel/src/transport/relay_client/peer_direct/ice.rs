@@ -196,6 +196,7 @@ pub(super) async fn connect(
     Err("no direct ICE candidates".into())
 }
 
+#[cfg(feature = "test-group-surface")]
 #[cfg(test)]
 mod tests {
     use super::*;

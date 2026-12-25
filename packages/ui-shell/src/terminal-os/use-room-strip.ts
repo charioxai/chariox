@@ -7,7 +7,7 @@ import { flushSync } from "react-dom"
 
 import type { ClientStorage, ClientStorageKey } from "@chariox/terminal-domain"
 import {
-  columnIndexOf, cycleWidth, emptyStrip, loadRoomLayout, moveColumn, neighbourPane, planStrip, reconcileStrip, reorderColumn, revealColumn, revealPane, saveRoomLayout, resizeView, setFullScreen,
+  columnIndexOf, cycleWidth, emptyStrip, loadRoomLayout, moveColumn, neighbourPane, planStrip, reconcileStrip, reorderColumn, replacePane, revealColumn, revealPane, saveRoomLayout, resizeView, setFullScreen,
   stackNeighbour, stackOrUnstack, stepStrip, stripGeometry, viewFromColumn, type StripGeometry, type StripLayout, type StripSize,
 } from "@chariox/terminal-os-model"
 import { reportUiError } from "./ui-error.js"
@@ -22,6 +22,8 @@ export interface RoomStripInput {
   readonly roomId: string
   /** The agents whose panes the Room shows, in the Room's order (hidden ones are left out). */
   readonly agents: readonly string[]
+  /** Panes that stood in for an agent being created, and the agent each became: the agent takes the pane's place, and the pane is not drawn anew. */
+  readonly standIns?: ReadonlyMap<string, string>
   /** Whether the Room has said who is in it; until then panes are only added, never taken away. */
   readonly ready: boolean
   readonly selected: string | null
@@ -38,6 +40,8 @@ export interface RoomStrip {
   /** Whether the panes move smoothly; they do not while the view is being resized or dragged. */
   readonly settled: boolean
   readonly selected: string | null
+  /** What a pane is drawn under: an agent keeps the name of the pane that stood in for it. */
+  readonly paneKey: (agentId: string) => string
   /** Changes the layout from the current one and the view's size. */
   readonly update: (change: (layout: StripLayout, size: StripSize) => StripLayout) => void
   /** Holds the panes still (no transition) while a drag moves them. */
@@ -58,6 +62,7 @@ export interface RoomStrip {
   readonly resizeView: (edge: "left" | "right", boundary: number, start: { readonly first: number; readonly end: number }) => void
 }
 
+const noStandIns: ReadonlyMap<string, string> = new Map()
 const unmeasured: StripSize = { width: 0, height: 0 }
 
 /** The view's last measured size, kept beside the Room's layout so a reopened Room draws its panes at that size from its first commit. */
@@ -72,10 +77,15 @@ const stripSizeKey = (principal: string, kernelId: string, roomId: string): Clie
   serialize: value => JSON.stringify({ width: value.width, height: value.height }),
 })
 
+const standInOf = (standIns: ReadonlyMap<string, string>, agentId: string) => {
+  for (const [from, to] of standIns) if (to === agentId) return from
+  return undefined
+}
+
 /** How long a reopened strip stays still while the page restores and reconciles it. */
 const openingStillMs = 1_000
 
-export function useRoomStrip({ storage, principal, rememberedPrincipal = null, kernelId, roomId, agents, ready, selected, select }: RoomStripInput): RoomStrip {
+export function useRoomStrip({ storage, principal, rememberedPrincipal = null, kernelId, roomId, agents, standIns = noStandIns, ready, selected, select }: RoomStripInput): RoomStrip {
   const view = useRef<HTMLDivElement | null>(null)
   // The person is confirmed a moment after the page starts: until then the last person's saved layout is drawn, and nothing is saved.
   const reader = principal ?? rememberedPrincipal
@@ -98,6 +108,10 @@ export function useRoomStrip({ storage, principal, rememberedPrincipal = null, k
   const [held, setHeld] = useState(false)
   const [opening, setOpening] = useState(true)
   const openedFromFullScreen = useRef(false)
+  // The agent a stand-in became takes its place in the same drawing: never a frame without it, never one with both.
+  const placed = agents.reduce((current, id) => { const from = standInOf(standIns, id); return from ? replacePane(current, from, id) : current }, layout)
+  if (placed !== layout) setLayout(placed)
+  const paneKey = useCallback((agentId: string) => standInOf(standIns, agentId) ?? agentId, [standIns])
   const latest = useRef({ layout, size, selected, select, overview })
   latest.current = { layout, size, selected, select, overview }
 
@@ -254,7 +268,7 @@ export function useRoomStrip({ storage, principal, rememberedPrincipal = null, k
 
   const settled = !opening && !resizing && !held
   return useMemo<RoomStrip>(
-    () => ({ view, layout, size, geometry, overview, settled, selected, update, hold, ...actions }),
-    [layout, size, geometry, overview, settled, selected, update, hold, actions],
+    () => ({ view, layout, size, geometry, overview, settled, selected, paneKey, update, hold, ...actions }),
+    [layout, size, geometry, overview, settled, selected, paneKey, update, hold, actions],
   )
 }

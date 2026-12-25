@@ -1,9 +1,10 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import assert from "node:assert/strict"
 import test from "node:test"
 import { JSDOM } from "jsdom"
 import { createMirrorScrollThumbs } from "./mirror-scroll-thumbs.js"
-import { hiddenViewportScrollbars, syncNativeScrollbarGutter } from "../kernel/browser-mirror2-scrollbar.js"
+import { applyScrollbarRoom } from "../kernel/browser-mirror2-scrollbar.js"
 
 type BoxMetrics = { clientWidth?: number; clientHeight?: number; scrollWidth?: number; scrollHeight?: number; scrollLeft?: number; scrollTop?: number }
 
@@ -50,7 +51,8 @@ function setupHarness(options: {
   Object.defineProperty(frame, "contentDocument", { configurable: true, get: () => pageDoc })
   frame.getBoundingClientRect = () => ({ left: 0, top: 0, width: 400, height: 300, right: 400, bottom: 300, x: 0, y: 0, toJSON: () => ({}) })
 
-  const host = hostDoc.getElementById("host")!
+  const host = hostDoc.getElementById("host")!, slides: { currentTime: number; pause(): void }[] = []
+  hostDom.window.Element.prototype.animate = (() => { const slide = { currentTime: 0, pause() {} }; slides.push(slide); return slide }) as unknown as Element["animate"]
   const thumbs = createMirrorScrollThumbs(host)
   thumbs.attach(frame)
 
@@ -67,6 +69,7 @@ function setupHarness(options: {
     thumbX,
     thumbY,
     pageDoc,
+    slides,
     dispatchWheel,
     getWinScroll: () => ({ x: winScrollX, y: winScrollY }),
     dispose: () => { thumbs.dispose(); hostDom.window.close(); pageDom.window.close() },
@@ -149,37 +152,10 @@ test("Shift+wheel over visible vertical thumb still scrolls viewport horizontall
     bodyBox: { clientWidth: 400, clientHeight: 300, scrollWidth: 1600, scrollHeight: 2000, scrollTop: 0, scrollLeft: 0 },
   })
   try {
-    // Reproduce a page hiding only the horizontal scrollbar (`:root::-webkit-scrollbar { height: 0; width: 12px }`).
-    Object.defineProperty(h.pageDoc, "adoptedStyleSheets", { configurable: true, value: [] })
     const ownStyle = h.pageDoc.createElement("style")
     ownStyle.setAttribute("data-chariox-native-scrollbar", "")
     h.pageDoc.head.append(ownStyle)
-    const skinStyle = h.pageDoc.createElement("style")
-    skinStyle.textContent = ":root::-webkit-scrollbar { height: 0px; width: 12px; }"
-    h.pageDoc.head.append(skinStyle)
-    const pageWin = h.pageDoc.defaultView!
-    const origGcs = pageWin.getComputedStyle.bind(pageWin)
-    pageWin.getComputedStyle = ((el: Element, pseudo?: string | null) => {
-      if (pseudo === "::-webkit-scrollbar" && el === h.pageDoc.documentElement) {
-        return { display: "block", width: "12px", height: "0px" } as unknown as CSSStyleDeclaration
-      }
-      if (pseudo === "::-webkit-scrollbar" && el === h.pageDoc.body) {
-        return { display: "inline", width: "auto", height: "auto" } as unknown as CSSStyleDeclaration
-      }
-      const base = origGcs(el, pseudo)
-      if (el === h.pageDoc.documentElement || el === h.pageDoc.body) {
-        return new Proxy(base, {
-          get(target, prop, receiver) {
-            if (prop === "scrollbarWidth" || prop === "scrollbarColor" || prop === "scrollbarGutter") return "auto"
-            const v = Reflect.get(target, prop, receiver)
-            return typeof v === "function" ? v.bind(target) : v
-          },
-        })
-      }
-      return base
-    }) as typeof pageWin.getComputedStyle
-    syncNativeScrollbarGutter(h.pageDoc, true)
-    assert.deepEqual(hiddenViewportScrollbars(h.pageDoc), { x: true, y: false })
+    applyScrollbarRoom(h.pageDoc, { width: 0, hidden: [true, false] })
     h.thumbs.attach(undefined)
     const frame = h.thumbY.ownerDocument.createElement("iframe")
     Object.defineProperty(frame, "contentDocument", { configurable: true, get: () => h.pageDoc })
@@ -190,6 +166,30 @@ test("Shift+wheel over visible vertical thumb still scrolls viewport horizontall
     h.dispatchWheel(h.thumbY, { deltaY: 120, shiftKey: true })
     assert.equal(h.getWinScroll().x, 120)
     assert.equal(h.getWinScroll().y, 0)
+  } finally {
+    h.dispose()
+  }
+})
+
+test("row 1394: a page that scrolls on moves its thumb without a written style, and reads the page's styles once", () => {
+  const h = setupHarness({
+    htmlStyle: "", bodyStyle: "",
+    htmlBox: { clientWidth: 400, clientHeight: 300, scrollWidth: 400, scrollHeight: 3000, scrollTop: 0, scrollLeft: 0 },
+    bodyBox: {},
+  })
+  try {
+    const view = h.pageDoc.defaultView!, original = view.getComputedStyle.bind(view)
+    let read = 0
+    view.getComputedStyle = ((element: Element) => { read++; return original(element) }) as typeof view.getComputedStyle
+    const scroll = (top: number) => { h.pageDoc.documentElement.scrollTop = top; h.pageDoc.dispatchEvent(new view.Event("scroll")) }
+    scroll(100)
+    const first = read, from = h.slides[1]!.currentTime
+    assert.ok(first > 0 && from > 0)
+    for (const top of [200, 300, 400]) scroll(top)
+    assert.equal(read, first)
+    assert.ok(h.slides[1]!.currentTime > from)
+    assert.equal(h.thumbY.style.transform, "")
+    assert.ok("shown" in h.thumbY.dataset)
   } finally {
     h.dispose()
   }

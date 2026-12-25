@@ -127,6 +127,7 @@ function makePorts() {
 }
 
 function makeChildrenEnv(ports, rootDir) {
+  testIssuer.useRelay(`ws://127.0.0.1:${ports.relayPort}`)
   const daemonId = `multi-user-workflow-daemon-${process.pid}-${Date.now()}`
   const daemonAlias = `multi-user-workflow-${process.pid}`
   const daemonRelayToken = signRelayToken(relayClaims({

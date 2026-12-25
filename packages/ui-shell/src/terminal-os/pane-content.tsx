@@ -1,5 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
+import { Checkbox } from "../design-system/Checkbox.js"
+import { ToolbarButton } from "../design-system/ToolbarButton.js"
 import { ShellLink, KioskLinkContext } from "./shell-link.js"
 import { createContext, createElement, Fragment, memo, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react"
 import { closingMarkup } from "../markdown/markdown-math.js"
@@ -204,7 +206,7 @@ function renderTokens(markdown: MarkdownIt, tokens: readonly Token[], lines: rea
     if (task) {
       tokens[index - 2]!.meta = { ...tokens[index - 2]!.meta, task: true }
       const [first, ...rest] = token.children!
-      add(<span key={index}><input type="checkbox" className="ap-task" aria-label={task[1] !== " " ? "Done" : "Not done"} checked={task[1] !== " "} disabled readOnly />{renderTokens(markdown, [{ ...first!, content: first!.content.slice(task[0].length) } as Token, ...rest], lines, shown)}</span>)
+      add(<span key={index}><Checkbox className="ap-task" aria-label={task[1] !== " " ? "Done" : "Not done"} checked={task[1] !== " "} disabled readOnly />{renderTokens(markdown, [{ ...first!, content: first!.content.slice(task[0].length) } as Token, ...rest], lines, shown)}</span>)
     } else if (token.type === "inline") add(<span key={index}>{renderTokens(markdown, token.children ?? [], lines, shown)}</span>)
     else if (token.type === "text") add(stack.some(frame => frame.token.tag === "a") ? token.content : <ReferenceText key={index} text={token.content} />)
     else if (token.type === "code_inline") add(<code key={index} className="inline"><ReferenceText text={token.content} /></code>)
@@ -374,7 +376,7 @@ export const PaneCode = memo(function PaneCode({ text, language = "", filename =
   })
   const more = hidden ? <ActionControl action="pane.disclosure"><button type="button" className={`ap-code-more${output ? " top" : ""}`} onClick={event => { disclose(event.currentTarget.closest<HTMLElement>("figure") ?? event.currentTarget); setExpanded(true) }}>Show {hidden} {output ? "earlier" : "more"} lines</button></ActionControl> : null
   return <figure ref={figure} className={`ap-code${numbered ? " numbered" : ""}${diff ? " diff" : ""}${output ? " term" : ""}${bare ? output ? " bare" : " command" : ""}${hidden ? output ? " clipped-top" : " clipped" : ""}`}>
-    {bare ? null : <figcaption className="ap-code-head"><span>{output ? "output" : language || "text"}</span>{filename ? <span className="ap-code-name" data-tooltip={filename} data-tooltip-overflow="">{filename}</span> : null}<span className="ap-code-actions"><ActionControl action="pane.copy"><button type="button" className="work-icon-action" aria-label={copy} title={copy} onClick={() => { copyCode() }}><Icon name="copy" /></button></ActionControl></span></figcaption>}
+    {bare ? null : <figcaption className="ap-code-head"><span>{output ? "output" : language || "text"}</span>{filename ? <span className="ap-code-name" data-tooltip={filename} data-tooltip-overflow="">{filename}</span> : null}<span className="ap-code-actions"><ActionControl action="pane.copy"><ToolbarButton className="work-icon-action" label={copy} title={copy} onClick={() => { copyCode() }}><Icon name="copy" /></ToolbarButton></ActionControl></span></figcaption>}
     {output ? more : null}
     <pre><code>{visible.map((line, index) => <span key={index} className={`l${diff ? line.startsWith("+") ? " add" : line.startsWith("-") ? " del" : line.startsWith("@@") ? " hunk" : "" : ""}`} style={{ "--i": line.match(LEADING_INDENT)?.[0].replace(/\t/g, "  ").length ?? 0 } as React.CSSProperties}>{output ? ansiLine(line) : !coloured ? <ReferenceText text={line || "\u200b"} /> : highlight ? highlightedLine(line, language) : line || "\u200b"}</span>)}</code></pre>
     {!output ? more : null}

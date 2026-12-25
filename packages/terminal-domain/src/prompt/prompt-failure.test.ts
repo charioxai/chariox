@@ -47,6 +47,17 @@ test("dp-S1 a kernel that needs an update is its own cause, with the way to fix 
   assert.equal(promptFailureEndsWithConnection(failure("send", { kind: "needs-update" })), false, "it holds until the person updates the kernel")
 })
 
+test("row 2135 a machine that can no longer save is its own cause, known by the code, and nobody is told to send again", () => {
+  const error = Object.assign(new Error("Any words at all (code=saving_stopped retryable=false)"), { code: "saving_stopped" })
+  assert.deepEqual(promptFailureCause({ state: "connected", protocol: 1051 }, error), { kind: "saving-stopped" })
+  assert.deepEqual(promptFailureCause({ state: "connected", protocol: 1051 }, new Error("This machine can no longer save.")), { kind: "refused", reason: "This machine can no longer save." }, "words alone decide nothing")
+  assert.deepEqual(promptFailureText(failure("send", { kind: "saving-stopped" })), { what: "studio can no longer save, so this prompt was not sent.", todo: "Your draft is still in the Prompt bar. Its notice in the Notification center says what to do now." })
+  assert.deepEqual(promptFailureText(failure("stop", { kind: "saving-stopped" })), { what: "studio can no longer save, so the Stop did not arrive.", todo: "Its notice in the Notification center says what to do now." })
+  const guest = promptFailureCause({ state: "connected", protocol: 1051 }, new Error("Any words at all (code=saving_stopped_guest retryable=false)"))
+  assert.deepEqual(guest, { kind: "saving-stopped", guest: true })
+  assert.deepEqual(promptFailureText(failure("send", guest)), { what: "studio can no longer save, so this prompt was not sent.", todo: "Your draft is still in the Prompt bar. Its owner has a notice about it." }, "a guest is not pointed to a notice they do not have")
+})
+
 test("unauthenticated provider refusals strip transport wrappers and say one plain sentence", () => {
   const cases = [
     [

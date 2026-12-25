@@ -9,17 +9,17 @@ case "$(uname -s):$(uname -m)" in
   Linux:x86_64) @LINUX_X64_SETUP@ ;;
   Linux:aarch64) @LINUX_ARM64_SETUP@ ;;
   Darwin:arm64) @DARWIN_SETUP@ ;;
-  *) printf '%s\n' 'MP-07/MP-08/MP-11: unsupported Setup platform' >&2; exit 1 ;;
+  *) printf '%s\n' 'Unsupported Setup platform' >&2; exit 1 ;;
 esac
 # No argument may carry a code. --enroll takes no value; Setup reads stdin or prompts once.
 previous=
 for argument do
   if [ "$previous" = --enroll ]; then
-    case "$argument" in --*) ;; *) printf '%s\n' 'MP-11: enrollment codes must be supplied on stdin' >&2; exit 1 ;; esac
+    case "$argument" in --*) ;; *) printf '%s\n' 'Enrollment codes must be supplied on stdin' >&2; exit 1 ;; esac
   fi
   previous=$argument
 done
-case "$version" in ''|*@*) printf '%s\n' 'MP-07: use a published versioned installer' >&2; exit 1 ;; esac
+case "$version" in ''|*@*) printf '%s\n' 'Use a published versioned installer' >&2; exit 1 ;; esac
 stage=$(mktemp -d "${TMPDIR:-/tmp}/chariox-setup.XXXXXXXX")
 trap 'rm -rf -- "$stage"' EXIT HUP INT TERM
 # MP-07/MP-11: probe the required capability, independent of version labels.
@@ -46,10 +46,10 @@ if ! "$openssl_bin" pkeyutl -verify -pubin -inkey "$stage/probe.pem" -rawin -in 
   if [ -n "$found_openssl" ]; then
     openssl_bin=$found_openssl
   else
-    printf '%s\n' 'MP-07/MP-11: Setup requires OpenSSL with Ed25519 pkeyutl -rawin verification on PATH; macOS system LibreSSL is unsupported.' >&2
+    printf '%s\n' 'Setup requires OpenSSL with Ed25519 pkeyutl -rawin verification on PATH; macOS system LibreSSL is unsupported.' >&2
     case "$platform" in
-      darwin-arm64) printf '%s\n' 'MP-07/MP-11: Run brew install openssl@3, then export PATH="$(brew --prefix openssl@3)/bin:$PATH" and rerun this installer.' >&2 ;;
-      *) printf '%s\n' 'MP-07/MP-11: Install a compatible OpenSSL using your system package manager, put its bin directory on PATH and rerun this installer.' >&2 ;;
+      darwin-arm64) printf '%s\n' 'Run brew install openssl@3, then export PATH="$(brew --prefix openssl@3)/bin:$PATH" and rerun this installer.' >&2 ;;
+      *) printf '%s\n' 'Install a compatible OpenSSL using your system package manager, put its bin directory on PATH and rerun this installer.' >&2 ;;
     esac
     exit 1
   fi
@@ -59,9 +59,9 @@ curl -fsS --location --max-redirs 5 --proto-redir '=https' --proto '=https' --ma
 python3 - "$release_key" "$stage" "$platform" <<'PY'
 import base64, hashlib, pathlib, sys
 key, stage, platform = sys.argv[1], pathlib.Path(sys.argv[2]), sys.argv[3]
-if len(key) != 64 or any(c not in '0123456789abcdef' for c in key): sys.exit('MP-07: invalid published release pin')
+if len(key) != 64 or any(c not in '0123456789abcdef' for c in key): sys.exit('Invalid published release pin')
 sig = (stage / 'signature.hex').read_text().strip()
-if len(sig) != 128 or any(c not in '0123456789abcdef' for c in sig): sys.exit('MP-07: invalid Setup signature')
+if len(sig) != 128 or any(c not in '0123456789abcdef' for c in sig): sys.exit('Invalid Setup signature')
 (stage / 'signature').write_bytes(bytes.fromhex(sig))
 if '@SETUP_SIGNATURE_INPUT@' == 'setup.digest':
     with (stage / 'chariox-setup').open('rb') as binary:
@@ -75,7 +75,7 @@ spki = bytes.fromhex('302a300506032b6570032100' + key)
 (stage / 'public.pem').write_text('-----BEGIN PUBLIC KEY-----\n' + base64.b64encode(spki).decode() + '\n-----END PUBLIC KEY-----\n')
 PY
 if ! "$openssl_bin" pkeyutl -verify -pubin -inkey "$stage/public.pem" -rawin -in "$stage/@SETUP_SIGNATURE_INPUT@" -sigfile "$stage/signature" >/dev/null 2>&1; then
-  printf '%s\n' 'MP-07/MP-11: Setup signature refused' >&2; exit 1
+  printf '%s\n' 'Setup signature refused' >&2; exit 1
 fi
 chmod 700 "$stage/chariox-setup"
 "$stage/chariox-setup" "$@"

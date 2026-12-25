@@ -1,6 +1,9 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-import { layerDeclarations, structureDeclarations, tokenDeclarations } from "@chariox/terminal-os-model"
+import { layerDeclarations, structureDeclarations, tokenByName, tokenDeclarations } from "@chariox/terminal-os-model"
+
+/** A token's own default, for the first frame: the rules below give `--desktop`, `--ink` and `--muted` the page's colours. */
+const firstColour = (name: string) => tokenByName(name)!.default
 
 export const tokenStylesPart001 = `
 :root {
@@ -342,7 +345,7 @@ html[data-route-shell="terminal"] .terminal-document-loading {
   inset: 0;
   display: grid;
   place-items: center;
-  color: var(--muted);
+  color: var(--skin-muted, ${firstColour("muted")});
   font-family: var(--ui-font);
 }
 
@@ -356,8 +359,25 @@ html[data-route-shell="terminal"] .terminal-document-loading[role="status"] {
   to { visibility: visible; }
 }
 
+/* Over whatever had started, in the colours of the page behind it: the shell's own are not loaded when the start fails. */
 html[data-route-shell="terminal"] .terminal-document-loading[role="alert"] {
-  color: var(--text);
+  z-index: var(--z-toast);
+  box-sizing: border-box;
+  place-content: center;
+  gap: var(--density-gap);
+  margin: 0;
+  padding: calc(var(--density-gap) * 2);
+  background: var(--skin-page, ${firstColour("desktop")});
+  color: var(--skin-ink, ${firstColour("ink")});
+  font-size: var(--ui-text);
+  text-align: center;
+}
+
+html[data-route-shell="terminal"] .terminal-document-loading[role="alert"] a {
+  display: inline-flex;
+  align-items: center;
+  min-height: var(--touch-target, calc(var(--px) * 44));
+  text-decoration: underline;
 }
 
 html[data-route-shell="terminal"] .app-shell,

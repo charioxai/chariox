@@ -68,8 +68,9 @@ test('Row 1449: mirror overlay scroll thumbs position via translate3d without mu
     const expectedX = ThumbsTest.scrollThumbGeometry({ position: win.scrollX, viewport: frame.contentDocument.scrollingElement.clientWidth, content: frame.contentDocument.scrollingElement.scrollWidth, track: 800 })
     const transitionY = getComputedStyle(thumbY).transitionProperty
     const transitionX = getComputedStyle(thumbX).transitionProperty
-    const transformY = thumbY.style.transform
-    const transformX = thumbX.style.transform
+    const written = [thumbY, thumbX].map(thumb => thumb.style.transform).join('')
+    const transformY = getComputedStyle(thumbY).transform
+    const transformX = getComputedStyle(thumbX).transform
     const topAfter = thumbY.style.top
     const leftAfter = thumbX.style.left
 
@@ -79,6 +80,7 @@ test('Row 1449: mirror overlay scroll thumbs position via translate3d without mu
       leftChanged: leftAfter !== leftBefore,
       topAfter,
       leftAfter,
+      written,
       transformY,
       transformX,
       visualOffsetY: rectY.top - hostRect.top,
@@ -92,8 +94,9 @@ test('Row 1449: mirror overlay scroll thumbs position via translate3d without mu
 
   assert.equal(out.topChanged, false, `expected style.top to stay unchanged during scroll, got ${JSON.stringify(out)}`)
   assert.equal(out.leftChanged, false, `expected style.left to stay unchanged during scroll, got ${JSON.stringify(out)}`)
-  assert.match(out.transformY, /translate3d\(/, `expected translate3d transform on y thumb, got ${JSON.stringify(out)}`)
-  assert.match(out.transformX, /translate3d\(/, `expected translate3d transform on x thumb, got ${JSON.stringify(out)}`)
+  assert.equal(out.written, '', `expected no transform written into the style during scroll, got ${JSON.stringify(out)}`)
+  assert.match(out.transformY, /matrix/, `expected a transform on y thumb, got ${JSON.stringify(out)}`)
+  assert.match(out.transformX, /matrix/, `expected a transform on x thumb, got ${JSON.stringify(out)}`)
   assert.ok(Math.abs(out.visualOffsetY - out.expectedOffsetY) < 0.75, `y thumb visual offset mismatch: ${JSON.stringify(out)}`)
   assert.ok(Math.abs(out.visualOffsetX - out.expectedOffsetX) < 0.75, `x thumb visual offset mismatch: ${JSON.stringify(out)}`)
   assert.ok(!out.transitionY.includes('height'), `y thumb must not transition height on infinite-scroll growth: ${out.transitionY}`)

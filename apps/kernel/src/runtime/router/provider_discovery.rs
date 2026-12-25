@@ -139,6 +139,7 @@ impl CommandRouter {
     }
 }
 
+#[cfg(feature = "test-group-runtime")]
 #[cfg(test)]
 #[path = "provider_discovery_tests.rs"]
 mod tests;

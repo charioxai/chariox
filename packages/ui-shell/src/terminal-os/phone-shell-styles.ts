@@ -28,7 +28,7 @@ export const phoneShellStyles = phoneServiceStyles + phoneTypeStyles + phoneQuic
   .terminal-os .phone-status-bar .phone-sim-action { appearance: none; background: none; border: 0; padding: 0; font: inherit; color: var(--accent); cursor: var(--cursor-pointer); }
   .terminal-os .phone-sim-notice {
     flex: none; min-height: var(--touch-target); background: var(--lens); color: var(--ink);
-    text-align: start; padding-inline: var(--density-pad-inline); border: 0; border-bottom: var(--rule);
+    text-align: start; align-content: center; padding-inline: var(--density-pad-inline); border: 0; border-bottom: var(--rule);
   }
   .terminal-os .phone-status-bar path { fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
   .terminal-os .phone-vault-request { display: flex; flex: none; align-items: center; justify-content: space-between; gap: var(--density-gap); padding: var(--density-pad-block) var(--density-pad-inline); background: var(--chrome); color: var(--ink); }
@@ -38,29 +38,38 @@ export const phoneShellStyles = phoneServiceStyles + phoneTypeStyles + phoneQuic
   .terminal-os > .phone-status-bar + .shell { contain: layout; flex: 1; min-height: 0; height: auto; }
   .terminal-os[data-phone-status-bar="true"] { display: flex; flex-direction: column; }
   /* Native dialogs and popovers escape the shell into the browser's top layer. Keep the visual viewport offset. */
-  .terminal-os[data-phone-status-bar="true"] dialog[open]:modal {
+  .terminal-os[data-phone-status-bar="true"] :is(dialog[open]:modal, dialog.phone-quick[data-leaving]) {
     margin-top: var(--phone-status-height); max-height: var(--phone-content-height, calc(100dvh - var(--phone-status-height)));
   }
-  .terminal-os[data-phone-status-bar="true"] dialog:modal::backdrop { top: var(--phone-status-height); }
+  .terminal-os[data-phone-status-bar="true"] dialog:is(:modal, [data-leaving])::backdrop { top: var(--phone-status-height); }
   .terminal-os[data-phone-status-bar="true"] .center-view:popover-open { margin-top: var(--phone-status-height); }
-  .terminal-os[data-phone-status-bar="true"] > :is(.phone-model-sheet-scrim, .device-lock-screen) { top: var(--phone-status-height); }
+  .terminal-os[data-phone-status-bar="true"] > :is(.phone-model-sheet-scrim, .device-lock-screen, .device-lock-wait) { top: var(--phone-status-height); }
+  .terminal-os[data-phone-status-bar="true"] > .device-lock-screen::before { top: var(--phone-status-height); }
+  .terminal-os[data-phone-status-bar="true"] > .device-lock-screen { height: auto; }
+  /* A stopped modem is said on the locked phone too, between the bar and the lock screen. */
+  .terminal-os[data-phone-status-bar="true"] > [data-modem-stopped] ~ .device-lock-screen,
+  .terminal-os[data-phone-status-bar="true"] > [data-modem-stopped] ~ .device-lock-screen::before { top: calc(var(--phone-status-height) + var(--touch-target)); }
+  /* Without this the lock screen keeps the full height below the status bar and its last line leaves the display. */
+  .terminal-os[data-phone-status-bar="true"] > .device-lock-screen { height: auto; }
   .terminal-os .shell.variant-a { --phone-dock-height: 4rem; --dock-column: 0px; --dock-room: 0px; --top-h: calc(var(--touch-target) + env(safe-area-inset-top)); --system-row-h: var(--top-h); }
   .terminal-os .shell.variant-a, .terminal-os .shell.variant-a[data-has-toast="true"] {
+    grid-template: "system" 0px "desktop" minmax(0, 1fr) "prompt" auto / minmax(0, 1fr);
+  }
+  .terminal-os .shell.variant-a[data-local-restarted="true"] {
     grid-template: "system" 0px "notice" auto "desktop" minmax(0, 1fr) "prompt" auto / minmax(0, 1fr);
   }
+  .terminal-os .shell[data-phone-window="true"][data-local-restarted="true"] > .local-restarted-notice { margin-top: calc(60 * var(--px) + env(safe-area-inset-top)); }
+  .terminal-os .shell:not([data-phone-window="true"])[data-local-restarted="true"] > .local-restarted-notice { margin-top: var(--system-row-h); }
+  .terminal-os .shell[data-local-restarted="true"] .window-body { padding-top: var(--density-gap); }
   .terminal-os .shell.variant-a[data-phone-window="true"] { background: var(--panel); }
-  /* When a notice appears, keep the floating controls with the window below it. */
-  .terminal-os .shell[data-phone-window="true"][data-has-toast="true"] > .phone-bar-host > .phone-controls { grid-area: desktop; }
-  .terminal-os .shell:not([data-phone-window="true"]) > .toast { margin-top: var(--system-row-h); }
-  .terminal-os .shell[data-phone-window="true"] > .toast { margin-top: env(safe-area-inset-top); }
   .terminal-os .shell > .toast { align-items: center; padding-block: var(--density-pad-block); }
   .terminal-os .shell > .toast .window-tab-action { min-width: var(--touch-target); height: var(--touch-target); }
   .terminal-os .phone-controls { position: absolute; z-index: calc(var(--z-toast) + var(--z-modal) - 1); inset: max(calc(8 * var(--px)), env(safe-area-inset-top)) max(calc(8 * var(--px)), env(safe-area-inset-right)) auto max(calc(8 * var(--px)), env(safe-area-inset-left)); display: flex; align-items: center; gap: var(--density-pad-block); pointer-events: none; }
   .terminal-os .phone-controls > :not(.phone-switch-edge) { pointer-events: auto; height: var(--touch-target); border: var(--rule); border-radius: calc(22 * var(--px)); background: color-mix(in srgb, var(--panel) 96%, transparent); backdrop-filter: none; box-shadow: var(--window-shadow) !important; }
   .terminal-os .phone-menu-trigger { flex: 0 0 var(--touch-target); }
   .terminal-os .phone-window-title { flex: 0 1 auto; justify-self: center; display: inline-flex; align-items: center; justify-content: center; width: auto; min-width: calc(var(--density-gap) * 5 + var(--density-pad-block)); max-width: 100%; padding: 0 var(--density-gap); text-align: center; color: var(--ink); }
-  .terminal-os .phone-controls:not([data-folded]) .phone-window-title { margin-inline: auto; }
-  .terminal-os .phone-controls:not([data-folded]):not([data-has-menu-trigger="true"]) .phone-window-title { margin-inline: 0 auto; }
+  /* The title takes the room that is left: a new title is cut with dots and never pushes a button. */
+  .terminal-os .phone-controls:not([data-folded]) .phone-window-title { flex: 1 1 0; }
   .terminal-os .phone-window-title > * { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; line-height: 1.33; }
   .terminal-os .phone-window-title strong { font-weight: 600; }
   .terminal-os .phone-status-group { flex: 0 0 auto; min-width: 0; display: flex; align-items: center; padding: 0 calc(var(--px) * 2); }
@@ -72,13 +81,14 @@ export const phoneShellStyles = phoneServiceStyles + phoneTypeStyles + phoneQuic
   .terminal-os .phone-status-group .machine-chip > .kernel-status-dot { margin-inline: 0; }
   .terminal-os .phone-status-group .machine-chip > .icon { width: calc(var(--px) * 12); height: calc(var(--px) * 12); }
   .terminal-os .phone-controls[data-has-menu-trigger="true"] .phone-window-title { padding: 0 calc(var(--density-pad-block) * 1.5); }
-  .terminal-os .phone-controls[data-has-menu-trigger="true"] .phone-status-group .machine-chip { max-width: calc(118 * var(--px)); }
+  .terminal-os .phone-status-group .machine-chip { max-width: calc(118 * var(--px)); }
   .terminal-os :is(.phone-bar, .phone-status-group, .phone-controls[data-has-menu-trigger="true"] .phone-status-group) .machine-chip[data-connectivity-state] { max-width: calc(168 * var(--px)); }
   .terminal-os :is(.phone-bar, .phone-status-group) .machine-chip[data-connectivity-state] .machine-chip-status { color: var(--muted); font-weight: 500; }
   .terminal-os .phone-connectivity-notice { position: fixed; inset: calc(var(--system-row-h) + var(--density-gap)) var(--density-gap) auto; z-index: calc(var(--z-toast) + var(--z-modal)); display: flex; justify-content: center; pointer-events: none; }
   .terminal-os .shell[data-phone-window="true"] > .phone-connectivity-notice { top: calc(var(--touch-target) + var(--density-gap) * 2 + env(safe-area-inset-top)); }
   .terminal-os .phone-connectivity-pill { display: inline-flex; align-items: center; gap: var(--density-gap); max-width: calc(100vw - var(--density-gap) * 3); min-height: calc(28 * var(--px)); padding: 0 calc(var(--density-pad-inline) + var(--density-pad-block)); border: var(--rule); border-radius: calc(999 * var(--px)); background: color-mix(in srgb, var(--panel) 94%, transparent); color: var(--ink); font-weight: 500; box-shadow: var(--window-shadow) !important; }
   .terminal-os .phone-working-count { display: grid; place-items: center; min-width: calc(var(--density-gap) * 3); height: calc(var(--density-gap) * 3); border: calc(var(--density-pad-block) / 2) solid var(--status-idle); border-radius: 50%; font-weight: 600; font-variant-numeric: tabular-nums; }
+  .terminal-os .phone-working-count[data-unreachable="true"] { border-color: var(--muted); color: var(--muted); }
   .terminal-os .phone-controls .bar-button { width: var(--touch-target); height: var(--touch-target); }
   .terminal-os .phone-controls .phone-status-group > .bar-button { width: calc(36 * var(--px)); }
   .terminal-os .phone-more-trigger svg { transform: rotate(90deg); }
@@ -105,7 +115,7 @@ export const phoneShellStyles = phoneServiceStyles + phoneTypeStyles + phoneQuic
     padding-bottom: var(--density-gap);
     scroll-padding-bottom: var(--density-gap);
   }
-  .terminal-os .shell[data-has-toast="true"] > .desktop > .desktop-home { top: 0; }
+  .terminal-os .shell[data-local-restarted="true"] > .desktop > .desktop-home { top: 0; }
   .terminal-os .shell .window-frame :is(.room-shell[data-room-window],[data-window-id] .agent-terminal,.project-view,.settings-view,.skills-page,.files-list,.files-icons,.files-column,.vault-credentials-page,.vault-table-scroll,.room-section-items,.extensions-window,.workspace-extensions) {
     padding-bottom: var(--phone-prompt-reserve, 4rem); scroll-padding-bottom: var(--phone-prompt-reserve, 4rem);
   }
@@ -119,17 +129,19 @@ export const phoneShellStyles = phoneServiceStyles + phoneTypeStyles + phoneQuic
   /* Opaque fixed .phone-switcher-layer covers the viewport; only hide floating chrome so .desktop never invalidates on open/close. */
   .terminal-os .shell > :is(.prompt-bar, .dock)[data-phone-switcher="true"] { opacity: 0; }
   .terminal-os :is(.phone-controls,.phone-bar)[inert] { opacity: 0; }
+  /* The input bar keeps a layer of its own: joined to the desktop's layer it changes that layer's size, and the whole desktop is drawn again on each opening and closing. */
+  .terminal-os .shell > .prompt-bar { will-change: opacity; }
   .terminal-os .phone-switcher-layer { inset: 0; padding: 0; background: color-mix(in srgb, var(--desktop) 95%, var(--ink) 5%); backdrop-filter: none; animation: none; contain: strict; will-change: opacity; }
   /* While a finger rests on the switcher trigger (touchstart -> touchend), pre-rasterize the switcher in place at opacity 0.001 so Chromium does not occlusion-cull its tiles before lift (Row 1394). */
   .terminal-os .phone-switcher-layer[data-phone-prewarm="true"] { opacity: 0.001; pointer-events: none; transition: none; }
-  .terminal-os .phone-switcher-layer[data-phone-prewarm="true"] .phone-cards { transform: scale(1.08); opacity: 0.001; transition: none; }
+  .terminal-os .phone-switcher-layer[data-phone-prewarm="true"] .phone-cards { transform: scale(1.08); transition: none; }
   .terminal-os .phone-switcher { width: 100%; height: 100%; min-width: 0; overflow: clip; text-align: center; }
   .terminal-os .phone-switcher-surface { position: relative; display: flex; flex-direction: column; justify-content: center; align-items: center; width: 100%; height: 100%; padding-bottom: calc(var(--density-gap) * 2 + env(safe-area-inset-bottom)); box-sizing: border-box; }
   .terminal-os .phone-cards { position: relative; display: flex; gap: 4vw; width: 100%; box-sizing: border-box; overflow: auto hidden; padding: 5vh 14vw; scroll-snap-type: x mandatory; scrollbar-width: none; touch-action: pan-x; }
   .terminal-os .phone-cards:empty { display: none; }
   .terminal-os .phone-switcher-empty { margin: calc(var(--density-gap) * 2) 0; color: var(--muted); }
   .terminal-os .phone-cards[data-dragging] { scroll-snap-type: none; }
-  .terminal-os .phone-card { position: relative; display: flex; flex-direction: column; gap: var(--density-gap); flex: 0 0 72vw; height: 68dvh; scroll-snap-align: center; contain: layout style; will-change: transform, translate, opacity; transition: translate calc(var(--desk-slide-duration) * 0.18) ease-out, opacity calc(var(--desk-slide-duration) * 0.18) ease-out; }
+  .terminal-os .phone-card { position: relative; display: flex; flex-direction: column; gap: var(--density-gap); flex: 0 0 72vw; height: 68dvh; scroll-snap-align: center; contain: layout style; will-change: transform, translate, opacity; transition: translate var(--move-duration) ease-out, opacity var(--move-duration) ease-out; }
   .terminal-os .phone-card[data-swiping-up="true"] { transition: none; }
   .terminal-os .phone-card-head { display: flex; align-items: center; gap: var(--density-gap); min-width: 0; padding-inline: var(--density-pad-block); text-align: left; }
   .terminal-os .phone-card-icon { display: grid; place-items: center; flex: none; width: var(--density-row); height: var(--density-row); border: var(--rule); border-radius: var(--density-radius); background: var(--panel); color: var(--ink); }
@@ -146,31 +158,26 @@ export const phoneShellStyles = phoneServiceStyles + phoneTypeStyles + phoneQuic
   .terminal-os .phone-switcher-totals { gap: var(--density-gap); font-variant-numeric: tabular-nums; }
   .terminal-os .phone-switcher-totals .zero strong { color: var(--muted); }
   .terminal-os .phone-switcher-totals .zero .room-card-state.working { animation: none; }
-  .terminal-os .room-card-state.working, .terminal-os .agent-dot.working { animation: room-card-spin calc(var(--ms) * 960) steps(8, end) infinite; will-change: transform; }
+  .terminal-os .room-card-state.working, .terminal-os .agent-dot.working { animation: room-card-spin calc(var(--ms) * 960) linear infinite; will-change: transform; }
   .terminal-os .room-agent-summary-item.zero .room-card-state.working, .terminal-os .phone-switcher-totals .zero .room-card-state.working { animation: none; will-change: auto; }
-  /* Row 1433: step all remaining infinite indicators on phone to avoid 60fps software-compositing CPU burn. */
-  .terminal-os .ap-step.live > .ap-step-row .ap-what,
-  .terminal-os .freeform-blob-title[data-running="true"] { display: inline-block; animation-timing-function: steps(4, end); }
-  .terminal-os .carry-token.working::before,
+  /* Endless indicators move at the screen's own rate: transform and opacity only, so they run beside the page and never wait for it. */
+  .terminal-os .freeform-blob-title[data-running="true"] { display: inline-block; }
   .terminal-os .shell .files-transfer-spinner,
   .terminal-os .shell .store-progress-ring[data-indeterminate="true"],
   .terminal-os .workspace-panel-button-spinner,
   .terminal-os .extension-row[aria-busy="true"] .extension-row-main strong::after,
-  .terminal-os .kernel-browser-tab-loading-spinner { animation-timing-function: steps(8, end); will-change: transform; }
-  .terminal-os .ap-skeleton,
-  .terminal-os .ap-image-loading,
-  .terminal-os .loading-mark-icon,
-  .terminal-os .shell .workspace-app-view .app-view-progress.is-indeterminate .app-view-progress-bar,
   .terminal-os .kernel-browser-tab-loading-bar,
-  .terminal-os .ds-badge[data-animated="true"][data-tone="working"]::before,
-  .terminal-os .session-working-meter::before { animation-timing-function: steps(4, end); }
+  .terminal-os .kernel-browser-tab-loading-spinner,
+  .terminal-os .shell .workspace-app-view .app-view-progress.is-indeterminate .app-view-progress-bar { will-change: transform; }
   .terminal-os .phone-switch-desk .icon { width: var(--nav-compact-icon-size); height: var(--nav-compact-icon-size); color: var(--muted); transform: rotate(180deg); }
   .terminal-os .phone-switch-desk { position: absolute; top: max(calc(8 * var(--px)), env(safe-area-inset-top)); left: max(calc(8 * var(--px)), env(safe-area-inset-left)); }
-  .terminal-os .phone-agents-backdrop { position: fixed; inset: 0; z-index: calc(var(--z-toast) * 3 + var(--z-sidebar) - 1); background: color-mix(in srgb, var(--desktop) 38%, var(--ink) 26%); backdrop-filter: none; contain: strict; will-change: opacity; }
-  .terminal-os .shell.variant-a .agents-panel[data-phone-start-panel] { position: fixed; inset: calc(var(--system-row-h) + env(safe-area-inset-top)) 0 0; width: auto; height: auto; z-index: calc(var(--z-toast) * 3 + var(--z-sidebar)); border: 0; border-top: var(--rule); border-radius: calc(var(--density-gap) * 2) calc(var(--density-gap) * 2) 0 0; background: var(--panel); box-shadow: none !important; padding: calc(var(--density-gap) * 2) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left); contain: layout style paint; will-change: transform, opacity; --panel-compact: 100%; --agent-col: calc(100% - var(--density-row)); }
+  .terminal-os .phone-agents-backdrop { position: fixed; inset: 0; z-index: calc(var(--z-toast) * 3 + var(--z-sidebar) - 1); background: var(--sheet-shade); backdrop-filter: none; contain: strict; will-change: opacity; }
+  .terminal-os .shell.variant-a .agents-panel[data-phone-start-panel] { position: fixed; inset: calc(var(--system-row-h) + env(safe-area-inset-top)) calc(var(--px) * -1) 0; width: auto; height: auto; z-index: calc(var(--z-toast) * 3 + var(--z-sidebar)); border: var(--rule); border-bottom-color: transparent !important; border-radius: calc(var(--density-gap) * 2) calc(var(--density-gap) * 2) 0 0; background: var(--panel); box-shadow: none !important; padding: calc(var(--density-gap) * 2) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left); contain: layout style paint; will-change: transform; --panel-compact: 100%; --agent-col: calc(100% - var(--touch-target)); }
   .terminal-os .shell.variant-a .agents-panel[data-phone-start-panel]::before { content: ""; position: absolute; top: var(--density-gap); left: 50%; transform: translateX(-50%); width: calc(var(--density-row) + var(--density-gap)); height: var(--density-pad-block); border-radius: var(--density-pad-block); background: color-mix(in srgb, var(--muted) 42%, transparent); }
   .terminal-os .agents-panel[data-phone-start-panel] .agents-filters-compact { width: 100%; }
-  .terminal-os .agents-panel[data-phone-start-panel] .agents-row ~ .room-agent-menu-trigger { left: auto; right: var(--density-pad-block); }
+  /* Row 1577: keep each agent row's options trigger visible and tappable on touch phones where there is no hover. */
+  .terminal-os .agents-panel[data-phone-start-panel] .agents-row ~ .room-agent-menu-trigger { left: auto; right: var(--density-pad-block); top: 50%; transform: translateY(-50%); width: var(--touch-target); height: var(--touch-target); opacity: 1; pointer-events: auto; }
+  .terminal-os .agents-panel[data-phone-start-panel] .room-agent-item:is(:hover, :focus-within, .menu-open) .room-agent-state { visibility: visible; }
   .terminal-os .agents-panel[data-phone-start-panel] .room-agent-primary[data-idle-dot="true"] { --room-agent-state-width: var(--density-row-compact); }
   .terminal-os .agents-panel[data-phone-start-panel] .room-agent-state .agent-dot.idle,
   .terminal-os .phone-assistant-menu .room-agent-state .agent-dot.idle { display: inline-block; background: var(--status-idle); }
@@ -199,8 +206,10 @@ export const phoneShellStyles = phoneServiceStyles + phoneTypeStyles + phoneQuic
   .terminal-os .phone-bar-menu button { min-height: var(--touch-target); width: 100%; }
   .terminal-os .phone-bar-menu :is(.machine-chip, [data-window-start]) { display: flex; align-items: center; gap: var(--density-gap); margin: 0; max-width: none; }
   .terminal-os .phone-bar .provider-usage-menu { position: fixed; top: var(--system-row-h); right: var(--density-radius); left: auto; max-width: calc(100vw - var(--overlay-scrollbar-gutter)); }
-  .terminal-os .shell > .dock { inset: auto 0 0; flex-direction: row; align-items: center; gap: 0.25rem; width: auto; height: calc(var(--phone-dock-height) + env(safe-area-inset-bottom)); padding: 0 max(0.25rem, env(safe-area-inset-right)) env(safe-area-inset-bottom) max(0.25rem, env(safe-area-inset-left)); background: var(--chrome); border-top: var(--rule); transform: none; transition: transform calc(var(--desk-slide-duration) * 0.18) cubic-bezier(.22, 1, .36, 1); }
+  .terminal-os .shell > .dock { inset: auto 0 0; flex-direction: row; align-items: center; gap: 0.25rem; width: auto; height: calc(var(--phone-dock-height) + env(safe-area-inset-bottom)); padding: 0 max(0.25rem, env(safe-area-inset-right)) env(safe-area-inset-bottom) max(0.25rem, env(safe-area-inset-left)); background: var(--chrome); border-top: var(--rule); transform: none; transition: transform var(--move-duration) cubic-bezier(.22, 1, .36, 1); }
   .terminal-os .shell[data-phone-window="true"] > .dock { transform: translate3d(0, 100%, 0); opacity: 0; pointer-events: none; }
+  /* The lock covers the page: nothing under it is styled, laid out, painted or animated, or can take focus. inert would restyle every element at each lock and unlock. */
+  .terminal-os .shell[data-shell-locked="true"] { content-visibility: hidden; }
   .terminal-os .shell[data-phone-window="true"] > .dock:not([data-home-dragging="true"]) { content-visibility: hidden; }
   .terminal-os .dock-edge, .terminal-os .shell .window-resize-handle, .terminal-os .shell .inner-panel-width-splitter, .terminal-os .shell .desktop-tile-separator, .terminal-os .shell .window-header, .terminal-os .agents-panel :is([data-action="pin-panel"],[data-action="panel-width"]) { display: none; }
   .terminal-os .ui-textarea { resize: none; }
@@ -240,17 +249,24 @@ export const phoneShellStyles = phoneServiceStyles + phoneTypeStyles + phoneQuic
     to { opacity: 1; transform: translate3d(0, 0, 0) scale(1); }
   }
   .terminal-os .shell[data-phone-window="true"] > .desktop > .window-layer > .window-frame:not([hidden]) {
-    animation: phone-window-enter calc(var(--desk-slide-duration) * 0.16) cubic-bezier(.22, 1, .36, 1) backwards;
+    animation: phone-window-enter var(--move-duration) cubic-bezier(.22, 1, .36, 1) backwards;
   }
-  .terminal-os .phone-switcher-layer { transition: opacity calc(var(--desk-slide-duration) * 0.16) ease-out; }
-  .terminal-os .phone-agents-backdrop { transition: opacity calc(var(--desk-slide-duration) * 0.18) ease-out; }
-  .terminal-os .phone-cards { will-change: transform, opacity; transition: transform calc(var(--desk-slide-duration) * 0.16) cubic-bezier(.22, 1, .36, 1), opacity calc(var(--desk-slide-duration) * 0.16) ease-out; }
+  .terminal-os .phone-switcher-layer { transition: opacity var(--move-duration) cubic-bezier(.22, 1, .36, 1); }
+  .terminal-os .phone-agents-backdrop { transition: opacity var(--move-duration) ease-out; }
+  .terminal-os .phone-cards { will-change: transform; transition: transform var(--move-duration) cubic-bezier(.22, 1, .36, 1); }
   /* .phone-switcher-layer is opaque, so fading the 4 shell layers beneath it only burns per-frame invalidation work. */
-  .terminal-os .shell.variant-a .agents-panel[data-phone-start-panel] { transition: transform calc(var(--desk-slide-duration) * 0.18) cubic-bezier(.22, 1, .36, 1), opacity calc(var(--desk-slide-duration) * 0.18) ease-out; }
+  .terminal-os .shell.variant-a .agents-panel[data-phone-start-panel] { will-change: transform, opacity; animation: phone-sheet-comes var(--move-duration) cubic-bezier(.22, 1, .36, 1); transition: transform var(--move-duration) cubic-bezier(.22, 1, .36, 1); }
+  @keyframes phone-start-leaves { to { transform: translate3d(0, 100dvh, 0); } }
+  @keyframes phone-start-shade-leaves { to { opacity: 0; } }
+  .terminal-os .shell .agents-panel-host > [data-leaving] { pointer-events: none; }
+  .terminal-os .shell.variant-a .agents-panel[data-phone-start-panel][data-leaving] { transition: none; animation: phone-start-leaves var(--move-duration) cubic-bezier(0.3, 0.2, 0.6, 0.9) forwards; }
+  .terminal-os .shell .phone-agents-backdrop[data-leaving] { transition: none; animation: phone-start-shade-leaves var(--move-duration) cubic-bezier(0.3, 0.2, 0.6, 0.9) forwards; }
+  @keyframes phone-switcher-leaves { to { opacity: 0; } }
+  .terminal-os .shell .shell-overlay.phone-switcher-layer[data-leaving] .phone-cards { transition: none; }
+  .terminal-os .shell .shell-overlay.phone-switcher-layer[data-leaving] { pointer-events: none; transition: none; animation: phone-switcher-leaves var(--move-duration) ease-out forwards; }
   @starting-style {
     .terminal-os :is(.phone-switcher-layer, .phone-agents-backdrop) { opacity: 0; }
-    .terminal-os .phone-cards { transform: scale(1.08); opacity: 0; }
-    .terminal-os .shell.variant-a .agents-panel[data-phone-start-panel] { transform: translate3d(0, calc(24 * var(--px)), 0); opacity: 0; }
+    .terminal-os .phone-cards { transform: scale(1.08); }
   }
 }
 @media (max-width: 700px) and (prefers-reduced-motion: reduce) {

@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-FileCopyrightText: Chariox contributors
+# SPDX-License-Identifier: AGPL-3.0-only
 # nm-wifi-powersave.sh [--dry-run] — provisioning step (row 1088): enable NetworkManager 802.11
 # Wi-Fi power save (wifi.powersave=3) so WCN3990 enters DTIM sleep on idle OnePlus 6 links.
 # Writes /etc/NetworkManager/conf.d/55-chariox-wifi-powersave.conf from nm-wifi-powersave.conf

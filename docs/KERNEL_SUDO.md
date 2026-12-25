@@ -1,3 +1,6 @@
+<!-- SPDX-FileCopyrightText: Chariox contributors -->
+<!-- SPDX-License-Identifier: AGPL-3.0-only -->
+
 # Sudo windows (protocol 974)
 
 Row 405: the owner's agents no longer need `/sudo`. They act with the owner's authority on all the
@@ -102,7 +105,8 @@ Sudo never answers arbitrary interactions: `RespondToInteraction` is refused to
 `chariox.meta.resolve_runtime_interaction` tool is removed. Covered provider tool permission gates consume task consent before registering
 an interaction. Owners answer approvals in their terminal. Sudo also cannot mint access or sudo, answer
 credential-entry prompts, export secret values, change the passkey or
-configure kernel access, pairing, relay or Cloud identity.
+configure kernel access, pairing or relay identity. Like any agent of the owner, it can
+sign the device in to or out of Cloud.
 
 `chariox access list` prints a JSON object with `grants` and `sudo_turns`
 arrays (each sudo entry is a window). `kernel_access.sudo` records requested,
@@ -176,7 +180,9 @@ it straight into the owner's Vault, bound to that site's `host[:port]` and to
 browser input only. The result is `{credential_id, origin, created}`; the value
 never enters the tool call, result, transcript, events or logs. Retrying the same
 `request_id` returns the same committed handle (`created: false`), never a new
-value, and cannot rebind it to another site. Ordinary agents cannot generate
+value, and cannot rebind it to another site. With `trigger_id` the stored value is
+the local address of that HTTP trigger with a new key, for an agent that enters it
+elsewhere without seeing it; the old address stops working. Ordinary agents cannot generate
 credentials; the former `chariox.create_generated_credential` tool is removed.
 
 To log in, the elevated agent uses `chariox.kernel_browser_paste_secret` on a

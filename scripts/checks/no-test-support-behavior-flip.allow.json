@@ -1,0 +1,13 @@
+[
+ {"path":"apps/kernel/base/src/app/kernel_session.rs","count":1,"why":"unreachable!() fallback for non-test-support build inside runtime is_test_harness() branch"},
+ {"path":"apps/kernel/base/src/app/provider_tracking.rs","count":1,"why":"inert cache lookup; always returns None unless an in-process test calls set()"},
+ {"path":"apps/kernel/base/src/provider/run_actor/command_enqueue.rs","count":1,"why":"test-support branch already chooses timeout at runtime via !is_test_harness()"},
+ {"path":"apps/kernel/base/src/room_terminal/service.rs","count":1,"why":"inert clock_skew_ms (0 unless advance_clock_for_test() is called in-process)"},
+ {"path":"apps/kernel/base/src/runtime/kernel_access/process.rs","count":1,"why":"inert fault::check_exe() hook; returns Ok(()) unless armed in-process"},
+ {"path":"apps/kernel/base/src/runtime/process_resources/pool.rs","count":2,"why":"inert delegated_parent() check; returns None unless set in-process"},
+ {"path":"apps/kernel/base/src/runtime/process_resources/sampling.rs","count":1,"why":"inert table_failure::injected() fault hook; returns None unless armed in-process"},
+ {"path":"apps/kernel/base/src/runtime/projection/provider_projection.rs","count":1,"why":"inert contention probe; falls through to .lock() unless armed in-process"},
+ {"path":"apps/kernel/base/src/shutdown.rs","count":1,"why":"inert thread-local test shutdown trigger; false unless armed in-process"},
+ {"path":"apps/kernel/base/src/transport/relay_discovery.rs","count":5,"why":"release non-trace signatures; test-support side already gates tracing on is_test_harness()"},
+ {"path":"apps/kernel/device/src/lib.rs","count":3,"why":"test-support side already gates device setup on is_test_harness() || test_state_root.is_some()"}
+]

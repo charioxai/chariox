@@ -18,6 +18,19 @@ export type DictationProvider = "local" | "openai" | "elevenlabs"
 export const dictationMinimumProtocolVersion = 603
 export const dictationProviders: readonly { readonly id: DictationProvider; readonly label: string }[] = [{ id: "local", label: "On this machine" }, { id: "openai", label: "OpenAI" }, { id: "elevenlabs", label: "ElevenLabs" }]
 
+/** A speech model that makes fewer mistakes than the small one, with everything it needs. */
+export interface DictationBetterModel {
+  readonly modelId: string
+  /** The whole download: the model and the speech library it needs. */
+  readonly sizeBytes: number
+  readonly freeBytesNeeded: number
+  readonly memoryBytes: number
+  readonly model: DictationModelState
+  readonly inUse: boolean
+  /** The small model is there, so the person can go back to it. */
+  readonly smallModelReady: boolean
+}
+
 export interface DictationStatus {
   readonly configured: boolean
   readonly keyState: "notRequired" | "locked" | "missing" | "saved"
@@ -27,6 +40,8 @@ export interface DictationStatus {
   readonly modelId: string
   readonly modelSizeBytes: number
   readonly model: DictationModelState
+  /** Offered on a phone; null where this machine has only one model. */
+  readonly better: DictationBetterModel | null
   /** The person's recognition languages (ISO 639-1, main first); the phone's language until they choose. */
   readonly languages: readonly string[]
   /** Any language is recognized; `languages` stays what the person listed. */
@@ -42,6 +57,9 @@ export interface DictationCalls {
   status(): Promise<DictationStatus>
   /** Starts or resumes the model download. Call it only after the person agreed. */
   downloadModel(): Promise<DictationStatus>
+  /** Fetches the better model. Off Wi-Fi it fails with `mobileData` until the person agrees to that as well. */
+  downloadBetterModel(mobileData: boolean): Promise<DictationStatus>
+  useBetterModel(on: boolean): Promise<DictationStatus>
   setService(service: DictationProvider | null): Promise<DictationStatus>
   saveKey(vaultKey: string, value: string): Promise<DictationStatus>
   /** One language is always used, several are detected among themselves; `autoDetect` recognizes any language. */
@@ -58,6 +76,8 @@ export interface KernelDictation {
   saveKey(kernelId: KernelId, vaultKey: string, value: string): Promise<DictationStatus>
   status(kernelId: KernelId): Promise<DictationStatus>
   downloadModel(kernelId: KernelId): Promise<DictationStatus>
+  downloadBetterModel(kernelId: KernelId, mobileData: boolean): Promise<DictationStatus>
+  useBetterModel(kernelId: KernelId, on: boolean): Promise<DictationStatus>
   transcribe(kernelId: KernelId, pcm: Uint8Array, context?: DictationContext): Promise<string>
   close(): Promise<void>
 }
@@ -100,6 +120,8 @@ export function startKernelDictation(open: (kernelId: KernelId) => KernelLink): 
     saveKey: (kernelId, vaultKey, value) => use(kernelId, calls => calls.saveKey(vaultKey, value)),
     status: kernelId => use(kernelId, calls => calls.status()),
     downloadModel: kernelId => use(kernelId, calls => calls.downloadModel()),
+    downloadBetterModel: (kernelId, mobileData) => use(kernelId, calls => calls.downloadBetterModel(mobileData)),
+    useBetterModel: (kernelId, on) => use(kernelId, calls => calls.useBetterModel(on)),
     transcribe: (kernelId, pcm, context) => use(kernelId, calls => calls.transcribe(pcm, context)),
     async close() {
       closed = true

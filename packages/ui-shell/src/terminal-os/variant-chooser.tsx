@@ -7,7 +7,10 @@ import { formatServiceTierLabel, serviceTierChoices, type KernelLaunch, type Pro
 
 import { ActionControl } from "./action-control.js"
 import { Icon } from "./icon.js"
+import { PhoneSheet } from "./phone-sheet.js"
 import { submenuParents, useChoiceMenu } from "./use-choice-menu.js"
+import { useCompact } from "./use-compact.js"
+import { useFastTouchTap } from "./use-fast-touch-tap.js"
 
 export const VariantChooser = memo(function VariantChooser({
   anchor,
@@ -71,6 +74,8 @@ export const VariantChooser = memo(function VariantChooser({
   const providerDefaultSelected = showProviderDefault && !selectedServiceTier
   const standardSelected = showProviderDefault ? selectedServiceTier === "standard" : !activeCustomTier && !hasUnsupportedActiveTier
   useChoiceMenu(anchor, panel, onClose, `${variants.length}:${serviceTiers.length}:${hasServiceTiers ? 1 : 0}`, anchor.closest(submenuParents) ? "beside" : "auto", takeFocus)
+  const compact = useCompact()
+  useFastTouchTap(panel, compact, ".agent-option-choice", ".provider-menu, .agent-option-choices")
   const host = anchor.closest<HTMLElement>(".provider-menu, .session-flyout-panel") ?? anchor.closest<HTMLElement>(".shell") ?? anchor.ownerDocument.body
   const carried = Boolean(anchor.closest(".carry-panel, [data-carried-options]"))
 
@@ -85,6 +90,7 @@ export const VariantChooser = memo(function VariantChooser({
       onPointerEnter={onPointerEnter}
       onPointerLeave={onPointerLeave && (event => onPointerLeave(event.relatedTarget))}
     >
+      <PhoneSheet back={onClose} opener={anchor} deferFocus={compact} />
       <div className="agent-option-choices">
         {!hasVariants && !hasServiceTiers ? <span>No options available</span> : null}
         {hasVariants ? (

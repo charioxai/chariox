@@ -6,6 +6,13 @@ import { LocalIpcClient } from "./ipc.js"
 import { createRelayKeypair, RelayClientIdentity } from "./relay-crypto.js"
 import { relayChunkBytes } from "./relay-frame-transport.js"
 
+// Keep this stand-in relay progress test on the relay carrier even when a chariox-kernel binary is available on the host.
+class RelayOnlyIpcClient extends LocalIpcClient {
+  protected override remoteDirectEligible(): boolean {
+    return false
+  }
+}
+
 // MP-08 / MP-10 / MP-11: an encrypted response can take longer than the
 // response-stall interval while making continuous, validated transport progress.
 test("paced encrypted relay chunks complete without replaying the control request", { timeout: 10_000 }, async t => {
@@ -49,7 +56,7 @@ test("paced encrypted relay chunks complete without replaying the control reques
     })
   })
   const stallMs = 500
-  const client = new LocalIpcClient(`ws://127.0.0.1:${address.port}`, {
+  const client = new RelayOnlyIpcClient(`ws://127.0.0.1:${address.port}`, {
     relayAuthToken: "fixture-token", targetDaemonId: "kernel", relayIdentity: identity,
     controlResponseStallMs: stallMs, controlRequestRetryDeadlineMs: 5_000,
     kernelPingIntervalMs: 60_000, reconnectJitterMs: 0,

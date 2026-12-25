@@ -18,7 +18,7 @@ export class RoomSharedDisplay {
   clearTimers(){for(const timer of this.timers.values())clearTimeout(timer);this.timers.clear();}
  armDisplayExpiry(stream) {
   clearTimeout(this.timers.get(stream));
-  const timer=setTimeout(()=>{this.timers.delete(stream);void this.removeDisplay(stream).catch(()=>{})},Math.max(1,stream.expires-Date.now()));timer.unref?.();this.timers.set(stream,timer);
+  const timer=setTimeout(()=>{this.timers.delete(stream);if(stream.expires>Date.now())return this.armDisplayExpiry(stream);void this.removeDisplay(stream).catch(()=>{})},Math.max(1,stream.expires-Date.now()));timer.unref?.();this.timers.set(stream,timer);
  }
  async removeDisplay(stream){clearTimeout(this.timers.get(stream));this.timers.delete(stream);await this.display.remove(stream)}
  // The Room queue orders binding and lifecycle work. A frame pump leaves it

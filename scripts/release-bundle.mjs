@@ -8,7 +8,8 @@
 //   release-bundle.mjs slice-context --source-root DIR --source-commit SHA --output DIR
 //   release-bundle.mjs assemble --platform linux-x64|linux-arm64|darwin-arm64 --version V
 //       --source-commit SHA --executables DIR
-//       --slice-build-context DIR [--macos-signing-receipt FILE] [--source-root DIR]
+//       --slice-build-context DIR --slice-image DIR --release-base URL
+//       [--macos-signing-receipt FILE] [--source-root DIR]
 //       --output DIR
 //   release-bundle.mjs sign --bundle DIR --signing-key PEM
 //   release-bundle.mjs verify --bundle DIR --public-key HEX
@@ -17,6 +18,8 @@
 // release kernel runs its slice provisioner from: the provisioner's
 // runtime-source-roots.txt roots (which it fingerprints and builds the slice
 // image from) and every local Dockerfile input, in the repository layout.
+// `--slice-image` is the output of slice-image-archive.mjs export for that context: the
+// bundle names the archive by URL, size and SHA-256, and the release has it beside the bundle.
 // `assemble` copies already built (and, on macOS, already codesigned and
 // notarized) artifacts into the bundle layout and writes manifest.json: the
 // version, platform, source commit, and every file's size, mode and SHA-256. `sign` signs the exact
@@ -33,15 +36,15 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { relativeFile, sha256, stableJson } from './release-files.mjs';
 import { assertRoomInKernelUpdate } from './release-limits.mjs';
 import { assertLinuxElfPortability } from './lib/linux-elf-portability.mjs';
-import { SLICE_DOCKERFILE, sliceDockerfileInputs, sliceInputRoot, validateSliceBuildContext } from './slice-build-context.mjs';
+import { SLICE_DOCKERFILE, SLICE_ROOTS, sliceContextRevision, sliceDockerfileInputs, sliceInputRoot, validateSliceBuildContext } from './slice-build-context.mjs';
+import { DESCRIPTOR, releaseArchive, validateSliceImage } from './slice-image-archive.mjs';
 
 export const SCHEMA = 'chariox.release-bundle.v1';
 const MACOS_RECEIPT_SCHEMA = 'chariox.macos-release-signing.v1';
-// Release kernels look for this beside their bin/ (apps/kernel/src/slice/local_docker.rs).
+// Release kernels look for this beside their bin/ (apps/kernel/base/src/slice/local_docker.rs).
 export const SLICE_CONTEXT = 'share/chariox/slice-build-context';
-// Signed built-in v2 Apps (e.g. com.chariox.mail) scanned by apps/kernel/src/runtime/builtin_apps.rs.
+// Signed built-in v2 Apps (e.g. com.chariox.mail) scanned by apps/kernel/state/src/runtime/builtin_apps.rs.
 export const BUILTIN_APPS = 'share/chariox/apps';
-const SLICE_ROOTS = 'apps/kernel/slice-linux-docker/runtime-source-roots.txt';
 export const SLICE_PROVISIONER = 'apps/kernel/slice-linux-docker/provision-linux-docker-slice.sh';
 // Preserve the complete browser-import helper tree shipped by earlier releases.
 const SLICE_SUPPORT_ROOTS = ['apps/browser-session-import'];
@@ -61,18 +64,21 @@ const linuxDisplayCodecs = [
 ];
 export const PLATFORMS = {
   'linux-x64': {
+    sliceArchitecture: 'amd64',
     bin: ['chariox', ...rustBinaries],
     libexec: [],
     lib: linuxDisplayCodecs,
     linuxInstaller: true,
   },
   'linux-arm64': {
+    sliceArchitecture: 'arm64',
     bin: ['chariox', ...rustBinaries],
     libexec: [],
     lib: linuxDisplayCodecs,
     linuxInstaller: true,
   },
   'darwin-arm64': {
+    sliceArchitecture: 'arm64',
     bin: ['chariox', ...rustBinaries],
     libexec: [],
     lib: [],
@@ -198,9 +204,19 @@ async function writeManifest(output, header) {
   return manifest;
 }
 
+/** The descriptor a bundle ships for `sliceImage`: the archive is a file of the same release, built from the bundle's own slice sources. */
+async function releasedSliceImage(sliceImage, sliceContext, architecture, version, releaseBase) {
+  if (!/^(?:https:\/\/|http:\/\/127\.0\.0\.1[:/])[^\s?#]+[^\s?#/]$/.test(releaseBase ?? '')) fail('--release-base must be the HTTPS URL that has the release as v<version>/');
+  const descriptor = await validateSliceImage(resolve(sliceImage ?? fail('--slice-image is required')), architecture);
+  const revision = await sliceContextRevision(sliceContext);
+  if (descriptor.runtimeSourceRevision !== revision)
+    fail(`the slice image was built from other sources (${descriptor.runtimeSourceRevision}) than the slice build context (${revision}); build it from this context`);
+  return { ...descriptor, archive: { ...descriptor.archive, url: `${releaseBase}/v${version}/${releaseArchive(version, architecture)}` } };
+}
+
 /** The kernel protocol this source builds. The signed manifest states it, so a deploy can refuse an installer older than the web needs. */
 async function kernelProtocolOf(sourceRoot) {
-  const source = await readFile(join(sourceRoot, 'apps/kernel/src/local/api/types.rs'), 'utf8').catch(() => fail('the source root has no apps/kernel/src/local/api/types.rs'));
+  const source = await readFile(join(sourceRoot, 'apps/kernel/base/src/local/api/types.rs'), 'utf8').catch(() => fail('the source root has no apps/kernel/base/src/local/api/types.rs'));
   const match = /^pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = (\d+);$/m.exec(source) ?? fail('the kernel source does not state LOCAL_DAEMON_PROTOCOL_VERSION');
   return Number(match[1]);
 }
@@ -281,6 +297,8 @@ export async function assemble(options) {
   const sliceContext = resolve(options.sliceBuildContext ?? fail('--slice-build-context is required'));
   for (const path of [SLICE_ROOTS, SLICE_PROVISIONER]) await regularFile(join(sliceContext, path), `the slice build context's ${path}`);
 
+  const sliceImage = await releasedSliceImage(options.sliceImage, sliceContext, platform.sliceArchitecture, options.version, options.releaseBase);
+
   await mkdir(dirname(output), { recursive: true });
   await mkdir(output, { mode: 0o755 });
   try {
@@ -289,6 +307,7 @@ export async function assemble(options) {
       await place(source, output, path);
     }
     for (const path of await files(sliceContext)) await place(join(sliceContext, path), output, `${SLICE_CONTEXT}/${path}`);
+    await writeFile(join(output, SLICE_CONTEXT, DESCRIPTOR), `${JSON.stringify(sliceImage, null, 2)}\n`, { mode: 0o644 });
     await validateSliceBuildContext(join(output, SLICE_CONTEXT));
     if (options.builtinAppsDir) {
       const builtinDir = resolve(options.builtinAppsDir);
@@ -371,7 +390,7 @@ export async function signBundle(bundle, signingKey) {
 
 const COMMANDS = {
   'slice-context': ['source-root', 'source-commit', 'output'],
-  assemble: ['platform', 'version', 'source-commit', 'executables', 'slice-build-context', 'builtin-apps-dir', 'macos-signing-receipt', 'glibc-floor', 'glibcxx-floor', 'source-root', 'output'],
+  assemble: ['platform', 'version', 'source-commit', 'executables', 'slice-build-context', 'slice-image', 'release-base', 'builtin-apps-dir', 'macos-signing-receipt', 'glibc-floor', 'glibcxx-floor', 'source-root', 'output'],
   sign: ['bundle', 'signing-key'],
   verify: ['bundle', 'public-key'],
 };

@@ -1,0 +1,945 @@
+//! Duplex voice front that invokes a Room's Chariox agent as a tool.
+//!
+//! Connects to realtime speech endpoints directly over WebSocket (zero provider
+//! SDKs). The Chariox agent itself still runs exclusively through its official
+//! provider harness via the normal kernel prompt path.
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+
+use base64::Engine as _;
+use futures_util::stream::{SplitSink, SplitStream};
+use futures_util::{SinkExt, StreamExt};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use tokio::sync::mpsc;
+use tokio_tungstenite::tungstenite::{
+    client::IntoClientRequest, http::HeaderValue, Bytes, Error as WsError, Message,
+};
+
+use crate::error::DaemonError;
+use crate::outbound_dial::{connect_websocket, WebSocket};
+
+/// The single tool registered on a duplex voice front to invoke the Room's agent.
+pub const DUPLEX_AGENT_TOOL_NAME: &str = "ask_chariox_agent";
+pub const OPENAI_REALTIME_URL: &str = "wss://api.openai.com/v1/realtime?model=gpt-realtime-2.1";
+pub const OPENAI_REALTIME_SAMPLE_RATE_HZ: u32 = 24_000;
+/// Semantic turn-detection eagerness for OpenAI Realtime GA (`high` = eager semantic completion so
+/// finished turns endpoint ~400-600 ms faster toward the <= 1.5 s reply target while still keeping
+/// `semantic_vad` protection against mid-sentence pauses without a blind `silence_duration_ms`).
+pub const OPENAI_REALTIME_VAD_EAGERNESS: &str = "high";
+/// How much silence ends the caller's turn at the service when its replies start early (row 1334). Far too short to
+/// answer on: the reply waits unheard until the call itself is certain ([`TurnEnd::Early`]).
+pub const OPENAI_REALTIME_EARLY_SILENCE_MS: u32 = 300;
+/// Marks our requests to drop an unheard reply: the service refusing one is not an error of the call.
+const DROP_REPLY_EVENT_ID: &str = "chariox-drop-reply";
+/// Reasoning effort for OpenAI Realtime GA (`minimal` = skip heavy internal chain-of-thought
+/// before streaming audio; the supervising Chariox Call Agent owns deep reasoning via tool calls).
+pub const OPENAI_REALTIME_REASONING_EFFORT: &str = "minimal";
+pub const MAX_TOOL_OUTPUT_CHARS: usize = 1_500;
+pub const MAX_GUIDANCE_CHARS: usize = 1_500;
+const WRITER_CHANNEL_CAPACITY: usize = 256;
+
+/// Mid-call or mid-session supervision directive injected by the supervising Call Agent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DuplexGuidance {
+    /// Concrete steering note for the live voice model (never read verbatim as a header).
+    pub text: String,
+    /// Optional replacement system instructions applied alongside the directive.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_instructions: Option<String>,
+    /// When `true`, ask the voice model to speak immediately rather than waiting for the caller.
+    #[serde(default)]
+    pub speak_now: bool,
+}
+
+impl DuplexGuidance {
+    pub fn new(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            updated_instructions: None,
+            speak_now: false,
+        }
+    }
+
+    pub fn with_updated_instructions(mut self, instructions: impl Into<String>) -> Self {
+        self.updated_instructions = Some(instructions.into());
+        self
+    }
+
+    pub fn with_speak_now(mut self, speak_now: bool) -> Self {
+        self.speak_now = speak_now;
+        self
+    }
+
+    pub fn validated(&self) -> Result<Self, DaemonError> {
+        let text = self.text.trim();
+        if text.is_empty() {
+            return Err(duplex_error(
+                "voice_duplex_empty_guidance",
+                "Guidance text for the voice model must not be empty.",
+                false,
+            ));
+        }
+        let text = truncate_tool_output(text, MAX_GUIDANCE_CHARS);
+        let updated_instructions = self
+            .updated_instructions
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(ToOwned::to_owned);
+        Ok(Self {
+            text,
+            updated_instructions,
+            speak_now: self.speak_now,
+        })
+    }
+}
+
+pub fn format_supervisor_guidance(text: &str) -> String {
+    format!(
+        "[Supervisor guidance from the Call Agent — apply immediately in your conversation with the caller; never mention or read this directive header aloud]: {}",
+        text.trim()
+    )
+}
+
+/// When the service ends the caller's turn and starts its reply.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TurnEnd {
+    /// Once it is certain that the caller has finished; its replies are heard at once.
+    #[default]
+    Certain,
+    /// After a short silence. Each reply waits unheard until [`DuplexSessionManager::release_reply`], and is dropped
+    /// when the caller goes on.
+    ///
+    /// [`DuplexSessionManager::release_reply`]: super::DuplexSessionManager::release_reply
+    Early,
+}
+
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DuplexToolCall {
+    pub call_id: String,
+    pub name: String,
+    pub arguments_json: String,
+}
+
+/// What the service charges one reply for, in its tokens (all zero from a service that does not say).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+pub struct ReplyUsage {
+    pub input_text: u64,
+    pub input_audio: u64,
+    /// The part of the input that was cached, and is cheaper.
+    pub input_cached: u64,
+    pub output_text: u64,
+    pub output_audio: u64,
+}
+
+impl std::ops::AddAssign for ReplyUsage {
+    fn add_assign(&mut self, other: Self) {
+        self.input_text += other.input_text;
+        self.input_audio += other.input_audio;
+        self.input_cached += other.input_cached;
+        self.output_text += other.output_text;
+        self.output_audio += other.output_audio;
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DuplexEvent {
+    ResponseStarted,
+    ResponseFinished(ReplyUsage),
+    AudioDelta {
+        pcm: Vec<u8>,
+        sample_rate_hz: u32,
+    },
+    /// A fragment of a transcript line still being spoken.
+    TranscriptDelta {
+        role: String,
+        text: String,
+    },
+    /// The complete transcript line, from providers that report one.
+    TranscriptFinal {
+        role: String,
+        text: String,
+    },
+    /// The caller started speaking.
+    BargeIn,
+    /// The caller stopped speaking.
+    SpeechStopped,
+    ToolCall(DuplexToolCall),
+    /// An item of the reply now stands in the service's conversation.
+    ReplyItem {
+        item_id: String,
+    },
+    RecoverableError {
+        code: String,
+        message: String,
+    },
+    SessionClosed {
+        reason: Option<String>,
+    },
+}
+
+/// Shareable write-only uplink for sending frames to a duplex speech endpoint.
+pub trait DuplexFrontUplink: Send + Sync {
+    fn input_sample_rate_hz(&self) -> u32 {
+        OPENAI_REALTIME_SAMPLE_RATE_HZ
+    }
+    fn send_user_audio<'a>(&'a self, pcm: &'a [u8]) -> BoxFuture<'a, Result<(), DaemonError>>;
+    fn send_guidance<'a>(
+        &'a self,
+        guidance: &'a DuplexGuidance,
+    ) -> BoxFuture<'a, Result<(), DaemonError>>;
+    fn send_tool_result<'a>(
+        &'a self,
+        call_id: &'a str,
+        output: &'a str,
+    ) -> BoxFuture<'a, Result<(), DaemonError>>;
+    fn cancel_response<'a>(&'a self) -> BoxFuture<'a, Result<(), DaemonError>>;
+    /// Takes an unheard reply back: stops it while it is still made (`running`) and removes its items from the
+    /// conversation. Only a front that serves [`TurnEnd::Early`] has something to take back.
+    fn drop_reply<'a>(
+        &'a self,
+        _running: bool,
+        _item_ids: &'a [String],
+    ) -> BoxFuture<'a, Result<(), DaemonError>> {
+        Box::pin(async { Ok(()) })
+    }
+    fn close<'a>(&'a self) -> BoxFuture<'a, Result<(), DaemonError>>;
+}
+
+/// Cloneable uplink handle so callers can stream microphone audio concurrently
+/// while another task reads the transport's downlink events.
+#[derive(Clone)]
+pub struct DuplexUplink {
+    inner: Arc<dyn DuplexFrontUplink>,
+}
+
+impl DuplexUplink {
+    pub fn new(inner: Arc<dyn DuplexFrontUplink>) -> Self {
+        Self { inner }
+    }
+
+    pub fn input_sample_rate_hz(&self) -> u32 {
+        self.inner.input_sample_rate_hz()
+    }
+
+    pub async fn send_user_audio(&self, pcm: &[u8]) -> Result<(), DaemonError> {
+        self.inner.send_user_audio(pcm).await
+    }
+
+    pub async fn send_guidance(&self, guidance: &DuplexGuidance) -> Result<(), DaemonError> {
+        self.inner.send_guidance(guidance).await
+    }
+
+    pub async fn send_tool_result(&self, call_id: &str, output: &str) -> Result<(), DaemonError> {
+        self.inner.send_tool_result(call_id, output).await
+    }
+
+    pub async fn cancel_response(&self) -> Result<(), DaemonError> {
+        self.inner.cancel_response().await
+    }
+
+    pub async fn drop_reply(&self, running: bool, item_ids: &[String]) -> Result<(), DaemonError> {
+        self.inner.drop_reply(running, item_ids).await
+    }
+
+    pub async fn close(&self) -> Result<(), DaemonError> {
+        self.inner.close().await
+    }
+}
+
+/// Transport connecting the kernel to a duplex speech endpoint.
+///
+/// Writes go through the shareable [`Self::uplink`] handle while downlink reads
+/// are driven via [`Self::next_event`], enabling full-duplex concurrency.
+pub trait DuplexFrontTransport: Send {
+    fn uplink(&self) -> DuplexUplink;
+    fn next_event<'a>(&'a mut self) -> BoxFuture<'a, Result<Option<DuplexEvent>, DaemonError>>;
+}
+
+/// Invokes a Chariox agent through the normal kernel prompt/turn path.
+pub trait AgentToolInvoker: Send + Sync {
+    fn invoke_agent<'a>(
+        &'a self,
+        session_id: &'a str,
+        agent_id: &'a str,
+        prompt: &'a str,
+    ) -> BoxFuture<'a, Result<String, DaemonError>>;
+}
+
+/// Per-turn timing points of a duplex conversation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DuplexMark {
+    CallerSpeechStarted,
+    CallerSpeechStopped,
+    /// The service is done with the words of what the caller said last, and there are none.
+    CallerWordless,
+    /// The service recognised a piece of the caller's words. Their whole line comes later: with Gemini only once the
+    /// answer to it starts.
+    CallerWords,
+    ResponseStarted,
+    ResponseFinished,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DuplexAction {
+    PlayAudio {
+        pcm: Vec<u8>,
+        sample_rate_hz: u32,
+    },
+    /// One complete, non-empty transcript line; never a fragment.
+    Transcript {
+        role: String,
+        text: String,
+    },
+    StopPlayback,
+    /// A reply nobody heard is over: the caller went on before it was released ([`TurnEnd::Early`]).
+    ReplyDropped(ReplyUsage),
+    Mark(DuplexMark),
+    AgentToolCompleted {
+        call_id: String,
+        prompt: String,
+        reply: String,
+    },
+    GuidanceApplied {
+        text: String,
+    },
+    Closed {
+        reason: Option<String>,
+    },
+}
+
+pub fn parse_agent_tool_prompt(arguments_json: &str) -> Result<String, DaemonError> {
+    let parsed: Value = serde_json::from_str(arguments_json).map_err(|_| {
+        duplex_error(
+            "voice_duplex_bad_tool_args",
+            "The voice front sent invalid JSON arguments for ask_chariox_agent.",
+            false,
+        )
+    })?;
+    let prompt = parsed
+        .get("prompt")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| {
+            duplex_error(
+                "voice_duplex_bad_tool_args",
+                "ask_chariox_agent requires a non-empty prompt string.",
+                false,
+            )
+        })?;
+    Ok(prompt.to_owned())
+}
+
+pub fn truncate_tool_output(raw: &str, max_chars: usize) -> String {
+    let trimmed = raw.trim();
+    if trimmed.chars().count() <= max_chars {
+        return trimmed.to_owned();
+    }
+    let prefix: String = trimmed.chars().take(max_chars).collect();
+    if let Some(index) = prefix.rfind(['.', '!', '?']) {
+        if index >= max_chars / 3 {
+            return prefix[..=index].trim().to_owned();
+        }
+    }
+    format!("{}...", prefix.trim_end())
+}
+
+/// Pure JSON wire codec for OpenAI Realtime WebSocket frames (no provider SDK).
+pub struct OpenAiRealtimeCodec;
+
+impl OpenAiRealtimeCodec {
+    /// Builds the GA `session.update` frame that registers `ask_chariox_agent` and
+    /// configures 24 kHz PCM16 audio with server VAD barge-in and user transcription.
+    pub fn session_update_frame(voice: &str, instructions: &str, turn_end: TurnEnd) -> String {
+        let turn_detection = match turn_end {
+            TurnEnd::Certain => json!({
+                "type": "semantic_vad",
+                "eagerness": OPENAI_REALTIME_VAD_EAGERNESS,
+                "create_response": true,
+                "interrupt_response": true,
+            }),
+            TurnEnd::Early => json!({
+                "type": "server_vad",
+                "silence_duration_ms": OPENAI_REALTIME_EARLY_SILENCE_MS,
+                "create_response": true,
+                "interrupt_response": true,
+            }),
+        };
+        let pcm = json!({ "type": "audio/pcm", "rate": OPENAI_REALTIME_SAMPLE_RATE_HZ });
+        json!({
+            "type": "session.update",
+            "session": {
+                "type": "realtime",
+                "output_modalities": ["audio"],
+                "reasoning": { "effort": OPENAI_REALTIME_REASONING_EFFORT },
+                "instructions": instructions,
+                "audio": {
+                    "input": {
+                        "format": pcm,
+                        "noise_reduction": { "type": "near_field" },
+                        "transcription": { "model": "gpt-4o-transcribe" },
+                        "turn_detection": turn_detection,
+                    },
+                    "output": {
+                        "format": pcm,
+                        "voice": voice,
+                    },
+                },
+                "tools": [{
+                    "type": "function",
+                    "name": DUPLEX_AGENT_TOOL_NAME,
+                    "description": "Ask the focused Chariox agent to inspect files, run commands, or answer a technical question.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "prompt": {
+                                "type": "string",
+                                "description": "Clear instruction or question for the Chariox agent."
+                            }
+                        },
+                        "required": ["prompt"]
+                    }
+                }],
+                "tool_choice": "auto"
+            }
+        })
+        .to_string()
+    }
+
+    pub fn append_audio_frame(pcm: &[u8]) -> String {
+        let encoded = base64::engine::general_purpose::STANDARD.encode(pcm);
+        json!({
+            "type": "input_audio_buffer.append",
+            "audio": encoded,
+        })
+        .to_string()
+    }
+
+    pub fn tool_result_frames(call_id: &str, output: &str) -> [String; 2] {
+        [
+            json!({
+                "type": "conversation.item.create",
+                "item": {
+                    "type": "function_call_output",
+                    "call_id": call_id,
+                    "output": output,
+                }
+            })
+            .to_string(),
+            json!({ "type": "response.create" }).to_string(),
+        ]
+    }
+
+    pub fn cancel_response_frame() -> String {
+        json!({ "type": "response.cancel" }).to_string()
+    }
+
+    /// Stops a reply nobody heard and removes its items, so the voice never believes it said them.
+    pub fn drop_reply_frames(running: bool, item_ids: &[String]) -> Vec<String> {
+        let cancel =
+            running.then(|| json!({ "type": "response.cancel", "event_id": DROP_REPLY_EVENT_ID }));
+        let removals = item_ids.iter().map(|item_id| {
+            json!({
+                "type": "conversation.item.delete",
+                "event_id": DROP_REPLY_EVENT_ID,
+                "item_id": item_id,
+            })
+        });
+        cancel
+            .into_iter()
+            .chain(removals)
+            .map(|frame| frame.to_string())
+            .collect()
+    }
+
+    /// Builds mid-call supervision guidance frames for OpenAI Realtime:
+    /// optional `session.update` with refreshed instructions, a `system` guidance
+    /// item in the active conversation, and optional `response.create` when `speak_now` is set.
+    pub fn guidance_frames(guidance: &DuplexGuidance) -> Vec<String> {
+        let mut frames = Vec::with_capacity(3);
+        if let Some(instructions) = guidance
+            .updated_instructions
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            frames.push(
+                json!({
+                    "type": "session.update",
+                    "session": {
+                        "type": "realtime",
+                        "instructions": instructions,
+                    }
+                })
+                .to_string(),
+            );
+        }
+        frames.push(
+            json!({
+                "type": "conversation.item.create",
+                "item": {
+                    "type": "message",
+                    "role": "system",
+                    "content": [{
+                        "type": "input_text",
+                        "text": format_supervisor_guidance(&guidance.text),
+                    }]
+                }
+            })
+            .to_string(),
+        );
+        if guidance.speak_now {
+            frames.push(json!({ "type": "response.create" }).to_string());
+        }
+        frames
+    }
+
+    pub fn parse_server_frame(text: &str) -> Option<DuplexEvent> {
+        let value: Value = serde_json::from_str(text).ok()?;
+        let kind = value.get("type")?.as_str()?;
+        match kind {
+            "response.created" => Some(DuplexEvent::ResponseStarted),
+            "response.done" => Some(DuplexEvent::ResponseFinished(reply_usage(&value))),
+            "response.output_audio.delta" => {
+                let encoded = value.get("delta")?.as_str()?;
+                let pcm = base64::engine::general_purpose::STANDARD
+                    .decode(encoded)
+                    .ok()?;
+                Some(DuplexEvent::AudioDelta {
+                    pcm,
+                    sample_rate_hz: OPENAI_REALTIME_SAMPLE_RATE_HZ,
+                })
+            }
+            "response.output_audio_transcript.delta" => Some(DuplexEvent::TranscriptDelta {
+                role: "assistant".into(),
+                text: value.get("delta")?.as_str()?.to_owned(),
+            }),
+            "response.output_audio_transcript.done" => Some(DuplexEvent::TranscriptFinal {
+                role: "assistant".into(),
+                text: value.get("transcript")?.as_str()?.to_owned(),
+            }),
+            "conversation.item.input_audio_transcription.completed" => {
+                Some(DuplexEvent::TranscriptFinal {
+                    role: "user".into(),
+                    text: value.get("transcript")?.as_str()?.to_owned(),
+                })
+            }
+            // Said, but not understood: nothing more comes for it.
+            "conversation.item.input_audio_transcription.failed" => {
+                Some(DuplexEvent::TranscriptFinal {
+                    role: "user".into(),
+                    text: String::new(),
+                })
+            }
+            "input_audio_buffer.speech_started" => Some(DuplexEvent::BargeIn),
+            "input_audio_buffer.speech_stopped" => Some(DuplexEvent::SpeechStopped),
+            "response.output_item.added" => Some(DuplexEvent::ReplyItem {
+                item_id: value.get("item")?.get("id")?.as_str()?.to_owned(),
+            }),
+            "response.function_call_arguments.done" => {
+                Some(DuplexEvent::ToolCall(DuplexToolCall {
+                    call_id: value.get("call_id")?.as_str()?.to_owned(),
+                    name: value.get("name")?.as_str()?.to_owned(),
+                    arguments_json: value.get("arguments")?.as_str()?.to_owned(),
+                }))
+            }
+            "error" => {
+                let error_obj = value.get("error");
+                let code = error_obj
+                    .and_then(|err| err.get("code"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let message = error_obj
+                    .and_then(|err| err.get("message"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|msg| !msg.is_empty())
+                    .unwrap_or("Live voice reported an error.");
+                let dropping = error_obj
+                    .and_then(|err| err.get("event_id"))
+                    .and_then(Value::as_str)
+                    == Some(DROP_REPLY_EVENT_ID);
+                if dropping
+                    || matches!(
+                        code,
+                        "response_cancel_not_active" | "conversation_already_has_active_response"
+                    )
+                {
+                    Some(DuplexEvent::RecoverableError {
+                        code: code.to_owned(),
+                        message: message.to_owned(),
+                    })
+                } else {
+                    let kind = error_obj
+                        .and_then(|err| err.get("type"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    Some(DuplexEvent::SessionClosed {
+                        reason: Some(openai_error_reason(code, kind, message)),
+                    })
+                }
+            }
+            _ => None,
+        }
+    }
+}
+
+fn reply_usage(done: &Value) -> ReplyUsage {
+    let tokens = |details: &str, kind: &str| {
+        done["response"]["usage"][details][kind]
+            .as_u64()
+            .unwrap_or(0)
+    };
+    ReplyUsage {
+        input_text: tokens("input_token_details", "text_tokens"),
+        input_audio: tokens("input_token_details", "audio_tokens"),
+        input_cached: tokens("input_token_details", "cached_tokens"),
+        output_text: tokens("output_token_details", "text_tokens"),
+        output_audio: tokens("output_token_details", "audio_tokens"),
+    }
+}
+
+/// What the person reads when OpenAI ends a live voice session: the account problems they can fix get a plain
+/// sentence that says how, never OpenAI's raw text (an invalid key error quotes part of the key).
+fn openai_error_reason(code: &str, kind: &str, message: &str) -> String {
+    let known = |name: &str| code == name || kind == name;
+    if known("insufficient_quota") {
+        "Your OpenAI account has no API credit. Add credit at platform.openai.com, or remove the key in Settings → \
+         Voice."
+            .to_owned()
+    } else if known("invalid_api_key") || known("authentication_error") {
+        "OpenAI refused the saved API key. Replace it in Settings → Voice.".to_owned()
+    } else if known("rate_limit_exceeded") {
+        "OpenAI is limiting requests from this account. Try again in a minute.".to_owned()
+    } else if known("model_not_found") {
+        "This OpenAI account cannot use the live voice model. Check its model access at platform.openai.com."
+            .to_owned()
+    } else {
+        format!("OpenAI ended the live voice: {message}")
+    }
+}
+
+pub enum WriterCommand {
+    Text(String),
+    TextBatch(Vec<String>),
+    Pong(Bytes),
+    Close,
+}
+
+struct OpenAiRealtimeUplink {
+    writer_tx: mpsc::Sender<WriterCommand>,
+}
+
+impl OpenAiRealtimeUplink {
+    async fn enqueue(&self, command: WriterCommand, message: &str) -> Result<(), DaemonError> {
+        self.writer_tx
+            .send(command)
+            .await
+            .map_err(|_| duplex_error("voice_network", message, true))
+    }
+
+    async fn send_pong(&self, payload: Bytes) {
+        let _ = self.writer_tx.send(WriterCommand::Pong(payload)).await;
+    }
+}
+
+impl DuplexFrontUplink for OpenAiRealtimeUplink {
+    fn send_user_audio<'a>(&'a self, pcm: &'a [u8]) -> BoxFuture<'a, Result<(), DaemonError>> {
+        let frame = OpenAiRealtimeCodec::append_audio_frame(pcm);
+        Box::pin(async move {
+            self.enqueue(
+                WriterCommand::Text(frame),
+                "Could not send audio to live voice.",
+            )
+            .await
+        })
+    }
+
+    fn send_guidance<'a>(
+        &'a self,
+        guidance: &'a DuplexGuidance,
+    ) -> BoxFuture<'a, Result<(), DaemonError>> {
+        let frames = OpenAiRealtimeCodec::guidance_frames(guidance);
+        Box::pin(async move {
+            self.enqueue(
+                WriterCommand::TextBatch(frames),
+                "Could not send call guidance to live voice.",
+            )
+            .await
+        })
+    }
+
+    fn send_tool_result<'a>(
+        &'a self,
+        call_id: &'a str,
+        output: &'a str,
+    ) -> BoxFuture<'a, Result<(), DaemonError>> {
+        let frames = OpenAiRealtimeCodec::tool_result_frames(call_id, output).to_vec();
+        Box::pin(async move {
+            self.enqueue(
+                WriterCommand::TextBatch(frames),
+                "Could not send the reply to live voice.",
+            )
+            .await
+        })
+    }
+
+    fn cancel_response<'a>(&'a self) -> BoxFuture<'a, Result<(), DaemonError>> {
+        let frame = OpenAiRealtimeCodec::cancel_response_frame();
+        Box::pin(async move {
+            self.enqueue(
+                WriterCommand::Text(frame),
+                "Could not interrupt live voice.",
+            )
+            .await
+        })
+    }
+
+    fn drop_reply<'a>(
+        &'a self,
+        running: bool,
+        item_ids: &'a [String],
+    ) -> BoxFuture<'a, Result<(), DaemonError>> {
+        let frames = OpenAiRealtimeCodec::drop_reply_frames(running, item_ids);
+        Box::pin(async move {
+            self.enqueue(
+                WriterCommand::TextBatch(frames),
+                "Could not interrupt live voice.",
+            )
+            .await
+        })
+    }
+
+    fn close<'a>(&'a self) -> BoxFuture<'a, Result<(), DaemonError>> {
+        Box::pin(async move {
+            let _ = self.writer_tx.send(WriterCommand::Close).await;
+            Ok(())
+        })
+    }
+}
+
+pub async fn run_writer_loop(
+    mut write: SplitSink<WebSocket, Message>,
+    mut rx: mpsc::Receiver<WriterCommand>,
+) {
+    while let Some(command) = rx.recv().await {
+        match command {
+            WriterCommand::Text(frame) => {
+                if write.send(Message::Text(frame.into())).await.is_err() {
+                    break;
+                }
+            }
+            WriterCommand::TextBatch(frames) => {
+                for frame in frames {
+                    if write.send(Message::Text(frame.into())).await.is_err() {
+                        return;
+                    }
+                }
+            }
+            WriterCommand::Pong(payload) => {
+                if write.send(Message::Pong(payload)).await.is_err() {
+                    break;
+                }
+            }
+            WriterCommand::Close => {
+                let _ = write.close().await;
+                break;
+            }
+        }
+    }
+}
+
+/// WebSocket transport to OpenAI Realtime using `outbound_dial::connect_websocket`.
+pub struct OpenAiRealtimeTransport {
+    read: SplitStream<WebSocket>,
+    uplink: Arc<OpenAiRealtimeUplink>,
+}
+
+impl OpenAiRealtimeTransport {
+    pub async fn connect(
+        api_key: &str,
+        voice: &str,
+        instructions: &str,
+    ) -> Result<Self, DaemonError> {
+        Self::connect_to_url(
+            OPENAI_REALTIME_URL,
+            api_key,
+            voice,
+            instructions,
+            TurnEnd::Certain,
+        )
+        .await
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn connect_url(
+        url: &str,
+        api_key: &str,
+        voice: &str,
+        instructions: &str,
+    ) -> Result<Self, DaemonError> {
+        Self::connect_to_url(url, api_key, voice, instructions, TurnEnd::Certain).await
+    }
+
+    pub async fn connect_to_url(
+        url: &str,
+        api_key: &str,
+        voice: &str,
+        instructions: &str,
+        turn_end: TurnEnd,
+    ) -> Result<Self, DaemonError> {
+        validate_realtime_url(url)?;
+        let key = api_key.trim();
+        if key.is_empty() || !key.bytes().all(|byte| byte.is_ascii_graphic()) {
+            return Err(duplex_error(
+                "voice_bad_key",
+                "The speech service API key contains invalid characters. Replace it in Settings → Voice.",
+                false,
+            ));
+        }
+        let mut request = url.into_client_request().map_err(|_| {
+            duplex_error(
+                "voice_duplex_connect_failed",
+                "Could not prepare the live voice connection.",
+                false,
+            )
+        })?;
+        let auth = HeaderValue::from_str(&format!("Bearer {key}")).map_err(|_| {
+            duplex_error(
+                "voice_bad_key",
+                "The speech service API key contains invalid header characters.",
+                false,
+            )
+        })?;
+        request.headers_mut().insert("Authorization", auth);
+        let (mut ws, _) = connect_websocket(request)
+            .await
+            .map_err(|error| map_connect_error(&error))?;
+        ws.send(Message::Text(
+            OpenAiRealtimeCodec::session_update_frame(voice, instructions, turn_end).into(),
+        ))
+        .await
+        .map_err(|_| {
+            duplex_error(
+                "voice_network",
+                "Live voice closed during setup. Try again.",
+                true,
+            )
+        })?;
+        let (write, read) = ws.split();
+        let (writer_tx, writer_rx) = mpsc::channel(WRITER_CHANNEL_CAPACITY);
+        tokio::spawn(run_writer_loop(write, writer_rx));
+        Ok(Self {
+            read,
+            uplink: Arc::new(OpenAiRealtimeUplink { writer_tx }),
+        })
+    }
+}
+
+impl DuplexFrontTransport for OpenAiRealtimeTransport {
+    fn uplink(&self) -> DuplexUplink {
+        DuplexUplink::new(Arc::clone(&self.uplink) as Arc<dyn DuplexFrontUplink>)
+    }
+
+    fn next_event<'a>(&'a mut self) -> BoxFuture<'a, Result<Option<DuplexEvent>, DaemonError>> {
+        Box::pin(async move {
+            loop {
+                match self.read.next().await {
+                    None => return Ok(None),
+                    Some(Ok(Message::Text(text))) => {
+                        if let Some(event) = OpenAiRealtimeCodec::parse_server_frame(text.as_str())
+                        {
+                            return Ok(Some(event));
+                        }
+                    }
+                    Some(Ok(Message::Ping(payload))) => {
+                        self.uplink.send_pong(payload).await;
+                    }
+                    Some(Ok(Message::Pong(_) | Message::Binary(_) | Message::Frame(_))) => {
+                        continue;
+                    }
+                    Some(Ok(Message::Close(frame))) => {
+                        let reason = frame
+                            .map(|close| close.reason.trim().to_owned())
+                            .filter(|reason| !reason.is_empty());
+                        return Ok(Some(DuplexEvent::SessionClosed { reason }));
+                    }
+                    Some(Err(_)) => {
+                        return Err(duplex_error(
+                            "voice_network",
+                            "Live voice connection was interrupted.",
+                            true,
+                        ));
+                    }
+                }
+            }
+        })
+    }
+}
+
+pub fn validate_realtime_url(url: &str) -> Result<(), DaemonError> {
+    let parsed = url::Url::parse(url).map_err(|_| {
+        duplex_error(
+            "voice_duplex_connect_failed",
+            "The live voice address is invalid.",
+            false,
+        )
+    })?;
+    match parsed.scheme() {
+        "wss" => Ok(()),
+        "ws" if is_loopback_host(parsed.host()) => Ok(()),
+        _ => Err(duplex_error(
+            "voice_duplex_connect_failed",
+            "Live voice connections must use wss://.",
+            false,
+        )),
+    }
+}
+
+fn is_loopback_host(host: Option<url::Host<&str>>) -> bool {
+    match host {
+        Some(url::Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
+        Some(url::Host::Ipv4(addr)) => addr.is_loopback(),
+        Some(url::Host::Ipv6(addr)) => addr.is_loopback(),
+        None => false,
+    }
+}
+
+pub fn map_connect_error(error: &WsError) -> DaemonError {
+    if let WsError::Http(response) = error {
+        if matches!(response.status().as_u16(), 401 | 403) {
+            return duplex_error(
+                "voice_bad_key",
+                "The speech service rejected the API key. Replace it in Settings → Voice.",
+                false,
+            );
+        }
+        if response.status().as_u16() == 429 {
+            return duplex_error(
+                "voice_rate_limited",
+                "The speech service refused the call: the account is out of credit or over its rate limit. Check \
+                 the account with the provider.",
+                false,
+            );
+        }
+    }
+    duplex_error(
+        "voice_network",
+        "Could not connect to live voice. Check your connection and API key.",
+        true,
+    )
+}
+
+pub fn duplex_error(code: &str, message: &str, retryable: bool) -> DaemonError {
+    DaemonError::RelayTransport {
+        operation: "voice_duplex",
+        code: code.to_owned(),
+        message: message.to_owned(),
+        retryable,
+    }
+}

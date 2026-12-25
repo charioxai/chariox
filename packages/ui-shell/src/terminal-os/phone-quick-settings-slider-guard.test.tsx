@@ -4,6 +4,7 @@ import "./test-dom.js"
 import assert from "node:assert/strict"
 import test from "node:test"
 import { act } from "react"
+import { appears } from "./appears-test-support.js"
 import { id, mount } from "./shell-test-support.js"
 
 const kiosk = {
@@ -48,6 +49,7 @@ function setRangeValue(input: HTMLInputElement, next: number) {
 async function openQuickSettingsWithSliders(t: test.TestContext) {
   const { doc, kernel } = await mount(t, kiosk)
   await act(async () => kernel.setStatus({ state: "ready", protocol: 1041 }))
+  await appears(() => doc.querySelector(".phone-status-bar"), "the phone status bar shows")
   const push = async (area: string, result: unknown) => act(async () => {
     kernel.emit({
       event: "kernel_resource_changed",
@@ -88,6 +90,7 @@ async function openQuickSettingsWithSliders(t: test.TestContext) {
     })
   }
   await openShade()
+  await appears(() => doc.querySelector("dialog[aria-label='Quick settings'] input[aria-label='Volume']"), "Quick settings shows its sliders")
   return { doc, sent, openShade }
 }
 
@@ -157,8 +160,8 @@ test("vertical swipe-up starting on Quick Settings brightness or volume slider d
 test("horizontal touch drag, mouse drag, and keyboard changes on Quick Settings sliders still commit cleanly", async t => {
   const { doc, sent } = await openQuickSettingsWithSliders(t)
   const panel = () => doc.querySelector("dialog[aria-label='Quick settings']")
-  const brightness = doc.querySelector<HTMLInputElement>("dialog[aria-label='Quick settings'] input[aria-label='Brightness']")!
-  const volume = doc.querySelector<HTMLInputElement>("dialog[aria-label='Quick settings'] input[aria-label='Volume']")!
+  const brightness = await appears(() => doc.querySelector<HTMLInputElement>("dialog[aria-label='Quick settings'] input[aria-label='Brightness']"), "Quick settings shows Brightness")
+  const volume = await appears(() => doc.querySelector<HTMLInputElement>("dialog[aria-label='Quick settings'] input[aria-label='Volume']"), "Quick settings shows Volume")
   brightness.setPointerCapture = () => {}
   volume.setPointerCapture = () => {}
   brightness.getBoundingClientRect = () => ({ left: 20, top: 300, right: 320, bottom: 344, width: 300, height: 44, x: 20, y: 300, toJSON: () => ({}) }) as DOMRect
@@ -237,6 +240,7 @@ test("horizontal touch drag, mouse drag, and keyboard changes on Quick Settings 
 test("stationary touch on existing thumb at min or 100% preserves native value without mutating", async t => {
   const { doc, kernel } = await mount(t, kiosk)
   await act(async () => kernel.setStatus({ state: "ready", protocol: 1041 }))
+  await appears(() => doc.querySelector(".phone-status-bar"), "the phone status bar shows")
   const push = async (area: string, result: unknown) => act(async () => {
     kernel.emit({
       event: "kernel_resource_changed",
@@ -276,8 +280,8 @@ test("stationary touch on existing thumb at min or 100% preserves native value w
     dispatchTouch(bar, "touchend", 120, 112)
   })
 
-  const brightness = doc.querySelector<HTMLInputElement>("dialog[aria-label='Quick settings'] input[aria-label='Brightness']")!
-  const volume = doc.querySelector<HTMLInputElement>("dialog[aria-label='Quick settings'] input[aria-label='Volume']")!
+  const brightness = await appears(() => doc.querySelector<HTMLInputElement>("dialog[aria-label='Quick settings'] input[aria-label='Brightness']"), "Quick settings shows Brightness")
+  const volume = await appears(() => doc.querySelector<HTMLInputElement>("dialog[aria-label='Quick settings'] input[aria-label='Volume']"), "Quick settings shows Volume")
   brightness.setPointerCapture = () => {}
   volume.setPointerCapture = () => {}
   brightness.getBoundingClientRect = () => ({ left: 20, top: 300, right: 320, bottom: 344, width: 300, height: 44, x: 20, y: 300, toJSON: () => ({}) }) as DOMRect

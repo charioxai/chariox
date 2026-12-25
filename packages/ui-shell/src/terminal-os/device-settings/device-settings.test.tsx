@@ -19,6 +19,7 @@ import {
   createDataStore,
   decodeWindowResources,
   deviceAreasResource,
+  personDocResource,
   createStore,
   type ClientStorage,
   type KernelId,
@@ -30,10 +31,10 @@ import {
 } from "@chariox/terminal-domain"
 import { phoneSettingsSections, settingsSections, type ShellState } from "@chariox/terminal-os-model"
 
-import { DataProvider } from "../data/data-context.js"
+import { ActionNoticeProvider, DataProvider } from "../data/data-context.js"
 import type { LookHost } from "@chariox/ui-web-platform/look-host"
 import { SelectedMachineContext, type SelectedMachine } from "../selected-machine.js"
-import { SettingsWindow, type SettingsServices } from "../settings-window.js"
+import { customizeChunk, SettingsWindow, type SettingsServices } from "../settings-window.js"
 import { captureUiErrors } from "../test-ui-errors.js"
 
 // Settings draws here without its chunk, which loads the window resources' decoders before the window's first read.
@@ -63,7 +64,6 @@ const fullAreas: readonly DeviceAreaStatus[] = [
   { area: "display", availability: { state: "available", service: "GNOME DisplayConfig" } },
   { area: "power", availability: { state: "available", service: "UPower" } },
   { area: "location", availability: { state: "available", service: "Location" } },
-  { area: "contacts", availability: { state: "available", service: "Evolution Data Server" } },
 ]
 
 const absentAreas: readonly DeviceAreaStatus[] = [
@@ -73,7 +73,6 @@ const absentAreas: readonly DeviceAreaStatus[] = [
   { area: "sound", availability: { state: "absent", reason: "No PipeWire" } },
   { area: "display", availability: { state: "absent", reason: "No display service" } },
   { area: "power", availability: { state: "absent", reason: "No battery" } },
-  { area: "contacts", availability: { state: "available", service: "Evolution Data Server" } },
 ]
 
 const sampleMobileLocked: MobileState = {
@@ -268,6 +267,7 @@ function makeHarness(t: test.TestContext, options: {
       }
       if (deviceReq.op === "sound") return { Device: { result: { op: "sound", sound: sampleSound } } }
       if (deviceReq.op === "display") return { Device: { result: { op: "display", display: sampleDisplay } } }
+      if (deviceReq.op === "power" && refusal.power) throw new Error(refusal.power)
       if (deviceReq.op === "power") return { Device: { result: { op: "power", power: samplePower } } }
       return {}
     },
@@ -279,6 +279,7 @@ function makeHarness(t: test.TestContext, options: {
     reset: async () => {},
   } as unknown as LookHost
 
+  const refusal: { power: string | null } = { power: null }
   let currentSelected: KernelId | null | undefined = options.selectedKernelId
   let currentKernels: readonly OutlineKernel[] = options.kernels
   // The shell's one selected machine (the top-bar chip): Settings reads it and has no picker of its own.
@@ -326,25 +327,29 @@ function makeHarness(t: test.TestContext, options: {
     },
   })
 
+  const notices: string[] = []
+  const note = (text: string) => { notices.push(text) }
   const render = async (nextSelected?: KernelId | null, nextKernels?: readonly OutlineKernel[]) => {
     if (nextSelected !== undefined) currentSelected = nextSelected
     if (nextKernels !== undefined) currentKernels = nextKernels
     await act(async () => root.render(
       <DataProvider store={data}>
-        <SelectedMachineContext.Provider value={selectedMachine()}>
-          <SettingsWindow
-            services={servicesFor()}
-            programs={{ navigator, shell: {} as ShellState, current: true, openApp: () => {} }}
-            request={null}
-            section="appearance"
-          />
-        </SelectedMachineContext.Provider>
+        <ActionNoticeProvider notify={note}>
+          <SelectedMachineContext.Provider value={selectedMachine()}>
+            <SettingsWindow
+              services={servicesFor()}
+              programs={{ navigator, shell: {} as ShellState, current: true, openApp: () => {} }}
+              request={null}
+              section="appearance"
+            />
+          </SelectedMachineContext.Provider>
+        </ActionNoticeProvider>
       </DataProvider>,
     ))
     await flush()
   }
 
-  return { shell, data, storage, sent, pushSnapshot, render, unmount: () => act(async () => root.unmount()) }
+  return { shell, data, storage, sent, notices, refusal, pushSnapshot, render, unmount: () => act(async () => root.unmount()) }
 }
 
 test("C1041-1: desktop top-bar selection Mac -> Linux laptop -> phone -> b3 drives real capabilities with NO machine name/label in Settings, clean About, and silent Apply-to-all", async t => {
@@ -468,6 +473,32 @@ test("C1041-1: zero machines linked shows only Chariox sections ('Machines', no 
   assert.ok(harness.shell.querySelector("[data-settings-group]") === null)
 })
 
+test("the code of Customize comes with the Appearance section, before the first press on it", async t => {
+  captureUiErrors(t)
+  const harness = makeHarness(t, { kernels: [], areasByKernel: {} })
+  // The module puts its styles in the page as it loads. No test of this file presses Customize, so only the section itself can have loaded it.
+  const loaded = () => document.head.querySelector("[data-chariox-sheet='appearance-customize']") !== null
+  await harness.render()
+  for (let i = 0; i < 100 && !loaded(); i++) await flush()
+  assert.equal(loaded(), true)
+})
+
+test("Customize whose code did not load says so and offers the reload, instead of a press that does nothing", async t => {
+  captureUiErrors(t)
+  const harness = makeHarness(t, { kernels: [], areasByKernel: {} })
+  harness.data.put(personDocResource, null, undefined, { themes: {}, appearance: { overrides: {} }, layout: { desktop: { dock: { apps: {} } }, phone: { dock: { apps: {} } } }, deviceOnly: [] })
+  await harness.render()
+  for (let i = 0; i < 100 && !harness.shell.querySelector("[data-action='customize']:enabled"); i++) await flush()
+  t.mock.method(customizeChunk, "state", () => "failed")
+  t.mock.method(customizeChunk, "load", () => Promise.reject(new Error("Failed to fetch dynamically imported module")))
+  await act(async () => { harness.shell.querySelector<HTMLElement>("[data-action='customize']")!.click() })
+  assert.equal(harness.shell.querySelector("[data-chunk-load-failed]")?.textContent, "Customize did not load.")
+  assert.ok(harness.shell.querySelector("[data-action='reload-after-failed-chunk']"))
+  await act(async () => { harness.shell.querySelector<HTMLElement>("[data-settings-section='appearance']")!.click() })
+  await flush()
+  assert.ok(harness.shell.querySelector("[data-action='customize']"), "Appearance itself is one press away")
+})
+
 test("C1041-1 & C1041-2: sidebar shows no machine name/label + names-only rows, Back reads 'Settings', Wi-Fi delegates to row 1040 slot", async t => {
   captureUiErrors(t)
   const phone = makeKernel("k-phone", "Personal phone", 1040, { hardwareModel: "OnePlus 6" })
@@ -494,7 +525,7 @@ test("C1041-1 & C1041-2: sidebar shows no machine name/label + names-only rows, 
   assert.equal(sectionButtons.some(el => el.querySelector(".nav-row-count") !== null), false, "sidebar rows carry names only, never inline values")
   assert.deepEqual(
     sectionButtons.map(el => el.textContent),
-    ["Wi-Fi", "Mobile", "Bluetooth", "Sound", "Display", "Power", "Location", "About", "Appearance", "Notifications", "Machines", "Lock screen", "Software Update", "Apps", "Accounts", "Voice", "Archived Rooms", "Extensions", "Skills", "Slices"],
+    ["Wi-Fi", "Mobile", "Bluetooth", "Sound", "Display", "Battery", "Location", "About", "Appearance", "Notifications", "Machines", "Lock screen", "Software Update", "Apps", "Accounts", "Voice", "Archived Rooms", "Extensions", "Skills", "Slices"],
   )
 
   // Wi-Fi links cleanly into row 1040 slot
@@ -519,6 +550,24 @@ test("C1041-1 & C1041-2: sidebar shows no machine name/label + names-only rows, 
     })
   })
   assert.match(harness.shell.querySelector("[data-device-panel='power']")!.textContent ?? "", /87%/)
+  const savingSwitch = () => harness.shell.querySelector<HTMLInputElement>("[data-device-panel='power'] input[role='switch']")
+  assert.ok(savingSwitch() === null, "a machine that does not know battery saving has no switch")
+  const powered = (battery_saving: boolean) => act(async () => {
+    harness.pushSnapshot("k-phone" as KernelId, "device_area", "power", { result: { op: "power", power: { ...samplePower, battery_saving } } })
+  })
+  await powered(false)
+  assert.equal(savingSwitch()!.getAttribute("aria-label"), "Battery saving")
+  assert.equal(savingSwitch()!.checked, false)
+  await act(async () => savingSwitch()!.click())
+  assert.deepEqual(harness.sent.at(-1), { kernelId: "k-phone", command: { op: "power", action: "set_battery_saving", enabled: true } })
+  await powered(true)
+  assert.equal(savingSwitch()!.checked, true)
+  assert.deepEqual(harness.notices, [])
+  harness.refusal.power = "Could not read or save device settings. Check the kernel's storage and try again. (code=device_settings_unavailable)"
+  await act(async () => savingSwitch()!.click())
+  await flush()
+  assert.deepEqual(harness.notices, ["Couldn’t turn off battery saving: Could not read or save device settings. Check the machine's storage and try again."])
+  assert.equal(savingSwitch()!.checked, true, "a refused change leaves the switch as the machine has it")
 
   // About shows Name + Model only (shared SettingsRow, no Kernel ID, Protocol, or Hardware services)
   await act(async () => harness.shell.querySelector<HTMLButtonElement>("[data-phone-page-back]")!.click())
@@ -1101,5 +1150,57 @@ test("Sound panel renders Ringer and alerts controls when state.ringer is presen
   const muteApply = harness.shell.querySelector<HTMLButtonElement>("[data-sound-mute-row='ringer'] [data-action='apply-to-all-machines']")!
   assert.ok(muteApply)
   assert.equal(muteApply.textContent, "Apply ringer mute to all machines")
+  assert.deepEqual(errors.scopes(), [])
+})
+
+test("row 1399: Power panel explains why a plugged-in device is not charging for every reason the kernel names and guesses none", async t => {
+  const errors = captureUiErrors(t)
+  const phone = makeKernel("k-phone", "Miguel's phone", 1040, { hardwareModel: "OnePlus 6" })
+  const harness = makeHarness(t, { kernels: [phone], areasByKernel: { "k-phone": fullAreas } })
+  await harness.render(phone.id)
+  await act(async () => harness.shell.querySelector<HTMLButtonElement>("[data-settings-section='power']")!.click())
+  await flush()
+
+  const pushPower = async (power: Record<string, unknown>) => {
+    await act(async () => {
+      harness.pushSnapshot(phone.id, "device_area", "power", { result: { op: "power", power } })
+    })
+    await flush()
+  }
+  const reasonRow = () => harness.shell.querySelector<HTMLElement>("[data-device-panel='power'] [data-power-not-charging-reason]")
+
+  // 1. Kernel-reported reasons
+  for (const [reason, pattern] of [
+    ["thermal", /too warm or too cold/i],
+    ["charge_limit", /charge limit/i],
+    ["paused", /Charging is paused/i],
+    ["weak_charger", /USB source does not supply enough power/i],
+    ["full", /holding charge on external power/i],
+  ] as const) {
+    await pushPower({ battery_percent: 86, state: "not_charging", on_external_power: true, warning: "none", not_charging_reason: reason })
+    const row = reasonRow()
+    assert.ok(row, `reason note shown for ${reason}`)
+    assert.equal(row.getAttribute("data-power-not-charging-reason"), reason)
+    assert.ok(row.classList.contains("device-settings-note"), "the note lines up with the rows around it")
+    assert.ok(!row.closest(".settings-kernel"), "explanation renders in a full-width wrapping note outside single-line SettingsRow ellipsis")
+    assert.match(row.textContent ?? "", pattern)
+  }
+
+  // 2. No cause named: the page says only that charging may be paused, and never guesses one from the numbers
+  for (const battery_percent of [86, 99]) {
+    await pushPower({ battery_percent, state: "not_charging", on_external_power: true, warning: "none" })
+    assert.equal(reasonRow()?.getAttribute("data-power-not-charging-reason"), "unknown")
+    assert.match(reasonRow()?.textContent ?? "", /heat, a charge limit, or a weak USB source/i)
+  }
+
+  await pushPower({ battery_percent: 86, state: "discharging", on_external_power: true, warning: "none" })
+  assert.ok(!reasonRow(), "no invented cause while the battery drains and none is named")
+
+  // 3. Normal charging and unplugged discharging hide the reason note
+  await pushPower({ battery_percent: 86, state: "charging", on_external_power: true, warning: "none" })
+  assert.ok(!reasonRow(), "no not-charging reason while actively charging")
+
+  await pushPower({ battery_percent: 86, state: "discharging", on_external_power: false, warning: "none" })
+  assert.ok(!reasonRow(), "no not-charging reason while unplugged on battery")
   assert.deepEqual(errors.scopes(), [])
 })

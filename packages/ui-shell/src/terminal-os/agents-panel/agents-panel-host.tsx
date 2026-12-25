@@ -146,6 +146,8 @@ export const AgentsPanelHost = memo(function AgentsPanelHost({ place, focusedAge
   }
   const createAssistant = (machineId: KernelId | null = null) => {
     leave()
+    // The pressed button goes with the panel, and the assistant's window comes later without taking the keyboard.
+    if (!place.pinned) startButton()?.focus({ preventScroll: true })
     onCreateAssistant?.(machineId)
   }
   const startNewRoom = () => {

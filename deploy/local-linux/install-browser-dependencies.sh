@@ -4,11 +4,16 @@
 # kernel Chromium (kernel-browser-chromium.lock.json) needs its own shared libraries,
 # which a fresh server image lacks (it fails with "libatk-1.0.so.0: cannot open").
 set -euo pipefail
+# --check changes nothing and needs no root: exit 0 only if everything is there.
+check=0; [[ ${1:-} != --check ]] || check=1
 root=${CHARIOX_LOCAL_INSTALL_ROOT:-}
 python=$root/usr/bin/python3
 apt=$root/usr/bin/apt-get
 aptcache=$root/usr/bin/apt-cache
-ldconfig=${CHARIOX_LOCAL_INSTALL_LDCONFIG:-ldconfig}
+# An ordinary user on Debian has no sbin folder in PATH.
+ldconfig=ldconfig
+for name in "$root/usr/sbin/ldconfig" "$root/sbin/ldconfig"; do [[ ! -x $name ]] || { ldconfig=$name; break; }; done
+ldconfig=${CHARIOX_LOCAL_INSTALL_LDCONFIG:-$ldconfig}
 require_system_browser=${CHARIOX_LOCAL_INSTALL_REQUIRE_SYSTEM_BROWSER:-0}
 desktop=(Xvfb openbox bwrap dbus-daemon setxkbmap)
 # Chrome for Testing's runtime libraries (the Playwright/Puppeteer Debian set). Ubuntu 24.04+
@@ -19,12 +24,20 @@ system_browsers=(/usr/bin/chromium /usr/bin/chromium-browser /usr/bin/google-chr
 probe() {
   for name in "${desktop[@]}"; do [[ -x $root/usr/bin/$name ]] || return 1; done
   [[ -r $root/etc/at-spi2/accessibility.conf || -r $root/usr/share/defaults/at-spi2/accessibility.conf ]] || return 1
-  "$python" -I -B -c 'from Xlib import X, display; from Xlib.ext import xtest; from PIL import Image; import gi, pyatspi' >/dev/null 2>&1
+  probe_python
+}
+# Exactly what the kernel's own helpers import from the system; a test compares the two. Ubuntu 22.04's
+# python3-xlib 0.29 has no Xlib.ext.res, and then the kernel cannot start the Browser.
+probe_python() {
+  "$python" -I -B -c 'import Xlib.threaded, pyatspi; from Xlib import X, XK, display, error; from Xlib.ext import record, res, xtest; from Xlib.protocol import event; from PIL import Image; from gi.repository import GLib, Gio' >/dev/null 2>"${python_said:-/dev/null}"
 }
 probe_libraries() {
   local cache; cache=$("$ldconfig" -p 2>/dev/null) || return 1
   for name in "${chromium_sonames[@]}"; do grep -qF -- "$name" <<<"$cache" || return 1; done
 }
+# The browser's private root is made with pivot_root. Ubuntu 26.04 moved it from util-linux
+# into util-linux-extra, which a lean image leaves out.
+probe_pivot_root() { [[ -x $root/usr/sbin/pivot_root || -x $root/usr/bin/pivot_root ]]; }
 probe_system_browser() {
   (( ! require_system_browser )) && return 0
   for candidate in "${system_browsers[@]}"; do [[ -x "$root$candidate" ]] && return 0; done
@@ -42,13 +55,16 @@ resolve_system_browser_package() {
     printf 'chromium\n'
   fi
 }
-if probe && probe_libraries && probe_system_browser; then
+if probe && probe_libraries && probe_pivot_root && probe_system_browser; then
   printf '[chariox-install] unchanged system browser dependencies\n'
   exit 0
 fi
+(( ! check )) || exit 1
 if [[ ! -x "$apt" ]]; then
   if (( require_system_browser )) && ! probe_system_browser; then
     printf '[chariox-install] system Chromium missing: install chromium (/usr/bin/chromium, /usr/bin/chromium-browser, or /usr/bin/google-chrome) and browser dependencies, then re-run Setup\n' >&2
+  elif probe && probe_libraries; then
+    printf '[chariox-install] pivot_root is missing: install the package that has it (util-linux, on newer systems util-linux-extra), then re-run Setup\n' >&2
   else
     printf '[chariox-install] browser dependencies missing: install Python Xlib and Pillow for /usr/bin/python3, %s and the Chromium libraries %s, then re-run Setup\n' "${desktop[*]}" "${chromium_packages[*]}" >&2
   fi
@@ -63,12 +79,18 @@ extra_packages=()
 if (( require_system_browser )) && ! probe_system_browser; then
   extra_packages+=("$(resolve_system_browser_package)")
 fi
+if ! probe_pivot_root && "$aptcache" show util-linux-extra >/dev/null 2>&1; then extra_packages+=(util-linux-extra); fi
 DEBIAN_FRONTEND=noninteractive "$apt" install -y --no-install-recommends python3-xlib python3-pil python3-gi python3-pyatspi at-spi2-core xvfb openbox bubblewrap dbus-daemon x11-xkb-utils "${libraries[@]}" "${extra_packages[@]}"
-probe && probe_libraries && probe_system_browser || {
+probe && probe_libraries && probe_pivot_root && probe_system_browser || {
   if (( require_system_browser )) && ! probe_system_browser; then
     printf '[chariox-install] system Chromium still missing after installation (expected /usr/bin/chromium, /usr/bin/chromium-browser, or /usr/bin/google-chrome)\n' >&2
+  elif probe && probe_libraries; then
+    printf '[chariox-install] pivot_root is still missing after installation: install the package that has it, then re-run Setup\n' >&2
   else
     printf '[chariox-install] browser dependencies still missing after installation\n' >&2
+    python_said=$(mktemp)
+    probe_python || printf "This system's packages are too old for the Browser (%s).\n" "$(tail -n 1 "$python_said")" >&2
+    rm -f "$python_said"
   fi
   exit 1
 }

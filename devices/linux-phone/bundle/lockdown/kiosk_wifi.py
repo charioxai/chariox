@@ -81,7 +81,8 @@ class WifiPanel(Gtk.ScrolledWindow):
         self.body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12, margin=18)
         self.add(self.body)
         self.leave, self.joined = leave, joined
-        self.client = self.refresh = self.entry = None
+        self.client = self.refresh = self.entry = self.typed = None
+        self.asked = False
         self.order = []
         self.back = leave
         self.connect("destroy", self.dispose)
@@ -90,6 +91,8 @@ class WifiPanel(Gtk.ScrolledWindow):
         if self.client:
             self.client.close()
             self.client = None
+        self.typed = None
+        self.asked = False
         if self.refresh:
             GLib.source_remove(self.refresh)
             self.refresh = None
@@ -162,16 +165,20 @@ class WifiPanel(Gtk.ScrolledWindow):
         self.clear()
         self.secret(None, True)
 
-    def request(self, action="status", **fields):
+    def request(self, action="status", asks=False, **fields):
+        """`asks`: this join needs a typed password, so its field opens while the join prepares."""
         self.dispose()
         self.clear()
+        ssid = fields.get("ssid")
         if action in ("scan", "status"):
             fields["order"] = self.order
-        self.label({"scan": "Scanning…", "connect": "Joining…",
-                    "unlock": "Unlocking…"}.get(action, "Checking Wi-Fi…"))
-        self.button("Back", self.leave)
-        self.show_all()
-        ssid = fields.get("ssid")
+        if asks:
+            self.secret(ssid, False)
+        else:
+            self.label({"scan": "Scanning…", "connect": "Joining…",
+                        "unlock": "Unlocking…"}.get(action, "Checking Wi-Fi…"))
+            self.button("Back", self.leave)
+            self.show_all()
         entry = fields.get("entry")
         try:
             self.client = Client({"action": action, **fields},
@@ -196,7 +203,8 @@ class WifiPanel(Gtk.ScrolledWindow):
             for row in result["rows"]:
                 ssid = row["ssid"]
                 self.button(ssid + "\n" + row["caption"],
-                            lambda name=ssid: self.request("connect", ssid=name), row["canJoin"])
+                            lambda name=ssid, asks=row.get("asks", False):
+                                self.request("connect", asks, ssid=name), row["canJoin"])
                 if row.get("saved"):
                     self.button("Forget " + ssid, lambda name=ssid: self.forget(name))
             self.button("Turn off Wi-Fi", lambda: self.request("disable"))
@@ -252,18 +260,30 @@ class WifiPanel(Gtk.ScrolledWindow):
         self.entry.grab_focus()
 
     def answer(self, value):
+        if not self.asked and value is None:
+            self.request()  # Ends the join, which declines a question still on its way.
+            return
         self.clear()
         self.label("Joining…" if value else "Cancelling…")
         self.show_all()
-        self.client.send(value)
+        if self.asked:
+            self.client.send(value)
+        else:
+            self.typed = value
 
     def result(self, result, ssid, action, entry=None):
         state = result.get("state")
-        self.clear()
         if state == "password":
-            self.secret(ssid, False)
+            self.asked = True
+            if self.typed is not None:
+                self.client.send(self.typed)
+                self.typed = None
+            elif self.entry is None:
+                self.clear()
+                self.secret(ssid, False)
             return
-        self.client = None
+        self.clear()
+        self.client = self.typed = None
         if state == "networks":
             self.networks(result, action in ("scan", "enable"))
         elif state == "joined":
@@ -288,7 +308,7 @@ class WifiPanel(Gtk.ScrolledWindow):
             elif state == "correct":
                 self.label("Wrong password for " + ssid + ".")
                 choice = {"entry": entry} if entry else {}
-                self.button("Update password", lambda: self.request("connect", ssid=ssid, correct=True, **choice))
+                self.button("Update password", lambda: self.request("connect", True, ssid=ssid, correct=True, **choice))
             elif state == "choose":
                 self.label("Choose a saved password for " + ssid)
                 for choice in result["choices"]:

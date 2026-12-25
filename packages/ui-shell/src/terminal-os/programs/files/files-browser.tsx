@@ -7,7 +7,7 @@ import { PhoneFiles } from "./phone-files.js"
 // layouts or the editor's tree and tabs. What is shown comes from the machine's model; what the person has open lives in
 // `state`, which belongs to the window, so switching view or machine does not lose it.
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type Dispatch, type KeyboardEvent, type ReactNode } from "react"
-import type { KernelId, Store } from "@chariox/terminal-domain"
+import { plainFailureText, type KernelId, type Store } from "@chariox/terminal-domain"
 import { detectFormat, FileMissing, filesFolderSyncsResource, finishedTransferStates, filesHomeResource, filesTransfersResource, type FileEntry, type FilesRegistryApi, type FolderSync } from "@chariox/terminal-domain/files"
 
 import { ActionControl } from "../../action-control.js"
@@ -34,7 +34,7 @@ const filesHeadStyles = `${inventoryTableStyles}${filesStyles}${phoneFilesStyles
 warmHeadStyle("files-browser", filesHeadStyles)
 import { sameRow, type FilesAction, type FilesState, type FilesView } from "./files-state.js"
 import { FilesLayouts, FilesToolbar } from "./files-toolbar.js"
-import { FilesPathBar } from "./files-path-bar.js"
+import { FilesPathBar, FilesPathPlace } from "./files-path-bar.js"
 import { activeFolderSync, FilesSyncPanel } from "./files-sync.js"
 import { FilesTransferList, runningProgress, transferRows } from "./files-transfers.js"
 import { defaultSplit, FilesSplitter } from "./files-splitter.js"
@@ -124,7 +124,7 @@ export const FilesBrowser = memo(function FilesBrowser({ registry, kernel, picke
     if (!start && rememberedHome) { dispatch({ type: "start", kernel: kernel.id, folder: rememberedHome }); return }
     let live = true
     setStartRefusal(null)
-    void (start ? Promise.resolve(start) : files.home()).then(folder => { if (live) dispatch({ type: "start", kernel: kernel.id, folder }) }, error => { if (live) { reportUiError("files.home", error); setStartRefusal(error instanceof Error ? error.message : String(error)) } })
+    void (start ? Promise.resolve(start) : files.home()).then(folder => { if (live) dispatch({ type: "start", kernel: kernel.id, folder }) }, error => { if (live) { reportUiError("files.home", error); setStartRefusal(plainFailureText(error, "This folder could not be opened.")) } })
     return () => { live = false }
   }, [files, machine === undefined, start, rememberedHome])
   // The kernel keeps the jobs after a window closes: a window that opens lists them again. Uploads and downloads belong to the window that started them.
@@ -149,6 +149,10 @@ export const FilesBrowser = memo(function FilesBrowser({ registry, kernel, picke
   const current = (folder === null ? undefined : reads.get(folder)) ?? pendingFolder
   // The cached rows can belong to any of the columns or the expanded folders in the tree.
   const drawn = folder !== null ? paths.every(path => !folderLoading(reads.get(path)!)) : startRefusal !== null
+  // The first picture of a machine's folders comes whole: one mark until every column is read, never a mark in each of them, and the path with them.
+  // If the current folder already has a remembered or loaded listing (e.g. reload on an offline machine or slow ancestor), draw it at once instead of spinning forever.
+  const pictured = useRef<string | null>(null)
+  if (folder !== null && (drawn || current.listing !== null)) pictured.current = kernel.id
   useEffect(() => {
     if (!request?.view || request.nonce !== state.request || !current.listing) return
     const entries = root.current?.querySelectorAll<HTMLElement>("[data-files-entry][aria-selected=true]")
@@ -430,7 +434,7 @@ export const FilesBrowser = memo(function FilesBrowser({ registry, kernel, picke
         <div className="files-viewer-pane">{viewer}</div>
       </div>
     </div>
-    : state.mode === "columns" ? <FilesColumns chain={columns} reads={reads} active={machine.active} context={context} viewer={viewer} />
+    : state.mode === "columns" ? pictured.current !== kernel.id ? <LoadingMark /> : <FilesColumns chain={columns} reads={reads} active={machine.active} context={context} viewer={viewer} />
     : <div ref={splitHost} className="files-split" style={viewer ? { "--files-list-share": `${listShare * 100}%` } as CSSProperties : undefined}>
       <div className="files-split-list">{state.mode === "list" ? <FilesList current={current} context={context} /> : <FilesIcons current={current} context={context} />}</div>
       {viewer ? <><FilesSplitter host={splitHost} ratio={listShare} change={setDragged} commit={ratio => { split?.set(ratio); setDragged(null) }} /><div className="files-viewer-pane">{viewer}</div></> : null}
@@ -447,12 +451,12 @@ export const FilesBrowser = memo(function FilesBrowser({ registry, kernel, picke
       hasTransfers={rows.length > 0} progress={runningProgress(rows)} transfersOpen={transfersAnchor !== null} toggleTransfers={button => setTransfersAnchor(anchor => anchor ? null : button)} />
     {phone && locations && <Overlay label="Files navigation" className="phone-files-navigation" deferFocus="after-transition" onClose={() => setLocations(false)}>
       {picker}
-      {(folder || startRefusal) && <nav aria-label="Folders">{pathChain(folder ?? "/").map(path => <ActionControl key={path} action="files.navigate"><button type="button" className="nav-row" aria-current={path === folder ? "location" : undefined} onClick={() => {
+      {(folder || startRefusal) && <nav aria-label="Folders">{pathChain(folder ?? "/").map(path => <ActionControl key={path} action="files.navigate"><button type="button" className="nav-row nav-row-primary" aria-current={path === folder ? "location" : undefined} onClick={() => {
         if (folder) go(path)
         else dispatch({ type: "start", kernel: kernel.id, folder: path })
         setLocations(false)
-      }}><Icon name="folder" />{path}</button></ActionControl>)}</nav>}
-      <FilesLayouts view={state.view} mode={state.mode} setView={view => { dispatch({ type: "view", kernel: kernel.id, view }); setLocations(false) }} setMode={mode => { dispatch({ type: "mode", mode }); setLocations(false) }} />
+      }}><Icon name="folder" /><span>{path}</span></button></ActionControl>)}</nav>}
+      <FilesLayouts phone view={state.view} mode={state.mode} setView={view => { dispatch({ type: "view", kernel: kernel.id, view }); setLocations(false) }} setMode={mode => { dispatch({ type: "mode", mode }); setLocations(false) }} />
       {state.view === "editor" && machine?.tabs.map(path => <div key={path} className="phone-file-row">
         <ActionControl action="files.tab"><button type="button" data-files-tab={path} onClick={() => { dispatch({ type: "reveal", kernel: kernel.id, path }); setLocations(false) }}>{nameOf(path)}</button></ActionControl>
         <ActionControl action="files.tab"><button type="button" aria-label={`Close ${nameOf(path)}`} onClick={() => dispatch({ type: "closeTab", kernel: kernel.id, path, followActive: true })}><Icon name="close" /></button></ActionControl>
@@ -460,7 +464,7 @@ export const FilesBrowser = memo(function FilesBrowser({ registry, kernel, picke
     </Overlay>}
     <input ref={upload} type="file" multiple hidden data-files-upload-input onChange={event => { uploadFiles([...(event.target.files ?? [])]); event.target.value = "" }} />
     <>
-      {!phone && folder ? <FilesPathBar folder={folder} go={go} drag={drag} typing={typingPath} setTyping={typing => { setTypingPath(typing); if (!typing) { typedAttempt.current++; actions.dismiss() } }} goTo={typed => void goToTyped.run(typed, ++typedAttempt.current)} refocus={() => root.current?.focus()} /> : null}
+      {phone ? null : folder && (drawn || pictured.current === kernel.id) ? <FilesPathBar folder={folder} go={go} drag={drag} typing={typingPath} setTyping={typing => { setTypingPath(typing); if (!typing) { typedAttempt.current++; actions.dismiss() } }} goTo={typed => void goToTyped.run(typed, ++typedAttempt.current)} refocus={() => root.current?.focus()} /> : <FilesPathPlace />}
       <div className="files-body" data-files-drop={folder !== null && drag.over === folder ? "" : undefined} {...drag.target(null)}
         onContextMenu={event => {
           if (event.defaultPrevented || !machine) return
@@ -508,6 +512,7 @@ export const FilesBrowser = memo(function FilesBrowser({ registry, kernel, picke
         trashConflict={async conflictPath => {
           await actions.trash([conflictPath], gone => dispatch({ type: "forget", kernel: kernel.id, paths: gone }))
         }}
+        close={() => setSyncAnchor(null)}
       />
     </FilesPanel> : null}
     {transfersAnchor && rows.length > 0 ? <FilesPanel anchor={transfersAnchor} revision={rows.length} close={() => setTransfersAnchor(null)} data-files-transfers-panel=""><FilesTransferList rows={rows} cancel={row => { if (row.kernelId) void registry.forKernel(row.kernelId).cancelTransfer(row.id).catch(error => reportUiError("files.cancel", error)); else abortDeviceTransfer(row.id) }} /></FilesPanel> : null}

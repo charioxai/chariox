@@ -8,10 +8,15 @@ export const phoneQuickStyles = `
   .terminal-os > .phone-status-bar + .shell[data-phone-window="true"] > .prompt-bar:not([data-phone-typing="true"]) {
     transform: translate3d(0, calc(-1 * (calc(18 * var(--px)) + env(safe-area-inset-bottom))), 0);
   }
-  .terminal-os[data-phone-window="true"] > .phone-home-edge:not([data-field-focused="true"]):not([data-phone-typing="true"]) {
+  .terminal-os:is([data-phone-window="true"], [data-phone-overlay="true"]) > .phone-home-edge:not([data-field-focused="true"]):not([data-phone-typing="true"]) {
     display: grid; place-items: center; position: fixed; inset: auto 0 0; height: calc(calc(16 * var(--px)) + env(safe-area-inset-bottom)); z-index: var(--z-raised);
   }
+  .terminal-os[data-phone-overlay="true"] > .phone-home-edge:not([data-field-focused="true"]):not([data-phone-typing="true"]) {
+    z-index: calc(var(--z-toast) * 7 + var(--z-sidebar) + 20);
+  }
   .terminal-os :is(.phone-status-bar, .phone-home-edge, .quick-grip) { touch-action: none; user-select: none; }
+  /* A slow pull on a sheet's grip or its Back row must not mark the word there. */
+  .terminal-os :is(.phone-sheet-controls, .phone-model-sheet-grabber, .phone-model-sheet-header) { user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }
   .terminal-os .phone-home-edge::after, .terminal-os .quick-grip::after {
     content: ""; height: calc(4 * var(--px)); width: 28%; max-width: calc(118 * var(--px)); border-radius: calc(9 * var(--px)); background: var(--muted);
   }
@@ -19,7 +24,7 @@ export const phoneQuickStyles = `
     position: fixed; inset: 0 0 auto; margin: 0; padding: 0; color: var(--ink); background: transparent; width: 100%; max-width: none; height: var(--phone-content-height, calc(100dvh - var(--phone-status-height, 0px)));
     border: 0; font: inherit; outline: none; overscroll-behavior: contain; touch-action: none;
   }
-  .terminal-os dialog.phone-quick::backdrop { background: color-mix(in srgb, var(--ink) 24%, transparent); }
+  .terminal-os dialog.phone-quick::backdrop { background: var(--sheet-shade); }
   .terminal-os .quick-panel { background: var(--chrome); border-bottom: var(--rule); border-radius: 0 0 calc(24 * var(--px)) calc(24 * var(--px)); box-shadow: none; contain: layout style paint; will-change: transform; }
   .terminal-os .quick-body { display: grid; padding: calc(14 * var(--px)) calc(16 * var(--px)) 0; gap: calc(12 * var(--px)); }
   .terminal-os .phone-status-bar .phone-battery { width: calc(14 * var(--px)); }
@@ -55,11 +60,18 @@ export const phoneQuickStyles = `
   .terminal-os .quick-grip::after { width: var(--touch-target); }
 }
 @media (max-width: 700px) and (prefers-reduced-motion: no-preference) {
-  .terminal-os dialog.phone-quick::backdrop { transition: opacity calc(var(--desk-slide-duration) * 0.18) ease-out; }
-  .terminal-os .quick-panel { transition: transform calc(var(--desk-slide-duration) * 0.18) cubic-bezier(.22, 1, .36, 1); }
+  .terminal-os dialog.phone-quick::backdrop { transition: opacity var(--move-duration) ease-out; }
+  @keyframes phone-quick-comes { 0% { opacity: 0.01; transform: none; } 0.1% { opacity: 1; transform: translate3d(0, -100%, 0); } }
+  .terminal-os .quick-panel { will-change: transform, opacity; animation: phone-quick-comes var(--move-duration) cubic-bezier(.22, 1, .36, 1); transition: transform var(--move-duration) cubic-bezier(.22, 1, .36, 1); }
+  .terminal-os dialog.phone-quick[data-leaving], .terminal-os dialog.phone-quick[data-leaving]::backdrop, .terminal-os dialog.phone-quick[data-leaving] .quick-panel { transition: none; }
+  .terminal-os dialog.phone-quick[data-leaving] { pointer-events: none; animation: phone-quick-stays var(--move-duration) forwards; }
+  .terminal-os dialog.phone-quick[data-leaving]::backdrop { animation: phone-quick-shade-leaves var(--move-duration) ease-out forwards; }
+  .terminal-os dialog.phone-quick[data-leaving] .quick-panel { animation: phone-quick-leaves var(--move-duration) cubic-bezier(.32, .72, 0, 1) forwards; }
+  @keyframes phone-quick-stays { from, to { opacity: 1; } }
+  @keyframes phone-quick-shade-leaves { to { opacity: 0; } }
+  @keyframes phone-quick-leaves { to { transform: translate3d(0, -100%, 0); } }
   @starting-style {
     .terminal-os dialog.phone-quick::backdrop { opacity: 0; }
-    .terminal-os .quick-panel { transform: translate3d(0, -100%, 0); }
   }
 }
 @media (max-width: 700px) and (max-height: 570px) {

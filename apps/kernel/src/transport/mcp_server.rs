@@ -27,28 +27,22 @@ mod antigravity_names;
 mod antigravity_schemas;
 mod catalog;
 mod catalog_stream;
+#[cfg(feature = "test-group-surface")]
 #[cfg(test)]
 mod catalog_stream_tests;
-mod handover;
-#[cfg(unix)]
-pub(crate) use handover::write_adopted_tool_call_response;
-pub(crate) use handover::{
-    current_mcp_call, ConnectionFdGuard, McpCallContext, McpConnectionHandover,
-};
+pub(crate) use crate::runtime::state::mcp_handover as handover;
+pub use handover::{ConnectionFdGuard, McpCallContext, McpConnectionHandover};
 mod lean_tools;
 
-#[cfg(test)]
-pub(crate) fn lean_tools_find_spec_for_test() -> crate::transport::runtime_tools::RuntimeToolSpec {
-    lean_tools::find_spec()
-}
-pub(crate) use lean_tools::LeanLoads;
+pub use lean_tools::LeanLoads;
 mod terminal_pane;
+pub(crate) use crate::runtime::state::mcp_tool_content as tool_content;
 #[cfg(test)]
-pub(crate) use terminal_pane::test_pause as terminal_pane_test_pause;
-mod tool_content;
+pub use terminal_pane::test_pause as terminal_pane_test_pause;
 mod tool_loading;
 
-pub(crate) fn catalog_changed() {
+#[cfg(all(test, feature = "test-group-surface"))]
+pub fn catalog_changed() {
     catalog::changed();
 }
 
@@ -90,9 +84,7 @@ fn with_on_demand_room_listing(
     })
 }
 
-pub(crate) async fn bind_mcp_http_server(
-    router: &CommandRouter,
-) -> Result<TcpListener, DaemonError> {
+pub async fn bind_mcp_http_server(router: &CommandRouter) -> Result<TcpListener, DaemonError> {
     let (bind_host, bind_port) = router.runtime_mcp_bind_address();
     let failed = |error: std::io::Error| DaemonError::LocalTransport {
         operation: "bind runtime mcp",
@@ -124,7 +116,7 @@ pub(crate) async fn bind_mcp_http_server(
     Ok(listener)
 }
 
-pub(crate) async fn run_mcp_http_server_on_listener(
+pub async fn run_mcp_http_server_on_listener(
     router: Arc<CommandRouter>,
     listener: TcpListener,
 ) -> Result<(), DaemonError> {
@@ -467,7 +459,7 @@ async fn handle_json_rpc_request(
 }
 
 #[cfg(test)]
-pub(crate) async fn handle_json_rpc_value(
+pub async fn handle_json_rpc_value(
     router: Arc<CommandRouter>,
     auth_token: &str,
     payload: Value,
@@ -549,12 +541,16 @@ async fn handle_json_rpc_value_with_handover(
                     .revision(run.id())
                     .map(|revision| (run.id().to_owned(), revision))
             });
-            let tools = router
-                .runtime_tool_specs_for_auth_token_async(auth_token.to_owned())
+            let (tools, granted) = router
+                .runtime_tool_catalog_for_auth_token_async(auth_token.to_owned())
                 .await?;
             let tools = tool_loading::without_alias_twins(tools);
             let tools = match lean_tools::LeanListing::for_run(&router, auth_token) {
-                Some(lean) => lean.view(auth_token, with_on_demand_room_tools(&router, tools)),
+                Some(lean) => lean.view_with_granted(
+                    auth_token,
+                    with_on_demand_room_tools(&router, tools),
+                    &granted,
+                ),
                 None => tools,
             };
             router
@@ -638,12 +634,14 @@ async fn handle_json_rpc_value_with_handover(
                 .unwrap_or_else(|| serde_json::json!({}));
             let lean = lean_tools::LeanListing::for_run(&router, auth_token);
             let previous_catalog = match &lean {
-                Some(lean) => lean.view_listing(
+                Some(lean) => lean.view_listing_with_granted(
                     auth_token,
-                    with_on_demand_room_listing(
-                        &router,
-                        catalog::listing(&router, auth_token).await,
-                    ),
+                    catalog::listing_with_granted(&router, auth_token)
+                        .await
+                        .and_then(|(listing, granted)| {
+                            with_on_demand_room_listing(&router, Some(listing))
+                                .map(|listing| (listing, granted))
+                        }),
                 ),
                 None => catalog::listing(&router, auth_token).await,
             };
@@ -763,12 +761,14 @@ async fn handle_json_rpc_value_with_handover(
                             .is_some()) =>
                 {
                     let after = match &lean {
-                        Some(lean) => lean.view_listing(
+                        Some(lean) => lean.view_listing_with_granted(
                             auth_token,
-                            with_on_demand_room_listing(
-                                &router,
-                                catalog::listing(&router, auth_token).await,
-                            ),
+                            catalog::listing_with_granted(&router, auth_token)
+                                .await
+                                .and_then(|(listing, granted)| {
+                                    with_on_demand_room_listing(&router, Some(listing))
+                                        .map(|listing| (listing, granted))
+                                }),
                         ),
                         None => catalog::listing(&router, auth_token).await,
                     };
@@ -805,12 +805,14 @@ async fn handle_json_rpc_value_with_handover(
                     let (content, structured_content) =
                         tool_content::runtime_tool_content_ordered(result.payload, first_keys);
                     let after = match &lean {
-                        Some(lean) => lean.view_listing(
+                        Some(lean) => lean.view_listing_with_granted(
                             auth_token,
-                            with_on_demand_room_listing(
-                                &router,
-                                catalog::listing(&router, auth_token).await,
-                            ),
+                            catalog::listing_with_granted(&router, auth_token)
+                                .await
+                                .and_then(|(listing, granted)| {
+                                    with_on_demand_room_listing(&router, Some(listing))
+                                        .map(|listing| (listing, granted))
+                                }),
                         ),
                         None => catalog::listing(&router, auth_token).await,
                     };
@@ -841,7 +843,7 @@ async fn handle_json_rpc_value_with_handover(
 
 // MP-08 / MP-10 / MP-11: exercise both real MCP encodings without widening production visibility.
 #[cfg(test)]
-pub(crate) fn runtime_tool_content_for_test(payload: Value) -> (Vec<Value>, Value) {
+pub fn runtime_tool_content_for_test(payload: Value) -> (Vec<Value>, Value) {
     tool_content::runtime_tool_content(payload)
 }
 
@@ -892,5 +894,6 @@ fn json_rpc_error_response(id: Option<Value>, code: i64, message: &str) -> Respo
     )
 }
 
+#[cfg(feature = "test-group-surface")]
 #[cfg(test)]
 mod tests;

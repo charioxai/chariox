@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-FileCopyrightText: Chariox contributors
+# SPDX-License-Identifier: AGPL-3.0-only
 # Row 1088: verify nm-wifi-powersave.sh writes /etc/NetworkManager/conf.d/55-chariox-wifi-powersave.conf
 # idempotently, respects --dry-run and missing NetworkManager conf.d, and is wired into the device
 # pack's provision-phone.sh (checked on the tree a pack builds its image from; see ../README.md).

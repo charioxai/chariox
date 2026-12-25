@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-import { feedsGutter, feedsGutterSheets, nativeScrollbarStyle, nodeFeedsGutter, ownsSheet, recordFeedsGutter, RelationalGutter, syncNativeScrollbarGutter } from './browser-mirror2-scrollbar.js'
+import { applyScrollbarRoom, nativeScrollbarStyle, NO_GUTTER, type Mirror2Gutter } from './browser-mirror2-scrollbar.js'
 import { forwardsDrag, pageDragPoint, pointerFocusTarget, type MirrorPageDrag } from './browser-mirror2-drag.js'
 import { mirror2AbsentFont, Mirror2FontStyle, patchMirror2FontSheet, mirror2RenderedFontReady, mirror2DocumentFontsReady, mirror2FontsHold, mirror2FontsWithin, mirror2HandoverOverdue } from './browser-mirror2-fonts.js'
 import { Mirror2SheetCache } from './browser-mirror2-sheets.js'
@@ -15,6 +15,7 @@ import { Mirror2RegionSlots } from './browser-mirror2-region-slots.js'
 import { mirror2AnimationClock, syncMirror2Animations } from './browser-mirror2-animations.js'
 import { newestCursor } from '../kernel-browser/page-cursor.js'
 import { browserHistoryEvent, historyShortcut } from '../kernel-browser/history-shortcut.js'
+import { mirrorChordKey, mirrorPageShortcut } from '../kernel-browser/page-shortcuts.js'
 import { browserTabShortcut, browserTabShortcutEvent } from '../kernel-browser/tab-strip-keys.js'
 import { supportsPointerCursor } from '../kernel-browser/mirror-policy.js'
 import { focusBeyond, isPaneKey, leavePageByPaneKey, pageKeyExit } from '../kernel-browser/page-key-exit.js'
@@ -25,11 +26,13 @@ import type { Mirror2RegionSend, Mirror2RegionSlot } from './browser-mirror2-reg
 import { Mirror2Wheel } from './browser-mirror2-wheel.js'
 import { WheelScrollAccumulator } from '../screenshot/wheel-scroll.js'
 import { Mirror2Navigation, documentModeOf, pressesMirrorLink, writeDocumentMode, type Mirror2HistorySave } from './browser-mirror2-navigation.js'
-import { browserLayoutDeltaProtocolVersion, webFeatureMinimumProtocolVersion } from '@chariox/kernel-transport/web-feature-protocol'
+import { anchorShift, scrollAnchors, type ScrollAnchor } from './scroll-anchor.js'
+import { browserChildSpliceProtocolVersion, browserLayoutDeltaProtocolVersion, webFeatureMinimumProtocolVersion } from '@chariox/kernel-transport/web-feature-protocol'
 import { notePageFrame, notePageSite, pageOfFrame, staysOnSite } from './mirror-input-page.js'
 import { Mirror2InputStale, aimOf, reaim, staleMirrorInput, type Aim } from './browser-mirror2-reaim.js'
-import type { HeldAction, NodeLocator, Pin } from './mirror-typing-hold.js'
+import type { HeldAction, NodeLocator, PagePoint, Pin } from './mirror-typing-hold.js'
 import { findNode, locateNode } from './mirror-locator.js'
+import { resolveMirror2ChildLists } from './browser-mirror2-child-lists.js'
 import type { Mirror2Action, Mirror2ContextMenuInfo, Mirror2ContextMenuRequest, Mirror2Form, Mirror2Op, Mirror2Packet, Mirror2Record, Mirror2Resource, Mirror2State, Mirror2Tile, Mirror2WirePacket } from './browser-mirror2-types.js'
 export * from './browser-mirror2-types.js'
 export { mirror2SandboxCsp, validateMirror2Packet, decodeMirror2Packet } from './browser-mirror2-security.js'
@@ -86,6 +89,7 @@ const CREDIT_BYTES = 96 * 1024 // wire bytes one window of typical packets may h
 const BULK_ACK_BYTES = 24 * 1024 // conservative threshold below the kernel's 32 KB bulk gate
 const IMAGE_HOLD_MS = 3000 // resource-quiet time after which a missing visible image stops holding the handover
 const FONT_HOLD_MS = 6000 // the same for fonts: a face that never materializes must not keep the native preview forever (MIRROR-ROBUST-ADOPT)
+const FIRST_FONTS_MS = 1000 // with no picture of the page on screen, its text waits at most this long for the page's own fonts
 const FONT_CHECK_MS = 3000 // one readiness check never waits longer than this on a face that is loading
 function mirror2ElementInViewport(frame: HTMLIFrameElement, doc: Document, element: Element, allowUnsizedImg: boolean): boolean {
   if (typeof element.getBoundingClientRect !== 'function') return true
@@ -152,6 +156,7 @@ const SPECIAL_KEYS = ['Tab', 'Enter', 'Escape', 'Backspace', 'Delete', 'ArrowLef
 const GRAPHEME_SEGMENTER = typeof Intl !== 'undefined' && typeof Intl.Segmenter === 'function'
   ? new Intl.Segmenter(undefined, { granularity: 'grapheme' })
   : null
+const SCROLL_ANCHORING = typeof CSS !== 'undefined' && CSS.supports?.('overflow-anchor', 'auto') === true
 const SHIFTED_KEYS = ['Enter', 'Tab', 'ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End']
 const SCROLL_KEYS = new Set(['Home', 'End', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', ' '])
 // Syncing kernel scroll positions must bypass page CSS `scroll-behavior: smooth` so the viewer
@@ -168,11 +173,18 @@ const isEditableElement = (el: Element | null): boolean => {
   const host = el.closest('[contenteditable]')
   return !!host && host.getAttribute('contenteditable') !== 'false'
 }
+const NON_TEXT_INPUT = new Set(['button', 'checkbox', 'color', 'file', 'hidden', 'image', 'radio', 'range', 'reset', 'submit'])
+const isTextEditableTarget = (el: Element): boolean =>
+  el.localName === 'textarea'
+  || (el.localName === 'input' && !NON_TEXT_INPUT.has(((el as HTMLInputElement).type || 'text').toLowerCase()))
+  || isEditableElement(el)
 // A plain physical key as the kernel's native key; shift keeps its meaning where it has one: a line break where Enter sends, back-tab, extending a range.
 type FocusBoundary = { refusedThrough: number; error?: unknown }
 const unaddressed = (action: Mirror2Input): boolean => action.kind === 'key' || action.kind === 'text' && !action.node_id
 const keyAction = (key: string, shiftKey: boolean): Mirror2Action | null =>
   key === ' ' && shiftKey ? { kind: 'key', key: 'Shift+Space' } : /^[^\p{C}]$/u.test(key) ? { kind: 'key', key } : SPECIAL_KEYS.includes(key) ? { kind: 'key', key: shiftKey && SHIFTED_KEYS.includes(key) ? `Shift+${key}` : key } : null
+// The keys the kernel takes with a Shift; with every other one Shift changes nothing.
+const shiftedKey = (key: string): Mirror2Action => ({ kind: 'key', key: [...SHIFTED_KEYS, 'Space', 'PageUp', 'PageDown'].includes(key) ? `Shift+${key}` : key })
 const touchFirst = (): boolean => globalThis.matchMedia?.('(pointer: coarse)').matches === true
 // Cloud undo/redo go to the kernel's editor as its own (Linux Chromium) chords, Control=2 and Shift=8,
 // as named mirror keys from protocol 530 (before: the document-bound display_input key with 517 modifiers).
@@ -183,6 +195,21 @@ const WHEEL_STEP_MAX = 10000
 // B3: the pointer's own actions (a hover move, a leave): the newest replaces a queued one, and nothing waits for them.
 const pointerOnly = (action: Mirror2Input): boolean => action.kind === 'move' || action.kind === 'leave'
 const HISTORY: Record<string, Chord> = { historyUndo: { kind: 'key', key: 'z', modifiers: 2 }, historyRedo: { kind: 'key', key: 'z', modifiers: 10 } }
+// A key kept with its modifiers for the video, as this copy sends it. Null: the copy has no such combination.
+const keptChord = ({ key, modifiers }: Chord): Mirror2Action | Chord | null => {
+  if (!modifiers) return { kind: 'key', key }
+  if (modifiers === 8) return shiftedKey(key)
+  const shift = (modifiers & 8) > 0
+  if (modifiers & 1) return null
+  if (/^z$/i.test(key)) return HISTORY[shift ? 'historyRedo' : 'historyUndo']!
+  if (shift) return null
+  if (key === 'Backspace' || key === 'Delete') return { kind: 'key', key: `Ctrl+${key}` }
+  return /^y$/i.test(key) ? HISTORY.historyRedo! : /^k$/i.test(key) ? { kind: 'key', key: 'k', modifiers: 2 } : key === 'Enter' ? { kind: 'key', key, modifiers: 2 } : null
+}
+// One letter is a key press, as when it is typed on the page: a page without a field of its own hears it too.
+// A key kept with its Shift for the video goes by the name it has here.
+const keptTyping = (action: Mirror2Action | Chord): Mirror2Action | Chord | null =>
+  action.kind === 'text' ? keyAction(action.text, false) ?? action : 'modifiers' in action ? keptChord(action) : action
 // Controls whose state the viewer's own UI commits (its popup or picker); protocol 492 `set` carries the result.
 const PICKED = new Set('date time datetime-local month week color range'.split(' '))
 const LIVE_PICKED = new Set(['range', 'color'])
@@ -203,7 +230,7 @@ const isInputRangeChord = (e: KeyboardEvent): boolean => {
     if (ctrlKey && !metaKey && !altKey && /^[abefnp]$/i.test(key)) return true
     return false
   }
-  return key === 'PageUp' || key === 'PageDown'
+  return false
 }
 type AdoptedSheetSlot = { raw: string; rendered: string; sheet: CSSStyleSheet }
 type Styled = { kind: 'css' | 'attr'; raw: string; node: Element; keys: string[]; fontStyle?: Mirror2FontStyle } | { kind: 'adopted'; raw: string[]; node: Document | ShadowRoot; keys: string[]; adopted?: AdoptedSheetSlot[] }
@@ -249,6 +276,9 @@ async function digest(bytes: Uint8Array): Promise<string> {
 
 export type Mirror2Timing = { stage: string; duration_ms: number; ended_ms: number }
 
+const ANCHOR_SPACE = ['margin-top', 'margin-right', 'margin-bottom', 'margin-left', 'padding-top', 'padding-right', 'padding-bottom', 'padding-left']
+const ANCHOR_PLACE = [...ANCHOR_SPACE, 'top', 'right', 'bottom', 'left', 'width', 'height', 'min-width', 'min-height', 'max-width', 'max-height', 'transform', 'translate', 'rotate', 'scale']
+
 export class BrowserMirror2Renderer {
   private navigation: Mirror2Navigation
   get frame(): HTMLIFrameElement { return this.navigation.frame }
@@ -289,13 +319,8 @@ export class BrowserMirror2Renderer {
   private clearTiles = new Set<string>()
   private selects: Array<[Element, Mirror2Form]> = []
   private states: Element[] = [] // UA state to apply once this packet's DOM is attached
-  // The root's scrollbar gutter is read again only after a change that can alter it (Y5: reading it on every packet restyled
-  // and relaid out the whole copy, many times a second, while a page's scroll animations ran).
-  private gutterStale = true
-  private gutterSheetsStale = true
-  private gutterRelational: RelationalGutter[] = [] // per document, :has() rules that can change its gutter
-  private elementsChanged = false // this packet changed elements, form or UA state (a :has() rule may match differently)
-  private gutterViewport = '' // the page size (CSS px) the gutter was read at: a resize can switch the page's media rules
+  private gutters = new Map<string, Mirror2Gutter>() // per document, the scrollbar room the kernel measured
+  private guttersStale = false // a room was reported, or a document that has one was written again
   private targeted = new WeakMap<Document, Element>() // per document, the element its fragment names (`:target`)
   private frameDocuments = new Set<string>() // frame document records (protocol 503: each has its own fragment)
   private clocksUnread = 0; private clocksAt = 0 // animation clocks received and not yet applied, and when they came
@@ -356,8 +381,12 @@ export class BrowserMirror2Renderer {
   private selectionFailure = false
   private leavesPage = pageKeyExit()
   private pointerDown = false // a held viewer gesture owns its range, even between input receipts
-  private releasePointer = (): void => {
+  /** Where a primary press that is still down began in this page, for the view that replaces it before the button comes up. */
+  pressedAt: { x: number; y: number; screenX: number; screenY: number; view: Window | null } | undefined
+  private releasePointer = (event?: Event): void => {
     this.pointerDown = false
+    // The press itself takes the focus from the viewer's window into the copy: that blur does not end it.
+    if (event?.type !== 'blur') this.pressedAt = undefined
     for (const [id, hold] of [...this.pickedHold]) if (hold.pending === 0) this.schedulePickedHoldReconcile(id)
     this.settleFocus()
   }
@@ -378,6 +407,7 @@ export class BrowserMirror2Renderer {
   /** Row 662: invoked when a right-click was not consumed by the page's own contextmenu handler. */
   onContextMenu?: (request: Mirror2ContextMenuRequest) => void
   private selectionWithheld: { selection: Mirror2Packet['selection']; key: string } | undefined // a packet's selection withheld while inputs or focus hold were active
+  private childLists: Map<string, readonly string[]> = new Map() // row 2007: the last long lists of children, as the machine remembers them
   private resetSerial = 0 // local only: IDs and cached focus never cross a snapshot
   private queue: Array<{ serial: number; resetSerial: number; action: Mirror2Input; epoch: { sequence: number; document_id: string }; aim?: Aim; region?: Mirror2RegionSend; localEchoId?: string; onReply?: (reply: unknown) => void; pickedHoldId?: string; optionHoldId?: string; checkedEchoIds?: string[] }> = []
   private localEcho: { id: string; baseValue: string; baseStart: number | null; baseEnd: number | null; expectedValue: string; expectedCaret: number; count: number; pending: number; superseded?: boolean; deadline?: number; timer: ReturnType<typeof setTimeout> | undefined } | null = null
@@ -535,7 +565,7 @@ export class BrowserMirror2Renderer {
   private deferredFlushTimer: ReturnType<typeof setTimeout> | undefined
   private atRestAnchor: { base: [number, number]; timer: ReturnType<typeof setTimeout> } | null = null
   private scrollCooldownSuppressed = false // after a click/key handoff: the in-flight scroll_to answer ends viewer ownership at once
-  private wheel = new Mirror2Wheel(fn => requestAnimationFrame(fn), handle => cancelAnimationFrame(handle))
+  private wheel = new Mirror2Wheel(fn => requestAnimationFrame(fn), handle => cancelAnimationFrame(handle), doc => this.placeKept && doc === this.doc)
   private scrollPendingForDoc(): boolean {
     return [...this.scrollReplies].some(q => q.epoch.document_id === this.documentId)
       || this.queue.some(q => q.action.kind === 'scroll_to' && q.epoch.document_id === this.documentId)
@@ -567,7 +597,7 @@ export class BrowserMirror2Renderer {
   }
   // Keys typed while a navigation holds the previous page (inert, or waiting for the next one: nothing takes them) wait
   // for the new copy and go to its focus in order, as typing ahead of a page load does natively.
-  private typeAhead: Array<{ action: Mirror2Action; at: number; page: string | undefined }> = []
+  private typeAhead: Array<{ action: Mirror2Action | Chord; at: number; page: string | undefined }> = []
   private paintedAt = -Infinity
   private typedAhead(event: KeyboardEvent): boolean {
     if (this.disposed || event.ctrlKey || event.metaKey || event.altKey || event.isComposing) return false
@@ -595,7 +625,17 @@ export class BrowserMirror2Renderer {
   seenDocument?: () => string | undefined
   /** A click kept on the previous page goes to the new copy first: the keys typed after it wait until it is replayed or dropped. */
   typeAheadGate?: () => boolean
+  /** Typing for this document from before it was on screen: goes to its focus ahead of what is typed on it. */
+  typeFor(document_id: string, action: Mirror2Action | Chord): void {
+    const named = keptTyping(action)
+    // The copy has no name for this combination: sent as it is, it would arrive as an undo.
+    if (!named) { this.onInputDropped?.('chord'); return }
+    this.typeAhead.push({ action: named, at: performance.now(), page: document_id })
+    this.flushTypeAhead()
+  }
   releaseTypeAhead(): void { if (this.typeAhead.length) this.flushTypeAhead() }
+  /** The page stays a video and gets no copy: what waited for this copy leaves with the page it was typed on, in order. */
+  takeTypeAhead(): Array<{ action: Mirror2Action | Chord; page: string | undefined }> { return this.typeAhead.splice(0) }
   private flushTypeAhead(): void {
     const now = performance.now()
     const fresh = this.typeAhead.filter(key => now - key.at < 15_000)
@@ -1382,21 +1422,37 @@ export class BrowserMirror2Renderer {
       if (!(error instanceof Mirror2InputStale) || this.disposed) throw error
       const again = this.retrying.then(async () => {
         if (!['click', 'focus', 'blur', 'set', 'text', 'key'].includes(next.action.kind)) throw error
-        await new Promise<void>(resolve => { const done = () => { clearTimeout(timer); this.appliedWaiters.delete(done); resolve() }, timer = setTimeout(done, this.staleWaitMs); this.appliedWaiters.add(done); if (this.sequence > next.epoch.sequence) done() })
-        if (this.disposed) throw error
-        // Nothing newer was applied (the kernel's copy is not on its way): a repeat would be refused the same way.
-        if (this.sequence <= next.epoch.sequence) { this.onInputDropped?.('no_newer_copy'); throw error }
-        const epoch = { sequence: this.sequence, document_id: this.documentId }
-        let action = next.action
-        if (!staysOnSite(next.epoch.document_id, epoch.document_id)) { this.onInputDropped?.('other_site'); throw error }
-        // A click is aimed at what the person saw: nothing proves a look-alike in another document is that link.
-        if (next.aim && next.action.kind === 'click' && epoch.document_id !== next.epoch.document_id) { this.onInputDropped?.('document'); throw error }
-        if (next.aim) {
-          const target = this.doc ? reaim(this.doc, next.aim, action.kind === 'click') : 'gone', id = typeof target === 'string' ? undefined : this.ids.get(target.element)
-          if (typeof target === 'string' || !id) { this.onInputDropped?.(`${typeof target === 'string' ? target : 'unmapped'}_${next.aim.tag.replace(/[^a-z]/g, '')}${next.aim.anchor ? '_in_' + next.aim.anchor.tag.replace(/[^a-z]/g, '') : ''}`); throw error } // the target is gone or ambiguous: the input ends here, unreported
-          action = { ...action, node_id: id, ...(target.x === undefined ? {} : { x: target.x, y: target.y }) } as Mirror2Input
-        } // a key or text without a target goes to the focus of the document the kernel has now, as typing ahead of a reload does natively
-        return await this.send(action, epoch, undefined, true)
+        let seenSeq = next.epoch.sequence
+        let lastError: unknown = error
+        const maxRetries = 4
+        for (let attempt = 1; attempt <= maxRetries; attempt++) {
+          await new Promise<void>(resolve => { const done = () => { clearTimeout(timer); this.appliedWaiters.delete(done); resolve() }, timer = setTimeout(done, this.staleWaitMs); this.appliedWaiters.add(done); if (this.sequence > seenSeq) done() })
+          if (this.disposed) throw lastError
+          // Nothing newer was applied (the kernel's copy is not on its way): a repeat would be refused the same way.
+          if (this.sequence <= seenSeq) { this.onInputDropped?.('no_newer_copy'); throw lastError }
+          const epoch = { sequence: this.sequence, document_id: this.documentId }
+          seenSeq = epoch.sequence
+          let action = next.action
+          if (!staysOnSite(next.epoch.document_id, epoch.document_id)) { this.onInputDropped?.('other_site'); throw lastError }
+          // A click is aimed at what the person saw: nothing proves a look-alike in another document is that link.
+          // When a click on a text field waited across a same-site page change, focus that field without pressing it so typing behind it still lands there.
+          const crossDocumentClick = Boolean(next.aim && next.action.kind === 'click' && epoch.document_id !== next.epoch.document_id)
+          if (next.aim) {
+            const target = this.doc ? reaim(this.doc, next.aim, action.kind === 'click') : 'gone', id = typeof target === 'string' ? undefined : this.ids.get(target.element)
+            if (crossDocumentClick) {
+              if (typeof target === 'string' || !id || !isTextEditableTarget(target.element)) { this.onInputDropped?.('document'); throw lastError }
+              action = { kind: 'focus', node_id: id }
+            } else {
+              if (typeof target === 'string' || !id) { this.onInputDropped?.(`${typeof target === 'string' ? target : 'unmapped'}_${next.aim.tag.replace(/[^a-z]/g, '')}${next.aim.anchor ? '_in_' + next.aim.anchor.tag.replace(/[^a-z]/g, '') : ''}`); throw lastError } // the target is gone or ambiguous: the input ends here, unreported
+              action = { ...action, node_id: id, ...(target.x === undefined ? {} : { x: target.x, y: target.y }) } as Mirror2Input
+            }
+          } // a key or text without a target goes to the focus of the document the kernel has now, as typing ahead of a reload does natively
+          try { return await this.send(action, epoch, undefined, attempt === maxRetries) } catch (retryError) {
+            if (!(retryError instanceof Mirror2InputStale) || this.disposed) throw retryError
+            lastError = retryError
+          }
+        }
+        throw lastError
       })
       this.retrying = again.catch(() => {})
       return again
@@ -1463,26 +1519,14 @@ export class BrowserMirror2Renderer {
   }
   // The kernel's focus in the viewer: the viewer page's own control outside the mirror keeps its focus.
   private syncGutters(): void {
-    const sheetsChanged = this.gutterSheetsStale
-    this.gutterStale = false
-    this.gutterSheetsStale = false
-    this.gutterRelational = []
-    for (const d of [this.doc, ...[...this.frameDocuments].map(id => this.dom.get(id) as Document | undefined)]) { if (d?.nodeType !== 9) continue; const relational = syncNativeScrollbarGutter(d, sheetsChanged, d === this.doc ? this.frame : undefined); if (relational) this.gutterRelational.push(relational) }
-  }
-  private focusMovedLocally(): void {
-    if (this.disposed || this.gutterStale || !this.gutterRelational.some(relational => relational.changed())) return
-    if (this.navigation.holding) this.gutterStale = true; else this.syncGutters()
+    this.guttersStale = false
+    for (const doc of [this.doc, ...[...this.frameDocuments].map(id => this.dom.get(id) as Document | undefined)]) {
+      if (doc?.nodeType === 9) applyScrollbarRoom(doc, this.gutters.get(this.ids.get(doc) ?? '') ?? NO_GUTTER, doc === this.doc ? this.frame : undefined)
+    }
   }
   private takeFocus(id: string | null): void {
     if (!this.interactive) return
-    const was = this.active(), wasRing = was?.matches(':focus-visible') === true
     this.focusElement(id)
-    // A root `:has(:focus)` rule follows focus, which no element op carries: once focus is applied its gutter rules are asked
-    // again (a navigation still preparing its copy settles the gutter with its own next packet).
-    const now = this.active()
-    if ((now !== was || (now?.matches(':focus-visible') === true) !== wasRing) && !this.gutterStale && this.gutterRelational.some(relational => relational.changed())) {
-      if (this.navigation.holding) this.gutterStale = true; else this.syncGutters()
-    }
   }
   private focusElement(id: string | null): void {
     const outside = this.frame.ownerDocument.activeElement, elsewhere = !!outside && outside !== this.frame && outside !== this.frame.ownerDocument.body
@@ -1917,15 +1961,36 @@ export class BrowserMirror2Renderer {
   }
   private targetScrolling(target: Node): boolean { return this.targetScrollRemainingMs(target) > 0 }
   private rootScrolling(): boolean { return this.doc ? this.targetScrolling(this.doc) : performance.now() - this.localRootScrollAt < 500 || !this.kernelOwnsScroll && ([...this.rootScrollReplies].some(q => q.epoch.document_id === this.documentId) || this.queue.some(q => q.action.kind === 'scroll_to' && q.action.node_id === null && q.epoch.document_id === this.documentId)) }
-  // While the viewer owns root scroll, capture topmost in-flow viewport anchors before applying DOM/CSS deltas
-  // so above-the-fold insertions or resizes (e.g. ads) keep visible content stationary like native scroll anchoring.
-  private pickScrollAnchors(doc: Document, packetOps?: readonly Mirror2Op[]): Array<{ el: Element; top: number }> {
+  // While the viewer owns root scroll, what is in view stays where it is when something above it changes (an ad), by
+  // Chrome's own rules: Chrome does it (scroll anchoring) while `placeKept`. At rest the kernel's position holds, and a late
+  // picture or font must not turn into user input.
+  private placeKept = false
+  private refusesAnchoring(html: Element): boolean {
+    const id = this.ids.get(html), authored = id ? this.styled.get(`${id}#style`) : undefined
+    return authored?.kind === 'attr' && /\boverflow-anchor\s*:\s*none\b/i.test(authored.raw)
+  }
+  private scrollAnchoring(doc: Document): void {
+    const html = doc.documentElement
+    if (doc === this.doc && this.placeKept && !this.refusesAnchoring(html)) html.style.removeProperty('overflow-anchor')
+    else html.style.setProperty('overflow-anchor', 'none', 'important')
+  }
+  private keepPlace(on: boolean): void {
+    if (!this.doc || this.placeKept === on) return
+    this.placeKept = on; this.scrollAnchoring(this.doc)
+  }
+  private placeTimer: ReturnType<typeof setTimeout> | undefined
+  // On while the viewer's root scroll leads, off by itself once it has come to rest.
+  private keepPlaceWhileScrolling(): void {
+    clearTimeout(this.placeTimer); this.placeTimer = undefined
+    const left = SCROLL_ANCHORING && this.doc && !this.disposed ? this.targetScrollRemainingMs(this.doc) : 0
+    this.keepPlace(left > 0)
+    if (left > 0) this.placeTimer = setTimeout(() => this.keepPlaceWhileScrolling(), Math.ceil(left))
+  }
+  // A browser without scroll anchoring (Safari): the anchors Chrome would choose, before DOM/CSS deltas are applied.
+  private pickScrollAnchors(doc: Document, packetOps?: readonly Mirror2Op[]): readonly ScrollAnchor[] {
     const view = doc.defaultView, html = doc.documentElement, body = doc.body
     if (!view || !html || !body || view.scrollY <= 0) return []
-    const htmlId = this.ids.get(html), htmlAuthored = htmlId ? this.styled.get(`${htmlId}#style`) : undefined
-    if (htmlAuthored?.kind === 'attr' && /\boverflow-anchor\s*:\s*none\b/i.test(htmlAuthored.raw)) return []
-    const vw = view.innerWidth, vh = view.innerHeight
-    if (!(vw > 0 && vh > 0) || typeof doc.elementsFromPoint !== 'function') return []
+    if (this.refusesAnchoring(html)) return []
     const packetScrollTargets = new Set<Element>()
     for (const op of packetOps ?? []) {
       if (op.op === 'scroll') {
@@ -1933,54 +1998,54 @@ export class BrowserMirror2Renderer {
         if (node?.nodeType === 1) packetScrollTargets.add(node as Element)
       }
     }
-    const isNestedScroller = (node: Element, st: CSSStyleDeclaration): boolean => {
-      if (node === html || node === body) return false
+    // A box that scrolls on its own is an anchor only as a whole: a scroll inside it is no shift of the page.
+    const scrollsItself = (node: Element, st: CSSStyleDeclaration): boolean => {
+      if (node === body) return false
       if (this.deferred.has(node) || packetScrollTargets.has(node)) return true
       const oy = st.overflowY
       if (oy === 'scroll') return true
       if ((oy === 'auto' || oy === 'overlay') && (node.scrollTop !== 0 || node.scrollHeight > node.clientHeight + 1)) return true
-      if (oy === 'hidden' && node.scrollTop !== 0) return true
-      return false
+      return oy === 'hidden' && node.scrollTop !== 0
     }
-    const anchors: Array<{ el: Element; top: number }> = [], seen = new Set<Element>()
     html.style.removeProperty('overflow-anchor')
     try {
-      if (view.getComputedStyle(html).overflowAnchor === 'none') return []
-      const yRatios = [0.1, 0.22, 0.36, 0.52], xRatios = [0.5, 0.25, 0.75]
-      for (const yr of yRatios) {
-        if (anchors.length >= 3) break
-        const py = Math.min(vh - 1, Math.max(1, Math.round(vh * yr)))
-        for (const xr of xRatios) {
-          if (anchors.length >= 3) break
-          const px = Math.min(vw - 1, Math.max(1, Math.round(vw * xr)))
-          for (const el of doc.elementsFromPoint(px, py)) {
-            if (el === html || el === body) continue
-            // Keep root anchors outside independently scrolling descendants by stepping up to the
-            // outermost nested scroller box so inner feed scrolls do not look like root layout shifts.
-            let candidate = el
-            for (let up = el.parentElement, depth = 0; up && up !== html && up !== body && depth < 64; up = up.parentElement, depth++) {
-              if (isNestedScroller(up, view.getComputedStyle(up))) candidate = up
-            }
-            if (seen.has(candidate)) break
-            let excluded = false
-            for (let cur: Element | null = candidate, depth = 0; cur && cur !== html && depth < 64; cur = cur.parentElement, depth++) {
-              const st = view.getComputedStyle(cur)
-              if (st.overflowAnchor === 'none' || st.position === 'fixed' || st.position === 'sticky' || st.position === 'absolute') { excluded = true; break }
-            }
-            if (excluded) continue
-            const rect = candidate.getBoundingClientRect()
-            if (!(rect.width > 0 && rect.height > 0) || rect.bottom <= 0 || rect.top >= vh) continue
-            seen.add(candidate)
-            anchors.push({ el: candidate, top: rect.top })
-            break
-          }
-        }
-      }
+      return view.getComputedStyle(html).overflowAnchor === 'none' ? [] : scrollAnchors(doc, scrollsItself)
     } finally {
       html.style.setProperty('overflow-anchor', 'none', 'important')
     }
-    anchors.sort((a, b) => (a.top >= 0 ? 0 : 1) - (b.top >= 0 ? 0 : 1) || (a.top >= 0 ? a.top - b.top : b.top - a.top))
-    return anchors
+  }
+  // For a browser without scroll anchoring (Safari). Chrome follows a height change above the text only while nothing between the
+  // text and the page got another place or size of its own, and no box above it left or entered the flow (a header that becomes
+  // fixed): CSS Scroll Anchoring, suppression triggers.
+  // Reads the state before the packet; the result tells for an anchor whether the packet changed it.
+  private anchorSuppression(anchors: readonly ScrollAnchor[], ops: readonly Mirror2Op[] | undefined): (anchor: ScrollAnchor['node']) => boolean {
+    if (!anchors.length || !ops?.some(op => op.op === 'attr' || op.op === 'css' || op.op === 'adopted')) return () => false
+    const styleOf = (el: Element) => el.ownerDocument.defaultView!.getComputedStyle(el)
+    // The computed value, not the used one: a box of automatic height grows with its content and has not changed itself.
+    const place = (el: Element): string => {
+      const map = el.computedStyleMap?.()
+      if (map) return ANCHOR_PLACE.map(name => String(map.get(name) ?? '')).join('|')
+      const style = styleOf(el)
+      return ANCHOR_SPACE.map(name => style.getPropertyValue(name)).join('|')
+    }
+    const outOfFlow = (el: Element): boolean => { const { position } = styleOf(el); return position === 'absolute' || position === 'fixed' }
+    const above = (node: Node): Element | null => node.parentElement ?? (node.getRootNode() as ShadowRoot).host ?? null
+    const path = (node: Element | Text): Element[] => { const out: Element[] = []; for (let cur = node.nodeType === 1 ? node as Element : above(node); cur && out.length < 64; cur = above(cur)) out.push(cur); return out }
+    const places = new Map<Element, string>(), flow = new Map<Element, boolean>()
+    for (const { node } of anchors) for (const cur of path(node)) if (!places.has(cur)) places.set(cur, place(cur))
+    // The boxes before the text, the page's own first: a header stands there, seldom deep.
+    let level: Element[] = []
+    for (const cur of path(anchors[0]!.node).reverse()) for (let before = cur.parentElement?.firstElementChild; before && before !== cur && level.length < 100; before = before.nextElementSibling) level.push(before)
+    for (let depth = 0; depth < 4 && level.length && flow.size < 200; depth++) {
+      const next: Element[] = []
+      for (const el of level) {
+        if (flow.size >= 200) break
+        flow.set(el, outOfFlow(el))
+        for (let child = el.firstElementChild; child && next.length < 200; child = child.nextElementSibling) next.push(child)
+      }
+      level = next
+    }
+    return anchor => path(anchor).some(cur => places.has(cur) && places.get(cur) !== place(cur)) || [...flow].some(([el, was]) => el.isConnected && outOfFlow(el) !== was)
   }
   private clearDeferredScrollFlush(): void {
     if (this.deferredFlushTimer !== undefined) { clearTimeout(this.deferredFlushTimer); this.deferredFlushTimer = undefined }
@@ -2057,6 +2122,7 @@ export class BrowserMirror2Renderer {
     this.deferredRoot = null
     this.clearDeferredScrollFlush()
     this.scrollCooldownSuppressed = false
+    this.keepPlaceWhileScrolling()
   }
   private applyElementScroll(element: Element, x: number, y: number): void {
     const doc = (element as Node).nodeType === 9 ? element as unknown as Document : element === element.ownerDocument.documentElement ? element.ownerDocument : null
@@ -2233,6 +2299,12 @@ export class BrowserMirror2Renderer {
       pressed = hit ? { el: hit.el, box: hit.el.getBoundingClientRect(), interactive: interactiveOf(hit.el) } : null
       const wantsDrag = hit && (e.pointerType === 'touch' ? touchDrags(hit.el) : forwardsDrag(doc, hit.el, e.clientX, e.clientY))
       nativePress = wantsDrag ? pageDragPoint(doc, this.frame, e.clientX, e.clientY) : null
+      const place = e.pointerType === 'touch' || e.ctrlKey || e.metaKey || e.altKey || e.shiftKey ? null : pageDragPoint(doc, this.frame, e.clientX, e.clientY)
+      this.pressedAt = place ? { ...place, screenX: e.screenX, screenY: e.screenY, view: doc.defaultView } : undefined
+      // Row 1448: the button is down and a click may follow. The kernel's page gets the pointer's place now, as an ordinary
+      // hover, so the place is looked up and the page's hover is drawn before the release. Nothing is pressed here.
+      // Buttons too: a press on one may become a drag, which is sent at the release.
+      if (hit && e.pointerType === 'mouse') this.enqueue({ kind: 'move', node_id: hit.id, ...offset(hit.el, e) })
       if (nativePress) {
         e.preventDefault()
         this.arrestLocalScroll()
@@ -2388,7 +2460,10 @@ export class BrowserMirror2Renderer {
       const at = offset(hit.el, event as MouseEvent, box)
       const checkedEchoIds = this.applyCheckedEcho(hit.el, true, directToggle)
       this.focusLabeledControl(hit.el)
-      clearMousePress(); this.pointerFocus = null; this.pressed = [(event as MouseEvent).clientX, (event as MouseEvent).clientY]; this.handoffScrollToKernel(); this.enqueue({ kind: 'click', node_id: hit.id, ...at }, undefined, undefined, undefined, undefined, checkedEchoIds)
+      clearMousePress(); this.pointerFocus = null; this.pressed = [(event as MouseEvent).clientX, (event as MouseEvent).clientY]; this.handoffScrollToKernel()
+      // A hover that has not left yet would only hold up the click, which names the place itself.
+      if (this.queue.length) this.queue = this.queue.filter(entry => !pointerOnly(entry.action))
+      this.enqueue({ kind: 'click', node_id: hit.id, ...at }, undefined, undefined, undefined, undefined, checkedEchoIds)
     })
     // Protocol 492: focus transitions and committed control state, not inferred from clicks or keys.
     on('focusin', event => {
@@ -2426,9 +2501,6 @@ export class BrowserMirror2Renderer {
     })
     on('input', this.pickedInput)
     on('change', this.committed)
-    // A root `:has(:focus)` rule follows a focus the person's click took in the copy before the kernel confirms it (the confirming
-    // packet then changes nothing): the recorded gutter rules are asked again after each local focus change.
-    on('focusin', () => this.focusMovedLocally()); on('focusout', () => queueMicrotask(() => this.focusMovedLocally()))
     on('mousedown', event => {
       this.clearSelectAllContextMenuSuppression()
       const button = (event as MouseEvent).button
@@ -2529,7 +2601,7 @@ export class BrowserMirror2Renderer {
     })
     on('scroll', this.scrolled)
     // An on-screen keyboard may report Shift while it only capitalises the next letter: there Shift+Enter needs a Shift key press.
-    let shiftPressed = false
+    let shiftPressed = false, repeated: ReturnType<typeof keyAction> = null
     on('keyup', event => { if ((event as KeyboardEvent).key === 'Shift') shiftPressed = false })
     on('keydown', event => {
       const { key, shiftKey, ctrlKey, metaKey, altKey, isComposing, keyCode } = event as KeyboardEvent
@@ -2539,7 +2611,8 @@ export class BrowserMirror2Renderer {
       }
       // Keys while composing belong to the viewer's IME (candidates, confirmation); its range is
       // not the kernel's either. The committed text travels on compositionend.
-      if (isComposing || keyCode === 229) return
+      repeated = null
+      if (event.defaultPrevented || isComposing || keyCode === 229) return
       this.clearSelectAllContextMenuSuppression()
       if (isPaneKey(event as KeyboardEvent)) { event.preventDefault(); leavePageByPaneKey(this.frame); return }
       if (this.leavesPage(event as KeyboardEvent)) { event.preventDefault(); focusBeyond(this.frame, shiftKey); return }
@@ -2549,22 +2622,17 @@ export class BrowserMirror2Renderer {
       if (direction) { event.preventDefault(); this.container.dispatchEvent(new CustomEvent(browserHistoryEvent, { bubbles: true, detail: direction })); return }
       this.flushRangeSync()
       const active = this.active()
-      // Modified navigation chords (Ctrl/Alt/Meta+Arrows/Home/End/Page) and PageUp/PageDown
+      // Modified navigation chords (Ctrl/Alt/Meta+Arrows/Home/End/Page)
       // move a contenteditable caret natively in the viewer; sync the resulting collapsed caret
       // to the kernel on the next tick or ahead of the next input/delta.
-      if (isEditableElement(active) && EDITABLE_NAV_KEYS.has(key) && (ctrlKey || metaKey || altKey || key === 'PageUp' || key === 'PageDown')) {
+      if (isEditableElement(active) && EDITABLE_NAV_KEYS.has(key) && (ctrlKey || metaKey || altKey)) {
         this.markEditableCaret(doc)
         return
       }
       this.syncRange()
       if (ctrlKey || metaKey || altKey) {
-        const chord: Chord | undefined = altKey ? undefined
-          : /^z$/i.test(key) ? HISTORY[shiftKey ? 'historyRedo' : 'historyUndo']
-          : ctrlKey && !shiftKey && /^y$/i.test(key) ? HISTORY.historyRedo
-          : !shiftKey && /^k$/i.test(key) ? { kind: 'key', key: 'k', modifiers: 2 }
-          : !shiftKey && key === 'Enter' ? { kind: 'key', key: 'Enter', modifiers: 2 }
-          : undefined
-        if (chord) { event.preventDefault(); this.rangeHold = null; if (chord === HISTORY.historyUndo || chord === HISTORY.historyRedo) this.supersedeLocalEcho(); this.enqueue(chord); return }
+        const chord = mirrorPageShortcut(event as KeyboardEvent)
+        if (chord) { event.preventDefault(); this.syncSelection(doc); this.rangeHold = null; this.supersedeLocalEcho(); this.enqueue(chord); return }
         if ((ctrlKey || metaKey) && !altKey && !shiftKey && /^a$/i.test(key)) this.markSelectAllContextMenuSuppression()
         if (isTextRangeField(active) && isInputRangeChord(event as KeyboardEvent)) this.markRangeSync(active)
         return
@@ -2572,16 +2640,27 @@ export class BrowserMirror2Renderer {
       // A select or picker keeps its keys (typeahead, arrows, its popup): the committed state goes as `set`.
       // Segmented temporal inputs (date/time/datetime-local/month/week) also keep Tab/Shift+Tab for internal sub-fields.
       if (active && picked(active) && key !== 'Enter' && (key !== 'Tab' || segmentedPicked(active))) return
-      // Page keys scroll the viewer's own copy natively; the scroll listener sends the position.
+      // Page keys scroll a non-editable viewer copy natively; inside text/editable fields they
+      // travel in key-queue order behind in-flight typed letters so Shift+PageUp selects every
+      // letter typed before it instead of the viewer's unconfirmed subset.
       // Ordinary physical keys use the existing native key path. Page keydown
       // handlers (including deferred search widgets) run before insertion.
       // Paste and IME keep beforeinput/composition's committed text path.
+      const editablePageKey = (key === 'PageUp' || key === 'PageDown') && Boolean(active && (
+        active.localName === 'textarea'
+        || (active.localName === 'input' && ['', 'text', 'search', 'email', 'url', 'password', 'tel', 'number'].includes(((active as HTMLInputElement).type || 'text').toLowerCase()))
+        || isEditableElement(active)
+      ))
       const action = keyAction(key, shiftKey && (key !== 'Enter' || shiftPressed || !touchFirst()))
+        ?? (editablePageKey ? { kind: 'key' as const, key: shiftKey ? `Shift+${key}` : key } : null)
+      // While macOS offers a held key's other letters (é for e) it types no repeats: only one that it does type goes out (beforeinput).
+      if (action?.kind === 'key' && (event as KeyboardEvent).repeat && [...key].length === 1 && key !== ' ' && (isTextRangeField(active) || isEditableElement(active)) && /Mac/.test(navigator.platform)) { repeated = action; return }
       if (action) {
         event.preventDefault()
         // Any forwarded key may scroll the kernel's page (Space, arrows, a focus jump): the kernel owns scroll from here.
         this.handoffScrollToKernel()
         this.rangeHold = null
+        if (editablePageKey) this.supersedeLocalEcho()
         const echoed = this.applyLocalEcho(active, action)
         const checkedEchoIds = !echoed && action.kind === 'key' && action.key === ' ' ? this.applyCheckedEcho(active, false) : undefined
         if (!echoed && this.localEcho && this.localEcho.pending === 0) this.scheduleLocalEchoReconcile(180)
@@ -2589,7 +2668,6 @@ export class BrowserMirror2Renderer {
       } else {
         // Settle any active wheel glide before Chromium's native PageDown/PageUp scroll starts from here.
         if (key === 'PageDown' || key === 'PageUp') this.wheel.settle()
-        if (isTextRangeField(active) && isInputRangeChord(event as KeyboardEvent)) this.markRangeSync(active)
       }
     })
     let composed: string | null = null
@@ -2615,6 +2693,10 @@ export class BrowserMirror2Renderer {
       if (input.inputType === 'insertLineBreak' || input.inputType === 'insertParagraph') { this.flushRangeSync(); this.syncRange(); this.syncSelection(doc); this.rangeHold = null; this.supersedeLocalEcho(); this.enqueue({ kind: 'key', key: 'Enter' }); return }
       const data = input.data ?? (input.inputType.startsWith('insertFromPaste') || input.inputType === 'insertFromDrop' ? input.dataTransfer?.getData('text/plain') : null)
       if (data === composed || !data) return
+      if (repeated?.kind === 'key' && input.inputType === 'insertText' && data === repeated.key) {
+        this.handoffScrollToKernel(); this.rangeHold = null
+        this.enqueue(repeated, this.applyLocalEcho(this.active(), repeated)); return
+      }
       this.flushRangeSync(); this.syncRange(); this.syncSelection(doc); this.rangeHold = null
       const chunks = this.textChunks(data)
       const echoed = chunks.length ? this.applyLocalTextEcho(this.active(), data, chunks.length) : undefined
@@ -2744,7 +2826,7 @@ export class BrowserMirror2Renderer {
     const at = performance.now()
     this.localScrollAt = at; this.kernelOwnsScroll = false; this.scrollCooldownSuppressed = false; this.scrollTargets.add(target)
     this.localScrollByTarget.set(target, at); this.kernelOwnsByTarget.set(target, false)
-    if (target === this.doc) this.localRootScrollAt = at
+    if (target === this.doc) { this.localRootScrollAt = at; this.keepPlaceWhileScrolling() }
     // Flush the first scroll in a frame via microtask (avoiding an extra +16.7ms rAF delay after
     // Mirror2Wheel's own rAF step), then pace follow-up scrolls within the same frame to the next rAF.
     if (!this.scrollFrame && !this.scrollFlushQueued) {
@@ -2859,9 +2941,16 @@ export class BrowserMirror2Renderer {
   }
   private clearPlaceholders(): void { for (const url of this.placeholders.values()) URL.revokeObjectURL(url); this.placeholders.clear() }
   private keysOf(raw: string): string[] { return [...raw.matchAll(resourcePattern)].map(m => m[1]!) }
-  private async addResource(resource: Mirror2Resource): Promise<void> {
+  private async addResource(resource: Mirror2Resource, ops?: Mirror2Op[]): Promise<void> {
     const bytes = bytesOf(resource.data_base64)
     if (await digest(bytes) !== resource.resource_id) throw Error('mirror resource digest')
+    // A tile can disappear on the same update that inserts its replacement.
+    // Avoid a separate blob fetch before that image can paint.
+    if (resource.mime_type === 'image/png' && resource.data_base64.length <= BULK_ACK_BYTES && this.counts.tile > 0 &&
+      ops?.some(op => op.op === 'children' && op.nodes.some(node => node.tag === 'img' && node.res === resource.key))) {
+      this.setResource(resource, `data:image/png;base64,${btoa(atob(resource.data_base64))}`)
+      return
+    }
     const blob = new Blob([bytes as Uint8Array<ArrayBuffer>], { type: resource.mime_type })
     if (resource.mime_type.startsWith('font/')) this.fontCache.remember(resource.resource_id, blob)
     this.setResource(resource, resource.mime_type === 'image/svg+xml' ? `data:image/svg+xml;base64,${resource.data_base64}` : URL.createObjectURL(blob))
@@ -2891,7 +2980,7 @@ export class BrowserMirror2Renderer {
   }
   private restyle(entry: Styled): void {
     if (entry.kind === 'css') { if (entry.fontStyle) entry.fontStyle.paint(text => this.substitute(text)); else entry.node.textContent = this.substitute(entry.raw) }
-    else if (entry.kind === 'attr') { entry.node.setAttribute('style', this.substitute(entry.raw)); if (entry.node === entry.node.ownerDocument?.documentElement) (entry.node as HTMLElement).style.setProperty('overflow-anchor', 'none', 'important'); const record = this.records.get(this.ids.get(entry.node) ?? ''); if (record) this.opaqueLayout(record, entry.node); keepRegionSurfaceLayout(entry.node as HTMLElement) }
+    else if (entry.kind === 'attr') { entry.node.setAttribute('style', this.substitute(entry.raw)); if (entry.node === entry.node.ownerDocument?.documentElement) this.scrollAnchoring(entry.node.ownerDocument); const record = this.records.get(this.ids.get(entry.node) ?? ''); if (record) this.opaqueLayout(record, entry.node); keepRegionSurfaceLayout(entry.node as HTMLElement) }
     else {
       const adoptedEntry = entry as Extract<Styled, { kind: 'adopted' }>
       const { node: root, raw } = adoptedEntry
@@ -2998,7 +3087,7 @@ export class BrowserMirror2Renderer {
     }
     if (record.state) this.states.push(element)
     if (record.kind === 'element' && record.tag === 'style') this.setStyled(record.id, { kind: 'css', raw: record.css ?? '', node: element, keys: [] })
-    if (record.res !== undefined) this.image(record.id, element, record.res)
+    if (record.res !== undefined || record.attrs?.['chariox-sizes']) this.image(record.id, element, record.res ?? null)
     this.opaqueLayout(record, element)
     // A video the page adds later may never open a region surface (a kernel browser with no display refuses them all), and an
     // audio never opens one.
@@ -3086,7 +3175,6 @@ export class BrowserMirror2Renderer {
     if (next === previous && next?.hasAttribute('chariox-target') !== false) return
     previous?.removeAttribute('chariox-target'); next?.setAttribute('chariox-target', '')
     if (next) this.targeted.set(doc, next); else this.targeted.delete(doc)
-    this.elementsChanged = true // `html:has(:target)` follows it (c#768 review)
   }
   private targets(fragment: string | null): void {
     if (this.doc) this.target(this.doc, fragment)
@@ -3120,8 +3208,15 @@ export class BrowserMirror2Renderer {
   private showImage(id: string, element: Element, key: string | null, url: string | null): void {
     // A candidate at another density (`chariox-density`, the kernel's pick for this viewer) keeps that intrinsic size.
     if (element.localName === 'img') {
-      const attrs = this.records.get(id)?.attrs, density = Number(attrs?.['chariox-density'] ?? 1)
-      if (url && Number.isFinite(density) && density > 0 && density !== 1) {
+      const attrs = this.records.get(id)?.attrs, density = Number(attrs?.['chariox-density'] ?? 1), auto = attrs?.['chariox-sizes']
+      if (auto) {
+        // `sizes="auto"` sizes the box without the picture (contain: size, lazy or not, also by the page's own rules), so an `x`
+        // density will do: a `w` one would be read against the width this image has here.
+        element.setAttribute('sizes', auto)
+        if (url && Number.isFinite(density) && density > 0 && density !== 1) element.setAttribute('srcset', `${url} ${density}x`)
+        else if (element.hasAttribute('srcset')) { element.removeAttribute('srcset'); element.removeAttribute('src') } // forgets the density of the same URL
+        if (url || key) element.setAttribute('src', url ?? pendingImageUrl(attrs?.['chariox-intrinsic'])); else element.removeAttribute('src')
+      } else if (url && Number.isFinite(density) && density > 0 && density !== 1) {
         // Width descriptors (`w` + `sizes`) omit `src` from HTML srcset candidate selection, so keeping `src`
         // satisfies `:not([src])` / `[src=""]` selectors (e.g. wired.com) while preserving exact density at any DPR.
         const w = Math.min(1e7, Math.max(1, Math.round(10000 * density)))
@@ -3331,7 +3426,8 @@ export class BrowserMirror2Renderer {
     this.dom.delete(id); this.records.delete(id); this.styled.delete(id); this.styled.delete(`${id}#style`); this.styled.delete(`${id}#adopted`); this.kept.delete(id)
     this.frameDocuments.delete(id); this.shadowRoots?.delete(id)
     if (this.fontRequirements.delete(id)) this.fontRequirementsVersion++
-    const tile = this.tileUrls.get(id); if (tile) { URL.revokeObjectURL(tile); this.tileUrls.delete(id) }; this.tileBoxes.delete(id); this.clearTiles.delete(id); this.tileTurns.delete(id); this.tileUnder.delete(id)
+    this.gutters.delete(id)
+    const tile = this.tileUrls.get(id); if (tile?.startsWith('blob:')) URL.revokeObjectURL(tile); this.tileUrls.delete(id); this.tileBoxes.delete(id); this.clearTiles.delete(id); this.tileTurns.delete(id); this.tileUnder.delete(id)
     if (node) this.ids.delete(node)
   }
   private forgetTree(node: Node): void {
@@ -3357,7 +3453,7 @@ export class BrowserMirror2Renderer {
       if (html) { if (nested.documentElement) nested.documentElement.replaceWith(html); else nested.appendChild(html); this.csp(nested) }
       if (documentRecord.adopted?.length) this.setStyled(documentRecord.id, { kind: 'adopted', raw: documentRecord.adopted as string[], node: nested, keys: [] })
       else { this.shadows.delete(nested); this.shadowKeys.delete(nested); nested.adoptedStyleSheets = [] } // a replaced document's sheets do not style the new one
-      this.bind(nested); this.gutterStale = true; this.gutterSheetsStale = true
+      this.bind(nested); this.guttersStale = true
     }
   }
   private subtree(records: Mirror2Record[], rootId: string): Mirror2Record[] {
@@ -3366,15 +3462,14 @@ export class BrowserMirror2Renderer {
     return out
   }
   private csp(doc: Document): void {
-    // Resource hydration must not turn scroll anchoring into user input.
-    doc.documentElement.style.setProperty('overflow-anchor', 'none', 'important')
+    this.scrollAnchoring(doc)
     const head = doc.head ?? doc.documentElement.insertBefore(doc.createElement('head'), doc.documentElement.firstChild)
     let meta = Array.from(head.children).find((el): el is HTMLMetaElement => !this.ids.has(el) && el.matches('meta[http-equiv]'))
     if (!meta) { meta = doc.createElement('meta'); meta.httpEquiv = 'Content-Security-Policy'; meta.content = mirror2SandboxCsp; head.prepend(meta) }
     let scrollbars = Array.from(head.children).find((el): el is HTMLStyleElement => !this.ids.has(el) && el.matches('style[data-chariox-native-scrollbar]'))
     if (!scrollbars) {
       scrollbars = doc.createElement('style'); scrollbars.setAttribute('data-chariox-native-scrollbar', ''); scrollbars.textContent = nativeScrollbarStyle(); meta.after(scrollbars)
-      this.gutterStale = true; this.gutterSheetsStale = true
+      this.guttersStale = true
     }
   }
   private sheets = new Map<string, string>()
@@ -3428,6 +3523,7 @@ export class BrowserMirror2Renderer {
   private documentAt = 0
   private resourceAt = 0
   private fontsAt = 0
+  private firstView?: { documentId: string | undefined; until: number }
   private nativeFontFailures = new Set<string>()
   private nativeFontFailureKey = '[]'
   private fontRequirements = new Map<string, string[] | null>()
@@ -3461,15 +3557,36 @@ export class BrowserMirror2Renderer {
     }
     this.kept.clear()
   }
-  /** `progressive`: a navigation's handover shows the page as soon as its DOM text and sheets are applied; images, fonts and resource slices
-   * keep arriving into the live copy (fallback fonts swap when theirs come), as they do in the native page. */
-  async readyForHandover(hurry = false, progressive = false): Promise<boolean> {
+  private documentFonts(id: string, document: Document, ms: number): ReturnType<typeof mirror2FontsWithin> {
+    const required = this.fontRequirements.get(id) ?? (this.fontRequirementsNegotiated || this.fontRequirements.size ? null : undefined)
+    return mirror2FontsWithin(mirror2DocumentFontsReady(document, required, document === this.doc ? this.nativeFontFailures : new Set()), ms)
+  }
+  /** Until the fonts the page has are here too, FIRST_FONTS_MS per page at most. */
+  private async firstFonts(doc: Document): Promise<void> {
+    const documentId = this.documentId
+    if (this.firstView?.documentId !== documentId) this.firstView = { documentId, until: performance.now() + FIRST_FONTS_MS }
+    const { until } = this.firstView, id = [...this.records.keys()].find(key => this.dom.get(key) === doc)
+    if (id === undefined) return
+    while (!this.disposed && this.doc === doc && this.documentId === documentId && performance.now() < until) {
+      const sequence = this.sequence, fonts = await this.documentFonts(id, doc, until - performance.now())
+      if (fonts.ready) return
+      this.handoverDiagnostic(`wait_fonts_${fonts.why ?? 'loading'}`)
+      // A missing face, or the list of faces, comes with a packet.
+      while (!this.disposed && this.sequence === sequence && performance.now() < until) await new Promise(resolve => setTimeout(resolve, 16))
+    }
+  }
+  /** `progressive`: with no picture of the page on screen, a navigation's handover shows it as soon as its DOM text and sheets are applied
+   * and the fonts the page has are here, those for at most FIRST_FONTS_MS: the page itself never showed the text in the fallback font, so the swap
+   * would be a jump only the viewer sees. Images, resource slices and later fonts keep arriving into the live copy. */
+  async readyForHandover(progressive = false): Promise<boolean> {
     const doc = this.doc, documentId = this.documentId, proofSequence = this.sequence
     if (!doc || !this.navigation.readyToPresent) { this.handoverDiagnostic('wait_content'); return false }
-    if (progressive) { this.handoverDiagnostic('ready'); return !this.disposed && this.doc === doc }
+    if (progressive) {
+      await this.firstFonts(doc)
+      this.handoverDiagnostic('ready'); return !this.disposed && this.doc === doc && this.documentId === documentId
+    }
     // The quiet windows below re-arm on every arriving resource: a page that never stops loading would hold forever.
-    const overdue = mirror2HandoverOverdue(performance.now(), this.documentAt, hurry)
-    if (!overdue && this.slices.size) { this.handoverDiagnostic('wait_slices'); return false }
+    const overdue = mirror2HandoverOverdue(performance.now(), this.documentAt)
     // An image the page never loads (failed or never fetched, <img> or CSS) holds the switch only
     // until resources stop arriving for a while.
     const imageHold = !overdue && performance.now() - Math.max(this.documentAt, this.resourceAt) < IMAGE_HOLD_MS
@@ -3485,8 +3602,7 @@ export class BrowserMirror2Renderer {
       const document = this.dom.get(id) as Document | undefined
       if (document?.nodeType !== 9) continue
       if (document.fonts?.status === 'loading') this.handoverDiagnostic('wait_fonts')
-      const required = this.fontRequirements.get(id) ?? (this.fontRequirementsNegotiated || this.fontRequirements.size ? null : undefined)
-      const fonts = await mirror2FontsWithin(mirror2DocumentFontsReady(document, required, document === doc ? nativeFailures : new Set()), FONT_CHECK_MS)
+      const fonts = await this.documentFonts(id, document, FONT_CHECK_MS)
       if (!fonts.ready) { this.handoverDiagnostic(`wait_fonts_${fonts.why ?? 'loading'}`); return false }
       if (fonts.checkRendered) legacyChecks.add(document)
     }
@@ -3525,7 +3641,7 @@ export class BrowserMirror2Renderer {
     const decoded = overdue || !imagesToDecode.length || await Promise.race([Promise.all(imagesToDecode.map(image => image.decode().catch(() => {}))).then(() => true), new Promise<boolean>(resolve => { decodeTimer = setTimeout(() => resolve(false), FONT_CHECK_MS) })])
     clearTimeout(decodeTimer)
     if (!decoded && imageHold) { this.handoverDiagnostic('wait_decode'); return false }
-    const ready = !this.disposed && this.doc === doc && this.documentId === documentId && this.sequence === proofSequence && fontVersion === this.fontRequirementsVersion && (overdue || !this.slices.size)
+    const ready = !this.disposed && this.doc === doc && this.documentId === documentId && this.sequence === proofSequence && fontVersion === this.fontRequirementsVersion
     this.handoverDiagnostic(ready ? 'ready' : 'wait_document')
     return ready
   }
@@ -3540,8 +3656,9 @@ export class BrowserMirror2Renderer {
     const mark = (stage: string): void => { if (wire.reset) this.timed(stage, phase); phase = performance.now() }
     if (this.disposed || !this.doc) throw Error('mirror unavailable')
     if (!wire.reset && (wire.base_sequence !== this.sequence || wire.document_id !== this.documentId)) throw Error('mirror lost base')
-    const packet = resolveMirror2Sheets(wire, this.sheets, this.sheetCache.texts)
+    const childLists = new Map(this.childLists), packet = resolveMirror2ChildLists(resolveMirror2Sheets(wire, this.sheets, this.sheetCache.texts), childLists)
     validateMirror2Packet(packet, this.records, this.visitedLinks)
+    this.childLists = childLists
     if (!packet.reset && this.editableCaretDoc) this.flushEditableCaret()
     mark('apply_validate')
     const fontFailureKey = JSON.stringify(packet.font_failures ?? [])
@@ -3579,7 +3696,11 @@ export class BrowserMirror2Renderer {
     const complete: Mirror2Resource[] = []
     for (const slice of packet.resources) {
       if (slice.retained) { this.addRetained(slice); complete.push(slice); continue }
-      const resource = this.assemble(slice); if (resource) { await this.addResource(resource); complete.push(resource) }
+      const resource = this.assemble(slice)
+      if (resource) {
+        await this.addResource(resource, !packet.reset && packet.resources.length === 1 ? packet.ops : undefined)
+        complete.push(resource)
+      }
     }
     if (this.disposed || !this.doc) throw Error('mirror closed during validation')
     // A bounded loading-document resnapshot changes node ids, not the user's
@@ -3616,20 +3737,22 @@ export class BrowserMirror2Renderer {
       // A new document retires every video. Ordinary mutations keep them: the kernel re-measures each lease and
       // retires it when its region's identity or geometry changed, and a dropped tile closes its own slot.
       if (packet.reset) this.regionSlots?.retire()
-      const viewport = `${packet.css_width}x${packet.css_height}`
-      if (viewport !== this.gutterViewport) { this.gutterViewport = viewport; this.gutterStale = true }
-      if (packet.reset) { this.resetSerial++; this.gutterStale = true; this.gutterSheetsStale = true; this.clearFrameCursor(); this.clearPickedHolds(); this.reset(packet, scrolls); this.focusSent = null; this.pointerFocus = null; this.clearFocusHold(); this.focusWithheld = undefined; this.selectionWithheld = undefined; this.clearEditableCaret(); this.selectionSent = ''; this.selectionHold = null; this.selectionFailure = false }
+      if (packet.reset) { this.resetSerial++; this.clearFrameCursor(); this.clearPickedHolds(); this.reset(packet, scrolls); this.focusSent = null; this.pointerFocus = null; this.clearFocusHold(); this.focusWithheld = undefined; this.selectionWithheld = undefined; this.clearEditableCaret(); this.selectionSent = ''; this.selectionHold = null; this.selectionFailure = false }
       mark('apply_build')
       const hasDomLayoutOps = !packet.reset && (packet.ops ?? []).some(op => op.op === 'children' || op.op === 'attr' || op.op === 'css' || op.op === 'adopted' || op.op === 'size' || op.op === 'text')
       const hasLayoutOps = hasDomLayoutOps || (!packet.reset && complete.length > 0)
       const canAnchorAtRest = this.currentSettled && packet.snapshot_complete !== false && hasDomLayoutOps
       if (packet.reset) this.rootScrollExpected = 0 // a rebuilt page starts at the kernel's position; a scroll still under way is sent again below
       const outdatedScroll = includedScroll !== undefined && includedScroll < this.rootScrollExpected
-      const scrollAnchors = !this.navigation.holding && (outdatedScroll || this.targetScrolling(this.doc) ? hasLayoutOps : canAnchorAtRest) ? this.pickScrollAnchors(this.doc, packet.ops) : []
+      const mayAnchor = !this.navigation.holding && (outdatedScroll || this.targetScrolling(this.doc) ? hasLayoutOps : canAnchorAtRest)
+      // Reading the position lays the page out: a rebuilt page has its stylesheets only with the ops below, and would start its
+      // transitions from the browser's own colours and sizes.
+      const anchors = mayAnchor && !SCROLL_ANCHORING ? this.pickScrollAnchors(this.doc, packet.ops) : [], placeBefore = packet.reset || this.navigation.holding ? null : this.doc.defaultView?.scrollY ?? 0
+      const suppressed = this.anchorSuppression(anchors, packet.ops)
+      this.keepPlace(SCROLL_ANCHORING && (mayAnchor || !this.navigation.holding && this.targetScrolling(this.doc)))
       for (const op of packet.ops ?? []) this.op(op, scrolls)
       mark('apply_ops')
       if (!packet.reset && complete.length > 0) {
-        // A resolved resource URL in a sheet cannot change its scrollbar-gutter rules: the gutter stays as read.
         const completeKeys = new Set(complete.map(resource => resource.key))
         for (const entry of this.styled.values()) {
           if (!entry.keys.some(key => completeKeys.has(key))) continue
@@ -3646,8 +3769,8 @@ export class BrowserMirror2Renderer {
       for (const element of states) this.uaState(element)
       this.targets(packet.fragment ?? null)
       if (packet.reset) {
-        this.doc.documentElement.style.setProperty('overflow-anchor', 'none', 'important')
-        for (const id of this.frameDocuments) { const d = this.dom.get(id) as Document | undefined; if (d?.nodeType === 9) d.documentElement.style.setProperty('overflow-anchor', 'none', 'important') }
+        this.scrollAnchoring(this.doc)
+        for (const id of this.frameDocuments) { const d = this.dom.get(id) as Document | undefined; if (d?.nodeType === 9) this.scrollAnchoring(d) }
       }
       // The viewer owns scroll while it scrolls; the kernel's positions (the latest per
       // scroller, kept while deferred) apply on reset or once the viewer settles.
@@ -3667,29 +3790,25 @@ export class BrowserMirror2Renderer {
         const target: Node = doc ?? element
         if (packet.reset || !this.targetScrollPending(target)) this.deferred.set(element, [x, y])
       }
-      // The gutter changes the root's width, so it is settled before scroll positions apply; hidden preparation skips the style read.
-      if (!this.gutterStale && this.elementsChanged && this.gutterRelational.some(relational => relational.changed())) this.gutterStale = true
-      this.elementsChanged = false
-      if (this.gutterStale && (!this.navigation.holding || packet.snapshot_complete === true || packet.snapshot_viewport_complete === true)) this.syncGutters()
+      // The room changes the root's width, so it is settled before scroll positions apply. Its colour follows the page's own.
+      if (this.guttersStale || packet.ops?.length && [...this.gutters.values()].some(gutter => gutter.width > 0)) this.syncGutters()
       // hidden native preparation keeps the latest
       // scroller positions, without laying out the growing tree per packet.
       const prevKernelRoot = this.lastKernelRootScroll
       if (!outdatedScroll) this.lastKernelRootScroll = [packet.scroll[0]!, packet.scroll[1]!]
       if (!this.navigation.holding || packet.snapshot_complete === true || packet.snapshot_viewport_complete === true) {
         const force = packet.reset === true
+        // The layout of what this packet changed, with Chrome's correction of the position.
+        const held = placeBefore !== null && this.placeKept && this.doc.documentElement.offsetHeight ? this.doc.defaultView!.scrollY - placeBefore : 0
         this.applyDeferredScrolls(force)
         const view = this.frame.contentWindow!, position = rootScroll ?? packet.scroll, prevRoot = this.applied.get(this.doc)
         const kernelRootChanged = !prevKernelRoot || prevKernelRoot[0] !== packet.scroll[0] || prevKernelRoot[1] !== packet.scroll[1]
         const freshAtOrigin = force && packet.document_id !== this.documentId && !prevRoot && !rootScroll && position[0] === 0 && position[1] === 0
         const applyScrollAnchor = (syncKernel: boolean): boolean => {
-          if (!scrollAnchors.length) return false
-          const chosen = scrollAnchors.find(a => a.el.isConnected && a.el.getBoundingClientRect().height > 0)
-          const dy = chosen ? chosen.el.getBoundingClientRect().top - chosen.top : 0
-          if (Math.abs(dy) < 1) return false
-          const beforeY = view.scrollY
-          scrollInstantly(view, view.scrollX, Math.max(0, beforeY + dy))
-          const actualDy = view.scrollY - beforeY
-          if (Math.abs(actualDy) < 0.5) return false
+          const dy = anchorShift(anchors, suppressed), beforeY = view.scrollY
+          if (dy) scrollInstantly(view, view.scrollX, Math.max(0, beforeY + dy))
+          const actualDy = held || view.scrollY - beforeY
+          if (!actualDy) return false
           this.wheel.shift(this.doc!, 0, actualDy)
           this.applied.set(this.doc!, [view.scrollX, view.scrollY])
           if (syncKernel && (Math.abs(view.scrollX - packet.scroll[0]!) >= 1 || Math.abs(view.scrollY - packet.scroll[1]!) >= 1)) {
@@ -3709,7 +3828,7 @@ export class BrowserMirror2Renderer {
           } else if (holdActive) {
             // Keep the bounded speculative at-rest anchor across interleaved non-shifting packets
             // until Blink's deferred scroll reconciliation arrives or the timer reconciles back.
-          } else if (force || rootScroll || !prevRoot || prevRoot[0] !== position[0] || prevRoot[1] !== position[1]) {
+          } else if (force || rootScroll || held || !prevRoot || prevRoot[0] !== position[0] || prevRoot[1] !== position[1]) {
             scrollInstantly(view, position[0]!, position[1]!); this.applied.set(this.doc, [view.scrollX, view.scrollY])
           }
         } else {
@@ -3722,6 +3841,7 @@ export class BrowserMirror2Renderer {
         this.outdatedRoot = outdatedScroll && (Math.abs(view.scrollX - packet.scroll[0]!) >= 1 || Math.abs(view.scrollY - packet.scroll[1]!) >= 1)
         this.scheduleDeferredScrollFlush()
       }
+      this.keepPlaceWhileScrolling()
       mark('apply_scroll')
       this.navigation.present(packet.snapshot_complete === true || packet.snapshot_viewport_complete === true)
       mark('apply_present')
@@ -3790,10 +3910,10 @@ export class BrowserMirror2Renderer {
     this.clearOptionHolds()
     this.clearAllCheckedHolds()
     this.regionSlots?.reset()
-    for (const url of this.tileUrls.values()) URL.revokeObjectURL(url)
+    for (const url of this.tileUrls.values()) if (url.startsWith('blob:')) URL.revokeObjectURL(url)
     this.tileTurns.clear(); this.tileUnder.clear()
     this.tileUrls.clear(); this.tileBoxes.clear(); this.clearTiles.clear(); this.dom.clear(); this.records.clear(); this.styled.clear(); this.kept.clear(); this.frameDocuments.clear(); this.shadowRoots.clear(); this.ids = new WeakMap(); this.counts = { tile: 0, mask: 0 }; this.clocksUnread = 0; this.currentProtected = false
-    this.fontRequirements.clear(); this.fontRequirementsVersion++
+    this.fontRequirements.clear(); this.fontRequirementsVersion++; this.gutters.clear(); this.guttersStale = true
     const records = packet.nodes ?? [], frames: Array<{ frame: HTMLIFrameElement; id: string }> = []
     const root = records[0]!
     const main = this.subtree(records, root.id)
@@ -3821,23 +3941,19 @@ export class BrowserMirror2Renderer {
   private op(op: Mirror2Op, scrolls: Array<[Element, number, number]>): void {
     const node = this.dom.get(op.id)
     if (!node) return // removed earlier in this packet
-    if (feedsGutter(op, node)) { this.gutterStale = true; if (feedsGutterSheets(op, node)) this.gutterSheetsStale = true }
-    if (op.op === 'attr' || op.op === 'children' || op.op === 'text' || op.op === 'form' || op.op === 'state') this.elementsChanged = true
     switch (op.op) {
+      case 'gutter': this.gutters.set(op.id, { width: op.width, hidden: op.hidden }); this.guttersStale = true; break
       case 'fonts': this.fontRequirements.set(op.id, op.required); this.fontRequirementsVersion++; this.fontsAt = performance.now(); this.shadowFonts(node as Document, op.absent ?? []); break
       case 'children': {
         const frames: Array<{ frame: HTMLIFrameElement; id: string }> = []
         // A frame's child is its document: rebuild the frame's own document.
         if (this.records.get(op.id)?.kind === 'frame') {
-          this.gutterStale = true; this.gutterSheetsStale = true
           const nested = (node as HTMLIFrameElement).contentDocument
           if (nested) this.forgetTree(nested)
           this.hydrateFrames([{ frame: node as HTMLIFrameElement, id: op.id }], op.nodes, scrolls)
           break
         }
         const doc = node.nodeType === 9 ? node as Document : node.ownerDocument!
-        const wasBodyEmpty = node === doc.body && node.childNodes.length === 0
-        let sheetsTouched = node.nodeType === 9 || node === doc.documentElement || node.nodeType === 1 && ownsSheet(node as Element) || op.nodes.some(recordFeedsGutter)
         const fresh = this.build(op.nodes, doc, frames, scrolls)
         const container: Node = node
         const desired: Node[] = [], shadowIds: string[] = []
@@ -3854,7 +3970,6 @@ export class BrowserMirror2Renderer {
             ?? (ancestor.nodeType === 11 ? (ancestor as ShadowRoot).host ?? null
               : ancestor.nodeType === 9 ? (ancestor as Document).defaultView?.frameElement ?? null : null)
           if (ancestor === container && child.parentNode !== container) {
-            sheetsTouched ||= nodeFeedsGutter(child)
             container.appendChild(child)
           }
           const record = this.records.get(this.ids.get(child) ?? ''); if (record) record.parent = op.id
@@ -3867,12 +3982,10 @@ export class BrowserMirror2Renderer {
         for (const child of Array.from(container.childNodes)) {
           if (keep.has(child) || isRegionOverlay(child) || isTileInk(child)) continue
           if (!this.ids.has(child) && child.nodeType === 1 && (child as Element).matches?.('meta[http-equiv], style[data-chariox-native-scrollbar]')) { headPrefix.push(child); continue }
-          sheetsTouched ||= nodeFeedsGutter(child)
           this.forgetTree(child); container.removeChild(child)
         }
         const ordered = headPrefix.length ? [...headPrefix, ...desired] : desired
         for (let i = 0; i < ordered.length; i++) if (container.childNodes[i] !== ordered[i]) {
-          if (i >= headPrefix.length) sheetsTouched ||= nodeFeedsGutter(ordered[i]!)
           container.insertBefore(ordered[i]!, container.childNodes[i] ?? null)
         }
         for (const id of shadowIds) { const record = this.records.get(id)!; const fragment = fresh.get(id); if (fragment && node.nodeType === 1) this.attachShadow(node as Element, record, fragment as DocumentFragment) }
@@ -3885,8 +3998,6 @@ export class BrowserMirror2Renderer {
         const select = node.nodeType === 1 ? (node as Element).closest('select') : null, selected = select && this.records.get(this.ids.get(select) ?? '')?.form
         if (selected) this.form(select!, selected)
         this.hydrateFrames(frames, op.nodes, scrolls)
-        if (sheetsTouched) { this.gutterStale = true; this.gutterSheetsStale = true }
-        else if (node === doc.body && wasBodyEmpty !== (node.childNodes.length === 0)) this.gutterStale = true
         break
       }
       case 'attr': {
@@ -3905,8 +4016,9 @@ export class BrowserMirror2Renderer {
           else element.setAttribute(op.name, attrValue(element, op.name, op.value))
         }
         if (op.name === 'style' && op.value === null) { this.opaqueLayout(record, element); keepRegionSurfaceLayout(element as HTMLElement) }
-        if (op.name === 'style' && element === element.ownerDocument.documentElement) (element as HTMLElement).style.setProperty('overflow-anchor', 'none', 'important')
+        if (op.name === 'style' && element === element.ownerDocument.documentElement) this.scrollAnchoring(element.ownerDocument)
         if (op.name === 'href' && record.res !== undefined && element.localName === 'use') this.image(op.id, element, record.res) // its sprite file + the new fragment
+        if (op.name === 'chariox-sizes' && element.localName === 'img') this.image(op.id, element, record.res ?? null)
         if (op.name === 'chariox-density' && record.res !== undefined && element.localName === 'img') this.image(op.id, element, record.res)
         if (op.name === 'chariox-intrinsic' && record.res !== undefined && element.localName === 'img' && !this.resources.has(record.res)) this.image(op.id, element, record.res)
         if (op.name !== 'style' && record.kind === 'tile' && this.tileUrls.has(op.id)) this.paintTile(op.id, element as HTMLElement)
@@ -3927,8 +4039,12 @@ export class BrowserMirror2Renderer {
   // reflow with the mirrored layout instead of floating at a stale viewport box.
   private tile(tile: Mirror2Tile): void {
     const element = this.dom.get(tile.node_id) as HTMLElement | undefined; if (!element) return
-    const url = URL.createObjectURL(new Blob([bytesOf(tile.data_base64) as Uint8Array<ArrayBuffer>], { type: 'image/png' }))
     const shown = this.tileUrls.get(tile.node_id), shownBox = this.tileBoxes.get(tile.node_id)
+    // The sandbox paints a canvas through its CSS background. A small first
+    // still can paint without a blob fetch. Canonicalize before putting it in CSS.
+    const url = !shown && element.localName === 'canvas' && tile.data_base64.length <= BULK_ACK_BYTES
+      ? `data:image/png;base64,${btoa(atob(tile.data_base64))}`
+      : URL.createObjectURL(new Blob([bytesOf(tile.data_base64) as Uint8Array<ArrayBuffer>], { type: 'image/png' }))
     if (!shown || !shownBox) { this.showTile(tile, element, url); return }
     // Row 488 (NYT idle, "an image disappears for a moment and comes back"): a new still replaced the shown one's background,
     // which paints only once the new image is decoded (by the CSS image path, whatever was decoded before), so the tile was
@@ -3941,7 +4057,7 @@ export class BrowserMirror2Renderer {
         this.tileUnder.delete(tile.node_id)
         if (this.tileUrls.get(tile.node_id) === url && this.dom.get(tile.node_id) === element) this.paintTile(tile.node_id, element)
       }
-      URL.revokeObjectURL(shown)
+      if (shown.startsWith('blob:')) URL.revokeObjectURL(shown)
     }, 1000)
   }
   private showTile(tile: Mirror2Tile, element: HTMLElement, url: string): void {
@@ -3972,7 +4088,7 @@ export class BrowserMirror2Renderer {
    * focus changes they depend on, each pinned to its place in this replica (ids restart in the replacement mirror).
    * In-flight inputs stay with their original transport identity; scrolls are discarded. A click or range already written
    * has no outcome yet: `awaiting` carries it, so the edits handed over behind it follow its outcome (they are never aimed). */
-  holdPendingTyping(hold: (action: Extract<Mirror2Action,{kind:'text'|'key'|'selection'|'click'|'focus'|'blur'}>, page: string, pin?: Pin) => void, awaiting?: (outcome: Promise<void>) => void): void {
+  holdPendingTyping(hold: (action: Extract<Mirror2Action,{kind:'text'|'key'|'selection'|'click'|'focus'|'blur'}>, page: string, pin?: Pin, at?: PagePoint) => void, awaiting?: (outcome: Promise<void>) => void): void {
     const queued = this.queue; this.queue = []
     this.pendingInputs -= queued.filter(item => !pointerOnly(item.action)).length; this.progressed()
     const outstanding = [...this.focusOutcomes], latest = outstanding.at(-1)?.[1]
@@ -3993,7 +4109,7 @@ export class BrowserMirror2Renderer {
       const action=mirrorTransportAction(entry.action); if(!action||!['text','key','selection','click','focus','blur'].includes(action.kind))continue
       if (unaddressed(entry.action)) { if (orphaned || this.focusBoundary && entry.serial <= this.focusBoundary.refusedThrough) { this.onInputDropped?.('focus_refused'); continue } }
       else orphaned = false
-      hold(action as Parameters<typeof hold>[0], entry.epoch.document_id, this.pin(action))
+      hold(action as Parameters<typeof hold>[0], entry.epoch.document_id, this.pin(action), this.point(action))
     }
   }
   /** Where the nodes an action addresses sit in this replica; the pin finds them in a replacement mirror. */
@@ -4006,6 +4122,19 @@ export class BrowserMirror2Renderer {
       return next as HeldAction
     }
   }
+  /** Where a primary click falls on the page this replica shows; a video that takes over has no nodes to find it by. */
+  point(action: Mirror2Action): PagePoint | undefined {
+    if (action.kind !== 'click' || (action as { button?: string }).button) return undefined
+    const element = this.dom.get(action.node_id) as Element | undefined, width = this.frame.offsetWidth, height = this.frame.offsetHeight
+    if (!element?.getBoundingClientRect || !width || !height) return undefined
+    const box = element.getBoundingClientRect()
+    let x = box.left + action.x, y = box.top + action.y
+    for (let frame = element.ownerDocument.defaultView?.frameElement as HTMLElement | null | undefined; frame && frame !== this.frame; frame = frame.ownerDocument.defaultView?.frameElement as HTMLElement | null | undefined) {
+      const outer = frame.getBoundingClientRect(), style = frame.ownerDocument.defaultView!.getComputedStyle(frame)
+      x += outer.left + frame.clientLeft + (parseFloat(style.paddingLeft) || 0); y += outer.top + frame.clientTop + (parseFloat(style.paddingTop) || 0)
+    }
+    return x >= 0 && y >= 0 && x < width && y < height ? { x: x / width, y: y / height } : undefined
+  }
   private locate(id: string): NodeLocator | null {
     const node = this.dom.get(id) ?? null
     return node && this.doc ? locateNode(this.doc, node) : null
@@ -4014,7 +4143,13 @@ export class BrowserMirror2Renderer {
     const node = this.doc ? findNode(this.doc, locator) : null
     return node ? this.ids.get(node) ?? null : null
   }
+  isTextEditable(nodeId: string): boolean {
+    const node = this.dom.get(nodeId)
+    return !!node && node.nodeType === 1 && isTextEditableTarget(node as Element)
+  }
   close(options?:{preserveFrame?:boolean;holdTyping?:Parameters<BrowserMirror2Renderer['holdPendingTyping']>[0]}): void {
+    // A copy that failed by itself is closed before the view that takes over asks where the button came down.
+    const pressed = options?.preserveFrame ? this.pressedAt : undefined
     this.releaseMirrorPhoneKeyboard(true)
     if(options?.preserveFrame&&options.holdTyping)this.holdPendingTyping(options.holdTyping)
     this.composingId = null
@@ -4029,7 +4164,7 @@ export class BrowserMirror2Renderer {
     this.clearAllCheckedHolds()
     this.cancelPendingMove(); if (this.leaveTimer !== undefined) { clearTimeout(this.leaveTimer); this.leaveTimer = undefined }
     this.previewUrl = undefined
-    this.regionSlots?.close(Boolean(options?.preserveFrame)); this.cursorAsk?.close(); this.cursorRegion = null; this.disposed = true; this.clearDeferredScrollFlush(); this.clearAtRestAnchor(); this.deferredRoot = null; this.onEmptyPaint = undefined; this.onTiming = undefined; if (!this.retention) { this.sheetCache.clear(); this.fontCache.clear() } this.sheets.clear(); this.clearPickedHolds(); this.releasePointer(); this.queue=[]; this.pendingInputs=0; this.progressed(); this.wheel.close(); this.scrollTargets.clear(); if (this.scrollFrame) { cancelAnimationFrame(this.scrollFrame); this.scrollFrame = 0 }
+    this.regionSlots?.close(Boolean(options?.preserveFrame)); this.cursorAsk?.close(); this.cursorRegion = null; this.disposed = true; clearTimeout(this.placeTimer); this.clearDeferredScrollFlush(); this.clearAtRestAnchor(); this.deferredRoot = null; this.onEmptyPaint = undefined; this.onTiming = undefined; if (!this.retention) { this.sheetCache.clear(); this.fontCache.clear() } this.sheets.clear(); this.clearPickedHolds(); this.releasePointer(); this.pressedAt = pressed; this.queue=[]; this.pendingInputs=0; this.progressed(); this.wheel.close(); this.scrollTargets.clear(); if (this.scrollFrame) { cancelAnimationFrame(this.scrollFrame); this.scrollFrame = 0 }
     const owner = this.container.ownerDocument
     owner.removeEventListener('keydown', this.holdKeys, true)
     owner.removeEventListener('pointerdown', this.arrestWheelOnThumb, true)
@@ -4039,7 +4174,7 @@ export class BrowserMirror2Renderer {
     if(options?.preserveFrame) {this.navigation.preserve();return}
     this.doc = null
     for (const url of [...this.resources.values(), ...this.sprites.values()]) if (url.startsWith('blob:')) URL.revokeObjectURL(url)
-    for (const url of this.tileUrls.values()) URL.revokeObjectURL(url)
+    for (const url of this.tileUrls.values()) if (url.startsWith('blob:')) URL.revokeObjectURL(url)
     this.tileTurns.clear(); this.tileUnder.clear()
     URL.revokeObjectURL(this.absentFont); this.clearPlaceholders(); this.wheel.close(); this.sprites.clear(); this.deferred.clear(); this.resources.clear(); this.slices.clear(); this.tileUrls.clear(); this.tileBoxes.clear(); this.clearTiles.clear(); this.dom.clear(); this.records.clear(); this.styled.clear(); this.shadowRoots.clear(); this.navigation.close()
   }
@@ -4078,10 +4213,9 @@ const INCOMPLETE_SNAPSHOT_IDLE_AFTER_MS = 15_000
 function mirrorTransportAction(action:Mirror2Input):Mirror2Action|null {
   if (action.kind === 'drag') return null
   if (!('modifiers' in action)) return action
-  const key = action.key === 'k' ? 'Ctrl+K' : action.key === 'Enter' ? 'Ctrl+Enter' : action.modifiers & 8 ? 'Ctrl+Shift+Z' : 'Ctrl+Z'
-  return { kind: 'key', key }
+  return { kind: 'key', key: mirrorChordKey(action) }
 }
-type Renderer = Pick<BrowserMirror2Renderer, 'ready' | 'apply' | 'close' | 'frame'> & Partial<Pick<BrowserMirror2Renderer, 'holdPendingTyping' | 'pin' | 'resolve' | 'settleInput' | 'bindRegions' | 'painted' | 'acceptsInput' | 'onEmptyPaint' | 'onTiming' | 'knownSheets' | 'knownFonts' | 'setInteractive' | 'readyForHandover' | 'viewportFilled' | 'holdForHandover' | 'handover' | 'requireNativeFonts' | 'documentId' | 'onInputDropped' | 'sequence' | 'rootScrollIncluded' | 'onPositionDue' | 'pressesLink' | 'visitedLinks' | 'frameCursor' | 'typeAheadGate' | 'seenDocument' | 'shownDocument' | 'releaseTypeAhead' | 'showHistoryPreview' | 'cancelHistoryPreview' | 'onContextMenu' | 'pasteText' | 'deleteSelection' | 'selectAll'>>
+type Renderer = Pick<BrowserMirror2Renderer, 'ready' | 'apply' | 'close' | 'frame'> & Partial<Pick<BrowserMirror2Renderer, 'pressedAt' | 'holdPendingTyping' | 'pin' | 'point' | 'resolve' | 'isTextEditable' | 'settleInput' | 'bindRegions' | 'painted' | 'acceptsInput' | 'onEmptyPaint' | 'onTiming' | 'knownSheets' | 'knownFonts' | 'setInteractive' | 'readyForHandover' | 'viewportFilled' | 'holdForHandover' | 'handover' | 'requireNativeFonts' | 'documentId' | 'onInputDropped' | 'sequence' | 'rootScrollIncluded' | 'onPositionDue' | 'pressesLink' | 'visitedLinks' | 'frameCursor' | 'typeAheadGate' | 'typeFor' | 'seenDocument' | 'shownDocument' | 'releaseTypeAhead' | 'takeTypeAhead' | 'showHistoryPreview' | 'cancelHistoryPreview' | 'onContextMenu' | 'pasteText' | 'deleteSelection' | 'selectAll'>>
 // A failure streak that outlives this with no packet is terminal (the runtime then
 // shows protected video and retries later); shorter streaks back off.
 const FAILING_MS = 15_000
@@ -4089,7 +4223,7 @@ const FAILING_MS = 15_000
 const BUSY_FAILING_MS = 120_000
 // Both are a kernel that answers late: its renderer timed out, or its serialized credits outlast the viewer's own request timeout.
 const cdpTimeout = (error: unknown): boolean => /browser_cdp_timeout|kernel request timed out/.test(String((error as Error | undefined)?.message ?? error))
-export async function attachBrowserMirror2(transport: Mirror2Transport, container: HTMLElement, binding: Binding, handlers: { failure(error: unknown): void; preparing?(packet: Mirror2Packet): void; beforeApply?(packet: Mirror2Packet): Promise<void> | undefined; prepareReset?(packet: Mirror2Packet): boolean; inputFailure?(error: unknown): void; heldTyping?(action:Mirror2Action,page:string,pin?:Pin):void; regions?(slots: Mirror2RegionSlot[]): void; regionInput?(id: string, action: Mirror2Action): Mirror2RegionSend | false; packet?(packet: Mirror2Packet): void; presented?(packet: Mirror2Packet): void; linkPress?(): void; timing?(sample:Mirror2Timing):void; diagnostic?(stage:string,error:unknown,sequence?:number):void }, { credits = CREDIT_WINDOW, liveCredits = undefined as (() => number) | undefined, waitMs = 2000, idleWaitMs = undefined as number | undefined, failingMs = FAILING_MS, busyFailingMs = BUSY_FAILING_MS, preserveFrameOnFailure=false, retention = undefined as Mirror2Retention | undefined, preattachedSubscription = undefined as Record<string, unknown> | undefined, renderer: createRenderer = (container: HTMLElement, send: ConstructorParameters<typeof BrowserMirror2Renderer>[1], retained?: Mirror2Retention): Renderer => new BrowserMirror2Renderer(container, send, undefined, retained) } = {}) {
+export async function attachBrowserMirror2(transport: Mirror2Transport, container: HTMLElement, binding: Binding, handlers: { failure(error: unknown): void; preparing?(packet: Mirror2Packet): void; beforeApply?(packet: Mirror2Packet): Promise<void> | undefined; prepareReset?(packet: Mirror2Packet): boolean; inputFailure?(error: unknown, kind: string): void; heldTyping?(action:Mirror2Action,page:string,pin?:Pin,at?:PagePoint):void; regions?(slots: Mirror2RegionSlot[]): void; regionInput?(id: string, action: Mirror2Action): Mirror2RegionSend | false; packet?(packet: Mirror2Packet): void; presented?(packet: Mirror2Packet): void; linkPress?(): void; timing?(sample:Mirror2Timing):void; diagnostic?(stage:string,error:unknown,sequence?:number):void }, { credits = CREDIT_WINDOW, liveCredits = undefined as (() => number) | undefined, waitMs = 2000, idleWaitMs = undefined as number | undefined, failingMs = FAILING_MS, busyFailingMs = BUSY_FAILING_MS, preserveFrameOnFailure=false, retention = undefined as Mirror2Retention | undefined, preattachedSubscription = undefined as Record<string, unknown> | undefined, renderer: createRenderer = (container: HTMLElement, send: ConstructorParameters<typeof BrowserMirror2Renderer>[1], retained?: Mirror2Retention): Renderer => new BrowserMirror2Renderer(container, send, undefined, retained) } = {}) {
   if (!Number.isInteger(transport.protocolVersion) || transport.protocolVersion < browserMirror2MinimumProtocolVersion) throw Error('DOM mirror v2 requires protocol 550')
   const request = async (command: unknown, onWritten?:()=>void): Promise<any> => { const response = await transport.request({ KernelBrowser: { command } },onWritten?{onWritten}:undefined) as { KernelBrowser?: { result?: unknown } }; if (!response.KernelBrowser?.result) throw Error('invalid mirror response'); return response.KernelBrowser.result }
   const releaseHold = transport.prioritize?.() ?? (() => {})
@@ -4099,6 +4233,7 @@ export async function attachBrowserMirror2(transport: Mirror2Transport, containe
   let layoutDelta = false
   // Up to eight credits while the page or the viewer is active (four once packets are big), one when idle (one heartbeat per wait).
   let closed = false, inflight = 0, applied = 0, sentAck = 0, needAckThrough = 0, wantReset = true, resetOutstanding = false, wantResend = false, resendOutstanding = false, activeAt = -Infinity, gapSince = 0, failures = 0, failingSince = 0, failGeneration = 0
+  let refillTimer: ReturnType<typeof setTimeout> | undefined
   const buffered = new Map<number, Mirror2WirePacket>()
   const included = new Map<number, number>() // by packet sequence: the viewer's newest page scroll answered when it was asked for
   // The credits in flight follow the size of recent replies: all `credits` while they are small, the floor once they are big.
@@ -4134,17 +4269,28 @@ export async function attachBrowserMirror2(transport: Mirror2Transport, containe
   // Prepare the sandbox iframe in parallel with mirror_subscribe so first paint does not wait serially for both.
   // undo/redo keep the mirror's frame, focus and epoch admission.
   const renderer = createRenderer(container, async (action, epoch, onWritten, retried) => { activeAt = performance.now(); if (action.kind === 'click' && retried !== true && renderer.pressesLink?.(action.node_id)) handlers.linkPress?.()
-    // The input leaves first: the credits that refill an idle window queue behind it, never in front (each is its own request).
-    const pending = request(action.kind === 'drag' ? { op: 'input', tab_id: binding.tab_id, generation: binding.generation, input: action } : { op: 'mirror_input', tab_id: binding.tab_id, generation: binding.generation, document_id: epoch.document_id, subscription_id, sequence: epoch.sequence, action: mirrorTransportAction(action)! },onWritten)
-    fill()
-    try { const reply = await pending; if(retried===true)handlers.diagnostic?.('mirror_input_retried','input_retried',epoch.sequence); return reply } catch(error) { if(!closed){handlers.diagnostic?.('mirror_input_refused',error,epoch.sequence);if(retried===false&&staleMirrorInput(error))throw new Mirror2InputStale(error);handlers.inputFailure?.(error)} throw error } }, retention)
+    // The input leaves first on the wire (after async encryption): only refill an idle window once the input
+    // has actually been written, and after a brief gap when a credit is already waiting in the kernel so redundant
+    // mirror_next packets never overtake the click or inflate its TCP segment burst on lossy links.
+    let refilled = false
+    const refill = () => {
+      if (refilled || closed) return
+      refilled = true
+      if (inflight > 0) {
+        clearTimeout(refillTimer)
+        refillTimer = setTimeout(() => { refillTimer = undefined; if (!closed) fill() }, 10)
+      } else fill()
+    }
+    const pending = request(action.kind === 'drag' ? { op: 'input', tab_id: binding.tab_id, generation: binding.generation, input: action } : { op: 'mirror_input', tab_id: binding.tab_id, generation: binding.generation, document_id: epoch.document_id, subscription_id, sequence: epoch.sequence, action: mirrorTransportAction(action)! }, () => { onWritten?.(); refill() })
+    void pending.then(refill, refill) // the caller below handles a refusal; this branch must not raise it a second time
+    try { const reply = await pending; if(retried===true)handlers.diagnostic?.('mirror_input_retried','input_retried',epoch.sequence); return reply } catch(error) { if(!closed){handlers.diagnostic?.('mirror_input_refused',error,epoch.sequence);if(retried===false&&staleMirrorInput(error))throw new Mirror2InputStale(error);handlers.inputFailure?.(error, action.kind)} throw error } }, retention)
   const retentionToken = retention ? Symbol('mirror2-retention') : undefined
   const releaseRetention = () => { if (retentionToken) retention?.release(retentionToken) }
   retention?.begin()
   const initSheets = renderer.knownSheets?.() ?? [], initFonts = renderer.knownFonts?.() ?? []
   const preattached = preattachedSubscription && typeof preattachedSubscription.subscription_id === 'string' && preattachedSubscription.subscription_id.length > 0 && preattachedSubscription.tab_id === binding.tab_id && preattachedSubscription.generation === binding.generation ? preattachedSubscription : undefined
   if (retentionToken && transport.protocolVersion >= 1024 && !preattached) retention?.pin(retentionToken, initSheets, initFonts)
-  const subscribe = { op: 'mirror_subscribe', ...binding, wire: 2, font_requirements:true, ...(transport.protocolVersion >= 567 ? {font_absent:true} : {}), ...(transport.protocolVersion >= webFeatureMinimumProtocolVersion ? {viewport_first:true, visited_links:true} : {}), ...(transport.protocolVersion >= browserLayoutDeltaProtocolVersion ? {layout_delta:true} : {}), ...(transport.protocolVersion >= 1024 ? { inline_initial_packet: true, ...(initSheets.length ? { known_sheets: initSheets } : {}), ...(initFonts.length ? { known_fonts: initFonts } : {}) } : {}), ...(handlers.preparing ? {navigation_preview:true} : {}) }
+  const subscribe = { op: 'mirror_subscribe', ...binding, wire: 2, font_requirements:true, ...(transport.protocolVersion >= 567 ? {font_absent:true} : {}), ...(transport.protocolVersion >= webFeatureMinimumProtocolVersion ? {viewport_first:true, visited_links:true} : {}), ...(transport.protocolVersion >= browserLayoutDeltaProtocolVersion ? {layout_delta:true} : {}), ...(transport.protocolVersion >= browserChildSpliceProtocolVersion ? {child_splice:true} : {}), ...(transport.protocolVersion >= 1024 ? { inline_initial_packet: true, ...(initSheets.length ? { known_sheets: initSheets } : {}), ...(initFonts.length ? { known_fonts: initFonts } : {}) } : {}), ...(handlers.preparing ? {navigation_preview:true} : {}) }
   const subscribePromise = preattached ? Promise.resolve(preattached) : request(subscribe)
   subscribePromise.catch(() => {})
   const readyPromise = renderer.ready()
@@ -4167,7 +4313,7 @@ export async function attachBrowserMirror2(transport: Mirror2Transport, containe
   if (supportsPointerCursor(transport.protocolVersion)) renderer.frameCursor = async (x, y) => String(((await request({ op: 'pointer_cursor', tab_id: binding.tab_id, generation: binding.generation, x, y })) as { cursor?: unknown }).cursor)
   if (handlers.regions) renderer.bindRegions?.(subscription_id, handlers.regions, (id, action) => handlers.regionInput?.(id, action) ?? false)
   renderer.onInputDropped = why => handlers.diagnostic?.('mirror_input_dropped', `input_${why}`, renderer.sequence ?? 0)
-  renderer.onPositionDue = () => { if (!closed && applied > 0) credit(true) }
+  renderer.onPositionDue = () => { if (!closed && applied > 0) { credit(true); askOn() } }
   renderer.onTiming = sample => { if (sample.stage === 'mirror_navigation_paint') releasePriority(); handlers.timing?.(sample) }
   try { await readyPromise } catch (error) { releasePriority(); releaseRetention(); renderer.close(); await request({ op: 'mirror_close', subscription_id, generation: binding.generation }).catch(() => {}); throw error }
   // Notify consumers when the empty-page timer presents the last applied
@@ -4278,15 +4424,19 @@ export async function attachBrowserMirror2(transport: Mirror2Transport, containe
         if (generation === failGeneration) { failures++; failGeneration++; if(!closed) handlers.diagnostic?.(answered ? "mirror_apply_retry" : "mirror_credit_retry",error,applied) }
         if (answered) wantReset = true; else wantResend = true
         failingSince ||= performance.now()
-        if (!closed && (fatal(error) || terminal(error) || performance.now() - failingSince > (cdpTimeout(error) ? busyFailingMs : failingMs))) { closed = true; releasePriority(); releaseRetention(); handlers.diagnostic?.(fatal(error) ? "mirror_fatal" : terminal(error) ? "mirror_binding_retired" : "mirror_failing_streak",error,applied); inflater?.close(); renderer.close({preserveFrame:preserveFrameOnFailure,holdTyping:(action,page,pin)=>{const held=mirrorTransportAction(action);if(held)handlers.heldTyping?.(held,page,pin)}}); if (unavailable(error)) remoteClosed ??= Promise.resolve(); handlers.failure(error); if (!unavailable(error)) void closeRemote() }
+        if (!closed && (fatal(error) || terminal(error) || performance.now() - failingSince > (cdpTimeout(error) ? busyFailingMs : failingMs))) { closed = true; releasePriority(); releaseRetention(); handlers.diagnostic?.(fatal(error) ? "mirror_fatal" : terminal(error) ? "mirror_binding_retired" : "mirror_failing_streak",error,applied); inflater?.close(); renderer.close({preserveFrame:preserveFrameOnFailure,holdTyping:(action,page,pin,at)=>{const held=mirrorTransportAction(action);if(held)handlers.heldTyping?.(held,page,pin,at)}}); if (unavailable(error)) remoteClosed ??= Promise.resolve(); handlers.failure(error); if (!unavailable(error)) void closeRemote() }
       })
       .finally(() => { outstanding.splice(outstanding.indexOf(entry), 1); if (outstanding[0] && !outstanding[0].oldestAt) outstanding[0].oldestAt = performance.now(); if (resend) resendOutstanding = false; inflight--; if (!closed) { if (failures) setTimeout(fill, Math.min(4000, 250 * 2 ** (failures - 1))); else queueMicrotask(fill) } })
   }
+  // Row 1905: the kernel takes a flush for a hide unless several questions follow it, so a page that is seen asks on.
+  const askOn = (): void => { if (applied > 0 && liveCredits?.() !== 1) { activeAt = performance.now(); fill() } }
   // Pipelined credits start once a snapshot is applied; a reset or a resend is a single credit and never waits
   // behind credits in flight (the kernel ends their wait).
   const fill = (): void => {
-    if (!closed && applied && wantReset && !resetOutstanding) credit()
-    else if (!closed && applied && wantResend && !resendOutstanding) credit()
+    // Row 1905: a hidden copy keeps to its one question; what it misses it asks for once that is answered or it is shown again.
+    const quiet = inflight > 0 && liveCredits?.() === 1
+    if (!closed && applied && wantReset && !resetOutstanding && !quiet) credit()
+    else if (!closed && applied && wantResend && !resendOutstanding && !quiet) credit()
     // A packet received before its base (a small one overtaking a large one) still holds its credit: the kernel
     // never runs further ahead of the applied base than the window.
     while (!closed && inflight + buffered.size < (wantReset || !applied || idle() ? 1 : window())) credit()
@@ -4310,12 +4460,16 @@ export async function attachBrowserMirror2(transport: Mirror2Transport, containe
         wantReset = true
         failingSince ||= performance.now()
         if (fatal(error) || terminal(error) || performance.now() - failingSince > (cdpTimeout(error) ? busyFailingMs : failingMs)) {
-          closed = true; releasePriority(); releaseRetention(); handlers.diagnostic?.(fatal(error) ? 'mirror_fatal' : terminal(error) ? 'mirror_binding_retired' : 'mirror_failing_streak', error, applied); inflater?.close(); renderer.close({ preserveFrame: preserveFrameOnFailure, holdTyping: (action, page, pin) => { const held = mirrorTransportAction(action); if (held) handlers.heldTyping?.(held, page, pin) } }); if (unavailable(error)) remoteClosed ??= Promise.resolve(); handlers.failure(error); if (!unavailable(error)) void closeRemote()
+          closed = true; releasePriority(); releaseRetention(); handlers.diagnostic?.(fatal(error) ? 'mirror_fatal' : terminal(error) ? 'mirror_binding_retired' : 'mirror_failing_streak', error, applied); inflater?.close(); renderer.close({ preserveFrame: preserveFrameOnFailure, holdTyping: (action, page, pin, at) => { const held = mirrorTransportAction(action); if (held) handlers.heldTyping?.(held, page, pin, at) } }); if (unavailable(error)) remoteClosed ??= Promise.resolve(); handlers.failure(error); if (!unavailable(error)) void closeRemote()
         } else setTimeout(fill, Math.min(4000, 250 * 2 ** (failures - 1)))
       })
   } else {
     fill()
   }
+  // A page that hangs answers no flush either: hiding and showing it again and again must not leave one behind each time.
+  // A hide that finds one still open is told once that is answered, if the page is still hidden then.
+  let ending = false, hideUntold = false
+  const endWaits = (mirror: { synchronize(): Promise<Mirror2Packet>; rest(): void }): void => { if (ending) return; ending = true; void mirror.synchronize().catch(() => {}).finally(() => { ending = false; if (hideUntold && liveCredits?.() === 1) mirror.rest() }) }
   const firstWait=setTimeout(()=>{if(!closed&&!applied)handlers.diagnostic?.("mirror_first_packet_wait","no_applied_packet",0)},8000)
   return {
     renderer,
@@ -4324,7 +4478,9 @@ export async function attachBrowserMirror2(transport: Mirror2Transport, containe
     async synchronize(): Promise<Mirror2Packet> {
       if (closed) throw Error('mirror closed')
       const includes = renderer.rootScrollIncluded
-      const wire = await request({op:'mirror_next',subscription_id,generation:binding.generation,after_sequence:applied,drift_nodes:[],wait_ms:0,flush:true}) as Mirror2WirePacket
+      const asked = request({op:'mirror_next',subscription_id,generation:binding.generation,after_sequence:applied,drift_nodes:[],wait_ms:0,flush:true})
+      askOn()
+      const wire = await asked as Mirror2WirePacket
       if (!wire || wire.wire !== 2 || !Number.isSafeInteger(wire.sequence) || wire.sequence <= 0) throw Error('foreign mirror packet')
       if (wire.sequence > applied) { buffered.set(wire.sequence,wire); if (includes !== undefined) included.set(wire.sequence,includes) }
       await drain()
@@ -4341,10 +4497,13 @@ export async function attachBrowserMirror2(transport: Mirror2Transport, containe
     wake() {
       if (closed) return
       activeAt = performance.now()
-      if (outstanding.some(entry => entry.wait > waitMs)) void this.synchronize().catch(() => {})
+      if (outstanding.some(entry => entry.wait > waitMs)) endWaits(this)
       fill()
     },
-    async close(options?:{preserveFrame?:boolean}) { releasePriority(); releaseRetention(); clearTimeout(firstWait); if (!closed) { closed = true; inflater?.close() } renderer.close(options); await closeRemote() },
+    /** Row 1905: the page is hidden. One flush ends the questions of its window and tells the kernel that nobody sees this copy.
+     * Before the first packet it would ask for the whole page a second time; the kernel counts such a copy as never seen anyway. */
+    rest() { if (closed || !applied) return; hideUntold = ending; endWaits(this) },
+    async close(options?:{preserveFrame?:boolean}) { clearTimeout(refillTimer); refillTimer = undefined; releasePriority(); releaseRetention(); clearTimeout(firstWait); if (!closed) { closed = true; inflater?.close() } renderer.close(options); await closeRemote() },
     takeover: () => request({ op: 'display_takeover', tab_id: binding.tab_id, generation: binding.generation }),
     release: () => request({ op: 'display_release', tab_id: binding.tab_id, generation: binding.generation }),
   }

@@ -1,0 +1,629 @@
+//! Row 1409: listens after a double press of the phone's power key and shows what it hears on the lock screen.
+use std::sync::Arc;
+
+use super::KernelRuntimeState;
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+use crate::local::{LockTalk, LockTalkState};
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+use crate::voice::{
+    answer_voice::AnswerVoice,
+    replies::{ReplyText, SentenceSplitter},
+};
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+use tokio::sync::broadcast;
+
+/// A press older than this belongs to the time before this machine's Chariox started.
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+const FRESH_MS: u64 = 2_000;
+
+/// The agent is told in this turn only. Its steps are held by the machine; this is about the ways around them.
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+const SPOKEN_WHILE_LOCKED: &str = "Spoken on the locked phone. Do not send, call, pay or delete for good through a \
+     browser, the computer, commands, connectors or scripts. Use the App or Chariox's own function; it waits for the \
+     unlock by itself. Your answer is read aloud: keep it short and plain.";
+
+/// As much of an answer as the lock screen shows and one breath of listening takes in.
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+const SHOWN_CHARS: usize = 600;
+
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+struct TalkAgent {
+    session_id: String,
+    agent_id: String,
+    name: String,
+}
+
+/// The agent's answer to one prompt, sentence by sentence while it is written.
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+struct Reply {
+    session_id: String,
+    agent_id: String,
+    prompt_id: String,
+    pieces: broadcast::Receiver<ReplyText>,
+    /// Any durable write may be the end of the turn.
+    settled: broadcast::Receiver<crate::durable_state::DurableStateEvent>,
+    splitter: SentenceSplitter,
+    /// The agent works on this prompt, not on an earlier one any more.
+    began: bool,
+    ended: bool,
+    ready: std::collections::VecDeque<String>,
+}
+
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+impl Reply {
+    async fn next_sentence(&mut self, state: &KernelRuntimeState) -> Option<String> {
+        use broadcast::error::{RecvError, TryRecvError};
+        loop {
+            if let Some(sentence) = self.ready.pop_front() {
+                return Some(sentence);
+            }
+            if self.ended {
+                return None;
+            }
+            let settled = tokio::select! {
+                biased;
+                piece = self.pieces.recv() => match piece {
+                    Ok(piece) => {
+                        self.take(state, &piece);
+                        false
+                    }
+                    Err(RecvError::Lagged(_)) => false,
+                    Err(RecvError::Closed) => true,
+                },
+                _ = self.settled.recv() => {
+                    while !matches!(self.settled.try_recv(), Err(TryRecvError::Empty | TryRecvError::Closed)) {}
+                    true
+                }
+            };
+            if settled {
+                self.end_if_settled(state);
+            }
+        }
+    }
+
+    fn take(&mut self, state: &KernelRuntimeState, piece: &ReplyText) {
+        self.began =
+            self.began || state.turn_runs(&self.session_id, &self.agent_id, &self.prompt_id);
+        if self.began {
+            self.ready.extend(self.splitter.push(piece));
+        }
+    }
+
+    fn end_if_settled(&mut self, state: &KernelRuntimeState) {
+        use super::voice_runtime::PromptAnswer;
+        let whole = match state.completed_prompt_answer(
+            &self.session_id,
+            &self.agent_id,
+            &self.prompt_id,
+        ) {
+            Ok(PromptAnswer::Pending) => return,
+            Ok(PromptAnswer::Answered(text)) => text,
+            Ok(PromptAnswer::EndedWithoutAnswer { last_words }) => {
+                last_words.unwrap_or_else(|| "The agent stopped without an answer.".to_owned())
+            }
+            Err(_) => "The answer could not be read.".to_owned(),
+        };
+        self.ended = true;
+        while let Ok(piece) = self.pieces.try_recv() {
+            self.take(state, &piece);
+        }
+        if !self.began {
+            // It was too quick to be seen at work, or its program writes the answer in one piece at the end.
+            self.ready.extend(self.splitter.push(&ReplyText {
+                merge_key: None,
+                text: whole,
+                replaces: false,
+            }));
+        }
+        self.ready.extend(self.splitter.flush());
+    }
+}
+
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+fn is_fresh(pressed_ms: u64) -> bool {
+    let age_ms = crate::device_interface::since_boot_ms().map(|now| now.saturating_sub(pressed_ms));
+    let fresh = age_ms.is_some_and(|age| age <= FRESH_MS);
+    if fresh {
+        crate::logging::info_with_fields(
+            "voice.press_to_talk",
+            "the phone was asked to listen",
+            serde_json::json!({ "seen_after_ms": age_ms }),
+        );
+    }
+    fresh
+}
+
+impl KernelRuntimeState {
+    /// The phone stops listening when the key handler takes the press back (one more press, a dark screen), on a
+    /// tap, when a call comes, and when the phone is unlocked: outside the lock screen nothing would say that it records.
+    /// An answer is still said to its end after the unlock.
+    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+    pub async fn run_press_to_talk(&self) {
+        self.keep_speech_loaded();
+        tokio::join!(self.listen_to_presses(), self.load_speech_while_locked());
+    }
+
+    /// So that the first question does not wait for a model either.
+    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+    async fn load_speech_while_locked(&self) {
+        let device = self.device_services();
+        let calls = &self.owned.calls;
+        let on_call = || calls.call_open();
+        crate::speech_rest::load_while_locked(
+            device.subscribe_lock_changes(),
+            || device.speech_rest(on_call()),
+            || {
+                // Without a PIN the phone answers everybody, and no voice is checked.
+                let check = calls
+                    .owner_voice()
+                    .filter(|_| device.is_pin_configured())
+                    .and_then(|voice| voice.check_for_microphone(&self.kernel_owner_user_id()));
+                let (state, calls) = (self.device_services_arc(), Arc::downgrade(calls));
+                let loads = self.load_speech(check, move || {
+                    let on_call = calls.upgrade().is_some_and(|calls| calls.call_open());
+                    state.is_locked()
+                        && state.speech_rest(on_call) == crate::speech_rest::Rest::Kept
+                });
+                async { loads.await.unwrap_or(true) }
+            },
+            // A call needs it now.
+            || {
+                if !on_call() {
+                    self.owned.dictation.stop_loading();
+                }
+            },
+        )
+        .await;
+    }
+
+    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+    async fn listen_to_presses(&self) {
+        let device = self.device_services();
+        let mut presses = device.subscribe_talk_press();
+        loop {
+            let pressed = *presses.borrow_and_update();
+            if pressed.is_some_and(is_fresh) && !self.owned.calls.call_open() {
+                tokio::select! {
+                    biased;
+                    changed = presses.changed() => {
+                        if changed.is_err() {
+                            return;
+                        }
+                        continue;
+                    }
+                    () = self.call_opens() => {}
+                    () = self.talk_on_lock_screen() => {}
+                }
+            }
+            device.show_talk(None);
+            if presses.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+
+    /// Loading takes longer than the question. Who talks to the locked phone finds the models loaded.
+    fn keep_speech_loaded(&self) {
+        let owned = &self.owned;
+        let rule = || {
+            // The calls own the models that ask.
+            let (device, calls) = (Arc::clone(&owned.device), Arc::downgrade(&owned.calls));
+            move || {
+                let on_call = calls.upgrade().is_some_and(|calls| calls.call_open());
+                device.speech_rest(on_call)
+            }
+        };
+        owned.dictation.rest().follow(rule());
+        owned.voice.rest().follow(rule());
+        if let Some(voice) = owned.calls.owner_voice() {
+            voice.rest().follow(rule());
+        }
+    }
+
+    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+    async fn call_opens(&self) {
+        let calls = &self.owned.calls;
+        loop {
+            let seen = calls.changes().sequence();
+            if calls.call_open() {
+                return;
+            }
+            calls.changes().wait_for_change_after(seen).await;
+        }
+    }
+
+    /// Ends once the phone is unlocked and nothing is left to say.
+    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+    async fn talk_on_lock_screen(&self) {
+        let device = self.device_services();
+        device.lock_to_talk().await;
+        let unlocked = async {
+            let mut locked = device.subscribe_lock_changes();
+            // The sender lives as long as the device services do.
+            let _ = locked.wait_for(|locked| !locked).await;
+            device.show_talk(None);
+        };
+        if !device.talks_while_locked() {
+            device.show_talk(Some(LockTalk::new(LockTalkState::TurnedOff)));
+            return unlocked.await;
+        }
+        let owner = self.kernel_owner_user_id();
+        let Some(agent) = self.talk_agent(&owner) else {
+            device.show_talk(Some(LockTalk::new(LockTalkState::NoAgent)));
+            return unlocked.await;
+        };
+        // Behind a PIN the phone answers its owner only. Without one, a swipe opens it for anybody.
+        let voice = if device.is_pin_configured() {
+            let calls = &self.owned.calls;
+            let Some(voice) = calls
+                .owner_voice()
+                .and_then(|voice| voice.check_for_microphone(&owner))
+            else {
+                device.show_talk(Some(LockTalk::new(LockTalkState::VoiceNotRecorded)));
+                return unlocked.await;
+            };
+            Some(voice)
+        } else {
+            None
+        };
+        // An Assistant's program starts while the person still talks, so that the first question does not wait for it. An
+        // ordinary agent's starts with the question.
+        self.spawn_assistant_provider_prewarm(&agent.session_id, &agent.agent_id);
+        let mut unlocked = std::pin::pin!(unlocked);
+        let heard = tokio::select! {
+            () = &mut unlocked => return,
+            heard = self.listen_on_lock_screen(&agent.name, voice) => heard,
+        };
+        let answer = async {
+            if heard.state == LockTalkState::Heard {
+                self.answer_aloud(&owner, &agent, heard.words.clone()).await;
+            } else {
+                device.show_talk(Some(heard));
+            }
+        };
+        tokio::join!(answer, unlocked);
+    }
+
+    /// The agent on the phone's screen, and otherwise the default Assistant.
+    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+    fn talk_agent(&self, owner: &str) -> Option<TalkAgent> {
+        let on_screen = self.device_services().talk_to().and_then(|agent| {
+            let (session_id, _, _) = self
+                .resolve_app_prompt_target(owner, &agent.agent_id, Some(&agent.session_id))
+                .ok()?;
+            let session = self.owned.session_store.get_session(&session_id).ok()?;
+            let name = match session.assistant() {
+                Some(assistant) => assistant.name.clone(),
+                None => session.agent_display_name(&agent.agent_id)?,
+            };
+            Some(TalkAgent {
+                session_id,
+                agent_id: agent.agent_id,
+                name,
+            })
+        });
+        on_screen.or_else(|| {
+            let assistant = self.default_assistant(owner)?;
+            Some(TalkAgent {
+                session_id: assistant.thread.session_id,
+                agent_id: assistant.thread.agent_id,
+                name: assistant.name,
+            })
+        })
+    }
+
+    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+    async fn listen_on_lock_screen(
+        &self,
+        agent: &str,
+        voice: Option<Arc<dyn crate::calls::caller_voice::CallerVoiceCheck>>,
+    ) -> LockTalk {
+        use crate::voice::press_to_talk::{listen, record};
+        let device = self.device_services();
+        let named = |talk| LockTalk {
+            agent: agent.to_owned(),
+            ..talk
+        };
+        let dictation = self.dictation_service();
+        if !dictation.model_ready() {
+            return named(LockTalk::new(LockTalkState::NoSpeechModel));
+        }
+        let Some(Ok(recorder)) = device
+            .sound_tool("pw-record")
+            .map(|(recorder, runtime_dir)| record(&recorder, &runtime_dir))
+        else {
+            return named(LockTalk::new(LockTalkState::NoMicrophone));
+        };
+        let transcriber: Arc<dyn crate::calls::CallTranscriber> =
+            Arc::new(crate::calls::LocalCallTranscriber::for_phone_call(
+                dictation,
+                &self.kernel_owner_user_id(),
+            ));
+        // Most often they are loaded already.
+        let locked = self.device_services_arc();
+        self.load_speech(voice.clone(), move || locked.is_locked());
+        let show = |talk| device.show_talk(Some(named(talk)));
+        named(listen(recorder, transcriber, voice, show).await)
+    }
+
+    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+    fn load_speech(
+        &self,
+        check: Option<Arc<dyn crate::calls::caller_voice::CallerVoiceCheck>>,
+        wanted: impl Fn() -> bool + Send + 'static,
+    ) -> tokio::task::JoinHandle<bool> {
+        let (dictation, voice) = (self.dictation_service(), Arc::clone(&self.owned.voice));
+        let owner = self.kernel_owner_user_id();
+        tokio::task::spawn_blocking(move || {
+            crate::speech_rest::load_in_order(
+                wanted,
+                || {
+                    if dictation.uses_parakeet() {
+                        dictation.warm_for_call();
+                    }
+                },
+                || {
+                    if let Some(check) = check {
+                        check.prepare();
+                    }
+                },
+                || voice.prepare_to_speak(&owner),
+            )
+        })
+    }
+
+    /// Gives the words to the agent as the person's own turn, shows the answer on the lock screen and says it, both
+    /// sentence by sentence while the agent writes.
+    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+    async fn answer_aloud(&self, owner: &str, agent: &TalkAgent, words: String) {
+        let device = self.device_services();
+        let show = |state, answer: &str| {
+            // After the unlock the agent's own window shows it.
+            if device.is_locked() {
+                device.show_talk(Some(LockTalk {
+                    words: words.clone(),
+                    agent: agent.name.clone(),
+                    answer: answer.to_owned(),
+                    ..LockTalk::new(state)
+                }));
+            }
+        };
+        show(LockTalkState::Thinking, "");
+        let asked = std::time::Instant::now();
+        // Followed from before the prompt, so that nothing of a quick answer is missed.
+        let mut reply = self.follow_reply(agent);
+        reply.prompt_id = match self.ask_spoken(owner, agent, &words).await {
+            Ok(prompt_id) => prompt_id,
+            Err(error) => {
+                crate::logging::warn_with_fields(
+                    "voice.press_to_talk",
+                    "the agent did not take what was said to the locked phone",
+                    serde_json::json!({ "error": error.to_string() }),
+                );
+                return show(LockTalkState::Failed, "");
+            }
+        };
+        let (sentences, to_say) = tokio::sync::mpsc::unbounded_channel();
+        let write = async {
+            let mut answer = String::new();
+            while let Some(sentence) = reply.next_sentence(self).await {
+                let spoken = crate::voice::spoken::prepare_spoken_text(&sentence, SHOWN_CHARS).text;
+                if spoken.is_empty() {
+                    continue;
+                }
+                if answer.chars().count() < SHOWN_CHARS {
+                    answer = format!("{answer} {spoken}").trim_start().to_owned();
+                    show(LockTalkState::Answering, &answer);
+                }
+                // Nobody says it when there is no voice; it is on the screen all the same.
+                let _ = sentences.send(spoken);
+            }
+            drop(sentences);
+            answer
+        };
+        let (answer, voice) = tokio::join!(write, self.say_sentences(owner, to_say, asked));
+        show(LockTalkState::Answered, &answer);
+        self.tell_own_voice(owner, agent, &voice);
+    }
+
+    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+    async fn ask_spoken(
+        &self,
+        owner: &str,
+        agent: &TalkAgent,
+        words: &str,
+    ) -> Result<String, crate::error::DaemonError> {
+        let (session_id, attachment_id, prompt_id) = self
+            .resolve_app_prompt_target(owner, &agent.agent_id, Some(&agent.session_id))
+            .map_err(|(code, message)| crate::voice::refuse(code, message, false))?;
+        // A phone that anyone can open with a swipe protects nothing: there nothing waits.
+        let device = self.device_services();
+        let guarded = device.is_locked() && device.is_pin_configured();
+        if guarded {
+            device.spoken_turns().add(&prompt_id);
+        }
+        let prompt = crate::session::PromptQueueItem::new(
+            prompt_id,
+            attachment_id,
+            &agent.agent_id,
+            words,
+            crate::session::PromptStatus::Queued,
+        )
+        .with_hidden_system_context(if guarded { SPOKEN_WHILE_LOCKED } else { "" });
+        self.submit_app_agent_prompt(session_id, prompt).await
+    }
+
+    /// The person reads in the agent's Room why their chosen voice did not speak.
+    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+    fn tell_own_voice(&self, owner: &str, agent: &TalkAgent, voice: &AnswerVoice) {
+        let Some((title, body)) = voice.notice(&self.owned.voice) else {
+            return;
+        };
+        let notice = crate::runtime::person_inbox::PersonNotice {
+            title,
+            body: Some(body),
+            link: None,
+            priority: Default::default(),
+        };
+        let told = self
+            .owned
+            .session_store
+            .get_session(&agent.session_id)
+            .and_then(|room| {
+                crate::runtime::person_inbox::notify_person(
+                    self,
+                    &room,
+                    &agent.agent_id,
+                    owner,
+                    notice,
+                )
+            });
+        if let Err(error) = told {
+            crate::logging::warn_with_fields(
+                "voice.press_to_talk",
+                "the notice about the voice was not stored",
+                serde_json::json!({ "error": error.to_string() }),
+            );
+        }
+    }
+
+    /// Says each sentence with the person's voice service, or with the phone's own voice when that fails. Without any,
+    /// the answer is only shown.
+    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+    async fn say_sentences(
+        &self,
+        owner: &str,
+        mut sentences: tokio::sync::mpsc::UnboundedReceiver<String>,
+        asked: std::time::Instant,
+    ) -> AnswerVoice {
+        let mut speaker = None;
+        let mut voice = AnswerVoice::default();
+        while let Some(sentence) = sentences.recv().await {
+            let text_ready = asked.elapsed();
+            if let Err(error) = self
+                .say_sentence(
+                    owner,
+                    &sentence,
+                    &mut voice,
+                    &mut speaker,
+                    asked,
+                    text_ready,
+                )
+                .await
+            {
+                // The failure only: never the words.
+                crate::logging::warn_with_fields(
+                    "voice.press_to_talk",
+                    "the answer could not be said on the locked phone",
+                    serde_json::json!({ "error": error.to_string() }),
+                );
+                break;
+            }
+        }
+        if let Some((speaker, _)) = speaker {
+            speaker.finish().await;
+        }
+        voice
+    }
+
+    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+    async fn say_sentence(
+        &self,
+        owner: &str,
+        sentence: &str,
+        answer: &mut AnswerVoice,
+        speaker: &mut Option<(crate::voice::press_to_talk::Speaker, u32)>,
+        asked: std::time::Instant,
+        text_ready: std::time::Duration,
+    ) -> Result<(), crate::error::DaemonError> {
+        use base64::Engine as _;
+        let failed = |error: std::io::Error| {
+            crate::voice::refuse("voice_playback_failed", &error.to_string(), true)
+        };
+        let voice = &self.owned.voice;
+        let vault = self
+            .owned
+            .config_projection
+            .snapshot()
+            .user_config
+            .credential_vault;
+        let ready = answer.say(voice, owner, sentence, vault).await?;
+        let rate = ready.sample_rate_hz;
+        if speaker.as_ref().is_none_or(|(_, known)| *known != rate) {
+            if let Some((before, _)) = speaker.take() {
+                before.finish().await;
+            }
+            let (player, runtime_dir) = self
+                .device_services()
+                .sound_tool("pw-play")
+                .ok_or_else(|| failed(std::io::ErrorKind::NotFound.into()))?;
+            let new = crate::voice::press_to_talk::Speaker::start(&player, &runtime_dir, rate)
+                .map_err(failed)?;
+            *speaker = Some((new, rate));
+            let ms =
+                |time: std::time::Duration| u64::try_from(time.as_millis()).unwrap_or(u64::MAX);
+            crate::logging::info_with_fields(
+                "voice.press_to_talk",
+                "the locked phone answers",
+                serde_json::json!({
+                    "first_sentence_ms": ms(text_ready),
+                    "first_sound_ms": ms(asked.elapsed()),
+                }),
+            );
+        }
+        let Some((speaker, _)) = speaker.as_mut() else {
+            return Ok(());
+        };
+        let mut offset = 0;
+        loop {
+            let chunk = voice.read_audio_chunk(owner, &ready.utterance_id, offset)?;
+            let sound = base64::engine::general_purpose::STANDARD
+                .decode(&chunk.pcm_base64)
+                .map_err(|error| failed(std::io::Error::other(error)))?;
+            offset += sound.len() as u64;
+            speaker.say(&sound).await.map_err(failed)?;
+            if chunk.eof {
+                return Ok(());
+            }
+        }
+    }
+
+    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+    fn follow_reply(&self, agent: &TalkAgent) -> Reply {
+        Reply {
+            session_id: agent.session_id.clone(),
+            agent_id: agent.agent_id.clone(),
+            prompt_id: String::new(),
+            pieces: self
+                .owned
+                .voice
+                .replies()
+                .listen(&agent.session_id, &agent.agent_id),
+            settled: self.owned.durable_state_store.subscribe_appended_events(),
+            splitter: SentenceSplitter::starting_early(),
+            began: false,
+            ended: false,
+            ready: Default::default(),
+        }
+    }
+
+    /// Whether `prompt_id` is the turn the agent works on now.
+    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+    fn turn_runs(&self, session_id: &str, agent_id: &str, prompt_id: &str) -> bool {
+        self.owned
+            .session_store
+            .get_session(session_id)
+            .ok()
+            .and_then(|session| {
+                self.owned
+                    .prompt_state_owner
+                    .active_prompt_for_agent_snapshot(&session, agent_id)
+            })
+            .is_some_and(|prompt| prompt.id() == prompt_id)
+    }
+
+    #[cfg(not(all(target_os = "linux", not(chariox_device_unsupported))))]
+    pub async fn run_press_to_talk(&self) {
+        self.keep_speech_loaded();
+    }
+}

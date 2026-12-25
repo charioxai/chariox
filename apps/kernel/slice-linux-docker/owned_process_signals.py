@@ -24,10 +24,11 @@ def valid_id(pid):
     return pid
 
 
-def process_snapshot():
+def process_snapshot(only=None):
+    """Every process, or just the one with the PID `only` (no row when it is gone)."""
     if sys.platform == "linux":
         rows = []
-        for entry in Path("/proc").iterdir():
+        for entry in Path("/proc").iterdir() if only is None else [Path("/proc", str(only))]:
             if not entry.name.isdigit():
                 continue
             try:
@@ -46,6 +47,8 @@ def process_snapshot():
     rows = []
     for line in text.splitlines():
         pid, ppid, pgid, start = line.split(maxsplit=3)
+        if only is not None and int(pid) != only:
+            continue
         rows.append(dict(pid=int(pid), ppid=int(ppid), pgid=int(pgid), start=start))
     return rows
 
@@ -100,7 +103,12 @@ class OwnedProcesses:
     def record(self, pid, watch=False, fresh_launch=False, expected_start=None):
         valid_id(pid)
         with self.lock:
-            rows = self.snapshot()
+            # Of a process started just now only its own identity is needed: nothing else is owned
+            # yet, and every later refresh finds its children. Reading all processes takes 0.1 to
+            # 0.4 s on a full machine, and preparing a slice starts hundreds of guarded commands.
+            alone = (fresh_launch and self.snapshot is process_snapshot
+                     and not self.owned and not self.roots)
+            rows = self.snapshot(only=pid) if alone else self.snapshot()
             row = next((row for row in rows if row["pid"] == pid), None)
             if not row or not row.get("start"):
                 raise ValueError("owned process start identity unavailable")

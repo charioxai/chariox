@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Settings > Notifications (lazy-loaded chunk): per-App and per-agent-kind notification delivery switches (Allow, Banner, Sound).
+import { Switch } from "../design-system/Switch.js"
 import { memo, useMemo } from "react"
 import { useHeadStyle, warmHeadStyle } from "./head-style.js"
 import {
@@ -15,6 +16,7 @@ import type { NotificationAgentKind } from "@chariox/terminal-os-model"
 import { usePersonInboxAppRules, useSetAppNotificationRule } from "./data/use-notification-center-inbox.js"
 import { useNotificationPreferences } from "./data/use-notification-preferences.js"
 import { useOptionalHolders } from "./data/use-resource.js"
+import { AppIconArtwork } from "./app-icon.js"
 import { Icon } from "./icon.js"
 import { originIconName } from "./notification-center/origin-badge.js"
 
@@ -59,9 +61,7 @@ function NotificationSwitchRow({
   return (
     <label className="settings-notif-switch-row" data-disabled={disabled ? "true" : undefined}>
       <span>{label}</span>
-      <input
-        type="checkbox"
-        role="switch"
+      <Switch
         className="device-switch"
         aria-label={`${controlName}: ${label}`}
         data-rule-toggle={toggle}
@@ -168,7 +168,7 @@ const SettingsNotificationsPage = memo(function SettingsNotificationsPage({
               <div key={row.appId} className="settings-notif-card" role="listitem" data-app-rule-row={row.appId}>
                 <div className="settings-notif-head">
                   {iconUrl
-                    ? <img src={iconUrl} alt="" className="settings-notif-icon settings-notif-app-icon" draggable={false} />
+                    ? <AppIconArtwork src={iconUrl} className="settings-notif-icon settings-notif-app-icon" />
                     : <Icon name={originIconName({ kind: "app", label: row.displayName, appId: row.appId, appName: row.displayName, agentId: null, agentName: null, roomTitle: null, itemTarget: null })} className="settings-notif-icon" />}
                   <span>{row.displayName}</span>
                 </div>

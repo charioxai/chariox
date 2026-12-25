@@ -200,3 +200,67 @@ pub(super) fn relay_user(user_id: &str) -> RelayCallerIdentity {
         public_key_thumbprint: None,
     }
 }
+
+// Row 2135: only the machine's owner has a notice about a stopped writer. A Room member who asks for
+// the same thing is refused in the same state, but never pointed to a notice that is not theirs.
+#[tokio::test]
+async fn a_room_collaborator_is_never_pointed_to_the_owners_notice_of_a_stopped_writer() {
+    let mut app = crate::DaemonApp::bootstrap(crate::DaemonConfig::for_tests()).unwrap();
+    let (session, _) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(crate::session::CreateSessionRequest::new(
+            "workspace",
+            "worktree",
+        ))
+        .unwrap();
+    let mut room = app.session_state_store().get_session(session.id()).unwrap();
+    room.add_member(
+        "full-member",
+        None,
+        crate::session::CollaborationLevel::Full,
+    );
+    app.sessions_mut().restore_session(room);
+    let router =
+        CommandRouter::with_interactive_capacity(Arc::new(tokio::sync::Mutex::new(app)), 8);
+    router
+        .runtime_state()
+        .durable_state_store()
+        .fence_writer()
+        .unwrap();
+    for (user_id, code, words) in [
+        ("local", "saving_stopped", "kernel_saving_stopped_refusal"),
+        (
+            "full-member",
+            "saving_stopped_guest",
+            "kernel_saving_stopped_guest_refusal",
+        ),
+    ] {
+        let request: LocalDaemonRequest = serde_json::from_value(serde_json::json!({
+            "AttachToSession": {
+                "session_id": session.id(),
+                "client_id": format!("client-{user_id}"),
+                "capability_level": "FullTerminal",
+            }
+        }))
+        .unwrap();
+        let outcome = dispatch_relay_client_request(
+            &router,
+            &AtomicU64::new(1),
+            KernelCaller::for_relay_request(Some(relay_user(user_id))),
+            request,
+            Some(format!("stopped-{user_id}")),
+            &CommandResultCache::default(),
+            false,
+        )
+        .await;
+        let RelayDispatchOutcome::RelayError(error) = outcome else {
+            panic!("{user_id} opened a Room on a kernel that cannot save");
+        };
+        assert_eq!(error.code, code, "{user_id}: {}", error.message);
+        assert_eq!(
+            Some(error.message.as_str()),
+            crate::session::runtime_card_copy("notify_person_notice_origin_agent", words),
+            "{user_id}"
+        );
+        assert!(!error.retryable);
+    }
+}

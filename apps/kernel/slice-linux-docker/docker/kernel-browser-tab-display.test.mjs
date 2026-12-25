@@ -27,17 +27,20 @@ test('MP-11 a parked Tab display whose binding retired ends the pump',async()=>{
   e=>e.code==='user_domain_stale_epoch'&&e.race==='region_retired',
  );
 });
+// What the real host keeps about its Tabs, who watches them and which agent works in them.
+const watchedTabs=()=>({tabs:new Map([['t',{tab_id:'t',target_id:'target'}]]),tabUnwatchedAt:new Map(),agentActivity:new Map(),agentBusy:new Map(),backgroundHolds:new Map(),cardAnchors:new Map(),mirror:{streams:new Map()},audio:{size:0,hasTab:()=>false},backgroundIdleMs:60_000});
 test('MP-08/MP-11 only the observing viewer parks its own Tab display',async()=>{
  const {KernelBrowserHost}=await import('./kernel-browser-host.mjs');const {DisplaySessions}=await import('./kernel-display-resumption.mjs');
  const previous=process.env.CHARIOX_KERNEL_BROWSER_DISPLAY;process.env.CHARIOX_KERNEL_BROWSER_DISPLAY='1';
  try{
-  const host=Object.create(KernelBrowserHost.prototype),{stream,parks}=parkedStream();stream.park(false);
+  const woken=[];const host=Object.create(KernelBrowserHost.prototype),{stream,parks}=parkedStream();stream.park(false);
   Object.assign(stream,{subscription_id:'d',observed_by:'viewer',tabDisplay:true,expires:Date.now()+1000});
-  Object.assign(host,{generation:1,protection:{values:[]},streams:new Map(),displays:new Map([['d',stream]]),armDisplayExpiry(){},start:async()=>{}});
+  Object.assign(host,{generation:1,h264:true,tabs:new Map(),tabUnwatchedAt:new Map(),protection:{values:[]},streams:new Map(),displays:new Map([['d',stream]]),...watchedTabs(),wakeTarget:async target=>{woken.push(target)},armDisplayExpiry(){},start:async()=>{}});
   host.displaySessions=new DisplaySessions(host);
   const park=(command)=>host.requestNow({op:'display_park',subscription_id:'d',generation:1,observed_by:'viewer',parked:true,...command});
   assert.deepEqual(await park({}),{generation:1,parked:true});assert.equal(stream.parked,true);
-  assert.deepEqual(await park({parked:false}),{generation:1,parked:false});
+  assert.equal(host.tabUnwatchedAt.has('t'),true,'a parked display leaves its Tab unwatched');
+  assert.deepEqual(await park({parked:false}),{generation:1,parked:false});assert.deepEqual(woken,['target'],'showing it again wakes its page');
   await assert.rejects(park({observed_by:'other'}),{code:'user_domain_not_granted'});
   await assert.rejects(park({focused_agent:true}),{code:'user_domain_not_granted'});
   stream.tabDisplay=false;assert.deepEqual(await park({}),{generation:1,parked:true},'a region display parks too: an unwatched view must not keep any source reading');
@@ -53,7 +56,7 @@ test('MP-08/MP-11 an unwatched display parks every 20 s for minutes and keeps it
   const host=Object.create(KernelBrowserHost.prototype),{stream,parks}=parkedStream();stream.park(false);
   const closed=[];stream.close=async()=>{closed.push(stream.subscription_id)};
   Object.assign(stream,{subscription_id:'d',observed_by:'viewer',tabDisplay:true,expires:Date.now()+60_000});
-  Object.assign(host,{generation:1,protection:{values:[]},streams:new Map(),displays:new Map([['d',stream]]),compositors:new Map(),displayTeardowns:new Set(),chromium:{},start:async()=>{}});
+  Object.assign(host,{generation:1,h264:true,tabs:new Map(),tabUnwatchedAt:new Map(),protection:{values:[]},streams:new Map(),displays:new Map([['d',stream]]),...watchedTabs(),compositors:new Map(),displayTeardowns:new Set(),chromium:{},start:async()=>{}});
   host.displaySessions=new DisplaySessions(host);host.armDisplayExpiry(stream);
   const park=()=>host.requestNow({op:'display_park',subscription_id:'d',generation:1,observed_by:'viewer',parked:true,watch:true});
   for(let i=0;i<15;i++){t.mock.timers.tick(20_000);await park();await Promise.resolve();}

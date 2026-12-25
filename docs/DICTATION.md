@@ -8,18 +8,8 @@ speech service with the authenticated person’s Vault key.
 
 ## Model
 
-The local model downloads on first use after the person agrees in the client.
-The phone image installs sherpa-onnx 2.0.4 for Python 3.13 and sets
-`CHARIOX_PHONE_STT_RUNTIME` to its isolated package directory. The kernel downloads
-the [sherpa-onnx int8 conversion](https://github.com/k2-fsa/sherpa-onnx/releases/tag/asr-models)
-of [NVIDIA Parakeet TDT 0.6B v3](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3)
-(CC BY 4.0, quantized to int8). The verified 488,251,891-byte archive expands to
-four files under `dictation/parakeet-tdt-0.6b-v3-int8`. Allow at least 1.2 GB free
-during installation. The same warm CPU worker handles dictation and phone conversations.
-It exchanges audio and text through private pipes and releases the model after five
-idle minutes. See [recognition quality](VOICE.md#recognition-quality-miguel-2026-12-16-row-1246) for languages and timing.
-
-On other machines the kernel contains the whisper.cpp engine and downloads:
+The small local model downloads on first use after the person agrees in the client. Every machine uses the whisper.cpp
+engine in the kernel with it:
 
 - `whisper-base-q5_1` (whisper.cpp `base`, multilingual, 5-bit quantized): 59,707,625 bytes
   (about 57 MiB), SHA-256 `422f1ae4…8898`, from an immutable revision of the upstream
@@ -27,11 +17,42 @@ On other machines the kernel contains the whisper.cpp engine and downloads:
 - Chosen over `tiny-q5_1` (about 31 MiB, roughly half the time) because it is clearly better on
   Spanish ("dengue", "hipótesis") while English was identical on the same samples; about 0.9 s
   to transcribe 15 s of speech and about 200 MB of memory while loaded on a 4-thread CPU.
-  The loaded model is released after five idle minutes.
+  The loaded model is released when it is idle
+  ([how long models stay](VOICE.md#how-long-models-stay-loaded)).
 - The download resumes (`<model>.part`, HTTP `Range`), is verified against the pinned size and
   SHA-256 and is installed under its final name only when it matches; a mismatch removes the partial
   file and reports `failed`. State lives in `<private runtime state>/dictation/`
   (`ggml-base-q5_1.bin`, `settings.json`).
+
+### The better model of a phone
+
+A phone offers a second model beside the small one:
+[NVIDIA Parakeet TDT 0.6B v3](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3) (CC BY 4.0) in the
+[sherpa-onnx int8 conversion](https://github.com/k2-fsa/sherpa-onnx/releases/tag/asr-models). In open recordings it makes
+about half as many mistakes in English and in Spanish.
+
+- **Where:** on a machine whose hardware description says that it is a phone, with a 64-bit Arm processor and Python 3.13,
+  and wherever `CHARIOX_PHONE_STT_RUNTIME` names a speech library the machine came with. Other computers have one model.
+- **What the person sees:** Settings → Dictation shows the size of the whole download (499 MiB), the free space it needs
+  (2.5 GB, of which 1 GB stays free; less when a stopped download goes on) and its memory (1.2 GB). Nothing is fetched
+  before the person presses the button or asks an agent for it.
+- **Network:** off Wi-Fi, or on Wi-Fi that counts every byte, the phone asks once more before it uses mobile data. It stops
+  when the phone leaves Wi-Fi and when a call comes, says why, and goes on from there the next time.
+- **What is fetched:** the model (488,251,891 bytes) and, where the phone has no speech library, sherpa-onnx 2.0.4
+  (Apache-2.0) with NumPy (BSD-3-Clause), 34,635,397 bytes. Each file is checked against its size and SHA-256 in
+  `apps/kernel/src/dictation/catalog.rs`. The library is tried before it gets its name. All of it lives in
+  `<private runtime state>/dictation/`.
+- **The small one stays:** it works until the better one is complete, and on when somebody has chosen a language meanwhile
+  that the better one does not know. Settings changes back to it at any time.
+- **Languages:** the better model knows 25 European languages. For anybody who has chosen another one it is not offered
+  for use, and says so.
+
+One warm process serves dictation and phone conversations. It exchanges audio and text through private pipes and releases
+the model when it is idle ([how long models stay](VOICE.md#how-long-models-stay-loaded)). On a phone it works on the small
+cores, and for who talks to the locked phone it starts on the words at a breath, or between two words when 5 s pass
+without one. See [recognition quality](VOICE.md#recognition-quality-miguel-2026-12-16-row-1246) for languages and timing.
+The voice check and the library's way of speaking use a library that was fetched later after the next start of the kernel
+(the voice check) or not yet (speaking: Piper's own program goes on).
 
 ## Settings and first use
 

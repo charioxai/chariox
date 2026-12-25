@@ -2,9 +2,13 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Chariox Store window: browse, search, inspect details, install/update on a chosen machine, and open.
 // Uninstall intentionally lives OUTSIDE the Store.
+import { SettingButton } from "../../design-system/SettingButton.js"
+import { SearchInput } from "../../design-system/SearchInput.js"
+import { ActionButton } from "../../design-system/ActionButton.js"
 import { memo, useEffect, useMemo, useRef, useState } from "react"
 import { pickDefaultStoreKernel, type KernelId, type Navigator, type OutlineKernel } from "@chariox/terminal-domain"
 import { useAppStore, type StoreInstallTracker } from "../data/use-app-store.js"
+import { AppIconArtwork } from "../app-icon.js"
 import { Icon } from "../icon.js"
 import { LiveKernelStatus } from "../kernel-status.js"
 import { OptionChooser } from "../lazy-surfaces.js"
@@ -21,20 +25,22 @@ const RING_CIRCUMFERENCE = 2 * Math.PI * RING_RADIUS
 const INDETERMINATE_OFFSET = RING_CIRCUMFERENCE * 0.72
 
 /**
- * The install ring in place of Get/Install: always indeterminate (spinning) while the kernel works. The kernel's Store
- * install contract reports a lifecycle phase but no measured progress, so the ring shows no fraction or percentage; the
- * phase wording is its accessible label.
+ * The install ring in place of Get/Install. It fills from what the kernel measured (bytes, then finished steps) and shows
+ * no number; while nothing is measured, for example before the Store answers, it turns without a fraction.
  */
 function StoreInstallRing({ busy }: { readonly busy: StoreInstallTracker }) {
+  const { fraction } = busy
+  const measured = fraction !== null
   return (
     <span
       className="store-install-progress"
       role="progressbar"
       aria-label={busy.label}
-      data-store-install-progress="indeterminate"
+      {...(measured ? { "aria-valuemin": 0, "aria-valuemax": 100, "aria-valuenow": Math.round(fraction * 100) } : {})}
+      data-store-install-progress={measured ? "measured" : "indeterminate"}
       onClick={event => event.stopPropagation()}
     >
-      <svg className="store-progress-ring" viewBox="0 0 36 36" aria-hidden="true" data-indeterminate="true">
+      <svg className="store-progress-ring" viewBox="0 0 36 36" aria-hidden="true" data-indeterminate={measured ? undefined : "true"}>
         <circle className="store-progress-track" cx="18" cy="18" r={RING_RADIUS} />
         <circle
           className="store-progress-fill"
@@ -42,7 +48,7 @@ function StoreInstallRing({ busy }: { readonly busy: StoreInstallTracker }) {
           cy="18"
           r={RING_RADIUS}
           strokeDasharray={RING_CIRCUMFERENCE}
-          strokeDashoffset={INDETERMINATE_OFFSET}
+          strokeDashoffset={measured ? RING_CIRCUMFERENCE * (1 - fraction) : INDETERMINATE_OFFSET}
         />
       </svg>
     </span>
@@ -90,7 +96,7 @@ export const StoreWindow = memo(function StoreWindow({
   const [query, setQuery] = useState("")
   const [filter, setFilter] = useState<FilterTab>("all")
   const [selectedAppId, setSelectedAppId] = useState<string | null>(null)
-  const { apps, notConfigured, loading, error, actionError, detail, detailLoading, installing, startInstall, retry } = useAppStore(
+  const { apps, notConfigured, loading, error, actionError, detail, detailLoading, installs, installing, startInstall, retry } = useAppStore(
     navigator,
     selectedKernelId,
     selectedAppId,
@@ -134,7 +140,7 @@ export const StoreWindow = memo(function StoreWindow({
   }, [apps, query, filter])
 
   const activeBusyFor = (appId: string): StoreInstallTracker | null =>
-    installing && installing.appId === appId && installing.kernelId === selectedKernelId ? installing : null
+    installs.find(install => install.appId === appId && install.kernelId === selectedKernelId) ?? null
 
   return (
     <div ref={windowRef} className="store-window" data-store-window data-compact={compact ? "true" : "false"}>
@@ -142,9 +148,9 @@ export const StoreWindow = memo(function StoreWindow({
         {!compact || selectedAppId ? (
           <div className="store-header-left">
             {selectedAppId ? (
-              <button type="button" className="button-secondary" data-store-back onClick={() => setSelectedAppId(null)}>
+              <ActionButton kind="secondary" data-store-back onClick={() => setSelectedAppId(null)}>
                 Back
-              </button>
+              </ActionButton>
             ) : null}
             {!compact ? (
               <>
@@ -158,8 +164,7 @@ export const StoreWindow = memo(function StoreWindow({
           {!selectedAppId ? (
             <label className="store-search">
               <Icon name="search" />
-              <input
-                type="search"
+              <SearchInput
                 aria-label="Search Store"
                 placeholder="Search Store…"
                 data-store-search
@@ -169,9 +174,7 @@ export const StoreWindow = memo(function StoreWindow({
             </label>
           ) : null}
           {targetKernel ? (
-            <button
-              type="button"
-              className="prompt-setting store-machine-trigger"
+            <SettingButton className="store-machine-trigger"
               data-store-machine-picker
               aria-label={`Target machine: ${targetKernel.name}`}
               aria-haspopup="menu"
@@ -181,7 +184,7 @@ export const StoreWindow = memo(function StoreWindow({
               <LiveKernelStatus kernelsStore={navigator.kernels} id={targetKernel.id} name={targetKernel.name} />
               <span>{targetKernel.name}</span>
               <Icon name="chevron" className="store-machine-chevron" />
-            </button>
+            </SettingButton>
           ) : null}
         </div>
         {machineMenu && targetKernel ? (
@@ -220,7 +223,7 @@ export const StoreWindow = memo(function StoreWindow({
                 <div className="store-detail-hero">
                   <span className="store-detail-icon">
                     {detail.iconDataUrl ? (
-                      <img src={detail.iconDataUrl} alt="" draggable={false} />
+                      <AppIconArtwork src={detail.iconDataUrl} />
                     ) : (
                       <span className="store-card-monogram">
                         {[...detail.displayName][0]?.toUpperCase()}
@@ -238,38 +241,35 @@ export const StoreWindow = memo(function StoreWindow({
                   </div>
                 </div>
 
-                <div>
+                <div className="store-action" data-widest={`Install on ${targetKernel.name}`}>
                   {detail.status === "installed" && detail.installationId ? (
-                    <button
-                      type="button"
-                      className="button-inverted"
+                    <ActionButton
+                      kind="inverted"
                       data-store-action="open"
                       onClick={() => openApp(targetKernel.id, detail.installationId!, detail.displayName)}
                     >
                       Open
-                    </button>
+                    </ActionButton>
                   ) : activeBusyFor(detail.appId) ? (
                     <StoreInstallRing busy={activeBusyFor(detail.appId)!} />
                   ) : detail.status === "update_available" ? (
-                    <button
-                      type="button"
-                      className="button-inverted"
+                    <ActionButton
+                      kind="inverted"
                       data-store-action="update"
-                      disabled={Boolean(installing)}
+                      disabled={installing}
                       onClick={() => void startInstall(detail)}
                     >
                       {`Update on ${targetKernel.name}`}
-                    </button>
+                    </ActionButton>
                   ) : (
-                    <button
-                      type="button"
-                      className="button-inverted"
+                    <ActionButton
+                      kind="inverted"
                       data-store-action="install"
-                      disabled={Boolean(installing)}
+                      disabled={installing}
                       onClick={() => void startInstall(detail)}
                     >
                       {`Install on ${targetKernel.name}`}
-                    </button>
+                    </ActionButton>
                   )}
                 </div>
               </div>
@@ -305,7 +305,7 @@ export const StoreWindow = memo(function StoreWindow({
             {error && apps.length === 0 && !notConfigured ? (
               <div className="store-empty">
                 <p role="alert" data-store-error>{error}</p>
-                <button type="button" className="button-secondary" onClick={retry}>Retry</button>
+                <ActionButton kind="secondary" onClick={retry}>Retry</ActionButton>
               </div>
             ) : notConfigured ? (
               <div className="store-empty" data-store-not-configured>
@@ -338,7 +338,7 @@ export const StoreWindow = memo(function StoreWindow({
                     >
                       <span className="store-card-icon">
                         {app.iconDataUrl ? (
-                          <img src={app.iconDataUrl} alt="" draggable={false} />
+                          <AppIconArtwork src={app.iconDataUrl} />
                         ) : (
                           <span className="store-card-monogram">
                             {[...app.displayName][0]?.toUpperCase()}
@@ -357,11 +357,10 @@ export const StoreWindow = memo(function StoreWindow({
                         <small className="store-card-summary">{app.summary}</small>
                         <small className="store-card-sub">{app.category} · v{app.version}</small>
                       </div>
-                      <div>
+                      <div className="store-action" data-widest="Update">
                         {app.status === "installed" && app.installationId ? (
-                          <button
-                            type="button"
-                            className="button-secondary store-status-pill"
+                          <ActionButton
+                            kind="secondary" className="store-status-pill"
                             data-store-card-action="open"
                             onClick={event => {
                               event.stopPropagation()
@@ -369,35 +368,33 @@ export const StoreWindow = memo(function StoreWindow({
                             }}
                           >
                             Open
-                          </button>
+                          </ActionButton>
                         ) : busy ? (
                           <StoreInstallRing busy={busy} />
                         ) : app.status === "update_available" ? (
-                          <button
-                            type="button"
-                            className="button-inverted store-status-pill"
+                          <ActionButton
+                            kind="inverted" className="store-status-pill"
                             data-store-card-action="update"
-                            disabled={Boolean(installing)}
+                            disabled={installing}
                             onClick={event => {
                               event.stopPropagation()
                               void startInstall(app)
                             }}
                           >
                             Update
-                          </button>
+                          </ActionButton>
                         ) : (
-                          <button
-                            type="button"
-                            className="button-inverted store-status-pill"
+                          <ActionButton
+                            kind="inverted" className="store-status-pill"
                             data-store-card-action="install"
-                            disabled={Boolean(installing)}
+                            disabled={installing}
                             onClick={event => {
                               event.stopPropagation()
                               void startInstall(app)
                             }}
                           >
                             Get
-                          </button>
+                          </ActionButton>
                         )}
                       </div>
                       {actionError && actionError.appId === app.appId ? (

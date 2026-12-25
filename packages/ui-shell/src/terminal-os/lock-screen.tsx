@@ -3,7 +3,10 @@
 // Full-screen iOS-style Chariox lock screen (Row 1013 + Row 1156).
 // Lazy-loaded only when a connected >= 1040 kernel reports `locked && enforced_for_client`.
 // PIN digits live only in component memory while mounted and are cleared immediately on submit/unlock.
-import { memo, useEffect, useLayoutEffect, useRef, useState, type FormEvent, type KeyboardEvent, type PointerEvent, type TouchEvent } from "react"
+import { OpenArea } from "../design-system/OpenArea.js"
+import { ToolbarButton } from "../design-system/ToolbarButton.js"
+import { ActionButton } from "../design-system/ActionButton.js"
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent, type PointerEvent, type TouchEvent } from "react"
 import { useOnGlass } from "./glass-mark.js"
 import { useHeadStyle, warmHeadStyle } from "./head-style.js"
 import {
@@ -12,11 +15,16 @@ import {
   IconLock,
   IconMessage,
   IconMicrophone,
+  IconMusic,
   IconPhone,
   IconPhoneOff,
+  IconPlayerPauseFilled,
+  IconPlayerPlayFilled,
+  IconPlayerStop,
   IconUrgent,
   IconVolume,
 } from "@tabler/icons-react"
+import { clockTime } from "@chariox/terminal-domain"
 import type {
   DeviceLockState,
   KernelId,
@@ -24,14 +32,19 @@ import type {
   LockNotificationSummary,
   LockScreenCard,
   LockScreenCardKind,
+  LockTalk,
   Navigator,
 } from "@chariox/terminal-domain"
 // Its own entry, not the package index: the index is in the first load, and only the lock screen checks these cards.
-import { parseLockScreenCards } from "@chariox/terminal-domain/device-lock-cards"
+import { parseLockScreenCards, parseLockScreenSound } from "@chariox/terminal-domain/device-lock-cards"
+import { deviceLockRequest } from "@chariox/terminal-domain"
+import { useAction } from "./data/use-action.js"
+import { DictationWaveform } from "./dictation-waveform.js"
 import { useDeviceLock, useLockEmergencyCall } from "./data/use-device-lock.js"
 import { PinKeypad, pinPadStyles } from "./pin-keypad.js"
 import { lockScreenStyles } from "./lock-screen-styles.js"
 import { formatRecentTimestamp } from "./recent-timestamp.js"
+import { outOfReach } from "./out-of-reach.js"
 
 warmHeadStyle("lock-screen", lockScreenStyles)
 warmHeadStyle("pin-keypad", pinPadStyles)
@@ -44,6 +57,7 @@ const LOCK_FOCUSABLE = 'button:not(:disabled), [href], [tabindex]:not([tabindex=
 // give the person longer (30 s) while actively entering a PIN so typed digits are not wiped mid-entry.
 const LOCK_IDLE_BLANK_MS = 6_000
 const LOCK_PIN_IDLE_BLANK_MS = 30_000
+const TALK_ANSWER_MS = 2_000
 
 type LockStage = "cover" | "pin" | "emergency"
 
@@ -62,11 +76,10 @@ const EMERGENCY_KEYS: readonly { readonly key: string; readonly letters: string 
   { key: "#", letters: "" },
 ]
 
-let lockTimeFormat: Intl.DateTimeFormat | null = null
 let lockDateFormat: Intl.DateTimeFormat | null = null
 
 function formatClock(now: Date): { readonly time: string; readonly date: string } {
-  const time = (lockTimeFormat ??= new Intl.DateTimeFormat(undefined, { hour: "2-digit", minute: "2-digit", hour12: false })).format(now)
+  const time = clockTime(now)
   const date = (lockDateFormat ??= new Intl.DateTimeFormat(undefined, { weekday: "long", month: "long", day: "numeric" })).format(now)
   return { time, date }
 }
@@ -170,15 +183,137 @@ function openLockNotificationTarget(
   handlers.openNotifications()
 }
 
+/** Row 1764: what plays on this device, with the one button that needs no PIN. The lock state's feed says when it changed. */
+const LockSound = memo(function LockSound({ navigator, kernelId, value }: {
+  readonly navigator: Navigator
+  readonly kernelId: KernelId
+  readonly value: unknown
+}) {
+  const [refused, setRefused] = useState<string | null>(null)
+  // A press while another is on its way is no failure: only the request itself says so, and only of what was shown then.
+  const press = useAction("device.lock.sound", async (action: "pause_sound" | "resume_sound", shown: string) => {
+    setRefused(null)
+    try { await navigator.requestKernel(kernelId, deviceLockRequest({ action }) as unknown as Record<string, unknown>) }
+    catch (error) { setRefused(shown); throw error }
+  })
+  const sound = parseLockScreenSound(value), shown = JSON.stringify(sound), failed = refused === shown
+  // What changed since is not refused, also when the same comes back later.
+  if (refused !== null && !failed) setRefused(null)
+  if (!sound) return null
+  const line = failed ? (sound.playing ? "Not paused: no answer" : "Not started: no answer") : sound.line
+  return (
+    <section className="device-lock-notif-card device-lock-sound" aria-label="Now playing" data-lock-sound={sound.playing ? "playing" : "paused"}>
+      <span className="device-lock-notif-icon" aria-hidden="true"><IconMusic size={20} stroke={1.8} /></span>
+      <span className="device-lock-notif-body">
+        <span className="device-lock-notif-title"><span className="device-lock-notif-origin-name">{sound.title}</span></span>
+        {line ? <small className="device-lock-notif-sub" role={failed ? "alert" : undefined}>{line}</small> : null}
+      </span>
+      <button
+        type="button"
+        className="device-lock-shortcut device-lock-sound-button"
+        data-action="lock-sound"
+        aria-label={sound.playing ? "Pause" : "Play"}
+        onClick={() => { void press.run(sound.playing ? "pause_sound" : "resume_sound", shown) }}
+      >
+        {sound.playing ? <IconPlayerPauseFilled size={20} aria-hidden="true" /> : <IconPlayerPlayFilled size={20} aria-hidden="true" />}
+      </button>
+    </section>
+  )
+})
+
+/** What the phone does after a double press of the power key. Only the first text may say that it listens: it records then. */
+function talkStatus(state: LockTalk["state"]): string {
+  if (state === "listening") return "Listening"
+  if (state === "understanding") return "Understanding…"
+  if (state === "heard") return "You said"
+  if (state === "thinking") return "Thinking…"
+  if (state === "answering" || state === "answered") return "Answer"
+  if (state === "waits_for_unlock") return "Unlock the phone to go on."
+  if (state === "nothing_heard") return "Nothing heard."
+  if (state === "no_microphone") return "The microphone gives no sound. Check that it is not muted."
+  if (state === "no_speech_model") return "Unlock, then set up speech recognition in Settings → Voice."
+  if (state === "no_agent") return "There is nobody to talk to yet. Unlock, then create an Assistant."
+  if (state === "turned_off") return "Unlock, then turn on Talk while locked in Settings → Lock screen."
+  if (state === "voice_not_recorded") return "Unlock, then record your voice in Settings\u00a0→\u00a0Voice."
+  if (state === "another_voice") return "That did not sound like you. Try again, or unlock."
+  return "That did not work."
+}
+
+/** From the double press until the answer was said. */
+const talkRunsIn = (state: LockTalk["state"] | undefined) =>
+  state === "listening" || state === "understanding" || state === "heard" || state === "thinking" || state === "answering"
+
+/** The person has to do something first: talking again would only say the same. */
+const talkNeedsUnlock = (state: LockTalk["state"]) =>
+  state === "no_speech_model" || state === "no_agent" || state === "turned_off" || state === "voice_not_recorded" || state === "waits_for_unlock"
+
+/** Tells the phone, once this is on the glass, that the screen says what it does: it stays lit meanwhile. */
+function ListensMark() {
+  useOnGlass("listens")
+  return null
+}
+
+const talkBars = 36
+const restingLevels: readonly number[] = Array.from({ length: talkBars }, () => 0)
+
+function LockTalkPanel({ talk, time, asked, onPhone, onStop }: {
+  readonly talk: LockTalk
+  readonly time: string
+  /** What the person pressed last, until the phone does it. */
+  readonly asked: string | null
+  readonly onPhone: boolean
+  readonly onStop: () => void
+}) {
+  const listening = talk.state === "listening"
+  const answers = talk.state === "thinking" || talk.state === "answering"
+  const text = useRef<HTMLDivElement>(null)
+  // What is said now is in view.
+  useLayoutEffect(() => { if (text.current) text.current.scrollTop = talk.answer ? text.current.scrollHeight : 0 }, [talk.answer])
+  const levels = useMemo(() => talk.levels?.length ? talk.levels.map(level => level / 100) : restingLevels, [talk.levels])
+  return (
+    <div className="device-lock-talk" data-lock-talk={talk.state}>
+      {talkRunsIn(talk.state) ? <ListensMark /> : null}
+      <header className="device-lock-talk-top">
+        <div className="device-lock-glyph" role="img" aria-label="Locked"><IconLock size={16} stroke={2} /></div>
+        <span className="device-lock-talk-time" data-lock-clock>{time}</span>
+      </header>
+      <button
+        type="button"
+        className="device-lock-talk-mic"
+        data-action="lock-talk-stop"
+        aria-label={answers ? "Stop" : "Stop listening"}
+        disabled={!(listening || answers) || asked !== null}
+        onClick={onStop}
+      >
+        {answers ? <IconPlayerStop size={28} stroke={1.8} aria-hidden="true" /> : <IconMicrophone size={28} stroke={1.8} aria-hidden="true" />}
+      </button>
+      {talk.agent ? <h1 className="device-lock-talk-agent">{talk.agent}</h1> : null}
+      <p className="device-lock-talk-status" role="status">{asked ?? talkStatus(talk.state)}</p>
+      <div className="device-lock-talk-level" aria-hidden="true">
+        {listening ? <DictationWaveform phase="listening" levels={levels} /> : null}
+      </div>
+      <div ref={text} className="device-lock-talk-text" data-has-answer={talk.answer ? "true" : undefined}>
+        <p className="device-lock-talk-words" data-lock-talk-words>{talk.words}</p>
+        <p className="device-lock-talk-words" data-lock-talk-answer aria-live="polite">{talk.answer}</p>
+      </div>
+      <small className="device-lock-talk-hint">
+        {answers ? onPhone ? "Press the power button or tap to stop." : "Tap to stop." : !listening ? null : onPhone ? "Press the power button or tap the microphone to stop." : "Tap the microphone to stop."}
+      </small>
+    </div>
+  )
+}
+
 export const DeviceLockScreen = memo(function DeviceLockScreen({
   navigator,
   kernelId,
   machineName: _machineName,
   initialState,
   notificationTargets,
+  onPhone = false,
   onOpenCamera,
   onUnlocked,
   onEmergencyCallChange,
+  callActive = false,
   idleBlankMs,
 }: {
   readonly navigator: Navigator
@@ -186,10 +321,14 @@ export const DeviceLockScreen = memo(function DeviceLockScreen({
   readonly machineName: string
   readonly initialState: DeviceLockState
   readonly notificationTargets?: LockNotificationTargetHandlers | undefined
+  /** The page runs on a phone's own screen: there is a power button to press. */
+  readonly onPhone?: boolean | undefined
   /** Opens Row 1157's Camera app once registered; omitted until then so the button stays hidden. */
   readonly onOpenCamera?: (() => void) | undefined
   readonly onUnlocked?: (options: { readonly startTalk: boolean; readonly target?: LockScreenNotificationTarget }) => void
   readonly onEmergencyCallChange?: ((state: { readonly callId: string | null; readonly placing: boolean }) => void) | undefined
+  /** True while an incoming or active call renders over the lock screen, keeping the status bar unblanked (Row 1554). */
+  readonly callActive?: boolean | undefined
   /** Optional override for the locked-screen idle-to-black delay (ms); defaults to 6000 ms. */
   readonly idleBlankMs?: number | undefined
 }) {
@@ -235,7 +374,30 @@ export const DeviceLockScreen = memo(function DeviceLockScreen({
   }, [onEmergencyCallChange])
 
   const emergencyActive = Boolean(emergency.activeCall)
-  const blanked = !emergencyActive && (idleBlanked || (state.screen_blanked && !localWokeKernelBlank))
+  const holdingScreen = emergencyActive || callActive
+  const blanked = !holdingScreen && (idleBlanked || (state.screen_blanked && !localWokeKernelBlank))
+
+  // Wake and keep the lock screen's idle timer clear while a call renders over the lock screen (Row 1554).
+  useEffect(() => {
+    if (!holdingScreen) return
+    setIdleBlanked(false)
+    setActivityTick(tick => tick + 1)
+  }, [holdingScreen])
+  const talk = holdingScreen ? undefined : state.talk
+  const [talkAsked, setTalkAsked] = useState<string | null>(null)
+  const askTalk = async (on: boolean) => {
+    setTalkAsked(on ? "Starting…" : "Stopping…")
+    const result = await lock.talk(on)
+    if (!result.ok) setTalkAsked(result.refusal?.message ?? "That did not work.")
+  }
+  // The phone answers with a new state. Without one the last state counts again: it is still true.
+  useEffect(() => { setTalkAsked(null) }, [talk?.state])
+  useEffect(() => {
+    if (talkAsked === null) return
+    const timer = window.setTimeout(() => setTalkAsked(null), TALK_ANSWER_MS)
+    return () => window.clearTimeout(timer)
+  }, [talkAsked])
+  const talkRuns = talkRunsIn(talk?.state)
 
   // Follow kernel display power state: screen_blanked=true blanks immediately and clears partial PIN;
   // screen_blanked=false wakes straight to Cover Sheet and re-arms the idle-to-black timer.
@@ -278,7 +440,7 @@ export const DeviceLockScreen = memo(function DeviceLockScreen({
   // Auto-blank the visible lock screen to pure black after idle delay without action (Row 1387).
   const effectiveIdleBlankMs = idleBlankMs ?? (stage === "pin" ? LOCK_PIN_IDLE_BLANK_MS : LOCK_IDLE_BLANK_MS)
   useEffect(() => {
-    if (blanked || emergencyActive || lock.busy || effectiveIdleBlankMs <= 0) return
+    if (blanked || holdingScreen || talkRuns || lock.busy || effectiveIdleBlankMs <= 0) return
     const timer = window.setTimeout(() => {
       setPin("")
       setError(null)
@@ -287,7 +449,18 @@ export const DeviceLockScreen = memo(function DeviceLockScreen({
       setIdleBlanked(true)
     }, effectiveIdleBlankMs)
     return () => window.clearTimeout(timer)
-  }, [blanked, emergencyActive, lock.busy, effectiveIdleBlankMs, activityTick])
+  }, [blanked, holdingScreen, talkRuns, lock.busy, effectiveIdleBlankMs, activityTick])
+
+  // A double press shows the panel whatever was on the lock screen before: nothing may cover the word "Listening".
+  useLayoutEffect(() => {
+    if (talk?.state !== "listening") return
+    setPin("")
+    setError(null)
+    setTalkMode(false)
+    setIdleBlanked(false)
+    setLocalWokeKernelBlank(true)
+    setStage("cover")
+  }, [talk?.state])
 
   // Keep clock fresh on the minute boundary only while awake; zero timer wakeups while blanked.
   useEffect(() => {
@@ -348,7 +521,7 @@ export const DeviceLockScreen = memo(function DeviceLockScreen({
       const dialog = dialogRef.current
       const target = event.target as HTMLElement | null
       if (!dialog || !target || dialog.contains(target)) return
-      if (target.closest?.('[role="dialog"][aria-modal="true"]') && !target.closest?.("[inert]")) return
+      if (target.closest?.('[role="dialog"][aria-modal="true"]') && !target.closest?.(outOfReach)) return
       dialog.focus({ preventScroll: true })
     }
     doc.addEventListener("focusin", onFocusIn, true)
@@ -491,7 +664,7 @@ export const DeviceLockScreen = memo(function DeviceLockScreen({
   }
 
   const hangupEmergencyCall = async () => {
-    if (!emergency.activeCall || emergency.busy) return
+    if (!emergency.activeCall || emergency.hangingUp) return
     const ended = await emergency.hangup()
     if (ended) {
       setEmergencyDigits("")
@@ -740,6 +913,8 @@ export const DeviceLockScreen = memo(function DeviceLockScreen({
       data-lock-stage={stage}
       data-screen-blanked={blanked ? "true" : undefined}
       data-talk-mode={talkMode ? "true" : undefined}
+      data-lock-talk-shown={talk && !blanked ? "true" : undefined}
+      data-lock-talk-room={talk && !blanked && (stage !== "cover" || shellOnlyLock) ? "true" : undefined}
       onKeyDown={onKeyDown}
       onPointerDownCapture={onPointerDownCapture}
       onPointerUpCapture={onPointerUpCapture}
@@ -747,8 +922,24 @@ export const DeviceLockScreen = memo(function DeviceLockScreen({
       onPointerDown={onCoverPointerDown}
       onPointerUp={onCoverPointerUp}
     >
+      {talk?.state === "listening" && !blanked && (stage !== "cover" || shellOnlyLock) ? (
+        <div className="device-lock-talk-strip" role="status" data-lock-talk-strip>
+          <ListensMark />
+          <IconMicrophone size={16} stroke={1.9} aria-hidden="true" />
+          <span>{onPhone ? "Listening. Press the power button to stop." : "Listening."}</span>
+        </div>
+      ) : null}
       {blanked ? null : stage === "cover" ? (
         <div className="device-lock-cover" data-lock-cover>
+          {talk && !shellOnlyLock ? (
+            <LockTalkPanel
+              talk={talk}
+              time={clock.time}
+              asked={talkAsked}
+              onPhone={onPhone}
+              onStop={() => { void askTalk(false) }}
+            />
+          ) : <>
           <header className="device-lock-hero">
             <div className="device-lock-glyph" aria-hidden="true">
               <IconLock size={16} stroke={2} />
@@ -779,8 +970,7 @@ export const DeviceLockScreen = memo(function DeviceLockScreen({
                 >
                   {items.length >= 3 ? <span className="device-lock-notif-peek device-lock-notif-peek-2" aria-hidden="true" /> : null}
                   <span className="device-lock-notif-peek device-lock-notif-peek-1" aria-hidden="true" />
-                  <button
-                    type="button"
+                  <OpenArea
                     className="device-lock-notif-card device-lock-notif-stack-top"
                     data-action="lock-expand-notifications"
                     aria-expanded="false"
@@ -798,7 +988,7 @@ export const DeviceLockScreen = memo(function DeviceLockScreen({
                         {`${totalNotificationCount} ${totalNotificationCount === 1 ? "notification" : "notifications"} · Tap to view`}
                       </small>
                     </span>
-                  </button>
+                  </OpenArea>
                 </div>
               ) : (
                 <div
@@ -822,9 +1012,8 @@ export const DeviceLockScreen = memo(function DeviceLockScreen({
                   {items.map(item => {
                     const stamp = formatSummaryTime(item.timeMs, nowMs)
                     return (
-                      <button
+                      <OpenArea
                         key={item.id}
-                        type="button"
                         className="device-lock-notif-card"
                         data-action="lock-open-notification"
                         data-lock-card={item.cardId}
@@ -845,7 +1034,7 @@ export const DeviceLockScreen = memo(function DeviceLockScreen({
                           </span>
                           <small className="device-lock-notif-sub">{item.subline}</small>
                         </span>
-                      </button>
+                      </OpenArea>
                     )
                   })}
                 </div>
@@ -854,20 +1043,32 @@ export const DeviceLockScreen = memo(function DeviceLockScreen({
           ) : (
             <div className="device-lock-notifications-spacer" aria-hidden="true" />
           )}
+          </>}
 
           <footer className="device-lock-cover-bottom">
+            {!shellOnlyLock ? <LockSound navigator={navigator} kernelId={kernelId} value={state.sound} /> : null}
             <div className="device-lock-shortcuts">
-              <button
-                type="button"
+              <ToolbarButton
                 className="device-lock-shortcut device-lock-shortcut-left"
                 data-action="lock-open-emergency"
-                aria-label="Emergency call"
+                label="Emergency call"
                 onClick={openEmergency}
               >
                 <IconUrgent size={20} stroke={1.8} aria-hidden="true" />
-              </button>
+              </ToolbarButton>
 
-              {!shellOnlyLock ? (
+              {talk && (talkRuns || talkNeedsUnlock(talk.state)) ? <span /> : talk && !shellOnlyLock ? (
+                <button
+                  type="button"
+                  className="device-lock-shortcut-pill"
+                  data-action="lock-talk-again"
+                  disabled={talkAsked !== null}
+                  onClick={() => { void askTalk(true) }}
+                >
+                  <IconMicrophone size={16} stroke={1.9} aria-hidden="true" />
+                  <span>Talk again</span>
+                </button>
+              ) : !shellOnlyLock ? (
                 <button
                   type="button"
                   className="device-lock-shortcut-pill"
@@ -881,16 +1082,15 @@ export const DeviceLockScreen = memo(function DeviceLockScreen({
                 </button>
               ) : <span />}
 
-              {onOpenCamera ? (
-                <button
-                  type="button"
+              {onOpenCamera && !talk ? (
+                <ToolbarButton
                   className="device-lock-shortcut device-lock-shortcut-right"
                   data-action="lock-open-camera"
-                  aria-label="Camera"
+                  label="Camera"
                   onClick={onOpenCamera}
                 >
                   <IconCamera size={20} stroke={1.8} aria-hidden="true" />
-                </button>
+                </ToolbarButton>
               ) : (
                 <span className="device-lock-shortcut-slot device-lock-shortcut-right" data-lock-camera-slot aria-hidden="true" />
               )}
@@ -1046,37 +1246,35 @@ export const DeviceLockScreen = memo(function DeviceLockScreen({
 
           {emergency.activeCall ? (
             <div className="device-lock-emergency-controls" data-lock-emergency-active>
-              <button
-                type="button"
+              <ToolbarButton
                 className="device-lock-shortcut"
                 data-action="lock-emergency-mute"
                 aria-pressed={emergency.muted}
-                aria-label={emergency.muted ? "Unmute" : "Mute"}
+                label={emergency.muted ? "Unmute" : "Mute"}
                 onClick={() => { void toggleEmergencyAudio(!emergency.muted, emergency.speaker) }}
               >
                 <IconMicrophone size={20} stroke={1.8} aria-hidden="true" />
-              </button>
-              <button
-                type="button"
-                className="button-danger device-lock-call-btn"
+              </ToolbarButton>
+              <ActionButton
+                kind="danger" className="device-lock-call-btn"
                 data-solid="true"
                 data-action="lock-emergency-hangup"
                 aria-label="End emergency call"
-                disabled={emergency.busy}
+                aria-busy={emergency.hangingUp || undefined}
+                disabled={Boolean(emergency.hangingUp)}
                 onClick={() => { void hangupEmergencyCall() }}
               >
                 <IconPhoneOff size={24} stroke={1.9} aria-hidden="true" />
-              </button>
-              <button
-                type="button"
+              </ActionButton>
+              <ToolbarButton
                 className="device-lock-shortcut"
                 data-action="lock-emergency-speaker"
                 aria-pressed={emergency.speaker}
-                aria-label={emergency.speaker ? "Handset" : "Speaker"}
+                label={emergency.speaker ? "Handset" : "Speaker"}
                 onClick={() => { void toggleEmergencyAudio(emergency.muted, !emergency.speaker) }}
               >
                 <IconVolume size={20} stroke={1.8} aria-hidden="true" />
-              </button>
+              </ToolbarButton>
             </div>
           ) : (
             <>
@@ -1101,9 +1299,7 @@ export const DeviceLockScreen = memo(function DeviceLockScreen({
 
               <div className="device-lock-emergency-controls">
                 <span />
-                <button
-                  type="button"
-                  className="button-success device-lock-call-btn"
+                <ActionButton kind="success" className="device-lock-call-btn"
                   data-solid="true"
                   data-action="lock-emergency-call"
                   aria-label="Place emergency call"
@@ -1111,7 +1307,7 @@ export const DeviceLockScreen = memo(function DeviceLockScreen({
                   onClick={() => { void placeEmergencyCall() }}
                 >
                   <IconPhone size={24} stroke={1.9} aria-hidden="true" />
-                </button>
+                </ActionButton>
                 <button
                   type="button"
                   className="device-lock-key device-lock-key-action"

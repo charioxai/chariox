@@ -62,7 +62,7 @@ If the target is remote, idle, missing a running provider run, or otherwise not 
 | Provider | Midturn submit API | Observed result | Transcript shape |
 | --- | --- | --- | --- |
 | Codex | second `turn/start` while prior turn active | accepted | second marker appeared in the same completed turn; one `turn/completed` was observed for the probe window |
-| OpenCode | second `POST /session/{id}/prompt_async` while session busy | accepted | second prompt text appeared under the first assistant child; no separate second assistant child was observed |
+| OpenCode | `POST /api/session/{id}/prompt` with `delivery: "steer"` while session busy | accepted | second prompt text appeared under the first assistant child; no separate second assistant child was observed |
 | Claude | stream-json stdin second user message while active | accepted | second marker appeared in the next completed turn; it did not appear in the active turn |
 
 ## Metaagent Adaptation

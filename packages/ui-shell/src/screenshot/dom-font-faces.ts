@@ -105,10 +105,11 @@ export function facesToLoad(rules: FontFaceRule[], faces: LoadedFontFace[], page
 // The admitted faces with their bytes inlined as data URLs; null when a face cannot be read within bounds.
 export type EmbeddedFont = EmbeddableFont & {dataUrl: string}
 export async function embedFontFaces(fonts: EmbeddableFont[], read: ReadFontBytes): Promise<EmbeddedFont[] | null> {
+  const results = await Promise.all(fonts.map(font => read(font.url)))
   const embedded: EmbeddedFont[] = []
   let total = 0
-  for (const font of fonts) {
-    const bytes = await read(font.url)
+  for (let i = 0; i < fonts.length; i++) {
+    const font = fonts[i]!, bytes = results[i]
     if (!bytes || bytes.size > maxFontBytes || (total += bytes.size) > maxFontsBytes) return null
     embedded.push({...font, dataUrl: `data:${font.mime};base64,${bytes.base64}`})
   }

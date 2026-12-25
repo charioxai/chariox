@@ -18,12 +18,14 @@ import {
   type WorkflowDesignOp,
 } from "@chariox/terminal-domain"
 import { controlPublicationRuntime } from "./publication-runtime.js"
+import { startingWorkflows, workflowsAfter } from "../data/workflow-changes.js"
 import { kernelEventSessionId, type KernelEvent } from "@chariox/kernel-transport/browser-kernel-events"
 import { terminalRuntimeInteractionsChangedEventProjection } from "../../terminal/runtime-interactions.js"
 import type { WorkflowKernelBridge, WorkflowKernelBridgeDeps } from "../../terminal/workflow-kernel-bridge.js"
 import { WorkflowSessionStore, workflowKernelResponseSession } from "../../terminal/workflow-session-store.js"
 import type { WorkflowKernelLogEntry } from "../../workflow-kernel-log.js"
-import type { RuntimeSessionSummary, RuntimeWorkflowSummary } from "@chariox/kernel-transport/runtime-types"
+import type { RuntimeSessionSummary, RuntimeWorkflowRunSummary, RuntimeWorkflowSummary } from "@chariox/kernel-transport/runtime-types"
+import { isTerminalWorkflowRunStatus } from "../../react/workflows/workflow-model.js"
 import { reportUiError } from "../ui-error.js"
 
 /** An edit the kernel refused twice because the workflow kept moving on; the owner decides whether to make it again. */
@@ -33,11 +35,45 @@ export class WorkflowChangedError extends Error {
 const STALE_REVISION = /has revision \d+, expected \d+; refresh and retry/
 const failureText = (error: unknown) => error instanceof Error ? error.message : String(error)
 
+/** Extracts a workflow_run returned directly by a lifecycle reply (Cancel/Pause/Resume/Invoke). */
+function responseWorkflowRun(response: Record<string, unknown>): RuntimeWorkflowRunSummary | null {
+  for (const payload of Object.values(response)) {
+    if (!payload || typeof payload !== "object") continue
+    const run = (payload as { readonly workflow_run?: unknown }).workflow_run
+    if (run && typeof run === "object" && typeof (run as { readonly id?: unknown }).id === "string") {
+      return run as RuntimeWorkflowRunSummary
+    }
+  }
+  return null
+}
+
+/** Authoritative non-terminal run IDs projected by `SessionState.room_workflows`, or null if absent. */
+function roomWorkflowsActiveRunIds(roomWorkflows: unknown): ReadonlySet<string> | null {
+  if (!roomWorkflows || typeof roomWorkflows !== "object") return null
+  const workflows = (roomWorkflows as { readonly workflows?: unknown }).workflows
+  if (!Array.isArray(workflows)) return null
+  const active = new Set<string>()
+  for (const entry of workflows) {
+    if (!entry || typeof entry !== "object") continue
+    const runs = (entry as { readonly runs?: unknown }).runs
+    if (!Array.isArray(runs)) continue
+    for (const run of runs) {
+      if (!run || typeof run !== "object") continue
+      const id = (run as { readonly run_id?: unknown }).run_id
+      if (typeof id === "string" && id.length > 0) active.add(id)
+    }
+  }
+  return active
+}
+
 export interface WorkflowState {
   readonly closingWorkflow?: RuntimeWorkflowSummary | null
   /** A workflow the kernel is still creating: its window opens at once and keeps this until the kernel's own copy arrives. */
   readonly creatingWorkflow?: { readonly workflow: RuntimeWorkflowSummary; readonly error: string | null } | null
+  /** With the changes still on their way to the machine; one it refuses goes back. */
   readonly session: RuntimeSessionSummary | null
+  /** The workflows whose start the machine has not answered yet. */
+  readonly starting?: ReadonlySet<string>
   readonly phase: "loading" | "ready" | "failed"
   readonly bridgeLoadFailed?: true
   readonly error: string | null
@@ -50,6 +86,7 @@ export interface WorkflowSession {
   addAgentNode(workflowId: string): Promise<void>
   design(op: WorkflowDesignOp): Promise<void>
   move(workflowId: string, patch: WorkflowCanvasLayoutPatch): Promise<void>
+  /** Changes the Room's workflows: what the change does shows at once and goes back when the machine refuses. Resolves with the machine's answer. */
   request(request: Record<string, unknown>): Promise<Record<string, unknown>>
   query(request: Record<string, unknown>): Promise<Record<string, unknown>>
   /** Starts, stops, restarts or inspects a trigger's runtime; a start is followed by inspections until the kernel reports its address. */
@@ -94,7 +131,15 @@ export function startWorkflowSession(link: KernelLink, roomId: string, room?: Ro
   let connected = link.status().state === "ready"
   const fail = (error: unknown) => { if (!closed && !state.get().bridgeLoadFailed) state.update(current => isKernelAwayMessage(failureText(error)) ? { ...current, phase: "loading", error: null } : { ...current, phase: "failed", error: failureText(error) }) }
   let bridge: WorkflowKernelBridge | undefined
-  const publish = () => { if (!closed) { observations++; state.update(current => ({ ...current, session: store.routeSessions().find(session => session.id === roomId) ?? null, kernelLogs: [...(bridge?.kernelLogs(roomId) ?? [])] })) } }
+  /** The changes the machine has not answered yet, oldest first. */
+  const changes = new Set<Record<string, unknown>>()
+  const answered = () => store.routeSessions().find(session => session.id === roomId) ?? null
+  const show = () => {
+    if (closed) return
+    const session = answered()
+    state.update(current => ({ ...current, session: session && workflowsAfter(session, changes), starting: startingWorkflows(changes), kernelLogs: [...(bridge?.kernelLogs(roomId) ?? [])] }))
+  }
+  const publish = () => { if (!closed) { observations++; show() } }
   const makeClient = (): Awaited<ReturnType<WorkflowKernelBridgeDeps["client"]>> => {
     const epoch = generation
     return {
@@ -183,17 +228,22 @@ export function startWorkflowSession(link: KernelLink, roomId: string, room?: Ro
         reconciled = response
         usage.snapshot(response.SessionState)
         bridge.reconcileSessionSnapshot({ ...session, workflows: definitions.workflows })
-        if (historyGeneration !== epoch) {
-          // The Room snapshot can omit durable runs. Reuse the classic editor's history path.
-          await bridge.hydrateWorkflowRunHistory(roomId)
+        const activeInventoryIds = roomWorkflowsActiveRunIds(statePayload?.room_workflows)
+        const currentRuns = store.findRouteSession(roomId)?.workflow_runs ?? []
+        // Ended here but active on the machine is a resumed run; active here but ended there is a missed stop.
+        const runsDisagree = activeInventoryIds !== null && currentRuns.some(run => isTerminalWorkflowRunStatus(run.status) === activeInventoryIds.has(run.id))
+        if (historyGeneration !== epoch || runsDisagree) {
+          // The Room snapshot omits workflow_runs (without_room_workflow_details). Hydrate on first
+          // load and whenever room_workflows disagrees with a run held here.
+          await bridge.hydrateWorkflowRunHistory(roomId, activeInventoryIds)
           if (closed) return
           if (epoch !== generation) { again = true; continue }
           historyGeneration = epoch
         }
         state.update(current => ({ ...current, phase: "ready", error: null }))
         publish()
-        const answered = state.get().session
-        if (answered) remembered?.save(answered)
+        const known = answered()
+        if (known) remembered?.save(known)
       } while (again && !closed)
     })().catch(error => {
       fail(error)
@@ -256,7 +306,17 @@ export function startWorkflowSession(link: KernelLink, roomId: string, room?: Ro
     const earlier = [...operations]
     return perform(async () => { await Promise.allSettled(earlier); return action() })
   }
-  const send = async (value: Record<string, unknown>) => { const response = await (await getBridge()).sendKernelRequest(value); await refresh(true); return response }
+  const send = async (value: Record<string, unknown>) => {
+    const response = await (await getBridge()).sendKernelRequest(value)
+    const updatedRun = responseWorkflowRun(response)
+    if (updatedRun && store.applyWorkflowRun(roomId, updatedRun, "WorkflowRunResumed" in response) === "changed") {
+      publish()
+      const answered = state.get().session
+      if (answered) remembered?.save(answered)
+    }
+    await refresh(true)
+    return response
+  }
   // An edit refused for naming an older revision is applied to the newest one once; a second refusal is the owner's to resolve.
   const sendRebased = async (value: Record<string, unknown>) => {
     try { return await send(value) } catch (error) {
@@ -273,7 +333,11 @@ export function startWorkflowSession(link: KernelLink, roomId: string, room?: Ro
   const sendEdit = async (value: Record<string, unknown>) => {
     try { return await sendRebased(value) } catch (error) { if (!(error instanceof WorkflowChangedError)) fail(error); throw error }
   }
-  const request = (value: Record<string, unknown>) => sequenced(() => sendEdit(value))
+  const request = (value: Record<string, unknown>) => {
+    if (closed) return sequenced(() => sendEdit(value))
+    changes.add(value); show()
+    return sequenced(() => sendEdit(value)).finally(() => { changes.delete(value); show() })
+  }
   const later = (delay: number, callback: () => void) => { const timer = setTimeout(() => { timers.delete(timer); if (!closed) callback() }, delay); timers.add(timer) }
   return {
     state, refresh: () => refresh(state.get().phase !== "loading"), request,

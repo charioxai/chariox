@@ -9,6 +9,7 @@ import struct
 import sys
 import tempfile
 import threading
+import time
 import unittest
 
 LOCKDOWN = pathlib.Path(__file__).resolve().parents[1] / "bundle/lockdown"
@@ -278,8 +279,8 @@ class KioskScreenTests(unittest.TestCase):
 
         self.assertIsNone(ctrl.on_power_key(1, 10.0))
         self.assertEqual(ctrl.on_power_key(0, 10.05), "blank")
-        self.assertEqual(ctrl.on_power_key(1, 10.20), "wake" if False else None)
-        self.assertEqual(ctrl.on_power_key(0, 10.25), "wake")
+        self.assertEqual(ctrl.on_power_key(1, 10.20), "talk")
+        self.assertIsNone(ctrl.on_power_key(0, 10.25))
         self.assertFalse(ctrl.screen_off)
         self.assertFalse(ctrl.display_off)
         self.assertTrue(ctrl.cover_visible)
@@ -359,13 +360,172 @@ class KioskScreenTests(unittest.TestCase):
         self.assertEqual(events, ["show_cover"])
 
         # Power press 2 arrives 10 ms later BEFORE cover commit finishes.
-        ctrl.on_power_key(1, 10.06)
-        self.assertEqual(ctrl.on_power_key(0, 10.07), "wake")
+        self.assertEqual(ctrl.on_power_key(1, 10.06), "talk")
+        self.assertIsNone(ctrl.on_power_key(0, 10.07))
         # Late cover commit callback must NOT power off the display now that we woke.
         ctrl.on_cover_committed(10.08)
         self.assertFalse(ctrl.display_off)
         self.assertNotIn("display_off", events)
         self.assertTrue(ctrl.cover_visible)
+
+    def _talking_controller(self, locked, pin=True):
+        talks = []
+        ctrl, events, scheduled, releases = self._make_controller(talk=lambda on: talks.append(events[:] if on else None))
+        ctrl.set_initial_lock(locked, pin, 0.0)
+        ctrl.on_page_shows((locked, False), 0.0)
+        return ctrl, events, scheduled, releases, talks
+
+    def _press_twice(self, ctrl, at, *, gap=0.2):
+        first = (ctrl.on_power_key(1, at), ctrl.on_power_key(0, at + 0.05))[1]
+        second = ctrl.on_power_key(1, at + 0.05 + gap)
+        return first, second
+
+    def test_a_double_press_listens_and_leaves_the_screen_lit_from_every_start(self):
+        with self.subTest("locked and dark"):
+            ctrl, _events, scheduled, _releases, talks = self._talking_controller(True)
+            ctrl._request_blank(5.0)
+            self.assertTrue(ctrl.display_off)
+            self.assertEqual(self._press_twice(ctrl, 10.0), ("wake", "talk"))
+            self.assertEqual(len(talks), 1, "listening starts with the press, not when the key is let go")
+            self.assertIsNone(ctrl.on_power_key(0, 10.35))
+            self.assertEqual((ctrl.screen_off, ctrl.display_off), (False, False))
+            ctrl.on_cover_release_timeout(20.0)
+            self.assertFalse(ctrl.cover_visible)
+            self.assertEqual(scheduled[-1], ("schedule", 7.0))
+
+        with self.subTest("locked and lit"):
+            ctrl, events, _scheduled, _releases, talks = self._talking_controller(True)
+            self.assertEqual(self._press_twice(ctrl, 10.0), ("blank", "talk"))
+            self.assertIsNone(ctrl.on_power_key(0, 10.35))
+            self.assertEqual((ctrl.screen_off, ctrl.display_off), (False, False))
+            self.assertNotIn("display_on", talks[0], "listening does not wait for the screen")
+            self.assertIn("display_on", events)
+
+        with self.subTest("unlocked and lit"):
+            ctrl, _events, _scheduled, _releases, talks = self._talking_controller(False)
+            self.assertEqual(self._press_twice(ctrl, 10.0), ("blank", "talk"))
+            self.assertIsNone(ctrl.on_power_key(0, 10.35))
+            ctrl.on_lock_changed(True, True, 10.4)
+            self.assertEqual(len(talks), 1)
+            self.assertEqual((ctrl.screen_off, ctrl.display_off), (False, False))
+            self.assertTrue(ctrl.cover_visible, "the unlocked screen must not show")
+            self.assertEqual(ctrl.on_page_shows((True, False), 10.6), "drawn")
+            self.assertEqual(ctrl.on_cover_release_timeout(10.7), "hide_cover")
+
+        with self.subTest("unlocked and dark"):
+            ctrl, events, _scheduled, _releases, talks = self._talking_controller(False)
+            ctrl._request_blank(5.0)
+            self.assertEqual(self._press_twice(ctrl, 10.0, gap=0.3), ("wake", "talk"))
+            self.assertTrue(ctrl.cover_visible, "the unlocked screen must not show")
+            self.assertIsNone(ctrl.on_power_key(0, 10.45))
+            del events[:]
+            ctrl.on_lock_changed(True, True, 10.5)
+            self.assertNotIn("display_off", events)
+            self.assertFalse(ctrl.screen_off)
+            self.assertTrue(ctrl.cover_visible)
+            self.assertEqual(ctrl.on_page_shows((True, False), 10.7), "drawn")
+
+        # The machine locks a phone without a PIN too, and its word can come after the second press.
+        for dark in (False, True):
+            with self.subTest("without a PIN", dark=dark):
+                ctrl, events, _scheduled, _releases, talks = self._talking_controller(False, pin=False)
+                if dark:
+                    ctrl._request_blank(5.0)
+                self.assertEqual(self._press_twice(ctrl, 10.0), ("wake" if dark else "blank", "talk"))
+                self.assertIsNone(ctrl.on_power_key(0, 10.35))
+                del events[:]
+                ctrl.on_lock_changed(True, False, 10.4)
+                self.assertNotIn("display_off", events)
+                self.assertFalse(ctrl.screen_off)
+                self.assertEqual(ctrl.on_page_shows((True, False), 10.6), "drawn")
+                self.assertEqual(ctrl.on_cover_release_timeout(10.7), "hide_cover")
+
+    def test_one_press_stays_one_press(self):
+        # A single press darkens the screen on its release, with no wait for a second one.
+        ctrl, events, _scheduled, _releases, talks = self._talking_controller(False)
+        ctrl.on_power_key(1, 10.0)
+        self.assertEqual(ctrl.on_power_key(0, 10.05), "blank")
+        self.assertEqual(events, ["show_cover", "cover_committed", "display_off"])
+        # Too late for a double press: it wakes, as before.
+        self.assertIsNone(ctrl.on_power_key(1, 10.05 + ks.TALK_SECOND_PRESS_SECS + 0.01))
+        self.assertEqual(ctrl.on_power_key(0, 10.5), "wake")
+        self.assertEqual(talks, [])
+
+        # The third quick press is a first one again; a long press is no first press.
+        ctrl, _events, _scheduled, _releases, talks = self._talking_controller(True)
+        self._press_twice(ctrl, 20.0)
+        ctrl.on_power_key(0, 20.3)
+        self.assertIsNone(ctrl.on_power_key(1, 20.4))
+        self.assertEqual(ctrl.on_power_key(0, 20.45), "blank")
+        self.assertEqual(talks[1:], [None], "and it ends the listening")
+        ctrl.on_power_key(1, 30.0)
+        self.assertEqual(ctrl.on_power_key(0, 32.0), "long_press_ignored")
+        self.assertIsNone(ctrl.on_power_key(1, 32.1))
+        self.assertEqual(len(talks), 2)
+
+    def test_a_double_press_never_listens_during_a_call(self):
+        for ringing in (True, False):
+            with self.subTest(ringing=ringing):
+                ctrl, _events, _scheduled, _releases, talks = self._talking_controller(True)
+                if ringing:
+                    ctrl.on_call_ringing(True, 9.0)
+                else:
+                    ctrl.on_page_shows((False, True), 9.0)
+                self.assertEqual(self._press_twice(ctrl, 10.0), ("blank", None))
+                self.assertEqual(ctrl.on_power_key(0, 10.35), "wake")
+                self.assertEqual(talks, [])
+
+    def test_listening_ends_with_a_press_a_call_an_unlock_and_a_dark_screen(self):
+        def listening():
+            ctrl, _events, _scheduled, _releases, talks = self._talking_controller(True)
+            self._press_twice(ctrl, 10.0)
+            ctrl.on_power_key(0, 10.35)
+            ctrl.on_cover_release_timeout(11.0)
+            self.assertEqual(len(talks), 1)
+            return ctrl, talks
+
+        for name, end in (
+            ("press", lambda ctrl: (ctrl.on_power_key(1, 12.0), ctrl.on_power_key(0, 12.05))),
+            ("ring", lambda ctrl: ctrl.on_call_ringing(True, 12.0)),
+            ("call screen", lambda ctrl: ctrl.on_page_shows((False, True), 12.0)),
+            ("unlock", lambda ctrl: ctrl.on_lock_changed(False, True, 12.0)),
+            ("dark", lambda ctrl: ctrl.on_idle_timeout(30.0)),
+        ):
+            with self.subTest(name):
+                ctrl, talks = listening()
+                end(ctrl)
+                self.assertEqual(talks[1:], [None], "ended once")
+                ctrl._request_blank(40.0)
+                self.assertEqual(len(talks), 2)
+
+    def test_the_screen_stays_lit_only_while_the_page_says_that_it_listens(self):
+        ctrl, _events, scheduled, _releases, talks = self._talking_controller(True)
+        self._press_twice(ctrl, 10.0)
+        ctrl.on_power_key(0, 10.35)
+        ctrl.on_cover_release_timeout(11.0)
+        ctrl.on_page_listens(True, 11.1)
+        self.assertIsNone(ctrl.on_idle_timeout(35.0))
+        self.assertFalse(ctrl.screen_off)
+        ctrl.on_page_listens(False, 36.0)
+        self.assertEqual(scheduled[-1], ("schedule", 7.0))
+        self.assertEqual(ctrl.on_idle_timeout(43.0), "blank")
+        self.assertEqual(talks[1:], [None])
+
+    def test_the_state_file_carries_the_time_of_the_double_press(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            guard = ks.ScreenGuard.__new__(ks.ScreenGuard)
+            guard.screen_state_path = pathlib.Path(tmp) / "chariox-kiosk-screen.json"
+            guard._write_state(False)
+            self.assertNotIn("talk_pressed_ms", json.loads(guard.screen_state_path.read_text()))
+            before = time.clock_gettime_ns(time.CLOCK_BOOTTIME) // 1_000_000
+            guard._talk(True)
+            pressed = json.loads(guard.screen_state_path.read_text())["talk_pressed_ms"]
+            self.assertGreaterEqual(pressed, before)
+            self.assertLess(pressed - before, 1000)
+            guard._write_state(True)
+            self.assertEqual(json.loads(guard.screen_state_path.read_text())["talk_pressed_ms"], pressed)
+            guard._talk(False)
+            self.assertNotIn("talk_pressed_ms", json.loads(guard.screen_state_path.read_text()))
 
     def test_screen_guard_syncs_wayland_cover_commit_before_dpms_off(self):
         # Integration test of ScreenGuard GTK/Wayland ordering without a live compositor.
@@ -620,6 +780,277 @@ class KioskScreenTests(unittest.TestCase):
         self.assertEqual(ctrl.on_idle_timeout(42.0), "blank")
         self.assertTrue(ctrl.screen_off)
 
+    def test_row_1880_running_call_answered_on_lock_screen_stays_lit_until_call_ends(self):
+        ctrl, events, scheduled, releases = self._make_controller()
+        ctrl.on_page_shows((False, False), 0.0)
+        ctrl.on_lock_changed(True, True, 1.0)
+        self.assertTrue(ctrl.screen_off)
+
+        # Incoming call rings at t=10.0, page draws the call screen, cover lifts.
+        self.assertEqual(ctrl.on_call_state(True, False, 10.0), "wake_call")
+        self.assertEqual(ctrl.on_page_shows((False, True), 10.2), "drawn")
+        self.assertEqual(ctrl.on_cover_release_timeout(10.2 + releases[-1][1]), "hide_cover")
+        self.assertFalse(ctrl.screen_off)
+        self.assertFalse(ctrl.cover_visible)
+
+        # Person answers on the lock screen at t=12.0: ringing stops, call is active.
+        self.assertEqual(ctrl.on_call_state(False, True, 12.0), "hold_awake")
+        # Screen MUST NOT turn off after LOCK_IDLE_OFF_SECS (7 s) or longer while call runs.
+        for t in (19.0, 20.0, 45.0, 120.0):
+            self.assertIsNone(ctrl.on_idle_timeout(t), f"screen blanked during active call at t={t}")
+            self.assertFalse(ctrl.screen_off)
+            self.assertFalse(ctrl.display_off)
+
+        # Explicit power press can still blank during a call, and one touch wakes it back on without 7 s auto-off.
+        ctrl.on_power_key(1, 130.0)
+        self.assertEqual(ctrl.on_power_key(0, 130.1), "blank")
+        self.assertTrue(ctrl.screen_off)
+        self.assertEqual(ctrl.on_touch(True, 132.0), "wake")
+        self.assertFalse(ctrl.screen_off)
+        self.assertEqual(ctrl.on_cover_release_timeout(132.0 + releases[-1][1]), "hide_cover")
+        self.assertIsNone(ctrl.on_idle_timeout(150.0), "woken active call must stay lit for Hang up / Mute")
+        self.assertFalse(ctrl.screen_off)
+
+        # Call ends at t=160.0 while still locked -> 7 s idle timer starts counting again.
+        self.assertEqual(ctrl.on_call_state(False, False, 160.0), "arm_idle")
+        self.assertEqual(scheduled[-1], ("schedule", 7.0))
+        self.assertIsNone(ctrl.on_idle_timeout(166.9))
+        self.assertFalse(ctrl.screen_off)
+        self.assertEqual(ctrl.on_idle_timeout(167.0), "blank")
+        self.assertTrue(ctrl.screen_off)
+
+    def test_row_1880_screen_guard_modem_call_states_keep_screen_on_while_call_runs(self):
+        class FakeVariant:
+            def __init__(self, value):
+                self._value = value
+
+            def unpack(self):
+                return self._value
+
+        class FakeCallProxy:
+            def __init__(self, state):
+                self.state = state
+
+            def get_cached_property(self, name):
+                return FakeVariant(self.state) if name == "State" else None
+
+        ctrl, _events, scheduled, _releases = self._make_controller()
+        ctrl.on_lock_changed(True, True, 1.0)
+        self.assertTrue(ctrl.screen_off)
+
+        guard = ks.ScreenGuard.__new__(ks.ScreenGuard)
+        guard.controller = ctrl
+        call = FakeCallProxy(ks.MM_CALL_RINGING_IN)
+        guard._calls = {"/org/freedesktop/ModemManager1/Call/1": call}
+
+        # State 3 (RINGING_IN) wakes locked screen.
+        guard._update_calls()
+        self.assertFalse(ctrl.screen_off)
+        self.assertTrue(ctrl.ringing_in)
+        self.assertFalse(ctrl.call_active)
+
+        # State 4 (ACTIVE) after Answer keeps screen on (idle disarmed, not blanked at +10 s).
+        call.state = 4
+        guard._update_calls()
+        self.assertFalse(ctrl.ringing_in)
+        self.assertTrue(ctrl.call_active)
+        self.assertIsNone(ctrl.on_idle_timeout(time.monotonic() + 30.0))
+        self.assertFalse(ctrl.screen_off)
+
+        # State 5 (HELD) and State 1 (DIALING) / 2 (RINGING_OUT) also keep screen on.
+        for active_state in (5, 1, 2):
+            call.state = active_state
+            guard._update_calls()
+            self.assertTrue(ctrl.call_active, f"state {active_state} must count as active call")
+            self.assertIsNone(ctrl.on_idle_timeout(time.monotonic() + 30.0))
+            self.assertFalse(ctrl.screen_off)
+
+        # State 7 (TERMINATED) arms the 7 s idle timer again.
+        call.state = 7
+        guard._update_calls()
+        self.assertFalse(ctrl.ringing_in)
+        self.assertFalse(ctrl.call_active)
+        self.assertEqual(scheduled[-1], ("schedule", 7.0))
+        self.assertEqual(ctrl.on_idle_timeout(ctrl._idle_deadline), "blank")
+        self.assertTrue(ctrl.screen_off)
+
+    def test_row_1880_locking_during_active_call_keeps_screen_on_until_hangup(self):
+        ctrl, _events, scheduled, _releases = self._make_controller()
+        ctrl.on_page_shows((False, True), 0.0)
+        ctrl.set_initial_lock(False, True, 0.0)
+        ctrl.on_call_state(False, True, 2.0)
+        # Auto-lock fires while a call is running: screen must stay on for Hang up / Mute.
+        ctrl.on_lock_changed(True, True, 5.0)
+        self.assertFalse(ctrl.screen_off)
+        self.assertFalse(ctrl.display_off)
+        self.assertIsNone(ctrl.on_idle_timeout(30.0))
+        # After call ends, 7 s countdown begins and blanks the screen; if call screen disappears
+        # before the lock screen paints, the cover still protects unlocked content.
+        self.assertEqual(ctrl.on_call_state(False, False, 35.0), "arm_idle")
+        self.assertEqual(scheduled[-1], ("schedule", 7.0))
+        self.assertEqual(ctrl.on_page_shows((False, False), 35.1), "cover_again")
+        self.assertTrue(ctrl.cover_visible)
+        self.assertEqual(ctrl.on_page_shows((True, False), 35.2), "drawn")
+        self.assertEqual(ctrl.on_cover_release_timeout(35.3), "hide_cover")
+        self.assertEqual(ctrl.on_idle_timeout(42.3), "blank")
+        self.assertTrue(ctrl.screen_off)
+
+    def _awake_on_drawn_lock_screen(self):
+        ctrl, events, scheduled, releases = self._make_controller()
+        ctrl.on_page_shows((False, False), 0.0)
+        ctrl.on_lock_changed(True, True, 1.0)
+        ctrl.on_page_shows((True, False), 1.2)
+        self.assertEqual(ctrl.on_touch(True, 5.0), "wake")
+        ctrl.on_cover_release_timeout(5.0 + ks.NEUTRAL_AFTER_SECS)
+        self.assertFalse(ctrl.cover_visible)
+        events.clear()
+        return ctrl, events, scheduled, releases
+
+    def test_row_1880_the_drawn_lock_screen_stays_uncovered_during_a_call_without_a_call_screen(self):
+        # An emergency call belongs to the lock screen, and a call can be minimized: no call screen will ever come.
+        ctrl, events, _scheduled, _releases = self._awake_on_drawn_lock_screen()
+        ctrl.on_call_state(False, True, 6.0)
+        ctrl.on_page_shows((True, False), 6.1)
+        for t in (7.2, 14.0, 90.0):
+            ctrl.on_cover_release_timeout(t)
+            self.assertIsNone(ctrl.on_idle_timeout(t))
+        self.assertFalse(ctrl.cover_visible)
+        self.assertFalse(ctrl.screen_off)
+        self.assertEqual(events, [])
+
+    def test_row_1880_the_gap_between_ringing_and_the_call_screen_shows_no_cover(self):
+        ctrl, events, _scheduled, releases = self._make_controller()
+        ctrl.on_page_shows((False, False), 0.0)
+        ctrl.on_lock_changed(True, True, 1.0)
+        ctrl.on_page_shows((True, False), 1.2)
+        ctrl.on_call_state(True, False, 10.0)
+        self.assertEqual(ctrl.on_page_shows((True, True), 10.2), "drawn")
+        self.assertEqual(ctrl.on_cover_release_timeout(10.2 + releases[-1][1]), "hide_cover")
+        events.clear()
+        ctrl.on_call_state(False, True, 12.0)
+        ctrl.on_page_shows((True, False), 12.05)
+        ctrl.on_page_shows((True, True), 12.3)
+        self.assertEqual(events, [])
+
+    def test_row_1880_a_call_answered_before_its_screen_is_drawn_uncovers_the_lock_screen(self):
+        ctrl, _events, _scheduled, releases = self._make_controller()
+        ctrl.on_page_shows((False, False), 0.0)
+        ctrl.on_lock_changed(True, True, 1.0)
+        ctrl.on_page_shows((True, False), 1.2)
+        ctrl.on_call_state(True, False, 10.0)
+        self.assertTrue(ctrl.cover_visible)
+        self.assertEqual(ctrl.on_call_state(False, True, 10.1), "drawn")
+        self.assertEqual(ctrl.on_cover_release_timeout(10.1 + releases[-1][1]), "hide_cover")
+
+    def test_row_1880_waking_during_a_call_shows_the_drawn_lock_screen_at_once(self):
+        ctrl, _events, _scheduled, releases = self._awake_on_drawn_lock_screen()
+        ctrl.on_call_state(False, True, 6.0)
+        ctrl.on_power_key(1, 7.0)
+        self.assertEqual(ctrl.on_power_key(0, 7.1), "blank")
+        self.assertEqual(ctrl.on_touch(True, 9.0), "wake")
+        self.assertAlmostEqual(releases[-1][1], ks.WAKE_ABSORB_SECS, places=3)
+        self.assertEqual(ctrl.on_cover_release_timeout(9.0 + ks.WAKE_ABSORB_SECS), "hide_cover")
+
+    def test_row_1880_locking_behind_a_running_call_hides_the_unlocked_screen(self):
+        # The call is minimized and an app is on the glass when the phone locks.
+        ctrl, _events, _scheduled, releases = self._make_controller()
+        ctrl.on_page_shows((False, False), 0.0)
+        ctrl.on_call_state(False, True, 2.0)
+        ctrl.on_lock_changed(True, True, 5.0)
+        self.assertFalse(ctrl.screen_off)
+        self.assertTrue(ctrl.cover_visible)
+        self.assertEqual(ctrl.on_page_shows((True, False), 5.3), "drawn")
+        self.assertEqual(ctrl.on_cover_release_timeout(5.3 + releases[-1][1]), "hide_cover")
+        self.assertIsNone(ctrl.on_idle_timeout(60.0))
+        self.assertFalse(ctrl.screen_off)
+        self.assertEqual(ctrl.on_call_state(False, False, 61.0), "arm_idle")
+        self.assertEqual(ctrl.on_idle_timeout(68.0), "blank")
+
+    def _locked_while_it_rings(self, page):
+        ctrl, events, _scheduled, releases = self._make_controller()
+        if page is not None:
+            ctrl.on_page_shows(page, 0.0)
+        ctrl.on_call_state(True, False, 2.0)
+        ctrl.on_lock_changed(True, True, 2.1)
+        self.assertFalse(ctrl.screen_off)
+        return ctrl, events, releases
+
+    def test_row_1884_locking_before_the_ringing_call_is_drawn_hides_the_open_page(self):
+        ctrl, _events, releases = self._locked_while_it_rings((False, False))
+        self.assertTrue(ctrl.cover_visible)
+        # The lock screen alone is not enough: the call belongs on top of it.
+        ctrl.on_page_shows((True, False), 2.3)
+        self.assertTrue(ctrl.cover_visible)
+        self.assertEqual(ctrl.on_page_shows((True, True), 2.5), "drawn")
+        self.assertEqual(ctrl.on_cover_release_timeout(2.5 + releases[-1][1]), "hide_cover")
+        self.assertFalse(ctrl.screen_off)
+
+    def test_row_1884_a_silent_page_leaves_the_picture_of_a_ringing_call_and_not_black(self):
+        ctrl, _events, _releases = self._locked_while_it_rings((False, False))
+        self.assertEqual(ctrl.on_cover_release_timeout(2.1 + ks.NEUTRAL_AFTER_SECS), "neutral")
+        self.assertFalse(ctrl.screen_off)
+        self.assertIsNone(ctrl.on_idle_timeout(60.0))
+
+    def test_row_1884_a_caller_who_gives_up_leaves_the_lock_screen(self):
+        ctrl, _events, releases = self._locked_while_it_rings((False, False))
+        ctrl.on_page_shows((True, False), 2.3)
+        self.assertEqual(ctrl.on_call_state(False, False, 2.6), "drawn")
+        self.assertEqual(ctrl.on_cover_release_timeout(2.6 + releases[-1][1]), "hide_cover")
+        self.assertEqual(ctrl.on_idle_timeout(12.0), "blank")
+
+    def test_row_1884_a_lock_that_comes_after_a_short_ring_hides_the_open_page(self):
+        # Power darkens the phone, a call lights it and is over before the kernel has written that the phone is locked.
+        ctrl, _events, _scheduled, releases = self._make_controller()
+        ctrl.on_page_shows((False, False), 0.0)
+        ctrl.pin_configured = True
+        ctrl.on_power_key(1, 1.0)
+        self.assertEqual(ctrl.on_power_key(0, 1.1), "blank")
+        ctrl.on_call_state(True, False, 1.2)
+        ctrl.on_cover_release_timeout(3.0)
+        ctrl.on_call_state(False, False, 4.0)
+        self.assertFalse(ctrl.cover_visible)
+        ctrl.on_lock_changed(True, True, 4.1)
+        self.assertTrue(ctrl.cover_visible)
+        self.assertEqual(ctrl.on_page_shows((True, False), 4.3), "drawn")
+        self.assertEqual(ctrl.on_cover_release_timeout(4.3 + releases[-1][1]), "hide_cover")
+        self.assertEqual(ctrl.on_idle_timeout(12.0), "blank")
+
+    def test_row_1884_a_drawn_call_and_a_page_without_marks_are_never_covered(self):
+        for page in ((False, True), None):
+            ctrl, events, _releases = self._locked_while_it_rings(page)
+            self.assertFalse(ctrl.cover_visible, page)
+            self.assertNotIn("show_cover", events)
+
+    def test_row_1880_a_page_without_marks_covers_by_the_clock_when_locking_during_a_call(self):
+        ctrl, _events, _scheduled, releases = self._make_controller()
+        ctrl.on_call_state(False, True, 2.0)
+        ctrl.on_lock_changed(True, True, 5.0)
+        self.assertTrue(ctrl.cover_visible)
+        self.assertEqual(releases[-1], ("schedule", ks.LOCK_COVER_MIN_LOCK_AGE_SECS))
+        self.assertEqual(ctrl.on_cover_release_timeout(5.0 + ks.LOCK_COVER_MIN_LOCK_AGE_SECS), "hide_cover")
+        self.assertFalse(ctrl.screen_off)
+
+    def test_row_1880_the_seven_seconds_count_again_when_the_call_ends_under_a_cover(self):
+        # The cover goes 0.18 s after the wake; the call ends in between.
+        ctrl, _events, scheduled, releases = self._awake_on_drawn_lock_screen()
+        ctrl.on_call_state(False, True, 6.0)
+        ctrl.on_power_key(1, 7.0)
+        ctrl.on_power_key(0, 7.1)
+        ctrl.on_touch(True, 9.0)
+        self.assertEqual(ctrl.on_call_state(False, False, 9.05), "drawn")
+        self.assertEqual(ctrl.on_cover_release_timeout(9.05 + releases[-1][1]), "hide_cover")
+        self.assertEqual(scheduled[-1], ("schedule", 7.0))
+        # And with the neutral picture of a page that does not answer.
+        ctrl, _events, scheduled, _releases = self._make_controller()
+        ctrl.on_page_shows((False, False), 0.0)
+        ctrl.on_lock_changed(True, True, 1.0)
+        ctrl.on_call_state(False, True, 5.0)
+        ctrl.on_touch(True, 6.0)
+        self.assertEqual(ctrl.on_cover_release_timeout(6.0 + ks.NEUTRAL_AFTER_SECS), "neutral")
+        self.assertIsNone(ctrl.on_idle_timeout(60.0))
+        self.assertEqual(ctrl.on_call_state(False, False, 61.0), "arm_idle")
+        self.assertEqual(ctrl.on_idle_timeout(68.0), "blank")
+
     def _woken_after_lock(self, *, reports=True):
         ctrl, events, _scheduled, releases = self._make_controller()
         if reports:
@@ -747,9 +1178,15 @@ class KioskScreenTests(unittest.TestCase):
             def glass_report(self):
                 return self.report
 
+            def page_listens(self):
+                return False
+
         guard = ks.ScreenGuard.__new__(ks.ScreenGuard)
         guard._GLib, guard._page = FakeGLib, FakePage()
-        guard.controller = type("C", (), {"on_page_shows": lambda _self, report, _now: reports.append(report)})()
+        guard.controller = type("C", (), {
+            "on_page_shows": lambda _self, report, _now: reports.append(report),
+            "on_page_listens": lambda *_: None,
+        })()
         self.assertFalse(guard._watch_page())
         self.assertTrue(guard._page_says(5, FakeGLib.IOCondition.IN))
         self.assertEqual((watched, reports), ([5], [(True, False), (True, False)]))

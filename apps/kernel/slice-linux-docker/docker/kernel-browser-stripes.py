@@ -40,33 +40,39 @@ class BgrConverter:
         explicit=library or os.environ.get('CHARIOX_BROWSER_DISPLAY_LIBYUV')
         name=None if library is False or explicit=='off' else explicit or ctypes.util.find_library('yuv')
         self.convert_native=None
+        self.convert_native_709=None
         if name:
             try:
                 self.library=ctypes.CDLL(name)
                 self.convert_native=self.library.ARGBToI420
                 self.convert_native.argtypes=[ctypes.c_void_p,ctypes.c_int]*4+[ctypes.c_int]*2
                 self.convert_native.restype=ctypes.c_int
+                if hasattr(self.library,'ARGBToH420'):
+                    self.convert_native_709=self.library.ARGBToH420
+                    self.convert_native_709.argtypes=[ctypes.c_void_p,ctypes.c_int]*4+[ctypes.c_int]*2
+                    self.convert_native_709.restype=ctypes.c_int
             except OSError:
                 if explicit:raise
         self.reformatter=av.video.reformatter.VideoReformatter()
 
-    def convert(self,data,width,height):
+    def convert(self,data,width,height,bt709=False):
         if (type(width) is not int or type(height) is not int
-                or width<16 or width>2560 or height<2 or height>1600 or width%2 or height%2
+                or width<16 or width>2560 or height<2 or height>2816 or width%2 or height%2
                 or not isinstance(data,bytes) or len(data)!=width*height*4):
             raise ValueError('BGR conversion geometry')
-        if not self.convert_native:
+        native=self.convert_native_709 if bt709 else self.convert_native
+        if not native:
             frame=av.VideoFrame(width,height,'bgr0');plane=frame.planes[0]
             if plane.line_size!=width*4:
                 padded=bytearray(plane.buffer_size)
                 for row in range(height):padded[row*plane.line_size:row*plane.line_size+width*4]=data[row*width*4:(row+1)*width*4]
                 plane.update(padded)
             else:plane.update(data)
-            return self.reformatter.reformat(frame,format='yuv420p')
+            return self.reformatter.reformat(frame,format='yuv420p',**({'dst_colorspace':'itu709'} if bt709 else {}))
         frame=av.VideoFrame(width,height,'yuv420p')
         args=[ctypes.cast(ctypes.c_char_p(data),ctypes.c_void_p),width*4]
         for plane in frame.planes:args.extend([plane.buffer_ptr,plane.line_size])
-        if self.convert_native(*args,width,height)!=0:raise ValueError('BGR conversion failed')
+        if native(*args,width,height)!=0:raise ValueError('BGR conversion failed')
         return frame
 
 class StripeEncoder:
@@ -87,7 +93,7 @@ class StripeEncoder:
             if tracing:self.timings.append([stage,start,stamp()])
         self.protection_dropped=False
         if (type(width) is not int or type(height) is not int
-                or width<16 or width>2560 or width%2 or height<16 or height>1600 or height%2):
+                or width<16 or width>2560 or width%2 or height<16 or height>2816 or height%2):
             raise ValueError('stripe geometry')
         if type(bitrate) not in (int,float) or not math.isfinite(bitrate) or bitrate<=0:
             raise ValueError('stripe bitrate')
@@ -148,7 +154,7 @@ class StripeEncoder:
                 old={'codec':codec,'sequence':0,'converter':BgrConverter(),
                      'guard':_protection.DecodedMaskGuard(selected) if any(left<right and top<y+h and bottom>y for left,top,right,bottom in protected_bounds) else None};self.rows[row]=old
                 timing('codec_row_init',at)
-            at=stamp();codec=old['codec'];frame=old['converter'].convert(data,width,h);timing('codec_convert',at)
+            at=stamp();codec=old['codec'];frame=old['converter'].convert(data,width,h,bt709=(selected=='vp8'));timing('codec_convert',at)
             frame.time_base=codec.time_base;frame.pts=old['sequence']
             frame.pict_type=av.video.frame.PictureType.I if old['sequence']==0 else av.video.frame.PictureType.NONE
             at=stamp();packets=list(codec.encode(frame));timing('codec_encode',at)

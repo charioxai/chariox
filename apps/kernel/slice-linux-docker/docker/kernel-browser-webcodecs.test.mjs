@@ -416,3 +416,83 @@ test('Row 1449: synchronous VideoEncoder.configure error closes the encoder inst
  scope.charioxDisplayCodec.close();
  await f.encoder.close();
 });
+
+test('Row 1610: VP8 re-encodes as explicit BT.709 I420 when browser VideoEncoder reports smpte170m, and keeps zero-copy path on bt709',async()=>{
+ const f=fixture();await f.encoder.encode('AA==',4000000);
+ const install=f.calls.find(c=>c.method==='Runtime.evaluate').params.expression;
+ const frames=[],configs=[];
+ let opts;
+ const rgba=new Uint8ClampedArray(4*4*4);
+ for(let i=0;i<rgba.length;i+=4){rgba[i]=0;rgba[i+1]=255;rgba[i+2]=0;rgba[i+3]=255;}
+ const bitmap={width:4,height:4,close(){}};
+ const scope={
+  setTimeout,clearTimeout,atob,btoa,Blob,Uint8Array,performance,
+  createImageBitmap:async()=>bitmap,
+  OffscreenCanvas:class{
+   constructor(w,h){this.width=w;this.height=h;}
+   getContext(){return {drawImage(){},getImageData:()=>({data:rgba})};}
+  },
+  VideoFrame:class{
+   constructor(src,init){this.src=src;this.init=init;frames.push({isBuffer:src instanceof Uint8Array,src,init});}
+   close(){}
+  },
+  VideoEncoder:class{
+   static async isConfigSupported(){return {supported:true}}
+   constructor(o){opts=o}
+   configure(c){configs.push(c)}
+   encode(frame){
+    const isI420=frame.init?.format==='I420';
+    queueMicrotask(()=>opts.output(
+     {type:'key',byteLength:1,copyTo(dst){dst.set([isI420?79:61])}},
+     {decoderConfig:{colorSpace:{matrix:isI420?'bt709':'smpte170m',primaries:isI420?'bt709':'smpte170m',transfer:isI420?'bt709':'smpte170m',fullRange:false}}}
+    ));
+   }
+   close(){}
+  }
+ };
+ vm.runInNewContext(install,scope);
+ const first=await scope.charioxDisplayCodec.encode({image:'AA==',bitrate:4000000,codec:'vp8',reset:true,preferSoftware:true});
+ assert.equal(Buffer.from(first.data_base64,'base64')[0],79,'first frame must be re-encoded as BT.709 I420');
+ assert.equal(first.key,true);
+ assert.equal(frames.length,2);
+ assert.equal(frames[0].isBuffer,false);
+ assert.equal(frames[1].isBuffer,true);
+ assert.deepEqual({...frames[1].init.colorSpace},{primaries:'bt709',transfer:'bt709',matrix:'bt709',fullRange:false});
+ assert.equal(frames[1].init.format,'I420');
+ assert.equal(frames[1].src[0],172);
+ assert.equal(frames[1].src[16],41);
+ assert.equal(frames[1].src[20],26);
+ const second=await scope.charioxDisplayCodec.encode({image:'AA==',bitrate:4000000,codec:'vp8',reset:false,preferSoftware:true});
+ assert.equal(Buffer.from(second.data_base64,'base64')[0],79);
+ assert.equal(frames.length,3,'subsequent frames must not double-encode');
+ assert.equal(frames[2].isBuffer,true);
+ scope.charioxDisplayCodec.close();
+ await f.encoder.close();
+});
+
+test('Row 1610: VP8 keeps zero-copy ImageBitmap path when browser VideoEncoder already encodes bt709',async()=>{
+ const f=fixture();await f.encoder.encode('AA==',4000000);
+ const install=f.calls.find(c=>c.method==='Runtime.evaluate').params.expression;
+ const frames=[];let opts;
+ const bitmap={width:4,height:4,close(){}};
+ const scope={
+  setTimeout,clearTimeout,atob,btoa,Blob,Uint8Array,performance,
+  createImageBitmap:async()=>bitmap,
+  OffscreenCanvas:class{constructor(){throw Error('must not allocate OffscreenCanvas when encoder already outputs bt709')}},
+  VideoFrame:class{constructor(src,init){frames.push({isBuffer:src instanceof Uint8Array,init})}close(){}},
+  VideoEncoder:class{
+   static async isConfigSupported(){return {supported:true}}
+   constructor(o){opts=o}
+   configure(){}
+   encode(){queueMicrotask(()=>opts.output({type:'key',byteLength:1,copyTo(dst){dst.set([99])}},{decoderConfig:{colorSpace:{matrix:'bt709',primaries:'bt709',transfer:'bt709',fullRange:true}}}))}
+   close(){}
+  }
+ };
+ vm.runInNewContext(install,scope);
+ const encoded=await scope.charioxDisplayCodec.encode({image:'AA==',bitrate:4000000,codec:'vp8',reset:true,preferSoftware:true});
+ assert.equal(Buffer.from(encoded.data_base64,'base64')[0],99);
+ assert.equal(frames.length,1);
+ assert.equal(frames[0].isBuffer,false);
+ scope.charioxDisplayCodec.close();
+ await f.encoder.close();
+});

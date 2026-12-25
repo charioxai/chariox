@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { useEffect, useState } from "react"
-import { FileMissing, plainFailureText, type ClipboardItem, type FileConflict, type FileEntry, type FileInfo, type FilesClipboard, type FilesRegistryApi, type KernelFiles, type KernelId, type Store, type TrashedFile } from "@chariox/terminal-domain"
+import { FileMissing, plainFailureText, plainKernelFailure, type ClipboardItem, type FileConflict, type FileEntry, type FileInfo, type FilesClipboard, type FilesRegistryApi, type KernelFiles, type KernelId, type Store, type TrashedFile, type TrashResult } from "@chariox/terminal-domain"
 import { reportUiError } from "../../ui-error.js"
 
 import type { DropMode } from "./files-drag.js"
@@ -11,6 +11,12 @@ import { fromHome, typedPath } from "./files-typed-path.js"
 import { saveBlob } from "./save-blob.js"
 
 const message = (error: unknown) => { reportUiError("files.action", error); return plainFailureText(error, "That did not work. Try again.") }
+
+/** Why some of several items stayed. The machine's sentence names its item; where a plain sentence takes its place, the item's name goes before it. */
+export const refusalsOf = (failed: TrashResult["failed"], between: string): string => failed.map(({ path, message }) => {
+  const words = plainKernelFailure(message)
+  return words === message ? message : `${nameOf(path)}: ${words}`
+}).join(between)
 
 const undoWindowMs = 15_000
 
@@ -84,7 +90,7 @@ export function useFilesActions(registry: FilesRegistryApi, files: KernelFiles, 
         const result = await files.trash(paths)
         setTrashed({ files, kernelId, items: result.trashed })
         gone(result.trashed.map(item => item.path))
-        if (result.failed.length) setNotice(result.failed.map(failure => failure.message).join(" "))
+        if (result.failed.length) setNotice(refusalsOf(result.failed, " "))
       } catch (error) { fail(error) }
     },
     /** Puts back what Undo still holds, on the machine it was moved from. What came back is let go; what did not stays, with the reason, so the person can try again. */
@@ -97,7 +103,7 @@ export function useFilesActions(registry: FilesRegistryApi, files: KernelFiles, 
         const left = batch.items.filter(item => !result.restored.includes(item.path))
         // A newer move to the Trash may have replaced this batch while the restore ran: only this batch's own record changes.
         setTrashed(current => current !== batch ? current : left.length > 0 ? { ...batch, items: left } : null)
-        if (result.failed.length) setNotice(result.failed.map(failure => failure.message).join("\n"))
+        if (result.failed.length) setNotice(refusalsOf(result.failed, "\n"))
       } catch (error) { fail(error) }
     },
     /** What is at a path the person typed, from `folder`; null, with the reason in the notice, when there is nothing to go to.

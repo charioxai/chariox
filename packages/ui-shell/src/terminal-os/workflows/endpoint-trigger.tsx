@@ -1,19 +1,13 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { memo, useEffect, useMemo, useState, type ReactNode } from "react"
-import { createWorkflowPublicationRequest, defaultPublicationName, parsePublicationAdvanced, publicationOptions, createWorkflowScheduleRequest, previewWorkflowScheduleRequest, removeWorkflowScheduleRequest, setWorkflowScheduleEnabledRequest, workflowScheduleTriggerFromBuilder, parseOptionalPositiveInteger, workflowSchedulesForSession, readRecordField, type HttpTriggerChoice, type NotificationSource, type WorkflowScheduleBuilderMode, type WorkflowScheduleIntervalUnit, type WorkflowScheduleOverlapPolicy, type WorkflowScheduleTrigger } from "@chariox/terminal-domain"
+import { exactDateTime, createWorkflowPublicationRequest, defaultPublicationName, parsePublicationAdvanced, publicationOptions, createWorkflowScheduleRequest, previewWorkflowScheduleRequest, removeWorkflowScheduleRequest, setWorkflowScheduleEnabledRequest, workflowScheduleTriggerFromBuilder, parseOptionalPositiveInteger, workflowSchedulesForSession, readRecordField, type HttpTriggerChoice, type NotificationSource, type WorkflowScheduleBuilderMode, type WorkflowScheduleIntervalUnit, type WorkflowScheduleOverlapPolicy, type WorkflowScheduleTrigger } from "@chariox/terminal-domain"
 import type { RuntimeSessionSummary, RuntimeWorkflowEndpointSummary, RuntimeWorkflowSummary } from "@chariox/kernel-transport/runtime-types"
 import { ActionControl } from "../action-control.js"
 import { EndpointMenu } from "./endpoint-menu.js"
 import { EndpointNotifications } from "./endpoint-notifications.js"
 import { PublicationCard } from "./publication-controls.js"
 import type { WorkflowSession } from "./workflow-session.js"
-
-let dateTimeFormatter: Intl.DateTimeFormat | null = null
-export function formatEndpointDateTime(ms: number): string {
-  dateTimeFormatter ??= new Intl.DateTimeFormat(undefined, { year: "numeric", month: "numeric", day: "numeric", hour: "numeric", minute: "2-digit", second: "2-digit" })
-  return dateTimeFormatter.format(ms)
-}
 
 const triggerTypes = [["schedule", "Schedule"], ["http", "HTTP"], ["notifications", "Notifications"]] as const
 const httpMethods = [["GET", "GET"], ["POST", "POST"], ["GET_POST", "GET and POST"]] as const
@@ -134,7 +128,7 @@ export const ScheduleTriggerFields = memo(function ScheduleTriggerFields({ label
     <label className="workflow-inspector-text"><span>Scheduled prompt</span><textarea className="ui-textarea" rows={3} value={prompt} placeholder="Prompt passed when this schedule fires" onChange={event => setPrompt(event.target.value)} /></label>
     {preview ? <p className="workflow-settings-muted" data-endpoint-schedule-preview>{preview}</p> : null}
     <div className="workflow-node-field-actions">
-      <ActionControl action="workflow.schedule"><button type="button" className="button-secondary" onClick={() => run(async () => { const response = await previewRuns(previewWorkflowScheduleRequest(trigger(), null, 3)); const data = readRecordField(readRecordField(response, "WorkflowSchedulePreviewed"), "preview"); if (!Array.isArray(data?.next_run_at_ms)) throw new Error("The machine did not return a schedule preview."); setPreview(data.next_run_at_ms.map(formatEndpointDateTime).join(" · ")) })}>Preview</button></ActionControl>
+      <ActionControl action="workflow.schedule"><button type="button" className="button-secondary" onClick={() => run(async () => { const response = await previewRuns(previewWorkflowScheduleRequest(trigger(), null, 3)); const data = readRecordField(readRecordField(response, "WorkflowSchedulePreviewed"), "preview"); if (!Array.isArray(data?.next_run_at_ms)) throw new Error("The machine did not return a schedule preview."); setPreview(data.next_run_at_ms.map(exactDateTime).join(" · ")) })}>Preview</button></ActionControl>
       <ActionControl action="workflow.schedule"><button type="button" className="button-inverted" disabled={disabled} onClick={() => run(async () => { const limit = parseOptionalPositiveInteger(maxRuns); if (maxRuns.trim() && limit === undefined) throw new Error("Max runs must be a positive integer or null."); await add(trigger(), prompt.trim(), overlap, limit) })}>Add schedule</button></ActionControl>
     </div>
   </section>

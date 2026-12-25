@@ -181,7 +181,7 @@
         "additionalProperties": false,
         "properties": {
           "resolveOutboxId": { "type": "string", "maxLength": 128 },
-          "resolution": { "type": "string", "enum": ["mark_sent", "discard", "send_again", "retry_rejected"] }
+          "resolution": { "type": "string", "enum": ["mark_sent", "to_draft", "send_again", "retry_rejected"] }
         }
       }
     },
@@ -206,11 +206,6 @@
               "confirmDelete": { "type": "boolean" },
               "undoSendDelaySeconds": { "type": "integer" },
               "theme": { "type": "string" },
-              "disabledAgentActions": {
-                "type": "array",
-                "maxItems": 64,
-                "items": { "type": "string", "maxLength": 64 }
-              },
               "identitiesByAccount": {
                 "type": "object",
                 "additionalProperties": {
@@ -306,6 +301,24 @@
       }
     },
     {
+      "name": "mail_sign_in",
+      "description": "Add a mail account by the provider's own sign-in: the person signs in on the provider's page. Name the provider only for an address at a company's own domain",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["email"],
+        "properties": {
+          "email": { "type": "string", "minLength": 3, "maxLength": 254 },
+          "provider": { "type": "string", "enum": ["google", "microsoft", "yahoo", "aol"] }
+        }
+      }
+    },
+    {
+      "name": "mail_sign_in_status",
+      "description": "How the sign-ins asked for with mail_sign_in ended",
+      "inputSchema": { "type": "object", "additionalProperties": false, "properties": {} }
+    },
+    {
       "name": "mail_open_add_account",
       "description": "Open Mail's Settings > Add Account with this email address filled in and its servers discovered; the person signs in themselves",
       "inputSchema": {
@@ -347,8 +360,20 @@
       }
     },
     {
+      "name": "mail_people",
+      "description": "People from the person's contacts whose name or address matches, for the recipients of a mail",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["query"],
+        "properties": {
+          "query": { "type": "string", "maxLength": 256 }
+        }
+      }
+    },
+    {
       "name": "mail_search",
-      "description": "Search cached mail locally (FTS5) and optionally on IMAP server",
+      "description": "Search the mail kept on this machine; what was never fetched is not found",
       "inputSchema": {
         "type": "object",
         "additionalProperties": false,
@@ -360,10 +385,10 @@
           "to": { "type": "string", "maxLength": 256 },
           "unreadOnly": { "type": "boolean" },
           "starredOnly": { "type": "boolean" },
+          "everywhere": { "type": "boolean", "description": "All folders except Trash and Spam, each mail once" },
           "hasAttachment": { "type": "boolean" },
           "sinceMs": { "type": "integer" },
           "beforeMs": { "type": "integer" },
-          "includeServer": { "type": "boolean" },
           "limit": { "type": "integer", "minimum": 1, "maximum": 200 }
         }
       }
@@ -378,7 +403,6 @@
           "occurrenceId": { "type": "string", "maxLength": 128 },
           "messageId": { "type": "string", "maxLength": 128 },
           "threadId": { "type": "string", "maxLength": 128 },
-          "markRead": { "type": "boolean" },
           "includeRawHeaders": { "type": "boolean" },
           "messageCursor": { "type": "integer", "minimum": 0 },
           "messageLimit": { "type": "integer", "minimum": 1, "maximum": 50 },
@@ -411,6 +435,32 @@
           "offset": { "type": "integer", "minimum": 0 },
           "dataBase64": { "type": "string", "maxLength": 360000 },
           "final": { "type": "boolean" }
+        }
+      }
+    },
+    {
+      "name": "mail_attachment_fetch",
+      "description": "Fetch a file of a received mail from the mail server as a staged part for Save or Forward. Call again while pending.",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["messageId", "attachmentId"],
+        "properties": {
+          "messageId": { "type": "string", "minLength": 1, "maxLength": 128 },
+          "attachmentId": { "type": "string", "minLength": 1, "maxLength": 128 }
+        }
+      }
+    },
+    {
+      "name": "mail_attachment_read",
+      "description": "Read a fetched file in chunks of 120 KiB until final",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["stagedPartId", "offset"],
+        "properties": {
+          "stagedPartId": { "type": "string", "minLength": 4, "maxLength": 64 },
+          "offset": { "type": "integer", "minimum": 0 }
         }
       }
     },
@@ -678,7 +728,7 @@
         "additionalProperties": false,
         "properties": {
           "resolveOutboxId": { "type": "string", "maxLength": 128 },
-          "resolution": { "type": "string", "enum": ["mark_sent", "discard", "send_again", "retry_rejected"] }
+          "resolution": { "type": "string", "enum": ["mark_sent", "to_draft", "send_again", "retry_rejected"] }
         }
       }
     },
@@ -703,11 +753,6 @@
               "confirmDelete": { "type": "boolean" },
               "undoSendDelaySeconds": { "type": "integer" },
               "theme": { "type": "string" },
-              "disabledAgentActions": {
-                "type": "array",
-                "maxItems": 64,
-                "items": { "type": "string", "maxLength": 64 }
-              },
               "identitiesByAccount": {
                 "type": "object",
                 "additionalProperties": {
@@ -836,34 +881,6 @@
         "properties": {
           "accountId": { "type": "string", "maxLength": 64 },
           "limit": { "type": "integer", "minimum": 1, "maximum": 200 }
-        }
-      }
-    },
-    {
-      "name": "mail_send_permission_status",
-      "description": "Advisory summary of per-account standing send_message permission posture from caller-provided grants and /sudo state (enforced solely by the kernel)",
-      "inputSchema": {
-        "type": "object",
-        "additionalProperties": false,
-        "properties": {
-          "accountId": { "type": "string", "minLength": 1, "maxLength": 64 },
-          "standingGrants": {
-            "type": "array",
-            "maxItems": 64,
-            "items": {
-              "type": "object",
-              "additionalProperties": false,
-              "properties": {
-                "id": { "type": "string" },
-                "class": { "type": "string" },
-                "account": { "type": "string" },
-                "vaultBindingId": { "type": "string" },
-                "expiresAtMs": { "type": "integer" },
-                "revoked": { "type": "boolean" }
-              }
-            }
-          },
-          "inLiveSudo": { "type": "boolean" }
         }
       }
     }

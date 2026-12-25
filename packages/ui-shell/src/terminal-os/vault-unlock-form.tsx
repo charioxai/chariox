@@ -4,7 +4,7 @@
 // A machine with no Vault gets the same form with a second passphrase field and no duration. The passphrase is read once on submit and the field is cleared at once.
 import { memo, useEffect, useRef, useState, type FormEvent, type ReactNode } from "react"
 
-import { vaultUnlockDurationKey, vaultUnlockDurationLabel, type VaultUnlockDuration, type VaultUnlockOptions } from "@chariox/terminal-domain"
+import { copyWording, vaultUnlockDurationKey, vaultUnlockDurationLabel, type VaultUnlockDuration, type VaultUnlockOptions } from "@chariox/terminal-domain"
 
 type Step =
   | { readonly options: VaultUnlockOptions; readonly onUnlock: (passphrase: string, duration: VaultUnlockDuration) => void; readonly create?: undefined }
@@ -22,32 +22,39 @@ export const VaultUnlockForm = memo(function VaultUnlockForm({ label, action, bu
 }) {
   const field = useRef<HTMLInputElement>(null), again = useRef<HTMLInputElement>(null)
   const [chosen, setChosen] = useState(() => step.options ? vaultUnlockDurationKey(step.options.default) : "")
-  const [mismatch, setMismatch] = useState(false)
+  const [validation, setValidation] = useState<"empty" | "mismatch" | null>(null)
+  // What the form said about the input ends with the next request and gives way to what that one answers.
+  useEffect(() => { if (busy || notice !== null) setValidation(null) }, [busy, notice])
   useEffect(() => { if (focus && !busy) field.current?.focus() }, [busy, focus])
   const submit = (event: FormEvent) => {
     event.preventDefault()
     const input = field.current
-    if (!input || busy || !input.value) return
+    if (!input || busy) return
     const passphrase = input.value
+    if (!passphrase) { setValidation("empty"); input.focus(); return }
     if (step.create) {
-      if (again.current?.value !== passphrase) { setMismatch(true); again.current?.focus(); return }
+      if (again.current?.value !== passphrase) { setValidation("mismatch"); again.current?.focus(); return }
       input.value = ""; again.current.value = ""
+      setValidation(null)
       step.create.onCreate(passphrase)
       return
     }
     input.value = ""
+    setValidation(null)
     step.onUnlock(passphrase, step.options.durations.find(duration => vaultUnlockDurationKey(duration) === chosen) ?? step.options.default)
   }
+  const validationNotice = validation === "empty" ? copyWording.emptyPassphrase : validation === "mismatch" && step.create ? step.create.mismatch : null
+  const alertNotice = validationNotice ?? notice
   return (
-    <form className="vault-unlock-form" data-vault-unlock={step.create ? "create" : ""} data-has-alert={notice || mismatch ? "true" : undefined} onSubmit={submit}>
+    <form className="vault-unlock-form" data-vault-unlock={step.create ? "create" : ""} data-has-alert={alertNotice ? "true" : undefined} onSubmit={submit}>
       <label className="work-editor-field"><span>{label}</span>
-        <input ref={field} className="ui-input" type="password" autoComplete="off" maxLength={512} data-autofocus={focus ? true : undefined} disabled={busy} onChange={() => setMismatch(false)} /></label>
+        <input ref={field} className="ui-input" type="password" autoComplete="off" maxLength={512} data-autofocus={focus ? true : undefined} disabled={busy} onChange={() => setValidation(null)} /></label>
       {step.create ? <label className="work-editor-field"><span>{step.create.confirm}</span>
-        <input ref={again} className="ui-input" type="password" autoComplete="off" maxLength={512} data-vault-confirm disabled={busy} onChange={() => setMismatch(false)} /></label> : <label className="work-editor-field"><span>Keep it unlocked</span>
+        <input ref={again} className="ui-input" type="password" autoComplete="off" maxLength={512} data-vault-confirm disabled={busy} onChange={() => setValidation(null)} /></label> : <label className="work-editor-field"><span>Keep it unlocked</span>
         <select className="ui-select" value={chosen} disabled={busy} data-vault-unlock-duration onChange={event => setChosen(event.currentTarget.value)}>
           {step.options.durations.map(duration => <option key={vaultUnlockDurationKey(duration)} value={vaultUnlockDurationKey(duration)}>{vaultUnlockDurationLabel(duration)}</option>)}
         </select></label>}
-      <p className="workflow-settings-notice error" role={notice || mismatch ? "alert" : undefined}>{mismatch && step.create ? step.create.mismatch : notice ?? "\u00a0"}</p>
+      <p className="workflow-settings-notice error" role={alertNotice ? "alert" : undefined}>{alertNotice ?? "\u00a0"}</p>
       <footer className="dialog-actions">
         {children}
         <button type="submit" className="button-inverted" disabled={busy}>{action}</button>

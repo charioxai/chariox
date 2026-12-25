@@ -14,15 +14,11 @@
   - External-provider account authorization remains owner-bound per installation (`GrantAppAccount`, `apps/kernel/src/runtime/app_http/`).
   - Process/WASM containment remains unconditional for all App workers (`packages/app-runtime/src/worker_process/`).
 
-## 2. Gated Action Enforcement (`approval` & `person_confirmed`)
+## 2. The Person's Switches
 
-- **Risk:** An agent calling a backend App tool directly could attempt to bypass human confirmation cards (`person_confirmed`) or approval prompts (`approval`).
-- **Verified enforcement:**
-  - `apps/kernel/src/runtime/state/tool_dispatch/app/invocation.rs:19–50` (`needs_view_path` / `gated_backend_tool`) inspects the signed manifest's `uiActions` declarations and blocks direct backend invocation for every action declared `UiActionEffect::Approval` or `UiActionEffect::PersonConfirmed`, forcing execution through the kernel-owned view/confirmation interaction path (`USE_APP_VIEW_INVOKE`) with unit coverage at lines `52–90`.
-  - Backend-served `person_confirmed` previews are already implemented in the kernel: `apps/kernel/src/runtime/state/tool_dispatch/app/view_agent/backend.rs:127–142` calls the signed `confirmationView` tool for `ViewAgentCallKind::PrepareConfirmation`, and `apps/kernel/src/runtime/state/tool_dispatch/app/view_agent/confirmation.rs:155–200` validates the returned preview rows (`checked_preview`) and opens the kernel-owned `app-confirm-*` interaction card (`ask_person_to_confirm`) without needing a browser region.
-  - Standing grants and `/sudo` remain kernel-evaluated rather than App-controlled.
-- **Remaining migration & verification checks (before deleting the legacy App Tab path):**
-  - Ensure every `person_confirmed` action still using the legacy page-region confirmation branch (`confirmation.rs:200–210`) migrates to the backend `confirmationView` tool path and is verified end-to-end on the Chariox Desktop client (`app-confirm-*` trusted chrome card, approval, decline, and turn-cancellation cleanup) before removing the legacy kernel-Chromium App Tab bridge.
+- **Risk:** An agent reaching an App action by another way than the one the person was asked about.
+- **Enforcement:** one gate (`apps/kernel/src/runtime/state/tool_dispatch/app/view_agent/gate.rs`) decides every call of an agent by the group the action stands in (`agentActions` in the signed `app.json`) and the person's switch for it: direct tool calls, view actions, batches, assistants and agents on another machine. Off refuses, Ask raises the kernel-owned `app-confirm-*` card with the rows of the action's `confirmationView` tool, and only the person can answer it. The App decides nothing of this and an agent may only make a switch stricter (`docs/APPS_V2_CONTRACTS.md` §8 and §9).
+- **Coverage:** `view_agent/tests.rs`, `view_agent/tests/{confirmation,rules,remote_assistant}.rs` and `router/tests/app_tools.rs`.
 
 ## 3. Vault Secret Boundary & Model-Observation Masking
 

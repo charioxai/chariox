@@ -189,6 +189,7 @@ fn not_applicable(failure: &GatewayError) -> bool {
     }
 }
 
+#[cfg(feature = "test-group-runtime")]
 #[cfg(test)]
 mod tests {
     use super::*;

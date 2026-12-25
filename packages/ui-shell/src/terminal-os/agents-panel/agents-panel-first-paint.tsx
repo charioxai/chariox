@@ -4,6 +4,7 @@
 // filter row and rows as AgentsPanel, from the remembered agents, filters and grouping. The panel is there at once, with no spinner,
 // and nothing moves when the whole panel takes over. What needs no chunk works already: pin, width, opening an agent, a Room or a
 // Project. Search, filters and menus come with the chunk; when its download failed, the panel says so and offers a reload.
+import { SettingButton } from "../../design-system/SettingButton.js"
 import { memo } from "react"
 import { agentsPanelView, narrowFilters, personAgentKey, sortAssistants, type AgentSearchHit, type AgentsPanelChoices, type AgentsPanelProjectRef, type AgentsPanelRoomRef, type PersonAgentRow, type PersonAgents, type PersonAgentStatus, type PersonAssistantRow } from "@chariox/terminal-domain"
 import { ActionControl } from "../action-control.js"
@@ -71,12 +72,12 @@ export const AgentsPanelFirstPaint = memo(function AgentsPanelFirstPaint({ agent
       {failed ? <div className="agents-empty" data-agents-chunk-failed><ChunkLoadFailed message="Search and filters did not load." /></div> : null}
       <div className="agents-list" role="group" aria-label="Agents">
         {view.empty === "none" ? <p className="agents-empty" data-empty="none">No agents yet.</p>
-          : view.empty === "filters" ? <div className="agents-empty" data-empty="filters"><p>No agents in this selection.</p><ActionControl action="panel.filter"><button type="button" className="prompt-setting" onClick={showAll}>Show all</button></ActionControl></div>
+          : view.empty === "filters" ? <div className="agents-empty" data-empty="filters"><p>No agents in this selection.</p><ActionControl action="panel.filter"><SettingButton onClick={showAll}>Show all</SettingButton></ActionControl></div>
           : (() => {
             let rowBudget = place.phone ? 8 : Infinity
             const now = Date.now()
             return view.sections.map(section => {
-              const isStatus = choices.group === "status" && !section.hidden
+              const isStatus = choices.group === "status" && !section.hidden && section.key !== "unreachable"
               const collapsed = Boolean(section.hidden) || (isStatus && collapsedStatuses.includes(section.key as PersonAgentStatus))
               if (!collapsed && rowBudget <= 0) return null
               const visibleRows = collapsed || rowBudget === Infinity ? section.rows : section.rows.slice(0, rowBudget)

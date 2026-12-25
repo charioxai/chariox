@@ -53,8 +53,6 @@ const wirePolicy = {
   inbound_mode: "auto_answer_allowed",
   allowed_numbers: [testNumber(1)],
   blocked_numbers: [testNumber(2)],
-  outbound_allowed_numbers: [testNumber(3)],
-  outbound_requires_confirmation: true,
   max_call_duration_secs: 600,
   quiet_hours: { start_minute: 1320, end_minute: 420 },
   default_country_code: "+44",
@@ -75,9 +73,7 @@ test("DEFAULT_CALL_POLICY starts fail-safe", () => {
     inbound_rule: "reject_all",
     allowlist: [],
     blocklist: [],
-    outbound_allowed_numbers: [],
     quiet_hours: null,
-    outbound_requires_confirmation: true,
     max_call_duration_secs: 600,
   })
 })
@@ -110,7 +106,6 @@ test("validateCallPolicy normalizes lists and checks duration bounds 30..3600", 
     allowlist: ["+1 (415) 555-2671", "+44 7700 900123", "+14155552671"],
     blocklist: ["+1-415-555-0199"],
     quiet_hours: { start_hour: 23, start_minute: 0, end_hour: 6, end_minute: 0 },
-    outbound_requires_confirmation: false,
     max_call_duration_secs: 1800,
   })
   assert.equal(valid.ok, true)
@@ -142,7 +137,6 @@ test("Phone settings read the modem and open calls and preserve the agent and co
   for (const policy of [status.policy, saved.policy]) {
     assert.deepEqual(policy.allowlist, wirePolicy.allowed_numbers)
     assert.deepEqual(policy.blocklist, wirePolicy.blocked_numbers)
-    assert.deepEqual(policy.outbound_allowed_numbers, wirePolicy.outbound_allowed_numbers)
   }
   await calls.hangupCall(kernel, "active")
   assert.deepEqual(commands, [
@@ -200,11 +194,14 @@ test("Phone rules keep quiet-hour minutes, Ask me and formatted numbers exact on
   const status = await calls.status(kernel)
   assert.equal(status.policy.inbound_rule, "ask_owner")
   assert.deepEqual(status.policy.quiet_hours, { start_hour: 22, start_minute: 15, end_hour: 7, end_minute: 30 })
-  await calls.setPolicy(kernel, { ...status.policy, allowlist: ["+1 (415) 555-2671"], outbound_allowed_numbers: ["+44 7700 900123"] })
+  await calls.setPolicy(kernel, { ...status.policy, allowlist: ["+1 (415) 555-2671"] })
   assert.deepEqual(commands[1], {
     op: "set_policy",
-    policy: { ...policy, allowed_numbers: ["+14155552671"], outbound_allowed_numbers: ["+447700900123"] },
+    policy: { ...policy, allowed_numbers: ["+14155552671"] },
   })
+  const sentPolicy = (commands[1] as { policy: Record<string, unknown> }).policy
+  assert.equal("outbound_requires_confirmation" in sentPolicy, false)
+  assert.equal("outbound_allowed_numbers" in sentPolicy, false)
   assert.equal(validateCallPolicy({ ...DEFAULT_CALL_POLICY, inbound_rule: "auto_answer_all" as never }).ok, false)
 })
 

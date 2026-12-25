@@ -5,7 +5,7 @@ import test from "node:test"
 import { createPublicKey, verify } from "node:crypto"
 import { roomDrillRelayToken } from "./room-drill-relay-token.mjs"
 
-const testIssuer = relayTestIssuer()
+const testIssuer = relayTestIssuer({ audience: "ws://127.0.0.1:8123" })
 const publicKey = createPublicKey({
   format: "jwk",
   key: { kty: "OKP", crv: "Ed25519", x: testIssuer.env.CHARIOX_RELAY_ISSUER_PUBLIC_KEYS },

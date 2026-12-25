@@ -5,7 +5,7 @@ import { readFileSync } from "node:fs"
 import { resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 
-const localProtocol = Number(readFileSync(new URL("../../kernel/src/local/api/types.rs", import.meta.url), "utf8")
+const localProtocol = Number(readFileSync(new URL("../../kernel/base/src/local/api/types.rs", import.meta.url), "utf8")
   .match(/LOCAL_DAEMON_PROTOCOL_VERSION: u32 = (\d+);/)[1])
 
 export function runPublicProviderRunProtocolDrill(binary, run = spawnSync) {

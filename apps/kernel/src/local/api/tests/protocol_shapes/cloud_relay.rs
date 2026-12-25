@@ -43,6 +43,7 @@ fn relay_status_control_capabilities_are_versioned_and_hashed() {
             "agent_deadline_v1",
             "outside_steer_events_v1",
             "framed_plaintext_v1",
+            "person_asked_v1",
             "provider_account_copy_v1",
             "provider_account_copy_pull_v1",
             "provider_account_copy_opencode_v1",
@@ -50,7 +51,7 @@ fn relay_status_control_capabilities_are_versioned_and_hashed() {
             "vault_entry_copy_v1",
             "viewer_density_stills_v1",
             "display_resize_rebind_v1",
-            "managed_context_all_providers_v1",
+            "display_film_v1",
             "agent_machine_install_v1"
         ])
     );
@@ -59,7 +60,7 @@ fn relay_status_control_capabilities_are_versioned_and_hashed() {
             "{:x}",
             Sha256::digest(serde_json::to_string(&response).unwrap().as_bytes())
         ),
-        "eff4b45e3261239288abe8e19c6cd54a6b5e69725cc291ae0492faa6da71798d"
+        "849c4d3a8b978d8e33a61a72743ab02895023d4c81f6e041fe28fd3437876480"
     );
 }
 
@@ -149,6 +150,7 @@ fn key_bound_cli_relay_requests_and_join_response_have_exact_protocol_shapes() {
             alias: None,
             paired_at_ms: 42,
             revoked: false,
+            approved_by: None,
         },
         pairing: PairingJoinRecord {
             intent: PairingInviteIntent::Client,
@@ -203,6 +205,7 @@ fn legacy_terminal_join_requests_and_responses_remain_unbound() {
             alias: None,
             paired_at_ms: 42,
             revoked: false,
+            approved_by: None,
         },
         pairing: PairingJoinRecord {
             intent: PairingInviteIntent::Client,
@@ -328,6 +331,7 @@ fn self_host_terminal_admission_response_is_versioned_and_hashed() {
             alias: None,
             paired_at_ms: 42,
             revoked: false,
+            approved_by: None,
         },
         pairing: PairingJoinRecord {
             intent: PairingInviteIntent::Client,
@@ -425,4 +429,75 @@ fn cloud_device_denial_capability_preserves_legacy_requests_and_is_hashed() {
             );
         }
     }
+}
+
+#[test]
+fn assistant_cloud_login_approval_and_pairing_origin_shapes_round_trip() {
+    assert_eq!(
+        LOCAL_DAEMON_PROTOCOL_VERSION,
+        crate::test_support::expected_local_protocol_version()
+    );
+    let approve_req: LocalDaemonRequest = serde_json::from_value(
+        serde_json::json!({ "ApproveCloudRelayLogin": { "user_code": "ABCD-EFGH" } }),
+    )
+    .unwrap();
+    assert_eq!(
+        serde_json::to_value(&approve_req).unwrap(),
+        serde_json::json!({ "ApproveCloudRelayLogin": { "user_code": "ABCD-EFGH" } })
+    );
+    let list_req: LocalDaemonRequest =
+        serde_json::from_value(serde_json::json!({ "ListCloudRelayLoginApprovals": {} })).unwrap();
+    assert_eq!(
+        serde_json::to_value(&list_req).unwrap(),
+        serde_json::json!({ "ListCloudRelayLoginApprovals": {} })
+    );
+    let approved_resp = LocalDaemonResponse::CloudRelayLoginApproved {
+        user_code: "ABCD-EFGH".into(),
+        machine_name: Some("Drill box".into()),
+        approved_by: Some("Assistant Assistant (assistant-1)".into()),
+    };
+    assert_eq!(
+        serde_json::to_value(&approved_resp).unwrap(),
+        serde_json::json!({
+            "CloudRelayLoginApproved": {
+                "user_code": "ABCD-EFGH",
+                "machine_name": "Drill box",
+                "approved_by": "Assistant Assistant (assistant-1)"
+            }
+        })
+    );
+    let listed_resp = LocalDaemonResponse::CloudRelayLoginApprovalsListed {
+        approvals: vec![crate::local::CloudRelayLoginApproval {
+            user_code: "ABCD-EFGH".into(),
+            machine_name: Some("Drill box".into()),
+            approved_by: Some("Assistant Assistant (assistant-1)".into()),
+            approved_at_ms: 1_000,
+        }],
+    };
+    assert_eq!(
+        serde_json::to_value(&listed_resp).unwrap(),
+        serde_json::json!({
+            "CloudRelayLoginApprovalsListed": {
+                "approvals": [{
+                    "user_code": "ABCD-EFGH",
+                    "machine_name": "Drill box",
+                    "approved_by": "Assistant Assistant (assistant-1)",
+                    "approved_at_ms": 1_000
+                }]
+            }
+        })
+    );
+    let paired = crate::local::PairedClientRecord {
+        client_id: "cli-1".into(),
+        alias: Some("Phone".into()),
+        terminal_type: Some(TerminalType::Cli),
+        public_key_thumbprint: "thumb".into(),
+        paired_at_ms: 100,
+        revoked: false,
+        approved_by: Some("Assistant Assistant (assistant-1)".into()),
+    };
+    assert_eq!(
+        serde_json::to_value(&paired).unwrap()["approved_by"],
+        "Assistant Assistant (assistant-1)"
+    );
 }

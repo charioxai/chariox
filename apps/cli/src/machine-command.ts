@@ -103,7 +103,8 @@ async function acquire(argv: string[]): Promise<void> {
   const requestId = flags.get("--request-id")
   const regionText = typeof region === "string" ? region : undefined
   const requestIdText = typeof requestId === "string" ? requestId : undefined
-  const request = { action: "acquire", class_id: classId, ...(regionText !== undefined ? { region: regionText } : {}), ...(requestIdText !== undefined ? { request_id: requestIdText } : {}) }
+  const logins = flags.get("--logins")
+  const request = { action: "acquire", class_id: classId, ...(regionText !== undefined ? { region: regionText } : {}), ...(requestIdText !== undefined ? { request_id: requestIdText } : {}), ...(typeof logins === "string" ? { logins: loginsOf(logins) } : {}) }
   const cardPrefix = machineAcquisitionCardPrefix({ requestId: requestIdText, classId, region: regionText })
   await acquisition(flags, ACQUIRE_SECONDS, request, async send => {
     const answered = send({ MachineAcquisition: request })
@@ -133,6 +134,15 @@ async function release(argv: string[]): Promise<void> {
   await acquisition(flags, REQUEST_SECONDS, { action: "release", allocation_ref: allocationRef })
 }
 
+
+// PROVIDER/ACCOUNT, separated by commas: each login the machine gets is named, none is copied otherwise.
+function loginsOf(text: string): { provider: string; account_profile: string }[] {
+  return text.split(",").map(entry => {
+    const [provider = "", account_profile = "", ...rest] = entry.trim().split("/")
+    if (!provider || !account_profile || rest.length > 0) throw new CommandFailure("usage", "--logins needs PROVIDER/ACCOUNT, such as codex/default, separated by commas")
+    return { provider, account_profile }
+  })
+}
 
 // A decimal amount in the account's currency, as millionths.
 function microsOf(text: string, flag = "--spend"): number {

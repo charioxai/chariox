@@ -4,6 +4,7 @@ import { JSDOM } from "jsdom"
 import { act } from "react"
 import { BrowserPageSurface } from "./BrowserPageSurface.js"
 import type { BrowserView } from "./controller.js"
+import { getBrowserKeyboardTarget } from "./phone-keyboard-sink.js"
 import { webFeatureMinimumProtocolVersion } from "@chariox/kernel-transport/web-feature-protocol"
 
 const stubPresenterUrl = `data:text/javascript,${encodeURIComponent(`
@@ -333,6 +334,44 @@ test("Row 1449: BrowserPageSurface updates --mirror-frame-width/height while pai
     const legacyContainer = host.querySelector(".kernel-browser-mirror") as HTMLElement
     assert.equal(legacyContainer.style.getPropertyValue("--mirror-frame-width"), "")
     assert.equal(legacyContainer.style.getPropertyValue("--mirror-frame-height"), "")
+  } finally {
+    await act(async () => { root.unmount() })
+    for (const r of releaseNext.splice(0)) r()
+    env.cleanup()
+  }
+})
+
+test("Row 1666: typing that is thrown away is shown to the person, also in the quiet Room view", async () => {
+  const env = setupDom({ width: 768, height: 842 })
+  const releaseNext: Array<() => void> = [], errors: string[] = []
+  const client = {
+    localDaemonProtocolVersion: webFeatureMinimumProtocolVersion,
+    onKernelEvent: () => () => {},
+    send: async <T,>(request: { KernelBrowser?: { command?: Record<string, unknown> } }): Promise<T> => {
+      const command = request.KernelBrowser?.command ?? {}
+      if (command.op === "mirror_subscribe") return { KernelBrowser: { result: { subscription_id: "m1" } } } as T
+      if (command.op === "mirror_next" || command.op === "display_next") await new Promise<void>(resolve => { releaseNext.push(resolve) })
+      return { KernelBrowser: { result: {} } } as T
+    },
+  }
+  const host = env.dom.window.document.createElement("div")
+  env.dom.window.document.body.append(host)
+  const { createRoot } = await import("react-dom/client")
+  const root = createRoot(host)
+  const view = { client, tab: { tab_id: "tab-3", document_id: "doc-3", url: "https://www.debian.org/", title: "Debian" }, generation: 1, deviceScaleFactor: 2, attachmentRevision: 1 } as unknown as BrowserView
+  const notice = () => host.querySelector(".kernel-browser-typing-lost")
+  const type = (count: number) => act(async () => {
+    const keyboard = getBrowserKeyboardTarget(host.querySelector("canvas"))!
+    for (let i = 0; i < count; i++) keyboard.sendKey("ArrowLeft")
+  })
+  try {
+    await act(async () => { root.render(<BrowserPageSurface view={view} quiet onMode={() => {}} onError={message => { errors.push(message) }} />) })
+    await type(256)
+    assert.equal(notice(), null, "typing that only waits is not reported")
+    await type(1)
+    assert.equal(notice()?.getAttribute("role"), "alert")
+    assert.match(notice()!.textContent!, /Type them again/)
+    assert.equal(errors.at(-1), notice()!.textContent)
   } finally {
     await act(async () => { root.unmount() })
     for (const r of releaseNext.splice(0)) r()

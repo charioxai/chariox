@@ -7,8 +7,8 @@ import { test } from 'node:test'
 import { makeRepo } from '../lib/check-fixture.mjs'
 import check from './protocol-shape-needs-version.mjs'
 
-const TYPES = 'apps/kernel/src/local/api/types/agent.rs'
-const VERSION = 'apps/kernel/src/local/api/types.rs'
+const TYPES = 'apps/kernel/base/src/local/api/types/agent.rs'
+const VERSION = 'apps/kernel/base/src/local/api/types.rs'
 const SNAPSHOT = 'apps/kernel/src/local/api/tests/protocol_shapes/agent-1.json'
 const struct = fields => `#[derive(Serialize)]\npub struct Agent {\n${fields.map(f => `    pub ${f}: u32,\n`).join('')}}\n`
 const version = n => `pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = ${n};\n`
@@ -50,7 +50,7 @@ test('a field, the bump and the snapshot together pass', () => {
 })
 
 test('the relay peer protocol has its own constant', () => {
-  const peer = 'apps/kernel/src/transport/relay_peer.rs'
+  const peer = 'apps/kernel/base/src/transport/relay_peer.rs'
   const r = makeRepo({ [peer]: `${struct(['id'])}pub const RELAY_PEER_PROTOCOL_VERSION: u32 = 5;\n` })
   r.write(peer, `${struct(['id', 'extra'])}pub const RELAY_PEER_PROTOCOL_VERSION: u32 = 5;\n`)
   const result = r.run(check.name)
@@ -67,7 +67,7 @@ test('a change committed on a branch is judged against the merge base too', () =
   r.dispose()
 })
 
-const PEER = 'apps/kernel/src/transport/relay_peer.rs'
+const PEER = 'apps/kernel/base/src/transport/relay_peer.rs'
 const peerFile = (variantFields, constant = 447) => `pub const RELAY_PEER_PROTOCOL_VERSION: u32 = ${constant};
 #[derive(Serialize, Deserialize)]
 pub enum LeasedWatchedProcessAction {
@@ -125,7 +125,7 @@ test('a version that is not higher than at the base is not a bump', () => {
 })
 
 test('a serialized type moved between protocol modules passes, a field changed in the move is red', () => {
-  const other = 'apps/kernel/src/local/api/types/agent_lifecycle.rs'
+  const other = 'apps/kernel/base/src/local/api/types/agent_lifecycle.rs'
   const r = makeRepo({ ...base(), [other]: '// lifecycle\n' })
   r.write(TYPES, '// the agent type moved out\n')
   r.write(other, struct(['id']))
@@ -274,4 +274,123 @@ test('a stale origin/main fails closed when the check uses origin/main as its ba
   const fresh = runCheck({ CHARIOX_BOUNDARY_BASE: 'origin/main' })
   assert.equal(fresh.status, 1, fresh.text)
   assert.match(fresh.text, /LOCAL_DAEMON_PROTOCOL_VERSION is 1040 now, 1041 at the base\).*without raising/)
+})
+
+test('moving protocol files into apps/kernel/base/src and widening pub(crate) to pub passes, while a real field change in the moved file stays red', t => {
+  const oldVersion = 'apps/kernel/src/local/api/types.rs'
+  const newVersion = 'apps/kernel/base/src/local/api/types.rs'
+  const oldTypes = 'apps/kernel/src/local/api/types/agent.rs'
+  const newTypes = 'apps/kernel/base/src/local/api/types/agent.rs'
+  const oldPeer = 'apps/kernel/src/transport/relay_peer.rs'
+  const newPeer = 'apps/kernel/base/src/transport/relay_peer.rs'
+  const oldSnapshot = 'apps/kernel/src/local/api/tests/protocol_shapes/agent-1.json'
+  const newSnapshot = 'apps/kernel/src/local/api/tests/protocol_shapes/agent-1.json'
+  const oldGrant = 'apps/kernel/src/runtime/state/sudo/limit_grant.rs'
+  const newGrant = 'apps/kernel/base/src/boundary_types.rs'
+  const grantDecl = 'pub struct LimitGrant {\n    pub scope: LimitScope,\n    pub machines_at_once: Option<u32>,\n}\n'
+  const beforeStruct = '#[derive(Serialize)]\npub struct Agent {\n    pub(crate) id: u32,\n    pub grant: Option<crate::runtime::state::LimitGrant>,\n}\n'
+  const movedStruct = '#[derive(Serialize)]\npub struct Agent {\n    pub id: u32,\n    pub grant: Option<crate::boundary_types::LimitGrant>,\n}\n'
+  const beforePeer = 'pub const RELAY_PEER_PROTOCOL_VERSION: u32 = 469;\n#[derive(Serialize)]\npub struct PeerInfo {\n    pub(crate) id: String,\n}\n'
+  const movedPeer = 'pub const RELAY_PEER_PROTOCOL_VERSION: u32 = 469;\n#[derive(Serialize)]\npub struct PeerInfo {\n    pub id: String,\n}\n'
+
+  const r = makeRepo({
+    [oldVersion]: version(1099),
+    [oldTypes]: beforeStruct,
+    [oldPeer]: beforePeer,
+    [oldSnapshot]: '{"hash":"a"}\n',
+    [oldGrant]: grantDecl,
+  })
+  t.after(r.dispose)
+
+  for (const [from, to, content] of [
+    [oldVersion, newVersion, version(1099)],
+    [oldTypes, newTypes, movedStruct],
+    [oldPeer, newPeer, movedPeer],
+    [oldSnapshot, newSnapshot, '{"hash":"a"}\n'],
+  ]) {
+    r.git('rm', '-q', from)
+    r.write(to, content)
+  }
+  // Old path becomes a re-export and new path holds the identical declaration.
+  r.write(oldGrant, 'pub use chariox_kernel_base::boundary_types::LimitGrant;\n')
+  r.write(newGrant, grantDecl)
+  const pureMove = r.run(check.name)
+  assert.equal(pureMove.status, 0, pureMove.text)
+
+  // Adding a field in the moved lower-half file must still require raising LOCAL_DAEMON_PROTOCOL_VERSION (knowing base=1099).
+  r.write(newTypes, movedStruct.replace('}\n', '    pub extra: String,\n}\n'))
+  const added = r.run(check.name)
+  assert.equal(added.status, 1, added.text)
+  assert.match(added.text, /base\/src\/local\/api\/types\/agent\.rs:5: changes a serialized shape .*LOCAL_DAEMON_PROTOCOL_VERSION is 1099 now, 1099 at the base.*without raising LOCAL_DAEMON_PROTOCOL_VERSION/)
+
+  // Changing a field type in the moved lower-half file must stay red.
+  r.write(newTypes, movedStruct.replace('pub id: u32,', 'pub id: u64,'))
+  const changed = r.run(check.name)
+  assert.equal(changed.status, 1, changed.text)
+  assert.match(changed.text, /LOCAL_DAEMON_PROTOCOL_VERSION is 1099 now, 1099 at the base.*without raising/)
+
+  // Removing a field in the moved lower-half file must stay red.
+  r.write(newTypes, '#[derive(Serialize)]\npub struct Agent {\n    pub id: u32,\n}\n')
+  const removed = r.run(check.name)
+  assert.equal(removed.status, 1, removed.text)
+  assert.match(removed.text, /without raising LOCAL_DAEMON_PROTOCOL_VERSION/)
+
+  // Raising LOCAL_DAEMON_PROTOCOL_VERSION in the moved file + updating the moved snapshot passes.
+  r.write(newVersion, version(1100))
+  r.write(newSnapshot, '{"hash":"b"}\n')
+  assert.equal(r.run(check.name).status, 0)
+
+  // A real field addition in the moved relay_peer.rs must still require raising RELAY_PEER_PROTOCOL_VERSION (knowing base=469).
+  r.write(newPeer, movedPeer.replace('}\n', '    pub added: bool,\n}\n'))
+  const peerRed = r.run(check.name)
+  assert.equal(peerRed.status, 1, peerRed.text)
+  assert.match(peerRed.text, /RELAY_PEER_PROTOCOL_VERSION is 469 now, 469 at the base.*without raising RELAY_PEER_PROTOCOL_VERSION/)
+})
+
+test('switching external crate paths or same-named kernel types stays red, while a verified type move with identical shape passes', t => {
+  // 1. External crate path change (`chrono::DateTime` -> `time::DateTime`) must stay red.
+  const ext = makeRepo({
+    [VERSION]: version(10),
+    [TYPES]: '#[derive(Serialize)]\npub struct Event {\n    pub at: chrono::DateTime<Utc>,\n}\n',
+    [SNAPSHOT]: '{"hash":"a"}\n',
+  })
+  t.after(ext.dispose)
+  ext.write(TYPES, '#[derive(Serialize)]\npub struct Event {\n    pub at: time::DateTime<Utc>,\n}\n')
+  const extRed = ext.run(check.name)
+  assert.equal(extRed.status, 1, extRed.text)
+  assert.match(extRed.text, /without raising LOCAL_DAEMON_PROTOCOL_VERSION/)
+
+  // 2. Switching `crate::a::Kind` to `crate::b::Kind` when `crate::a::Kind` still exists (different type, same name) must stay red.
+  const sameName = makeRepo({
+    [VERSION]: version(10),
+    [TYPES]: '#[derive(Serialize)]\npub struct Item {\n    pub kind: crate::a::Kind,\n}\n',
+    [SNAPSHOT]: '{"hash":"a"}\n',
+    'apps/kernel/base/src/a.rs': 'pub enum Kind {\n    Alpha,\n}\n',
+    'apps/kernel/base/src/b.rs': 'pub enum Kind {\n    Alpha,\n}\n',
+  })
+  t.after(sameName.dispose)
+  sameName.write(TYPES, '#[derive(Serialize)]\npub struct Item {\n    pub kind: crate::b::Kind,\n}\n')
+  const sameNameRed = sameName.run(check.name)
+  assert.equal(sameNameRed.status, 1, sameNameRed.text)
+  assert.match(sameNameRed.text, /without raising LOCAL_DAEMON_PROTOCOL_VERSION/)
+
+  // 3. Moving `crate::a::Kind` to `crate::b::Kind` while changing Kind's own wire shape must stay red.
+  const changedMove = makeRepo({
+    [VERSION]: version(10),
+    [TYPES]: '#[derive(Serialize)]\npub struct Item {\n    pub kind: crate::a::Kind,\n}\n',
+    [SNAPSHOT]: '{"hash":"a"}\n',
+    'apps/kernel/src/a.rs': 'pub enum Kind {\n    Alpha,\n}\n',
+  })
+  t.after(changedMove.dispose)
+  changedMove.git('rm', '-q', 'apps/kernel/src/a.rs')
+  changedMove.write('apps/kernel/base/src/b.rs', 'pub enum Kind {\n    Alpha,\n    Beta,\n}\n')
+  changedMove.write(TYPES, '#[derive(Serialize)]\npub struct Item {\n    pub kind: crate::b::Kind,\n}\n')
+  const changedMoveRed = changedMove.run(check.name)
+  assert.equal(changedMoveRed.status, 1, changedMoveRed.text)
+  assert.match(changedMoveRed.text, /without raising LOCAL_DAEMON_PROTOCOL_VERSION/)
+
+  // 4. Deleting `crate::a::Kind` and moving the identical declaration to `crate::b::Kind` passes.
+  changedMove.write('apps/kernel/base/src/b.rs', 'pub enum Kind {\n    Alpha,\n}\n')
+  const verifiedMove = changedMove.run(check.name)
+  assert.equal(verifiedMove.status, 0, verifiedMove.text)
 })

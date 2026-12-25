@@ -120,75 +120,6 @@ fn make_control(
     (control, observations)
 }
 
-impl AppLifecycleService {
-    /// MP-08/MP-11: hold a real cold start before callable publication.
-    pub(crate) fn fixture_before_publication(&self, observe: Arc<dyn Fn() + Send + Sync>) {
-        *self.0.start_checkpoint.lock().unwrap() = Some(Arc::new(move |at| {
-            if at == StartCheckpoint::BeforePublication {
-                observe();
-            }
-        }));
-    }
-
-    /// Reproduce a catalog retained when an idle App's startup fails.
-    pub(crate) fn fixture_dormant_catalog(&self) {
-        let catalog = self
-            .0
-            .store
-            .active_app_event_catalog("alice", "installed")
-            .unwrap();
-        assert!(self
-            .0
-            .publisher
-            .reserve_dormant("alice", catalog, serde_json::Value::Null)
-            .unwrap()
-            .commit());
-    }
-
-    /// Native inbox fixture, on the same owner/registration/health path.
-    pub(crate) fn fixture_inbox_automation_workers(&self) -> Arc<Mutex<Vec<Observation>>> {
-        self.fixture_inbox_workers_with_mode(
-            chariox_app_runtime::worker_process::test_fixture::Mode::LifecycleInboxAutomation,
-        )
-    }
-
-    pub(crate) fn fixture_inbox_workers(&self) -> Arc<Mutex<Vec<Observation>>> {
-        self.fixture_inbox_workers_with_mode(
-            chariox_app_runtime::worker_process::test_fixture::Mode::LifecycleInbox,
-        )
-    }
-
-    /// Release the native fixture scratch before a deadlocked-writer subprocess exits.
-    pub(crate) fn fixture_clear_workers(&self) {
-        assert!(self.0.stopped.load(Ordering::Acquire));
-        self.0.fixture.lock().unwrap().take();
-    }
-
-    /// Inject the built `chariox-app-node-worker` and `node` binaries for
-    /// real contained Node v2 lifecycle tests without mutating `target/debug/deps`.
-    pub(crate) fn fixture_node_runtime(&self, worker: PathBuf, node: PathBuf) {
-        *self.0.node_runtime.lock().unwrap() = Some((worker, node));
-    }
-
-    pub(crate) fn fixture_inbox_workers_with_mode(
-        &self,
-        mode: chariox_app_runtime::worker_process::test_fixture::Mode,
-    ) -> Arc<Mutex<Vec<Observation>>> {
-        let observations = Arc::new(Mutex::new(Vec::new()));
-        *self.0.fixture.lock().unwrap() = Some(start::FixturePlatform {
-            native: Arc::new(NativeFixture::compile().unwrap()),
-            fail_health: false,
-            lifecycle: Some(mode),
-            fail_migration: false,
-            prepare_delay: Duration::ZERO,
-            budget: None,
-            stop_after_commit: false,
-            fail_commit_unknown: false,
-            observations: observations.clone(),
-        });
-        observations
-    }
-}
 fn all_reaped(observations: &Mutex<Vec<Observation>>) -> bool {
     let observations = observations.lock().unwrap();
     !observations.is_empty()
@@ -1135,7 +1066,7 @@ fn callable_readiness_refuses_terminal_start_failure() {
     control.lifecycle().shutdown_blocking().unwrap();
 }
 mod admission;
-mod node_v2;
+pub(crate) mod node_v2;
 mod snapshot_restore;
 
 #[test]

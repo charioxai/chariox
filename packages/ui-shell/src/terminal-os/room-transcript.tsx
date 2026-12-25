@@ -2,10 +2,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // The classic headless renderer supplies markdown, tool-display and diffs.
 // React owns the turns and paging; no classic pane controller or DOM is reused.
+import { PaneButton } from "../design-system/PaneButton.js"
 import { memo, startTransition, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react"
 import { flushSync } from "react-dom"
 import { reportUiError } from "./ui-error.js"
-import { type RoomLiveness, noteOnlyPrompt, parseContextCompaction, turnOutcomeExplanation, turnOutcomeFailed, type TurnOutcome, longMessages, mergeTerminalToolCallAndOutputSnapshots, parseToolSnapshotRecord, readNonEmptyString, turnRows, type LongMessage, parseToolDisplay, type RoomAgent, type RoomSession, type RoomTranscript as Transcript, type SessionHistoryOutlineTurn, type SessionHistoryPageEntry, type KernelId } from "@chariox/terminal-domain"
+import { clockTime, dayAndClockTime, type RoomLiveness, noteOnlyPrompt, parseContextCompaction, turnOutcomeExplanation, turnOutcomeFailed, type TurnOutcome, longMessages, mergeTerminalToolCallAndOutputSnapshots, parseToolSnapshotRecord, readNonEmptyString, turnRows, type LongMessage, parseToolDisplay, type RoomAgent, type RoomSession, type RoomTranscript as Transcript, type SessionHistoryOutlineTurn, type SessionHistoryPageEntry, type KernelId } from "@chariox/terminal-domain"
 import { agentMessageDisplay, renderFreeformTranscriptEntry, steeredTag } from "../terminal/freeform-transcript-renderer.js"
 import { projectTerminalHistoryEntry } from "../terminal/history-output-records.js"
 import { entryHistorySequences, mergeTerminalOutputEntry } from "../terminal/output-entry-state.js"
@@ -15,8 +16,8 @@ import { Icon } from "./icon.js"
 import { OpenAccountsContext, PaneTurnInfo, TurnClock } from "./pane-turn-info.js"
 import { PaneCode, PaneMarkdown, PaneMentionContext, PaneStreamingContext } from "./pane-content.js"
 import { useMarkdownLibrary } from "./markdown-library-chunk.js"
-import { PaneOpenFileContext } from "./pane-references.js"
-import { PaneTool, toolRow, toolHasContent, toolHasDetails, ToolBody, type BackgroundCall, type ToolTiming } from "./pane-tool.js"
+import { type Mentioned, PaneOpenFileContext } from "./pane-references.js"
+import { PaneTool, PhoneCallRow, toolRow, toolHasContent, toolHasDetails, ToolBody, type BackgroundCall, type PhoneCallRef, type ToolTiming } from "./pane-tool.js"
 import { ActionControl } from "./action-control.js"
 import { ActivityRow, CallRow, CallRun, PaneOpenRowsContext, PaneWaitContext, WaitLine } from "./pane-activity.js"
 import { observeRunTime, type RunTime } from "./pane-tick.js"
@@ -33,7 +34,7 @@ const FIRST_PARTS = 12
 /** Each later frame draws as many more parts as fit in about this long, measured from the frame before. */
 const CHUNK_MS = 8
 
-export const RoomTranscript = memo(function RoomTranscript({ agentId, transcript, roomNotices, session, mentions, onMention, onContinue, status, statusSinceMs, liveness, hideClock = false, readOnly = false, progressive = false, initialParts = FIRST_PARTS, suppressLiveWait = false }: { /** The agent's liveness, passed only to the newest turn's clock so settled turns stay memoized. */ readonly liveness?: RoomLiveness | undefined; /** Draw the newest turn's tail first and the rest in later frames (a pane that opens); off for a pane restoring a saved place. */ readonly progressive?: boolean; readonly initialParts?: number | undefined; readonly readOnly?: boolean; /** Row 1256: true inside AgentPane where PinnedWaitRow owns the active wait at the bottom of the transcript. */ readonly suppressLiveWait?: boolean; readonly statusSinceMs?: number | undefined; /** Suppress the bottom TurnClock while an inline confirmation card sits right below the transcript. */ readonly hideClock?: boolean; readonly onContinue?: () => Promise<void>; /** What the running turn says instead of its step: a Stop in progress, or what a stripe of this agent waits on the person for. */ readonly status?: string; readonly agentId: string; readonly transcript: Transcript; readonly roomNotices?: readonly SessionHistoryPageEntry[] | undefined; readonly session: RoomSession; readonly mentions?: readonly RoomAgent[]; readonly onMention?: (id: string) => void }) {
+export const RoomTranscript = memo(function RoomTranscript({ agentId, transcript, roomNotices, session, mentions, onMention, onContinue, status, statusSinceMs, liveness, hideClock = false, readOnly = false, progressive = false, initialParts = FIRST_PARTS, suppressLiveWait = false }: { /** The agent's liveness, passed only to the newest turn's clock so settled turns stay memoized. */ readonly liveness?: RoomLiveness | undefined; /** Draw the newest turn's tail first and the rest in later frames (a pane that opens); off for a pane restoring a saved place. */ readonly progressive?: boolean; readonly initialParts?: number | undefined; readonly readOnly?: boolean; /** Row 1256: true inside AgentPane where PinnedWaitRow owns the active wait at the bottom of the transcript. */ readonly suppressLiveWait?: boolean; readonly statusSinceMs?: number | undefined; /** Suppress the bottom TurnClock while an inline confirmation card sits right below the transcript. */ readonly hideClock?: boolean; readonly onContinue?: () => Promise<void>; /** What the running turn says instead of its step: a Stop in progress, or what a stripe of this agent waits on the person for. */ readonly status?: string; readonly agentId: string; readonly transcript: Transcript; readonly roomNotices?: readonly SessionHistoryPageEntry[] | undefined; readonly session: RoomSession; readonly mentions?: readonly Mentioned[]; readonly onMention?: (id: string) => void }) {
   // Stable per agent, so a re-render does not read the same image again.
   const readImage = useCallback((path: string) => session.readImage(agentId, path), [session, agentId])
   const readVisual = useCallback((path: string) => session.readVisual(agentId, path), [session, agentId])
@@ -114,7 +115,7 @@ export const RoomTranscript = memo(function RoomTranscript({ agentId, transcript
     return historyEntries(ordered, agentId, "room-notices")
   }, [agentId, roomNotices, showStart, transcript.notices])
   return <PaneMentionContext.Provider value={context}><PaneOpenRowsContext.Provider value={session}>
-    {transcript.paging ? <div className="ap-skeleton" role="status" aria-label="Loading earlier turns"><i /><b /><b /></div> : showStart ? <p className="ap-start">Start of conversation{transcript.turns.length > 0 ? ` · ${startFormat().format(transcript.turns[0]!.started_at_ms)}` : ""}</p> : null}
+    {transcript.paging ? <div className="ap-skeleton" role="status" aria-label="Loading earlier turns"><i /><b /><b /></div> : showStart ? <p className="ap-start">Start of conversation{transcript.turns.length > 0 ? ` · ${dayAndClockTime(transcript.turns[0]!.started_at_ms)}` : ""}</p> : null}
     {leadingNotices.length > 0 ? <div className="ap-notices" data-room-notices>{leadingNotices.map(entry => entry.role === "error" ? <p key={entry.key} data-entry-key={entry.key} className="pane-transcript-progress" role="alert">{entry.text}</p> : <TranscriptEntry key={entry.key} entry={entry} />)}</div> : null}
     {whole ? null : <span hidden ref={mark} data-transcript-progress />}
     {transcript.turns.map(turn => {
@@ -124,10 +125,6 @@ export const RoomTranscript = memo(function RoomTranscript({ agentId, transcript
     })}
   </PaneOpenRowsContext.Provider></PaneMentionContext.Provider>
 })
-
-// Building a formatter costs far more than using one; the conversation's start is formatted on every render.
-let start: Intl.DateTimeFormat | undefined
-const startFormat = () => start ??= new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", hourCycle: "h23" })
 
 const record = (value: unknown): Record<string, unknown> | undefined => value && typeof value === "object" ? value as Record<string, unknown> : undefined
 
@@ -193,18 +190,22 @@ const RoomTurn = memo(function RoomTurn({ turn, latest, agentId, transcript, ses
   // Every Room update renders every turn; a turn whose rows and loaded blobs are unchanged keeps its projection.
   const { absorbed, entries, content } = useUnchanged([turn, agentId, ...(turn.blobs ?? []).map(blob => transcript.blobs[blob.blob_id])], () => turnContent(turn, transcript, agentId))
   const prompt = entries.find(entry => entry.role === "user")
-  const hideSystemPrompt = prompt !== undefined && isHiddenKernelWakePrompt(turn, prompt.sourceText ?? prompt.text)
+  const usageResumePrompt = prompt !== undefined && isUsageResumePrompt(turn, prompt.sourceText ?? prompt.text)
+  const hideSystemPrompt = prompt !== undefined && !usageResumePrompt && isHiddenKernelWakePrompt(turn, prompt.sourceText ?? prompt.text)
   // Until the kernel opens the next turn, the outline can list that turn's prompt after this reply; the reply is still the answer.
   // The note that nobody confirmed a steered message is not the answer either.
-  const candidate = content.filter(item => item.kind !== "rest" && !(item.kind === "entry" && item.entry.noticeReason === "steer_unconfirmed") && !(item.kind === "blob" && item.blob.kind === "user_prompt") && !(item.kind === "entry" && item.entry.role === "user")).at(-1)
+  const candidate = content.filter(item => item.kind !== "rest" && !(item.kind === "entry" && deliveryNote(item.entry)) && !(item.kind === "blob" && item.blob.kind === "user_prompt") && !(item.kind === "entry" && item.entry.role === "user")).at(-1)
   const finalKey = candidate?.kind === "entry" && (candidate.entry.role === "assistant" || candidate.entry.role === "error") ? candidate.entry.key : undefined
   // In a settled turn that prompt is the next turn's, not a step of this one; a steered prompt belongs to this turn and stays where it was sent.
   const answerAt = candidate ? content.indexOf(candidate) : -1
   // In plan mode the agent's latest settled answer is the plan it proposes.
   const proposing = useContext(PanePlanContext)?.planning === true && latest && turn.lifecycle === "completed"
   const nextPrompt = (item: typeof content[number], index: number) => turn.lifecycle !== "open" && answerAt >= 0 && index > answerAt && (item.kind === "blob" && item.blob.kind === "user_prompt" || item.kind === "entry" && item.entry.role === "user" && item.entry.promptRole !== "steering")
-  const hiddenWakeRest = (item: typeof content[number]) => hideSystemPrompt && (item.kind === "rest" && item.message.sequence === prompt?.sequence || item.kind === "blob" && item.blob.kind === "user_prompt" && item.blob.sequence_start === prompt?.sequence)
-  const flow = content.filter((item, index) => !nextPrompt(item, index) && !hiddenWakeRest(item) && (item.kind !== "entry" || item.entry.key !== prompt?.key && !(outcome?.reason && item.entry.role === "error" && item.entry.key === finalKey)))
+  const hiddenWakeRest = (item: typeof content[number]) => (hideSystemPrompt || usageResumePrompt) && (item.kind === "rest" && item.message.sequence === prompt?.sequence || item.kind === "blob" && item.blob.kind === "user_prompt" && item.blob.sequence_start === prompt?.sequence)
+  // That another machine has not confirmed the prompt holds only until the agent's own output follows it or the turn ends.
+  const confirmedSince = (item: typeof content[number], index: number) => item.kind === "entry" && item.entry.noticeReason === "prompt_unconfirmed" && (turn.lifecycle !== "open" || content.slice(index + 1).some(later =>
+    later.kind === "blob" ? later.blob.kind !== "user_prompt" && later.blob.kind !== "provider_error" : later.kind === "entry" && (later.entry.role === "assistant" || later.entry.role === "reasoning" || later.entry.role === "tool")))
+  const flow = content.filter((item, index) => !nextPrompt(item, index) && !confirmedSince(item, index) && !hiddenWakeRest(item) && (item.kind !== "entry" || item.entry.key !== prompt?.key && !(outcome?.reason && item.entry.role === "error" && item.entry.key === finalKey)))
   // A settled turn runs nothing: a call it left running was stopped with it, except one the agent left running in the background
   // and a job, whose row the kernel ends when the job ends.
   const ended = (source: ActivitySource | null) => source && turn.lifecycle !== "open" && source.member.status === "running" && source.background === undefined && source.job === undefined ? { ...source, member: { ...source.member, status: "stopped" as const } } : source
@@ -226,6 +227,8 @@ const RoomTurn = memo(function RoomTurn({ turn, latest, agentId, transcript, ses
   const runningCall = running.at(-1)
   const compacting = running.some(source => source.compactionStartedAt !== undefined)
   const lastPart = parts.at(-1)
+  // A call that was stopped is not going on: a resumed turn that has made no new call yet shows its clock below it.
+  const lastCallStopped = lastPart?.kind === "run" && lastPart.items.at(-1)!.source!.member.status === "stopped"
   onParts?.(turn.turn_id, parts.length + 1)
   // The first unit drawn (0 is the prompt, i is parts[i - 1]). While the transcript draws progressively it never moves down: output that
   // arrives mid-draw adds parts below without taking any drawn part away (review c#754).
@@ -253,20 +256,24 @@ const RoomTurn = memo(function RoomTurn({ turn, latest, agentId, transcript, ses
       target.focus({ preventScroll: true })
     }
   }
+  const promptUnconfirmed = prompt?.promptRole === "steering" && followedByUnconfirmedSteer(flow, -1, transcript, agentId, turn.turn_id)
   return <article ref={article} className={`terminal-os-turn ap-turn${latest ? " latest" : ""}${turn.lifecycle === "open" ? " live" : ""}`} data-turn-id={turn.turn_id} data-turn-outcome={outcome?.kind} aria-busy={turn.lifecycle === "open"} onKeyDown={event => { if (event.altKey && (event.key === "ArrowUp" || event.key === "ArrowDown")) { event.preventDefault(); event.stopPropagation(); navigate(event.key === "ArrowUp" ? -1 : 1) } }}>
-    {head && prompt && !hideSystemPrompt ? <UserPrompt turnStart system={turn.system_prompt === true} entry={{ ...prompt, attachments: prompt.attachments?.filter(attachment => attachment.kind !== "image") }} /> : null}
+    {head && prompt && usageResumePrompt ? <p className="ap-system-line" data-turn-prompt="" data-usage-resume-line="" tabIndex={-1}>{USAGE_RESUME_LINE}</p> : null}
+    {head && prompt && !usageResumePrompt && !hideSystemPrompt ? <UserPrompt turnStart system={turn.system_prompt === true} unconfirmed={promptUnconfirmed} entry={{ ...prompt, attachments: prompt.attachments?.filter(attachment => attachment.kind !== "image") }} /> : null}
     {/* The person's pictures sit under their own prompt, each in its final box from the first frame: loading, then the picture. */}
-    {head && !hideSystemPrompt && prompt?.attachments?.some(attachment => attachment.kind === "image") ? <div className="ap-prompt-images">{prompt.attachments.filter(attachment => attachment.kind === "image").map(attachment => <PaneImage key={attachment.id} src={attachment.previewUrl ?? undefined} caption={attachment.filename} showCaption={false} />)}</div> : null}
-    {head && !hideSystemPrompt ? <PaneTurnInfo turn={turn} steered={prompt?.promptRole === "steering"} onEdit={prompt && turn.system_prompt !== true && turn.lifecycle !== "open" ? () => recallPrompt({ kernelId: session.kernelId, sessionId: session.roomId, agentId }, prompt.text, prompt.attachments?.filter(attachment => attachment.kind === "image") ?? []) : undefined} /> : null}
+    {head && !usageResumePrompt && !hideSystemPrompt && prompt?.attachments?.some(attachment => attachment.kind === "image") ? <div className="ap-prompt-images">{prompt.attachments.filter(attachment => attachment.kind === "image").map(attachment => <PaneImage key={attachment.id} src={attachment.previewUrl ?? undefined} caption={attachment.filename} showCaption={false} />)}</div> : null}
+    {head && !usageResumePrompt && !hideSystemPrompt ? <PaneTurnInfo turn={turn} steered={prompt?.promptRole === "steering" && !promptUnconfirmed} unconfirmedSteer={promptUnconfirmed} onEdit={prompt && turn.system_prompt !== true && turn.lifecycle !== "open" ? () => recallPrompt({ kernelId: session.kernelId, sessionId: session.roomId, agentId }, prompt.text, prompt.attachments?.filter(attachment => attachment.kind === "image") ?? []) : undefined} /> : null}
     <PaneStreamingContext.Provider value={turn.lifecycle === "open"}>{drawnParts.map(part => {
       const first = partIndex(part)
       const final = part.kind === "single" && part.item.item.kind === "entry" && part.item.item.entry.key === finalKey
       // The open turn's latest work is still going between its calls: its mark stays the spinner until something follows it.
-      const working = turn.lifecycle === "open" && !compacting && part === parts.at(-1)
+      const working = !hideClock && turn.lifecycle === "open" && !compacting && !lastCallStopped && part === parts.at(-1)
       let body: ReactNode
       if (part.kind === "single") {
         const { item } = part.item
-        body = final && proposing && item.kind === "entry" && item.entry.role === "assistant" && !proposedPlan(item.entry.sourceText ?? item.entry.text) ? <div data-entry-key={item.entry.key} className="pane-transcript-reply"><PlanCard plan={(item.entry.sourceText ?? item.entry.text).trim()} /></div> : item.kind === "entry" ? <TranscriptEntry entry={item.entry} /> : item.kind === "rest" ? <RestOfMessage message={item.message} agentId={agentId} transcript={transcript} session={session} readOnly={readOnly} /> : <HistoryBlob blob={item.blob} turnId={turn.turn_id} agentId={agentId} transcript={transcript} session={session} readOnly={readOnly} />
+        const unconfirmed = item.kind === "entry" && item.entry.role === "user" && item.entry.promptRole === "steering" && followedByUnconfirmedSteer(flow, part.item.index, transcript, agentId, turn.turn_id)
+        const nextUnconfirmed = item.kind === "blob" && followedByUnconfirmedSteer(flow, part.item.index, transcript, agentId, turn.turn_id)
+        body = final && proposing && item.kind === "entry" && item.entry.role === "assistant" && !proposedPlan(item.entry.sourceText ?? item.entry.text) ? <div data-entry-key={item.entry.key} className="pane-transcript-reply"><PlanCard plan={(item.entry.sourceText ?? item.entry.text).trim()} /></div> : item.kind === "entry" ? <TranscriptEntry entry={item.entry} unconfirmed={unconfirmed} /> : item.kind === "rest" ? <RestOfMessage message={item.message} agentId={agentId} transcript={transcript} session={session} readOnly={readOnly} /> : <HistoryBlob blob={item.blob} turnId={turn.turn_id} agentId={agentId} transcript={transcript} session={session} readOnly={readOnly} nextUnconfirmed={nextUnconfirmed} />
       } else {
         // The open turn's last call keeps its spinner between calls. Consecutive calls and thoughts fold under one line that says what
         // they did; a plan or a picture is never folded and splits them.
@@ -282,9 +289,9 @@ const RoomTurn = memo(function RoomTurn({ turn, latest, agentId, transcript, ses
       </div>
     })}</PaneStreamingContext.Provider>
     {/* A running line shows its own time; the turn's clock stands in only while no line runs, or to say what it waits on. */}
-    {turn.lifecycle === "open" && !compacting && !hideClock && (status !== undefined || !lastPart || lastPart.kind === "single" && lastPart.item.source === null) ? <TurnClock turn={turn} step={step} sinceMs={status !== undefined ? statusSinceMs : undefined} liveness={liveness} /> : null}
+    {turn.lifecycle === "open" && !compacting && !hideClock && (status !== undefined || !lastPart || lastCallStopped || lastPart.kind === "single" && lastPart.item.source === null) ? <TurnClock turn={turn} step={step} sinceMs={status !== undefined ? statusSinceMs : undefined} liveness={liveness} /> : null}
     {outcome && failed ? <TurnFailure outcome={outcome} kernelId={session.kernelId} /> : null}
-    {outcome && failed && outcome.retryable && onContinue ? <ActionControl action="agent.continue"><button type="button" className="ap-btn" disabled={continuing} onClick={() => { if (continuePending.current) return; continuePending.current = true; setContinuing(true); void onContinue().catch(error => reportUiError("turn.continue", error)).finally(() => { continuePending.current = false; setContinuing(false) }) }}>Continue</button></ActionControl> : null}
+    {outcome && failed && outcome.retryable && onContinue ? <ActionControl action="agent.continue"><PaneButton disabled={continuing} onClick={() => { if (continuePending.current) return; continuePending.current = true; setContinuing(true); void onContinue().catch(error => reportUiError("turn.continue", error)).finally(() => { continuePending.current = false; setContinuing(false) }) }}>Continue</PaneButton></ActionControl> : null}
   </article>
 }, roomTurnPropsEqual)
 
@@ -293,13 +300,13 @@ const TurnFailure = memo(function TurnFailure({ outcome, kernelId }: { readonly 
   const { headline, reason } = turnOutcomeExplanation(outcome)
   const openAccounts = useContext(OpenAccountsContext)
   return <div className="ap-error-final" role="alert"><p>{headline}</p>{reason ? <p className="ap-why">{reason}</p> : null}
-    {outcome.kind === "sign_in_required" && openAccounts ? <div className="ap-actions"><ActionControl action="settings.open"><button type="button" className="ap-btn primary" onClick={() => openAccounts(kernelId)}>Sign in</button></ActionControl></div> : null}
+    {outcome.kind === "sign_in_required" && openAccounts ? <div className="ap-actions"><ActionControl action="settings.open"><PaneButton className="primary" onClick={() => openAccounts(kernelId)}>Sign in</PaneButton></ActionControl></div> : null}
   </div>
 })
 
-/** `folds`: a tool call whose result can wait behind its title (not a plan, not a picture). */
+/** `folds`: a tool call whose result can wait behind its title (not a plan, not a picture, not the link to a phone call). */
 /** `words`: the step in the agent's own words (a call's description, a thought's heading), which its group's line is made of. */
-type ActivitySource = { readonly member: ActivityMember; readonly title: string; readonly summary: string; readonly hint?: string | undefined; readonly toolText?: string; readonly thought?: string; readonly thoughtBody?: string; readonly visual?: { readonly path: string; readonly wide: boolean }; readonly pictured?: boolean; readonly housekeeping?: true; readonly folds?: boolean; readonly timing?: ToolTiming; readonly background?: BackgroundCall; readonly words?: string; readonly job?: true; readonly compactionStartedAt?: number }
+type ActivitySource = { readonly member: ActivityMember; readonly title: string; readonly summary: string; readonly hint?: string | undefined; readonly toolText?: string; readonly thought?: string; readonly thoughtBody?: string; readonly visual?: { readonly path: string; readonly wide: boolean }; readonly pictured?: boolean; readonly housekeeping?: true; readonly folds?: boolean; readonly timing?: ToolTiming; readonly background?: BackgroundCall; readonly words?: string; readonly job?: true; readonly phoneCall?: PhoneCallRef; readonly compactionStartedAt?: number }
 
 // A preview describes the same work until its blob arrives, across pane mounts and partial blob reads.
 const blobActivityPreviews = new WeakMap<Blob, ActivitySource>()
@@ -344,8 +351,8 @@ function toolSource(text: string): ActivitySource {
   // The page a show call kept is drawn where the call was made, above the reply, and splits the calls around it like a picture.
   // The call is known by its tool name, so a stored one whose outline preview has no output yet is not folded and loads on its own.
   const visual = shownVisual(text)
-  const folds = exitPlanModePlan(text) === null && !row.pictured && !isVisualShow(text)
-  return { member: row.member, title: row.title, summary: row.summary, hint: row.hint, toolText: text, folds, ...row.pictured ? { pictured: true } : {}, ...row.housekeeping ? { housekeeping: true as const } : {}, ...visual ? { visual } : {}, ...row.timing ? { timing: row.timing } : {}, ...row.background ? { background: row.background } : {}, ...row.job ? { job: true } : {}, ...row.words ? { words: row.words } : {} }
+  const folds = exitPlanModePlan(text) === null && !row.pictured && !row.phoneCall && !isVisualShow(text)
+  return { member: row.member, title: row.title, summary: row.summary, hint: row.hint, toolText: text, folds, ...row.pictured ? { pictured: true } : {}, ...row.housekeeping ? { housekeeping: true as const } : {}, ...visual ? { visual } : {}, ...row.timing ? { timing: row.timing } : {}, ...row.background ? { background: row.background } : {}, ...row.job ? { job: true } : {}, ...row.phoneCall ? { phoneCall: row.phoneCall } : {}, ...row.words ? { words: row.words } : {} }
 }
 
 // A thought folds with the calls around it. Only a Markdown heading ("## Checking the docs", or the model's bold line "**Checking the docs**")
@@ -454,6 +461,7 @@ const ActivityItem = memo(function ActivityItem({ id, item, source, working, age
     </div>
   }
   if (plan) return <PlanCard plan={plan} />
+  if (source.phoneCall) return <PhoneCallRow call={source.phoneCall} title={source.title} />
   if (source.visual) return <div className="ap-visual-call"><HtmlVisual path={source.visual.path} caption="Page" wide={source.visual.wide} /></div>
   const status = working && source.member.status === "done" ? "running" : source.member.status
   // A pictured call always renders its image in place while keeping raw Input/Output details folded until expanded.
@@ -522,14 +530,38 @@ const RestOfMessage = memo(function RestOfMessage({ message, agentId, transcript
   return readOnly ? <span ref={row} aria-hidden="true" /> : null
 })
 
-const HistoryBlob = memo(function HistoryBlob({ blob, turnId, agentId, transcript, session, readOnly }: { readonly blob: NonNullable<SessionHistoryOutlineTurn["blobs"]>[number]; readonly turnId: string; readonly agentId: string; readonly transcript: Transcript; readonly session: RoomSession; readonly readOnly: boolean }) {
+const HistoryBlob = memo(function HistoryBlob({ blob, turnId, agentId, transcript, session, readOnly, nextUnconfirmed = false }: { readonly blob: NonNullable<SessionHistoryOutlineTurn["blobs"]>[number]; readonly turnId: string; readonly agentId: string; readonly transcript: Transcript; readonly session: RoomSession; readonly readOnly: boolean; readonly nextUnconfirmed?: boolean }) {
   const { row, visible } = useVisibleOutput(readOnly)
   const loaded = transcript.blobs[blob.blob_id]
   useEffect(() => { if (!loaded && visible) void session.loadBlob(agentId, blob.blob_id) }, [session, agentId, blob.blob_id, Boolean(loaded), visible])
+  const entries = loaded ? historyEntries(loaded.entries ?? [], agentId, turnId) : null
   return <section ref={row} className="terminal-os-history-blob" data-blob-id={blob.blob_id}>
-    {loaded ? historyEntries(loaded.entries ?? [], agentId, turnId).map(entry => <TranscriptEntry key={entry.key} entry={entry} />) : <div className="ap-skeleton" role="status" aria-label="Loading output"><b /><b /></div>}
+    {entries ? entries.map((entry, index) => <TranscriptEntry key={entry.key} entry={entry} unconfirmed={entry.role === "user" && entry.promptRole === "steering" && (entries[index + 1]?.noticeReason === "steer_unconfirmed" || (index === entries.length - 1 && nextUnconfirmed))} />) : <div className="ap-skeleton" role="status" aria-label="Loading output"><b /><b /></div>}
   </section>
 })
+
+const USAGE_RESUME_LINE = "Usage is back, work goes on"
+const USAGE_RESUME_PROMPT_PREFIX = "usage-resume-"
+const USAGE_RESUME_RAW_PREFIX = "[Chariox usage resume]"
+
+function isUsageResumePrompt(turn: SessionHistoryOutlineTurn, rawText: string): boolean {
+  if (turn.prompt_id?.startsWith(USAGE_RESUME_PROMPT_PREFIX) === true) return true
+  if (turn.turn_id.startsWith(USAGE_RESUME_PROMPT_PREFIX)) return true
+  return rawText.trimStart().startsWith(USAGE_RESUME_RAW_PREFIX)
+}
+
+
+/** True when a steered message is immediately followed by an unconfirmed-delivery note, so its heading must not claim it was steered. */
+function followedByUnconfirmedSteer(items: readonly FlowItem[], index: number, transcript: Transcript, agentId: string, turnId: string): boolean {
+  for (let next = index + 1; next < items.length; next++) {
+    const item = items[next]!
+    if (item.kind === "rest") continue
+    if (item.kind === "entry") return item.entry.noticeReason === "steer_unconfirmed"
+    const loaded = transcript.blobs[item.blob.blob_id]
+    return loaded ? historyEntries(loaded.entries ?? [], agentId, turnId)[0]?.noticeReason === "steer_unconfirmed" : false
+  }
+  return false
+}
 
 const INLINE_KERNEL_WAKE = /^Inbox:\s+\d+\s+new\s+events?;\s+lines starting with > are quoted from (?:it|them)\./
 const KERNEL_POINTER_WAKE = /^Inbox:\s+at least \d+\s+new\s+events?\s*\(([^)]+)\)\.\s*Read\s+(?:it|them)\s+with\s+chariox\.events\.inbox\b/
@@ -554,11 +586,13 @@ function isHiddenKernelWakePrompt(turn: SessionHistoryOutlineTurn, rawText: stri
   return isEventWake && text.startsWith("{") && text.endsWith("}")
 }
 
-/** A person's prompt, the same bubble wherever it sits: a turn's first prompt, or one sent into the running turn, which only adds the "Steered" tag. */
-const UserPrompt = memo(function UserPrompt({ entry, system = false, turnStart = false }: { readonly entry: TerminalOutputEntry; readonly system?: boolean; readonly turnStart?: boolean }) {
+/** A person's prompt, the same bubble wherever it sits: a turn's first prompt, or one confirmed steered into the running turn (which adds the "Steered" tag). */
+const UserPrompt = memo(function UserPrompt({ entry, system: systemTurn = false, turnStart = false, unconfirmed = false }: { readonly entry: TerminalOutputEntry; readonly system?: boolean; readonly turnStart?: boolean; readonly unconfirmed?: boolean }) {
   const [expanded, setExpanded] = useState(false)
   const library = useMarkdownLibrary()
-  const steered = entry.promptRole === "steering"
+  const steered = entry.promptRole === "steering" && !unconfirmed
+  // A trigger's request steered into a running turn has no turn of its own that says so; its origin does.
+  const system = systemTurn || entry.promptOrigin === "http"
   const note = (entry.sourceText ?? entry.text).trim() === noteOnlyPrompt && entry.attachments?.some(attachment => attachment.kind === "note")
   const shown = note ? { ...entry, text: "", sourceText: "" } : entry
   const plain = !system && !entry.attachments?.length && promptHasCode(entry.text)
@@ -571,10 +605,10 @@ const UserPrompt = memo(function UserPrompt({ entry, system = false, turnStart =
 })
 
 
-const TranscriptEntry = memo(function TranscriptEntry({ entry, system = false }: { readonly entry: TerminalOutputEntry; readonly system?: boolean }) {
+const TranscriptEntry = memo(function TranscriptEntry({ entry, system = false, unconfirmed = false }: { readonly entry: TerminalOutputEntry; readonly system?: boolean; readonly unconfirmed?: boolean }) {
   const [expanded, setExpanded] = useState(false)
   const library = useMarkdownLibrary()
-  if (entry.role === "user") return <UserPrompt entry={entry} system={system} />
+  if (entry.role === "user") return <UserPrompt entry={entry} system={system} unconfirmed={unconfirmed} />
   if (entry.role === "assistant") {
     const text = entry.sourceText ?? entry.text, proposed = proposedPlan(text)
     // A plan the reply proposes is a card with what to do with it; the words around it read as the reply.
@@ -582,8 +616,8 @@ const TranscriptEntry = memo(function TranscriptEntry({ entry, system = false }:
   }
   if (entry.role === "tool") return <div data-entry-key={entry.key}><PaneTool text={entry.sourceText ?? entry.text} /></div>
   if (entry.role === "error") return null
-  // Said in full, right after the message it is about: what may have happened to it, and what to do.
-  if (entry.noticeReason === "steer_unconfirmed") return <div data-entry-key={entry.key} className="ap-queue-notice" role="status"><p>{entry.sourceText ?? entry.text}</p></div>
+  // Said in full, right under the person's message: what may have happened to it, and what to do.
+  if (deliveryNote(entry)) return <div data-entry-key={entry.key} className="ap-queue-notice" role="status"><Icon name="warning" /><p>{entry.sourceText ?? entry.text}</p></div>
   if (entry.role === "reasoning") return <div data-entry-key={entry.key} className="ap-thought"><PaneMarkdown text={entry.sourceText ?? entry.text} /></div>
   if (entry.role === "compaction") return <CompactionRow entry={entry} />
   const html = renderFreeformTranscriptEntry(entry, { renderTranscriptHtml: typeof library === "string" ? markdownSourceHtml(library) : library.renderTranscriptHtml, expandedEntryKeys: expanded ? new Set([entry.key]) : new Set(), ...system ? { systemPrompt: true } : {} })
@@ -597,8 +631,6 @@ const TranscriptEntry = memo(function TranscriptEntry({ entry, system = false }:
 const markdownSourceHtml = (state: "loading" | "failed") => (text: string) => `<div class="ap-md"${state === "loading" ? " data-markdown-pending" : ""}>${text.split(/\n{2,}/).map(paragraph => `<p>${escapeHtml(paragraph)}</p>`).join("")}</div>`
 const escapeHtml = (value: string) => value.replace(/[&<>"']/g, character => `&#${character.charCodeAt(0)};`)
 
-const clockFormat = () => clock ??= new Intl.DateTimeFormat(undefined, { hour: "2-digit", minute: "2-digit", hourCycle: "h23" })
-let clock: Intl.DateTimeFormat | undefined
 
 /**
  * Claude summarising the conversation to free context. Running it is a live call row, so the agent never looks stuck;
@@ -612,7 +644,7 @@ const CompactionRow = memo(function CompactionRow({ entry }: { readonly entry: T
   }
   const summary = compaction.summary.trim()
   return <details data-entry-key={entry.key} className="ap-compaction">
-    <summary>Context compacted{entry.createdAtMs ? <time dateTime={new Date(entry.createdAtMs).toISOString()}> · {clockFormat().format(entry.createdAtMs)}</time> : null}</summary>
+    <summary>Context compacted{entry.createdAtMs ? <time dateTime={new Date(entry.createdAtMs).toISOString()}> · {clockTime(entry.createdAtMs)}</time> : null}</summary>
     {summary ? <pre className="ap-compaction-summary">{summary}</pre> : <p className="ap-compaction-summary missing">Summary unavailable</p>}
   </details>
 })
@@ -638,6 +670,11 @@ export const PromptWithCode = memo(function PromptWithCode({ text }: { readonly 
 })
 
 /** A turn's entries in kernel order, with long messages joined from their blobs and the blobs they leave. */
+/** The kernel's note on what may have happened to the message above it. */
+function deliveryNote(entry: Pick<TerminalOutputEntry, "noticeReason">): boolean {
+  return entry.noticeReason === "steer_unconfirmed" || entry.noticeReason === "prompt_unconfirmed"
+}
+
 function turnContent(turn: SessionHistoryOutlineTurn, transcript: Transcript, agentId: string) {
   const messages = longMessages(turn, transcript)
   const absorbed = new Set(messages.flatMap(message => message.blobs))

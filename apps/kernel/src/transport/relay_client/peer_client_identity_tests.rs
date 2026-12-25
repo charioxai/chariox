@@ -843,6 +843,139 @@ async fn direct_stale_identity_error_drops_link_and_replays_over_relay() {
     ));
 }
 
+/// The relay refuses a request, in its own name (`from` is empty) or in the worker's. With `direct`
+/// the request went out over a direct link first, which ended before the answer.
+async fn refused_by_the_relay(
+    request: RelayPeerRequest,
+    direct: bool,
+    from: &str,
+    code: &str,
+) -> DaemonError {
+    let home = crate::config::DaemonConfig::for_tests();
+    let worker = crate::config::DaemonConfig::for_tests();
+    let state = Arc::new(RwLock::new(RelayClientState::default()));
+    let (sender, mut relay_rx, _event_rx) = RelayOutgoingSender::channel(8);
+    let (direct_sender, mut direct_rx) = rtc_dial::RtcDialSender::test_channel();
+    {
+        let mut guard = state.write().await;
+        guard.test_set_connected_sender(sender, "ws://fixture");
+        if direct {
+            guard
+                .peer_direct
+                .test_install_link("worker", &worker.relay_public_key, direct_sender);
+        }
+    }
+    let waiter = enqueue_peer_request_to_known_kernel_via_relay_with_timeout(
+        &home,
+        &state,
+        ClientTarget {
+            daemon_id: Some("worker".into()),
+            daemon_alias: None,
+        },
+        &worker.relay_public_key,
+        request,
+        Duration::from_secs(30),
+    )
+    .await
+    .unwrap();
+    let waiter = tokio::spawn(waiter.wait());
+    let refusal = |from: &str, code: &str| RelayPeerResponseEnvelope {
+        from_daemon_id: from.into(),
+        encrypted_response: None,
+        error: Some(chariox_relay::protocol::RelayError {
+            code: code.into(),
+            message: "no answer".into(),
+            retryable: true,
+        }),
+    };
+    if direct {
+        let Some(rtc_dial::DialCommand::Send(frame)) = direct_rx.recv().await else {
+            panic!("expected the request on the direct link");
+        };
+        let frame: serde_json::Value = serde_json::from_str(&frame).unwrap();
+        peer_client::resolve_pending_peer_response(
+            &state,
+            frame["request_id"].as_str().unwrap().into(),
+            refusal("worker", PEER_DIRECT_DISCONNECTED_CODE),
+        )
+        .await;
+    }
+    let Some(RelayEnvelope::DaemonPeerRequest { request_id, .. }) = relay_rx.recv().await else {
+        panic!("expected the request on the relay");
+    };
+    peer_client::resolve_pending_peer_response(&state, request_id, refusal(from, code)).await;
+    waiter.await.unwrap().unwrap_err()
+}
+
+fn changing_request() -> RelayPeerRequest {
+    RelayPeerRequest::DestroyLeasedAgent {
+        leased_agent_id: "leased".into(),
+    }
+}
+
+fn has_code(error: &DaemonError, expected: &str) -> bool {
+    matches!(error, DaemonError::RelayTransport { code, .. } if code == expected)
+}
+
+#[tokio::test]
+async fn a_refused_repeat_does_not_say_that_the_direct_request_never_ran() {
+    for from in ["", "worker"] {
+        // The other kernel may have run this one before its direct link ended.
+        let changing =
+            refused_by_the_relay(changing_request(), true, from, "target_not_connected").await;
+        assert!(
+            has_code(&changing, PEER_DIRECT_DISCONNECTED_CODE),
+            "from {from:?}: {changing:?}"
+        );
+
+        // Whether this one ran makes no difference.
+        let ping = RelayPeerRequest::Ping {
+            value: "again".into(),
+        };
+        let reading = refused_by_the_relay(ping, true, from, "target_not_connected").await;
+        assert!(
+            has_code(&reading, "target_not_connected"),
+            "from {from:?}: {reading:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_full_relay_queue_on_the_repeat_leaves_a_remote_start_uncertain() {
+    let start = RelayPeerRequest::SpawnLeasedAgent {
+        lease_id: "lease".into(),
+        provider: "codex".into(),
+        account_profile: "default".into(),
+        model: None,
+        effort: None,
+        service_tier: None,
+        service_tier_inherited: None,
+        execution_mode: None,
+        permission_level: None,
+        workspace_live_sync_mode: None,
+        worktree_id: None,
+        worktree_placement: None,
+    };
+    let error = refused_by_the_relay(start, true, "worker", "target_backpressure").await;
+    // A start with this error stays open for its owner: the agent may exist there.
+    assert!(error.is_peer_answer_lost(), "{error:?}");
+    assert!(!error.is_answered_peer_refusal(), "{error:?}");
+}
+
+#[tokio::test]
+async fn a_relay_refusal_without_a_direct_request_still_says_never_ran() {
+    for from in ["", "worker"] {
+        let error =
+            refused_by_the_relay(changing_request(), false, from, "target_not_connected").await;
+        // With this code a prompt counts as never admitted and is sent again.
+        assert!(
+            has_code(&error, "target_not_connected"),
+            "from {from:?}: {error:?}"
+        );
+        assert!(error.is_answered_peer_refusal(), "from {from:?}: {error:?}");
+    }
+}
+
 #[tokio::test]
 async fn direct_signal_request_survives_absent_and_disconnecting_relay() {
     let home = crate::config::DaemonConfig::for_tests();

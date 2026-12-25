@@ -105,3 +105,57 @@ test("the local Wi-Fi panel answers only its own card and never prints input or 
     await rm(root, { recursive: true, force: true })
   }
 })
+
+test("the local Wi-Fi panel learns which networks will ask for a password, without any of the passwords' entries", async () => {
+  const root = await mkdtemp(join(tmpdir(), "kiosk-wifi-"))
+  const server = new WebSocketServer({ host: "127.0.0.1", port: 0 })
+  const network = (ssid: string, security: string, saved = false) =>
+    ({ ssid, security, saved, connected: false, strength: 50 })
+  const entry = (id: string, target: object) =>
+    ({ id, source: { type: "vault" }, metadata: { created_by_kind: "agent", use_binding: { value_kind: "secret", target } } })
+  let unlocked = true
+  try {
+    await new Promise<void>(resolve => server.once("listening", resolve))
+    const address = server.address()
+    assert.ok(address && typeof address === "object")
+    await writeFile(join(root, "kernel-test.json"), JSON.stringify({
+      schema_version: 1, kernel_id: "kernel-test", machine_id: "phone", host: "127.0.0.1",
+      port: address.port, heartbeat_at_ms: Date.now(),
+    }))
+    server.on("connection", socket => socket.on("message", data => {
+      const frame = JSON.parse(String(data))
+      const answers: Record<string, object> = {
+        Device: { Device: { result: { wifi: { enabled: true, radio_available: true, networks: [
+          network("New", "password"), network("Stored", "password"), network("Joined", "password", true),
+          network("Open", "open"), network("Work", "enterprise"),
+        ] } } } },
+        GetCredentialVaultStatus: { CredentialVaultStatus: { status: { unlocked } } },
+        ListCredentials: { CredentialsListed: { credentials: [
+          entry("private-entry", { kind: "wifi", ssid: "Stored" }), entry("other-entry", { kind: "site" }),
+        ] } },
+      }
+      const kind = Object.keys(frame.request)[0]!
+      socket.send(JSON.stringify({ type: "response", request_id: frame.request_id, response: answers[kind] ?? { ok: true }, error: null }))
+    }))
+    for (const [open, expected] of [[true, ["New"]], [false, []]] as const) {
+      unlocked = open
+      const child = spawn(process.execPath, [fileURLToPath(new URL(import.meta.url.endsWith(".ts") ? "index.ts" : "index.js", import.meta.url)), "--kiosk-wifi"], {
+        env: { HOME: root, CHARIOX_HOME: root, CHARIOX_ACTIVE_KERNEL_REGISTRY_DIR: root },
+        timeout: 5000,
+      })
+      let output = ""
+      child.stdout.on("data", chunk => { output += chunk })
+      const done = new Promise(resolve => child.once("close", resolve))
+      child.stdin.end(JSON.stringify({ action: "status" }) + "\n")
+      assert.equal(await done, 0)
+      assert.ok(!output.includes("private-entry"))
+      const rows: { ssid: string; asks: boolean }[] = JSON.parse(output).rows
+      assert.equal(rows.length, 5)
+      assert.deepEqual(rows.filter(row => row.asks).map(row => row.ssid), expected)
+    }
+  } finally {
+    for (const socket of server.clients) socket.terminate()
+    server.close()
+    await rm(root, { recursive: true, force: true })
+  }
+})

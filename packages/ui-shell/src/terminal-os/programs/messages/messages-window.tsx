@@ -1,14 +1,18 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Built-in Messages App window (row 1039): cellular SMS threads per contact/number,
-// Contacts picker via Device.Contacts (o#2105), unread badges, inline "Sent by <Agent>"
+// picker of the person's contacts, unread badges, inline "Sent by <Agent>"
 // attribution, failed-send inline retry, and incoming-SMS rules.
+import { OpenArea } from "../../../design-system/OpenArea.js"
+import { ToolbarButton } from "../../../design-system/ToolbarButton.js"
 import { Fragment, memo, useEffect, useMemo, useRef, useState } from "react"
 import {
+  clockTime,
   dictationSetupKey,
   insertDictatedWords,
   type ClientStorage,
   type DictationRecorder,
+  type KernelContactsClient,
   type KernelId,
   type KernelMessagesClient,
   type MessagesRules,
@@ -27,6 +31,7 @@ import { useFastTouchTap } from "../../use-fast-touch-tap.js"
 import { useDictation } from "../../use-dictation.js"
 import { PlaceholderView } from "../program-window.js"
 import { MessagesRulesPanel, type AgentChoice } from "./messages-rules-panel.js"
+import { MessageBubble } from "./message-bubble.js"
 import { ThreadActions } from "./thread-actions.js"
 import { DictationBanner } from "../../dictation-banner.js"
 import { DictationInlineControls } from "../../dictation-waveform.js"
@@ -38,6 +43,7 @@ warmHeadStyle("messages-program", messagesProgramStyles)
 export interface MessagesWindowProps {
   readonly navigator?: Pick<Navigator, "openViewLink" | "watchKernelResource"> & Partial<Pick<Navigator, "dictation">>
   readonly client?: KernelMessagesClient
+  readonly contactsClient?: KernelContactsClient | undefined
   readonly initial: KernelId | null
   readonly initialThreadId?: string | null
   readonly initialPeer?: string | null
@@ -48,23 +54,25 @@ export interface MessagesWindowProps {
   readonly principal?: string | null | undefined
   readonly openDictationSettings?: ((kernelId: KernelId | null) => void) | undefined
   readonly notify?: ((message: string) => void) | undefined
+  readonly onOpenVault?: ((kernelId: KernelId) => void) | undefined
 }
 
 type ViewMode = "threads" | "compose" | "rules"
 
-let messageTimeFormat: Intl.DateTimeFormat | null = null
 let messageDateFormat: Intl.DateTimeFormat | null = null
 
 function formatShortTime(timestampMs: number, nowMs: number): string {
+  // The modem did not say when the text came.
+  if (timestampMs === 0) return "Time not known"
   const diffDays = Math.floor((nowMs - timestampMs) / 86_400_000)
   if (diffDays <= 0) {
-    return (messageTimeFormat ??= new Intl.DateTimeFormat(undefined, { hour: "2-digit", minute: "2-digit" })).format(timestampMs)
+    return clockTime(timestampMs)
   }
   return (messageDateFormat ??= new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric" })).format(timestampMs)
 }
 
 function startsCluster(previous: number | undefined, current: number): boolean {
-  return previous === undefined || current - previous >= 5 * 60_000 ||
+  return previous === undefined || Math.abs(current - previous) >= 5 * 60_000 ||
     new Date(previous).toDateString() !== new Date(current).toDateString()
 }
 
@@ -84,6 +92,7 @@ export const MessagesWindow = memo(function MessagesWindow(props: MessagesWindow
 const KernelMessagesWindow = memo(function KernelMessagesWindow({
   navigator,
   client: injectedClient,
+  contactsClient: injectedContactsClient,
   initial,
   initialThreadId,
   initialPeer,
@@ -94,6 +103,7 @@ const KernelMessagesWindow = memo(function KernelMessagesWindow({
   principal,
   openDictationSettings,
   notify,
+  onOpenVault,
 }: MessagesWindowProps) {
   const compact = useCompact()
   const windowRef = useRef<HTMLDivElement>(null)
@@ -112,10 +122,11 @@ const KernelMessagesWindow = memo(function KernelMessagesWindow({
     selectedThreadId,
     selectThread,
     sendMessage,
+    deleteMessage,
     deleteThread,
     saveRules,
     clearError,
-  } = useMessagesData(navigator, initial, kernels, viewMode === "threads", injectedClient, initialThreadId)
+  } = useMessagesData(navigator, initial, kernels, viewMode === "threads", injectedClient, initialThreadId, injectedContactsClient)
 
   const [drafts, setDrafts] = useState<ReadonlyMap<string, string>>(new Map())
   const showMessagesUi = Boolean((client || statusLoaded) && !(statusLoaded && !isSmsCapableKernel(status)))
@@ -437,6 +448,8 @@ const KernelMessagesWindow = memo(function KernelMessagesWindow({
   const showDetail = !compact || viewMode !== "threads" || Boolean(selectedThreadId)
   const showTopHeader = !compact || (viewMode === "threads" && !selectedThreadId)
   const nowMs = now()
+  const textLocks = messages.map(message => message.text_locked)
+  const textLock = textLocks.find(lock => lock === "vault") ?? textLocks.find(Boolean)
 
   return (
     <div ref={windowRef} className="messages-window" data-messages-window data-compact={compact ? "true" : "false"}>
@@ -487,9 +500,8 @@ const KernelMessagesWindow = memo(function KernelMessagesWindow({
               </div>
             ) : (
               threads.map(thread => (
-                <button
+                <OpenArea
                   key={thread.thread_id}
-                  type="button"
                   className="messages-thread-row"
                   disabled={!client}
                   data-thread-id={thread.thread_id}
@@ -501,7 +513,7 @@ const KernelMessagesWindow = memo(function KernelMessagesWindow({
                 >
                   <div className="messages-thread-main">
                     <div className="messages-thread-name">{threadLabel(thread)}</div>
-                    <div className="messages-thread-preview">{thread.last_message_preview}</div>
+                    <div className="messages-thread-preview">{thread.text_locked ? "Locked text" : thread.last_message_preview}</div>
                   </div>
                   <div className="messages-thread-meta">
                     <span className="messages-time">{formatShortTime(thread.last_message_at_ms, nowMs)}</span>
@@ -511,7 +523,7 @@ const KernelMessagesWindow = memo(function KernelMessagesWindow({
                       </span>
                     ) : null}
                   </div>
-                </button>
+                </OpenArea>
               ))
             )}
           </aside>
@@ -560,9 +572,8 @@ const KernelMessagesWindow = memo(function KernelMessagesWindow({
                     <div className="messages-label">Contacts</div>
                     <div className="messages-contact-list" data-messages-contacts-picker>
                       {filteredContacts.map(item => (
-                        <button
+                        <OpenArea
                           key={item.id}
-                          type="button"
                           className="messages-contact-item"
                           data-contact-number={item.number}
                           onClick={() => {
@@ -572,7 +583,7 @@ const KernelMessagesWindow = memo(function KernelMessagesWindow({
                         >
                           <span>{item.name}</span>
                           <span className="messages-time">{formatPeer(item.number)}</span>
-                        </button>
+                        </OpenArea>
                       ))}
                     </div>
                   </div>
@@ -602,20 +613,19 @@ const KernelMessagesWindow = memo(function KernelMessagesWindow({
                 {dictationBanner}
 
                 <div className="messages-compose-actions">
-                  <button
+                  <ToolbarButton
                     ref={composeMicRef}
-                    type="button"
                     className={`messages-btn messages-mic-btn${dictation.phase === "idle" ? "" : " active"}`}
                     data-action="messages-compose-mic"
                     data-dictation-phase={dictation.phase}
-                    aria-label={micLabel}
+                    label={micLabel}
                     aria-pressed={dictation.phase === "listening"}
                     aria-busy={dictation.phase === "transcribing" || undefined}
                     disabled={sending}
                     onClick={() => toggleFieldDictation(composeBodyRef.current, composeBody.length)}
                   >
                     <Icon name={dictation.phase === "listening" ? "stop" : "mic"} />
-                  </button>
+                  </ToolbarButton>
                   <button
                     type="button"
                     className="messages-btn messages-btn-primary"
@@ -651,6 +661,17 @@ const KernelMessagesWindow = memo(function KernelMessagesWindow({
                   remove={() => { void deleteThread(activeThread.thread_id) }} />
               </div>
 
+              {textLock ? (
+                <div className="messages-locked-bar" data-messages-locked={textLock}>
+                  <span>{textLock === "vault"
+                    ? "Unlock the Vault to read the locked texts."
+                    : "Some texts were locked with a Vault that is no longer here. They cannot be read."}</span>
+                  {textLock === "vault" && onOpenVault && client ? (
+                    <button type="button" className="messages-btn" data-action="messages-open-vault" onClick={() => onOpenVault(client.kernelId)}>Open Vault</button>
+                  ) : null}
+                </div>
+              ) : null}
+
               <div className="messages-scroll" data-messages-message-list>
                 {loadingMessages && messages.length === 0 ? (
                   <div className="messages-empty">Loading messages…</div>
@@ -660,32 +681,27 @@ const KernelMessagesWindow = memo(function KernelMessagesWindow({
                       {startsCluster(messages[index - 1]?.timestamp_ms, msg.timestamp_ms) && (
                         <time className="messages-time">{formatShortTime(msg.timestamp_ms, nowMs)}</time>
                       )}
-                      <div
-                        className="messages-bubble-wrap"
-                        data-message-id={msg.message_id}
-                        data-direction={msg.direction}
-                        data-state={msg.state}
-                        data-sent-by={msg.sent_by}
-                      >
-                        <div className="messages-bubble">{msg.body}</div>
+                      <MessageBubble message={msg} newest={index === messages.length - 1} disabled={!client} remove={deleteMessage}>
                         {msg.sent_by === "agent" && (
                           <span className="messages-bubble-meta" data-agent-attribution>Sent by Agent</span>
                         )}
                         {msg.state === "failed" ? (
                           <div className="messages-failed-row" data-failed-message>
                             <span>{msg.error_message || "Not delivered."}</span>
-                            <button
-                              type="button"
-                              className="messages-btn"
-                              data-action="messages-retry"
-                              disabled={!client || sending}
-                              onClick={() => { void sendMessage(activeThread.thread_id, msg.body) }}
-                            >
-                              Retry
-                            </button>
+                            {msg.text_locked ? null : (
+                              <button
+                                type="button"
+                                className="messages-btn"
+                                data-action="messages-retry"
+                                disabled={!client || sending}
+                                onClick={() => { void sendMessage(activeThread.thread_id, msg.body) }}
+                              >
+                                Retry
+                              </button>
+                            )}
                           </div>
                         ) : null}
-                      </div>
+                      </MessageBubble>
                     </Fragment>
                   ))
                 )}
@@ -718,20 +734,19 @@ const KernelMessagesWindow = memo(function KernelMessagesWindow({
                         setReplyText(e.target.value)
                       }}
                     />
-                    <button
+                    <ToolbarButton
                       ref={replyMicRef}
-                      type="button"
                       className={`messages-btn messages-mic-btn${dictation.phase === "idle" ? "" : " active"}`}
                       data-action="messages-reply-mic"
                       data-dictation-phase={dictation.phase}
-                      aria-label={micLabel}
+                      label={micLabel}
                       aria-pressed={dictation.phase === "listening"}
                       aria-busy={dictation.phase === "transcribing" || undefined}
                       disabled={sending}
                       onClick={() => toggleFieldDictation(replyInputRef.current, replyText.length)}
                     >
                       <Icon name={dictation.phase === "listening" ? "stop" : "mic"} />
-                    </button>
+                    </ToolbarButton>
                     <button
                       type="submit"
                       className="messages-btn messages-btn-primary"

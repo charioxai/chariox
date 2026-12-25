@@ -70,6 +70,7 @@ fn too_large(message: &str) -> RelayError {
     relay_error("request_too_large", message, false)
 }
 
+#[cfg(feature = "test-group-surface")]
 #[cfg(test)]
 mod tests {
     use super::*;

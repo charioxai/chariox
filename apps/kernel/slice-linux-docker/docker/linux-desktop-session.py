@@ -53,6 +53,26 @@ def children():
     return result
 
 
+report_ends = False
+
+
+def report_end(pid, exit_code):
+    # Whoever started this supervisor knows its browser by PID. It hears of the end here, at once,
+    # also while other children live on or hold the browser's pipes open.
+    signal_name = ''
+    if exit_code < 0:
+        try:
+            signal_name = f'signal={signal.Signals(-exit_code).name} '
+        except ValueError:
+            signal_name = f'signal=SIG{-exit_code} '
+    # The leading newline ends whatever the browser left unfinished on the same stream.
+    line = f'\nCHARIOX-BROWSER-ENDED pid={pid} {signal_name}code={exit_code if exit_code >= 0 else 128 - exit_code}\n'
+    try:
+        os.write(2, line.encode())
+    except OSError:
+        pass
+
+
 def reap(main_pid=None):
     code = None
     adopted_error = None
@@ -64,6 +84,8 @@ def reap(main_pid=None):
         if not pid:
             break
         exit_code = os.waitstatus_to_exitcode(status)
+        if report_ends:
+            report_end(pid, exit_code)
         if pid == main_pid:
             code = exit_code
         elif exit_code != 0:
@@ -72,6 +94,7 @@ def reap(main_pid=None):
 
 
 def run(command):
+    global report_ends
     stopping = False
 
     def stop(_signal, _frame):
@@ -80,6 +103,7 @@ def run(command):
 
     for value in [signal.SIGTERM, signal.SIGINT]:
         signal.signal(value, stop)
+    signal.signal(signal.SIGCHLD, signal.SIG_DFL)  # An inherited 'ignore' would hide the children's ends.
     parent = os.getppid()
     libc = ctypes.CDLL(None, use_errno=True)
     libc.prctl.argtypes = [ctypes.c_int] + [ctypes.c_ulong] * 4
@@ -89,7 +113,7 @@ def run(command):
     if os.getppid() != parent:
         return 128 + signal.SIGTERM
     # Forward only the existing readiness/CDP pipes; never inherit arbitrary FDs.
-    report_exit = os.environ.pop('CHARIOX_SUPERVISOR_REPORT_EXIT', None) == '1'
+    report_exit = report_ends = os.environ.pop('CHARIOX_SUPERVISOR_REPORT_EXIT', None) == '1'
     descriptors = []
     for fd in [3, 4]:
         try:
@@ -100,6 +124,11 @@ def run(command):
     child = subprocess.Popen(command, pass_fds=descriptors)
     for fd in descriptors:
         os.close(fd)
+    # From here on these signals stay pending until sigwait takes them, so one that
+    # comes between looking at the children and going to sleep is not lost. The child
+    # is already started and does not inherit this.
+    wakes = {signal.SIGCHLD, signal.SIGTERM, signal.SIGINT}
+    signal.pthread_sigmask(signal.SIG_BLOCK, wakes)
     code = None
     adopted_error = None
     try:
@@ -115,7 +144,8 @@ def run(command):
             # Keep owning them until they exit or this supervisor is cancelled.
             if code is not None and (code != 0 or not children()):
                 break
-            time.sleep(.02)
+            if signal.sigwait(wakes) != signal.SIGCHLD:
+                stopping = True
         if report_exit and not stopping and code is not None:
             report_code = code if code != 0 else (adopted_error if adopted_error is not None else code)
             if report_code < 0:
@@ -128,6 +158,7 @@ def run(command):
                 sys.stderr.write(f'CHARIOX-BROWSER-EXIT code={report_code}\n')
             sys.stderr.flush()
     finally:
+        report_ends = False
         deadline = time.monotonic() + 1
         while children():
             value = signal.SIGTERM if time.monotonic() < deadline else signal.SIGKILL

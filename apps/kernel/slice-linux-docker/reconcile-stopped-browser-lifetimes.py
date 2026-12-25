@@ -15,6 +15,8 @@ import time
 ROOT = "/tmp/chariox-browser-lifecycle-1001"
 UPLOAD_ROOT = "/tmp/chariox-browser-uploads-1001"
 LIMIT = 2 * 1024 * 1024
+ANSWER_SECONDS = 10
+NEXT_STEP = "Start the slice again; if this repeats, restart Docker."
 
 
 def timestamp(value):
@@ -32,7 +34,7 @@ def command(*args, data=None):
                              stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     output = bytearray()
     errors = bytearray()
-    deadline = time.monotonic() + 10
+    deadline = time.monotonic() + ANSWER_SECONDS
     try:
         with selectors.DefaultSelector() as selector:
             selector.register(child.stdout, selectors.EVENT_READ)
@@ -45,13 +47,16 @@ def command(*args, data=None):
             while selector.get_map():
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
-                    raise RuntimeError("Docker reconciliation deadline")
+                    raise RuntimeError(f"Docker did not answer within {ANSWER_SECONDS} seconds. {NEXT_STEP}")
                 for key, _ in selector.select(remaining):
                     if key.fileobj is child.stdin:
                         offset += os.write(child.stdin.fileno(), data[offset:offset + 65536])
                         if offset == len(data):
                             selector.unregister(child.stdin)
-                            child.stdin.close()
+                            # Docker takes a connection closed for writing as a client that went away
+                            # and answers 499, so a request over it stays open until its answer is there.
+                            if args[:2] != ("system", "dial-stdio"):
+                                child.stdin.close()
                         continue
                     chunk = os.read(key.fileobj.fileno(), 65536)
                     if not chunk:
@@ -190,7 +195,7 @@ def archive_stat(docker, container_id, location, directory):
     if status == "404":
         return None
     if status != "200":
-        raise RuntimeError("Docker archive stat unavailable")
+        raise RuntimeError(f"Docker answered {status} instead of saying whether the browser left records in the stopped slice. Nothing was changed. {NEXT_STEP}")
     values = [line.partition(":")[2].strip() for line in lines[1:] if line.lower().startswith("x-docker-container-path-stat:")]
     if len(values) != 1:
         raise RuntimeError("exact Docker archive stat required")

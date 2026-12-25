@@ -1,6 +1,10 @@
 use super::*;
+use crate::config::UserCredentialConfig;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+use sha2::Digest as _;
+use sha2::Sha256;
+use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader};
 
 #[test]

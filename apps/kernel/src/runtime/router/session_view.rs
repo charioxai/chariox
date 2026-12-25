@@ -159,7 +159,7 @@ impl CommandRouter {
         component: &str,
         request: LocalDaemonRequest,
     ) -> Result<LocalDaemonResponse, DaemonError> {
-        let component_command = KernelCommand::from_local_request_with_caller(
+        let mut component_command = KernelCommand::from_local_request_with_caller(
             format!("{}:view:{component}", command.command_id),
             command.source.clone(),
             command.caller.clone(),
@@ -167,6 +167,7 @@ impl CommandRouter {
             Some(command.command_id.clone()),
             &request,
         );
+        component_command.forwarded_for_agent = command.forwarded_for_agent.clone();
         Box::pin(self.dispatch(component_command, request)).await
     }
 }
@@ -195,6 +196,7 @@ fn unexpected_response() -> DaemonError {
     }
 }
 
+#[cfg(feature = "test-group-runtime")]
 #[cfg(test)]
 mod tests {
     use super::*;

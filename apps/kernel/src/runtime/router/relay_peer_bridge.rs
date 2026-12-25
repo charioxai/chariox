@@ -225,6 +225,16 @@ impl CommandRouter {
         self.runtime_state.serve_machine_files(request).await
     }
 
+    pub(crate) async fn relay_person_contacts(
+        &self,
+        sender: &str,
+        request: crate::transport::relay_peer::RelayPeerRequest,
+    ) -> Result<crate::transport::relay_peer::RelayPeerResponse, DaemonError> {
+        self.runtime_state
+            .serve_contacts_peer(sender, request)
+            .await
+    }
+
     pub(crate) async fn relay_room_browser_controller(
         &self,
         kernel_id: &str,
@@ -368,6 +378,7 @@ impl CommandRouter {
                         public_key_thumbprint: thumbprint,
                         paired_at_ms: 0,
                         revoked: false,
+                        approved_by: None,
                     }))
                 } else {
                     Err(error)
@@ -691,6 +702,16 @@ impl CommandRouter {
     ) -> Result<crate::local::RoomTerminalResult, DaemonError> {
         self.runtime_state
             .relay_room_terminal(leased_agent_id, actor, operation)
+            .await
+    }
+
+    pub(crate) async fn relay_native_provider_server(
+        &self,
+        leased_agent_id: &str,
+        operation: crate::local::NativeServerOperation,
+    ) -> Result<crate::local::NativeServerResult, DaemonError> {
+        self.runtime_state
+            .relay_native_provider_server(leased_agent_id, operation)
             .await
     }
 

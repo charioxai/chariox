@@ -46,7 +46,7 @@ export interface AppNotificationRuleEntry {
   readonly rule: AppNotificationRule
 }
 
-/** A kernel-owned action a notice carries: sign in to a provider account, open Phone, open Messages, or open an installed App. */
+/** A kernel-owned action a notice carries: sign in to a provider account, open Phone, open Messages, open an installed App, or turn battery saving on. */
 export type PersonInboxNoticeAction =
   | {
       readonly kind: "provider_sign_in"
@@ -75,6 +75,14 @@ export type PersonInboxNoticeAction =
       readonly itemData: unknown
       readonly label: string
     }
+  | {
+      readonly kind: "turn_on_battery_saving"
+      readonly kernelId: string
+      readonly label: string
+      readonly dismissLabel: string
+    }
+  /** Signs out the device that the person signed in with their phone and that this card tells of. */
+  | { readonly kind: "sign_out_device"; readonly label: string }
 
 export interface PersonInboxNotice {
   readonly cardType?: string
@@ -206,6 +214,14 @@ function readNoticeAction(value: unknown): PersonInboxNoticeAction | null {
     if (!kernelId || !appId || !label) return null
     const itemData = "item_data" in value ? value.item_data : "itemData" in value ? value.itemData : null
     return { kind: "open_app", kernelId, appId, itemId: text(value.item_id) ?? text(value.itemId) ?? null, itemData: itemData ?? null, label }
+  }
+  if (value.kind === "turn_on_battery_saving") {
+    const kernelId = text(value.kernel_id) ?? text(value.kernelId), label = text(value.label), dismissLabel = text(value.dismiss_label) ?? text(value.dismissLabel)
+    return kernelId && label && dismissLabel ? { kind: "turn_on_battery_saving", kernelId, label, dismissLabel } : null
+  }
+  if (value.kind === "sign_out_device") {
+    const label = text(value.label)
+    return label ? { kind: "sign_out_device", label } : null
   }
   return null
 }
@@ -357,7 +373,7 @@ function fallbackInteractionOrigin(roomId: string, interaction: RoomInteraction)
  *  Inbox shows it again when the kernel does. */
 function readCard(value: unknown): PersonInboxCard | null {
   if (!isRecord(value)) return null
-  // A kernel or App notice belongs to no Room: its session_id is empty.
+  // A kernel or App notice belongs to no Room, nor does an App's request while the person has an App open: its session_id is empty.
   const cardId = text(value.card_id) ?? text(value.cardId), roomId = text(value.session_id) ?? text(value.roomId) ?? (value.session_id === "" || value.roomId === "" ? "" : null)
   if (!cardId || roomId === null) return null
   const snoozedUntilMs = count(value.snoozed_until_ms ?? value.snoozedUntilMs)
@@ -371,7 +387,6 @@ function readCard(value: unknown): PersonInboxCard | null {
     const delivery = parsedDelivery ?? (snoozedUntilMs === null && !notice.read && notice.priority !== "low" ? "banner_and_sound" : "center_only")
     return { cardId, roomId, snoozedUntilMs, origin, delivery, kind: "notice", notice }
   }
-  if (roomId === "") return null
   if (body.workflow || body.flag) return null
   const interaction = isRecord(body.needs_you) && isRecord(body.needs_you.interaction) ? readRoomInteraction(body.needs_you.interaction) : null
   if (!interaction) return null
@@ -413,8 +428,10 @@ export type InboxCardChange =
   | { readonly seen: true }
   | { readonly snoozeUntilMs: number | null }
   | { readonly dismiss: true }
+  | { readonly signOut: true }
 
-/** Marks cards read/unread/seen, snoozes them until a time (`null` ends the snooze), or dismisses notices across every client. */
+/** Marks cards read/unread/seen, snoozes them until a time (`null` ends the snooze), dismisses notices across every client, or signs out
+ *  the device a card tells of. */
 export function setInboxCardStateRequest(cardIds: readonly string[], change: InboxCardChange) {
   const wire = "read" in change
     ? { read: { read: change.read } }
@@ -422,7 +439,9 @@ export function setInboxCardStateRequest(cardIds: readonly string[], change: Inb
       ? { seen: {} }
       : "dismiss" in change
         ? { dismiss: {} }
-        : { snooze: { until_ms: change.snoozeUntilMs } }
+        : "signOut" in change
+          ? { sign_out: {} }
+          : { snooze: { until_ms: change.snoozeUntilMs } }
   return { SetInboxCardState: { card_ids: [...cardIds], change: wire } }
 }
 

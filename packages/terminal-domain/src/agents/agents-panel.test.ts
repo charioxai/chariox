@@ -36,6 +36,8 @@ test("grouped by status: sections in order with Blocked last below Idle, hidden 
     totals: { ...agents.totals, blocked: 1 },
   }
   assert.deepEqual(names(agentsPanelView(withBlocked, noAgentsPanelFilters, "status", noSearch)), ["Working: Watcher", "Waiting: Fixer", "Done: Scribe", "Idle: Builder", "Blocked: Stuck", "Hidden: Shy"])
+  const withUnreachable: PersonAgents = { ...agents, rows: agents.rows.map(row => row.agent_id === "Watcher" ? { ...row, unreachable: true } : row) }
+  assert.deepEqual(names(agentsPanelView(withUnreachable, noAgentsPanelFilters, "status", noSearch)), ["Waiting: Fixer", "Done: Scribe", "Idle: Builder", "Offline: Watcher", "Hidden: Shy"])
 })
 
 test("grouped by Room: one section per Room, carrying the Room for its header actions; the Room leaves the rows", () => {

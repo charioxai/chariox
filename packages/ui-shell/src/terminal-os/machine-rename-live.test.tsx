@@ -1,0 +1,266 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+import "./test-dom.js"
+import assert from "node:assert/strict"
+import test from "node:test"
+import { act, useMemo } from "react"
+import { createRoot } from "react-dom/client"
+import {
+  createDataStore,
+  navigatorOutline,
+  startNavigator,
+  type KernelDirectory,
+  type KernelEntry,
+  type KernelEventRecord,
+  type KernelId,
+  type KernelLink,
+  type KernelLinkStatus,
+  type KernelRequest,
+  type Navigator,
+  type PasskeyPopupEntry,
+  type PasskeyPopupState,
+} from "@chariox/terminal-domain"
+
+import { DataProvider } from "./data/data-context.js"
+import { usePersonAgents } from "./data/use-person-agents.js"
+import { AboutPanel } from "./device-settings/about-panel.js"
+import { MachineChip } from "./machine-chip.js"
+import { machineTree, TreeOrder } from "./machines/process-tree.js"
+import { PasskeyPopup } from "./passkey-popup.js"
+import { SelectedMachineContext } from "./selected-machine.js"
+import { SettingsKernelInventory } from "./settings-kernel-inventory.js"
+import { useStore } from "./use-store.js"
+
+const settle = () => act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) })
+
+class FakeLink implements KernelLink {
+  statusValue: KernelLinkStatus = { state: "connecting" }
+  private readonly statusListeners = new Set<(status: KernelLinkStatus) => void>()
+  private readonly eventListeners = new Set<(event: KernelEventRecord) => void>()
+  constructor(readonly kernelId: KernelId) {}
+  async send<TResponse>(request: KernelRequest): Promise<TResponse> {
+    if ("GetRoomListSnapshot" in request) {
+      return {
+        RoomListSnapshot: {
+          snapshot: {
+            schema_version: 14,
+            inventory_version: "v1",
+            structural_version: "s1",
+            activity_revision: "a1",
+            sessions_total: 1,
+            projects: [{ id: "p1", name: "Core", status: "active" }],
+            sessions: [{
+              id: `room-${this.kernelId}`,
+              alias: `Room ${this.kernelId}`,
+              project_id: "p1",
+              repository_state: null,
+              status: "Active",
+              last_activity_at_ms: 100,
+              created_at_ms: 100,
+              workflows: [],
+              agents: [{
+                id: `agent-${this.kernelId}`,
+                alias: `Agent ${this.kernelId}`,
+                agent_ref: null,
+                created_at_ms: 100,
+                provider: "codex",
+                directory: null,
+                worktree_label: null,
+                runtime_placement: null,
+                activity: { working: false, unread_idle_output: false, error: false },
+              }],
+            }],
+          },
+        },
+      } as TResponse
+    }
+    if ("ListRemoteMachines" in request) return { RemoteMachinesListed: { machines: [], offline_machines: [] } } as TResponse
+    return {} as TResponse
+  }
+  onEvent(handler: (event: KernelEventRecord) => void) { this.eventListeners.add(handler); return () => { this.eventListeners.delete(handler) } }
+  async watchRoomList() {}
+  async watchResources() { return [] }
+  async watchSession() {}
+  async unwatchSession() {}
+  status() { return this.statusValue }
+  onStatus(listener: (status: KernelLinkStatus) => void) { this.statusListeners.add(listener); return () => { this.statusListeners.delete(listener) } }
+  async close() {}
+  setStatus(status: KernelLinkStatus) { this.statusValue = status; for (const listener of [...this.statusListeners]) listener(status) }
+  emit(event: unknown) { for (const listener of [...this.eventListeners]) listener(event as KernelEventRecord) }
+}
+
+const passThroughOrder = new TreeOrder()
+
+function LiveRenameHarness({ navigator, selectedId, compact, promptOrigin }: {
+  readonly navigator: Navigator
+  readonly selectedId: KernelId
+  readonly compact: boolean
+  readonly promptOrigin: KernelId
+}) {
+  const kernels = useStore(navigator.kernels)
+  const rooms = useStore(navigator.rooms)
+  const agents = useStore(navigator.agents)
+  const outline = useMemo(() => navigatorOutline(kernels, rooms, agents), [kernels, rooms, agents])
+  const selected = outline.find(k => k.id === selectedId) ?? outline[0] ?? null
+  const personAgents = usePersonAgents(navigator)
+  const tree = useMemo(() => machineTree(outline, kernels, {}, new Map(), {}, passThroughOrder), [outline, kernels])
+  const machineNameOf = (id: string) => outline.find(kernel => kernel.id === id)?.name
+  const passkeyEntry: PasskeyPopupEntry = {
+    key: `${promptOrigin}:ask-1`,
+    origin: promptOrigin,
+    confirmed: true,
+    prompt: {
+      interactionId: "ask-1",
+      sessionId: "kernel-access",
+      kind: "sudo",
+      title: "Approve sudo",
+      message: "Allow action",
+      approveChoiceId: "approve",
+      refuseChoiceId: "refuse",
+      sessionAlias: "Ops",
+      sudo_request: {
+        task_summary: "Run check",
+        task: "Run check",
+        session_name: "Ops",
+      },
+    } as unknown as PasskeyPopupEntry["prompt"],
+    answer: async () => {},
+  }
+  const passkeyState: PasskeyPopupState = { entries: [passkeyEntry], focus: null }
+
+  return (
+    <SelectedMachineContext.Provider value={{ kernel: selected, select: () => {} }}>
+      <div data-surface="top-bar">
+        <MachineChip navigator={navigator} kernels={outline} compact={compact} />
+      </div>
+      <div data-surface="machine-list">
+        {tree.map(machine => (
+          <div key={machine.id} data-machine-node={machine.id}>
+            <span data-machine-label>{machine.label}</span>
+            {machine.children.map(child => (
+              <span key={child.id} data-kernel-label={child.kernelId}>{child.label}</span>
+            ))}
+          </div>
+        ))}
+      </div>
+      <div data-surface="agents-list">
+        {personAgents?.rows.map(row => (
+          <span key={`${row.kernel_id}:${row.agent_id}`} data-agent-machine={row.kernel_id}>{row.machine}</span>
+        ))}
+      </div>
+      <div data-surface="settings">
+        <SettingsKernelInventory kernels={outline} remove={undefined} />
+        {selected ? <AboutPanel kernel={{ id: selected.id, name: selected.name, hardwareModel: null }} /> : null}
+      </div>
+      <div data-surface="question-cards">
+        <PasskeyPopup state={passkeyState} machineName={machineNameOf} />
+      </div>
+    </SelectedMachineContext.Provider>
+  )
+}
+
+test("row 1625: renaming a machine updates top bar, machine list, agents list, Settings, and question cards live on desktop and phone width without reload", async t => {
+  const entries: KernelEntry[] = [
+    { kernelId: "host" as KernelId, displayName: "Host", machineId: "m-host", machineName: "Host", issuer: "cloud", presence: "online" },
+    { kernelId: "peer" as KernelId, displayName: "Peer", machineId: "m-peer", machineName: "Peer", issuer: "cloud", presence: "online" },
+  ]
+  const directory: KernelDirectory = {
+    list: async () => entries,
+    onChanged: () => () => {},
+  }
+  const links = new Map<string, FakeLink>()
+  const data = createDataStore({ principal: "owner", persistence: null })
+  const navigator = startNavigator({
+    directory,
+    data,
+    openKernelLink(id) {
+      const link = new FakeLink(id)
+      links.set(id, link)
+      return link
+    },
+  })
+  const hostEl = document.body.appendChild(document.createElement("div"))
+  const root = createRoot(hostEl)
+  t.after(async () => {
+    await act(async () => { root.unmount() })
+    hostEl.remove()
+    await navigator.close()
+  })
+
+  await settle()
+  links.get("host")!.setStatus({ state: "ready", protocol: 1051 })
+  links.get("peer")!.setStatus({ state: "ready", protocol: 1051 })
+  await settle()
+
+  // Desktop width first, watching `host`
+  await act(async () => {
+    root.render(
+      <DataProvider store={data}>
+        <LiveRenameHarness navigator={navigator} selectedId={"host" as KernelId} compact={false} promptOrigin={"host" as KernelId} />
+      </DataProvider>,
+    )
+  })
+  await settle()
+
+  const assertAllSurfacesShow = (kernelId: string, expected: string) => {
+    const topBar = hostEl.querySelector('[data-surface="top-bar"]')!.textContent ?? ""
+    const machineLabels = [...hostEl.querySelectorAll('[data-surface="machine-list"] [data-machine-label]')].map(el => el.textContent)
+    const kernelLabel = hostEl.querySelector(`[data-surface="machine-list"] [data-kernel-label="${kernelId}"]`)?.textContent
+    const agentMachine = hostEl.querySelector(`[data-surface="agents-list"] [data-agent-machine="${kernelId}"]`)?.textContent
+    const settingsText = hostEl.querySelector('[data-surface="settings"]')!.textContent ?? ""
+    const cardText = document.body.querySelector('[data-sudo-labels]')?.textContent ?? ""
+
+    assert.ok(topBar.includes(expected), `top bar expected "${expected}", got "${topBar}"`)
+    assert.ok(machineLabels.includes(expected), `machine list machine node expected "${expected}", got ${JSON.stringify(machineLabels)}`)
+    assert.equal(kernelLabel, expected, `machine list kernel node expected "${expected}", got "${kernelLabel}"`)
+    assert.equal(agentMachine, expected, `agents list expected "${expected}", got "${agentMachine}"`)
+    assert.ok(settingsText.includes(expected), `Settings expected "${expected}", got "${settingsText}"`)
+    assert.ok(cardText.includes(expected), `question card expected "${expected}", got "${cardText}"`)
+  }
+
+  assertAllSurfacesShow("host", "Host")
+
+  // Cell 1 + Cell 5: Same-machine rename, two renames in a row (Host -> Desk Mac -> Studio Mac)
+  await act(async () => {
+    links.get("host")!.emit({
+      event: "relay_status_changed",
+      status: { daemon_id: "host", machine_id: "m-host", machine_alias: "Desk Mac", os_machine_name: "host-os", machine_name_chosen: true },
+    })
+  })
+  assertAllSurfacesShow("host", "Desk Mac")
+
+  await act(async () => {
+    links.get("host")!.emit({
+      event: "relay_status_changed",
+      status: { daemon_id: "host", machine_id: "m-host", machine_alias: "Studio Mac", os_machine_name: "host-os", machine_name_chosen: true },
+    })
+  })
+  assertAllSurfacesShow("host", "Studio Mac")
+
+  // Cell 2 + Cell 3: Phone width (compact=true), watching `peer` renamed from another machine via remote_machines_changed
+  await act(async () => {
+    root.render(
+      <DataProvider store={data}>
+        <LiveRenameHarness navigator={navigator} selectedId={"peer" as KernelId} compact={true} promptOrigin={"peer" as KernelId} />
+      </DataProvider>,
+    )
+  })
+  await settle()
+  assertAllSurfacesShow("peer", "Peer")
+
+  await act(async () => {
+    links.get("host")!.emit({
+      event: "remote_machines_changed",
+      machines: [{ machine_id: "m-peer", machine_alias: "Pocket Server", display_name: "Pocket Server", presence: "online", kernels: [{ kernel_id: "peer", local_protocol: 1051 }] }],
+      offline_machines: [],
+    })
+  })
+  assertAllSurfacesShow("peer", "Pocket Server")
+
+  // Cell 4: Peer offline during rename, then reconnects with fresh name from RelayStatus
+  await act(async () => {
+    links.get("peer")!.setStatus({ state: "unreachable", reason: "offline" })
+    links.get("peer")!.setStatus({ state: "ready", protocol: 1051, machineName: "Pocket Server 2" } as KernelLinkStatus)
+  })
+  assertAllSurfacesShow("peer", "Pocket Server 2")
+})

@@ -146,3 +146,26 @@ test('MP-08/MP-10 startNativeReadback publishes frames cleanly when capture.timi
   }
  });
 });
+
+test("row 1363: the timing log says which way a film's pictures take, and only in the worker's fixed words",async()=>{
+ await displayFixture(async(display,root)=>{
+  const helper=path.join(root,'fake-worker.py'),poolRoot=path.join(root,'pool'),before=process.env.CHARIOX_BROWSER_DISPLAY_PYTHON,worker=process.env.CHARIOX_BROWSER_DISPLAY_NATIVE_WORKER;
+  await writeFile(helper,['#!/usr/bin/env python3','import sys','sys.stdin.readline()',
+   'sys.stderr.write("MD-DISPLAY: film written_once\\nMD-DISPLAY: film copied x_server_refused\\nMD-DISPLAY: film copied /home/person/secret\\nMD-DISPLAY: film copied library_missing\\n")',
+   'sys.stderr.flush()','sys.stdin.readline()'].join('\n'));
+  await chmod(helper,0o700);await mkdir(poolRoot);
+  const said=[],all=Promise.withResolvers();let child=null;
+  try{
+   process.env.CHARIOX_BROWSER_DISPLAY_PYTHON=helper;delete process.env.CHARIOX_BROWSER_DISPLAY_NATIVE_WORKER;
+   const capture={display,pid:process.pid,poolRoot,closed:false,valid:()=>true,fence(){all.resolve();},publish(){},rejected(){},control(){},
+    timing(name){if(name.startsWith('film_'))said.push(name);if(name==='film_copied_library_missing')all.resolve();}};
+   await startNativeReadback(capture,{width:2,height:2});child=capture.child;
+   await Promise.race([all.promise,new Promise(r=>setTimeout(r,5000))]);
+   assert.deepEqual(said,['film_written_once','film_copied_x_server_refused','film_copied_library_missing']);
+  }finally{
+   if(child){const exited=child.exitCode!==null?null:new Promise(r=>child.once('exit',r));child.stdin.end();await Promise.race([exited,new Promise(r=>setTimeout(r,2000))]);}
+   if(before===undefined)delete process.env.CHARIOX_BROWSER_DISPLAY_PYTHON;else process.env.CHARIOX_BROWSER_DISPLAY_PYTHON=before;
+   if(worker===undefined)delete process.env.CHARIOX_BROWSER_DISPLAY_NATIVE_WORKER;else process.env.CHARIOX_BROWSER_DISPLAY_NATIVE_WORKER=worker;
+  }
+ });
+});

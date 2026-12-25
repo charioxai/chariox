@@ -8,6 +8,7 @@ import { promisify } from "node:util"
 import { setTimeout as sleep } from "node:timers/promises"
 import { finalizeDrillArtifacts, prepareDrillArtifacts } from "./lib/drill-artifacts.mjs"
 import { historyOutlineText } from "./lib/drill-history-outline.mjs"
+import { runOpenCodeMessage } from "./lib/native-tui-opencode-client.mjs"
 
 import WebSocket from "ws"
 
@@ -207,44 +208,6 @@ async function codexRpc(proxyUrl, messages, timeoutMs = 30_000) {
   })
 }
 
-async function runNativeOpenCodePromptWithFile(proxyUrl, providerSessionId, worktree, filePath, prompt) {
-  const executable = process.env.CHARIOX_OPENCODE_BIN?.trim() || "opencode"
-  await new Promise((resolve, reject) => {
-    const child = spawn(executable, [
-      "run",
-      "--attach",
-      proxyUrl,
-      "--session",
-      providerSessionId,
-      "--dir",
-      worktree,
-      prompt,
-      `--file=${filePath}`,
-    ], {
-      cwd: worktree,
-      env: process.env,
-      stdio: ["ignore", "pipe", "pipe"],
-    })
-    let stdout = ""
-    let stderr = ""
-    const timer = setTimeout(() => {
-      child.kill("SIGTERM")
-      reject(new Error(`opencode attachment prompt timed out\n${stdout}\n${stderr}`))
-    }, 240_000)
-    child.stdout?.on("data", (chunk) => { stdout += chunk.toString("utf8") })
-    child.stderr?.on("data", (chunk) => { stderr += chunk.toString("utf8") })
-    child.once("error", (error) => {
-      clearTimeout(timer)
-      reject(error)
-    })
-    child.once("exit", (code, signal) => {
-      clearTimeout(timer)
-      if (code === 0) resolve()
-      else reject(new Error(`opencode run --file exited with ${signal ?? code}\n${stdout}\n${stderr}`))
-    })
-  })
-}
-
 async function runProvider(provider, options) {
   const root = path.join("/tmp", `arb-native-attachment-${provider}-${process.pid}-${Date.now()}`)
   const kernelPort = makePort()
@@ -354,35 +317,38 @@ async function runProvider(provider, options) {
       const turnResponse = responses.find((response) => response.id === 2)
       if (!turnResponse || turnResponse.error) throw new Error(`codex native attachment turn failed: ${JSON.stringify(turnResponse)}`)
     } else if (provider === "opencode") {
-      await runNativeOpenCodePromptWithFile(
+      await runOpenCodeMessage({
         proxyUrl,
         providerSessionId,
         worktree,
-        textPath,
-        `Reply with exactly ${nativeMarker} and nothing else.`,
-      )
+        file: textPath,
+        prompt: "Reply with exactly the text of the attached file and nothing else.",
+      })
     } else if (provider === "claude") {
       await screenStuff(claudeScreen, `@${imagePath} Reply with exactly ${nativeMarker} and nothing else.`)
       await sleep(250)
       await screenStuff(claudeScreen, "\r")
     }
-    await waitForLogOccurrences(logs.proxy, provider === "codex" ? "attachmentCount\":1" : "native_prompt_attachments_observed", 1)
+    await waitForLogOccurrences(logs.proxy, provider === "codex" ? "attachmentCount\":1" : provider === "opencode" ? "attachments\":1" : "native_prompt_attachments_observed", 1)
     await waitForHistoryOutput(client, sessionId, attachment.id, agent.id, nativeMarker)
-    if (provider !== "claude") {
+    if (provider === "codex") {
       await waitForLogOccurrences(logs.proxy, "attachments_forwarded", 1)
     }
 
     const charioxAttachmentPath = path.join(root, `${provider}-chariox-note.txt`)
     await writeFile(charioxAttachmentPath, `${charioxMarker}\n`)
-    const charioxPrompt = provider === "claude"
-      ? `Reply with exactly ${charioxMarker} and nothing else.`
+    const charioxPrompt = provider === "opencode"
+      ? "Reply with exactly the text of the attached file and nothing else."
       : `Reply with exactly ${charioxMarker} and nothing else.`
     await client.send(submitPromptRequest(sessionId, attachment.id, agent.id, charioxPrompt, [
       provider === "codex" || provider === "claude"
         ? { url: imagePath, mime: "image/png", filename: path.basename(imagePath) }
         : { url: `file://${charioxAttachmentPath}`, mime: "text/plain", filename: path.basename(charioxAttachmentPath) },
     ]))
-    await waitForLogOccurrences(logs.proxy, "attachments_forwarded", provider === "claude" ? 1 : 2)
+    // OpenCode gets a file from the kernel, past the proxy; its answer shows that it arrived.
+    if (provider !== "opencode") {
+      await waitForLogOccurrences(logs.proxy, "attachments_forwarded", provider === "claude" ? 1 : 2)
+    }
     await waitForHistoryOutput(client, sessionId, attachment.id, agent.id, charioxMarker)
 
     succeeded = true

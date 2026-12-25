@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
+import { ActionButton } from "../../../design-system/ActionButton.js"
 import { memo, useRef } from "react"
 import { type PhoneContact } from "@chariox/terminal-domain"
 import { formatDialNumber, matchContactForNumber, normalizeDialNumber } from "@chariox/terminal-domain/phone"
@@ -41,15 +42,14 @@ export const PhoneDialpad = memo(function PhoneDialpad({
             }}
           />
           {value.length > 0 ? (
-            <button
-              type="button"
-              className="button-secondary"
+            <ActionButton
+              kind="secondary"
               aria-label="Delete last digit"
               data-action="phone-backspace"
               onClick={() => onChange(value.slice(0, -1))}
             >
               <Icon name="backspace" />
-            </button>
+            </ActionButton>
           ) : null}
         </div>
         <div className="phone-dial-match" data-phone-dial-match>
@@ -60,9 +60,7 @@ export const PhoneDialpad = memo(function PhoneDialpad({
       <PhoneKeypad mode="dial" press={digit => onChange(value + digit)} />
 
       <div className="phone-dial-actions">
-        <button
-          type="button"
-          className="button-success"
+        <ActionButton kind="success"
           data-solid="true"
           aria-label={busy ? "Calling…" : "Call"}
           data-action="phone-place-call"
@@ -70,7 +68,7 @@ export const PhoneDialpad = memo(function PhoneDialpad({
           onClick={() => onCall(normalized)}
         >
           <Icon name="phone" />
-        </button>
+        </ActionButton>
       </div>
     </div>
   )

@@ -1,16 +1,20 @@
 import { runtimeCardCopySource, runtimeCardTypesSource } from '../lib/runtime-card-types.mjs'
 import { productionSource } from '../lib/rust-production-source.mjs'
 
-const root = 'apps/kernel/src/'
-const registration = `${root}runtime/state/runtime_interaction_owned_state/`
-const session = `${root}session/runtime_session.rs`
-const pendingStore = `${root}runtime/state/pending_runtime_state.rs`
+const KERNEL_SRC_RE = /^apps\/kernel\/(?:[^/]+\/)?src\//
+const roots = ['apps/kernel/src/', 'apps/kernel/base/src/', 'apps/kernel/device/src/', 'apps/kernel/state/src/']
+const inBothRoots = rel => roots.map(r => `${r}${rel}`)
+const registrationFiles = name => inBothRoots(`runtime/state/runtime_interaction_owned_state/${name}`)
+const sessionFiles = inBothRoots('session/runtime_session.rs')
+const pendingStoreFiles = inBothRoots('runtime/state/pending_runtime_state.rs')
 const boundaries = [
-  [/\bLiveRoomInteraction\s*::\s*admitted\s*\(/g, new Set([`${registration}card_registry.rs`])],
-  [/\.\s*(?:add_active_interaction|insert_interaction)\s*\(/g, new Set([session, `${registration}registration.rs`])],
-  [/\bactive_interactions\s*\.\s*push\s*\(/g, new Set([session])],
-  [/\bPendingInteraction\s*\{/g, new Set([pendingStore, ...['registration', 'kernel_wide', 'user_domain'].map(file => `${registration}${file}.rs`)])],
+  [/\bLiveRoomInteraction\s*::\s*admitted\s*\(/g, new Set(registrationFiles('card_registry.rs'))],
+  [/\.\s*(?:add_active_interaction|insert_interaction)\s*\(/g, new Set([...sessionFiles, ...registrationFiles('registration.rs')])],
+  [/\bactive_interactions\s*\.\s*push\s*\(/g, new Set(sessionFiles)],
+  [/\bPendingInteraction\s*\{/g, new Set([...pendingStoreFiles, ...['registration', 'kernel_wide', 'user_domain'].flatMap(name => registrationFiles(`${name}.rs`))])],
 ]
+const cardRegistryFiles = new Set(registrationFiles('card_registry.rs'))
+const statusSources = new Set(['provider_stall.rs', 'agent_deadline_status.rs', 'agent_task_owner_interactions.rs', 'usage_limit_interactions.rs'].flatMap(name => inBothRoots(`runtime/state/${name}`)))
 
 const typesFile = 'docs/runtime-card-types.json'
 const decisionsFile = 'docs/card-decisions.json'
@@ -68,9 +72,9 @@ export default {
   scan(ctx) {
     const findings = registrations(ctx)
     for (const file of ctx.files) {
-      if (!file.startsWith(root) || !file.endsWith('.rs')) continue
+      if (!KERNEL_SRC_RE.test(file) || !file.endsWith('.rs')) continue
       const code = productionSource(ctx.read(file) ?? '', file)
-      const constructors = file === `${registration}card_registry.rs`
+      const constructors = cardRegistryFiles.has(file)
         ? /(?:\.with_card_type|(?:InteractionSurface|Self)\s*::\s*(?:named|Card))\s*\(/g
         : /(?:\.with_card_type|InteractionSurface\s*::\s*(?:named|Card))\s*\(/g
       for (const call of code.matchAll(constructors)) {
@@ -81,7 +85,6 @@ export default {
           findings.push({ file, line: code.slice(0, call.index).split('\n').length, what: `unregistered card type ${hit[1]}` })
         }
       }
-      const statusSources = new Set(['provider_stall.rs', 'agent_deadline_status.rs', 'agent_task_owner_interactions.rs', 'usage_limit_interactions.rs'].map(name => `${root}runtime/state/${name}`))
       for (const hit of code.matchAll(/InteractionSurface\s*::\s*(?:PaneStatus|Hidden)/g)) {
         if (!statusSources.has(file)) findings.push({ file, line: code.slice(0, hit.index).split('\n').length, what: 'pane status admission belongs to its existing runtime state producer' })
       }

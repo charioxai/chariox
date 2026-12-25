@@ -10,18 +10,41 @@ use base64::Engine as _;
 use sha2::{Digest, Sha256};
 
 use super::*;
+use crate::error::DaemonError;
+use crate::local::DictationCommand;
 use crate::local::DictationModelState;
+use crate::local::DictationProvider;
+use crate::local::DictationResult;
+use crate::local::DictationStatus;
+use crate::local::DICTATION_SAMPLE_RATE_HZ;
+use chariox_kernel_base::dictation::audio::AudioError;
+use chariox_kernel_base::dictation::audio::AudioUploads;
+use chariox_kernel_base::dictation::engine::SpeechEngine;
+use chariox_kernel_base::dictation::engine::WhisperEngine;
+use std::time::Duration;
 
-const OWNER: &str = "user-a";
+pub const OWNER: &str = "user-a";
 const FAILING: &str = "fail";
 const MODEL_BYTES: &[u8] = b"pretend this is a speech model, long enough to resume in the middle";
 
-struct ScriptedEngine {
+pub struct ScriptedEngine {
     heard: Mutex<Vec<(usize, Option<String>)>>,
     choices: Mutex<Vec<crate::dictation::languages::RecognitionLanguages>>,
     text: String,
     fail: bool,
-    released: AtomicUsize,
+    pub released: AtomicUsize,
+}
+
+impl ScriptedEngine {
+    pub fn saying(text: &str) -> Self {
+        Self {
+            heard: Mutex::new(Vec::new()),
+            choices: Mutex::new(Vec::new()),
+            text: text.to_string(),
+            fail: text == FAILING,
+            released: AtomicUsize::new(0),
+        }
+    }
 }
 
 impl SpeechEngine for ScriptedEngine {
@@ -51,13 +74,13 @@ impl SpeechEngine for ScriptedEngine {
     }
 }
 
-fn scratch(name: &str) -> PathBuf {
+pub fn scratch(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("chariox-dictation-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     dir
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
+pub fn sha256_hex(bytes: &[u8]) -> String {
     Sha256::digest(bytes)
         .iter()
         .map(|byte| format!("{byte:02x}"))
@@ -75,7 +98,7 @@ fn spec_for(url: String, body: &[u8]) -> ModelSpec {
 }
 
 /// Serves `body`, honouring `Range` only when `ranges` is set. Returns the URL and the Range headers seen.
-fn serve(
+pub fn serve(
     body: &'static [u8],
     ranges: bool,
     requests: usize,
@@ -121,20 +144,14 @@ fn service(
     spec: ModelSpec,
     text: &str,
 ) -> (Arc<DictationService>, Arc<ScriptedEngine>) {
-    let engine = Arc::new(ScriptedEngine {
-        heard: Mutex::new(Vec::new()),
-        choices: Mutex::new(Vec::new()),
-        text: text.to_string(),
-        fail: text == FAILING,
-        released: AtomicUsize::new(0),
-    });
+    let engine = Arc::new(ScriptedEngine::saying(text));
     (
         DictationService::with_parts(dir.to_path_buf(), spec, engine.clone()),
         engine,
     )
 }
 
-async fn settle(service: &Arc<DictationService>) -> DictationStatus {
+pub async fn settle(service: &Arc<DictationService>) -> DictationStatus {
     for _ in 0..200 {
         let status = service.status(OWNER);
         if !matches!(status.model, DictationModelState::Downloading { .. })
@@ -151,7 +168,7 @@ fn pcm_base64(samples: usize) -> String {
     base64::engine::general_purpose::STANDARD.encode(vec![1_u8; samples * 2])
 }
 
-fn code(error: DaemonError) -> String {
+pub fn code(error: DaemonError) -> String {
     match error {
         DaemonError::RelayTransport { code, .. } => code,
         other => panic!("unexpected error {other}"),
@@ -667,7 +684,7 @@ async fn the_model_is_released_after_five_idle_minutes_even_when_transcription_f
         .err()
         .unwrap();
     assert_eq!(code(error), "dictation_transcription_failed");
-    tokio::time::sleep(RELEASE_MODEL_AFTER - Duration::from_secs(1)).await;
+    tokio::time::sleep(crate::speech_rest::SOON - Duration::from_secs(1)).await;
     assert_eq!(engine.released.load(Ordering::SeqCst), 0, "not yet idle");
     tokio::time::sleep(Duration::from_secs(2)).await;
     assert_eq!(engine.released.load(Ordering::SeqCst), 1);
@@ -1288,4 +1305,39 @@ fn whisper_multilang_collapses_monolingual_to_single_decode_and_splits_code_swit
         "Many people don't think about them. Esto parece tener sentido. The find also grants insight."
     );
     assert_eq!(switch_out.language, "es");
+}
+
+// tracker 1136: the speech library held only the build computer's instructions, and the kernel ended on other processors.
+#[test]
+fn the_speech_library_runs_the_part_for_this_processor() {
+    let part = engine::speech_processor();
+    // What the part that really runs was compiled with, in its own words ("AVX2 = 1").
+    let runs = whisper_rs::print_system_info();
+    let has = |name: &str| runs.contains(&format!("{name} = 1"));
+    eprintln!("speech processor part: {part}; {runs}");
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        assert!(["plain", "sse42", "avx2", "avxvnni", "avx512", "avx512bf16"].contains(&part));
+        assert_eq!(has("SSE3"), part != "plain", "{part}: {runs}");
+        assert_eq!(has("AVX2"), part.starts_with("avx"), "{part}: {runs}");
+        assert_eq!(has("AVX512"), part.starts_with("avx512"), "{part}: {runs}");
+        assert_eq!(has("AVX512_BF16"), part == "avx512bf16", "{part}: {runs}");
+        // Never more than this processor has, and never the slow part where it has more.
+        assert_eq!(
+            has("AVX2"),
+            is_x86_feature_detected!("avx2")
+                && is_x86_feature_detected!("fma")
+                && is_x86_feature_detected!("bmi2")
+                && is_x86_feature_detected!("f16c")
+        );
+        if has("AVX512") {
+            assert!(is_x86_feature_detected!("avx512vnni"));
+            assert!(is_x86_feature_detected!("avx512vbmi"));
+        }
+    }
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    {
+        assert_eq!(part, "plain");
+        assert!(!has("AVX"), "{runs}");
+    }
 }

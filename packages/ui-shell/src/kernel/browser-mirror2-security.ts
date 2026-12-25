@@ -22,6 +22,7 @@ function validState(state: unknown): boolean {
 const INPUT_TYPES = new Set('text search email url number tel checkbox radio range button submit reset date time datetime-local month week color hidden file image'.split(' '))
 const MIME = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp', 'image/avif', 'image/svg+xml', 'font/woff', 'font/woff2', 'font/ttf', 'font/otf'])
 const fail = (why: string): never => { throw Error(`unsafe mirror ${why}`) }
+const isObject = (value: unknown): boolean => !!value && typeof value === 'object' && !Array.isArray(value)
 function finite(values: readonly unknown[]): boolean {
   for (let i = 0; i < values.length; i += 1) {
     const v = values[i]
@@ -92,7 +93,8 @@ export function validateMirror2Css(text: unknown): void {
 // `visited`: protocol 629 subscriptions that negotiated `visited_links` also accept an empty link href (drawn :visited).
 function validateAttrs(record: Mirror2Record, visited = false): void {
   const attrs = record.attrs
-  if (!attrs) return
+  if (attrs === undefined) return
+  if (!isObject(attrs)) fail('attribute')
   for (const name in attrs) {
     if (!Object.hasOwn(attrs, name)) continue
     const value = attrs[name]
@@ -159,6 +161,7 @@ export function decodeMirror2Records(rows: unknown, context: string | null): Mir
 // Stylesheet digests resolve against this snapshot epoch's sheet table (the
 // texts are validated wherever they are used, like inline texts).
 export function resolveMirror2Sheets(packet: Mirror2Packet, known: Map<string, string>, retained?: ReadonlyMap<string, string>): Mirror2Packet {
+  if (!isObject(packet)) fail('packet')
   if (packet.reset) { known.clear(); for (const [digest, text] of retained ?? []) known.set(digest, text) }
   if (packet.sheets !== undefined) {
     if (!packet.sheets || typeof packet.sheets !== 'object' || Array.isArray(packet.sheets) || Object.keys(packet.sheets).length > 4096) fail('sheets')
@@ -167,16 +170,28 @@ export function resolveMirror2Sheets(packet: Mirror2Packet, known: Map<string, s
   const text = (ref: unknown): string => { if (typeof ref !== 'string' || !known.has(ref)) fail('sheet reference'); return known.get(ref as string)! }
   const sheet = (item: string | { ref: string }): string => typeof item === 'string' ? item : item && typeof item === 'object' && Object.keys(item).length === 1 ? text(item.ref) : fail('sheet reference')
   const record = (r: Mirror2Record): Mirror2Record => {
+    if (!isObject(r)) fail('node')
+    if (r.adopted !== undefined && !Array.isArray(r.adopted)) fail('adopted')
     if (r.css_ref === undefined && !r.adopted?.some(item => typeof item !== 'string')) return r
     const { css_ref, ...rest } = r
     return { ...rest, ...(css_ref !== undefined ? { css: text(css_ref) } : {}), ...(r.adopted ? { adopted: r.adopted.map(sheet) } : {}) }
   }
   const { sheets: _sheets, ...out } = packet
-  if (packet.nodes) out.nodes = packet.nodes.map(record)
-  if (packet.ops) out.ops = packet.ops.map(op => op.op === 'children' ? { ...op, nodes: op.nodes.map(record) } : op.op === 'css' && op.css_ref !== undefined ? { op: 'css', id: op.id, css: text(op.css_ref) } : op.op === 'adopted' ? { ...op, sheets: op.sheets.map(sheet) } : op)
+  if (packet.nodes !== undefined) {
+    if (!Array.isArray(packet.nodes)) fail('snapshot')
+    out.nodes = packet.nodes.map(record)
+  }
+  if (packet.ops !== undefined) {
+    if (!Array.isArray(packet.ops)) fail('ops')
+    out.ops = packet.ops.map(op => {
+      if (!isObject(op) || op.op === 'children' && !Array.isArray(op.nodes) || op.op === 'adopted' && !Array.isArray(op.sheets)) fail('op')
+      return op.op === 'children' ? { ...op, nodes: op.nodes.map(record) } : op.op === 'css' && op.css_ref !== undefined ? { op: 'css', id: op.id, css: text(op.css_ref) } : op.op === 'adopted' ? { ...op, sheets: op.sheets.map(sheet) } : op
+    })
+  }
   return out
 }
 export function decodeMirror2Packet(packet: Mirror2Packet): Mirror2Packet {
+  if (!isObject(packet)) fail('packet')
   const decoded = { ...packet }
   if (packet.nodes !== undefined) decoded.nodes = decodeMirror2Records(packet.nodes, null)
   if (packet.ops !== undefined) { if (!Array.isArray(packet.ops)) fail('ops'); decoded.ops = packet.ops.map(op => op?.op === 'children' ? { ...op, nodes: decodeMirror2Records(op.nodes, op.id) } : op) }
@@ -204,7 +219,7 @@ export function validateMirror2Record(record: Mirror2Record, visited = false): v
   if (record.res !== undefined && !/^r[0-9]{1,9}$/.test(record.res)) fail('resource')
   if (record.scroll !== undefined && (!Array.isArray(record.scroll) || record.scroll.length !== 2 || !finite(record.scroll))) fail('scroll')
   if (record.size !== undefined && (!Array.isArray(record.size) || record.size.length !== 2 || !finite(record.size))) fail('geometry')
-  if (record.form !== undefined && (typeof record.form.value !== 'string' || record.form.value.length > 65536 || typeof record.form.checked !== 'boolean' || !Number.isInteger(record.form.selected_index))) fail('form')
+  if (record.form !== undefined && (!isObject(record.form) || typeof record.form.value !== 'string' || record.form.value.length > 65536 || typeof record.form.checked !== 'boolean' || !Number.isInteger(record.form.selected_index))) fail('form')
   if (record.adopted !== undefined) { if (!Array.isArray(record.adopted) || record.adopted.length > 256 || record.kind !== 'document' && record.kind !== 'shadow') fail('adopted'); record.adopted.forEach(validateMirror2Css) }
   if (record.kind === 'mask') {
     if (record.text !== undefined || record.res !== undefined || record.form !== undefined || record.css !== undefined || !record.size) fail('protected payload')
@@ -256,12 +271,13 @@ function validateOp(op: Mirror2Op, known: (id: string) => Mirror2Record | undefi
     case 'state': if (!validState(op.state) || known(op.id) && known(op.id)!.kind !== 'element') fail('op'); break
     case 'fragment': if (!validFragment(op.fragment) || known(op.id) && known(op.id)!.kind !== 'document') fail('op'); break
     case 'fonts': if (Object.keys(op).some(key => !['op', 'id', 'required', 'absent'].includes(key)) || op.absent !== undefined && (!Array.isArray(op.absent) || op.absent.length > 64 || new Set(op.absent).size !== op.absent.length || op.absent.some(value => typeof value !== 'string' || !/^[^\x00-\x1f"'\\{}<>;`]{1,128}$/.test(value))) || known(op.id)?.kind !== 'document' || op.required !== null && (!Array.isArray(op.required) || op.required.length > 128 || new Set(op.required).size !== op.required.length || op.required.some(value => typeof value !== 'string' || !/^[a-f0-9]{64}$/.test(value)))) fail('fonts'); break
+    case 'gutter': if (!Number.isFinite(op.width) || op.width < 0 || op.width > 256 || !Array.isArray(op.hidden) || op.hidden.length !== 2 || op.hidden.some(axis => typeof axis !== 'boolean') || known(op.id)?.kind !== 'document') fail('op'); break
     default: fail('op')
   }
 }
 // Protocol 629: a live-resized Tab is laid out at the person's browser area, up to the largest kernel page bound (BH: 3840 per side).
 export function validateMirror2Packet(packet: Mirror2Packet, previous: ReadonlyMap<string, Mirror2Record>, visited = false): void {
-  if (packet.wire !== 2 || !Number.isSafeInteger(packet.sequence) || packet.sequence <= 0 || !layoutSize(packet.css_width, 320, 3840) || !layoutSize(packet.css_height, 200, 3840) || packet.css_width * packet.css_height > 3840 * 2400 || packet.device_scale_factor !== 1 && packet.device_scale_factor !== 2 || !Array.isArray(packet.resources) || !Array.isArray(packet.tiles) || packet.resources.length > 4096 || packet.tiles.length > 256) throw Error('mirror packet bounds')
+  if (!isObject(packet) || packet.wire !== 2 || !Number.isSafeInteger(packet.sequence) || packet.sequence <= 0 || !layoutSize(packet.css_width, 320, 3840) || !layoutSize(packet.css_height, 200, 3840) || packet.css_width * packet.css_height > 3840 * 2400 || packet.device_scale_factor !== 1 && packet.device_scale_factor !== 2 || !Array.isArray(packet.resources) || !Array.isArray(packet.tiles) || packet.resources.length > 4096 || packet.tiles.length > 256) throw Error('mirror packet bounds')
   if (packet.focus_visible !== undefined && typeof packet.focus_visible !== 'boolean' || packet.page_wheel !== undefined && typeof packet.page_wheel !== 'boolean' || packet.media_playing !== undefined && typeof packet.media_playing !== 'boolean' || packet.snapshot_complete !== undefined && typeof packet.snapshot_complete !== 'boolean' || packet.snapshot_viewport_complete !== undefined && typeof packet.snapshot_viewport_complete !== 'boolean') fail('header')
   if (packet.font_failures !== undefined && (!Array.isArray(packet.font_failures) || packet.font_failures.length > 128 || new Set(packet.font_failures).size !== packet.font_failures.length || packet.font_failures.some(value => typeof value !== 'string' || !/^[a-f0-9]{64}$/.test(value)))) fail('header')
   if (!Array.isArray(packet.scroll) || packet.scroll.length !== 2 || !finite(packet.scroll) || packet.focused !== null && !id.test(packet.focused) || packet.fragment !== undefined && packet.fragment !== null && (typeof packet.fragment !== 'string' || packet.fragment.length > 2048)) fail('header')
@@ -271,16 +287,17 @@ export function validateMirror2Packet(packet: Mirror2Packet, previous: ReadonlyM
   const fresh = new Map<string, Mirror2Record>()
   const known = (key: string): Mirror2Record | undefined => fresh.get(key) ?? (packet.reset ? undefined : previous.get(key))
   if (packet.reset) {
-    if (!Array.isArray(packet.nodes) || !packet.nodes.length || packet.nodes.length > 200000 || packet.nodes[0]!.kind !== 'document' || packet.nodes[0]!.parent !== null || packet.root !== packet.nodes[0]!.id) fail('snapshot')
+    if (!Array.isArray(packet.nodes) || !packet.nodes.length || packet.nodes.length > 200000 || !isObject(packet.nodes[0]) || packet.nodes[0]!.kind !== 'document' || packet.nodes[0]!.parent !== null || packet.root !== packet.nodes[0]!.id) fail('snapshot')
     validateTree(packet.nodes!, () => undefined, null, visited)
     for (const record of packet.nodes!) fresh.set(record.id, record)
   }
+  if (packet.ops !== undefined && !Array.isArray(packet.ops)) fail('ops')
   for (const op of packet.ops ?? []) { validateOp(op, known, visited); if (op.op === 'children') for (const record of op.nodes) fresh.set(record.id, record) }
   // A slice: offset/total in base64 characters (4-aligned), the whole within the resource bound.
   const slice = (r: typeof packet.resources[number]): boolean => r.offset === undefined && r.total === undefined || Number.isSafeInteger(r.offset) && Number.isSafeInteger(r.total) && r.offset! >= 0 && r.offset! % 4 === 0 && r.data_base64.length > 0 && r.offset! + r.data_base64.length <= r.total! && r.total! <= 6 * 1024 * 1024
   // A retained font carries its digest alone.
   const retained = (r: typeof packet.resources[number]): boolean => r.retained === undefined || r.retained === true && r.data_base64 === '' && r.offset === undefined && r.total === undefined && r.mime_type.startsWith('font/')
-  for (const resource of packet.resources) if (!/^r[0-9]{1,9}$/.test(resource.key) || !/^[a-f0-9]{64}$/.test(resource.resource_id) || !MIME.has(resource.mime_type) || typeof resource.data_base64 !== 'string' || !retained(resource) || resource.data_base64.length > 6 * 1024 * 1024 || !slice(resource)) throw Error('executable/oversized mirror resource')
-  for (const tile of packet.tiles) if (!id.test(tile.node_id) || !finite([tile.x, tile.y, tile.width, tile.height]) || tile.width <= 0 || tile.height <= 0 || typeof tile.data_base64 !== 'string' || tile.data_base64.length > 8 * 1024 * 1024 || known(tile.node_id) && known(tile.node_id)!.kind !== 'tile') throw Error('invalid mirror tile')
-  if (packet.selection) { const s = packet.selection; if (!id.test(s.anchor_id) || !id.test(s.focus_id) || !Number.isInteger(s.anchor_offset) || !Number.isInteger(s.focus_offset) || s.anchor_offset < 0 || s.focus_offset < 0) fail('selection') }
+  for (const resource of packet.resources) if (!isObject(resource) || !/^r[0-9]{1,9}$/.test(resource.key) || !/^[a-f0-9]{64}$/.test(resource.resource_id) || !MIME.has(resource.mime_type) || typeof resource.data_base64 !== 'string' || !retained(resource) || resource.data_base64.length > 6 * 1024 * 1024 || !slice(resource)) throw Error('executable/oversized mirror resource')
+  for (const tile of packet.tiles) if (!isObject(tile) || !id.test(tile.node_id) || !finite([tile.x, tile.y, tile.width, tile.height]) || tile.width <= 0 || tile.height <= 0 || typeof tile.data_base64 !== 'string' || tile.data_base64.length > 8 * 1024 * 1024 || known(tile.node_id) && known(tile.node_id)!.kind !== 'tile') throw Error('invalid mirror tile')
+  if (packet.selection !== undefined && packet.selection !== null) { const s = packet.selection; if (!isObject(s) || !id.test(s.anchor_id) || !id.test(s.focus_id) || !Number.isInteger(s.anchor_offset) || !Number.isInteger(s.focus_offset) || s.anchor_offset < 0 || s.focus_offset < 0) fail('selection') }
 }

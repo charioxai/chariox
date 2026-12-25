@@ -435,3 +435,107 @@ test("offlineMachines breaks equal lastSeenMs ties deterministically by name the
     [["mac", "m-a"], ["mac", "m-b"], ["zebra", "m-z"]],
   )
 })
+
+test("row 1881: ListRemoteMachines refused with device_locked recovers immediately on unlock, while permanent refusal stays refused", async () => {
+  const timers = manualTimers()
+  const directory = new FakeDirectory()
+  directory.entries = [entry("phone", { machineId: "m-phone" })]
+  let locked = true
+  let listCalls = 0
+  const links = new Map<string, FakeLink>()
+  const navigator = startNavigator({
+    directory,
+    schedule: timers.schedule,
+    openKernelLink: id => {
+      const link = new FakeLink(id)
+      link.machinesAnswer = () => {
+        listCalls += 1
+        if (locked) {
+          return Object.assign(new KernelRefusal("This device is locked. Enter your PIN to unlock."), { code: "device_locked", retryable: false })
+        }
+        return { RemoteMachinesListed: { machines: [machine("m-phone"), machine("m-mac")], offline_machines: [] } }
+      }
+      links.set(id, link)
+      return link
+    },
+  })
+  try {
+    await settle()
+    const link = links.get("phone")!
+    link.setStatus({ state: "ready", protocol: 1051 })
+    await settle()
+    assert.equal(listCalls, 1, "initial read tried once while locked")
+    assert.equal(navigator.machines.get().phase, "unknown", "machine list stays unknown while locked")
+
+    // Advancing time while still locked must not poll ListRemoteMachines.
+    timers.fire(); await settle()
+    assert.equal(listCalls, 1, "device_locked must not spin-retry ListRemoteMachines while locked")
+
+    // Unlock arrives on the single resource feed (device_area { area: "lock" }).
+    locked = false
+    link.emit({
+      event: "kernel_resource_changed",
+      resource: "device_area",
+      params: { area: "lock" },
+      revision: "lock-2",
+      body: {
+        snapshot: {
+          data: {
+            result: {
+              op: "lock",
+              lock: {
+                pin_configured: true,
+                locked: false,
+                chariox_locked: false,
+                shell_locked: false,
+                screen_blanked: false,
+                failed_attempts: 0,
+                enforced_for_client: true,
+              },
+            },
+          },
+        },
+      },
+    } as never)
+    await settle()
+    assert.equal(listCalls, 2, "unlock immediately retries ListRemoteMachines")
+    assert.equal(navigator.machines.get().phase, "known")
+    assert.equal(machinePresence(navigator.machines.get(), "m-mac"), "online")
+  } finally { await navigator.close() }
+
+  // A permanent non-lock refusal (e.g. collaborator) must remain refused after an unlock event.
+  const permTimers = manualTimers()
+  const permDirectory = new FakeDirectory()
+  permDirectory.entries = [entry("guest", { machineId: "m-guest" })]
+  let permCalls = 0
+  const permLinks = new Map<string, FakeLink>()
+  const permNav = startNavigator({
+    directory: permDirectory,
+    schedule: permTimers.schedule,
+    openKernelLink: id => {
+      const link = new FakeLink(id)
+      link.machinesAnswer = () => {
+        permCalls += 1
+        return Object.assign(new KernelRefusal("user `viewer` cannot perform `list machines`"), { code: "permission_denied", retryable: false })
+      }
+      permLinks.set(id, link)
+      return link
+    },
+  })
+  try {
+    await settle()
+    const link = permLinks.get("guest")!
+    link.setStatus({ state: "ready", protocol: 1051 })
+    await settle()
+    assert.equal(permCalls, 1)
+    link.emit({
+      event: "kernel_resource_changed",
+      resource: "device_area",
+      params: { area: "lock" },
+      revision: "lock-2",
+      body: { snapshot: { data: { result: { op: "lock", lock: { pin_configured: false, locked: false, chariox_locked: false, shell_locked: false, screen_blanked: false, failed_attempts: 0, enforced_for_client: false } } } } },
+    } as never)
+    await settle()
+    assert.equal(permCalls, 1, "non-lock permanent refusal must not retry on unlock")
+  } finally { await permNav.close() }
+})

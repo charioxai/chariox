@@ -34,9 +34,9 @@ function hasFlag(flag) {
   return process.argv.includes(flag);
 }
 
-// Mail and Calendar use the same signed v2 bundle layout and build pipeline.
+// Mail, Calendar and Music use the same signed v2 bundle layout and build pipeline.
 const appName = argValue('--app') || 'mail';
-if (!['mail', 'calendar'].includes(appName)) throw new Error('Expected --app mail or calendar');
+if (!['mail', 'calendar', 'music'].includes(appName)) throw new Error('Expected --app mail, calendar or music');
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
 function listStageFilesSorted(dir, prefix = '') {
@@ -226,9 +226,9 @@ async function main() {
 }
 
 function resolveKernelProtocolVersion() {
-  const typesRs = fs.readFileSync(path.join(repoRoot, 'apps/kernel/src/local/api/types.rs'), 'utf8');
+  const typesRs = fs.readFileSync(path.join(repoRoot, 'apps/kernel/base/src/local/api/types.rs'), 'utf8');
   const match = /^pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = (\d+);$/m.exec(typesRs);
-  if (!match) throw new Error('Could not read LOCAL_DAEMON_PROTOCOL_VERSION from apps/kernel/src/local/api/types.rs');
+  if (!match) throw new Error('Could not read LOCAL_DAEMON_PROTOCOL_VERSION from apps/kernel/base/src/local/api/types.rs');
   return match[1];
 }
 
@@ -276,7 +276,8 @@ async function buildSelfContainedView(appSrc, esbuild) {
     throw new Error('esbuild produced no bundled App UI script');
   }
   const stylesCss = fs.readFileSync(path.join(appSrc, 'ui/styles.css'), 'utf8');
-  const phoneCss = fs.readFileSync(path.join(appSrc, 'ui/phone.css'), 'utf8');
+  const phonePath = path.join(appSrc, 'ui/phone.css');
+  const phoneCss = fs.existsSync(phonePath) ? fs.readFileSync(phonePath, 'utf8') : '';
   const minifiedCss = await esbuild.transform(`${stylesCss}\n${phoneCss}`, {
     loader: 'css',
     minify: true,

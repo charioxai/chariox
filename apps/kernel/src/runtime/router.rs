@@ -40,6 +40,7 @@ mod local_page_sign_in;
 pub(crate) mod local_ui_state;
 mod managed_context_bridge;
 mod pane_feed;
+mod person_contacts;
 pub(crate) mod person_doc;
 mod session_view;
 pub(crate) use managed_context_bridge::{
@@ -63,10 +64,9 @@ mod runtime_tool_bridge;
 mod service_parity;
 mod skills_v2_dispatch;
 mod slice_relay_token_bridge;
+#[cfg(test)]
+pub(in crate::runtime) use slice_relay_token_bridge::ManagedSliceRelayIdentity;
 pub(crate) use slice_relay_token_bridge::ManagedSliceRelayTokenInstallRequest;
-pub(in crate::runtime) use slice_relay_token_bridge::{
-    managed_slice_relay_identity_from_environment, ManagedSliceRelayIdentity,
-};
 mod archived_rooms;
 mod provider_discovery;
 mod provider_updates;
@@ -78,7 +78,7 @@ mod voice_slices;
 pub(crate) const INTERACTIVE_COMMAND_QUEUE_LIMIT: usize = 128;
 
 #[derive(Clone)]
-pub(crate) struct CommandRouter {
+pub struct CommandRouter {
     /// Keeps the host App calls reach the kernel through alive as long as this router.
     #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
     _routing_host: Arc<crate::runtime::app_event_routing_broker::RoutingHost>,
@@ -106,6 +106,7 @@ pub(crate) struct CommandRouter {
     provider_run_projection: ProviderRunProjectionStore,
     provider_process_projection: ProviderProcessProjectionStore,
     credential_enrollment_control: CredentialEnrollmentControl,
+    account_approvals: crate::runtime::account_join::AccountApprovals,
     provider_account_profiles: crate::account_profile::ProviderAccountProfileRegistry,
     managed_context_transfers: crate::managed_context::transfer::ManagedContextTransferStore,
     managed_context_outbound:
@@ -131,6 +132,39 @@ pub(crate) struct CommandRouter {
     local_ui_terminals: Arc<std::sync::Mutex<std::collections::HashMap<String, usize>>>,
 }
 
+impl crate::runtime::state::JobRouterPort for CommandRouter {
+    fn kernel_gateway(&self) -> &Arc<crate::runtime::kernel_gateway::KernelGateway> {
+        CommandRouter::kernel_gateway(self)
+    }
+
+    fn origin_grant(
+        &self,
+        origin: crate::runtime::kernel_gateway::Origin,
+        kernel: &str,
+    ) -> Arc<dyn crate::room_exec::gateway_placement::GrantedSend> {
+        Arc::new(crate::room_exec::origin_grant::OriginGrant::new(
+            self.clone(),
+            origin,
+            kernel,
+        ))
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
+#[cfg(test)]
+impl CommandRouter {
+    pub(crate) async fn send_now_order_for_test(
+        &self,
+        agent_id: &str,
+    ) -> tokio::sync::mpsc::UnboundedReceiver<String> {
+        self.agent_runtime.send_now_order_for_test(agent_id).await
+    }
+}
+
+#[cfg(feature = "test-group-runtime")]
 #[cfg(test)]
 mod tests {
     mod agent_deadline_owner;
@@ -142,7 +176,9 @@ mod tests {
     mod local_ui_state;
     mod metaagent_task_owner;
     mod native_interaction_owner;
+    mod native_provider_server;
     mod person_assets;
+    mod person_contacts;
     mod person_doc;
     mod prompt_input_history_owner;
     mod provider_run_read_owner;
@@ -269,8 +305,11 @@ mod tests {
     mod app_capability_grants;
     #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
     mod app_open;
+    #[cfg(unix)]
+    mod app_sign_in;
     #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
     mod app_tools;
+    mod assistant_authority;
     mod assistants;
     mod browser_import;
     mod credential_enrollment;
@@ -308,6 +347,7 @@ mod tests {
     mod user_app_views;
     // Kernel resource telemetry reads /proc; other platforms report it as unsupported.
     mod agent_workflow;
+    mod app_sound;
     // Device services are Linux services; other platforms answer every area as absent.
     mod archived_rooms;
     mod call_agent;

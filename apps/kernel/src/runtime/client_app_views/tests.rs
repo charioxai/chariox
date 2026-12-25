@@ -1,11 +1,15 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 use super::*;
+#[allow(unused_imports)]
+use crate::app::DaemonAppUpperExt as _;
 use crate::durable_state::{
     app_installation_staging::AppVerifiedInstallationMutation as Install,
     app_publishers::AppPublisherMutation,
     apps::{AppRegistryMutation, AppRegistryOutcome},
 };
+#[allow(unused_imports)]
+use crate::runtime::state::DaemonAppStateExt as _;
 use chariox_app_runtime::{
     installation::{CapabilityApproval, CapabilityDecision, VerifiedInstallCandidate},
     publisher_trust::TrustDecision,
@@ -1923,7 +1927,7 @@ fn manifest_cannot_declare_its_own_tier() {
         let mut value = serde_json::json!({
             "schema": "chariox.app.v2", "appId": "com.example.forged", "version": "1.0.0",
             "publisher": {"id": "com.chariox", "keyId": "builtin-1", "name": "Chariox"},
-            "appContractVersion": 2, "resourcePolicy": "chariox.app.resources.v1",
+            "appContractVersion": 3, "resourcePolicy": "chariox.app.resources.v1",
             "requiredFeatures": ["wasm-component"], "runtime": {"engine": "wasm", "component": "runtime/app.wasm"},
             "build": {"language": "fixture", "toolchain": "fixture", "sdkVersion": "1.0.0"},
             "ui": {"entry": "ui/index.html"}, "capabilities": {}

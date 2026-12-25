@@ -90,6 +90,7 @@ pub(super) async fn send_outgoing_reply(
     })
 }
 
+#[cfg(feature = "test-group-surface")]
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // A workflow window opened with no Room in focus: the empty canvas, with its Room chosen on it the way New Room chooses its
 // machine. Nothing is guessed: the workflow is created only in the Room the person picks.
+import { SettingButton } from "../../design-system/SettingButton.js"
 import { useEffect, useRef, useState, memo } from "react"
 import type { KernelId, OutlineKernel } from "@chariox/terminal-domain"
 
@@ -73,9 +74,9 @@ export const NewWorkflowCanvas = memo(function NewWorkflowCanvas({ kernels, crea
     return () => host.removeEventListener("workflow-command", onCommand)
   })
   return <section ref={canvasRef} className="workspace-surface workspace-workflow new-workflow-surface" aria-label="Empty workflow canvas" data-new-workflow-canvas>
-    <ActionControl action="workflow.choose_room"><button type="button" className="prompt-setting prompt-setting-machine" data-new-workflow-room aria-label="Room: choose where this workflow lives" aria-haspopup="menu" aria-expanded={menu !== null} aria-busy={creating || undefined} disabled={creating} onClick={event => setMenu(menu ? null : event.currentTarget)}>
+    <ActionControl action="workflow.choose_room"><SettingButton className="prompt-setting-machine" data-new-workflow-room aria-label="Room: choose where this workflow lives" aria-haspopup="menu" aria-expanded={menu !== null} aria-busy={creating || undefined} disabled={creating} onClick={event => setMenu(menu ? null : event.currentTarget)}>
       <Icon name="room" /><span>Room</span>
-    </button></ActionControl>
+    </SettingButton></ActionControl>
     {menu ? <OptionChooser anchor={menu} label="Choose Room" choices={[...rooms, { value: newRoomChoice, label: "New Room…" }]} selected="" onClose={() => setMenu(null)} onChoose={choose} /> : null}
   </section>
 })

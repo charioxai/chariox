@@ -476,8 +476,8 @@ export const freeformMarkdownStyles = `
 }
 
 .freeform-tool-patch .freeform-diff {
-  border: var(--freeform-output-frame-border);
-  border-radius: var(--freeform-output-frame-radius);
+  border: unset;
+  border-radius: unset;
   background: color-mix(in srgb, var(--brand-black) 88%, var(--surface) 12%);
 }
 

@@ -8,6 +8,7 @@ use crate::local::{
 mod account_kernels;
 mod account_limits;
 mod agent_deadline;
+mod agent_instructions;
 mod agent_lifecycle;
 mod agent_liveness;
 mod agent_max_context;
@@ -17,6 +18,7 @@ mod agent_workflow;
 mod aggregate_agent_model;
 mod app_accounts;
 mod app_agent_permissions;
+mod app_agent_rules;
 mod app_confirmation;
 mod app_dev_push;
 mod app_dev_register;
@@ -25,7 +27,6 @@ mod app_events;
 mod app_fetch;
 mod app_install;
 mod app_publisher;
-mod app_standing;
 mod app_view_inspection;
 mod apps;
 mod archived_rooms;
@@ -74,6 +75,7 @@ mod native_spawn_slice;
 mod notes;
 mod panes_history;
 mod peer_workflow_start;
+mod person_contacts;
 mod program_stdin;
 mod project_environment;
 mod prompt_receipts;
@@ -165,6 +167,7 @@ fn history_page_entry(
     }
 }
 
+mod native_provider_server;
 mod owner_handoff;
 mod relay_transport;
 mod room_list_workspace;
@@ -189,6 +192,7 @@ mod vault_secret;
 mod vault_unlock;
 mod vault_use;
 
+mod account_join;
 mod agent_release_notes;
 mod async_questions;
 mod component_updates;

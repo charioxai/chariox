@@ -6,8 +6,8 @@ import { productionSource } from '../lib/rust-production-source.mjs'
 // The files that execute read-only requests: history, outline, transcript and prompt-history reads, and the session
 // read controls (list, resolve, state, inspection). Add a file here when a new read request gets its own executor.
 export const READ_PATHS = [
-  'apps/kernel/src/runtime/history_executor.rs',
-  'apps/kernel/src/runtime/session_read_control.rs',
+  'apps/kernel/state/src/runtime/history_executor.rs',
+  'apps/kernel/state/src/runtime/session_read_control.rs',
 ]
 // Every builder of whole-Room snapshots: session_snapshot, list_session_snapshots, resolve_session_snapshot,
 // list_session_health_snapshots, session_snapshot_without_projection_update.

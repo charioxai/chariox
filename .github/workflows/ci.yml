@@ -1,3 +1,5 @@
+# SPDX-FileCopyrightText: Chariox contributors
+# SPDX-License-Identifier: AGPL-3.0-only
 name: CI
 
 # A newer head of the same pull request replaces the run still going for the older head; runs on
@@ -184,7 +186,7 @@ jobs:
     if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
     runs-on: ${{ github.event_name == 'pull_request' && 'ubuntu-latest' || fromJSON('["self-hosted","chariox-oss-big"]') }}
     timeout-minutes: 120
-    # MP-08/MP-10: CI does not consume DWARF; compile the kernel lib test binary once and share it across shards.
+    # MP-08/MP-10: CI does not consume DWARF; compile the kernel lib test binaries once and share them across legs.
     env:
       CARGO_PROFILE_DEV_DEBUG: 0
       CARGO_PROFILE_TEST_DEBUG: 0
@@ -254,12 +256,14 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - label: kernel library 1 of 3
-            shard: 0
-          - label: kernel library 2 of 3
-            shard: 1
-          - label: kernel library 3 of 3
-            shard: 2
+          - label: kernel state crate
+            target: state
+          - label: kernel library (state group)
+            target: group-state
+          - label: kernel library (runtime group)
+            target: group-runtime
+          - label: kernel library (surface group)
+            target: group-surface
 
     steps:
       - name: Check out repository
@@ -302,12 +306,13 @@ jobs:
         run: |
           if [ "$(claude --version 2>/dev/null || true)" != "2.1.296 (Claude Code)" ] || \
              [ "$(codex --version 2>/dev/null || true)" != "codex-cli 0.159.3" ] || \
-             [ "$(opencode --version 2>/dev/null || true)" != "1.18.23" ]; then
-            npm install --global @anthropic-ai/claude-code@2.1.296 @openai/codex@0.159.3 opencode-ai@1.18.23
+             [ "$(opencode --version 2>/dev/null || true)" != "opencode v2.6.7" ]; then
+            npm uninstall --global opencode-ai # version 1 has the same command
+            npm install --global @anthropic-ai/claude-code@2.1.296 @openai/codex@0.159.3 @opencode/cli@2.6.7
           fi
           test "$(claude --version)" = "2.1.296 (Claude Code)"
           test "$(codex --version)" = "codex-cli 0.159.3"
-          test "$(opencode --version)" = "1.18.23"
+          test "$(opencode --version)" = "opencode v2.6.7"
 
       - name: Download kernel library test binaries
         uses: actions/download-artifact@v4
@@ -315,15 +320,46 @@ jobs:
           name: kernel-lib-bins
           path: ${{ runner.temp }}/kernel-lib-bins
 
-      - name: Test kernel library shard
+      - name: Test kernel library target
         # The kernel contains provider processes in a cgroup of its own.
-        # Reuse the prebuilt binary from rust-kernel-build instead of recompiling per shard.
+        # Reuse the prebuilt binary from rust-kernel-build instead of recompiling per leg.
         run: >-
           scripts/ci/delegated.sh python3 scripts/ci/run-rust-tests.py kernel
-          --shard "$TEST_SHARD" --shards 3 --prebuilt-dir "$RUNNER_TEMP/kernel-lib-bins"
+          --target "$TEST_TARGET" --shard 0 --shards 1 --prebuilt-dir "$RUNNER_TEMP/kernel-lib-bins"
         env:
-          TEST_SHARD: ${{ matrix.shard }}
+          TEST_TARGET: ${{ matrix.target }}
           RUST_MIN_STACK: 16777216
+
+      # Each Node release reserves memory in its own way, and people run the newest one (row 2177).
+      - name: Set up the newest Node.js release
+        if: matrix.target == 'state'
+        uses: actions/setup-node@v4
+        with:
+          node-version: latest
+
+      - name: Test the workflow compiler with the newest Node.js release
+        if: matrix.target == 'state'
+        run: |
+          bins="$RUNNER_TEMP/kernel-lib-bins"
+          read_bin() {
+            python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))[sys.argv[2]])' "$bins/manifest.json" "$1"
+          }
+          base_test_bin="$bins/$(read_bin base_test_binary)"
+          state_test_bin="$bins/$(read_bin state_test_binary)"
+          group_state_test_bin="$bins/$(read_bin group_state_test_binary)"
+          group_runtime_test_bin="$bins/$(read_bin group_runtime_test_binary)"
+          group_surface_test_bin="$bins/$(read_bin group_surface_test_binary)"
+          chmod +x "$base_test_bin" "$state_test_bin" "$group_state_test_bin" "$group_runtime_test_bin" "$group_surface_test_bin"
+          export NODE="$(command -v node)"
+          "$NODE" --version
+          (cd apps/kernel/base && ../../../scripts/ci/delegated.sh env NODE="$NODE" "$base_test_bin" workflow_code)
+          (cd apps/kernel/state && ../../../scripts/ci/delegated.sh env NODE="$NODE" "$state_test_bin" workflow_code)
+          (cd apps/kernel && ../../scripts/ci/delegated.sh env NODE="$NODE" "$group_state_test_bin" workflow_code)
+          (cd apps/kernel && ../../scripts/ci/delegated.sh env NODE="$NODE" "$group_runtime_test_bin" workflow_code)
+          (cd apps/kernel && ../../scripts/ci/delegated.sh env NODE="$NODE" "$group_surface_test_bin" workflow_code)
+        env:
+          RUST_MIN_STACK: 16777216
+          RUST_TEST_THREADS: 1
 
   rust:
     name: Rust (${{ matrix.label }})
@@ -429,14 +465,19 @@ jobs:
             sudo apt-get update && sudo apt-get install -y bubblewrap zsh
           fi
 
+      - name: Install the video package of the Kernel Browser controller tests
+        run: sudo apt-get update && sudo apt-get install -y python3-av
+
       - name: Install native display build dependencies
         # Clippy builds --all-features, which compiles the native-display C sources.
-        run: sudo apt-get install -y xvfb libx11-dev libxext-dev libxdamage-dev libxcomposite-dev libxtst-dev libx264-dev libyuv-dev libwebp-dev nasm pkg-config xz-utils
+        run: sudo apt-get install -y xvfb libx11-dev libxext-dev libxdamage-dev libxcomposite-dev libxtst-dev libx264-dev libwebp-dev nasm pkg-config xz-utils
 
       - name: Build pinned LGPL FFmpeg display codec libraries
         run: |
           bash apps/kernel/slice-linux-docker/display-codecs/build-ffmpeg.sh --output "$RUNNER_TEMP/display-codecs"
+          bash apps/kernel/slice-linux-docker/display-codecs/build-libyuv.sh --output "$RUNNER_TEMP/display-codecs"
           echo "CHARIOX_NATIVE_DISPLAY_INCLUDE=$RUNNER_TEMP/display-codecs/include:/usr/include" >> "$GITHUB_ENV"
+          echo "CHARIOX_NATIVE_DISPLAY_LIB=$RUNNER_TEMP/display-codecs/lib:/usr/lib/x86_64-linux-gnu" >> "$GITHUB_ENV"
           echo "CHARIOX_BROWSER_DISPLAY_CODEC_DIR=$RUNNER_TEMP/display-codecs/lib" >> "$GITHUB_ENV"
 
       - name: Allow unprivileged user namespaces for Bubblewrap
@@ -463,7 +504,7 @@ jobs:
       - name: Client protocol conformance gate
         if: matrix.suite == 'workspace' && matrix.part == 'checks'
         # The kernel contains provider processes in a cgroup of its own.
-        run: scripts/ci/delegated.sh cargo test -p chariox-kernel client_protocol_conformance -- --nocapture
+        run: scripts/ci/delegated.sh cargo test --locked -p chariox-kernel --no-default-features --features test-group-surface client_protocol_conformance -- --nocapture
 
       - name: Release session project assignment regression
         if: matrix.suite == 'workspace' && matrix.part == 'release'
@@ -476,18 +517,17 @@ jobs:
         run: |
           node --test scripts/clippy-changed-lines-gate.test.mjs
           node scripts/clippy-changed-lines-gate.mjs
-        env:
-          CHARIOX_NATIVE_DISPLAY_LIB: /usr/lib/x86_64-linux-gnu
 
       - name: Kernel library with the off-Linux device module
         if: matrix.suite == 'workspace' && matrix.part == 'checks'
-        # macOS and Windows build apps/kernel/src/device/unsupported.rs instead of
+        # macOS and Windows build apps/kernel/device/src/device/unsupported.rs instead of
         # device/mod.rs; this cfg selects it on Linux, so a method the shared code
         # calls but only the Linux module has fails here, not first on a Mac.
         # -D warnings also holds that module free of code only Linux uses; the
         # rest of the kernel's off-Linux warnings need a real Mac to see.
+        # The tests are checked too, so they still compile on a Mac.
         # Its own target dir keeps the different RUSTFLAGS out of the cached one.
-        run: cargo check --locked -p chariox-kernel --lib
+        run: cargo check --locked -p chariox-kernel-base -p chariox-kernel-device -p chariox-kernel-state -p chariox-kernel --lib --tests
         env:
           RUSTFLAGS: --cfg chariox_device_unsupported -D warnings
           CARGO_TARGET_DIR: ${{ runner.temp }}/device-unsupported-target
@@ -496,19 +536,20 @@ jobs:
         run: |
           if [ "$(claude --version 2>/dev/null || true)" != "2.1.296 (Claude Code)" ] || \
              [ "$(codex --version 2>/dev/null || true)" != "codex-cli 0.159.3" ] || \
-             [ "$(opencode --version 2>/dev/null || true)" != "1.18.23" ]; then
-            npm install --global @anthropic-ai/claude-code@2.1.296 @openai/codex@0.159.3 opencode-ai@1.18.23
+             [ "$(opencode --version 2>/dev/null || true)" != "opencode v2.6.7" ]; then
+            npm uninstall --global opencode-ai # version 1 has the same command
+            npm install --global @anthropic-ai/claude-code@2.1.296 @openai/codex@0.159.3 @opencode/cli@2.6.7
           fi
           test "$(claude --version)" = "2.1.296 (Claude Code)"
           test "$(codex --version)" = "codex-cli 0.159.3"
-          test "$(opencode --version)" = "1.18.23"
+          test "$(opencode --version)" = "opencode v2.6.7"
 
       - name: Test workspace packages and kernel integration
         if: matrix.suite == 'workspace' && matrix.part == 'tests'
         # The kernels these tests start contain provider processes in a cgroup of their own.
         run: >-
           scripts/ci/delegated.sh python3 scripts/ci/run-rust-tests.py workspace
-          --workspace-command cargo test --workspace --exclude chariox-kernel --locked --no-fail-fast
+          --workspace-command cargo test --workspace --exclude chariox-kernel --exclude chariox-kernel-state --locked --no-fail-fast
         env:
           RUST_MIN_STACK: 16777216
 
@@ -522,4 +563,9 @@ jobs:
         env:
           CHARIOX_BROWSER_DISPLAY_SOFTWARE: '1'
           CHARIOX_BROWSER_DISPLAY_SOFTWARE_ENCODER: libx264
-          CHARIOX_NATIVE_DISPLAY_LIB: /usr/lib/x86_64-linux-gnu
+
+      - name: Kernel Browser controller tests
+        if: ${{ !cancelled() && matrix.suite == 'display' }}
+        # Row 1664: the controller's own tests need no browser, but no job ran them, so 15 of them stayed red
+        # through several landings. They run here for the codec libraries and the user namespaces of this job.
+        run: node --test --test-concurrency=4 --test-timeout=120000 apps/kernel/slice-linux-docker/docker/kernel-browser*.test.mjs

@@ -108,7 +108,7 @@ test("MP-08/MP-10/MP-11 attached recovery opens visible choices and retains the 
 
 // Exercise the exact strings emitted by kernel admission, rather than stale copies.
 test("MP-08/MP-10/MP-11 current kernel admission refusals retain recovery actions", async () => {
-  const source = readFileSync(new URL("../../kernel/src/error/actionable_refusals.rs", import.meta.url), "utf8")
+  const source = readFileSync(new URL("../../kernel/base/src/error/actionable_refusals.rs", import.meta.url), "utf8")
   const h = await createTestRenderer({width:100,height:40,useThread:false})
   const box = new BoxRenderable(h.renderer, {position:"absolute",left:0,top:0})
   h.renderer.root.add(box)

@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The files on a prompt draft: one square tile each in a row above the Prompt box, with a thumbnail, the note mark or the extension, and a way to remove it.
+import { ToolbarButton } from "../design-system/ToolbarButton.js"
 import { memo } from "react"
 import { noteMime, type PromptAttachment } from "@chariox/terminal-domain"
 
@@ -24,7 +25,14 @@ export function middleEllipsis(name: string, limit = 24): string {
   return `${name.slice(0, limit - tail - 1)}…${name.slice(name.length - tail)}`
 }
 
-export const PromptAttachmentTiles = memo(function PromptAttachmentTiles({ attachments, onRemove, onEdit }: { readonly attachments: readonly PromptAttachment[]; readonly onRemove: (index: number) => void; readonly onEdit?: (index: number, tile: DOMRect) => void }) {
+// A person has just drawn the frame of a capture, so this code is loaded: the tile is left out before the picture is taken.
+const excludeFromCaptures = (tile: HTMLElement | null) => {
+  if (tile) void import("../screenshot/capture-exclusions.js").then(({ excludeCaptureNode }) => { excludeCaptureNode(tile) }, () => {})
+}
+
+export type PendingPromptCapture = { readonly id: string; readonly width: number; readonly height: number }
+
+export const PromptAttachmentTiles = memo(function PromptAttachmentTiles({ attachments, pendingCaptures = [], onRemove, onEdit, onCancelPending }: { readonly attachments: readonly PromptAttachment[]; readonly pendingCaptures?: readonly PendingPromptCapture[]; readonly onRemove: (index: number) => void; readonly onEdit?: (index: number, tile: DOMRect) => void; readonly onCancelPending?: (id: string) => void }) {
   return (
     <div className="prompt-files" data-prompt-attachments>
       {attachments.map((attachment, index) => {
@@ -41,7 +49,20 @@ export const PromptAttachmentTiles = memo(function PromptAttachmentTiles({ attac
                 : content
               : content}
             <span className="prompt-file-name">{displayName}</span>
-            <button type="button" className="prompt-file-remove" data-action="remove-attachment" aria-label={`Remove ${name}`} title={`Remove ${name}`} onClick={() => onRemove(index)}><Icon name="close" /></button>
+            <ToolbarButton className="prompt-file-remove" data-action="remove-attachment" label={`Remove ${name}`} title={`Remove ${name}`} onClick={() => onRemove(index)}><Icon name="close" /></ToolbarButton>
+          </span>
+        )
+      })}
+      {pendingCaptures.map(capture => {
+        const w = Math.max(1, Math.round(capture.width))
+        const h = Math.max(1, Math.round(capture.height))
+        const frameStyle = w >= h ? { width: "100%", aspectRatio: `${w} / ${h}` } : { height: "100%", aspectRatio: `${w} / ${h}` }
+        return (
+          <span key={capture.id} ref={excludeFromCaptures} className="prompt-file-tile" data-attachment-tile data-kind="capturing" role="status" aria-busy="true" aria-label="Capturing region" title="Capturing region">
+            <span className="prompt-file-capturing" aria-hidden="true">
+              <span className="prompt-file-capturing-frame" style={frameStyle} />
+            </span>
+            {onCancelPending ? <button type="button" className="prompt-file-remove" data-action="cancel-capture" aria-label="Cancel capture" title="Cancel capture" onClick={() => onCancelPending(capture.id)}><Icon name="close" /></button> : null}
           </span>
         )
       })}

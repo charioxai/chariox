@@ -9,7 +9,9 @@ built by Debian from Debian's sources:
 - libx264-164, version 2:0.164.3095+gitbaee400-3
 - libx265-199, version 3.5-2+b1
 - libopenh264-7, version 2.3.1+dfsg-3+deb12u2 (not the file Cisco provides)
-- libavcodec59, version 7:5.1.8-0+deb12u1, with libavutil57 and libswresample4
+- libavcodec59, version 7:5.1.8-0+deb12u1, with libavutil57 and libswresample4;
+  with PyAV also libavdevice59, libavfilter8, libavformat59, libpostproc56 and
+  libswscale6
 
 Debian's copyright files for them follow. The common licence texts they refer to
 are in /usr/share/common-licenses in the image. Every other Debian package in

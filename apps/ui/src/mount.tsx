@@ -13,6 +13,7 @@ import { createKernelSetup } from "@chariox/ui-shell/terminal-os/kernel-setup"
 import { openProgram } from "@chariox/ui-shell/terminal-os/programs/open-program"
 import { ownerViewTabIdentity } from "@chariox/ui-shell/terminal-os/owner-view-tab"
 import { CloudAccount } from "@chariox/ui-shell/terminal-os/settings-cloud-account"
+import { ShellLink } from "@chariox/ui-shell/terminal-os/shell-link"
 import { browserClientStorage } from "@chariox/ui-web-platform/browser-client-storage"
 import { browserDictationRecorder } from "@chariox/ui-web-platform/browser-dictation"
 import { browserKernelLinks } from "@chariox/ui-web-platform/browser-kernel-links"
@@ -44,12 +45,24 @@ function pairedMachines(storage: ClientStorage, openLinks: typeof browserKernelL
   }
 }
 
+/** Set from the sign-in until the page it opens has read it: what other accounts have on the device is to be brought along. */
+const bringAlongKey = "chariox-bring-accounts-along"
+
+function takeBringAlong(view: Window): boolean {
+  try {
+    const wanted = view.sessionStorage.getItem(bringAlongKey) !== null
+    view.sessionStorage.removeItem(bringAlongKey)
+    return wanted
+  } catch { return false } // Without storage the page still offers it, and only does not open it by itself.
+}
+
 /** The account of the device this page belongs to. A change opens every page of the device anew. */
 function deviceAccount(view: Window, storage: ClientStorage, principal: string, kernelId: KernelId, cloudOrigin: string, navigator: Navigator) {
   const pages = new BroadcastChannel("chariox-local-account")
   const openAnew = (change: (state: ShellState) => ShellState) => {
     saveShellState(storage, principal, change(loadShellState(storage, principal).state))
-    view.location.reload()
+    // An agent that signed in or out hears so before this page goes, as with its own reload of the page.
+    view.setTimeout(() => view.location.reload(), 50)
   }
   // Each page keeps its own windows, so each closes those of the machines it no longer reaches.
   const signedOut = () => openAnew(state => closeOtherMachineWindows(state, kernelId))
@@ -63,7 +76,9 @@ function deviceAccount(view: Window, storage: ClientStorage, principal: string, 
       const stop = navigator.kernels.subscribe(() => { if (up()) { stop(); resolve() } })
     }),
     ready: () => whenKernelReady(navigator.kernels, kernelId),
-    changed: account => {
+    bringAlong: takeBringAlong(view),
+    changed: (account, bringAlong) => {
+      if (bringAlong) try { view.sessionStorage.setItem(bringAlongKey, "1") } catch { /* see takeBringAlong */ }
       pages.postMessage(account)
       // The page comes back to Settings, also from the approval page in Browser.
       if (account === "signed-in") openAnew(state => openProgram(state, { programId: "settings", kernelId: null }))
@@ -97,6 +112,8 @@ export async function mount(document: Document, local: Awaited<ReturnType<typeof
     identity, storage, navigator, data, look, linkCarriers,
     localKernelId: connection.localKernelId,
     callScreenDrawn: local?.callScreenDrawn,
+    ringingCalls: local?.ringingCalls,
+    screenLock: local?.screenLock,
     ownerViewTab: () => ownerViewTabIdentity(view),
     roomBrowser: roomBrowserHost({ open: openKernelLink, display }),
     clipboard: browserClipboard(view.navigator),
@@ -107,7 +124,14 @@ export async function mount(document: Document, local: Awaited<ReturnType<typeof
     extensions: {
       settings: { subsections: [{
         id: "connect-account", targetSection: "machines", placement: "after-list",
-        render: () => account ? <CloudAccount account={account} /> : <a className="nav-row nav-row-primary" href={accountUrl.href} target="_blank" rel="noopener noreferrer">Connect an account</a>,
+        render: () => account
+          ? <CloudAccount account={account} />
+          : local
+            ? <section className="settings-account-group" aria-label="Account" data-cloud-account="unconfigured">
+                <h3 className="settings-window-section">Account</h3>
+                <p className="settings-accounts-note">Signing in is not set up on this machine. It keeps working on its own.</p>
+              </section>
+            : <ShellLink className="nav-row nav-row-primary" href={accountUrl.href} target="_blank" rel="noopener noreferrer" data-action="open-cloud-account">Connect an account</ShellLink>,
       }] },
     },
   })

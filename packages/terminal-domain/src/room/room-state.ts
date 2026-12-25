@@ -3,15 +3,21 @@
 import type { RoomBrowserBinding, RoomBrowserRegion } from "@chariox/kernel-transport/room-display-types"
 export type { RoomBrowserBinding, RoomBrowserRegion } from "@chariox/kernel-transport/room-display-types"
 import { runtimeCardClass } from "@chariox/kernel-client/runtime-card-types"
+import { agentObligationRequiresResolution } from "@chariox/tool-display/agent-task-status"
+import { triggerRequestText } from "@chariox/kernel-client/trigger-request"
 import { readTurnOutcome, turnOutcomeFailed, type TurnOutcome } from "./turn-outcome.js"
+import { callAgentUnavailableOf, type CallAgentUnavailable } from "../phone/kernel-phone.js"
 import { agentStatusState, type AgentStatus } from "../agent-status.js"
+import { readVisitorPermissions, type VisitorPermissions } from "../requests/agent-trigger-requests.js"
 import { parseVaultUnlockDuration, type VaultUnlockDuration } from "../vault/unlock-duration.js"
 import { isPaymentCardInteraction, readPaymentApproval, type PaymentApproval } from "../vault/payment-approval.js"
 import { isAppConfirmationInteraction, readAppConfirmation, type AppConfirmation } from "./app-confirmation.js"
 import { kernelAccessRequester, type KernelAccessRequester } from "../passkeys/kernel-access-requester.js"
+import { appInstallFromWire, type AppInstallPrompt } from "../passkeys/app-install-wire.js"
 import { sudoPresentation, type SudoRequestPresentation } from "../passkeys/passkey-prompts.js"
 import { readJobEstimate, type JobEstimate } from "./remote-jobs.js"
 import { isStripeUsageLimitCard, readUsageLimit, type RoomUsageLimit } from "./usage-limit-stop.js"
+import { followedUpPrompt } from "./goal-follow-up.js"
 import { readLiveness, roomWaitKinds, type RoomLiveness, type RoomWaitKind } from "./wait-reason.js"
 
 /** The label a Room shows for an agent everywhere: its alias, else its short reference, else its id. */
@@ -27,6 +33,8 @@ export interface RoomGoalControl {
   readonly reason?: string
 }
 export interface RoomBanner {
+  /** The stopped turn a receipt speaks of. */
+  readonly stoppedPromptId?: string
   readonly id: string
   readonly label: string
   readonly text: string
@@ -36,6 +44,12 @@ export interface RoomBanner {
   /** Set on an agent trigger: the id the kernel turns it off, on and deletes it by. */
   readonly triggerId?: string
   readonly triggerEnabled?: boolean
+  /** An HTTP trigger's address on the machine of the Room. It holds its key: it is copied, never shown. */
+  readonly address?: string
+  /** What the owner must know about the trigger: its address is new, or its last request failed. */
+  readonly notice?: string
+  /** Set on an HTTP trigger of a machine that lets the owner choose: what its visitors' agents may use. */
+  readonly visitorAccess?: VisitorPermissions
   readonly notificationOffline?: boolean
   /** A trigger's firings so far, and "Done" once a schedule fired its max runs. */
   readonly counts?: string
@@ -84,9 +98,9 @@ export interface RoomDecision {
   /** An App asks the owner to grant a kernel-local folder; the kernel owns the card and names the operation. */
   readonly folderPick?: { readonly operationId: string; readonly installationId?: string; readonly requestedMode?: "read_only" | "read_write" }
   /** An App offers the owner a clipboard text or a link (`host_action:<operation>`): Accept takes it in this browser. */
-  readonly hostAction?: { readonly operationId: string }
+  readonly hostAction?: { readonly operationId: string; readonly installationId?: string }
   /** An App offers the owner a copy of one of its files (`file_export:<operation>`): Save takes it in this browser. */
-  readonly fileExport?: { readonly operationId: string }
+  readonly fileExport?: { readonly operationId: string; readonly installationId?: string }
   /** A typed reply the kernel accepts under its own choice id; `secret` replies stay masked. */
   readonly custom?: RoomInteractionReply
 }
@@ -108,7 +122,11 @@ export interface RoomAgent extends Partial<AgentSettings> {
   readonly model: string
   // effort, mode and permission are the kernel's own words; absent while only the Room list has spoken of the agent.
   readonly status: AgentStatus
+  /** This client's prompt is with the kernel and no turn runs yet; the view shows the agent as working. */
+  readonly starting?: true
   readonly outcome?: TurnOutcome
+  /** The person's prompt whose task the agent goes on with in a turn of the kernel's own, such as after Resume. */
+  readonly followsPromptId?: string
   readonly unread: boolean
   /** The kernel says the agent has armed waits or events; its dot is orange once nothing unread or running outranks it. */
   /** Kept out of the Room's panes by the owner while its work goes on; the kernel clears it when the work is over. */
@@ -166,6 +184,8 @@ export interface RoomInteraction {
     readonly contactName: string | null
     readonly machineId: string
     readonly machineName: string | null
+    /** Why the machine does not offer its call agent for this ringing call. */
+    readonly agentUnavailable?: CallAgentUnavailable
   }
   readonly browserRegion?: RoomBrowserRegion
   readonly browserRoom?: RoomBrowserBinding
@@ -182,11 +202,13 @@ export interface RoomInteraction {
   /** An App's request for a kernel-local folder grant: rendered from the kernel's own interaction card. */
   readonly folderPick?: { readonly operationId: string; readonly installationId?: string; readonly requestedMode?: "read_only" | "read_write" }
   /** An App's clipboard or link offer: Accept sends the dedicated request and does the action here. */
-  readonly hostAction?: { readonly operationId: string }
+  readonly hostAction?: { readonly operationId: string; readonly installationId?: string }
   /** An App's file offer: Save takes the copy and downloads it here. */
-  readonly fileExport?: { readonly operationId: string }
+  readonly fileExport?: { readonly operationId: string; readonly installationId?: string }
   /** Structured sudo presentation carried by the kernel on `sudo_task_approval` cards. */
   readonly sudoRequest?: SudoRequestPresentation
+  /** Structured App install/update/reinstall review carried by the kernel on `app_install` cards. */
+  readonly appInstall?: AppInstallPrompt
 }
 function readBrowserTabId(raw:Record<string,unknown>):string {
   const view=record(raw.view)
@@ -307,11 +329,20 @@ export function readRoomSnapshot(response: unknown, roomId: string): { readonly 
       const unread = current?.unread_idle_output === true
       const outcome = readTurnOutcome(record(current?.last_completed_turn)?.outcome)
       const working = current?.status === "working" || current?.busy === true || current?.working === true || Number(current?.active_prompt_count ?? 0) > 0
+      const failed = !working && (outcome ? turnOutcomeFailed(outcome) : current?.status === "error" || current?.error === true)
       const usageLimit = readUsageLimit(agent.usage_limit_stop)
+      const followsPromptId = followedUpPrompt(text(record(current?.active_turn)?.prompt_id))
       const goalTaskIds = records(session.agent_tasks).filter(task => task.agent_id === id && record(task.goal)).map(task => text(task.task_id)).filter(Boolean)
       const waitEvents = readWaitEvents(record(current?.liveness)?.waiting_events)
       const liveness = readLiveness(current?.liveness)
       const interactions = records(session.active_interactions).filter(item => runtimeCardClass(text(item.card_type)) !== undefined).filter(item => (text(item.shown_in_agent_id) || item.agent_id) === id && text(item.id) && Array.isArray(item.choices)).map(readInteraction)
+      // A failed turn on another machine holds the messages behind it. The person's next message starts them, unless the failed work has a goal, open work or a question of its own.
+      const heldByFailure = failed && !usageLimit && record(agent.remote_execution) !== null && record(promptState?.active_prompt) === null
+      const kept = records(session.agent_work).filter(task => task.agent_id === id && task.state === "blocked" && record(task.goal)?.paused !== true)
+      const heldFor = !heldByFailure ? ""
+        : kept.some(task => task.owner_action === "question") ? "Waiting for an answer"
+        : kept.some(task => record(task.goal) || records(task.obligations).some(agentObligationRequiresResolution)) ? "Waiting for Resume or Cancel"
+        : "Waiting for your next message"
       const subscriptionErrors = records(session.notification_errors).filter(item => item.agent_id === id && ["loop_stopped", "options_changed", "subscriber_gone", "source_gone"].includes(text(item.health))).map(item => text(item.subscription_id))
       const operationStatuses = records(session.active_interactions).filter(item => (text(item.shown_in_agent_id) || text(item.related_agent_id) || item.agent_id) === id).flatMap(raw => { const status = readRoomOperationStatus(raw); return status ? [status] : [] })
       const directory = text(agent.directory) || text(agent.workspace_id) || text(session.directory) || text(session.workspace_id)
@@ -322,12 +353,13 @@ export function readRoomSnapshot(response: unknown, roomId: string): { readonly 
         provider: text(agent.provider), model: text(agent.model), ...readAgentSettings(session, agent), unread,
         ...(startedBy ? { startedBy } : {}),
         ...(outcome ? { outcome } : {}),
-        status: agentStatusState({ doneUnread: unread, working, waiting: current?.waiting === true, error: !working && (outcome ? turnOutcomeFailed(outcome) : current?.status === "error" || current?.error === true) }),
-        banners: [...queuedJobBanners(payload!, id), ...agentBanners(session, agent, current, promptState)],
+        status: agentStatusState({ doneUnread: unread, working, waiting: current?.waiting === true, error: failed }),
+        banners: [...queuedJobBanners(payload!, id), ...agentBanners(session, agent, current, promptState, heldFor)],
         ...(usageLimit ? { usageLimit } : {}),
         ...(interactions.length ? { interactions } : {}),
         ...(operationStatuses.length ? { operationStatuses } : {}),
         ...(subscriptionErrors.length ? { subscriptionErrors } : {}),
+        ...(followsPromptId ? { followsPromptId } : {}),
         ...(goalTaskIds.length ? { goalTaskIds } : {}),
         ...(waitEvents.length ? { waitEvents } : {}),
         ...(liveness ? { liveness } : {}),
@@ -364,9 +396,10 @@ export function decisionAsRequest(decision: RoomDecision, shownInAgentId: string
   }
 }
 
-function readInteraction(item: Record<string, unknown>): RoomDecision {
-  const custom = record(item.custom_choice), sudo = record(item.sudo_request), sudoRequest = sudoPresentation(item.sudo_request), folderReq = record(item.folder_request)
-  const length = (value: unknown) => typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : null
+/** What an App asks of its owner, read from the operation a card stands for: files, a folder, a link or text it offers, a file to save. */
+function readAppRequest(item: Record<string, unknown>): Pick<RoomInteraction, "filePick" | "folderPick" | "hostAction" | "fileExport"> {
+  const folderReq = record(item.folder_request)
+  const installationId = text(item.installation_id ?? item.app_installation_id), ofApp = installationId ? { installationId } : {}
   const filePick = /^file_pick:(.+)$/.exec(text(item.kernel_operation_id))?.[1]
   const folderPickOp = text(folderReq?.operation_id) || (/^folder_grant:(.+)$/.exec(text(item.kernel_operation_id))?.[1] ?? "")
   const folderPickInstall = text(folderReq?.installation_id ?? item.installation_id ?? item.app_installation_id)
@@ -374,6 +407,17 @@ function readInteraction(item: Record<string, unknown>): RoomDecision {
   const folderPickMode = folderPickModeRaw === "read_only" || folderPickModeRaw === "read_write" ? folderPickModeRaw : undefined
   const hostAction = /^host_action:(.+)$/.exec(text(item.kernel_operation_id))?.[1]
   const fileExport = /^file_export:(.+)$/.exec(text(item.kernel_operation_id))?.[1]
+  return {
+    ...(filePick ? { filePick: { operationId: filePick, ...ofApp } } : {}),
+    ...(folderPickOp ? { folderPick: { operationId: folderPickOp, ...(folderPickInstall ? { installationId: folderPickInstall } : {}), ...(folderPickMode ? { requestedMode: folderPickMode } : {}) } } : {}),
+    ...(hostAction ? { hostAction: { operationId: hostAction, ...ofApp } } : {}),
+    ...(fileExport ? { fileExport: { operationId: fileExport, ...ofApp } } : {}),
+  }
+}
+
+function readInteraction(item: Record<string, unknown>): RoomDecision {
+  const custom = record(item.custom_choice), sudo = record(item.sudo_request), sudoRequest = sudoPresentation(item.sudo_request)
+  const length = (value: unknown) => typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : null
   return {
     ...(text(item.related_agent_id) ? { agentId: text(item.related_agent_id) } : {}),
     ...(text(item.shown_in_agent_id) ? { shownInAgentId: text(item.shown_in_agent_id) } : {}),
@@ -386,10 +430,7 @@ function readInteraction(item: Record<string, unknown>): RoomDecision {
     }),
     ...(text(sudo?.agent_name) ? { agentName: text(sudo!.agent_name) } : {}),
     ...(sudoRequest ? { sudoRequest } : {}),
-    ...(filePick ? { filePick: { operationId: filePick, ...(text(item.installation_id ?? item.app_installation_id) ? { installationId: text(item.installation_id ?? item.app_installation_id) } : {}) } } : {}),
-    ...(folderPickOp ? { folderPick: { operationId: folderPickOp, ...(folderPickInstall ? { installationId: folderPickInstall } : {}), ...(folderPickMode ? { requestedMode: folderPickMode } : {}) } } : {}),
-    ...(hostAction ? { hostAction: { operationId: hostAction } } : {}),
-    ...(fileExport ? { fileExport: { operationId: fileExport } } : {}),
+    ...readAppRequest(item),
     ...(readBrowserTabId(item) ? { browserTabId: readBrowserTabId(item) } : {}),
     ...(readRoomBrowserRegion(item.view) ? { browserRegion: readRoomBrowserRegion(item.view)!, ...(readRoomBrowserBinding(item.view) ? { browserRoom: readRoomBrowserBinding(item.view)! } : {}) } : {}),
     // The kernel's defaults: at least one character, no upper bound.
@@ -443,16 +484,16 @@ const ordinal = (n: number): string => `${n}${n % 100 >= 11 && n % 100 <= 13 ? "
 /** The kernel's deadline for a wait with none (9999-12-31): an open-ended wait. */
 const OPEN_ENDED_MS = Date.UTC(9999, 0, 1)
 
-function agentBanners(session: Record<string, unknown>, agent: Record<string, unknown>, activity: Record<string, unknown> | null, prompt: Record<string, unknown> | null): RoomBanner[] {
+function agentBanners(session: Record<string, unknown>, agent: Record<string, unknown>, activity: Record<string, unknown> | null, prompt: Record<string, unknown> | null, heldFor: string): RoomBanner[] {
   const banners: RoomBanner[] = []
   const add = (id: unknown, label: string, content: unknown) => { if (text(content)) banners.push({ id: String(id), label, text: text(content) }) }
   const activityClearedQueue = activity !== null && typeof activity.queued_prompt_count === "number" && activity.queued_prompt_count === 0 && "queued_prompt_controls" in activity
   if (!activityClearedQueue) {
     for (const queued of records(prompt?.queued_prompts)) {
       const control = record(record(activity?.queued_prompt_controls)?.[text(queued.id)])
-      const launchWait = text(queued.launch_wait)
+      const launchWait = text(queued.launch_wait) || heldFor
       if (text(queued.prompt) && text(queued.id)) banners.push({
-        id: `queue:${queued.id}`, label: "Queued", text: text(queued.prompt), queuedPromptId: text(queued.id),
+        id: `queue:${queued.id}`, label: "Queued", text: (queued.prompt_origin === "http" ? triggerRequestText(text(queued.prompt)) : null) ?? text(queued.prompt), queuedPromptId: text(queued.id),
         ...(launchWait ? { launchWait } : {}),
         canSteer: control?.can_steer === true, canCancel: control ? control.can_cancel === true : true,
       })
@@ -468,7 +509,8 @@ function agentBanners(session: Record<string, unknown>, agent: Record<string, un
     const fired = Number(trigger.fired) || 0, skipped = Number(trigger.coalesced) || 0
     const done = typeof source.max_runs === "number" && fired >= source.max_runs
     const counts = done ? "Done" : `${fired} fired${skipped ? ` · ${skipped} skipped` : ""}`
-    if (source.kind === "http") banners.push({ ...row, label: "HTTP", text: `${(Array.isArray(source.methods) ? source.methods.map(text) : []).join(" and ")} ${text(source.route)}`, counts })
+    const visitorAccess = readVisitorPermissions(source.visitor_access)
+    if (source.kind === "http") banners.push({ ...row, label: "HTTP", text: `${(Array.isArray(source.methods) ? source.methods.map(text) : []).join(" and ")} ${text(source.route)}`, counts, ...addressOf(source), ...(text(trigger.last_error).trim() ? { notice: text(trigger.last_error).trim() } : {}), ...(visitorAccess ? { visitorAccess } : {}) })
 
   }
   // The kernel projects task executions in creation order. A new task replaces
@@ -479,7 +521,7 @@ function agentBanners(session: Record<string, unknown>, agent: Record<string, un
   // beside the card, or left for a moment after the card is answered, is the same fact twice; a wait is a row of the transcript.
   for (const task of tasks) {
     if (task === latest && task.state === "cancelled" && !/^delivery-\d+$/.test(text(task.work_id))) {
-      banners.push({ id: `task:${task.work_id}`, label: record(task.goal) ? "/goal · CANCELLED" : "Agent", text: text(task.reason), outcome: "Stopped" })
+      banners.push({ id: `task:${task.work_id}`, ...(record(task.goal) ? { label: "/goal · CANCELLED" } : { label: "Agent", stoppedPromptId: text(task.prompt_id) }), text: text(task.reason), outcome: "Stopped" })
       continue
     }
     const goal = record(task.goal)
@@ -557,19 +599,22 @@ function readInteractionPresentation(raw: Record<string, unknown>): RoomInteract
     : null
   if (choices.length === 0 && !customChoice) return null
   const details = record(raw.call)
+  const agentUnavailable = callAgentUnavailableOf(details?.agent_unavailable)
   const call = details && text(details.machine_id) ? {
     number: text(details.number).trim() || null,
     contactName: text(details.contact_name).trim() || null,
     machineId: text(details.machine_id),
     machineName: text(details.machine_name).trim() || null,
+    ...(agentUnavailable ? { agentUnavailable } : {}),
   } : undefined
   const browserRegion = readRoomBrowserRegion(raw.view)
   const browserTabId = readBrowserTabId(raw)
   const requester = kernelAccessRequester(raw.requester)
   const payment = isPaymentCardInteraction(id) ? readPaymentApproval(raw.payment) : undefined
   const appConfirmation = isAppConfirmationInteraction(id) ? readAppConfirmation(raw.app_confirmation) : undefined
+  const appInstall = appInstallFromWire(raw.app_install)
   const sudoRequest = sudoPresentation(raw.sudo_request)
-  return { cardType: text(raw.card_type), id, agentId, shownInAgentId: text(raw.shown_in_agent_id) || agentId || text(raw.related_agent_id) || null, askerName: text(raw.asker_name) || null, kind: raw.kind === "permission" ? "permission" as const : "choice" as const, level, title: text(raw.title), message, requestedAtMs: typeof raw.requested_at_ms === "number" ? raw.requested_at_ms : 0, choices, customChoice, ...(call ? { call } : {}), ...(requester ? { requester } : {}), ...(browserRegion ? { browserRegion, ...(readRoomBrowserBinding(raw.view) ? { browserRoom: readRoomBrowserBinding(raw.view)! } : {}) } : {}), ...(browserTabId ? { browserTabId } : {}), ...(payment ? { payment } : {}), ...(appConfirmation ? { appConfirmation } : {}), ...(sudoRequest ? { sudoRequest } : {}) }
+  return { cardType: text(raw.card_type), id, agentId, shownInAgentId: text(raw.shown_in_agent_id) || agentId || text(raw.related_agent_id) || null, askerName: text(raw.asker_name) || null, kind: raw.kind === "permission" ? "permission" as const : "choice" as const, level, title: text(raw.title), message, requestedAtMs: typeof raw.requested_at_ms === "number" ? raw.requested_at_ms : 0, choices, customChoice, ...(call ? { call } : {}), ...(requester ? { requester } : {}), ...(browserRegion ? { browserRegion, ...(readRoomBrowserBinding(raw.view) ? { browserRoom: readRoomBrowserBinding(raw.view)! } : {}) } : {}), ...(browserTabId ? { browserTabId } : {}), ...(payment ? { payment } : {}), ...(appConfirmation ? { appConfirmation } : {}), ...(appInstall ? { appInstall } : {}), ...(sudoRequest ? { sudoRequest } : {}), ...readAppRequest(raw) }
 }
 
 /** The live sudo windows of one Room from the kernel's access-grant list; a malformed entry is left out. */
@@ -583,4 +628,9 @@ export function readSudoWindows(response: unknown, roomId: string): RoomSudoWind
     if (!Number.isSafeInteger(expiresAtMs) || (expiresAtMs as number) <= 0 || !Number.isSafeInteger(revision) || (revision as number) < 0 || ![60, 120, 240, 480].includes(durationMinutes as number)) return []
     return [{ entryId, agentId, expiresAtMs: expiresAtMs as number, durationMinutes: durationMinutes as number, revision: revision as number, warned: raw.warning_sent === true }]
   })
+}
+
+function addressOf(source: Record<string, unknown>): Pick<RoomBanner, "address"> {
+  const port = source.port, key = text(source.ingress_id)
+  return typeof port === "number" && Number.isInteger(port) && port > 0 && port <= 65535 && key ? { address: `http://127.0.0.1:${port}/${encodeURIComponent(key)}/` } : {}
 }

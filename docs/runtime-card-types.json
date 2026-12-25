@@ -17,14 +17,7 @@
   },
   {
     "type": "provider_native_permission",
-    "class": "person action or answer",
-    "copy": {
-      "remote_assistant_app_title": "Approve {action} in {app}?",
-      "remote_assistant_app_body": "Your assistant on {machine} asks to run {action} in {app} on this machine.\nWhy it needs approval: {reason}\nInput: {input}",
-      "remote_assistant_app_reason": "the App marked it as needing approval",
-      "allow_once": "Allow once",
-      "deny": "Deny"
-    }
+    "class": "person action or answer"
   },
   {
     "type": "opencode_permission",
@@ -66,7 +59,8 @@
       "verification_body_with_link": "{provider} account `{account}` on {machine} requires verification before continuing.\n\nOpen {url} in your browser to verify this account, then choose Retry — or dismiss this card to switch the agent to another provider or account.",
       "verification_body": "{provider} account `{account}` on {machine} requires verification before continuing.\n\nComplete account verification in your browser (or Provider Accounts), then choose Retry — or dismiss this card to switch the agent to another provider or account.",
       "verification_retry_label": "Retry after verifying",
-      "verification_dismiss_label": "Dismiss (switch provider)"
+      "verification_dismiss_label": "Dismiss (switch provider)",
+      "claude_setup_token_recovery_body": "{provider} on {machine}: {reason}. Sign in with a Claude setup token; other machines are not affected."
     }
   },
   {
@@ -135,7 +129,7 @@
       "camera_access_action_capture_video": "record a short video",
       "camera_access_action_read_media": "read a captured camera file",
       "camera_access_action_delete_media": "delete a captured camera file",
-      "camera_access_action_set_policy": "change camera rules",
+      "camera_access_action_undo_delete": "bring back a deleted camera file",
       "camera_access_action_status": "read camera status",
       "connectivity_agent_title": "Allow {actor} to {action}?",
       "connectivity_agent_message": "{actor} wants to {action} on this machine. If allowed, connectivity will turn back on automatically in {seconds} seconds unless you confirm.",
@@ -161,7 +155,14 @@
       "bluetooth_pair_enter": "Enter the code {device} shows.",
       "bluetooth_pair_code_label": "Code",
       "bluetooth_pair_allow": "Pair",
-      "bluetooth_pair_deny": "Don't pair"
+      "bluetooth_pair_deny": "Don't pair",
+      "app_folder_title": "{app} asks for a folder",
+      "app_folder_message_read": "{app} wants to read a folder on {machine}.",
+      "app_folder_message_write": "{app} wants to read and change a folder on {machine}.",
+      "app_folder_reason": "{app} says: {reason}",
+      "app_folder_path": "The folder on {machine}",
+      "app_folder_approve": "Approve",
+      "app_folder_decline": "Decline"
     }
   },
   {
@@ -219,7 +220,22 @@
       "agent_start_no_phone_controls": "The call agent couldn’t connect to Phone. Try setting it up again.",
       "agent_start_failed": "The call agent couldn’t start. Try setting it up again.",
       "agent_start_progress": "The call agent is getting ready. Try again in a moment.",
-      "agent_no_data": "There’s no internet during this call, so your agent can’t answer",
+      "agent_finishes_call": "Your agent is finishing the last call",
+      "agent_no_data": "Your agent can’t answer: this call cuts the phone’s internet. On Wi-Fi it can.",
+      "agent_no_data_in_call": "Your agent can’t take over: this call cuts the phone’s internet. On Wi-Fi it can.",
+      "agent_no_data_short": "On Wi-Fi your agent can answer.",
+      "agent_no_data_in_call_short": "On Wi-Fi your agent can take over.",
+      "agent_none": "Choose a call agent in Phone settings.",
+      "agent_not_set_up": "Your agent is not set up yet. Choose it again in Phone settings.",
+      "agent_other_owner": "Your agent belongs to this phone's previous account. Choose it again in Phone settings to set it up for this account.",
+      "agent_gone": "Your agent was removed. Choose it again in Phone settings to set it up again.",
+      "agent_on_call": "Your agent is already on a call.",
+      "agent_working": "Your agent is working on something else.",
+      "agent_account_sign_in": "Its account {account} needs sign-in. Sign in to it or choose another account for the call agent in Phone settings.",
+      "agent_account_limit_until": "Its account {account} reached its usage limit until {time}. Choose another account for the call agent in Phone settings.",
+      "agent_account_limit": "Its account {account} reached its usage limit. Choose another account for the call agent in Phone settings.",
+      "agent_unavailable": "Your agent can’t answer this call.",
+      "agent_microphone_on": "Your agent did not answer: the phone couldn’t switch its microphone off. Answer it yourself, or try again.",
       "decline_failed": "Could not decline the call on the network. Try declining again.",
       "answer_failed": "Could not answer the call. Try again.",
       "action_failed": "That call action did not go through. Try again."
@@ -267,12 +283,18 @@
       "install_heading": "Install {name}?",
       "update_heading": "Update {name}?",
       "reinstall_heading": "Reinstall {name}?",
+      "update_data": "Its data is kept.",
+      "reinstall_data": "Its data is kept. Its earlier automations, inbox routes and connection grants are not restored.",
       "machine_subtitle": "on {machine}",
       "tcp_connect_port": "Connects to any server (port {port})",
       "tcp_connect_ports": "Connects to any server (ports {ports})",
       "tcp_dns_any": "Looks up DNS records for any server",
       "tcp_dns_srv": "Looks up DNS SRV records ({prefixes})",
-      "device_camera": "Use this machine's camera"
+      "device_camera": "Use this machine's camera",
+      "runs_on_schedule": "Runs by itself on a schedule",
+      "receives_events": "Receives events from {service}",
+      "workspace_push": "Commits and pushes code with your GitHub account",
+      "runs_agents": "Runs its own agents ({providers})"
     }
   },
   {
@@ -289,7 +311,24 @@
   },
   {
     "type": "app_validation",
-    "class": "person action or answer"
+    "class": "person action or answer",
+    "copy": {
+      "title": "Allow {app} to do this?",
+      "message": "{app} on {machine} asks for your approval. {callers}\n\nApprove only if you expect exactly this. You need your Chariox passkey to approve.\n\nAction: {action}\nDetails: {details}",
+      "callers": "{app} asked while it was working for {callers}.",
+      "callers_none": "{app} asked on its own. It was not working for anyone it can name.",
+      "callers_unknown": "It was not recorded whom {app} was working for.",
+      "callers_window": "An agent that uses the App's window is shown the same way.",
+      "caller_agent": "the agent {agent}",
+      "caller_agent_unnamed": "an agent without a name",
+      "caller_you": "you, in the App's window",
+      "caller_person": "another person, in the App's window",
+      "caller_event": "an event it received",
+      "caller_schedule": "its own schedule",
+      "caller_background": "its own background work",
+      "approve": "Approve",
+      "deny": "Deny"
+    }
   },
   {
     "type": "app_deployment_consent",
@@ -297,56 +336,68 @@
   },
   {
     "type": "app_clipboard_write",
-    "class": "person action or answer"
+    "class": "person action or answer",
+    "copy": {
+      "title": "{app} wants to copy a text on this device",
+      "message": "{text}",
+      "accept": "Copy text",
+      "decline": "Decline"
+    }
   },
   {
     "type": "app_open_link",
-    "class": "person action or answer"
+    "class": "person action or answer",
+    "copy": {
+      "title": "{app} wants to open a link on this device",
+      "message": "{url}",
+      "message_site": "The address below leads to {site}.\n\n{url}",
+      "accept": "Open link",
+      "decline": "Decline"
+    }
   },
   {
     "type": "app_file_pick",
-    "class": "person action or answer"
+    "class": "person action or answer",
+    "copy": {
+      "title": "{app} asks for a file",
+      "title_many": "{app} asks for files",
+      "message": "Choose a file to share with {app} on {machine}.",
+      "message_many": "Choose one or more files to share with {app} on {machine}.",
+      "kinds": "It takes these kinds: {kinds}.",
+      "privacy": "{app} gets a copy. It does not see where the file is stored.",
+      "choose": "Choose files",
+      "decline": "Decline"
+    }
   },
   {
     "type": "app_file_export",
-    "class": "person action or answer"
-  },
-  {
-    "type": "app_view_action",
-    "class": "person action or answer"
+    "class": "person action or answer",
+    "copy": {
+      "title": "{app} offers you a file",
+      "message": "{file} ({size}) from {app} on {machine}.\n\nSave file puts a copy on the device you are using.",
+      "save": "Save file",
+      "decline": "Decline"
+    }
   },
   {
     "type": "app_view_confirmation",
     "class": "person action or answer",
     "copy": {
       "inspect_full_input": "Inspect full input",
-      "remote_assistant_title": "Confirm {action}",
-      "remote_assistant_body": "Your assistant on {machine} asks to run {action} in {app} on this machine.\n{app} by {publisher} asks you to confirm {action}.\nInput:\n{input}",
-      "confirm": "Confirm",
-      "cancel": "Cancel",
+      "title": "{app}: {group}?",
+      "remote_assistant": "Your assistant on {machine} asks for this on this machine.",
+      "input": "{action}\n{input}",
+      "once": "Once",
+      "always": "Always for this agent",
+      "no": "No",
+      "fact_private": "It shows private content.",
+      "fact_reaches_people": "Someone else will receive or see it.",
+      "fact_spends": "It costs money.",
+      "fact_permanent": "It cannot be undone.",
+      "fact_security": "It changes accounts or access.",
       "mail_send_title": "Send email?",
       "mail_send_title_to": "Send email to {recipient}?",
-      "mail_send_message": "Review this email before sending.",
-      "mail_send_send": "Send",
-      "mail_send_cancel": "Cancel"
-    }
-  },
-  {
-    "type": "app_agent_prompt",
-    "class": "person action or answer",
-    "copy": {
-      "title": "Let {app} message {agent}?",
-      "message": "{app} wants to send {agent} this message:\n{text}\nYou can change this in Settings > Apps.",
-      "allow_once": "Allow once",
-      "allow_once_description": "Send this message",
-      "always": "Always",
-      "always_description": "Let this App message this agent from now on",
-      "deny": "Deny",
-      "deny_description": "Don't send it, and refuse this App's messages to this agent",
-      "settings_heading": "Can message your agents",
-      "settings_always": "Always allowed",
-      "settings_deny": "Denied",
-      "settings_revoke": "Revoke"
+      "mail_send_send": "Send"
     }
   },
   {
@@ -386,23 +437,72 @@
       "usage_alert_context_account": " ({acct})",
       "usage_alert_window_named": " of {meter}",
       "usage_alert_window_unnamed": " of its usage window",
+      "slice_updated_title": "Virtual computer {name} was updated",
+      "slice_updated_body": "Chariox in this virtual computer is new. The programs you installed and your files are still there.",
       "device_battery_low_title": "Battery is low",
       "device_battery_low_body": "Plug this machine in before it runs out of power.",
+      "device_battery_saving_question_title": "Turn on battery saving?",
+      "device_battery_saving_question_body": "The battery is at {percent}%. Movement on the screen gets simpler, so it lasts longer.",
+      "device_battery_saving_question_turn_on": "Turn on",
+      "device_battery_saving_question_not_now": "Not now",
       "device_sim_pin_required_title": "The SIM card needs its PIN",
       "device_sim_pin_required_body": "Calls and mobile data stay off until it is unlocked. Enter the PIN in this machine's mobile settings.",
       "device_incoming_calls_failed_title": "Incoming calls may not ring",
       "device_incoming_calls_failed_body": "The mobile connection could not be repaired. Restart this phone to get calls again.",
+      "device_web_older_title": "No remote connection",
+      "device_web_older_body": "The web is too old. Update the web to connect.",
+      "locked_voice_own_title": "The locked phone answered with its own voice",
+      "locked_voice_none_title": "The locked phone could only show its answer",
+      "locked_voice_vault_locked": "The Vault is locked, so your chosen voice could not be used. Unlock the Vault to hear it again.",
+      "locked_voice_network": "Your voice service could not be reached. Check the internet connection.",
+      "locked_voice_slow": "Your voice service took too long to answer.",
+      "locked_voice_quota": "Your voice service has no credit left, or its limit is reached. Check your account there.",
+      "locked_voice_key": "Your voice service has no working API key. Save one in Settings → Voice.",
+      "locked_voice_other": "Your voice service gave no sound. Check it in Settings → Voice.",
+      "locked_voice_own_missing": "The phone's own voice is not downloaded. Download it in Settings → Voice.",
+      "locked_voice_own_failed": "The phone's own voice did not work either.",
       "kernel_offline_title": "{name} is offline",
       "kernel_offline_body": "{name} lost its connection, so nothing can reach it. This notice goes when it is back.",
       "kernel_relay_link_lost_title": "This machine lost its connection",
       "kernel_relay_link_lost_body": "Your other machines and devices cannot reach this machine. This notice goes when the connection is back.",
       "kernel_degraded_title": "This machine is degraded",
-      "kernel_degraded_body": "One operation has held it too long to keep its connection alive, and nothing would start it again. Restart it to recover."
+      "kernel_degraded_body": "One operation has held it too long to keep its connection alive, and nothing would start it again. Restart it to recover.",
+      "kernel_saving_stopped_title": "This machine can no longer save",
+      "kernel_saving_stopped_body": "Look for a newer Chariox in Settings under Software Update. Nothing saved before is lost. Files and terminals still work. Rooms do not open and agents take no new work.",
+      "kernel_saving_stopped_action": "Open Software Update",
+      "kernel_saving_stopped_refusal": "This machine can no longer save. Its notice in the Notification center says what to do now.",
+      "kernel_saving_stopped_guest_refusal": "This machine can no longer save. Its owner has a notice about it.",
+      "live_voice_first_use_title": "Calls now use {service}",
+      "live_voice_first_use_body": "Your saved API key is used for it, and the service may charge you for each call. Change this in Settings → Voice.",
+      "live_voice_not_started_title": "Call with {name}: live voice couldn't start",
+      "live_voice_stopped_title": "Call with {name}: live voice stopped",
+      "live_voice_not_used_title": "Call with {name}: live voice wasn't used",
+      "live_voice_not_used_body": "{reason} The phone's voice was used.",
+      "live_voice_failed_body": "{reason} Fix in Settings → Voice.",
+      "live_voice_failed_without_reason_body": "Live voice was unavailable, so the phone's voice was used. Fix in Settings → Voice.",
+      "call_text_locked_body": "Unlock the Vault to read what was said.",
+      "call_text_other_vault_body": "This text was locked with a Vault that is no longer here. It cannot be read.",
+      "phone_signed_in_title": "{device} was signed in with {phone}",
+      "phone_signed_in_body": "Place: {place}. If this was not you, sign it out.",
+      "phone_sign_in_place_unknown": "not known",
+      "phone_sign_out_label": "Sign out",
+      "phone_may_sign_in_title": "{phone} may now sign in other devices",
+      "phone_may_sign_in_body": "If this was not you, turn it off in Settings, Machines.",
+      "phone_sign_in_dismissed_by": "Dismissed by {agent}.",
+      "phone_sign_in_snoozed_by": "Snoozed by {agent}.",
+      "phone_sign_in_agent_unknown": "an agent"
     }
   },
   {
     "type": "provider_sign_in_notice_origin_kernel",
-    "class": "person action or answer"
+    "class": "person action or answer",
+    "copy": {
+      "claude_setup_token_expiring_title": "Renew Claude setup token on {machine}",
+      "claude_setup_token_expiring_body": "Your one-year Claude setup token for {account} on {machine} expires on {end_date}. Create a new setup token so Claude keeps working on this machine.",
+      "claude_setup_token_expired_title": "Claude setup token expired on {machine}",
+      "claude_setup_token_expired_body": "Your one-year Claude setup token for {account} on {machine} has reached its end date. Create a new setup token to keep Claude working on this machine.",
+      "claude_setup_token_renew_action": "Create new setup token on {machine}"
+    }
   },
   {
     "type": "incoming_sms_notice_origin_kernel",

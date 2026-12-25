@@ -27,7 +27,7 @@ fn view() -> &'static View {
         let declaration = {
             let mut document: Value =
                 serde_json::from_str(UI_ACTIONS).expect("the fixture declarations are JSON");
-            document["uiActions"][1]["effect"] = json!("read");
+            document["uiActions"][1]["inputSchema"]["properties"]["text"]["maxLength"] = json!(2000);
             document.to_string()
         };
         View::declare(&declaration)

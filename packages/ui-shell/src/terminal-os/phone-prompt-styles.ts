@@ -16,9 +16,9 @@ export const phonePromptStyles = `
   .terminal-os .shell > .prompt-bar {
     position: fixed; grid-area: auto; top: auto; bottom: 0;
     left: max(var(--density-gap), env(safe-area-inset-left)); right: max(var(--density-gap), env(safe-area-inset-right)); width: auto; height: auto;
-    padding: 0; transform: translateY(calc(-1 * (var(--phone-dock-height, 4rem) + env(safe-area-inset-bottom) + var(--density-radius))));
+    padding: 0; --prompt-desk-place: translateY(calc(-1 * (var(--phone-dock-height, 4rem) + env(safe-area-inset-bottom) + var(--density-radius)))); transform: var(--prompt-desk-place);
     contain: layout style;
-    transition: transform calc(var(--desk-slide-duration) * 0.18) cubic-bezier(.22, 1, .36, 1);
+    transition: transform var(--move-duration) cubic-bezier(.22, 1, .36, 1);
   }
   .terminal-os .shell[data-phone-window="true"] > .prompt-bar {
     transform: translateY(calc(-1 * (env(safe-area-inset-bottom) + var(--density-radius))));
@@ -29,6 +29,7 @@ export const phonePromptStyles = `
   }
   .terminal-os .shell > .prompt-bar[data-phone-typing="true"][data-inapp-keyboard="true"] {
     transform: translate3d(0, calc(-1 * (var(--px) * 284 + env(safe-area-inset-bottom) + var(--density-radius))), 0);
+    transition: transform var(--move-duration) cubic-bezier(.22, 1, .36, 1);
   }
   /* Row 1070: typing above the keyboard, the access and effort summary is hidden and gives its width to the model name; it keeps its height, so the chip does not move. */
   .terminal-os .shell .prompt-bar[data-phone-typing="true"] .phone-model-summary { visibility: hidden; pointer-events: none; flex: none; width: 0; }

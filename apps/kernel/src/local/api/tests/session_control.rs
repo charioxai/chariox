@@ -723,6 +723,7 @@ fn session_attach_clears_a_missing_active_provider_run() {
     });
     harness
         .dispatch(LocalDaemonRequest::SpawnAgent(SpawnAgentRequest {
+            instructions: None,
             initial_task: None,
             peer_spawn: None,
             max_context_tokens: None,
@@ -806,6 +807,7 @@ fn session_attach_clears_a_projected_leased_run_for_an_unfocused_agent() {
         .expect("initial attachment should succeed");
     let remote_agent = match harness
         .dispatch(LocalDaemonRequest::SpawnAgent(SpawnAgentRequest {
+            instructions: None,
             initial_task: None,
             peer_spawn: None,
             max_context_tokens: None,
@@ -1177,6 +1179,7 @@ fn local_request_api_spawns_and_focuses_agents() {
     });
     let spawned = match harness
         .dispatch(LocalDaemonRequest::SpawnAgent(SpawnAgentRequest {
+            instructions: None,
             initial_task: None,
             peer_spawn: None,
             max_context_tokens: None,
@@ -1395,6 +1398,7 @@ fn local_request_api_spawns_and_focuses_agents() {
     let relocated = match harness
         .dispatch(LocalDaemonRequest::UpdateAgentConfig(
             UpdateAgentConfigRequest {
+                instructions: None,
                 max_context_tokens: None,
                 clear_max_context_tokens: false,
                 session_id: session.id().to_string(),
@@ -1915,8 +1919,7 @@ fn seed_codex_catalog(harness: &LocalRouterTestHarness) {
             account_profiles: std::collections::BTreeMap::from([("codex".to_string(), profile)]),
             ..Default::default()
         };
-        let key =
-            crate::runtime::provider_catalog_control::provider_catalog_cache_key(owner, &request);
+        let key = crate::boundary_helpers::provider_catalog_cache_key(owner, &request);
         let model = crate::provider::OpenCodeProviderModel {
             id: "gpt-6.1-sol".to_string(),
             name: "GPT-6.1 Sol".to_string(),

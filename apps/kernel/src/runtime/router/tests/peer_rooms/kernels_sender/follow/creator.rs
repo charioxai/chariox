@@ -69,7 +69,8 @@ fn link_ending_the_peer_turn_before_the_second_spawn_answers(kernel: &Kernel) {
                     if let (true, Ok(RelayPeerResponse::RoomPeerSpawned { agent, .. })) =
                         (second, &answer)
                     {
-                        end_turn_with_answer(&app, &router, &room, &agent.agent_id).await;
+                        end_turn_with_answer(&app, &router, &room, &agent.agent_id, SHORT_ANSWER)
+                            .await;
                         router.runtime_state.deliver_peer_agent_outcomes().await;
                     }
                     answer

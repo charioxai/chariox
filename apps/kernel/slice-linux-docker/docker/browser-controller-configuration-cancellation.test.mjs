@@ -38,9 +38,10 @@ for (const method of ["browser.downloads.configure", "browser.permission"]) {
             case "Target.getTargets": return { targetInfos: [{ type: "page", targetId: "page", url: "https://example.test/" }] };
             case "Target.attachToTarget": return { sessionId: "cdp" };
             case "Page.getFrameTree": return { frameTree: { frame: { loaderId: "document" } } };
-            case "Target.setDiscoverTargets": case "Target.setAutoAttach": case "Page.enable":
-            case "Page.setLifecycleEventsEnabled": case "Runtime.enable": case "Network.enable":
-            case "Inspector.enable": case "Emulation.setScrollbarsHidden": return {};
+            case "Target.setDiscoverTargets": case "Target.setAutoAttach": case "Target.detachFromTarget":
+            case "Page.enable": case "Page.setLifecycleEventsEnabled": case "Runtime.enable":
+            case "Runtime.addBinding": case "Page.addScriptToEvaluateOnNewDocument":
+            case "Network.enable": case "Inspector.enable": case "Emulation.setScrollbarsHidden": return {};
             default: throw new Error(`unexpected command ${command}`);
           }
         },

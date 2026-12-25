@@ -33,3 +33,75 @@ test("row 1079: machine card on kernel-access board names Chariox and not an ext
   assert.equal(content.title, "Pair Drill Phone?")
   assert.equal(content.preview, "Check that Drill Phone shows 004321.")
 })
+
+test("row 1668: app_install banner and notification card show plain wording for install, update and reinstall without raw JSON", async () => {
+  const { personInboxResource } = await import("@chariox/terminal-domain")
+  const { cardText } = await import("./interaction-cards.js")
+  const rawReview = {
+    actions: [],
+    appId: "com.chariox.mail",
+    capabilities: { tcp: { allowDynamicHosts: true, allowedPorts: [143, 443, 465, 587, 993, 2525] } },
+    publisherId: "com.chariox",
+    publisherName: "Chariox",
+    version: "0.1.1",
+  }
+  const cases = [
+    { operation: "install", title: "Install App", question: "Install this App with the declared capabilities?", expectedHeading: "Install Mail?" },
+    { operation: "update", title: "Update App", question: "Replace the installed App with this release and its declared capabilities? Its data is kept.", expectedHeading: "Update Mail?" },
+    { operation: "reinstall", title: "Reinstall App", question: "Reinstall this App into its kept data with the declared capabilities?", expectedHeading: "Reinstall Mail?" },
+  ] as const
+
+  for (const item of cases) {
+    const inbox = personInboxResource.sanitize({
+      cards: [{
+        card_id: `app_install_${item.operation}`,
+        session_id: "room-1",
+        snoozed_until_ms: null,
+        delivery: "banner_and_sound",
+        origin: { kind: "app", label: "Mail", app_id: "com.chariox.mail", app_name: "Mail" },
+        body: {
+          needs_you: {
+            interaction: {
+              surface: "card",
+              card_type: "app_install",
+              id: `app_install_${item.operation}`,
+              kernel_operation_id: "install:inst-mail",
+              kind: "choice",
+              level: "critical",
+              title: item.title,
+              message: `${item.question}\n\n${JSON.stringify(rawReview, null, 2)}`,
+              requested_at_ms: 1_700_000_000_000,
+              choices: [
+                { id: "approve", label: "Install", style: "primary" },
+                { id: "decline", label: "Cancel", style: "secondary" },
+              ],
+              app_install: {
+                request_id: `req-${item.operation}`,
+                operation: item.operation,
+                review: rawReview,
+              },
+            },
+          },
+        },
+      }],
+      mutes: [],
+    })
+    const card = inbox?.cards[0]
+    assert.ok(card && card.kind === "needs_you", `${item.operation}: personInboxResource must parse app_install card`)
+    const entry = {
+      key: `k1:${card.cardId}`,
+      kernel: { id: "k1", name: "ns3042610" },
+      card,
+    } as unknown as InboxEntry
+
+    const content = bannerContent(entry)
+    assert.equal(content.senderLabel, "Mail")
+    assert.equal(content.title, item.expectedHeading)
+    assert.equal(content.preview, "Connects to any server (ports 143, 443, 465, 587, 993, 2525).")
+    assert.doesNotMatch(content.preview ?? "", /"appId"|"actions"|\{/)
+
+    const listText = cardText(card.interaction)
+    assert.equal(listText, `${item.expectedHeading} Connects to any server (ports 143, 443, 465, 587, 993, 2525).`)
+    assert.doesNotMatch(listText, /"appId"|"actions"|\{/)
+  }
+})

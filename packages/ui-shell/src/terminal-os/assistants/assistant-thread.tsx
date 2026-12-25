@@ -134,6 +134,10 @@ const ConnectedAssistantThread = memo(function ConnectedAssistantThread({
       ? "waiting"
       : liveAgent.status)
     : undefined
+  const effectiveAgent = useMemo<RoomAgent>(
+    () => (liveStatus && liveStatus !== agent.status ? { ...agent, status: liveStatus } : agent),
+    [agent, liveStatus],
+  )
   useEffect(() => {
     if (!onStatus || !liveStatus || state.phase !== "ready") return
     onStatus(liveStatus)
@@ -160,11 +164,11 @@ const ConnectedAssistantThread = memo(function ConnectedAssistantThread({
       data-assistant-machine={assistant.kernel_id}
     >
       <AgentPane
-        tab={tab}
+        windowTab={() => tab}
         navigator={navigator}
         kernelId={assistant.kernel_id}
         roomId={session.roomId}
-        agent={agent}
+        agent={effectiveAgent}
         decisions={state.decisions}
         interactionBrowser={interactionBrowser}
         showPage={showPage}
@@ -175,7 +179,6 @@ const ConnectedAssistantThread = memo(function ConnectedAssistantThread({
         focused={focused}
         deskActive={deskActive}
         initialTranscriptParts={compact ? 4 : undefined}
-        refreshing={state.refreshing}
         ready={state.phase === "ready"}
         onFocus={onFocus}
       />

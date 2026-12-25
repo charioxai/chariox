@@ -108,7 +108,7 @@ fn client_protocol_conformance_gate_covers_required_surfaces_and_axes() {
             "Client protocol conformance gate",
             "@anthropic-ai/claude-code@2.1.296",
             "test \"$(claude --version)\" = \"2.1.296 (Claude Code)\"",
-            "cargo test -p chariox-kernel client_protocol_conformance",
+            "cargo test --locked -p chariox-kernel --no-default-features --features test-group-surface client_protocol_conformance",
             "cargo test --workspace",
             "pnpm test",
         ],
@@ -220,7 +220,7 @@ fn conformance_evidence() -> BTreeMap<&'static str, BTreeMap<&'static str, Vec<E
                     "version_rules",
                     vec![
                         evidence(
-                            "apps/kernel/src/local/api/types.rs",
+                            "apps/kernel/base/src/local/api/types.rs",
                             &["LOCAL_DAEMON_PROTOCOL_VERSION"],
                         ),
                         evidence(
@@ -659,11 +659,11 @@ fn assert_file_contains(path: &str, markers: &[&str], failures: &mut Vec<String>
 }
 
 fn rust_kernel_event_names() -> BTreeSet<String> {
-    let source = read_repo_file("apps/kernel/src/transport/kernel_protocol.rs");
+    let source = read_repo_file("apps/kernel/base/src/transport/kernel_protocol.rs");
     let function_source = source
-        .split("pub(crate) fn kernel_event_name")
+        .split("pub fn kernel_event_name")
         .nth(1)
-        .and_then(|after_start| after_start.split("pub(crate) fn event_session_id").next())
+        .and_then(|after_start| after_start.split("pub fn event_session_id").next())
         .expect("kernel_event_name function should exist");
     extract_quoted_values_after(function_source, "=> ")
 }
@@ -864,15 +864,30 @@ fn validate_ci_rust_test_coverage(ci_yaml: &str, runner_py: &str, failures: &mut
         return;
     };
 
-    let mut kernel_shards = Vec::new();
+    const REQUIRED_KERNEL_TARGETS: &[&str] =
+        &["state", "group-state", "group-runtime", "group-surface"];
+    let mut target_shards: std::collections::BTreeMap<String, Vec<i64>> =
+        std::collections::BTreeMap::new();
+    let mut missing_shard_entries = false;
     for entry in kernel_include {
-        match entry.get("shard").and_then(serde_yaml::Value::as_i64) {
-            Some(shard) => kernel_shards.push(shard),
-            None => failures.push(
-                ".github/workflows/ci.yml has a kernel matrix entry without an integer `shard`"
+        let Some(target) = entry.get("target").and_then(serde_yaml::Value::as_str) else {
+            failures.push(
+                ".github/workflows/ci.yml has a kernel matrix entry without a string `target`"
                     .to_string(),
-            ),
-        }
+            );
+            continue;
+        };
+        let shard = match entry.get("shard").and_then(serde_yaml::Value::as_i64) {
+            Some(shard) => shard,
+            None => {
+                missing_shard_entries = true;
+                0
+            }
+        };
+        target_shards
+            .entry(target.to_string())
+            .or_default()
+            .push(shard);
     }
 
     let Some(kernel_steps) = kernel_job
@@ -891,28 +906,74 @@ fn validate_ci_rust_test_coverage(ci_yaml: &str, runner_py: &str, failures: &mut
         };
         if run.contains("scripts/ci/run-rust-tests.py") && run.contains(" kernel") {
             found_kernel_step = true;
+            let target_arg = parse_flag_value(run, "--target");
+            let env_test_target = step
+                .get("env")
+                .and_then(|env| env.get("TEST_TARGET"))
+                .and_then(serde_yaml::Value::as_str);
+            let target_wired = matches!(
+                target_arg.as_deref(),
+                Some("${{ matrix.target }}") | Some("\"${{ matrix.target }}\"")
+            ) || (matches!(
+                target_arg.as_deref(),
+                Some("$TEST_TARGET") | Some("\"$TEST_TARGET\"")
+            ) && env_test_target == Some("${{ matrix.target }}"));
+            if !target_wired {
+                failures.push(
+                    ".github/workflows/ci.yml kernel step must pass `matrix.target` to `--target`"
+                        .to_string(),
+                );
+            }
+
             let shard_arg = parse_flag_value(run, "--shard");
             let env_test_shard = step
                 .get("env")
                 .and_then(|env| env.get("TEST_SHARD"))
                 .and_then(serde_yaml::Value::as_str);
-            let shard_wired = matches!(
+            let shard_wired_to_matrix = matches!(
                 shard_arg.as_deref(),
                 Some("${{ matrix.shard }}") | Some("\"${{ matrix.shard }}\"")
             ) || (matches!(
                 shard_arg.as_deref(),
                 Some("$TEST_SHARD") | Some("\"$TEST_SHARD\"")
             ) && env_test_shard == Some("${{ matrix.shard }}"));
-            if !shard_wired {
-                failures.push(
-                    ".github/workflows/ci.yml kernel shard step must pass `matrix.shard` to `--shard`"
-                        .to_string(),
-                );
-            }
+            let fixed_zero_shard = matches!(shard_arg.as_deref(), Some("0") | Some("\"0\""));
 
             match parse_flag_value(run, "--shards").and_then(|raw| raw.parse::<i64>().ok()) {
                 Some(shard_count) if shard_count >= 1 => {
-                    validate_shard_set(&kernel_shards, shard_count, failures);
+                    if shard_count > 1 && !shard_wired_to_matrix {
+                        failures.push(
+                            ".github/workflows/ci.yml kernel shard step must pass `matrix.shard` to `--shard` when `--shards > 1`"
+                                .to_string(),
+                        );
+                    }
+                    if shard_count == 1 && !fixed_zero_shard && !shard_wired_to_matrix {
+                        failures.push(
+                            ".github/workflows/ci.yml kernel shard step must pass `0` or `matrix.shard` to `--shard`"
+                                .to_string(),
+                        );
+                    }
+                    if shard_wired_to_matrix && missing_shard_entries {
+                        failures.push(
+                            ".github/workflows/ci.yml has a kernel matrix entry without an integer `shard`"
+                                .to_string(),
+                        );
+                    }
+                    for &required in REQUIRED_KERNEL_TARGETS {
+                        match target_shards.get(required) {
+                            Some(shards) => validate_shard_set(required, shards, shard_count, failures),
+                            None => failures.push(format!(
+                                ".github/workflows/ci.yml kernel-lib matrix is missing target `{required}`"
+                            )),
+                        }
+                    }
+                    for target in target_shards.keys() {
+                        if !REQUIRED_KERNEL_TARGETS.contains(&target.as_str()) {
+                            failures.push(format!(
+                                ".github/workflows/ci.yml kernel-lib matrix has unknown target `{target}`"
+                            ));
+                        }
+                    }
                 }
                 _ => {
                     failures.push(
@@ -946,7 +1007,12 @@ fn validate_ci_rust_test_coverage(ci_yaml: &str, runner_py: &str, failures: &mut
     }
 }
 
-fn validate_shard_set(configured: &[i64], shard_count: i64, failures: &mut Vec<String>) {
+fn validate_shard_set(
+    target: &str,
+    configured: &[i64],
+    shard_count: i64,
+    failures: &mut Vec<String>,
+) {
     let mut seen = BTreeSet::new();
     let mut duplicates = BTreeSet::new();
     let mut out_of_range = Vec::new();
@@ -962,17 +1028,17 @@ fn validate_shard_set(configured: &[i64], shard_count: i64, failures: &mut Vec<S
         .collect::<Vec<_>>();
     if !missing.is_empty() {
         failures.push(format!(
-            ".github/workflows/ci.yml kernel-lib shard matrix is missing shard(s) {missing:?} required by `--shards {shard_count}` (configured: {configured:?})"
+            ".github/workflows/ci.yml kernel-lib shard matrix for `{target}` is missing shard(s) {missing:?} required by `--shards {shard_count}` (configured: {configured:?})"
         ));
     }
     if !duplicates.is_empty() {
         failures.push(format!(
-            ".github/workflows/ci.yml kernel-lib shard matrix has duplicate shard(s) {duplicates:?} for `--shards {shard_count}`"
+            ".github/workflows/ci.yml kernel-lib shard matrix for `{target}` has duplicate shard(s) {duplicates:?} for `--shards {shard_count}`"
         ));
     }
     if !out_of_range.is_empty() {
         failures.push(format!(
-            ".github/workflows/ci.yml kernel-lib shard matrix has out-of-range shard(s) {out_of_range:?} for `--shards {shard_count}`"
+            ".github/workflows/ci.yml kernel-lib shard matrix for `{target}` has out-of-range shard(s) {out_of_range:?} for `--shards {shard_count}`"
         ));
     }
 }
@@ -1002,21 +1068,21 @@ fn ci_conformance_gate_fails_naming_a_dropped_kernel_lib_shard() {
         "real ci.yml should satisfy shard coverage, got: {clean_failures:?}"
     );
 
-    let dropped_shard_1 = ci_yaml.replace(
-        "          - label: kernel library 2 of 3\n            shard: 1\n",
+    let dropped_group_state = ci_yaml.replace(
+        "          - label: kernel library (state group)\n            target: group-state\n",
         "",
     );
     assert_ne!(
-        dropped_shard_1, ci_yaml,
-        "test fixture must remove shard 1 from ci.yml"
+        dropped_group_state, ci_yaml,
+        "test fixture must remove group-state target from ci.yml"
     );
     let mut dropped_failures = Vec::new();
-    validate_ci_rust_test_coverage(&dropped_shard_1, &runner_py, &mut dropped_failures);
+    validate_ci_rust_test_coverage(&dropped_group_state, &runner_py, &mut dropped_failures);
     assert!(
         dropped_failures
             .iter()
-            .any(|msg| msg.contains("missing shard(s) [1]") && msg.contains("--shards 3")),
-        "dropping shard 1 must fail naming shard 1, got: {dropped_failures:?}"
+            .any(|msg| msg.contains("missing target `group-state`")),
+        "dropping group-state must fail naming group-state, got: {dropped_failures:?}"
     );
 }
 
@@ -1025,30 +1091,34 @@ fn ci_conformance_gate_fails_on_duplicate_or_mismatched_kernel_lib_shards() {
     let ci_yaml = read_repo_file(".github/workflows/ci.yml");
     let runner_py = read_repo_file("scripts/ci/run-rust-tests.py");
 
-    let duplicated = ci_yaml.replacen("            shard: 1\n", "            shard: 0\n", 1);
+    let duplicated = ci_yaml.replacen(
+        "            target: group-state\n",
+        "            target: state\n",
+        1,
+    );
     let mut dup_failures = Vec::new();
     validate_ci_rust_test_coverage(&duplicated, &runner_py, &mut dup_failures);
     assert!(
         dup_failures
             .iter()
-            .any(|msg| msg.contains("missing shard(s) [1]")),
-        "duplicate shard fixture must report missing shard 1: {dup_failures:?}"
+            .any(|msg| msg.contains("missing target `group-state`")),
+        "duplicate target fixture must report missing target group-state: {dup_failures:?}"
     );
     assert!(
         dup_failures
             .iter()
-            .any(|msg| msg.contains("duplicate shard(s) {0}")),
-        "duplicate shard fixture must report duplicate shard 0: {dup_failures:?}"
+            .any(|msg| msg.contains("`state`") && msg.contains("duplicate shard(s) {0}")),
+        "duplicate target fixture must report duplicate shard 0 for state: {dup_failures:?}"
     );
 
-    let mismatched_count = ci_yaml.replacen("--shards 3", "--shards 4", 1);
+    let mismatched_count = ci_yaml.replacen("--shards 1", "--shards 2", 1);
     let mut count_failures = Vec::new();
     validate_ci_rust_test_coverage(&mismatched_count, &runner_py, &mut count_failures);
     assert!(
         count_failures
             .iter()
-            .any(|msg| msg.contains("missing shard(s) [3]") && msg.contains("--shards 4")),
-        "mismatched --shards 4 must report missing shard 3: {count_failures:?}"
+            .any(|msg| msg.contains("missing shard(s) [1]") && msg.contains("--shards 2")),
+        "mismatched --shards 2 must report missing shard 1: {count_failures:?}"
     );
 }
 

@@ -252,9 +252,7 @@ async fn handle_parsed_incoming_envelope_inner(
             let display_sender = encrypted_request.sender_public_key.clone();
             let mut prepared = prepare_daemon_request(&router, caller_identity, encrypted_request);
             let (mut turn, mut read) = (None, false);
-            if let Some((key, mirror_read)) =
-                prepared.as_ref().ok().and_then(|p| p.browser_input_key())
-            {
+            if let Some((key, mirror_read)) = prepared.as_ref().ok().and_then(|p| p.order_key()) {
                 read = mirror_read;
                 turn = reconnect_gate.input_order.reserve(key);
                 if turn.is_none() {
@@ -263,7 +261,7 @@ async fn handle_parsed_incoming_envelope_inner(
                         encrypted_response: None,
                         error: Some(super::request_errors::relay_error(
                             "request_busy",
-                            "MP-08: browser input queue full",
+                            "MP-08: input queue full",
                             false,
                         )),
                     }));
@@ -287,23 +285,26 @@ async fn handle_parsed_incoming_envelope_inner(
                     Some(turn) => turn.enter(read).await,
                     None => None,
                 };
-                let mut relay_response = super::browser_input_order::serve_holding(turn, async {
-                    match prepared {
-                        Ok(prepared) => {
-                            handle_prepared_daemon_request(
-                                &router,
-                                &command_sequence,
-                                prepared,
-                                &command_result_cache,
-                                &display_subscriptions,
-                                Some(&local_browser),
-                                false,
-                            )
-                            .await
+                let mut relay_response = super::browser_input_order::serve_holding(
+                    turn,
+                    Box::pin(async {
+                        match prepared {
+                            Ok(prepared) => {
+                                handle_prepared_daemon_request(
+                                    &router,
+                                    &command_sequence,
+                                    prepared,
+                                    &command_result_cache,
+                                    &display_subscriptions,
+                                    Some(&local_browser),
+                                    false,
+                                )
+                                .await
+                            }
+                            Err(outcome) => *outcome,
                         }
-                        Err(outcome) => *outcome,
-                    }
-                })
+                    }),
+                )
                 .await;
                 chariox_relay::transport_timing::record("kernel_request_end", timing_packet);
                 if timing_input {
@@ -739,6 +740,7 @@ fn test_peer_response_kind(
     .unwrap_or(TestPeerResponseKind::Other)
 }
 
+#[cfg(feature = "test-group-surface")]
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1330,6 +1332,7 @@ mod tests {
     }
 }
 
+#[cfg(feature = "test-group-surface")]
 #[cfg(test)]
 mod read_cancellation_tests {
     use super::*;

@@ -38,6 +38,18 @@ export function clientExceptionPosition(error:unknown,sourceUrl=import.meta.url)
  }catch{/* A malformed exception cannot break error presentation. */}
  return null
 }
+// Row 2089: the starts of the host's fixed sentences (browserUserMessages in kernel-browser-error-label.mjs).
+const startRefusals:readonly (readonly [string,string])[]=[
+ ['the browser cannot start because the program pivot_root is missing on this machine','browser_pivot_root_missing'],
+ ['cannot use the unprivileged browser account','browser_account_unavailable'],
+ ['browser confinement could not start because the kernel is already inside Bubblewrap','browser_confinement_nested'],
+ ['browser confinement could not create a private mount namespace','browser_mount_not_permitted'],
+ ['browser confinement could not prepare its private account directory','browser_ownership_not_permitted'],
+ ['Linux denied browser confinement','browser_confinement_denied'],
+ ['Linux does not permit an ordinary user the private area of the browser','browser_user_namespace_denied'],
+ ['the browser namespace probe did not complete successfully','browser_confinement_check_failed'],
+ ['the browser namespace launcher is unavailable','browser_launcher_missing'],
+]
 export function browserFailureReason(error:unknown):string {
  // classify first-party transport errors without forwarding
  // their request path, payload, cause or arbitrary response text.
@@ -46,22 +58,27 @@ export function browserFailureReason(error:unknown):string {
  if(error instanceof BrowserRequestError||error instanceof BrowserMutationError)return Number.isInteger(error.status)&&error.status>=400&&error.status<=599?'cloud_request_http_'+error.status:'cloud_request_failed'
  const message=error instanceof Error?error.message:typeof error==='string'?error:''
  // the host emits only public reason tokens and source basenames.
- // Pull that bounded suffix out of the Rust/local-transport/relay wrappers.
+ // Pull that bounded suffix out of the Rust/local-transport/relay wrappers. A timeout joins its callers' positions with " < ".
  const clean=message.replace(/(?: \(code=[a-z_]+(?: retryable=(?:true|false))?\))+$/,'')
  if(clean==='Watching, reconnecting or retired tab; input stays with the current controller.')return 'browser_view_retired'
  if(clean==='resize acknowledgement differed')return 'resize_acknowledgement_mismatch'
  const resizeRefusal=resizeRefusalReasons.get(clean)??resizeRefusalReasons.get(/\bfailed with kernel_browser_failed: (.+)$/.exec(clean)?.[1]??'')
  if(resizeRefusal)return resizeRefusal
  const host=/\bMD-2: browser operation failed: ([A-Za-z0-9_ .:-]{1,256})$/.exec(clean)?.[1]
-  ?? /\bMD-2: host browser operation failed; refresh state or check host browser readiness \(([A-Za-z0-9_ .:-]{1,256})\)$/.exec(clean)?.[1]
+  ?? /\bMD-2: host browser operation failed; refresh state or check host browser readiness \(([A-Za-z0-9_ .:<-]{1,256})\)$/.exec(clean)?.[1]
  if(host)return host
  if(/\bMP-11: stale mirror input epoch\b/.test(clean))return 'input_epoch_stale'
  if(/\bdisplay disabled\b/.test(clean))return 'protected_video_disabled'
  // The kernel's browser host sends these with its "MP-08: " tracker prefix; accept them with or without it.
  const lostMatch=/\bfailed with browser_unavailable: (?:MP-08: )?(?:the browser was lost and restarts after a short wait|browser disconnected; interrupted action was not replayed)(?: \(cause=(browser_[a-z0-9_]+)(?:: [^)\n]*)?\))?$/.exec(clean)
  if(lostMatch)return lostMatch[1]??'browser_restarting'
- const fence=/\bfailed with (browser_(?:unavailable|action_cancelled|navigation_invalid|navigation_failed|tab_close_failed|target_not_found|tab_limit|action_timeout|wait_timeout)|stale_document_reference):/.exec(clean)?.[1]
+ // Row 2089: the machine says before the start what keeps its browser from starting.
+ const refused=/\bfailed with kernel_browser_failed: (?:MP-08: )?(.+)$/.exec(clean)?.[1]??''
+ for(const [start,reason] of startRefusals)if(refused.startsWith(start))return reason
+ const fence=/\bfailed with (?:kernel_browser_failed: )?(browser_(?:unavailable|action_cancelled|navigation_invalid|navigation_failed|tab_close_failed|target_not_found|tab_limit|action_timeout|wait_timeout|executable_missing|executable_permission_denied|launch_failed|root_user_unsupported|sandbox_unavailable|namespace_permission_denied|display_unavailable|profile_in_use)|stale_document_reference):/.exec(clean)?.[1]
  if(fence)return fence
+ if(/could not locate a trusted Node\.js executable|\bCHARIOX_NODE_BIN\b/i.test(clean))return 'browser_runtime_node_missing'
+ if(/browser controller script.*not found|\bCHARIOX_BROWSER_CONTROLLER_SCRIPT\b/i.test(clean))return 'browser_controller_missing'
  const admission=/\bfailed with (user_domain_(?:foreign_owner|stale_epoch|stale_reference|not_granted|sensitive_requires_focus)):/.exec(clean)?.[1]
  if(admission)return admission
  if (/^[a-z_]{1,64}$/.test(message)) return message

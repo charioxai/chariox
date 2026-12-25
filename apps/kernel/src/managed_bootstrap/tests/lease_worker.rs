@@ -1,4 +1,5 @@
 use super::*;
+use crate::app::DaemonAppUpperExt as _;
 use crate::config::write_private_file;
 use crate::local::{LocalDaemonRequest, LocalDaemonResponse};
 use crate::managed_context::outbound_service::ManagedContextTransferTicket;

@@ -60,6 +60,13 @@ export type CloudRelayLoginPoll = {
   profile?: CloudRelayProfile | null
 }
 
+export type CloudRelayLoginApproval = {
+  user_code: string
+  machine_name?: string | null
+  approved_by?: string | null
+  approved_at_ms: number
+}
+
 export type CloudSessionInvite = {
   invite_id: string
   invite_token: string
@@ -173,6 +180,7 @@ export type GatewayKernelRecord = {
   via: "hosted" | "self_hosted"
   protocol: number | null
   update: "current" | "update_needed"
+  approved_by?: string | null
 }
 
 export type SliceRecord = {
@@ -321,6 +329,7 @@ export type PairedClientRecord = {
   public_key_thumbprint: string
   paired_at_ms: number
   revoked: boolean
+  approved_by?: string | null
 }
 
 export type PairingInviteIntent = "client" | "machine"
@@ -353,6 +362,7 @@ export type TerminalRecord = {
   alias?: string | null
   paired_at_ms: number
   revoked: boolean
+  approved_by?: string | null
 }
 
 export type TerminalPairingLinkRecord = {

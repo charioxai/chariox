@@ -29,7 +29,10 @@ pub(crate) fn not_owner() -> DaemonError {
 }
 
 impl CommandRouter {
-    fn check_person_doc_owner(&self, command: &KernelCommand) -> Result<(), DaemonError> {
+    pub(super) fn check_person_doc_owner(
+        &self,
+        command: &KernelCommand,
+    ) -> Result<(), DaemonError> {
         if command_caller_user_id(command) != self.config_projection.local_owner_user_id() {
             return Err(not_owner());
         }

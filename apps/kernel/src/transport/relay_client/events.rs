@@ -441,6 +441,7 @@ pub(super) async fn send_relay_event_frame(
     result
 }
 
+#[cfg(feature = "test-group-surface")]
 #[cfg(test)]
 mod encoding_tests {
     use super::*;

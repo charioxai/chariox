@@ -1,0 +1,165 @@
+{
+  "uiActions": [
+    {
+      "name": "music_now",
+      "description": "Read what is playing",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {}
+      }
+    },
+    {
+      "name": "music_songs",
+      "description": "List or search the songs of the chosen folder",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "query": {
+            "type": "string",
+            "maxLength": 120
+          },
+          "offset": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 200
+          }
+        }
+      }
+    },
+    {
+      "name": "music_stations",
+      "description": "List the starred radio stations",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {}
+      }
+    },
+    {
+      "name": "music_find_station",
+      "description": "Search internet radio stations by name or kind, for example jazz",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "query": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 80
+          }
+        },
+        "required": [
+          "query"
+        ]
+      }
+    },
+    {
+      "name": "music_play",
+      "description": "Play songs or a radio station. With nothing given it goes on, or plays the person's music; when there is none it answers with a station to offer. query plays the matching songs, for example an artist",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "songId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64
+          },
+          "stationId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64
+          },
+          "query": {
+            "type": "string",
+            "maxLength": 120
+          },
+          "shuffle": {
+            "type": "boolean"
+          }
+        }
+      }
+    },
+    {
+      "name": "music_pause",
+      "description": "Pause",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {}
+      }
+    },
+    {
+      "name": "music_next",
+      "description": "Play the next song or starred station",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {}
+      }
+    },
+    {
+      "name": "music_previous",
+      "description": "Play the song or starred station before",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {}
+      }
+    },
+    {
+      "name": "music_volume",
+      "description": "Set the volume of the music in percent",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "volume": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 100
+          }
+        },
+        "required": [
+          "volume"
+        ]
+      }
+    },
+    {
+      "name": "music_star",
+      "description": "Star a radio station, or take the star away",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "stationId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64
+          },
+          "starred": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "stationId"
+        ]
+      }
+    },
+    {
+      "name": "music_choose_folder",
+      "description": "Ask the person to choose the folder with their songs",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {}
+      }
+    }
+  ]
+}

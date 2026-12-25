@@ -2,6 +2,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // The Desks overview: every Desk of the person as a small picture of its
 // windows. Choosing one switches to it; a Desk is deleted after a confirmation.
+import { OpenArea } from "../design-system/OpenArea.js"
+import { ToolbarButton } from "../design-system/ToolbarButton.js"
+import { ActionButton } from "../design-system/ActionButton.js"
 import { memo, useEffect, useRef, useState } from "react"
 
 import { activeTabForFrame, deskName, desktopLayout, visibleDeskWindows, type Desk, type ShellState } from "@chariox/terminal-os-model"
@@ -15,7 +18,8 @@ import { useWindowPreviews } from "./use-window-previews.js"
 import { Overlay } from "./overlay.js"
 import { overviewStyles } from "./overview-styles.js"
 import { installOverviewStyles } from "./shell-sheets.js"
-import { windowIcon, windowTitle } from "./window-title.js"
+import { WindowIcon } from "./window-icon.js"
+import { windowTitle } from "./window-title.js"
 import { useMenuKeys } from "./use-choice-menu.js"
 
 installOverviewStyles(overviewStyles)
@@ -84,20 +88,20 @@ export const DeskOverview = memo(function DeskOverview({ state, audioSources = [
                       <span>Mute</span>
                     </button>
                   ) : null}
-                  <ActionControl action="desk.remove"><button type="button" className="desk-delete-button" data-action="overview-remove-desk" title={canDelete ? `Delete ${label}` : "At least one Desk is required"} aria-label={`Delete ${label}`} aria-expanded={confirming === desk.id} disabled={!canDelete} onClick={() => setConfirming(desk.id)}><Icon name="trash" /></button></ActionControl>
+                  <ActionControl action="desk.remove"><ToolbarButton className="desk-delete-button" data-action="overview-remove-desk" title={canDelete ? `Delete ${label}` : "At least one Desk is required"} label={`Delete ${label}`} aria-expanded={confirming === desk.id} disabled={!canDelete} onClick={() => setConfirming(desk.id)}><Icon name="trash" /></ToolbarButton></ActionControl>
                 </span>
               </span>
               <div ref={confirming === desk.id ? confirmation : undefined} className="desk-delete-confirmation" role="alertdialog" aria-label={`Confirm deletion of ${label}`} hidden={confirming !== desk.id}>
                 <span><strong>Delete {label}?</strong><small>{desk.windows.length ? `${desk.windows.length} open ${desk.windows.length === 1 ? "window" : "windows"} will also close.` : "This cannot be undone."}</small></span>
                 <span className="dialog-actions">
-                  <ActionControl action="desk.remove"><button type="button" className="button-secondary" onClick={() => setConfirming(null)}>Cancel</button></ActionControl>
-                  <ActionControl action="desk.remove"><button type="button" className="button-danger" data-solid="true" data-action="overview-confirm-remove-desk" onClick={() => { setConfirming(null); onRemove(desk.id) }}>Delete</button></ActionControl>
+                  <ActionControl action="desk.remove"><ActionButton kind="secondary" onClick={() => setConfirming(null)}>Cancel</ActionButton></ActionControl>
+                  <ActionControl action="desk.remove"><ActionButton kind="danger" data-solid="true" data-action="overview-confirm-remove-desk" onClick={() => { setConfirming(null); onRemove(desk.id) }}>Delete</ActionButton></ActionControl>
                 </span>
               </div>
             </div>
           )
         })}
-        <ActionControl action="desk.add"><button type="button" className="window-card new-window-card desk-new-card" data-action="overview-add-desk" onClick={onAdd}><Icon name="plus" /><strong>New desk</strong></button></ActionControl>
+        <ActionControl action="desk.add"><OpenArea className="window-card new-window-card desk-new-card" data-action="overview-add-desk" onClick={onAdd}><Icon name="plus" /><strong>New desk</strong></OpenArea></ActionControl>
       </div>
     </Overlay>
   )
@@ -114,7 +118,7 @@ const DeskPicture = memo(function DeskPicture({ desk }: { readonly desk: Desk })
         const frame = frames.get(id)
         return frame ? [(
           <span key={id} className="desk-preview-window" data-focused={desk.focusedWindowId === id} style={{ left: `${rect.x * 100}%`, top: `${rect.y * 100}%`, width: `${rect.w * 100}%`, height: `${rect.h * 100}%`, zIndex: z }}>
-            <header><Icon name={windowIcon(activeTabForFrame(frame))} /><strong>{windowTitle(frame)}</strong></header>
+            <header><WindowIcon tab={activeTabForFrame(frame)} /><strong>{windowTitle(frame)}</strong></header>
             <span className="desk-preview-window-body"><div data-preview-window={frame.id} inert /></span>
           </span>
         )] : []

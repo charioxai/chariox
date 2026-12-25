@@ -1,18 +1,19 @@
 /**
  * Message List Component
  * Covers: SRC-01, SRC-02, SRC-03, LST-01..LST-08, LST-12.
- * Structured search (local FTS5 + "Search server" toggle + filters), density toggle,
+ * Structured search (local FTS5 + filters), density toggle,
  * sort keys, thread grouping, account color chips, multi-select bulk toolbar.
  */
 import { createCharioxMenu } from './menu.mjs';
 import {
-  colorForString,
+  accountColor,
   filterVisibleMessageLabels,
   formatCount,
   formatFolderDisplayName,
   formatTimestamp,
   getMonogram,
   parseSearchQuery,
+  searchesEverywhere,
 } from './utils.mjs';
 
 export const LOCAL_DRAFT_UNSUPPORTED_BULK_ACTIONS = new Set([
@@ -142,7 +143,6 @@ const HYDRATION_BATCH_SIZE = 40;
 
 export function createMessageListView({
   searchInputEl,
-  searchServerToggleEl,
   searchAdvToggleEl,
   searchAdvPanelEl,
   filterFromEl,
@@ -199,7 +199,6 @@ export function createMessageListView({
       hasAttachment: parsed.hasAttachment,
       sinceMs: Number.isFinite(afterMs) ? afterMs : null,
       beforeMs: Number.isFinite(beforeMs) ? beforeMs : null,
-      includeServer: Boolean(searchServerToggleEl?.checked),
     });
   }
 
@@ -213,7 +212,6 @@ export function createMessageListView({
       emitSearchUpdate();
     }
   });
-  searchServerToggleEl?.addEventListener('change', emitSearchUpdate);
   [filterFromEl, filterToEl, filterAfterEl, filterBeforeEl].forEach((input) => {
     input?.addEventListener('change', emitSearchUpdate);
   });
@@ -254,6 +252,21 @@ export function createMessageListView({
       const action = item.dataset?.folderAction;
       if (action) callbacks.onFolderMaintenance(action);
     },
+  });
+
+  // A refresh builds the rows anew. A press that began on a row before it and ends after it still belongs to that email.
+  let pressed = null;
+  // The browser itself sends no click then. A finger is looked up when it is lifted and needs no help.
+  listEl?.addEventListener('pointerdown', ({ target, button, pointerType, clientX, clientY }) => {
+    const row = button === 0 && pointerType !== 'touch' && target.closest?.('.msg-row');
+    pressed = row ? { row, clientX, clientY, control: ['input', '.star-btn'].find((name) => target.closest(name)) } : null;
+  });
+  listEl?.addEventListener('pointerup', ({ clientX, clientY }) => {
+    const press = pressed;
+    pressed = null;
+    if (!press || press.row.isConnected || Math.hypot(clientX - press.clientX, clientY - press.clientY) > 8) return;
+    const row = [...listEl.children].find((each) => each.dataset.messageId === press.row.dataset.messageId);
+    (press.control ? row?.querySelector(press.control) : row)?.click();
   });
 
   bulkSelectAllEl?.addEventListener('change', () => {
@@ -337,12 +350,12 @@ export function createMessageListView({
       (state.accounts ?? []).some((a) => a.status === 'syncing' && matchesScope(a.id));
 
     if (statusEl) {
-      const folderName = formatFolderDisplayName(state.selectedFolder);
+      const folderName = searchesEverywhere(state) ? 'All folders' : formatFolderDisplayName(state.searchFilters?.folder || state.selectedFolder);
       if (items.length === 0 && isSyncing) {
         statusEl.textContent = `${folderName} · Syncing…`;
       } else {
         const unit = state.uiPrefs.threadedView !== false ? 'conversation' : 'message';
-        statusEl.textContent = `${folderName} · ${formatCount(items.length, unit)}${state.searchFilters.includeServer ? ' (incl. server)' : ''}`;
+        statusEl.textContent = `${folderName} · ${formatCount(items.length, unit)}`;
       }
     }
 
@@ -358,7 +371,6 @@ export function createMessageListView({
       sf.rawQuery || '',
       sf.from || '',
       sf.to || '',
-      sf.includeServer ? '1' : '0',
     ].join('\0');
 
     if (items.length === 0) {
@@ -400,7 +412,7 @@ export function createMessageListView({
     }
 
     const dateMode = state.uiPrefs.dateFormat || 'contextual';
-    const showAccountChip = (state.accounts?.length ?? 0) > 1;
+    const showAccountRing = (state.accounts?.length ?? 0) > 1;
     const isSentFolder = String(state.selectedFolder || '').toLowerCase() === 'sent';
     const selectedMessageId = state.selectedMessage?.id ?? null;
     const selectedThreadId = state.selectedThreadId ?? null;
@@ -442,6 +454,13 @@ export function createMessageListView({
       const avatar = document.createElement('span');
       avatar.className = 'account-avatar';
       avatar.textContent = getMonogram(correspondent);
+      // With several accounts the ring says which one the email is in, as beside the account's name in the rail.
+      if (showAccountRing) {
+        const acc = accountsById.get(m.accountId);
+        avatar.classList.add('ring');
+        avatar.style.borderColor = accountColor(acc ?? { id: m.accountId });
+        avatar.title = acc ? `${acc.displayName} <${acc.email}>` : m.accountId;
+      }
 
       // Col 3: Content
       const main = document.createElement('div');
@@ -449,15 +468,6 @@ export function createMessageListView({
 
       const top = document.createElement('div');
       top.className = 'msg-top-line';
-
-      if (showAccountChip) {
-        const acc = accountsById.get(m.accountId);
-        const chip = document.createElement('span');
-        chip.className = 'account-chip';
-        chip.style.background = acc?.color || colorForString(m.accountId);
-        chip.title = acc ? `${acc.displayName} <${acc.email}>` : m.accountId;
-        top.append(chip);
-      }
 
       const sender = document.createElement('span');
       sender.className = 'msg-sender';
@@ -509,9 +519,11 @@ export function createMessageListView({
 
       subjLine.append(subj, indicators);
 
+      const notOpened = state.notOpened?.id === m.id ? state.notOpened.text : null;
       const snippet = document.createElement('div');
-      snippet.className = 'msg-snippet';
-      snippet.textContent = m.snippet || '';
+      snippet.className = notOpened ? 'msg-not-opened' : 'msg-snippet';
+      if (notOpened) snippet.setAttribute('role', 'status');
+      snippet.textContent = notOpened ?? (m.snippet || '');
 
       main.append(top, subjLine, snippet);
 

@@ -106,7 +106,7 @@ test('row 1051: packed Mail view renders in the trusted App host with 0 console/
   const packed = await packView(
     {
       schema: 'chariox.app.v2',
-      appContractVersion: 2,
+      appContractVersion: 3,
       publisher: { id: 'com.chariox', keyId: 'builtin-1' },
       ui: { entry: 'ui/index.html' },
     },
@@ -163,6 +163,7 @@ const pendingChanges = [];
 let activeComposeDraft = null;
 let agentDraft = null;
 window.__savedDraftCalls = [];
+window.__flagCalls = [];
 window.__failNextDraftSave = false;
 window.__emitAgentCompose = (draft) => {
   agentDraft = draft;
@@ -215,10 +216,10 @@ const view = mountAppView(document.getElementById('mount'), {
     }
     if (method === 'mail_preferences') return { prefs: { theme: 'light', density: 'comfortable', previewLines: 2 }, remoteImageAllowlist: [], identities: [], accountAppearance: {} };
     if (method === 'mail_search') return { messages: [msg], total: 1 };
-    if (method === 'mail_read') return { threadId: msg.threadId, messages: [msg] };
+    if (method === 'mail_read') return { threadId: msg.threadId, messages: [{ ...msg, id: 'm-0', dateMs: 1, subject: 'Read elsewhere', unread: false }, msg] };
+    if (method === 'mail_flag') window.__flagCalls.push(input);
     if (method === 'mail_activity_log') return { entries: [] };
     if (method === 'mail_rules_list') return { rules: [] };
-    if (method === 'mail_send_permission_status') return { accounts: [] };
     return { ok: true };
   },
 });
@@ -421,6 +422,8 @@ window.__viewReady = view.ready.then(() => 'mounted');
 
   const ui = checkResult.result.value;
   assert.equal(ui.readerSubject, 'Welcome to Chariox Mail');
+  const flagged = await browserCdp.send('Runtime.evaluate', { expression: 'window.__flagCalls', returnByValue: true }, pageSession);
+  assert.deepEqual(flagged.result.value, [{ messageIds: ['m-0', 'm-1'], read: true }], 'opening a conversation marks it read, and clears the notifications of what was read elsewhere');
   assert.equal(ui.senderSelected, true, 'From picker selects the sending identity');
   assert.equal(ui.hasIframe, true, 'HTML email reader iframe must mount');
   assert.equal(ui.iframeHasDataStylesheet, true, 'HTML email iframe must load CSS via data: stylesheet');
@@ -561,8 +564,8 @@ window.__viewReady = view.ready.then(() => 'mounted');
     expression: `(async () => {
       const deadline = Date.now() + 4000;
       while (Date.now() < deadline) {
-        const status = document.getElementById('compose-autosave')?.textContent || '';
-        if (status.includes('Could not save draft')) {
+        const status = document.getElementById('compose-problem')?.textContent || '';
+        if (status.includes('The draft was not saved')) {
           return {
             open: !document.getElementById('compose-modal').classList.contains('hidden'),
             subject: document.getElementById('cmp-subject')?.value || '',
@@ -572,7 +575,7 @@ window.__viewReady = view.ready.then(() => 'mounted');
         }
         await new Promise((r) => setTimeout(r, 80));
       }
-      return { open: false, subject: '', body: '', status: document.getElementById('compose-autosave')?.textContent || '' };
+      return { open: false, subject: '', body: '', status: document.getElementById('compose-problem')?.textContent || '' };
     })()`,
   }, appCtx.sessionId);
   assert.equal(keptOnSaveError.result.value.open, true, 'Compose must stay open when saving dirty edits fails');

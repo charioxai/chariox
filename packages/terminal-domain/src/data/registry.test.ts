@@ -9,6 +9,7 @@ import { fileURLToPath } from "node:url"
 import { projectEnvironmentResource } from "../environment/remembered-environment.js"
 import { appDevModeResource, appInstallationsResource } from "./app-dev-mode-resource.js"
 import { appAgentPermissionsResource } from "./app-agent-permissions-resource.js"
+import { agentTextsSwitchResource, appAgentExceptionsResource } from "./app-agent-rules-resource.js"
 import { appFolderGrantsResource } from "./app-folder-grants-resource.js"
 import { filesFileResource, filesFolderResource, filesFolderSyncsResource, filesHomeResource, filesTransfersResource } from "./files-resources.js"
 import { resources as eagerResources } from "./resources.js"
@@ -18,7 +19,7 @@ import { archivedRoomsResource } from "../room/archived-rooms.js"
 
 await decodeWindowResources()
 
-const resources = [...eagerResources, appInstallationsResource, appDevModeResource, appFolderGrantsResource, appAgentPermissionsResource, filesFileResource, filesFolderResource, filesFolderSyncsResource, filesHomeResource, filesTransfersResource, vaultStatusResource, vaultEntriesResource, providerAccountsResource, providerAccountCopiesResource, projectEnvironmentResource, archivedRoomsResource]
+const resources = [...eagerResources, appInstallationsResource, appDevModeResource, appFolderGrantsResource, appAgentPermissionsResource, agentTextsSwitchResource, appAgentExceptionsResource, filesFileResource, filesFolderResource, filesFolderSyncsResource, filesHomeResource, filesTransfersResource, vaultStatusResource, vaultEntriesResource, providerAccountsResource, providerAccountCopiesResource, projectEnvironmentResource, archivedRoomsResource]
 
 const secret = "SECRET-VALUE-that-must-never-be-stored"
 const snapshot = { schema_version: 14, inventory_version: "i", structural_version: "s", activity_revision: "r", sessions: [{ id: "room-1", title: "Room", api_token: secret, agents: [{ id: "a", private_key: secret }] }], projects: [{ id: "p", name: "Main", relay_token: secret }], access_token: secret }
@@ -29,6 +30,9 @@ const transcript = { turns: [], cursor: null, paging: false, revision: "r", blob
 const fixtures: Readonly<Record<string, unknown>> = {
   kernels: [{ kernelId: "k1", displayName: "Studio", issuer: "cloud", machineName: "box", machineId: "m", relay_token: secret, passphrase: secret }],
   "kernel.terminals": [{ terminal_id: "t1", scope: "kernel", title: "Terminal 1", program: "/bin/bash", working_directory: "/home/me", cols: 80, rows: 24, status: { state: "running", token: secret }, driver: { state: "free", api_key: secret }, opened_by: { kind: "user", password: secret }, user_interacted: true, created_at_ms: 1, output_offset: 0, secret }],
+  "room.collaborators": ["Ada", "Ben"],
+  "agent.instructions": { text: "Answer in short sentences.", changed: { atMs: 1_000, by: { kind: "person", token: secret } }, password: secret },
+  "room.extensions": { agents: [{ id: "a1", label: "agent-1", token: secret }], rows: [{ key: "mcp:search", kind: "mcp", name: "search", detail: "Finds pages", credentialRequired: false, runtime: null, api_token: secret }], applied: ["mcp:search"], password: secret },
   room_list: snapshot,
   "room.view": { title: "Room", agents: [agent], transcripts: { a1: transcript }, secret },
   "room.finished_work": [{ work_id: "work", agent_id: "a1", state: "completed", reason: "Finished", last_progress_at_ms: 1, api_token: secret }],
@@ -57,6 +61,7 @@ const fixtures: Readonly<Record<string, unknown>> = {
   "agents.assistant_tool_loading": "on_demand",
   "agents.room_agent_tool_loading": "upfront",
   "browser.video_codec": false,
+  "messages.agent_texts": "ask", // one word: a secret has no place to stand
   "notification.sources": { watchers: [{ watcher_id: "w1", source_id: "watcher_w1", manifest: { name: "Price", sentence: "Tells you when it drops.", api_key: secret }, health: { state: "ok" }, token: secret }], subscriptions: [{ subscription_id: "s1", source_id: "watcher_w1", target_kind: "agent", authorization: secret }] },
   "kernel_access.grants": [{ grantId: "access-1", holderPid: 42, holderExecutable: "/opt/agy", holderHarness: "antigravity", term: "until_holder_exits", expiresAtMs: null, covered: [{ pid: 99, start: 123, executable: "/usr/bin/dash", token: secret }], api_key: secret }],
   "vault.status": { status: { path: secret, unlocked: true, expires_at_ms: Date.now() + 60_000, passphrase: secret }, unlock: { durations: [{ kind: "once" }], default: { kind: "once" } } },
@@ -68,7 +73,8 @@ const fixtures: Readonly<Record<string, unknown>> = {
   "kernel.store.catalog": { storeUrl: "https://store.example", generatedAtMs: 1, expiresAtMs: 2, publisher: { id: "com.chariox", name: "Chariox", keyId: "k1", verified: true, token: secret }, apps: [{ appId: "com.chariox.todo", displayName: "Todo", summary: "Tasks", category: "Productivity", version: "2.0.0", publisher: { id: "com.chariox", name: "Chariox", keyId: "k1", verified: true, api_key: secret }, runtimeEngine: "node", iconDataUrl: null, status: "not_installed", installationId: null, installedVersion: null, generation: null, password: secret }], secret },
   "kernel.store.app": { appId: "com.chariox.todo", displayName: "Todo", summary: "Tasks", description: "Tasks", category: "Productivity", version: "2.0.0", publisher: { id: "com.chariox", name: "Chariox", keyId: "k1", verified: true, api_key: secret }, runtimeEngine: "node", minKernelProtocol: 1040, requiredFeatures: ["node-v8"], packageBytes: 1024, iconDataUrl: null, accessSummary: ["Own data"], status: "not_installed", installationId: null, installedVersion: null, generation: null, token: secret },
   "kernel.app_installations": { installations: [{ installation_id: "i1", app_id: "notes", channel: "dev", dev_room_id: "room-1", generation: "4", active_release: null, data_kept: true, api_key: secret }] },
-  "app.dev_mode": { enabled: true, mode: "local", directory: "/work/my-app", activeInstallationId: "inst-dev", activeGeneration: "2", pushStatus: "ready", lastRequestId: "dev-1", buildErrors: [], inspector: { installationId: "inst-dev", generation: "2", development: true, tools: [{ name: "list_docs", inputSchema: { type: "object", api_key: secret }, idempotent: true }], uiActions: [{ name: "open_doc", effect: "read", inputSchema: { token: secret } }], idempotentTools: ["list_docs"], snapshot: { count: 1, password: secret }, changeCursor: "4", recentEvents: [{ id: "e1", kind: "doc.saved", summary: "Saved", atMs: 1 }] }, token: secret },
+  "app.dev_mode": { enabled: true, mode: "local", directory: "/work/my-app", activeInstallationId: "inst-dev", activeGeneration: "2", pushStatus: "ready", lastRequestId: "dev-1", buildErrors: [], inspector: { installationId: "inst-dev", generation: "2", development: true, tools: [{ name: "list_docs", inputSchema: { type: "object", api_key: secret }, idempotent: true }], uiActions: [{ name: "open_doc", inputSchema: { token: secret } }], idempotentTools: ["list_docs"], snapshot: { count: 1, password: secret }, changeCursor: "4", recentEvents: [{ id: "e1", kind: "doc.saved", summary: "Saved", atMs: 1 }] }, token: secret },
+  "app.agent_exceptions": [{ exception_id: "e1", group: "send", agent_id: "agent-1", agent_name: "Planner", scope: { accountId: "work" }, created_at_ms: 1, uses: 2, token: secret }],
   "app.agent_permissions": [{ agent_id: "agent-1", agent_name: "Planner", decision: "always", decided_at_ms: 1, token: secret }, { agentId: "agent-2", agentName: "", decision: "deny", decidedAtMs: 2, api_key: secret }],
   "app.folder_grants": { grants: [{ grantId: "fg-1", label: "Notes", displayPath: "~/Notes", accessMode: "read_only", status: "active", grantedAtMs: 1, pinnedIdentityValid: true, host_path: secret, api_key: secret }], pendingRequests: [{ operationId: "op-1", reason: "Read notes", requestedMode: "read_only", requestedAtMs: 2, token: secret }], password: secret },
   "skills.catalog": { kind: "catalog", revision: 2, skills: [{ skill: { id: "s1", name: "review", scope: { kind: "chariox" }, api_key: secret }, effective_state: "auto" }], packages: [{ id: "p", name: "Pack", token: secret }], native: [{ name: "n", description: "d", password: secret }], metadata_budget_percent: 3 },
@@ -107,16 +113,16 @@ const fixtures: Readonly<Record<string, unknown>> = {
     cameras: [{ id: "back-main", name: "Back Camera", facing: "back", resolutions: [{ width: 1280, height: 720 }], has_flash: true, min_zoom_tenths: 10, max_zoom_tenths: 40, rotation_degrees: 90, token: secret }],
     settings: { camera_id: "back-main", resolution: { width: 1280, height: 720 }, flash: "off", timer_seconds: 0, zoom_tenths: 10, mode: "photo", password: secret },
     active: { in_use: true, recording: false, viewfinder_open: true, active_camera_id: "back-main", actor: "ui", since_ms: 1000, api_key: secret },
-    policy: { allow_agents: "allow", token: secret },
     save_dir: "/home/me/Pictures/Camera",
     gallery: [{ path: "/home/me/Pictures/Camera/IMG_1.jpg", name: "IMG_1.jpg", kind: "photo", mime_type: "image/jpeg", size_bytes: 1024, created_at_ms: 1000, width: 1280, height: 720, camera_id: "back-main", facing: "back", password: secret }],
+    deleted: [{ path: "/home/me/Pictures/Camera/IMG_0.jpg", name: "IMG_0.jpg", kind: "photo", deleted_at_ms: 2000, password: secret }],
     secret,
   },
   "phone.status": { voice_capable: true, modem_name: "OnePlus 6", open_calls: [{ call_id: "c1", direction: "inbound", number: "+491705550101", state: "ringing_in", handler: { kind: "none" }, muted: false, speaker: false, started_at_ms: 1_000, token: secret }], missed_count: 1, api_key: secret },
   "phone.history": [{ call_id: "c2", direction: "outbound", number: "+491705550101", state: "ended", handler: { kind: "person" }, muted: false, speaker: false, started_at_ms: 1_000, ended_at_ms: 2_000, password: secret }],
   "messages.status": { sms_capable: true, modem_name: "OnePlus 6", unread_count: 2, threads_revision: 4, rules: { default_rule: { mode: "off", instruction: "" }, contact_rules: [] }, api_key: secret },
-  "contacts.list": [{ id: "c-1", name: "Ana", phones: [{ number: "+1 555 0102", label: "mobile", token: secret }], emails: [{ address: "ana@example.org", label: "home", password: secret }], favorite: true, is_me: false, api_key: secret }],
-  "device.contacts.mark": { mark: "4", secret },
+  "contacts.list": [{ id: "c-1", name: "Ana", phones: [{ number: "+1 555 0102", label: "mobile", token: secret }], emails: [{ address: "ana@example.org", label: "home", password: secret }], aliases: ["Anita"], handles: [{ namespace: "example.chat", value: "ana1", token: secret }], favorite: true, is_me: false, api_key: secret }],
+  "person_contacts": { sequence: 4, photos: 1, book: { state: "taken_over", since_ms: 1_000, token: secret }, secret },
 }
 
 test("dp-S2 every resource declares what the layer needs to remember it safely", () => {
@@ -145,7 +151,7 @@ test("dp-S2 sanitize drops secret-shaped fields wherever they are, for every res
 
 test("dp-S2 sanitize refuses a value of the wrong shape instead of storing it", () => {
   // A list resource keeps an empty list: the kernel said there is nothing.
-  const lists = new Set(["kernels", "app.agent_permissions", "agents.search", "kernel.terminals", "room.finished_work", "files.transfers", "vault.entries", "accounts", "accounts.copies", "kernel.apps", "kernel.app_installations", "kernel.slices", "room.apps", "kernel_access.grants", "pending_kernel_removals", "component_updates", "phone.history", "contacts.list", "files.folder_syncs", "rooms.archived"])
+  const lists = new Set(["kernels", "app.agent_exceptions", "app.agent_permissions", "agents.search", "kernel.terminals", "room.finished_work", "room.collaborators", "files.transfers", "vault.entries", "accounts", "accounts.copies", "kernel.apps", "kernel.app_installations", "kernel.slices", "room.apps", "kernel_access.grants", "pending_kernel_removals", "component_updates", "phone.history", "contacts.list", "files.folder_syncs", "rooms.archived"])
   for (const resource of resources) for (const wrong of [null, "text", 7, []]) assert.ok(resource.sanitize(wrong) === undefined || (Array.isArray(wrong) && lists.has(resource.name)), `${resource.name} kept ${JSON.stringify(wrong)}`)
   assert.deepEqual(resources.find(resource => resource.name === "kernels")!.sanitize([]), [], "an empty directory is a value")
   assert.ok(resources.find(resource => resource.name === "room_list")!.sanitize({ ...snapshot, sessions_next_cursor: "more" }) === undefined, "a page of the Room list is not the Room list")

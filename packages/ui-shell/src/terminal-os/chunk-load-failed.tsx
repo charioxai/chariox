@@ -8,8 +8,10 @@ import { ActionControl } from "./action-control.js"
 import { memo } from "react"
 
 export const ChunkLoadFailed = memo(function ChunkLoadFailed({ message, autoFocus = false }: { readonly message: string; readonly autoFocus?: boolean }) {
-  return <>
-    <p role="alert" data-chunk-load-failed>{message}</p>
-    <ActionControl action="shell.reload"><button type="button" className="button-inverted" data-action="reload-after-failed-chunk" autoFocus={autoFocus} onClick={event => event.currentTarget.ownerDocument.defaultView?.location.reload()}>Reload Chariox</button></ActionControl>
-  </>
+  return (
+    <div className="placeholder-view chunk-load-failed" data-chunk-load-failed-view="true">
+      <p role="alert" data-chunk-load-failed>{message}</p>
+      <ActionControl action="shell.reload"><button type="button" className="button-inverted" data-action="reload-after-failed-chunk" autoFocus={autoFocus} onClick={event => event.currentTarget.ownerDocument.defaultView?.location.reload()}>Reload Chariox</button></ActionControl>
+    </div>
+  )
 })

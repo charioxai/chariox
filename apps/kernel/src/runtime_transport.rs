@@ -1,9 +1,11 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 use std::collections::VecDeque;
 use std::future::Future;
 use std::io::{Read, Write};
 use std::net::TcpListener as StdTcpListener;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt, StreamExt};
@@ -40,7 +42,7 @@ mod local_presence;
 pub(crate) mod machine_kernel_presence;
 pub(crate) mod unix_access;
 
-pub(crate) mod command_cache;
+pub(crate) use chariox_kernel_state::runtime_transport::command_cache;
 mod outbound;
 mod outgoing;
 mod socket_options;
@@ -83,8 +85,9 @@ const WEBSOCKET_PING_INTERVAL_MS: u64 = 5_000;
 pub(super) const WEBSOCKET_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_KERNEL_LOCAL_AUTH_TOKEN_BYTES: u64 = 8 * 1024;
 pub const KERNEL_LOCAL_AUTH_TOKEN_ENV: &str = "CHARIOX_KERNEL_LOCAL_AUTH_TOKEN";
-pub const KERNEL_LOCAL_AUTH_TOKEN_FILE_ENV: &str = "CHARIOX_KERNEL_LOCAL_AUTH_TOKEN_FILE";
-pub const KERNEL_RUNTIME_THREAD_STACK_SIZE: usize = 16 * 1024 * 1024;
+pub use chariox_kernel_base::boundary_constants::{
+    KERNEL_LOCAL_AUTH_TOKEN_FILE_ENV, KERNEL_RUNTIME_THREAD_STACK_SIZE,
+};
 pub(crate) const RECENT_EVENT_LIMIT: usize = 256;
 const BACKPRESSURE_CLOSE_REASON: &str = "kernel transport overloaded; reconnecting";
 pub const CONNECTION_INBOUND_REQUEST_LIMIT: usize = 32;
@@ -98,7 +101,7 @@ const _: () = assert!(
     MIN_PROCESS_INBOUND_REQUEST_LIMIT - RESERVED_INTERACTIVE_REQUESTS
         > CONNECTION_INBOUND_REQUEST_LIMIT
 );
-static KERNEL_LOCAL_AUTH_TOKEN: OnceLock<Option<Arc<str>>> = OnceLock::new();
+use chariox_kernel_base::boundary_helpers::KERNEL_LOCAL_AUTH_TOKEN;
 
 /// Whether a periodic subscription refresh is due at `tick`. The tick advances by the ticks
 /// that really passed, so a slow loop or a wake-up can jump over any given multiple of the interval;
@@ -299,9 +302,7 @@ fn consume_opened_kernel_local_auth_token_path(
     })
 }
 
-pub(crate) fn configured_kernel_local_auth_token() -> Option<Arc<str>> {
-    KERNEL_LOCAL_AUTH_TOKEN.get().cloned().flatten()
-}
+pub(crate) use chariox_kernel_base::boundary_helpers::configured_kernel_local_auth_token;
 
 #[cfg(target_os = "linux")]
 fn disable_kernel_process_dumpability() -> Result<(), DaemonError> {
@@ -389,6 +390,8 @@ struct KernelTransportRuntime {
     event_log: EventLog<KernelEvent>,
     command_result_cache: CommandResultCache,
     transport_health: TransportHealthStore,
+    /// Row 1770: "send now" presses reach the agent's line in the order they came in.
+    send_order: crate::transport::relay_client::BrowserInputOrder,
 }
 
 impl Default for KernelTransportRuntime {
@@ -403,6 +406,7 @@ impl KernelTransportRuntime {
             event_log: EventLog::new(RECENT_EVENT_LIMIT),
             command_result_cache: CommandResultCache::default(),
             transport_health,
+            send_order: Default::default(),
         }
     }
 
@@ -430,6 +434,7 @@ impl KernelTransportRuntime {
                 message: error.to_string(),
             })?,
             transport_health,
+            send_order: Default::default(),
         })
     }
 }
@@ -858,6 +863,7 @@ where
                 _ = pump_router.wait_for_pty_output_change_after(pty_output_sequence) => pass_requested = true,
                 _ = pump_router.wait_for_started_app_refreshes() => pass_requested = true,
                 _ = pump_state.wait_for_app_event_wake() => pass_requested = true,
+                _ = pump_state.wait_for_app_request() => pump_state.show_app_requests(),
                 _ = pump_state.wait_for_provider_output_ready_after(output_ready_sequence) => pass_requested = true,
                 // The pass sweeps grants when it starts. While one runs, a holder that
                 // exited after that sweep would resolve this wake on every iteration;
@@ -894,7 +900,9 @@ where
     let quiescence_task = router
         .runtime_state()
         .spawn_managed_kernel_quiescence(quiescence_shutdown_rx);
-    router.runtime_state().bind_job_recovery(&router);
+    let job_router_port: Arc<dyn crate::runtime::state::JobRouterPort> =
+        Arc::clone(&router) as Arc<dyn crate::runtime::state::JobRouterPort>;
+    router.runtime_state().bind_job_recovery(&job_router_port);
     let launch_admission_state = router.runtime_state();
     launch_admission_state.sample_provider_turn_pressure(
         &crate::runtime::process_resources::LaunchAdmission::default(),
@@ -1061,6 +1069,7 @@ where
     }
 }
 
+#[cfg(feature = "test-group-surface")]
 #[cfg(test)]
 mod tests;
 
@@ -2234,11 +2243,21 @@ async fn handle_incoming_payload(connection: IncomingConnection<'_>, payload: &[
             let outgoing_tx = outgoing_tx.clone();
             let close_tx = close_tx.clone();
             let close_requested = Arc::clone(close_requested);
+            let turn = crate::transport::relay_client::send_now_key(&request)
+                .map(|key| runtime.send_order.reserve_payload(key));
             tokio::spawn(async move {
                 let _permit = permit;
                 let session_id = command.session_id.clone();
                 let attachment_id = command.attachment_id.clone();
-                let response = router.dispatch(command, request).await;
+                let turn = match turn {
+                    Some(turn) => turn.enter(false).await,
+                    None => None,
+                };
+                let response = crate::transport::relay_client::serve_holding(
+                    turn,
+                    Box::pin(router.dispatch(command, request)),
+                )
+                .await;
                 let outgoing = match response {
                     Ok(response) => {
                         let mut response = serde_json::to_value(response).unwrap_or(Value::Null);
@@ -2529,6 +2548,7 @@ async fn handle_incoming_payload(connection: IncomingConnection<'_>, payload: &[
                             close_requested,
                             &session_id,
                             &attachment_id,
+                            connection_class,
                         )
                         .await;
                         Some(gap)
@@ -2821,6 +2841,7 @@ impl Drop for KernelBootListener {
     }
 }
 
+#[cfg(feature = "test-group-surface")]
 #[cfg(test)]
 mod boot_listener_tests {
     use super::{
@@ -3037,6 +3058,7 @@ mod boot_listener_tests {
     }
 }
 
+#[cfg(feature = "test-group-surface")]
 #[cfg(all(test, unix))]
 #[test]
 fn mp11_fifo_input_fails_without_waiting_for_a_writer() {

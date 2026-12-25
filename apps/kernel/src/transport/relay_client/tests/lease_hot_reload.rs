@@ -5,6 +5,8 @@
 //! the worker's program is replaced in process: its kernel stops under a prepared hot reload and
 //! the next kernel starts from the handover it left.
 use super::support::*;
+#[allow(unused_imports)]
+use crate::app::DaemonAppUpperExt as _;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
@@ -47,7 +49,7 @@ async fn start_worker(config: &DaemonConfig) -> Worker {
         "prompt-{}",
         PROGRAMS.fetch_add(1, Ordering::Relaxed) * 100
     ));
-    app.adopt_handed_over_clients();
+    crate::app::daemon_lifecycle::adopt_handed_over_clients(&app);
     let app = Arc::new(Mutex::new(app));
     let router = Arc::new(
         crate::runtime::router::CommandRouter::with_interactive_capacity_from_app(

@@ -10,6 +10,10 @@ import { assertNotCancelled } from "./browser-controller-actions.mjs";
 const MAX_BYTES = 1024 * 1024 * 1024;
 const MAX_FILES = 128;
 const COPY_CHUNK_BYTES = 64 * 1024;
+// The helper waits up to 5 s for its lock (browser-upload-store.py) and starts a Python of its own; a busy machine needs the rest.
+// It is not run a second time: a helper that was stopped may have booked the space already.
+const TRANSACTION_TIMEOUT_MS = 6_000;
+export const UPLOAD_BUSY = "the machine is too busy to take the file; try again";
 export function uploadCopyTimeoutMs(bytes) {
   // Slow VPS storage receives a byte-scaled allowance, still capped and
   // subordinate to the caller's cancellation/deadline.
@@ -79,10 +83,11 @@ export class BrowserUploadStaging {
     const root = await this.directory();
     await new Promise((resolve, reject) => {
       const child = execFile("python3", [fileURLToPath(new URL("./browser-upload-store.py", import.meta.url)), root],
-        { timeout: 2000, killSignal: "SIGKILL", maxBuffer: 8192 }, (error, _output, stderr) => {
+        { timeout: TRANSACTION_TIMEOUT_MS, killSignal: "SIGKILL", maxBuffer: 8192 }, (error, _output, stderr) => {
           if (!error) resolve();
           else reject(denied(stderr.includes("quota is full") ? "upload staging quota is full; verified browser retirement is required"
             : stderr.includes("pipe browser retirement is not proven") ? "pipe browser retirement is not proven"
+            : error.killed || stderr.includes("BlockingIOError") ? UPLOAD_BUSY
             : "upload staging transaction unavailable; retained data requires reconciliation"));
         });
       child.stdin.on("error", () => {});
@@ -114,7 +119,7 @@ export class BrowserUploadStaging {
       }
     }
     const bytes = metadata.reduce((sum, item) => sum + item.size, 0);
-    const deadline = this.now() + uploadCopyTimeoutMs(bytes);
+    let deadline = Infinity; // the copy's own time starts once its space is booked
     const check = () => {
       assertNotCancelled(signal);
       if (this.now() >= deadline) throw denied("upload staging exceeded its bounded copy deadline");
@@ -128,6 +133,7 @@ export class BrowserUploadStaging {
     const root = await this.transaction({ action: "reserve", entry: { id, browser, bytes, count: files.length },
       maximumBytes: this.maximumBytes, maximumFiles: this.maximumFiles,
       browserPid, ...(pipe ? { browserPipe: true } : { browserPort }) });
+    deadline = this.now() + uploadCopyTimeoutMs(bytes);
     const leaseRoot = path.join(root, id);
     let exposed = false;
     const discard = async () => {

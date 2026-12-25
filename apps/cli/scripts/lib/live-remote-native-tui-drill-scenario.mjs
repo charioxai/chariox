@@ -43,10 +43,9 @@ import {
 } from "./drill-runtime-helpers.mjs"
 import {
   runNativeCodexPrompt,
-  runNativeOpenCodePrompt,
-  runNativeOpenCodePromptDetached,
   sendClaudeRenderedPromptViaKernelInput,
 } from "./native-tui-provider-drivers.mjs"
+import { runOpenCodeMessage } from "./native-tui-opencode-client.mjs"
 import { providerModelSelectionMatches } from "./provider-model-selection.mjs"
 
 const repoRoot = path.resolve(new URL("../../../..", import.meta.url).pathname)
@@ -583,10 +582,7 @@ export function nativeProviderLaunchArgs(provider, options = {}) {
     ]
   }
   if (provider === "opencode") {
-    return [
-      ...(options.providerModels?.opencode ? ["--model", options.providerModels.opencode] : []),
-      "--server-in-kernel",
-    ]
+    return options.providerModels?.opencode ? ["--model", options.providerModels.opencode] : []
   }
   if (provider === "claude" && options.providerModels?.claude) {
     return ["--model", options.providerModels.claude]
@@ -685,8 +681,6 @@ export async function runProviderScenario({
     a: path.join(scenarioRoot, "native-a-screen", "screenlog.0"),
     b: path.join(scenarioRoot, "native-b-screen", "screenlog.0"),
     cli: path.join(scenarioRoot, "chariox-cli-screen", "screenlog.0"),
-    nativeA: path.join(scenarioRoot, "native-a-run.log"),
-    nativeB: path.join(scenarioRoot, "native-b-run.log"),
     proxyA: path.join(scenarioRoot, "native-a.proxy.log"),
     proxyB: path.join(scenarioRoot, "native-b.proxy.log"),
     renderedA: path.join(scenarioRoot, "native-a-rendered.txt"),
@@ -905,11 +899,11 @@ export async function runProviderScenario({
 
     if (!skipBaselineTurns) {
       if (provider === "opencode") {
-        await runNativeOpenCodePrompt(proxyA, providerSessionA, worktree, `Reply with exactly ${markers.nativeA} and nothing else.`, logs.nativeA)
+        await runOpenCodeMessage({ proxyUrl: proxyA, providerSessionId: providerSessionA, worktree, prompt: `Reply with exactly ${markers.nativeA} and nothing else.` })
         await waitForScenarioHistoryMarkers(agents, {
           [aliases[0]]: { prompts: [markers.nativeA], outputs: [markers.nativeA] },
         })
-        await runNativeOpenCodePrompt(proxyB, providerSessionB, worktree, `Reply with exactly ${markers.nativeB} and nothing else.`, logs.nativeB)
+        await runOpenCodeMessage({ proxyUrl: proxyB, providerSessionId: providerSessionB, worktree, prompt: `Reply with exactly ${markers.nativeB} and nothing else.` })
       } else if (provider === "codex") {
         await runNativeCodexPrompt(proxyA, providerSessionA, `Reply with exactly ${markers.nativeA} and nothing else.`)
         await waitForScenarioHistoryMarkers(agents, {
@@ -1013,7 +1007,7 @@ export async function runProviderScenario({
       if (provider !== "claude") {
         const nativeSkillPrompt = `Use the ${nativeCapabilities.skillName} skill. Give the native skill marker.`
         if (provider === "opencode") {
-          await runNativeOpenCodePrompt(proxyA, providerSessionA, worktree, nativeSkillPrompt, logs.nativeA)
+          await runOpenCodeMessage({ proxyUrl: proxyA, providerSessionId: providerSessionA, worktree, prompt: nativeSkillPrompt })
         } else {
           await runNativeCodexPrompt(proxyA, providerSessionA, nativeSkillPrompt)
         }
@@ -1097,19 +1091,18 @@ export async function runProviderScenario({
       } else {
         await writeFile(nativeAttachmentPath, `native ${provider} attachment ${markers.nativeAttachment}\n`)
         await writeFile(charioxAttachmentPath, `chariox ${provider} attachment ${markers.charioxAttachment}\n`)
-        await runNativeOpenCodePrompt(
-          proxyA,
-          providerSessionA,
+        await runOpenCodeMessage({
+          proxyUrl: proxyA,
+          providerSessionId: providerSessionA,
           worktree,
-          attachedFilePrompt(markers.nativeAttachment),
-          logs.nativeA,
-          nativeAttachmentPath,
-        )
+          prompt: attachedFilePrompt(markers.nativeAttachment),
+          file: nativeAttachmentPath,
+        })
       }
       if (provider !== "claude") {
         await waitForLogOccurrences(
           logs.proxyA,
-          provider === "codex" ? "attachmentCount\":1" : "native_prompt_attachments_observed",
+          provider === "codex" ? "attachmentCount\":1" : "attachments\":1",
           1,
         )
       } else {
@@ -1168,9 +1161,9 @@ export async function runProviderScenario({
         command: `agent focus ${agents[0].id}`,
       })
       if (provider === "opencode") {
-        const nativeRun = await runNativeOpenCodePromptDetached(proxyA, providerSessionA, worktree, nativePrompt)
+        const nativeRun = runOpenCodeMessage({ proxyUrl: proxyA, providerSessionId: providerSessionA, worktree, prompt: nativePrompt })
         const interaction = await answerPermissionFromCli(automationSocket, aliases[0])
-        await nativeRun.wait()
+        await nativeRun
         extendedChecks.nativePermissionInteraction = interaction.title ?? interaction.message
       } else if (provider === "codex") {
         await runNativeCodexPrompt(proxyA, providerSessionA, nativePrompt)

@@ -1,4 +1,5 @@
 use base64::Engine as _;
+use chariox_kernel_state::runtime::state::DaemonAppStateExt as _;
 
 use crate::history::{HistoryEventKind, HistoryEventTurnContext};
 use crate::local::test_support::LocalRouterTestHarness;
@@ -454,4 +455,58 @@ fn live_voice_choice_is_the_persons_and_only_names_live_voice_providers() {
         Some("openai"),
         "a refused choice leaves the saved one"
     );
+}
+
+#[test]
+fn row_1409_a_person_records_and_deletes_how_they_sound_and_nobody_else_sees_it() {
+    use crate::calls::owner_voice_fixture::{files_with_print, marks_of_print, put_model, speech};
+    let config = crate::config::DaemonConfig::for_tests();
+    let state = config.private_runtime_state_root();
+    let harness = LocalRouterTestHarness::with_config(config);
+    let recorded = |user: &str| {
+        let VoiceResult::Status { status } = voice(&harness, user, VoiceCommand::Status) else {
+            panic!("expected voice status");
+        };
+        status.owner_voice.expect("a test phone").recorded_at_ms
+    };
+    assert_eq!(recorded("alice"), None, "off by default");
+
+    put_model(&state);
+    let recording = speech(21, false);
+    for (at, chunk) in recording.chunks(32_000).enumerate() {
+        harness
+            .dispatch_as_user(
+                "alice",
+                LocalDaemonRequest::Dictation(DictationRequest {
+                    command: DictationCommand::AppendAudio {
+                        upload_id: "my-voice".into(),
+                        offset: (at * 32_000) as u64,
+                        pcm_base64: base64::engine::general_purpose::STANDARD.encode(chunk),
+                    },
+                }),
+            )
+            .unwrap();
+    }
+    let record = VoiceCommand::RecordOwnerVoice {
+        upload_id: "my-voice".into(),
+    };
+    let request = |user: &str, command: VoiceCommand| {
+        harness.dispatch_as_user(user, LocalDaemonRequest::Voice(VoiceRequest { command }))
+    };
+    assert!(
+        request("bob", record.clone()).is_err(),
+        "not bob's recording"
+    );
+    let answer = request("alice", record.clone()).unwrap();
+    assert!(recorded("alice").is_some());
+    assert_eq!(recorded("bob"), None);
+    assert!(request("alice", record).is_err(), "the recording is gone");
+    let answer = serde_json::to_string(&answer).unwrap();
+    assert!(answer.contains("recorded_at_ms") && !answer.contains("\"call\""));
+    let marks = marks_of_print(&state);
+    assert_eq!(files_with_print(&state, &marks).len(), 1);
+
+    voice(&harness, "alice", VoiceCommand::DeleteOwnerVoice);
+    assert_eq!(recorded("alice"), None);
+    assert!(files_with_print(&state, &marks).is_empty());
 }

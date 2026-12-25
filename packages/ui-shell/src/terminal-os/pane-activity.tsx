@@ -1,5 +1,8 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
+import { OpenArea } from "../design-system/OpenArea.js"
+import { ToolbarButton } from "../design-system/ToolbarButton.js"
+import { ActionButton } from "../design-system/ActionButton.js"
 import { createContext, memo, useContext, useEffect, useRef, useState, type ReactNode } from "react"
 import { useCompact } from "./use-compact.js"
 import { ActionControl } from "./action-control.js"
@@ -224,7 +227,7 @@ export const PinnedWaitRow = memo(function PinnedWaitRow({
     <section className={`ap-step ap-wait ap-wait-pinned${stalledOnly ? " ap-wait-stalled" : ""}`} data-wait-row data-wait-reason={stalledOnly ? "stalled" : "waiting"}>
       <div className="ap-wait-pinned-bar">
         {canExpand ? (
-          <button type="button" className="ap-step-row" aria-expanded={open} onClick={() => setOpen(value => !value)}>
+          <OpenArea className="ap-step-row" aria-expanded={open} onClick={() => setOpen(value => !value)}>
             {firstWait ? (
               <span className="ap-what ap-wait-summary" title={summary}>
                 <span className="ap-wait-primary">{`Waiting on ${backgroundLabel(firstWait)}`}</span>
@@ -235,16 +238,16 @@ export const PinnedWaitRow = memo(function PinnedWaitRow({
               <span className="ap-what" title={summary}>{summary}</span>
             )}
             <Icon name="chevron" />
-          </button>
+          </OpenArea>
         ) : (
           <div className="ap-step-row" role="status">
             <span className="ap-what" title={summary}>{summary}</span>
           </div>
         )}
         {canStopAll ? (
-          <button type="button" className="work-icon-action work-delete ap-wait-stop" data-action="cancel-waits" aria-label="Stop all waits" data-tooltip="Stop all waits" aria-haspopup="dialog" disabled={cancelAll.busy} onClick={event => { event.stopPropagation(); setConfirming({ session, waits: stoppable }) }}>
+          <ToolbarButton className="work-icon-action work-delete ap-wait-stop" data-action="cancel-waits" label="Stop all waits" data-tooltip="Stop all waits" aria-haspopup="dialog" disabled={cancelAll.busy} onClick={event => { event.stopPropagation(); setConfirming({ session, waits: stoppable }) }}>
             <Icon name="close" />
-          </button>
+          </ToolbarButton>
         ) : null}
       </div>
       {canExpand && open ? (
@@ -267,9 +270,9 @@ export const PinnedWaitRow = memo(function PinnedWaitRow({
                   {meta ? <span className="ap-wait-item-time">{meta}</span> : null}
                 </span>
                 {canStopOne ? (
-                  <button type="button" className="work-icon-action work-delete ap-wait-stop" data-action="cancel-wait-event" aria-label={stopLabel} data-tooltip={stopTooltip} disabled={cancelOne.busy} onClick={() => { void cancelOne.run(event.cancelWakeId!) }}>
+                  <ToolbarButton className="work-icon-action work-delete ap-wait-stop" data-action="cancel-wait-event" label={stopLabel} data-tooltip={stopTooltip} disabled={cancelOne.busy} onClick={() => { void cancelOne.run(event.cancelWakeId!) }}>
                     <Icon name="close" />
-                  </button>
+                  </ToolbarButton>
                 ) : (
                   <span className="ap-wait-stop-spacer" aria-hidden="true" />
                 )}
@@ -302,8 +305,8 @@ export const CancelAllConfirmation = memo(function CancelAllConfirmation({ label
       <div className="app-popup-body">
         <p>{question}</p>
         <div className="dialog-actions">
-          <button type="button" className="button-secondary" data-autofocus data-action={`keep-${action}`} onClick={onClose}>{keep}</button>
-          <button type="button" className="button-danger" data-solid="true" data-action={`confirm-cancel-${action}`} onClick={onConfirm}>{confirmLabel}</button>
+          <ActionButton kind="secondary" data-autofocus data-action={`keep-${action}`} onClick={onClose}>{keep}</ActionButton>
+          <ActionButton kind="danger" data-solid="true" data-action={`confirm-cancel-${action}`} onClick={onConfirm}>{confirmLabel}</ActionButton>
         </div>
       </div>
     </Overlay>
@@ -315,13 +318,13 @@ const RemoveX = memo(function RemoveX({ question, reason, action, onConfirm }: {
   const compact = useCompact()
   const [confirming, setConfirming] = useState(false)
   return <>
-    <ActionControl action="agent.wait_cancel"><button type="button" className="work-icon-action ap-wait-stop" data-action={action} aria-label={`Remove: ${reason}`} data-tooltip="Remove" onClick={event => { event.stopPropagation(); setConfirming(true) }}><Icon name="close" /></button></ActionControl>
+    <ActionControl action="agent.wait_cancel"><ToolbarButton className="work-icon-action ap-wait-stop" data-action={action} label={`Remove: ${reason}`} data-tooltip="Remove" onClick={event => { event.stopPropagation(); setConfirming(true) }}><Icon name="close" /></ToolbarButton></ActionControl>
     {confirming ? <Overlay label="Remove wait" className="app-popup window-close-popup" layer="app-popup-layer" deferFocus={compact ? "after-transition" : false} onClose={() => setConfirming(false)}>
       <div className="app-popup-body" data-wait-removal>
         <p>{question} {reason}</p>
         <div className="dialog-actions">
-          <ActionControl action="agent.wait_cancel"><button type="button" className="button-secondary" data-autofocus data-action="keep-wait" onClick={() => setConfirming(false)}>Cancel</button></ActionControl>
-          <ActionControl action="agent.wait_cancel"><button type="button" className="button-danger" data-solid="true" data-action="remove-wait" onClick={() => { setConfirming(false); onConfirm() }}>Remove</button></ActionControl>
+          <ActionControl action="agent.wait_cancel"><ActionButton kind="secondary" data-autofocus data-action="keep-wait" onClick={() => setConfirming(false)}>Cancel</ActionButton></ActionControl>
+          <ActionControl action="agent.wait_cancel"><ActionButton kind="danger" data-solid="true" data-action="remove-wait" onClick={() => { setConfirming(false); onConfirm() }}>Remove</ActionButton></ActionControl>
         </div>
       </div>
     </Overlay> : null}
@@ -394,13 +397,13 @@ export const CallRow = memo(function CallRow({ id, title, note, hint, status: re
     envelope.detail = { id, expanded: next }
   })
   return <section ref={section} className={`ap-step${stateClass(status)}`}>
-    <ActionControl action="pane.disclosure"><button type="button" className="ap-step-row" aria-expanded={open} onClick={event => { disclose(event.currentTarget); setOpen(!open) }}>
+    <ActionControl action="pane.disclosure"><OpenArea className="ap-step-row" aria-expanded={open} onClick={event => { disclose(event.currentTarget); setOpen(!open) }}>
       <span className="ap-what" title={hintTitle(hint, shown, root)}>{shown}{status === "failed" || status === "stopped" ? <span className="sr-only"> ({status})</span> : null}</span>
       {elapsed !== null ? <span className="ap-clock-time">{elapsed}</span> : null}
       {waitNote ? <span className="ap-meta-text" data-step-wait>{waitNote}</span> : null}
       {note ? <span className="ap-meta-text">{note}</span> : null}
       <Icon name="chevron" />
-    </button></ActionControl>
+    </OpenArea></ActionControl>
     {open || always ? <div className="ap-step-body">{open ? children : null}{always}</div> : null}
   </section>
 })
@@ -435,12 +438,12 @@ export const CallRun = memo(function CallRun({ id, label, status: reported, sinc
     envelope.detail = { id, expanded: next }
   })
   return <section ref={section} className={grouped ? `ap-step ap-run${stateClass(status)}` : "ap-call"}>
-    {grouped ? <ActionControl action="pane.disclosure"><button type="button" className="ap-step-row" aria-expanded={open} onClick={event => { disclose(event.currentTarget); setOpen(!open) }}>
+    {grouped ? <ActionControl action="pane.disclosure"><OpenArea className="ap-step-row" aria-expanded={open} onClick={event => { disclose(event.currentTarget); setOpen(!open) }}>
       <span className="ap-what">{what}{status === "failed" || status === "stopped" ? <span className="sr-only"> ({status})</span> : null}</span>
       {elapsed !== null ? <span className="ap-clock-time">{elapsed}</span> : null}
       {waitNote ? <span className="ap-meta-text" data-step-wait>{waitNote}</span> : null}
       <Icon name="chevron" />
-    </button></ActionControl> : null}
+    </OpenArea></ActionControl> : null}
     {grouped && !open ? null : <div className="ap-steps">{children}</div>}
   </section>
 })

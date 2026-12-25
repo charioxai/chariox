@@ -1,0 +1,89 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+import "./test-dom.js"
+import assert from "node:assert/strict"
+import test from "node:test"
+import { act } from "react"
+import { createRoot } from "react-dom/client"
+import { createStore, setProviderRegistry, type OutlineKernel } from "@chariox/terminal-domain"
+import { providerAccountsResource, ProviderAccountsRegistry } from "@chariox/terminal-domain/provider-accounts"
+import { Accounts } from "./settings-accounts.js"
+
+const settle = () => act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) })
+const kernel = { id: "k1", name: "Machine", connectivity: { state: "connected", protocol: 1080 } } as unknown as OutlineKernel
+
+async function show(t: { after: (fn: () => Promise<void>) => void }, preferred: string | undefined, authState = "not_configured") {
+  setProviderRegistry([{ id: "claude", display_name: "Claude", backends: [], hosts_third_party_models: false }])
+  const profile = { owner_user_id: "owner", provider: "claude", profile_id: "default", label: "Studio login", origin: "default", is_default: true, auth_state: authState, ...(preferred ? { preferred_login_method: preferred } : {}) }
+  const sent: Record<string, unknown>[] = []
+  const registry = new ProviderAccountsRegistry({
+    kernels: createStore({ byId: { k1: { link: { state: "ready", protocol: 1080 } } } }) as never,
+    relayPublicKey: async () => "key",
+    watchKernelResource: ((_kernel: unknown, resource: { readonly name: string; readonly sanitize: (value: unknown) => unknown }, _params: unknown, _options: unknown, onValue: (value: unknown) => void) => {
+      // The list passes the same filter as in the real page, so a field it dropped would be missing here too.
+      if (resource.name === providerAccountsResource.name) onValue(resource.sanitize({ profiles: [profile] }))
+      return () => {}
+    }) as never,
+    requestKernel: (async (_kernel: unknown, request: Record<string, unknown>) => {
+      sent.push(request)
+      if ("CreateProviderAccountProfile" in request) return { ProviderAccountProfile: { profile: { ...profile, profile_id: "second", label: "Second", origin: "chariox_created", is_default: false } } }
+      if ("ListProviderAccountProfiles" in request) return { ProviderAccountProfilesListed: { profiles: [profile] } }
+      return new Promise(() => {})
+    }) as never,
+  })
+  const host = document.body.appendChild(document.createElement("div"))
+  const root = createRoot(host)
+  await act(async () => { root.render(<Accounts services={{ registry, openVault: () => {}, notify: () => {} }} kernels={[kernel]} kernel={kernel} />) })
+  await settle()
+  assert.match(host.textContent!, /Studio login/, "the machine's account is listed, so its preference was read")
+  t.after(async () => { await act(async () => { root.unmount() }); registry.close(); host.remove() })
+  return { host, sent }
+}
+
+const addAccount = async (host: HTMLElement) => {
+  await act(async () => { host.querySelector<HTMLElement>('[data-action="add-account"]')!.click() })
+  await settle()
+  return document.querySelector<HTMLFormElement>("form[data-add-account]")!
+}
+
+test("row 1596: a machine that prefers Claude's setup token offers it first for a new account, and starts that sign-in", async t => {
+  const { host, sent } = await show(t, "setup_token")
+  const form = await addAccount(host)
+  const choice = form.querySelector<HTMLSelectElement>('select[aria-label="Sign in with"]')!
+  assert.deepEqual([...choice.options].map(option => option.value), ["setup_token", "terminal"])
+  assert.equal(choice.value, "setup_token")
+  const name = form.querySelector<HTMLInputElement>('input[aria-label="Name"]')!
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(Object.getPrototypeOf(name), "value")!.set!.call(name, "Second")
+    name.dispatchEvent(new window.Event("input", { bubbles: true }))
+  })
+  await act(async () => { form.dispatchEvent(new window.Event("submit", { bubbles: true, cancelable: true })) })
+  await settle()
+  const start = sent.find(request => "StartProviderLogin" in request) as { readonly StartProviderLogin: { readonly method?: string } } | undefined
+  assert.equal(start?.StartProviderLogin.method, "setup_token")
+})
+
+test("row 1596: on the person's own computer a new Claude account keeps the subscription sign-in and no other choice", async t => {
+  const { host } = await show(t, undefined)
+  const form = await addAccount(host)
+  assert.equal(form.querySelector('select[aria-label="Sign in with"]'), null)
+  assert.match(form.textContent!, /Claude subscription/)
+  assert.doesNotMatch(form.textContent!, /setup token/)
+})
+
+test("row 1596: on the person's own computer a signed-in Claude account offers the subscription first and can renew its setup token", async t => {
+  const { host, sent } = await show(t, "terminal", "authenticated")
+  await act(async () => { host.querySelector<HTMLElement>('[data-action="account-options"]')!.click() })
+  await settle()
+  await act(async () => { document.querySelector<HTMLElement>('[data-account-action="sign-in"]')!.click() })
+  await settle()
+  const dialog = document.querySelector<HTMLElement>("[data-account-login]")!
+  const choice = dialog.querySelector<HTMLSelectElement>('select[aria-label="Sign in with"]')!
+  assert.deepEqual([...choice.options].map(option => option.value), ["terminal", "setup_token"])
+  assert.equal(choice.value, "terminal")
+  await act(async () => { choice.value = "setup_token"; choice.dispatchEvent(new window.Event("change", { bubbles: true })) })
+  await act(async () => { [...dialog.querySelectorAll<HTMLButtonElement>("button")].find(button => button.textContent === "Sign in")!.click() })
+  await settle()
+  const start = sent.find(request => "StartProviderLogin" in request) as { readonly StartProviderLogin: { readonly method?: string } } | undefined
+  assert.equal(start?.StartProviderLogin.method, "setup_token")
+})

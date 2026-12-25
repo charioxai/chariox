@@ -11,6 +11,7 @@ import { paintNotice, type BrowserPaintMode } from "./page-runtime.js"
 import { KernelBrowserController, type BrowserView, type ChromeWindow } from "./controller.js"
 import { WindowRebindHold, WINDOW_REBIND_HOLD_MS, BAND_OFFER_WAIT_MS, bandLayoutSettled } from "./window-rebind-hold.js"
 import { addressArrived, addressText, submittedAddress, type SubmittedAddress } from "./address-box.js"
+import { typeAfterAddress } from "./address-typing.js"
 import { browserHistoryEvent, historyShortcut } from "./history-shortcut.js"
 import { omniboxUrl } from "./omnibox.js"
 import { ChromeBand } from "./ChromeBand.js"
@@ -37,6 +38,7 @@ import { setKernelBrowserVisible } from "./visibility.js"
 import { browserTabShortcut, browserTabShortcutEvent, tabStripKey, type BrowserTabShortcut } from "./tab-strip-keys.js"
 import { IconArrowLeft, IconArrowRight, IconReload, IconVolume, IconVolumeOff, IconWorld } from "@tabler/icons-react"
 import { browserHeaderMinimumProtocol } from "@chariox/kernel-transport/multidomain-protocol"
+import "./browser-styles.js"
 
 /** How long the first open of the home page may take before the pane stops saying it is opening and offers Try again. */
 export const browserOpeningGiveUpMs = 20_000
@@ -75,7 +77,7 @@ export function applyModalModeReport(cur: ModalModeState, mode: BrowserPaintMode
 /** the kernel browser is a full window with Chromium-like chrome
  * (tab strip, toolbar, session controls). Status and errors float over the
  * page; nothing above the page explains the product. */
-export function KernelBrowserModal({ controller, open, suspendSurfaces = false, chooseRoom, onClose, embedded = false, agentLine, onFailure, onActionFailure, openingGiveUpMs = browserOpeningGiveUpMs }: { controller: KernelBrowserController; open: boolean
+export function KernelBrowserModal({ controller, open, suspendSurfaces = false, chooseRoom, onClose, embedded = false, agentLine, onFailure, onActionFailure, onInputLost, openingGiveUpMs = browserOpeningGiveUpMs }: { controller: KernelBrowserController; open: boolean
   /** Phone off-screen suspension: unmount live page/display streams while preserving controller tabs for instant return. */
   suspendSurfaces?: boolean
   /** How long the home page may stay opening before the pane offers Try again. */
@@ -90,7 +92,9 @@ export function KernelBrowserModal({ controller, open, suspendSurfaces = false, 
   /** Embedded in a Room: a failure the view met. The view draws no sentence for it, so the host logs it. */
   onFailure?(message: string): void
   /** Embedded in a Room: a direct user action (navigate, close, open) that could not be performed. */
-  onActionFailure?(message: string): void }) {
+  onActionFailure?(message: string): void
+  /** Embedded in a Room: what the person pressed or chose did not reach the page and is gone (lost typing is drawn on the page). The view logs it through `onFailure`; the host tells the person. */
+  onInputLost?(message: string): void }) {
   // The window covers the prompt tools on Room routes, so touch users start a capture from here.
   const compact = useCompact()
   const phone = compact && embedded
@@ -197,9 +201,21 @@ export function KernelBrowserModal({ controller, open, suspendSurfaces = false, 
     }
   }, [url, current?.tab.tab_id, awaitingNewTab])
   // The shown view stays painted until the incoming one has painted (tab switch, close, new Tab).
-  const [held, setShown] = useState<BrowserView | null>(null)
+  // Bind held state to the active controller so switching Rooms never retains an old Room's view.
+  const [heldState, setHeldState] = useState<{ readonly controller: KernelBrowserController; readonly view: BrowserView } | null>(null)
+  const held = heldState?.controller === controller ? heldState.view : null
+  const setShown = useCallback(
+    (next: BrowserView | null | ((previous: BrowserView | null) => BrowserView | null)) => {
+      setHeldState(previousState => {
+        const previous = previousState?.controller === controller ? previousState.view : null
+        const resolved = typeof next === "function" ? next(previous) : next
+        return resolved ? { controller, view: resolved } : null
+      })
+    },
+    [controller],
+  )
   const shown = current ? held ?? current : null
-  useEffect(() => { if (!current) setShown(null); else if (!held) setShown(current) }, [current, held])
+  useEffect(() => { if (!current) setShown(null); else if (!held) setShown(current) }, [current, held, setShown])
   const incoming = current && shown && viewKey(current) !== viewKey(shown) ? current : null
   // Row 486: a switch to another Tab takes effect at once. Until the new Tab paints, the page area shows
   // that Tab's own last picture (or nothing) with a loading indicator, never the previous Tab's picture. The same
@@ -225,15 +241,20 @@ export function KernelBrowserModal({ controller, open, suspendSurfaces = false, 
   }, [open, current?.tab.tab_id, current?.generation, current?.attachmentRevision, controller, cancelPendingClaim])
   // A Tab shown moments ago is still attached and painted (BROWSER-UX-14): it comes back at once.
   const paintedKeys = useRef(new Set<string>())
-  useLayoutEffect(() => { if (incoming && paintedKeys.current.has(viewKey(incoming))) setShown(incoming) }, [incoming])
+  const paintedController = useRef(controller)
+  if (paintedController.current !== controller) {
+    paintedController.current = controller
+    paintedKeys.current.clear()
+  }
+  useLayoutEffect(() => { if (incoming && paintedKeys.current.has(viewKey(incoming))) setShown(incoming) }, [incoming, setShown])
   const [paintMode,setPaintMode]=useState<BrowserPaintMode|null>(null),[preview,setPreview]=useState<NavigationPreview|null>(null),[displayError,setDisplayError]=useState<string|null>(null),[bandError,setBandError]=useState<string|null>(null)
   // Only the Tab being shown reports its mode and errors; a hidden, retained one stays quiet.
   const [modeReports,setModeReports]=useState(0)
   const bandNavigation = useBandNavigation(paintMode, current?.tab.document_id, modeReports, current?.tab.url)
   const linkNavigation = useLinkNavigation(paintMode, current?.tab.document_id, modeReports, current?.tab.url)
-  // The phone header's own navigations (address, Back, Forward, Reload) show its loading sign until the page paints.
+  // The header's own navigations (address, Back, Forward, Reload) show a loading sign until the page paints. Chrome's band draws its own.
   const headerNavigation = useBandNavigation(paintMode, current?.tab.document_id, modeReports, current?.tab.url)
-  const cancelHeaderNavigation = headerNavigation.cancel
+  const cancelHeaderNavigation = headerNavigation.cancel, keepHeaderNavigation = headerNavigation.keepWaiting, answeredHeaderNavigation = headerNavigation.stopWaiting
   useEffect(() => { if (controller.error) cancelHeaderNavigation() }, [controller.error, cancelHeaderNavigation])
   const navigationStarts=bandNavigation.started+linkNavigation.started+headerNavigation.started,bandStarts=bandNavigation.starts,linkStarts=linkNavigation.starts,headerStarts=headerNavigation.starts
   const previewing=previewShowing(preview,current?viewKey(current):null,navigationStarts)
@@ -255,6 +276,7 @@ export function KernelBrowserModal({ controller, open, suspendSurfaces = false, 
     if(update.errorCleared)setDisplayError(null)
   },[isCurrent])
   const onError=useCallback((message:string,view:BrowserView)=>{if(isCurrent(view)){modeStateRef.current={...modeStateRef.current,displayError:message};setDisplayError(message);cancelHeaderNavigation()}},[isCurrent,cancelHeaderNavigation])
+  const onPageInputLost=useCallback((message:string,view:BrowserView)=>{if(isCurrent(view))onInputLost?.(message)},[isCurrent,onInputLost])
   const onBandError=useCallback((message:string)=>setBandError(message),[])
   // PERF_AUDIT 4.2.2/4.2.6 (540): the reply's window is shown now; without one the state is read now.
   const onBandReply=useCallback((reply:unknown,input?:{kind?:string})=>{ if(input?.kind==="click"||input?.kind==="drag")controller.followSoon(); const native=(reply as {chrome_window?:ChromeWindow}|null)?.chrome_window; if(native&&Number.isSafeInteger(native.window_generation))controller.followWindow(native); else void controller.refreshWindowAccess(true) },[controller])
@@ -337,11 +359,33 @@ export function KernelBrowserModal({ controller, open, suspendSurfaces = false, 
     if (!frontKeys.has(viewKey(view))) { background.push(view); backgroundSet.add(view) }
   }
   const currentKey = current ? viewKey(current) : null
+  const shownKey = shown ? viewKey(shown) : null
+  // Row 2253: while suspended (phone off-screen, locked, or dark), keep ONLY the single foreground page that was
+  // already mounted and painted when suspension began; never mount a different tab while suspended, and drop
+  // unmounted background tabs from paintedKeys so switching to them later shows loading until they repaint.
+  const suspendedKeyRef = useRef<string | null>(null)
+  const suspendedControllerRef = useRef(controller)
+  if (suspendedControllerRef.current !== controller) {
+    suspendedControllerRef.current = controller
+    suspendedKeyRef.current = null
+  }
+  if (!suspendSurfaces) {
+    suspendedKeyRef.current = open && shownKey && shownKey === currentKey && paintedKeys.current.has(shownKey) ? shownKey : null
+  } else if (!open || !currentKey || currentKey !== suspendedKeyRef.current) {
+    suspendedKeyRef.current = null
+  }
+  const suspendedKept = suspendSurfaces && suspendedKeyRef.current && shown && shownKey === suspendedKeyRef.current ? shown : null
   // One stable DOM order (moving an iframe reloads it): oldest attachment first.
-  const layers = suspendSurfaces ? [] : [...front, ...background].sort((a, b) => (a.attachmentRevision ?? 0) - (b.attachmentRevision ?? 0))
+  const layers = suspendSurfaces
+    ? (suspendedKept ? [suspendedKept] : [])
+    : [...front, ...background].sort((a, b) => (a.attachmentRevision ?? 0) - (b.attachmentRevision ?? 0))
+  const mountedKeys = new Set(layers.map(viewKey))
+  for (const key of paintedKeys.current) {
+    if (!mountedKeys.has(key)) paintedKeys.current.delete(key)
+  }
   // A fresh browser's first open (cold Chrome on a new machine takes seconds) shows the home
   // Tab opening, never an empty strip over a blank page (BROWSER-UX-01).
-  const waiting = !current && !controller.error && (controller.busy || !controller.stateLoaded || !controller.homeOpened)
+  const waiting = !current && !controller.error && !controller.cannotStart && (controller.busy || controller.homeOpening || !controller.stateLoaded || !controller.homeOpened)
   // A browser that cannot start would otherwise keep the pane "opening" for ever: the wait is bounded, then Try again.
   // The bound counts the time the pane is open; mounted closed, it neither runs nor keeps an expired state.
   const [gaveUp, setGaveUp] = useState(false), [attempt, setAttempt] = useState(0)
@@ -354,17 +398,21 @@ export function KernelBrowserModal({ controller, open, suspendSurfaces = false, 
   // In a Room the Tab's inline agent pill shows who works in that tab; no sentence repeats it.
   const failure = controller.error ?? bandError ?? displayError
   // Row 548 / 954: a browser the kernel is bringing back is a state, not a failure sentence; name its exit cause when known.
-  const restarting = controller.restarting ? browserRestartingNotice(controller.restartReason) : null
+  // A permanent cannotStart reason ends the restarting notice so the person sees why instead of restarting forever.
+  const restarting = controller.restarting && !controller.cannotStart ? browserRestartingNotice(controller.restartReason) : null
   // A shown page whose state reads keep failing has its own plain status with the one action below; the failure sentence is not repeated.
   const pageStopped = controller.pageStopped && !!current && !restarting
-  const notice = restarting ?? (embedded || pageStopped ? null : failure) ?? (current ? paintNotice(paintMode, previewing) : null)
+  const emptyFailed = !current && !opening && !restarting && !layers.length && (controller.failed || gaveUp || !!controller.error || !!controller.cannotStart)
+  const emptyFailureText = emptyFailed ? (controller.cannotStart ?? failure ?? (gaveUp ? "The browser did not open in time." : "The browser could not start on this machine.")) : null
+  const notice = restarting ?? (embedded || pageStopped || emptyFailed ? null : failure) ?? (current ? paintNotice(paintMode, previewing) : null)
   // The Room's Browser view draws no failure sentence; its host logs it, and surfaces each direct user-action failure once.
   useEffect(() => { if (embedded && failure) onFailure?.(failure) }, [embedded, failure, onFailure])
   useEffect(() => {
     if (!embedded || !onActionFailure) return
     const message = controller.consumeActionError()
-    if (message) onActionFailure(message)
-  }, [embedded, controller, controller.actionError?.id, onActionFailure])
+    // An empty pane says it itself, beside Try again.
+    if (message && !emptyFailed) onActionFailure(message)
+  }, [embedded, controller, controller.actionError?.id, onActionFailure, emptyFailed])
   useEffect(() => { if (embedded && gaveUp) onFailure?.("The browser did not open in time") }, [embedded, gaveUp, onFailure])
   // The last input edit can precede React's state commit; Enter uses the visible value.
   const submitAddress = (value: string) => {
@@ -378,10 +426,35 @@ export function KernelBrowserModal({ controller, open, suspendSurfaces = false, 
     setSubmitted(pending)
     return controller.navigate(omniboxUrl(value)).finally(() => setSubmitted(latest => latest === pending ? { ...pending, settled: true } : latest))
   }
+  const addressTyping = useRef<(() => void) | null>(null)
+  useEffect(() => () => addressTyping.current?.(), [])
+  // Enter gives the focus to the Browser window: what is typed there next is for the page this address opens.
+  const enterAddress = (value: string, browser: HTMLElement | null) => {
+    const before = controller.current?.tab, navigated = submitAddress(value), opened = navigated.then(() => {
+      const tab = controller.current?.tab
+      // A download, a refused address or another tab: this address opened no page here.
+      if (!tab || before && tab.tab_id !== before.tab_id) return undefined
+      if (!before) return { tab_id: tab.tab_id, ...(tab.url !== "about:blank" ? { document_id: tab.document_id, url: tab.url } : {}) }
+      if (tab.document_id !== before.document_id) return { tab_id: tab.tab_id, document_id: tab.document_id, url: tab.url, left: before.document_id }
+      // Still the page before it. Another place on that page is that page; any other address is still on its way, or opened nothing.
+      const place = (url: string) => url.split("#", 1)[0]
+      if (tab.url !== before.url && place(tab.url) === place(before.url)) return { tab_id: tab.tab_id, document_id: tab.document_id, url: tab.url }
+      if (tab.url === before.url && !controller.addressUnanswered) return undefined
+      return { tab_id: tab.tab_id, url: tab.url === before.url ? omniboxUrl(value) : tab.url, left: before.document_id }
+    })
+    address.current?.blur()
+    addressTyping.current?.()
+    if (browser) { addressTyping.current = typeAfterAddress(browser, opened); browser.focus() }
+    return navigated
+  }
   const startHeaderNavigation = (action: () => Promise<void>) => {
     const token = headerNavigation.begin()
+    keepHeaderNavigation(token)
     void action().then(
-      () => { if (controller.error || controller.busy) cancelHeaderNavigation(token) },
+      () => {
+        if (controller.error || controller.busy) cancelHeaderNavigation(token)
+        else if (!controller.stillLoading) answeredHeaderNavigation(token)
+      },
       () => { cancelHeaderNavigation(token) },
     )
   }
@@ -446,17 +519,18 @@ export function KernelBrowserModal({ controller, open, suspendSurfaces = false, 
   const session = renderSession()
   const pages = layers.map(view => {
     const key = viewKey(view)
-    const isBackground = backgroundSet.has(view)
-    const isCurrentView = currentKey !== null && key === currentKey
+    const isSuspendedLayer = suspendSurfaces && view === suspendedKept
+    const isBackground = backgroundSet.has(view) || isSuspendedLayer
+    const isCurrentView = !suspendSurfaces && currentKey !== null && key === currentKey
     return <div key={key} className="kernel-browser-layer" data-incoming={view === incoming || undefined} data-left={view === leaving || undefined}
-      data-background={isBackground || undefined} inert={view === incoming || isBackground || windowFront || !isCurrentView}>
-      <BrowserPageSurface view={view} quiet={embedded} displayReady={controller.displayReadinessFor(view.generation, view.attachmentRevision)} retention={controller.retention} resizeCache={controller.resizeCache} track={controller.trackPage} registerHistoryPreview={controller.registerHistoryPreview} contextMenuActions={{ openTab: url => { void controller.open(url) }, back: () => { void controller.history("back") }, forward: () => { void controller.history("forward") }, reload: () => { void controller.reload() }, canGoBack: Boolean(historyAvailable && view.tab.can_go_back), canGoForward: Boolean(historyAvailable && view.tab.can_go_forward) }} pointer={isCurrentView ? pointer : null} anchor={native ? "top" : "center"} current={(embedded || !!area) && view !== incoming && !isBackground && isCurrentView} covered={windowFront} layoutSettled={sizeSettled && !(phone && (editing || phoneKeyboardSettling))} onNavigation={onNavigation} onPlaying={onPlaying} onMode={onMode} onError={onError} onPainted={onPainted} onViewport={onPageViewport} onGeneration={onGeneration} onActivity={onActivity} />
+      data-background={isBackground || undefined} inert={suspendSurfaces || view === incoming || isBackground || windowFront || !isCurrentView}>
+      <BrowserPageSurface view={view} quiet={embedded} displayReady={controller.displayReadinessFor(view.generation, view.attachmentRevision)} retention={controller.retention} resizeCache={controller.resizeCache} track={controller.trackPage} registerHistoryPreview={controller.registerHistoryPreview} contextMenuActions={{ openTab: url => { void controller.open(url) }, back: () => { void controller.history("back") }, forward: () => { void controller.history("forward") }, reload: () => { void controller.reload() }, canGoBack: Boolean(historyAvailable && view.tab.can_go_back), canGoForward: Boolean(historyAvailable && view.tab.can_go_forward) }} pointer={isCurrentView ? pointer : null} anchor={native ? "top" : "center"} current={(embedded || !!area) && view !== incoming && !isBackground && isCurrentView} covered={windowFront} suspended={suspendSurfaces} layoutSettled={sizeSettled && !(phone && (editing || phoneKeyboardSettling))} onNavigation={onNavigation} onPlaying={onPlaying} onMode={onMode} onError={onError} {...embedded&&onInputLost?{onInputLost:onPageInputLost}:{}} onPainted={onPainted} onViewport={onPageViewport} onGeneration={onGeneration} onActivity={onActivity} />
     </div>
   })
   return <><section ref={windowElement} role={embedded ? "region" : "dialog"} aria-modal={embedded ? undefined : "false"} data-embedded={embedded || undefined} data-phone={phone || undefined} data-suspended={suspendSurfaces ? "true" : undefined} aria-hidden={!open || undefined} inert={!open} className="kernel-browser-window" aria-label="Browser" onWheelCapture={event => { if (event.isTrusted && !(event.target as Element).closest?.("[role=tab], .kernel-browser-tab")) controller.noteForegroundInput() }} onPointerDownCapture={event => { if (!(event.target as Element).closest?.("[role=tab], .kernel-browser-tab")) controller.claimShown() }} onKeyDownCapture={event => { const tabShortcut = browserTabShortcut(event); if (tabShortcut) { event.preventDefault(); event.stopPropagation(); handleTabShortcut(tabShortcut); return } if (event.isTrusted && !(event.target as Element).closest?.("[role=tab], .kernel-browser-tab")) controller.claimShown(); const direction = historyShortcut(event.nativeEvent); if (direction) { event.preventDefault(); event.stopPropagation(); void controller.history(direction) } }} data-band={native ? "" : undefined}
     style={area ? { left: area.left, top: area.top, width: area.width, height: area.height } : undefined}
     onKeyDown={event => event.stopPropagation()} onKeyUp={event => event.stopPropagation()} onKeyPress={event => event.stopPropagation()}>
-    {phone && open && <PhoneBrowserPages addressRef={address} url={url} editing={editing} loading={opening || !!leaving || bandNavigation.navigating || linkNavigation.navigating || headerNavigation.navigating} headerAvailable={headerAvailable} chooseRoom={chooseRoom} controller={controller} historyAvailable={historyAvailable} session={closeTabs => renderSession(closeTabs)} label={tabLabel} agentLine={agentLine} onUrlChange={value => { selectNewTabAddress.current = false; setEditing(true); setUrl(value) }} onUrlFocus={hasValue => { if (hasValue) selectNewTabAddress.current = false; setEditing(true) }} onUrlBlur={() => setEditing(false)} onSubmit={value => startHeaderNavigation(() => submitAddress(value))} onHistory={direction => { if (!controller.current || controller.busy) return; startHeaderNavigation(() => controller.history(direction)) }} onReload={() => { if (!controller.current) return; startHeaderNavigation(() => controller.reload()) }} onNewTab={openNewTab} onSelectTab={activateTab} onCloseTab={closeTab} />}
+    {phone && open && <PhoneBrowserPages addressRef={address} url={url} editing={editing} loading={opening || !!leaving || bandNavigation.navigating || linkNavigation.navigating || headerNavigation.navigating} headerAvailable={headerAvailable} chooseRoom={chooseRoom} controller={controller} historyAvailable={historyAvailable} session={closeTabs => renderSession(closeTabs)} label={tabLabel} agentLine={agentLine} onUrlChange={value => { selectNewTabAddress.current = false; setEditing(true); setUrl(value) }} onUrlFocus={hasValue => { if (hasValue) selectNewTabAddress.current = false; setEditing(true) }} onUrlBlur={() => setEditing(false)} onSubmit={(value, browser) => startHeaderNavigation(() => enterAddress(value, browser))} onHistory={direction => { if (!controller.current || controller.busy) return; startHeaderNavigation(() => controller.history(direction)) }} onReload={() => { if (!controller.current) return; startHeaderNavigation(() => controller.reload()) }} onNewTab={openNewTab} onSelectTab={activateTab} onCloseTab={closeTab} />}
     {phone ? null : native ? (embedded ? null : <div className="kernel-browser-sessionbar">{session}</div>) : <><div className="kernel-browser-tabstrip">
       <div className="kernel-browser-tabs" role="tablist" aria-label="Browser tabs" ref={strip} onKeyDown={event => tabStripKey(event, tab => { closeTab(tab) })}
         onWheel={event => { if (!event.deltaX) event.currentTarget.scrollLeft += event.deltaY }}>
@@ -507,17 +581,17 @@ export function KernelBrowserModal({ controller, open, suspendSurfaces = false, 
           </div>
         })}
       </div>
-      <button type="button" className="kernel-browser-new-tab" aria-label="New tab" title="New tab" disabled={controller.busy} onClick={openNewTab}>+</button>
+      <button type="button" className="kernel-browser-new-tab" aria-label="New tab" title="New tab" disabled={controller.busy || controller.homeOpening} onClick={openNewTab}>+</button>
     </div>
-    <form className="kernel-browser-toolbar" onSubmit={event => { event.preventDefault(); submitAddress(url) }}>
-      {headerAvailable ? <><button type="button" className="kernel-browser-tool" aria-label="Back" title="Back" disabled={!historyAvailable || current?.tab.can_go_back !== true} onClick={() => { void controller.history("back") }}><IconArrowLeft size={18} aria-hidden="true" /></button>
-      <button type="button" className="kernel-browser-tool" aria-label="Forward" title="Forward" disabled={!historyAvailable || current?.tab.can_go_forward !== true} onClick={() => { void controller.history("forward") }}><IconArrowRight size={18} aria-hidden="true" /></button></> : null}
-      <button type="button" className="kernel-browser-tool" aria-label="Reload" title="Reload" disabled={!current} onClick={() => { void controller.reload() }}><IconReload size={18} aria-hidden="true" /></button>
+    <form className="kernel-browser-toolbar" onSubmit={event => { event.preventDefault(); startHeaderNavigation(() => submitAddress(url)) }}>
+      {headerAvailable ? <><button type="button" className="kernel-browser-tool" aria-label="Back" title="Back" disabled={!historyAvailable || current?.tab.can_go_back !== true} onClick={() => { startHeaderNavigation(() => controller.history("back")) }}><IconArrowLeft size={18} aria-hidden="true" /></button>
+      <button type="button" className="kernel-browser-tool" data-browser-nav="forward" aria-label="Forward" title="Forward" disabled={!historyAvailable || current?.tab.can_go_forward !== true} onClick={() => { startHeaderNavigation(() => controller.history("forward")) }}><IconArrowRight size={18} aria-hidden="true" /></button></> : null}
+      <button type="button" className="kernel-browser-tool" aria-label="Reload" title="Reload" disabled={!current} onClick={() => { startHeaderNavigation(() => controller.reload()) }}><IconReload size={18} aria-hidden="true" /></button>
       <input ref={address} className="kernel-browser-omnibox" aria-label="Browser address" placeholder="Search Google or type a URL" spellCheck={false} autoComplete="off"
         // Like Chrome's omnibox, Enter hands focus back to the page: a focused field would keep its selected address (a
         // Notes selection) and hold focus away from the page's own focused element. W0-T2: the Browser window takes it, as a
         // window whose focus is on its own chrome: the navigation's new page receives it (page-navigation.ts), not the body.
-        onKeyDown={event => { if (event.key === "Enter" && !event.nativeEvent.isComposing) { event.preventDefault(); const field = event.currentTarget; submitAddress(field.value); field.blur(); field.closest<HTMLElement>("[data-room-browser]")?.focus() } }}
+        onKeyDown={event => { if (event.key === "Enter" && !event.nativeEvent.isComposing) { event.preventDefault(); const value = event.currentTarget.value, browser = event.currentTarget.closest<HTMLElement>("[data-room-browser]"); startHeaderNavigation(() => enterAddress(value, browser)) } }}
         value={url}
         onMouseDown={event => { keepFocusSelection.current = event.currentTarget !== document.activeElement }}
         onMouseUp={event => { if (!keepFocusSelection.current) return; keepFocusSelection.current = false; const field = event.currentTarget; if (field.value && field.selectionStart === 0 && field.selectionEnd === field.value.length) event.preventDefault() }}
@@ -525,7 +599,7 @@ export function KernelBrowserModal({ controller, open, suspendSurfaces = false, 
           if (event.currentTarget.value) { selectNewTabAddress.current = false; setEditing(true); event.currentTarget.select() }
           else if (!selectNewTabAddress.current) setEditing(true)
         }}
-        onBlur={() => { keepFocusSelection.current = false; selectNewTabAddress.current = false; setEditing(false) }}
+        onBlur={event => { event.currentTarget.scrollLeft = 0; keepFocusSelection.current = false; selectNewTabAddress.current = false; setEditing(false) }}
         onChange={event => { keepFocusSelection.current = false; selectNewTabAddress.current = false; setEditing(true); setUrl(event.target.value) }}
         />
       {!phone && session}
@@ -544,7 +618,8 @@ export function KernelBrowserModal({ controller, open, suspendSurfaces = false, 
           {nativeBand && windowLayer ? <WindowLayer client={controller.bandClient() ?? current.client} tabId={bandTab.current!.tabId} generation={current.generation} deviceScaleFactor={current.deviceScaleFactor}
             windowGeneration={chromeWindow.window_generation} unscaled={liveResize} wanted={windowDemand.wanted} immediate={windowDemand.immediate} displayReady={controller.displayReadinessFor(current.generation, undefined, { windowGeneration: chromeWindow.window_generation, tabId: bandTab.current!.tabId })} onPainted={setWindowPainted} /> : null}
           {pages}
-          {leaving ? <div className="kernel-browser-tab-loading" role="progressbar" aria-label={`Loading ${tabLabel(incoming!.tab)}`} aria-busy="true"><span className="kernel-browser-tab-loading-bar" /><span className="kernel-browser-tab-loading-spinner" /></div> : null}
+          {leaving ? <div className="kernel-browser-tab-loading" role="progressbar" aria-label={`Loading ${tabLabel(incoming!.tab)}`} aria-busy="true"><span className="kernel-browser-tab-loading-bar" /><span className="kernel-browser-tab-loading-spinner" /></div>
+            : !phone && !nativeBand && headerNavigation.navigating && current ? <div className="kernel-browser-tab-loading" role="progressbar" aria-label={`Loading ${tabLabel(current.tab)}`} aria-busy="true"><span className="kernel-browser-tab-loading-bar" /></div> : null}
         </div>
         {nativeBand && native.box && popups?.length && supportsBrowserChromePopups(current.client.localDaemonProtocolVersion) ?
           <ChromePopups client={controller.bandClient() ?? current.client} tabId={bandTab.current!.tabId} generation={current.generation} deviceScaleFactor={current.deviceScaleFactor}
@@ -552,9 +627,12 @@ export function KernelBrowserModal({ controller, open, suspendSurfaces = false, 
       </div>
       {opening && !layers.length ? <NewestPicture>{<BrowserPagePlaceholder role="status">Opening the home page…</BrowserPagePlaceholder>}</NewestPicture> : null}
       {!current && !opening && !layers.length ? <BrowserPagePlaceholder className="kernel-browser-empty">
-        {controller.failed || gaveUp || !!controller.error
-          ? <button type="button" className="kernel-browser-new-tab" aria-label="Try again" title="Try again" onClick={() => { setGaveUp(false); setAttempt(count => count + 1); void controller.retry() }}>↻</button>
-          : <button type="button" className="kernel-browser-new-tab" aria-label="Open a new tab" title="New tab" disabled={controller.busy} onClick={() => { void controller.open() }}>+</button>}
+        {emptyFailed
+          ? <div className="kernel-browser-empty-failed" role="alert">
+              <p className="kernel-browser-empty-message">{emptyFailureText}</p>
+              <button type="button" className="button-secondary" onClick={() => { setGaveUp(false); setAttempt(count => count + 1); void controller.retry() }}>Try again</button>
+            </div>
+          : <button type="button" className="kernel-browser-new-tab" aria-label="Open a new tab" title="New tab" disabled={controller.busy || controller.homeOpening} onClick={() => { void controller.open() }}>+</button>}
       </BrowserPagePlaceholder> : null}
       {pageStopped ? <p className="kernel-browser-notice" role="status">The page view stopped. <button type="button" className="kernel-browser-notice-action" onClick={() => { void controller.retry() }}>Try again</button></p> : null}
       {notice ? <p className="kernel-browser-notice" role={!embedded && !pageStopped && !restarting && failure ? "alert" : "status"}>{notice}</p> : null}

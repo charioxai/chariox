@@ -10,10 +10,12 @@ import type { DictationCalls, DictationModelState, DictationStatus } from "./ker
 function kernel(model: DictationModelState["state"], language: string | null) {
   const calls: string[] = []
   let languages = language === null ? ["en"] : [language], autoDetect = false, languagesChosen = language !== null
-  const status = (): DictationStatus => ({ configured: true, keyState: "notRequired", service: "local", vaultKey: null, modelId: "m", modelSizeBytes: 10, languages, autoDetect, languagesChosen, model: model === "failed" ? { state: "failed", reason: "x" } : model === "downloading" ? { state: "downloading", receivedBytes: 1, totalBytes: 10 } : { state: model } })
+  const status = (): DictationStatus => ({ configured: true, keyState: "notRequired", service: "local", vaultKey: null, modelId: "m", modelSizeBytes: 10, better: null, languages, autoDetect, languagesChosen, model: model === "failed" ? { state: "failed", reason: "x" } : model === "downloading" ? { state: "downloading", receivedBytes: 1, totalBytes: 10 } : { state: model } })
   const side: DictationCalls = {
     async saveKey() { throw new Error("unused") },
     async setService() { throw new Error("unused") },
+    async downloadBetterModel() { throw new Error("unused") },
+    async useBetterModel() { throw new Error("unused") },
     async status() { return status() },
     async downloadModel() { calls.push("download"); model = "downloading"; return status() },
     async setLanguages(next, auto) { calls.push(`languages:${next.join(",")}${auto ? "+auto" : ""}`); languages = [...next]; autoDetect = auto; languagesChosen = true; return status() },

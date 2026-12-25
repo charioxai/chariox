@@ -3,8 +3,10 @@
 // Both windows load on demand. Incoming conversations can appear before
 // either opens, so their full-screen material stays with the shell.
 const shell = ".terminal-os[data-look] .shell"
+const lockedCall = ".terminal-os[data-look] > dialog.call-layer"
 
 export const communicationMaterial = `
+${lockedCall} .phone-window,
 ${shell} :is(.phone-window,.messages-window) {
   background: var(--body-glass);
   --muted: var(--glass-secondary);
@@ -16,6 +18,7 @@ ${shell} :is(.phone-tab-badge,.messages-unread-pill) {
   background: var(--action-fill);
   color: var(--action-label);
 }
+${lockedCall} .phone-control-btn:not(:hover:enabled,:active,[aria-pressed=true]),
 ${shell} :is(.phone-control-btn,.phone-search,.messages-input,.messages-btn:not(.messages-btn-primary)):not(:hover:enabled,:active,[aria-pressed=true]) {
   background: var(--card-glass);
   border-color: var(--edge);

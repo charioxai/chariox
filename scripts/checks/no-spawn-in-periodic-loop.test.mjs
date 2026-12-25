@@ -31,3 +31,14 @@ test('a child started once, a loop without a clock, and test code pass', () => {
   assert.equal(r.run(check.name).status, 0)
   r.dispose()
 })
+
+test('a periodic loop that starts a child in the lower half (apps/kernel/base/src) is red', () => {
+  const lower = 'apps/kernel/base/src/runtime/sampler.rs'
+  const r = makeRepo({ [lower]: 'fn sample() {\n    loop {\n        std::thread::sleep(INTERVAL);\n    }\n}\n' })
+  assert.equal(r.run(check.name).status, 0)
+  r.write(lower, 'fn sample() {\n    loop {\n        let _ = crate::process_spawn::command("ps").output();\n        std::thread::sleep(INTERVAL);\n    }\n}\n')
+  const result = r.run(check.name)
+  assert.equal(result.status, 1)
+  assert.match(result.text, /base\/src\/runtime\/sampler\.rs:3: periodic loop starts a subprocess/)
+  r.dispose()
+})

@@ -1,11 +1,11 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
+import { exactDateTime } from "../clock-time.js"
 import assert from "node:assert/strict"
 import test from "node:test"
 
 import type { KernelId } from "../platform/kernel-link.js"
 import { agentContextView, providerUsageView, type NamedUsageAccount } from "../usage-view.js"
-import { usageLimitWording, type RoomUsageLimit } from "./usage-limit-stop.js"
 import { waitReasonText, type RoomLiveness } from "./wait-reason.js"
 
 test("waitReasonText caches Intl.DateTimeFormat per timeZone", () => {
@@ -38,31 +38,6 @@ test("waitReasonText caches Intl.DateTimeFormat per timeZone", () => {
   }
 })
 
-
-test("usageLimitWording avoids Date.prototype.toLocaleString per call", () => {
-  const realToLocaleString = Date.prototype.toLocaleString
-  let localeCalls = 0
-  Date.prototype.toLocaleString = function (...args: Parameters<Date["toLocaleString"]>) {
-    localeCalls += 1
-    return realToLocaleString.apply(this, args)
-  }
-  const limit: RoomUsageLimit = {
-    provider: "claude",
-    accountProfile: "default",
-    accountLabel: "Default",
-    resumesAtMs: null,
-    decision: { state: "armed", atMs: Date.UTC(2026, 10, 24, 16, 0, 0) },
-  }
-  try {
-    let wording = ""
-    for (let i = 0; i < 20; i += 1) wording = usageLimitWording(limit)
-    assert.equal(wording, "Paused, resets Nov 24 16:00 UTC")
-    assert.equal(localeCalls, 0, `expected 0 Date.prototype.toLocaleString calls, got ${localeCalls}`)
-  } finally {
-    Date.prototype.toLocaleString = realToLocaleString
-  }
-})
-
 test("providerUsageView and agentContextView reuse cached Intl formatters and preserve exact formatting", () => {
   const realDateLocale = Date.prototype.toLocaleString
   const realNumLocale = Number.prototype.toLocaleString
@@ -70,8 +45,8 @@ test("providerUsageView and agentContextView reuse cached Intl formatters and pr
   let numLocaleCalls = 0
   const resetsAt = Date.UTC(2026, 10, 24, 16, 0, 0)
   const observedAt = Date.UTC(2026, 10, 24, 15, 30, 0)
-  const expectedResets = new Date(resetsAt).toLocaleString()
-  const expectedObserved = new Date(observedAt).toLocaleString()
+  const expectedResets = exactDateTime(resetsAt)
+  const expectedObserved = exactDateTime(observedAt)
   const expectedTokens = `${(123_456).toLocaleString()} / ${(200_000).toLocaleString()} tokens`
 
   Date.prototype.toLocaleString = function (...args: Parameters<Date["toLocaleString"]>) {

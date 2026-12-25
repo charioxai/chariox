@@ -1,5 +1,11 @@
 //! MP-08 / MP-10 / MP-11: a rejected hook must never leave a phantom active turn.
 use super::*;
+use crate::app::DaemonApp;
+use crate::provider::RuntimeProviderRun;
+use crate::session::unix_epoch_ms;
+use chariox_kernel_base::app::provider_output_claude_native::permission::write_claude_headless_submit_retry;
+use chariox_kernel_base::app::provider_output_claude_native::permission::write_claude_native_marker;
+use std::fs;
 
 #[test]
 fn context_request_failures_settle_only_their_bound_prompt() {

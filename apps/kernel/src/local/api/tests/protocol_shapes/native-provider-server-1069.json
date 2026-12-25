@@ -1,0 +1,184 @@
+{
+  "local": 1100,
+  "relayPeer": 481,
+  "requests": {
+    "request": {
+      "NativeProviderServer": {
+        "session_id": "room-1",
+        "agent_id": "agent-1",
+        "operation": {
+          "operation": "request",
+          "method": "POST",
+          "path": "/api/session/ses_1/view",
+          "body": {
+            "a": 1
+          }
+        }
+      }
+    },
+    "request_without_body": {
+      "NativeProviderServer": {
+        "session_id": "room-1",
+        "agent_id": "agent-1",
+        "operation": {
+          "operation": "request",
+          "method": "GET",
+          "path": "/api/session/ses_1/message?limit=50"
+        }
+      }
+    },
+    "open_events": {
+      "NativeProviderServer": {
+        "session_id": "room-1",
+        "agent_id": "agent-1",
+        "operation": {
+          "operation": "open_events"
+        }
+      }
+    },
+    "read_events": {
+      "NativeProviderServer": {
+        "session_id": "room-1",
+        "agent_id": "agent-1",
+        "operation": {
+          "operation": "read_events",
+          "stream_id": "stream-1",
+          "after": 7,
+          "wait_ms": 4000
+        }
+      }
+    },
+    "close_events": {
+      "NativeProviderServer": {
+        "session_id": "room-1",
+        "agent_id": "agent-1",
+        "operation": {
+          "operation": "close_events",
+          "stream_id": "stream-1"
+        }
+      }
+    }
+  },
+  "responses": {
+    "response": {
+      "NativeProviderServer": {
+        "result": {
+          "result": "response",
+          "status": 200,
+          "body": "{\"data\":{}}"
+        }
+      }
+    },
+    "events_opened": {
+      "NativeProviderServer": {
+        "result": {
+          "result": "events_opened",
+          "stream_id": "stream-1"
+        }
+      }
+    },
+    "events": {
+      "NativeProviderServer": {
+        "result": {
+          "result": "events",
+          "events": [
+            "data: {}",
+            ": heartbeat"
+          ],
+          "next": 9,
+          "ended": false
+        }
+      }
+    },
+    "events_closed": {
+      "NativeProviderServer": {
+        "result": {
+          "result": "events_closed"
+        }
+      }
+    }
+  },
+  "peer_requests": {
+    "request": {
+      "kind": "leased_native_provider_server",
+      "leased_agent_id": "leased-1",
+      "operation": {
+        "operation": "request",
+        "method": "POST",
+        "path": "/api/session/ses_1/view",
+        "body": {
+          "a": 1
+        }
+      }
+    },
+    "request_without_body": {
+      "kind": "leased_native_provider_server",
+      "leased_agent_id": "leased-1",
+      "operation": {
+        "operation": "request",
+        "method": "GET",
+        "path": "/api/session/ses_1/message?limit=50"
+      }
+    },
+    "open_events": {
+      "kind": "leased_native_provider_server",
+      "leased_agent_id": "leased-1",
+      "operation": {
+        "operation": "open_events"
+      }
+    },
+    "read_events": {
+      "kind": "leased_native_provider_server",
+      "leased_agent_id": "leased-1",
+      "operation": {
+        "operation": "read_events",
+        "stream_id": "stream-1",
+        "after": 7,
+        "wait_ms": 4000
+      }
+    },
+    "close_events": {
+      "kind": "leased_native_provider_server",
+      "leased_agent_id": "leased-1",
+      "operation": {
+        "operation": "close_events",
+        "stream_id": "stream-1"
+      }
+    }
+  },
+  "peer_responses": {
+    "response": {
+      "kind": "leased_native_provider_server",
+      "result": {
+        "result": "response",
+        "status": 200,
+        "body": "{\"data\":{}}"
+      }
+    },
+    "events_opened": {
+      "kind": "leased_native_provider_server",
+      "result": {
+        "result": "events_opened",
+        "stream_id": "stream-1"
+      }
+    },
+    "events": {
+      "kind": "leased_native_provider_server",
+      "result": {
+        "result": "events",
+        "events": [
+          "data: {}",
+          ": heartbeat"
+        ],
+        "next": 9,
+        "ended": false
+      }
+    },
+    "events_closed": {
+      "kind": "leased_native_provider_server",
+      "result": {
+        "result": "events_closed"
+      }
+    }
+  }
+}

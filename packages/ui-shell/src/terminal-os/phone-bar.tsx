@@ -17,11 +17,12 @@ import { PhoneKeyboardHost } from "./lazy-surfaces.js"
 import { windowTitle } from "./window-title.js"
 import { Icon } from "./icon.js"
 import { useChoiceMenu } from "./use-choice-menu.js"
-import { PhoneConnectivityPill } from "./kernel-status.js"
+import { PhoneConnectivityPill, everyMachineAway } from "./kernel-status.js"
 import { useSelectedMachine } from "./selected-machine.js"
 import type { OutlineKernel, PersonAgentTotals, RoomsState, Store } from "@chariox/terminal-domain"
 import { phoneShellStyles } from "./phone-shell-styles.js"
 import type { TopBarExtensionItem, TopBarSlotContext } from "./extensions.js"
+import { outOfReach } from "./out-of-reach.js"
 
 warmHeadStyle("phone-shell", phoneShellStyles)
 
@@ -38,6 +39,7 @@ const PhoneBar = memo(function PhoneBar({ desk, name, frame, usage, machine, cam
   topBarSlotContext?: TopBarSlotContext
 }) {
   const { kernel: selectedMachine } = useSelectedMachine()
+  const allUnreachable = everyMachineAway(outline)
   const [menu, setMenu] = useState<"tabs" | "more" | "window" | null>(null)
   const [switcherPhase, setSwitcherPhase] = useState<"closed" | "prewarm" | "open">("closed")
   const switcher = switcherPhase === "open"
@@ -78,6 +80,8 @@ const PhoneBar = memo(function PhoneBar({ desk, name, frame, usage, machine, cam
   const choose = (action: () => void) => { setMenu(null); action() }
   const direct = !navigation.choices.some(choice => choice.tabId || choice.attribute === "data-room-panel") && navigation.choices.find(choice => choice.attribute === "data-phone-service-menu")
   const windowMenu = navigation.choices.length > 0 && !(folded && direct)
+  // A workflow gets its own menu when its Room is drawn; until then the button is there and opens the window's actions, so nothing moves when the Room comes.
+  const earlyMenu = !windowMenu && !folded && tab?.kind === "workflow"
   const more = (icon: "menu" | "more-vertical") => <button className={`bar-button ${icon === "menu" ? "phone-fold-trigger" : "phone-more-trigger"}`} data-phone-window-menu={icon === "menu" ? "" : undefined} aria-label="More window actions" aria-haspopup="menu" aria-expanded={menu === "window"} onClick={e => toggle("window", e.currentTarget)}><Icon name={icon} /></button>
   const dismissSwitcher = useCallback(() => {
     returnToSwitcherButton.current = true
@@ -109,7 +113,7 @@ const PhoneBar = memo(function PhoneBar({ desk, name, frame, usage, machine, cam
     const button = switcherButton.current
     if (!button) return
     const restore = () => {
-      if (button.isConnected && !button.closest("[inert]")) button.focus({ preventScroll: true })
+      if (button.isConnected && !button.closest(outOfReach)) button.focus({ preventScroll: true })
     }
     const view = button.ownerDocument.defaultView
     if (typeof view?.requestAnimationFrame === "function") {
@@ -143,18 +147,18 @@ const PhoneBar = memo(function PhoneBar({ desk, name, frame, usage, machine, cam
     {agentPresence ? <div className="phone-agent-presence">{agentPresence}</div> : null}
     <PhoneConnectivityPill selected={selectedMachine} outline={outline} chipVisible={!(frame && folded)} />
     {localBack && <WindowPageHistory button={localBack} />}
-    <div className="phone-bar-host" data-has-window-menu={frame && (windowMenu || folded) ? "true" : undefined} style={{ display: "contents" }}>
-    {frame ? <div ref={controlsRef} className="phone-controls" data-folded={folded || undefined} data-has-menu-trigger={windowMenu ? "true" : undefined} inert={switcher && !!desk} role="group" aria-label="Window navigation">
-      {windowMenu && <PhoneLocalButton data-phone-local="window-menu" className="bar-button phone-menu-trigger" data-phone-window-menu aria-label="Window menu" aria-haspopup="menu" aria-expanded={menu === "tabs"} onClick={e => { if (direct) { e.currentTarget.focus(); direct.open() } else toggle("tabs", e.currentTarget) }}><Icon name="menu" /></PhoneLocalButton>}
+    <div className="phone-bar-host" style={{ display: "contents" }}>
+    {frame ? <div ref={controlsRef} className="phone-controls" data-folded={folded || undefined} data-has-menu-trigger={windowMenu || earlyMenu ? "true" : undefined} inert={switcher && !!desk} role="group" aria-label="Window navigation">
+      {(windowMenu || earlyMenu) && <PhoneLocalButton data-phone-local="window-menu" className="bar-button phone-menu-trigger" data-phone-window-menu aria-label="Window menu" aria-haspopup="menu" aria-expanded={menu === (earlyMenu ? "window" : "tabs")} onClick={e => { if (earlyMenu) toggle("window", e.currentTarget); else if (direct) { e.currentTarget.focus(); direct.open() } else toggle("tabs", e.currentTarget) }}><Icon name="menu" /></PhoneLocalButton>}
       {folded && more(windowMenu ? "more-vertical" : "menu")}
       <ActionControl action="window.focus"><button ref={switcherButton} type="button" className="phone-window-title" data-action="window-switcher" aria-haspopup="dialog" aria-label={`${windowTitle(frame)}, all windows and Desk`} onClick={() => setSwitcher(true)}>
-        <strong>{tab && featureId(tab) === "notifications" ? "Inbox" : windowTitle(frame)}</strong>
+        <strong>{tab && featureId(tab) === "notifications" ? "Inbox" : windowTitle(frame) === "New workflow" ? "Workflow" : windowTitle(frame)}</strong>
       </button></ActionControl>
       {!folded && <div ref={statusGroupRef} className="phone-status-group">
         {cameraIndicator}
         {audioIndicator}
         {machine}
-        <ActionControl action="panel.open"><button type="button" className="bar-button" data-window-start aria-label={`${totals.working} working agents, open Start`} onClick={onStart}><span className="phone-working-count">{totals.working}</span></button></ActionControl>
+        <ActionControl action="panel.open"><button type="button" className="bar-button" data-window-start aria-label={`${totals.working} working agents, open Start`} onClick={onStart}><span className="phone-working-count" data-unreachable={allUnreachable ? "true" : undefined}>{totals.working}</span></button></ActionControl>
         {more("more-vertical")}
       </div>}
       <span className="phone-switch-edge" aria-hidden="true"
@@ -195,7 +199,7 @@ const PhoneBar = memo(function PhoneBar({ desk, name, frame, usage, machine, cam
           {cameraIndicator}
           {audioIndicator}
           {machine}
-          <button className="nav-row" role="menuitem" data-window-start aria-label={`${totals.working} working agents, open Start`} onClick={() => choose(onStart)}><span>Start</span><span className="phone-working-count">{totals.working}</span></button>
+          <button className="nav-row" role="menuitem" data-window-start aria-label={`${totals.working} working agents, open Start`} onClick={() => choose(onStart)}><span>Start</span><span className="phone-working-count" data-unreachable={allUnreachable ? "true" : undefined}>{totals.working}</span></button>
         </>}
         <PhoneLocalButton data-phone-local="window-back" className="nav-row" role="menuitem" data-action="phone-back" disabled={!back} onClick={() => back && choose(back)}>Back</PhoneLocalButton>
         <PhoneLocalButton data-phone-local="window-forward" className="nav-row" role="menuitem" disabled={!navigation.forward} onClick={() => navigation.forward && choose(navigation.forward)}>Forward</PhoneLocalButton>
@@ -237,7 +241,7 @@ const WindowPageHistory = memo(function WindowPageHistory({ button }: { button: 
   useEffect(() => {
     const doc = button.ownerDocument
     const escape = (event: KeyboardEvent) => {
-      if (event.key !== "Escape" || event.defaultPrevented || !button.isConnected || button.closest("[inert]") || doc.querySelector("[data-phone-sheet],dialog[open],.phone-bar-menu,.phone-switcher") || doc.activeElement?.closest("[role=menu]")) return
+      if (event.key !== "Escape" || event.defaultPrevented || !button.isConnected || button.closest(outOfReach) || doc.querySelector("[data-phone-sheet],dialog[open],.phone-bar-menu,.phone-switcher") || doc.activeElement?.closest("[role=menu]")) return
       // Terminal and browser surfaces own Escape, as do an active field and its native picker.
       if ((event.target as Element | null)?.closest?.("input,textarea,select,[contenteditable=true],[data-room-terminal-screen],canvas")) return
       event.preventDefault()

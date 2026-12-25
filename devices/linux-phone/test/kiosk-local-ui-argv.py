@@ -1,3 +1,5 @@
+# SPDX-FileCopyrightText: Chariox contributors
+# SPDX-License-Identifier: AGPL-3.0-only
 """The kiosk signs in to the phone's local UI and no process command line carries a secret.
 
 Real chariox-kernel with its local UI bundle, real kiosk-session, kiosk-start, headless phoc and Chromium. Every

@@ -23,15 +23,19 @@ const terminalPaneSuppressedNoticePatterns = [
 const terminalTaskStatusNoticePatterns = [
   /^Blocked: /i,
   /^Stopped from Health\.$/i,
-  /^.+: Worker connection (?:uncertain\. The kernel is checking for reconnection\.|restored\.)$/i,
+  /^.+: Worker connection (?:uncertain\. (?:Chariox|The kernel) is checking for reconnection\.|restored\.)$/i,
   // A change of the agent's own settings: "Model changed to X, continuing." or "Model changes to X when this turn ends."
   /^(?:provider|account|model|effort|mode|permission|directory) changed to .+(?:, continuing)?\.$/i,
   /^(?:provider|account|model|effort|mode|permission|directory) changes to .+ when this turn ends\.$/i,
+  // Row 1809: an agent lost an account whose sign-in never worked.
+  /^Account ".+" could not sign in and was removed\. /,
   // Row 325: turn-less Room and workspace notices from the kernel.
   /^Chariox trusted .+ for Claude Code\.$/,
   /^\/sudo <prompt> replaces \/meta\./,
   /^Kernel storage (?:is full|has space again)\./,
   /^The kernel stopped saving changes after a save whose outcome it could not confirm\./,
+  // Row 2144: the first start with OpenCode tools of the person's own takes minutes.
+  /^OpenCode is being prepared: /,
 ]
 
 // The kernel narrates each task transition as "<agent>: <state>." Task state is projected from agent_work
@@ -42,6 +46,14 @@ const terminalSteerDeliveryNoticePatterns = [
   /^The agent did not confirm this message in time\. /,
   /^The turn ended before the agent confirmed this message\. /,
   /^Chariox stopped while this message was being sent\. /,
+]
+
+// Another machine has not confirmed the message above it, or its confirmation is not saved. The kernel's sentences stand in
+// remote_prompt_receipt_reconciliation_runtime.rs.
+const terminalPromptDeliveryNoticePatterns = [
+  /^The other machine has not confirmed this message yet\. /,
+  /^The connection to the other machine was replaced before that machine confirmed this message\. /,
+  /^The other machine has this message, but this machine could not save that yet\. /,
 ]
 
 const terminalWorkflowCorrectiveOutcomePatterns = [
@@ -62,8 +74,14 @@ export function terminalRuntimeNoticeShouldRenderInAgentPane(message: string): b
     && (terminalRuntimeNoticeEffect(trimmed) === "failure"
       || terminalWorkflowCorrectiveOutcomePatterns.some((pattern) => pattern.test(trimmed))
       || terminalRuntimeNoticeIsSteerDelivery(trimmed)
+      || terminalRuntimeNoticeIsPromptDelivery(trimmed)
       || terminalRuntimeNoticeIsTaskStatus(trimmed))
     && !terminalPaneSuppressedNoticePatterns.some((pattern) => pattern.test(trimmed))
+}
+
+/** The machine names a permission by its stored value; the menus call the two "Full access" and "Ask first". */
+export function terminalRuntimeNoticeText(message: string): string {
+  return message.replace(/\b(permission change[ds] to )(yolo|required)\b/gi, (_, words: string, value: string) => words + (value.toLowerCase() === "yolo" ? "Full access" : "Ask first"))
 }
 
 export function terminalRuntimeNoticeIsTaskStatus(message: string): boolean {
@@ -72,6 +90,10 @@ export function terminalRuntimeNoticeIsTaskStatus(message: string): boolean {
 
 export function terminalRuntimeNoticeIsSteerDelivery(message: string): boolean {
   return terminalSteerDeliveryNoticePatterns.some((pattern) => pattern.test(message.trim()))
+}
+
+export function terminalRuntimeNoticeIsPromptDelivery(message: string): boolean {
+  return terminalPromptDeliveryNoticePatterns.some((pattern) => pattern.test(message.trim()))
 }
 
 export function terminalRuntimeNoticeEntryRole(message: string): "assistant" | "error" | "status" {

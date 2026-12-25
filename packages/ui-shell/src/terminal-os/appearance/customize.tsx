@@ -4,6 +4,9 @@
 // Settings' section list, and the chosen node's tokens as rows: label, token name, value, Reset. A colour opens the colour picker, a font
 // the font list drawn in each font, every other value turns into a field in place. Each change is written to the person document at once
 // and shows live; every reset leaves the one last-change row. Loaded on the first click of Customize.
+import { NavRowButton } from "../../design-system/NavRowButton.js"
+import { TextField } from "../../design-system/TextField.js"
+import { ActionButton } from "../../design-system/ActionButton.js"
 import { Fragment, memo, useEffect, useMemo, useRef, useState, type ComponentType, type KeyboardEvent, type MutableRefObject } from "react"
 import { useHeadStyle, warmHeadStyle } from "../head-style.js"
 import { personDocResource, type PersonDocRecord } from "@chariox/terminal-domain"
@@ -53,11 +56,11 @@ export const CustomizeTree = memo(function CustomizeTree({ node, onNode, onBack,
   useHeadStyle("appearance-customize", customizeStyles)
   const record = usePersonDoc()
   return <nav className="inner-panel-tabs" aria-label="Appearance" data-customize-tree>
-    {phone ? null : <div className="nav-row-action"><ActionControl action="settings.open"><button type="button" className="nav-row nav-row-primary" data-action="appearance-back" onClick={onBack}><AppearanceIcon name="back" /><span>Appearance</span></button></ActionControl></div>}
+    {phone ? null : <div className="nav-row-action"><ActionControl action="settings.open"><NavRowButton className="nav-row-primary" data-action="appearance-back" onClick={onBack}><AppearanceIcon name="back" /><span>Appearance</span></NavRowButton></ActionControl></div>}
     {customizeNodes.map(each => {
       const count = record ? changedIn(record, each).length : 0
       return <div key={each.id} className="nav-row-action">
-        <ActionControl action="settings.theme"><button type="button" className={`nav-row nav-row-primary${node === each.id ? " active" : ""}`} data-customize-node={each.id} aria-current={node === each.id ? "true" : undefined} onClick={() => onNode(each.id)}><NodeIcon node={each} /><span>{each.label}</span>{count > 0 ? <small className="nav-row-count">{count}</small> : null}{phone ? <Icon name="chevron" /> : null}</button></ActionControl>
+        <ActionControl action="settings.theme"><NavRowButton className={`nav-row-primary${node === each.id ? " active" : ""}`} data-customize-node={each.id} aria-current={node === each.id ? "true" : undefined} onClick={() => onNode(each.id)}><NodeIcon node={each} /><span>{each.label}</span>{count > 0 ? <small className="nav-row-count">{count}</small> : null}{phone ? <Icon name="chevron" /> : null}</NavRowButton></ActionControl>
       </div>
     })}
   </nav>
@@ -119,8 +122,8 @@ export const CustomizePage = memo(function CustomizePage({ look, node, onNode, C
       {phone ? <span hidden data-phone-service-subtitle>{shownNode.label}</span> : null}
       <div className="settings-kernel settings-kernel-management-row appearance-row customize-title" data-customize-title>
         <h3 className="settings-window-section kernel-choice-name">{shownNode.label}</h3>
-        <span className="appearance-value"><ActionControl action="settings.theme"><button type="button" className="button-secondary customize-pick-button" data-action="pick-from-screen" aria-pressed={picking} onClick={() => setPicking(!picking)}>Pick from screen</button></ActionControl></span>
-        <span className="appearance-trail"><ActionControl action="settings.theme"><button type="button" className="button-secondary" data-action="reset-node" disabled={(shownNode.id === "everything" ? allChanged.length : changed.length) === 0} data-tooltip={shownNode.id === "everything" ? "Reset everything" : `Reset ${shownNode.label}`} onClick={resetNode}>Reset</button></ActionControl></span>
+        <span className="appearance-value"><ActionControl action="settings.theme"><ActionButton kind="secondary" className="customize-pick-button" data-action="pick-from-screen" aria-pressed={picking} onClick={() => setPicking(!picking)}>Pick from screen</ActionButton></ActionControl></span>
+        <span className="appearance-trail"><ActionControl action="settings.theme"><ActionButton kind="secondary" data-action="reset-node" disabled={(shownNode.id === "everything" ? allChanged.length : changed.length) === 0} data-tooltip={shownNode.id === "everything" ? "Reset everything" : `Reset ${shownNode.label}`} onClick={resetNode}>Reset</ActionButton></ActionControl></span>
       </div>
       {isBuiltIn ? <SaveAsNewBar look={look} themeName={painted.name} /> : null}
       <LastChangeRow last={last} look={look} />
@@ -198,14 +201,14 @@ const SaveAsNewBar = memo(function SaveAsNewBar({ look, themeName }: { readonly 
   return (
     <div className="settings-kernel settings-kernel-management-row appearance-row customize-save-as" data-save-as-new-bar onKeyDown={onWrapperKey}>
       {open ? <>
-        <input autoFocus className="ui-input" data-save-as-name aria-label="New theme name" placeholder="New theme name" value={draft} onChange={event => setDraft(event.target.value)} onKeyDown={keys} />
+        <TextField autoFocus data-save-as-name aria-label="New theme name" placeholder="New theme name" value={draft} onChange={event => setDraft(event.target.value)} onKeyDown={keys} />
         <span className="dialog-actions">
-          <button type="button" className="button-secondary" data-action="cancel-save-as" onClick={close}>Cancel</button>
-          <button type="button" className="button-inverted" data-action="confirm-save-as" disabled={!draft.trim()} onClick={submit}>Save</button>
+          <ActionButton kind="secondary" data-action="cancel-save-as" onClick={close}>Cancel</ActionButton>
+          <ActionButton kind="inverted" data-action="confirm-save-as" disabled={!draft.trim()} onClick={submit}>Save</ActionButton>
         </span>
       </> : <>
         <span className="kernel-choice-name"><span>{themeName}</span><small>Built-in theme</small></span>
-        <button type="button" className="button-secondary" data-action="save-as-new-theme" onClick={() => setOpen(true)}>Save as new</button>
+        <ActionButton kind="secondary" data-action="save-as-new-theme" onClick={() => setOpen(true)}>Save as new</ActionButton>
       </>}
     </div>
   )

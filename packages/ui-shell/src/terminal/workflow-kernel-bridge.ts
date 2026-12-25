@@ -74,7 +74,7 @@ export class WorkflowKernelBridge {
     return this.deps.store.applyAgentTask(sessionId, task)
   }
 
-  async hydrateWorkflowRunHistory(sessionId: string): Promise<void> {
+  async hydrateWorkflowRunHistory(sessionId: string, activeRunIds: ReadonlySet<string> | null = null): Promise<void> {
     const response = await this.sendKernelRequest(listWorkflowRunsRequest(sessionId, null, { limit: 100 }))
     const payload = variantPayload<{ workflow_runs?: unknown }>(response, "WorkflowRunsListed")
     if (!payload || !Array.isArray(payload.workflow_runs)) {
@@ -83,6 +83,7 @@ export class WorkflowKernelBridge {
     const result = this.deps.store.mergeWorkflowRunHistory(
       sessionId,
       payload.workflow_runs as RuntimeWorkflowRunSummary[],
+      activeRunIds,
     )
     if (result === "changed") {
       this.deps.refreshWorkflowSurfaces()

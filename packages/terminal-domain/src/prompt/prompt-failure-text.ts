@@ -3,6 +3,7 @@
 // What a refused or lost request says to the person, a signed-out provider account in plain words. Only the surfaces that show a
 // failure use it, and they load with the first failure, so none of it is in the first paint: it is imported by path, not through the
 // package index (index.ts), which the first paint loads whole.
+import { savingStoppedAdvice } from "../failure/saving-stopped.js"
 import type { RelayTokenIssuer } from "../platform/kernel-link.js"
 import { plainFailureText } from "../failure/plain-kernel-failure.js"
 import { providerName } from "../provider-accounts/copy-wording.js"
@@ -35,6 +36,7 @@ export function unauthenticatedProviderRefusal(reason: string): { readonly provi
 const signedOut: Readonly<Record<RelayTokenIssuer, (kernel: string) => string>> = {
   cloud: () => "Your sign-in has ended. Reload the page to sign in again.",
   kernel: kernel => `Access to ${kernel} has ended. Pair with the machine again.`,
+  local: () => "Chariox was restarted. Open it again to go on.",
   pasted: () => "The connection token has expired. Paste a new one.",
 }
 
@@ -58,6 +60,11 @@ export function promptFailureText(failure: PromptFailure): PromptFailureText {
       return { what: `${words.cannot}.`, todo: action === "send" ? `${advice} ${draft}` : advice }
     }
     case "needs-update": return { what: `${kernelName} needs an update, so ${words.missed}.`, todo: action === "send" ? `Update this machine. ${draft}` : "Update this machine." }
+    // Sending it again cannot help until the machine saves again.
+    case "saving-stopped": {
+      const advice = savingStoppedAdvice(cause.guest === true)
+      return { what: `${kernelName} can no longer save, so ${words.missed}.`, todo: action === "send" ? `${draft} ${advice}` : advice }
+    }
     case "unsaved": return { what: `${words.cannot}.`, todo: action === "send" ? draft : words.again }
     case "refused": {
       const signedOutProvider = unauthenticatedProviderRefusal(cause.reason)

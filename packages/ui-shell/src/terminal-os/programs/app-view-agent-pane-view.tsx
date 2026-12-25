@@ -3,6 +3,9 @@
 // Chariox-owned Agent Pane rendered strictly outside the opaque srcdoc App iframe.
 // Reads Room/transcript context only through `useResource` and submits prompts only through `useAction`.
 // App code never receives transcript state, cannot read or inject prompts, and cannot answer approvals.
+import { MenuChoice } from "../../design-system/MenuChoice.js"
+import { AppButton } from "../../design-system/AppButton.js"
+import { ToolbarButton } from "../../design-system/ToolbarButton.js"
 import { memo, useEffect, useMemo, useRef, useState, type CSSProperties, type FormEvent } from "react"
 import { createPortal } from "react-dom"
 import { roomListResource, roomViewResource, type KernelId, type Navigator } from "@chariox/terminal-domain"
@@ -227,18 +230,17 @@ export const AppViewAgentPane = memo(function AppViewAgentPane({
   const promptAriaLabel = activeAgent ? `Message ${activeAgent.name}` : "Message agent"
 
   const positionMenuTrigger = (
-    <ActionControl action="panel.width"><button
+    <ActionControl action="panel.width"><ToolbarButton
       ref={menuTriggerRef}
-      type="button"
       className="window-action"
       data-action="app-agent-pane-menu"
-      aria-label="Agent pane position"
+      label="Agent pane position"
       aria-haspopup="menu"
       aria-expanded={menuOpen}
       onClick={() => setMenuOpen(open => !open)}
     >
       <Icon name="more-vertical" />
-    </button></ActionControl>
+    </ToolbarButton></ActionControl>
   )
 
   const positionMenuPortal = menuOpen && menuTriggerRef.current ? createPortal(
@@ -254,16 +256,15 @@ export const AppViewAgentPane = memo(function AppViewAgentPane({
         {PLACEMENT_CHOICES.map(({ value, label }) => {
           const displayLabel = phone && value === "left" ? "Top" : phone && value === "right" ? "Bottom" : label
           return (
-            <ActionControl key={value} action="panel.width"><button
-              type="button"
+            <ActionControl key={value} action="panel.width"><MenuChoice
               role="menuitemradio"
               aria-checked={pane.placement === value}
-              className={`agent-option-choice${pane.placement === value ? " selected" : ""}`}
+              className={`${pane.placement === value ? " selected" : ""}`}
               data-agent-pane-choice={value}
               onClick={() => { setMenuOpen(false); onSelectPlacement(value) }}
             >
               <span>{displayLabel}</span>
-            </button></ActionControl>
+            </MenuChoice></ActionControl>
           )
         })}
       </div>
@@ -293,14 +294,14 @@ export const AppViewAgentPane = memo(function AppViewAgentPane({
             onChange={event => setDraft(event.target.value)}
             onKeyDown={event => { if (event.key === "Escape") { event.stopPropagation(); setDraft("") } }}
           />
-          <ActionControl action="agent.continue"><button type="submit" className="app-view-footer-btn variant-primary" data-app-agent-prompt-send disabled={!draft.trim() || !activeAgent || sending}>
+          <ActionControl action="agent.continue"><AppButton className="variant-primary" type="submit" data-app-agent-prompt-send disabled={!draft.trim() || !activeAgent || sending}>
             <Icon name="send" />
             <span>Send</span>
-          </button></ActionControl>
+          </AppButton></ActionControl>
           {positionMenuTrigger}
-          <ActionControl action="panel.open"><button type="button" className="window-action" data-action="collapse-app-agent-pane" aria-label="Collapse agent pane" onClick={onCollapse}>
+          <ActionControl action="panel.open"><ToolbarButton className="window-action" data-action="collapse-app-agent-pane" label="Collapse agent pane" onClick={onCollapse}>
             <Icon name="minus" />
-          </button></ActionControl>
+          </ToolbarButton></ActionControl>
         </form>
         {positionMenuPortal}
       </aside>
@@ -348,9 +349,9 @@ export const AppViewAgentPane = memo(function AppViewAgentPane({
         </span>
         <div className="app-view-agent-actions">
           {positionMenuTrigger}
-          <ActionControl action="panel.open"><button type="button" className="window-action" data-action="collapse-app-agent-pane" aria-label="Collapse agent pane" onClick={onCollapse}>
+          <ActionControl action="panel.open"><ToolbarButton className="window-action" data-action="collapse-app-agent-pane" label="Collapse agent pane" onClick={onCollapse}>
             <Icon name="minus" />
-          </button></ActionControl>
+          </ToolbarButton></ActionControl>
         </div>
       </div>
       {positionMenuPortal}
@@ -384,9 +385,9 @@ export const AppViewAgentPane = memo(function AppViewAgentPane({
           onChange={event => setDraft(event.target.value)}
           onKeyDown={event => { if (event.key === "Escape") { event.stopPropagation(); setDraft("") } }}
         />
-        <ActionControl action="agent.continue"><button type="submit" className="app-view-footer-btn variant-primary" data-app-agent-prompt-send disabled={!draft.trim() || !activeAgent || sending}>
+        <ActionControl action="agent.continue"><AppButton className="variant-primary" type="submit" data-app-agent-prompt-send disabled={!draft.trim() || !activeAgent || sending}>
           <Icon name="send" />
-        </button></ActionControl>
+        </AppButton></ActionControl>
       </form>
     </aside>
   )

@@ -1,5 +1,7 @@
 //! Row 787: a home prompt the worker never received settles, and its late submit is refused.
 use super::support::*;
+#[allow(unused_imports)]
+use crate::app::DaemonAppUpperExt as _;
 
 /// A home and a worker kernel joined by a real relay, with one leased agent placed on the worker.
 struct NotReceivedWorld {
@@ -29,8 +31,9 @@ struct WorkerKernel {
 
 impl WorkerKernel {
     async fn start(config: &DaemonConfig) -> Self {
+        // A restart: background tasks of the stopped kernel may still hold its durable state.
         let app = Arc::new(Mutex::new(
-            DaemonApp::bootstrap(config.clone()).expect("worker should bootstrap"),
+            crate::test_support::bootstrap_after_test_owner_exit(config.clone()).await,
         ));
         let state = app.lock().await.relay_client_state();
         let (shutdown_tx, shutdown_rx) = watch::channel(false);

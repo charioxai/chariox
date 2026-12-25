@@ -1,0 +1,589 @@
+//! Row 1409: a double press of the power key makes a phone listen, also while it is locked. The machine records the
+//! sound itself, so that listening does not wait for the page. The sound stays in memory: it is never written to a
+//! file, and it is gone when listening ends.
+use std::collections::VecDeque;
+use std::future::Future;
+use std::path::Path;
+use std::process::Stdio;
+use std::sync::Arc;
+use std::time::Duration;
+
+use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::task::JoinHandle;
+use tokio::time::Instant;
+
+use crate::calls::caller_voice::{CallerVoiceCheck, VoiceMatch};
+use crate::calls::CallTranscriber;
+use crate::dictation::streaming::{
+    BargeInDetector, BargeInEvent, CALL_MIN_UTTERANCE_SPEECH_FRAMES, VAD_FRAME_BYTES,
+};
+use crate::error::DaemonError;
+use crate::local::{LockTalk, LockTalkState};
+use crate::runtime::bounded_process::AsyncChildOwner as _;
+
+/// A press in a pocket: nobody speaks, and the microphone goes off again.
+pub const NOBODY_SPEAKS: Duration = Duration::from_secs(6);
+/// The longest recording, also in a loud place where the end of the sentence cannot be heard.
+pub const LONGEST: Duration = Duration::from_secs(30);
+const SECOND_OF_SOUND: usize = 16_000 * 2;
+/// Sound before the detector's onset that still belongs to the sentence.
+const PRE_ROLL: usize = SECOND_OF_SOUND * 2 / 5;
+/// The pause that ends what a person says, in frames of 20 ms. Measured on 600 open recordings of freely spoken
+/// requests that these numbers were not chosen on: they cut off 39 people, and none of the 164 who said less than 3 s.
+/// 600 ms for everybody cut off 118.
+const PAUSE: usize = 60;
+/// The same for a short request that reads as a finished sentence.
+const PAUSE_AFTER_SHORT_SENTENCE: usize = 25;
+const SHORT: usize = SECOND_OF_SOUND * 3;
+/// Where working out the words is slow, as on a phone, it starts at a breath of this many frames. Such a machine works on
+/// one piece of sound at a time and cannot drop it, so the same sound is not worked on again and again.
+const BREATH: usize = 12;
+/// After a breath, the words of a piece this long stay, and only what follows is worked out.
+const KEPT: usize = SECOND_OF_SOUND * 2;
+/// Without a breath, a piece this long is cut at its quietest place, and its words stay as well. On a phone that shows
+/// new words within 9 s. Each cut costs words: on 64 open recordings of about 10 s, 2.3 of 100 were wrong with 5 s and
+/// 4.6 with 3.5 s, whose words were there 1 s sooner. Neither 4, 4.5 nor 5.5 s had fewer wrong words there.
+const NO_BREATH: usize = SECOND_OF_SOUND * 5;
+/// The quietest place is looked for in this many frames at the end of the piece, and is itself this many long.
+const LOOK_BACK: usize = 60;
+const QUIET: usize = 5;
+/// Silence added where a piece was cut without a breath, on both sides of the cut. The recogniser loses words, or the
+/// whole piece, when speech begins or ends abruptly. On 48 open recordings of about 10 s, cut after 3.5 s, 16.4 of 100
+/// words were wrong without it and 6.6 with it; 3.0 when a piece without words is also worked out again.
+const AT_A_CUT: usize = VAD_FRAME_BYTES * 8;
+/// The most sound that is worked out again because it came back without words. In a loud place there may be none.
+const MOST_AGAIN: usize = NO_BREATH * 2;
+/// Silence that belongs to the piece after the breath as well, for a soft first sound.
+const SOFT_START: usize = VAD_FRAME_BYTES * 6;
+/// The first speech that says whose voice it is; what is said later is not compared. On 800 questions of 10 s by 40 people
+/// in open recordings, half of them hesitating and half with noise, other people passed as the owner in 266 of 31,200
+/// tries instead of 359 with the first 10 s. The owner was refused 6 times instead of once, each time hesitating in noise.
+/// The check is over sooner, too: on a phone it takes more than half as long as the sound.
+const WHOSE: usize = SECOND_OF_SOUND * 5;
+/// A pause counts as speech for this many frames only: the check leaves out the rest of it, so who thinks for a moment
+/// is still judged on five seconds of voice.
+const SHORT_GAP: usize = 10;
+/// One bar of the level sign, short enough that it answers a voice within 100 ms.
+const BAR: usize = VAD_FRAME_BYTES * 3;
+/// As many bars as the level sign of dictation has.
+const BARS: usize = 36;
+
+/// PipeWire's recorder, writing raw sound to its output. The process ends when this is dropped.
+pub struct Recorder {
+    sound: tokio::process::ChildStdout,
+    _process: tokio::process::Child,
+}
+
+impl AsyncRead for Recorder {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+        buffer: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.sound).poll_read(context, buffer)
+    }
+}
+
+pub fn record(recorder: &Path, runtime_dir: &Path) -> std::io::Result<Recorder> {
+    let mut process = crate::process_spawn::async_command(recorder)
+        .args(["--raw", "--rate", "16000", "--channels", "1"])
+        .args(["--format", "s16", "--latency", "20ms", "-"])
+        .env("XDG_RUNTIME_DIR", runtime_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()?;
+    let sound = process
+        .stdout
+        .take()
+        .ok_or(std::io::ErrorKind::BrokenPipe)?;
+    Ok(Recorder {
+        sound,
+        _process: process,
+    })
+}
+
+/// Work on the sound heard so far; dropping it stops the work.
+struct Early<T> {
+    work: JoinHandle<Result<T, DaemonError>>,
+}
+
+impl<T: Send + 'static> Early<T> {
+    fn start(work: impl Future<Output = Result<T, DaemonError>> + Send + 'static) -> Self {
+        Self {
+            work: tokio::spawn(work),
+        }
+    }
+
+    async fn result(&mut self) -> Result<T, DaemonError> {
+        (&mut self.work)
+            .await
+            .unwrap_or_else(|error| Err(super::refuse("voice_stopped", &error.to_string(), true)))
+    }
+
+    fn is_over(&self) -> bool {
+        self.work.is_finished()
+    }
+}
+
+impl<T> Drop for Early<T> {
+    fn drop(&mut self) {
+        self.work.abort();
+    }
+}
+
+fn decode_words(transcriber: &Arc<dyn CallTranscriber>, sound: Vec<u8>) -> Early<String> {
+    let transcriber = Arc::clone(transcriber);
+    Early::start(async move {
+        let words = transcriber.transcribe_16khz_pcm(&sound).await?;
+        Ok(words.trim().to_owned())
+    })
+}
+
+/// A piece of what was heard, with silence where it begins or ends at a cut.
+fn piece_of(heard: &[u8], from: usize, to: usize, cuts: &[usize]) -> Vec<u8> {
+    let silence = |at: usize| vec![0; if cuts.contains(&at) { AT_A_CUT } else { 0 }];
+    [silence(from), heard[from..to].to_vec(), silence(to)].concat()
+}
+
+fn joined(kept: &str, following: &str) -> String {
+    [kept, following]
+        .into_iter()
+        .filter(|words| !words.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Where a piece without a breath is cut: between two words, if there is a place between them.
+fn quietest(sound: &[u8]) -> usize {
+    let (frames, _) = sound.as_chunks::<VAD_FRAME_BYTES>();
+    let from = frames.len().saturating_sub(LOOK_BACK);
+    let loudness: Vec<f64> = frames[from..]
+        .iter()
+        .map(|frame| {
+            let (samples, _) = frame.as_chunks::<2>();
+            samples
+                .iter()
+                .map(|sample| f64::from(i16::from_le_bytes(*sample)).powi(2))
+                .sum()
+        })
+        .collect();
+    let quiet = loudness
+        .windows(QUIET)
+        .map(|frames| frames.iter().sum::<f64>())
+        .enumerate()
+        .min_by(|(_, one), (_, other)| one.total_cmp(other))
+        .map_or(loudness.len(), |(at, _)| at + QUIET / 2);
+    (from + quiet) * VAD_FRAME_BYTES
+}
+
+/// Whose voice it is, and when that was known.
+fn compare_voice(
+    owner: &Arc<dyn CallerVoiceCheck>,
+    heard: &[u8],
+) -> Early<(VoiceMatch, Option<Instant>)> {
+    let (owner, sound) = (Arc::clone(owner), heard.to_vec());
+    Early::start(async move {
+        let voice = owner.compare(sound).await?;
+        Ok((voice, Some(Instant::now())))
+    })
+}
+
+/// PipeWire's player, taking raw sound. It falls silent when this is dropped.
+pub struct Speaker {
+    sound: tokio::process::ChildStdin,
+    process: tokio::process::Child,
+    bytes_a_second: u32,
+    /// When everything it was given so far is heard, if it plays without a break.
+    heard_by: Instant,
+}
+
+/// A player that is this much late has stopped playing: its sound device is gone, or it hangs.
+const PLAYER_LATE: Duration = Duration::from_secs(5);
+
+impl Speaker {
+    pub fn start(player: &Path, runtime_dir: &Path, rate: u32) -> std::io::Result<Self> {
+        let mut process = crate::process_spawn::async_command(player)
+            .args(["--raw", "--rate", &rate.to_string(), "--channels", "1"])
+            .args(["--format", "s16", "--latency", "40ms", "-"])
+            .env("XDG_RUNTIME_DIR", runtime_dir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()?;
+        let sound = process.stdin.take().ok_or(std::io::ErrorKind::BrokenPipe)?;
+        Ok(Self {
+            sound,
+            process,
+            bytes_a_second: rate * 2,
+            heard_by: Instant::now(),
+        })
+    }
+
+    pub async fn say(&mut self, sound: &[u8]) -> std::io::Result<()> {
+        let lasts = sound.len() as f64 / f64::from(self.bytes_a_second.max(1));
+        self.heard_by = self.heard_by.max(Instant::now()) + Duration::from_secs_f64(lasts);
+        let give = async {
+            self.sound.write_all(sound).await?;
+            self.sound.flush().await
+        };
+        tokio::time::timeout_at(self.heard_by + PLAYER_LATE, give)
+            .await
+            .map_err(|_| std::io::ErrorKind::TimedOut)?
+    }
+
+    /// Waits until everything was heard, but not for a player that hangs: that one is ended.
+    pub async fn finish(mut self) {
+        drop(self.sound);
+        // A failure: the answer is still on the screen.
+        let _ =
+            tokio::time::timeout_at(self.heard_by + PLAYER_LATE, self.process.supervised_wait())
+                .await;
+    }
+}
+
+/// Fewer than three words can be the start of something longer: "Well."
+fn is_sentence(words: &str) -> bool {
+    words.ends_with(['.', '!', '?']) && words.split_whitespace().count() >= 3
+}
+
+fn talk(state: LockTalkState, words: &str) -> LockTalk {
+    LockTalk {
+        words: words.to_owned(),
+        ..LockTalk::new(state)
+    }
+}
+
+/// The level sign: how loud the last two seconds were.
+struct Levels {
+    bars: VecDeque<u8>,
+    energy: f64,
+    bytes: usize,
+}
+
+impl Levels {
+    fn new() -> Self {
+        Self {
+            bars: VecDeque::from([0; BARS]),
+            energy: 0.0,
+            bytes: 0,
+        }
+    }
+
+    /// Returns whether the sign changed.
+    fn feed(&mut self, sound: &[u8]) -> bool {
+        let (samples, _) = sound.as_chunks::<2>();
+        self.energy += samples
+            .iter()
+            .map(|sample| (f64::from(i16::from_le_bytes(*sample)) / 32_768.0).powi(2))
+            .sum::<f64>();
+        self.bytes += sound.len();
+        if self.bytes < BAR {
+            return false;
+        }
+        // The scale of the page's own level sign: from -48 dB to -10 dB.
+        let decibels = 10.0 * (self.energy / (self.bytes / 2) as f64).log10();
+        let level = ((decibels + 48.0) / 38.0).clamp(0.0, 1.0).powf(0.75);
+        (self.energy, self.bytes) = (0.0, 0);
+        let before = self.shown();
+        self.bars.pop_front();
+        self.bars.push_back((level * 100.0).round() as u8);
+        self.shown() != before
+    }
+
+    fn shown(&self) -> Vec<u8> {
+        if self.bars.iter().all(|level| *level == 0) {
+            return Vec::new();
+        }
+        self.bars.iter().copied().collect()
+    }
+}
+
+/// Follows one sentence from the microphone and shows it as it is understood. Returns what stays on the screen.
+pub async fn listen<S: AsyncRead + Unpin>(
+    recorder: S,
+    transcriber: Arc<dyn CallTranscriber>,
+    owner: Option<Arc<dyn CallerVoiceCheck>>,
+    show: impl Fn(LockTalk),
+) -> LockTalk {
+    use LockTalkState::*;
+    let started = Instant::now();
+    let mut recorder = Some(recorder);
+    let mut detector = BargeInDetector::for_phone_call().ending_after(PAUSE);
+    let mut heard: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; VAD_FRAME_BYTES];
+    let (mut voiced_until, mut decoded, mut microphone_works) = (0, 0, false);
+    // How much of the sound the words stand for; a failed try leaves the earlier words.
+    let mut understood = 0;
+    let mut words = String::new();
+    let mut decode: Option<Early<String>> = None;
+    let slow = transcriber.decodes_slowly();
+    // The words that stay, and where the sound begins that they do not stand for. `keep`: those being worked out stay
+    // too, and the next piece begins there.
+    let (mut kept, mut piece, mut keep) = (String::new(), 0, None);
+    // The places that were cut without a breath.
+    let mut cuts = Vec::new();
+    // `kept` and `piece` before the last piece that was kept, if that had words: for when what follows a cut has none.
+    let mut before: Option<(String, usize)> = None;
+    // Up to here the sound after a cut came back without words. `tried`: the last
+    // piece had none, and the next one, with more sound, is the only other try. A loud place may have no words at all.
+    let (mut without_words, mut tried) = (0, false);
+    // Somebody spoke in every piece, so one without words is worked out once more, with more sound.
+    let nothing_in =
+        |words: &str, sound: usize, tried: bool| words.is_empty() && !tried && sound < MOST_AGAIN;
+    let after_the_breath = |decoded: usize| (decoded - SOFT_START) & !1;
+    let mut silence = 0;
+    // Started with each pause, like the words, so that the answer does not wait for it.
+    let mut recognise: Option<Early<(VoiceMatch, Option<Instant>)>> = None;
+    // `whose`: where the sound ends that says whose voice it is, once so much was spoken.
+    let (mut compared, mut spoken, mut whose) = (0, 0, None);
+    let (mut first_sound, mut voiced_at) = (None, started);
+    let mut levels = Levels::new();
+    let listening = |words: &str, levels: &Levels| {
+        show(LockTalk {
+            levels: levels.shown(),
+            ..talk(Listening, words)
+        });
+    };
+    listening("", &levels);
+    let spoke = loop {
+        let Some(microphone) = recorder.as_mut() else {
+            break true;
+        };
+        let speaking = detector.is_speaking();
+        let limit = if speaking { LONGEST } else { NOBODY_SPEAKS };
+        let read = tokio::select! {
+            read = microphone.read(&mut chunk) => read.unwrap_or(0),
+            result = async { decode.as_mut().expect("checked below").result().await }, if decode.is_some() => {
+                decode = None;
+                let after_a_cut = cuts.contains(&piece) && before.is_some();
+                let again = slow && (keep.is_some() || after_a_cut);
+                let result = result.ok();
+                let empty = result.as_ref().is_some_and(String::is_empty);
+                let result = result.filter(|words| !again || !nothing_in(words, decoded - piece, tried));
+                tried = empty;
+                if result.is_none() && keep.is_none() && after_a_cut {
+                    without_words = decoded;
+                }
+                if let Some(so_far) = result {
+                    understood = decoded;
+                    let so_far = joined(&kept, &so_far);
+                    if let Some(next) = keep {
+                        before = (!empty).then_some((kept, piece));
+                        (kept, piece) = (so_far.clone(), next);
+                    }
+                    if so_far != words {
+                        words = so_far;
+                        listening(&words, &levels);
+                    }
+                }
+                keep = None;
+                continue;
+            }
+            () = tokio::time::sleep_until(started + limit) => break speaking,
+        };
+        if read == 0 {
+            break speaking;
+        }
+        let sound = &chunk[..read];
+        microphone_works |= sound.iter().any(|byte| *byte != 0);
+        first_sound.get_or_insert_with(|| started.elapsed());
+        heard.extend_from_slice(sound);
+        if levels.feed(sound) {
+            listening(&words, &levels);
+        }
+        for event in detector.feed_pcm_events(sound) {
+            // A cough or a knock is no sentence.
+            let long_enough = || {
+                detector
+                    .last_utterance_stats()
+                    .is_some_and(|said| said.speech_frames >= CALL_MIN_UTTERANCE_SPEECH_FRAMES)
+            };
+            if event == BargeInEvent::SpeechEnded && long_enough() {
+                recorder = None;
+            }
+        }
+        if !detector.is_speaking() {
+            if recorder.is_some() && heard.len() > PRE_ROLL {
+                heard.drain(..heard.len() - PRE_ROLL);
+                (voiced_until, decoded, compared, understood) = (0, 0, 0, 0);
+                (decode, recognise) = (None, None);
+                (spoken, whose) = (0, None);
+                cuts.clear();
+                (before, without_words, tried) = (None, 0, false);
+                (kept, piece, keep, silence) = (String::new(), 0, None, 0);
+                if !words.is_empty() {
+                    words.clear();
+                    listening("", &levels);
+                }
+            }
+            continue;
+        }
+        if detector.voiced_frame() {
+            let at_a_breath = silence >= BREATH && decoded > voiced_until;
+            if slow && at_a_breath && decoded - piece >= KEPT {
+                let next = after_the_breath(decoded);
+                keep = decode.is_some().then_some(next);
+                if understood == decoded {
+                    (kept, piece) = (words.clone(), next);
+                }
+            }
+            voiced_until = heard.len();
+            voiced_at = Instant::now();
+        }
+        silence = detector.pause_frames();
+        if silence <= SHORT_GAP && whose.is_none() {
+            spoken += sound.len();
+            whose = (spoken >= WHOSE).then_some(heard.len());
+        }
+        if understood > voiced_until
+            && voiced_until < SHORT
+            && detector.pause_frames() >= PAUSE_AFTER_SHORT_SENTENCE
+            && is_sentence(&words)
+        {
+            recorder = None;
+            continue;
+        }
+        let pause = detector.ready_for_early_decode(CALL_MIN_UTTERANCE_SPEECH_FRAMES);
+        // A check cannot be stopped, so the next one waits for it.
+        let voice_is_due = voiced_until.min(whose.unwrap_or(usize::MAX)) > compared
+            && (pause || whose.is_some())
+            && recognise.as_ref().is_none_or(Early::is_over);
+        if let Some(owner) = owner.as_ref().filter(|_| voice_is_due) {
+            compared = heard.len();
+            recognise = Some(compare_voice(owner, &heard[..whose.unwrap_or(compared)]));
+        }
+        let paused = pause && voiced_until > decoded && (!slow || silence >= BREATH);
+        let in_between = !slow && heard.len() - decoded >= SECOND_OF_SOUND;
+        if decode.is_none() && transcriber.early_decode() && (paused || in_between) {
+            decoded = heard.len();
+            decode = Some(decode_words(
+                &transcriber,
+                piece_of(&heard, piece, heard.len(), &cuts),
+            ));
+        } else if slow
+            && transcriber.early_decode()
+            && decode.is_none()
+            && silence == 0
+            && heard.len() - piece >= NO_BREATH
+        {
+            decoded = piece + quietest(&heard[piece..]);
+            keep = Some(decoded);
+            cuts.push(decoded);
+            let sound = piece_of(&heard, piece, decoded, &cuts);
+            decode = Some(decode_words(&transcriber, sound));
+        }
+    };
+    drop(recorder);
+    let end_noticed = voiced_at.elapsed();
+    let measured = |words_ready: Option<Duration>, voice_known: Option<Duration>| {
+        let ms = |time: Duration| u64::try_from(time.as_millis()).unwrap_or(u64::MAX);
+        // Times only: never the words.
+        crate::logging::info_with_fields(
+            "voice.press_to_talk",
+            "the locked phone listened",
+            serde_json::json!({
+                "first_sound_ms": first_sound.map(ms),
+                "end_noticed_ms": spoke.then(|| ms(end_noticed)),
+                "words_ready_ms": words_ready.map(ms),
+                "voice_known_ms": voice_known.map(ms),
+            }),
+        );
+    };
+    if !spoke {
+        measured(None, None);
+        return talk(
+            if microphone_works {
+                NothingHeard
+            } else {
+                NoMicrophone
+            },
+            "",
+        );
+    }
+    show(talk(Understanding, &words));
+    let understand = async {
+        let nothing_followed = decode.is_none() && without_words >= voiced_until;
+        if !nothing_followed
+            && (decoded < voiced_until || (decode.is_none() && understood < voiced_until))
+        {
+            if let (Some(last), Some(next)) = (decode.as_mut(), keep) {
+                // Failed or without words: everything after the last kept words is worked out again.
+                let last = last.result().await.ok();
+                let empty = last.as_ref().is_some_and(String::is_empty);
+                if let Some(last) = last.filter(|words| !nothing_in(words, decoded - piece, tried))
+                {
+                    let words = joined(&kept, &last);
+                    before = (!empty).then_some((kept, piece));
+                    (kept, piece) = (words, next);
+                }
+                tried = empty;
+            }
+            decode = Some(decode_words(
+                &transcriber,
+                piece_of(&heard, piece, heard.len(), &cuts),
+            ));
+        }
+        let said = match decode {
+            Some(mut last) => last.result().await,
+            None if nothing_followed => Ok(String::new()),
+            None => return (Ok(words), voiced_at.elapsed()),
+        };
+        let first_try = nothing_followed || !tried;
+        if slow && first_try && cuts.contains(&piece) && said.as_ref().is_ok_and(String::is_empty) {
+            let short = |(_, from): &(String, usize)| voiced_until - from <= MOST_AGAIN;
+            if let Some((earlier, from)) = before.filter(short) {
+                let sound = piece_of(&heard, from, heard.len(), &cuts);
+                let again = decode_words(&transcriber, sound).result().await;
+                // Without an answer, the words that were understood before stay.
+                if let Some(again) = again.ok().filter(|words| !words.is_empty()) {
+                    return (Ok(joined(&earlier, &again)), voiced_at.elapsed());
+                }
+            }
+        }
+        let said = said.map(|last| joined(&kept, &last));
+        (said, voiced_at.elapsed())
+    };
+    let whose = whose.unwrap_or(heard.len());
+    let recognise = async {
+        let Some(owner) = owner.as_ref() else {
+            return Ok((VoiceMatch::Fits, None));
+        };
+        if let Some(last) = recognise
+            .as_mut()
+            .filter(|_| compared >= voiced_until.min(whose))
+        {
+            if let Ok(known) = last.result().await {
+                return Ok(known);
+            }
+        }
+        // Nothing was compared yet, or it failed while the person spoke.
+        compare_voice(owner, &heard[..whose]).result().await
+    };
+    let ((words, words_ready), voice) = tokio::join!(understand, recognise);
+    let (words, (voice, known_at)) = match (words, voice) {
+        (Ok(words), Ok(voice)) => (words, voice),
+        (Err(error), _) | (_, Err(error)) => {
+            // The failure only: never the words.
+            tracing::warn!(%error, "could not understand what was said to the locked phone");
+            return talk(Failed, "");
+        }
+    };
+    measured(
+        Some(words_ready),
+        known_at.map(|at| at.saturating_duration_since(voiced_at)),
+    );
+    if words.is_empty() {
+        talk(NothingHeard, "")
+    } else if voice != VoiceMatch::Fits {
+        talk(AnotherVoice, "")
+    } else {
+        talk(Heard, &words)
+    }
+}
+
+#[cfg(test)]
+#[path = "press_to_talk_tests.rs"]
+mod tests;

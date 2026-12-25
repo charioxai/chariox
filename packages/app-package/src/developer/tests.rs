@@ -426,7 +426,7 @@ fn developer_pack_and_validate_refuse_unwired_voice_capabilities() {
             "keyId": publisher.publisher.key_id,
             "name": publisher.publisher.name,
         },
-        "appContractVersion": 2,
+        "appContractVersion": 3,
         "resourcePolicy": "chariox.app.resources.v1",
         "brokerContract": "1.0.0",
         "requiredFeatures": ["node-v8", "voice"],

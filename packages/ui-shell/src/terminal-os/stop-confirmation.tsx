@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
+import { Checkbox } from "../design-system/Checkbox.js"
 import { useEffect, useState } from "react"
 import type { AgentRef, ClientStorage, RoomStopTarget, StopScope } from "@chariox/terminal-domain"
 import { loadStopWithoutAsking, saveStopWithoutAsking } from "@chariox/terminal-os-model"
@@ -49,7 +50,7 @@ export function useStopConfirmation(storage: ClientStorage, agent: AgentRef | nu
     <Overlay label="Stop agent" className="app-popup window-close-popup" layer="app-popup-layer" onClose={cancel}>
       <div className="app-popup-body" data-stop-confirmation>
         <p>{stopConfirmationText(asking.name, asking.scope.ends)}</p>
-        <label className="machines-launch-check"><input type="checkbox" data-action="stop-without-asking" checked={dontAsk} onChange={event => setDontAsk(event.target.checked)} /> Don't ask again</label>
+        <label className="machines-launch-check"><Checkbox data-action="stop-without-asking" checked={dontAsk} onChange={event => setDontAsk(event.target.checked)} /> Don't ask again</label>
         <div className="work-editor-actions">
           <ActionControl action="agent.wait_cancel"><button type="button" data-autofocus data-action="cancel-stop" onClick={cancel}>Cancel</button></ActionControl>
           <ActionControl action="agent.wait_cancel"><button type="button" className="work-editor-save" data-action="confirm-stop" onClick={() => confirm(asking)}>Stop</button></ActionControl>

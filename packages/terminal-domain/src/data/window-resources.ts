@@ -5,7 +5,7 @@
 // before its first read, and the store keeps what was remembered or fed for one until its decoder is in.
 import type { AirplaneState, BluetoothState, DeviceNotificationsState, DisplayState, MobileState, PowerState, SoundState, WifiState } from "@chariox/kernel-client/device"
 import type { StoreAppDetail, StoreCatalogListing } from "../app-store.js"
-import type { ContactSummary } from "../contacts/contact-resources.js"
+import type { Contact, ContactsFeed } from "../contacts/contact-resources.js"
 import type { NotificationSubscriptions } from "../notification-center/notification-subscriptions.js"
 import type { CallSnapshot } from "../phone/kernel-phone.js"
 import { defineWindowResource, noParams } from "./resource.js"
@@ -55,17 +55,17 @@ export const deviceNotificationsResource = defineWindowResource<DeviceNotificati
 })
 
 /** Memory-only contacts list for one kernel, shared across Contacts, Phone, and Messages; never persisted to browser storage. */
-export const contactsListResource = defineWindowResource<readonly ContactSummary[], undefined>({
-  name: "contacts.list", scope: "kernel", params: noParams, cache: "memory", maxBytes: 2 * 1024 * 1024, schema: 1,
-  revision: "kernel-feed", feed: "device_area", owners: ["contacts", "phone", "messages"],
+export const contactsListResource = defineWindowResource<readonly Contact[], undefined>({
+  name: "contacts.list", scope: "kernel", params: noParams, cache: "memory", maxBytes: 8 * 1024 * 1024, schema: 1,
+  revision: "kernel-feed", feed: "person_contacts", owners: ["contacts", "phone", "messages"],
   decoder: () => decoders().then(module => module.contactsListDecoder),
 })
 
-/** Memory-only live mark pushed by `device_area` (`area: "contacts"`) whenever the address book changes. */
-export const contactsMarkResource = defineWindowResource<{ readonly mark: string }, undefined>({
-  name: "device.contacts.mark", scope: "kernel", params: noParams, cache: "memory", maxBytes: 1024, schema: 1,
-  revision: "kernel-feed", feed: "device_area", owners: ["contacts", "phone", "messages"],
-  decoder: () => decoders().then(module => module.contactsMarkDecoder),
+/** Moves with every change of the person's contacts, and says how it stands with the phone's own address book. Memory only. */
+export const contactsFeedResource = defineWindowResource<ContactsFeed, undefined>({
+  name: "person_contacts", scope: "kernel", params: noParams, cache: "memory", maxBytes: 1024, schema: 1,
+  revision: "kernel-feed", feed: "person_contacts", owners: ["contacts", "phone", "messages"],
+  decoder: () => decoders().then(module => module.contactsFeedDecoder),
 })
 
 /** Memory-only call log for one kernel, as the Phone window shows it; never persisted to local browser storage. */
@@ -98,7 +98,7 @@ export const storeAppDetailResource = defineWindowResource<StoreAppDetail, { rea
 })
 
 export const windowResources = [
-  contactsListResource, contactsMarkResource, personSubscriptionsResource, phoneHistoryResource,
+  contactsListResource, contactsFeedResource, personSubscriptionsResource, phoneHistoryResource,
   deviceWifiResource, deviceBluetoothResource, deviceMobileResource, deviceSoundResource, deviceDisplayResource, devicePowerResource,
   deviceAirplaneResource, deviceNotificationsResource, storeCatalogResource, storeAppDetailResource,
 ] as const

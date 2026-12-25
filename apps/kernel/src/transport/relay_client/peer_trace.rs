@@ -133,6 +133,7 @@ fn request_kind(request: &RelayPeerRequest) -> &'static str {
         }
         RelayPeerRequest::DeliverWorkflowNotification { .. } => "deliver_workflow_notification",
         RelayPeerRequest::PeerAgentMessage { .. } => "peer_agent_message",
+        RelayPeerRequest::PeerAppMessage { .. } => "peer_app_message",
         RelayPeerRequest::PeerAgentCancel { .. } => "peer_agent_cancel",
         RelayPeerRequest::SetWorkflowResponsible { .. } => "set_workflow_responsible",
         RelayPeerRequest::ApplyWorkflowResponsible { .. } => "apply_workflow_responsible",
@@ -185,6 +186,9 @@ fn request_kind(request: &RelayPeerRequest) -> &'static str {
         RelayPeerRequest::JoinFolderSyncPeer { .. } => "join_folder_sync_peer",
         RelayPeerRequest::GetFolderSyncManifest { .. } => "get_folder_sync_manifest",
         RelayPeerRequest::FolderSyncNotify { .. } => "folder_sync_notify",
+        RelayPeerRequest::ReadContactChanges { .. } => "read_contact_changes",
+        RelayPeerRequest::ContactsChanged { .. } => "contacts_changed",
+        RelayPeerRequest::ReadContactPhoto { .. } => "read_contact_photo",
         RelayPeerRequest::UpdateLeasedAgentRemoteExtensionManifest { .. } => {
             "update_leased_agent_remote_extension_manifest"
         }
@@ -196,6 +200,7 @@ fn request_kind(request: &RelayPeerRequest) -> &'static str {
         }
         RelayPeerRequest::ResizeLeasedProviderTerminal { .. } => "resize_leased_provider_terminal",
         RelayPeerRequest::RoomTerminal { .. } => "room_terminal",
+        RelayPeerRequest::LeasedNativeProviderServer { .. } => "leased_native_provider_server",
         RelayPeerRequest::RunAgentCommand { .. } => "run_agent_command",
         RelayPeerRequest::SubmitLeasedPrompt { .. } => "submit_leased_prompt",
         RelayPeerRequest::UpdateLeasedSudo { .. } => "update_leased_sudo",
@@ -314,6 +319,7 @@ fn browser_operation(command: &RoomBrowserControllerCommand) -> &'static str {
     }
 }
 
+#[cfg(feature = "test-group-surface")]
 #[cfg(test)]
 mod tests {
     use super::*;

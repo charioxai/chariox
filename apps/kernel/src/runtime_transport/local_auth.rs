@@ -404,5 +404,6 @@ fn prepare_private_directory(directory: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "test-group-surface")]
 #[cfg(test)]
 mod tests;

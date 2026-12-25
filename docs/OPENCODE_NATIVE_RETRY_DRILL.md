@@ -14,7 +14,7 @@ OpenCode may still fetch its own metadata or packages over the network.
 
 Assertions cover two native retry attempts projected through Chariox terminal
 events, the actual reason, next-retry timestamp, no invented network failure,
-an open prompt turn, kernel cancellation, native idle state and stopped foreground
+an open prompt turn, kernel cancellation and stopped foreground
 model requests. OpenCode's separate title-generation request may continue after
 native abort; the drill records this rather than treating it as a prompt retry.
 Unknown or oversized request bodies count as foreground, so classification fails
@@ -43,8 +43,8 @@ SHA-256
 `d1679c80774e094adef66bad9276a644888808dd56c9dc5acf9fa48f80aef0f1`.
 The supplied runtime's actual SHA is recorded in each result; do not infer a fix
 from a two-worker pass.
-Set `CHARIOX_RETRY_PURE=1` to launch the same official CLI with `--pure`. The
-one-worker stall occurred both with and without this option.
+The
+one-worker stall occurred with and without version 1's `--pure`, which version 2 no longer has.
 
 The startup stall came from synchronous cold-provider initialization in
 `ensure_prompt_provider_run_for_agent`, called from `with_app_side_effect` on an

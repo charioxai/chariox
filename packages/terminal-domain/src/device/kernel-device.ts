@@ -3,11 +3,11 @@
 // Device services (local protocol 1040, kernel resource feed o#2110): the system controls of the machine a kernel runs on —
 // a phone's Wi-Fi, Mobile/SIM, Bluetooth, Sound, Display and Power. The kernel is the authority: panels watch the `device_areas`
 // and `device_area` feeds (zero polling), and every action answers with the authoritative state after it.
-// Only the kernel resolves Wi-Fi credentials. Contacts stays an App, never a Settings resource.
+// Only the kernel resolves Wi-Fi credentials.
 // Only windows load this module: the areas list and the camera, which a page reads from its first paint, are in device-feeds.ts, and the
 // other areas' readers in device-area-readers.ts.
 import type {
-  AirplaneState, DeviceNotificationsState, BluetoothCommand, BluetoothState, CameraAgentPolicy, CameraState, LocationState, DeviceAreaStatus, DeviceCommand,
+  AirplaneState, DeviceNotificationsState, BluetoothCommand, BluetoothState, CameraState, LocationState, DeviceAreaStatus, DeviceCommand,
   DeviceRequest, DisplayState, MobileCommand, MobileState, PowerState, SoundCommand, SoundState, SoundTarget, WifiCommand, WifiJoinChoice, WifiState,
 } from "@chariox/kernel-client/device"
 import { isRecord, type Read } from "../data/sanitize.js"
@@ -22,13 +22,13 @@ export const deviceMinimumProtocolVersion = 1040
 export const kernelSupportsDevice = (kernel: OutlineKernel): boolean =>
   kernel.connectivity.state === "connected" && (kernel.connectivity.protocol ?? 0) >= deviceMinimumProtocolVersion
 
-/** System-settings areas surfaced in Phone Settings (Contacts is intentionally excluded: it stays an App). */
+/** System-settings areas surfaced in Phone Settings. */
 export const settingsDeviceAreas = ["network", "modem", "bluetooth", "sound", "display", "power", "location"] as const
 export type SettingsDeviceArea = (typeof settingsDeviceAreas)[number]
 
-/** True when at least one system-settings area (excluding Contacts) is available on this kernel. */
+/** True when at least one system-settings area is available on this kernel. */
 export const hasAvailablePhoneSettings = (areas: readonly DeviceAreaStatus[] | null | undefined): boolean =>
-  !!areas?.some(entry => entry.area !== "contacts" && entry.availability.state === "available")
+  !!areas?.some(entry => entry.availability.state === "available")
 
 export interface KernelDevice {
   readonly airplane: {
@@ -75,6 +75,7 @@ export interface KernelDevice {
   }
   readonly power: {
     status(kernelId: KernelId): Promise<PowerState>
+    setBatterySaving(kernelId: KernelId, enabled: boolean): Promise<PowerState>
   }
   readonly location: {
     status(kernelId: KernelId): Promise<LocationState>
@@ -84,7 +85,6 @@ export interface KernelDevice {
   }
   readonly camera: {
     status(kernelId: KernelId): Promise<CameraState>
-    setPolicy(kernelId: KernelId, allowAgents: CameraAgentPolicy): Promise<CameraState>
   }
 }
 
@@ -164,7 +164,10 @@ export function startKernelDevice(request: Request): KernelDevice {
       status: kernelId => ask(kernelId, { op: "display", action: "status" }, displayStateOf),
       setBrightness: (kernelId, percent) => ask(kernelId, { op: "display", action: "set_brightness", percent }, displayStateOf),
     },
-    power: { status: kernelId => ask(kernelId, { op: "power", action: "status" }, powerStateOf) },
+    power: {
+      status: kernelId => ask(kernelId, { op: "power", action: "status" }, powerStateOf),
+      setBatterySaving: (kernelId, enabled) => ask(kernelId, { op: "power", action: "set_battery_saving", enabled }, powerStateOf),
+    },
     location: {
       status: kernelId => ask(kernelId, { op: "location", action: "status" }, locationStateOf),
       setEnabled: (kernelId, enabled) => ask(kernelId, { op: "location", action: "set_enabled", enabled }, locationStateOf),
@@ -173,7 +176,6 @@ export function startKernelDevice(request: Request): KernelDevice {
     },
     camera: {
       status: kernelId => ask(kernelId, { op: "camera", action: "status" }, cameraStateOf),
-      setPolicy: (kernelId, allow_agents) => ask(kernelId, { op: "camera", action: "set_policy", allow_agents }, cameraStateOf),
     },
   }
 }

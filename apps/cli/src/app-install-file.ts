@@ -8,6 +8,8 @@ import {
   getAppInstallationJournalRequest,
 } from "@chariox/kernel-client/ipc-requests"
 import type { AppInstallationSummary, AppInstallOperationSummary, AppPackageUploadSummary } from "@chariox/kernel-client/kernel-types"
+import { LocalIpcError } from "@chariox/kernel-client/ipc"
+import { CommandFailure } from "./agent-command-table.js"
 import { KernelProtocolMinimumError } from "./protocol-minimum-diagnostic.js"
 import { AppFileSource, checkCancelled, chunkBytes, InstallCancelled, InstallFileChanged } from "./app-install-file/source.js"
 
@@ -24,6 +26,10 @@ export class KernelFailure extends Error {
     super(Object.hasOwn(messages, code) ? messages[code] : `App request failed: ${code}`)
   }
 }
+/** The kernel could not check the calling process just now; the access itself has not changed, so asking again can help. */
+const isUnconfirmed = (error: unknown): boolean => error instanceof LocalIpcError && error.code === "kernel_access_unconfirmed"
+/** The kernel's access refusal, or no single kernel to ask: the error says what to do, and asking again changes nothing. */
+const isRefusal = (error: unknown): boolean => error instanceof CommandFailure || (error instanceof LocalIpcError && !!error.code?.startsWith("kernel_access_") && !isUnconfirmed(error))
 /** A followed operation's status could not be read for ten polls in a row. */
 export class FollowLostContact extends Error {
   constructor(request: string) { super(`Lost contact with the kernel while following App operation ${request}.`) }
@@ -166,9 +172,9 @@ export class AppFileInstaller {
       let next: AppInstallOperationSummary
       try { next = await this.status(value.request_id) } catch (error) {
         if (this.disposed) break
-        if (error instanceof KernelFailure && error.code !== "busy") throw error
+        if (isRefusal(error) || (error instanceof KernelFailure && error.code !== "busy")) throw error
         if (++failures < 10) continue
-        throw new FollowLostContact(value.request_id)
+        throw isUnconfirmed(error) ? error : new FollowLostContact(value.request_id)
       }
       failures = 0
       if (next.phase !== value.phase) report(next)
@@ -312,8 +318,8 @@ export class AppFileInstaller {
         const code = typeof failure.code === "string" ? failure.code : "invalid_response"
         if (code !== "busy" || retry === 2) throw new KernelFailure(code)
       } catch (error) {
-        if (error instanceof KernelFailure || error instanceof InstallCancelled || error instanceof KernelProtocolMinimumError) throw error
-        if (retry === 2) throw new ConnectionFailure()
+        if (error instanceof KernelFailure || error instanceof InstallCancelled || error instanceof KernelProtocolMinimumError || isRefusal(error)) throw error
+        if (retry === 2) throw isUnconfirmed(error) ? error : new ConnectionFailure()
       }
       await delay(200)
     }
@@ -350,6 +356,8 @@ const installFailures: Record<string, string> = {
   app_lifecycle_notification: "The App did not complete preparation for the update; the installed version is unchanged (app_lifecycle_notification).",
   app_install_publisher_not_enrolled: "This publisher must be enrolled in the kernel before installation.",
   app_install_publisher_revoked: "This publisher has been revoked in the kernel.",
+  app_install_agents_right_reserved: "Only Apps from Chariox can send messages to your agents. Remove capabilities.agents from app.json and rebuild the App.",
+  app_install_chariox_key_unknown: "This App names Chariox as its publisher, but it is not signed with a key this version of Chariox knows. Update Chariox, then install the App again from the Store.",
   app_install_package_rejected: "The kernel rejected the package contents.",
   app_install_node_package_requires_rebuild: "This App uses the Node backend. Rebuild it as a portable Apps v2 .cxapp. Node private files are not migrated to v2; export and restore them separately.",
   // One message per stable package error code (V-PKG-03).

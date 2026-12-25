@@ -1,7 +1,10 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
+import { OpenArea } from "../../../design-system/OpenArea.js"
+import { CardActionButton } from "../../../design-system/CardActionButton.js"
+import { ToolbarButton } from "../../../design-system/ToolbarButton.js"
 import { memo, useRef, useState } from "react"
-import { contactDisplayName, type ContactDetail } from "@chariox/terminal-domain/contacts"
+import { contactDisplayName, type Contact } from "@chariox/terminal-domain/contacts"
 import { formatDialNumber } from "@chariox/terminal-domain/phone"
 import { Icon } from "../../icon.js"
 import { useCompact } from "../../use-compact.js"
@@ -10,7 +13,6 @@ import { ContactAvatar } from "./contact-avatar.js"
 
 export const ContactDetailView = memo(function ContactDetailView({
   contact,
-  detailReady,
   busy,
   onBack,
   backLabel,
@@ -22,8 +24,7 @@ export const ContactDetailView = memo(function ContactDetailView({
   onExportSingle,
   onDelete,
 }: {
-  readonly contact: ContactDetail
-  readonly detailReady: boolean
+  readonly contact: Contact
   readonly busy: boolean
   readonly backLabel: string
   readonly onBack: () => void
@@ -47,16 +48,15 @@ export const ContactDetailView = memo(function ContactDetailView({
     <div ref={rootRef} className="contacts-root" data-contacts-detail={contact.id}>
       <header className="contacts-header">
         <div className="contacts-header-left">
-          <button
-            type="button"
+          <ToolbarButton
             className="contacts-circle-btn"
             data-action="contacts-detail-back"
             data-phone-page-back
-            aria-label={backLabel}
+            label={backLabel}
             onClick={onBack}
           >
             <Icon name="chevron" className="contacts-back-icon" />
-          </button>
+          </ToolbarButton>
         </div>
         <h2 className="contacts-header-title">{contact.is_me ? "My Card" : "Contact"}</h2>
         <div className="contacts-header-right">
@@ -64,7 +64,7 @@ export const ContactDetailView = memo(function ContactDetailView({
             type="button"
             className="contacts-pill-btn"
             data-action="contacts-detail-edit"
-            disabled={busy || !detailReady}
+            disabled={busy}
             onClick={onEdit}
           >
             Edit
@@ -85,8 +85,7 @@ export const ContactDetailView = memo(function ContactDetailView({
         </section>
 
         <div className="contacts-detail-actions" role="group" aria-label="Contact actions">
-          <button
-            type="button"
+          <OpenArea
             className="contacts-action-tile"
             data-action="contact-detail-message"
             disabled={busy || !primaryPhone || !onMessage}
@@ -94,9 +93,8 @@ export const ContactDetailView = memo(function ContactDetailView({
           >
             <Icon name="messages" />
             <span className="contacts-action-label">message</span>
-          </button>
-          <button
-            type="button"
+          </OpenArea>
+          <OpenArea
             className="contacts-action-tile"
             data-action="contact-detail-call"
             disabled={busy || !primaryPhone || !onCall}
@@ -104,7 +102,7 @@ export const ContactDetailView = memo(function ContactDetailView({
           >
             <Icon name="phone" />
             <span className="contacts-action-label">call</span>
-          </button>
+          </OpenArea>
           {primaryEmail ? (
             <a
               className="contacts-action-tile"
@@ -115,28 +113,26 @@ export const ContactDetailView = memo(function ContactDetailView({
               <span className="contacts-action-label">mail</span>
             </a>
           ) : (
-            <button
-              type="button"
+            <OpenArea
               className="contacts-action-tile"
               data-action="contact-detail-mail"
               disabled
             >
               <Icon name="mail" />
               <span className="contacts-action-label">mail</span>
-            </button>
+            </OpenArea>
           )}
-          <button
-            type="button"
+          <OpenArea
             className="contacts-action-tile"
             data-action="contact-detail-favorite"
             data-active={contact.favorite ? "true" : "false"}
             aria-pressed={contact.favorite}
-            disabled={busy || !detailReady}
+            disabled={busy}
             onClick={onToggleFavorite}
           >
             <Icon name="star" />
             <span className="contacts-action-label">{contact.favorite ? "favourite" : "favourite"}</span>
-          </button>
+          </OpenArea>
         </div>
 
         {contact.phones.length > 0 ? (
@@ -156,16 +152,15 @@ export const ContactDetailView = memo(function ContactDetailView({
                   </button>
                 </div>
                 {onMessage ? (
-                  <button
-                    type="button"
+                  <ToolbarButton
                     className="contacts-circle-btn"
                     data-action="contact-phone-message"
-                    aria-label={`Message ${formatDialNumber(phone.number)}`}
+                    label={`Message ${formatDialNumber(phone.number)}`}
                     disabled={busy}
                     onClick={() => onMessage(phone.number)}
                   >
                     <Icon name="messages" />
-                  </button>
+                  </ToolbarButton>
                 ) : null}
               </div>
             ))}
@@ -187,6 +182,27 @@ export const ContactDetailView = memo(function ContactDetailView({
           </section>
         ) : null}
 
+        {contact.aliases.length > 0 || contact.handles.length > 0 ? (
+          <section className="contacts-card" aria-label="Other names">
+            {contact.aliases.map(alias => (
+              <div key={alias} className="contacts-card-row">
+                <div className="contacts-card-field">
+                  <span className="contacts-card-label">also called</span>
+                  <span className="contacts-card-value-plain">{alias}</span>
+                </div>
+              </div>
+            ))}
+            {contact.handles.map(handle => (
+              <div key={`${handle.namespace} ${handle.value}`} className="contacts-card-row">
+                <div className="contacts-card-field">
+                  <span className="contacts-card-label">{handle.namespace}</span>
+                  <span className="contacts-card-value-plain">{handle.value}</span>
+                </div>
+              </div>
+            ))}
+          </section>
+        ) : null}
+
         {contact.note ? (
           <section className="contacts-card" aria-label="Notes">
             <div className="contacts-card-row">
@@ -199,33 +215,27 @@ export const ContactDetailView = memo(function ContactDetailView({
         ) : null}
 
         <section className="contacts-card" aria-label="More actions">
-          <button
-            type="button"
-            className="contacts-card-action-btn"
+          <CardActionButton
             data-action="contact-toggle-favorite-row"
-            disabled={busy || !detailReady}
+            disabled={busy}
             onClick={onToggleFavorite}
           >
             {contact.favorite ? "Remove from Favourites" : "Add to Favourites"}
-          </button>
-          <button
-            type="button"
-            className="contacts-card-action-btn"
+          </CardActionButton>
+          <CardActionButton
             data-action="contact-toggle-mycard"
-            disabled={busy || !detailReady}
+            disabled={busy}
             onClick={onToggleMyCard}
           >
             {contact.is_me ? "Remove as My Card" : "Make This My Card"}
-          </button>
-          <button
-            type="button"
-            className="contacts-card-action-btn"
+          </CardActionButton>
+          <CardActionButton
             data-action="contact-export-vcard"
             disabled={busy}
             onClick={onExportSingle}
           >
             Export Contact (.vcf)
-          </button>
+          </CardActionButton>
         </section>
 
         <section className="contacts-card" aria-label="Delete contact">
@@ -253,16 +263,14 @@ export const ContactDetailView = memo(function ContactDetailView({
               </div>
             </div>
           ) : (
-            <button
-              type="button"
-              className="contacts-card-action-btn"
+            <CardActionButton
               data-action="contact-request-delete"
               data-danger="true"
               disabled={busy}
               onClick={() => setConfirmDelete(true)}
             >
               Delete Contact
-            </button>
+            </CardActionButton>
           )}
         </section>
       </div>

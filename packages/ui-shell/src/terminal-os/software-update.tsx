@@ -6,13 +6,17 @@
 // button, restart note, and "Update on all machines"); providers (Codex, Claude, Antigravity, OpenCode) follow in a
 // "Providers" list with Update all / Update all machines at the top and Update + "Update on all machines" on each line.
 // Uses the shared SettingsRow component.
-import { memo, useEffect, useRef, useState, type ReactNode } from "react"
+import { MenuChoice } from "../design-system/MenuChoice.js"
+import { ToolbarButton } from "../design-system/ToolbarButton.js"
+import { ActionButton } from "../design-system/ActionButton.js"
+import { memo, useContext, useEffect, useRef, useState, type ReactNode } from "react"
 import { createPortal } from "react-dom"
 
 import { componentName, componentUpdateFailureText, kernelConnectivityLabel, matchingUpdatesAcrossMachines, needsUpdate, updatable, updateThenRestartHint, type ComponentUpdateLine, type OutlineKernel } from "@chariox/terminal-domain"
 
 import type { ComponentUpdates } from "./data/use-component-updates.js"
 import { Icon } from "./icon.js"
+import { NotSavingContext } from "./kernel-status.js"
 import { PhoneSheet } from "./phone-sheet.js"
 import { useSelectedMachine } from "./selected-machine.js"
 import { SettingsRow } from "./settings-row.js"
@@ -30,31 +34,28 @@ const UpdateRowMenu = memo(function UpdateRowMenu({ line, onSkip }: { readonly l
   useFastTouchTap(panel, compact && open, 'button[role="menuitem"]:not(:disabled)', ".machines-menu, .agent-option-choices")
   return (
     <>
-      <button
+      <ToolbarButton
         ref={trigger}
-        type="button"
         className="window-action"
         data-update-menu={line.entry.installId}
-        aria-label={`More actions for ${name}`}
+        label={`More actions for ${name}`}
         aria-haspopup="menu"
         aria-expanded={open}
         onClick={() => setOpen(value => !value)}
       >
         <Icon name="more-vertical" />
-      </button>
+      </ToolbarButton>
       {open && trigger.current ? createPortal(
         <div ref={panel} className="provider-menu machines-menu" role="menu" aria-label={`More actions for ${name}`} data-update-menu-panel={line.entry.installId}>
           <PhoneSheet back={() => setOpen(false)} opener={trigger.current} deferFocus={compact} />
           <div className="agent-option-choices">
-            <button
-              type="button"
+            <MenuChoice
               role="menuitem"
-              className="agent-option-choice"
               data-action="skip-component-update"
               onClick={() => { setOpen(false); onSkip() }}
             >
               Skip this version
-            </button>
+            </MenuChoice>
           </div>
         </div>,
         trigger.current.closest(".shell") ?? trigger.current.ownerDocument.body,
@@ -78,6 +79,9 @@ function countSummary(readyCount: number, applyingCount: number): string {
   return "Updating…"
 }
 
+/** The notice of a machine that can no longer save sends the person here to look for this one thing. */
+const noNewerChariox = "No newer Chariox yet. Look here again later."
+
 export const SoftwareUpdate = memo(function SoftwareUpdate({
   updates,
   renderOutdatedUpgrade,
@@ -97,6 +101,7 @@ export const SoftwareUpdate = memo(function SoftwareUpdate({
   const selectedMachineId = machineIdForKernel(selectedKernelId)
   const lines = selectedMachineId ? view.lines.filter(line => line.entry.machineId === selectedMachineId) : []
   const machineReported = reportedForMachine(selectedMachineId)
+  const notSaving = useContext(NotSavingContext).has(selectedKernelId ?? "")
 
   const charioxLine = lines.find(line => line.entry.componentId === "chariox") ?? null
   const providerLines = lines.filter(line => line.entry.componentId !== "chariox")
@@ -214,14 +219,13 @@ export const SoftwareUpdate = memo(function SoftwareUpdate({
             </div>
             <div className="software-update-actions">
               {onOpenMachines ? (
-                <button
-                  type="button"
-                  className="button-secondary"
+                <ActionButton
+                  kind="secondary"
                   data-action="open-machines-settings"
                   onClick={onOpenMachines}
                 >
                   Open Machines
-                </button>
+                </ActionButton>
               ) : null}
               {renderOutdatedUpgrade ? renderOutdatedUpgrade(selectedKernel) : null}
             </div>
@@ -232,7 +236,7 @@ export const SoftwareUpdate = memo(function SoftwareUpdate({
       ) : lines.length === 0 ? (
         <div className="settings-kernels">
           <SettingsRow
-            label={machineReported ? "Everything is up to date." : "No machine reports its updates yet."}
+            label={!machineReported ? "No machine reports its updates yet." : notSaving ? noNewerChariox : "Everything is up to date."}
             className="software-update-row"
             data-update-empty
           />
@@ -264,7 +268,8 @@ export const SoftwareUpdate = memo(function SoftwareUpdate({
                   <span className="software-update-status">Updating…</span>
                 ) : (
                   <div className="software-update-actions">
-                    {charioxLine.entry.availableVersion ? <UpdateRowMenu line={charioxLine} onSkip={() => skip(charioxLine)} /> : null}
+                    {/* A machine that can no longer save lists a skipped Chariox too, so skipping it is not offered. */}
+                    {charioxLine.entry.availableVersion && !notSaving ? <UpdateRowMenu line={charioxLine} onSkip={() => skip(charioxLine)} /> : null}
                     {charioxHasPrimary && ownMachinesCount > 1 ? (
                       <button
                         type="button"
@@ -277,15 +282,14 @@ export const SoftwareUpdate = memo(function SoftwareUpdate({
                       </button>
                     ) : null}
                     {charioxHasPrimary ? (
-                      <button
-                        type="button"
-                        className="button-inverted"
+                      <ActionButton
+                        kind="inverted"
                         data-action={charioxFailure ? "retry-component-update" : "update-component"}
                         aria-label={charioxFailure ? "Update Chariox again" : "Update Chariox"}
                         onClick={() => apply([charioxLine])}
                       >
                         {charioxFailure ? "Retry" : "Update"}
-                      </button>
+                      </ActionButton>
                     ) : null}
                   </div>
                 )}
@@ -296,6 +300,12 @@ export const SoftwareUpdate = memo(function SoftwareUpdate({
                 <p className="software-update-note">The machine restarts Chariox; running agents continue.</p>
               )}
             </section>
+          ) : null}
+
+          {notSaving && machineReported && !charioxLine ? (
+            <div className="settings-kernels">
+              <SettingsRow label={noNewerChariox} className="software-update-row" data-update-empty />
+            </div>
           ) : null}
 
           {providerLines.length > 0 ? (

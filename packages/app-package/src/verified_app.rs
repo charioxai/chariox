@@ -51,10 +51,12 @@ pub trait VerifiedApp: sealed::Sealed {
     fn package_digest(&self) -> &str;
     fn files(&self) -> impl Iterator<Item = (&str, &[u8])>;
     fn ui_actions(&self) -> Vec<v2::UiActionDeclaration>;
+    /// What the App says its actions do; a v1 package cannot, so it has one group for all.
+    fn agent_actions(&self) -> Vec<v2::AgentActionGroup>;
 }
 
 macro_rules! proof {
-    ($ty:ty, $variant:ident, $ui:expr, $ui_actions:expr) => {
+    ($ty:ty, $variant:ident, $ui:expr, $ui_actions:expr, $agent_actions:expr) => {
         impl VerifiedApp for $ty {
             fn manifest(&self) -> ManifestRef<'_> {
                 let manifest = self.manifest();
@@ -84,6 +86,9 @@ macro_rules! proof {
             fn ui_actions(&self) -> Vec<v2::UiActionDeclaration> {
                 ($ui_actions)(self)
             }
+            fn agent_actions(&self) -> Vec<v2::AgentActionGroup> {
+                ($agent_actions)(self)
+            }
         }
     };
 }
@@ -93,14 +98,23 @@ fn v1_ui(manifest: &Manifest) -> Option<&Ui> {
 fn v2_ui(manifest: &v2::ManifestV2) -> Option<&Ui> {
     manifest.ui.as_ref()
 }
-proof!(VerifiedPackage<'_>, Node, v1_ui, |_: &VerifiedPackage<
-    '_,
->| Vec::new());
+fn undeclared_group(package: &VerifiedPackage<'_>) -> Vec<v2::AgentActionGroup> {
+    let tools = &package.declarations().tools;
+    v2::AgentActionGroup::undeclared(tools.iter().map(|tool| tool.name.as_str()))
+}
+proof!(
+    VerifiedPackage<'_>,
+    Node,
+    v1_ui,
+    |_: &VerifiedPackage<'_>| Vec::new(),
+    undeclared_group
+);
 proof!(
     v2::VerifiedPackageV2<'_>,
     Wasm,
     v2_ui,
-    |package: &v2::VerifiedPackageV2<'_>| package.ui_actions().to_vec()
+    |package: &v2::VerifiedPackageV2<'_>| package.ui_actions().to_vec(),
+    |package: &v2::VerifiedPackageV2<'_>| package.manifest().agent_actions.clone()
 );
 
 #[derive(Debug)]
@@ -117,6 +131,12 @@ impl VerifiedApp for VerifiedAppPackage<'_> {
         match self {
             Self::Node(_) => Vec::new(),
             Self::Wasm(package) => package.ui_actions().to_vec(),
+        }
+    }
+    fn agent_actions(&self) -> Vec<v2::AgentActionGroup> {
+        match self {
+            Self::Node(package) => undeclared_group(package),
+            Self::Wasm(package) => package.manifest().agent_actions.clone(),
         }
     }
     fn manifest(&self) -> ManifestRef<'_> {
@@ -271,7 +291,7 @@ mod tests {
             "appId": "com.example.voice.probe",
             "version": "1.0.0",
             "publisher": { "id": "com.example", "keyId": "publisher-1", "name": "Example" },
-            "appContractVersion": 2,
+            "appContractVersion": 3,
             "resourcePolicy": "chariox.app.resources.v1",
             "brokerContract": "1.0.0",
             "requiredFeatures": ["node-v8"],

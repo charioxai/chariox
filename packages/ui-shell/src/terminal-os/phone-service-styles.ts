@@ -3,8 +3,10 @@
 // Loaded with the phone's glass controls. Each program keeps its desktop layout at tablet width.
 export const phoneServiceStyles = `
 @media (max-width: 700px) {
-  .terminal-os .shell :is(.shell-overlay,.workflow-canvas-shell,.inventory-table-scroll)[hidden] { display: none; }
-  .terminal-os .shell .phone-service-row { min-height: var(--touch-target); height: auto; overflow-wrap: anywhere; white-space: normal; }
+  .terminal-os .shell :is(.shell-overlay:not([data-leaving]),.workflow-canvas-shell,.inventory-table-scroll)[hidden] { display: none; }
+  .terminal-os .shell .phone-service-row { display: flex; align-items: center; justify-content: space-between; gap: var(--density-gap); min-height: var(--touch-target); height: auto; overflow-wrap: anywhere; white-space: normal; }
+  .terminal-os .shell .phone-service-row > span { flex: 1 1 auto; min-width: 0; text-align: left; }
+  .terminal-os .shell .phone-service-row > .icon { flex: none; width: var(--nav-compact-icon-size); height: var(--nav-compact-icon-size); color: var(--muted); }
   .terminal-os .phone-service-section :is(button,input:not([type=checkbox]),select,summary) { min-height: var(--touch-target); max-width: 100%; }
   .terminal-os .phone-service-section :is(dl > div,.workflow-edge-turn-schema) { display: flex; justify-content: space-between; gap: var(--density-gap); overflow-wrap: anywhere; }
   .terminal-os .shell .skills-design :is(.skills-button,.skills-state,.skills-row-main,.window-action,.skills-tab) { min-height: var(--touch-target); }
@@ -27,6 +29,8 @@ export const phoneServiceStyles = `
   .terminal-os .shell .room-views-layout[data-phone-service-layout] :is(.room-secondary-views,.room-secondary-tiles,.room-secondary-column) { display: contents; }
   .terminal-os .shell .room-views-layout[data-phone-service-layout] :is(.room-view-separator,.room-view-header,.room-view-surface:not(.view-focused),.room-view-surface[hidden]) { display: none; }
   .terminal-os .shell .room-views-layout .room-view-surface.view-focused[data-phone-service-menu-surface="true"] { grid-template-rows: minmax(0,1fr); grid-area: 1 / 1; }
+  /* The header of a second view is not shown here, so its row goes too: the Workflows of a Room get the whole height. */
+  .terminal-os .shell .room-views-layout[data-phone-service-layout] .room-view-surface.view-focused.secondary-view { grid-template-rows: minmax(0,1fr); }
   .terminal-os .shell .settings-shell { grid-template: minmax(0,1fr) / minmax(0,1fr); }
   .terminal-os .shell .settings-shell > [hidden] { display: none; }
   .terminal-os .shell .settings-shell > :is(.inner-panel,.room-workspace):not([hidden]) {

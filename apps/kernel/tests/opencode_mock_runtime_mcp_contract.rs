@@ -29,7 +29,7 @@ fn mock_opencode_reports_the_runtime_mcp_as_connected() {
         .expect("mock OpenCode server should accept MCP connect requests");
     connect_stream
         .write_all(
-            b"POST /mcp/chariox/connect HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            b"POST /api/experimental/mcp/chariox/connect HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
         )
         .expect("MCP connect request should write");
     let mut connect_response = String::new();
@@ -37,14 +37,14 @@ fn mock_opencode_reports_the_runtime_mcp_as_connected() {
         .read_to_string(&mut connect_response)
         .expect("MCP connect response should read");
     assert!(
-        connect_response.starts_with("HTTP/1.1 200"),
+        connect_response.starts_with("HTTP/1.1 204"),
         "{connect_response}"
     );
 
     let mut stream = TcpStream::connect(("127.0.0.1", mock_server.port()))
         .expect("mock OpenCode server should accept connections");
     stream
-        .write_all(b"GET /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+        .write_all(b"GET /api/mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
         .expect("MCP status request should write");
 
     let mut response = String::new();
@@ -54,7 +54,7 @@ fn mock_opencode_reports_the_runtime_mcp_as_connected() {
 
     assert!(response.starts_with("HTTP/1.1 200"), "{response}");
     assert!(
-        response.contains(r#""chariox":{"status":"connected"}"#),
+        response.contains(r#"{"name":"chariox","status":{"status":"connected"}}"#),
         "{response}"
     );
 }

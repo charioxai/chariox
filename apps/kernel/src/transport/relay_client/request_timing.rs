@@ -27,6 +27,7 @@ pub(super) fn record(stage: &'static str, packet: Option<u64>) {
     }
 }
 
+#[cfg(feature = "test-group-surface")]
 #[cfg(test)]
 mod tests {
     #[test]

@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-// Phone Settings > Power (GNOME Mobile structure in Chariox patterns, row 1041).
+// Settings > Battery (GNOME Mobile structure in Chariox patterns, row 1041).
 import { memo } from "react"
 import type { PowerState } from "@chariox/kernel-client/device"
 import type { KernelId, Navigator } from "@chariox/terminal-domain"
@@ -42,14 +42,36 @@ function warningText(warning: PowerState["warning"]): string | null {
   }
 }
 
+function notChargingReason(state: PowerState): { readonly code: string; readonly text: string } | null {
+  if (!state.on_external_power || (state.state !== "not_charging" && state.state !== "discharging")) return null
+  switch (state.not_charging_reason) {
+    case "thermal":
+      return { code: "thermal", text: "Paused because the battery is too warm or too cold to charge safely. Charging resumes once temperature returns to normal." }
+    case "charge_limit":
+      return { code: "charge_limit", text: "Paused because the battery reached its charge limit." }
+    case "paused":
+      return { code: "paused", text: "Charging is paused." }
+    case "weak_charger":
+      return { code: "weak_charger", text: "Plugged in, but this USB source does not supply enough power. Use a higher-power charger." }
+    case "full":
+      return { code: "full", text: "Battery is full and holding charge on external power." }
+    // The kernel names a cause whenever the battery drains on external power; without one there is only this to say.
+    case undefined:
+      return state.state === "not_charging"
+        ? { code: "unknown", text: "Plugged in, not charging. Charging may be paused due to heat, a charge limit, or a weak USB source." }
+        : null
+  }
+}
+
 export const PowerPanel = memo(function PowerPanel({ navigator, kernelId }: { readonly navigator: Navigator; readonly kernelId: KernelId }) {
   const power = usePowerArea(navigator, kernelId, true)
   const state = power.data
   const warning = state ? warningText(state.warning) : null
+  const reason = state ? notChargingReason(state) : null
 
   return (
     <div className="settings-window" data-device-panel="power">
-      <h2 className="settings-window-title" data-owner-view-row>Power</h2>
+      <h2 className="settings-window-title" data-owner-view-row>Battery</h2>
       {!state ? (
         <SettingsRow
           label="Loading battery state…"
@@ -57,10 +79,18 @@ export const PowerPanel = memo(function PowerPanel({ navigator, kernelId }: { re
         />
       ) : (
         <div className="settings-kernels" aria-label="Battery status">
-          {warning ? <SettingsRow label={warning} data-power-warning={state.warning} /> : null}
-          <SettingsRow label="Battery" value={`${state.battery_percent}%`} />
-          <SettingsRow label="State" value={batteryStateLabel(state)} />
-          <SettingsRow label="Power source" value={state.on_external_power ? "External power" : "Battery"} />
+          {warning ? <SettingsRow data-readout label={warning} data-power-warning={state.warning} /> : null}
+          {state.battery_saving === undefined ? null : <SettingsRow
+            label="Battery saving"
+            className="settings-row-wraps"
+            detail="Simpler movement on the screen, so the battery lasts longer. Goes off by itself at 80% while charging."
+            action={<input type="checkbox" className="device-switch" role="switch" aria-label="Battery saving" checked={state.battery_saving} disabled={power.busy}
+              onChange={event => { void power.setBatterySaving(event.target.checked) }} />}
+          />}
+          <SettingsRow data-readout label="Charge" value={`${state.battery_percent}%`} />
+          <SettingsRow data-readout label="State" className="settings-row-wraps" value={batteryStateLabel(state)} />
+          {reason ? <small className="nav-row-count device-settings-note" role="status" data-power-not-charging-reason={reason.code}>{reason.text}</small> : null}
+          <SettingsRow data-readout label="Power source" value={state.on_external_power ? "External power" : "Battery"} />
         </div>
       )}
     </div>

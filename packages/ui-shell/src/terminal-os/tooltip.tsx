@@ -93,7 +93,9 @@ export const Tooltip = memo(function Tooltip({ bindings, platform }: { readonly 
     const focus = (event: FocusEvent) => {
       const target = trigger(event.target)
       if (target?.matches(":focus-visible")) {
-        hover.schedule(target, () => target.contains(doc.activeElement))
+        // The keyboard that comes back here because a panel closed was not moved by the person: its hint would lie over what they return to.
+        const from = event.relatedTarget as Node | null
+        hover.schedule(target, () => target.contains(doc.activeElement) && from?.isConnected !== false)
         active = target
         watch()
       }

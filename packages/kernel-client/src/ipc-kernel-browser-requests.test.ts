@@ -46,6 +46,13 @@ test("MP-08/MP-10/MP-11 shared display resumption pins allocated protocol 525", 
   }
 })
 
+test("row 1363: a film below the page names its place in the page, or none to take the pictures back", () => {
+  const film = { op: "display_film", subscription_id: "d", generation: 7 } as const
+  const spot = { place: [0, 100.6, 360, 202.5], view: [360, 760] } as const
+  assert.deepEqual(kernelBrowserRequest({ ...film, spot: { place: [...spot.place], view: [...spot.view] } }), { KernelBrowser: { command: { ...film, spot } } })
+  assert.deepEqual(kernelBrowserRequest(film), { KernelBrowser: { command: film } })
+})
+
 test("MP-08/MP-10 Tab display requests pin allocated protocol 720", () => {
   assert.equal(kernelTabDisplayMinimumProtocolVersion, 720)
   assert(LOCAL_DAEMON_PROTOCOL_VERSION >= kernelTabDisplayMinimumProtocolVersion)

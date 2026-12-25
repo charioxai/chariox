@@ -14,9 +14,9 @@ const TILE_SWIPE_RATIO = 1.5
 const TILE_SWIPE_DISMISS_PX = 64
 
 const browserControlsUrlCounts = new WeakMap<HTMLElement, number>()
-const browserControlsEditingCounts = new WeakMap<HTMLElement, number>()
+const browserControlsAddressCounts = new WeakMap<HTMLElement, number>()
 
-function acquireDatasetFlag(counts: WeakMap<HTMLElement, number>, element: HTMLElement, key: "phoneBrowserUrl" | "phoneBrowserEditing"): () => void {
+function acquireDatasetFlag(counts: WeakMap<HTMLElement, number>, element: HTMLElement, key: "phoneBrowserUrl" | "phoneBrowserAddress"): () => void {
   const next = (counts.get(element) ?? 0) + 1
   counts.set(element, next)
   element.dataset[key] = "true"
@@ -62,7 +62,17 @@ export const phoneBrowserStyles = `
   .terminal-os .workspace-browser { padding: 0 0 env(safe-area-inset-bottom, 0); box-sizing: border-box; }
   .terminal-os .shell:not([data-phone-prompt-folded="true"]) .workspace-browser { padding: 0 0 var(--phone-prompt-reserve, calc(var(--px) * 64)); }
   .terminal-os .phone-controls[data-phone-browser-url="true"] > .phone-window-title { display: none; }
-  .terminal-os .phone-controls[data-phone-browser-editing="true"] > :not(.phone-browser-url-blob, .phone-switch-edge) { display: none; }
+  /* The field that is written in lies over the whole row; nothing under it moves. */
+  .terminal-os .phone-browser-url-edit {
+    position: absolute; inset: 0; display: flex; align-items: center; gap: calc(var(--px) * 4); height: var(--touch-target);
+    padding: 0 0 0 calc(var(--px) * 14); box-sizing: border-box; overflow: hidden; border: var(--rule); border-radius: var(--button-curve, calc(var(--px) * 22)); corner-shape: var(--cut, round); color: var(--ink);
+  }
+  .terminal-os[data-look] .shell .phone-controls > .phone-browser-url-edit.phone-browser-url-edit,
+  .terminal-os .phone-browser-inline-header > .phone-browser-url-edit { background: var(--panel); }
+  .terminal-os .phone-browser-inline-header > .phone-browser-url-edit { inset: var(--density-radius) var(--density-gap); }
+  .terminal-os :is(.phone-controls, .phone-browser-inline-header) > .phone-browser-url-edit.phone-browser-url-edit:not([data-editing]) { opacity: 0; pointer-events: none; }
+  /* Under the open field the row is not drawn: its corners and shadows would show around the field's own. */
+  .terminal-os :is(.phone-controls, .phone-browser-inline-header)[data-phone-browser-address] > :not(.phone-browser-url-edit) { opacity: 0; }
   .terminal-os .phone-browser-history { flex: none; display: flex; align-items: center; padding: 0; overflow: hidden; }
   .terminal-os .phone-browser-history button {
     display: grid; place-items: center; width: var(--touch-target); height: var(--touch-target); padding: 0;
@@ -78,13 +88,10 @@ export const phoneBrowserStyles = `
   .terminal-os .phone-controls .phone-browser-url-blob {
     flex: 1; position: relative; display: flex; align-items: center; gap: calc(var(--px) * 4);
     min-width: 0; height: var(--touch-target); padding: 0 calc(var(--px) * 4) 0 var(--density-gap); box-sizing: border-box; overflow: hidden;
-    color: var(--ink); transition: border-color calc(var(--ms) * 150) ease;
-  }
-  .terminal-os .phone-controls .phone-browser-url-blob[data-editing] {
-    padding: 0 0 0 calc(var(--px) * 14); border-color: var(--accent);
+    color: var(--ink);
   }
   .terminal-os .phone-browser-inline-header {
-    display: flex; align-items: center; gap: var(--density-gap); padding: var(--density-radius) var(--density-gap);
+    position: relative; display: flex; align-items: center; gap: var(--density-gap); padding: var(--density-radius) var(--density-gap);
     background: var(--chrome); border-bottom: var(--rule);
   }
   .terminal-os .phone-browser-inline-header .phone-browser-tabs-blob {
@@ -105,21 +112,25 @@ export const phoneBrowserStyles = `
     flex: none; display: inline-grid; place-items: center; width: calc(var(--px) * 18); height: calc(var(--px) * 18); color: var(--muted);
   }
   .terminal-os .phone-browser-url-icon img { display: block; width: calc(var(--px) * 15); height: calc(var(--px) * 15); border-radius: calc(var(--px) * 3); }
-  .terminal-os .phone-browser-url-blob .kernel-browser-omnibox {
+  .terminal-os .phone-browser-url-text { flex: 1; min-width: 0; padding: 0 calc(var(--px) * 2); overflow: hidden; font-size: var(--ui-text); text-align: start; text-overflow: ellipsis; white-space: nowrap; }
+  .terminal-os .phone-browser-url-text[data-empty] { color: var(--muted); }
+  .terminal-os .phone-browser-url-edit .kernel-browser-omnibox {
     flex: 1; min-width: 0; height: 100%; padding: 0 calc(var(--px) * 2); border: 0; border-radius: 0;
     background: transparent; color: var(--ink); font: inherit; font-size: var(--ui-text); outline: none;
     text-overflow: ellipsis;
   }
-  .terminal-os .phone-browser-url-blob .kernel-browser-omnibox:focus { outline: none; }
-  .terminal-os .phone-browser-url-blob .kernel-browser-omnibox::placeholder { color: var(--muted); }
+  .terminal-os .phone-browser-url-edit .kernel-browser-omnibox:focus { outline: none; }
+  /* The clear button lies over the end of the field, whose text ends before it: the field keeps its width when a tap brings the button. */
+  .terminal-os .phone-browser-url-edit[data-editing] .kernel-browser-omnibox { padding-inline-end: calc(var(--touch-target) + var(--px) * 6); }
+  .terminal-os .phone-browser-url-edit > .phone-browser-url-action { position: absolute; inset-block-start: 0; inset-inline-end: 0; }
+  .terminal-os .phone-browser-url-edit .kernel-browser-omnibox::placeholder { color: var(--muted); }
   .terminal-os .phone-browser-url-action {
     flex: none; display: grid; place-items: center; width: var(--touch-target); min-width: var(--touch-target); height: var(--touch-target); margin-block: calc(var(--px) * -1); padding: 0;
     border: 0; border-radius: calc(var(--px) * 22); background: transparent; color: var(--muted);
   }
   .terminal-os .phone-browser-url-action:active { background: var(--surface-selected); color: var(--ink); }
-  .terminal-os .phone-browser-url-blob .kernel-browser-tab-loading-bar { top: auto; bottom: 0; height: calc(var(--px) * 2); }
-  .terminal-os .phone-browser-url-blob .kernel-browser-tab-loading-spinner { left: calc(var(--density-gap) + var(--px) * 9); top: 50%; }
-  .terminal-os .phone-browser-url-blob[data-loading] .phone-browser-url-icon { visibility: hidden; }
+  .terminal-os :is(.phone-browser-url-blob, .phone-browser-url-edit) .kernel-browser-tab-loading-bar { top: auto; bottom: 0; height: calc(var(--px) * 2); }
+  .terminal-os .phone-browser-url-icon .kernel-browser-tab-loading-spinner { position: static; width: calc(var(--px) * 15); height: calc(var(--px) * 15); margin: 0; box-sizing: border-box; }
   .terminal-os .phone-browser-pages { display: flex; flex-direction: column; gap: var(--ap-gap); }
   .terminal-os .phone-browser-sheet-actions {
     display: flex; align-items: center; gap: var(--density-gap); margin-bottom: var(--density-gap);
@@ -132,7 +143,7 @@ export const phoneBrowserStyles = `
     position: relative; grid-row: span 2; display: grid; grid-template-columns: minmax(0, 1fr); grid-template-rows: subgrid; min-width: 0;
     margin-bottom: var(--density-gap); border: var(--rule); border-radius: calc(var(--density-gap) * 1.5);
     background: var(--panel); overflow: hidden; touch-action: pan-y;
-    transition: translate var(--desk-slide-duration) ease-out, opacity var(--desk-slide-duration) ease-out;
+    transition: translate var(--move-duration, var(--desk-slide-duration)) ease-out, opacity var(--move-duration, var(--desk-slide-duration)) ease-out;
   }
   .terminal-os .phone-browser-page-row[data-swiping="true"] { transition: none; }
   .terminal-os .phone-browser-page-row[data-selected] {
@@ -199,7 +210,6 @@ export const phoneBrowserStyles = `
   .terminal-os .phone-browser-logins [role="status"] { margin: 0; color: var(--muted); }
 }
 @media (max-width: 700px) and (prefers-reduced-motion: reduce) {
-  .terminal-os .phone-controls .phone-browser-url-blob,
   .terminal-os .phone-browser-page-row { transition: none; }
 }
 `
@@ -241,7 +251,8 @@ export function PhoneBrowserPages({
   onUrlChange: (value: string) => void
   onUrlFocus: (hasValue: boolean) => void
   onUrlBlur: () => void
-  onSubmit: (value: string) => void
+  /** `browser` is the window that gets the focus: what is typed there next is for the page this address opens. */
+  onSubmit: (value: string, browser: HTMLElement | null) => void
   onHistory: (direction: "back" | "forward") => void
   onReload: () => void
   onNewTab: () => void
@@ -292,11 +303,8 @@ export function PhoneBrowserPages({
     if (!target || !portal.active) return
     return acquireDatasetFlag(browserControlsUrlCounts, target, "phoneBrowserUrl")
   }, [portal.target, portal.active])
-
   useLayoutEffect(() => {
-    const target = portal.target
-    if (!target || !portal.active || !editing) return
-    return acquireDatasetFlag(browserControlsEditingCounts, target, "phoneBrowserEditing")
+    if (portal.target && portal.active && editing) return acquireDatasetFlag(browserControlsAddressCounts, portal.target, "phoneBrowserAddress")
   }, [portal.target, portal.active, editing])
 
   useLayoutEffect(() => {
@@ -485,10 +493,11 @@ export function PhoneBrowserPages({
   }
 
   const submitAndBlur = (value: string, field?: HTMLInputElement | null) => {
-    onSubmit(value)
+    const browser = anchorRef.current?.closest<HTMLElement>("[data-room-browser]") ?? null
+    onSubmit(value, browser)
     const input = field ?? addressRef.current
     input?.blur()
-    anchorRef.current?.closest<HTMLElement>("[data-room-browser]")?.focus()
+    browser?.focus()
   }
 
   const tabsButton = (
@@ -505,23 +514,39 @@ export function PhoneBrowserPages({
     </button>
   )
 
+  const loadingMark = (
+    <span className="kernel-browser-tab-loading" role="progressbar" aria-label={current ? `Loading ${label(current.tab)}` : "Loading"} aria-busy="true">
+      <span className="kernel-browser-tab-loading-bar" />
+    </span>
+  )
+  const shown = compactAddress(url)
   const urlBlob = (
-    <form
+    <button
+      type="button"
       className="phone-browser-url-blob"
+      aria-label={shown ? `Edit address, ${shown}` : "Enter an address"}
+      onClick={() => addressRef.current?.focus()}
+    >
+      <span className="phone-browser-url-icon" aria-hidden="true">
+        {loading ? <span className="kernel-browser-tab-loading-spinner" />
+          : headerAvailable && current?.tab.favicon_png_base64
+          ? <img src={`data:image/png;base64,${current.tab.favicon_png_base64}`} width={15} height={15} alt="" />
+          : <IconWorld size={15} />}
+      </span>
+      <span className="phone-browser-url-text" data-empty={shown ? undefined : true}>{shown || "Search or enter URL"}</span>
+      {loading && !editing ? loadingMark : null}
+    </button>
+  )
+  // Always there and always as wide as the row, so a tap only shows it.
+  const urlField = (
+    <form
+      className="phone-browser-url-edit"
       data-editing={editing || undefined}
-      data-loading={loading || undefined}
       onSubmit={event => {
         event.preventDefault()
         submitAndBlur(url)
       }}
     >
-      {!editing && (
-        <span className="phone-browser-url-icon" aria-hidden="true">
-          {headerAvailable && current?.tab.favicon_png_base64
-            ? <img src={`data:image/png;base64,${current.tab.favicon_png_base64}`} width={15} height={15} alt="" />
-            : <IconWorld size={15} />}
-        </span>
-      )}
       <input
         ref={addressRef}
         className="kernel-browser-omnibox"
@@ -533,7 +558,8 @@ export function PhoneBrowserPages({
         autoComplete="off"
         autoCapitalize="none"
         autoCorrect="off"
-        value={editing ? url : compactAddress(url)}
+        tabIndex={editing ? 0 : -1}
+        value={editing ? url : shown}
         onFocus={event => {
           onUrlFocus(Boolean(url))
           const field = event.currentTarget
@@ -552,32 +578,21 @@ export function PhoneBrowserPages({
           }
         }}
       />
-      {editing ? (url ? (
+      {editing ? (
         <button
           type="button"
           className="phone-browser-url-action"
-          aria-label="Clear address"
+          aria-label={url ? "Clear address" : "Cancel address editing"}
           onPointerDown={event => event.preventDefault()}
-          onClick={() => { onUrlChange(""); addressRef.current?.focus() }}
+          onClick={() => {
+            if (url) { onUrlChange(""); addressRef.current?.focus() }
+            else { onUrlBlur(); addressRef.current?.blur() }
+          }}
         >
           <IconX size={16} aria-hidden="true" />
         </button>
-      ) : (
-        <button
-          type="button"
-          className="phone-browser-url-action"
-          aria-label="Cancel address editing"
-          onPointerDown={event => event.preventDefault()}
-          onClick={() => { onUrlBlur(); addressRef.current?.blur() }}
-        >
-          <IconX size={16} aria-hidden="true" />
-        </button>
-      )) : null}
-      {loading ? (
-        <span className="kernel-browser-tab-loading" role="progressbar" aria-label={current ? `Loading ${label(current.tab)}` : "Loading"} aria-busy="true">
-          <span className="kernel-browser-tab-loading-bar" />{!editing && <span className="kernel-browser-tab-loading-spinner" />}
-        </span>
       ) : null}
+      {loading && editing ? loadingMark : null}
     </form>
   )
 
@@ -594,8 +609,8 @@ export function PhoneBrowserPages({
 
   return <>
     {portal.target
-      ? (portal.active ? createPortal(<>{historyButtons}{urlBlob}{tabsButton}</>, portal.target) : null)
-      : <div className="phone-browser-inline-header">{tabsButton}{historyButtons}{urlBlob}</div>}
+      ? (portal.active ? createPortal(<>{historyButtons}{urlBlob}{tabsButton}{urlField}</>, portal.target) : null)
+      : <div className="phone-browser-inline-header" data-phone-browser-address={editing || undefined}>{tabsButton}{historyButtons}{urlBlob}{urlField}</div>}
     {/* The shell's Window menu lists these actions; its back gesture and Escape use the history pair. */}
     <button type="button" hidden data-phone-service-menu data-phone-service-action aria-label={`Tabs (${tabBadge})`} onClick={() => setOpen(true)}>Tabs</button>
     <button type="button" hidden data-phone-service-action aria-label="Reload" disabled={!current} onClick={onReload}>Reload</button>
@@ -607,7 +622,7 @@ export function PhoneBrowserPages({
         <button type="button" className="button-secondary" aria-label="Reload" disabled={!current} onClick={() => { setOpen(false); onReload() }}>
           <IconReload size={18} aria-hidden="true" />
         </button>
-        <button type="button" className="button-inverted phone-browser-new-tab" disabled={controller.busy} onClick={() => { setOpen(false); onNewTab() }}>
+        <button type="button" className="button-inverted phone-browser-new-tab" disabled={controller.busy || controller.homeOpening} onClick={() => { setOpen(false); onNewTab() }}>
           <IconPlus size={18} aria-hidden="true" /><span>New tab</span>
         </button>
       </div>

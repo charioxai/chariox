@@ -2,20 +2,22 @@
  * Message / Thread Reader Component
  * Covers: RD-01..RD-15.
  * - Thread conversation view with expandable recipients (From/To/Cc/Reply-To/Date)
- * - Strict sandboxed `<iframe sandbox="" referrerpolicy="no-referrer" srcdoc="...">`
- *   with CSP `default-src 'none'; style-src 'unsafe-inline'; img-src data: cid:; font-src data:`
+ * - Strict sandboxed `<iframe sandbox="allow-scripts" referrerpolicy="no-referrer" srcdoc="...">` whose CSP lets
+ *   nothing of the email run: only the fixed link reporter, by its fingerprint (`buildSafeHtmlCsp`)
  * - Remote-image blocked banner with "Load once" AND "Always allow for <sender>"
- * - RFC 8058 "Unsubscribe" banner
+ * - "Unsubscribe" banner of a mailing list
  * - HTML/Plain toggle, fixed-width font toggle, per-message light/dark toggle, zoom
- * - Show Headers / Raw Source (with SPF/DKIM/DMARC badges), Export .eml, Print, Download Full Message
+ * - Show Headers / Raw Source (with SPF/DKIM/DMARC badges), Download Full Message
  * - Attachment chips with size, preview, & download
  * - Reply / Reply All / Forward / Forward as Attachment / Edit as New / Archive / Move / Label / Star / Delete
  */
+import { readLink, splitTextLinks } from './link-address.mjs';
+import { LINK_REPORTER_HASH } from '../../../../packages/app-view-host/link-reporter.mjs';
 import { createCharioxMenu } from './menu.mjs';
+import { hasRest } from './whole-message.mjs';
 import {
   blockedImageUrls,
   buildReaderIframeSpec,
-  extractLinksFromHtml,
   formatAddress,
   formatBytes,
   formatCount,
@@ -24,6 +26,38 @@ import {
   normalizeSenderEmail,
   parseAuthResultsSummary,
 } from './utils.mjs';
+
+const OWN_LINE = new Set(['BR', 'P', 'DIV', 'LI', 'UL', 'OL', 'TABLE', 'TR', 'TD', 'TH', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'BLOCKQUOTE', 'PRE', 'HR', 'SECTION', 'ARTICLE', 'HEADER', 'FOOTER', 'CENTER']);
+
+/** The links of a cleaned email by number, each with the text the browser shows for it. Read by the browser itself, so nothing is read differently from what the person sees. */
+function readFrameLinks({ html, hrefs }) {
+  const links = new Map();
+  if (!hrefs.size) return links;
+  const textOf = (node) => {
+    if (node.nodeType === Node.TEXT_NODE) return node.data;
+    if (node.nodeType !== Node.ELEMENT_NODE) return '';
+    // A picture speaks through its description, also where Mail shows a placeholder for it.
+    const picture = node.getAttribute('alt') ?? (node.classList.contains('chx-blocked-img') ? node.getAttribute('aria-label') : null);
+    const inside = `${picture ? ` ${picture} ` : ''}${[...node.childNodes].map(textOf).join('')}`;
+    return OWN_LINE.has(node.tagName) ? ` ${inside} ` : inside;
+  };
+  // A browser may show one link in several pieces, each with the same number: what all of them say together counts.
+  const texts = new Map();
+  for (const element of new DOMParser().parseFromString(html, 'text/html').querySelectorAll('[data-chx-link]')) {
+    const number = Number(element.getAttribute('data-chx-link'));
+    texts.set(number, `${texts.get(number) ?? ''} ${textOf(element)}`);
+  }
+  for (const [number, href] of hrefs) {
+    if (texts.has(number)) links.set(number, readLink(href, texts.get(number).replace(/\s+/g, ' ').trim()));
+  }
+  return links;
+}
+
+/** Links in an email are pressed through the one script its frame may run. The page around it must allow that script too; an older Chariox does not. */
+function bodyLinksWork() {
+  const rules = document.querySelector('meta[http-equiv="Content-Security-Policy"]')?.content;
+  return !rules || rules.includes(LINK_REPORTER_HASH);
+}
 
 function resolveReaderPalette(hostThemeTokens) {
   if (hostThemeTokens && typeof hostThemeTokens === 'object') {
@@ -69,6 +103,14 @@ export function createReaderView({
   let lastRenderKey = '';
   const expandedMessageIds = new Set();
   const expandedRecipientIds = new Set();
+  // The links of each email frame on show, by the number its link reporter names. Nothing else is taken from a frame.
+  const frameLinks = new WeakMap();
+  window.addEventListener('message', ({ source, data }) => {
+    if (!Number.isSafeInteger(data)) return;
+    const frame = [...threadListEl.querySelectorAll('.reader-html-frame')].find(({ contentWindow }) => contentWindow === source);
+    const link = frame && frameLinks.get(frame)?.get(Math.abs(data));
+    if (link) (data > 0 ? callbacks.onOpenExternalLink : callbacks.onShowLinkAddress)?.(link);
+  });
 
   function resolveEffectiveReaderTheme() {
     const docTheme = document.documentElement.dataset.theme;
@@ -111,10 +153,6 @@ export function createReaderView({
       callbacks.onRerenderReader();
       return;
     }
-    if (action === 'print') {
-      window.print();
-      return;
-    }
     callbacks.onReaderAction(action);
   }
 
@@ -135,7 +173,7 @@ export function createReaderView({
 
   function showRawHeadersModal(msg) {
     if (!rawModalEl || !rawHeadersCodeEl) return;
-    const raw = msg.rawHeaders || '(Raw headers not loaded for this message)';
+    const raw = msg.rawHeaders || 'The technical details of this email are not here.';
     rawHeadersCodeEl.textContent = raw;
     if (rawAuthBadgesEl) {
       const auth = parseAuthResultsSummary(raw);
@@ -150,7 +188,7 @@ export function createReaderView({
       if (badges.length === 0) {
         const span = document.createElement('span');
         span.className = 'auth-badge';
-        span.textContent = 'No Authentication-Results header found';
+        span.textContent = 'The mail server did not check the sender';
         badges.push(span);
       }
       rawAuthBadgesEl.replaceChildren(...badges);
@@ -277,7 +315,7 @@ export function createReaderView({
       imgBanner.style.margin = '12px 16px 0';
       const count = msg.blockedRemoteImages || 1;
       const text = document.createElement('span');
-      text.textContent = `${formatCount(count, 'remote image')} blocked to protect your privacy.`;
+      text.textContent = `${formatCount(count, 'picture')} not loaded: the sender would see that you read this.`;
       const actions = document.createElement('div');
       actions.className = 'reader-banner-actions';
 
@@ -326,12 +364,13 @@ export function createReaderView({
       iframe.setAttribute('referrerpolicy', spec.referrerPolicy);
       iframe.setAttribute('title', `Email body: ${msg.subject || 'message'}`);
       iframe.srcdoc = spec.srcdoc;
+      const links = readFrameLinks(spec);
+      frameLinks.set(iframe, links);
       bodyWrap.append(iframe);
 
-      // External links bar: links never navigate the sandboxed iframe; they open via
-      // `chariox.host.openLink` with deceptive-link confirmation (RD-01, docs/MAIL.md §6).
-      const extractedLinks = extractLinksFromHtml(msg.sanitizedHtmlExcerpt);
-      if (extractedLinks.length > 0) {
+      // Where a link cannot be pressed in the email itself, the same links are listed below it (docs/MAIL.md §6).
+      const extractedLinks = [...new Map([...links.values()].map((link) => [`${link.href}|${link.text}`, link])).values()];
+      if (extractedLinks.length > 0 && !bodyLinksWork()) {
         const linksBar = document.createElement('div');
         linksBar.className = 'reader-links-bar';
         linksBar.style.marginTop = '10px';
@@ -343,61 +382,101 @@ export function createReaderView({
         lbl.style.fontSize = '12px';
         lbl.textContent = 'Links:';
         linksBar.append(lbl);
-        for (const link of extractedLinks.slice(0, 12)) {
+        const addLink = (link) => {
           const btn = document.createElement('button');
           btn.type = 'button';
           btn.className = 'btn-ghost';
           btn.style.minHeight = '24px';
           btn.style.fontSize = '12px';
-          btn.textContent = link.deceptive ? `⚠ ${link.text} (${link.host})` : `${link.text} (${link.host})`;
-          btn.title = link.href;
+          btn.textContent = link.ask ? `⚠ ${link.text} (${link.host})` : `${link.text} (${link.host})`;
+          btn.title = link.shown;
           btn.addEventListener('click', () => callbacks.onOpenExternalLink?.(link));
           linksBar.append(btn);
+        };
+        extractedLinks.slice(0, 12).forEach(addLink);
+        if (extractedLinks.length > 12) {
+          const more = document.createElement('button');
+          more.type = 'button';
+          more.className = 'btn-secondary';
+          more.style.minHeight = '24px';
+          more.style.fontSize = '12px';
+          more.textContent = `Show ${formatCount(extractedLinks.length - 12, 'more link')}`;
+          more.addEventListener('click', () => {
+            more.remove();
+            extractedLinks.slice(12).forEach(addLink);
+          });
+          linksBar.append(more);
         }
         bodyWrap.append(linksBar);
-      }
-
-      if (msg.nextHtmlOffset != null && msg.sanitizedHtmlTotalBytes > 0) {
-        const htmlMoreWrap = document.createElement('div');
-        htmlMoreWrap.style.marginTop = '10px';
-        const htmlMoreBtn = document.createElement('button');
-        htmlMoreBtn.type = 'button';
-        htmlMoreBtn.className = 'btn-secondary';
-        htmlMoreBtn.textContent = `Load remaining HTML (${formatBytes(Math.max(0, msg.sanitizedHtmlTotalBytes - msg.nextHtmlOffset))} remaining)`;
-        htmlMoreBtn.addEventListener('click', () => callbacks.onLoadMoreHtml?.(msg.id, msg.nextHtmlOffset));
-        htmlMoreWrap.append(htmlMoreBtn);
-        bodyWrap.append(htmlMoreWrap);
       }
     } else {
       const pre = document.createElement('pre');
       pre.className = `reader-plain-body${fixedWidth ? ' fixed-width' : ''}`;
       pre.style.fontSize = `${Math.round((14 * zoomPercent) / 100)}px`;
-      pre.textContent = msg.textBody || '(empty message body)';
+      for (const part of splitTextLinks(msg.textBody || '(empty message body)')) {
+        if (!part.link) {
+          pre.append(part.text);
+          continue;
+        }
+        const link = document.createElement('span');
+        link.className = 'reader-text-link';
+        link.setAttribute('role', 'link');
+        link.tabIndex = 0;
+        link.textContent = part.text;
+        link.title = part.link.shown;
+        const openLink = () => callbacks.onOpenExternalLink?.(part.link);
+        link.addEventListener('click', openLink);
+        link.addEventListener('keydown', (event) => {
+          if (event.key === 'Enter') openLink();
+        });
+        pre.append(link);
+      }
       bodyWrap.append(pre);
     }
 
-    // Truncated plain-text body continuation button (RD-15)
-    if (msg.nextBodyOffset != null && msg.textBodyTotalBytes > 0) {
-      const moreWrap = document.createElement('div');
-      moreWrap.style.marginTop = '12px';
+    // The rest of a long email (RD-15). An HTML email shows only its HTML, so only that counts.
+    const missing = hasHtml && formatMode === 'html'
+      ? (msg.nextHtmlOffset != null ? msg.sanitizedHtmlTotalBytes - msg.nextHtmlOffset : 0)
+      : (msg.nextBodyOffset != null ? msg.textBodyTotalBytes - msg.nextBodyOffset : 0);
+    if (missing > 0 || hasRest(msg, ['to', 'cc', 'files'])) {
+      if (msg.restNotLoaded) {
+        const why = document.createElement('p');
+        why.className = 'field-error reader-rest-error';
+        why.setAttribute('role', 'alert');
+        why.textContent = `The rest of this email was not loaded. ${msg.restNotLoaded.message || ''}`.trim();
+        bodyWrap.append(why);
+      }
       const moreBtn = document.createElement('button');
       moreBtn.type = 'button';
-      moreBtn.className = 'btn-secondary';
-      moreBtn.textContent = `Download full message (${formatBytes(msg.textBodyTotalBytes - msg.nextBodyOffset)} remaining)`;
-      moreBtn.addEventListener('click', () => callbacks.onLoadMoreBody(msg.id, msg.nextBodyOffset));
-      moreWrap.append(moreBtn);
-      bodyWrap.append(moreWrap);
+      moreBtn.className = 'btn-secondary reader-more';
+      moreBtn.textContent = missing > 0 ? `Show the whole email (${formatBytes(missing)} more)` : 'Show the whole email';
+      moreBtn.addEventListener('click', async () => {
+        moreBtn.disabled = true;
+        await callbacks.onLoadRest(msg.id);
+        // Still here when nothing came: then it can be pressed again.
+        moreBtn.disabled = false;
+      });
+      bodyWrap.append(moreBtn);
     }
 
     card.append(bodyWrap);
 
-    // Attachments metadata chips (read-only until attachment blob download action is wired)
     if (Array.isArray(msg.attachments) && msg.attachments.length > 0) {
       const attWrap = document.createElement('div');
       attWrap.className = 'reader-attachments';
       for (const att of msg.attachments) {
-        const chip = document.createElement('div');
+        const chip = document.createElement('button');
+        chip.type = 'button';
         chip.className = 'att-chip';
+        chip.title = `Save ${att.filename}`;
+        chip.setAttribute('aria-label', `Save ${att.filename}, ${formatBytes(att.sizeBytes)}`);
+        chip.addEventListener('click', async () => {
+          chip.disabled = true;
+          size.textContent = 'Saving…';
+          await callbacks.onSaveFile(msg.id, att);
+          chip.disabled = false;
+          size.textContent = formatBytes(att.sizeBytes);
+        });
         const name = document.createElement('span');
         name.textContent = `📎 ${att.filename}`;
         const size = document.createElement('span');
@@ -433,7 +512,7 @@ export function createReaderView({
     // Update overflow menu labels and checked states
     if (toolbarEl) {
       const fmtBtn = toolbarEl.querySelector('[data-reader-action="toggle-format"]');
-      if (fmtBtn) setMenuLabel(fmtBtn, formatMode === 'html' ? 'View as plain text' : 'View as HTML');
+      if (fmtBtn) setMenuLabel(fmtBtn, formatMode === 'html' ? 'View as plain text' : 'View with layout');
       const fwBtn = toolbarEl.querySelector('[data-reader-action="toggle-fixed-width"]');
       if (fwBtn) {
         fwBtn.setAttribute('aria-checked', String(fixedWidth));
@@ -456,7 +535,7 @@ export function createReaderView({
       }
     }
 
-    // Thread-level banners: RFC 8058 Unsubscribe (RD-06)
+    // Thread-level banners: Unsubscribe (RD-06)
     if (bannersEl) {
       const banners = [];
       const lu = primary.listUnsubscribe || {};
@@ -464,14 +543,12 @@ export function createReaderView({
         const unsub = document.createElement('div');
         unsub.className = 'reader-banner info';
         const txt = document.createElement('span');
-        txt.textContent = lu.oneClick
-          ? 'This mailing list supports one-click unsubscribe (RFC 8058).'
-          : 'This message includes a mailing list unsubscribe option.';
+        txt.textContent = 'This email is from a mailing list.';
         const btn = document.createElement('button');
         btn.type = 'button';
         btn.className = 'btn-secondary';
         btn.textContent = 'Unsubscribe';
-        btn.addEventListener('click', () => callbacks.onUnsubscribe(primary.id));
+        btn.addEventListener('click', () => callbacks.onUnsubscribe(primary));
         unsub.append(txt, btn);
         banners.push(unsub);
       }
@@ -489,6 +566,10 @@ export function createReaderView({
           m.nextHtmlOffset ?? null,
           (m.textBody || '').length,
           m.nextBodyOffset ?? null,
+          m.to?.length, m.nextToOffset ?? null,
+          m.cc?.length, m.nextCcOffset ?? null,
+          m.attachments?.length, m.nextAttachmentOffset ?? null,
+          m.restNotLoaded?.message ?? null,
           state.remoteImagePolicy.isAllowed(
             m.id,
             normalizeSenderEmail(m.from),

@@ -12,7 +12,8 @@ import { fileURLToPath } from 'node:url';
 import { createMinimalLinuxElfFixture } from './lib/linux-elf-fixture.mjs';
 import { SLICE_CONTEXT, SLICE_PROVISIONER, assemble, exportSliceBuildContext, parseArgs, signBundle, verifyBundle } from './release-bundle.mjs';
 import { assertRoomInKernelUpdate, kernelUpdateLimits } from './release-limits.mjs';
-import { SLICE_DOCKERFILE } from './slice-build-context.mjs';
+import { writeSliceImageFixture } from './lib/slice-image-fixture.mjs';
+import { SLICE_DOCKERFILE, sliceContextRevision } from './slice-build-context.mjs';
 
 const repository = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const commit = 'a'.repeat(40);
@@ -41,7 +42,7 @@ async function bundleInputs(root, target) {
   await copyFile(join(repository, 'deploy/release-bundle/install.sh'), join(source, 'deploy/release-bundle/install.sh'));
   await put(join(source, 'LICENSE'), 'license');
   await put(join(source, 'THIRD_PARTY_LICENSES.md'), 'third-party licences');
-  await put(join(source, 'apps/kernel/src/local/api/types.rs'), 'pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1013;\n');
+  await put(join(source, 'apps/kernel/base/src/local/api/types.rs'), 'pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1013;\n');
   const sliceBuildContext = join(root, 'slice-build-context');
   await put(join(sliceBuildContext, 'apps/kernel/slice-linux-docker/runtime-source-roots.txt'), 'apps/kernel\n');
   await put(join(sliceBuildContext, 'apps/kernel/slice-linux-docker/provision-linux-docker-slice.sh'), '#!/bin/sh\n', 0o755);
@@ -50,7 +51,8 @@ async function bundleInputs(root, target) {
   const releaseKey = generateKeyPairSync('ed25519').privateKey;
   const releaseKeyPath = join(root, 'bundle-release.pem');
   await put(releaseKeyPath, releaseKey.export({ type: 'pkcs8', format: 'pem' }), 0o600);
-  return { executables, sourceRoot: source, sliceBuildContext, releaseKeyPath, releasePublic: keyHex(releaseKey) };
+  const sliceImage = await writeSliceImageFixture(join(root, 'slice-image'), sliceBuildContext, target === 'linux-x64' ? 'amd64' : 'arm64');
+  return { executables, sourceRoot: source, sliceBuildContext, sliceImage, releaseKeyPath, releasePublic: keyHex(releaseKey) };
 }
 
 async function fixture(context, { target = 'linux-x64', runtimeCommit = commit } = {}) {
@@ -59,15 +61,29 @@ async function fixture(context, { target = 'linux-x64', runtimeCommit = commit }
   const inputs = await bundleInputs(root, target);
   const options = {
     platform: target, version: '0.2.0', sourceCommit: commit, executables: inputs.executables, sliceBuildContext: inputs.sliceBuildContext,
-    sourceRoot: inputs.sourceRoot, output: join(root, 'out', `chariox-0.2.0-${target}`),
+    sliceImage: inputs.sliceImage, releaseBase: 'https://github.com/charioxai/chariox/releases/download', sourceRoot: inputs.sourceRoot, output: join(root, 'out', `chariox-0.2.0-${target}`),
   };
   return { root, options, releaseKeyPath: inputs.releaseKeyPath, releasePublic: inputs.releasePublic };
 }
 
 test('a bundle whose source states no kernel protocol is refused', async (context) => {
   const { options } = await fixture(context);
-  await rm(join(options.sourceRoot, 'apps/kernel/src/local/api/types.rs'));
-  await assert.rejects(assemble(options), /apps\/kernel\/src\/local\/api\/types\.rs/);
+  await rm(join(options.sourceRoot, 'apps/kernel/base/src/local/api/types.rs'));
+  await assert.rejects(assemble(options), /apps\/kernel\/base\/src\/local\/api\/types\.rs/);
+});
+
+test('a bundle names the slice image of its release and refuses one it cannot use', async (context) => {
+  const { root, options } = await fixture(context, { target: 'linux-arm64' });
+  await assemble(options);
+  const named = JSON.parse(await readFile(join(options.output, SLICE_CONTEXT, 'slice-image.json'), 'utf8'));
+  assert.equal(named.archive.url, 'https://github.com/charioxai/chariox/releases/download/v0.2.0/chariox-0.2.0-slice-image-arm64.tar.gz');
+  assert.equal(named.runtimeSourceRevision, await sliceContextRevision(options.sliceBuildContext));
+  const refused = (change, pattern) => assert.rejects(assemble({ ...options, output: join(root, 'refused'), ...change }), pattern);
+  await refused({ sliceImage: undefined }, /--slice-image is required/);
+  await refused({ releaseBase: 'http://example.test/download' }, /--release-base must be the HTTPS URL/);
+  await refused({ sliceImage: await writeSliceImageFixture(join(root, 'amd64'), options.sliceBuildContext, 'amd64') }, /is a amd64 image, this bundle needs arm64/);
+  await writeFile(join(options.sliceBuildContext, 'apps/kernel/added.rs'), 'later source\n');
+  await refused({}, /the slice image was built from other sources/);
 });
 
 test('a Linux bundle is assembled, signed and verified, and any change is refused', async (context) => {
@@ -250,7 +266,7 @@ test('the slice build context exports committed roots and every Dockerfile input
 test('the bundle and install.sh put the slice build context where a release kernel looks for it', async () => {
   // A release kernel never uses its build checkout: it looks beside its real bin/, then system-wide
   // (installed_slice_script, covered by the kernel's own tests).
-  const kernel = await readFile(join(repository, 'apps/kernel/src/slice/local_docker.rs'), 'utf8');
+  const kernel = await readFile(join(repository, 'apps/kernel/base/src/slice/local_docker.rs'), 'utf8');
   const constant = name => kernel.match(new RegExp(`const ${name}: &str =\\s*"([^"]+)";`))?.[1];
   assert.equal(constant('RELEASE_SLICE_BUILD_CONTEXT'), SLICE_CONTEXT);
   assert.equal(constant('SLICE_DOCKER_PROVISIONER'), SLICE_PROVISIONER);
@@ -511,6 +527,7 @@ test('Row 2306: a bundle with this repository\'s real slice build context has ro
   const { root, options } = await fixture(context);
   options.sliceBuildContext = join(root, 'real-slice-build-context');
   await exportSliceBuildContext(repository, execFileSync('git', ['-C', repository, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim(), options.sliceBuildContext);
+  options.sliceImage = await writeSliceImageFixture(join(root, 'real-slice-image'), options.sliceBuildContext);
   const { files } = await assemble(options);
   const manifestBytes = (await lstat(join(options.output, 'manifest.json'))).size;
   assert.ok(files > 5_700 && manifestBytes > 1_400_000, `the shape of a release: ${files} files, ${manifestBytes} bytes of manifest`);

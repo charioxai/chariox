@@ -139,17 +139,66 @@ fn a_message_to_a_running_agent_queues_and_does_not_steer_it() {
     });
 }
 
+/// Sends an urgent message to an idle agent and waits for the detached inbox delivery
+/// to settle whenever the inline 750 ms receipt window reports `"queued"` (still in flight).
+/// Uses the runtime's delivery completion watch — no sleeps and no raised product timeouts.
+async fn send_urgent_and_await_start(
+    rooms: &Rooms,
+    target: &str,
+    agent_id: &str,
+    extra: serde_json::Value,
+    context: &str,
+) -> serde_json::Value {
+    let sent = send_to(rooms, target, extra).await;
+    match sent["status"].as_str() {
+        Some("started") => {
+            assert!(sent["prompt_id"].as_str().is_some(), "{context}: {sent}");
+        }
+        Some("queued") => {
+            let note = sent["note"].as_str().unwrap_or("");
+            assert!(
+                note.contains("Delivery has not been confirmed"),
+                "{context}: unexpected queued urgent reply: {sent}"
+            );
+            rooms
+                .router
+                .runtime_state
+                .wait_for_inbox_deliveries_for_tests()
+                .await;
+            let seq = sent["sequence"]
+                .as_u64()
+                .unwrap_or_else(|| panic!("{context}: missing sequence: {sent}"));
+            assert_eq!(
+                rooms.inline_message_row(seq).await.0.state,
+                "acknowledged",
+                "{context}: in-flight urgent delivery must acknowledge once settled: {sent}"
+            );
+        }
+        _ => panic!("{context}: expected started or in-flight queued urgent reply: {sent}"),
+    }
+    assert!(
+        rooms.turn_running(&rooms.peer_room, agent_id).await,
+        "{context}: idle agent must be running the urgent message's turn: {sent}"
+    );
+    sent
+}
+
 #[test]
 fn an_urgent_message_to_an_idle_agent_starts_its_turn() {
     run_peer_test("queued-urgent-idle", || async {
         let rooms = Rooms::new(AgentPermissionLevel::Yolo, AgentPermissionLevel::Yolo);
         let idle = spawn_idle(&rooms).await;
-        let sent = send_to(&rooms, "idle", serde_json::json!({"urgent": true})).await;
-        assert_eq!(sent["status"], "started");
-        assert!(sent["prompt_id"].as_str().is_some());
+        send_urgent_and_await_start(
+            &rooms,
+            "idle",
+            idle.id(),
+            serde_json::json!({"urgent": true}),
+            "urgent message to idle agent",
+        )
+        .await;
         assert!(
             rooms
-                .wait_for_message_delivery(&rooms.peer_room, idle.id())
+                .message_was_delivered(&rooms.peer_room, idle.id())
                 .await
         );
         assert!(stripe(&rooms).await.is_empty());
@@ -800,21 +849,14 @@ fn urgent_message_wakes_idle_agent_past_quarantined_blocked_delivery() {
             old.sequence
         };
 
-        let sent = send_to(
+        send_urgent_and_await_start(
             &rooms,
             "idle",
+            idle.id(),
             serde_json::json!({"urgent": true, "message": "wake up for new work"}),
+            "urgent message must wake idle agent past a quarantined blocked delivery",
         )
         .await;
-        assert_eq!(
-            sent["status"], "started",
-            "urgent message must wake idle agent past a quarantined blocked delivery: {sent}"
-        );
-        assert!(sent["prompt_id"].as_str().is_some(), "{sent}");
-        assert!(
-            rooms.turn_running(&rooms.peer_room, idle.id()).await,
-            "idle agent must be running the urgent message's turn"
-        );
         assert_eq!(
             rooms.inline_message_row(blocked_seq).await.0.state,
             "blocked",
@@ -879,17 +921,14 @@ fn urgent_message_wakes_idle_agent_past_blocked_task_with_stale_pending_prompt()
                 .unwrap();
         }
 
-        let sent = send_to(
+        send_urgent_and_await_start(
             &rooms,
             "idle",
+            idle.id(),
             serde_json::json!({"urgent": true, "message": "new urgent assignment"}),
+            "urgent message must wake idle agent past blocked task with stale pending_prompt_id",
         )
         .await;
-        assert_eq!(
-            sent["status"], "started",
-            "urgent message must wake idle agent past blocked task with stale pending_prompt_id: {sent}"
-        );
-        assert!(rooms.turn_running(&rooms.peer_room, idle.id()).await);
         let old = rooms
             .app
             .lock()
@@ -951,17 +990,14 @@ fn urgent_message_wakes_idle_agent_past_settled_blocked_prompt_in_same_call() {
                 .unwrap();
         }
 
-        let sent = send_to(
+        send_urgent_and_await_start(
             &rooms,
             "idle",
+            idle.id(),
             serde_json::json!({"urgent": true, "message": "wake after restart"}),
+            "reconciling an older settled blocked row must advance to the new urgent message",
         )
         .await;
-        assert_eq!(
-            sent["status"], "started",
-            "reconciling an older settled blocked row must advance to the new urgent message: {sent}"
-        );
-        assert!(rooms.turn_running(&rooms.peer_room, idle.id()).await);
     });
 }
 
@@ -1190,17 +1226,14 @@ fn urgent_past_blocked_front_reconciles_settled_urgent_candidate_and_wakes_next_
         }
 
         // Seq 3: fresh urgent message must reconcile seq 2 and immediately wake idle.
-        let sent = send_to(
+        send_urgent_and_await_start(
             &rooms,
             "idle",
+            idle.id(),
             serde_json::json!({"urgent": true, "message": "fresh urgent behind settled"}),
+            "urgent_past_held_front must reconcile settled seq 2 and deliver seq 3",
         )
         .await;
-        assert_eq!(
-            sent["status"], "started",
-            "urgent_past_held_front must reconcile settled seq 2 and deliver seq 3: {sent}"
-        );
-        assert!(rooms.turn_running(&rooms.peer_room, idle.id()).await);
     });
 }
 
@@ -1374,4 +1407,153 @@ fn urgent_not_delivered_note_reports_unconfirmed_past_quarantined_blocked_front(
             "note must mention still unconfirmed even when a quarantined blocked row precedes it: {sent}"
         );
     });
+}
+
+#[test]
+fn row_1609_repro_30x_under_load() {
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+    struct LoadWorkersGuard {
+        stop: Arc<AtomicBool>,
+        workers: Vec<std::thread::JoinHandle<()>>,
+    }
+    impl Drop for LoadWorkersGuard {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            for worker in self.workers.drain(..) {
+                let _ = worker.join();
+            }
+        }
+    }
+    let io_dir = Arc::new(crate::test_temp_dir::TestTempDir::new("row1609-load"));
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut load_guard = LoadWorkersGuard {
+        stop: Arc::clone(&stop),
+        workers: Vec::new(),
+    };
+    let cpus = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4);
+    for _ in 0..(cpus * 6) {
+        let stop = Arc::clone(&stop);
+        load_guard.workers.push(std::thread::spawn(move || {
+            let mut acc: u64 = 1;
+            while !stop.load(Ordering::Relaxed) {
+                acc = acc.wrapping_mul(6364136223846793005).wrapping_add(1);
+                std::hint::black_box(acc);
+            }
+        }));
+    }
+    for worker in 0..2 {
+        let stop = Arc::clone(&stop);
+        let io_dir = Arc::clone(&io_dir);
+        load_guard.workers.push(std::thread::spawn(move || {
+            let path = io_dir.path().join(format!("load-{worker}.bin"));
+            let buf = vec![0x5au8; 64 * 1024];
+            while !stop.load(Ordering::Relaxed) {
+                if let Ok(mut f) = std::fs::File::create(&path) {
+                    use std::io::Write;
+                    let _ = f.write_all(&buf);
+                    let _ = f.sync_all();
+                }
+                let _ = std::process::Command::new("/bin/sh")
+                    .args(["-c", "true"])
+                    .status();
+            }
+        }));
+    }
+    let mut started_count = 0usize;
+    let mut queued_count = 0usize;
+    let mut other_count = 0usize;
+    for iter in 0..30 {
+        let (status, elapsed_ms, note, state_after, eventually_running) =
+            std::thread::Builder::new()
+                .name(format!("row1609-repro-{iter}"))
+                .stack_size(32 * 1024 * 1024)
+                .spawn(move || {
+                    let rt = tokio::runtime::Builder::new_multi_thread()
+                        .worker_threads(2)
+                        .thread_stack_size(
+                            crate::runtime_transport::KERNEL_RUNTIME_THREAD_STACK_SIZE,
+                        )
+                        .enable_all()
+                        .build()
+                        .unwrap();
+                    rt.block_on(async {
+                        use crate::durable_state::agent_lifecycle::{
+                            occurrence, Operation, Outcome,
+                        };
+                        let rooms =
+                            Rooms::new(AgentPermissionLevel::Yolo, AgentPermissionLevel::Yolo);
+                        let idle = spawn_idle(&rooms).await;
+                        {
+                            let app = rooms.app.lock().await;
+                            let store = app.durable_state_store();
+                            let Outcome::Event(old) = store
+                                .agent_lifecycle(Operation::Occur(occurrence(
+                                    &rooms.peer_room,
+                                    idle.id(),
+                                    "peer",
+                                    "corrupt-old-delivery",
+                                    "peer_event",
+                                    serde_json::json!({}),
+                                )))
+                                .unwrap()
+                            else {
+                                panic!("event")
+                            };
+                            rusqlite::Connection::open(store.path())
+                                .unwrap()
+                                .execute(
+                                    "UPDATE agent_inbox SET payload='broken' WHERE sequence=?1",
+                                    [i64::try_from(old.sequence).unwrap()],
+                                )
+                                .unwrap();
+                            store
+                                .agent_lifecycle(Operation::Sweep {
+                                    now: crate::session::unix_epoch_ms(),
+                                    vault_wait_recipients: Vec::new(),
+                                    busy_recipients: Vec::new(),
+                                    held_work: Vec::new(),
+                                })
+                                .unwrap();
+                        }
+                        let t0 = std::time::Instant::now();
+                        let sent = send_urgent_and_await_start(
+                            &rooms,
+                            "idle",
+                            idle.id(),
+                            serde_json::json!({"urgent": true, "message": "wake up for new work"}),
+                            "row 1609 green 30x under load",
+                        )
+                        .await;
+                        let elapsed_ms = t0.elapsed().as_millis();
+                        let seq = sent["sequence"].as_u64().unwrap();
+                        let state_after = rooms.inline_message_row(seq).await.0.state;
+                        let status = sent["status"].as_str().unwrap_or("").to_string();
+                        let note = sent["note"].as_str().unwrap_or("").to_string();
+                        let eventually_running =
+                            rooms.turn_running(&rooms.peer_room, idle.id()).await;
+                        (status, elapsed_ms, note, state_after, eventually_running)
+                    })
+                })
+                .unwrap()
+                .join()
+                .unwrap();
+        match status.as_str() {
+            "started" => started_count += 1,
+            "queued" => queued_count += 1,
+            _ => other_count += 1,
+        }
+        assert!(eventually_running, "iter={iter:02} must be running");
+        eprintln!(
+            "ROW1609_GREEN iter={iter:02} status={status} elapsed_ms={elapsed_ms} state_after={state_after} eventually_running={eventually_running} note={note:?}"
+        );
+    }
+    drop(load_guard);
+    eprintln!(
+        "ROW1609_GREEN SUMMARY: started={started_count} queued={queued_count} other={other_count}"
+    );
 }

@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 export type { ClientStorage, ClientStorageKey, ClientStorageWrite } from "./platform/client-storage.js"
 export { clientStorageChoiceKey } from "./platform/client-storage.js"
-export { announcesMissedEvents, detachFromSession, isAttachmentGoneError, KernelRefusal, kernelResourcesSentinel, uiSurfaceSentinel, refusedByKernel, type KernelResourceRefusal, type KernelResourceWatch } from "./platform/kernel-link.js"
+export { announcesMissedEvents, detachFromSession, isAttachmentGoneError, KernelRefusal, kernelResourcesSentinel, uiSurfaceSentinel, refusedByKernel, withheldByDeviceLock, type KernelResourceRefusal, type KernelResourceWatch } from "./platform/kernel-link.js"
 export { KernelNeedsUpdate, requireWebKernelProtocol, webMinimumKernelProtocol } from "@chariox/kernel-transport/kernel-protocol-minimum"
 export { retryDelayAfter, kernelLinkRetryDelaysMs, withRetryJitter } from "@chariox/kernel-transport/retry-delays"
 export { DICTATION_MAX_AUDIO_BYTES, DICTATION_MAX_DURATION_SECONDS, dictationMessage, DictationRecorderError, type DictationPort, type DictationCapture, type DictationFailure, type DictationNotice, type DictationRecorder, type DictationRecording, type LiveDictationRecording } from "./platform/dictation.js"
@@ -19,7 +19,7 @@ export type * from "./phone/phone-client.js"
 export type * from "./contacts/kernel-contacts.js"
 export * from "./messages/kernel-messages.js"
 export type * from "./messages/messages-client.js"
-export { startKernelDictation, DictationServiceError, type DictationProvider, type DictationCalls, type DictationModelState, type DictationStatus, type KernelDictation } from "./dictation/kernel-dictation.js"
+export { startKernelDictation, DictationServiceError, type DictationServiceFailure, type DictationProvider, type DictationBetterModel, type DictationCalls, type DictationModelState, type DictationStatus, type KernelDictation } from "./dictation/kernel-dictation.js"
 export type * from "./voice/index.js"
 export type * from "./dictation/streaming-dictation.js"
 export { insertDictatedWords } from "./prompt/dictation-insertion.js"
@@ -69,6 +69,7 @@ export { promptTargetKernel, resolvePromptTarget } from "./prompt-target.js"
 export type { AgentActivity, AgentStatus } from "./agent-status.js"
 export { agentStatusOnKernel, agentStatusState, roomActivityState } from "./agent-status.js"
 export { formatElapsed } from "./elapsed.js"
+export * from "./clock-time.js"
 export { createStore, type Store } from "./store.js"
 export { acknowledgeAgentOutputSeenRequest } from "@chariox/kernel-transport/agent-output"
 export * from "./inventory/session-activity.js"
@@ -82,6 +83,7 @@ export { kernelManagementGroups, kernelManagementStatus, kernelRemovable, kernel
 export * from "./navigator/responsible-choices.js"
 export { applyLaunch, launchOf, type KernelLaunch, type LaunchDefaults, type LaunchState } from "./navigator/launch-store.js"
 export { launchFreshMs, startNavigator, type AcknowledgeResult, type KernelChangeResult, type DirectoryPhase, type Navigator, type NavigatorDeps } from "./navigator/navigator.js"
+export { boundedSend } from "./navigator/bounded-send.js"
 export { inventoryReadGapMs } from "./navigator/kernel-inventory-store.js"
 export { heldViewLink } from "./navigator/held-view-link.js"
 export { linkFinished } from "./platform/shared-kernel-links.js"
@@ -110,6 +112,7 @@ export {
 } from "./navigator/agents-store.js"
 
 export * from "./room/agent-peek.js"
+export * from "./room/app-offers.js"
 export * from "@chariox/kernel-transport/session-history-requests"
 export * from "./room/history.js"
 export * from "./room/history-page-sequences.js"
@@ -119,6 +122,7 @@ export * from "./room/long-message.js"
 export * from "./room/room-session.js"
 export { RoomFileTooLarge } from "./room/room-file.js"
 export { agentDisplayName } from "./room/room-state.js"
+export { withRunningTurn } from "./room/goal-follow-up.js"
 export { agentStatusLine, formatWaitAge, lastActivityText, liveActivityStep, livenessWithoutShownCards, readLiveness, runningStepWaitNote, TOOL_SILENT_AFTER_MS, waitReasonText, type RoomLiveness, type RoomStopTarget, type RoomWaitKind, type RoomWaitingOn, type WaitReasonOptions } from "./room/wait-reason.js"
 export type { RoomAgent, RoomWaitEvent, RoomAnswer, RoomDecision, RoomBanner, RoomGoalControl, RoomInteraction, RoomInteractionChoice, RoomInteractionReply, RoomBrowserRegion, RoomBrowserBinding, RoomSudoWindow, RoomSetupStep } from "./room/room-state.js"
 export * from "./prompt/agent-move-choices.js"
@@ -139,6 +143,7 @@ export * from "./prompt/drafts.js"
 export * from "@chariox/kernel-transport/agent-configuration"
 export { kernelEntrySupportsServiceTier } from "./platform/service-tier.js"
 export * from "./requests/agent-hide.js"
+export * from "./agents/agent-instructions.js"
 export * from "./requests/agent-parent.js"
 
 export { hasLoadedProfileCatalog, profileChoices, providerModelChoices, serviceTierChoices } from "./prompt/profile-choices.js"
@@ -208,6 +213,7 @@ export * from "@chariox/kernel-transport/extension-requests"
 export * from "./extensions/extension-grants.js"
 export * from "./extensions/extension-grant-confirmation.js"
 export * from "./failure/plain-kernel-failure.js"
+export * from "./failure/saving-stopped.js"
 export * from "@chariox/kernel-transport/kernel-target-away"
 export * from "./launch/provider-catalog.js"
 export * from "./launch/account-options.js"
@@ -256,9 +262,10 @@ export type { ExternalChange, RecordAddress, ResourcePersistence, StoredRecord, 
 export { createDataStore, persistBatchMs, type DataStore, type DataStoreOptions, type PutOptions } from "./data/store.js"
 export { createOptimisticResourceController, type OptimisticResourceActionOptions, type OptimisticResourceController } from "./data/optimistic-action.js"
 export { defineResource, defineWindowResource, installationParams, neverLoaded, noParams, roomParams, type AnyResource, type ParamsCodec, type Resource, type ResourceDecoder, type ResourceDefinition, type ResourceScope, type ResourceView, type WindowResource } from "./data/resource.js"
-export { contactsListResource, contactsMarkResource, decodeWindowResources, deviceAirplaneResource, deviceBluetoothResource, deviceDisplayResource, deviceMobileResource, deviceNotificationsResource, devicePowerResource, deviceSoundResource, deviceWifiResource, personSubscriptionsResource, phoneHistoryResource, storeAppDetailResource, storeCatalogResource, windowResources } from "./data/window-resources.js"
+export { contactsFeedResource, contactsListResource, decodeWindowResources, deviceAirplaneResource, deviceBluetoothResource, deviceDisplayResource, deviceMobileResource, deviceNotificationsResource, devicePowerResource, deviceSoundResource, deviceWifiResource, personSubscriptionsResource, phoneHistoryResource, storeAppDetailResource, storeCatalogResource, windowResources } from "./data/window-resources.js"
 export { keepIdentity, mergeById, mergeValue } from "./data/merge.js"
-export { appDisplayName, appLogoDataUrl, desktopAppsResource, entryHasView, filesExistenceResource, finishedRoomWorkResource, kernelsResource, kernelSourcesResource, kernelTerminalsResource, launchCatalogResource, machineRoomResources, pendingKernelRemovalsResource, readAppWindowMode, resources, roomAppsResource, roomListResource, roomViewBlockLimit, roomViewLimit, roomViewResource, slicesResource, type AppLinkPattern, type AppWindowMode, type DesktopApp, type FinishedRoomWork, type RememberedKernelEntry, type RoomApp } from "./data/resources.js"
+export { appDisplayName, appLogoDataUrl, desktopAppsResource, entryHasView, filesExistenceResource, finishedRoomWorkResource, kernelsResource, kernelSourcesResource, kernelTerminalsResource, launchCatalogResource, machineRoomResources, pendingKernelRemovalsResource, readAppWindowMode, resources, roomAppsResource, roomListResource, roomViewBlockLimit, roomViewLimit, roomViewResource, slicesResource, sortDesktopApps, type AppLinkPattern, type AppWindowMode, type DesktopApp, type FinishedRoomWork, type RememberedKernelEntry, type RoomApp } from "./data/resources.js"
+export { roomCollaboratorsResource, roomExtensionsResource, type RoomExtensions } from "./data/resources.js"
 export { SYSTEM_APP_IDS, isSystemAppId, uninstallInstalledApp, type UninstallAppInput, type UninstallAppOutcome } from "./data/uninstall-app.js"
 export type { KernelRequester, StoreAppDetail, StoreAppInstallStatus, StoreAppSummary, StoreCatalogListing, StoreInstallOperation, StorePublisherSummary } from "./app-store.js"
 export type { AppDevActionDeclaration, AppDevInspectorProjection, AppDevInspectorWarning, AppDevModeState, AppDevPendingOperation, AppDevPushStatus, AppDevRecentEvent, AppDevRegistration, AppDevSourceRevision, AppDevToolDeclaration, AppInstallationRecord } from "./data/app-dev-mode-resource.js"
@@ -318,6 +325,7 @@ export {
   deviceLockStateOf,
   kernelRefusesDeviceLock,
   kernelSupportsDeviceLock,
+  kernelTalksWhileLocked,
   parseDeviceLockState,
   startKernelDeviceLock,
   type DeviceLockCommand,
@@ -330,4 +338,5 @@ export {
   type LockNotificationSummary,
   type LockScreenCard,
   type LockScreenCardKind,
+  type LockTalk,
 } from "./device/kernel-lock.js"

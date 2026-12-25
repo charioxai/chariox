@@ -2,6 +2,8 @@
 
 //! Inbound relay peer request dispatch for leased runtimes and forwarded tools.
 
+#[cfg(test)]
+use crate::app::DaemonAppUpperExt as _;
 use std::sync::Arc;
 
 use base64::Engine;
@@ -411,6 +413,7 @@ pub(super) async fn handle_daemon_peer_request_inner(
     if let RelayPeerRequest::InstallProviderAccountCopy {
         binding,
         credential,
+        token_issued_at_ms,
         resume_after_unlock,
     } = request
     {
@@ -447,7 +450,7 @@ pub(super) async fn handle_daemon_peer_request_inner(
                             &requester_public_key,
                             identity,
                             binding,
-                            credential,
+                            credential.issued_at(token_issued_at_ms),
                             resume_after_unlock,
                         )
                         .await;
@@ -673,7 +676,8 @@ pub(super) async fn handle_daemon_peer_request_inner(
             | RelayPeerRequest::DeliverWorkflowNotification { .. }
     ) || project_environment_request(&request)
         || peer_agent_request(&request)
-        || machine_file_request(&request);
+        || machine_file_request(&request)
+        || contacts_request(&request);
     if same_owner_request {
         // The existing relay projects home-kernel claims to a bound Machine
         // identity for peer requests (the same seam used by execution leases).
@@ -737,6 +741,7 @@ pub(super) async fn handle_daemon_peer_request_inner(
         };
         let is_project_env = project_environment_request(&request);
         let is_machine_file = machine_file_request(&request);
+        let is_contacts = contacts_request(&request);
         let recheck_owner = || {
             let ok = if is_project_env {
                 router.environment_peer_user_id(identity).is_some()
@@ -805,8 +810,13 @@ pub(super) async fn handle_daemon_peer_request_inner(
         );
         return peer_direct
             .dedup_run_checked(dedup_key, recheck_owner, || async {
-                if is_machine_file {
-                    let response = match router.relay_machine_files(sender, request).await {
+                if is_machine_file || is_contacts {
+                    let answered = if is_contacts {
+                        router.relay_person_contacts(sender, request).await
+                    } else {
+                        router.relay_machine_files(sender, request).await
+                    };
+                    let response = match answered {
                         Ok(response) => response,
                         Err(error) => {
                             return RelayRequestOutcome {
@@ -1014,6 +1024,7 @@ pub(super) async fn handle_daemon_peer_request_inner(
                 | RelayPeerRequest::UnsubscribeWorkflowNotifications { .. }
                 | RelayPeerRequest::DeliverWorkflowNotification { .. }
                 | RelayPeerRequest::PeerAgentMessage { .. }
+                | RelayPeerRequest::PeerAppMessage { .. }
                 | RelayPeerRequest::PeerAgentCancel { .. }
                 | RelayPeerRequest::SetWorkflowResponsible { .. }
                 | RelayPeerRequest::ApplyWorkflowResponsible { .. }
@@ -1038,6 +1049,9 @@ pub(super) async fn handle_daemon_peer_request_inner(
                 | RelayPeerRequest::JoinFolderSyncPeer { .. }
                 | RelayPeerRequest::GetFolderSyncManifest { .. }
                 | RelayPeerRequest::FolderSyncNotify { .. }
+                | RelayPeerRequest::ReadContactChanges { .. }
+                | RelayPeerRequest::ContactsChanged { .. }
+                | RelayPeerRequest::ReadContactPhoto { .. }
                 | RelayPeerRequest::ReadProjectEnvironment { .. }
                 | RelayPeerRequest::PullProjectEnvironmentSecret { .. }
                 | RelayPeerRequest::PullProjectEnvironmentFile { .. }
@@ -1784,6 +1798,22 @@ pub(super) async fn handle_daemon_peer_request_inner(
                     .await
                 {
                     Ok(result) => RelayPeerResponse::RoomTerminal { result },
+                    Err(error) => {
+                        return RelayRequestOutcome {
+                            display_event: None,
+                            encrypted_response: None,
+                            error: Some(map_relay_error(&error)),
+                        };
+                    }
+                },
+                RelayPeerRequest::LeasedNativeProviderServer {
+                    leased_agent_id,
+                    operation,
+                } => match router
+                    .relay_native_provider_server(&leased_agent_id, operation)
+                    .await
+                {
+                    Ok(result) => RelayPeerResponse::LeasedNativeProviderServer { result },
                     Err(error) => {
                         return RelayRequestOutcome {
                             display_event: None,
@@ -3099,6 +3129,7 @@ fn selected_home_matches(
             == key_thumbprint
 }
 
+#[cfg(feature = "test-group-surface")]
 #[cfg(test)]
 mod selected_home_tests {
     use super::*;
@@ -3176,6 +3207,9 @@ fn lease_resource(request: &RelayPeerRequest) -> Option<LeaseResource<'_>> {
             leased_agent_id, ..
         }
         | RelayPeerRequest::RoomTerminal {
+            leased_agent_id, ..
+        }
+        | RelayPeerRequest::LeasedNativeProviderServer {
             leased_agent_id, ..
         }
         | RelayPeerRequest::RunAgentCommand {
@@ -3273,10 +3307,21 @@ fn machine_file_request(request: &RelayPeerRequest) -> bool {
     )
 }
 
+/// The person's contacts, which only the kernels of the same owner exchange: no slice and no leased worker.
+fn contacts_request(request: &RelayPeerRequest) -> bool {
+    matches!(
+        request,
+        RelayPeerRequest::ReadContactChanges { .. }
+            | RelayPeerRequest::ContactsChanged { .. }
+            | RelayPeerRequest::ReadContactPhoto { .. }
+    )
+}
+
 fn peer_agent_request(request: &RelayPeerRequest) -> bool {
     matches!(
         request,
         RelayPeerRequest::PeerAgentMessage { .. }
+            | RelayPeerRequest::PeerAppMessage { .. }
             | RelayPeerRequest::PeerAgentCancel { .. }
             | RelayPeerRequest::SetWorkflowResponsible { .. }
             | RelayPeerRequest::ApplyWorkflowResponsible { .. }
@@ -3299,6 +3344,7 @@ fn peer_agent_stamp_matches(request: &RelayPeerRequest, from_daemon_id: &str) ->
         | RelayPeerRequest::SpawnRoomPeer { sender, .. }
         | RelayPeerRequest::DeleteRoomPeer { sender, .. }
         | RelayPeerRequest::StartRoomWorkflow { sender, .. } => sender.kernel_id.as_str(),
+        RelayPeerRequest::PeerAppMessage { sender, .. } => sender.kernel_id.as_str(),
         RelayPeerRequest::ApplyWorkflowResponsible { workflow, .. } => workflow.kernel_id.as_str(),
         RelayPeerRequest::DeliverPeerAgentOutcome {
             outcome:
@@ -3345,6 +3391,7 @@ fn managed_context_request(request: &RelayPeerRequest) -> bool {
     )
 }
 
+#[cfg(feature = "test-group-surface")]
 #[cfg(test)]
 mod tests {
     mod agent_move;
@@ -4123,6 +4170,12 @@ mod tests {
             panic!("a refusal")
         };
         assert!(reason.contains("own state or Vault"), "{reason}");
+        // It is served the person's contacts too.
+        let contacts = RelayPeerRequest::ReadContactChanges { after: None };
+        assert!(matches!(
+            ask(same_owner.clone(), contacts.clone()).await,
+            Ok(RelayPeerResponse::ContactChanges { more: false, .. })
+        ));
         // Another owner, an identity without the key binding, and a service are refused.
         let mut other_owner = same_owner.clone();
         other_owner.user_id = Some("someone-else".to_string());
@@ -4139,6 +4192,10 @@ mod tests {
                 RelayPeerRequest::DeleteMachinePath {
                     path: notes.display().to_string(),
                     expect_revision: None,
+                },
+                contacts.clone(),
+                RelayPeerRequest::ReadContactPhoto {
+                    sha256: "ab".repeat(32),
                 },
             ] {
                 let refused = ask(identity.clone(), request).await;
@@ -7344,14 +7401,17 @@ mod tests {
     }
 }
 
+#[cfg(feature = "test-group-surface")]
 #[cfg(test)]
 #[path = "owner_context_drill.rs"]
 mod owner_context_drill;
 
+#[cfg(feature = "test-group-surface")]
 #[cfg(test)]
 #[path = "retained_projects_tests.rs"]
 mod retained_projects_tests;
 
+#[cfg(feature = "test-group-surface")]
 #[cfg(test)]
 mod peer_agent_stamp_tests {
     use super::*;
@@ -7380,6 +7440,28 @@ mod peer_agent_stamp_tests {
                 permission_level: crate::provider::AgentPermissionLevel::Required,
             },
         }
+    }
+
+    #[test]
+    fn an_app_stamp_naming_another_kernel_is_refused() {
+        let from = |kernel: &str| RelayPeerRequest::PeerAppMessage {
+            protocol_version: RELAY_PEER_PROTOCOL_VERSION,
+            request_id: "request-1".into(),
+            sender: crate::transport::relay_peer::PeerAppStamp {
+                kernel_id: kernel.into(),
+                installation_id: "app-1".into(),
+                app_id: "com.chariox.todo".into(),
+                app_display_name: "Todo".into(),
+            },
+            target: PeerAgentAddress {
+                room: "room-b".into(),
+                agent: "peer".into(),
+            },
+            message: "Todo due now".into(),
+        };
+        assert!(peer_agent_request(&from("kernel-a")));
+        assert!(peer_agent_stamp_matches(&from("kernel-a"), "kernel-a"));
+        assert!(!peer_agent_stamp_matches(&from("kernel-c"), "kernel-a"));
     }
 
     #[test]

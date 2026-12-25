@@ -60,6 +60,7 @@ const execFileAsync = promisify(execFile)
 async function runWorkerResumeMatrix({ options, runtimeRoot, evidenceRoot, ports }) {
   await assertBinary(relayBinary, path.join(repoRoot, "apps/relay/Cargo.toml"), "chariox-relay")
   const relayUrl = `ws://127.0.0.1:${ports.relayPort}`
+  testIssuer.useRelay(relayUrl)
   const homeKernelUrl = `ws://127.0.0.1:${ports.homeKernelPort}`
   const workerKernelUrl = `ws://127.0.0.1:${ports.workerKernelPort}`
   const realProvider = realProviderEnv(options.providers)

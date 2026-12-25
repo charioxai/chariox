@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+use chariox_kernel_state::runtime::state::DaemonAppStateExt as _;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -146,10 +150,17 @@ fn watch(resource: &str, known_revision: Option<&str>) -> KernelResourceWatch {
 }
 
 async fn next_change(events: &mut mpsc::UnboundedReceiver<KernelEvent>) -> (String, Value) {
+    next_change_within(events, Duration::from_secs(10)).await
+}
+
+async fn next_change_within(
+    events: &mut mpsc::UnboundedReceiver<KernelEvent>,
+    time: Duration,
+) -> (String, Value) {
     loop {
-        let event = tokio::time::timeout(Duration::from_secs(10), events.recv())
+        let event = tokio::time::timeout(time, events.recv())
             .await
-            .expect("a kernel_resource_changed event within 10 s")
+            .expect("a kernel_resource_changed event in time")
             .expect("the feed is running");
         if let KernelEvent::KernelResourceChanged { revision, body, .. } = event {
             return (revision, serde_json::to_value(body).unwrap());
@@ -401,7 +412,7 @@ async fn a_collaborators_app_list_is_answered_empty_and_the_owners_is_not_change
     let (_, body) = next_change(&mut owner_events).await;
     assert_eq!(
         body["snapshot"]["data"],
-        json!({ "installations": [] }),
+        json!({ "installations": [], "builtin_apps_missing": null }),
         "the owner reads the kernel's own list"
     );
 }
@@ -426,6 +437,50 @@ impl Kernel {
         );
         self.router.dispatch(command, request).await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn the_person_contacts_resource_moves_with_a_contact_and_says_nothing_of_it() {
+    let kernel = Kernel::new();
+    let (inbox, mut events) = kernel.feed();
+    let refused = submit_watch_set(&inbox, vec![watch("person_contacts", None)], owner())
+        .await
+        .unwrap();
+    assert!(refused.is_empty(), "{refused:?}");
+    let (_, body) = next_change(&mut events).await;
+    assert_eq!(
+        body["snapshot"]["data"],
+        json!({ "sequence": 0, "photos": 0, "book": { "state": "not_taken_over" } })
+    );
+
+    let details = crate::local::ContactDetails {
+        name: "Anna".into(),
+        ..Default::default()
+    };
+    kernel
+        .router
+        .runtime_state()
+        .change_person_contacts(|_| {
+            Ok(vec![
+                crate::durable_state::person_contacts::ContactChange::Create {
+                    id: "a".into(),
+                    details: details.into(),
+                },
+            ])
+        })
+        .unwrap();
+    let (_, body) = next_change(&mut events).await;
+    assert_eq!(
+        body["snapshot"]["data"],
+        json!({ "sequence": 1, "photos": 0, "book": { "state": "not_taken_over" } })
+    );
+
+    let (inbox, _events) = kernel.feed();
+    let refused = submit_watch_set(&inbox, vec![watch("person_contacts", None)], collaborator())
+        .await
+        .unwrap();
+    assert_eq!(refused.len(), 1, "{refused:?}");
+    assert_eq!(refused[0].code, "not_owner");
 }
 
 #[tokio::test]
@@ -899,6 +954,8 @@ async fn expired_lease_refreshes_only_the_expired_resource_and_never_spins() {
             lease_refreshed_at_ms: None,
             vault_unlocked: false,
             retry: false,
+            waits: None,
+            unanswered: false,
         },
     );
     feed.watched.insert(
@@ -911,6 +968,8 @@ async fn expired_lease_refreshes_only_the_expired_resource_and_never_spins() {
             lease_refreshed_at_ms: None,
             vault_unlocked: false,
             retry: false,
+            waits: None,
+            unanswered: false,
         },
     );
 
@@ -1513,12 +1572,15 @@ async fn owner_view_sibling_tab_takes_over_after_bound_tab_feed_closes() {
 
 /// The device resources: what a settings panel shows is answered when it is watched and pushed
 /// when the device services say it changed, and never read to find a change.
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
 mod device {
     use super::*;
     use crate::device::test_bus::PrivateBus;
     use crate::device::test_services::{
-        properties_changed, UPowerWorld, DISCHARGING, DISPLAY_DEVICE, LEVEL_NONE, UPOWER_DEVICE,
+        modem, modem_gains, modem_leaves, network_without_modem, properties_changed, ModemTexts,
+        ObjectsWorld, UPowerWorld, DISCHARGING, DISPLAY_DEVICE, LEVEL_NONE, LOCK_NONE,
+        MESSAGING_INTERFACE, MODEM_3GPP_INTERFACE, MODEM_INTERFACE, MODEM_MANAGER,
+        MODEM_MANAGER_PATH, MODEM_PATH, REGISTERED_HOME, UPOWER_DEVICE,
     };
     use crate::device::{DeviceEnvironment, DeviceServices};
     use std::sync::atomic::Ordering;
@@ -1555,10 +1617,10 @@ mod device {
             std::fs::write(panel.join("max_brightness"), "200\n").unwrap();
             std::fs::write(panel.join("brightness"), "100\n").unwrap();
             brightness = panel.join("brightness");
-            app.device = Arc::new(DeviceServices::new(DeviceEnvironment {
+            app.set_device_services(Arc::new(DeviceServices::new(DeviceEnvironment {
                 backlight_dir: root.join("backlight"),
                 ..DeviceEnvironment::without_buses(root)
-            }));
+            })));
         });
         (kernel, brightness)
     }
@@ -1653,7 +1715,7 @@ mod device {
         let mut bus = None;
         let kernel = Kernel::with(|app, root| {
             let system = PrivateBus::start(root, "system");
-            app.device = Arc::new(DeviceServices::new(system.environment(root)));
+            app.set_device_services(Arc::new(DeviceServices::new(system.environment(root))));
             bus = Some(system);
         });
         let bus = bus.unwrap();
@@ -1696,26 +1758,364 @@ mod device {
         assert_eq!(power["state"], "discharging");
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn contacts_are_a_mark_that_moves_for_a_client_that_was_away_and_carry_no_contact() {
+    fn sms_status(body: &Value) -> &Value {
+        &body["snapshot"]["data"]["result"]["status"]
+    }
+
+    /// A kernel whose texts go through the ModemManager of `bus`, followed as at a real start.
+    fn kernel_with_texts_on(bus: &PrivateBus) -> Kernel {
         let kernel = Kernel::new();
-        let (inbox, mut events) = watching(&kernel, area("contacts", None)).await;
-        let (held, body) = next_change(&mut events).await;
-        let data = body["snapshot"]["data"].as_object().unwrap();
-        assert_eq!(data.keys().collect::<Vec<_>>(), ["mark"]);
+        let state = kernel.router.runtime_state();
+        state.set_messages_backend(Arc::new(
+            crate::messages::sms_backend::linux_dbus::ZbusModemSmsBackend::for_address(
+                bus.address.clone(),
+            ),
+        ));
+        tokio::spawn(async move { state.run_messages_watcher().await });
+        kernel
+    }
 
-        // A second tab while the first still watches: the address book was followed all along.
-        let (_second, mut second_events) = watching(&kernel, area("contacts", Some(&held))).await;
-        let (_, body) = next_change(&mut second_events).await;
-        assert_eq!(body, json!({ "unchanged": {} }));
-        drop((inbox, events, _second, second_events));
-        tokio::time::sleep(Duration::from_millis(300)).await;
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_messages_resource_follows_a_modem_that_is_late_leaves_and_comes_back() {
+        let temp = crate::test_temp_dir::TestTempDir::new("late-sms-modem");
+        let bus = PrivateBus::start(temp.path(), "system");
+        let kernel = kernel_with_texts_on(&bus);
+        let (_inbox, mut events) = watching(&kernel, watch("messages", None)).await;
+        let (_, body) = next_change(&mut events).await;
+        assert_eq!(sms_status(&body)["sms_capable"], false);
+        let early = sms_status(&body)["threads_revision"].as_u64().unwrap();
+        let service = kernel.router.runtime_state().messages_service();
 
-        // Nobody watched for a while: whoever comes back lists the contacts again.
-        let (_inbox, mut events) = watching(&kernel, area("contacts", Some(&held))).await;
-        let (after, body) = next_change(&mut events).await;
-        assert_ne!(after, held);
-        assert!(body["snapshot"]["data"]["mark"].is_string());
+        // ModemManager starts without its modem: still no texts, and nothing to send.
+        let modems = ObjectsWorld::default();
+        let manager = modems.serve(&bus, MODEM_MANAGER, MODEM_MANAGER_PATH).await;
+        no_change(&mut events, Duration::from_secs(1)).await;
+
+        // The modem is ready: a page that has been open all the time hears of it.
+        modem_gains(&modems, &manager, MESSAGING_INTERFACE).await;
+        let (_, body) = next_change(&mut events).await;
+        assert_eq!(sms_status(&body)["sms_capable"], true);
+        assert!(
+            sms_status(&body)["threads_revision"].as_u64().unwrap() > early,
+            "an open Messages window lists its threads again"
+        );
+        assert!(service.sms_capable_cached(), "agents get their tools");
+
+        modem_leaves(&modems, &manager).await;
+        let (_, body) = next_change(&mut events).await;
+        assert_eq!(sms_status(&body)["sms_capable"], false);
+        assert!(!service.sms_capable_cached());
+
+        // ModemManager itself stops and starts again, with the modem ready at once.
+        modem_gains(&modems, &manager, MESSAGING_INTERFACE).await;
+        assert_eq!(
+            sms_status(&next_change(&mut events).await.1)["sms_capable"],
+            true
+        );
+        manager.close().await.unwrap();
+        assert_eq!(
+            sms_status(&next_change(&mut events).await.1)["sms_capable"],
+            false
+        );
+        let _manager = modems.serve(&bus, MODEM_MANAGER, MODEM_MANAGER_PATH).await;
+        assert_eq!(
+            sms_status(&next_change(&mut events).await.1)["sms_capable"],
+            true
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_page_that_opens_while_the_modem_does_not_answer_hears_of_it_later() {
+        let temp = crate::test_temp_dir::TestTempDir::new("silent-sms-modem");
+        let bus = PrivateBus::start(temp.path(), "system");
+        let modems = ObjectsWorld::default();
+        modems.silent.store(true, Ordering::SeqCst);
+        let manager = modems.serve(&bus, MODEM_MANAGER, MODEM_MANAGER_PATH).await;
+        modem_gains(&modems, &manager, MESSAGING_INTERFACE).await;
+        let kernel = kernel_with_texts_on(&bus);
+
+        // The second time the modem answers what it answered before: no change that anything tells.
+        let mut pages = Vec::new();
+        for _ in 0..2 {
+            modems.silent.store(true, Ordering::SeqCst);
+            let (inbox, mut events) = kernel.feed();
+            let refused = submit_watch_set(&inbox, vec![watch("messages", None)], owner())
+                .await
+                .unwrap();
+            let codes: Vec<_> = refused.iter().map(|refusal| &refusal.code).collect();
+            // The general name of a refusal that is worth another try.
+            assert_eq!(codes, ["local_transport_error"]);
+            modems.silent.store(false, Ordering::SeqCst);
+            // The kernel asks again after a pause and passes the answer on.
+            let (_, body) = next_change_within(&mut events, Duration::from_secs(30)).await;
+            assert_eq!(sms_status(&body)["sms_capable"], true);
+            pages.push((inbox, events));
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_modem_that_does_not_answer_holds_up_nothing_else_on_the_page() {
+        use crate::messages::sms_backend::MockSmsBackend;
+
+        let kernel = Kernel::new();
+        let state = kernel.router.runtime_state();
+        let modem = Arc::new(MockSmsBackend::capable("mock-modem"));
+        modem.set_silence(Some(Duration::from_millis(100)));
+        state.set_messages_backend(modem.clone());
+        tokio::spawn(async move { state.run_messages_watcher().await });
+        let (inbox, mut events) = kernel.feed();
+        let watches = vec![watch("messages", None), watch("vault_entries", None)];
+        let refused = submit_watch_set(&inbox, watches, owner()).await.unwrap();
+        assert_eq!(refused.len(), 1, "{refused:?}");
+        let (empty, body) = next_change(&mut events).await;
+        assert!(credential_ids(&body).is_empty());
+
+        // As long as a real modem's question stays open. The page has had time to ask again.
+        modem.set_silence(Some(Duration::from_secs(20)));
+        tokio::time::sleep(UNSIGNALLED_CHANGE_INTERVAL + Duration::from_secs(1)).await;
+        kernel.upsert_credential("login").await;
+        let (login, body) = next_change_within(&mut events, Duration::from_secs(5)).await;
+        assert_eq!(credential_ids(&body), ["login"]);
+        assert_ne!(login, empty);
+
+        // A window opens: the page sends all its watches again.
+        let watches = vec![
+            watch("messages", None),
+            watch("vault_entries", Some(&login)),
+            watch("folder_syncs", None),
+        ];
+        let sent = submit_watch_set(&inbox, watches, owner());
+        let again = tokio::time::timeout(Duration::from_secs(5), sent)
+            .await
+            .expect("the window does not wait for the modem")
+            .unwrap();
+        assert_eq!(again, refused);
+        let (_, body) = next_change(&mut events).await;
+        assert_eq!(body["snapshot"]["data"]["syncs"], json!([]));
+
+        modem.set_silence(None);
+        let (_, body) = next_change(&mut events).await;
+        assert_eq!(sms_status(&body)["sms_capable"], true);
+    }
+
+    /// The texts of the one conversation, once there are `count`; later ones would show too.
+    async fn texts_read(kernel: &Kernel, count: usize) -> Vec<(String, u64)> {
+        let service = kernel.router.runtime_state().messages_service();
+        let owner = kernel.router.runtime_state().kernel_owner_user_id();
+        let read = || {
+            let (threads, _) = service.list_threads(&owner, None, None).unwrap();
+            let Some(thread) = threads.first() else {
+                return Vec::new();
+            };
+            let (_, texts) = service
+                .get_thread(&owner, &thread.thread_id, None, None)
+                .unwrap();
+            texts
+                .into_iter()
+                .map(|text| (text.body, text.timestamp_ms))
+                .collect::<Vec<_>>()
+        };
+        for _ in 0..500 {
+            if read().len() >= count {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        read()
+    }
+
+    /// When the stand-in's text of `minute` was sent: 2026-12-23 at 12 o'clock in UTC+1.
+    fn sent_at(minute: u64) -> u64 {
+        1_798_023_600_000 + minute * 60_000
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn after_a_late_start_waiting_and_new_texts_are_read_once_the_modem_is_enabled() {
+        let temp = crate::test_temp_dir::TestTempDir::new("sms-modem-late-start");
+        let bus = PrivateBus::start(temp.path(), "system");
+        let kernel = kernel_with_texts_on(&bus);
+        // The kernel listens long before ModemManager runs.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let modems = ObjectsWorld::default();
+        modems.set(MODEM_PATH, MESSAGING_INTERFACE, Vec::new());
+        let manager = modems.serve(&bus, MODEM_MANAGER, MODEM_MANAGER_PATH).await;
+        let texts = ModemTexts::default();
+        texts.serve(&manager).await;
+        texts
+            .stores(
+                &manager,
+                "/org/freedesktop/ModemManager1/SMS/0",
+                "waited",
+                1,
+            )
+            .await;
+        assert_eq!(texts_read(&kernel, 0).await, [], "not enabled yet");
+
+        texts.enable(&manager).await;
+        let waited = ("waited".to_owned(), sent_at(1));
+        assert_eq!(texts_read(&kernel, 1).await, std::slice::from_ref(&waited));
+
+        texts
+            .receives(&manager, "/org/freedesktop/ModemManager1/SMS/1", "new", 2)
+            .await;
+        let new = ("new".to_owned(), sent_at(2));
+        assert_eq!(texts_read(&kernel, 2).await, [waited, new]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn after_a_restart_each_text_is_read_once_the_modem_is_enabled_again() {
+        let temp = crate::test_temp_dir::TestTempDir::new("sms-modem-restart");
+        let bus = PrivateBus::start(temp.path(), "system");
+        let modems = ObjectsWorld::default();
+        modems.set(MODEM_PATH, MESSAGING_INTERFACE, Vec::new());
+        let manager = modems.serve(&bus, MODEM_MANAGER, MODEM_MANAGER_PATH).await;
+        let before = ModemTexts::default();
+        before.serve(&manager).await;
+        before.enable(&manager).await;
+        let kernel = kernel_with_texts_on(&bus);
+        assert_eq!(texts_read(&kernel, 0).await, []);
+        // The modem crashes after the kernel read this text and before it was deleted.
+        before.keeps.store(true, Ordering::SeqCst);
+        before
+            .receives(&manager, "/org/freedesktop/ModemManager1/SMS/4", "kept", 1)
+            .await;
+        let kept = ("kept".to_owned(), sent_at(1));
+        assert_eq!(texts_read(&kernel, 1).await, std::slice::from_ref(&kept));
+        manager.close().await.unwrap();
+
+        // It comes back with its texts numbered anew, and one that came in between.
+        let manager = modems.serve(&bus, MODEM_MANAGER, MODEM_MANAGER_PATH).await;
+        let after = ModemTexts::default();
+        after.serve(&manager).await;
+        after
+            .stores(&manager, "/org/freedesktop/ModemManager1/SMS/0", "kept", 1)
+            .await;
+        after
+            .stores(
+                &manager,
+                "/org/freedesktop/ModemManager1/SMS/1",
+                "between",
+                2,
+            )
+            .await;
+        after.enable(&manager).await;
+        let between = ("between".to_owned(), sent_at(2));
+        assert_eq!(
+            texts_read(&kernel, 2).await,
+            [kept.clone(), between.clone()]
+        );
+
+        after
+            .receives(&manager, "/org/freedesktop/ModemManager1/SMS/2", "later", 3)
+            .await;
+        let later = ("later".to_owned(), sent_at(3));
+        assert_eq!(texts_read(&kernel, 3).await, [kept, between, later]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_mobile_area_follows_a_modem_that_is_late() {
+        let mut bus = None;
+        let kernel = Kernel::with(|app, root| {
+            let system = PrivateBus::start(root, "system");
+            app.set_device_services(Arc::new(DeviceServices::new(system.environment(root))));
+            bus = Some(system);
+        });
+        let bus = bus.unwrap();
+        let _network = network_without_modem(&bus).await;
+        let modems = ObjectsWorld::default();
+        let manager = modems.serve(&bus, MODEM_MANAGER, MODEM_MANAGER_PATH).await;
+        // ModemManager runs and has no modem yet: the watch is refused, and still followed.
+        let (inbox, mut events) = kernel.feed();
+        let refused = submit_watch_set(&inbox, vec![area("modem", None)], owner())
+            .await
+            .unwrap();
+        let codes: Vec<_> = refused.iter().map(|refusal| &refusal.code).collect();
+        assert_eq!(codes, ["mobile_absent"]);
+        no_change(&mut events, Duration::from_secs(1)).await;
+
+        modem(&modems, LOCK_NONE, None);
+        modem_gains(&modems, &manager, MODEM_INTERFACE).await;
+        let (_, body) = next_change(&mut events).await;
+        let early = body["snapshot"]["data"]["result"]["mobile"].clone();
+        assert!(early.is_object(), "{body}");
+
+        modem(&modems, LOCK_NONE, Some(REGISTERED_HOME));
+        modem_gains(&modems, &manager, MODEM_3GPP_INTERFACE).await;
+        let (_, body) = next_change(&mut events).await;
+        assert_ne!(body["snapshot"]["data"]["result"]["mobile"], early);
+    }
+
+    /// The phone's status bar and Messages both ask ModemManager.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_mobile_area_and_messages_wait_for_a_stuck_modem_together_and_once() {
+        let mut bus = None;
+        let kernel = Kernel::with(|app, root| {
+            let system = PrivateBus::start(root, "system");
+            let mut environment = system.environment(root);
+            environment.waits.call = Duration::from_secs(3);
+            app.set_device_services(Arc::new(DeviceServices::new(environment)));
+            bus = Some(system);
+        });
+        let bus = bus.unwrap();
+        let _network = network_without_modem(&bus).await;
+        let modems = ObjectsWorld::default();
+        let manager = modems.serve(&bus, MODEM_MANAGER, MODEM_MANAGER_PATH).await;
+        modem(&modems, LOCK_NONE, Some(REGISTERED_HOME));
+        modem_gains(&modems, &manager, MESSAGING_INTERFACE).await;
+        let state = kernel.router.runtime_state();
+        state.set_messages_backend(Arc::new(
+            crate::messages::sms_backend::linux_dbus::ZbusModemSmsBackend::for_address(
+                bus.address.clone(),
+            ),
+        ));
+        tokio::spawn(async move { state.run_messages_watcher().await });
+        let (_first, mut first) = watching(&kernel, watch("messages", None)).await;
+        let (_, body) = next_change(&mut first).await;
+        assert_eq!(sms_status(&body)["sms_capable"], true);
+
+        // A page opens while ModemManager is stuck: one question, for both.
+        modems.stuck.store(true, Ordering::SeqCst);
+        let (inbox, mut events) = kernel.feed();
+        let both = || vec![area("modem", None), watch("messages", None)];
+        let sent = submit_watch_set(&inbox, both(), owner());
+        let refused = tokio::time::timeout(Duration::from_secs(8), sent)
+            .await
+            .expect("Messages does not ask what the mobile area just asked")
+            .unwrap();
+        let codes: Vec<_> = refused.iter().map(|refusal| &refusal.code).collect();
+        assert_eq!(codes, ["mobile_unavailable", "local_transport_error"]);
+
+        // More of the page, and a change elsewhere, do not wait at all.
+        let mut more = both();
+        more.push(area("notifications", None));
+        let sent = submit_watch_set(&inbox, more, owner());
+        let again = tokio::time::timeout(Duration::from_secs(2), sent)
+            .await
+            .expect("the page's next watches do not wait for the modem")
+            .unwrap();
+        assert_eq!(again, refused);
+        next_change(&mut events).await;
+        for enabled in [true, false] {
+            let command = serde_json::from_value(
+                json!({"op":"notifications","action":"set_do_not_disturb","enabled":enabled}),
+            )
+            .unwrap();
+            let state = kernel.router.runtime_state();
+            state.device_request(command).await.unwrap();
+            let (_, body) = next_change_within(&mut events, Duration::from_secs(2)).await;
+            let shown = &body["snapshot"]["data"]["result"]["notifications"];
+            assert_eq!(shown["do_not_disturb"], enabled);
+        }
+
+        // It answers what it answered before the page opened: both hear of it.
+        modems.stuck.store(false, Ordering::SeqCst);
+        let (mut mobile, mut texts) = (false, false);
+        while !(mobile && texts) {
+            let (_, body) = next_change_within(&mut events, Duration::from_secs(30)).await;
+            mobile |= body["snapshot"]["data"]["result"]["mobile"].is_object();
+            texts |= sms_status(&body)["sms_capable"] == true;
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1854,7 +2254,7 @@ mod device {
             vec![
                 area("lock", None),
                 watch("vault_entries", None),
-                area("contacts", None),
+                watch("person_contacts", None),
             ],
             device_screen.clone(),
         )
@@ -1868,7 +2268,7 @@ mod device {
             refused_codes,
             [
                 ("vault_entries", "device_locked"),
-                ("device_area", "device_locked"),
+                ("person_contacts", "device_locked"),
             ]
         );
         let (_, body) = next_change(&mut phone_events).await;
@@ -1923,6 +2323,70 @@ mod device {
         .await
         .unwrap();
         assert!(after_refused.is_empty(), "{after_refused:?}");
+    }
+
+    /// Without a PIN a locked phone opens with a swipe, so no refusal may ask for a PIN.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_locked_screen_names_the_way_to_unlock_it_when_app_sound_is_refused() {
+        for (pin, words) in [
+            (
+                None,
+                "This device is locked. Swipe up on its screen to unlock.",
+            ),
+            (
+                Some("2580"),
+                "This device is locked. Enter your PIN to unlock.",
+            ),
+        ] {
+            let kernel = Kernel::new();
+            let thumbprint = "phone-browser-thumbprint-app-sound";
+            kernel
+                .router
+                .runtime_state()
+                .device_services()
+                .record_device_screen_thumbprint(thumbprint);
+            let device_screen = KernelCaller::for_relay_request(Some(
+                chariox_relay::protocol::RelayCallerIdentity {
+                    realm_id: "test".into(),
+                    subject: "client-phone".into(),
+                    subject_kind: chariox_relay::auth::RelaySubjectKind::Client,
+                    expires_at_ms: u64::MAX,
+                    token_id: None,
+                    user_id: Some(crate::session::DEFAULT_LOCAL_USER_ID.into()),
+                    public_key_thumbprint: Some(thumbprint.into()),
+                },
+            ));
+            let terminal = kernel
+                .router
+                .local_terminal_caller(KernelCommandSource::LocalCli, "phone-terminal")
+                .await;
+            let set_pin = pin.map(|pin| crate::local::LockCommand::SetPin {
+                current_pin: None,
+                new_pin: crate::local::DevicePin::new(pin),
+            });
+            for command in set_pin.into_iter().chain([crate::local::LockCommand::Lock]) {
+                let request = LocalDaemonRequest::Device(crate::local::DeviceRequest {
+                    command: crate::local::DeviceCommand::Lock(command),
+                });
+                let command = KernelCommand::from_local_request_with_caller(
+                    "lock-the-phone",
+                    KernelCommandSource::LocalCli,
+                    terminal.clone(),
+                    None,
+                    None,
+                    &request,
+                );
+                kernel.router.dispatch(command, request).await.unwrap();
+            }
+            let (phone_inbox, _events) = kernel.feed();
+            let refused =
+                submit_watch_set(&phone_inbox, vec![watch("app_sound", None)], device_screen)
+                    .await
+                    .unwrap();
+            assert_eq!(refused.len(), 1, "{refused:?}");
+            assert_eq!(refused[0].code, "device_locked");
+            assert_eq!(refused[0].message, words);
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2143,7 +2607,7 @@ mod device {
                 can_reply: true,
                 direction: crate::local::SmsDirection::Inbound,
                 state: crate::local::SmsDeliveryState::Received,
-                body: "Secret gate code 9988".into(),
+                body: "Secret gate code zqvxkplm".into(),
                 timestamp_ms: crate::session::unix_epoch_ms(),
                 read_at_ms: None,
                 sent_by: crate::local::SmsSenderKind::Peer,
@@ -2162,7 +2626,6 @@ mod device {
                 "thread-1",
                 "sms-msg-1",
                 "Mom",
-                "Secret gate code 9988",
             )
             .await
             .unwrap();
@@ -2170,7 +2633,7 @@ mod device {
         let sms_json = sms_body.to_string();
         assert!(
             !sms_json.contains("Mom")
-                && !sms_json.contains("9988")
+                && !sms_json.contains("zqvxkplm")
                 && !sms_json.contains("thread-1")
                 && !sms_json.contains(crate::session::DEFAULT_LOCAL_USER_ID),
             "locked screen feed must never leak private SMS sender, body, owner, or thread id: {sms_json}"
@@ -3063,6 +3526,7 @@ fn feed_resource_read_request(resource: &FeedResource) -> Option<LocalDaemonRequ
         FeedResource::PersonInbox => {
             Some(LocalDaemonRequest::GetPersonInbox(GetPersonInboxRequest))
         }
+        FeedResource::PersonContacts => Some(first_contact_request()),
         FeedResource::PersonDoc => Some(LocalDaemonRequest::SyncPersonDoc(SyncPersonDocRequest {
             after: u64::MAX,
             entries: Vec::new(),
@@ -3085,8 +3549,9 @@ fn feed_resource_read_request(resource: &FeedResource) -> Option<LocalDaemonRequ
         FeedResource::DeviceAreas => Some(LocalDaemonRequest::Device(DeviceRequest {
             command: DeviceCommand::Areas,
         })),
-        FeedResource::DeviceArea { area } => DeviceCommand::status_of(*area)
-            .map(|command| LocalDaemonRequest::Device(DeviceRequest { command })),
+        FeedResource::DeviceArea { area } => Some(LocalDaemonRequest::Device(DeviceRequest {
+            command: DeviceCommand::status_of(*area),
+        })),
         FeedResource::Messages => Some(LocalDaemonRequest::Messages(MessagesRequest {
             command: MessagesCommand::Status,
         })),
@@ -3152,6 +3617,7 @@ fn all_feed_resources_and_local_read_commands_never_signal_resource_changes() {
         FeedResource::OwnerView,
         FeedResource::PersonInbox,
         FeedResource::PersonDoc,
+        FeedResource::PersonContacts,
         FeedResource::MachineRoomResources {
             session_id: "session-audit".into(),
         },
@@ -3214,7 +3680,8 @@ fn all_feed_resources_and_local_read_commands_never_signal_resource_changes() {
 
     // 3. Exhaustive audit of every LocalDaemonRequest mapping in local_request_metadata.rs:
     // no read-verb variant and no read-suffixed command name may match may_change_resources().
-    const METADATA_SOURCE: &str = include_str!("../runtime/command/local_request_metadata.rs");
+    const METADATA_SOURCE: &str =
+        include_str!("../../base/src/runtime/command/local_request_metadata.rs");
     let pairs = extract_local_request_metadata_pairs(METADATA_SOURCE);
     assert!(
         pairs.len() >= 200,
@@ -3321,4 +3788,221 @@ async fn row1435_auth_change_pushes_before_next_poll() {
         .await
         .expect("provider_accounts must push immediately on auth_revision change");
     assert_ne!(first_rev, second_rev);
+}
+
+/// Row 1764: a browser host that plays what it is told and has a frame for whoever reads.
+const SOUND_HOST: &str = r##"set -eu
+state() { cat "$1/state" 2>/dev/null || echo stopped; }
+told() { printf '{"id":%s,"ok":true,"result":{"state":"%s","position_ms":0,"duration_ms":30000,"signal":%s}}\n' "$2" "$(state "$1")" "$(cat "$1/signal" 2>/dev/null || echo 0)"; }
+now() { printf '%s' "$2" > "$1/state"; printf '%s' "$(( $(cat "$1/signal" 2>/dev/null || echo 0) + 1 ))" > "$1/signal"; }
+while IFS= read -r request; do
+ printf '%s\n' "$request" >> "$1/requests.log"
+ id=${request#*:}; id=${id%%,*}
+ case "$request" in
+  *'"method":"health"'*) printf '{"id":%s,"ok":true,"result":{"state":"ready","process_id":%s,"diagnostic_code":null}}\n' "$id" "$$" ;;
+  *'"action":"play"'*) now "$1" playing; told "$1" "$id" ;;
+  *'"action":"pause"'*) now "$1" paused; told "$1" "$id" ;;
+  *'"action":"wait"'*) ( sleep 0.05; told "$1" "$id" ) & ;;
+  *'"action":"frames"'*) ( sleep 0.02; if test "$(state "$1")" = playing; then printf '{"id":%s,"ok":true,"result":{"listening":true,"frames":[{"seq":7,"codec":"opus","sample_rate_hz":48000,"channels":2,"duration_us":20000,"timestamp_us":0,"data_base64":"T3B1cw=="}]}}\n' "$id"; else printf '{"id":%s,"ok":true,"result":{"listening":false,"frames":[]}}\n' "$id"; fi ) & ;;
+  *'"op":"start"'*) printf '{"id":%s,"ok":true,"result":{"generation":1,"tabs":[]}}\n' "$id" ;;
+  *) printf '{"id":%s,"ok":true,"result":{}}\n' "$id" ;;
+ esac
+done
+"##;
+
+/// A machine whose browser host plays `one.wav`, with the folder it is in and what the App asks for.
+fn kernel_with_a_song() -> (Kernel, crate::test_support::TestTempDir, Value) {
+    let kernel = Kernel::new();
+    let runtime = kernel.router.runtime_state();
+    let me = crate::session::DEFAULT_LOCAL_USER_ID;
+    let files = crate::test_support::TestTempDir::new("app-sound-feed");
+    std::fs::write(files.path().join("one.wav"), "tone").unwrap();
+    let script = files.path().join("host.sh");
+    std::fs::write(&script, SOUND_HOST).unwrap();
+    let user = runtime.provider_account_authority_owner_user_id(me);
+    runtime
+        .kernel_browser_host_for_test()
+        .install_fixture_backend(&user, &script, files.path());
+    let grant = runtime
+        .app_control()
+        .folder_grants()
+        .grant_folder(
+            me,
+            "music",
+            None,
+            &files.path().to_string_lossy(),
+            crate::local::AppFolderAccessMode::ReadOnly,
+            1,
+        )
+        .unwrap()
+        .grant_id;
+    let play = json!({ "action": "play", "list": { "items": [
+        { "id": "one", "title": "One", "line": "The Tones", "source": { "kind": "song", "grantId": grant, "path": "one.wav" } }
+    ] } });
+    (kernel, files, play)
+}
+
+#[tokio::test]
+async fn row_1764_what_an_app_plays_is_heard_on_the_screen_the_person_used_and_on_no_other() {
+    let (kernel, files, play) = kernel_with_a_song();
+    let runtime = kernel.router.runtime_state();
+    let me = crate::session::DEFAULT_LOCAL_USER_ID;
+
+    let (stranger, _events) = kernel.feed();
+    let refused = submit_watch_set(&stranger, vec![watch("app_sound", None)], collaborator())
+        .await
+        .unwrap();
+    assert_eq!(refused[0].code, "app_sound_watch_refused");
+
+    let (own, mut own_events) = kernel.feed();
+    let watches = vec![watch("app_sound", None)];
+    let refused = submit_watch_set_with_locality(&own, watches.clone(), owner(), true)
+        .await
+        .unwrap();
+    assert!(refused.is_empty(), "{refused:?}");
+    let kind = |body: &Value| body["snapshot"]["data"]["kind"].clone();
+    assert_eq!(kind(&next_change(&mut own_events).await.1), "local_audio");
+
+    let mut tablet = owner();
+    tablet.client_id = Some("client-tablet".into());
+    let (other, mut other_events) = kernel.feed();
+    submit_watch_set(&other, watches.clone(), tablet)
+        .await
+        .unwrap();
+    assert_eq!(kind(&next_change(&mut other_events).await.1), "idle");
+    let (laptop, mut events) = kernel.feed();
+    submit_watch_set(&laptop, watches.clone(), owner())
+        .await
+        .unwrap();
+    assert_eq!(kind(&next_change(&mut events).await.1), "idle");
+
+    // The terminal program on another computer writes last, but it has no sound.
+    let mut terminal = owner();
+    terminal.client_id = Some("client-terminal".into());
+    for (id, writer) in [("laptop", owner()), ("terminal", terminal)] {
+        let request = LocalDaemonRequest::ListSessions(crate::local::ListSessionsRequest);
+        runtime.note_sound_place(&KernelCommand::from_local_request_with_caller(
+            id,
+            KernelCommandSource::RelayClient,
+            writer,
+            None,
+            None,
+            &request,
+        ));
+    }
+    let play = serde_json::from_value(play).unwrap();
+    let status = runtime.app_sound(me, "music", play).await.unwrap();
+    assert_eq!(status["state"], "playing", "{status}");
+    let requests = || std::fs::read_to_string(files.path().join("requests.log")).unwrap();
+    assert!(
+        requests().contains("\"listener\":true"),
+        "never on this machine's speaker: {}",
+        requests()
+    );
+    let (_, frame) = next_change(&mut events).await;
+    assert_eq!(frame["snapshot"]["data"]["kind"], "frame");
+    assert_eq!(frame["snapshot"]["data"]["data_base64"], "T3B1cw==");
+
+    let pause = serde_json::from_value(json!({ "action": "pause" })).unwrap();
+    runtime.app_sound(me, "music", pause).await.unwrap();
+    while kind(&next_change(&mut events).await.1) != "idle" {}
+    for (screen, events) in [("tablet", &mut other_events), ("own", &mut own_events)] {
+        while let Ok(event) = events.try_recv() {
+            assert!(
+                !matches!(event, KernelEvent::KernelResourceChanged { .. }),
+                "{screen} stays silent: {event:?}"
+            );
+        }
+    }
+}
+
+/// Row 1764: the locked screen of this device names what plays here and pauses it without a PIN. No other screen
+/// and no agent is told or can press there.
+#[tokio::test]
+async fn row_1764_the_locked_screen_of_this_device_shows_and_pauses_what_plays_here() {
+    use crate::local::{DeviceCommand, DevicePin, DeviceRequest, LockCommand};
+    let (kernel, files, play) = kernel_with_a_song();
+    let runtime = kernel.router.runtime_state();
+    let me = crate::session::DEFAULT_LOCAL_USER_ID;
+    runtime
+        .device_services()
+        .record_device_screen_thumbprint("phone-screen-sound-test");
+    let mut phone = owner();
+    phone.client_id = Some("client-phone".into());
+    phone.public_key_thumbprint = Some("phone-screen-sound-test".into());
+    let desk = kernel
+        .router
+        .local_terminal_caller(KernelCommandSource::LocalCli, "desk")
+        .await;
+    let asked = std::cell::Cell::new(0);
+    let ask = |command: LockCommand, caller: KernelCaller| {
+        asked.set(asked.get() + 1);
+        let id = format!("lock-request-{}", asked.get());
+        let source = if caller.caller_id.starts_with("local-terminal:") {
+            KernelCommandSource::LocalCli
+        } else {
+            KernelCommandSource::RelayClient
+        };
+        let router = Arc::clone(&kernel.router);
+        async move {
+            let request = LocalDaemonRequest::Device(DeviceRequest {
+                command: DeviceCommand::Lock(command),
+            });
+            let command = KernelCommand::from_local_request_with_caller(
+                id, source, caller, None, None, &request,
+            );
+            router.dispatch(command, request).await.map(|reply| {
+                serde_json::to_value(reply).unwrap()["Device"]["result"]["lock"].clone()
+            })
+        }
+    };
+    let pin = || DevicePin::new("2580");
+    let set = LockCommand::SetPin {
+        current_pin: None,
+        new_pin: pin(),
+    };
+    ask(set, desk.clone()).await.unwrap();
+
+    let play = serde_json::from_value(play).unwrap();
+    let status = runtime.app_sound(me, "music", play).await.unwrap();
+    assert_eq!(status["state"], "playing", "{status}");
+    let open = ask(LockCommand::Status, phone.clone()).await.unwrap();
+    assert!(open.get("sound").is_none(), "not locked: {open}");
+    ask(LockCommand::Lock, desk.clone()).await.unwrap();
+
+    let (screen, mut events) = kernel.feed();
+    let lock_area = KernelResourceWatch {
+        params: json!({ "area": "lock" }),
+        ..watch("device_area", None)
+    };
+    submit_watch_set(&screen, vec![lock_area], phone.clone())
+        .await
+        .unwrap();
+    let sound = |body: Value| body["snapshot"]["data"]["result"]["lock"]["sound"].clone();
+    let shown = |playing: bool| json!({ "title": "One", "line": "The Tones", "playing": playing });
+    assert_eq!(sound(next_change(&mut events).await.1), shown(true));
+
+    ask(LockCommand::PauseSound, phone.clone()).await.unwrap();
+    assert_eq!(sound(next_change(&mut events).await.1), shown(false));
+    let requests = std::fs::read_to_string(files.path().join("requests.log")).unwrap();
+    assert!(requests.contains("\"action\":\"pause\""), "{requests}");
+    ask(LockCommand::ResumeSound, phone.clone()).await.unwrap();
+    assert_eq!(sound(next_change(&mut events).await.1), shown(true));
+
+    // The owner's laptop: not told by the lock state, and its press is refused.
+    let elsewhere = ask(LockCommand::Status, owner()).await.unwrap();
+    assert_eq!(elsewhere["locked"], true);
+    assert!(elsewhere.get("sound").is_none(), "{elsewhere}");
+    let refused = ask(LockCommand::PauseSound, owner()).await.unwrap_err();
+    assert!(
+        refused.to_string().contains("own screen"),
+        "in plain words: {refused}"
+    );
+    let still = ask(LockCommand::Status, phone.clone()).await.unwrap();
+    assert_eq!(still["sound"], shown(true));
+
+    ask(LockCommand::Unlock { pin: pin() }, desk).await.unwrap();
+    let unlocked = ask(LockCommand::Status, phone).await.unwrap();
+    assert_eq!(unlocked["locked"], false);
+    assert!(unlocked.get("sound").is_none(), "{unlocked}");
 }

@@ -489,7 +489,7 @@ async fn row_1143_slices_list_inspect_start_stop_delete_and_refusals() {
             .await
             .unwrap()
         {
-            LocalDaemonResponse::SlicesListed { slices } => {
+            LocalDaemonResponse::SlicesListed { slices, .. } => {
                 assert!(
                     !slices.iter().any(|s| s.id == slice_id),
                     "deleted slice must disappear from person's ListSlices"

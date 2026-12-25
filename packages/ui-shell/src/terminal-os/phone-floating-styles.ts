@@ -116,7 +116,7 @@ export const phoneFloatingStyles = `
 
 @media (prefers-reduced-motion: no-preference) {
   .terminal-os .phone-floating:not([data-dragging]) {
-    transition: translate calc(var(--desk-slide-duration) * 0.75) ease-out, transform calc(var(--desk-slide-duration) * 0.75) ease-out, opacity calc(var(--desk-slide-duration) * 0.75) ease-out;
+    transition: translate calc(var(--move-duration, var(--desk-slide-duration)) * 0.75) ease-out, transform calc(var(--move-duration, var(--desk-slide-duration)) * 0.75) ease-out, opacity calc(var(--move-duration, var(--desk-slide-duration)) * 0.75) ease-out;
   }
   .terminal-os .phone-floating[data-mode="mini"]:not([data-dragging]) {
     @starting-style { translate: 0 calc(20 * var(--px)); opacity: 0; }

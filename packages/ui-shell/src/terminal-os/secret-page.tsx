@@ -5,7 +5,7 @@
 // which travels only in the end-to-end encrypted answer. Any other card is found in the Room that holds it
 // and answered there, so the owner can answer a card a sub-agent raised at any depth from its link.
 // Nothing here draws an error: a link that cannot be used, for whatever reason, is the one calm card.
-import { memo, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react"
+import { memo, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore } from "react"
 import { createRoot } from "react-dom/client"
 import { flushSync } from "react-dom"
 
@@ -17,6 +17,7 @@ import { InteractionCards } from "./lazy-surfaces.js"
 import type { InteractionActions } from "./interaction-stripes.js"
 import { Overlay } from "./overlay.js"
 import { createPasskeyHub, type PasskeyHub } from "./passkey-hub.js"
+import { SecretKeyInput } from "./secret-key-input.js"
 import { terminalOsStyles } from "./styles.js"
 import { paintLook } from "./theme-paint.js"
 import { reportUiError } from "./ui-error.js"
@@ -97,6 +98,7 @@ const SecretPage = memo(function SecretPage({ navigator, kernelId, interactionId
   }, [])
   const input = useRef<HTMLInputElement>(null)
   const roomCard = useLinkedRoomCard(navigator, kernelId, interactionId)
+  const secretId = useId()
   const [answeredHere, setAnsweredHere] = useState(false)
   // Every state is a card of the same dialog; the page is blank only while the kernel is still listing.
   if (sending === "done") {
@@ -140,7 +142,7 @@ const SecretPage = memo(function SecretPage({ navigator, kernelId, interactionId
         if (value) void answer(prompt.approveChoiceId, value)
         value = undefined
       }}>
-        <label className="work-editor-field"><span>Secret</span><input ref={input} className="ui-input" type="password" autoComplete="off" disabled={sending === "sending"} data-autofocus data-secret-input onChange={event => setOverLimit(exceedsVaultSecretLimit(event.currentTarget.value))} /></label>
+        <div className="work-editor-field"><label htmlFor={secretId}>Secret</label><SecretKeyInput id={secretId} inputRef={input} autoComplete="off" disabled={sending === "sending"} dataAttributes={{ "data-autofocus": "", "data-secret-input": "" }} onChange={event => setOverLimit(exceedsVaultSecretLimit(event.currentTarget.value))} /></div>
         <p role="status" className="passkey-popup-meta">{sending === "sending" ? "Waiting for the machine…" : ""}</p>
         <div className="dialog-actions">
           <button type="button" className="button-secondary" disabled={sending === "sending" || !confirmed} data-secret-cancel onClick={() => { void answer(prompt.refuseChoiceId) }}>Cancel</button>

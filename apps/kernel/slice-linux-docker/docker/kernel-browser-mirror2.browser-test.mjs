@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 // MP-08/MP-10/MP-11: DOM mirror v2 observer and service on real Chromium
 // (credential-free local fixtures, the real host controller and CDP).
 import test from "node:test";
@@ -78,6 +80,22 @@ async function mirrored(html, run, routes = {}, initialOptions = {}, environment
     await rm(apps, { recursive: true, force: true });
   }
 }
+
+// Row 2059: Chrome answers nothing about a page that is being left for a slow address. Without a display every read of the state
+// asked it and ended in an error after 5 s, for all Tabs.
+for (const [name, two] of [["shown", false], ["behind another Tab", true]]) test(`Row 2059: the state stays readable while a page is being left for a slow one (${name})`, () => mirrored('<title>first</title><a id="go" href="/slow">go</a>', async ({ next, host, evaluate, requested, tab_id }) => {
+  await next(); const shown = host.tabs.get(tab_id), origin = new URL(shown.url).origin, pause = ms => new Promise(resolve => setTimeout(resolve, ms));
+  const other = two && await host.request({ op: "open", url: `${origin}/other` });
+  await evaluate("setTimeout(() => document.querySelector('#go').click(), 0)"); for (let i = 0; i < 300 && !requested.includes("/slow"); i++) await pause(10);
+  for (let read = 0; read < 2; read++) {
+    const at = performance.now(), state = await host.request({ op: "state" }), ms = performance.now() - at;
+    assert.ok(ms < 2000, `the state was read in ${ms} ms`); assert.equal(state.tabs.length, two ? 2 : 1);
+    const left = state.tabs.find(tab => tab.tab_id === tab_id); assert.equal(left.document_id, shown.document_id, "it still shows its last document"); assert.equal(left.title, "first");
+    if (two) assert.equal(state.tabs.find(tab => tab.tab_id === other.tab_id).title, "other");
+  }
+  for (let i = 0; i < 160 && (await host.request({ op: "state" })).tabs.find(tab => tab.tab_id === tab_id).title !== "next"; i++) await pause(100);
+  const arrived = (await host.request({ op: "state" })).tabs.find(tab => tab.tab_id === tab_id); assert.equal(arrived.title, "next"); assert.notEqual(arrived.document_id, shown.document_id);
+}, { "/slow": { type: "text/html", body: "<!doctype html><title>next</title>", delay_ms: 9000 }, "/other": { type: "text/html", body: "<!doctype html><title>other</title><p>other" } }));
 
 // T1: Chrome reports no target change when a page retitles itself (only URL changes reach Target.targetInfoChanged), so a
 // parked state read showing the Browser tab strip waited out its whole wait. The mirror's drain sees the new title.
@@ -1203,6 +1221,20 @@ test("Y3-C1a: the header says whether the page's own script takes the wheel, on 
     assert.equal((await next(0, true)).page_wheel, true, "Y3-C1a: a snapshot carries it");
   }));
 
+// A first copy of a busy page goes out before the page has answered who takes the wheel. Until then the view scrolls its own
+// copy; that position holds on a page that takes the wheel itself, and the next step goes on from it.
+test("Y3-C1a: a scroll made before the wheel answer is in reaches its place, and the page's own steps go on from there", () => mirrored(
+  `<div id="a" style="height:3000px">a</div><script>addEventListener('wheel', event => { event.preventDefault(); scrollBy(0, event.deltaY); }, { passive: false });
+addEventListener('load', () => { const until = Date.now() + 4000; (function busy() { for (const end = performance.now() + 150; performance.now() < end;); if (Date.now() < until) setTimeout(busy); })(); })</script>`, async ({ next, evaluate, input }) => {
+    let packet = await next(0, true), wheel = packet.page_wheel, { sequence } = packet; const [node] = elements(packet).find(([, , attrs]) => attrs.id === "a");
+    await input(sequence, { kind: "scroll_to", node_id: null, x: 0, y: 360 });
+    for (const end = Date.now() + 6000; wheel !== true && Date.now() < end;) { packet = await next(1000); if (Object.hasOwn(packet, "page_wheel")) wheel = packet.page_wheel; if (Object.hasOwn(packet, "scroll")) assert.deepEqual(packet.scroll, [0, 360]); ({ sequence } = packet); }
+    assert.equal(wheel, true); assert.equal(await evaluate("scrollY"), 360, "the view's position reached the page");
+    await input(sequence, { kind: "scroll", node_id: node, x: 40, y: 100, delta_x: 0, delta_y: 120 });
+    for (let i = 0; i < 80 && await evaluate("scrollY") === 360; i++) await settle(25);
+    assert.equal(await evaluate("scrollY"), 480, "the page's own step goes on from there");
+  }));
+
 // Y3-C1a review: adding or removing a wheel listener changes no DOM; a page that sets its handler up later (a timer, no
 // mutation) or drops it is asked again on its own schedule, so the header follows within a few seconds.
 test("Y3-C1a: a wheel listener added or removed without any DOM change still reaches the header", () => mirrored(
@@ -1298,6 +1330,21 @@ test("F5-R1a: a script-made face from a data: URL reaches the viewer", () => mir
     await new Promise(resolve => setTimeout(resolve, 800));
     const css = scriptFontsCss(await next());
     assert.match(css, /@font-face ?\{[^}]*Embedded[^}]*src: ?url\([^}]*format\(\\?"woff2\\?"\)/, `F5-R1a: the face made from a data: URL (${css.slice(0, 1500)})`);
+  }));
+
+test("Row 1449: an element keeps its style when the pictures written into it make it longer than 64 KB (atlassian.com)", () => mirrored(
+  `<h1 id="big">heading</h1><script>
+    const picture = shade => 'url("data:image/svg+xml,' + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg"><desc>' + 'x'.repeat(40000) + '</desc><rect width="9" height="9" fill="' + shade + '"/></svg>') + '")';
+    document.getElementById("big").setAttribute("style", "--align:center;text-align:var(--align);--one:" + picture("#010203") + ";--two:" + picture("#040506") + ";background:var(--two)");
+  </script>`, async ({ next, evaluate }) => {
+    await new Promise(resolve => setTimeout(resolve, 500));
+    const first = await next(), text = JSON.stringify([...first.ops, ...first.nodes]);
+    assert.match(text, /--align: ?center/, "the heading's style arrives");
+    assert(text.length < 20000, `its pictures travel as resources, not in it (${text.length})`);
+    await evaluate(`setTimeout(() => document.getElementById("big").style.setProperty("--align", "right"), 0)`);
+    let later = "";
+    for (let i = 0; i < 6 && !/--align: ?right/.test(later); i++) later = JSON.stringify((await next(1000)).ops);
+    assert.match(later, /--align: ?right/, "and so does a change of it");
   }));
 
 test("F5-R1b: a script-made face whose descriptors change later reaches the viewer as changed; the setters look native", () => mirrored(
@@ -1927,6 +1974,30 @@ test("MP-10: a URL whose key hash matches an evicted URL's key gets its own key 
 
 // Audit 2026-10-10 §4.7: opaque regions as element pixels, not viewport screenshots (R8-3, item 15).
 const { decodePng } = await import("./kernel-browser-pixels.mjs");
+// Row 1449 (anthropic.com): the still of a video from another site is cut out of the screen, which already shows the dark layer the
+// page lays over it; the viewer's copy draws that layer again, so the still must hold the video as it is below it.
+test("Row 1449: a video's still from the screen does not hold the see-through layer above it", () => mirrored(
+  `<style>body{margin:0}main{position:relative;width:320px}video{display:block;width:320px;height:180px;background:#d08040}i{position:absolute;inset:0;pointer-events:none}</style>${['', '<i style="background:rgba(20,20,60,.6);opacity:.5"></i>', '<i style="background:rgba(20,20,60,.6);left:50%"></i>', '<i style="background:rgba(20,20,60,.6);opacity:.5"></i>'].map((layer, n) => `<main${n === 3 ? ' style="height:120px;overflow:hidden"' : ''}><video id="v${n}" src="http://localhost:PORT/alpha.webm" preload="auto"></video>${layer}</main>`).join('')}`,
+  async ({ next, evaluate, host, subscription_id }) => {
+    await evaluate(`Promise.all([...document.querySelectorAll('video')].map(v => v.readyState >= 2 || new Promise(done => v.addEventListener('loadeddata', done, { once: true })))).then(() => true)`);
+    const stills = new Map(), take = packet => { for (const tile of packet.tiles ?? []) stills.set(tile.node_id, decodePng(tile.data_base64)); };
+    take(await next());
+    const world = host.mirror.streams.get(subscription_id).world, ids = await host.mirror.v2.evaluate(world, `['v0','v1','v2','v3'].map(id => ${world.ref}.idOfNode.call(document.getElementById(id)))`);
+    for (let i = 0; i < 12 && !ids.every(id => stills.has(id)); i++) take(await next(300));
+    const at = (id, x, y) => { const { width, pixels } = stills.get(id), i = (y * width + x) * 4; return [...pixels.subarray(i, i + 3)]; }, near = (a, b) => a.every((v, i) => Math.abs(v - b[i]) <= 3);
+    for (const [x, y] of [[20, 20], [160, 90], [300, 160]]) assert(near(at(ids[1], x, y), at(ids[0], x, y)), `the video below the layer (${at(ids[1], x, y)}), as without one (${at(ids[0], x, y)})`);
+    assert(near(at(ids[2], 20, 20), at(ids[0], 20, 20)) && !near(at(ids[2], 300, 160), at(ids[0], 300, 160)), "a layer over only a part of the video stays in the still as it is");
+    for (const [x, y] of [[20, 20], [160, 100]]) assert(near(at(ids[3], x, y), at(ids[0], x, y)), `the same under a frame that cuts the video off (${at(ids[3], x, y)})`);
+    // The layer behind a cookie window (cnn.com): anywhere in the page, over all of it, half faded by its own wrapper.
+    await evaluate(`document.body.insertAdjacentHTML('beforeend', '<section style="opacity:.8"><div><p style="position:fixed;inset:0;margin:0;background:rgba(0,0,0,.5);z-index:9"></p></div></section>')`);
+    stills.delete(ids[0]);
+    const before = [208, 128, 64];
+    for (let i = 0; i < 12 && !(stills.has(ids[0]) && near(at(ids[0], 20, 20), before)); i++) take(await next(300));
+    const shown = decodePng((await host.screenshot(host.tabs.get([...host.tabs.keys()][0]))).data_base64).pixels.subarray((20 * 1280 + 20) * 4, (20 * 1280 + 20) * 4 + 3);
+    assert(!near([...shown], before), `the page shows the layer (${[...shown]})`);
+    assert(!stills.has(ids[0]) || near(at(ids[0], 20, 20), before), `the still stays without it (${stills.has(ids[0]) && at(ids[0], 20, 20)})`);
+  }, { "/alpha.webm": alphaWebm }));
+
 // MP-08/MP-10: a video's poster travels as a resource key with its bytes, as an image's source does: a tile the kernel sends
 // no still for (a transformed or cross-origin video, airbnb's category icons) shows what Chrome draws before playback.
 test("MP-10: a video tile's poster travels as a resource key with its bytes; a new poster sends its key, a removed one none", () => mirrored(
@@ -2856,6 +2927,65 @@ test("Row 1742: a region whose first video check got no answer streams at the ne
     assert(video >= 3, `the next try gives moving pictures (${video})`);
     await host.request({ op: "display_unsubscribe", subscription_id: reply.subscription_id }).catch(() => {});
   }, {}, {}, { ...process.env, CHARIOX_KERNEL_BROWSER_HEADLESS: "1" }));
+// Row 1742: the page is still busy with its new size when a region's stream starts (Settings opened beside a running film). Chrome's
+// first picture then has the old window's shape. The region waits for the right one; it used to fail on this one and start over.
+test("Row 1742: a region opened while the page is busy with a new size gets only pictures of that size", () => mirrored(
+  '<style>body{margin:0}canvas{position:absolute;left:24px;top:213px;width:480px;height:270px}</style><canvas id="c" width="480" height="270"></canvas><script>const g=document.getElementById("c").getContext("2d");let n=0;(function f(){g.fillStyle=`hsl(${(n++*7)%360},80%,50%)`;g.fillRect(0,0,480,270);requestAnimationFrame(f)})();onresize=()=>{const end=performance.now()+400;while(performance.now()<end);}</script>',
+  async ({ host, tab_id }) => {
+    const { RegionScreencast, ScreencastRegionCapture } = await import("./kernel-browser-screencast-region.mjs"), { BrowserEncoder } = await import("./kernel-browser-webcodecs.mjs");
+    const tab = host.tabs.get(tab_id), { connection, sessionId } = await host.browser.resolvePageTarget(tab.target_id), policy = {}, size = { width: 528, height: 662 };
+    await host.browser.setLayout(tab.target_id, { width: 1066, height: 662 }); await settle(600);
+    await host.browser.setLayout(tab.target_id, size);
+    const source = new RegionScreencast({ connection, sessionId, tab, ...size, policy, allowed: p => p === policy }), sent = [];
+    const off = connection.subscribe(m => { if (m.method === "Page.screencastFrame" && m.sessionId === sessionId) sent.push(m.params.data); });
+    const region = new ScreencastRegionCapture({ shared: { source, ready: source.start() }, tab, scale: 1, policy, rect: { left: 24, top: 213, width: 480, height: 268 }, allowed: p => p === policy }), frames = [];
+    region.subscribe(frame => frames.push(frame)); await region.start(); await settle(1500);
+    const encoder = new BrowserEncoder(host.browser, tab.target_id, null, { preferSoftware: true });
+    try {
+      assert(frames.length > 5, `the region gets pictures (${frames.length} of ${sent.length})`);
+      const video = await encoder.encode(frames[0].data_base64, 2_000_000, true, "avc1.420033", [], { crop: frames[0].crop });
+      assert(video.key && video.data_base64.length > 0, "the first picture given to the encoder holds the whole region");
+      assert(sent[0] !== frames[0]?.data_base64, "fixture: Chrome's first picture was not yet the page at its new size");
+    } finally { off(); await encoder.close(); await region.close(); await source.close(); }
+  }, {}, {}, { ...process.env, CHARIOX_KERNEL_BROWSER_HEADLESS: "1" }));
+// Row 1742: Chrome puts the metrics from before a still back when the still is done. A resize in between was lost: the page stayed
+// as wide as before, cut off in its window, and its video stood still until the next resize.
+test("Row 1742: a resize during a still picture of the page is kept", () => mirrored('<p>page</p><div style="width:100px;height:2000px"></div>', async ({ host, tab_id }) => {
+  const tab = host.tabs.get(tab_id), { connection, sessionId } = await host.browser.resolvePageTarget(tab.target_id);
+  const width = async () => (await connection.send("Runtime.evaluate", { expression: "innerWidth", returnByValue: true }, sessionId)).result.value;
+  for (const clip of [{ clip: { x: 24, y: 213, width: 480, height: 268, scale: 1 } }, {}]) for (const wait of [0, 10]) {
+    await host.browser.setLayout(tab.target_id, { width: 1066, height: 662 }); await settle(150); assert.equal(await width(), 1066);
+    const still = connection.send("Page.captureScreenshot", { format: "png", captureBeyondViewport: false, ...clip }, sessionId); if (wait) await settle(wait);
+    await Promise.all([still, host.browser.setLayout(tab.target_id, { width: 528, height: 662 })]); await settle(250);
+    assert.equal(await width(), 528, `the page keeps its new width (${clip.clip ? "still of a part" : "still of the page"}, ${wait} ms)`);
+  }
+}, {}, {}, { ...process.env, CHARIOX_KERNEL_BROWSER_HEADLESS: "1" }));
+// Row 1742: a still of one region makes Chrome show the whole page at that region's size for a moment, and the stream of the page
+// gets pictures of it. They ended the video, the page asked for another still, and that one ended the next video too.
+test("Row 1742: a still of a region does not spoil the running video of its page", () => mirrored(
+  '<style>body{margin:0}canvas{position:absolute;left:24px;top:213px;width:480px;height:270px}</style><canvas id="c" width="480" height="270"></canvas><script>const g=document.getElementById("c").getContext("2d");let n=0;(function f(){g.fillStyle=`hsl(${(n++*7)%360},80%,50%)`;g.fillRect(0,0,480,270);requestAnimationFrame(f)})()</script>',
+  async ({ host, tab_id }) => {
+    const { RegionScreencast, ScreencastRegionCapture } = await import("./kernel-browser-screencast-region.mjs"), { BrowserEncoder } = await import("./kernel-browser-webcodecs.mjs"), { regionCodecs } = await import("./kernel-browser-display-admission.mjs");
+    const tab = host.tabs.get(tab_id), { connection, sessionId } = await host.browser.resolvePageTarget(tab.target_id), policy = {}, size = { width: 528, height: 662 };
+    await host.browser.setLayout(tab.target_id, size); await settle(600);
+    const source = new RegionScreencast({ connection, sessionId, tab, ...size, policy, allowed: p => p === policy }), sent = [];
+    const off = connection.subscribe(m => { if (m.method === "Page.screencastFrame" && m.sessionId === sessionId) sent.push(m.params.data); });
+    const region = new ScreencastRegionCapture({ shared: { source, ready: source.start() }, tab, scale: 1, policy, rect: { left: 24, top: 213, width: 480, height: 268 }, allowed: p => p === policy }), frames = [];
+    const encoder = new BrowserEncoder(host.browser, tab.target_id, null, { preferSoftware: true });
+    let capturing = true, stopped = false;
+    const stopCapture = async () => { if (stopped) return; stopped = true; capturing = false; off(); await region.close(); await source.close(); };
+    try {
+      await region.start(); await settle(500); region.subscribe(frame => { if (capturing) frames.push(frame); }); sent.length = 0;
+      for (let i = 0; i < 3; i++) { await connection.send("Page.captureScreenshot", { format: "png", captureBeyondViewport: false, clip: { x: 24, y: 213, width: 480, height: 268, scale: 1 } }, sessionId); await settle(250); }
+      await stopCapture();
+      assert(frames.length > 5, `the video goes on (${frames.length} of ${sent.length})`);
+      let codec = null;
+      for (const candidate of regionCodecs) if (await encoder.probe(candidate)) { codec = candidate; break; }
+      assert(codec, `a product region codec is available (${regionCodecs.join(", ")})`);
+      for (const [i, frame] of frames.entries()) assert((await encoder.encode(frame.data_base64, 2_000_000, i === 0, codec, [], { crop: frame.crop })).data_base64.length > 0);
+      assert(sent.length > frames.length, "fixture: the stills put pictures of another size into the stream");
+    } finally { await stopCapture(); await encoder.close(); }
+  }, {}, {}, { ...process.env, CHARIOX_KERNEL_BROWSER_HEADLESS: "1" }));
 // R1 review 1 (P1): once a screencast region stops moving, its lossless exact still is the region's own crop at the viewer's
 // density (the presenter accepts only css size x DPR), never the whole viewport.
 for (const dpr of [1, 2]) test(`R1: a screencast region at rest gets its exact still at the region's size (viewer DPR${dpr})`, () => mirrored(
@@ -3025,7 +3155,7 @@ test('MP-10/MP-11 M2: mutations during a continuation travel as deltas, never a 
       for(const op of packet.ops){
         if(op.op!=='children')continue;
         let id=0;for(const row of op.nodes){id+=row[0];assert(!seen.has(id),'a node is introduced once');seen.add(id);tail||=row[2]===0&&row[3]==='Last paragraph';appended||=row[2]===0&&row[3]==='Appended paragraph';ticks||=row[2]===0&&/^ t\d+$/.test(row[3]);}
-        if(op.id===main)mainKids=op.children;
+        if(op.id===main){if(op.splice)(mainKids=[...mainKids]).splice(...op.splice,...op.children);else mainKids=op.children;}
       }
     }
     assert(tail,'the continuation reaches the last paragraph');assert(appended,'an insertion under the walked parent arrives');assert(ticks,'changes to finished nodes arrive while it continues');
@@ -3035,7 +3165,31 @@ test('MP-10/MP-11 M2: mutations during a continuation travel as deltas, never a 
     const world=host.mirror.streams.get(subscription_id).world;
     for(let n=0;n<20&&await host.mirror.v2.evaluate(world,`${world.ref}.pending()`);n++)await next(100);
     assert.equal(await host.mirror.v2.evaluate(world,`${world.ref}.pending()`),false,'the continuation settles');
-  }));
+  }, {}, { child_splice: true })); // Row 2007: as the app asks. Whole lists went over the byte limit above.
+
+// Row 2007: every part of a large page, and every later change of a long list, named all children again.
+test('row 2007: a viewer that understands `child_splice` gets each child of a long list once, and the same page', async () => {
+  const html = `<h1>List</h1><ul id="m">${Array.from({ length: 10000 }, (_, i) => `<li class="row"><a href="/w/${(i * 7919 % 100003).toString(36)}">Entry ${i}</a></li>`).join('')}</ul>`;
+  const copy = async options => { const out = {}; await mirrored(html, async ({ next, evaluate, host, subscribe }) => {
+    const v2 = host.mirror.v2, remember = v2.remember; let wire = 0;
+    v2.remember = function (...args) { const bytes = remember.apply(this, args); wire += bytes; return bytes; };
+    const viewer = await subscribe(options), lists = new Map(), first = await viewer.next(), [main] = elements(first).find(([, , attrs]) => attrs.id === 'm');
+    const take = packet => { assert.notEqual(packet.reset, true); assert(!packet.fallback); for (const op of packet.ops) if (op.op === 'children') {
+      if (op.splice) { assert.equal(options.child_splice, true, 'only for a viewer that asked'); const list = [...lists.get(op.id)]; list.splice(...op.splice, ...op.children); lists.set(op.id, list); } else lists.set(op.id, op.children); } };
+    const settled = async () => { const world = host.mirror.streams.get(viewer.subscription_id).world; for (let n = 0; n < 400; n++) { take(await viewer.next(50)); if (!await v2.evaluate(world, `${world.ref}.pending()`)) return; } assert.fail('the page settles'); };
+    await settled(); out.first = wire; assert.equal(lists.get(main).length, 10000, 'the whole list arrived');
+    // Later one entry comes at the end, one in the middle goes, two swap: what a feed or a sorted table does.
+    wire = 0; const before = lists.get(main);
+    await evaluate(`{const m=document.querySelector('#m');m.append(Object.assign(document.createElement('li'),{textContent:'new'}));true}`); await settled(); out.added = wire;
+    assert.equal(lists.get(main).length, 10001); assert.deepEqual(lists.get(main).slice(0, 10000), before);
+    await evaluate(`{const m=document.querySelector('#m');m.children[5000].remove();m.insertBefore(m.children[11],m.children[10]);true}`); await settled();
+    const want = before.filter((_, i) => i !== 5000); [want[10], want[11]] = [want[11], want[10]];
+    assert.deepEqual(lists.get(main).slice(0, 9999), want, 'the order of the page');
+  }); return out; };
+  const [whole, spliced] = [await copy({}), await copy({ child_splice: true })];
+  console.log(`# wire bytes: first copy ${whole.first} whole, ${spliced.first} spliced; one entry added ${whole.added} whole, ${spliced.added} spliced`);
+  assert(spliced.first < whole.first * 0.7, `the first copy: ${JSON.stringify({ whole, spliced })}`); assert(spliced.added < 4096 && spliced.added < whole.added / 4, `one new entry: ${JSON.stringify({ whole, spliced })}`);
+});
 
 test('MP-10 M2: more than 100000 records on nodes the continuation has not reached do not restart it', () => mirrored(
   '<h1>Viewport first</h1><main>' + '<p>middle</p>'.repeat(10001) + '<p>Last paragraph</p></main>', async ({next,evaluate,host,subscription_id}) => {
@@ -3090,26 +3244,28 @@ test('MP-10 M2: a document that grows after an early small snapshot switches to 
     assert(texts(grown).has('Early paint'));assert((await next()).ops.some(op=>op.op==='children'));
   }));
 
+// The input names an element: a scroll of the page itself names none and passes these fences (row 1835).
+// Rows 1835 and 1870 let a scroll or a form choice for an earlier copy pass on purpose: the fence is shown with a focus.
 test('MP-10/MP-11 M2: snapshot preparation fences old inputs before replacing the observer tree',()=>mirrored(
-  '<div style="height:3000px">scrollable</div>',async({next,input,host})=>{
-    const first=await next(),mirror=host.mirror.v2,original=mirror.evaluate.bind(mirror);let enter,release;
+  '<button id="target">Button</button>',async({next,input,host})=>{
+    const first=await next(),target=elements(first).find(([,,attrs])=>attrs.id==='target')[0],mirror=host.mirror.v2,original=mirror.evaluate.bind(mirror);let enter,release;
     const entered=new Promise(r=>enter=r),gate=new Promise(r=>release=r);let held=true;
     mirror.evaluate=async(w,expression,...args)=>{if(held&&expression.endsWith('.snapshot()')){held=false;enter();await gate}return original(w,expression,...args)};
     const reset=next(0,true);
-    try{await entered;await assert.rejects(input(first.sequence,{kind:'scroll_to',node_id:null,x:0,y:10}),/stale mirror input epoch/);}
+    try{await entered;await assert.rejects(input(first.sequence,{kind:'focus',node_id:target}),/stale mirror input epoch/);}
     finally{release();await reset;mirror.evaluate=original}
   }));
 
 test('MP-10/MP-11 M2: a cancelled snapshot stays fenced and the next credit rebuilds its full base',()=>mirrored(
-  '<div style="height:3000px">scrollable</div>',async({next,input,host,subscription_id,generation})=>{
-    const first=await next(),mirror=host.mirror.v2,original=mirror.evaluate.bind(mirror),controller=new AbortController();let enter,release;
+  '<button id="target">Button</button>',async({next,input,host,subscription_id,generation})=>{
+    const first=await next(),target=elements(first).find(([,,attrs])=>attrs.id==='target')[0],mirror=host.mirror.v2,original=mirror.evaluate.bind(mirror),controller=new AbortController();let enter,release;
     const entered=new Promise(r=>enter=r),gate=new Promise(r=>release=r);let held=true;
     mirror.evaluate=async(w,expression,...args)=>{if(held&&expression.endsWith('.snapshot()')){held=false;enter();await gate}return original(w,expression,...args)};
     const reset=host.request({op:'mirror_next',subscription_id,generation,after_sequence:0,drift_nodes:[],wait_ms:0},{signal:controller.signal});
     try{await entered;controller.abort();release();await assert.rejects(reset,/cancel/i);mirror.evaluate=original;
-      await assert.rejects(input(first.sequence,{kind:'scroll_to',node_id:null,x:0,y:10}),/stale mirror input epoch/);
+      await assert.rejects(input(first.sequence,{kind:'focus',node_id:target}),/stale mirror input epoch/);
       const recovered=await next();assert.equal(recovered.reset,true,'a private cancelled snapshot never becomes a delta base');assert(!recovered.fallback);
-      await input(recovered.sequence,{kind:'scroll_to',node_id:null,x:0,y:10});
+      await input(recovered.sequence,{kind:'focus',node_id:elements(recovered).find(([,,attrs])=>attrs.id==='target')[0]});
     }finally{release();await reset.catch(()=>{});mirror.evaluate=original}
   }));
 
@@ -3123,16 +3279,18 @@ test('MP-10 M2: repeated full resnapshots of a large document stay mirrored',()=
   }));
 
 // MP-08/MP-10/MP-11 review #1001: repeated resets must not retain retired control ids.
-test('MP-11: full snapshots retire the old control-shape cache',()=>mirrored('<input id="field"><select><option>one</option></select>',async({host,next,subscription_id,evaluate})=>{
- // Observe the real isolated-world Map calls; every snapshot allocates fresh ids.
- // Install before the subscription observer is created by its first credit.
+test('MP-11: full snapshots retire the old control-shape cache',()=>mirrored('<input id="field"><select><option>one</option></select>',async({host,subscribe,evaluate})=>{
+ // Observe the real isolated-world Map calls. Every snapshot numbers the page anew, so a line put in front moves the ids.
+ // A subscription brings its observer with it, so the viewer that is counted subscribes after the hook is in place.
  const tab=[...host.tabs.values()][0];const {connection,sessionId}=await host.browser.resolvePageTarget(tab.target_id);
  const {frameTree}=await connection.send('Page.getFrameTree',{},sessionId);
  const world=await host.browser.ensureFocusWorld(connection,sessionId,tab.target_id,frameTree.frame);
  const instrument=await connection.send('Runtime.evaluate',{contextId:world.contextId,expression:`(()=>{const NativeMap=Map;globalThis.__shapeMaps=[];globalThis.Map=class extends NativeMap{set(k,v){if(typeof k==='string'&&/^n[0-9]+$/.test(k)&&(v==='text'||v===false)&&!__shapeMaps.includes(this))__shapeMaps.push(this);return super.set(k,v)}};return true})()`,returnByValue:true},sessionId);assert(!instrument.exceptionDetails);
- for(let i=0;i<4;i++)await next(0,i>0);
+ const {next}=await subscribe();for(let i=0;i<4;i++){if(i)await evaluate("document.body.prepend(document.createElement('p'))");await next(0,i>0);}
  const result=await connection.send('Runtime.evaluate',{contextId:world.contextId,expression:"__shapeMaps.filter(m=>[...m.values()].every(v=>v==='text'||v===false)).map(m=>m.size)",returnByValue:true},sessionId);
- assert(!result.exceptionDetails);assert.deepEqual(result.result.value,[2],'only the current input and select ids remain');
+ assert(!result.exceptionDetails);const sizes=result.result.value;assert(sizes.length>0,'the hook sees the cache');
+ // The first viewer may have built its observer after the hook too; each viewer has a cache of its own.
+ assert.deepEqual(sizes,sizes.map(()=>2),'only the current input and select ids remain');
 }));
 
 // r9 hosted drill (GitHub): the site's head style sheets filled the first 128 KiB, so the reset reached the
@@ -4757,6 +4915,41 @@ test('MP-08/MP-10 protocol 629: scrolling ahead during viewport-first continuati
   {},
 ));
 
+// Row 2134: the far rest of a long page. Its text rows, and how often the observer measured an element for them.
+const farRest = async (viewer, packet, onPacket = () => {}) => {
+  const seen = new Map(), take = rows => { for (const row of rows) if (row[2] === 0) seen.set(row[3], seen.size); };
+  take(packet.nodes ?? []);
+  for (let guard = 0; !packet.snapshot_complete && guard < 2000; guard++) {
+    packet = await viewer.next(300); assert.notEqual(packet.reset, true, 'the copy does not start anew'); assert(!packet.fallback);
+    for (const op of packet.ops) if (op.op === 'children') take(op.nodes);
+    await onPacket(seen);
+  }
+  assert.equal(packet.snapshot_complete, true, 'the rest arrives whole');
+  return seen;
+};
+test('row 2134: the far entries of a long list arrive without measuring every waiting one for each one sent', () => mirrored(
+  `<h1>List</h1><ul>${Array.from({ length: 4000 }, (_, i) => `<li>entry ${i}</li>`).join('')}</ul>`, async ({ host, subscribe }) => {
+    const viewer = await subscribe({ viewport_first: true }), first = await viewer.next();
+    assert.equal(first.snapshot_viewport_complete, true); assert.equal(first.snapshot_complete, false, 'the far entries follow');
+    const { connection, sessionId, contextId } = host.mirror.streams.get(viewer.subscription_id).world;
+    const inWorld = async expression => { const reply = await connection.send('Runtime.evaluate', { contextId, expression, returnByValue: true }, sessionId); assert(!reply.exceptionDetails); return reply.result.value; };
+    await inWorld(`{const read=Element.prototype.getBoundingClientRect;globalThis.__rects=0;Element.prototype.getBoundingClientRect=function(){globalThis.__rects++;return read.call(this)}};true`);
+    const seen = await farRest(viewer, first), rects = await inWorld('__rects');
+    assert.deepEqual([...seen.keys()].filter(text => /^entry \d+$/.test(text)), Array.from({ length: 4000 }, (_, i) => `entry ${i}`), 'every entry once, the nearest first');
+    assert(rects < 4000 * 40, `measured ${rects} times for 4000 entries`);
+  }));
+
+test('row 2134: a pane scrolled while the far rest streams gets what it shows next', () => mirrored(
+  `<style>*{margin:0}#pane{height:300px;overflow:auto}li{height:30px}</style><div id="pane"><ul>${Array.from({ length: 6000 }, (_, i) => `<li>entry ${i}</li>`).join('')}</ul></div>`, async ({ subscribe, evaluate }) => {
+    const viewer = await subscribe({ viewport_first: true }), first = await viewer.next();
+    assert.equal(first.snapshot_complete, false, 'the far entries follow');
+    let before = null;
+    const seen = await farRest(viewer, first, async seen => { if (before !== null) return; before = -1; await evaluate(`new Promise(done=>{const pane=document.getElementById('pane');pane.addEventListener('scroll',()=>setTimeout(()=>done(true),0),{once:true});pane.scrollTop=5000*30})`); before = seen.size; });
+    assert(seen.get('entry 5005') >= before, 'the pane was scrolled before its entry was sent');
+    assert(seen.get('entry 5005') - before < 600, `the shown entry came ${seen.get('entry 5005') - before} entries after the scroll`);
+    assert.equal(seen.size >= 6000, true);
+  }));
+
 test('MP-08/MP-10/MP-11: decoded same-origin Shadow DOM <img> falls back to element pixel readback when response body is evicted and uncacheable, without leaking tainted cross-origin pixels', async () => {
   const rgba = (w, h, r, g, b) => {
     const buf = Buffer.alloc(w * h * 4);
@@ -5033,6 +5226,16 @@ test('Row 1449: <link rel="preload" as="style"> and alternate stylesheet links m
     '/shadow.css': { type: 'text/css', body: '.sh { color: rgb(12, 34, 56); }' },
   },
 ));
+
+test('Row 1449: sizes="auto" travels as the layout rule it is, also when a script sets or removes it', () => mirrored(
+  '<img id="wp" loading="lazy" sizes="auto, 600px" src="/a.svg" width="668" height="375"><img id="fixed" loading="lazy" sizes="600px" src="/a.svg"><img id="later" loading="lazy" src="/a.svg" chariox-sizes="auto">', async ({ next, evaluate }) => {
+    const images = rows((await next()).nodes).filter(row => row.tag === 'img'), ids = new Map(images.map(row => [row.id, row.attrs.id]));
+    const sizes = Object.fromEntries(images.map(row => [row.attrs.id, row.attrs['chariox-sizes'] ?? null]));
+    assert.deepEqual(sizes, { wp: 'auto,', fixed: null, later: null }, 'the start the selectors read; a page cannot write the inert name itself');
+    await evaluate("document.querySelector('#wp').sizes = '300px'; document.querySelector('#later').sizes = 'auto'");
+    for (let i = 0; i < 20 && (sizes.wp !== null || sizes.later === null); i++) for (const op of (await next(200)).ops) if (op.op === 'attr' && op.name === 'chariox-sizes') sizes[ids.get(op.id)] = op.value;
+    assert.deepEqual(sizes, { wp: null, fixed: null, later: 'auto' });
+  }, { '/a.svg': { type: 'image/svg+xml', body: '<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="674"/>' } }));
 
 test('Row 1449: sizes="auto" resolves DPR 2 candidates and chariox-density per HTML spec (eager fallback, case-insensitive AUTO, media-conditioned auto, border-box & transformed content-box)', () => mirrored(
   '<img id="eAuto" width="100" height="50" style="width:100px" sizes="auto, (max-width: 800px) 100vw, 400px" srcset="/e-100.svg 100w, /e-1280.svg 1280w, /e-2560.svg 2560w">' +
@@ -7573,3 +7776,186 @@ test('Row 1449: author attribute mutation activating an initially pruned selecto
     },
   );
 });
+
+// Row 1768: Chrome answers nothing for a page that is on its way to a slow next one. What was typed meanwhile was parked, counted
+// as typed for its viewer and dropped with the old page. It is refused at once now: its viewer keeps it and brings it again.
+const leavingPage = '<a id="go" href="/slow">go on</a><input id="f" autofocus>';
+const beginLeaving = async ({ next, evaluate, requested }) => {
+  const snapshot = await next(), [field] = elements(snapshot).find(([, tag]) => tag === "input");
+  await evaluate("setTimeout(() => document.querySelector('#go').click(), 0)");
+  for (let i = 0; i < 200 && !requested.includes("/slow"); i++) await settle(10);
+  return { snapshot, field };
+};
+const timed = async work => { const at = performance.now(); const outcome = await work.then(() => "taken", error => hostFailureMessage(error)); return { outcome, ms: performance.now() - at }; };
+test("Row 1768: while a slow next page loads typing is refused at once, a passing pointer costs nothing and a new address goes at once", () => mirrored(leavingPage, async context => {
+  const { snapshot, field } = await beginLeaving(context), { input, host, tab_id, generation } = context;
+  for (const action of [{ kind: "text", node_id: field, text: "Z" }, { kind: "key", key: "Enter" }, { kind: "click", node_id: field, x: 5, y: 5 }]) {
+    const { outcome, ms } = await timed(input(snapshot.sequence, action));
+    assert.match(outcome, /mirror_policy_stale/, `${action.kind}: the viewer reads that it reached no page`); assert.ok(ms < 1500, `${action.kind} was answered in ${ms} ms`);
+  }
+  const move = await timed(input(snapshot.sequence, { kind: "move", node_id: field, x: 5, y: 5 }));
+  assert.equal(move.outcome, "taken"); assert.ok(move.ms < 1500, `a move was answered in ${move.ms} ms`);
+  assert.equal(host.busyInputs.parked("adapter"), 0);
+  const at = performance.now(), origin = new URL(host.tabs.get(tab_id).url).origin;
+  await host.request({ op: "navigate", tab_id, generation, url: `${origin}/elsewhere` });
+  for (let i = 0; i < 200 && await context.evaluate("location.pathname").catch(() => "") !== "/elsewhere"; i++) await settle(20);
+  assert.ok(performance.now() - at < 3000, `the new address was there after ${performance.now() - at} ms`);
+  assert.equal(await context.evaluate("document.querySelector('input').value"), "", "nothing leaks into the next page by itself");
+}, { "/slow": { type: "text/html", body: "<!doctype html><title>next</title><input autofocus>", delay_ms: 30000 }, "/elsewhere": { type: "text/html", body: "<!doctype html><title>elsewhere</title><input autofocus>" } }));
+test("Row 1768: after a load that comes to nothing the page that stays takes the repeated typing once, and so after a second one", () => mirrored(leavingPage, async context => {
+  const { snapshot, field } = await beginLeaving(context), { input, evaluate, requested } = context;
+  const repeat = async text => { let refusals = 0; for (let i = 0; i < 60; i++) { const { outcome } = await timed(input(snapshot.sequence, { kind: "text", node_id: field, text })); if (outcome === "taken") return refusals; refusals++; await settle(250); } return -1; };
+  assert.ok(await repeat("Z") > 0, "refused while the page may still go away, then taken");
+  assert.equal(await evaluate("document.querySelector('#f').value"), "Z");
+  requested.length = 0; await evaluate("setTimeout(() => document.querySelector('#go').click(), 0)"); for (let i = 0; i < 200 && !requested.includes("/slow"); i++) await settle(10);
+  assert.ok(await repeat("q") > 0); assert.equal(await evaluate("document.querySelector('#f').value"), "Zq");
+}, { "/slow": { type: "text/html", body: "", status: 204, delay_ms: 4000 } }));
+test("Row 1768: a page that stayed after a load that came to nothing and is busy for 8 s later keeps typing, each letter once", () => mirrored(leavingPage, async context => {
+  const { snapshot, field } = await beginLeaving(context), { input, evaluate, host } = context, type = text => timed(input(snapshot.sequence, { kind: "text", node_id: field, text }));
+  for (let i = 0; i < 40 && (await type("a")).outcome !== "taken"; i++) await settle(250);
+  assert.equal(await evaluate("document.querySelector('#f').value"), "a", "the page that stays takes typing again");
+  await evaluate("setTimeout(() => { for (const end = Date.now() + 8000; Date.now() < end;); }, 0)"); await settle(100);
+  const first = await type("b"), second = await type("c");
+  assert.deepEqual([first.outcome, second.outcome], ["taken", "taken"], "kept for the page, not refused again and again"); assert.ok(second.ms < 1500, `the letter behind it waited ${second.ms} ms`);
+  for (let i = 0; i < 200 && host.busyInputs.parked("adapter"); i++) await settle(50);
+  assert.equal(await evaluate("document.querySelector('#f').value"), "abc");
+}, { "/slow": { type: "text/html", body: "", status: 204, delay_ms: 2000 } }));
+test("Row 1768: a closed connection does not count as a page that is being left", () => mirrored(leavingPage, async context => {
+  await beginLeaving(context);
+  const { host, tab_id } = context, command = { tab_id, document_id: host.tabs.get(tab_id).document_id, input: { kind: "mirror", action: { kind: "text", text: "Z" } } };
+  assert.equal(await host.leaving(command), true);
+  const { connection } = host.browser; host.browser.connection = { isOpen: () => false };
+  try { assert.equal(await host.leaving(command), false); } finally { host.browser.connection = connection; }
+}, { "/slow": { type: "text/html", body: "<!doctype html><title>next</title>", delay_ms: 6000 } }));
+// Row 1835: a scroll waited for that page too, 5 s, and everything else in the Browser behind it.
+const tallLeavingPage = `${leavingPage}<div style="height:4000px">tall</div>`;
+const held = host => [...host.busyInputs.queues.values()].reduce((count, queue) => count + queue.entries.length, 0);
+test("Row 1835: scrolling a page that is being left is answered at once and holds nothing up", () => mirrored(tallLeavingPage, async context => {
+  const { snapshot, field } = await beginLeaving(context), { input, host, tab_id, generation } = context;
+  for (const y of [100, 200, 300]) { const { outcome, ms } = await timed(input(snapshot.sequence, { kind: "scroll_to", node_id: null, x: 0, y })); assert.equal(outcome, "taken"); assert.ok(ms < 1500, `a scroll was answered in ${ms} ms`); }
+  assert.equal(held(host), 1, "only the newest place waits");
+  assert.match((await timed(input(snapshot.sequence, { kind: "text", node_id: field, text: "Z" }))).outcome, /mirror_policy_stale/, "typing still goes back to its viewer");
+  const at = performance.now(), origin = new URL(host.tabs.get(tab_id).url).origin;
+  await host.request({ op: "navigate", tab_id, generation, url: `${origin}/elsewhere` });
+  for (let i = 0; i < 200 && await context.evaluate("location.pathname").catch(() => "") !== "/elsewhere"; i++) await settle(20);
+  assert.ok(performance.now() - at < 3000, `the new address was there after ${performance.now() - at} ms`);
+  for (let i = 0; i < 60 && held(host); i++) await settle(50);
+  assert.equal(held(host), 0); assert.equal(await context.evaluate("scrollY"), 0, "the next page stands at its top");
+}, { "/slow": { type: "text/html", body: "<!doctype html><title>next</title>", delay_ms: 30000 }, "/elsewhere": { type: "text/html", body: '<!doctype html><title>elsewhere</title><div style="height:4000px">tall</div>' } }));
+// A scroll and a form choice both wait for the page in Tab A while its next page takes 30 s.
+const leavingForm = `${leavingPage}<input id="c" type="checkbox"><div style="height:4000px">tall</div>`;
+const holdBoth = async context => {
+  const { input, host, next, evaluate, requested } = context; let snapshot, fields = [];
+  for (let i = 0; i < 100 && fields.length < 2; i++) { snapshot = await next(0, true); fields = snapshot.nodes ? elements(snapshot).filter(([, tag]) => tag === "input") : []; }
+  await evaluate("setTimeout(() => document.querySelector('#go').click(), 0)"); for (let i = 0; i < 200 && !requested.includes("/slow"); i++) await settle(10);
+  const [box] = fields[1];
+  for (const action of [{ kind: "scroll_to", node_id: null, x: 0, y: 300 }, { kind: "set", node_id: box, checked: true }]) { const { outcome, ms } = await timed(input(snapshot.sequence, action)); assert.equal(outcome, "taken"); assert.ok(ms < 1500, `${action.kind} was answered in ${ms} ms`); }
+  assert.equal(held(host), 2);
+};
+const slowNext = { "/slow": { type: "text/html", body: "<!doctype html><title>next</title>", delay_ms: 30000 } };
+test("Row 1835: what waits for a page being left in one Tab holds up neither another Tab nor its state", () => mirrored(leavingForm, async context => {
+  const { host, tab_id } = context, origin = new URL(host.tabs.get(tab_id).url).origin;
+  await context.next(); const other = await host.request({ op: "open", url: `${origin}/other` }), generation = other.generation;
+  await host.request({ op: "show_tab", tab_id, generation }).catch(() => {});
+  await holdBoth(context);
+  const state = await timed(host.request({ op: "state" }).then(reply => assert.equal(reply.parked_input, undefined))); assert.equal(state.outcome, "taken"); assert.ok(state.ms < 1500, `the state was read in ${state.ms} ms`);
+  await host.request({ op: "show_tab", tab_id: other.tab_id, generation }).catch(() => {});
+  const { subscription_id } = await host.request({ op: "mirror_subscribe", tab_id: other.tab_id, generation, device_scale_factor: 1, wire: 2 });
+  const packet = await host.request({ op: "mirror_next", subscription_id, generation, after_sequence: 0, drift_nodes: [], wait_ms: 0 });
+  const copy = packet.encoding === "deflate" ? JSON.parse(inflateRawSync(Buffer.from(packet.packet_base64, "base64"), { finishFlush: zlib.Z_SYNC_FLUSH })) : packet, [button] = elements(copy).find(([, tag]) => tag === "button");
+  const read = async expression => { const { connection, sessionId } = await host.browser.resolvePageTarget(host.tabs.get(other.tab_id).target_id); return (await connection.send("Runtime.evaluate", { expression, returnByValue: true }, sessionId)).result.value; };
+  const click = await timed(host.request({ op: "input", tab_id: other.tab_id, generation, document_id: host.tabs.get(other.tab_id).document_id, input: { kind: "mirror", subscription_id, sequence: packet.sequence, action: { kind: "click", node_id: button, x: 5, y: 5 } } }));
+  assert.equal(click.outcome, "taken"); assert.ok(click.ms < 2500, `the click was answered in ${click.ms} ms`);
+  assert.equal(await read("document.title"), "clicked", "and it is done, not only noted"); assert.equal(held(host), 2, "the first Tab still waits");
+}, { ...slowNext, "/other": { type: "text/html", body: '<!doctype html><title>other</title><button onclick="document.title=\'clicked\'">press</button>' } }));
+test("Row 1835: Back leaves a page that is being left at once, whatever waits for that page", () => mirrored(leavingForm, async context => {
+  const { host, tab_id, generation, evaluate } = context, origin = new URL(host.tabs.get(tab_id).url).origin, at = async path => { for (let i = 0; i < 250 && await evaluate("location.pathname + document.readyState").catch(() => "") !== `${path}complete`; i++) await settle(20); assert.equal(await evaluate("location.pathname"), path); };
+  await host.request({ op: "navigate", tab_id, generation, url: `${origin}/before` }); await at("/before");
+  await host.request({ op: "navigate", tab_id, generation, url: `${origin}/` }); await at("/");
+  await holdBoth(context);
+  const started = performance.now(), back = await timed(host.request({ op: "input", tab_id, generation, input: { kind: "key", key: "BrowserBack" } }));
+  assert.equal(back.outcome, "taken"); await at("/before"); assert.ok(performance.now() - started < 4000, `the page before was there after ${performance.now() - started} ms`);
+  for (let i = 0; i < 60 && held(host); i++) await settle(50); assert.equal(held(host), 0, "nothing waits for a page that is gone");
+}, { ...slowNext, "/before": { type: "text/html", body: "<!doctype html><title>before</title>" } }));
+test("Row 1835: a scroll kept while the page was being left still counts when the copy was rebuilt meanwhile", () => mirrored(tallLeavingPage, async context => {
+  const { snapshot } = await beginLeaving(context), { input, evaluate, host } = context, stream = [...host.mirror.streams.values()][0];
+  assert.equal((await timed(input(snapshot.sequence, { kind: "scroll_to", node_id: null, x: 0, y: 300 }))).outcome, "taken");
+  stream.resetAt = stream.issued + 1; // what an observation does that got no answer for 5 s
+  const at = performance.now(); while (performance.now() - at < 9000 && await evaluate("scrollY") !== 300) await settle(50);
+  assert.equal(await evaluate("scrollY"), 300); assert.ok(snapshot.sequence < stream.resetAt);
+  assert.equal(host.busyInputs.parked("adapter"), 0);
+}, { "/slow": { type: "text/html", body: "", status: 204, delay_ms: 3000 } }));
+
+// Row 1870: a rebuilt copy numbers its elements anew. A scroll inside the page or a form choice still means the element its viewer saw.
+const listForm = '<div id="list" style="height:80px;width:200px;overflow:auto"><div style="height:2000px">long</div></div><p id="around"><select id="s"><option>one<option>two<option>three</select></p><input id="c" type="date"><input id="d" type="date">';
+const byId = (snapshot, id) => elements(snapshot).find(([, , attrs]) => attrs.id === id)[0];
+const scrollOf = async (next, id) => { for (let i = 0; i < 20; i++) { const op = (await next(200)).ops?.findLast(op => op.op === "scroll" && op.id === id); if (op) return op.scroll; } };
+const chosen = 'JSON.stringify([document.querySelector("#list")?.scrollTop, document.querySelector("#s")?.selectedIndex, document.querySelector("#c")?.value, document.querySelector("#d")?.value])';
+test("Row 1870: a scroll in a list and a form choice from before a rebuilt copy reach the same elements", () => mirrored(listForm, async ({ next, input, evaluate }) => {
+  const first = await next(0, true), [list, select, day] = ["list", "s", "c"].map(id => byId(first, id));
+  await evaluate("document.body.prepend(...Array.from({ length: 7 }, () => document.createElement('hr')))");
+  const second = await next(0, true); assert.notEqual(byId(second, "list"), list, "the numbers moved"); const now = byId(second, "list");
+  for (const action of [{ kind: "scroll_to", node_id: list, x: 0, y: 500 }, { kind: "set", node_id: select, selected_index: 2 }, { kind: "set", node_id: day, value: "2026-01-02" }]) assert.equal((await timed(input(first.sequence, action))).outcome, "taken", action.kind);
+  assert.equal(await evaluate(chosen), '[500,2,"2026-01-02",""]');
+  assert.notEqual((await timed(input(first.sequence, { kind: "text", node_id: day, text: "x" }))).outcome, "taken", "typing still needs the copy of now");
+  assert.deepEqual(await scrollOf(next, now), [0, 500], "the rebuilt copy, made before the scroll, is told of it");
+}));
+test("Row 1870: a scroll of the whole page from before a rebuilt copy is shown in that copy too", () => mirrored('<div style="height:4000px">tall</div>', async ({ next, input, evaluate }) => {
+  const first = await next(0, true); await next(0, true);
+  assert.equal((await timed(input(first.sequence, { kind: "scroll_to", node_id: null, x: 0, y: 300 }))).outcome, "taken"); assert.equal(await evaluate("scrollY"), 300);
+  let scroll; for (let i = 0; i < 20 && scroll?.[1] !== 300; i++) scroll = (await next(200)).scroll;
+  assert.deepEqual(scroll, [0, 300]);
+}));
+for (const [what, change] of [["is gone", "document.querySelector('#s').remove()"], ["stands inside other elements", "document.body.append(document.querySelector('#s'))"], ["was replaced by one that looks the same", "document.querySelector('#s').replaceWith(document.querySelector('#s').cloneNode(true))"]])
+  test(`Row 1870: a form choice from before a rebuilt copy is refused when its element ${what}`, () => mirrored(listForm, async ({ next, input, evaluate }) => {
+    const first = await next(0, true), select = byId(first, "s");
+    await evaluate(change); await next(0, true);
+    assert.notEqual((await timed(input(first.sequence, { kind: "set", node_id: select, selected_index: 2 }))).outcome, "taken");
+    await settle(4500); assert.equal(await evaluate("document.querySelector('#s')?.selectedIndex ?? 0"), 0);
+  }));
+const refill = labels => `(() => { const s = document.querySelector("#s"); s.replaceChildren(...${JSON.stringify(labels)}.map(label => new Option(label))); })()`;
+for (const [what, change, taken] of [
+  ["whose options were refilled with others", refill(["one", "two", "four"]), false], ["whose options stand in another order", refill(["three", "one", "two"]), false],
+  ["whose option got another text", "document.querySelector('#s').options[2].firstChild.data = 'four'", false], ["whose options were built again with the same words", refill(["one", "two", "three"]), true],
+]) test(`Row 1870: a choice from before a rebuilt copy, in a list ${what}, is ${taken ? "taken" : "refused"}`, () => mirrored(listForm, async ({ next, input, evaluate }) => {
+  const first = await next(0, true), select = byId(first, "s"), pick = { kind: "set", node_id: select, selected_index: 2 };
+  await evaluate(change); await next(0, true);
+  assert.equal((await timed(input(first.sequence, pick))).outcome === "taken", taken); assert.equal(await evaluate("document.querySelector('#s').selectedIndex"), taken ? 2 : 0);
+}));
+test("Row 1870: a choice from before a rebuilt copy is refused when its list had changed before that, after the viewer looked", () => mirrored(listForm, async ({ next, input, evaluate }) => {
+  const first = await next(0, true); await evaluate(refill(["one", "two", "four"]));
+  for (let i = 0; i < 20 && !(await next(200)).ops.some(op => op.op === "children"); i++);
+  await next(0, true);
+  assert.notEqual((await timed(input(first.sequence, { kind: "set", node_id: byId(first, "s"), selected_index: 2 }))).outcome, "taken"); assert.equal(await evaluate("document.querySelector('#s').selectedIndex"), 0);
+}));
+test("Row 1870: a scroll in a list and a choice below the fold are kept before the rebuilt copy has reached them", () => mirrored(`${Array.from({ length: 400 }, (_, i) => `<div><p>paragraph ${i}</p><p><b>more</b> of it</p></div>`).join("")}<div><div>${listForm}</div></div>`, async ({ next, input, evaluate }) => {
+  const ids = {}, find = nodes => { for (const [id, , attrs] of elements({ nodes })) if (["list", "s"].includes(attrs?.id)) ids[attrs.id] = id; };
+  let packet = await next(0, true); find(packet.nodes);
+  for (let i = 0; i < 200 && !(ids.list && ids.s && packet.snapshot_complete); i++) { packet = await next(200); for (const op of packet.ops) if (op.op === "children") find(op.nodes); }
+  const { list, s: select } = ids; assert.ok(list && select, "the viewer saw both"); delete ids.list; delete ids.s;
+  const second = await next(0, true); find(second.nodes); assert.deepEqual(ids, {}, "the rebuilt copy starts without them");
+  for (const action of [{ kind: "scroll_to", node_id: list, x: 0, y: 500 }, { kind: "set", node_id: select, selected_index: 2 }]) assert.equal((await timed(input(packet.sequence, action))).outcome, "taken", action.kind);
+  assert.equal(await evaluate(chosen), '[500,2,"",""]');
+  let scroll; const look = nodes => { for (const { id, extra } of viewportRows(nodes)) if (id === ids.list && extra.scroll) scroll = extra.scroll; };
+  for (let i = 0; i < 200 && !scroll; i++) { packet = await next(200); for (const op of packet.ops) { if (op.op === "children") { find(op.nodes); look(op.nodes); } if (op.op === "scroll" && op.id === ids.list) scroll = op.scroll; } }
+  assert.deepEqual(scroll, [0, 500], "and shows the list where it stands");
+}, {}, { viewport_first: true }));
+test("Row 1870: what was scrolled and chosen while a next page took 12 s and did not come is there afterwards", () => mirrored(`<a id="go" href="/slow">go on</a>${listForm}`, async context => {
+  const { next, input, evaluate, requested, host } = context, snapshot = await next(0, true), [list, select, day] = ["list", "s", "c"].map(id => byId(snapshot, id));
+  await evaluate("setTimeout(() => document.querySelector('#go').click(), 0)"); for (let i = 0; i < 200 && !requested.includes("/slow"); i++) await settle(10);
+  for (const action of [{ kind: "scroll_to", node_id: list, x: 0, y: 500 }, { kind: "set", node_id: select, selected_index: 2 }, { kind: "set", node_id: day, value: "2026-01-02" }]) { const { outcome, ms } = await timed(input(snapshot.sequence, action)); assert.equal(outcome, "taken", action.kind); assert.ok(ms < 1500, `${action.kind} was answered in ${ms} ms`); }
+  let resets = 0; const until = performance.now() + 25000;
+  while (performance.now() < until && await Promise.race([evaluate(chosen), settle(500)]) !== '[500,2,"2026-01-02",""]') { const packet = await next(100).catch(() => null); if (packet?.reset) resets++; await settle(100); }
+  assert.equal(await evaluate(chosen), '[500,2,"2026-01-02",""]'); assert.equal(host.busyInputs.parked("adapter"), 0);
+  assert.ok(resets > 0 || snapshot.sequence < [...host.mirror.streams.values()][0].resetAt, "the copy was rebuilt meanwhile");
+}, { "/slow": { type: "text/html", body: "", status: 204, delay_ms: 12000 } }));
+
+test("Row 1835: after a load that comes to nothing the page that stays stands where it was scrolled to, and so after a second one", () => mirrored(tallLeavingPage, async context => {
+  const { snapshot, field } = await beginLeaving(context), { input, evaluate, requested, host } = context, to = y => timed(input(snapshot.sequence, { kind: "scroll_to", node_id: null, x: 0, y }));
+  const stands = async y => { const at = performance.now(); while (performance.now() - at < 9000) { if (await evaluate("scrollY") === y) return true; await settle(50); } return false; };
+  for (const y of [100, 300]) { const { outcome, ms } = await to(y); assert.equal(outcome, "taken"); assert.ok(ms < 1500, `a scroll was answered in ${ms} ms`); }
+  assert.ok(await stands(300), "the newest place arrives once the page answers again");
+  requested.length = 0; await evaluate("setTimeout(() => document.querySelector('#go').click(), 0)"); for (let i = 0; i < 200 && !requested.includes("/slow"); i++) await settle(10);
+  assert.ok((await to(700)).ms < 1500); assert.ok(await stands(700));
+  assert.equal(host.busyInputs.parked("adapter"), 0); assert.equal((await timed(input(snapshot.sequence, { kind: "text", node_id: field, text: "a" }))).outcome, "taken"); assert.equal(await evaluate("document.querySelector('#f').value"), "a");
+}, { "/slow": { type: "text/html", body: "", status: 204, delay_ms: 3000 } }));

@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-FileCopyrightText: Chariox contributors
+# SPDX-License-Identifier: AGPL-3.0-only
 # Build pinned, LGPL-clean libavcodec/libavutil (with VAAPI h264_vaapi and V4L2 M2M h264_v4l2m2m
 # hardware encoders plus H.264 decoder) plus pinned MIT-licensed libva, libva-drm, and libdrm for
 # Chariox Linux releases.
@@ -277,6 +279,12 @@ for soname in "$avcodec_soname" "$avutil_soname" "$libva_soname" "$libva_drm_son
   cp -L "$work/stage/lib/$soname" "$output/lib/$soname"
 done
 
+# "make install" takes the function names out. scripts/check-program-processor.mjs needs them to see which function asks for the
+# processor first, so the same libraries with their names stand beside the ones we hand out.
+mkdir -p "$output/with-names"
+cp "$work/src/ffmpeg/libavcodec/$avcodec_soname" "$work/src/ffmpeg/libavutil/$avutil_soname" \
+  "$output/lib/$libva_soname" "$output/lib/$libva_drm_soname" "$output/lib/$libdrm_soname" "$output/with-names/"
+
 # Ship LGPL-2.1 license text, MIT VAAPI/DRM license text, and source/build notice beside the bundled libraries.
 cp "$work/src/ffmpeg/COPYING.LGPLv2.1" "$output/lib/COPYING.LGPLv2.1"
 grep -q 'GNU LESSER GENERAL PUBLIC LICENSE' "$output/lib/COPYING.LGPLv2.1" \
@@ -365,14 +373,15 @@ check_rpath_and_needed() {
   done <<< "$actual"
 }
 
-libdrm_needed=("libc.so.6" "libm.so.6")
-# Ubuntu arm64 builds with the stack protector reading __stack_chk_guard from the loader, so libdrm needs it there.
-if [[ $(uname -m) == aarch64 ]]; then libdrm_needed+=("ld-linux-aarch64.so.1"); fi
-check_rpath_and_needed "$libdrm_soname" "${libdrm_needed[@]}"
-check_rpath_and_needed "$libva_soname" "libc.so.6" "libdl.so.2"
-check_rpath_and_needed "$libva_drm_soname" "$libva_soname" "$libdrm_soname" "libc.so.6" "libdl.so.2"
-check_rpath_and_needed "$avutil_soname" "$libva_soname" "$libva_drm_soname" "$libdrm_soname" "libc.so.6" "libm.so.6" "libpthread.so.0" "libdl.so.2"
-check_rpath_and_needed "$avcodec_soname" "$avutil_soname" "$libva_soname" "libc.so.6" "libm.so.6" "libpthread.so.0"
+# On arm64 the stack protector reads __stack_chk_guard from the loader, so a library compiled with it needs the loader.
+# libva's own build turns the protector on; Ubuntu's compiler, which builds the release, turns it on for all five.
+arm64_loader=()
+if [[ $(uname -m) == aarch64 ]]; then arm64_loader=("ld-linux-aarch64.so.1"); fi
+check_rpath_and_needed "$libdrm_soname" "libc.so.6" "libm.so.6" "${arm64_loader[@]}"
+check_rpath_and_needed "$libva_soname" "libc.so.6" "libdl.so.2" "${arm64_loader[@]}"
+check_rpath_and_needed "$libva_drm_soname" "$libva_soname" "$libdrm_soname" "libc.so.6" "libdl.so.2" "${arm64_loader[@]}"
+check_rpath_and_needed "$avutil_soname" "$libva_soname" "$libva_drm_soname" "$libdrm_soname" "libc.so.6" "libm.so.6" "libpthread.so.0" "libdl.so.2" "${arm64_loader[@]}"
+check_rpath_and_needed "$avcodec_soname" "$avutil_soname" "$libva_soname" "libc.so.6" "libm.so.6" "libpthread.so.0" "${arm64_loader[@]}"
 
 grep -aFq "$va_drivers_path" "$output/lib/$libva_soname" \
   || { echo "build-ffmpeg: $libva_soname missing multi-distro VA_DRIVERS_PATH" >&2; exit 1; }

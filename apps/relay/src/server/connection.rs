@@ -14,7 +14,7 @@ use crate::auth::{RelayAction, RelayAuthVerifier, VerifiedRelayIdentity};
 use crate::meter::{ConnectionMeter, Direction, UsageMeter, CONTROL_SCOPE, DISPLAY_TUNNEL_SCOPE};
 use crate::protocol::{
     RelayConnectionRole, RelayEnvelope, RelayError, RelayMetadataQuery,
-    MINIMUM_KERNEL_REGISTRATION_PROTOCOL,
+    MINIMUM_KERNEL_REGISTRATION_PROTOCOL, TARGET_NOT_CONNECTED_CODE,
 };
 use crate::registry::{
     ActiveEventRoute, ActiveSubscription, DaemonKey, DisplayStreamEvent, PeerHandle,
@@ -1105,7 +1105,7 @@ pub(crate) async fn handle_connection_with_turn(
                                         from_daemon_id: String::new(),
                                         encrypted_response: None,
                                         error: Some(relay_error(
-                                            "target_not_connected",
+                                            TARGET_NOT_CONNECTED_CODE,
                                             "target daemon is not connected to relay",
                                             true,
                                         )),

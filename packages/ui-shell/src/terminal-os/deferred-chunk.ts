@@ -12,9 +12,86 @@ export type DeferredChunk<M> = {
   readonly subscribe: (wake: () => void) => () => void
 }
 
-export function deferredChunk<M extends object>(scope: string, importChunk: () => Promise<M>): DeferredChunk<M> {
+const CHUNK_FETCH_FAILURE = /Failed to fetch dynamically imported module|Importing a module script failed|error loading dynamically imported module/i
+const CHUNK_RETRY_DELAYS_MS = [300, 700] as const
+
+function isChunkFetchFailure(error: unknown): error is TypeError {
+  return error instanceof TypeError && CHUNK_FETCH_FAILURE.test(error.message)
+}
+
+function sameOriginFailedChunkUrl(error: TypeError, currentOrigin: string | undefined): string | null {
+  if (!currentOrigin) return null
+  const match = error.message.match(/https?:\/\/[^\s'"]+/)
+  if (!match) return null
+  const raw = match[0].replace(/[),.;]+$/, "")
+  try {
+    const parsed = new URL(raw)
+    if (parsed.origin !== currentOrigin) return null
+    parsed.searchParams.delete("load_retry")
+    return parsed.href
+  } catch {
+    return null
+  }
+}
+
+let nextLoadRetryToken = 1
+
+function defaultModuleOrigin(): string | undefined {
+  try {
+    const parsed = new URL(import.meta.url)
+    return parsed.protocol === "http:" || parsed.protocol === "https:" ? parsed.origin : undefined
+  } catch {
+    return undefined
+  }
+}
+
+function withRetryQuery(url: string, token: number): string {
+  const hash = url.indexOf("#")
+  const address = hash < 0 ? url : url.slice(0, hash)
+  const fragment = hash < 0 ? "" : url.slice(hash)
+  return `${address}${address.includes("?") ? "&" : "?"}load_retry=${token}${fragment}`
+}
+
+/** Retries a transient chunk fetch failure quietly before failing. When the browser names a same-origin module URL, cache-busting bypasses Chrome's cached failed module-map entry. */
+export async function loadDeferredChunkWithRetry<M extends object>(
+  importChunk: () => Promise<M>,
+  options: {
+    readonly delaysMs?: readonly number[]
+    readonly wait?: (ms: number) => Promise<void>
+    readonly importUrl?: (url: string) => Promise<M>
+    readonly origin?: string | undefined
+    readonly nextToken?: () => number
+  } = {},
+): Promise<M> {
+  const delays = options.delaysMs ?? CHUNK_RETRY_DELAYS_MS
+  const wait = options.wait ?? (ms => new Promise<void>(resolve => setTimeout(resolve, ms)))
+  const importUrl = options.importUrl ?? ((url: string) => import(/* @vite-ignore */ url) as Promise<M>)
+  const origin = "origin" in options ? options.origin : defaultModuleOrigin()
+  const nextToken = options.nextToken ?? (() => nextLoadRetryToken++)
+  let lastError: unknown
+  let retryUrl: string | null = null
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return attempt === 0 || !retryUrl
+        ? await importChunk()
+        : await importUrl(withRetryQuery(retryUrl, nextToken()))
+    } catch (error) {
+      lastError = error
+      if (!isChunkFetchFailure(error) || attempt >= delays.length) throw lastError
+      retryUrl ??= sameOriginFailedChunkUrl(error, origin)
+      await wait(delays[attempt]!)
+    }
+  }
+}
+
+export function deferredChunk<M extends object>(
+  scope: string,
+  importChunk: () => Promise<M>,
+  wrap?: (loading: Promise<M>) => Promise<M>,
+): DeferredChunk<M> {
   let state: DeferredChunkState<M> = "loading"
   let chunk: Promise<M> | undefined
+  let nextRetryToken = 1
   const waiting = new Set<() => void>()
   const settle = (next: DeferredChunkState<M>) => {
     state = next
@@ -22,13 +99,16 @@ export function deferredChunk<M extends object>(scope: string, importChunk: () =
       try { wake() } catch { /* isolate one waiting subscriber so others still wake */ }
     }
   }
-  // A failed load is forgotten, so a runtime that fetches a failed module again loads it on the next use. Chrome keeps the failure for the
-  // life of the page, so a view whose chunk failed offers a reload (ChunkLoadFailed).
+  // A transient fetch failure gets two quiet retries (with a fresh query on Chrome so its cached failed module-map entry is
+  // bypassed). Once retries fail, the promise is forgotten so a later open can ask again, and the view offers Reload Chariox.
   const load = (): Promise<M> => {
     if (chunk) return chunk
     if (state === "failed") settle("loading")
     let pending: Promise<M>
-    try { pending = importChunk() } catch (error) { pending = Promise.reject(error) }
+    try {
+      const loading = loadDeferredChunkWithRetry(importChunk, { nextToken: () => nextRetryToken++ })
+      pending = wrap ? wrap(loading) : loading
+    } catch (error) { pending = Promise.reject(error) }
     return chunk = pending.then(module => { settle(module); return module }, (error: unknown) => { chunk = undefined; reportUiError(scope, error); settle("failed"); throw error })
   }
   return {

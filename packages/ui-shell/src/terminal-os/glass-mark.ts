@@ -6,10 +6,10 @@
 import { useLayoutEffect } from "react"
 
 export const glassReportMark = "\u2061"
-export const glassMarks = { lock: "\u2062", call: "\u2063" } as const
+export const glassMarks = { lock: "\u2062", call: "\u2063", listens: "\u2064" } as const
 export type GlassSurface = keyof typeof glassMarks
 
-const anyMark = /[\u2061-\u2063]/g
+const anyMark = /[\u2061-\u2064]/g
 const drawn: GlassSurface[] = []
 let kiosk: Document | null = null
 

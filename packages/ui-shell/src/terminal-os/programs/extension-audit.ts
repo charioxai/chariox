@@ -104,11 +104,15 @@ function extensionOf(subject: string): { readonly kind: string; readonly name: s
   return { kind: subject.slice(0, first), name: subject.slice(first + 1) }
 }
 
+/** Whether an event is about an App, which the kernel names by its installation id. */
+export const isAppEntry = (entry: AuditEntry): boolean => extensionOf(entry.subject).kind === "app"
+
 /**
  * What an agent's pane shows of its audit: the latest entries of the last few minutes, as the stripes of its
  * work stack. The kernel records a grant twice (the agent's event and the home grant); one stripe says it.
+ * It names an App by its installation id: the stripe says the App's name from `appNames`, or just "App" while that is not known.
  */
-export function auditBanners(entries: readonly AuditEntry[], nowMs: number, options: { readonly withinMs: number; readonly max: number }): RoomBanner[] {
+export function auditBanners(entries: readonly AuditEntry[], nowMs: number, options: { readonly withinMs: number; readonly max: number; readonly appNames?: ReadonlyMap<string, string> }): RoomBanner[] {
   const seen: { readonly key: string; readonly at: number }[] = []
   const banners: RoomBanner[] = []
   const recent: { readonly entry: AuditEntry; readonly at: number }[] = []
@@ -135,7 +139,7 @@ export function auditBanners(entries: readonly AuditEntry[], nowMs: number, opti
     seen.push({ key, at })
     banners.push({
       id: `audit:${entry.at}:${banners.length}`,
-      label: name ? `${verb} · ${name}` : verb,
+      label: name ? `${verb} · ${kind === "app" ? options.appNames?.get(name) ?? "App" : name}` : verb,
       text: entry.tool ? joinNonEmpty(entry.tool, entry.status, entry.error) : kind || entry.detail,
     })
     if (banners.length === options.max) break

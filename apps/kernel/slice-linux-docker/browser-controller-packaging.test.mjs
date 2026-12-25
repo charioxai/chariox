@@ -19,10 +19,7 @@ test("slice packaging installs every browser controller runtime module", async (
   assert.ok(modules.size > 1, "fixture should discover browser controller dependencies")
   for (const modulePath of modules) {
     const name = path.basename(modulePath)
-    const installed = [...dockerfile.replace(/\\\r?\n\s*/g, " ").matchAll(/^COPY(?: --(?:chown|chmod)=\S+)* (?!-)(.+?) (\/opt\/chariox-slice\/\S*)$/gm)]
-      .some(([, sources, destination]) => sources.split(/\s+/).some(source =>
-        path.basename(source) === name && (destination === `/opt/chariox-slice/${name}` || destination === "/opt/chariox-slice/")))
-    assert.ok(installed, `Dockerfile should install ${name}`)
+    assert.ok(installsSliceFile(dockerfile, name), `Dockerfile should install ${name}`)
     const namedRefresh = new RegExp(`docker/${escapeRegExp(name)}["']?\\s+[^\\n]*/opt/chariox-slice/${escapeRegExp(name)}`).test(provisioner)
     const sharedRefresh = (name.startsWith("kernel-") || name === "room-shared-display.mjs")
       && /for shared_display_asset in [^\n]*kernel-\*\.mjs[^\n]*room-shared-display\.mjs; do/.test(provisioner)
@@ -37,10 +34,7 @@ test("slice packaging installs the Computer text finder", async () => {
     readFile(provisionerPath, "utf8"),
   ])
 
-  assert.match(
-    dockerfile,
-    /docker\/slice-text-finder\.py\s+\/opt\/chariox-slice\/slice-text-finder\.py/,
-  )
+  assert.ok(installsSliceFile(dockerfile, "slice-text-finder.py"), "Dockerfile should install slice-text-finder.py")
   assert.match(
     provisioner,
     /docker\/slice-text-finder\.py["']?\s+[^\n]*\/opt\/chariox-slice\/slice-text-finder\.py/,
@@ -62,6 +56,13 @@ test("slice packaging installs the private browser import destination runtime", 
   assert.match(controller,/request\.method === "browser\.cookies\.recover"/)
   assert.match(controller,/recoverProductionBrowserImport/)
 })
+
+// Whether an active COPY step, of one file or of many, puts docker/NAME at /opt/chariox-slice/NAME.
+function installsSliceFile(dockerfile, name) {
+  return [...dockerfile.replace(/^\s*#.*\r?\n/gm, "").replace(/\\\r?\n\s*/g, " ").matchAll(/^COPY(?: --(?:chown|chmod)=\S+)* (?!-)(.+?) (\/opt\/chariox-slice\/\S*)$/gm)]
+    .some(([, sources, destination]) => sources.split(/\s+/).some(source =>
+      source === `apps/kernel/slice-linux-docker/docker/${name}` && (destination === `/opt/chariox-slice/${name}` || destination === "/opt/chariox-slice/")))
+}
 
 async function reachableControllerModules(entry) {
   const pending = [entry]
@@ -90,7 +91,7 @@ test("physical display and capture dependencies are required recovery overlays",
     readFile(dockerfilePath, "utf8"), readFile(provisionerPath, "utf8"),
   ])
   for (const name of ["canonical-display.py", "canonical_vnc.py", "xorg-dummy.conf", "selkies-capture.py"]) {
-    assert.match(dockerfile, new RegExp(`docker/${escapeRegExp(name)}\\s+/opt/chariox-slice/${escapeRegExp(name)}`))
+    assert.ok(installsSliceFile(dockerfile, name), `Dockerfile should install ${name}`)
     assert.match(provisioner, new RegExp(`copy_required_slice_overlay[^\\n]*docker/${escapeRegExp(name)}[^\\n]*/opt/chariox-slice/${escapeRegExp(name)}`))
   }
 })
@@ -100,7 +101,7 @@ test("slice packaging installs the physical keyboard and Computer secret target 
   const [dockerfile, provisioner] = await Promise.all([
     readFile(dockerfilePath, "utf8"), readFile(provisionerPath, "utf8"),
   ])
-  assert.match(dockerfile, /docker\/slice-keyboard\.py\s+\/opt\/chariox-slice\/slice-keyboard\.py/)
+  assert.ok(installsSliceFile(dockerfile, "slice-keyboard.py"), "Dockerfile should install slice-keyboard.py")
   assert.match(provisioner, /copy_required_slice_overlay[^\n]*docker\/slice-keyboard\.py[^\n]*\/opt\/chariox-slice\/slice-keyboard\.py/)
 })
 

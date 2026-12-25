@@ -4,7 +4,8 @@
 // into an AppViewWindow. Strictly transmits sanitized basenames and base64 file bytes over `useAction` —
 // never raw host paths — and rejects stale/replaced views before sending.
 import { useCallback, useRef, useState } from "react"
-import { respondToInteractionRequest, type KernelId, type Navigator } from "@chariox/terminal-domain"
+import { sanitizeExternalFileName, type KernelId, type Navigator } from "@chariox/terminal-domain"
+export { sanitizeExternalFileName }
 
 import { useAction } from "./use-action.js"
 export {
@@ -59,14 +60,6 @@ export interface AppFileHandoffResult {
 }
 
 const isRecord = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === "object" && !Array.isArray(value)
-
-/** Strips any directory prefix, control characters, and traversal segments so only a safe basename crosses the wire. */
-export function sanitizeExternalFileName(rawName: string): string | null {
-  const normalized = rawName.replaceAll("\\", "/")
-  const base = normalized.slice(normalized.lastIndexOf("/") + 1).replace(/[\u0000-\u001F\u007F]/g, "").trim()
-  if (!base || base === "." || base === ".." || base.includes("..")) return null
-  return base.slice(0, 255)
-}
 
 function encodeBytesBase64(bytes: Uint8Array): string {
   if (typeof Buffer !== "undefined") return Buffer.from(bytes).toString("base64")
@@ -236,59 +229,6 @@ export function useAppFileHandoff({
     }
   })
 
-  // Registered Needs You file-picker Grant action (rethrows refusal so InteractionCards surfaces it natively).
-  const pickerErrorRef = useRef<unknown>(null)
-  const grantPickerAction = useAction("app-file.grant-picker", async (
-    operationId: string,
-    files: readonly { readonly name: string; readonly contentsBase64: string }[],
-    isMountLive?: () => boolean,
-  ): Promise<void> => {
-    pickerErrorRef.current = null
-    try {
-      if (!roomId) throw new Error("This file request has no active Room.")
-      if (isMountLive && !isMountLive()) return
-      const wireFiles = files.map(file => {
-        const safeName = sanitizeExternalFileName(file.name)
-        if (!safeName) throw new Error("One of the selected files has an invalid name.")
-        return { name: safeName, contents_base64: file.contentsBase64 }
-      })
-      const response = await navigator.requestKernel(kernelId, {
-        GrantAppFile: {
-          session_id: roomId,
-          operation_id: operationId,
-          files: wireFiles,
-        },
-      })
-      if (isMountLive && !isMountLive()) return
-      parseHandoffReply(response, "file_grant")
-    } catch (caught) {
-      pickerErrorRef.current = caught
-      throw caught
-    }
-  })
-
-  // Registered Needs You file-picker Answer/Decline action (`respondToInteractionRequest`).
-  const answerPickerAction = useAction("app-file.answer-picker", async (
-    interactionId: string,
-    choiceId: string,
-    reply?: string,
-  ): Promise<void> => {
-    pickerErrorRef.current = null
-    try {
-      if (!roomId) throw new Error("This file request has no active Room.")
-      const response = await navigator.requestKernel(
-        kernelId,
-        respondToInteractionRequest(roomId, interactionId, choiceId, reply ?? null),
-      )
-      if (!isRecord(response) || !("InteractionResponded" in response)) {
-        throw new Error("The machine did not confirm the answer.")
-      }
-    } catch (caught) {
-      pickerErrorRef.current = caught
-      throw caught
-    }
-  })
-
   const handoffFiles = useCallback(async (
     files: readonly File[],
     gesture: AppFileGestureKind,
@@ -302,32 +242,12 @@ export function useAppFileHandoff({
     return lastResultRef.current
   }, [handoffAction])
 
-  const grantPickerFiles = useCallback(async (
-    operationId: string,
-    files: readonly { readonly name: string; readonly contentsBase64: string }[],
-    isMountLive?: () => boolean,
-  ): Promise<void> => {
-    const ok = await grantPickerAction.run(operationId, files, isMountLive)
-    if (!ok && pickerErrorRef.current) throw pickerErrorRef.current
-  }, [grantPickerAction])
-
-  const answerPickerInteraction = useCallback(async (
-    interactionId: string,
-    choiceId: string,
-    reply?: string,
-  ): Promise<void> => {
-    const ok = await answerPickerAction.run(interactionId, choiceId, reply)
-    if (!ok && pickerErrorRef.current) throw pickerErrorRef.current
-  }, [answerPickerAction])
-
   const clearError = useCallback(() => setError(null), [])
 
   return {
-    busy: handoffAction.busy || grantPickerAction.busy || answerPickerAction.busy,
+    busy: handoffAction.busy,
     error,
     clearError,
     handoffFiles,
-    grantPickerFiles,
-    answerPickerInteraction,
   }
 }

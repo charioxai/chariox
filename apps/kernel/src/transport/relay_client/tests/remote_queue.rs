@@ -1,6 +1,8 @@
 //! Home-side queue settlement for prompts sent to a leased worker agent.
 
 use super::support::*;
+#[allow(unused_imports)]
+use crate::app::DaemonAppUpperExt as _;
 use crate::session::{
     DurablePromptDeliveryPhase, PromptQueueItem, PromptStatus, PromptSubmissionOutcome,
 };
@@ -207,6 +209,18 @@ impl RemoteQueueFixture {
             .await
             .prompt_owner_active_prompt_for_agent(&self.session_id, &self.agent_id)
             .expect("home prompt state should load")
+    }
+
+    async fn binding(&self) -> crate::agent::RemoteAgentBinding {
+        let app = self.app_home.lock().await;
+        let agent = app
+            .agents()
+            .get_agent(&self.agent_id)
+            .expect("home agent should load");
+        agent
+            .remote_execution()
+            .cloned()
+            .expect("the agent should run on the worker")
     }
 
     async fn worker_active_home_prompt_id(&self) -> Option<String> {
@@ -471,5 +485,114 @@ fn remote_cancel_reconciles_a_prompt_the_worker_never_started() {
     });
 }
 
+mod held_after_worker_restart;
 mod leased_popup;
+mod steer_order;
 mod steer_refused_by_worker;
+
+/// Row 2087: a message that waits behind a running turn is sent after both machines were updated,
+/// though the binding still names the format the worker spoke when the lease was made.
+#[test]
+fn a_message_queued_before_both_machines_were_updated_is_sent_when_the_turn_ends() {
+    crate::test_support::isolated_env_test!();
+    run_async_with_large_test_stack("remote-queue-after-update", || async {
+        let _relay_test_guard = relay_client_test_guard().await;
+        let _test_home = RelayTestHome::new();
+        let fixture = RemoteQueueFixture::start("remote-queue-after-update").await;
+
+        assert!(matches!(
+            fixture
+                .submit(&fixture.attachment_id, "RUNNING_THROUGH_THE_UPDATE\n")
+                .await,
+            PromptSubmissionOutcome::Started { .. }
+        ));
+        fixture
+            .wait_for_delivered_prompt("RUNNING_THROUGH_THE_UPDATE\n")
+            .await;
+        for prompt in ["QUEUED_A\n", "QUEUED_B\n"] {
+            assert!(matches!(
+                fixture.submit(&fixture.attachment_id, prompt).await,
+                PromptSubmissionOutcome::Queued { .. }
+            ));
+        }
+        let mut before_update = fixture.binding().await;
+        before_update.relay_peer_protocol_version =
+            Some(crate::transport::relay_peer::MINIMUM_RELAY_PEER_RUNTIME_VERSION - 1);
+        fixture
+            .app_home
+            .lock()
+            .await
+            .agents()
+            .bind_remote_execution(&fixture.agent_id, before_update.clone())
+            .expect("the binding from before the update should be stored");
+
+        for prompt in ["QUEUED_A\n", "QUEUED_B\n"] {
+            fixture.complete_worker_turn().await;
+            fixture.wait_for_delivered_prompt(prompt).await;
+        }
+        assert!(fixture.queued_prompt_texts().await.is_empty());
+        let after = fixture.binding().await;
+        assert_eq!(after.leased_agent_id, before_update.leased_agent_id);
+        assert_eq!(
+            after.relay_peer_protocol_version,
+            Some(crate::transport::relay_peer::RELAY_PEER_PROTOCOL_VERSION)
+        );
+
+        fixture.shutdown().await;
+    });
+}
+
+/// Row 2087: a worker that is about to replace its program has already put the home's reader away
+/// and answers one more read with "attachment not found". The turn runs on in the next program, so
+/// the home keeps reading: it sees the turn end, and the message behind it is sent.
+#[test]
+fn a_turn_is_read_to_its_end_after_its_worker_put_the_reader_away_for_an_update() {
+    crate::test_support::isolated_env_test!();
+    run_async_with_large_test_stack("remote-queue-reader-away", || async {
+        let _relay_test_guard = relay_client_test_guard().await;
+        let _test_home = RelayTestHome::new();
+        let fixture = RemoteQueueFixture::start("remote-queue-reader-away").await;
+
+        assert!(matches!(
+            fixture
+                .submit(&fixture.attachment_id, "RUNNING_THROUGH_THE_UPDATE\n")
+                .await,
+            PromptSubmissionOutcome::Started { .. }
+        ));
+        fixture
+            .wait_for_delivered_prompt("RUNNING_THROUGH_THE_UPDATE\n")
+            .await;
+        assert!(matches!(
+            fixture.submit(&fixture.attachment_id, "QUEUED_A\n").await,
+            PromptSubmissionOutcome::Queued { .. }
+        ));
+
+        let reader = {
+            let mut worker = fixture.app_worker.lock().await;
+            let leased = RemoteLeaseRuntime::new(&mut worker)
+                .leased_agent_snapshot_for_test(&fixture.leased_agent_id)
+                .expect("worker leased agent should exist");
+            let mut sessions = worker.sessions_mut();
+            worker
+                .attachments()
+                .detach(&mut sessions, &leased.backing_attachment_id)
+                .expect("the worker should put the home's reader away")
+        };
+        // The home reads a running turn twice a second, so it meets the missing reader here.
+        sleep(Duration::from_millis(1500)).await;
+        {
+            let worker = fixture.app_worker.lock().await;
+            let mut sessions = worker.sessions_mut();
+            worker
+                .attachments()
+                .restore_attachment(&mut sessions, reader)
+                .expect("the next program should bring the reader back");
+        }
+
+        fixture.complete_worker_turn().await;
+        fixture.wait_for_delivered_prompt("QUEUED_A\n").await;
+        assert!(fixture.queued_prompt_texts().await.is_empty());
+
+        fixture.shutdown().await;
+    });
+}

@@ -124,7 +124,7 @@ Ids of modems and calls are decimal digits. Methods not listed are `unsupported`
 | service | methods (params → result) | events | capabilities |
 |---|---|---|---|
 | `telephony` | `list_modems` → `[Modem]`; `list_calls {modem_id}` → `[Call]`; `dial {modem_id, number}` → `Call`; `accept {modem_id, call_id}` → `Call`; `hangup {modem_id, call_id}`; `send_dtmf {modem_id, call_id, tones}` | `modems`, `calls` (no data: the kernel lists again) | |
-| `sms` | `status` → `{sms_capable, modem_name, reason}`; `list_received` → `[Message]`; `send {number, text}` → `{handle}`; `delete {handle}` | `received` (a `Message`) | |
+| `sms` | `status` → `{sms_capable, modem_name, reason}`; `list_received` → `[Message]`; `send {number, text}` → `{handle}`; `delete {handle}` | `received` (a `Message`), `modem` (no data: the modem came, went or got ready; the kernel asks `status` and `list_received` again) | |
 | `audio` | `start_call_audio {call_id, audio_use}` → `Handle`; `stop_call_audio {call_id}`; `set_route {call_id, muted, speaker}`; `route {call_id}` → `{muted, speaker}` or `null`; `hand_to_person {call_id}`; `hand_to_kernel_voice {call_id}`; `feedback {event, urgency}` | | `audio.streams.alsa`, `audio.feedback` |
 | `camera` | `list_cameras` → `[Camera]`; `set_torch {enabled}`; `preview`, `photo`, `video {camera_id, width, height, zoom_tenths, flash, seconds?}` → `Capture` | | |
 | `sensors` | `proximity` → `{near}` | `proximity` | reserved: `sensors.ambient_light`, `sensors.orientation` |
@@ -138,7 +138,8 @@ Types (field names exactly as in `packages/device-interface/src/services.rs`):
   names (`registered`, `connected`, `searching`, `locked`, `disabled`, ...). Calls other than emergency calls need
   `registered` or a connected state.
 - `Call {id, modem_id, number, direction: incoming|outgoing, state: dialing|ringing_out|ringing_in|active|held|waiting|terminated|unknown, state_reason, started_at_ms}`.
-- `Message {handle, number, text, timestamp_ms, received}`.
+- `Message {handle, number, text, timestamp_ms, received}`; `timestamp_ms` is 0 when the modem does not know when
+  the text came, never the time it was read. In a `received` event the kernel then takes the time of the event.
 - `Handle {call_id, playback, capture, sample_rate_hz, channels, mode, audio_use}`; `audio_use` is `person` (the
   person talks, the phone's microphone stays with the call) or `kernel_voice` (the kernel's voice talks: the
   phone's microphone is cut and the kernel plays into the uplink); `mode` is `{"state": "call"}`,
@@ -185,7 +186,7 @@ comes from the pack's data. The kernel's tests use fakes for every part: `device
 
 | key | shape | used by |
 |---|---|---|
-| `audio.q6_dsp` | `{card, capture_pcm, playback_pcm, in_call_switches: [..], routes: [{control, front_end}], mic_mux, mic_cut, voice_stream_socket}`; every field left out keeps the reference value | `builtin:qcom-q6-dsp` |
+| `audio.q6_dsp` | `{card, capture_pcm, playback_pcm, in_call_switches: [..], routes: [{control, front_end}], mic_mux, mic_cut, voice_stream_socket, person_output: {pcm, earpiece, speaker}}`; every field left out keeps the reference value | `builtin:qcom-q6-dsp` |
 | `audio.voice_call_profiles` | `{earpiece, speaker}`: the sound card profile names of the two call routes | earpiece/loudspeaker switch (without it the kernel looks for UCM "Voice Call" profiles naming a microphone and the earpiece or the speaker) |
 | `camera.stall_prone_sensors` | `[[node.nick, api.libcamera.path], ..]` | left out of camera discovery (their libcamera node never delivers a frame and stopping it aborts PipeWire) |
 | `camera.flash_leds` | `["white:flash", ..]`, LED class names under `/sys/class/leds` | flash and torch (generic default: `white:flash`, `yellow:flash`) |
@@ -221,9 +222,24 @@ Linux-phone code. Its interfaces with the kernel and the web app are part of thi
 - **On-screen keyboard sentinel**: while the app's own keyboard is active, the document title carries U+2060 WORD
   JOINER; `kiosk-osk-gate` stops squeekboard while the active Wayland toplevel's title carries it.
 - **Screen state file**: `$XDG_RUNTIME_DIR/chariox-kiosk-screen.json`,
-  `{"screen_blanked": bool, "pid": u32, "in_use": bool, "uses": u64}`, written by the kiosk's screen controller
+  `{"screen_blanked": bool, "pid": u32, "in_use": bool, "uses": u64, "talk_pressed_ms": u64}`, written by the kiosk's screen controller
   (`kiosk_screen.py`). It counts only while process `pid` lives. `screen_blanked` is the generic `lock` service; a pack
   that serves `lock` replaces it.
+- **Double press of the power key**: a second press within 0.35 s after a short first one asks the phone to listen. The
+  screen controller acts when the second press begins: it writes that moment as `talk_pressed_ms` (`CLOCK_BOOTTIME` in
+  milliseconds) and leaves the screen lit, whatever the first press did. The value is gone again once the phone is to
+  stop listening: after one more press, when the screen goes dark, when a call rings and when the phone is unlocked. The
+  kernel records only while the value is there, at most 30 s and 6 s without speech. A pause of 1.2 s ends it, and
+  0.5 s after a finished sentence of less than 3 s; until then the screen says "Listening" and no agent has the words.
+  An unlocked phone ends locked. A single press never waits for a second one, and during a call there is no
+  double press.
+- **Talking to the locked phone**: with `talk_while_locked` on and the owner's voice recorded, the sentence is compared
+  with that voice. Only if it fits (always, on a phone without a PIN) the words go as a turn of its own to the agent the
+  phone's screen reported last with `talk_to`, or to the default Assistant, and the answer is shown and said sentence by
+  sentence. With a PIN the turn is marked as spoken on the locked phone. A step of such a turn that reaches other people,
+  spends money, deletes for good or touches security or private messages waits for the unlock and then goes on by
+  itself; everything else runs. The mark goes along with messages to other agents, with new agents and with the agent's
+  own later turns. The person says yes to this once, on the unlocked phone; no agent can.
 - **Ring program socket**: `$XDG_RUNTIME_DIR/chariox-ring.sock`, a datagram socket of the pack's ring program, which asks
   the modem itself and plays the ring tone. When the page has drawn the ringing screen of a call, the kernel sends the
   ModemManager call id (`3`), once for each call and without waiting, so that sound and screen come together. The ring
@@ -232,6 +248,8 @@ Linux-phone code. Its interfaces with the kernel and the web app are part of thi
   also in web pages and Apps) and while a video plays (Chromium's `org.freedesktop.ScreenSaver` hold); `uses` counts the
   starts. The file holds no time, no key and no content. The kernel locks after the set time without use, never while a
   call is open. Without `in_use`, or once `pid` is gone, the use is unknown and the kernel locks after the set time.
+  The lock refuses only the phone's own screen and connections made on the phone itself; a request of the owner or of the
+  owner's agent from another machine is not refused by it.
 - **Wi-Fi panel pipe**: the kiosk's Wi-Fi panel runs `chariox --kiosk-wifi` with one request per private pipe
   (`docs/DEVICE_SETTINGS.md`).
 

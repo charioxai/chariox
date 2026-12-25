@@ -285,11 +285,10 @@ fn verify_alone_refuses_a_signed_package_whose_icon_is_unsafe() {
 fn headless_v2_package_omits_ui_and_rejects_ui_actions() {
     let mut fixture = base();
     fixture.manifest.ui = None;
-    fixture.manifest.ui_actions = None;
+    without_view_actions(&mut fixture);
     fixture.manifest.required_features = fixture.manifest.derive_features();
     fixture.manifest.display_name = Some("GitHub Events".into());
     fixture.files.remove("ui/index.html");
-    fixture.files.remove("schemas/ui-actions.json");
     let bytes = packed(&fixture, &[]);
     let verified = verify(&bytes, &policy()).expect("headless package verifies");
     assert!(verified.manifest().ui.is_none());

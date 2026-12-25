@@ -3,7 +3,7 @@
 import test from "node:test"
 import assert from "node:assert/strict"
 import { JSDOM } from "jsdom"
-import { startTerminalOs, showTerminalStartupFailure } from "./start.js"
+import { onDemandScreensTimeoutMs, startTerminalOs, showTerminalStartupFailure, waitForOnDemandScreens } from "./start.js"
 
 test("startTerminalOs catches rejected local-UI POST and GET bootstrap and renders recovery alert without unhandled rejections", async () => {
   for (const scenario of [
@@ -82,5 +82,46 @@ test("showTerminalStartupFailure renders plain recovery notice and clears boot p
     assert.ok(alert.textContent?.includes("Reload"))
   } finally {
     dom.window.close()
+  }
+})
+
+test("row 1709: waitForOnDemandScreens bounds a hanging on-demand group and clears timers without unhandled rejections", async () => {
+  assert.equal(onDemandScreensTimeoutMs, 10_000)
+
+  // 1. Fast resolution clears its timeout timer and returns null.
+  let cleared = 0
+  const fastView: Pick<Window, "setTimeout" | "clearTimeout"> = {
+    setTimeout: ((handler: () => void, ms?: number) => globalThis.setTimeout(handler, ms)) as unknown as Window["setTimeout"],
+    clearTimeout: ((id?: number) => {
+      cleared += 1
+      globalThis.clearTimeout(id as unknown as ReturnType<typeof setTimeout>)
+    }) as unknown as Window["clearTimeout"],
+  }
+  assert.equal(await waitForOnDemandScreens(Promise.resolve(null), fastView, 5_000), null)
+  assert.equal(cleared, 1, "timeout must be cleared once on-demand screens finish")
+
+  // 2. Rejected import still surfaces its error for reload handling.
+  const loadError = new TypeError("Failed to fetch dynamically imported module")
+  const failed = await waitForOnDemandScreens(Promise.resolve({ error: loadError }), fastView, 5_000)
+  assert.deepEqual(failed, { error: loadError })
+
+  // 3. Hanging on-demand screens time out after the limit instead of blocking startup forever.
+  const unhandled: unknown[] = []
+  const onUnhandled = (reason: unknown) => { unhandled.push(reason) }
+  process.on("unhandledRejection", onUnhandled)
+  try {
+    let settleLate!: (value: { readonly error: unknown }) => void
+    const hanging = new Promise<null | { readonly error: unknown }>(resolve => { settleLate = resolve })
+    const startedAt = Date.now()
+    const outcome = await waitForOnDemandScreens(hanging, fastView, 30)
+    assert.deepEqual(outcome, { timedOut: true })
+    assert.ok(Date.now() - startedAt < 2_000, "hanging group must not block past its timeout")
+
+    // Settling later after timeout must not produce unhandled rejections.
+    settleLate({ error: loadError })
+    await new Promise(resolve => setTimeout(resolve, 10))
+    assert.deepEqual(unhandled, [])
+  } finally {
+    process.off("unhandledRejection", onUnhandled)
   }
 })

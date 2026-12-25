@@ -4,6 +4,8 @@
 // the kernel's appearance tools check a theme (theme-check.ts); a file with any problem is not taken and each problem is named. A taken
 // theme becomes active at once: one of the person's own themes, or, for a file of a built-in theme (an Export of it), that theme with the
 // file's differences as the person's changes. Loaded on the first click of Import.
+import { FileInput } from "../../design-system/FileInput.js"
+import { MenuChoice } from "../../design-system/MenuChoice.js"
 import { memo, useEffect, useRef, useState, type ComponentType, type KeyboardEvent } from "react"
 import { createPortal } from "react-dom"
 import type { PersonDocValue, PersonDocWrite, ResolvedPersonDoc } from "@chariox/terminal-domain"
@@ -113,14 +115,14 @@ export const ImportMenu = memo(function ImportMenu({ anchor, look, phone = false
     {phone ? <div className="appearance-phone-scrim" data-appearance-scrim onClick={event => { event.preventDefault(); event.stopPropagation(); onClose() }} /> : null}
     <div ref={panel} className={`provider-menu agent-option-submenu${address === null ? "" : " workflow-settings"}`} role="menu" tabIndex={-1} aria-label="Import a theme" data-import-menu>
       <div className="agent-option-choices">
-        <ActionControl action="settings.theme"><button type="button" className="agent-option-choice" role="menuitem" data-import-from="file" onClick={() => file.current?.click()}><Icon name="paperclip" /><span>File…</span></button></ActionControl>
+        <ActionControl action="settings.theme"><MenuChoice role="menuitem" data-import-from="file" onClick={() => file.current?.click()}><Icon name="paperclip" /><span>File…</span></MenuChoice></ActionControl>
         {address === null
-          ? <ActionControl action="settings.theme"><button type="button" className="agent-option-choice" role="menuitem" data-import-from="address" onClick={() => setAddress("")}><Icon name="browser" /><span>Web address</span></button></ActionControl>
+          ? <ActionControl action="settings.theme"><MenuChoice role="menuitem" data-import-from="address" onClick={() => setAddress("")}><Icon name="browser" /><span>Web address</span></MenuChoice></ActionControl>
           : phone
             ? <div className="appearance-import-address"><input autoFocus aria-label="Web address" placeholder="https://" data-import-address value={address} onChange={event => setAddress(event.target.value)} onKeyDown={keys} /><ActionControl action="settings.theme"><button type="button" className="workflow-settings-button" data-action="import-address-save" disabled={!address.trim()} onClick={() => { if (address.trim()) readAddress(address.trim()) }}>Save</button></ActionControl></div>
             : <input autoFocus aria-label="Web address" placeholder="https://" data-import-address value={address} onChange={event => setAddress(event.target.value)} onKeyDown={keys} />}
       </div>
-      <input ref={file} type="file" accept=".chariox-theme,application/json" hidden data-import-file onChange={event => readFile(event.target.files?.[0])} />
+      <FileInput ref={file} accept=".chariox-theme,application/json" hidden data-import-file onChange={event => readFile(event.target.files?.[0])} />
     </div>
   </>, host)
 })
@@ -139,11 +141,11 @@ export const OwnThemeMenu = memo(function OwnThemeMenu({ anchor, themeName, phon
     {phone ? <div className="appearance-phone-scrim" data-appearance-scrim onClick={event => { event.preventDefault(); event.stopPropagation(); onClose() }} /> : null}
     <div ref={panel} className="provider-menu agent-option-submenu" role="menu" aria-label={`Theme actions for ${themeName}`} data-own-theme-menu tabIndex={-1}>
       <div className="agent-option-choices">
-        <button type="button" role="menuitem" className="agent-option-choice" data-own-theme-action="rename" onClick={() => run("rename")}>Rename</button>
-        <button type="button" role="menuitem" className="agent-option-choice" data-own-theme-action="duplicate" onClick={() => run("duplicate")}>Duplicate</button>
-        <button type="button" role="menuitem" className="agent-option-choice" data-own-theme-action="export" onClick={() => run("export")}>Export</button>
+        <MenuChoice role="menuitem" data-own-theme-action="rename" onClick={() => run("rename")}>Rename</MenuChoice>
+        <MenuChoice role="menuitem" data-own-theme-action="duplicate" onClick={() => run("duplicate")}>Duplicate</MenuChoice>
+        <MenuChoice role="menuitem" data-own-theme-action="export" onClick={() => run("export")}>Export</MenuChoice>
         <hr className="settings-window-rule" />
-        <button type="button" role="menuitem" className="agent-option-choice" data-own-theme-action="delete" onClick={() => run("delete")}>Delete</button>
+        <MenuChoice role="menuitem" data-own-theme-action="delete" onClick={() => run("delete")}>Delete</MenuChoice>
       </div>
     </div>
   </>, host)

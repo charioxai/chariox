@@ -23,15 +23,17 @@ monotonic local deadline and transport admission permit. The caller can use the
 ID/deadline to prepare an `AppCatalog` call under the existing kernel writer,
 then send that exact message through the slot. The default admits 64 executing
 calls and 16 additional FIFO waiters; the next reservation returns
-`app_peer_busy`. Waiting consumes the original deadline. A different ID, generation or
-deadline is rejected. No database lock is held while awaiting IPC. A dropped
-unsent slot sends nothing; dropping a sent call's future causes a Cancel within
-the actor's 10 ms maintenance interval. Queued calls cancelled before their
-first write are skipped. Waiting calls that cancel or expire never enter the
-worker. Started writes finish within the framing budget before
-the cancellation frame follows, preserving framing. A sent cancellation retains
-its execution slot and admission permit until the worker's terminal response;
-replacement work cannot overflow the component's 64-call limit while it cleans up.
+`app_peer_busy`. Waiting consumes the original deadline. A different ID,
+generation or deadline is rejected. No database lock is held while awaiting IPC.
+A dropped unsent slot sends nothing; dropping a sent call's future wakes the
+actor, which sends a Cancel. The actor sets one timer, for the next deadline it
+holds, and none while it holds no deadline: an idle App does not wake the
+kernel. Queued calls cancelled before their first write are skipped. Waiting
+calls that cancel or expire never enter the worker. Started writes finish within
+the framing budget before the cancellation frame follows, preserving framing. A
+sent cancellation retains its execution slot and admission permit until the
+worker's terminal response; replacement work cannot overflow the component's
+64-call limit while it cleans up.
 
 The SDK answers every call it holds with one terminal response, even when the
 App's handler ignores the cancellation. A call that expired or was cancelled and
