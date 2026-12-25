@@ -49,8 +49,14 @@ const EARLY_WORDS_CHUNK: usize = 5;
 const OPENING_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 /// How long an answered outgoing call listens for the other side's first words before opening.
 const OUTGOING_ANSWER_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
-/// Safety net after the callee finishes their opening word if the service does not start replying on its own.
+/// Safety net after the service ends the callee's opening turn if it does not reply on its own.
 const OUTGOING_CALLEE_REPLY_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
+/// Safety net after local speech ends when the service emits no turn-end markers (e.g. Gemini Live):
+/// covers provider VAD silence, network/synth latency, and natural inter-clause pauses.
+const OUTGOING_LOCAL_ONLY_SILENCE: std::time::Duration = std::time::Duration::from_millis(1_500);
+/// Upper cap on local-audio-only waiting when the service never opens a caller turn, so steady
+/// cellular line noise cannot silence an outgoing call indefinitely (row 1297).
+const OUTGOING_LOCAL_SPEECH_MAX_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Default retry backoffs when Live Voice fails transiently on call start.
 pub fn default_start_retry_backoffs() -> Vec<std::time::Duration> {
@@ -830,6 +836,7 @@ pub async fn run_live_voice(
     let mut line_quiet_since = Instant::now();
     let mut reply_released_at: Option<Instant> = None;
     let mut speech_stopped_at: Option<Instant> = None;
+    let mut opening_sent_at: Option<Instant> = None;
     let failure: Option<DaemonError> = 'voice: loop {
         if conversation.cancelled() {
             break None;
@@ -859,7 +866,7 @@ pub async fn run_live_voice(
                     conversation.is_muted(),
                 );
                 conversation.caller_sound(&frame, voiced);
-                if voiced || caller_voice.voiced_frame() {
+                if caller_voice.voiced_frame() {
                     if let Some(wait) = answer_wait {
                         let since = match wait {
                             OutgoingAnswerWait::Waiting { since }
@@ -939,12 +946,23 @@ pub async fn run_live_voice(
                                 since.elapsed() >= OUTGOING_ANSWER_WAIT
                             }
                             OutgoingAnswerWait::CalleeSpeaking { since, last_voiced } => {
-                                since.elapsed() >= OUTGOING_ANSWER_WAIT
-                                    && last_voiced.elapsed() >= CALLER_HANGOVER
-                                    && reply_released_at
-                                        .is_none_or(|at| at.elapsed() >= OUTGOING_CALLEE_REPLY_WAIT)
-                                    && speech_stopped_at
-                                        .is_none_or(|at| at.elapsed() >= OUTGOING_CALLEE_REPLY_WAIT)
+                                let service_marked_turn =
+                                    reply_released_at.is_some() || speech_stopped_at.is_some();
+                                if service_marked_turn {
+                                    since.elapsed() >= OUTGOING_ANSWER_WAIT
+                                        && last_voiced.elapsed() >= CALLER_HANGOVER
+                                        && reply_released_at.is_none_or(|at| {
+                                            at.elapsed() >= OUTGOING_CALLEE_REPLY_WAIT
+                                        })
+                                        && speech_stopped_at.is_none_or(|at| {
+                                            at.elapsed() >= OUTGOING_CALLEE_REPLY_WAIT
+                                        })
+                                } else {
+                                    since.elapsed() >= OUTGOING_LOCAL_SPEECH_MAX_WAIT
+                                        || (since.elapsed() >= OUTGOING_ANSWER_WAIT
+                                            && last_voiced.elapsed()
+                                                >= OUTGOING_LOCAL_ONLY_SILENCE)
+                                }
                             }
                         };
                     if open_now {
@@ -958,8 +976,19 @@ pub async fn run_live_voice(
                         {
                             break Some(error);
                         }
+                        if !spoke {
+                            opening_sent_at = Some(Instant::now());
+                        }
                         response_active = true;
                     }
+                }
+                if !spoke
+                    && opening_sent_at.is_some_and(|at| at.elapsed() >= OPENING_WAIT)
+                {
+                    break Some(closed(format!(
+                        "The live voice did not start talking within {} seconds.",
+                        OPENING_WAIT.as_secs()
+                    )));
                 }
                 let pause = if conversation.farewell_queued() { FAREWELL_SETTLE } else { GUIDANCE_PAUSE };
                 // A mute takes the voice from the caller at the sink; the person hears the reply out that is on the line.
@@ -1020,6 +1049,7 @@ pub async fn run_live_voice(
                     answer_wait = None;
                     reply_released_at = None;
                     speech_stopped_at = None;
+                    opening_sent_at = None;
                     only_first_words = false;
                     if reply.replaced_by_the_new_one() {
                         outbound.truncate(reply.earlier);

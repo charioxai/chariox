@@ -3516,6 +3516,10 @@ struct PreconnectConnSpec {
     response_delay: Duration,
     fail_at_setup: bool,
     drop_after_setup: Option<Duration>,
+    ignore_audio: bool,
+    stall_on_response_create: bool,
+    gemini: bool,
+    gemini_reply_after_silence: Duration,
     transcript_on_speech: String,
     reply_text: String,
 }
@@ -3527,6 +3531,10 @@ impl Default for PreconnectConnSpec {
             response_delay: Duration::from_millis(40),
             fail_at_setup: false,
             drop_after_setup: None,
+            ignore_audio: false,
+            stall_on_response_create: false,
+            gemini: false,
+            gemini_reply_after_silence: Duration::from_millis(750),
             transcript_on_speech: "Hello?".to_owned(),
             reply_text: "Hello, this is an automated assistant calling on behalf of Miguel."
                 .to_owned(),
@@ -3578,21 +3586,31 @@ impl PreconnectStandIn {
                 loop {
                     tokio::select! {
                         _ = vad_tick.tick(), if speaking && !replied_to_speech => {
-                            if silent_since.is_some_and(|at| at.elapsed() >= Duration::from_millis(260)) {
+                            let needed = if spec.gemini {
+                                spec.gemini_reply_after_silence
+                            } else {
+                                Duration::from_millis(260)
+                            };
+                            if silent_since.is_some_and(|at| at.elapsed() >= needed) {
                                 speaking = false;
                                 silent_since = None;
                                 replied_to_speech = true;
-                                let mut frames = vec![
-                                    json!({"type": "input_audio_buffer.speech_stopped"}),
-                                    json!({
-                                        "type": "conversation.item.input_audio_transcription.completed",
-                                        "transcript": spec.transcript_on_speech,
-                                    }),
-                                ];
-                                if !spec.response_delay.is_zero() {
-                                    tokio::time::sleep(spec.response_delay).await;
-                                }
-                                frames.extend(reply(&spec.reply_text));
+                                let frames = if spec.gemini {
+                                    gemini_reply_lasting(&spec.reply_text, 200)
+                                } else {
+                                    let mut frames = vec![
+                                        json!({"type": "input_audio_buffer.speech_stopped"}),
+                                        json!({
+                                            "type": "conversation.item.input_audio_transcription.completed",
+                                            "transcript": spec.transcript_on_speech,
+                                        }),
+                                    ];
+                                    if !spec.response_delay.is_zero() {
+                                        tokio::time::sleep(spec.response_delay).await;
+                                    }
+                                    frames.extend(reply(&spec.reply_text));
+                                    frames
+                                };
                                 for item in frames {
                                     if write.send(Message::Text(item.to_string().into())).await.is_err() {
                                         break;
@@ -3603,6 +3621,42 @@ impl PreconnectStandIn {
                         msg = read.next() => {
                             let Some(Ok(Message::Text(text))) = msg else { break };
                             let frame: Value = serde_json::from_str(&text).unwrap();
+                            if spec.gemini {
+                                if frame.get("setup").is_some() {
+                                    su.fetch_add(1, Ordering::SeqCst);
+                                    let _ = write.send(Message::Text(json!({"setupComplete": {}}).to_string().into())).await;
+                                } else if let Some(input) = frame.get("realtimeInput") {
+                                    aa.fetch_add(1, Ordering::SeqCst);
+                                    if !spec.ignore_audio {
+                                        let audio = input["audio"]["data"]
+                                            .as_str()
+                                            .or_else(|| input["mediaChunks"][0]["data"].as_str())
+                                            .unwrap_or_default();
+                                        let has_sound = base64::engine::general_purpose::STANDARD
+                                            .decode(audio)
+                                            .is_ok_and(|pcm| pcm.iter().any(|byte| *byte != 0));
+                                        if has_sound {
+                                            silent_since = None;
+                                            if !speaking {
+                                                speaking = true;
+                                                replied_to_speech = false;
+                                            }
+                                        } else if speaking && silent_since.is_none() {
+                                            silent_since = Some(Instant::now());
+                                        }
+                                    }
+                                } else if frame["clientContent"]["turnComplete"] == true {
+                                    rc.fetch_add(1, Ordering::SeqCst);
+                                    if !spec.stall_on_response_create {
+                                        for item in gemini_reply_lasting(&spec.reply_text, 200) {
+                                            if write.send(Message::Text(item.to_string().into())).await.is_err() {
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                                continue;
+                            }
                             let kind = frame["type"].as_str().unwrap_or_default();
                             match kind {
                                 "session.update" => {
@@ -3620,19 +3674,24 @@ impl PreconnectStandIn {
                                 }
                                 "input_audio_buffer.append" => {
                                     aa.fetch_add(1, Ordering::SeqCst);
-                                    if is_speech(&frame) {
-                                        silent_since = None;
-                                        if !speaking {
-                                            speaking = true;
-                                            replied_to_speech = false;
-                                            let _ = write.send(Message::Text(json!({"type": "input_audio_buffer.speech_started"}).to_string().into())).await;
+                                    if !spec.ignore_audio {
+                                        if is_speech(&frame) {
+                                            silent_since = None;
+                                            if !speaking {
+                                                speaking = true;
+                                                replied_to_speech = false;
+                                                let _ = write.send(Message::Text(json!({"type": "input_audio_buffer.speech_started"}).to_string().into())).await;
+                                            }
+                                        } else if speaking && silent_since.is_none() {
+                                            silent_since = Some(Instant::now());
                                         }
-                                    } else if speaking && silent_since.is_none() {
-                                        silent_since = Some(Instant::now());
                                     }
                                 }
                                 "response.create" => {
                                     rc.fetch_add(1, Ordering::SeqCst);
+                                    if spec.stall_on_response_create {
+                                        continue;
+                                    }
                                     if !spec.response_delay.is_zero() {
                                         tokio::time::sleep(spec.response_delay).await;
                                     }
@@ -4388,4 +4447,171 @@ async fn outbound_preconnect_sequential_calls_and_incoming_unchanged() {
         phone.service.live_voice_sessions().active_session_count() == 0
     })
     .await;
+}
+
+#[tokio::test]
+async fn outbound_preconnect_steady_line_noise_does_not_silence_opening() {
+    let stand_in = PreconnectStandIn::start(vec![PreconnectConnSpec {
+        connect_delay: Duration::from_millis(20),
+        ignore_audio: true,
+        ..Default::default()
+    }])
+    .await;
+    let phone = Phone::new(
+        "outbound-preconnect-noisy-line",
+        Keys {
+            saved: vec!["openai"],
+            locked: false,
+        },
+        &stand_in.url,
+        LiveVoiceSettings::default(),
+    )
+    .await;
+    let (call_id, modem_call_id) = place_and_ring_out(&phone, "+15550701").await;
+    until("pre-connect ready while ringing", || {
+        stand_in.session_updates.load(Ordering::SeqCst) == 1
+    })
+    .await;
+
+    let baseline = phone.voice.sink.total_bytes_written();
+    let opened_before = phone.voice.opened();
+    let answered_at = Instant::now();
+    phone.modem.remote_answer("0", &modem_call_id).unwrap();
+    // Continuous loud line noise while the cloud VAD filters it out (emits no speech_started/reply).
+    let feed = spawn_callee_audio(
+        Arc::clone(&phone.voice),
+        opened_before,
+        answered_at,
+        vec![(0, 7_000)],
+    );
+    phone.service.reconcile(600).await.unwrap();
+
+    // Must open within the 5 s local-only noise cap (never silenced indefinitely).
+    let first_audio = wait_first_greeting_audio(&phone.voice.sink, baseline).await;
+    feed.abort();
+    assert!(
+        first_audio.duration_since(answered_at) < Duration::from_secs(6),
+        "steady line noise must not silence the opening greeting"
+    );
+    assert_eq!(stand_in.response_creates.load(Ordering::SeqCst), 1);
+
+    phone
+        .service
+        .hangup(&call_id, talking_person())
+        .await
+        .unwrap();
+    until("noisy-line session closed", || {
+        phone.service.live_voice_sessions().active_session_count() == 0
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn outbound_preconnect_gemini_live_waits_for_callee_without_duplicate_opening() {
+    let stand_in = PreconnectStandIn::start(vec![PreconnectConnSpec {
+        connect_delay: Duration::from_millis(40),
+        gemini: true,
+        gemini_reply_after_silence: Duration::from_millis(750),
+        ..Default::default()
+    }])
+    .await;
+    let phone = Phone::new(
+        "outbound-preconnect-gemini-hello",
+        Keys {
+            saved: vec!["gemini"],
+            locked: false,
+        },
+        &stand_in.url,
+        LiveVoiceSettings::default(),
+    )
+    .await;
+    let (call_id, modem_call_id) = place_and_ring_out(&phone, "+15550702").await;
+    until("gemini pre-connect setup completed while ringing", || {
+        stand_in.session_updates.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    assert_eq!(stand_in.response_creates.load(Ordering::SeqCst), 0);
+    assert_eq!(stand_in.audio_appends.load(Ordering::SeqCst), 0);
+
+    let baseline = phone.voice.sink.total_bytes_written();
+    let opened_before = phone.voice.opened();
+    let answered_at = Instant::now();
+    phone.modem.remote_answer("0", &modem_call_id).unwrap();
+    // Callee says "Hello?" from 300..600 ms; Gemini replies ~750 ms after speech ends (~1350 ms)
+    // without emitting SpeechStarted or SpeechStopped marks.
+    let feed = spawn_callee_audio(
+        Arc::clone(&phone.voice),
+        opened_before,
+        answered_at,
+        vec![(300, 600)],
+    );
+    phone.service.reconcile(600).await.unwrap();
+
+    let first_audio = wait_first_greeting_audio(&phone.voice.sink, baseline).await;
+    feed.abort();
+    let answer_to_greeting_ms = first_audio.duration_since(answered_at).as_millis();
+    assert!(
+        answer_to_greeting_ms >= 600,
+        "Gemini Live must not talk over callee's 'Hello?' (300..600 ms), got {answer_to_greeting_ms} ms"
+    );
+    assert_eq!(
+        stand_in.response_creates.load(Ordering::SeqCst),
+        0,
+        "Gemini Live must not send a premature duplicate clientContent opening while Gemini is replying"
+    );
+
+    phone
+        .service
+        .hangup(&call_id, talking_person())
+        .await
+        .unwrap();
+    until("gemini session closed", || {
+        phone.service.live_voice_sessions().active_session_count() == 0
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn outbound_preconnect_stalled_opening_falls_back_to_cascade_after_opening_wait() {
+    let stand_in = PreconnectStandIn::start(vec![PreconnectConnSpec {
+        connect_delay: Duration::from_millis(20),
+        stall_on_response_create: true,
+        ..Default::default()
+    }])
+    .await;
+    let phone = Phone::new(
+        "outbound-preconnect-stalled-opening",
+        Keys {
+            saved: vec!["openai"],
+            locked: false,
+        },
+        &stand_in.url,
+        LiveVoiceSettings::default(),
+    )
+    .await;
+    let (call_id, modem_call_id) = place_and_ring_out(&phone, "+15550703").await;
+    until("pre-connect ready while ringing", || {
+        stand_in.session_updates.load(Ordering::SeqCst) == 1
+    })
+    .await;
+
+    phone.modem.remote_answer("0", &modem_call_id).unwrap();
+    phone.service.reconcile(600).await.unwrap();
+
+    // After 1 s listen wait + 5 s OPENING_WAIT with zero audio, call must fall back to Cascade.
+    until("stalled opening fell back to cascade", || {
+        phone
+            .service
+            .open_call(&call_id)
+            .is_some_and(|call| call.audit.voice_mode == CallVoiceMode::Cascade)
+            && phone.service.live_voice_sessions().active_session_count() == 0
+            && !phone.voice.spoken().is_empty()
+    })
+    .await;
+
+    phone
+        .service
+        .hangup(&call_id, talking_person())
+        .await
+        .unwrap();
 }
