@@ -668,7 +668,12 @@ impl KernelRuntimeState {
                     .answer_by_agent(&call_id, binding.clone(), actor)
                     .await;
                 let (call, _) = self.or_read_calls_again(answered).await?;
-                self.submit_call_prompt(&binding, &call, None).await?;
+                if calls.open_call(&call.call_id).is_some_and(|open| {
+                    open.state == CallState::Active
+                        && matches!(open.handler, CallHandler::Agent { .. })
+                }) {
+                    self.submit_call_prompt(&binding, &call, None).await?;
+                }
                 call
             }
             CallCommand::TakeOver { call_id } => {
@@ -2173,6 +2178,17 @@ impl KernelRuntimeState {
             .await
         {
             Ok((call, _)) => {
+                if !self
+                    .owned
+                    .calls
+                    .open_call(&call.call_id)
+                    .is_some_and(|open| {
+                        open.state == CallState::Active
+                            && matches!(open.handler, CallHandler::Agent { .. })
+                    })
+                {
+                    return Ok(call);
+                }
                 if let Err(error) = self.submit_call_prompt(&binding, &call, None).await {
                     // The modem has answered. Do not leave an open line with no recipient.
                     crate::logging::warn_with_fields(
@@ -2239,7 +2255,7 @@ impl KernelRuntimeState {
                     if matches!(
                         code.as_str(),
                         "call_busy" | "call_not_ringing" | "call_not_found"
-                    ) => {}
+                    ) || code == crate::calls::answering::PERSON_TOOK_OVER => {}
                 Err(error) => {
                     // The decline is on its way to the modem; nothing went wrong.
                     let failed = if matches!(&error, DaemonError::RelayTransport { code, .. }

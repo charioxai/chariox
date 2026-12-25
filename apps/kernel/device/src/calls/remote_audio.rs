@@ -490,6 +490,14 @@ impl super::CallService {
         call_id: &str,
         actor: crate::local::CallActor,
     ) -> Result<crate::local::CallSnapshot, DaemonError> {
+        if self.take_over_running_answer(call_id).await
+            && self.open_call(call_id).is_some_and(|call| {
+                call.state == crate::local::CallState::Active
+                    && matches!(call.handler, crate::local::CallHandler::Agent { .. })
+            })
+        {
+            return self.take_over_for_remote(call_id, actor).await;
+        }
         let mut tracked = self.begin_answer(call_id)?;
         let (_accepted, bridge_handle) = match self
             .answer_ringing(
@@ -547,6 +555,13 @@ impl super::CallService {
         call_id: &str,
         actor: crate::local::CallActor,
     ) -> Result<crate::local::CallSnapshot, DaemonError> {
+        if self.take_over_running_answer(call_id).await
+            && self
+                .open_call(call_id)
+                .is_some_and(|call| call.state == crate::local::CallState::RingingIn)
+        {
+            return self.answer_for_remote(call_id, actor).await;
+        }
         let tracked = self.begin_action(call_id, |call| match (&call.state, &call.handler) {
             (
                 crate::local::CallState::Active
@@ -570,14 +585,7 @@ impl super::CallService {
                 false,
             )),
         })?;
-        let Some(conversation) = self.conversation(call_id) else {
-            self.finish_action(call_id, None);
-            return Err(refuse(
-                "call_not_agent",
-                "No agent is talking on this call.",
-                false,
-            ));
-        };
+        let conversation = self.conversation(call_id);
         let handle = {
             self.lock()
                 .active_calls
@@ -593,8 +601,10 @@ impl super::CallService {
             ));
         };
         // Stop the agent's voice loop first so it releases capture/playback cleanly; handset mic stays cut.
-        conversation.end(super::agent_call::ConversationEnd::PersonTookOver);
-        self.join_voice(call_id).await;
+        if let Some(conversation) = &conversation {
+            conversation.end(super::agent_call::ConversationEnd::PersonTookOver);
+            self.join_voice(call_id).await;
+        }
 
         let session = match self
             .start_remote_session(call_id, handle, tracked.snapshot.audio.muted)
@@ -606,7 +616,9 @@ impl super::CallService {
                 return Err(error);
             }
         };
-        conversation.note("The person took over the call on another device.");
+        if let Some(conversation) = &conversation {
+            conversation.note("The person took over the call on another device.");
+        }
         let mut snapshot = tracked.snapshot;
         snapshot.handler = crate::local::CallHandler::Person;
         snapshot.audio_owner = Some(crate::local::CallAudioOwner::Remote {

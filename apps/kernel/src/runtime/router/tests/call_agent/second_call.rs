@@ -341,3 +341,236 @@ fn a_third_call_during_the_agents_late_answer_rings_once_that_answer_is_over() {
             .any(|call| call.state == CallState::RingingIn)
     });
 }
+
+fn call_agent_has_running_turn(rig: &Rig) -> bool {
+    rig.harness.with_app(|app| {
+        app.sessions()
+            .get_session(&rig.session_id)
+            .ok()
+            .and_then(|session| session.active_prompt_for_agent(&rig.agent_id).cloned())
+            .is_some()
+    })
+}
+
+/// Row 2487: declining while `answer_by_agent` is still opening voice must hang up immediately
+/// (without waiting for slow voice setup), hang up the modem exactly once, and never submit an
+/// orphaned call-agent turn that blocks the next call.
+#[test]
+fn row_2487_declining_while_agent_opens_voice_hangs_up_once_at_once_with_no_orphan_turn() {
+    crate::test_support::isolated_env_test!();
+    let rig = Rig::new("call-agent-row-2487-decline-slow-voice");
+    let state = rig.harness.runtime_state();
+    let (modem, _) = state.calls().test_parts();
+    let voice = state.calls().test_voice();
+    let (entered, release) = voice.pause_next_open();
+    let hangups_before = modem.hangup_history().len();
+    let spoken_before = rig.spoken().len();
+
+    let ringing = rig.ring("+12025550191");
+    rig.answer_card("incoming_call", "agent_answers");
+    entered
+        .recv_timeout(Duration::from_secs(5))
+        .expect("answer_by_agent enters open_parts after modem accept");
+
+    // Decline while `open_parts` is still blocked: must complete immediately without waiting for `release`.
+    let started = Instant::now();
+    rig.call(CallCommand::Decline {
+        call_id: ringing.call_id.clone(),
+    });
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "decline must not wait for slow open_voice ({:?})",
+        started.elapsed()
+    );
+    assert!(rig.open_calls().is_empty());
+
+    drop(release);
+    wait(&rig, Duration::from_millis(200));
+
+    assert_eq!(
+        modem.hangup_history().len(),
+        hangups_before + 1,
+        "line must be hung up exactly once"
+    );
+    assert_eq!(rig.spoken().len(), spoken_before, "agent must not speak");
+    assert!(!state.calls().agent_on_call());
+    assert!(
+        !call_agent_has_running_turn(&rig),
+        "declined call must leave no running call-agent turn"
+    );
+
+    // Next call must be answered by the agent immediately without waiting 8s or hitting call_agent_unavailable.
+    let next = agent_on_a_call(&rig, "+12025550192");
+    the_caller_hangs_up(&rig, &next);
+    end_the_agents_turn(&rig);
+}
+
+/// Row 2487: whether `open_voice` fails on its own or fails while the person declines, the modem
+/// line is hung up exactly once and no orphaned call-agent turn is left behind.
+#[test]
+fn row_2487_declining_when_open_voice_fails_hangs_up_exactly_once_with_no_orphan_turn() {
+    crate::test_support::isolated_env_test!();
+    let rig = Rig::new("call-agent-row-2487-open-voice-fail");
+    let state = rig.harness.runtime_state();
+    let (modem, _) = state.calls().test_parts();
+    let voice = state.calls().test_voice();
+
+    // Case 1: open_voice fails with no decline -> modem hung up exactly once so caller never hears silence.
+    let (entered1, release1) = voice.pause_and_fail_next_open("broken audio");
+    let hangups_before_1 = modem.hangup_history().len();
+    rig.ring("+12025550193");
+    rig.answer_card("incoming_call", "agent_answers");
+    entered1
+        .recv_timeout(Duration::from_secs(5))
+        .expect("enters open_parts");
+    drop(release1);
+    rig.until("failed-voice call hung up", || {
+        modem.hangup_history().len() == hangups_before_1 + 1 && rig.open_calls().is_empty()
+    });
+    wait(&rig, Duration::from_millis(150));
+    assert_eq!(
+        modem.hangup_history().len(),
+        hangups_before_1 + 1,
+        "failed open_voice must hang up exactly once"
+    );
+    assert!(!call_agent_has_running_turn(&rig));
+
+    // Case 2: person declines as open_voice fails -> still hung up exactly once (never 0 and never 2).
+    let (entered2, release2) = voice.pause_and_fail_next_open("broken audio");
+    let hangups_before_2 = modem.hangup_history().len();
+    let ringing2 = rig.ring("+12025550194");
+    rig.answer_card("incoming_call", "agent_answers");
+    entered2
+        .recv_timeout(Duration::from_secs(5))
+        .expect("enters open_parts");
+    // Release failure and decline together.
+    let calls_for_decline = state.calls().clone();
+    let call_id2 = ringing2.call_id.clone();
+    rig.harness.block_on_test_task(async move {
+        let decline_task = tokio::spawn(async move {
+            calls_for_decline
+                .decline(
+                    &call_id2,
+                    crate::local::CallActor::Person {
+                        client: "test".into(),
+                    },
+                )
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        drop(release2);
+        let _ = decline_task.await;
+    });
+    rig.until("declined failed-voice call gone", || {
+        rig.open_calls().is_empty()
+    });
+    wait(&rig, Duration::from_millis(150));
+    assert_eq!(
+        modem.hangup_history().len(),
+        hangups_before_2 + 1,
+        "decline + failed open_voice must hang up exactly once"
+    );
+    assert!(!state.calls().agent_on_call());
+    assert!(!call_agent_has_running_turn(&rig));
+
+    let next = agent_on_a_call(&rig, "+12025550195");
+    the_caller_hangs_up(&rig, &next);
+    end_the_agents_turn(&rig);
+}
+
+/// Row 2487 sister case: the far side hangs up while the agent is opening voice. No active call,
+/// no extra modem hang-up, and no orphaned call-agent turn may remain.
+#[test]
+fn row_2487_far_side_hangup_while_agent_opens_voice_leaves_no_active_call_and_no_orphan_turn() {
+    crate::test_support::isolated_env_test!();
+    let rig = Rig::new("call-agent-row-2487-remote-hangup");
+    let state = rig.harness.runtime_state();
+    let (modem, _) = state.calls().test_parts();
+    let voice = state.calls().test_voice();
+    let (entered, release) = voice.pause_next_open();
+    let hangups_before = modem.hangup_history().len();
+
+    let ringing = rig.ring("+12025550196");
+    let (modem_id, modem_call_id) = state.calls().modem_identity(&ringing.call_id).unwrap();
+    rig.answer_card("incoming_call", "agent_answers");
+    entered
+        .recv_timeout(Duration::from_secs(5))
+        .expect("enters open_parts");
+
+    modem.remote_hangup(&modem_id, &modem_call_id).unwrap();
+    rig.signal(ModemSignal::Calls);
+    drop(release);
+
+    rig.until("remote-ended call cleared", || rig.open_calls().is_empty());
+    wait(&rig, Duration::from_millis(200));
+    assert_eq!(
+        modem.hangup_history().len(),
+        hangups_before,
+        "far side already hung up: kernel must not send an extra hang-up"
+    );
+    assert!(!state.calls().agent_on_call());
+    assert!(
+        !call_agent_has_running_turn(&rig),
+        "far-side hangup during answer must leave no running call-agent turn"
+    );
+
+    let next = agent_on_a_call(&rig, "+12025550197");
+    the_caller_hangs_up(&rig, &next);
+    end_the_agents_turn(&rig);
+}
+
+/// Row 2487 sister case: the person answers or takes over the call while the agent is opening
+/// voice. The person gets the call at once with no agent greeting and no orphaned call-agent turn.
+#[test]
+fn row_2487_person_answering_or_taking_over_while_agent_opens_voice_leaves_no_orphan_turn() {
+    crate::test_support::isolated_env_test!();
+    let rig = Rig::new("call-agent-row-2487-person-take-over");
+    let state = rig.harness.runtime_state();
+    let voice = state.calls().test_voice();
+
+    for (idx, use_take_over) in [false, true].into_iter().enumerate() {
+        let (entered, release) = voice.pause_next_open();
+        let spoken_before = rig.spoken().len();
+        let ringing = rig.ring(&format!("+1202555018{idx}"));
+        rig.answer_card("incoming_call", "agent_answers");
+        entered
+            .recv_timeout(Duration::from_secs(5))
+            .expect("enters open_parts");
+
+        let started = Instant::now();
+        let command = if use_take_over {
+            CallCommand::TakeOver {
+                call_id: ringing.call_id.clone(),
+            }
+        } else {
+            CallCommand::Answer {
+                call_id: ringing.call_id.clone(),
+                handler: CallHandlerChoice::Person,
+            }
+        };
+        rig.call(command);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "person take-over must not wait for slow open_voice ({:?})",
+            started.elapsed()
+        );
+        drop(release);
+        wait(&rig, Duration::from_millis(200));
+
+        let open = rig.open_calls();
+        assert_eq!(open.len(), 1);
+        assert_eq!(open[0].state, CallState::Active);
+        assert_eq!(open[0].handler, CallHandler::Person);
+        assert!(!state.calls().agent_on_call());
+        assert_eq!(rig.spoken().len(), spoken_before, "agent must not speak");
+        assert!(
+            !call_agent_has_running_turn(&rig),
+            "person take-over during answer must leave no running call-agent turn"
+        );
+        the_caller_hangs_up(&rig, &ringing);
+    }
+
+    let next = agent_on_a_call(&rig, "+12025550198");
+    the_caller_hangs_up(&rig, &next);
+    end_the_agents_turn(&rig);
+}

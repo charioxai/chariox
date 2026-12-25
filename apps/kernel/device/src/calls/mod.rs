@@ -266,8 +266,10 @@ pub struct CallService {
     ending_unaccepted: tokio::sync::Mutex<()>,
     /// One reconcile at a time: two could both take the same new call for theirs.
     reconciling: tokio::sync::Mutex<()>,
-    /// Told whenever an action on a call is over, for a decline that waits for a running answer.
+    /// Told whenever an action on a call is over, for a decline or take-over that waits for a running answer.
     answer_over: tokio::sync::Notify,
+    /// Told whenever a decline or take-over interrupts a running answer, so slow setup steps stop at once.
+    answer_interrupted: tokio::sync::Notify,
     /// One call audio start or stop at a time: a stop that comes while a start runs waits for it, so a call that
     /// ends while its audio starts never keeps the audio.
     audio_ops: Arc<tokio::sync::Mutex<()>>,
@@ -645,6 +647,7 @@ impl CallService {
             ending_unaccepted: tokio::sync::Mutex::new(()),
             reconciling: tokio::sync::Mutex::new(()),
             answer_over: tokio::sync::Notify::new(),
+            answer_interrupted: tokio::sync::Notify::new(),
             audio_ops: Arc::new(tokio::sync::Mutex::new(())),
             #[cfg(any(test, feature = "test-support"))]
             test_parts: None,
