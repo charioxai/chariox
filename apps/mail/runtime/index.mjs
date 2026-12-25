@@ -43,6 +43,7 @@ const files = new ReceivedFiles({ db, sync, log });
 const outbox = new MailOutboxService({
   db,
   tcp,
+  notifications,
   log,
   onChange: (kind, detail) => actions?.recordChange(kind, detail),
   // What was just sent is there when the person looks into Sent.
