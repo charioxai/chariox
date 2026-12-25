@@ -655,7 +655,7 @@ class ScreenController:
         if self.locked and self.page_reports:
             if self.page_lock:
                 self._lock_paint_confirmed = True
-            elif not (self.page_call or self.ring_drawn):
+            if self._waits_for_page():
                 self._go_neutral(now)
                 return "neutral"
             self._uncovered_for_call = not self._lock_paint_confirmed
