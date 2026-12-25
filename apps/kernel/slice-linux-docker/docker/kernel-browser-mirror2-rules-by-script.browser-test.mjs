@@ -167,4 +167,16 @@ test("rules added by script keep what Chrome does not tell of them", async t => 
   await evaluate(`document.getElementById('theme').textContent = ':root{--text:italic 700 47px/1.5 serif !important}'`);
   await until("a read while the mixed colour is pointed at", shows(47));
   assert.equal(mixed(texts.at(-1)), before);
+  // A CSSOM insertRule within <50 ms of a previous read while an element enters :focus must not bake the :focus colour into the base rule.
+  await point(1, 1);
+  await evaluate(`document.activeElement?.blur?.(); document.documentElement.style.setProperty('--key', 'rgb(10, 20, 30)')`);
+  await until("the keys' fresh base colour before immediate focus+insertRule", back(".key", [10, 20, 30]));
+  await evaluate(`(() => {
+    const s = document.getElementById('s').sheet;
+    s.insertRule('.probe-a { opacity: 0.9; }', s.cssRules.length);
+    document.querySelector('.key').focus();
+    s.insertRule('.probe-b { opacity: 0.8; }', s.cssRules.length);
+  })()`);
+  await until("second insertRule arrived during focus within <50 ms", text => text.includes(".probe-b"));
+  assert(back(".key", [10, 20, 30])(texts.at(-1)), `base rule must keep base colour, not focus colour: ${rule(texts.at(-1), ".key")}`);
 });

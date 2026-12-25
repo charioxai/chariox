@@ -813,6 +813,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     // A sheet of another site that was read with CORS still loads its imports without: their rules cannot be read here.
     const unreadableImport = rule => { try { void rule.styleSheet.cssRules; return false; } catch { return true; } };
     const sheetText = (sheet, base, depth = 0, clean = null, keep = null, { rejectLossy = false, rejectUnread = false, shown = null } = {}) => {
+      if (depth === 0 && shown) stateRules = new WeakMap();
       let out = '', chunk = '';
       const flush = () => { out += clean && chunk ? clean(chunk, base) : chunk; chunk = ''; };
       for (const rule of sheet.cssRules) {
@@ -1011,10 +1012,11 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       const pseudo = PSEUDO_ELEMENT.exec(member)?.[0].trim() ?? null;
       return { plain: (pseudo ? member.replace(PSEUDO_ELEMENT, '') : member).trim() || '*', pseudo: pseudo && `::${pseudo.replace(/^:+/, '')}` };
     });
-    // The page's rules for a pointed at, pressed or focused element that apply somewhere now, collected once per read.
+    // The page's rules for a pointed at, pressed or focused element that apply somewhere now, collected once per read pass.
     const STATE = /:(?:hover|active|focus)\b/;
-    const stateRules = new WeakMap(), rulesForState = root => {
-      const known = stateRules.get(root); if (known && performance.now() - known.at < 50) return known.rules;
+    let stateRules = new WeakMap();
+    const rulesForState = root => {
+      const known = stateRules.get(root); if (known) return known;
       const rules = [], add = (selector, style) => {
         for (const member of members(selector)) try { if (STATE.test(member.plain) && root.querySelector(member.plain)) rules.push({ ...member, names: [...style] }); } catch {}
       };
@@ -1026,7 +1028,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         }
       };
       for (const sheet of [...root.styleSheets ?? [], ...root.adoptedStyleSheets ?? []]) try { walk(sheet.cssRules, null); } catch {} // not readable
-      stateRules.set(root, { at: performance.now(), rules });
+      stateRules.set(root, rules);
       return rules;
     };
     // `byState`: such a rule can decide the value now: it sets the property on the element, or on it or a parent something other
@@ -1961,13 +1963,19 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     // A value that only a pointed at, pressed or focused element could tell is read again when that is over.
     const shownReleased = () => { if (shownHeld) { shownHeld = false; shownSettled(); } };
     // A value that follows another one in transition (a border in the text colour) is only right when that is over.
-    const shownSettled = () => { shownStale = true; if (shownOutdated()) wake(); };
+    const shownSettled = () => {
+      shownStale = true;
+      if (!shownOutdated()) return;
+      const wait = shownAt + 200 - performance.now();
+      if (wait > 0) { shownTimer ||= setTimeout(() => { shownTimer = 0; wake(); }, Math.ceil(wait)); return; }
+      wake();
+    };
     const shownOutdated = () => (shownStale || shownWidth !== window.innerWidth) && [...styleNodes.values()].some(entry => shownSheets.has(entry.node.sheet));
     const shownValuesDue = () => {
       if (adoptedDirty || [dirty.attrs, dirty.children, dirty.replace, dirty.sheets, dirty.cssom].some(set => set.size > 0)) shownStale = true;
       if (!shownOutdated()) return false;
       const wait = shownAt + 200 - performance.now();
-      if (wait > 0) { shownTimer ||= setTimeout(() => { shownTimer = 0; wake(); }, wait); return false; }
+      if (wait > 0) { shownTimer ||= setTimeout(() => { shownTimer = 0; wake(); }, Math.ceil(wait)); return false; }
       shownStale = false; shownAt = performance.now(); shownWidth = window.innerWidth;
       return true;
     };
