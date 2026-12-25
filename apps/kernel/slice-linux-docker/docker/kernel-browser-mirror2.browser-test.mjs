@@ -14,7 +14,7 @@ import { KernelBrowserHost } from "./kernel-browser-host.mjs";
 import { hostViewport } from "./kernel-browser-geometry.mjs";
 import { HostChromium } from "./kernel-browser-process.mjs";
 import { hostFailureMessage } from "./kernel-browser-error-label.mjs";
-import { encodePng } from "./kernel-browser-pixels.mjs";
+import { encodePng, decodePng } from "./kernel-browser-pixels.mjs";
 
 assert(process.env.CHARIOX_MDACCESS_DRILL_ROOT, "MP-11: explicit disposable drill root required");
 
@@ -7959,3 +7959,47 @@ test("Row 1835: after a load that comes to nothing the page that stays stands wh
   assert.ok((await to(700)).ms < 1500); assert.ok(await stands(700));
   assert.equal(host.busyInputs.parked("adapter"), 0); assert.equal((await timed(input(snapshot.sequence, { kind: "text", node_id: field, text: "a" }))).outcome, "taken"); assert.equal(await evaluate("document.querySelector('#f').value"), "a");
 }, { "/slow": { type: "text/html", body: "", status: 204, delay_ms: 3000 } }));
+
+test("closed shadow root tiles under a translucent modal backdrop un-blend the backdrop instead of double-darkening", () => mirrored(
+  `<style>
+    html,body{margin:0;height:2000px;background:#eee}
+    #modal-bg{position:fixed;inset:0;background:rgba(0,0,0,0.5);z-index:100}
+  </style>
+  <div id="chat-under"></div><div id="chat-above"></div><div id="modal-bg"></div>
+  <script>
+    const u = document.getElementById("chat-under").attachShadow({ mode: "closed" });
+    u.innerHTML = "<style>.card{position:fixed;right:20px;bottom:20px;width:240px;height:160px;background:#ffffff;border-radius:8px;z-index:10}</style><div class=card>Under</div>";
+    const a = document.getElementById("chat-above").attachShadow({ mode: "closed" });
+    a.innerHTML = "<style>.card{position:fixed;left:20px;bottom:20px;width:240px;height:160px;background:#808080;border-radius:8px;z-index:200}</style><div class=card>Above</div>";
+  </script>`,
+  async ({ next, host, subscription_id }) => {
+    const first = await next(0, true);
+    assert(!first.fallback);
+    const idOf = domId => {
+      let id = 0;
+      for (const row of first.nodes) {
+        id += row[0];
+        if (row.some(v => v && typeof v === "object" && !Array.isArray(v) && v.id === domId)) return `n${id}`;
+      }
+      return null;
+    };
+    const underId = idOf("chat-under"), aboveId = idOf("chat-above");
+    assert.ok(underId && aboveId, "both closed shadow hosts must be mirrored");
+    const stream = host.mirror.streams.get(subscription_id);
+    const tab = [...host.tabs.values()][0];
+    const opaque = await host.mirror.v2.opaqueBoxes(stream.world, stream);
+    assert.deepEqual(opaque.find(b => b.id === underId)?.layers, [[0, 0, 0, 0.5]], "closed shadow host under modal backdrop must detect backdrop layer over its ink box");
+    assert.equal(opaque.find(b => b.id === aboveId)?.layers, undefined, "closed shadow host above modal backdrop must not detect backdrop below it");
+    const tiles = await host.mirror.v2.tiles(stream.world, tab, stream, true, true, false, true);
+    const centerRgb = nodeId => {
+      const tile = tiles.find(t => t.node_id === nodeId);
+      assert.ok(tile?.data_base64, `expected still for ${nodeId}`);
+      const img = decodePng(tile.data_base64, 1);
+      const off = (Math.floor(img.height / 2) * img.width + Math.floor(img.width / 2)) * 4;
+      return [img.pixels[off], img.pixels[off + 1], img.pixels[off + 2]];
+    };
+    const underRgb = centerRgb(underId), aboveRgb = centerRgb(aboveId);
+    assert.ok(underRgb.every(c => c >= 250), `under-modal closed shadow still must be un-blended back to white, got ${underRgb}`);
+    assert.ok(aboveRgb.every(c => Math.abs(c - 128) <= 3), `above-modal closed shadow still must stay #808080, got ${aboveRgb}`);
+  }
+));

@@ -2678,7 +2678,14 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         if (fullscreenOccluded(node)) continue;
         const own = topBox(node), ink = closedInk(node, own), [x, y, width, height] = ink ?? own;
         const posterOnly = node.namespaceURI === HTML && node.localName === 'video' && node.readyState < 2 && !node.controls && Boolean(posterKey(node));
-        if (width > 0 && height > 0 && x < innerWidth && y < innerHeight && x + width > 0 && y + height > 0 && !invisible(node)) { const cause = distorted(node), layers = !cause && !posterOnly && node.namespaceURI === HTML && node.localName === 'video' ? layersOver(node) : []; out.push({ id, box: own, ...(ink ? { ink } : {}), view: [innerWidth, innerHeight], ...(foreign.has(id) ? { foreign: true } : {}), ...(posterOnly ? { posterOnly: true } : {}), ...(cause ? { distorted: cause, tag: node.localName } : {}), ...(layers.length ? { layers } : {}) }); }
+        if (width > 0 && height > 0 && x < innerWidth && y < innerHeight && x + width > 0 && y + height > 0 && !invisible(node)) {
+          const cause = distorted(node);
+          const localInk = ink ? (() => { const local = hostBox(node); return [ink[0] - (own[0] - local[0]), ink[1] - (own[1] - local[1]), ink[2], ink[3]]; })() : null;
+          const layers = !cause && !posterOnly && (closedRoots.has(node) || foreign.has(id) || node.namespaceURI === HTML && (node.localName === 'video' || node.localName === 'canvas'))
+            ? layersOver(node, localInk)
+            : [];
+          out.push({ id, box: own, ...(ink ? { ink } : {}), view: [innerWidth, innerHeight], ...(foreign.has(id) ? { foreign: true } : {}), ...(posterOnly ? { posterOnly: true } : {}), ...(cause ? { distorted: cause, tag: node.localName } : {}), ...(layers.length ? { layers } : {}) });
+        }
       }
       return out;
     };
@@ -3106,8 +3113,9 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     // The plain see-through layers a page lays over the whole of a video (a dark one under a title, anthropic.com; the one behind a
     // cookie window, cnn.com), lowest first, as [red, green, blue, alpha]. A still taken from the screen already holds them, and the
     // viewer's own copy draws them again. Only what is certain counts: one even colour over all of the video that shows.
-    const layersOver = node => {
-      const own = clipAncestors(node, box(node)), left = Math.max(0, own[0]), top = Math.max(0, own[1]), right = Math.min(innerWidth, own[0] + own[2]), bottom = Math.min(innerHeight, own[1] + own[3]);
+    const layersOver = (node, area = null) => {
+      const view = node.ownerDocument?.defaultView ?? window;
+      const own = area ?? clipAncestors(node, box(node)), left = Math.max(0, own[0]), top = Math.max(0, own[1]), right = Math.min(view.innerWidth, own[0] + own[2]), bottom = Math.min(view.innerHeight, own[1] + own[3]);
       if (!(right - left > 2 && bottom - top > 2)) return [];
       const styleAt = at => (at.ownerDocument?.defaultView ?? window).getComputedStyle(at), level = style => style.position === 'static' ? 0 : Number(style.zIndex) || 0;
       const layer = at => {
@@ -3116,7 +3124,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         const colour = /^rgba?\(([\d.]+), ([\d.]+), ([\d.]+)(?:, ([\d.]+))?\)$/.exec(style.backgroundColor), wide = colour ? null : /^color\(srgb ([\d.]+) ([\d.]+) ([\d.]+)(?: \/ ([\d.]+))?\)$/.exec(style.backgroundColor);
         const parts = colour?.slice(1, 4).map(Number) ?? wide?.slice(1, 4).map(v => v * 255);
         let alpha = Number((colour ?? wide)?.[4] ?? 1);
-        // What the layer shares with the video is not its own: a region faded by an ancestor is told by distorted().
+        // What the layer shares with the region is not its own: a region faded by an ancestor is told by distorted().
         for (let up = at; up?.nodeType === 1 && !up.contains(node); up = up.parentElement) {
           const outer = styleAt(up);
           if (outer.filter !== 'none' || outer.mixBlendMode !== 'normal' || outer.clipPath !== 'none' || outer.maskImage && outer.maskImage !== 'none' || linear(outer.transform)) return null;
@@ -3124,23 +3132,36 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         }
         return parts && alpha > 0.004 && alpha < 0.9 ? [...parts, alpha] : null;
       };
-      // Layers that take no pointer are not in a hit test: a positioned box that comes after the video and is not below it.
+      // Layers that take no pointer are not in a hit test: a positioned box that comes after the region and is not below it.
+      // For a static closed shadow host (whose inner content may carry its own fixed positioning / z-index), rely on
+      // elementsFromPoint so lower z-index siblings do not falsely match a higher z-index shadow child.
+      const isClosed = closedRoots.has(node);
       const found = [];
-      for (let at = node, depth = 0, base = 0; at?.nodeType === 1 && depth < 8; depth++, at = at.parentElement) {
-        // The video stands at its own level until a box above it orders its content by itself.
-        const own = styleAt(at);
-        if (at === node || own.position !== 'static' && own.zIndex !== 'auto' || own.position === 'fixed' || own.position === 'sticky' || Number(own.opacity) < 1 || own.transform !== 'none' || own.isolation === 'isolate') base = level(own);
-        for (let next = at.nextElementSibling, n = 0; next && n < 32; n++, next = next.nextElementSibling) {
-          const style = styleAt(next);
-          if (style.position !== 'static' && style.pointerEvents === 'none' && level(style) >= base) found.push(next);
+      if (!(isClosed && styleAt(node).position === 'static')) {
+        for (let at = node, depth = 0, base = 0; at?.nodeType === 1 && depth < 8; depth++, at = at.parentElement) {
+          // The region stands at its own level until a box above it orders its content by itself.
+          const ownStyle = styleAt(at);
+          if (at === node || ownStyle.position !== 'static' && ownStyle.zIndex !== 'auto' || ownStyle.position === 'fixed' || ownStyle.position === 'sticky' || Number(ownStyle.opacity) < 1 || ownStyle.transform !== 'none' || ownStyle.isolation === 'isolate') base = level(ownStyle);
+          for (let next = at.nextElementSibling, n = 0; next && n < 32; n++, next = next.nextElementSibling) {
+            const style = styleAt(next);
+            if (style.position !== 'static' && style.pointerEvents === 'none' && level(style) >= base) found.push(next);
+          }
         }
       }
-      // The others stand above the video in the hit tests at its middle and near its corners.
-      const over = [[0.5, 0.5], [0.05, 0.05], [0.95, 0.05], [0.05, 0.95], [0.95, 0.95]].map(([x, y]) => {
-        const hits = node.getRootNode().elementsFromPoint(left + (right - left) * x, top + (bottom - top) * y), at = hits.indexOf(node);
-        return at < 0 ? [] : hits.slice(0, at);
-      });
-      for (const at of over[0].reverse()) if (!found.includes(at) && over.every(hits => hits.includes(at))) found.push(at);
+      // The others stand above the region in the hit tests at its middle and near its corners.
+      const root = node.getRootNode?.();
+      if (typeof root?.elementsFromPoint === 'function') {
+        const pts = isClosed ? [[0.5, 0.5], [0.2, 0.2], [0.8, 0.2], [0.2, 0.8], [0.8, 0.8]] : [[0.5, 0.5], [0.05, 0.05], [0.95, 0.05], [0.05, 0.95], [0.95, 0.95]];
+        const hitStacks = [];
+        for (const [fx, fy] of pts) {
+          const hits = root.elementsFromPoint(left + (right - left) * fx, top + (bottom - top) * fy), at = hits.indexOf(node);
+          if (at >= 0) hitStacks.push(hits.slice(0, at));
+          else if (!isClosed) hitStacks.push([]);
+        }
+        if (hitStacks.length) {
+          for (const at of [...hitStacks[0]].reverse()) if (!found.includes(at) && hitStacks.every(hits => hits.includes(at))) found.push(at);
+        }
+      }
       return found.map(layer).filter(Boolean);
     };
     const elementPixels = async (id, scale, budget) => {
