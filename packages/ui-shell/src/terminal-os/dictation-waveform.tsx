@@ -4,7 +4,7 @@
 // Renders a flat dotted line when silent and neutral vertical level bars driven strictly by real mic audio.
 // No font-size declarations (TS1), no red/danger tokens, no opaque solid fills, registry tokens only.
 import { ToolbarButton } from "../design-system/ToolbarButton.js"
-import { memo, useEffect, useRef } from "react"
+import { memo, useLayoutEffect, useRef } from "react"
 import { Icon } from "./icon.js"
 import { useHeadStyle, warmHeadStyle } from "./head-style.js"
 import type { DictationLevelFeed, DictationPhase } from "./use-dictation.js"
@@ -46,13 +46,15 @@ export const DictationWaveform = memo(function DictationWaveform({
   readonly levelFeed?: DictationLevelFeed | undefined
 }) {
   useHeadStyle("dictation-waveform", dictationWaveformStyles)
-  const initialLevels = levelFeed ? levelFeed.snapshot() : levels
+  const barCount = levelFeed ? levelFeed.snapshot().length : levels.length
   const rootRef = useRef<HTMLDivElement | null>(null)
   const barRefs = useRef<Array<HTMLSpanElement | null>>([])
-  const drawnScale = useRef<number[]>([])
-  const drawnActive = useRef<boolean[]>([])
+  const drawnScale = useRef<Array<number | undefined>>([])
+  const drawnActive = useRef<Array<boolean | undefined>>([])
 
-  useEffect(() => {
+  useLayoutEffect(() => {
+    if (!levelFeed) return
+
     const paint = (nextLevels: readonly number[]) => {
       const root = rootRef.current
       if (!root) return
@@ -74,12 +76,8 @@ export const DictationWaveform = memo(function DictationWaveform({
       }
     }
 
-    if (!levelFeed) {
-      paint(levels)
-      return
-    }
-
-    // Paint the current snapshot immediately on mount / phase change, then coalesce live ticks to <=10 fps.
+    // With levelFeed, paint() is the sole writer of data-dictation-silent, data-active, and bar transforms.
+    // Sync immediately before browser paint on mount / phase / feed change, then coalesce live ticks to <=10 fps.
     paint(levelFeed.snapshot())
     if (phase === "transcribing") return
 
@@ -114,11 +112,10 @@ export const DictationWaveform = memo(function DictationWaveform({
       unsubscribe()
       if (timer !== null) clearTimeout(timer)
     }
-  }, [phase, levelFeed, levelFeed ? undefined : levels])
+  }, [phase, levelFeed, barCount])
 
-  const silent = phase === "transcribing" || initialLevels.every(level => level <= 0.01)
-  return (
-    <>
+  if (levelFeed) {
+    return (
       <div
         ref={rootRef}
         className="dictation-waveform"
@@ -126,26 +123,52 @@ export const DictationWaveform = memo(function DictationWaveform({
         aria-live="polite"
         aria-label={phase === "transcribing" ? "Transcribing" : "Listening"}
         data-dictation-waveform={phase}
-        data-dictation-silent={silent ? "true" : "false"}
       >
-        {initialLevels.map((raw, index) => {
-          const { active, scale } = quantizedBar(phase, raw)
-          drawnActive.current[index] = active
-          drawnScale.current[index] = scale
-          return (
-            <span
-              key={index}
-              ref={el => { barRefs.current[index] = el }}
-              className="dictation-waveform-bar"
-              data-active={active ? "true" : "false"}
-              style={{ transform: `scaleY(${scale})` }}
-            />
-          )
-        })}
+        {Array.from({ length: barCount }, (_, index) => (
+          <span
+            key={index}
+            ref={el => {
+              if (barRefs.current[index] !== el) {
+                barRefs.current[index] = el
+                drawnActive.current[index] = undefined
+                drawnScale.current[index] = undefined
+              }
+            }}
+            className="dictation-waveform-bar"
+          />
+        ))}
       </div>
-    </>
+    )
+  }
+
+  const silent = phase === "transcribing" || levels.every(level => level <= 0.01)
+  return (
+    <div
+      className="dictation-waveform"
+      role="status"
+      aria-live="polite"
+      aria-label={phase === "transcribing" ? "Transcribing" : "Listening"}
+      data-dictation-waveform={phase}
+      data-dictation-silent={silent ? "true" : "false"}
+    >
+      {levels.map((raw, index) => {
+        const { active, scale } = quantizedBar(phase, raw)
+        return (
+          <span
+            key={index}
+            className="dictation-waveform-bar"
+            data-active={active ? "true" : "false"}
+            style={{ transform: `scaleY(${scale})` }}
+          />
+        )
+      })}
+    </div>
   )
-})
+}, (prev, next) =>
+  prev.phase === next.phase &&
+  prev.levelFeed === next.levelFeed &&
+  (Boolean(next.levelFeed) || prev.levels === next.levels)
+)
 
 export const DictationInlineControls = memo(function DictationInlineControls({
   phase,
