@@ -166,6 +166,11 @@ impl ScriptedVoiceKit {
         self.send(speech_lines(frames));
     }
 
+    /// Raw 16 kHz mono s16le caller frames, as fast as the loop reads them.
+    pub fn pcm_frames(&self, frames: Vec<Vec<u8>>) {
+        self.send(frames.into_iter().map(Line::Frame));
+    }
+
     /// `frames` of caller silence, as fast as the loop reads them.
     pub fn silence(&self, frames: usize) {
         self.send(silent_lines(frames));

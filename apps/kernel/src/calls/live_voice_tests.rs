@@ -4372,6 +4372,7 @@ impl Default for PreconnectConnSpec {
 struct PreconnectStandIn {
     url: String,
     session_updates: Arc<AtomicUsize>,
+    session_instructions: Arc<Mutex<Vec<String>>>,
     response_creates: Arc<AtomicUsize>,
     audio_appends: Arc<AtomicUsize>,
     connections_accepted: Arc<AtomicUsize>,
@@ -4386,10 +4387,12 @@ impl PreconnectStandIn {
             listener.local_addr().unwrap()
         );
         let session_updates = Arc::new(AtomicUsize::new(0));
+        let session_instructions = Arc::new(Mutex::new(Vec::new()));
         let response_creates = Arc::new(AtomicUsize::new(0));
         let audio_appends = Arc::new(AtomicUsize::new(0));
         let connections_accepted = Arc::new(AtomicUsize::new(0));
         let su = Arc::clone(&session_updates);
+        let si = Arc::clone(&session_instructions);
         let rc = Arc::clone(&response_creates);
         let aa = Arc::clone(&audio_appends);
         let ca = Arc::clone(&connections_accepted);
@@ -4442,6 +4445,9 @@ impl PreconnectStandIn {
                             match kind {
                                 "session.update" => {
                                     su.fetch_add(1, Ordering::SeqCst);
+                                    if let Some(instr) = frame["session"]["instructions"].as_str() {
+                                        si.lock().unwrap().push(instr.to_owned());
+                                    }
                                     if spec.fail_at_setup {
                                         let _ = write.send(Message::Text(no_credit().to_string().into())).await;
                                         break;
@@ -4487,6 +4493,7 @@ impl PreconnectStandIn {
         Self {
             url,
             session_updates,
+            session_instructions,
             response_creates,
             audio_appends,
             connections_accepted,
@@ -5875,4 +5882,362 @@ async fn row2432_buffered_audio_survives_immediate_setting_refusal_retry() {
             .get("turn_detection")
             .is_none()
     );
+}
+
+#[tokio::test]
+async fn local_barge_in_pauses_within_300ms_discards_when_confirmed_and_resumes_unconfirmed_without_loss(
+) {
+    let voice = LoopbackVoice::start(Service::TalksWithoutMarks).await;
+    let phone = Phone::new(
+        "local-barge-in-pause-confirm-resume",
+        Keys {
+            saved: vec!["openai"],
+            locked: false,
+        },
+        &voice.url,
+        LiveVoiceSettings::default(),
+    )
+    .await;
+    let (_call_id, _modem_call, conversation) = phone.agent_answers().await.unwrap();
+    voice
+        .until_received("conversation.item.create", |frame| {
+            frame["item"]["role"] == "system"
+        })
+        .await;
+
+    // Wait for the opening greeting triggered by agent_answers() to finish playing before
+    // capturing `sent_before`, so `written_for_reply` measures ONLY our 1000 ms reply.
+    until("opening greeting finished", || {
+        phone.voice.sink.total_bytes_written() >= 6_000 && !conversation.is_agent_speaking()
+    })
+    .await;
+
+    // Stream a 1000 ms reply and mark response.done so the total expected PCM length is exact.
+    let sent_before = phone.voice.sink.total_bytes_written();
+    voice
+        .send
+        .send(json!({"type": "response.created"}))
+        .unwrap();
+    voice
+        .send
+        .send(json!({
+            "type": "response.output_audio.delta",
+            "delta": reply_audio(1_000),
+        }))
+        .unwrap();
+    voice.send.send(json!({"type": "response.done"})).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while phone.voice.sink.total_bytes_written() < sent_before + 6_400
+        || !conversation.is_agent_speaking()
+    {
+        assert!(Instant::now() < deadline, "reply never started playing");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // 1. Echo leak (-30 dBFS) must NOT pause playback.
+    let echo_amp = (32767.0 * 10f32.powf(-30.0 / 20.0)).round() as i16;
+    let echo_frame: Vec<u8> = (0..VAD_FRAME_BYTES / 2)
+        .flat_map(|i| (if i % 2 == 0 { echo_amp } else { -echo_amp }).to_le_bytes())
+        .collect();
+    let before_echo_bytes = phone.voice.sink.pcm_bytes().len();
+    phone.voice.pcm_frames(vec![echo_frame; 12]);
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(
+        phone.voice.sink.stop_count(),
+        0,
+        "echo leak at -30 dBFS must not pause active playback"
+    );
+    assert!(
+        phone.voice.sink.pcm_bytes().len() > before_echo_bytes,
+        "playback must continue normally through -30 dBFS echo"
+    );
+
+    // 2. Brief unconfirmed burst pauses playback within < 300 ms, holds buffered audio while
+    // waiting for remote StopPlayback, then auto-resumes after 550 ms with ZERO bytes lost/repeated.
+    let burst_started = Instant::now();
+    phone.voice.speech(8);
+    let stop_deadline = burst_started + Duration::from_millis(300);
+    while phone.voice.sink.stop_count() == 0 {
+        assert!(
+            Instant::now() < stop_deadline,
+            "local barge-in did not pause playback within 300 ms"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let paused_bytes = phone.voice.sink.total_bytes_written();
+    // While the caller keeps speaking past 550 ms (without remote StopPlayback), playback must
+    // stay paused (timer counts 550 ms from END of speech, not pause start).
+    // ScriptedVoiceKit fills silence every 5 ms, so send >= CALL_MIN_SPEECH_FRAMES (5 frames)
+    // each burst so BargeInDetector re-enters voiced_frame() cleanly.
+    for _ in 0..4 {
+        tokio::time::sleep(Duration::from_millis(160)).await;
+        phone.voice.speech(5);
+    }
+    assert_eq!(
+        phone.voice.sink.total_bytes_written(),
+        paused_bytes,
+        "playback must not resume while caller is still speaking past 550 ms"
+    );
+    // Once 550 ms elapses after caller's last voiced frame with no remote StopPlayback,
+    // playback resumes and delivers the full 1000 ms reply with zero bytes lost or repeated.
+    until(
+        "unconfirmed local pause auto-resumes and finishes full reply",
+        || !conversation.is_agent_speaking(),
+    )
+    .await;
+    let total_resumed = phone.voice.sink.total_bytes_written();
+    let written_for_reply = total_resumed - sent_before;
+    assert!(
+        about(written_for_reply, 1_000),
+        "unconfirmed local pause must resume without losing or repeating words (wrote {written_for_reply} bytes)"
+    );
+
+    // 3. Confirmed barge-in: stream a 2000 ms reply, pause locally in < 300 ms, then remote
+    // `input_audio_buffer.speech_started` (StopPlayback) confirms and discards the buffered reply.
+    // Feed 30 silent frames first so the 1.0 s noise-floor ring is quiet.
+    let quiet_frame = vec![0u8; VAD_FRAME_BYTES];
+    phone.voice.pcm_frames(vec![quiet_frame; 30]);
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let stops_before = phone.voice.sink.stop_count();
+    voice
+        .send
+        .send(json!({"type": "response.created"}))
+        .unwrap();
+    voice
+        .send
+        .send(json!({
+            "type": "response.output_audio.delta",
+            "delta": reply_audio(2_000),
+        }))
+        .unwrap();
+    let start_deadline = Instant::now() + Duration::from_secs(5);
+    while phone.voice.sink.total_bytes_written() <= total_resumed + 6_400 {
+        assert!(
+            Instant::now() < start_deadline,
+            "second reply never started playing"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let barge_started = Instant::now();
+    phone.voice.speech(8);
+    let confirm_stop_deadline = barge_started + Duration::from_millis(300);
+    while phone.voice.sink.stop_count() == stops_before {
+        assert!(
+            Instant::now() < confirm_stop_deadline,
+            "confirmed local barge-in did not pause within 300 ms"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let bytes_at_pause = phone.voice.sink.total_bytes_written();
+    // Remote confirms speech 200 ms later -> buffered reply must be discarded and NEVER resume!
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    voice
+        .send
+        .send(json!({"type": "input_audio_buffer.speech_started"}))
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(900)).await;
+    assert_eq!(
+        phone.voice.sink.total_bytes_written(),
+        bytes_at_pause,
+        "confirmed local barge-in must discard buffered reply and never resume"
+    );
+}
+
+#[tokio::test]
+async fn v7_join_drop_during_fast_local_barge_in_does_not_resume_interrupted_reply() {
+    // Interaction case (A): caller interrupts loudly, triggering fast local barge-in pause
+    // (`local_pause.is_some()`) while `response_active` is still true and `outbound` still holds
+    // the paused reply (no remote StopPlayback yet). Then the WebSocket drops right during the
+    // interruption. The reconnect pump must NOT resume the paused old reply over the caller, and
+    // the reconnected session must NOT be asked to finish the interrupted reply; it must replay
+    // the caller's interruption and play the new reply unmuted.
+    let voice = LoopbackVoice::start_each(&[
+        (Service::TalksWithoutMarks, Duration::ZERO),
+        (Service::Talks, Duration::from_millis(80)),
+    ])
+    .await;
+    let phone = Phone::new(
+        "v7-join-drop-during-barge-in",
+        Keys {
+            saved: vec!["openai"],
+            locked: false,
+        },
+        &voice.url,
+        LiveVoiceSettings::default(),
+    )
+    .await;
+    let (call_id, _modem_call, conversation) = phone.agent_answers().await.unwrap();
+    voice
+        .until_received("conversation.item.create", |frame| {
+            frame["item"]["role"] == "system"
+        })
+        .await;
+
+    // Stream an active 2-second reply without `response.done` so `response_active` stays true
+    // and `outbound` keeps buffered audio when locally paused.
+    voice
+        .send
+        .send(json!({"type": "response.created"}))
+        .unwrap();
+    voice
+        .send
+        .send(json!({
+            "type": "response.output_audio.delta",
+            "delta": reply_audio(2_000),
+        }))
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while phone.voice.sink.pcm_bytes().len() < 9_600 || !conversation.is_agent_speaking() {
+        assert!(Instant::now() < deadline, "reply never started playing");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // Caller interrupts loudly -> fast local barge-in pauses playback before any remote StopPlayback.
+    phone.voice.speech(8);
+    let stop_deadline = Instant::now() + Duration::from_millis(400);
+    while phone.voice.sink.stop_count() == 0 {
+        assert!(
+            Instant::now() < stop_deadline,
+            "local barge-in did not pause playback"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let stopped_bytes = phone.voice.sink.total_bytes_written();
+
+    // Drop the live WebSocket right while `local_pause.is_some()` and `response_active == true`.
+    voice
+        .send
+        .send(json!({
+            "type": "__close_connection",
+            "code": 1011,
+            "reason": "drop during local barge-in",
+        }))
+        .unwrap();
+
+    // During the 80 ms reconnect delay, the paused old reply must stay discarded (never resumed).
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        phone.voice.sink.total_bytes_written(),
+        stopped_bytes,
+        "paused old reply must not resume during reconnect after local barge-in drop"
+    );
+
+    // Conn 2 connects, receives the replayed caller interruption audio, and answers it cleanly.
+    voice
+        .until_received("session.update", |frame| {
+            frame["session"]["instructions"]
+                .as_str()
+                .is_some_and(|s| s.contains("Do NOT repeat your opening greeting"))
+        })
+        .await;
+    until_line(&phone, &call_id, "Two it is.").await;
+
+    // Reconnected session must NEVER have received the interrupted-reply resume prompt.
+    let resume_prompts: Vec<_> = voice
+        .received("conversation.item.create")
+        .into_iter()
+        .filter(|frame| {
+            frame["item"]["content"][0]["text"]
+                .as_str()
+                .is_some_and(|t| t.contains("interrupted mid-sentence"))
+        })
+        .collect();
+    assert!(
+        resume_prompts.is_empty(),
+        "drop during local barge-in must not resume the interrupted reply: {resume_prompts:?}"
+    );
+    assert!(conversation.is_live());
+    assert_eq!(
+        phone.service.open_call(&call_id).unwrap().audit.voice_mode,
+        CallVoiceMode::Duplex
+    );
+    assert!(
+        phone.voice.sink.total_bytes_written() > stopped_bytes,
+        "reconnected session must play new reply unmuted after local barge-in drop"
+    );
+}
+
+#[tokio::test]
+async fn v7_join_drop_while_ringing_and_during_listen_first_gate_preserves_greeting_and_disclosure()
+{
+    // Interaction case (B):
+    // 1. Outgoing pre-connect WebSocket drops while ringing -> cleaned up cleanly.
+    // 2. Callee answers -> fresh session opens in LiveStart::Listening (1 s listen-first gate),
+    //    then drops AGAIN 150 ms later before any greeting was spoken.
+    // 3. Reconnect succeeds during listen-first gate without suppressing the greeting, plays
+    //    the opening greeting, marks disclosure_played = true, and stays CallVoiceMode::Duplex.
+    let stand_in = PreconnectStandIn::start(vec![
+        PreconnectConnSpec {
+            connect_delay: Duration::from_millis(20),
+            drop_after_setup: Some(Duration::from_millis(80)),
+            ..Default::default()
+        },
+        PreconnectConnSpec {
+            connect_delay: Duration::from_millis(20),
+            drop_after_setup: Some(Duration::from_millis(150)),
+            ..Default::default()
+        },
+        PreconnectConnSpec {
+            connect_delay: Duration::from_millis(20),
+            ..Default::default()
+        },
+    ])
+    .await;
+    let phone = Phone::new(
+        "v7-join-ringing-and-listen-drop",
+        Keys {
+            saved: vec!["openai"],
+            locked: false,
+        },
+        &stand_in.url,
+        LiveVoiceSettings::default(),
+    )
+    .await;
+
+    let (call_id, modem_call_id) = place_and_ring_out(&phone, "+15550699").await;
+    until("pre-connect opened before dropping while ringing", || {
+        stand_in.session_updates.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    until("dropped pre-connect cleaned up while ringing", || {
+        phone.service.live_voice_sessions().active_session_count() == 0
+    })
+    .await;
+    assert_eq!(stand_in.response_creates.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        phone.service.open_call(&call_id).unwrap().state,
+        CallState::RingingOut
+    );
+
+    // Callee answers: Conn 2 opens, drops 150 ms into the 1 s listen-first gate, Conn 3 reconnects
+    // and still speaks the opening greeting + marks disclosure_played.
+    let baseline = phone.voice.sink.total_bytes_written();
+    phone.modem.remote_answer("0", &modem_call_id).unwrap();
+    phone.service.reconcile(600).await.unwrap();
+
+    wait_first_greeting_audio(&phone.voice.sink, baseline).await;
+    assert_eq!(stand_in.connections_accepted.load(Ordering::SeqCst), 3);
+    let instructions = stand_in.session_instructions.lock().unwrap().clone();
+    assert_eq!(instructions.len(), 3);
+    assert!(
+        !instructions[2].contains("Do NOT repeat"),
+        "reconnect before greeting played must not tell the voice to skip its greeting: {}",
+        instructions[2]
+    );
+    let open = phone.service.open_call(&call_id).unwrap();
+    assert_eq!(open.audit.voice_mode, CallVoiceMode::Duplex);
+    assert!(
+        open.audit.disclosure_played,
+        "disclosure_played must flip true once greeting plays after listen-first reconnect"
+    );
+
+    phone
+        .service
+        .hangup(&call_id, talking_person())
+        .await
+        .unwrap();
+    until("reconnected outgoing session closed after hangup", || {
+        phone.service.live_voice_sessions().active_session_count() == 0
+    })
+    .await;
 }

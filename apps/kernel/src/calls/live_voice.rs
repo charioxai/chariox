@@ -695,6 +695,7 @@ pub async fn run_live_voice(
     let mut warm_task: Option<tokio::task::JoinHandle<()>> = None;
     let mut spoke = false;
     let mut reply = ReplyProgress::default();
+    let mut local_barge_in = LocalBargeIn::default();
     // A reply on the line that has not finished playing: a caller who starts now interrupts it.
     let mut reply_playing = false;
     // A voice that says its opening line itself has it under way: `open` asked for it.
@@ -778,6 +779,7 @@ pub async fn run_live_voice(
                             &mut spoke,
                             &mut reply,
                             &mut reply_playing,
+                            Some(&mut local_barge_in),
                             audio_verbose,
                             &mut verbose_tick_counter,
                             last_downlink_in_hz,
@@ -854,6 +856,8 @@ pub async fn run_live_voice(
     let failure: Option<String> = 'session: loop {
         let session_started_at = Instant::now();
         let mut session_healthy = false;
+        let mut local_pause: Option<LocalPause> = None;
+        local_barge_in.reset_all();
         let mut uplink_resampler =
             Pcm16Resampler::new(DEFAULT_CALL_SAMPLE_RATE_HZ, live.input_rate_hz);
         // Decouple uplink WebSocket audio sends from the playback tick so network stalls never starve `aplay`.
@@ -950,6 +954,20 @@ pub async fn run_live_voice(
                         // Not every service says that the caller speaks again after a finished reply.
                         caller_voice.feed_pcm(&frame);
                         only_first_words &= !voiced;
+                        if maybe_pause_playback_locally(
+                            &frame,
+                            caller_voice.voiced_frame(),
+                            reply_playing,
+                            &mut local_pause,
+                            &mut local_barge_in,
+                            &conversation,
+                            &reply,
+                            &mut pacer,
+                            &sink,
+                            &mut warm_task,
+                        ) {
+                            reply_playing = false;
+                        }
                         reply.caller_frame(
                             caller_voice.voiced_frame(),
                             caller_turn_open && (voiced || caller_voice.voiced_frame()),
@@ -1109,7 +1127,14 @@ pub async fn run_live_voice(
                                 response_active = true;
                             }
                         }
-                        if !outbound.is_empty() {
+                        if local_pause.is_some_and(|pause| pause.should_resume(Instant::now())) {
+                            local_pause = None;
+                            pacer.reset_burst();
+                            local_barge_in.reset_outbound();
+                        }
+                        if local_pause.is_some() {
+                            pacer.note_tick(Instant::now());
+                        } else if !outbound.is_empty() {
                             if !write_due_playback(
                                 &mut outbound,
                                 &mut pacer,
@@ -1118,6 +1143,7 @@ pub async fn run_live_voice(
                                 &mut spoke,
                                 &mut reply,
                                 &mut reply_playing,
+                                Some(&mut local_barge_in),
                                 audio_verbose,
                                 &mut verbose_tick_counter,
                                 last_downlink_in_hz,
@@ -1188,7 +1214,10 @@ pub async fn run_live_voice(
                             }
                             // Flush the first due frames immediately on burst start rather than waiting up
                             // to 20 ms for the next pacer tick (row 1334).
-                            if !reply.begun && outbound.len() >= VAD_FRAME_BYTES {
+                            if local_pause.is_none()
+                                && !reply.begun
+                                && outbound.len() >= VAD_FRAME_BYTES
+                            {
                                 if !write_due_playback(
                                     &mut outbound,
                                     &mut pacer,
@@ -1197,6 +1226,7 @@ pub async fn run_live_voice(
                                     &mut spoke,
                                     &mut reply,
                                     &mut reply_playing,
+                                    Some(&mut local_barge_in),
                                     audio_verbose,
                                     &mut verbose_tick_counter,
                                     last_downlink_in_hz,
@@ -1213,6 +1243,8 @@ pub async fn run_live_voice(
                         Ok(DuplexAction::StopPlayback) => {
                             // The service stops its reply whenever the caller starts; it is an interruption only when the
                             // caller talked over a reply that was still playing, not over one that waits for the unmute.
+                            let was_paused_locally = local_pause.take().is_some();
+                            local_barge_in.reset();
                             let muted = conversation.is_muted();
                             let waiting = reply.waits_finished(outbound.len(), response_active, muted);
                             let was_playing = reply_playing
@@ -1237,10 +1269,12 @@ pub async fn run_live_voice(
                                 resampler.reset();
                             }
                             outbound_hpf.reset();
-                            if was_playing {
-                                let _ = sink.stop_playback();
-                            } else {
-                                let _ = sink.reset_finished_playback();
+                            if !was_paused_locally {
+                                if was_playing {
+                                    let _ = sink.stop_playback();
+                                } else {
+                                    let _ = sink.reset_finished_playback();
+                                }
                             }
                             schedule_warm_sink(&mut warm_task, &sink);
                             response_active = false;
@@ -1323,6 +1357,8 @@ pub async fn run_live_voice(
                                         Some(false),
                                     );
                                     response_active = true;
+                                    local_pause = None;
+                                    local_barge_in.reset();
                                     turn_tracker.on_response_started(held_early);
                                     reply.started(outbound.len());
                                     conversation.voice_reply_began();
@@ -1332,6 +1368,7 @@ pub async fn run_live_voice(
                                 }
                                 DuplexMark::ResponseFinished => {
                                     response_active = false;
+                                    local_barge_in.reset();
                                     reply.finished(conversation.is_muted());
                                     turn_tracker
                                         .on_response_finished(reply.waits(conversation.is_muted()));
@@ -1342,6 +1379,9 @@ pub async fn run_live_voice(
                                         resampler.reset();
                                     }
                                     outbound_hpf.reset();
+                                    if outbound.is_empty() {
+                                        local_pause = None;
+                                    }
                                 }
                             }
                         }
@@ -1371,8 +1411,24 @@ pub async fn run_live_voice(
             turn_tracker.on_user_transcript_committed(response_active || !outbound.is_empty());
         }
         caller_turn = CallerTurn::default();
-        let was_mid_reply =
-            response_active || matches!(pending_resume, Some(ResumePrompt::InterruptedReply));
+        let local_interrupted = session_failure.is_some() && local_pause.is_some();
+        if local_interrupted {
+            // The caller locally paused playback just before the live session dropped: remote
+            // `StopPlayback` can never arrive on the closed session, so confirm the interruption
+            // now instead of resuming the paused old reply during or after reconnect.
+            conversation.barged_in();
+            reply.interrupted(conversation.is_muted());
+            outbound.clear();
+            pacer.reset_burst();
+            if let Some(resampler) = downlink_resampler.as_mut() {
+                resampler.reset();
+            }
+            outbound_hpf.reset();
+            reply_playing = false;
+            turn_tracker.on_stop_playback();
+        }
+        let was_mid_reply = (!local_interrupted && response_active)
+            || matches!(pending_resume, Some(ResumePrompt::InterruptedReply));
         let session_reason = match session_failure {
             Some(error) => {
                 let raw = reconnect::resolve_drop_reason(reason(&error), &mut live.actions).await;
@@ -1673,6 +1729,7 @@ impl ReconnectPlayback<'_> {
                 self.spoke,
                 self.reply,
                 self.reply_playing,
+                None,
                 self.audio_verbose,
                 self.verbose_tick_counter,
                 self.last_downlink_in_hz,
@@ -1924,6 +1981,7 @@ fn write_due_playback(
     spoke: &mut bool,
     reply: &mut ReplyProgress,
     reply_playing: &mut bool,
+    mut local_barge_in: Option<&mut LocalBargeIn>,
     audio_verbose: bool,
     verbose_tick_counter: &mut u64,
     downlink_in_hz: u32,
@@ -1950,6 +2008,9 @@ fn write_due_playback(
         conversation.set_speaking(true, None);
         if sink.write_16khz_pcm(&frame).is_err() {
             return false;
+        }
+        if let Some(gate) = local_barge_in.as_deref_mut() {
+            gate.observe_outbound(&frame);
         }
         pacer.record_frame_written();
         written_this_tick += 1;
@@ -2154,6 +2215,353 @@ mod language_rule_tests {
         assert!(
             !incoming.contains("Speak English from the first word"),
             "{incoming}"
+        );
+    }
+}
+
+/// Echo-safe local barge-in detector during active agent playback: pauses our own audio locally
+/// within ~120 ms when the caller clearly speaks over the agent instead of waiting 560-880 ms for
+/// the remote service's `StopPlayback`.
+///
+/// The local pause keeps unwritten reply audio buffered in `outbound`:
+/// - If the remote service confirms with `StopPlayback`, the buffered reply is discarded as a
+///   confirmed interruption.
+/// - While the caller keeps speaking, the pause stays held so slow remote confirmations (560-740 ms)
+///   never briefly resume over the caller.
+/// - Once the caller stops speaking, if no `StopPlayback` arrives within
+///   [`LOCAL_BARGEIN_CONFIRM_TIMEOUT`] (550 ms, within the 0.4-0.6 s auto-resume budget) — or after
+///   the firm [`LOCAL_BARGEIN_MAX_PAUSE`] (2.0 s) upper cap so continuous noise can never silence
+///   the agent — playback resumes automatically from the exact buffered position with no words lost
+///   or repeated.
+///
+/// Holds a 240 ms sliding-max outbound peak window (`outbound_peak - 11 dB`) so delayed echo down
+/// to `-30 dBFS` active RMS (`40-160 ms` lag) never triggers a pause, and tracks a 1.0 s median
+/// caller noise floor independently of `outbound_peak` (`floor + 10 dB`, ignoring voiced caller
+/// speech frames during playback for up to 1.5 s so quiet callers never raise the room noise floor,
+/// and disabling local pause when the ambient floor reaches `-38 dBFS` so noisy cafes, traffic, and
+/// background TV fall back to remote `StopPlayback` cleanly). Quiet callers below `-24 dBFS` keep
+/// remote `StopPlayback` untouched.
+#[derive(Clone, Copy)]
+struct LocalPause {
+    started: Instant,
+    last_voiced: Instant,
+}
+
+impl LocalPause {
+    fn start(now: Instant) -> Self {
+        Self {
+            started: now,
+            last_voiced: now,
+        }
+    }
+
+    fn note_voiced(&mut self, now: Instant) {
+        self.last_voiced = now;
+    }
+
+    fn should_resume(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.last_voiced) >= LOCAL_BARGEIN_CONFIRM_TIMEOUT
+            || now.saturating_duration_since(self.started) >= LOCAL_BARGEIN_MAX_PAUSE
+    }
+}
+
+struct LocalBargeIn {
+    outbound_ring: [f32; LOCAL_BARGEIN_OUTBOUND_HOLD_FRAMES],
+    outbound_idx: usize,
+    pending_outbound_dbfs: f32,
+    floor_ring: [f32; LOCAL_BARGEIN_FLOOR_WINDOW_FRAMES],
+    floor_idx: usize,
+    streak: usize,
+    voiced_play_frames: usize,
+    noisy_line: bool,
+    quiet_clear_streak: usize,
+}
+
+const LOCAL_BARGEIN_MIN_DBFS: f32 = -24.0;
+const LOCAL_BARGEIN_ECHO_MARGIN_DB: f32 = 11.0;
+const LOCAL_BARGEIN_OUTBOUND_HOLD_FRAMES: usize = 12; // 240 ms sliding max window
+const LOCAL_BARGEIN_STREAK_FRAMES: usize = 3; // 60 ms post-VAD (120 ms total incl. 80 ms VAD onset)
+const LOCAL_BARGEIN_FLOOR_WINDOW_FRAMES: usize = 50; // 1.0 s ambient caller noise-floor window
+const LOCAL_BARGEIN_FLOOR_MARGIN_DB: f32 = 10.0;
+const LOCAL_BARGEIN_VOICED_FLOOR_HOLD_FRAMES: usize = 75; // 1.5 s: quiet caller speech never poisons floor
+const LOCAL_BARGEIN_NOISY_LINE_DISABLE_DBFS: f32 = -38.0;
+const LOCAL_BARGEIN_NOISY_LINE_CLEAR_DBFS: f32 = -44.0;
+const LOCAL_BARGEIN_NOISY_LINE_CLEAR_FRAMES: usize = 100; // 2.0 s quiet floor to re-enable mid-reply
+const LOCAL_BARGEIN_CONFIRM_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(550);
+const LOCAL_BARGEIN_MAX_PAUSE: std::time::Duration = std::time::Duration::from_secs(2);
+
+impl Default for LocalBargeIn {
+    fn default() -> Self {
+        Self {
+            outbound_ring: [-90.0; LOCAL_BARGEIN_OUTBOUND_HOLD_FRAMES],
+            outbound_idx: 0,
+            pending_outbound_dbfs: -90.0,
+            floor_ring: [-90.0; LOCAL_BARGEIN_FLOOR_WINDOW_FRAMES],
+            floor_idx: 0,
+            streak: 0,
+            voiced_play_frames: 0,
+            noisy_line: false,
+            quiet_clear_streak: 0,
+        }
+    }
+}
+
+impl LocalBargeIn {
+    fn reset_all(&mut self) {
+        *self = Self::default();
+    }
+
+    fn reset_outbound(&mut self) {
+        self.outbound_ring = [-90.0; LOCAL_BARGEIN_OUTBOUND_HOLD_FRAMES];
+        self.outbound_idx = 0;
+        self.pending_outbound_dbfs = -90.0;
+        self.streak = 0;
+        self.voiced_play_frames = 0;
+    }
+
+    fn reset(&mut self) {
+        self.reset_outbound();
+        self.noisy_line = self.caller_noise_floor_dbfs() >= LOCAL_BARGEIN_NOISY_LINE_DISABLE_DBFS;
+        self.quiet_clear_streak = 0;
+    }
+
+    fn observe_outbound(&mut self, pcm_16khz: &[u8]) {
+        let level = pcm16_rms_dbfs(pcm_16khz);
+        if level > self.pending_outbound_dbfs {
+            self.pending_outbound_dbfs = level;
+        }
+    }
+
+    fn advance_outbound_window(&mut self) {
+        let level = std::mem::replace(&mut self.pending_outbound_dbfs, -90.0);
+        self.outbound_ring[self.outbound_idx] = level;
+        self.outbound_idx = (self.outbound_idx + 1) % LOCAL_BARGEIN_OUTBOUND_HOLD_FRAMES;
+    }
+
+    fn outbound_peak_dbfs(&self) -> f32 {
+        self.outbound_ring
+            .iter()
+            .copied()
+            .fold(self.pending_outbound_dbfs, f32::max)
+    }
+
+    fn caller_noise_floor_dbfs(&self) -> f32 {
+        let mut sorted = self.floor_ring;
+        sorted.sort_unstable_by(f32::total_cmp);
+        sorted[LOCAL_BARGEIN_FLOOR_WINDOW_FRAMES / 2]
+    }
+
+    fn push_caller_floor(&mut self, level_dbfs: f32) {
+        self.floor_ring[self.floor_idx] = level_dbfs;
+        self.floor_idx = (self.floor_idx + 1) % LOCAL_BARGEIN_FLOOR_WINDOW_FRAMES;
+    }
+
+    #[cfg(test)]
+    fn is_noisy_line(&self) -> bool {
+        self.noisy_line
+    }
+
+    fn threshold_dbfs(&self) -> f32 {
+        let echo_thr = self.outbound_peak_dbfs() - LOCAL_BARGEIN_ECHO_MARGIN_DB;
+        let floor_thr = self.caller_noise_floor_dbfs() + LOCAL_BARGEIN_FLOOR_MARGIN_DB;
+        echo_thr.max(floor_thr).max(LOCAL_BARGEIN_MIN_DBFS)
+    }
+
+    fn observe_caller_idle(&mut self, pcm_16khz: &[u8], _vad_voiced: bool) {
+        self.pending_outbound_dbfs = -90.0;
+        self.advance_outbound_window();
+        let level = pcm16_rms_dbfs(pcm_16khz);
+        self.push_caller_floor(level);
+        self.streak = 0;
+        self.voiced_play_frames = 0;
+        self.noisy_line = self.caller_noise_floor_dbfs() >= LOCAL_BARGEIN_NOISY_LINE_DISABLE_DBFS;
+        self.quiet_clear_streak = 0;
+    }
+
+    fn observe_caller(&mut self, pcm_16khz: &[u8], vad_voiced: bool) -> bool {
+        self.advance_outbound_window();
+        let level = pcm16_rms_dbfs(pcm_16khz);
+        let threshold = self.threshold_dbfs();
+        // Only non-voiced frames update the ambient room noise floor immediately; voiced frames
+        // during playback are withheld for 1.5 s so a quiet caller's own speech never raises the
+        // noise floor against themselves, while continuous mid-playback cafe/roar still adapts.
+        if !vad_voiced {
+            self.voiced_play_frames = 0;
+            self.push_caller_floor(level);
+        } else {
+            self.voiced_play_frames = self.voiced_play_frames.saturating_add(1);
+            if self.voiced_play_frames > LOCAL_BARGEIN_VOICED_FLOOR_HOLD_FRAMES {
+                self.push_caller_floor(level);
+            }
+        }
+        let new_floor = self.caller_noise_floor_dbfs();
+        if new_floor >= LOCAL_BARGEIN_NOISY_LINE_DISABLE_DBFS {
+            self.noisy_line = true;
+            self.quiet_clear_streak = 0;
+        } else if self.noisy_line {
+            if new_floor <= LOCAL_BARGEIN_NOISY_LINE_CLEAR_DBFS {
+                self.quiet_clear_streak = self.quiet_clear_streak.saturating_add(1);
+                if self.quiet_clear_streak >= LOCAL_BARGEIN_NOISY_LINE_CLEAR_FRAMES {
+                    self.noisy_line = false;
+                    self.quiet_clear_streak = 0;
+                }
+            } else {
+                self.quiet_clear_streak = 0;
+            }
+        }
+        if self.noisy_line {
+            self.streak = 0;
+            return false;
+        }
+        if vad_voiced && level >= threshold {
+            self.streak += 1;
+            if self.streak >= LOCAL_BARGEIN_STREAK_FRAMES {
+                self.streak = 0;
+                return true;
+            }
+        } else {
+            self.streak = 0;
+        }
+        false
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn maybe_pause_playback_locally(
+    frame: &[u8],
+    vad_voiced: bool,
+    reply_playing: bool,
+    local_pause: &mut Option<LocalPause>,
+    local_barge_in: &mut LocalBargeIn,
+    conversation: &AgentConversation,
+    reply: &ReplyProgress,
+    pacer: &mut PlaybackPacer,
+    sink: &Arc<dyn CallAudioSink>,
+    warm_task: &mut Option<tokio::task::JoinHandle<()>>,
+) -> bool {
+    if let Some(pause) = local_pause.as_mut() {
+        if vad_voiced {
+            pause.note_voiced(Instant::now());
+        }
+        local_barge_in.observe_caller_idle(frame, vad_voiced);
+        return false;
+    }
+    if !reply_playing || reply.waits(conversation.is_muted()) {
+        local_barge_in.observe_caller_idle(frame, vad_voiced);
+        return false;
+    }
+    if !local_barge_in.observe_caller(frame, vad_voiced) {
+        return false;
+    }
+    let _ = sink.stop_playback();
+    pacer.reset_burst();
+    *local_pause = Some(LocalPause::start(Instant::now()));
+    local_barge_in.reset_outbound();
+    schedule_warm_sink(warm_task, sink);
+    true
+}
+
+#[cfg(test)]
+mod local_barge_in_tests {
+    use super::*;
+
+    fn pcm_frame_at_dbfs(dbfs: f32) -> Vec<u8> {
+        let amp = (32767.0 * 10f32.powf(dbfs / 20.0)).round() as i16;
+        (0..VAD_FRAME_BYTES / 2)
+            .flat_map(|i| (if i % 2 == 0 { amp } else { -amp }).to_le_bytes())
+            .collect()
+    }
+
+    #[test]
+    fn local_barge_in_holds_echo_window_adapts_noise_floor_and_stops_on_speech() {
+        let mut gate = LocalBargeIn::default();
+        let agent_peak = pcm_frame_at_dbfs(-10.0);
+        let silence = pcm_frame_at_dbfs(-58.0);
+        let echo_m22 = pcm_frame_at_dbfs(-22.0);
+        let soft_mhm = pcm_frame_at_dbfs(-30.0);
+        let quiet_caller = pcm_frame_at_dbfs(-26.0);
+        let cafe = pcm_frame_at_dbfs(-24.0);
+        let caller = pcm_frame_at_dbfs(-18.0);
+
+        // 1. Loud agent syllable followed by a 160 ms pause with delayed -22 dBFS echo peaks
+        // (matching -30 dBFS active-RMS echo) must never false-pause playback.
+        gate.observe_outbound(&agent_peak);
+        assert!(!gate.observe_caller(&silence, false));
+        for _ in 0..8 {
+            assert!(!gate.observe_caller(&echo_m22, true));
+        }
+
+        // 2. Soft "mhm" backchannel / quiet voice below -24 dBFS must not locally pause playback
+        // AND must not poison the room noise floor into disabling local barge-in.
+        gate.reset_all();
+        for _ in 0..50 {
+            gate.observe_caller_idle(&silence, false);
+        }
+        gate.reset();
+        for _ in 0..50 {
+            gate.observe_outbound(&agent_peak);
+            assert!(!gate.observe_caller(&quiet_caller, true));
+        }
+        assert!(
+            !gate.is_noisy_line(),
+            "quiet caller's own voiced speech must not poison the ambient room noise floor"
+        );
+        for _ in 0..10 {
+            gate.observe_outbound(&agent_peak);
+            assert!(!gate.observe_caller(&soft_mhm, true));
+        }
+
+        // 3. Persistent ambient noise (continuous -24 dBFS cafe or choppy 8-on/3-off row 1845)
+        // disables local pause cleanly and is NOT cleared by loud outbound peaks.
+        gate.reset_all();
+        for _ in 0..5 {
+            for _ in 0..8 {
+                gate.observe_caller_idle(&cafe, true);
+            }
+            for _ in 0..3 {
+                gate.observe_caller_idle(&silence, false);
+            }
+        }
+        gate.reset();
+        assert!(gate.is_noisy_line());
+        for _ in 0..40 {
+            gate.observe_outbound(&agent_peak);
+            assert!(!gate.observe_caller(&cafe, true));
+        }
+        assert!(gate.is_noisy_line());
+
+        // 4. After a normal caller turn followed by 600 ms (30 frames) of silence, reset()
+        // re-enables local pause and sustained -18 dBFS caller speech triggers on frame 3.
+        gate.reset_all();
+        for _ in 0..60 {
+            gate.observe_caller_idle(&caller, true);
+        }
+        for _ in 0..30 {
+            gate.observe_caller_idle(&silence, false);
+        }
+        gate.reset();
+        assert!(!gate.is_noisy_line());
+        let mut triggered_at = None;
+        for frame_no in 1..=6 {
+            gate.observe_outbound(&pcm_frame_at_dbfs(-16.0));
+            if gate.observe_caller(&caller, true) {
+                triggered_at = Some(frame_no);
+                break;
+            }
+        }
+        assert_eq!(triggered_at, Some(LOCAL_BARGEIN_STREAK_FRAMES));
+
+        // 5. LocalPause counts 550 ms from the END of caller speech, capped at 2.0 s total.
+        let t0 = Instant::now();
+        let mut pause = LocalPause::start(t0);
+        assert!(!pause.should_resume(t0 + std::time::Duration::from_millis(500)));
+        pause.note_voiced(t0 + std::time::Duration::from_millis(400));
+        assert!(!pause.should_resume(t0 + std::time::Duration::from_millis(900)));
+        assert!(pause.should_resume(t0 + std::time::Duration::from_millis(950)));
+        pause.note_voiced(t0 + std::time::Duration::from_millis(1_900));
+        assert!(
+            pause.should_resume(t0 + std::time::Duration::from_millis(2_000)),
+            "firm 2.0 s upper cap must resume even if continuous sound refreshes last_voiced"
         );
     }
 }
