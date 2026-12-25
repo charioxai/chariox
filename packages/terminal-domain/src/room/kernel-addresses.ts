@@ -6,9 +6,9 @@
 import { mergeById } from "../data/merge.js"
 import { defineResource, noParams } from "../data/resource.js"
 import { isRecord, text } from "../data/sanitize.js"
-import type { KernelChangeResult, Navigator } from "../navigator/navigator.js"
+import type { Navigator } from "../navigator/navigator.js"
 
-export type KernelAddressAudience = "local" | "key" | "everybody"
+export type KernelAddressAudience = "local" | "everybody"
 
 /** One agent HTTP address on a kernel, with secret address keys stripped. */
 export interface KernelAddress {
@@ -23,17 +23,20 @@ export interface KernelAddress {
   readonly audience: KernelAddressAudience
 }
 
-const audiences = new Set<KernelAddressAudience>(["local", "key", "everybody"])
+const audiences = new Set<KernelAddressAudience>(["local", "everybody"])
 
 export function addressAudienceLabel(audience: KernelAddressAudience): string {
   if (audience === "everybody") return "Everybody"
-  if (audience === "key") return "People with a key"
   return "This computer only"
 }
 
-function classifyAudience(source: Record<string, unknown>): KernelAddressAudience {
-  if (source.open_to_everybody === true) return "everybody"
-  if (text(source.public_url)) return "key"
+/**
+ * Classifies who can open an HTTP agent trigger from the real `AgentTrigger` fields:
+ * `open_to_everybody === true` (added on `AgentTrigger`, never `source`) is open to everybody;
+ * otherwise a local HTTP trigger binds `127.0.0.1` for this computer only.
+ */
+function classifyAudience(trigger: Record<string, unknown>): KernelAddressAudience {
+  if (trigger.open_to_everybody === true) return "everybody"
   return "local"
 }
 
@@ -87,7 +90,7 @@ export function readKernelAddressesFromSessions(rawSessions: unknown): KernelAdd
         route: text(source.route) ?? "/",
         methods: readMethods(source.methods),
         enabled: rawTrigger.enabled === true,
-        audience: classifyAudience(source),
+        audience: classifyAudience(rawTrigger),
       })
     }
   }
@@ -139,32 +142,38 @@ export const kernelAddressesResource = defineResource<readonly KernelAddress[], 
   merge: mergeById<KernelAddress>(address => `${address.sessionId}/${address.id}`),
 })
 
-/** Reads every HTTP address on `kernelId` from `ListSessions` (does not build full Room snapshots). */
+/** Reads every HTTP address on `kernelId` from `ListSessions` (unit struct serializes as `null`). */
 export async function fetchKernelAddresses(
   navigator: Pick<Navigator, "requestKernel">,
   kernelId: Parameters<Navigator["requestKernel"]>[0],
 ): Promise<readonly KernelAddress[]> {
-  const reply = await navigator.requestKernel(kernelId, { ListSessions: {} })
+  const reply = await navigator.requestKernel(kernelId, { ListSessions: null })
   const listed = isRecord(reply) && isRecord(reply.SessionsListed) ? reply.SessionsListed : null
   if (!listed || !Array.isArray(listed.sessions)) throw new Error("The machine did not return its Rooms.")
   return readKernelAddressesFromSessions(listed.sessions)
 }
 
-/** Turns one agent HTTP address on or off through the kernel. */
+export type SetKernelAddressEnabledResult =
+  | { readonly changed: true; readonly enabled: boolean }
+  | { readonly changed: false; readonly reason: string }
+
+/** Turns one agent HTTP address on or off through the kernel and returns the kernel's confirmed `enabled` state. */
 export async function setKernelAddressEnabled(
   navigator: Pick<Navigator, "requestKernel">,
   kernelId: Parameters<Navigator["requestKernel"]>[0],
   sessionId: string,
   triggerId: string,
   enabled: boolean,
-): Promise<KernelChangeResult> {
+): Promise<SetKernelAddressEnabledResult> {
   try {
     const reply = await navigator.requestKernel(kernelId, {
       UpdateAgentTrigger: { session_id: sessionId, trigger_id: triggerId, enabled },
     })
-    return isRecord(reply) && "AgentTriggerUpdated" in reply
-      ? { changed: true }
-      : { changed: false, reason: "The machine did not confirm the change. Try again." }
+    const updated = isRecord(reply) && isRecord(reply.AgentTriggerUpdated) ? reply.AgentTriggerUpdated : null
+    if (!updated) return { changed: false, reason: "The machine did not confirm the change. Try again." }
+    const confirmedTrigger = isRecord(updated.trigger) ? updated.trigger : null
+    const confirmedEnabled = confirmedTrigger && typeof confirmedTrigger.enabled === "boolean" ? confirmedTrigger.enabled : enabled
+    return { changed: true, enabled: confirmedEnabled }
   } catch (error) {
     return { changed: false, reason: error instanceof Error ? error.message : String(error) }
   }

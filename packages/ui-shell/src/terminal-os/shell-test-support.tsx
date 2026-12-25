@@ -342,6 +342,7 @@ export class FakeKernel implements KernelLink {
   restoreRefusal: string | null = null
   /** Sessions answered for `ListSessions` (Row 1998 kernel-wide Addresses list); `UpdateAgentTrigger` updates enabled or throws `addressUpdateRefusal`. */
   listedSessions: Record<string, unknown>[] = []
+  listSessionsGate: Promise<void> | null = null
   addressUpdateRefusal: string | null = null
   /** How many `ListNotificationSubscriptions` reads the kernel still refuses before it answers. */
   refuseSubscriptionLists = 0
@@ -710,20 +711,26 @@ export class FakeKernel implements KernelLink {
       return { SessionRestored: { session: { id: roomId, status: "Parked", alias: room?.alias ?? roomId } } } as T
     }
     if ("ListSessions" in request) {
+      if (request.ListSessions !== null) throw new Error("invalid type: expected unit struct ListSessionsRequest (null)")
+      if (this.listSessionsGate) await this.listSessionsGate
       return { SessionsListed: { sessions: this.listedSessions } } as T
     }
     if ("UpdateAgentTrigger" in request) {
       if (this.addressUpdateRefusal) throw new KernelRefusal(this.addressUpdateRefusal)
       const update = request.UpdateAgentTrigger as { session_id: string; trigger_id: string; enabled?: boolean }
+      let updatedTrigger: Record<string, unknown> | undefined
       if (typeof update.enabled === "boolean") {
         for (const session of this.listedSessions) {
           if (session.id !== update.session_id || !Array.isArray(session.agent_triggers)) continue
           for (const trigger of session.agent_triggers as Record<string, unknown>[]) {
-            if (trigger.id === update.trigger_id) trigger.enabled = update.enabled
+            if (trigger.id === update.trigger_id) {
+              trigger.enabled = update.enabled
+              updatedTrigger = { ...trigger }
+            }
           }
         }
       }
-      return { AgentTriggerUpdated: {} } as T
+      return { AgentTriggerUpdated: { ...(updatedTrigger ? { trigger: updatedTrigger } : {}) } } as T
     }
     if ("AcknowledgeAgentOutputSeen" in request) { this.unread = false; return {} as T }
     if ("Assistants" in request) return this.answerAssistants(request.Assistants as Record<string, unknown>) as T

@@ -24,14 +24,14 @@ test("row 1998: extracts HTTP addresses across all Rooms, classifies audience, e
           id: "t-public",
           agent_id: "a2",
           enabled: true,
+          open_to_everybody: true,
+          public_url: "https://chariox.example/agent-triggers/dep-1/",
           source: {
             kind: "http",
             route: "/hook",
             methods: ["POST"],
             port: 32001,
             ingress_id: "SECRET-KEY-PUBLIC",
-            open_to_everybody: true,
-            public_url: "https://chariox.example/agent-triggers/dep-1/",
           },
         },
         {
@@ -61,17 +61,17 @@ test("row 1998: extracts HTTP addresses across all Rooms, classifies audience, e
           source: { kind: "http", route: "/", methods: ["GET", "POST"], port: 32003, ingress_id: "SECRET-LOCAL" },
         },
         {
-          id: "t-key",
+          id: "t-closed-public",
           agent_id: "a1",
           enabled: true,
+          open_to_everybody: false,
+          public_url: "https://chariox.example/agent-triggers/dep-2/",
           source: {
             kind: "http",
             route: "/ci",
             methods: ["POST"],
             port: 32004,
             ingress_id: "SECRET-HOSTED-KEY",
-            open_to_everybody: false,
-            public_url: "https://chariox.example/agent-triggers/dep-2/",
           },
         },
       ],
@@ -92,7 +92,7 @@ test("row 1998: extracts HTTP addresses across all Rooms, classifies audience, e
       audience: "local",
     },
     {
-      id: "t-key",
+      id: "t-closed-public",
       sessionId: "room-a",
       roomName: "Build",
       agentId: "a1",
@@ -100,7 +100,7 @@ test("row 1998: extracts HTTP addresses across all Rooms, classifies audience, e
       route: "/ci",
       methods: ["POST"],
       enabled: true,
-      audience: "key",
+      audience: "local",
     },
     {
       id: "t-public",
@@ -115,18 +115,18 @@ test("row 1998: extracts HTTP addresses across all Rooms, classifies audience, e
     },
   ])
   assert.equal(addressAudienceLabel("local"), "This computer only")
-  assert.equal(addressAudienceLabel("key"), "People with a key")
   assert.equal(addressAudienceLabel("everybody"), "Everybody")
   assert.ok(!JSON.stringify(list).includes("SECRET-"), "secret keys must never enter address rows")
   assert.deepEqual(kernelAddressesResource.sanitize(list), list)
 })
 
-test("row 1998: fetchKernelAddresses reads ListSessions and setKernelAddressEnabled sends UpdateAgentTrigger", async () => {
+test("row 1998: fetchKernelAddresses sends ListSessions: null and setKernelAddressEnabled returns confirmed enabled state", async () => {
   const sent: unknown[] = []
   const navigator = {
     async requestKernel(_kernelId: Parameters<Navigator["requestKernel"]>[0], request: Record<string, unknown>) {
       sent.push(request)
       if ("ListSessions" in request) {
+        assert.equal(request.ListSessions, null, "ListSessions unit struct must serialize as null")
         return {
           SessionsListed: {
             sessions: [{
@@ -140,7 +140,7 @@ test("row 1998: fetchKernelAddresses reads ListSessions and setKernelAddressEnab
       }
       if ("UpdateAgentTrigger" in request) {
         const enabled = (request.UpdateAgentTrigger as { enabled: boolean }).enabled
-        return enabled ? { AgentTriggerUpdated: {} } : { Error: "refused" }
+        return enabled ? { AgentTriggerUpdated: { trigger: { id: "t1", enabled: true } } } : { Error: "refused" }
       }
       throw new Error("unexpected")
     },
@@ -148,9 +148,9 @@ test("row 1998: fetchKernelAddresses reads ListSessions and setKernelAddressEnab
   const rows = await fetchKernelAddresses(navigator, k1)
   assert.equal(rows.length, 1)
   assert.equal(rows[0]!.agentName, "helper")
-  assert.deepEqual(await setKernelAddressEnabled(navigator, k1, "r1", "t1", true), { changed: true })
+  assert.deepEqual(await setKernelAddressEnabled(navigator, k1, "r1", "t1", true), { changed: true, enabled: true })
   const refused = await setKernelAddressEnabled(navigator, k1, "r1", "t1", false)
   assert.equal(refused.changed, false)
-  assert.deepEqual(sent[0], { ListSessions: {} })
+  assert.deepEqual(sent[0], { ListSessions: null })
   assert.deepEqual(sent[1], { UpdateAgentTrigger: { session_id: "r1", trigger_id: "t1", enabled: true } })
 })
