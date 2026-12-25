@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Row 1042: Chariox's own signed latest-release feed and Setup-installed self-update.
 //!
 //! Setup-installed kernels (`~/.local/share/chariox/machines/<installId>/`) carry their pinned
@@ -39,6 +42,7 @@ const USER_AGENT: &str = "chariox-kernel/chariox-updates";
 const FEED_TIMEOUT: Duration = Duration::from_secs(10);
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+const PREPARE_OPENCODE_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_FEED_BYTES: u64 = 256 * 1024;
 const MAX_SIGNATURE_BYTES: u64 = 1024;
 const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
@@ -303,6 +307,7 @@ pub(crate) fn stage_and_activate(
         0o644,
     )?;
     probe_staged_kernel(&staged_bundle.join("bin/chariox-kernel"))?;
+    prepare_managed_opencode_if_needed(&staged_bundle.join("bin/chariox-setup"));
 
     let releases_dir = setup.root.join("releases");
     let destination = releases_dir.join(&manifest_sha);
@@ -798,6 +803,64 @@ fn probe_staged_kernel(binary: &Path) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+/// Row 2344: a Setup-installed kernel updating from a release that used OpenCode 1.x prepares
+/// Chariox's own pinned OpenCode 2 via the staged Setup binary before hot-reloading, without
+/// touching the person's OpenCode 1.x installation or Setup's install lock.
+fn prepare_managed_opencode_if_needed(setup_binary: &Path) {
+    if !setup_binary.is_file() {
+        return;
+    }
+    let needs_managed = match crate::provider::peek_opencode_executable_unlocked() {
+        None => true,
+        Some(path) => crate::provider::is_opencode_older_than_2(&path),
+    };
+    if !needs_managed {
+        return;
+    }
+    let mut cmd = crate::process_spawn::command(setup_binary);
+    cmd.arg("--prepare-opencode").env_clear();
+    for key in [
+        "HOME",
+        "PATH",
+        "TMPDIR",
+        "USER",
+        "LOGNAME",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "NO_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "no_proxy",
+    ] {
+        if let Some(value) = std::env::var_os(key) {
+            cmd.env(key, value);
+        }
+    }
+    match capture::capture(cmd, PREPARE_OPENCODE_TIMEOUT) {
+        Ok(out) if out.status.success() => {}
+        Ok(out) => {
+            crate::logging::warn_with_fields(
+                "daemon.provider_updates",
+                "staged Setup could not prepare OpenCode 2 during Chariox self-update",
+                serde_json::json!({
+                    "exit_code": out.status.code(),
+                }),
+            );
+        }
+        Err(error) => {
+            crate::logging::warn_with_fields(
+                "daemon.provider_updates",
+                "staged Setup failed to run --prepare-opencode during Chariox self-update",
+                serde_json::json!({
+                    "error": format!("{error:?}"),
+                }),
+            );
+        }
+    }
 }
 
 fn atomic_flip_current(root: &Path, target: &Path) -> Result<(), String> {
