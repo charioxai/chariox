@@ -1267,6 +1267,9 @@ fn spelling_pause_recognises_spelled_endings_and_not_ordinary_sentences() {
         "Is there a contact spelled em",
         "Is there a contact spelled M? I key",
         "Is there a contact spelled M? I I Key Key",
+        "Call Riikka, R I I KK",
+        "M I I KK",
+        "Is there a contact spelled A NN",
         "Is Riikka in my contacts? Um",
         "Is there a contact spell, Dam?",
     ] {

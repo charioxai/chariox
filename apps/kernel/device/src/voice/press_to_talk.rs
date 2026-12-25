@@ -439,19 +439,21 @@ pub(crate) fn looks_like_spelling(words: &str) -> bool {
             || is_unambiguous_spoken_letter(last)
             || is_homophone_spoken_letter(last);
     }
-    if is_uppercase_letter_pair(last)
-        && prev.is_some_and(|p| {
-            (is_single_letter(p) && !is_ambiguous_prose_letter(p)) || is_hyphenated_letters(p)
-        })
-    {
-        return true;
-    }
     let has_prior_spelling_cue = trimmed[..trimmed.len() - 1].iter().any(|w| {
         is_spelling_intro(w)
             || is_multiplier(w)
             || is_hyphenated_letters(w)
             || (is_single_letter(w) && !is_ambiguous_prose_letter(w))
     });
+    if is_uppercase_letter_pair(last)
+        && prev.is_some_and(|p| {
+            (is_single_letter(p) && !is_ambiguous_prose_letter(p))
+                || is_hyphenated_letters(p)
+                || (has_prior_spelling_cue && is_single_letter(p))
+        })
+    {
+        return true;
+    }
     if is_unambiguous_spoken_letter(last)
         && prev.is_some_and(|p| {
             is_single_letter(p) || is_spelling_intro(p) || is_unambiguous_spoken_letter(p)
