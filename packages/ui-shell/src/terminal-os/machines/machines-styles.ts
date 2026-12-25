@@ -35,9 +35,19 @@ export const machinesStyles = inventoryTableStyles + machinesDialogStyles + `
 .terminal-os .health-confirmation .workflow-settings-button { border:var(--rule); border-color:color-mix(in srgb, var(--line) 86%, var(--ink)); background:var(--panel); color:var(--ink); }
 .terminal-os .machines-action { margin-left:auto; margin-bottom:calc(var(--density-pad-block) / 2); width:var(--density-row-compact); height:var(--density-row-compact); border:var(--rule); border-radius:var(--density-radius); background:var(--panel); color:var(--ink); }
 .terminal-os .machines-action[aria-disabled="true"], .terminal-os .machines-action[aria-disabled="true"]:hover { background:color-mix(in srgb, var(--ink) 4%, transparent); border-color:color-mix(in srgb, var(--line) 86%, var(--ink)); color:color-mix(in srgb, var(--muted) 74%, var(--panel)); opacity:1; cursor:var(--cursor-default); }
-.terminal-os .machines-removed { display:grid; gap:var(--density-gap); padding:var(--density-gap) calc(var(--density-gap) * 1.5); border-top:var(--rule); }
-.terminal-os .machines-removed-row { display:flex; align-items:center; justify-content:space-between; gap:calc(var(--density-gap) * 1.5); }
-.terminal-os .machines-removed-row small { color:var(--muted); }
+.terminal-os .machines-removed { display:grid; flex:0 0 auto; gap:var(--density-gap); padding:var(--density-gap) calc(var(--density-gap) * 1.5); border-top:var(--rule); }
+.terminal-os .machines-removed-row { display:flex; align-items:center; justify-content:space-between; gap:calc(var(--density-gap) * 1.5); min-width:0; }
+.terminal-os .machines-removed-row > span { min-width:0; flex:1 1 auto; }
+.terminal-os .machines-removed-label { display:flex; flex-wrap:wrap; align-items:baseline; column-gap:var(--density-gap); row-gap:calc(var(--density-pad-block) / 2); }
+.terminal-os .machines-removed-row button { flex:0 0 auto; }
+.terminal-os .machines-removed-row small { color:var(--muted); white-space:nowrap; }
+.terminal-os .app-popup.machines-removed-popup { width:min(calc(var(--px) * 440), calc(100vw - var(--size-24))); }
+.terminal-os .machines-removed-list { display:grid; gap:var(--density-gap); max-height:min(60vh, calc(var(--density-row) * 10)); overflow-y:auto; }
+@media (max-width: 700px) {
+  .terminal-os .machines-removed-list { max-height:none; overflow-y:visible; }
+  .terminal-os .machines-removed-popup .machines-removed-label { flex-direction:column; align-items:flex-start; }
+  .terminal-os .machines-removed-popup .machines-removed-row button { min-height:var(--touch-target); }
+}
 .terminal-os .machines-menu-slot { display:block; width:calc(var(--px) * 23); height:calc(var(--px) * 23); }
 .terminal-os .machines-status { display:flex; align-items:center; gap:var(--density-gap); }
 .terminal-os .machines-renewing { margin:0 0 0 auto; color:var(--muted); }
