@@ -605,7 +605,7 @@ const MAX_MIRROR2_URL_LENGTH = 8192;
 const mirrorPacketUrl = url => typeof url === 'string' && url.length > 0 && url.length <= MAX_MIRROR2_URL_LENGTH ? url : undefined;
 
 export class Mirror2 {
-  constructor(service) { this.service = service; this.host = service.host; this.frames = new MirrorFrames(this); this.css = new MirrorCssEvents(); this.regions = new Mirror2Regions(this); this.parsedSheets = new ParsedSheets(); this.fontSubsets = new FontSubsets(); this.host.visitedLinks?.listeners.add((origin, url) => this.visited(origin, url)); }
+  constructor(service) { this.service = service; this.host = service.host; this.frames = new MirrorFrames(this); this.css = new MirrorCssEvents(); this.regions = new Mirror2Regions(this); this.parsedSheets = new ParsedSheets(); this.sanitizedSheets = new Map(); this.sanitizedChars = 0; this.fontSubsets = new FontSubsets(); this.host.visitedLinks?.listeners.add((origin, url) => this.visited(origin, url)); }
   // MP-08/MP-10/MP-11: older v2 viewers never receive an unknown operation.
   // `absent` (protocol 567) only reaches a viewer that asked for it: older viewers refuse unknown op fields.
   viewerOps(stream, ops) { return stream.fontRequirements === true ? stream.fontAbsent === true ? ops : ops.map(op => op.op === 'fonts' && op.absent ? { op: op.op, id: op.id, required: op.required } : op) : ops.filter(op => op.op !== 'fonts'); }
@@ -1181,7 +1181,8 @@ export class Mirror2 {
         // The sheets and the closed roots with the child frames do not depend on each other: they overlap, as they cost the page's
         // main thread and the CDP round trips in turn (a page full of custom elements took 0.5 s to inspect before its sheets began).
         const sheetsAt = timestamp();
-        const sheetsDone = this.sheetOps(world, snap.sheets, true).then(ops => { this.host.timing?.('mirror2_sheets', sheetsAt); return ops; });
+        stream.deliveredSheets = new Map();
+        const sheetsDone = this.sheetOps(world, snap.sheets, true, true, stream.deliveredSheets).then(ops => { this.host.timing?.('mirror2_sheets', sheetsAt); return ops; });
         const framesDone = (async () => {
           await this.markClosedHosts(world, snap);
           const framesAt = timestamp();
@@ -1369,7 +1370,9 @@ export class Mirror2 {
       // Prune large delta-loaded external stylesheets to currently matched rules (reading fresh
       // responses, never stale sheetSources) so multi-chunk SSR/Next.js bundles ship together
       // in one packet instead of splitting across RTTs via sheetsWithinBudget.
-      const deltaSheets = await this.sheetOps(world, source?.sheets, !reset, reset);
+      if (fallback) stream.deliveredSheets = new Map();
+      else if (!reset && stream.deliveredSheets) for (const op of source?.ops ?? []) if (op.op === 'css') stream.deliveredSheets.delete(op.id);
+      const deltaSheets = await this.sheetOps(world, source?.sheets, !reset, reset, reset ? null : (stream.deliveredSheets ??= new Map()));
       const newDeferred = [];
       if (!reset && deltaSheets.length) {
         const known = new Set(stream.knownSheets ?? []);
@@ -1408,7 +1411,7 @@ export class Mirror2 {
       }
     } catch (error) {
       if (error?.mirrorReason !== 'css_incomplete') throw error;
-      fallback = error.mirrorReason; source = null; reset = true; resources = []; sheets = [];
+      fallback = error.mirrorReason; source = null; reset = true; resources = []; sheets = []; stream.deliveredSheets = new Map();
       this.host.timing?.(`mirror2_fallback_${fallback}`, timestamp());
     }
     let tiles = [];
@@ -2095,20 +2098,32 @@ export class Mirror2 {
   }
   // `firstPaint` (reset or newly-loaded delta sheets): a large sheet travels as the rules the document uses now, its full text as `full`.
   // `reuseSource` (reset only): same-document resets reuse cached sheetSources; delta reloads always read the latest response.
-  async sheetOps(world, sheets = [], firstPaint = false, reuseSource = firstPaint) {
+  // `delivered`: per-stream map of sheet id -> raw source signature already delivered in this epoch; a repeat <link> load
+  // event with identical raw response bytes skips re-sanitizing, re-pruning, and re-sending the sheet.
+  async sheetOps(world, sheets = [], firstPaint = false, reuseSource = firstPaint, delivered = null) {
     const ops = [], reads = new Map();
     // A page may link one sheet several times (github.com: a 330 KB sheet six times). A first paint prunes it against its
     // root, so only links of the top document share a read; a later change carries the full text, the same for every root.
+    // Every link sharing a read records its own delivered signature once the read emits a result.
     const read = sheet => {
-      const key = firstPaint && !sheet.top ? sheet.id : `${sheet.url}\0${sheet.text ?? ''}`;
-      if (!reads.has(key)) reads.set(key, this.crossOriginSheet(world, sheet.url, firstPaint ? sheet.id : null, reuseSource, sheet.text));
+      const priorSig = delivered?.get(sheet.id) ?? '';
+      const key = firstPaint && !sheet.top ? sheet.id : `${sheet.url}\0${sheet.text ?? ''}\0${priorSig}`;
+      if (!reads.has(key)) {
+        const delivery = delivered ? { skipSig: priorSig || null, sig: null } : null;
+        reads.set(key, {
+          delivery,
+          promise: this.crossOriginSheet(world, sheet.url, firstPaint ? sheet.id : null, reuseSource, sheet.text, delivery),
+        });
+      }
       return reads.get(key);
     };
     for (let at = 0; at < sheets.length; at += 4) {
       const batch = await Promise.all(sheets.slice(at, at + 4).map(async sheet => {
         // An unreadable sheet keeps its last copy; an incomplete one is never published (the stream selects video).
-        const text = await read(sheet).catch(error => { if (error?.mirrorReason === 'css_incomplete') throw error; return null; });
+        const slot = read(sheet);
+        const text = await slot.promise.catch(error => { if (error?.mirrorReason === 'css_incomplete') throw error; return null; });
         if (text === null) return [];
+        if (delivered && slot.delivery?.sig) delivered.set(sheet.id, slot.delivery.sig);
         const [css, used] = Array.isArray(text) ? text : [text, null];
         return [typeof used === 'string' && used.length < css.length ? { op: 'css', id: sheet.id, css: used, full: css } : { op: 'css', id: sheet.id, css }];
       }));
@@ -2122,7 +2137,7 @@ export class Mirror2 {
   // the same way (depth-first, bounded), each under its conditions and sanitized
   // against its own URL, after the importing sheet's leading layer statements.
   // `inline`: an inline sheet's own text, whose imports are read here; `url` is then what its addresses are relative to.
-  async crossOriginSheet(world, url, usedBy = null, reuseSource = usedBy !== null, inline = null) {
+  async crossOriginSheet(world, url, usedBy = null, reuseSource = usedBy !== null, inline = null, delivery = null) {
     let frameOf;
     const frames = async () => {
       if (!frameOf) {
@@ -2177,6 +2192,8 @@ export class Mirror2 {
     world.quirks ??= await this.evaluate(world, "document.compatMode === 'BackCompat'");
     const origin = (() => { try { return new URL(world.frame?.url ?? '').origin; } catch { return ''; } })();
     const keys = sheets.map(sheet => createHash('sha256').update(JSON.stringify([origin, world.quirks, sheet.open, sheet.close, sheet.text])).digest('base64'));
+    const deliveredSig = delivery ? `${keys.join('|')}\0${sheets.map(s => s.url).join('|')}` : null;
+    if (delivery?.skipSig && delivery.skipSig === deliveredSig) return null;
     const bodies = keys.map(key => this.parsedSheets.take(key));
     const misses = sheets.flatMap(({ text, open, close }, i) => bodies[i] === undefined ? [{ i, text, open, close }] : []);
     if (misses.length) {
@@ -2189,24 +2206,56 @@ export class Mirror2 {
     // whole sheet never crosses CDP (a first paint's pruning sends its selectors, and nothing for a sheet the viewer
     // retains: the page's usedCss would answer null for it). A url() is `mr:r<n>` (its occurrence number, the shape of a key, which the sanitizer's
     // last pass requires) until its key is known.
-    const drafts = sheets.map((sheet, i) => { const urls = []; return { urls, css: sanitizeMirrorCss(bodies[i], sheet.url, (value, base, kind, face) => { urls.push(face ? [value, base, kind, face] : [value, base, kind]); return `r${urls.length}`; }) }; });
-    const parts = drafts.map(({ urls, css }) => { const densityMedia = densityMediaCss(css); return { urls, imageSets: imageSetSpans(css).map(({ start, end }) => css.slice(start, end)).join(' '), ...(densityMedia ? { densityMedia } : {}), values: ['href', 'src'].filter(name => VALUE_SELECTOR[name].test(css)) }; });
+    const drafts = sheets.map((sheet, i) => {
+      const draftKey = `${keys[i]}\0${sheet.url}`;
+      const cached = this.sanitizedSheets.get(draftKey);
+      if (cached !== undefined) { this.sanitizedSheets.delete(draftKey); this.sanitizedSheets.set(draftKey, cached); return cached; }
+      const urls = [];
+      const css = sanitizeMirrorCss(bodies[i], sheet.url, (value, base, kind, face) => { urls.push(face ? [value, base, kind, face] : [value, base, kind]); return `r${urls.length}`; });
+      const densityMedia = densityMediaCss(css);
+      const part = { urls, imageSets: imageSetSpans(css).map(({ start, end }) => css.slice(start, end)).join(' '), ...(densityMedia ? { densityMedia } : {}), values: ['href', 'src'].filter(name => VALUE_SELECTOR[name].test(css)) };
+      const entry = { urls, css, part, rules: null, selectors: null };
+      if (css.length <= this.parsedSheets.chars) {
+        this.sanitizedSheets.set(draftKey, entry); this.sanitizedChars += css.length;
+        for (const [first, item] of this.sanitizedSheets) {
+          if (this.sanitizedSheets.size <= this.parsedSheets.entries && this.sanitizedChars <= this.parsedSheets.chars) break;
+          this.sanitizedSheets.delete(first); this.sanitizedChars -= item.css.length;
+        }
+      }
+      return entry;
+    });
+    const parts = drafts.map(({ part }) => part);
+    const applyKeys = (text, keysForPart) => keysForPart?.length ? text.replace(/url\("mr:r(\d+)"\)/g, (_, n) => keysForPart[n - 1] ? `url("mr:${keysForPart[n - 1]}")` : 'none') : text;
     // The selectors are the same with and without the resource keys, so both questions go out together. A viewer may
     // retain a sheet that was prepared before and need no pruning: only the finished text tells, so there the question waits.
     const draft = drafts.map(({ css }) => css).join('');
-    const askUsed = async text => { const selectors = [...ruleSelectors(cssRules(text))]; return selectors.length ? { selectors, flags: await this.evaluate(world, `${world.ref}.usedSelectors(${JSON.stringify(usedBy)},${JSON.stringify(selectors)})`) } : null; };
+    const draftSelectors = () => {
+      const all = new Set();
+      for (const entry of drafts) {
+        if (!entry.rules) entry.rules = cssRules(entry.css);
+        if (!entry.selectors) entry.selectors = [...ruleSelectors(entry.rules)];
+        for (const selector of entry.selectors) all.add(selector);
+      }
+      return [...all];
+    };
+    const askUsed = async () => { const selectors = draftSelectors(); return selectors.length ? { selectors, flags: await this.evaluate(world, `${world.ref}.usedSelectors(${JSON.stringify(usedBy)},${JSON.stringify(selectors)})`) } : null; };
     const mayBeRetained = world.retainedSheets?.size && (!misses.length || world.retainedSheets.has(sheetDigest(draft)));
-    const prunes = usedBy !== null && draft.length >= FIRST_PAINT_SHEET, early = prunes && !mayBeRetained ? askUsed(draft) : null;
+    const prunes = usedBy !== null && draft.length >= FIRST_PAINT_SHEET, early = prunes && !mayBeRetained ? askUsed() : null;
     early?.catch(() => {}); // reported where it is used
     const resourceKeys = await this.evaluate(world, `${world.ref}.sheetKeys(${JSON.stringify(parts)})`);
-    const css = drafts.map(({ css }, i) => css.replace(/url\("mr:r(\d+)"\)/g, (_, n) => resourceKeys[i][n - 1] ? `url("mr:${resourceKeys[i][n - 1]}")` : 'none')).join('');
+    const css = drafts.map(({ css }, i) => applyKeys(css, resourceKeys[i])).join('');
     // A first paint prunes the rules no element uses. The page answers only which selectors are in use (usedSelectors, the
     // same matcher as usedCss); the kernel keeps the rules, so the page never re-parses the sheet behind its own work.
+    // Reuse each part's parsed draft rules and substitute resource keys into the smaller pruned output instead of running cssRules a second time.
     let used = null;
     if (prunes && !world.retainedSheets?.has(sheetDigest(css))) {
-      const { selectors, flags } = await (early ?? askUsed(css)) ?? {};
-      if (typeof flags === 'string' && flags.length === selectors.length) { const keep = new Map(selectors.map((selector, n) => [selector, flags[n] === '1'])); used = prunedCss(cssRules(css), selector => keep.get(selector)); }
+      const { selectors, flags } = await (early ?? askUsed()) ?? {};
+      if (typeof flags === 'string' && flags.length === selectors.length) {
+        const keep = new Map(selectors.map((selector, n) => [selector, flags[n] === '1']));
+        used = drafts.map((entry, i) => applyKeys(prunedCss(entry.rules ??= cssRules(entry.css), selector => keep.get(selector)), resourceKeys[i])).join('');
+      }
     }
+    if (delivery) delivery.sig = deliveredSig;
     return used === null ? css : [css, used];
   }
   // Opaque regions as lossless stills, refreshed at most once a second until phase 3
