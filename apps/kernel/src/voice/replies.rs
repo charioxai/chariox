@@ -8,12 +8,53 @@ use tokio::sync::broadcast;
 
 const LISTENER_BUFFER: usize = 1024;
 
+/// Lifecycle signal carried on the live reply stream alongside text chunks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ReplySignal {
+    #[default]
+    Chunk,
+    /// The agent's turn finished normally: speak whatever sentence tail remains now.
+    TurnComplete,
+    /// The person interrupted or stopped the turn: discard unsaid text and stop speaking it.
+    TurnCancelled,
+}
+
 /// One piece of an agent's reply. `replaces` carries the whole text of its `merge_key` so far instead of an addition.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReplyText {
     pub merge_key: Option<String>,
     pub text: String,
     pub replaces: bool,
+    pub signal: ReplySignal,
+}
+
+impl ReplyText {
+    pub fn chunk(merge_key: Option<String>, text: String, replaces: bool) -> Self {
+        Self {
+            merge_key,
+            text,
+            replaces,
+            signal: ReplySignal::Chunk,
+        }
+    }
+
+    pub fn turn_complete() -> Self {
+        Self {
+            merge_key: None,
+            text: String::new(),
+            replaces: false,
+            signal: ReplySignal::TurnComplete,
+        }
+    }
+
+    pub fn turn_cancelled() -> Self {
+        Self {
+            merge_key: None,
+            text: String::new(),
+            replaces: false,
+            signal: ReplySignal::TurnCancelled,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -41,6 +82,22 @@ impl ReplyListeners {
         receiver
     }
 
+    fn send_event(&self, session_id: &str, agent_id: &str, event: ReplyText) {
+        if self.listened.load(Ordering::SeqCst) == 0 {
+            return;
+        }
+        let mut listeners = self.listeners();
+        let key = (session_id.to_owned(), agent_id.to_owned());
+        let Some(sender) = listeners.get(&key) else {
+            return;
+        };
+        if sender.send(event).is_err() {
+            // Every listener went away.
+            listeners.remove(&key);
+            self.listened.store(listeners.len(), Ordering::SeqCst);
+        }
+    }
+
     pub fn publish(
         &self,
         session_id: &str,
@@ -52,21 +109,25 @@ impl ReplyListeners {
         if self.listened.load(Ordering::SeqCst) == 0 {
             return;
         }
-        let mut listeners = self.listeners();
-        let key = (session_id.to_owned(), agent_id.to_owned());
-        let Some(sender) = listeners.get(&key) else {
-            return;
-        };
-        let delivered = sender.send(ReplyText {
-            merge_key: merge_key.map(str::to_owned),
-            text: String::from_utf8_lossy(bytes).into_owned(),
-            replaces,
-        });
-        if delivered.is_err() {
-            // Every listener went away.
-            listeners.remove(&key);
-            self.listened.store(listeners.len(), Ordering::SeqCst);
-        }
+        self.send_event(
+            session_id,
+            agent_id,
+            ReplyText::chunk(
+                merge_key.map(str::to_owned),
+                String::from_utf8_lossy(bytes).into_owned(),
+                replaces,
+            ),
+        );
+    }
+
+    /// Announces normal turn completion so read-aloud flushes the last sentence immediately.
+    pub fn publish_turn_complete(&self, session_id: &str, agent_id: &str) {
+        self.send_event(session_id, agent_id, ReplyText::turn_complete());
+    }
+
+    /// Announces turn cancellation/interruption so read-aloud drops unsaid text immediately.
+    pub fn publish_turn_cancelled(&self, session_id: &str, agent_id: &str) {
+        self.send_event(session_id, agent_id, ReplyText::turn_cancelled());
     }
 }
 
@@ -96,6 +157,9 @@ impl SentenceSplitter {
 
     /// The sentences this piece completes.
     pub fn push(&mut self, piece: &ReplyText) -> Vec<String> {
+        if piece.signal != ReplySignal::Chunk {
+            return Vec::new();
+        }
         if !self.texts.contains_key(&piece.merge_key) {
             self.order.push(piece.merge_key.clone());
         }
@@ -171,6 +235,21 @@ impl SentenceSplitter {
             *handed += end;
         }
         sentences
+    }
+
+    /// Flushes any unsaid tail when a turn completes normally and re-arms early start for the next reply.
+    pub fn finish_turn(&mut self) -> Vec<String> {
+        let rest = self.flush();
+        self.starts_early = true;
+        rest
+    }
+
+    /// Drops any unsaid tail when a turn is cancelled/interrupted so it is never spoken later.
+    pub fn clear_unsaid(&mut self) {
+        for (text, handed) in self.texts.values_mut() {
+            *handed = text.len();
+        }
+        self.starts_early = true;
     }
 
     /// What is left unsaid once the reply went quiet, in the order the reply wrote it.

@@ -1395,23 +1395,63 @@ async fn read_aloud(
     mut replies: broadcast::Receiver<crate::voice::replies::ReplyText>,
     shared: Arc<Shared>,
 ) {
+    use crate::voice::replies::ReplySignal;
     let mut splitter = crate::voice::replies::SentenceSplitter::starting_early();
     let mut captions = Captions::default();
+    let mut pending = std::collections::VecDeque::new();
     let mut unsaid = false;
     let reason = loop {
-        let sentences = tokio::select! {
-            piece = replies.recv() => match piece {
-                Ok(piece) => { unsaid = true; splitter.push(&piece) }
-                Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                Err(broadcast::error::RecvError::Closed) => break "The agent is gone.".to_owned(),
+        let piece = if let Some(queued) = pending.pop_front() {
+            Some(queued)
+        } else {
+            tokio::select! {
+                piece = replies.recv() => match piece {
+                    Ok(piece) => Some(piece),
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => break "The agent is gone.".to_owned(),
+                },
+                () = tokio::time::sleep(READ_ALOUD_QUIET), if unsaid => None,
+            }
+        };
+        let sentences = match piece {
+            Some(piece) => match piece.signal {
+                ReplySignal::Chunk => {
+                    unsaid = true;
+                    splitter.push(&piece)
+                }
+                ReplySignal::TurnComplete => {
+                    unsaid = false;
+                    splitter.finish_turn()
+                }
+                ReplySignal::TurnCancelled => {
+                    unsaid = false;
+                    splitter.clear_unsaid();
+                    pending.clear();
+                    voice.cancel_speak(&owner_id, None);
+                    let _ = shared.feed.send(VoiceConversationFeedEvent::StopPlayback);
+                    captions.close_line();
+                    shared.set_state(VoiceConversationState::Listening);
+                    Vec::new()
+                }
             },
-            () = tokio::time::sleep(READ_ALOUD_QUIET), if unsaid => {
+            None => {
                 unsaid = false;
                 splitter.flush()
             }
         };
         let mut failed = None;
+        let mut cancelled = false;
         for sentence in sentences {
+            while let Ok(incoming) = replies.try_recv() {
+                if incoming.signal == ReplySignal::TurnCancelled {
+                    cancelled = true;
+                    break;
+                }
+                pending.push_back(incoming);
+            }
+            if cancelled {
+                break;
+            }
             let prose = crate::voice::spoken::prepare_spoken_prose(
                 &sentence,
                 crate::voice::spoken::DEFAULT_MAX_SPOKEN_CHARS,
@@ -1424,17 +1464,48 @@ async fn read_aloud(
             {
                 let _ = shared.feed.send(caption);
             }
-            if let Err(error) =
-                say_raw(&voice, &owner_id, &prose.text, vault.clone(), &shared).await
-            {
-                failed = Some(error.to_string());
+            let say_fut = say_raw(&voice, &owner_id, &prose.text, vault.clone(), &shared);
+            tokio::pin!(say_fut);
+            loop {
+                tokio::select! {
+                    result = &mut say_fut => {
+                        if let Err(error) = result {
+                            failed = Some(error.to_string());
+                        }
+                        break;
+                    }
+                    incoming = replies.recv() => match incoming {
+                        Ok(incoming) if incoming.signal == ReplySignal::TurnCancelled => {
+                            cancelled = true;
+                            break;
+                        }
+                        Ok(incoming) => pending.push_back(incoming),
+                        Err(broadcast::error::RecvError::Lagged(_)) => {}
+                        Err(broadcast::error::RecvError::Closed) => {
+                            failed = Some("The agent is gone.".to_owned());
+                            break;
+                        }
+                    }
+                }
+            }
+            if cancelled || failed.is_some() {
                 break;
             }
+        }
+        if cancelled {
+            unsaid = false;
+            splitter.clear_unsaid();
+            pending.clear();
+            voice.cancel_speak(&owner_id, None);
+            let _ = shared.feed.send(VoiceConversationFeedEvent::StopPlayback);
+            captions.close_line();
+            shared.set_state(VoiceConversationState::Listening);
+            continue;
         }
         if let Some(reason) = failed {
             break reason;
         }
-        if !unsaid {
+        if !unsaid && pending.is_empty() {
             captions.close_line();
             shared.set_state(VoiceConversationState::Listening);
         }
