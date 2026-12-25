@@ -1338,16 +1338,21 @@ async fn local_whisper_silence_gate_and_no_speech_probability_cutoff() {
 }
 
 #[tokio::test]
-async fn remote_and_local_linear_gain_lifts_minus_32_dbfs_speech_with_dc_offset_and_never_clips_peaks(
-) {
-    // Model quiet room speech (-32.1 dBFS, sine amplitude 1150) with a +400 DC offset:
-    // linear peak gain must lift it cleanly by +12 dB (to ~-20.1 dBFS) with DC removed and
-    // zero soft-clipping; a separate recording already peaking at -1.0 dBFS must never clip.
+async fn remote_and_local_agc_lift_minus_32_dbfs_speech_despite_tap_click_and_dc_offset() {
+    // Model the live coffee-shop phone recording: ~3.1 s of quiet speech (-32.1 dBFS, sine
+    // amplitude 1150 => -32.1 dBFS RMS) plus a +400 DC offset and a 20 ms -1.0 dBFS finger-tap
+    // click at start (e.g. tapping the screen mic button). Under the old single-sample peak cap,
+    // safe_peak_gain = 0.891 / 0.891 = 1.0 collapsed AGC to +0 dB.
     let mut pcm = pcm_tone(3_100, 1_150);
+    // Add a +400 sample DC offset across the recording.
     for pair in pcm.as_chunks_mut::<2>().0 {
         let s = i16::from_le_bytes(*pair).saturating_add(400);
         *pair = s.to_le_bytes();
     }
+    // Inject a 20 ms -1.0 dBFS tap click (amplitude 29_200) at 40..60 ms.
+    let click = pcm_tone(20, 29_200);
+    let click_offset = 40 * 32; // 40 ms at 16 kHz * 2 B
+    pcm[click_offset..click_offset + click.len()].copy_from_slice(&click);
 
     // 1. Remote path (end-to-end DictationService -> OpenAI HTTP multipart WAV).
     let (url, accepts, server) = scripted_keep_alive_server(vec![(
@@ -1395,12 +1400,15 @@ async fn remote_and_local_linear_gain_lifts_minus_32_dbfs_speech_with_dc_offset_
         u32::from_le_bytes(body[wav_pos + 40..wav_pos + 44].try_into().unwrap()) as usize;
     let uploaded_pcm = &body[wav_pos + 44..wav_pos + 44 + data_len];
 
-    let body_db = streaming::pcm16_rms_dbfs(uploaded_pcm);
+    // Measure the spoken body (after the initial 100 ms click window): must be lifted near
+    // -17.5 dBFS (well above the old un-boosted -32.1 dBFS), with DC removed and zero hard clip.
+    let speech_body = &uploaded_pcm[100 * 32..];
+    let body_db = streaming::pcm16_rms_dbfs(speech_body);
     assert!(
-        (-21.0..=-19.0).contains(&body_db),
-        "expected remote linear gain to lift -32.1 dBFS speech by +12 dB to ~-20.1 dBFS, got {body_db:.2} dBFS"
+        (-19.5..=-15.5).contains(&body_db),
+        "expected remote AGC to lift -32.1 dBFS speech body near -17.5 dBFS despite tap click, got {body_db:.2} dBFS"
     );
-    let speech_samples: Vec<i16> = uploaded_pcm
+    let speech_samples: Vec<i16> = speech_body
         .as_chunks::<2>()
         .0
         .iter()
@@ -1420,46 +1428,35 @@ async fn remote_and_local_linear_gain_lifts_minus_32_dbfs_speech_with_dc_offset_
         .max()
         .unwrap_or(0);
     assert!(
-        max_abs <= 23_400,
-        "expected peak to stay at or below -3.0 dBFS without clipping, got {max_abs}"
+        max_abs <= 31_200,
+        "expected soft limiter to keep tap transient below -0.4 dBFS without hard clipping, got {max_abs}"
     );
 
-    // 2. Local path (`audio::normalize_speech_pcm`) obeys the same +12 dB linear, peak-safe rule.
+    // 2. Local path (`audio::normalize_speech_pcm`) must likewise lift -32.1 dBFS speech + click.
     let mut local_samples = audio::pcm16_to_f32(&pcm);
     let gain_db = audio::normalize_speech_pcm(&mut local_samples);
     assert!(
-        gain_db >= 11.5 && gain_db <= 12.1,
-        "expected local linear gain of ~+12 dB, got {gain_db:.2} dB"
+        gain_db >= 12.0,
+        "expected local AGC to apply >= +12 dB gain despite tap click, got {gain_db:.2} dB"
     );
-    let local_rms = (local_samples
+    let local_body = &local_samples[100 * 16..];
+    let local_rms = (local_body
         .iter()
         .map(|&s| f64::from(s) * f64::from(s))
         .sum::<f64>()
-        / local_samples.len() as f64)
+        / local_body.len() as f64)
         .sqrt();
     let local_db = 20.0 * local_rms.log10();
     assert!(
-        (-21.0..=-19.0).contains(&local_db),
-        "expected local speech body near -20.1 dBFS, got {local_db:.2} dBFS"
+        (-19.5..=-15.5).contains(&local_db),
+        "expected local AGC speech body near -17.5 dBFS, got {local_db:.2} dBFS"
     );
     let local_peak = local_samples
         .iter()
         .map(|s| s.abs())
         .fold(0.0_f32, f32::max);
     assert!(
-        local_peak <= 0.715,
-        "expected local peak <= -3.0 dBFS without soft-clipping, got {local_peak}"
+        local_peak <= 0.95,
+        "expected local soft limiter peak <= 0.95, got {local_peak}"
     );
-
-    // 3. An utterance already containing a -1.0 dBFS transient peak must stay untouched (never clipped).
-    let mut with_peak = pcm.clone();
-    let click = pcm_tone(20, 29_200);
-    let click_offset = 40 * 32;
-    with_peak[click_offset..click_offset + click.len()].copy_from_slice(&click);
-    assert_eq!(
-        remote::normalize_remote_pcm(&with_peak).as_ref(),
-        with_peak.as_slice()
-    );
-    let mut local_with_peak = audio::pcm16_to_f32(&with_peak);
-    assert_eq!(audio::normalize_speech_pcm(&mut local_with_peak), 0.0);
 }
