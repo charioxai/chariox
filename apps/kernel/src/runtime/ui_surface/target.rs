@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use super::{refusal, Surface, UiClient, UiSurfaceError, UiSurfaces};
+use super::{refusal, RefusedSurface, Surface, UiClient, UiSurfaceError, UiSurfaces};
 use crate::local::UiSurfaceKind;
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -58,6 +58,34 @@ impl UiTarget {
                 .iter()
                 .any(|surface| self.names_tab(surface))
     }
+
+    fn matches_refused(&self, client: &UiClient, refused: &RefusedSurface) -> bool {
+        self.client
+            .as_ref()
+            .is_none_or(|wanted| wanted == &client.id)
+            && self.name.as_ref().is_none_or(|wanted| {
+                refused
+                    .name
+                    .as_deref()
+                    .is_some_and(|name| name.trim().eq_ignore_ascii_case(wanted.trim()))
+            })
+            && self.kind.is_none_or(|wanted| refused.kind == Some(wanted))
+    }
+}
+
+fn outdated_refusal(client: &UiClient, refused: &RefusedSurface) -> UiSurfaceError {
+    let label = match (&refused.name, refused.kind) {
+        (Some(name), Some(kind)) => format!("{name:?} ({}, client {})", kind.word(), client.id),
+        (Some(name), None) => format!("{name:?} (client {})", client.id),
+        _ => format!("the open screen (client {})", client.id),
+    };
+    refusal(
+        "UI_CLIENT_OUTDATED",
+        format!(
+            "{label} is open on an older web version whose UI actions do not match this machine ({}); it reloads to the newer version on its own once idle, or the person can reload the page",
+            refused.reason,
+        ),
+    )
 }
 
 /// Whose screens a turn sees and drives: the client its prompt came from, and the person it acts for (that
@@ -153,7 +181,29 @@ impl UiSurfaces {
                 })
             })
             .collect();
-        if let Some(origin) = origin.filter(|origin| clients.iter().all(|c| c.id != *origin)) {
+        let mut listed_ids: std::collections::BTreeSet<&str> =
+            clients.iter().map(|client| client.id).collect();
+        for (client, refused) in registry
+            .refused_streams()
+            .filter(|(client, _)| (audience.person)(&client.person))
+        {
+            if listed_ids.insert(client.id.as_str()) {
+                rows.push(json!({
+                    "client": client.id,
+                    "name": refused.name,
+                    "kind": refused.kind,
+                    "origin": origin == Some(client.id.as_str()),
+                    "live": false,
+                    "focused": false,
+                    "outdated": true,
+                    "reason": format!(
+                        "open on an older web version whose UI actions do not match this machine ({}); waiting to reload",
+                        refused.reason,
+                    ),
+                }));
+            }
+        }
+        if let Some(origin) = origin.filter(|origin| !listed_ids.contains(*origin)) {
             rows.push(json!({"client": origin, "name": null, "kind": null, "origin": true, "live": false, "focused": false}));
         }
         Value::Array(rows)
@@ -168,6 +218,10 @@ impl UiSurfaces {
         let origin = audience.origin_id();
         let registry = self.lock();
         let clients = open_clients(registry.live(), audience);
+        let refused_clients: Vec<(&UiClient, &RefusedSurface)> = registry
+            .refused_streams()
+            .filter(|(client, _)| (audience.person)(&client.person))
+            .collect();
         let all: Vec<&OpenClient<'_>> = clients.iter().collect();
         let not_open = |what: String| {
             refusal(
@@ -193,7 +247,15 @@ impl UiSurfaces {
                 .filter(|client| target.matches(client))
                 .collect();
             match matching.as_slice() {
-                [] => return Err(not_open(target.describe())),
+                [] => {
+                    if let Some((client, refused)) = refused_clients
+                        .iter()
+                        .find(|(client, refused)| target.matches_refused(client, refused))
+                    {
+                        return Err(outdated_refusal(client, refused));
+                    }
+                    return Err(not_open(target.describe()));
+                }
                 [one] => *one,
                 _ => return Err(ambiguous(target.describe(), &matching)),
             }
@@ -202,13 +264,24 @@ impl UiSurfaces {
                 .iter()
                 .find(|client| client.id == origin)
                 .ok_or_else(|| {
+                    if let Some((client, refused)) = refused_clients
+                        .iter()
+                        .find(|(client, _)| client.id == origin)
+                    {
+                        return outdated_refusal(client, refused);
+                    }
                     not_open(format!(
                         "the screen this prompt came from (client {origin})"
                     ))
                 })?
         } else {
             match all.as_slice() {
-                [] => return Err(not_open("no screen of the person".into())),
+                [] => {
+                    if let Some((client, refused)) = refused_clients.first() {
+                        return Err(outdated_refusal(client, refused));
+                    }
+                    return Err(not_open("no screen of the person".into()));
+                }
                 [one] => *one,
                 _ => {
                     return Err(ambiguous(

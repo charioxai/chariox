@@ -361,6 +361,7 @@ const PromptSound = memo(function PromptSound({
       ref={button}
       className={`${muted ? " muted" : ""}`}
       data-action="toggle-mute"
+      data-speaking={speaking ? "true" : undefined}
       data-tooltip={muted ? "Unmute" : "Mute"}
       aria-label={muted ? "Unmute" : "Mute"}
       aria-pressed={muted}
