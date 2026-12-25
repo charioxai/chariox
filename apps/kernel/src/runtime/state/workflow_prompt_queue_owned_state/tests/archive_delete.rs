@@ -209,3 +209,210 @@ fn only_the_room_owner_archives_or_deletes_as_a_person() {
         .expect("archived workflow resolves")
         .is_archived());
 }
+
+#[test]
+fn source_agent_change_cleanup_refuses_to_destroy_a_workflow_runtime_copy_with_an_active_prompt() {
+    let (runtime, session_id, workflow_id, endpoint_id, test_root) = runtime_with_idle_workflow();
+    git_fixture(&test_root.0);
+    let instance_root = runtime
+        .owned
+        .config_projection
+        .snapshot()
+        .workflow_runtime_artifact_root()
+        .join("instances")
+        .join(&session_id);
+    std::fs::create_dir_all(&instance_root).expect("instance root");
+    let (_, registered_worktree) =
+        crate::git_worktree_placement::prepare_workflow_runtime_workspace(
+            &test_root.0,
+            &instance_root,
+            "prepare active copy test worktree",
+        )
+        .expect("runtime worktree should be created");
+    let instance_worktree = std::path::PathBuf::from(&registered_worktree);
+    let workflow = runtime
+        .owned
+        .session_store
+        .read()
+        .resolve_workflow_ref(&session_id, &workflow_id)
+        .expect("workflow should resolve");
+    let source_agent_id = workflow
+        .nodes()
+        .first()
+        .expect("workflow should have a node")
+        .agent_id()
+        .to_string();
+    let source = runtime
+        .owned
+        .agent_store
+        .get_agent(&source_agent_id)
+        .expect("workflow source agent");
+    let copy = runtime
+        .owned
+        .agent_store
+        .materialize_workflow_runtime_agent(source.clone(), &session_id, &registered_worktree);
+    assert!(
+        !copy.is_processing(),
+        "local runtime agents keep stored is_processing=false"
+    );
+    let node_agent_ids = workflow
+        .nodes()
+        .iter()
+        .map(|node| (node.id().to_string(), copy.id().to_string()))
+        .collect::<std::collections::BTreeMap<_, _>>();
+    runtime
+        .owned
+        .session_store
+        .write()
+        .register_workflow_runtime_instance(
+            &session_id,
+            crate::session::WorkflowEndpointRuntimeInstance::new(
+                "copy-active-prompt",
+                &workflow_id,
+                &endpoint_id,
+                workflow.revision(),
+                2,
+                false,
+                node_agent_ids,
+                registered_worktree,
+            ),
+        )
+        .expect("copy should register");
+
+    let session = runtime
+        .owned
+        .session_store
+        .get_session(&session_id)
+        .expect("session should exist");
+    let prompt = crate::session::PromptQueueItem::new(
+        "prompt-active-copy",
+        "attachment-1",
+        copy.id(),
+        "active turn on workflow runtime copy",
+        crate::session::PromptStatus::Queued,
+    );
+    let outcome = runtime
+        .owned
+        .prompt_state_owner
+        .submit_prepared_prompt(&session, prompt, false)
+        .expect("active prompt should submit on runtime copy");
+    assert!(matches!(
+        outcome,
+        crate::session::PromptSubmissionOutcome::Started { .. }
+    ));
+
+    let error = runtime
+        .owned
+        .invalidate_workflow_copies_after_source_agent_change(&session_id, source.id())
+        .expect_err("cleanup must refuse while runtime copy has a live active prompt");
+    assert!(
+        error.to_string().contains("remained active") && error.to_string().contains(copy.id()),
+        "{error}"
+    );
+    assert!(
+        runtime.owned.agent_store.get_agent(copy.id()).is_ok(),
+        "active workflow runtime copy must not be destroyed"
+    );
+    assert!(
+        runtime
+            .owned
+            .prompt_state_owner
+            .active_prompt_for_agent(&session, copy.id())
+            .is_some(),
+        "active prompt on workflow runtime copy must not be cleared"
+    );
+    assert!(
+        instance_worktree.exists(),
+        "worktree of active workflow runtime copy must not be removed"
+    );
+
+    let _ = runtime
+        .owned
+        .prompt_state_owner
+        .complete_active_prompt_only(&session, copy.id());
+    runtime
+        .owned
+        .workflow_cleanup_runtime_instances_exclusive(&session_id)
+        .expect("cleanup succeeds once the runtime copy's prompt finishes");
+    assert!(runtime.owned.agent_store.get_agent(copy.id()).is_err());
+    assert!(!instance_worktree.exists());
+}
+
+#[test]
+fn orphaned_runtime_agent_cleanup_refuses_to_destroy_a_copy_with_an_active_turn() {
+    let (runtime, session_id, _workflow_id, _endpoint_id, test_root) = runtime_with_idle_workflow();
+    git_fixture(&test_root.0);
+    let instance_root = runtime
+        .owned
+        .config_projection
+        .snapshot()
+        .workflow_runtime_artifact_root()
+        .join("instances")
+        .join(&session_id);
+    std::fs::create_dir_all(&instance_root).expect("instance root");
+    let (_, orphan_worktree) = crate::git_worktree_placement::prepare_workflow_runtime_workspace(
+        &test_root.0,
+        &instance_root,
+        "prepare orphaned active copy test worktree",
+    )
+    .expect("orphan worktree should be created");
+    let instance_worktree = std::path::PathBuf::from(&orphan_worktree);
+    let source = runtime
+        .owned
+        .agent_store
+        .get_session_agents(&session_id)
+        .into_iter()
+        .find(|agent| agent.visible_in_freeform())
+        .expect("source agent");
+    let copy = runtime
+        .owned
+        .agent_store
+        .materialize_workflow_runtime_agent(source, &session_id, &orphan_worktree);
+    assert!(
+        !copy.is_processing(),
+        "local runtime agents keep stored is_processing=false"
+    );
+
+    runtime
+        .owned
+        .active_turns
+        .start(crate::app::ActiveTurnState::new(
+            session_id.clone(),
+            copy.id().to_string(),
+            "prompt-active-turn".to_string(),
+            "provider-run-active-copy".to_string(),
+        ));
+
+    let error = runtime
+        .owned
+        .workflow_cleanup_runtime_instances_exclusive(&session_id)
+        .expect_err("orphan cleanup must refuse while runtime copy has an active turn");
+    assert!(
+        error.to_string().contains("remained active") && error.to_string().contains(copy.id()),
+        "{error}"
+    );
+    assert!(
+        runtime.owned.agent_store.get_agent(copy.id()).is_ok(),
+        "orphaned workflow runtime copy with an active turn must not be destroyed"
+    );
+    assert!(
+        runtime
+            .owned
+            .active_turns
+            .get("provider-run-active-copy")
+            .is_some(),
+        "active turn state must not be cleared on refused cleanup"
+    );
+    assert!(
+        instance_worktree.exists(),
+        "worktree of active orphaned copy must not be removed"
+    );
+
+    runtime.owned.active_turns.clear("provider-run-active-copy");
+    runtime
+        .owned
+        .workflow_cleanup_runtime_instances_exclusive(&session_id)
+        .expect("orphan cleanup succeeds once the active turn clears");
+    assert!(runtime.owned.agent_store.get_agent(copy.id()).is_err());
+    assert!(!instance_worktree.exists());
+}
