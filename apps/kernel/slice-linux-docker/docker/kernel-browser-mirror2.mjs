@@ -971,8 +971,12 @@ export class Mirror2 {
       if (wasHidden) {
         stream.frozenWake?.();
         void this.service.ensureRenderHold?.(stream);
-        const targetId = this.host.tabs?.get(stream.tab_id)?.target_id;
-        if (targetId && this.host.frozenTargets?.has(targetId)) void this.host.wakeTarget?.(targetId).catch(() => {});
+        const tab = this.host.tabs?.get(stream.tab_id);
+        if (tab?.target_id) {
+          // Row 665: a hidden background pane woken via 2-credit mirror2.wake() without show_tab must restore its background hold.
+          if (this.host.activeTarget && tab.target_id !== this.host.activeTarget) void this.host.holdBackground?.(tab).catch(() => {});
+          if (this.host.frozenTargets?.has(tab.target_id) || this.host.freezingTargets?.has(tab.target_id)) void this.host.wakeTarget?.(tab.target_id).catch(() => {});
+        }
       }
     }
     return () => { asked.delete(place); };
@@ -996,10 +1000,9 @@ export class Mirror2 {
         resolve();
       };
       const timer = setTimeout(done, waitMs);
-      timer.unref?.();
       signal?.addEventListener('abort', done, { once: true });
       stream.frozenWake = done;
-      if (stream.disposed || stream.hurry !== hurry || signal?.aborted || stream.hiddenAt === undefined || !this.host.frozenTargets?.has(targetId)) done();
+      if (stream.disposed || stream.hurry !== hurry || signal?.aborted || stream.hiddenAt === undefined || !(this.host.frozenTargets?.has(targetId) || this.host.freezingTargets?.has(targetId))) done();
     });
   }
 
@@ -1097,20 +1100,23 @@ export class Mirror2 {
     const busyMs = this.busyMs ?? BUSY_RENDERER_MS, patience = () => Math.max(Math.min(1000, busyMs), busyMs - (timestamp() - started));
     const delta = () => Math.max(1000, Math.min(busyMs, CREDIT_PATIENCE_MS) - (timestamp() - started));
     this.service.require(command.subscription_id, scope, command.generation);
-    // Row 1484: a resting credit on a hidden warm stream whose Tab is frozen must wait without
-    // poking CDP (which would time out against the frozen renderer) and wake immediately on return.
+    // Row 1484: never poke a frozen/freezing renderer over CDP. Resting/flush/resend credits on a
+    // hidden frozen stream answer or park without CDP; any credit that must read the DOM wakes first.
     const storedTab = this.host.tabs?.get(stream.tab_id);
-    if (command.after_sequence > 0 && command.resend !== true && !command.flush
-        && stream.hiddenAt !== undefined && storedTab && this.host.frozenTargets?.has(storedTab.target_id)) {
-      await this.waitWhileFrozen(stream, storedTab.target_id, Math.max(0, deadline - Date.now()), hurry, signal);
-      assertNotCancelled(signal);
-      if (this.host.frozenTargets?.has(storedTab.target_id) && stream.hiddenAt !== undefined) {
-        return { wire: 2, sequence: command.after_sequence };
+    const isFrozenOrFreezing = () => Boolean(storedTab && (this.host.frozenTargets?.has(storedTab.target_id) || this.host.freezingTargets?.has(storedTab.target_id)));
+    if (isFrozenOrFreezing()) {
+      if (stream.hiddenAt !== undefined && command.after_sequence > 0) {
+        if (command.flush) return { wire: 2, sequence: command.after_sequence };
+        await this.waitWhileFrozen(stream, storedTab.target_id, Math.max(0, deadline - Date.now()), hurry, signal);
+        assertNotCancelled(signal);
+        if (isFrozenOrFreezing() && stream.hiddenAt !== undefined) {
+          return { wire: 2, sequence: command.after_sequence };
+        }
       }
-    }
-    if (storedTab && stream.hiddenAt === undefined && this.host.frozenTargets?.has(storedTab.target_id)) {
-      await this.host.wakeTarget?.(storedTab.target_id);
-      assertNotCancelled(signal);
+      if (isFrozenOrFreezing()) {
+        await this.host.wakeTarget?.(storedTab.target_id);
+        assertNotCancelled(signal);
+      }
     }
     if (stream.hiddenAt === undefined && !stream.releaseRender) {
       await this.service.ensureRenderHold?.(stream);

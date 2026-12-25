@@ -6793,6 +6793,67 @@ test("Row 1484 / Row 1826: hidden warm Mirror2 stream releases background hold a
   host.mirror.streams.delete("m-fg");
 }, { shownIdleMs: 50, unwatchedMediaPauseMs: 20, backgroundFreezeMs: 50, backgroundIdleMs: 30_000 }));
 
+test("Row 1484 review F2/F3/F4: hidden frozen flush/resend skips CDP, wake during in-flight freeze re-activates, and 2-credit background wake restores backgroundHolds", () => using(async ({ host, sent, connection }) => {
+  const bg = await host.request({ op: "open", url: "https://bg.example/split" });
+  const fg = await host.request({ op: "open", url: "https://fg.example/front" });
+  const bgTarget = host.tabs.get(bg.tab_id).target_id;
+  const fgTarget = host.tabs.get(fg.tab_id).target_id;
+  host.activeTarget = fgTarget;
+
+  let releaseFreezeCdp;
+  let freezeCdpStarted;
+  const freezeStarted = new Promise(resolve => { freezeCdpStarted = resolve; });
+  const origSend = connection.send.bind(connection);
+  connection.send = async (method, params = {}, sessionId) => {
+    if (method === "Runtime.evaluate" && typeof params.expression === "string" && params.expression.includes("querySelectorAll('video")) {
+      return { result: { value: { paused: 0, pausedAudible: 0, audioPlaying: 0 } } };
+    }
+    if (method === "Page.setWebLifecycleState" && params.state === "frozen" && sessionId === `session-${bgTarget}`) {
+      sent.push({ method, params, session: sessionId });
+      freezeCdpStarted?.();
+      await new Promise(resolve => { releaseFreezeCdp = resolve; });
+      return {};
+    }
+    return origSend(method, params, sessionId);
+  };
+
+  // F3: Start freezeIdleBackground on bg; while Page.setWebLifecycleState('frozen') is in flight,
+  // a 2-credit mirror2.wake() clears hiddenAt -> host must re-activate immediately and restore backgroundHolds (F4).
+  const bgStream = host.mirror.v2.stream({ id: "m-bg", scope: "viewer", tab_id: bg.tab_id, expires: Date.now() + 60_000, policy: null, releaseRender: null });
+  bgStream.hiddenAt = 1;
+  host.mirror.streams.set("m-bg", bgStream);
+  host.tabUnwatchedAt.set(bg.tab_id, Date.now() - 100);
+
+  const freezing = host.freezeIdleBackground();
+  await freezeStarted;
+  assert.equal(host.freezingTargets.has(bgTarget), true, "target is tracked in freezingTargets while freeze CDP is in flight");
+
+  // F2: flush:true and resend:true on a hidden freezing/frozen stream answer/park without poking CDP.
+  let cdpWorldCalls = 0;
+  const origWorld = host.mirror.v2.world.bind(host.mirror.v2);
+  host.mirror.v2.world = async (...args) => { cdpWorldCalls++; return origWorld(...args); };
+  const flushPkt = await host.mirror.v2.build(bgStream, { subscription_id: "m-bg", generation: host.generation, after_sequence: 4, flush: true, wait_ms: 0 }, "viewer", undefined, Date.now());
+  assert.deepEqual(flushPkt, { wire: 2, sequence: 4 }, "flush:true on hidden frozen/freezing stream answers without CDP");
+  const resendPkt = await host.mirror.v2.build(bgStream, { subscription_id: "m-bg", generation: host.generation, after_sequence: 4, resend: true, wait_ms: 15 }, "viewer", undefined, Date.now() + 15);
+  assert.deepEqual(resendPkt, { wire: 2, sequence: 4 }, "resend:true on hidden frozen/freezing stream parks without CDP");
+  assert.equal(cdpWorldCalls, 0, "hidden frozen/freezing flush and resend must never invoke CDP world()");
+
+  // F3 + F4: 2-credit wake arrives mid-freeze.
+  const end1 = host.mirror.v2.noteAsked(bgStream, {});
+  const end2 = host.mirror.v2.noteAsked(bgStream, {});
+  assert.equal(bgStream.hiddenAt, undefined);
+  assert.equal(host.backgroundHolds.has(bgTarget), true, "F4: 2-credit wake of hidden background pane restores backgroundHolds");
+
+  releaseFreezeCdp();
+  await freezing;
+  assert.equal(host.frozenTargets.has(bgTarget), false, "F3: tab woken during in-flight freeze must not stay in frozenTargets");
+  const states = sent.filter(c => c.method === "Page.setWebLifecycleState" && c.session === `session-${bgTarget}`).map(c => c.params.state);
+  assert.deepEqual(states, ["frozen", "active"], "F3: in-flight freeze immediately sends active when tab became watched mid-CDP");
+
+  end1(); end2();
+  host.mirror.streams.delete("m-bg");
+}, { shownIdleMs: 60_000, unwatchedMediaPauseMs: 20, backgroundFreezeMs: 50, backgroundIdleMs: 30_000 }));
+
 test("Row 1566: after Home music (<audio> or audible audio-only tab) plays on past idle freezes while <video> pauses, freezes, and clears audible", () => using(async ({ host, sent, connection }) => {
   const musicTab = await host.request({ op: "open", url: "https://music.example/radio" });
   const videoTab = await host.request({ op: "open", url: "https://video.example/watch" });

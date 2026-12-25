@@ -188,7 +188,7 @@ export class KernelBrowserHost {
     this.backgroundFreezeMs = backgroundFreezeMs;
     this.usedAt = Date.now(); this.running = 0; this.frozen = null; this.freezing = null;
     this.agentActivity = new Map(); this.tabUnwatchedAt = new Map();
-    this.frozenTargets = new Map(); this.mediaPausedTargets = new Set(); this.audioPlayingTargets = new Set();
+    this.frozenTargets = new Map(); this.freezingTargets = new Set(); this.mediaPausedTargets = new Set(); this.audioPlayingTargets = new Set();
     this.shownTimer = setInterval(() => { this.freezing ??= this.freezeIdleShown().catch(() => {}).finally(() => { this.freezing = null; }); }, SHOWN_IDLE_CHECK_MS);
     this.shownTimer.unref?.();
     this.timing = displayTiming(root);
@@ -461,7 +461,7 @@ export class KernelBrowserHost {
     if(this.displayTeardownErrors.length)throw new AggregateError(this.displayTeardownErrors.splice(0),'MD-DISPLAY: owned display teardown failed');
     this.backgroundHolds.clear();this.releasingBackground.clear();this.personInputAt.clear();
     clearInterval(this.spinner);this.spinner=null;this.agentBusy.clear();clearInterval(this.keepTimer);this.keepTimer=null;this.frozen=null;
-    this.agentActivity.clear();this.tabUnwatchedAt.clear();this.frozenTargets.clear();this.mediaPausedTargets.clear();this.audioPlayingTargets.clear();
+    this.agentActivity.clear();this.tabUnwatchedAt.clear();this.frozenTargets.clear();this.freezingTargets.clear();this.mediaPausedTargets.clear();this.audioPlayingTargets.clear();
     this.tabs.clear();this.restoredOpeners.clear();this.tabHistory.clear();this.header.clear();this.layouts.clear();this.layoutRevisions.clear();this.windowLayout=null;this.resizeSettled=null;
     this.quarantinedRestoreUrls.clear();
     this.popupEvidence.clear();
@@ -2138,18 +2138,27 @@ export class KernelBrowserHost {
           this.audioPlayingTargets.delete(tab.target_id);
         }
         if (pausedCount > 0 && !keepsAudio && !this.running && !this.isTabActiveOrProtected(tab)) {
-          await this.mirror.releaseHiddenRender?.(tab.tab_id);
-          await this.releasingBackground.get(tab.target_id);
-          await this.mirror.endTabWaits?.(tab.tab_id);
-          if (this.running || this.isTabActiveOrProtected(tab) || this.frozenTargets.has(tab.target_id)) continue;
-          await connection.send('Page.setWebLifecycleState', { state: 'frozen' }, sessionId);
-          const entry = { connection, sessionId, targetId: tab.target_id };
-          this.mediaPausedTargets.add(tab.target_id);
-          this.frozenTargets.set(tab.target_id, entry);
-          if (tab.target_id === this.activeTarget) this.frozen = entry;
-          if (pausedAudibleCount > 0 && tab.audible) {
-            tab.audible = false;
-            this.stateSignal.notify();
+          this.freezingTargets.add(tab.target_id);
+          try {
+            await this.mirror.releaseHiddenRender?.(tab.tab_id);
+            await this.releasingBackground.get(tab.target_id);
+            await this.mirror.endTabWaits?.(tab.tab_id);
+            if (this.running || this.isTabActiveOrProtected(tab) || this.frozenTargets.has(tab.target_id)) continue;
+            await connection.send('Page.setWebLifecycleState', { state: 'frozen' }, sessionId);
+            if (this.running || this.isTabActiveOrProtected(tab)) {
+              await connection.send('Page.setWebLifecycleState', { state: 'active' }, sessionId).catch(() => {});
+              continue;
+            }
+            const entry = { connection, sessionId, targetId: tab.target_id };
+            this.mediaPausedTargets.add(tab.target_id);
+            this.frozenTargets.set(tab.target_id, entry);
+            if (tab.target_id === this.activeTarget) this.frozen = entry;
+            if (pausedAudibleCount > 0 && tab.audible) {
+              tab.audible = false;
+              this.stateSignal.notify();
+            }
+          } finally {
+            this.freezingTargets.delete(tab.target_id);
           }
         }
       } catch {
@@ -2185,15 +2194,24 @@ export class KernelBrowserHost {
           continue;
         }
         if (this.running || tab.target_id === this.activeTarget || this.isTabActiveOrProtected(tab) || this.frozenTargets.has(tab.target_id)) continue;
-        await this.mirror.releaseHiddenRender?.(tab.tab_id);
-        await this.releasingBackground.get(tab.target_id);
-        await this.mirror.endTabWaits?.(tab.tab_id);
-        if (this.running || tab.target_id === this.activeTarget || this.isTabActiveOrProtected(tab) || this.frozenTargets.has(tab.target_id)) continue;
-        await connection.send('Page.setWebLifecycleState', { state: 'frozen' }, sessionId);
-        this.frozenTargets.set(tab.target_id, { connection, sessionId, targetId: tab.target_id });
-        if (pausedAudibleCount > 0 && tab.audible) {
-          tab.audible = false;
-          this.stateSignal.notify();
+        this.freezingTargets.add(tab.target_id);
+        try {
+          await this.mirror.releaseHiddenRender?.(tab.tab_id);
+          await this.releasingBackground.get(tab.tab_id);
+          await this.mirror.endTabWaits?.(tab.tab_id);
+          if (this.running || tab.target_id === this.activeTarget || this.isTabActiveOrProtected(tab) || this.frozenTargets.has(tab.target_id)) continue;
+          await connection.send('Page.setWebLifecycleState', { state: 'frozen' }, sessionId);
+          if (this.running || tab.target_id === this.activeTarget || this.isTabActiveOrProtected(tab)) {
+            await connection.send('Page.setWebLifecycleState', { state: 'active' }, sessionId).catch(() => {});
+            continue;
+          }
+          this.frozenTargets.set(tab.target_id, { connection, sessionId, targetId: tab.target_id });
+          if (pausedAudibleCount > 0 && tab.audible) {
+            tab.audible = false;
+            this.stateSignal.notify();
+          }
+        } finally {
+          this.freezingTargets.delete(tab.target_id);
         }
       } catch {
         // Closing or unavailable target is skipped; next idle tick retries if it stays unwatched.

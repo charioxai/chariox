@@ -34,18 +34,30 @@ export class MirrorService {
   drop(id) {const stream=this.streams.get(id);this.streams.delete(id);if(stream)this.host.releaseLayout?.(stream.tab_id,id);if(stream?.wire===2){stream.releaseRender?.().catch(()=>{});this.v2.dispose(stream);}else stream?.deflate?.close();}
   // The kernel needs the browser to itself for a moment: every waiting credit answers now and its viewer asks again.
   endWaits() {for(const stream of this.streams.values())if(stream.wire===2)this.v2.hurry(stream);}
-  endTabWaits(tabId) {const waits=[];for(const stream of this.streams.values())if(stream.wire===2&&stream.tab_id===tabId)waits.push(this.v2.hurry(stream));return Promise.allSettled(waits);}
+  endTabWaits(tabId) {
+    const waits = [];
+    for (const stream of this.streams.values()) {
+      if (stream.wire !== 2 || stream.tab_id !== tabId) continue;
+      waits.push(Promise.resolve(this.v2.hurry(stream)).catch(() => {}).then(() => Promise.resolve(stream.chain).catch(() => {})));
+    }
+    return Promise.allSettled(waits);
+  }
   releaseHiddenRender(tabId) {
     const waits = [];
     for (const stream of this.streams.values()) {
       if (stream.wire !== 2 || stream.tab_id !== tabId || stream.hiddenAt === undefined) continue;
-      if (stream.releaseRender) {
-        const release = stream.releaseRender;
-        stream.releaseRender = null;
-        const done = Promise.resolve(release()).catch(() => {}).finally(() => { if (stream.renderReleasing === done) stream.renderReleasing = null; });
-        stream.renderReleasing = done;
-      }
-      if (stream.renderReleasing) waits.push(stream.renderReleasing);
+      const step = (async () => {
+        if (stream.renderPending) await stream.renderPending.catch(() => {});
+        if (stream.hiddenAt === undefined) return;
+        if (stream.releaseRender) {
+          const release = stream.releaseRender;
+          stream.releaseRender = null;
+          const done = Promise.resolve(release()).catch(() => {}).finally(() => { if (stream.renderReleasing === done) stream.renderReleasing = null; });
+          stream.renderReleasing = done;
+        }
+        if (stream.renderReleasing) await stream.renderReleasing;
+      })();
+      waits.push(step);
     }
     return Promise.allSettled(waits);
   }
