@@ -3,6 +3,7 @@
 // Lock enforcement stays active even before a lock screen or its controls load.
 import { useEffect, useMemo, useRef } from "react"
 import {
+  deviceLockRequest,
   deviceLockResource,
   kernelRefusesDeviceLock,
   kernelSupportsDeviceLock,
@@ -16,6 +17,15 @@ import { useDataStore } from "./data-context.js"
 import { useHolders } from "./use-resource.js"
 
 export const lockFeedParams = Object.freeze({ area: "lock" })
+
+/** Sends a lock-screen device action (`pause_sound`, `resume_sound`, `talk_to`, …) through the data layer. */
+export function sendDeviceLockAction(
+  navigator: Pick<Navigator, "requestKernel">,
+  kernelId: KernelId,
+  payload: Parameters<typeof deviceLockRequest>[0],
+) {
+  return navigator.requestKernel(kernelId, deviceLockRequest(payload) as unknown as Record<string, unknown>)
+}
 
 /** Watches `device_area { area: "lock" }` for every known >= 1040 kernel and returns the locked device screen, keeping the overlay closed-fail across temporary reconnects. */
 export function useEnforcedDeviceLock(
