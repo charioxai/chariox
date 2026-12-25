@@ -742,5 +742,16 @@ test("row 2441: permission prompt pauses 1 s timeout, room silence stays listeni
   await act(async () => { await new Promise(resolve => setTimeout(resolve, 60)) })
   assert.match(shell.doc.querySelector<HTMLTextAreaElement>("[data-prompt-input]")!.value, /After ten cancels/)
   assert.equal(heldUploads.size, 0)
+
+  // pagehide while listening discards the upload and resets phase to idle (no stuck listening after bfcache restore).
+  await shell.click(mic)
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 35)) })
+  assert.equal(pressed(shell), "true", "listening before pagehide")
+  await act(async () => {
+    shell.doc.defaultView?.dispatchEvent(new shell.doc.defaultView.Event("pagehide"))
+    await new Promise(resolve => setTimeout(resolve, 35))
+  })
+  assert.equal(pressed(shell), "false", "pagehide resets dictation phase to idle")
+  assert.equal(heldUploads.size, 0, "pagehide discards the in-flight upload")
   assert.ok(logged.text().length >= 0)
 })

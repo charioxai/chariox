@@ -157,7 +157,10 @@ export function useDictation(
   useEffect(() => {
     const view = globalThis.window
     if (!view || typeof view.addEventListener !== "function") return
-    const onPageHide = () => { discard() }
+    const onPageHide = () => {
+      discard()
+      setPhase("idle")
+    }
     view.addEventListener("pagehide", onPageHide)
     return () => view.removeEventListener("pagehide", onPageHide)
   }, [])
@@ -167,7 +170,10 @@ export function useDictation(
       abortHandoff(handoff)
       return
     }
-    if (recognition.current) discard()
+    if (recognition.current) {
+      discard()
+      setPhase("idle")
+    }
     setMicMuted(false)
     callbacks.current.notify(null)
     const options = callbacks.current.streaming
