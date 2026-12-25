@@ -348,6 +348,8 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
   const selectedMachine = useSelectedMachine().kernel?.id ?? null
   const prevSelectedMachine = useRef<KernelId | null>(selectedMachine)
   const [promptFocused, setPromptFocused] = useState(false)
+  // Row 2437: keep the phone prompt bar expanded after dictating into a closed bar so the whole sentence stays readable without popping up the keyboard.
+  const [dictatedDraftId, setDictatedDraftId] = useState<string | null>(null)
   const composerId = useId()
   const [resizingPrompt, setResizingPrompt] = useState(false)
   const drafts = useRef(new Map<string, PromptDraft>())
@@ -968,6 +970,7 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
   }, [storage, principal, id, recovering])
   // A refusal belongs to the draft that was sent; with that draft gone there is nothing left to say.
   const draftEmpty = !current.text && current.attachments.length === 0
+  useEffect(() => { if (!current.text.trim()) setDictatedDraftId(null) }, [current.text])
   useEffect(() => { if (agent && draftEmpty) navigator.prompts.dismissFailure(agent, "send") }, [navigator, agent?.kernelId, agent?.sessionId, agent?.agentId, draftEmpty])
   useEffect(() => {
     const recovered = recoverCreationDrafts(storage, principal)
@@ -1009,7 +1012,7 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
   // The New Room popup is the person's choice in progress: the target changing under it while the kernels load does not close it.
   // Moving to another target closes the + menu; the first render is no move, so a request that opened a panel with it keeps it.
   const targeted = useRef(id)
-  useEffect(() => { if (targeted.current === id) return; targeted.current = id; setPanel(open => open === "newRoom" ? open : null); setDictationProblem(null); historyIndex.current = -1 }, [id])
+  useEffect(() => { if (targeted.current === id) return; targeted.current = id; setDictatedDraftId(null); setPanel(open => open === "newRoom" ? open : null); setDictationProblem(null); historyIndex.current = -1 }, [id])
   // Edit and resend: a sent prompt put back from its turn becomes its agent's draft, after whatever was already typed there.
   useEffect(() => promptRecalls.subscribe(() => {
     const recall = promptRecalls.get()
@@ -1072,6 +1075,7 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
     const inserted = insertDictatedWords(draft.text, anchor, words)
     dictatedSelection.current = { id: key, cursor: inserted.cursor }
     put(key, { ...draft, text: inserted.text })
+    if (inserted.text.trim().length > 0) setDictatedDraftId(key)
     historyIndex.current = -1
   }, dictationNotice, dictationTarget, needsDictationSetup)
   dictationActiveRef.current = dictation.phase !== "idle"
@@ -1809,6 +1813,7 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
     dictationBaseDraft.current = null
     partialAnchor.current = null
     dictationAnchor.current = null
+    setDictatedDraftId(null)
     dictation.cancel()
     setDictationProblem(null)
     if (saved && saved.id === id) {
@@ -1820,7 +1825,8 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
   // changing its height; expanding the prompt bar for either would resize --phone-prompt-height on .shell and shift controls.
   const visiblePendingCaptures = pendingCaptures.filter(item => draftKeyNow(item.draftKey) === id)
   const hasAttachments = current.attachments.length > 0 || visiblePendingCaptures.length > 0
-  const expanded = phone.active && !phone.folded && (phone.focused || promptFocused || hasAttachments || skills.chips.length > 0 || storageUnavailable || (panel !== null && panel !== "plus") || phoneSheetOpen || dictation.phase !== "idle")
+  const dictatedOpen = dictatedDraftId === id && current.text.trim().length > 0
+  const expanded = phone.active && !phone.folded && (phone.focused || promptFocused || dictatedOpen || hasAttachments || skills.chips.length > 0 || storageUnavailable || (panel !== null && panel !== "plus") || phoneSheetOpen || dictation.phase !== "idle")
   const phoneExpanded = !compact || expanded || dictation.phase !== "idle"
   const openNewRoomSettings = useCallback(() => { setSheet(null); setActiveReturnedDraftId(null); setPanel("newRoom") }, [])
   const onNewRoomPickedRef = useRef<(kernel: KernelId, picks: NewRoomPicks, field?: "workspace" | "worktree" | "model" | "account" | "variant" | "access" | "serviceTier") => void>(() => {})

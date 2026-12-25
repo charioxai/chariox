@@ -502,3 +502,47 @@ for (const compact of [true, false]) {
     assert.ok(logged.text().length >= 0)
   })
 }
+
+test("row 2437: dictating into the closed phone prompt bar keeps it expanded to show the whole sentence and collapses after Send", async t => {
+  const recorder: DictationRecorder = {
+    async begin() {
+      return { stop: async () => speech, abort() {} }
+    },
+    async beginLive() {
+      return { stop: async () => {}, abort() {} }
+    },
+  }
+  const shell = await mount(t, { compact: true, dictation: recorder })
+  const sentence = "Open YouTube and search for relaxing piano music for tonight"
+  shell.kernel.dictation.text = sentence
+  shell.kernel.startedPromptId = "prompt-2437"
+  await act(async () => { shell.kernel.setStatus({ state: "ready", protocol: 1051 }) })
+  await shell.openRoom()
+
+  const bar = shell.doc.querySelector<HTMLElement>("[data-prompt-bar]")!
+  const field = shell.doc.querySelector<HTMLTextAreaElement>("[data-prompt-input]")!
+  assert.equal(bar.dataset.phoneExpanded, "false", "phone prompt starts collapsed before dictation")
+  assert.equal(field.dataset.composerCollapsed, "true")
+
+  // Start and finish dictation from the closed bar (without touching/focusing the text field).
+  await shell.click(mic)
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 40)) })
+  assert.equal(bar.dataset.dictating, "true")
+  assert.equal(bar.dataset.phoneExpanded, "true")
+
+  await shell.click(mic)
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 60)) })
+
+  assert.equal(bar.dataset.dictating, undefined, "dictation finished")
+  assert.equal(field.value, sentence, "full dictated sentence is in the field")
+  assert.equal(bar.dataset.phoneExpanded, "true", "phone prompt stays expanded after dictation so the whole sentence is visible")
+  assert.equal(field.dataset.composerCollapsed, undefined, "composer is no longer single-line ellipsis-clipped")
+  assert.equal(bar.dataset.phoneTyping, "false", "dictating into the closed bar does not pop up the on-screen keyboard")
+  assert.notEqual(shell.doc.activeElement, field)
+
+  // First tap on Send sends the prompt immediately without shifting the bar, then collapses the now-empty bar.
+  await shell.click("[data-action='send-prompt']")
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 40)) })
+  assert.equal(field.value, "", "draft cleared on send")
+  assert.equal(bar.dataset.phoneExpanded, "false", "bar collapses back to one line once the dictated text is sent")
+})
