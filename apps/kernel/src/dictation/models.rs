@@ -83,6 +83,7 @@ impl Better {
         ))
     }
 
+    #[cfg(test)]
     pub(super) fn with_parts(
         spec: ModelSpec,
         engine: Arc<dyn SpeechEngine>,
