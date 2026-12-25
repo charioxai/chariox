@@ -8,7 +8,7 @@ import { VoiceServiceError, type KernelVoice, type VoiceStatus } from "@chariox/
 import { Icon } from "./icon.js"
 import { reportUiError } from "./ui-error.js"
 
-/** The machine needs 30 s of speech; pauses do not count. */
+/** The machine needs 20 s of speech; pauses do not count. */
 const ENOUGH_SECONDS = 30
 const LIMIT_SECONDS = 90
 

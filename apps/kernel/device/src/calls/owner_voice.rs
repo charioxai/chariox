@@ -22,9 +22,13 @@ use crate::voice::catalog::FileSpec;
 const SCHEMA: u32 = 1;
 const VECTOR: usize = 192;
 const SAMPLE_RATE: usize = 16_000;
-/// Speech a print is made of, in pieces of the length a call compares.
+/// Speech a print is made of, in 5 s pieces (same length a call compares).
+/// Settings records 30 s of wall time (`ENOUGH_SECONDS = 30`): `MIN_PIECES = 4` (20 s active speech)
+/// preserves the 10 s pause buffer so natural pauses never fail enrollment, while `MAX_PIECES = 6`
+/// uses every full 5 s piece that fits in the recording (4, 5, or 6) instead of discarding seconds 20..30.
 const PIECE: usize = 5 * SAMPLE_RATE;
-const PIECES: usize = 6;
+const MIN_PIECES: usize = 4;
+const MAX_PIECES: usize = 6;
 /// How similar other people's voices on a call are to a print (mean, spread), and the two lines in spreads above that
 /// mean. All four were chosen on one set of open recordings. On another set, with 10 s of speech, the owner was called
 /// another voice in 1 of 879 tries. Speech from another day did not fit in 32 of 219 tries, so "not sure" is normal.
@@ -252,13 +256,13 @@ impl OwnerVoice {
     /// Records the owner's voice print from 16 kHz mono s16le speech of the machine's own microphone.
     pub fn record(&self, owner: &str, recording: &[u8]) -> Result<(), DaemonError> {
         let speech = spoken(recording);
-        if speech.len() < PIECES * PIECE {
+        if speech.len() < MIN_PIECES * PIECE {
             return Err(refuse(
                 "owner_voice_too_short",
                 format!(
                     "Only {} seconds of speech were heard; {} are needed. Read the text again, close to the microphone.",
                     speech.len() / SAMPLE_RATE,
-                    PIECES * PIECE / SAMPLE_RATE
+                    MIN_PIECES * PIECE / SAMPLE_RATE
                 ),
                 true,
             ));
@@ -268,7 +272,7 @@ impl OwnerVoice {
             .as_chunks::<PIECE>()
             .0
             .iter()
-            .take(PIECES)
+            .take(MAX_PIECES)
             .map(|piece| self.vector_for_enrollment(piece))
             .collect::<Result<Vec<_>, _>>()?;
         for (at, piece) in pieces.iter().enumerate() {
@@ -730,40 +734,46 @@ mod row_1409_wake_word_lines_tests {
     }
 
     #[test]
-    fn row_1409_enrollment_uses_all_30_seconds_across_six_pieces() {
+    fn row_1409_enrollment_uses_all_pieces_that_fit_up_to_six() {
         use super::super::owner_voice_fixture::{put_model, speech, test_service};
         let state = tempfile::tempdir().unwrap();
         put_model(state.path());
         let (voice, model) = test_service(state.path());
 
-        // 25 s of speech is below the 30 s requirement (PIECES = 6).
+        // Under 20 s of active speech is still rejected (preserves the 10 s pause buffer in 30 s Settings).
         let short_err = voice
-            .record("owner-30s", &speech(25, false))
+            .record("owner-30s", &speech(19, false))
             .unwrap_err()
             .to_string();
         assert!(
-            short_err.contains("30 are needed"),
-            "expected 30 s requirement, got: {short_err}"
+            short_err.contains("20 are needed"),
+            "expected 20 s active-speech minimum, got: {short_err}"
         );
 
-        // Pieces 5 and 6 (seconds 20..30) must be embedded and verified, not dropped.
+        // Piece 5 (seconds 20..25) must be embedded and verified when present, not dropped.
         let mut mixed = speech(20, false);
-        mixed.extend(speech(10, true));
+        mixed.extend(speech(5, true));
         let mixed_err = voice.record("owner-30s", &mixed).unwrap_err().to_string();
         assert!(
             mixed_err.contains("one person"),
-            "pieces 5-6 must be checked, got: {mixed_err}"
+            "piece 5 must be checked when present, got: {mixed_err}"
         );
         assert!(!voice.has_print("owner-30s"));
 
-        // Clean 31 s embeds all 6 five-second pieces (not 4).
+        // Clean 21 s embeds 4 pieces (typical 30 s wall-clock with pauses).
         let before = model.loaded.load(Ordering::SeqCst);
-        voice.record("owner-30s", &speech(31, false)).unwrap();
-        assert_eq!(
-            model.loaded.load(Ordering::SeqCst) - before,
-            6,
-            "all 6 five-second pieces (30 s) must be embedded into the print"
-        );
-        assert!(voice.has_print("owner-30s"));
+        voice.record("owner-21s", &speech(21, false)).unwrap();
+        assert_eq!(model.loaded.load(Ordering::SeqCst) - before, 4);
+
+        // Clean 26 s embeds all 5 pieces that fit in 30 s wall-clock.
+        let before = model.loaded.load(Ordering::SeqCst);
+        voice.record("owner-26s", &speech(26, false)).unwrap();
+        assert_eq!(model.loaded.load(Ordering::SeqCst) - before, 5);
+
+        // Clean 31 s embeds up to MAX_PIECES = 6 pieces.
+        let before = model.loaded.load(Ordering::SeqCst);
+        voice.record("owner-31s", &speech(31, false)).unwrap();
+        assert_eq!(model.loaded.load(Ordering::SeqCst) - before, 6);
+        assert!(voice.has_print("owner-31s"));
     }
 }
