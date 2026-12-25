@@ -31,7 +31,7 @@ PRESS_SOCKET = RUNTIME / "chariox-kiosk-press.sock"
 LOCK = pathlib.Path("device-lock.json").resolve()
 LOG = open("ring.log", "w", buffering=1)
 RINGING, ACTIVE, ENDED = 3, 4, 7
-OPEN_SCREEN, LOCK_SCREEN, CALL_SCREEN = (255, 255, 255), (0x22, 0x33, 0x44), (0, 0, 170)
+OPEN_SCREEN, LOCK_SCREEN, RINGING_SCREEN, CALL_SCREEN = (255, 255, 255), (0x22, 0x33, 0x44), (0, 170, 0), (0, 0, 170)
 OWN_PICTURE = tuple(map(int, json.loads((LOCKDOWN / "call-look.json").read_text())["ringing"]["ground"]["light"]["background"][4:-1].split(", ")))
 KNOWN_CALL = {"id": "c1", "modem_call": "0", "name": "Anna Example", "number": "+358401234567", "card": "Incoming call", "answered_at_ms": None}
 # Shorter than on a phone, so that a page without its lock screen does not keep the test waiting.
@@ -145,8 +145,9 @@ def ring_program(listener):
 
 
 def glass():
+    """What a person sees; a display that is off gives no picture and is black."""
     picture = subprocess.run(["grim", "-t", "ppm", "-"], capture_output=True, timeout=10).stdout
-    return Image.open(io.BytesIO(picture)).convert("RGB")
+    return Image.open(io.BytesIO(picture)).convert("RGB") if picture else Image.new("RGB", (201, 201))
 
 
 def green():
@@ -308,6 +309,38 @@ def the_clock_after_a_call_on_a_black_page(phone, guard):
     check(f"the page's lock screen takes over without black: {shows}", shows == [OWN_PICTURE, LOCK_SCREEN])
 
 
+def a_call_on_a_lit_lock_screen(phone, guard, presses):
+    """The lock screen is on the glass and the page hangs then: a call gets its buttons all the same, and a page that answers is never covered."""
+    tell = lambda state, told: (phone.change(CALL, "State", state), kernel_says({"calls": told}))
+    seen.update(kernel_tells=True)
+    kernel_says({"calls": []})
+    for what, silent_for in (("answers", 0.2), ("hangs for a moment", 0.7)):
+        tell(RINGING, [KNOWN_CALL])
+        time.sleep(silent_for)
+        page("ring")
+        shows = colours(2.5)
+        check(f"a page that {what} goes from its lock screen to its call: {shows}", shows == [LOCK_SCREEN, RINGING_SCREEN])
+        page("lock")
+        wait_for("the lock screen is back", lambda: glass().getpixel((200, 200)) == LOCK_SCREEN)
+        tell(ENDED, [])
+    time.sleep(0.5)
+    tell(RINGING, [{**KNOWN_CALL, "card": None}])
+    shows = colours(2)
+    check(f"a call that waits for nobody covers nothing: {shows}", shows == [LOCK_SCREEN])
+    tell(ENDED, [])
+    time.sleep(0.5)
+    for action in ("answer", "decline"):
+        tell(RINGING, [KNOWN_CALL])
+        shows = colours(2)
+        check(f"a page that hangs: the lock screen, then the own picture: {shows}", shows == [LOCK_SCREEN, OWN_PICTURE])
+        if action == "answer":
+            guard.send_signal(signal.SIGUSR2)
+            check("its Answer reaches the kernel", json.loads(presses.recv(1000)) == {"answer": "c1"})
+        tell(ENDED, [])
+        shows = colours(1.5)
+        check(f"then the lock screen again: {shows}", shows == [OWN_PICTURE, LOCK_SCREEN])
+
+
 def wake_before_the_lock_screen_is_drawn(guard):
     """A page that is still loading at the lock draws its lock screen only when the phone is awake again, under the own picture."""
     for told_late in (False, True):
@@ -379,6 +412,7 @@ def main():
         print(f"drawn to told, ms: {[round(1000 * t) for t in told]}; by the title alone: {[round(1000 * t) for t in title]}", file=LOG)
         call_a_page_that_hangs(phone, guard, presses)
         the_clock_after_a_call_on_a_black_page(phone, guard)
+        a_call_on_a_lit_lock_screen(phone, guard, presses)
         wake_before_the_lock_screen_is_drawn(guard)
         chromium = wake_while_the_page_starts(guard, start_page, chromium)
         check("the ring starts after the drawing and does not wait for the window title", 0 < told[0] and told[ROUNDS // 2] < TITLE_SECS)

@@ -255,10 +255,10 @@ Linux-phone code. Its interfaces with the kernel and the web app are part of thi
   - `$XDG_RUNTIME_DIR/chariox-kiosk-press.sock` belongs to the kernel; the screen controller writes to it. `{"answer": id}`,
     `{"decline": id}` and `{"hang_up": id}` name the button pressed on the controller's own picture of a call. The kernel does
     what the same button of the page does, through the same ringing card. `"started"` asks for the calls once more.
-  - The controller draws that picture itself while a locked page hangs (`kiosk_own_picture.py`). It shows a ringing call only
-    once its `card` waits, so never a call without buttons. Its places, sizes and colours are measured on the page's call
-    screen (`apps/ui/phone-call-look.mjs`). The mark U+206A in the window title says
-    that the page wears a dark look.
+  - The controller draws that picture itself while a locked page hangs (`kiosk_own_picture.py`), one second after a call that
+    waits for the person, also over a lit lock screen. It shows a ringing call only once its `card` waits, so never a
+    call without buttons. Its places, sizes and colours are measured on the page's call screen
+    (`apps/ui/phone-call-look.mjs`). The mark U+206A in the window title says that the page wears a dark look.
   - While the display is off the page draws its lock screen black. The mark U+206B says that the lock screen is lit. After a
     call on the controller's own picture its clock stays until that mark comes, and a page that is still black one second
     after a wake is covered by the clock.

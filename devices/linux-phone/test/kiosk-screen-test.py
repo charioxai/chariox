@@ -1162,6 +1162,45 @@ class KioskScreenTests(unittest.TestCase):
         ctrl.on_page_shows(None, 11.5)
         self.assertEqual(ctrl.on_cover_release_timeout(11.5 + releases[-1][1]), "hide_cover")
 
+    def test_row_2385_a_call_on_a_lit_lock_screen_gets_the_own_picture_when_the_page_hangs(self):
+        for told_first in (True, False):
+            with self.subTest(told_first=told_first):
+                ctrl, events, _scheduled, releases = self._awake_on_drawn_lock_screen()
+                shown = []
+                ctrl._show_neutral = shown.append
+                words = [lambda: ctrl.on_call_ringing(True, 6.0), lambda: ctrl.on_call_waits(True, 6.0)]
+                for word in reversed(words) if told_first else words:
+                    word()
+                self.assertEqual(releases[-1], ("schedule", ks.NEUTRAL_AFTER_SECS))
+                self.assertEqual(events, [], "the page gets its time uncovered")
+                self.assertEqual(ctrl.on_cover_release_timeout(6.0 + ks.NEUTRAL_AFTER_SECS), "neutral")
+                self.assertEqual(shown, [True])
+                ctrl.on_call_waits(False, 9.0)
+                self.assertEqual(ctrl.on_call_ringing(False, 9.0), "hide_cover")
+                self.assertEqual((shown, events[-1]), ([True], "hide_cover"), "no clock between the call and the lock screen")
+
+    def test_row_2385_a_page_that_draws_the_call_or_need_not_is_never_covered(self):
+        for what, word in (
+            ("the call is drawn", lambda ctrl: ctrl.on_ring_screen_drawn("1", 6.4)),
+            ("the page's title says so", lambda ctrl: ctrl.on_page_shows((True, True), 6.4)),
+            ("the caller gave up", lambda ctrl: ctrl.on_call_ringing(False, 6.4)),
+            ("somebody chose", lambda ctrl: ctrl.on_call_waits(False, 6.4)),
+        ):
+            with self.subTest(what):
+                ctrl, events, _scheduled, _releases = self._awake_on_drawn_lock_screen()
+                ctrl.on_call_ringing(True, 6.0)
+                ctrl.on_call_waits(True, 6.0)
+                word(ctrl)
+                ctrl.on_cover_release_timeout(6.0 + ks.NEUTRAL_AFTER_SECS)
+                self.assertEqual(events, [])
+
+    def test_row_2385_an_unlocked_screen_is_left_to_the_page(self):
+        ctrl, events, _scheduled, releases = self._make_controller()
+        ctrl.on_page_shows((False, False), 0.0)
+        ctrl.on_call_waits(True, 6.0)
+        ctrl.on_call_ringing(True, 6.0)
+        self.assertEqual((events, releases), ([], []))
+
     def test_row_2382_the_lit_mark_is_read_from_the_page_title(self):
         watcher = ks.ToplevelWatcher()
         watcher._drain = lambda: True
