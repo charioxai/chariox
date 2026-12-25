@@ -601,6 +601,7 @@ class KioskScreenTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             guard = ks.ScreenGuard.__new__(ks.ScreenGuard)
+            guard._own_picture = type("Picture", (), {"hide": lambda _self: None})()
             guard._GLib = FakeGLib
             guard.lock_state_path = pathlib.Path(tmp) / "device-lock.json"
             guard.screen_state_path = pathlib.Path(tmp) / "screen.json"
@@ -1243,6 +1244,28 @@ class KioskScreenTests(unittest.TestCase):
         self.assertEqual(ctrl.on_cover_release_timeout(22.0 + releases[-1][1]), "hide_cover")
         self.assertEqual(told, ["1"])
 
+    def test_row_2352_a_call_answered_on_the_neutral_picture_keeps_it_until_the_page_draws_or_the_call_ends(self):
+        for page_wakes in (True, False):
+            with self.subTest(page_wakes=page_wakes):
+                shown = []
+                ctrl, events, _scheduled, releases = self._make_controller(show_neutral=shown.append)
+                ctrl.on_page_shows((False, False), 1.0)
+                ctrl.on_lock_changed(True, True, 2.0)
+                ctrl.on_page_shows((True, False), 2.1)
+                ctrl.on_call_ringing(True, 20.0)
+                self.assertEqual(ctrl.on_cover_release_timeout(20.0 + ks.NEUTRAL_AFTER_SECS), "neutral")
+                # Answered there: the page has said nothing new, and only this picture has a button that ends the call.
+                ctrl.on_call_state(False, True, 23.0)
+                ctrl.on_page_shows((True, False), 23.1)
+                self.assertTrue(ctrl.cover_visible)
+                self.assertEqual(shown, [True, False])
+                if page_wakes:
+                    self.assertEqual(ctrl.on_page_shows((True, True), 25.0), "drawn")
+                else:
+                    self.assertEqual(ctrl.on_call_state(False, False, 25.0), "drawn")
+                self.assertEqual(ctrl.on_cover_release_timeout(25.0 + releases[-1][1]), "hide_cover")
+                self.assertEqual(events[-1], "hide_cover")
+
     def test_row_1546_a_late_ringing_screen_is_never_preceded_by_what_the_page_showed_before(self):
         # A page that was busy in the dark says that its lock screen is drawn while the glass still has the open screen.
         for answered_late in (True, False):
@@ -1329,14 +1352,15 @@ class KioskScreenTests(unittest.TestCase):
             guard.controller, _events, _releases, _told = self._told()
             guard.controller._ring_screen_shown = guard._ring_screen_shown
             (runtime / ks.KIOSK_SOCKET_NAME).touch()  # left by an earlier run
-            guard._listen_for_ring_screen(runtime / ks.KIOSK_SOCKET_NAME)
+            guard.press_socket_path = runtime / ks.PRESS_SOCKET_NAME
+            guard._listen_to_kernel(runtime / ks.KIOSK_SOCKET_NAME)
             self.addCleanup(guard._kiosk_socket.close)
             ring_program = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM | socket.SOCK_NONBLOCK)
             self.addCleanup(ring_program.close)
 
             def kernel_says(call):
                 with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as kernel:
-                    kernel.sendto(call, str(runtime / ks.KIOSK_SOCKET_NAME))
+                    kernel.sendto(json.dumps({"drawn": call}).encode(), str(runtime / ks.KIOSK_SOCKET_NAME))
                 self.assertTrue(GLibNow.ready(None, None))
 
             def heard():
@@ -1350,19 +1374,19 @@ class KioskScreenTests(unittest.TestCase):
                 guard._update_calls()
 
             calls(c12=3)
-            kernel_says(b"12")  # no ring program: nothing happens
+            kernel_says("12")  # no ring program: nothing happens
             calls(c12=7)
             ring_program.bind(str(guard.ring_socket_path))
             calls(c12=7, c13=3, c14=None)
-            for other in (b"12", b"1", b"", b"\xff"):
+            for other in ("12", "1", "", "\xff"):
                 kernel_says(other)
             self.assertIsNone(heard())
-            kernel_says(b"13")
-            kernel_says(b"13")
+            kernel_says("13")
+            kernel_says("13")
             self.assertEqual((heard(), heard()), (b"13", None), "once for each call")
             calls()
             # The kernel can be quicker than this program's own look at the modem.
-            kernel_says(b"14")
+            kernel_says("14")
             self.assertIsNone(heard())
             calls(c14=3)
             self.assertEqual(heard(), b"14")
@@ -1375,13 +1399,13 @@ class KioskScreenTests(unittest.TestCase):
             guard.controller.on_lock_changed(True, True, time.monotonic())
             guard.controller._request_blank(time.monotonic())
             calls(c15=3, c16=3)
-            kernel_says(b"15")
+            kernel_says("15")
             calls(c15=4, c16=3)
             self.assertIsNone(heard(), "the screen of the second call is not drawn yet")
             calls()
             calls(c14=3)
             # Nobody reads any more: the display does not wait.
-            kernel_says(b"14")
+            kernel_says("14")
             started = time.monotonic()
             with contextlib.redirect_stderr(io.StringIO()) as said:
                 for _ in range(2000):
@@ -1413,6 +1437,9 @@ class KioskScreenTests(unittest.TestCase):
 
             def page_listens(self):
                 return False
+
+            def page_dark(self):
+                return None
 
         guard = ks.ScreenGuard.__new__(ks.ScreenGuard)
         guard._GLib, guard._page = FakeGLib, FakePage()

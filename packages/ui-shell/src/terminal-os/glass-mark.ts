@@ -9,20 +9,28 @@ export const glassReportMark = "\u2061"
 export const glassMarks = { lock: "\u2062", call: "\u2063", listens: "\u2064" } as const
 export type GlassSurface = keyof typeof glassMarks
 
-const anyMark = /[\u2061-\u2064]/g
+/** The page wears a dark look: what the phone draws itself while the page hangs is dark then too. */
+export const glassDarkMark = "\u206a"
+
+const anyMark = /[\u2061-\u2064\u206a]/g
 const drawn: GlassSurface[] = []
 let kiosk: Document | null = null
 
 const plain = (title: string) => title.replace(anyMark, "")
 const write = () => {
-  if (kiosk) kiosk.title = plain(kiosk.title) + glassReportMark + [...new Set(drawn)].map(surface => glassMarks[surface]).join("")
+  if (!kiosk) return
+  const title = plain(kiosk.title) + glassReportMark + [...new Set(drawn)].map(surface => glassMarks[surface]).join("")
+  kiosk.title = kiosk.documentElement.dataset.theme === "dark" ? title + glassDarkMark : title
 }
 
 /** The page of a kiosk phone reports what it has drawn; every other page keeps its plain title. */
 export function reportGlassIn(page: Document): () => void {
   kiosk = page
   write()
+  const look = new page.defaultView!.MutationObserver(write)
+  look.observe(page.documentElement, { attributes: true, attributeFilter: ["data-theme"] })
   return () => {
+    look.disconnect()
     if (kiosk !== page) return
     kiosk = null
     page.title = plain(page.title)
