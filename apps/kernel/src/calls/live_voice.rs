@@ -1422,6 +1422,7 @@ pub async fn run_live_voice(
             }
         };
         early_frames = std::mem::take(&mut uncommitted_caller_audio);
+        let spoke_so_far = spoke;
         let mut pump = CallReconnectPump {
             conversation: &conversation,
             frame_rx: &mut frame_rx,
@@ -1459,7 +1460,6 @@ pub async fn run_live_voice(
         let provider_id = live.provider_id.clone();
         let sessions_ref = Arc::clone(&live.sessions);
         let early_replies_next = !minimal_setup && live.early_replies;
-        let spoke_so_far = spoke;
         let outcome = reconnect::reconnect_duplex_session(
             params,
             || {
