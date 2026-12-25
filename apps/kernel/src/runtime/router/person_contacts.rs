@@ -7,6 +7,9 @@ use crate::local::{
 };
 use crate::person_contacts::{Details, Item, Person, ShownContacts};
 use crate::runtime::command::KernelCommand;
+use crate::runtime::state::person_contacts::{
+    book_missing_error, primary_contact_id, BookMissing, NamesNow,
+};
 use crate::runtime::state::KernelRuntimeState;
 
 use super::CommandRouter;
@@ -43,8 +46,14 @@ async fn run(
                     "A list holds 1 to 2000 contacts. Send a limit in that range; next_offset leads to the rest.",
                 ));
             }
-            let shown = state.person_contacts()?;
-            let found = shown.matching(query.as_deref().unwrap_or_default());
+            let query = query.as_deref().unwrap_or_default();
+            let names = read_names(state).await?;
+            let found = names.contacts.matching(query);
+            if let Some(missing) = names.missing {
+                if query.trim().is_empty() || found.is_empty() {
+                    return Err(book_missing(missing));
+                }
+            }
             Ok(page(
                 &found,
                 usize::from(limit),
@@ -52,12 +61,24 @@ async fn run(
             ))
         }
         PersonContactsCommand::Get { id } => {
-            let shown = state.person_contacts()?;
-            Ok(contact(known(&shown, &id)?))
+            let names = read_names(state).await?;
+            match names.contacts.with_id(&id) {
+                Some(person) => Ok(contact(person)),
+                None => match names.missing {
+                    Some(missing) => Err(book_missing(missing)),
+                    None => Err(not_found()),
+                },
+            }
         }
         PersonContactsCommand::ByNumber { number } => {
-            let shown = state.person_contacts()?;
-            Ok(page(&shown.with_number(&number), usize::MAX, 0))
+            let names = read_names(state).await?;
+            let found = names.contacts.with_number(&number);
+            if found.is_empty() {
+                if let Some(missing) = names.missing {
+                    return Err(book_missing(missing));
+                }
+            }
+            Ok(page(&found, usize::MAX, 0))
         }
         PersonContactsCommand::Create { contact: details } => {
             let details = checked(details)?;
@@ -210,13 +231,29 @@ fn told_apart(one: &Person, other: &Person) -> Vec<ContactChange> {
         .collect()
 }
 
-fn known<'a>(shown: &'a ShownContacts, id: &str) -> Result<&'a Person, DaemonError> {
-    shown.with_id(id).ok_or_else(|| {
+async fn read_names(state: &KernelRuntimeState) -> Result<NamesNow, DaemonError> {
+    state.names_now().await.ok_or_else(|| {
         refusal(
-            "contacts_not_found",
-            "There is no contact with that id. Read the list again and use an id it shows.",
+            "contacts_unreadable",
+            "The contacts could not be read right now. Try again.",
         )
     })
+}
+
+fn book_missing(missing: BookMissing) -> DaemonError {
+    let (code, message) = book_missing_error(missing);
+    refusal(code, message)
+}
+
+fn not_found() -> DaemonError {
+    refusal(
+        "contacts_not_found",
+        "There is no contact with that id. Read the list again and use an id it shows.",
+    )
+}
+
+fn known<'a>(shown: &'a ShownContacts, id: &str) -> Result<&'a Person, DaemonError> {
+    shown.with_id(id).ok_or_else(not_found)
 }
 
 fn page(found: &[&Person], limit: usize, offset: usize) -> PersonContactsResult {
@@ -242,7 +279,7 @@ fn contact(person: &Person) -> PersonContactsResult {
 
 fn person_contact(person: &Person) -> PersonContact {
     PersonContact {
-        id: person.ids[0].clone(),
+        id: primary_contact_id(person).to_owned(),
         details: ContactDetails::from(&person.details),
     }
 }

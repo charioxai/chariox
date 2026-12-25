@@ -200,7 +200,7 @@ mod metadata_utility_scratch;
 mod native_catalog_refresh;
 mod owner_context_review;
 mod owner_view;
-mod person_contacts;
+pub(crate) mod person_contacts;
 mod person_doc;
 mod phone_sign_ins;
 mod project_environment;

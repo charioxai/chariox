@@ -917,3 +917,434 @@ async fn a_change_of_the_address_book_is_heard_whoever_made_it() {
     let nothing = tokio::time::timeout(Duration::from_secs(2), watch.changed()).await;
     assert!(nothing.is_err());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn contacts_list_get_and_by_number_read_kernel_and_address_book_together_and_report_unreadable_book(
+) {
+    use crate::local::{LocalDaemonRequest, LocalDaemonResponse, PersonContactsCommand};
+    use crate::runtime::command::KernelCommand;
+    use serde_json::Value;
+
+    async fn ask_contacts(
+        router: &crate::runtime::router::CommandRouter,
+        command: PersonContactsCommand,
+    ) -> Result<Value, DaemonError> {
+        let request =
+            LocalDaemonRequest::PersonContacts(crate::local::PersonContactsRequest { command });
+        let cmd = KernelCommand::from_local_request("contacts-book-test", None, None, &request);
+        match router.dispatch(cmd, request).await? {
+            LocalDaemonResponse::PersonContacts { contacts } => {
+                Ok(serde_json::to_value(contacts).unwrap())
+            }
+            other => panic!("expected PersonContacts response, got {other:?}"),
+        }
+    }
+
+    let machine = machine_with(Eds::Phone, |waits| {
+        waits.call = Duration::from_millis(250);
+    })
+    .await;
+    // 1. Contact only in address book (Bruno Alvarez),
+    // 3. Contact in both (Aino Laine),
+    // 4. Similar name in address book (Riikka Korhonen).
+    machine.seed(&[
+        card(&[
+            "UID:book-bruno",
+            "FN:Bruno Alvarez",
+            "TEL;TYPE=CELL:+99 100 20101",
+            "EMAIL:bruno@example.test",
+        ]),
+        card(&[
+            "UID:book-aino",
+            "FN:Aino Laine",
+            "TEL;TYPE=CELL:+99 100 20103",
+            "EMAIL:aino@example.test",
+        ]),
+        card(&[
+            "UID:book-riikka",
+            "FN:Riikka Korhonen",
+            "TEL;TYPE=CELL:+99 100 20104",
+        ]),
+    ]);
+    let world = machine.world.clone();
+    let (router, _, _served) = running_on(machine);
+
+    // 2. Contact only in kernel (Kalle Virtanen),
+    // 3. Same contact in kernel (Aino Laine),
+    // 4. Similar name in kernel (Riia Korhonen).
+    for (name, number, email) in [
+        (
+            "Kalle Virtanen",
+            "+99 100 20102",
+            Some("kalle@example.test"),
+        ),
+        ("Aino Laine", "+99 100 20103", None),
+        ("Riia Korhonen", "+99 100 20105", None),
+    ] {
+        let details = crate::local::ContactDetails {
+            name: name.into(),
+            phones: vec![crate::local::ContactPhone {
+                number: number.into(),
+                label: None,
+            }],
+            emails: email
+                .map(|address| crate::local::ContactEmail {
+                    address: address.into(),
+                    label: None,
+                })
+                .into_iter()
+                .collect(),
+            ..Default::default()
+        };
+        ask_contacts(&router, PersonContactsCommand::Create { contact: details })
+            .await
+            .unwrap();
+    }
+
+    // Contact only in address book: found by list(query), list(email), get(id), by_number; number and email present.
+    let bruno_list = ask_contacts(
+        &router,
+        PersonContactsCommand::List {
+            query: Some("Bruno".into()),
+            limit: None,
+            offset: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        bruno_list["total"], 1,
+        "Bruno only in address book: {bruno_list}"
+    );
+    assert_eq!(
+        bruno_list["contacts"][0]["details"]["name"],
+        "Bruno Alvarez"
+    );
+    assert_eq!(
+        bruno_list["contacts"][0]["details"]["phones"][0]["number"],
+        "+99 100 20101"
+    );
+    assert_eq!(
+        bruno_list["contacts"][0]["details"]["emails"][0]["address"],
+        "bruno@example.test"
+    );
+    let bruno_by_email = ask_contacts(
+        &router,
+        PersonContactsCommand::List {
+            query: Some("bruno@example.test".into()),
+            limit: None,
+            offset: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(bruno_by_email["total"], 1);
+    let bruno_id = bruno_list["contacts"][0]["id"].as_str().unwrap().to_owned();
+    let bruno_get = ask_contacts(&router, PersonContactsCommand::Get { id: bruno_id })
+        .await
+        .unwrap();
+    assert_eq!(bruno_get["contact"]["details"]["name"], "Bruno Alvarez");
+    assert_eq!(
+        bruno_get["contact"]["details"]["phones"][0]["number"],
+        "+99 100 20101"
+    );
+    assert_eq!(
+        bruno_get["contact"]["details"]["emails"][0]["address"],
+        "bruno@example.test"
+    );
+    let bruno_num = ask_contacts(
+        &router,
+        PersonContactsCommand::ByNumber {
+            number: "+99 100 20101".into(),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(bruno_num["total"], 1);
+    assert_eq!(bruno_num["contacts"][0]["details"]["name"], "Bruno Alvarez");
+
+    // Contact only in kernel: found with both number and email.
+    let kalle_list = ask_contacts(
+        &router,
+        PersonContactsCommand::List {
+            query: Some("Kalle".into()),
+            limit: None,
+            offset: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(kalle_list["total"], 1);
+    assert_eq!(
+        kalle_list["contacts"][0]["details"]["name"],
+        "Kalle Virtanen"
+    );
+    assert_eq!(
+        kalle_list["contacts"][0]["details"]["phones"][0]["number"],
+        "+99 100 20102"
+    );
+    assert_eq!(
+        kalle_list["contacts"][0]["details"]["emails"][0]["address"],
+        "kalle@example.test"
+    );
+    let kalle_by_email = ask_contacts(
+        &router,
+        PersonContactsCommand::List {
+            query: Some("kalle@example.test".into()),
+            limit: None,
+            offset: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(kalle_by_email["total"], 1);
+
+    // Contact in both: deduplicated to one person, merges phone + email, keeps kernel id (so update still works).
+    let aino_list = ask_contacts(
+        &router,
+        PersonContactsCommand::List {
+            query: Some("Aino".into()),
+            limit: None,
+            offset: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        aino_list["total"], 1,
+        "Aino in both must appear once: {aino_list}"
+    );
+    assert_eq!(
+        aino_list["contacts"][0]["details"]["phones"][0]["number"],
+        "+99 100 20103"
+    );
+    assert_eq!(
+        aino_list["contacts"][0]["details"]["emails"][0]["address"],
+        "aino@example.test"
+    );
+    let aino_by_email = ask_contacts(
+        &router,
+        PersonContactsCommand::List {
+            query: Some("aino@example.test".into()),
+            limit: None,
+            offset: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(aino_by_email["total"], 1);
+    let aino_id = aino_list["contacts"][0]["id"].as_str().unwrap().to_owned();
+    assert!(
+        !aino_id.starts_with("card-"),
+        "joined contact should keep stored kernel id, got {aino_id}"
+    );
+    let mut updated_aino: crate::local::ContactDetails =
+        serde_json::from_value(aino_list["contacts"][0]["details"].clone()).unwrap();
+    updated_aino.note = Some("table confirmed".into());
+    ask_contacts(
+        &router,
+        PersonContactsCommand::Update {
+            id: aino_id,
+            was: None,
+            now: updated_aino,
+        },
+    )
+    .await
+    .unwrap();
+
+    // Full list shows all 5 distinct contacts across kernel + address book.
+    let all = ask_contacts(
+        &router,
+        PersonContactsCommand::List {
+            query: None,
+            limit: None,
+            offset: None,
+        },
+    )
+    .await
+    .unwrap();
+    let all_names: Vec<&str> = all["contacts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["details"]["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        all_names,
+        vec![
+            "Aino Laine",
+            "Bruno Alvarez",
+            "Kalle Virtanen",
+            "Riia Korhonen",
+            "Riikka Korhonen",
+        ]
+    );
+
+    // Two with similar names across address book + kernel: sound/spelling query returns both.
+    let similar = ask_contacts(
+        &router,
+        PersonContactsCommand::List {
+            query: Some("Rika".into()),
+            limit: None,
+            offset: None,
+        },
+    )
+    .await
+    .unwrap();
+    let similar_names: Vec<&str> = similar["contacts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["details"]["name"].as_str().unwrap())
+        .collect();
+    assert!(
+        similar_names.contains(&"Riikka Korhonen") && similar_names.contains(&"Riia Korhonen"),
+        "similar names across both stores must both surface, got {similar_names:?}"
+    );
+
+    // Address book not answering: never report missing contact or full list as 0!
+    world.get().hangs = true;
+    let bruno_err = ask_contacts(
+        &router,
+        PersonContactsCommand::List {
+            query: Some("Bruno".into()),
+            limit: None,
+            offset: None,
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(code(bruno_err).0, "contacts_book_unreadable");
+
+    let all_err = ask_contacts(
+        &router,
+        PersonContactsCommand::List {
+            query: None,
+            limit: None,
+            offset: None,
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(code(all_err).0, "contacts_book_unreadable");
+
+    let get_err = ask_contacts(
+        &router,
+        PersonContactsCommand::Get {
+            id: "card-book-bruno".into(),
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(code(get_err).0, "contacts_book_unreadable");
+
+    let num_err = ask_contacts(
+        &router,
+        PersonContactsCommand::ByNumber {
+            number: "+99 100 20101".into(),
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(code(num_err).0, "contacts_book_unreadable");
+
+    // Kernel-only contact is still found even while address book is hung.
+    let kalle_still = ask_contacts(
+        &router,
+        PersonContactsCommand::List {
+            query: Some("Kalle".into()),
+            limit: None,
+            offset: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(kalle_still["total"], 1);
+    assert_eq!(
+        kalle_still["contacts"][0]["details"]["name"],
+        "Kalle Virtanen"
+    );
+
+    // BookStatus (used by the Contacts resource watch owner check) still succeeds.
+    assert!(ask_contacts(&router, PersonContactsCommand::BookStatus)
+        .await
+        .is_ok());
+
+    // After takeover: list reads Chariox's own store ONLY and does not touch the address book.
+    world.get().hangs = false;
+    router
+        .runtime_state()
+        .take_address_book_over()
+        .await
+        .unwrap();
+    world.get().calls.clear();
+    let taken_bruno = ask_contacts(
+        &router,
+        PersonContactsCommand::List {
+            query: Some("Bruno".into()),
+            limit: None,
+            offset: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(taken_bruno["total"], 1);
+    assert_eq!(
+        taken_bruno["contacts"][0]["details"]["phones"][0]["number"],
+        "+99 100 20101"
+    );
+    assert_eq!(
+        taken_bruno["contacts"][0]["details"]["emails"][0]["address"],
+        "bruno@example.test"
+    );
+    assert!(
+        world.get().calls.is_empty(),
+        "taken-over list must not read the address book, saw {:?}",
+        world.get().calls
+    );
+
+    // After put_book_back: list reads the phone's address book again and finds a newly added card once with number and email.
+    router
+        .runtime_state()
+        .put_address_book_back()
+        .await
+        .unwrap();
+    world.get().cards.push((
+        "book-tomas".into(),
+        card(&[
+            "UID:book-tomas",
+            "FN:Tomas Lind",
+            "TEL;TYPE=CELL:+99 100 20106",
+            "EMAIL:tomas@example.test",
+        ]),
+    ));
+    let tomas_list = ask_contacts(
+        &router,
+        PersonContactsCommand::List {
+            query: Some("Tomas".into()),
+            limit: None,
+            offset: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        tomas_list["total"], 1,
+        "after put_book_back, new address-book card must be found once: {tomas_list}"
+    );
+    assert_eq!(tomas_list["contacts"][0]["details"]["name"], "Tomas Lind");
+    assert_eq!(
+        tomas_list["contacts"][0]["details"]["phones"][0]["number"],
+        "+99 100 20106"
+    );
+    assert_eq!(
+        tomas_list["contacts"][0]["details"]["emails"][0]["address"],
+        "tomas@example.test"
+    );
+    // Shared names_now() lookup (used by list, call, text, and mail) finds email and number across both stores.
+    let names = router.runtime_state().names_now().await.expect("names_now");
+    assert_eq!(names.contacts.with_email("tomas@example.test").len(), 1);
+    assert_eq!(names.contacts.with_number("+99 100 20106").len(), 1);
+    assert_eq!(names.contacts.with_email("aino@example.test").len(), 1);
+    assert_eq!(names.contacts.with_number("+99 100 20103").len(), 1);
+}

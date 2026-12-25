@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use crate::durable_state::person_contacts::ContactChange;
 use crate::error::DaemonError;
 use crate::person_contacts::import::ImportUndo;
-use crate::person_contacts::{details_on_card, CardNow, ContactRecord, ShownContacts};
+use crate::person_contacts::{details_on_card, CardNow, ContactRecord, Person, ShownContacts};
 use crate::person_doc::Stamp;
 
 use super::address_book::{address_book_is_absent, no_session_yet};
@@ -80,7 +80,7 @@ impl KernelRuntimeState {
 
     /// The contacts as far as they can be read now, and whether the phone's address book is still missing in them.
     /// `None` when not even the contacts here can be read.
-    pub(super) async fn names_now(&self) -> Option<NamesNow> {
+    pub(crate) async fn names_now(&self) -> Option<NamesNow> {
         #[cfg(test)]
         {
             let held = self
@@ -312,13 +312,18 @@ impl KernelRuntimeState {
 }
 
 /// The contacts for names at one moment.
-pub(super) struct NamesNow {
-    pub(super) contacts: Arc<ShownContacts>,
+pub(crate) struct NamesNow {
+    pub(crate) contacts: Arc<ShownContacts>,
     /// Why somebody who is only in the phone's address book is not among them; `None` when nobody is left out.
-    pub(super) missing: Option<BookMissing>,
+    pub(crate) missing: Option<BookMissing>,
 }
 
 impl NamesNow {
+    #[cfg(test)]
+    pub(crate) fn with_missing(contacts: Arc<ShownContacts>, missing: Option<BookMissing>) -> Self {
+        Self { contacts, missing }
+    }
+
     fn all(contacts: Arc<ShownContacts>) -> Self {
         Self {
             contacts,
@@ -328,11 +333,37 @@ impl NamesNow {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum BookMissing {
+pub(crate) enum BookMissing {
     /// Right after a start: it comes with the desktop session.
     NotLoadedYet,
     /// It did not answer.
     Unreadable,
+}
+
+/// Machine error code and plain-language message when the phone's address book could not be read.
+pub(crate) fn book_missing_error(missing: BookMissing) -> (&'static str, &'static str) {
+    match missing {
+        BookMissing::NotLoadedYet => (
+            "contacts_book_not_loaded",
+            "The phone's address book is not loaded yet. Try again.",
+        ),
+        BookMissing::Unreadable => (
+            "contacts_book_unreadable",
+            "The phone's address book could not be read right now. Try again.",
+        ),
+    }
+}
+
+const CARD_ID_PREFIX: &str = "card-";
+
+/// The id a person is shown by: when a contact exists in both Chariox and the phone's address book,
+/// keep the stored Chariox id so edits and deletes still refer to the stored contact.
+pub(crate) fn primary_contact_id(person: &Person) -> &str {
+    person
+        .ids
+        .iter()
+        .find(|id| !id.starts_with(CARD_ID_PREFIX))
+        .unwrap_or(&person.ids[0])
 }
 
 enum NamesFrom {
@@ -349,7 +380,7 @@ fn records_of_cards(cards: &[CardNow]) -> impl Iterator<Item = ContactRecord> + 
             r: "0".repeat(16),
         };
         ContactRecord::new(
-            format!("card-{}", card.uid),
+            format!("{CARD_ID_PREFIX}{}", card.uid),
             &details_on_card(&card.card),
             &stamp,
         )
