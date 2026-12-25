@@ -2093,16 +2093,17 @@ export class KernelBrowserHost {
     if (!this.tabUnwatchedAt.has(tabId)) this.tabUnwatchedAt.set(tabId, now);
   }
   withTargetFreeze(targetId, fn) {
-    const run = Promise.resolve().then(fn).finally(() => {
-      if (this.freezingByTarget?.get(targetId) === run) this.freezingByTarget.delete(targetId);
+    const run = Promise.resolve().then(fn);
+    const wait = run.catch(() => {}).finally(() => {
+      if (this.freezingByTarget?.get(targetId) === wait) this.freezingByTarget.delete(targetId);
     });
-    this.freezingByTarget?.set(targetId, run);
+    this.freezingByTarget?.set(targetId, wait);
     return run;
   }
   async wakeTarget(targetId) {
     if (!targetId) return;
-    if (targetId === this.activeTarget) await this.freezingShown;
-    await this.freezingByTarget?.get(targetId);
+    if (targetId === this.activeTarget) await this.freezingShown?.catch?.(() => {});
+    await this.freezingByTarget?.get(targetId)?.catch?.(() => {});
     this.mediaPausedTargets.delete(targetId);
     this.audioPlayingTargets.delete(targetId);
     for (const tab of this.tabs.values()) {
@@ -2247,13 +2248,13 @@ export class KernelBrowserHost {
         this.frozenTargets.set(target, entry);
       });
     };
-    const shown = freezeActive().finally(() => { if (this.freezingShown === shown) this.freezingShown = null; });
+    const shown = freezeActive().catch(() => {}).finally(() => { if (this.freezingShown === shown) this.freezingShown = null; });
     this.freezingShown = shown;
     await shown;
   }
   async wakeShown() {
-    await this.freezingShown;
-    if (this.activeTarget) await this.freezingByTarget?.get(this.activeTarget);
+    await this.freezingShown?.catch?.(() => {});
+    if (this.activeTarget) await this.freezingByTarget?.get(this.activeTarget)?.catch?.(() => {});
     const frozen = this.frozen;
     if (!frozen) return;
     this.frozen = null;

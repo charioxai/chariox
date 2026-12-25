@@ -7256,6 +7256,86 @@ test("Row 2372 review fixes: wakeShown never stalls behind slow background pause
   assert.equal(host.isTabWatched(slowBg.tab_id), false, "orphaned region display must not mark tab watched");
 }, { shownIdleMs: 60_000, unwatchedMediaPauseMs: 20, backgroundFreezeMs: 60_000 }));
 
+test("Row 2372 v3: timed-out background pause or failed idle freeze never fails a concurrent wakeTarget or wakeShown user request", () => using(async ({ host, connection }) => {
+  const bg = await host.request({ op: "open", url: "https://video.example/slow-timeout" });
+  const fg = await host.request({ op: "open", url: "https://example.test/front" });
+  const bgEntry = host.tabs.get(bg.tab_id);
+  const fgEntry = host.tabs.get(fg.tab_id);
+  host.activeTarget = fgEntry.target_id;
+  host.tabUnwatchedAt.set(bg.tab_id, Date.now() - 10_000);
+  host.mediaPausedTargets.add(bgEntry.target_id);
+  host.frozenTargets.set(bgEntry.target_id, { connection, sessionId: `session-${bgEntry.target_id}`, targetId: bgEntry.target_id });
+  // Let pauseUnwatchedMedia actually run against bgEntry by clearing the guards just for the pause pass,
+  // while simulating a timed-out Runtime.evaluate(PAUSE_VIDEO_EXPRESSION) racing with a user show_tab on bg.
+  host.mediaPausedTargets.delete(bgEntry.target_id);
+  host.frozenTargets.delete(bgEntry.target_id);
+
+  let rejectPauseEval;
+  let pauseStarted;
+  const pauseEvalEntered = new Promise(resolve => { pauseStarted = resolve; });
+  let rejectShownFreeze;
+  let shownFreezeStarted;
+  const shownFreezeEntered = new Promise(resolve => { shownFreezeStarted = resolve; });
+  const lifecycleStates = [];
+  const origSend = connection.send.bind(connection);
+  connection.send = async (method, params = {}, sessionId, options) => {
+    if (method === "Runtime.evaluate" && typeof params.expression === "string" && params.expression.includes("querySelectorAll('video')")) {
+      pauseStarted();
+      return await new Promise((_, reject) => {
+        rejectPauseEval = () => reject(Object.assign(new Error("CDP timed out: Runtime.evaluate"), { code: "browser_cdp_timeout" }));
+      });
+    }
+    if (method === "Page.setWebLifecycleState") {
+      lifecycleStates.push([sessionId, params.state]);
+      if (params.state === "frozen" && sessionId === `session-${fgEntry.target_id}`) {
+        shownFreezeStarted();
+        return await new Promise((_, reject) => {
+          rejectShownFreeze = () => reject(Object.assign(new Error("Target closed during freeze"), { code: "browser_cdp_error" }));
+        });
+      }
+      return {};
+    }
+    return origSend(method, params, sessionId, options);
+  };
+
+  // 1. Background pause times out while the user opens that exact tab via show_tab (wakeTarget).
+  const pauseRun = host.pauseUnwatchedMedia();
+  await pauseEvalEntered;
+  // Also pre-mark as paused/frozen so we prove wakeTarget runs its cleanup & Page.setWebLifecycleState('active') after swallowing the rejection.
+  host.mediaPausedTargets.add(bgEntry.target_id);
+  host.frozenTargets.set(bgEntry.target_id, { connection, sessionId: `session-${bgEntry.target_id}`, targetId: bgEntry.target_id });
+  const userShow = host.handle({
+    id: "v3-show-racing-timeout",
+    method: "host.browser",
+    params: { op: "show_tab", tab_id: bg.tab_id, generation: fg.generation },
+  });
+  await new Promise(resolve => setTimeout(resolve, 15));
+  rejectPauseEval();
+  const [showRes] = await Promise.all([userShow, pauseRun]);
+  assert.equal(showRes.ok, true, `show_tab must succeed even when background pause times out: ${JSON.stringify(showRes)}`);
+  assert.equal(host.mediaPausedTargets.has(bgEntry.target_id), false, "wakeTarget must clear mediaPausedTargets after background error");
+  assert.equal(host.frozenTargets.has(bgEntry.target_id), false, "wakeTarget must clear frozenTargets after background error");
+  assert.ok(lifecycleStates.some(([s, st]) => s === `session-${bgEntry.target_id}` && st === "active"), "wakeTarget must still send Page.setWebLifecycleState('active')");
+
+  // 2. Active-tab freezeActive() rejects while a foreground request enters handle() -> wakeShown().
+  host.activeTarget = fgEntry.target_id;
+  host.usedAt = Date.now() - 120_000;
+  host.running = 0;
+  host.tabUnwatchedAt.delete(bg.tab_id);
+  host.mediaPausedTargets.add(bgEntry.target_id);
+  const shownRun = host.freezeIdleShown();
+  await shownFreezeEntered;
+  const fgState = host.handle({
+    id: "v3-fg-racing-freeze",
+    method: "host.browser",
+    params: { op: "state" },
+  });
+  await new Promise(resolve => setTimeout(resolve, 15));
+  rejectShownFreeze();
+  const [fgRes] = await Promise.all([fgState, shownRun]);
+  assert.equal(fgRes.ok, true, `foreground request must succeed even when freezeActive rejects: ${JSON.stringify(fgRes)}`);
+}, { shownIdleMs: 10, unwatchedMediaPauseMs: 20, backgroundFreezeMs: 60_000 }));
+
 test("row 1374: ensureWatchedWindow and show_tab keep the active foreground tab in Chrome's main window (slot 0) so reconcile never snaps active_tab_id back to a background tab", () => using(async ({ host }) => {
   await host.request({ op: "start" });
   const tab1Open = await host.request({ op: "open", url: "https://www.google.com/" });

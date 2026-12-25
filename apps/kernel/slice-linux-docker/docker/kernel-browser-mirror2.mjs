@@ -1565,9 +1565,6 @@ export class Mirror2 {
     if (!Number.isSafeInteger(after) || after <= 0 || after >= stream.issued || this.service.streams.get(command.subscription_id) !== stream) return null;
     const next = after + 1, entry = stream.history?.get(next);
     if (!entry) return null;
-    const assertLiveStream = () => {
-      if (stream.disposed || this.service.streams.get(command.subscription_id) !== stream) throw new Error('MP-11: stale or foreign mirror');
-    };
     this.service.require(command.subscription_id, scope, command.generation);
     this.host.timing?.('mirror2_resend', timestamp());
     return entry.wire;
