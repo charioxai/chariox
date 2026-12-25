@@ -323,3 +323,27 @@ test("row 1362 defaultLinkLiveness sleeps until quietMs instead of polling every
   await settle()
   assert.equal(lease.status().state, "reconnecting")
 })
+
+test("row 2335: enforced device lock snapshot after session transport_closed does not broadcast a spurious ready status while locked", async t => {
+  const id = kernelId("lock-quiet")
+  const link = new FakeLink(id)
+  link.setStatus({ state: "ready", protocol: 1100 })
+  const open = shareKernelLinks(() => link, { quietMs: 16_000, answerMs: 1_250, tickMs: 250, now: () => 1_000, every: () => () => {} })
+  const lease = open(id)
+  t.after(() => lease.close())
+  const statuses: string[] = []
+  lease.onStatus(status => statuses.push(status.state))
+
+  // Locking ends session subscriptions first (closeReason: "kernel subscription ended"), then heartbeats and lock=true arrive on kernel_resources.
+  link.emit({ event: "transport_closed", session_id: "r1", recoverable: true, closeReason: "kernel subscription ended" } as never, { attachmentId: "att-1" })
+  link.emit({ event: "heartbeat" } as never)
+  link.emit({
+    event: "kernel_resource_changed",
+    resource: "device_area",
+    params: { area: "lock" },
+    revision: "lock-1",
+    body: { snapshot: { data: { result: { op: "lock", lock: { locked: true, enforced_for_client: true } } } } },
+  } as never)
+  await settle()
+  assert.deepEqual(statuses, [], "subscription_ended and lock snapshots must not broadcast ready status to trigger locked RPCs")
+})

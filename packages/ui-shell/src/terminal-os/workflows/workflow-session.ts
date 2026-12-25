@@ -114,6 +114,7 @@ export function startWorkflowSession(link: KernelLink, roomId: string, room?: Ro
   let closed = false
   let started = !deferred
   let pending: Promise<void> | null = null
+  let pendingForRecovery = false
   let again = false
   let againFresh = false
   let replay = false
@@ -230,8 +231,13 @@ export function startWorkflowSession(link: KernelLink, roomId: string, room?: Ro
         bridge.reconcileSessionSnapshot({ ...session, workflows: definitions.workflows })
         const activeInventoryIds = roomWorkflowsActiveRunIds(statePayload?.room_workflows)
         const currentRuns = store.findRouteSession(roomId)?.workflow_runs ?? []
-        // Ended here but active on the machine is a resumed run; active here but ended there is a missed stop.
-        const runsDisagree = activeInventoryIds !== null && currentRuns.some(run => isTerminalWorkflowRunStatus(run.status) === activeInventoryIds.has(run.id))
+        const currentRunIds = new Set(currentRuns.map(run => run.id))
+        // Ended here but active on the machine is a resumed run; active here but ended there is a missed stop;
+        // an active id missing here is a run started while the stream was away.
+        const runsDisagree = activeInventoryIds !== null && (
+          currentRuns.some(run => isTerminalWorkflowRunStatus(run.status) === activeInventoryIds.has(run.id))
+          || [...activeInventoryIds].some(id => !currentRunIds.has(id))
+        )
         if (historyGeneration !== epoch || runsDisagree) {
           // The Room snapshot omits workflow_runs (without_room_workflow_details). Hydrate on first
           // load and whenever room_workflows disagrees with a run held here.
@@ -251,6 +257,7 @@ export function startWorkflowSession(link: KernelLink, roomId: string, room?: Ro
       replay = again && !state.get().bridgeLoadFailed && link.status().state === "ready"
     }).finally(() => {
       pending = null
+      pendingForRecovery = false
       if (replay && !closed) { replay = false; void refresh(againFresh) }
     })
     return pending
@@ -259,7 +266,21 @@ export function startWorkflowSession(link: KernelLink, roomId: string, room?: Ro
     const eventRoom = kernelEventSessionId(event as KernelEvent)
     if (closed || !started || state.get().bridgeLoadFailed || eventRoom !== null && eventRoom !== roomId) return
     if (eventRoom === null && !["terminal_output", "transport_resumed", "transport_reconnect_completed", "replay_gap"].includes(event.event)) return
-    if (announcesMissedEvents(event)) renew()
+    if (event.event === "transport_closed") {
+      pendingForRecovery = false
+      if ((event as { readonly recoverable?: unknown }).recoverable === false) { renew(); void refresh() }
+      return
+    }
+    if (announcesMissedEvents(event)) {
+      const cursorless = event.event === "replay_gap"
+        || (event.event === "transport_resumed" && (event as { readonly resumed_from_event_id?: unknown }).resumed_from_event_id == null)
+      if (cursorless) historyGeneration = -1
+      if (!cursorless && (event.event === "transport_reconnect_completed" || event.event === "transport_resumed") && pending !== null && pendingForRecovery) return
+      pendingForRecovery = true
+      void refresh()
+      return
+    }
+    pendingForRecovery = false
     if (event.event === "provider_run_changed") usage.event(event)
     if (event.event === "runtime_interactions_changed") {
       const reconcile = (bridge: WorkflowKernelBridge) => {
@@ -288,7 +309,7 @@ export function startWorkflowSession(link: KernelLink, roomId: string, room?: Ro
     // A Room view's first readiness is no recovery: the attachment this view made meanwhile is still the one.
     const recovered = next === "ready" && roomPhase !== "ready" && roomPhase !== "loading"
     roomPhase = next
-    if (recovered && started) { renew(); void refresh() }
+    if (recovered && started) void refresh()
   }) ?? (() => {})
   // The remembered workflows are on screen until the kernel's first answer replaces them; the phase stays loading until then.
   if (remembered?.session?.id === roomId) { store.applySessionState(roomId, remembered.session); publish() }

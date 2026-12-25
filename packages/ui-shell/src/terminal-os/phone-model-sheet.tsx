@@ -730,6 +730,12 @@ const RoomSheet = memo(function RoomSheet(props: Extract<PhoneModelSheetProps, {
     () => launchOf(navigator.launch.get(), agent.kernelId),
   )
   const config = settings.config
+  useEffect(() => {
+    const scope = config && (hasNamedProvider(config.provider) || config.workerKernelId)
+      ? { provider: hasNamedProvider(config.provider) ? config.provider : "", account: config.accountProfile, ...(config.workerKernelId ? { workerKernelId: config.workerKernelId } : {}) }
+      : undefined
+    navigator.warmLaunch?.(agent.kernelId, scope, undefined, { refresh: true })
+  }, [navigator, agent.kernelId, config?.provider, config?.accountProfile, config?.workerKernelId])
   if (!config) return null
   const executesOn = config.workerKernelId ?? null
   const executionRoute = route ?? (executesOn ? { target: kernels.byId[executesOn]?.name ?? executesOn, target_kernel_id: executesOn, via: kernelName, via_kernel_id: agent.kernelId } : undefined)
@@ -895,6 +901,11 @@ const NewRoomSheet = memo(function NewRoomSheet(props: Extract<PhoneModelSheetPr
   const form = useMemo(() => resolveNewRoom({ kernelId: (kernel ?? "") as KernelId, kernelName: present?.name ?? "", launch, alias: "", picks: selection.picks, now: Date.now() }), [kernel, present?.name, present?.machineName, launch, selection.picks, providerRegistry])
   const provider = form.rows.find(row => row.key === "provider")?.value ?? ""
   const account = form.rows.find(row => row.key === "account")?.value ?? ""
+  useEffect(() => {
+    if (!kernel) return
+    const scope = provider && account && selection.picks.account ? { provider, account } : undefined
+    navigator.warmLaunch?.(kernel, scope, undefined, { refresh: true })
+  }, [navigator, kernel, provider, account, selection.picks.account])
   const modelRow = form.rows.find(row => row.key === "model")!
   const variantRow = form.rows.find(row => row.key === "variant")!
   const modeRow = form.rows.find(row => row.key === "mode")!

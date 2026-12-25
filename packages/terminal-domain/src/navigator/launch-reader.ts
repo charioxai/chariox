@@ -5,8 +5,8 @@
 // popup as soon as it arrives, and read again when the kernel announces a change or a read goes stale. A read that
 // fails is read again by the reader itself on a growing pause, for as long as the link is up, until the kernel answers.
 import { providerAccountFamily } from "../launch/account-options.js"
-import { catalogRequest, readCatalogReply, readWorktreesReply, worktreesRequest, launchCatalogScopeKey, type CatalogRevisions, type LaunchCatalogScope, type LaunchCatalog } from "../launch/launch-data.js"
-import { announcesMissedEvents, type KernelEventRecord, type KernelLink } from "../platform/kernel-link.js"
+import { catalogRefreshRequest, catalogRequest, readCatalog, readCatalogReply, readWorktreesReply, worktreesRequest, launchCatalogScopeKey, type CatalogRevisions, type LaunchCatalogScope, type LaunchCatalog } from "../launch/launch-data.js"
+import { announcesMissedEvents, announcesUnlock, type KernelEventRecord, type KernelLink } from "../platform/kernel-link.js"
 import { boundedSend } from "./bounded-send.js"
 import { readBackoff } from "./read-backoff.js"
 import { getUserConfigRequest, readLaunchDefaults, type KernelLaunch } from "./launch-store.js"
@@ -27,8 +27,8 @@ export interface LaunchReaderDeps {
 }
 
 export interface LaunchReader {
-  /** Reads what is missing, stale or not yet confirmed on this link. Reads in flight are not repeated; `force` bypasses backoff. */
-  warm(scope?: LaunchCatalogScope, workspaceId?: string, options?: { readonly force?: boolean }): void
+  /** Reads what is missing, stale or not yet confirmed on this link. Reads in flight are not repeated; `force` bypasses backoff; `refresh` asks the kernel to renew a model list older than 5 minutes when opening the model picker. */
+  warm(scope?: LaunchCatalogScope, workspaceId?: string, options?: { readonly force?: boolean; readonly refresh?: boolean }): void
   /** The link is ready again: what failed while it was away is read at once, not after the pause of its last failure. */
   linkReturned(): void
   hear(event: KernelEventRecord): void
@@ -90,8 +90,10 @@ export function startLaunchReader(deps: LaunchReaderDeps): LaunchReader {
   /** Parts a change announced while they were being read; they are read again when that read ends. */
   const again = new Set<Part>()
   let catalogRead: LaunchCatalog | null = null
+  let lastCatalogRevision: number | null = null
   const scopes = new Map<string, LaunchCatalogScope>()
   const scopeFlights = new Set<string>()
+  const refreshFlights = new Set<string>()
   const scopeConfirmed = new Set<string>()
   const scopeAgain = new Set<string>()
   /** Scopes refused as provider_profile_unavailable; stay quiet until the kernel announces a catalog change or refreshed inventory contains them. */
@@ -295,7 +297,39 @@ export function startLaunchReader(deps: LaunchReaderDeps): LaunchReader {
     else if (ready()) start(part)
   }
   const due = (part: Part) => !confirmed.has(part) || deps.now() - confirmed.get(part)! >= deps.freshMs
-  const warm = (scope?: LaunchCatalogScope, workspaceId?: string, options?: { readonly force?: boolean }) => {
+  const refreshCatalog = (scope?: LaunchCatalogScope) => {
+    if (!ready()) return
+    const key = scope ? launchCatalogScopeKey(scope) : ""
+    if (scope && (unavailableScopes.has(key) || localScopeAccountKnownMissing(scope, confirmedCatalog()))) return
+    if (refreshFlights.has(key)) return
+    refreshFlights.add(key)
+    void send(catalogRefreshRequest(scope)).then(reply => {
+      if (!deps.live()) return
+      const root = typeof reply === "object" && reply !== null ? reply as Record<string, unknown> : null
+      const payload = typeof root?.ProviderCatalog === "object" && root.ProviderCatalog !== null ? root.ProviderCatalog as Record<string, unknown> : null
+      const nextCatalog = readCatalog(payload?.catalog ?? root?.ProviderCatalog)
+      if (!nextCatalog) return
+      if (!scope) {
+        const previous = catalogRead ?? deps.current().catalog
+        if (previous && JSON.stringify(previous.catalog) === JSON.stringify(nextCatalog)) return
+        const next: LaunchCatalog = previous
+          ? { ...previous, catalog: nextCatalog }
+          : { catalog: nextCatalog, accounts: null, revisions: null }
+        catalogRead = next
+        deps.update({ catalog: next })
+      } else {
+        const previous = deps.current().accountCatalogs?.[key] ?? null
+        if (previous && JSON.stringify(previous.catalog) === JSON.stringify(nextCatalog)) return
+        const next: LaunchCatalog = previous
+          ? { ...previous, catalog: nextCatalog }
+          : { catalog: nextCatalog, accounts: null, revisions: null }
+        deps.update({ accountCatalogs: { ...deps.current().accountCatalogs, [key]: next } })
+      }
+    }).catch(() => {}).finally(() => {
+      refreshFlights.delete(key)
+    })
+  }
+  const warm = (scope?: LaunchCatalogScope, workspaceId?: string, options?: { readonly force?: boolean; readonly refresh?: boolean }) => {
     if (options?.force) {
       forgive("defaults")
       forgive("catalog")
@@ -304,6 +338,10 @@ export function startLaunchReader(deps: LaunchReaderDeps): LaunchReader {
     if (workspaceId) workspaces.add(workspaceId)
     if (scope) readScope(scope)
     if (!ready()) return
+    if (options?.refresh) {
+      refreshCatalog()
+      if (scope) refreshCatalog(scope)
+    }
     if (due("defaults")) start("defaults")
     if (!confirmed.has("catalog")) start("catalog")
     const accountCatalogs = deps.current().accountCatalogs
@@ -330,11 +368,22 @@ export function startLaunchReader(deps: LaunchReaderDeps): LaunchReader {
   }
   return {
     warm,
-    linkReturned() { forgive(); warm() },
+    linkReturned() { lastCatalogRevision = null; forgive(); warm() },
     hear(event) {
+      // Unlocking the device screen only retries reads that failed or were withheld while locked; already-confirmed catalog and defaults stay quiet.
+      if (announcesUnlock(event)) { forgive(); warm(); return }
+      if (event.event === "client_catalog_changed") {
+        const rawRevision = (event as { readonly revision?: unknown }).revision
+        const revision = typeof rawRevision === "number" ? rawRevision : null
+        if (revision !== null) {
+          if (lastCatalogRevision !== null && revision <= lastCatalogRevision) return
+          lastCatalogRevision = revision
+        }
+      }
       // Changes announced while the link was away are not replayed, so everything is confirmed again (not after a carrier switch,
       // which resumes from the cursor: row 264).
       if (event.event === "client_catalog_changed" || announcesMissedEvents(event)) {
+        if (event.event !== "client_catalog_changed") lastCatalogRevision = null
         forgive()
         unavailableScopes.clear()
         invalidateWorkspaces()

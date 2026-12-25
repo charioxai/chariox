@@ -908,33 +908,92 @@ test("browser kernel heartbeat timeout does not re-close an already closed event
   assert.equal(reconnectCloseCalls, 0)
 })
 
-test("browser kernel resumes its lane when the kernel ends one subscription of it", () => {
+test("browser kernel resumes only the ended subscription without closing the open lane socket", () => {
   const client = new BrowserKernelClient(bootstrap())
   const closedLanes: string[] = []
-  const reconnectClosures: Array<{ lane: string; message: string; recoverable: boolean; subscriptionEnded?: boolean }> = []
+  const endedCalls: Array<{ lane: string; subscription: { sessionId: string; attachmentId: string; scope: string }; message: string; recoverable: boolean }> = []
   const internals = client as unknown as {
-    heartbeatWatchdog: { stopLane(lane: "event" | "inventory_event"): void }
     reconnectController: {
       canRecoverLane(lane: "event" | "inventory_event"): boolean
-      handleEventSocketClosed(input: { lane: string; message: string; recoverable: boolean }, options?: { subscriptionEnded?: boolean }): void
+      handleSubscriptionEnded(input: { lane: string; subscription: { sessionId: string; attachmentId: string; scope: string }; message: string; recoverable: boolean }): void
     }
     socketLifecycle: { isOpen(lane: "event" | "inventory_event"): boolean; close(lane: "event" | "inventory_event"): Promise<void> }
   }
-  internals.heartbeatWatchdog = { stopLane: () => undefined }
   internals.reconnectController = {
     canRecoverLane: () => true,
-    handleEventSocketClosed: (input, options) => reconnectClosures.push({ ...input, ...options }),
+    handleSubscriptionEnded: (input) => endedCalls.push(input),
   }
   internals.socketLifecycle = { isOpen: () => true, close: async (lane) => { closedLanes.push(lane) } }
 
   ;(client as unknown as {
-    handleSubscriptionEnded(lane: "event", subscription: { sessionId: string; attachmentId: string; scope: string }): void
-  }).handleSubscriptionEnded("event", { sessionId: "session-1", attachmentId: "attachment-1", scope: "session" })
+    handleSubscriptionEnded(lane: "inventory_event", subscription: { sessionId: string; attachmentId: string; scope: string }): void
+  }).handleSubscriptionEnded("inventory_event", { sessionId: "__room_list__", attachmentId: "__room_list__", scope: "room_list" })
 
-  assert.deepEqual(closedLanes, ["event"])
-  assert.deepEqual(reconnectClosures.map(({ lane, message, recoverable, subscriptionEnded }) => ({ lane, message, recoverable, subscriptionEnded })), [
-    { lane: "event", message: "kernel subscription ended", recoverable: true, subscriptionEnded: true },
+  assert.deepEqual(closedLanes, [], "ending one subscription on an open lane must not close the socket or disturb sibling subscriptions")
+  assert.deepEqual(endedCalls.map(({ lane, subscription, message, recoverable }) => ({ lane, subscription, message, recoverable })), [
+    {
+      lane: "inventory_event",
+      subscription: { sessionId: "__room_list__", attachmentId: "__room_list__", scope: "room_list" },
+      message: "kernel subscription ended",
+      recoverable: true,
+    },
   ])
+})
+
+test("row 2335: stopping the last bound subscription on event lane stops its heartbeat watchdog and suppresses stale pageShown timeout", () => {
+  const client = new BrowserKernelClient(bootstrap())
+  const stoppedLanes: string[] = []
+  let heartbeatTimeouts = 0
+  const eventSub = {
+    key: "session:s1:a1",
+    sessionId: "s1",
+    attachmentId: "a1",
+    scope: "session" as const,
+    relaySubscriptionId: "sub-1",
+    relayKeypair: { privateKey: {} as CryptoKey, publicKeyBase64: "pk" },
+    lastReceivedEventId: 1,
+  }
+  const internals = client as unknown as {
+    subscriptionController: { directory: { values(): typeof eventSub[] } }
+    heartbeatWatchdog: { stopLane(lane: "event" | "inventory_event"): void; tighten(lane: "event" | "inventory_event", delayMs: number): void }
+    reconnectController: {
+      canRecoverLane(lane: "event" | "inventory_event"): boolean
+      handleSubscriptionEnded(input: { subscription: typeof eventSub }): void
+      linkRestored(): void
+    }
+    socketLifecycle: { isOpen(lane: "event" | "inventory_event"): boolean; isCurrentOpen(lane: "control" | "event" | "inventory_event"): boolean }
+    localRetry: { schedule(a: boolean, b: boolean): void }
+    controlReplaySupervisor: { linkRestored(): void }
+    lastEventLaneInboundAtMs: number
+    handleHeartbeatTimeout(): void
+    pageShown(): void
+  }
+  internals.subscriptionController = { directory: { values: () => [eventSub] } }
+  internals.heartbeatWatchdog = { stopLane: lane => stoppedLanes.push(lane), tighten: () => undefined }
+  internals.reconnectController = {
+    canRecoverLane: () => true,
+    handleSubscriptionEnded: ({ subscription }) => { subscription.relayKeypair = null as never },
+    linkRestored: () => undefined,
+  }
+  internals.socketLifecycle = { isOpen: () => true, isCurrentOpen: lane => lane === "event" }
+  internals.localRetry = { schedule: () => undefined }
+  internals.controlReplaySupervisor = { linkRestored: () => undefined }
+  internals.lastEventLaneInboundAtMs = Date.now() - 60_000
+  internals.handleHeartbeatTimeout = () => { heartbeatTimeouts += 1 }
+
+  ;(client as unknown as {
+    handleSubscriptionEnded(lane: "event", subscription: typeof eventSub): void
+  }).handleSubscriptionEnded("event", eventSub)
+  assert.deepEqual(stoppedLanes, ["event"], "lane with zero remaining bound subscriptions must stop its heartbeat watchdog")
+
+  const prevDoc = globalThis.document
+  ;(globalThis as { document?: unknown }).document = { visibilityState: "visible" }
+  try {
+    internals.pageShown()
+  } finally {
+    ;(globalThis as { document?: unknown }).document = prevDoc
+  }
+  assert.equal(heartbeatTimeouts, 0, "pageShown must not fire heartbeat timeout on a lane with zero bound subscriptions")
 })
 
 test("browser kernel rearms event liveness after a reconnect subscription acknowledgement", async () => {
@@ -2322,12 +2381,22 @@ test("row 1290: visibilitychange to visible wakes throttled reconnect and tighte
   let recoveredLanes: string[] = []
   let tightened: { lane: string; timeoutMs: number }[] = []
   const internals = client as unknown as {
+    subscriptionController: { directory: { set(sub: Record<string, unknown>): void } }
     socketLifecycle: { isCurrentOpen(lane: string): boolean }
     reconnectController: { canRecoverLane(lane: string): boolean; linkRestored(): void }
     heartbeatWatchdog: { tighten?: (lane: string, timeoutMs: number) => void }
     lastEventLaneInboundAtMs?: number
     handleHeartbeatTimeout: (lane: string, watchKey: string) => void
   }
+  internals.subscriptionController.directory.set({
+    key: "session:s1:a1",
+    sessionId: "s1",
+    attachmentId: "a1",
+    scope: "session",
+    relaySubscriptionId: "sub-event-1",
+    relayKeypair: { privateKey: {} as CryptoKey, publicKeyBase64: "pk" },
+    lastReceivedEventId: 1,
+  })
   t.mock.method(internals.socketLifecycle, "isCurrentOpen", (lane: string) => lane === "event")
   t.mock.method(internals.reconnectController, "canRecoverLane", (lane: string) => lane === "event")
   t.mock.method(internals.reconnectController, "linkRestored", () => { linkRestoredCalls++ })
