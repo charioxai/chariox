@@ -1020,7 +1020,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     const timed = new Set();
     const timing = new PerformanceObserver(list => { for (const entry of list.getEntries()) { timed.delete(entry.name); timed.add(entry.name); if (timed.size > 20000) timed.delete(timed.values().next().value); } });
     try { timing.observe({ type: 'resource', buffered: true }); } catch {}
-    const dispose = () => { clearTimeout(copiesTimer); copies.length = 0; continuation?.return(); continuation = null; open.clear(); deferred.clear(); progressive = false; observer.disconnect(); timing.disconnect(); listening.abort(); clearTimeout(stacksTimer); stacksTimer = 0; clearTimeout(gutterTimer); gutterTimer = 0; stacksDirty = false; pendingAbsentRoots.clear(); clearTimeout(tileTimer); clearTimeout(focusCheckTimer); clearTimeout(clickFocusTimer); clickFocusTimer = 0; clearTimeout(scrollCheckTimer); clearTimeout(waapiTimer); waapiTimer = 0; records = []; nodes.clear(); kids.clear(); sentWaapi.clear(); waapiDirty = false; wake(); return true; };
+    const dispose = () => { clearTimeout(copiesTimer); copies.length = 0; continuation?.return(); continuation = null; open.clear(); deferred.clear(); progressive = false; observer.disconnect(); timing.disconnect(); listening.abort(); blockingWaitCancel?.(); blockingWaitCancel = null; clearTimeout(stacksTimer); stacksTimer = 0; clearTimeout(gutterTimer); gutterTimer = 0; stacksDirty = false; pendingAbsentRoots.clear(); clearTimeout(tileTimer); clearTimeout(focusCheckTimer); clearTimeout(clickFocusTimer); clickFocusTimer = 0; clearTimeout(scrollCheckTimer); clearTimeout(waapiTimer); waapiTimer = 0; records = []; nodes.clear(); kids.clear(); sentWaapi.clear(); waapiDirty = false; wake(); return true; };
     const changedForm = control => { dirty.form.add(control); if (control.multiple) for (const option of control.options ?? []) dirty.form.add(option); };
     const watch = (root, rootId) => {
       roots.set(rootId, root);
@@ -1095,7 +1095,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
           dirty.attrs.get(target).add('src'); wake(); return true;
         };
         listen('load', event => { if (imageEvent(event)) return; const target = event.target; if (target?.localName === 'iframe') dirty.frames.add(target); else if (target?.localName === 'link') dirty.sheets.add(target); else return; wake(); });
-        listen('error', imageEvent);
+        listen('error', event => { if (imageEvent(event)) return; const target = event.target; if (target?.localName === 'link') { failedLinks.add(target); wake(); } });
       }
     };
     let budget = { nodes: 0, bytes: 0 }, continuation = null, progressive = false, yielded = false;
@@ -2282,12 +2282,88 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     };
     const fontsChanged = () => [...roots].some(([id, root]) => root.nodeType === 9 && reportedRequirements.get(id) !== JSON.stringify(fontRequirements(root, fontDescriptor, sha256)));
     let reported = '', reportedComplete = false;
+    const failedLinks = new WeakSet();
+    let blockingWaitCancel = null;
+    const BLOCKING_SHEET_HOLD_MS = 2000;
+    const sheetFetchFailed = node => {
+      try {
+        const href = node.href;
+        if (!href || typeof performance?.getEntriesByName !== 'function') return false;
+        const entries = performance.getEntriesByName(href, 'resource');
+        if (!entries.length) return false;
+        const last = entries[entries.length - 1];
+        return (typeof last.responseStatus === 'number' && last.responseStatus >= 400)
+          || (last.responseEnd > 0 && performance.now() - last.responseEnd > 50);
+      } catch { return false; }
+    };
+    const blockingSheetLink = node => {
+      if (!isStylesheetLink(node) || !node.isConnected || node.disabled || failedLinks.has(node)) return false;
+      const href = node.getAttribute('href')?.trim();
+      if (!href) return false;
+      const media = node.getAttribute('media')?.trim();
+      if (media && !/^(?:all|screen)$/i.test(media)) {
+        try { if (typeof matchMedia === 'function' && !matchMedia(media).matches) return false; } catch { return false; }
+      }
+      if (node.sheet) return false;
+      if (sheetFetchFailed(node)) { failedLinks.add(node); return false; }
+      return true;
+    };
+    const pendingBlockingLinks = () => {
+      if (window !== window.top || document.readyState === 'complete') return [];
+      const found = [], seen = new Set();
+      for (const entry of styleNodes.values()) {
+        const node = entry.node;
+        if (node && !seen.has(node) && blockingSheetLink(node)) { seen.add(node); found.push(node); }
+      }
+      for (const node of document.querySelectorAll?.('link[rel]') ?? []) {
+        if (!seen.has(node) && blockingSheetLink(node)) { seen.add(node); found.push(node); }
+      }
+      return found;
+    };
+    const blockingSheetBudgetMs = () => {
+      // Bound against document navigation start (performance.now()) so a hung stylesheet never stacks
+      // another hold on top of paintHoldExpression.
+      const sinceNav = typeof performance?.now === 'function' ? performance.now() : 0;
+      return Math.max(0, Math.ceil(BLOCKING_SHEET_HOLD_MS - sinceNav));
+    };
+    const blockingSheetsPending = () => blockingSheetBudgetMs() > 0 && pendingBlockingLinks().length > 0;
+    const waitBlockingSheets = (ms = 1500) => {
+      const links = pendingBlockingLinks();
+      if (!links.length) return Promise.resolve(true);
+      const waitMs = Math.max(0, Math.min(ms, blockingSheetBudgetMs()));
+      if (waitMs <= 0) return Promise.resolve(false);
+      blockingWaitCancel?.();
+      return new Promise(resolve => {
+        let done = false;
+        const finish = ready => {
+          if (done) return;
+          done = true;
+          clearTimeout(timer);
+          clearInterval(poll);
+          if (blockingWaitCancel === cancel) blockingWaitCancel = null;
+          for (const link of links) { link.removeEventListener('load', check); link.removeEventListener('error', onErr); }
+          document.removeEventListener('readystatechange', check);
+          resolve(ready);
+        };
+        const cancel = () => finish(false);
+        blockingWaitCancel = cancel;
+        const anyLoaded = () => links.some(link => link.isConnected && Boolean(link.sheet));
+        const check = () => { if (!pendingBlockingLinks().length) finish(true); };
+        const onErr = ev => { if (ev?.target) failedLinks.add(ev.target); check(); };
+        for (const link of links) { link.addEventListener('load', check, { once: true }); link.addEventListener('error', onErr, { once: true }); }
+        document.addEventListener('readystatechange', check);
+        const poll = setInterval(check, 25);
+        const timer = setTimeout(() => finish(!pendingBlockingLinks().length || anyLoaded()), waitMs);
+        check();
+      });
+    };
     const complete = () => continuation === null && document.readyState === 'complete';
     const header = (skipScrollLayout = false, deferFocusVisible = false) => {
       const { focused, focus_visible, selection, range } = focusState(deferFocusVisible); reported = JSON.stringify([focused, focus_visible, selection, range]);
       reportedComplete = complete(); const font_failures = fontFailures(); reportedFonts = JSON.stringify(font_failures); reportedPlaying = mediaPlaying();
+      const blockingSheets = blockingSheetsPending();
       if (!skipScrollLayout) cachedScroll = [scrollX, scrollY];
-      return { title: document.title, snapshot_complete: reportedComplete, ...(viewportFirst ? { snapshot_viewport_complete: (deferral ? deferral.walked : continuation === null) && document.readyState !== 'loading' } : {}), font_failures, scroll: cachedScroll, focused, focus_visible, selection, fragment: fragmentOf(document), revision, opaque: opaque.size > 0, closed_candidates: closedTodo.size > 0, full_pending: fullSheets.size, media_playing: reportedPlaying };
+      return { title: document.title, snapshot_complete: reportedComplete, ...(viewportFirst ? { snapshot_viewport_complete: (deferral ? deferral.walked : continuation === null) && document.readyState !== 'loading' && !blockingSheets } : {}), ...(blockingSheets ? { blocking_sheets: true } : {}), font_failures, scroll: cachedScroll, focused, focus_visible, selection, fragment: fragmentOf(document), revision, opaque: opaque.size > 0, closed_candidates: closedTodo.size > 0, full_pending: fullSheets.size, media_playing: reportedPlaying };
     };
     // The next pruned sheet's full text, while its node still has that text (a changed sheet already sent its own).
     const fullSheet = () => { for (const [id, text] of fullSheets) { fullSheets.delete(id); if (styleNodes.get(id)?.text === text) return { id, css: text }; } return null; };
@@ -2309,8 +2385,8 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       pendingSheets = []; fullSheets.clear(); hostIterator = null; budget = { nodes: 0, bytes: 0 };
       if (collectWaapi(true).running) armWaapiTimer();
       newResources = [...urlKeys.values()].map(({ key, kind, url }) => ({ key, url, kind }));
-      // A parsing document has no settled viewport: it is walked in document order.
-      deferral = viewportFirst && document.readyState !== 'loading' ? viewportScan() : null;
+      // A parsing document (or one still fetching render-blocking stylesheets) has no settled viewport: walk in document order.
+      deferral = viewportFirst && document.readyState !== 'loading' && !blockingSheetsPending() ? viewportScan() : null;
       continuation?.return(); open.clear(); deferred.clear(); continuation = serializeTree(document, null, 0, deferral);
       progressive = document.getElementsByTagName('*').length > 10000;
       // A slow task must not publish only half a detailed viewport header.
@@ -4044,6 +4120,6 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       }
       return null;
     };
-    return Object.freeze({ sheetChanged, dispose, snapshot, visited, drain, resetTargets, waitDrain, wake, sanitize, sheetKeys, usedCss, usedSelectors, fullSheet, markClosedHost, reveal, customCandidates, closedChecked, activeFontKeys, loaded, loadedCount, nearImages, frameAreas, preview, transcode, imagePixels, sprite, idOfNode, frameOrigin, activeForeign, opaqueBoxes, regionShape, measureRegion, regionBoxes, mediaNode, elementPixels, coveredBy, point, hitCheck, asSeen, requireSeen, menuOff, menuResult, activeTarget, ancestry, focus, blur, set, select, scrollTo, protect, textCoverage, textCodePoints, pending: () => continuation !== null || deferred.size > 0 || records.length > 0 || overflow });
+    return Object.freeze({ sheetChanged, dispose, snapshot, waitBlockingSheets, visited, drain, resetTargets, waitDrain, wake, sanitize, sheetKeys, usedCss, usedSelectors, fullSheet, markClosedHost, reveal, customCandidates, closedChecked, activeFontKeys, loaded, loadedCount, nearImages, frameAreas, preview, transcode, imagePixels, sprite, idOfNode, frameOrigin, activeForeign, opaqueBoxes, regionShape, measureRegion, regionBoxes, mediaNode, elementPixels, coveredBy, point, hitCheck, asSeen, requireSeen, menuOff, menuResult, activeTarget, ancestry, focus, blur, set, select, scrollTo, protect, textCoverage, textCodePoints, pending: () => continuation !== null || deferred.size > 0 || records.length > 0 || overflow });
   }
 }

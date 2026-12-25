@@ -1159,7 +1159,7 @@ export class Mirror2 {
       this.askBehindRead(stream, world);
       return delta;
     };
-    const read = async () => {
+    const read = async (moveWatch = null) => {
       assertDocument();
       await this.syncScriptFonts(world, tab);
       if (reset) {
@@ -1174,9 +1174,28 @@ export class Mirror2 {
         // Row 342 F3: the document's loaded stylesheets start reading now, alongside the snapshot that names them.
         this.prefetchSheets(world);
         const snapshotAt = timestamp();
-        const snap = await this.snapshotOnce(world, policy, patience, stream.knownSheets ?? [], this.snapshotOptions(stream, world));
+        let snap = await this.snapshotOnce(world, policy, patience, stream.knownSheets ?? [], this.snapshotOptions(stream, world));
         this.host.timing?.('mirror2_snapshot', snapshotAt);
         if (snap.resync) return snap;
+        // Wait briefly (at most once per document) when render-blocking <link rel="stylesheet"> elements have not
+        // loaded yet so the viewer never paints unstyled DOM and triggers a FOUC layout shift once CSS arrives.
+        if (snap.blocking_sheets && !command.flush && stream.waitedBlockingSheetsFor !== tab.document_id) {
+          stream.waitedBlockingSheetsFor = tab.document_id;
+          const waitMs = Math.min(1500, Math.max(0, Math.floor(patience() - 500)));
+          if (waitMs > 0) {
+            const waited = this.evaluate(world, `${world.ref}.waitBlockingSheets(${waitMs})`, true, waitMs + 1000).catch(() => false);
+            const ready = moveWatch ? await Promise.race([waited, moveWatch.promise.then(() => MOVED)]) : await waited;
+            if (ready === MOVED) { waited.catch(() => {}); assertDocument(); }
+            assertNotCancelled(signal);
+            assertDocument();
+            if (ready) {
+              world.sheetReads = null;
+              this.prefetchSheets(world);
+              snap = await this.snapshotOnce(world, policy, patience, stream.knownSheets ?? [], this.snapshotOptions(stream, world));
+              if (snap.resync) return snap;
+            }
+          }
+        }
         stream.snapshotCopy = snap.copy;
         // Who takes the wheel is asked now and reaches the viewer with this copy or right after it: the copy does not wait for it.
         this.askWheelBackground(stream, world, true);
@@ -1281,9 +1300,9 @@ export class Mirror2 {
     } else {
     const moveWatch = this.host.browser.whenDocumentMoves?.(tab.target_id, tab.document_id);
     try {
-      source = await read();
+      source = await read(moveWatch);
       assertDocument();
-      if (source.resync) { reset = true; source = await read(); }
+      if (source.resync) { reset = true; source = await read(moveWatch); }
       this.register(stream, source);
       const holdPressed = async () => {
         const holdDeadline = Date.now() + 120;
@@ -1297,7 +1316,7 @@ export class Mirror2 {
           this.askBehindRead(stream, world);
           const more = await processDelta(drained);
           assertNotCancelled(signal);
-          if (more.resync) { reset = true; source = await read(); this.register(stream, source); break; }
+          if (more.resync) { reset = true; source = await read(moveWatch); this.register(stream, source); break; }
           this.register(stream, more); source = this.merge(source, more);
         }
       };
@@ -1333,7 +1352,7 @@ export class Mirror2 {
         this.askBehindRead(stream, world);
         const more = await processDelta(drained);
         assertNotCancelled(signal);
-        if (more.resync) { reset = true; source = await read(); this.register(stream, source); break; }
+        if (more.resync) { reset = true; source = await read(moveWatch); this.register(stream, source); break; }
         this.register(stream, more); source = this.merge(source, more);
         if (this.empty(stream, source)) {
           await this.refreshFonts(stream, world);
