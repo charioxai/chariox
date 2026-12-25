@@ -8,8 +8,7 @@ import {
   defaultAgentsPanelChoices, personAssistantRows,
   type AgentsPanelChoices, type KernelId, type Navigator, type PersonAgents, type PersonAgentStatus,
 } from "@chariox/terminal-domain"
-import { listAppAgentPermissionsRequest, setAppAgentPermissionRequest } from "@chariox/kernel-client/notifications"
-import { appAgentPermissionsFromReply } from "@chariox/terminal-domain/dist/data/app-agent-permissions-resource.js"
+import { useAppAgentPermissions } from "../data/use-app-agent-permissions.js"
 import { usePersonAgents } from "../data/use-person-agents.js"
 import { useHeadStyle } from "../head-style.js"
 import { LoadingMark } from "../loading-mark.js"
@@ -46,7 +45,6 @@ export function agentsForPick(agents: PersonAgents, own: (kernelId: KernelId) =>
 }
 
 const placeOf = (agent: AppPickedAgent) => `${agent.name}${agent.roomName ? ` in ${agent.roomName}` : ""}${agent.machineName ? ` on ${agent.machineName}` : ""}`
-const refusedFor = (reply: unknown) => (reply as { readonly AppRequestFailed?: { readonly code?: unknown } } | null)?.AppRequestFailed?.code
 
 /** The page that has the keyboard: the App's view host frames the App's own page. */
 function innermostFrame(frame: HTMLIFrameElement): HTMLIFrameElement {
@@ -87,17 +85,13 @@ export function AgentPicker({ navigator, kernelId, installationId, appName, phon
   const [choices, setChoices] = useState<AgentsPanelChoices>(defaultAgentsPanelChoices)
   const [search, setSearch] = useState("")
   const [collapsed, setCollapsed] = useState<readonly PersonAgentStatus[]>([])
-  // Null until the permissions already stored for this App are here.
-  const [allowed, setAllowed] = useState<ReadonlySet<string> | null>(null)
+  // Null until this picker's fresh ListAppAgentPermissions request settles (app.agent_permissions has no live feed).
+  const { freshPermissions, allow: allowPermission } = useAppAgentPermissions(navigator, kernelId, installationId)
+  const allowed = useMemo(
+    () => (freshPermissions ? new Set(freshPermissions.filter(entry => entry.decision === "always").map(entry => entry.agentId)) : null),
+    [freshPermissions],
+  )
   const [save, setSave] = useState<SaveState>({ state: "idle" })
-  useEffect(() => {
-    let live = true
-    navigator.requestKernel(kernelId, listAppAgentPermissionsRequest(installationId)).then(reply => {
-      const kept = appAgentPermissionsFromReply(reply)
-      if (live) setAllowed(new Set(kept?.filter(entry => entry.decision === "always").map(entry => entry.agentId)))
-    }, () => { if (live) setAllowed(new Set()) })
-    return () => { live = false }
-  }, [navigator, kernelId, installationId])
   const pickedAgent = (row: PersonAgents["rows"][number]): AppPickedAgent => ({ id: row.agent_id, kind: "agent", name: row.name, roomId: row.room_id, roomName: row.room_name, ...machineOf(row) })
   const pickedAssistant = (row: (typeof assistants)[number]): AppPickedAgent => ({ id: row.agent_id!, kind: "assistant", name: row.name, roomId: row.session_id!, roomName: "", ...machineOf(row) })
   // If the App asked about an agent the person already allowed, return it directly; otherwise show the list so picking is the permission.
@@ -112,15 +106,11 @@ export function AgentPicker({ navigator, kernelId, installationId, appName, phon
   })
   const allow = async (agent: AppPickedAgent) => {
     setSave({ state: "saving" })
-    try {
-      const elsewhere = agent.machineId ? { machineId: agent.machineId, agentLabel: placeOf(agent) } : undefined
-      const reply = await navigator.requestKernel(kernelId, setAppAgentPermissionRequest(installationId, agent.id, "always", elsewhere))
-      if (appAgentPermissionsFromReply(reply)) done(agent)
-      else if (elsewhere && refusedFor(reply) === "unauthorized") setSave({ state: "apart", machine: agent.machineName ?? "" })
-      else setSave({ state: "failed" })
-    } catch {
-      setSave({ state: "failed" })
-    }
+    const elsewhere = agent.machineId ? { machineId: agent.machineId, agentLabel: placeOf(agent) } : undefined
+    const outcome = await allowPermission(agent.id, elsewhere)
+    if (outcome === "saved") done(agent)
+    else if (outcome === "unauthorized") setSave({ state: "apart", machine: agent.machineName ?? "" })
+    else setSave({ state: "failed" })
   }
   const choose = (agent: AppPickedAgent) => {
     if (save.state === "saving") return
