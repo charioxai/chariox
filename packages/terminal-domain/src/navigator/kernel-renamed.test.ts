@@ -295,3 +295,146 @@ test("row 2256: offline_machines raw hostnames do not overwrite Cloud's disambig
   assert.equal(after.byId["a-1"]?.machineName, "mac (A1B2)")
   assert.equal(after.byId["b-1"]?.machineName, "mac (C3D4)")
 })
+
+test("row 2346: four machines of one name keep directory short endings across connect, remote inventory, live rename, and offline/back", async () => {
+  const directory = new FakeDirectory()
+  directory.entries = [
+    entry("k-20a7", { displayName: "ns3042610 (20A7)", issuer: "cloud", presence: "online", machineId: "machine-000020a7", machineName: "ns3042610 (20A7)" }),
+    entry("k-9afb", { displayName: "ns3042610 (9AFB)", issuer: "cloud", presence: "online", machineId: "machine-00009afb", machineName: "ns3042610 (9AFB)" }),
+    entry("k-aee8", { displayName: "ns3042610 (AEE8)", issuer: "cloud", presence: "online", machineId: "machine-0000aee8", machineName: "ns3042610 (AEE8)" }),
+    entry("k-rev1", { displayName: "ns3042610 (REV1)", issuer: "cloud", presence: "online", machineId: "machine-0000rev1", machineName: "ns3042610 (REV1)" }),
+  ]
+  const links = new Map<string, FakeLink>()
+  const timers = manualTimers()
+  const data = createDataStore({ principal: "owner", persistence: null })
+  const navigator = startNavigator({
+    directory,
+    data,
+    schedule: timers.schedule,
+    openKernelLink(id) {
+      const link = new FakeLink(id)
+      link.answer = request => "GetRoomListSnapshot" in request ? reply(snapshot([])) : {}
+      links.set(id, link)
+      return link
+    },
+  })
+  try {
+    await settle()
+    const k20a7 = links.get("k-20a7")!
+    const k9afb = links.get("k-9afb")!
+    const kaee8 = links.get("k-aee8")!
+    const krev1 = links.get("k-rev1")!
+
+    // All four connect reporting their raw hostname "ns3042610" from RelayStatus.
+    for (const link of [k20a7, k9afb, kaee8, krev1]) {
+      link.setStatus({ state: "ready", protocol: 1100, machineName: "ns3042610" } as never)
+    }
+    await settle()
+    assert.equal(navigator.kernels.get().byId["k-20a7"]?.name, "ns3042610 (20A7)")
+    assert.equal(navigator.kernels.get().byId["k-9afb"]?.name, "ns3042610 (9AFB)")
+    assert.equal(navigator.kernels.get().byId["k-aee8"]?.name, "ns3042610 (AEE8)")
+    assert.equal(navigator.kernels.get().byId["k-rev1"]?.name, "ns3042610 (REV1)")
+
+    // Remote machine inventory reports raw "ns3042610" for the peers: endings stay.
+    k20a7.emit({
+      event: "remote_machines_changed",
+      machines: [
+        { machine_id: "machine-00009afb", display_name: "ns3042610", presence: "online", kernels: [{ kernel_id: "k-9afb", local_protocol: 1100 }] },
+        { machine_id: "machine-0000aee8", display_name: "ns3042610", presence: "online", kernels: [{ kernel_id: "k-aee8", local_protocol: 1100 }] },
+        { machine_id: "machine-0000rev1", display_name: "ns3042610", presence: "online", kernels: [{ kernel_id: "k-rev1", local_protocol: 1100 }] },
+      ],
+      offline_machines: [],
+    } as never)
+    assert.equal(navigator.kernels.get().byId["k-20a7"]?.name, "ns3042610 (20A7)")
+    assert.equal(navigator.kernels.get().byId["k-9afb"]?.name, "ns3042610 (9AFB)")
+    assert.equal(navigator.kernels.get().byId["k-aee8"]?.name, "ns3042610 (AEE8)")
+    assert.equal(navigator.kernels.get().byId["k-rev1"]?.name, "ns3042610 (REV1)")
+
+    // Rename one machine live to a unique name: it stands alone while the other three keep their short endings.
+    k20a7.emit({
+      event: "relay_status_changed",
+      status: { daemon_id: "k-20a7", machine_id: "machine-000020a7", machine_alias: "build-box", os_machine_name: "ns3042610", machine_name_chosen: true },
+    } as never)
+    assert.equal(navigator.kernels.get().byId["k-20a7"]?.name, "build-box")
+    assert.equal(navigator.kernels.get().byId["k-20a7"]?.machineName, "build-box")
+    assert.equal(navigator.kernels.get().byId["k-9afb"]?.name, "ns3042610 (9AFB)")
+    assert.equal(navigator.kernels.get().byId["k-aee8"]?.name, "ns3042610 (AEE8)")
+    assert.equal(navigator.kernels.get().byId["k-rev1"]?.name, "ns3042610 (REV1)")
+
+    // Stale directory read before Cloud catches up must not revert the live rename.
+    directory.changed()
+    await settle()
+    assert.equal(navigator.kernels.get().byId["k-20a7"]?.name, "build-box")
+    assert.equal(navigator.kernels.get().byId["k-9afb"]?.name, "ns3042610 (9AFB)")
+
+    // One of the colliding machines (AEE8) goes offline and comes back online: its short ending stays throughout.
+    const seen = Date.now() - 10_000
+    kaee8.setStatus({ state: "unreachable", reason: "offline" })
+    k20a7.emit({
+      event: "remote_machines_changed",
+      machines: [
+        { machine_id: "machine-00009afb", display_name: "ns3042610", presence: "online", kernels: [{ kernel_id: "k-9afb", local_protocol: 1100 }] },
+        { machine_id: "machine-0000rev1", display_name: "ns3042610", presence: "online", kernels: [{ kernel_id: "k-rev1", local_protocol: 1100 }] },
+      ],
+      offline_machines: [
+        { machine_id: "machine-0000aee8", display_name: "ns3042610", last_seen_ms: seen },
+      ],
+    } as never)
+    directory.entries = [
+      entry("k-20a7", { displayName: "build-box", issuer: "cloud", presence: "online", machineId: "machine-000020a7", machineName: "build-box" }),
+      entry("k-9afb", { displayName: "ns3042610 (9AFB)", issuer: "cloud", presence: "online", machineId: "machine-00009afb", machineName: "ns3042610 (9AFB)" }),
+      entry("k-aee8", { displayName: "ns3042610 (AEE8)", issuer: "cloud", presence: "offline", machineId: "machine-0000aee8", machineName: "ns3042610 (AEE8)", lastSeenAt: seen }),
+      entry("k-rev1", { displayName: "ns3042610 (REV1)", issuer: "cloud", presence: "online", machineId: "machine-0000rev1", machineName: "ns3042610 (REV1)" }),
+    ]
+    directory.changed()
+    await settle()
+    assert.equal(navigator.kernels.get().byId["k-aee8"]?.name, "ns3042610 (AEE8)")
+    assert.equal(navigator.kernels.get().byId["k-aee8"]?.machineName, "ns3042610 (AEE8)")
+
+    // AEE8 returns online reporting raw "ns3042610": still keeps "(AEE8)".
+    directory.entries = [
+      entry("k-20a7", { displayName: "build-box", issuer: "cloud", presence: "online", machineId: "machine-000020a7", machineName: "build-box" }),
+      entry("k-9afb", { displayName: "ns3042610 (9AFB)", issuer: "cloud", presence: "online", machineId: "machine-00009afb", machineName: "ns3042610 (9AFB)" }),
+      entry("k-aee8", { displayName: "ns3042610 (AEE8)", issuer: "cloud", presence: "online", machineId: "machine-0000aee8", machineName: "ns3042610 (AEE8)", lastSeenAt: Date.now() }),
+      entry("k-rev1", { displayName: "ns3042610 (REV1)", issuer: "cloud", presence: "online", machineId: "machine-0000rev1", machineName: "ns3042610 (REV1)" }),
+    ]
+    directory.changed()
+    await settle()
+    kaee8.setStatus({ state: "ready", protocol: 1100, machineName: "ns3042610" } as never)
+    k20a7.emit({
+      event: "remote_machines_changed",
+      machines: [
+        { machine_id: "machine-00009afb", display_name: "ns3042610", presence: "online", kernels: [{ kernel_id: "k-9afb", local_protocol: 1100 }] },
+        { machine_id: "machine-0000aee8", display_name: "ns3042610", presence: "online", kernels: [{ kernel_id: "k-aee8", local_protocol: 1100 }] },
+        { machine_id: "machine-0000rev1", display_name: "ns3042610", presence: "online", kernels: [{ kernel_id: "k-rev1", local_protocol: 1100 }] },
+      ],
+      offline_machines: [],
+    } as never)
+    assert.equal(navigator.kernels.get().byId["k-aee8"]?.name, "ns3042610 (AEE8)")
+    assert.equal(navigator.kernels.get().byId["k-aee8"]?.machineName, "ns3042610 (AEE8)")
+
+    // When the other two rename away so only AEE8 keeps "ns3042610", AEE8 stands alone without a short ending.
+    k9afb.emit({
+      event: "relay_status_changed",
+      status: { daemon_id: "k-9afb", machine_id: "machine-00009afb", machine_alias: "studio", os_machine_name: "ns3042610", machine_name_chosen: true },
+    } as never)
+    krev1.emit({
+      event: "relay_status_changed",
+      status: { daemon_id: "k-rev1", machine_id: "machine-0000rev1", machine_alias: "reviewer", os_machine_name: "ns3042610", machine_name_chosen: true },
+    } as never)
+    assert.equal(navigator.kernels.get().byId["k-aee8"]?.name, "ns3042610")
+    assert.equal(navigator.kernels.get().byId["k-aee8"]?.machineName, "ns3042610")
+    assert.equal(navigator.kernels.get().byId["k-9afb"]?.name, "studio")
+    assert.equal(navigator.kernels.get().byId["k-rev1"]?.name, "reviewer")
+
+    // When build-box is renamed back to "ns3042610", both colliding machines immediately get their short endings again.
+    k20a7.emit({
+      event: "relay_status_changed",
+      status: { daemon_id: "k-20a7", machine_id: "machine-000020a7", machine_alias: "ns3042610", os_machine_name: "ns3042610", machine_name_chosen: true },
+    } as never)
+    assert.equal(navigator.kernels.get().byId["k-20a7"]?.name, "ns3042610 (20A7)")
+    assert.equal(navigator.kernels.get().byId["k-aee8"]?.name, "ns3042610 (AEE8)")
+  } finally {
+    await navigator.close()
+  }
+})

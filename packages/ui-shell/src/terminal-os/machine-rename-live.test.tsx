@@ -6,6 +6,7 @@ import test from "node:test"
 import { act, useMemo } from "react"
 import { createRoot } from "react-dom/client"
 import {
+  assistantRowFromView,
   createDataStore,
   navigatorOutline,
   startNavigator,
@@ -17,15 +18,19 @@ import {
   type KernelLinkStatus,
   type KernelRequest,
   type Navigator,
+  type OutlineKernel,
   type PasskeyPopupEntry,
   type PasskeyPopupState,
 } from "@chariox/terminal-domain"
 
+import { AssistantsWindow } from "./assistants/assistants-window.js"
 import { DataProvider } from "./data/data-context.js"
 import { usePersonAgents } from "./data/use-person-agents.js"
 import { AboutPanel } from "./device-settings/about-panel.js"
+import { KernelRows } from "./kernel-choices.js"
 import { MachineChip } from "./machine-chip.js"
 import { machineTree, TreeOrder } from "./machines/process-tree.js"
+import { OriginBadge } from "./notification-center/origin-badge.js"
 import { PasskeyPopup } from "./passkey-popup.js"
 import { SelectedMachineContext } from "./selected-machine.js"
 import { SettingsKernelInventory } from "./settings-kernel-inventory.js"
@@ -263,4 +268,192 @@ test("row 1625: renaming a machine updates top bar, machine list, agents list, S
     links.get("peer")!.setStatus({ state: "ready", protocol: 1051, machineName: "Pocket Server 2" } as KernelLinkStatus)
   })
   assertAllSurfacesShow("peer", "Pocket Server 2")
+})
+
+function DisambiguatedMachinesHarness({ navigator }: { readonly navigator: Navigator }) {
+  const kernels = useStore(navigator.kernels)
+  const rooms = useStore(navigator.rooms)
+  const agents = useStore(navigator.agents)
+  const outline = useMemo(() => navigatorOutline(kernels, rooms, agents), [kernels, rooms, agents])
+  const outlineById = useMemo(
+    () => Object.fromEntries(outline.map(kernel => [kernel.id, kernel])) as Readonly<Record<string, OutlineKernel>>,
+    [outline],
+  )
+  const personAgents = usePersonAgents(navigator)
+  const assistants = useMemo(() => outline.map(kernel => assistantRowFromView(kernel.id, {
+    assistant_id: `asst-${kernel.id}`,
+    name: `Helper ${kernel.id.slice(-4).toUpperCase()}`,
+    is_default: true,
+    default_since_ms: 100,
+    provider: "codex",
+    model: "gpt-5",
+    account_profile: null,
+    effort: null,
+    activity: "idle",
+    created_at_ms: 100,
+    machine_alias: "ns3042610",
+    thread: { session_id: `room-${kernel.id}`, agent_id: `agent-${kernel.id}` },
+  }, { machineName: kernel.name })), [outline])
+
+  return (
+    <SelectedMachineContext.Provider value={{ kernel: outline[0] ?? null, select: () => {} }}>
+      <div data-surface="machine-menu">
+        <KernelRows kernels={outline} selected={outline[0]?.id} choose={() => {}} />
+      </div>
+      <div data-surface="agents-list">
+        {personAgents?.rows.map(row => (
+          <span key={`${row.kernel_id}:${row.agent_id}`} data-agent-machine={row.kernel_id}>{row.machine}</span>
+        ))}
+      </div>
+      <div data-surface="assistants">
+        <AssistantsWindow
+          tab={{ id: "assistants", title: "Assistants", kind: "assistants" }}
+          navigator={navigator}
+          kernels={outline}
+          assistants={assistants}
+          selectedKey={null}
+          focused={true}
+          onSelect={() => {}}
+          onCreate={() => {}}
+          onSetDefault={() => {}}
+        />
+      </div>
+      <div data-surface="notices">
+        {outline.map(kernel => (
+          <div key={kernel.id} data-notice-machine={kernel.id}>
+            <OriginBadge
+              origin={{ kind: "room_agent", label: "Room agent", appId: null, appName: null, agentId: null, agentName: null, roomTitle: null, itemTarget: null }}
+              machineName={kernel.name}
+              kernelId={kernel.id}
+              kernelsById={outlineById}
+              roomTitle={`Room ${kernel.id}`}
+            />
+          </div>
+        ))}
+      </div>
+    </SelectedMachineContext.Provider>
+  )
+}
+
+test("row 2346: four same-named machines keep their short endings across machine menu, agents list, Assistants, and notices through live rename and offline/back", async t => {
+  const prevRaf = window.requestAnimationFrame
+  const prevCaf = window.cancelAnimationFrame
+  window.requestAnimationFrame = (cb: FrameRequestCallback) => setTimeout(() => cb(Date.now()), 0) as unknown as number
+  window.cancelAnimationFrame = (id: number) => clearTimeout(id)
+  t.after(() => {
+    window.requestAnimationFrame = prevRaf
+    window.cancelAnimationFrame = prevCaf
+  })
+  let entries: KernelEntry[] = [
+    { kernelId: "k-20a7" as KernelId, displayName: "ns3042610 (20A7)", machineId: "machine-000020a7", machineName: "ns3042610 (20A7)", issuer: "cloud", presence: "online" },
+    { kernelId: "k-9afb" as KernelId, displayName: "ns3042610 (9AFB)", machineId: "machine-00009afb", machineName: "ns3042610 (9AFB)", issuer: "cloud", presence: "online" },
+    { kernelId: "k-aee8" as KernelId, displayName: "ns3042610 (AEE8)", machineId: "machine-0000aee8", machineName: "ns3042610 (AEE8)", issuer: "cloud", presence: "online" },
+    { kernelId: "k-rev1" as KernelId, displayName: "ns3042610 (REV1)", machineId: "machine-0000rev1", machineName: "ns3042610 (REV1)", issuer: "cloud", presence: "online" },
+  ]
+  const listeners = new Set<() => void>()
+  const directory: KernelDirectory = {
+    list: async () => entries,
+    onChanged: listener => { listeners.add(listener); return () => { listeners.delete(listener) } },
+  }
+  const links = new Map<string, FakeLink>()
+  const data = createDataStore({ principal: "owner", persistence: null })
+  const navigator = startNavigator({
+    directory,
+    data,
+    openKernelLink(id) {
+      const link = new FakeLink(id)
+      links.set(id, link)
+      return link
+    },
+  })
+  const hostEl = document.body.appendChild(document.createElement("div"))
+  const root = createRoot(hostEl)
+  t.after(async () => {
+    await act(async () => { root.unmount() })
+    hostEl.remove()
+    await navigator.close()
+  })
+
+  await settle()
+  for (const id of ["k-20a7", "k-9afb", "k-aee8", "k-rev1"]) {
+    links.get(id)!.setStatus({ state: "ready", protocol: 1100, machineName: "ns3042610" } as KernelLinkStatus)
+  }
+  await settle()
+
+  await act(async () => {
+    root.render(
+      <DataProvider store={data}>
+        <DisambiguatedMachinesHarness navigator={navigator} />
+      </DataProvider>,
+    )
+  })
+  await settle()
+
+  const assertFourSurfaces = (expectedByKernel: Readonly<Record<string, string>>, onlineOnly = false) => {
+    const menuText = hostEl.querySelector('[data-surface="machine-menu"]')!.textContent ?? ""
+    const assistantsText = hostEl.querySelector('[data-surface="assistants"]')!.textContent ?? ""
+    for (const [id, expected] of Object.entries(expectedByKernel)) {
+      const noticeText = hostEl.querySelector(`[data-notice-machine="${id}"]`)?.textContent ?? ""
+      assert.ok(noticeText.includes(expected), `notices(${id}) expected "${expected}", got "${noticeText}"`)
+      assert.ok(assistantsText.includes(expected), `assistants(${id}) expected "${expected}", got "${assistantsText}"`)
+      if (!onlineOnly || id !== "k-aee8") {
+        assert.ok(menuText.includes(expected), `machine menu(${id}) expected "${expected}", got "${menuText}"`)
+        const agentMachine = hostEl.querySelector(`[data-surface="agents-list"] [data-agent-machine="${id}"]`)?.textContent
+        assert.equal(agentMachine, expected, `agents list(${id}) expected "${expected}", got "${agentMachine}"`)
+      }
+    }
+  }
+
+  assertFourSurfaces({
+    "k-20a7": "ns3042610 (20A7)",
+    "k-9afb": "ns3042610 (9AFB)",
+    "k-aee8": "ns3042610 (AEE8)",
+    "k-rev1": "ns3042610 (REV1)",
+  })
+
+  // Live rename of 20A7 -> "build-box" stands alone across all four surfaces while the other three keep their short endings.
+  await act(async () => {
+    links.get("k-20a7")!.emit({
+      event: "relay_status_changed",
+      status: { daemon_id: "k-20a7", machine_id: "machine-000020a7", machine_alias: "build-box", os_machine_name: "ns3042610", machine_name_chosen: true },
+    })
+  })
+  assertFourSurfaces({
+    "k-20a7": "build-box",
+    "k-9afb": "ns3042610 (9AFB)",
+    "k-aee8": "ns3042610 (AEE8)",
+    "k-rev1": "ns3042610 (REV1)",
+  })
+
+  // AEE8 goes offline and returns online reporting raw "ns3042610": keeps "(AEE8)" throughout.
+  const seen = Date.now() - 10_000
+  await act(async () => {
+    links.get("k-aee8")!.setStatus({ state: "unreachable", reason: "offline" })
+    entries = entries.map(item => item.kernelId === "k-20a7"
+      ? { ...item, displayName: "build-box", machineName: "build-box" }
+      : item.kernelId === "k-aee8"
+        ? { ...item, presence: "offline", lastSeenAt: seen }
+        : item)
+    for (const listener of listeners) listener()
+  })
+  await settle()
+  assertFourSurfaces({
+    "k-20a7": "build-box",
+    "k-9afb": "ns3042610 (9AFB)",
+    "k-aee8": "ns3042610 (AEE8)",
+    "k-rev1": "ns3042610 (REV1)",
+  }, true)
+
+  await act(async () => {
+    entries = entries.map(item => item.kernelId === "k-aee8" ? { ...item, presence: "online", lastSeenAt: Date.now() } : item)
+    for (const listener of listeners) listener()
+    links.get("k-aee8")!.setStatus({ state: "ready", protocol: 1100, machineName: "ns3042610" } as KernelLinkStatus)
+  })
+  await settle()
+  assertFourSurfaces({
+    "k-20a7": "build-box",
+    "k-9afb": "ns3042610 (9AFB)",
+    "k-aee8": "ns3042610 (AEE8)",
+    "k-rev1": "ns3042610 (REV1)",
+  })
 })
