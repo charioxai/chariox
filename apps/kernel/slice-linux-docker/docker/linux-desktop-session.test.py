@@ -11,6 +11,12 @@ import unittest
 from unittest.mock import patch
 
 SCRIPT = str(Path(__file__).with_name('linux-desktop-session.py'))
+# PR_SET_DUMPABLE=0 keeps host crash collectors (e.g. apport) from delaying crashing test children.
+NO_CORE_DUMP = (
+    'import ctypes; _libc = ctypes.CDLL(None); '
+    '_libc.prctl.argtypes = [ctypes.c_int] + [ctypes.c_ulong] * 4; '
+    'assert _libc.prctl(4, 0, 0, 0, 0) == 0'
+)
 
 spec = importlib.util.spec_from_file_location('session', Path(__file__).with_name('linux-desktop-session.py'))
 session = importlib.util.module_from_spec(spec)
@@ -52,7 +58,7 @@ class SessionTests(unittest.TestCase):
         env = dict(os.environ, CHARIOX_SUPERVISOR_REPORT_EXIT='1')
         proc = subprocess.run(
             [sys.executable, script, sys.executable, '-c',
-             'import os, signal; assert "CHARIOX_SUPERVISOR_REPORT_EXIT" not in os.environ; os.kill(os.getpid(), signal.SIGABRT)'],
+             f'{NO_CORE_DUMP}; import os, signal; assert "CHARIOX_SUPERVISOR_REPORT_EXIT" not in os.environ; os.kill(os.getpid(), signal.SIGABRT)'],
             env=env, capture_output=True, text=True, timeout=5,
         )
         self.assertEqual(proc.returncode, 128 + signal.SIGABRT)
@@ -62,10 +68,11 @@ class SessionTests(unittest.TestCase):
         import os, subprocess, sys
         script = str(Path(__file__).with_name('linux-desktop-session.py'))
         env = dict(os.environ, CHARIOX_SUPERVISOR_REPORT_EXIT='1')
+        child = f'{NO_CORE_DUMP}; import os, signal, time; time.sleep(0.15); os.kill(os.getpid(), signal.SIGABRT)'
         launcher = (
-            'import os, signal, subprocess, sys; '
-            'subprocess.Popen([sys.executable, "-c", "import os, signal, time; time.sleep(0.15); os.kill(os.getpid(), signal.SIGABRT)"]); '
-            'sys.exit(0)'
+            f'import subprocess, sys; '
+            f'subprocess.Popen([sys.executable, "-c", {child!r}]); '
+            f'sys.exit(0)'
         )
         proc = subprocess.run(
             [sys.executable, script, sys.executable, '-c', launcher],
@@ -93,11 +100,19 @@ class SessionTests(unittest.TestCase):
         self.assertNotIn('CHARIOX-BROWSER-EXIT code=9', proc.stderr)
 
     def test_each_end_is_reported_at_once_by_pid_also_while_others_live_on(self):
-        import os, subprocess, sys, time
+        import os, subprocess, sys
         script = str(Path(__file__).with_name('linux-desktop-session.py'))
         env = dict(os.environ, CHARIOX_SUPERVISOR_REPORT_EXIT='1')
+        # Wait for our own Python child to disable core dumps and report ready before sending SIGSEGV,
+        # so neither a startup SIGSEGV handler (uutils sleep) nor the host crash collector delays exit.
+        child = f'{NO_CORE_DUMP}; import signal; print("ready", flush=True); signal.pause()'
         # The main child leaves an unfinished line and a child that lives on; only then does it end, with code 0.
-        main = 'import os, subprocess, sys; left = subprocess.Popen(["sleep", "30"], stderr=subprocess.DEVNULL); os.write(2, b"unfinished"); print(os.getpid(), left.pid, flush=True)'
+        main = (
+            f'import os, subprocess, sys; '
+            f'left = subprocess.Popen([sys.executable, "-c", {child!r}], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True); '
+            f'assert left.stdout.readline() == "ready\\n"; '
+            f'os.write(2, b"unfinished"); print(os.getpid(), left.pid, flush=True)'
+        )
         proc = subprocess.Popen([sys.executable, script, sys.executable, '-c', main], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         try:
             pid, left = map(int, proc.stdout.readline().split())

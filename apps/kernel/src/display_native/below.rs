@@ -338,6 +338,16 @@ impl Below {
         self.socket.as_raw_fd()
     }
 
+    /// Drops a queued picture that was never shown, freeing its buffer and clearing `last` if it pointed there.
+    fn drop_reserve(&mut self) {
+        if let Some(index) = self.reserve.take() {
+            self.busy[index] = false;
+            if self.last == Some(index) {
+                self.last = None;
+            }
+        }
+    }
+
     /// Node's permission to show the film until then. It only ever comes from Node; nothing here extends it.
     pub(super) fn allow(&mut self, until_ms: f64, now: f64) -> Result<(), String> {
         // No permission may outlive a hanging Node by more than a moment.
@@ -346,6 +356,7 @@ impl Below {
         }
         // Pictures were left out while the film was hidden or stood still.
         if !self.showing || now >= self.until_ms {
+            self.drop_reserve();
             self.missed = true;
         }
         self.showing = true;
@@ -357,6 +368,9 @@ impl Below {
     pub(super) fn allowed(&mut self, now: f64) -> Result<bool, String> {
         if self.showing && now >= self.until_ms + STAND_MS {
             self.hide()?;
+        }
+        if self.showing && now >= self.until_ms {
+            self.drop_reserve();
         }
         Ok(self.showing && now < self.until_ms)
     }

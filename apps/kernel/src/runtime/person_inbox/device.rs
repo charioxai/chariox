@@ -4,21 +4,28 @@
 //! ends. Their words are the registered copy of the notice card, as for the machine events of
 //! the connected service.
 use super::*;
-use crate::device::{BatteryQuestion, DeviceCondition};
+#[cfg(any(all(target_os = "linux", not(chariox_device_unsupported)), test))]
+use crate::device::BatteryQuestion;
+use crate::device::DeviceCondition;
 use crate::durable_state::DEVICE_NOTICE_PREFIX;
+#[cfg(any(all(target_os = "linux", not(chariox_device_unsupported)), test))]
 use crate::local::PersonInboxNoticeAction;
 
 /// The name a condition's card and its registered wording go by.
 fn key(condition: DeviceCondition) -> &'static str {
     match condition {
+        #[cfg(any(all(target_os = "linux", not(chariox_device_unsupported)), test))]
         DeviceCondition::BatteryLow => "battery_low",
+        #[cfg(any(all(target_os = "linux", not(chariox_device_unsupported)), test))]
         DeviceCondition::SimPinRequired => "sim_pin_required",
+        #[cfg(any(all(target_os = "linux", not(chariox_device_unsupported)), test))]
         DeviceCondition::IncomingCallsFailed => "incoming_calls_failed",
         DeviceCondition::WebOlder => "web_older",
     }
 }
 
 /// The question whether to turn battery saving on.
+#[cfg(any(all(target_os = "linux", not(chariox_device_unsupported)), test))]
 const BATTERY_QUESTION: &str = "battery_saving_question";
 
 /// One card per condition: a restart finds the card it raised before.
@@ -47,6 +54,7 @@ fn card(key: &str) -> Option<(String, String)> {
 }
 
 /// What the question's card offers on the machine `kernel_id` itself.
+#[cfg(any(all(target_os = "linux", not(chariox_device_unsupported)), test))]
 pub(super) fn action(notice: &StoredNotice, kernel_id: &str) -> Option<PersonInboxNoticeAction> {
     if !notice.is_device() || notice.card_id != card_id(BATTERY_QUESTION) {
         return None;
@@ -67,9 +75,12 @@ impl KernelRuntimeState {
         holds: bool,
     ) -> Result<(), DaemonError> {
         // The question already says that the battery is low: one card at a time.
+        #[cfg(any(all(target_os = "linux", not(chariox_device_unsupported)), test))]
         let asks = condition == DeviceCondition::BatteryLow
             && holds
             && self.reconcile_battery_question()?;
+        #[cfg(not(any(all(target_os = "linux", not(chariox_device_unsupported)), test)))]
+        let asks = false;
         let card = holds.then(|| card(key(condition))).flatten();
         if holds && card.is_none() {
             return Ok(());
@@ -82,6 +93,7 @@ impl KernelRuntimeState {
 
     /// Brings the question about battery saving to what the machine says, and answers whether
     /// the person has it in front of them.
+    #[cfg(any(all(target_os = "linux", not(chariox_device_unsupported)), test))]
     pub(crate) fn reconcile_battery_question(&self) -> Result<bool, DaemonError> {
         let question = match *self.device_services().battery_question().borrow() {
             None => return Ok(false),

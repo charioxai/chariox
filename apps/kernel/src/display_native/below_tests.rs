@@ -410,14 +410,48 @@ fn row1363_a_picture_that_comes_early_fills_the_screens_next_turn() {
     allow(&mut direct, 2);
     assert!(turn(&mut direct).wants_picture);
     nothing_new(&screen);
-    // The same when the permission runs out.
+    // The same when the permission runs out: the last picture stands still for STAND_MS, then the film goes.
     direct.film_show(&picture(11), 1000.);
     assert_eq!(next(&screen), Glass::Picture(picture(11)));
     direct.film_show(&picture(12), 1000.);
     screen.draws();
     assert_eq!(direct.film_state(1500.), FilmState::default());
+    nothing_new(&screen);
+    assert_eq!(direct.film_state(2200.), FilmState::default());
     assert_eq!(next(&screen), Glass::Clear);
     nothing_new(&screen);
+}
+
+#[test]
+fn row1363_a_late_renewal_does_not_show_a_picture_waiting_from_before_permission_ended() {
+    let (_dir, screen) = screen(PHONE);
+    let (mut direct, _node) = worker(&screen);
+    allow(&mut direct, 1);
+    direct.film_show(&picture(11), 1000.);
+    assert_eq!(next(&screen), Glass::Picture(picture(11)));
+    direct.film_show(&picture(12), 1000.);
+    screen.draws();
+    // Permission ran out: picture 11 stands still, and waiting picture 12 is dropped instead of shown.
+    assert_eq!(direct.film_state(1500.), FilmState::default());
+    nothing_new(&screen);
+    // Late renewal arrives within STAND_MS: the dropped picture 12 must not appear on the glass.
+    let again = json!({"generation": 1, "until_ms": 1900.0});
+    direct.film_allow(serde_json::from_value(again).unwrap(), 1650.);
+    let film = direct.film_state(1650.);
+    assert!(film.showing && film.ready && film.wants_picture);
+    nothing_new(&screen);
+    direct.film_show(&picture(13), 1650.);
+    assert_eq!(next(&screen), Glass::Picture(picture(13)));
+    // Even if renewal arrives without an intermediate film_state tick after expiry, the old reserve is dropped.
+    direct.film_show(&picture(14), 1650.);
+    screen.draws();
+    let later = json!({"generation": 1, "until_ms": 2400.0});
+    direct.film_allow(serde_json::from_value(later).unwrap(), 2000.);
+    let film = direct.film_state(2000.);
+    assert!(film.showing && film.ready && film.wants_picture);
+    nothing_new(&screen);
+    direct.film_show(&picture(15), 2000.);
+    assert_eq!(next(&screen), Glass::Picture(picture(15)));
 }
 
 #[test]
@@ -586,9 +620,12 @@ fn row1363_a_turned_or_a_second_screen_takes_no_film() {
     let (_dir, screen) = screen(PHONE);
     let mut film = Below::open(&screen.path, SIZE, SPOT).unwrap();
     screen.orders.send(Order::Turn).unwrap();
-    let refusal = film
-        .wait(Instant::now() + Duration::from_secs(5))
-        .unwrap_err();
+    let end = Instant::now() + Duration::from_secs(5);
+    let refusal = loop {
+        if let Err(refusal) = film.wait(end) {
+            break refusal;
+        }
+    };
     assert!(refusal.ends_with("screen turned"), "{refusal}");
 }
 
