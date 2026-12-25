@@ -15,7 +15,7 @@ use rand::RngCore;
 #[cfg(unix)]
 #[path = "private_file_unix.rs"]
 mod unix;
-#[cfg(all(any(test, feature = "test-support"), unix))]
+#[cfg(all(test, unix))]
 use std::os::unix::fs::PermissionsExt;
 
 /// An Err from the typed entry means the candidate was never published.

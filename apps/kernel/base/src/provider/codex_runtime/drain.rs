@@ -423,7 +423,7 @@ pub fn codex_turn_recovery_evidence(
         .flatten()
 }
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(test)]
 pub fn codex_turn_should_backfill(
     endpoint_mode: AgentEndpointMode,
     has_active_turn: bool,

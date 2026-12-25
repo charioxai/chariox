@@ -130,7 +130,7 @@ impl RequestMetrics {
         result
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     fn record(&self, kind: String, sample: Sample) {
         self.record_observation(kind, RequestObservation(Arc::new(Mutex::new(sample))));
     }

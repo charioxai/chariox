@@ -47,7 +47,7 @@ pub fn parse_claude_transcript(path: &Path) -> Option<ExternalProviderSessionRec
     Some(record)
 }
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(test)]
 pub fn read_claude_observed_turns(
     root: &Path,
     provider_session_id: &str,

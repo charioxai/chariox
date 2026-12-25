@@ -342,7 +342,7 @@ pub(crate) fn cloud_retry_hint(message: &str) -> Option<Duration> {
         .then(|| Duration::from_secs(seconds.min(3_600)))
 }
 
-pub(crate) use chariox_kernel_base::boundary_helpers::{relay_refusal, relay_refused_token};
+pub(crate) use chariox_kernel_base::boundary_helpers::relay_refused_token;
 
 /// The token and the relay that refused it. The refusal ends when either the
 /// token or the relay changes: a private relay corrected to another URL must

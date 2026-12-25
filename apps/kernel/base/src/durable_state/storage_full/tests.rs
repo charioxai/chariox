@@ -1,12 +1,15 @@
 use super::*;
 
+#[cfg(test)]
 struct Scratch(PathBuf);
+#[cfg(test)]
 impl Drop for Scratch {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
     }
 }
 
+#[cfg(test)]
 fn scratch(name: &str) -> Scratch {
     let path = std::env::temp_dir().join(format!(
         "chariox-storage-full-{name}-{}-{}",
@@ -20,6 +23,7 @@ fn scratch(name: &str) -> Scratch {
 /// A store whose writer connection cannot grow the database past a few more
 /// pages: SQLite then fails page allocation with `SQLITE_FULL`, as it does on a
 /// full disk. Freeing rows from another connection gives it space again.
+#[cfg(test)]
 fn store_with_page_limit(scratch: &Scratch) -> DurableKernelStateStore {
     let mut store = DurableKernelStateStore::open(scratch.0.join("kernel.db")).unwrap();
     limit_writer_pages(&mut store);

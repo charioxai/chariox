@@ -8,7 +8,9 @@ use crate::error::DaemonError;
 use crate::local::{
     AccountKernelsRequest, ControlPlaneRequest, LocalDaemonRequest, MachineAcquisitionRequest,
 };
-use crate::runtime::command::{KernelCaller, KernelCallerKind};
+use crate::runtime::command::KernelCaller;
+#[cfg(test)]
+use crate::runtime::command::KernelCallerKind;
 use crate::runtime::state::{
     is_kernel_enrollment_decision, is_machine_acquisition_decision, sudo_arguments, LimitGrant,
 };

@@ -140,7 +140,7 @@ impl std::fmt::Debug for AppInstallationOperationRequest {
             .finish_non_exhaustive()
     }
 }
-enum Command {
+pub enum Command {
     Public(public_ops::PublicCommand),
     Consent(deployment_consent::ConsentCommand),
     Replay {
@@ -184,7 +184,7 @@ enum Command {
         budget: AppOperationBudget,
     },
 }
-enum Reply {
+pub enum Reply {
     Review(InstallReviewDisposition),
     Operation(InstallOperation),
     Approved(ApprovedFirstInstall),

@@ -2,12 +2,15 @@
 pub use chariox_kernel_base::app::*;
 
 pub(crate) mod daemon_lifecycle;
-pub(crate) mod kernel_session;
+#[cfg(test)]
+pub mod kernel_session;
+#[cfg(test)]
 pub(crate) mod relay_runtime;
-pub(crate) mod upper_services;
+#[path = "upper_services.rs"]
+pub(crate) mod upper_wiring;
 
 pub use daemon_lifecycle::DaemonAppLifecycleExt;
-pub(crate) use upper_services::DaemonAppUpperExt;
+pub(crate) use upper_wiring::DaemonAppUpperExt;
 
 #[cfg(test)]
 mod project_environment_managed_tests;
@@ -25,7 +28,6 @@ pub mod kernel_agent {
     pub mod prompt_commands {
         pub use chariox_kernel_base::app::kernel_agent::prompt_commands::*;
         pub mod queue {
-            pub use chariox_kernel_base::app::kernel_agent::prompt_commands::queue::*;
             mod quiescence_tests;
         }
     }

@@ -1,9 +1,9 @@
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(test)]
 use crate::transport::relay_peer::RELAY_PEER_PROTOCOL_VERSION;
 use std::fs::{File, OpenOptions};
 use std::future::Future;
 use std::io::{Read, Seek, SeekFrom};
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(test)]
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;

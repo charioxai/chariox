@@ -523,6 +523,6 @@ fn refused(message: impl Into<String>) -> DaemonError {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 #[path = "visitor_place_tests.rs"]
 mod tests;

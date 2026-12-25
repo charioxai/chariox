@@ -655,7 +655,7 @@ pub fn resumed_line(command: &str) -> String {
     )
 }
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(test)]
 pub fn stopped_line(command: &str, action: &Action) -> String {
     stopped_line_with_others(command, action, &[])
 }

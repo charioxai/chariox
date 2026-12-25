@@ -1877,7 +1877,7 @@ impl ProviderAccountProfileRegistry {
     }
 
     /// Test-only view of the stored (unprojected) profile.
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     fn get_raw_for_test(
         &self,
         owner_user_id: &str,
@@ -2835,7 +2835,7 @@ impl ProviderAccountProfileRegistry {
         Ok(project_usage_freshness(removed.public))
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     fn rollback_materialized_replica(
         &self,
         owner_user_id: &str,
@@ -5912,7 +5912,7 @@ fn claude_credentials_are_portable(contents: &[u8]) -> bool {
         })
 }
 
-#[cfg(any(target_os = "macos", any(test, feature = "test-support")))]
+#[cfg(any(target_os = "macos", test))]
 fn claude_keychain_service_names(claude_config_dir: &Path, ambient_default: bool) -> Vec<String> {
     let digest = format!(
         "{:x}",

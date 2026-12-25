@@ -1,13 +1,9 @@
 //! Admission for owner-facing interactions. RuntimeInteraction is also wire
 //! data, so possessing a presentation does not authorize publishing it.
-use std::sync::atomic::{AtomicU64, Ordering};
-
 use super::*;
-use crate::session::{
-    bounded_display_text, unix_epoch_ms, NativeInteractionOrigin, RuntimeInteraction,
-    RuntimeInteractionChoice, RuntimeInteractionCustomChoice, RuntimeInteractionKind,
-    RuntimeInteractionLevel, RuntimeSession,
-};
+#[cfg(test)]
+use crate::session::RuntimeInteractionKind;
+use crate::session::{RuntimeInteraction, RuntimeInteractionChoice, RuntimeSession};
 
 pub(crate) mod kernel_access;
 mod live_room_interaction;
@@ -17,9 +13,8 @@ mod sudo_task_approval;
 pub(in crate::runtime::state) use kernel_access::KernelAccessAgentOrigin;
 pub(crate) use live_room_interaction::LiveRoomInteraction;
 
-pub(crate) use chariox_kernel_base::boundary_helpers::{
-    antigravity_native_permission_card, antigravity_native_question_card,
-};
+#[cfg(test)]
+use chariox_kernel_base::boundary_helpers::antigravity_native_question_card;
 
 /// Registered kernel-owned App folder-request card definition (`card_action`).
 /// Carries canonical title, Decline + Approve folder path choices, `installation_id`,

@@ -13,6 +13,7 @@ thread_local! {
 
 /// What the worker does while this thread's next drain is between reading the turn's end and
 /// reading its output: neither read holds the other's writer back.
+#[cfg(test)]
 pub fn meanwhile(worker: impl FnOnce(&mut DaemonApp) + 'static) {
     MEANWHILE.set(Some(Box::new(worker)));
 }

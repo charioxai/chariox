@@ -38,7 +38,7 @@ use super::{
 
 #[path = "ordinary_publication.rs"]
 mod ordinary_publication;
-#[cfg(any(any(test, feature = "test-support"), not(unix)))]
+#[cfg(any(test, not(unix)))]
 use ordinary_publication::record_ordinary_entries;
 use ordinary_publication::{publish_ordinary_entries, remove_ordinary_entries};
 #[path = "import_ownership.rs"]

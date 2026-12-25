@@ -16,7 +16,7 @@ pub enum CallWrite {
         snapshot_json: String,
         transcript_json: String,
         /// Where the words are once there is a key for them; the two above are then without.
-        sealed: Option<text_lock::SealedCall>,
+        sealed: Option<Box<text_lock::SealedCall>>,
         /// The call was read behind a closed Vault: what it could not carry stays as it is stored.
         keeps_words: bool,
     },
@@ -85,7 +85,7 @@ impl DurableKernelStateStore {
         let (mut call, mut lines) = (call.clone(), lines.to_vec());
         let keeps_words = call.text_locked.take().is_some();
         let sealed = match self.text_lock.public_key() {
-            Some(key) => Some(text_lock::seal_call(&key, &mut call, &mut lines)?),
+            Some(key) => Some(Box::new(text_lock::seal_call(&key, &mut call, &mut lines)?)),
             None => None,
         };
         let snapshot_json = serde_json::to_string(&call).map_err(|_| state_error())?;
@@ -341,7 +341,7 @@ fn apply_write(transaction: &Transaction<'_>, write: &CallWrite) -> rusqlite::Re
             let sealed = match sealed {
                 None => None,
                 Some(sealed) => {
-                    let mut sealed = serde_json::to_string(sealed).map_err(json_error)?;
+                    let mut sealed = serde_json::to_string(sealed.as_ref()).map_err(json_error)?;
                     let stored: Option<Option<String>> = match keeps_words {
                         false => None,
                         true => transaction

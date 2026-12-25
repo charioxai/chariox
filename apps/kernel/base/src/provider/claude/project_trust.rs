@@ -32,7 +32,7 @@ pub struct StateChange {
 }
 
 impl ClaudeStateUpdate<'_> {
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     pub fn onboarding_only() -> Self {
         Self {
             onboarding: true,

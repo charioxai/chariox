@@ -34,6 +34,7 @@ pub fn answer(request_line: &str, statuses: &Value, messages: &Value) -> Option<
 
 /// The answers to the reads of the model list: every named provider with its models, the first model
 /// being OpenCode's own choice.
+#[cfg(test)]
 pub fn models(request_line: &str, providers: &[(&str, &[&str])]) -> Option<String> {
     let path = request_line.strip_prefix("GET ")?.split(' ').next()?;
     let mut models = providers.iter().flat_map(|(provider, models)| {

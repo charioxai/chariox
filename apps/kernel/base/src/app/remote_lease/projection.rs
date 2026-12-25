@@ -2321,7 +2321,7 @@ fn unscoped_completion_matches_prompt(prompt: &PromptQueueItem) -> bool {
         && prompt.workflow_run_id().is_none()
 }
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(test)]
 fn settle_exact_leased_fixture_cleanup(
     app: &mut crate::app::DaemonApp,
     leased: &LeasedAgent,

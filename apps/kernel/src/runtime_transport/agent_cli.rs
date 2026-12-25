@@ -5,18 +5,15 @@ use hmac::{Hmac, Mac};
 use sha2::Sha256;
 
 use crate::local::{KernelConnectionClass, LocalDaemonRequest};
-use crate::provider::{ProviderRunState, RuntimeProviderRun};
+use crate::provider::RuntimeProviderRun;
 use crate::room_exec::LaunchIntent;
 use crate::runtime::command::{KernelCaller, KernelCallerKind, KernelCommandSource};
 use crate::runtime::router::CommandRouter;
 use crate::transport::kernel_protocol::{KernelOutgoingFrame, KernelTransportError};
 
 const PREFIX: &str = "chx_act_";
-const LABEL: &[u8] = b"chariox-agent-cli-v1\0";
 const JOB_PREFIX: &str = "chx_job_";
 const JOB_LABEL: &[u8] = b"chariox-job-cli-v1\0";
-
-pub(crate) use chariox_kernel_base::boundary_helpers::agent_cli_token_for_run as token_for_run;
 
 /// The credential of a job no agent run of this kernel stands behind: a job another
 /// kernel placed here. It is signed with this kernel's own key, so nothing about it

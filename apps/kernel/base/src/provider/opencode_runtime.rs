@@ -31,7 +31,7 @@ pub use state::{OpenCodeAssistantCompletion, OpenCodeOutputChunk};
 pub const NATIVE_PERMISSION_DENIED: &str =
     "The user rejected permission to use this specific tool call.";
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(test)]
 use transcript::ToolTranscriptUpdate;
 
 #[cfg(any(test, feature = "test-support"))]

@@ -18,5 +18,5 @@ pub use tool_state::{
     mark_background_command, mark_running_commands_background, sync_tool_item_with_manifest,
     CodexItemLifecycle, CodexToolTranscriptState,
 };
-#[cfg(any(test, feature = "test-support"))]
-pub use tool_update::render_codex_tool_transcript_update;
+#[cfg(test)]
+pub(crate) use tool_update::render_codex_tool_transcript_update;

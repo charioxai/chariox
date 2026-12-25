@@ -26,7 +26,7 @@ thread_local! {
 /// below the Phase 1 capture preflight. Production never bypasses it: without
 /// broker-admitted protected or explicit release F legacy state, save/backup
 /// is refused before Docker runs.
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(test)]
 pub fn with_test_verified_layout<T>(run: impl FnOnce() -> T) -> T {
     struct Reset;
     impl Drop for Reset {
@@ -46,7 +46,7 @@ fn refusal(operation: &'static str) -> DaemonError {
     }
 }
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(test)]
 fn require_supported_layout(operation: &'static str) -> Result<(), DaemonError> {
     // No current provisioner produces a verified protected capture layout. Do not
     // accept a label, environment flag, or synthetic mount list as that proof.

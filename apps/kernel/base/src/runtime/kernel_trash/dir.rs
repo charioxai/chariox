@@ -7,13 +7,13 @@ use std::fs::File;
 use std::io;
 use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
 use std::os::unix::ffi::OsStrExt as _;
-#[cfg(any(target_os = "macos", any(test, feature = "test-support")))]
+#[cfg(any(target_os = "macos", test))]
 use std::path::Component;
 use std::path::Path;
 
-#[cfg(any(target_os = "macos", any(test, feature = "test-support")))]
+#[cfg(any(target_os = "macos", test))]
 use crate::error::DaemonError;
-#[cfg(any(target_os = "macos", any(test, feature = "test-support")))]
+#[cfg(any(target_os = "macos", test))]
 use crate::runtime::kernel_files::{fail, io_failure};
 
 #[cfg(target_os = "macos")]
@@ -239,7 +239,7 @@ impl Dir {
 /// Permanently removes `trash_path` strictly inside the verified directory `trash_root` by walking
 /// every component through open directory handles (`O_NOFOLLOW | O_DIRECTORY`). Rejects `..`,
 /// symlinked Trash roots, and intermediate symlinks inside Trash before unlinking anything.
-#[cfg(any(target_os = "macos", any(test, feature = "test-support")))]
+#[cfg(any(target_os = "macos", test))]
 pub fn remove_within_trash_root(trash_root: &Path, trash_path: &Path) -> Result<(), DaemonError> {
     let not_trash = |what: &str| {
         fail(

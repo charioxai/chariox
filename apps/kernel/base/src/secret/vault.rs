@@ -194,7 +194,7 @@ impl CharioxEncryptedCredentialVaultStore {
         }
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     fn with_kdf_profile(path: impl Into<PathBuf>, kdf_profile: VaultKdfProfile) -> Self {
         Self {
             path: normalize_vault_path(path.into()),

@@ -18,13 +18,17 @@ pub fn path(resource: &str) -> PathBuf {
     host_path(resource)
 }
 
-pub fn open(path: &Path) -> io::Result<File> {
-    let mut owner = 0;
+fn lock_owner(path: &Path) -> u32 {
+    let _ = path;
     #[cfg(any(test, feature = "test-support"))]
     if crate::is_test_harness() && path.parent() == Some(test_directory().as_path()) {
-        owner = unsafe { libc::geteuid() };
+        return unsafe { libc::geteuid() };
     }
-    open_for_owner(path, owner)
+    0
+}
+
+pub fn open(path: &Path) -> io::Result<File> {
+    open_for_owner(path, lock_owner(path))
 }
 
 #[cfg(any(test, feature = "test-support"))]

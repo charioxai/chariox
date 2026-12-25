@@ -857,6 +857,7 @@ fn disabled_binding_reactivation_respects_fanout_and_subscription_limits() {
     reactivation_limit_drill(true);
 }
 
+#[cfg(test)]
 fn reactivation_limit_drill(owner_limit: bool) {
     let mut f = Fixture::new();
     let (a, _, _) = f.workflow("limited-source");

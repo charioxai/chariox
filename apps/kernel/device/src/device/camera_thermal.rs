@@ -11,7 +11,7 @@
 //!   5 s rolling average.
 use crate::error::DaemonError;
 use std::collections::VecDeque;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 

@@ -7,8 +7,6 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use serde::{Deserialize, Serialize};
-
 use super::runtime_interaction_owned_state::{
     RESTART_INTERRUPTED_MESSAGE, RESTART_INTERRUPTED_STATUS,
 };

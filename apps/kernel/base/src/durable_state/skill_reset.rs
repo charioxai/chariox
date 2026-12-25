@@ -283,7 +283,7 @@ fn queued_selection(value: &Value, names: &std::collections::BTreeSet<String>) -
                 v.contains("skill-context-instructions") || v.contains("<chariox_skill")
             })
 }
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(test)]
 fn retire(value: &mut Value) {
     let mut names = std::collections::BTreeSet::new();
     executable::collect_names(value, &mut names);

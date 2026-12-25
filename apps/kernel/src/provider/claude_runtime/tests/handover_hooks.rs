@@ -8,7 +8,6 @@ use serde_json::json;
 use std::os::unix::fs::PermissionsExt;
 
 use super::*;
-use crate::app::DaemonAppUpperExt as _;
 use crate::prompt_assembly::PromptEnvelope;
 use crate::provider::ProviderPromptSignalBatch;
 use crate::provider::RuntimeProviderRun;

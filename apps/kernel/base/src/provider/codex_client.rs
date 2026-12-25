@@ -38,10 +38,10 @@ mod mcp_config;
 mod permission_regression_tests;
 
 use json_rpc::JsonRpcMessage;
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(test)]
 use notifications::parse_notification;
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(test)]
 pub fn fixture_codex_notification(method: &str, params: Value) -> CodexNotification {
     notifications::parse_notification(JsonRpcMessage {
         id: None,
@@ -52,14 +52,14 @@ pub fn fixture_codex_notification(method: &str, params: Value) -> CodexNotificat
     })
     .expect("recognized Codex fixture notification")
 }
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(test)]
 use permission::{codex_permission_policy, workspace_live_sync_codex_permission_grant};
 
 pub use auth::normalize_codex_usage;
 pub use auth::{ProviderAuthStatus, ProviderLoginStart};
 pub use health::{codex_endpoint_is_healthy, CODEX_ENDPOINT_STARTUP_TIMEOUT};
-#[cfg(any(test, feature = "test-support"))]
-pub use interrupt_cleanup::CODEX_INTERRUPT_ANSWER_DEADLINE;
+#[cfg(test)]
+pub(crate) use interrupt_cleanup::CODEX_INTERRUPT_ANSWER_DEADLINE;
 pub use notifications::codex_error_text;
 pub use notifications::CodexNotification;
 #[cfg(unix)]

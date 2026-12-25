@@ -5,19 +5,24 @@ use crate::durable_state::{
     apps::{AppRegistryMutation, AppRegistryOutcome},
 };
 use chariox_app_package::{pack, verify, Limits, Manifest, TrustedPublisher, VerificationPolicy};
+#[cfg(test)]
+use chariox_app_runtime::managed_state::StateWrite;
 use chariox_app_runtime::{
     app_catalog::AppCatalog,
     installation::{
         CapabilityApproval, CapabilityDecision, InstallationRegistry, VerifiedInstallCandidate,
     },
-    managed_state::StateWrite,
     publisher_trust::TrustDecision,
 };
 use ed25519_dalek::SigningKey;
 use serde_json::json;
-use std::{collections::BTreeMap, path::PathBuf, time::Duration};
+use std::collections::BTreeMap;
+#[cfg(test)]
+use std::{path::PathBuf, time::Duration};
 
+#[cfg(test)]
 pub(super) struct Fixture(PathBuf);
+#[cfg(test)]
 impl Fixture {
     pub(super) fn new() -> Self {
         let root = std::env::temp_dir().join(format!(
@@ -31,6 +36,7 @@ impl Fixture {
         DurableKernelStateStore::open_owned(self.0.join("kernel.sqlite")).unwrap()
     }
 }
+#[cfg(test)]
 impl Drop for Fixture {
     fn drop(&mut self) {
         std::fs::remove_dir_all(&self.0).unwrap();
@@ -507,12 +513,14 @@ pub(super) fn package_build_ui(
     .unwrap();
     (bytes, publisher())
 }
+#[cfg(test)]
 pub(super) fn budget() -> AppOperationBudget {
     AppOperationBudget::fixture(
         tokio::time::Instant::now() + Duration::from_secs(30),
         || false,
     )
 }
+#[cfg(test)]
 pub(super) fn put(value: i32) -> AppStateOperation {
     AppStateOperation::Transaction {
         changes: StateChanges::new(
@@ -529,6 +537,7 @@ pub(super) fn put(value: i32) -> AppStateOperation {
         wakes_count_as_use: false,
     }
 }
+#[cfg(test)]
 pub(super) fn read() -> AppStateOperation {
     AppStateOperation::Get {
         key: "count".into(),

@@ -49,7 +49,11 @@ pub enum LinkError {
 
 /// The files of another kernel, read one slice at a time over a link.
 pub trait RemoteSource {
-    async fn read(&self, path: &str, offset: u64) -> Result<SourceSlice, LinkError>;
+    fn read(
+        &self,
+        path: &str,
+        offset: u64,
+    ) -> impl std::future::Future<Output = Result<SourceSlice, LinkError>> + Send;
     /// Who is meant in an error, as the start of a sentence.
     fn peer(&self) -> String {
         "The leased agent's kernel".to_owned()
@@ -58,8 +62,15 @@ pub trait RemoteSource {
 
 /// A leased agent's workspace, reached over the execution-lease link.
 pub trait RemoteWorkspace: RemoteSource {
-    async fn write(&self, path: &str, slice: &WriteSlice<'_>) -> Result<StagedWrite, LinkError>;
-    async fn discard(&self, path: &str) -> Result<(), LinkError>;
+    fn write(
+        &self,
+        path: &str,
+        slice: &WriteSlice<'_>,
+    ) -> impl std::future::Future<Output = Result<StagedWrite, LinkError>> + Send;
+    fn discard(
+        &self,
+        path: &str,
+    ) -> impl std::future::Future<Output = Result<(), LinkError>> + Send;
 }
 
 #[derive(Debug, Clone, Default)]

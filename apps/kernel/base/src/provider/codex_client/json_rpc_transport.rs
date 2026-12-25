@@ -8,7 +8,7 @@ use crate::error::DaemonError;
 
 use super::json_rpc::JsonRpcMessage;
 use super::notifications::{parse_notification, rpc_error_message};
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(test)]
 use super::socket_io::CODEX_WEBSOCKET_MAX_MESSAGE_SIZE;
 use super::socket_io::{connect_codex_socket, read_socket_nonblocking, set_socket_timeouts};
 use super::{CodexClient, CodexNotification, CodexSocket};

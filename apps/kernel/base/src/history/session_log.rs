@@ -325,7 +325,7 @@ pub fn external_provider_observed_state_merge_key(
     )
 }
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(test)]
 pub fn external_provider_observed_merge_key_is_state_signal(
     provider: &str,
     provider_session_id: &str,

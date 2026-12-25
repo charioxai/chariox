@@ -25,7 +25,7 @@ use super::turn::{
 };
 use super::{CodexAssistantCompletion, CodexOutputChunk, CodexRuntimeState};
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(test)]
 #[allow(
     clippy::too_many_arguments,
     reason = "Preserve the existing apply_notification operation signature and explicit context arguments"

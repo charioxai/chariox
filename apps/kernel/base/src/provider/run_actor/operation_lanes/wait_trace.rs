@@ -24,7 +24,7 @@ impl LaneWaitTrace {
         }
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     pub fn enabled_for_tests() -> Self {
         Self {
             enabled: true,
@@ -89,7 +89,7 @@ impl LaneWaitTrace {
             ));
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     pub fn reports(&self) -> Vec<String> {
         self.reports
             .lock()

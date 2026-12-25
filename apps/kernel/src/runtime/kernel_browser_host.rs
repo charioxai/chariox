@@ -11,7 +11,6 @@ use crate::session::{
     EnvironmentActionTerminal, EnvironmentActor, EnvironmentActorKind, TakeoverOutcome,
 };
 #[cfg(unix)]
-pub(crate) use presence::LoadedHandover;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};

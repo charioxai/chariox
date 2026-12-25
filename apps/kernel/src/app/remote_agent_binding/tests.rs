@@ -1,4 +1,4 @@
-use crate::app::{DaemonApp, DaemonAppUpperExt as _};
+use crate::app::DaemonApp;
 use crate::config::DaemonConfig;
 
 #[test]

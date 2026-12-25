@@ -252,7 +252,7 @@ impl RemoteRelayInventoryProjectionStore {
         state.refreshed_at_ms != 0 && now_ms.saturating_sub(state.refreshed_at_ms) < stale_after_ms
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     fn refreshed_at_ms(&self) -> u64 {
         self.state
             .lock()

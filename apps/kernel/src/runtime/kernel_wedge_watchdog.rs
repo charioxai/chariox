@@ -22,7 +22,9 @@ use std::time::Duration;
 
 use crate::runtime::app_lock::AppLockHolder;
 use crate::runtime::router::CommandRouter;
-use crate::runtime::stall_watchdog::{OpenOperation, Registration};
+use crate::runtime::stall_watchdog::OpenOperation;
+#[cfg(test)]
+use crate::runtime::stall_watchdog::Registration;
 
 /// One file per recovery attempt: `kernel-self-restart-<attempt>.json`.
 const MARKER_PREFIX: &str = "kernel-self-restart-";

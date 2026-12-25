@@ -5,8 +5,6 @@
 //! reading.
 use std::time::Duration;
 
-use tokio::sync::Notify;
-
 use crate::error::DaemonError;
 use crate::local::{ControlPlaneRequest, ControlPlaneResponse};
 use crate::runtime::person_inbox::cloud_machine::needs_watching;
@@ -21,7 +19,6 @@ use chariox_kernel_base::boundary_helpers::CLOUD_MACHINE_NOTICES_WAKE as WAKE;
 
 /// The kernel's Cloud enrollment changed (linked, re-linked, unlinked): the owner's machines are
 /// read again, or the watcher goes back to waiting when there is no enrollment.
-pub(crate) use chariox_kernel_base::boundary_helpers::enrollment_changed;
 
 /// A request through this kernel that can change the owner's machines. Held for the length of the
 /// request; the owner's machines are read after it ends.

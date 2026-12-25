@@ -1,23 +1,19 @@
 //! Row 1409: the owner's voice print is recorded, compared, deleted, and never leaves its one private file.
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::path::Path;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
-
-use zeroize::Zeroizing;
 
 use super::agent_call::{CallVoiceKit as _, PhoneVoiceKit};
 use super::agent_loop::CallAudioSink;
 use super::bridge::{BridgeHandle, CallAudioBridge, CallAudioUse, CallStreams, LoopbackCallBridge};
 use super::caller_voice::VoiceMatch;
-use super::owner_voice::{OwnerVoice, VoiceModel};
+use super::owner_voice::OwnerVoice;
 use crate::error::DaemonError;
 use crate::test_temp_dir::TestTempDir;
-use crate::voice::catalog::FileSpec;
 
 use super::owner_voice_fixture::{
-    files_with_print, marks_of_print, put_model, speech, test_service, voice_of, FakeModel,
-    PrintMarks,
+    files_with_print, marks_of_print, put_model, speech, test_service, FakeModel,
 };
 
 const OWNER: &str = "owner-1";

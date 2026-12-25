@@ -9,8 +9,7 @@ use serde_json::json;
 #[path = "support/real_kernel.rs"]
 mod real_kernel;
 #[allow(dead_code)]
-#[path = "../base/src/test_temp_dir.rs"]
-mod test_temp_dir;
+use chariox_kernel_base::test_temp_dir;
 use real_kernel::{connect, create_session, request, Socket};
 
 const DAEMON: &str = "instruction-lifecycle";

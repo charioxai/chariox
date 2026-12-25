@@ -3,7 +3,7 @@
 //! leaves them behind. Everything still in the leader's session ends with it,
 //! by exact PID.
 
-#[cfg(any(any(test, feature = "test-support"), not(target_os = "linux")))]
+#[cfg(any(test, not(target_os = "linux")))]
 use crate::runtime::bounded_process::BoundedCommandExt as _;
 #[cfg(any(any(test, feature = "test-support"), target_os = "linux"))]
 use std::collections::BTreeSet;
@@ -55,7 +55,7 @@ impl SessionSweep {
 
 /// The leader's running descendants, from one reading of parent links so
 /// nothing reparents mid-walk.
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(test)]
 pub fn descendants(leader: i32) -> Vec<i32> {
     if leader <= 1 {
         return Vec::new();
@@ -63,7 +63,7 @@ pub fn descendants(leader: i32) -> Vec<i32> {
     descendants_of(&BTreeSet::from([leader]))
 }
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(test)]
 fn descendants_of(leaders: &BTreeSet<i32>) -> Vec<i32> {
     let parents = parent_links();
     let mut found = leaders.clone();
@@ -82,7 +82,7 @@ fn descendants_of(leaders: &BTreeSet<i32>) -> Vec<i32> {
     found.into_iter().filter(|pid| *pid > 1).collect()
 }
 
-#[cfg(all(any(test, feature = "test-support"), target_os = "linux"))]
+#[cfg(all(test, target_os = "linux"))]
 fn parent_links() -> Vec<(i32, i32)> {
     let Ok(entries) = std::fs::read_dir("/proc") else {
         return Vec::new();
@@ -145,7 +145,7 @@ fn proc_members_in_sessions(leaders: &BTreeSet<i32>) -> Vec<i32> {
 
 // A session ID outlives its controlling terminal and leader. A tty selector
 // would miss disowned jobs after the shell exits and detaches that terminal.
-#[cfg(any(not(target_os = "linux"), any(test, feature = "test-support")))]
+#[cfg(any(not(target_os = "linux"), test))]
 fn ps_session_members(session_leader: i32) -> Vec<i32> {
     if session_leader <= 1 {
         return Vec::new();
@@ -170,7 +170,7 @@ fn ps_session_members(session_leader: i32) -> Vec<i32> {
     )
 }
 
-#[cfg(any(not(target_os = "linux"), any(test, feature = "test-support")))]
+#[cfg(any(not(target_os = "linux"), test))]
 fn session_members(
     processes: &str,
     leader: i32,

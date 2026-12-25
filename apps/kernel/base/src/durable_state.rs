@@ -75,18 +75,12 @@ pub mod remote_prompt_settlements;
 pub mod usage_alerts;
 pub use decision_holders::StoredDecisionHolder;
 pub use messages::StoredSmsRecord;
-// Only the Linux device services raise device notices.
-#[cfg(any(
-    all(target_os = "linux", not(chariox_device_unsupported)),
-    any(test, feature = "test-support")
-))]
-pub use person_inbox::DEVICE_NOTICE_PREFIX;
 pub use person_inbox::{
     sms_card_id, PersonInboxState, StoredNotice, APP_NOTICE_PREFIX, APP_NOTIFY_NOTICE_PREFIX,
-    CALL_SUMMARY_NOTICE_PREFIX, CLOUD_MACHINE_NOTICE_PREFIX, KERNEL_PRESENCE_NOTICE_PREFIX,
-    PHONE_NOTICE_PREFIX, PHONE_SIGN_IN_NOTICE_PREFIX, RETENTION_MS, SLICE_UPDATED_NOTICE_PREFIX,
-    SMS_NOTICE_TEXT_ID, USAGE_ALERT_ACCOUNT_PREFIX, WORKFLOW_RELINK_ORIGIN,
-    WORKFLOW_START_NOTICE_PREFIX,
+    CALL_SUMMARY_NOTICE_PREFIX, CLOUD_MACHINE_NOTICE_PREFIX, DEVICE_NOTICE_PREFIX,
+    KERNEL_PRESENCE_NOTICE_PREFIX, PHONE_NOTICE_PREFIX, PHONE_SIGN_IN_NOTICE_PREFIX, RETENTION_MS,
+    SLICE_UPDATED_NOTICE_PREFIX, SMS_NOTICE_TEXT_ID, USAGE_ALERT_ACCOUNT_PREFIX,
+    WORKFLOW_RELINK_ORIGIN, WORKFLOW_START_NOTICE_PREFIX,
 };
 pub use usage_alerts::StoredUsageAlertRule;
 pub mod event_connection_imports;
@@ -502,7 +496,7 @@ pub enum DurableWriteOperation {
 }
 
 #[derive(Debug)]
-struct DurableWorkflowRunWrite {
+pub struct DurableWorkflowRunWrite {
     session_id: String,
     run_id: String,
     workflow_id: String,
@@ -513,7 +507,7 @@ struct DurableWorkflowRunWrite {
 }
 
 #[derive(Debug)]
-struct DurableWorkflowHotEntityWrite {
+pub struct DurableWorkflowHotEntityWrite {
     session_id: String,
     entity_kind: String,
     entity_id: String,
@@ -521,7 +515,7 @@ struct DurableWorkflowHotEntityWrite {
 }
 
 #[derive(Debug)]
-struct DurableDeliveryReceiptWrite {
+pub struct DurableDeliveryReceiptWrite {
     session_id: String,
     delivery_id: String,
     binding_id: String,
@@ -530,7 +524,7 @@ struct DurableDeliveryReceiptWrite {
 }
 
 #[derive(Debug)]
-struct DurableWorkflowSessionWrite {
+pub struct DurableWorkflowSessionWrite {
     session_id: String,
     hot_entities: Vec<DurableWorkflowHotEntityWrite>,
     workflow_runs: Vec<DurableWorkflowRunWrite>,

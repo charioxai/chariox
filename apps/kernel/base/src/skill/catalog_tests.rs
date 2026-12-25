@@ -1,7 +1,7 @@
 //! MP-08 / MP-10 / MP-11: source regressions, not SV real-path acceptance.
-use super::{
-    catalog::*, frontmatter::parse_frontmatter, resolver::*, selection::explicit_skill_names, v2::*,
-};
+use super::{catalog::*, v2::*};
+#[cfg(test)]
+use super::{frontmatter::parse_frontmatter, resolver::*, selection::explicit_skill_names};
 use std::collections::BTreeMap;
 
 fn skill(id: &str, name: &str, scope: SkillScope) -> SkillRecord {

@@ -380,7 +380,7 @@ impl ProviderRunActorMailbox {
         self.in_flight.clear_output_poll_in_flight(run_id);
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     fn structured_output_poll_in_flight(&self, run_id: &str) -> bool {
         self.in_flight.output_poll_in_flight(run_id)
     }

@@ -200,7 +200,7 @@ fn post_cloud_acknowledged_outcome_blocking_with_timeout(
     }
 }
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(test)]
 fn post_cloud_acknowledged_blocking_with_timeout(
     api_url: String,
     path: &str,

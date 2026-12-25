@@ -1,4 +1,4 @@
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(test)]
 use super::super::api::ProviderCatalogExecutionLocation;
 use crate::config::DaemonConfig;
 use crate::error::DaemonError;
@@ -280,7 +280,7 @@ fn append_catalog_source(
     Ok(())
 }
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(test)]
 fn resolve_catalog_profiles(
     config: &DaemonConfig,
     registry: &crate::account_profile::ProviderAccountProfileRegistry,

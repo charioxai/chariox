@@ -1,7 +1,7 @@
 //! Transfers job readers after they stop consuming output.
 use super::execute::{Output, OutputCheckpoint};
 use super::*;
-use crate::room_exec::{FrozenJobExec, JobExecBuffer, JobExecHandover};
+use crate::room_exec::{FrozenJobExec, JobExecBuffer};
 use serde::{Deserialize, Serialize};
 use std::os::fd::FromRawFd as _;
 use tokio::sync::Notify;

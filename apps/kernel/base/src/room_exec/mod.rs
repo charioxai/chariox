@@ -417,7 +417,7 @@ pub struct ExecOutput {
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
-enum CancelReason {
+pub enum CancelReason {
     Canceled,
     Expired,
 }
@@ -497,7 +497,7 @@ pub struct RoomExecService {
 }
 
 #[derive(Default)]
-struct Inner {
+pub struct Inner {
     records: Mutex<BTreeMap<String, Arc<Record>>>,
     output_pool: Arc<Mutex<buffer::Pool>>,
     managed: ManagedWork,

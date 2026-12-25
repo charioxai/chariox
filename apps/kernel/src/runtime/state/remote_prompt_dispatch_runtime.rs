@@ -4,7 +4,6 @@
 
 use super::remote_prompt_claim_runtime::RemotePromptAgentClaim;
 use super::*;
-use crate::app::DaemonAppUpperExt as _;
 
 impl KernelRuntimeState {
     pub(super) fn connected_relays(&self) -> crate::transport::relay_client::ConnectedRelays {

@@ -103,11 +103,13 @@ pub mod table_reads {
         }
     }
 
+    #[cfg(test)]
     pub fn watch(pid: u32) {
         let mut watched = WATCHED.lock().unwrap_or_else(|e| e.into_inner());
         watched.insert(pid, 0);
     }
 
+    #[cfg(test)]
     /// The reads since [`watch`]; ends the watch.
     pub fn take(pid: u32) -> u64 {
         let mut watched = WATCHED.lock().unwrap_or_else(|e| e.into_inner());
@@ -150,7 +152,7 @@ fn idle_proc_cache() -> &'static std::sync::Mutex<IdleProcCache> {
 #[cfg(any(test, feature = "test-support"))]
 static IDLE_STAT_READS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(test)]
 pub fn reset_idle_proc_cache_for_test() {
     let mut cache = idle_proc_cache().lock().unwrap_or_else(|e| e.into_inner());
     cache.clock = None;
@@ -158,7 +160,7 @@ pub fn reset_idle_proc_cache_for_test() {
     IDLE_STAT_READS.store(0, std::sync::atomic::Ordering::SeqCst);
 }
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(test)]
 pub fn idle_stat_reads_for_test() -> usize {
     IDLE_STAT_READS.load(std::sync::atomic::Ordering::SeqCst)
 }

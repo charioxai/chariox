@@ -17,7 +17,7 @@ mod handover;
 mod run;
 pub(in crate::runtime::state) use disposable::{parse_disposable_home, resolve_timeout_ms};
 use handover::Origin;
-pub(crate) use handover::{WatchedHandover, WatchedProcessTransfer};
+pub(crate) use handover::WatchedHandover;
 #[cfg(all(test, target_os = "linux"))]
 pub(in crate::runtime::state) use run::before_spawn_hook;
 pub(super) use run::{KernelCommand, KernelCommandExit, KernelCommandOutput, KernelLaunch};

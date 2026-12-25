@@ -455,7 +455,7 @@ pub(crate) fn execute_list_scripts_request(
 pub(crate) use chariox_kernel_base::runtime::capability_registry::{
     ensure_connector_exists, ensure_credential_exists, ensure_environment_exists,
     ensure_mcp_exists, ensure_script_exists, environment_registry_roots, mcp_registry_roots,
-    registry_workspace_root, script_registry_roots, user_only_root,
+    registry_workspace_root, script_registry_roots,
 };
 
 fn script_validation_context(

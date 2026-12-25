@@ -19,7 +19,7 @@ const CLAUDE_RATE_LIMIT_READ_TIMEOUT: Duration = Duration::from_secs(60);
 /// the marker: 2.1.212 resolves it to Haiku 4.5, which replies with prose and
 /// leaves every Vault-backed login "inconclusive". The managed image pin
 /// (`deploy/runtime-release/provider-versions.env`) must not go below it.
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(test)]
 const CLAUDE_CREDENTIAL_CHECK_MIN_CODE_VERSION: &str = "2.1.296";
 
 /// MP-08 / MP-10 / MP-11: a bounded local --version utility, not a provider turn.
@@ -484,7 +484,7 @@ fn linux_profile_home_is_supported() -> bool {
     cfg!(target_os = "linux")
 }
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(test)]
 fn terminal_diagnostic(output: &[u8]) -> String {
     let text = String::from_utf8_lossy(output);
     let mut cleaned = String::with_capacity(text.len());

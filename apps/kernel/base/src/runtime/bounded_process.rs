@@ -236,8 +236,11 @@ impl BoundedChildExt for dyn portable_pty::Child + Send + Sync {
 }
 
 pub trait AsyncBoundedCommandExt {
-    async fn bounded_output(&mut self) -> io::Result<Output>;
-    async fn status_for(&mut self, work: Work) -> io::Result<ExitStatus>;
+    fn bounded_output(&mut self) -> impl std::future::Future<Output = io::Result<Output>> + Send;
+    fn status_for(
+        &mut self,
+        work: Work,
+    ) -> impl std::future::Future<Output = io::Result<ExitStatus>> + Send;
 }
 
 impl AsyncBoundedCommandExt for tokio::process::Command {
@@ -266,7 +269,9 @@ impl AsyncBoundedCommandExt for tokio::process::Command {
 }
 
 pub trait AsyncChildOwner {
-    async fn supervised_wait(&mut self) -> io::Result<ExitStatus>;
+    fn supervised_wait(
+        &mut self,
+    ) -> impl std::future::Future<Output = io::Result<ExitStatus>> + Send;
 }
 
 impl AsyncChildOwner for tokio::process::Child {

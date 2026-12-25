@@ -116,7 +116,7 @@ enum Command {
     Shutdown {
         reply: Reply<()>,
     },
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     Install {
         key: String,
         endpoint: ManagedAccountEndpoint,
@@ -176,7 +176,7 @@ impl AccountEndpoints {
             })?
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     pub fn ensure(
         &self,
         key: String,
@@ -219,7 +219,7 @@ impl AccountEndpoints {
         }
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     pub fn install(&self, key: String, endpoint: ManagedAccountEndpoint) {
         self.request(|reply| Command::Install {
             key,
@@ -320,7 +320,7 @@ fn supervise(
                 }
                 let _ = reply.send(result);
             }
-            #[cfg(any(test, feature = "test-support"))]
+            #[cfg(test)]
             Ok(Command::Install {
                 key,
                 endpoint,

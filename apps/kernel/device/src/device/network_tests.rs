@@ -5,7 +5,9 @@ use super::test_bus::PrivateBus;
 use super::*;
 use crate::local::{WifiCommand, WifiNetwork, WifiSecurity, WifiState};
 use std::collections::{HashMap, VecDeque};
+#[cfg(test)]
 use std::path::PathBuf;
+#[cfg(test)]
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use zbus::object_server::SignalEmitter;

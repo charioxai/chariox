@@ -259,7 +259,7 @@ pub fn has_effective_git_exclude_rules(contents: &str) -> bool {
     })
 }
 
-struct ManifestMemoryBudget {
+pub struct ManifestMemoryBudget {
     used_bytes: usize,
 }
 

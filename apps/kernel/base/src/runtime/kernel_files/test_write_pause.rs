@@ -1,6 +1,7 @@
 //! A deterministic admitted-chunk pause for the real write-entry race regression.
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Mutex};
+#[cfg(test)]
 use std::time::Duration;
 use uuid::Uuid;
 
@@ -20,11 +21,13 @@ struct Hook {
 }
 static HOOK: Mutex<Option<Hook>> = Mutex::new(None);
 
+#[cfg(test)]
 pub struct Pause {
     id: Uuid,
     reached: mpsc::Receiver<()>,
     release: mpsc::Sender<()>,
 }
+#[cfg(test)]
 impl Pause {
     pub fn wait_until_admitted(&self) {
         self.reached
@@ -32,6 +35,7 @@ impl Pause {
             .expect("the original chunk is admitted");
     }
 }
+#[cfg(test)]
 impl Drop for Pause {
     fn drop(&mut self) {
         let mut hook = HOOK.lock().unwrap();
@@ -42,18 +46,22 @@ impl Drop for Pause {
     }
 }
 
+#[cfg(test)]
 pub fn pause(path: &Path, id: Uuid) -> Pause {
     at(path, id, Point::Admission)
 }
 
+#[cfg(test)]
 pub fn before_publication(path: &Path, id: Uuid) -> Pause {
     at(path, id, Point::Publication)
 }
 
+#[cfg(test)]
 pub fn before_staging_lock(path: &Path, id: Uuid) -> Pause {
     at(path, id, Point::BeforeStagingLock)
 }
 
+#[cfg(test)]
 fn at(path: &Path, id: Uuid, point: Point) -> Pause {
     let (reached, observed) = mpsc::channel();
     let (release, released) = mpsc::channel();

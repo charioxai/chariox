@@ -9,17 +9,17 @@ const APP_WAKE_CLOCK_RECHECK_MS: u64 = 30_000;
 const APP_WAKE_ERROR_RETRY_MS: u64 = 5_000;
 
 /// Wall-clock jump guard when a durable App wake is scheduled in the future.
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(test)]
 const SCHEDULED_APP_WAKE_RECHECK_MS: u64 = 5_000;
 /// Idle fallback recheck when no durable App wake is scheduled (`app_wake_changed`
 /// still wakes the scheduler immediately on any schedule mutation).
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(test)]
 const IDLE_APP_WAKE_RECHECK_MS: u64 = 30_000;
 /// Retry cadence when reading the next durable App wake transiently fails.
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(test)]
 const ERROR_APP_WAKE_RETRY_MS: u64 = 1_000;
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(test)]
 fn app_wake_wait_ms(next: Option<Result<Option<u64>, StateError>>, now: u64) -> Option<u64> {
     match next {
         Some(Ok(Some(due))) if due <= now => None,

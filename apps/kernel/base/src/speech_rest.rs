@@ -7,6 +7,10 @@ use tokio::time::Instant;
 
 pub const SOON: Duration = Duration::from_secs(5 * 60);
 /// "At once" still lets somebody who dictates come to the next sentence.
+#[cfg(any(
+    any(test, feature = "test-support"),
+    all(target_os = "linux", not(chariox_device_unsupported))
+))]
 const QUIET: Duration = Duration::from_secs(10);
 /// How often the machine is looked at while a model stays. Without a loaded model it is not looked at.
 const LOOK: Duration = Duration::from_secs(5);
@@ -23,8 +27,16 @@ const SETTLED: Duration = Duration::from_secs(5);
 ))]
 const LOOK_AGAIN: Duration = Duration::from_secs(30);
 /// Hotter than this, nothing stays loaded for later.
+#[cfg(any(
+    any(test, feature = "test-support"),
+    all(target_os = "linux", not(chariox_device_unsupported))
+))]
 const HOT_CELSIUS: f64 = 75.0;
 /// The models are only a convenience: they go long before anything else has to.
+#[cfg(any(
+    any(test, feature = "test-support"),
+    all(target_os = "linux", not(chariox_device_unsupported))
+))]
 const MEMORY_SHARE: u64 = 8;
 
 /// How long models stay after their last use.
@@ -32,9 +44,21 @@ const MEMORY_SHARE: u64 = 8;
 pub enum Rest {
     Soon,
     /// The person talks to the locked phone, and the next question must not wait for a model.
+    #[cfg(any(
+        any(test, feature = "test-support"),
+        all(target_os = "linux", not(chariox_device_unsupported))
+    ))]
     Kept,
+    #[cfg(any(
+        any(test, feature = "test-support"),
+        all(target_os = "linux", not(chariox_device_unsupported))
+    ))]
     AtOnce,
     /// Somebody talks right now; it is asked again.
+    #[cfg(any(
+        any(test, feature = "test-support"),
+        all(target_os = "linux", not(chariox_device_unsupported))
+    ))]
     InUse,
 }
 
@@ -67,6 +91,10 @@ pub fn load_in_order(
 }
 
 /// What decides about models that nobody uses at the moment.
+#[cfg(any(
+    any(test, feature = "test-support"),
+    all(target_os = "linux", not(chariox_device_unsupported))
+))]
 #[derive(Debug, Clone, Copy)]
 pub struct Machine {
     pub talks_while_locked: bool,
@@ -76,6 +104,10 @@ pub struct Machine {
     pub hottest_celsius: Option<f64>,
 }
 
+#[cfg(any(
+    any(test, feature = "test-support"),
+    all(target_os = "linux", not(chariox_device_unsupported))
+))]
 impl Machine {
     pub fn rest(&self) -> Rest {
         let short = self.memory_short || self.battery_low;
@@ -95,10 +127,18 @@ impl Machine {
 }
 
 /// Whether less than an eighth of this machine's memory is left. `false` where it does not say.
+#[cfg(any(
+    any(test, feature = "test-support"),
+    all(target_os = "linux", not(chariox_device_unsupported))
+))]
 pub fn memory_is_short() -> bool {
     std::fs::read_to_string("/proc/meminfo").is_ok_and(|text| is_short(&text))
 }
 
+#[cfg(any(
+    any(test, feature = "test-support"),
+    all(target_os = "linux", not(chariox_device_unsupported))
+))]
 fn is_short(meminfo: &str) -> bool {
     let kib = |key: &str| {
         meminfo.lines().find_map(|line| {
@@ -121,6 +161,10 @@ pub struct ModelRest(OnceLock<Box<dyn Fn() -> Rest + Send + Sync>>);
 
 impl ModelRest {
     /// The first rule stays.
+    #[cfg(any(
+        any(test, feature = "test-support"),
+        all(target_os = "linux", not(chariox_device_unsupported))
+    ))]
     pub fn follow(&self, rule: impl Fn() -> Rest + Send + Sync + 'static) {
         let _ = self.0.set(Box::new(rule));
     }
@@ -133,8 +177,20 @@ impl ModelRest {
             let left = |stays: Duration| stays.saturating_sub(last_use.elapsed());
             let wait = match rest {
                 Rest::Soon => left(SOON).min(LOOK),
+                #[cfg(any(
+                    any(test, feature = "test-support"),
+                    all(target_os = "linux", not(chariox_device_unsupported))
+                ))]
                 Rest::Kept => LOOK,
+                #[cfg(any(
+                    any(test, feature = "test-support"),
+                    all(target_os = "linux", not(chariox_device_unsupported))
+                ))]
                 Rest::AtOnce => left(QUIET),
+                #[cfg(any(
+                    any(test, feature = "test-support"),
+                    all(target_os = "linux", not(chariox_device_unsupported))
+                ))]
                 Rest::InUse => LOOK,
             };
             if wait.is_zero() {

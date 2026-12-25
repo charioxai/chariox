@@ -29,13 +29,13 @@ pub use catalog::claude_provider_catalog_cached;
 use catalog::CLAUDE_HEADLESS_PROVIDER_ID;
 pub use catalog_cache::invalidate_claude_account_catalog;
 use launch_args::claude_launch_args;
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(test)]
 pub fn launch_args_for_test(request: &LaunchProviderRequest) -> Vec<String> {
     claude_launch_args(request).expect("Claude args should build")
 }
 pub use launch_args::{claude_args_with_execution_config, normalized_claude_model};
-#[cfg(any(test, feature = "test-support"))]
-pub use mcp_config::CLAUDE_MCP_CONFIG_PLACEHOLDER;
+#[cfg(test)]
+pub(crate) use mcp_config::CLAUDE_MCP_CONFIG_PLACEHOLDER;
 pub use mcp_config::CLAUDE_RUNTIME_MCP_SERVER;
 pub use mcp_config::{materialize_runtime_claude_mcp_config, ClaudeMcpConfigFile};
 pub use native_tui::{
@@ -419,7 +419,7 @@ pub fn prepare_claude_launch_state(
     Ok(trusted_workspace.filter(|_| change.trusted))
 }
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(test)]
 fn ensure_claude_headless_onboarding_state(
     request: Option<&LaunchProviderRequest>,
 ) -> Result<(), DaemonError> {
@@ -453,7 +453,7 @@ fn update_claude_state(
     })
 }
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(test)]
 pub fn ensure_claude_headless_onboarding_state_at(state_path: &Path) -> Result<(), DaemonError> {
     state_file::update(state_path, &ClaudeStateUpdate::onboarding_only()).map(|_| ())
 }

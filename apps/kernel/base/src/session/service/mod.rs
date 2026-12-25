@@ -241,7 +241,7 @@ pub struct WorkflowMissingOutputFailure {
 }
 
 #[derive(Debug, Clone)]
-struct WorkflowCompletionContext {
+pub struct WorkflowCompletionContext {
     workflow_run: WorkflowRun,
     source_node_run: WorkflowNodeRun,
     workflow: WorkflowDefinition,

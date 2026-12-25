@@ -174,16 +174,13 @@ mod vault_use;
 mod visual;
 mod visual_preview;
 pub(crate) mod voice_slices_tools;
-pub(crate) use agent_process_watch::{WatchedHandover, WatchedProcessTransfer};
+pub(crate) use agent_process_watch::WatchedHandover;
 pub(crate) use call_read::CALL_TEXT_ROW;
-pub(crate) use call_room::room_keeps;
 pub(crate) use card_action_state::APPROVE_CHOICE_ID;
 #[cfg(test)]
 pub(crate) use critical_approval_passkey::critical_approval_audit_payload;
-pub(crate) use jobs::JobHandover;
 #[cfg(test)]
 pub(crate) use sudo::leased::LEASED_SUDO_PEER_PROTOCOL_VERSION;
-pub(crate) use sudo::SudoWindowProjection;
 #[cfg(test)]
 pub(crate) use sudo::SUDO_WINDOW_LENGTH_FOR_TEST;
 pub(crate) use sudo::{
@@ -191,7 +188,6 @@ pub(crate) use sudo::{
 };
 pub(crate) use sudo::{sudo_arguments, LimitGrant, RequestedRaise};
 mod passkey_prompts;
-pub(crate) use passkey_prompts::INTERACTION_CLOSED;
 #[cfg(test)]
 pub(crate) use passkey_prompts::PASSKEY_ALREADY_ANSWERED;
 mod address_book;
@@ -804,10 +800,6 @@ mod agent_profile_owned_state;
 mod agent_profile_turn_end;
 mod agent_release_notes;
 mod agent_settings_change;
-pub(crate) use agent_settings_change::{
-    can_relaunch_run_with_held_credential, run_eligible_for_mid_turn_settings_swap,
-    run_profile_is_stale_for_agent,
-};
 mod agent_settings_swap_runtime;
 #[cfg(test)]
 mod agent_trigger_address_tests;
@@ -923,10 +915,9 @@ pub(in crate::runtime) use provider_login_state::{
     ProviderAuthProcessOperation, ProviderLoginProcessBackend, ProviderLoginProcessRecord,
     ProviderLoginProcessStore, PROVIDER_LOGIN_TIMEOUT_MS,
 };
+mod claude_trust_card;
 mod provider_history_runtime;
 mod provider_mcp_continuation_runtime;
-pub(crate) use provider_mcp_continuation_runtime::arms_catalog_reload;
-mod claude_trust_card;
 mod provider_mcp_task_continuation_runtime;
 mod provider_output_pump_runtime;
 mod provider_output_runtime;
@@ -974,10 +965,7 @@ mod runtime_interaction_owned_state;
 #[cfg(test)]
 pub(crate) use runtime_interaction_owned_state::access_popup_copy_for_tests;
 pub(crate) use runtime_interaction_owned_state::interaction_waits;
-pub(crate) use runtime_interaction_owned_state::{
-    antigravity_native_permission_card, antigravity_native_question_card, InteractionSurface,
-    LiveRoomInteraction,
-};
+pub(crate) use runtime_interaction_owned_state::InteractionSurface;
 mod account_join_state;
 mod browser_input_log;
 mod browser_region_card;
@@ -1007,7 +995,7 @@ mod slice_runtime_state;
 pub(crate) use kernel_restart_gate::restart_refused;
 mod vault_owner_gate;
 mod vault_secret_request;
-pub(crate) use vault_secret_request::{SecretRequest, VAULT_SECRET_OPERATION};
+pub(crate) use vault_secret_request::VAULT_SECRET_OPERATION;
 pub(crate) mod agent_install;
 mod vault_carry_hold;
 mod vault_creation;
@@ -1046,7 +1034,6 @@ mod call_read;
 mod call_room;
 mod call_text_lock;
 mod call_texts;
-pub(crate) use call_texts::is_started_for_a_guest;
 mod call_tools;
 mod call_voice_notice;
 pub(crate) mod calls_runtime;
@@ -1084,7 +1071,6 @@ mod provider_turn_adoption;
 mod saving_stopped_tests;
 mod skills_catalog_runtime;
 mod voice_runtime;
-pub(crate) use skills_catalog_runtime::control_capabilities;
 pub(crate) use voice_runtime::PromptAnswer;
 mod skills_dispatch;
 mod skills_installed_inventory;
@@ -2364,9 +2350,7 @@ mod turn_start_waits;
 #[cfg(test)]
 mod workflow_blocked_claim_retry_tests;
 // MD-3: typed internal seam for display integration; public protocol remains coordinator-owned.
-pub(crate) use kernel_browser_runtime::{
-    listed_once_loaded, KernelBrowserDisplayRequest, KernelBrowserPushCredit,
-};
+pub(crate) use kernel_browser_runtime::{KernelBrowserDisplayRequest, KernelBrowserPushCredit};
 
 #[cfg(test)]
 type DiskVolumeProbe = fn(&std::path::Path) -> Option<(u64, u64, u64)>;

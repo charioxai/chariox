@@ -582,7 +582,7 @@ pub fn cleanup_development_context_publication(
     Ok(())
 }
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(test)]
 pub fn import_development_context_with_budgets(
     request: DevelopmentContextImportRequest,
     maximum_project_checkout_bytes: u64,
@@ -1722,7 +1722,7 @@ fn cleanup_materialization_transaction(staging_root: &Path) -> Result<(), Daemon
     sync_directory(&transaction.materialization_root)
 }
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(test)]
 pub fn test_recover_pending_materialization_after_rename(
     staging_root: &Path,
     source: &Path,
@@ -1753,7 +1753,7 @@ pub fn test_recover_pending_materialization_after_rename(
     cleanup_materialization_transaction(staging_root)
 }
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(test)]
 pub fn test_roll_back_unit_root(staging_root: &Path, unit_root: &Path) -> Result<(), DaemonError> {
     let transaction = MaterializationTransaction {
         materialization_root: unit_root.to_path_buf(),
@@ -1771,7 +1771,7 @@ pub fn test_roll_back_unit_root(staging_root: &Path, unit_root: &Path) -> Result
     cleanup_materialization_transaction(staging_root)
 }
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(test)]
 pub fn test_reject_replaced_materialization(
     staging_root: &Path,
     source: &Path,

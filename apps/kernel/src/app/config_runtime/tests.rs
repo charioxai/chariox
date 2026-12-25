@@ -1,4 +1,3 @@
-use super::*;
 use crate::app::DaemonApp;
 use crate::error::DaemonError;
 

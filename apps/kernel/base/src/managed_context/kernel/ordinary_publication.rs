@@ -44,7 +44,7 @@ struct EntryIdentity {
     tree_sha256: String,
 }
 
-#[cfg(any(any(test, feature = "test-support"), not(unix)))]
+#[cfg(any(test, not(unix)))]
 pub fn record_ordinary_entries(
     staging: &Path,
     home: &Path,

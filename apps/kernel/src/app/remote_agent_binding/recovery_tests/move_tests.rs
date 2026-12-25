@@ -1,6 +1,5 @@
 use super::*;
 use crate::app::DaemonApp;
-use crate::app::DaemonAppUpperExt as _;
 use crate::config::DaemonConfig;
 use crate::error::DaemonError;
 use chariox_relay::protocol::ClientTarget;

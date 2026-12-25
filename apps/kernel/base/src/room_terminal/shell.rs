@@ -111,7 +111,7 @@ fn account_shell() -> Option<String> {
 
 pub const MACOS_CLIPBOARD_NOTICE_ENV: &str = "CHARIOX_MACOS_CLIPBOARD_NOTICE";
 
-#[cfg(any(target_os = "macos", any(test, feature = "test-support")))]
+#[cfg(any(target_os = "macos", test))]
 pub fn macos_clipboard_unavailable_notice(session_type: Option<&str>) -> Option<String> {
     let session = session_type
         .map(str::trim)

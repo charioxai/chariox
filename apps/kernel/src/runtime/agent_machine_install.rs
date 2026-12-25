@@ -15,7 +15,6 @@ use crate::managed_context::outbound_service::{
 use crate::runtime::state::KernelRuntimeState;
 
 /// A kernel that advertises this starts the install of its owner's logins on a machine it acquires.
-pub(crate) use chariox_kernel_base::boundary_constants::AGENT_MACHINE_INSTALL_CAPABILITY;
 
 const AWAITING_CONTEXT: &str = "awaiting_context";
 const READY_STATE: &str = "ready";

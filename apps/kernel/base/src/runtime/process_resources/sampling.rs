@@ -6,17 +6,17 @@ use std::collections::BTreeMap;
 #[cfg(target_os = "linux")]
 const IDLE_PROC_CACHE_TTL: std::time::Duration = std::time::Duration::from_millis(500);
 
-#[cfg(all(any(test, feature = "test-support"), target_os = "linux"))]
+#[cfg(all(test, target_os = "linux"))]
 pub fn reset_idle_proc_cache_for_test() {
     proc_table::reset_idle_proc_cache_for_test();
 }
 
-#[cfg(all(any(test, feature = "test-support"), target_os = "linux"))]
+#[cfg(all(test, target_os = "linux"))]
 pub fn idle_stat_reads_for_test() -> usize {
     proc_table::idle_stat_reads_for_test()
 }
 
-#[cfg(all(any(test, feature = "test-support"), target_os = "linux"))]
+#[cfg(all(test, target_os = "linux"))]
 pub fn sample_cached_pids_for_test(
     pids: &[u32],
     max_age: std::time::Duration,
@@ -26,8 +26,8 @@ pub fn sample_cached_pids_for_test(
 
 #[cfg(target_os = "linux")]
 mod proc_table;
-#[cfg(all(any(test, feature = "test-support"), target_os = "linux"))]
-pub use proc_table::table_reads;
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) use proc_table::table_reads;
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 pub struct ProcessSample {
@@ -1424,6 +1424,7 @@ pub mod table_failure {
         };
     }
 
+    #[cfg(test)]
     pub fn hits(root: u32) -> usize {
         ERRNO
             .lock()

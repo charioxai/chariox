@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, ChildStdout, Stdio};
@@ -106,10 +106,11 @@ const CONTROLLER_COMMAND_TIMEOUT_ENV: &str = "CHARIOX_BROWSER_CONTROLLER_COMMAND
 pub(crate) const CONTROLLER_RESTARTED_BEFORE_OPERATION: &str =
     "browser controller restarted before the operation; reconcile and retry with fresh references";
 
+#[cfg(test)]
+pub(crate) use chariox_kernel_base::runtime::browser_controller_wire::BrowserControllerTabSnapshot;
 pub(crate) use chariox_kernel_base::runtime::browser_controller_wire::{
     BrowserControllerBrowserSnapshot, BrowserControllerProcessSnapshot,
     BrowserControllerProcessState, BrowserControllerReconciliation,
-    BrowserControllerResourceInventory, BrowserControllerTabSnapshot, BrowserControllerViewport,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]

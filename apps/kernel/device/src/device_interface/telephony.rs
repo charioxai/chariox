@@ -4,15 +4,12 @@
 //! Telephony and SMS served by a pack program: the kernel's [`ModemBackend`] and [`SmsBackend`] over device
 //! service v1.
 
-use super::wire::services::{sms, telephony};
+use super::wire::services::telephony;
 use super::PackClient;
 use crate::calls::{
     ModemBackend, ModemCall, ModemCallDirection, ModemCallState, ModemFuture, ModemInfo,
 };
 use crate::error::DaemonError;
-use crate::messages::sms_backend::{
-    ModemSmsItem, ModemSmsStatus, SmsBackend, SmsFuture, SmsSignal,
-};
 use serde_json::json;
 
 /// What a telephony event means for the calls service.
@@ -207,5 +204,3 @@ impl ModemBackend for SocketModemBackend {
         })
     }
 }
-
-pub use super::SocketSmsBackend;

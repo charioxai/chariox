@@ -16,7 +16,7 @@ const TREE_WALK_DEADLINE: std::time::Duration = std::time::Duration::from_secs(6
 const ARCHIVE_OVERHEAD_BYTES: u64 = 16 * 1024 * 1024;
 const ARCHIVE_OVERHEAD_PERCENT: u64 = 5;
 const ARCHIVE_ENTRY_OVERHEAD_BYTES: u64 = 8 * 1024;
-#[cfg(any(any(test, feature = "test-support"), windows))]
+#[cfg(any(test, windows))]
 const WINDOWS_DISK_ADMISSION_LOCK_NAME: &str = r"Global\CharioxDockerDiskAdmission";
 static PROCESS_DISK_ADMISSION_LOCK: Mutex<()> = Mutex::new(());
 
@@ -25,7 +25,7 @@ thread_local! {
     static TEST_DISK_ADMISSION_PATH: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
 }
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(test)]
 pub fn with_test_disk_admission_lock_path<T>(path: &Path, operation: impl FnOnce() -> T) -> T {
     struct Restore(Option<PathBuf>);
     impl Drop for Restore {
@@ -408,15 +408,10 @@ fn disk_admission_lock_path() -> PathBuf {
 }
 
 #[cfg(windows)]
-fn acquire_disk_admission_lock() -> Result<DiskAdmissionLock, DaemonError> {
-    use std::ptr;
-    use windows_sys::Win32::Foundation::{CloseHandle, WAIT_ABANDONED, WAIT_OBJECT_0};
-    use windows_sys::Win32::System::Threading::{CreateMutexW, WaitForSingleObject, INFINITE};
-
-    let mut name = windows_disk_admission_lock_name_wide();
+fn disk_admission_lock_name_wide() -> Vec<u16> {
     #[cfg(any(test, feature = "test-support"))]
     if crate::is_test_harness() {
-        name = format!(
+        return format!(
             "Local\\CharioxDockerDiskAdmissionTest-{}",
             std::process::id()
         )
@@ -424,6 +419,16 @@ fn acquire_disk_admission_lock() -> Result<DiskAdmissionLock, DaemonError> {
         .chain(std::iter::once(0))
         .collect();
     }
+    windows_disk_admission_lock_name_wide()
+}
+
+#[cfg(windows)]
+fn acquire_disk_admission_lock() -> Result<DiskAdmissionLock, DaemonError> {
+    use std::ptr;
+    use windows_sys::Win32::Foundation::{CloseHandle, WAIT_ABANDONED, WAIT_OBJECT_0};
+    use windows_sys::Win32::System::Threading::{CreateMutexW, WaitForSingleObject, INFINITE};
+
+    let name = disk_admission_lock_name_wide();
     let handle = unsafe { CreateMutexW(ptr::null(), 0, name.as_ptr()) };
     if handle.is_null() {
         return Err(disk_measurement_error(&format!(
@@ -445,12 +450,12 @@ fn acquire_disk_admission_lock() -> Result<DiskAdmissionLock, DaemonError> {
     }
 }
 
-#[cfg(any(any(test, feature = "test-support"), windows))]
+#[cfg(any(test, windows))]
 fn windows_disk_admission_lock_name() -> &'static str {
     WINDOWS_DISK_ADMISSION_LOCK_NAME
 }
 
-#[cfg(any(any(test, feature = "test-support"), windows))]
+#[cfg(any(test, windows))]
 fn windows_disk_admission_lock_name_wide() -> Vec<u16> {
     windows_disk_admission_lock_name()
         .encode_utf16()

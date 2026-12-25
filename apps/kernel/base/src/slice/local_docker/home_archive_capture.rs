@@ -325,7 +325,7 @@ std::thread_local! {
     static TEST_PROGRESS_TIMEOUT: std::cell::Cell<Option<Duration>> = const { std::cell::Cell::new(None) };
 }
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(test)]
 fn with_test_progress_timeout<T>(timeout: Duration, operation: impl FnOnce() -> T) -> T {
     struct Reset(Option<Duration>);
     impl Drop for Reset {

@@ -11,7 +11,7 @@ mod health;
 mod transfer;
 pub(crate) use context::CapabilityRuntimeStore;
 use health::spawn_capability;
-pub(crate) use health::{CapabilityExecutorHealthSnapshot, CapabilityExecutorHealthStore};
+pub(crate) use health::CapabilityExecutorHealthStore;
 use transfer::store_transferred_file;
 
 pub(crate) async fn execute_capability_request(

@@ -104,7 +104,7 @@ impl Budget {
         }
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     pub fn path(&self) -> &Path {
         &self.path
     }

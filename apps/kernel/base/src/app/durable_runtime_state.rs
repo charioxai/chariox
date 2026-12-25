@@ -1,6 +1,6 @@
 mod replay;
 pub use replay::check_durable_replay;
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(test)]
 use replay::DurableRestoreDiagnostics;
 use replay::ReplayState;
 

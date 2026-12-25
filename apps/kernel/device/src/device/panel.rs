@@ -75,7 +75,11 @@ struct Slot {
 
 pub struct Panels {
     /// When this kernel started: with a slot's count it marks a state no other run shares.
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(all(
+        any(test, feature = "test-support"),
+        target_os = "linux",
+        not(chariox_device_unsupported)
+    ))]
     started_at_ms: u64,
     slots: [Slot; Followed::COUNT],
 }
@@ -83,7 +87,11 @@ pub struct Panels {
 impl Panels {
     pub fn new() -> Self {
         Self {
-            #[cfg(any(test, feature = "test-support"))]
+            #[cfg(all(
+                any(test, feature = "test-support"),
+                target_os = "linux",
+                not(chariox_device_unsupported)
+            ))]
             started_at_ms: crate::session::unix_epoch_ms(),
             slots: std::array::from_fn(|_| Slot {
                 changes: watch::channel(0).0,
@@ -169,7 +177,11 @@ impl Panels {
 
     /// A mark of `followed` that moves with every change said for it and is never the mark of
     /// another run of the kernel.
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(all(
+        any(test, feature = "test-support"),
+        target_os = "linux",
+        not(chariox_device_unsupported)
+    ))]
     pub fn mark(&self, followed: Followed) -> String {
         let count = *self.slots[followed.index()].changes.borrow();
         format!("{}-{count}", self.started_at_ms)

@@ -4,7 +4,7 @@ mod stdio;
 mod streamable_http;
 
 use std::collections::BTreeMap;
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(test)]
 use std::io::{Read, Write};
 
 use crate::error::DaemonError;

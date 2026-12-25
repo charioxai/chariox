@@ -1124,10 +1124,6 @@ fn kernel_browser_main_spec() -> RuntimeToolSpec {
     }
 }
 
-/// Whether this tool is in an agent's catalog only once the agent used `chariox.load_kernel_browser`
-/// or `chariox.load_kernel_computer`: the agent asked for it, so its run lists it at once.
-pub(crate) use chariox_kernel_base::boundary_helpers::listed_once_loaded;
-
 #[cfg(test)]
 pub(super) fn all_kernel_browser_tool_specs_for_test() -> Vec<RuntimeToolSpec> {
     vec![

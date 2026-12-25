@@ -1,13 +1,12 @@
-use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use zeroize::Zeroizing;
 
 use crate::error::DaemonError;
+#[cfg(test)]
+use crate::local::deployment_credential_enrollment_service_subject;
 use crate::local::{
-    deployment_credential_enrollment_interaction_id,
-    deployment_credential_enrollment_service_subject, ArmDeploymentCredentialEnrollmentRequest,
+    deployment_credential_enrollment_interaction_id, ArmDeploymentCredentialEnrollmentRequest,
     CredentialEnrollmentCallback, CredentialEnrollmentInteractionStatus, LocalDaemonResponse,
     RequestCredentialEnrollmentInteractionRequest,
 };
@@ -18,8 +17,6 @@ use crate::session::{
     RuntimeInteractionCustomChoice, RuntimeInteractionKind, RuntimeInteractionLevel,
 };
 
-const ARM_TTL_MS: u64 = 5 * 60 * 1_000;
-const MAX_ARM_ENTRIES: usize = 128;
 const DEFAULT_INTERACTION_TIMEOUT_SEC: u64 = 5 * 60;
 const MAX_INTERACTION_TIMEOUT_SEC: u64 = 10 * 60;
 const MAX_IDENTIFIER_BYTES: usize = 256;

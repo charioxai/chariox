@@ -12,7 +12,7 @@ use rusqlite::{Connection, OpenFlags};
 use serde_json::Value;
 
 use crate::local::{ExternalProviderSessionCapabilities, ExternalProviderSessionRecord};
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(test)]
 use crate::provider::ExternalProviderObservationPolicy;
 use crate::provider::{
     clean_observed_turn_text, clean_provider_prompt, observed_role, text_from_content,

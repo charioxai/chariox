@@ -2,7 +2,7 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::process::Stdio;
 use std::sync::OnceLock;
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(test)]
 use std::time::Duration;
 
 use super::super::codex_client::{codex_endpoint_is_healthy, CODEX_ENDPOINT_STARTUP_TIMEOUT};

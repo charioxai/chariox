@@ -1,5 +1,3 @@
-pub(crate) use chariox_kernel_base::boundary_types::RelayRegistrationSource;
-
 #[cfg(test)]
 use crate::app::DaemonApp;
 #[cfg(test)]

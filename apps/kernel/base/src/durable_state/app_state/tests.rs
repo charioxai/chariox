@@ -1,22 +1,9 @@
 use super::test_fixtures::*;
 use super::*;
-use crate::durable_state::{
-    app_installation_staging::AppVerifiedInstallationMutation,
-    app_publishers::AppPublisherMutation,
-    apps::{AppRegistryMutation, AppRegistryOutcome},
-};
-use chariox_app_package::{pack, verify, Limits, Manifest, TrustedPublisher, VerificationPolicy};
-use chariox_app_runtime::{
-    app_catalog::AppCatalog,
-    installation::{
-        CapabilityApproval, CapabilityDecision, InstallationRegistry, VerifiedInstallCandidate,
-    },
-    managed_state::StateWrite,
-    publisher_trust::TrustDecision,
-};
-use ed25519_dalek::SigningKey;
+use crate::durable_state::app_publishers::AppPublisherMutation;
+use chariox_app_runtime::{managed_state::StateWrite, publisher_trust::TrustDecision};
 use serde_json::json;
-use std::{collections::BTreeMap, path::PathBuf, time::Duration};
+use std::time::Duration;
 
 /// Row 961 review P1: only an App whose active release is signed by a publisher key the kernel
 /// pinned itself (a built-in) counts as trusted for egress such as loading remote images; an App

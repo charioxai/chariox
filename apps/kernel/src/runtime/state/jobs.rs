@@ -74,8 +74,6 @@ pub(super) use transcript_row::is_job_launch_snapshot;
 pub(super) const KIND: &str = "job";
 const TAIL_BYTES: usize = 64 * 1024;
 
-pub(crate) use handover::JobHandover;
-
 struct Pending {
     state: KernelRuntimeState,
     record: Record,

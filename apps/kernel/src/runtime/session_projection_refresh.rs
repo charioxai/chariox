@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use tokio::sync::Mutex;
@@ -6,8 +5,10 @@ use tokio::sync::Mutex;
 use crate::app::DaemonApp;
 use crate::error::DaemonError;
 use crate::local::{LocalDaemonRequest, LocalDaemonResponse};
+#[cfg(test)]
+use crate::runtime::projection::AgentRuntimeActivity;
 use crate::runtime::projection::{
-    publish_session_runtime_projection, AgentRuntimeActivity, AgentRuntimeProjectionStore,
+    publish_session_runtime_projection, AgentRuntimeProjectionStore,
     ProviderProcessProjectionStore, ProviderRunProjectionStore, SessionStateProjectionStore,
 };
 use crate::runtime::provider_launch_executor::ProviderLaunchPendingTracker;

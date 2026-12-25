@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 pub mod catalog;
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(test)]
 mod catalog_tests;
 mod environment;
 pub mod frontmatter;

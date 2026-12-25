@@ -7,6 +7,7 @@ use std::process::Child;
 use std::process::ExitStatus;
 use std::time::Instant;
 
+#[cfg_attr(any(test, feature = "test-support"), derive(Debug))]
 pub struct CompilerProcessOutput {
     pub status: ExitStatus,
     pub stdout: Vec<u8>,

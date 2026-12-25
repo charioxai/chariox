@@ -306,8 +306,8 @@ fn storage(error: rusqlite::Error) -> DaemonError {
 #[cfg(test)]
 mod tests;
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(test)]
 use super::notification_target::encode;
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(test)]
 use crate::{runtime::app_operation_budget::AppOperationStopped, session::SessionService};

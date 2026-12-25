@@ -180,7 +180,7 @@ pub(crate) trait DaemonAppUpperExt {
     fn calls(&self) -> Arc<crate::calls::CallService>;
     fn device_services(&self) -> Arc<crate::device::DeviceServices>;
     fn voice(&self) -> Arc<crate::voice::VoiceService>;
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux", not(chariox_device_unsupported)))]
     fn set_device_services(&mut self, device: Arc<crate::device::DeviceServices>);
     #[cfg(test)]
     fn ensure_prompt_provider_run_for_agent(
@@ -247,7 +247,7 @@ impl DaemonAppUpperExt for DaemonApp {
             .expect("DaemonApp voice_slot must be VoiceService in chariox-kernel")
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux", not(chariox_device_unsupported)))]
     fn set_device_services(&mut self, device: Arc<crate::device::DeviceServices>) {
         self.set_device_slot(device);
     }

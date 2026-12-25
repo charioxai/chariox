@@ -141,14 +141,14 @@ impl StdioMcpSupervisor {
             .collect()
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     pub fn stop_all(&mut self) {
         self.processes.clear();
         self.closed_provider_run_ids.clear();
         self.closed_session_ids.clear();
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     pub fn process_count(&self) -> usize {
         self.processes.len()
     }

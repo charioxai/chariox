@@ -2343,7 +2343,7 @@ impl ProcessDomain {
         self.released = self.stop.send(WatchCommand::Release).is_ok();
     }
     /// Records a hold as the watch does once it has signalled the workload.
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     fn record_frozen_for_test(&self, pid: u32) {
         self.state
             .lock()
@@ -2352,7 +2352,7 @@ impl ProcessDomain {
             .insert(pid, (1, "job".into()));
     }
     /// Queues a hold of the workload as memory exhaustion would.
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     fn freeze_for_test(&self, pid: u32) {
         let _ = self.stop.send(WatchCommand::ExhaustFreeze {
             pid,

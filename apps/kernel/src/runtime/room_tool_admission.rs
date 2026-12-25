@@ -3,9 +3,11 @@
 //! MP-08 / MP-11: shared room admission and the subtree control policy.
 use crate::error::DaemonError;
 
+#[cfg(test)]
+pub(crate) use chariox_kernel_base::runtime::room_tool_admission::REFUSED_CODE;
 pub(crate) use chariox_kernel_base::runtime::room_tool_admission::{
     denied, in_subtree, is_public_code, owns_object, resolve_agent, retry_later, self_or_below,
-    workflow_execution_target, workflow_node, REFUSED_CODE, RETRY_CODE,
+    workflow_execution_target, workflow_node, RETRY_CODE,
 };
 
 /// PR1 admits only room commands. Later capability/sudo PRs expand the typed policy.

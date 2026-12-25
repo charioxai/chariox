@@ -658,7 +658,7 @@ fn provider_tool_delta_gate(
     GATE.get_or_init(|| Mutex::new(BTreeMap::new()))
 }
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(test)]
 fn reset_provider_tool_delta_gate_for_tests() {
     provider_tool_delta_gate()
         .lock()
@@ -666,7 +666,7 @@ fn reset_provider_tool_delta_gate_for_tests() {
         .clear();
 }
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(test)]
 fn provider_tool_delta_test_lock() -> &'static Mutex<()> {
     static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
     LOCK.get_or_init(|| Mutex::new(()))

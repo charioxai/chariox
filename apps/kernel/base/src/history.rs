@@ -699,7 +699,7 @@ struct OperationalHistoryWriterHealth {
     max_batch_records: AtomicU64,
 }
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct OperationalHistoryWriterHealthSnapshot {
     committed_batches: u64,
@@ -1373,7 +1373,7 @@ impl OperationalHistoryStore {
         self.append_many(std::slice::from_ref(event))
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     fn writer_health_snapshot(&self) -> OperationalHistoryWriterHealthSnapshot {
         OperationalHistoryWriterHealthSnapshot {
             committed_batches: self.writer.health.committed_batches.load(Ordering::Acquire),

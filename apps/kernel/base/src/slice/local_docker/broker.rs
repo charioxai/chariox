@@ -948,14 +948,14 @@ impl DockerCommand {
     }
 }
 
-#[cfg(all(any(test, feature = "test-support"), unix))]
+#[cfg(all(test, unix))]
 pub fn broker_stream_is_close_on_exec(stream: &UnixStream) -> bool {
     use std::os::fd::AsRawFd;
     let flags = unsafe { libc::fcntl(stream.as_raw_fd(), libc::F_GETFD) };
     flags >= 0 && flags & libc::FD_CLOEXEC != 0
 }
 
-#[cfg(all(any(test, feature = "test-support"), unix))]
+#[cfg(all(test, unix))]
 pub fn mark_broker_stream_close_on_exec(stream: &UnixStream) -> io::Result<()> {
     use std::os::fd::AsRawFd;
     set_close_on_exec(stream.as_raw_fd())

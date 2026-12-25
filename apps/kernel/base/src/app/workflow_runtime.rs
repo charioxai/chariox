@@ -363,7 +363,7 @@ impl DaemonApp {
         }
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     fn invoke_queued_workflow_prompt(
         &mut self,
         session_id: &str,

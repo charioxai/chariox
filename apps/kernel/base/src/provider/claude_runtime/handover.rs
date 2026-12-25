@@ -186,7 +186,7 @@ thread_local! {
     static WAKE_PAIRS_BEFORE_FAILURE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(test)]
 pub fn with_second_wake_failure<T>(run: impl FnOnce() -> T) -> T {
     struct Reset;
     impl Drop for Reset {

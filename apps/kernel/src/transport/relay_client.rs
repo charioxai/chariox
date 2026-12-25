@@ -42,7 +42,6 @@ mod connected_relays;
 mod connection_config;
 mod connection_state;
 mod connector;
-pub(crate) use connector::relay_refusal;
 mod daemon_requests;
 #[cfg(test)]
 pub(crate) use daemon_requests::{forwarded_answer, forwarded_answer_asked, MAX_REPLY_BYTES};
@@ -127,7 +126,7 @@ pub use peer_client::{
     send_peer_request_via_temporary_connection,
     send_peer_request_via_temporary_connection_with_timeout, LEASED_PROMPT_SUBMIT_RESPONSE_TIMEOUT,
 };
-pub(crate) use peer_direct::{PEER_DIRECT_AMBIGUOUS_CODE, PEER_DIRECT_DISCONNECTED_CODE};
+pub(crate) use peer_direct::PEER_DIRECT_DISCONNECTED_CODE;
 use peer_events::{handle_daemon_peer_event, pump_leased_projection_events};
 use peer_requests::handle_daemon_peer_request;
 #[cfg(test)]

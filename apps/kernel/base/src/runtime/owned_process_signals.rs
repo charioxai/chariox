@@ -22,7 +22,7 @@ pub struct OwnedProcessSignals {
     owned: BTreeMap<u32, String>,
     claim: Claim,
     /// Set once retirement has stopped anything: from then on no member is handed off.
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     retiring: bool,
 }
 
@@ -74,7 +74,7 @@ impl ProcessWitness {
                 marker: self.marker,
                 unmarked: Default::default(),
             },
-            #[cfg(any(test, feature = "test-support"))]
+            #[cfg(test)]
             retiring: false,
         }
     }
@@ -202,7 +202,7 @@ impl OwnedProcessSignals {
                 marker: claim.map(|claim| format!("{CLAIM_VARIABLE}={claim}").into_bytes()),
                 unmarked: Default::default(),
             },
-            #[cfg(any(test, feature = "test-support"))]
+            #[cfg(test)]
             retiring: false,
         };
         guard.refresh_from(&rows);
@@ -279,7 +279,7 @@ impl OwnedProcessSignals {
         }
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     fn release_detached_from(&mut self, rows: &[ProcessIdentity]) -> io::Result<()> {
         // A member retirement may have stopped stays its to end, even if it is orphaned since.
         if self.retiring {
@@ -394,7 +394,7 @@ impl OwnedProcessSignals {
     /// The teardown deadline fallback, from the retained identities alone: each member is read
     /// by its own birth, and only one confirmed stopped is killed. A member still running gets
     /// SIGSTOP and, like one that cannot be read or signalled, is returned unresolved.
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     fn end_retained_with(
         &self,
         mut state: impl FnMut(u32, &str) -> io::Result<Option<bool>>,
@@ -430,7 +430,7 @@ impl OwnedProcessSignals {
     /// birth and a following read admits no new member: a stopped tree cannot fork, so no child
     /// is missed. Stops just sent are read back once; Ok(false) when that read still finds a
     /// member running, and nothing was killed.
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     fn retire_with(
         &mut self,
         mut inspect: impl FnMut() -> io::Result<Vec<ProcessIdentity>>,
@@ -557,7 +557,7 @@ impl OwnedProcessSignals {
         Ok(())
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     fn end_claimed_tree_with(
         claim: &str,
         leader: Option<(u32, &str)>,
@@ -613,6 +613,7 @@ impl OwnedProcessSignals {
                 .map(|leader| leader.pid),
             owned,
             claim: Claim::default(),
+            #[cfg(test)]
             retiring: false,
         };
         guard.kill_owned_with(inspect, send)?;
@@ -793,7 +794,7 @@ fn process_exists(pid: u32) -> bool {
 /// What a failed `KERN_PROCARGS2` read says about the process. macOS answers EINVAL both for a
 /// process that has just exited and for one it will not describe, so EINVAL means gone only when
 /// the process no longer exists; a zombie still exists and stays unreadable.
-#[cfg(any(target_os = "macos", any(test, feature = "test-support")))]
+#[cfg(any(target_os = "macos", test))]
 fn procargs2_failure(
     error: io::Error,
     process_exists: impl FnOnce() -> bool,
@@ -815,7 +816,7 @@ fn read_environment(_: u32) -> io::Result<Option<Vec<u8>>> {
 /// The buffer is the argument count (a native `i32`), the executable path, NUL padding, that
 /// many arguments, then the environment strings. A last entry cut short by the kernel's size
 /// limit is dropped; a buffer that ends before the environment starts is an error.
-#[cfg(any(target_os = "macos", any(test, feature = "test-support")))]
+#[cfg(any(target_os = "macos", test))]
 fn procargs2_environment(buffer: &[u8]) -> io::Result<Vec<u8>> {
     let malformed = || io::Error::other("the process arguments are not readable");
     let (count, rest) = buffer.split_first_chunk::<4>().ok_or_else(malformed)?;
@@ -977,7 +978,7 @@ pub fn linux_ancestors() -> io::Result<std::collections::BTreeSet<u32>> {
 }
 
 /// Repeats `attempt` until it reports done or `deadline` passes; an error is retried too.
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(test)]
 fn retry_until(
     mut attempt: impl FnMut() -> io::Result<bool>,
     deadline: std::time::Instant,
@@ -1177,7 +1178,7 @@ fn snapshot() -> io::Result<Vec<ProcessIdentity>> {
     Ok(rows)
 }
 
-#[cfg(any(target_os = "macos", any(test, feature = "test-support")))]
+#[cfg(any(target_os = "macos", test))]
 fn macos_session_id(
     pid: u32,
     flags: u32,

@@ -37,7 +37,7 @@ pub use local_docker::{
     start_local_docker_slice_provider_login, validate_local_docker_slice_backup,
     LocalDockerProviderAccount, LocalDockerSliceOptions, LocalDockerSliceRelay,
 };
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(test)]
 use local_docker::{
     ensure_local_docker_slice_ports_available, local_docker_slice_action_log_path,
     relay_url_for_container,
@@ -54,7 +54,7 @@ pub use model::{
     SliceLogEntry, SliceOperationStatus, SliceProviderLoginStart, SliceRecord, SliceRelayEndpoint,
     SliceSavedStateRecord, SliceSavedStateStatus, SliceStartProgress, SliceStartStep, SliceStatus,
 };
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(test)]
 use ports::LocalDockerSlicePorts;
 pub use store::unacknowledged_backup_restore_error;
 pub use store::{SliceAgentAttachment, SliceHostRuntimeState, SliceOperationGuard, SliceStore};

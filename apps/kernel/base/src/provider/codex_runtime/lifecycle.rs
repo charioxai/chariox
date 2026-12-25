@@ -121,7 +121,7 @@ pub fn initialize_codex_runtime(
     Ok(CodexRuntimeBinding { state, selection })
 }
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(test)]
 fn is_codex_mcp_handshake_timeout(error: &DaemonError) -> bool {
     let DaemonError::ProviderProtocol {
         operation, message, ..

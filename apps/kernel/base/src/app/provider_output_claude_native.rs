@@ -94,8 +94,6 @@ use question::{
 use readiness::{
     CLAUDE_HEADLESS_RETRY_MS, CLAUDE_INITIAL_COMPOSER_WAIT_MS, CLAUDE_STARTUP_SETTLE_MS,
 };
-#[cfg(any(test, feature = "test-support"))]
-use transcript::{drain_claude_transcript_file, drain_claude_transcript_file_since};
 use transcript::{
     drain_claude_transcript_raw_since, known_claude_transcript_paths,
     load_claude_transcript_cursor, remember_claude_transcript_path, save_claude_transcript_cursor,

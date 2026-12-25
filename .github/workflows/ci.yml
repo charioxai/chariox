@@ -453,6 +453,9 @@ jobs:
             sudo apt-get update && sudo apt-get install -y bubblewrap zsh
           fi
 
+      - name: Install the video package of the Kernel Browser controller tests
+        run: sudo apt-get update && sudo apt-get install -y python3-av
+
       - name: Install native display build dependencies
         # Clippy builds --all-features, which compiles the native-display C sources.
         run: sudo apt-get install -y xvfb libx11-dev libxext-dev libxdamage-dev libxcomposite-dev libxtst-dev libx264-dev libwebp-dev nasm pkg-config xz-utils

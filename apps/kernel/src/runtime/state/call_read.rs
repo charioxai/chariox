@@ -14,33 +14,11 @@ const MAX_FITTING: usize = 10;
 /// The most text one answer holds; the next lines come with `after_line`.
 const MAX_TEXT_CHARS: usize = 40_000;
 const WITHHELD: &str = "a withheld number";
+#[cfg(test)]
 const NOT_KEPT: &str = "What was said on the call is not kept in this Room.";
 /// The same for the call agent's own tools, whose arguments are words of the call too.
+#[cfg(test)]
 const IN_RECENTS: &str = "The text of this call is in Recents.";
-/// What the call agent does on a call: all of it speaks, hears or writes down words of the call.
-const TOOLS_ON_A_CALL: [&str; 7] = [
-    "answer",
-    "hand_over",
-    "hang_up",
-    "note",
-    "place",
-    "send_dtmf",
-    "speak",
-];
-/// What may stay of a tool's row on a call; a title can repeat its input.
-const ROW_WITHOUT_WORDS: [&str; 11] = [
-    "background",
-    "finished_at_ms",
-    "id",
-    "input",
-    "output",
-    "server",
-    "started_at_ms",
-    "status",
-    "tool",
-    "type",
-    "work_id",
-];
 const NO_TEXT: &str = "No text was kept of this call.";
 const VAULT_CLOSED: &str =
     "This call has a text. It can be read once the person unlocks the Vault: tell them so.";

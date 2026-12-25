@@ -52,7 +52,7 @@ struct ProviderRunActorHealthCounters {
 }
 
 impl ProviderRunOperationLanes {
-    #[cfg(all(any(test, feature = "test-support"), debug_assertions))]
+    #[cfg(all(test, debug_assertions))]
     fn with_wait_trace_for_tests() -> Self {
         Self {
             wait_trace: Arc::new(wait_trace::LaneWaitTrace::enabled_for_tests()),

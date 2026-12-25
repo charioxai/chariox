@@ -112,7 +112,6 @@ pub mod capability_executor;
 pub(crate) mod capability_registry;
 pub(crate) mod card_action;
 pub(crate) use chariox_kernel_base::runtime::checked_lock;
-pub(crate) use chariox_kernel_base::runtime::child_shutdown;
 mod claude_setup_token_login;
 pub mod client_app_view_confirm;
 pub mod client_app_view_vault;
@@ -190,6 +189,7 @@ pub(crate) use chariox_kernel_base::runtime::metaagent_trace;
 pub(crate) mod native_interaction_bridge;
 pub(crate) mod notes;
 mod opencode_console_login;
+#[cfg(test)]
 pub(crate) use chariox_kernel_base::runtime::owned_process_signals;
 pub(crate) mod pairing_invite_executor;
 pub(crate) mod pane_feed;

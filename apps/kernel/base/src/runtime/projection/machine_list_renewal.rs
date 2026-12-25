@@ -135,7 +135,7 @@ impl MachineListRenewal {
         }
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     fn settled(&self) -> Option<RenewalOutcome> {
         match &self.0.lock().unwrap().state {
             RenewalState::Settled { outcome, .. } => Some(outcome.clone()),

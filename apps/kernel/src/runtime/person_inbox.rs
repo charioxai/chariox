@@ -23,7 +23,6 @@ use std::sync::Arc;
 
 pub(crate) mod app;
 pub(crate) mod cloud_machine;
-#[cfg(any(all(target_os = "linux", not(chariox_device_unsupported)), test))]
 mod device;
 pub(crate) mod kernel_presence;
 pub(crate) mod listing;
@@ -35,7 +34,6 @@ pub(crate) use provider_account::reconcile_claude_setup_token_expiry_notices;
 pub(crate) mod saving_stopped;
 mod slice_updated;
 mod sms;
-pub(crate) use sms::text_link_for_thread;
 
 /// What an agent sends with `chariox.notify_person`.
 pub(crate) struct PersonNotice {

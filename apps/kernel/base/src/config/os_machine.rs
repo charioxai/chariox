@@ -70,7 +70,7 @@ fn read_os_machine_id() -> Result<String, String> {
     Err("/etc/machine-id is missing or empty; run systemd-machine-id-setup".to_string())
 }
 
-#[cfg(any(target_os = "macos", any(test, feature = "test-support")))]
+#[cfg(any(target_os = "macos", test))]
 fn parse_ioplatform_uuid(output: &str) -> Option<String> {
     output.lines().find_map(|line| {
         let (key, value) = line.split_once('=')?;
@@ -82,7 +82,7 @@ fn parse_ioplatform_uuid(output: &str) -> Option<String> {
     })
 }
 
-#[cfg(any(target_os = "windows", any(test, feature = "test-support")))]
+#[cfg(any(target_os = "windows", test))]
 fn parse_machine_guid(output: &str) -> Option<String> {
     output.lines().find_map(|line| {
         let mut words = line.split_whitespace();

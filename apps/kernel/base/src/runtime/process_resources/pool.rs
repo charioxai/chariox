@@ -149,7 +149,7 @@ impl MemoryRoom {
 }
 
 impl Pool {
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     pub fn new(ceiling: u64, host: bool) -> Self {
         Self::with(ceiling, host, None, Box::new(admission::statvfs))
     }
@@ -200,14 +200,14 @@ impl Pool {
     }
 
     /// The machine's pressure is the test's to set.
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     pub fn with_machine_pressure(mut self, pressure: Box<dyn Fn() -> bool + Send + Sync>) -> Self {
         self.machine_pressure = pressure;
         self
     }
 
     /// The machine's memory pressure and pool use are the test's to set.
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     pub fn with_gauge(
         mut self,
         gauge: Box<dyn Fn() -> Option<exhaustion::Gauge> + Send + Sync>,
@@ -1542,7 +1542,7 @@ fn fast_room() -> Option<u64> {
     Some(room)
 }
 
-#[cfg(all(any(test, feature = "test-support"), target_os = "linux"))]
+#[cfg(all(test, target_os = "linux"))]
 pub fn fast_room_of_for_tests(text: &str) -> Option<u64> {
     fast_room_of(text)
 }

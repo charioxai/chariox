@@ -10,7 +10,7 @@ use crate::prompt_assembly::PromptEnvelope;
 use crate::provider::{CodexClient, CodexNotification, RuntimeProviderRun};
 
 use super::input::codex_input;
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(test)]
 use super::interrupt::{
     abort_codex_turn, codex_turn_interrupt_is_waiting_for_task_start, codex_turn_is_terminal,
     note_codex_turn_interrupt_accepted,

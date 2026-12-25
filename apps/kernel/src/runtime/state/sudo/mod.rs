@@ -105,7 +105,6 @@ mod window_tests;
 mod worker_cleanup_tests;
 
 pub(super) use chariox_kernel_base::boundary_stores::SudoStore;
-pub(crate) use chariox_kernel_base::boundary_stores::SudoWindowProjection;
 
 /// Ratified owner constants: default window, selectable durations (maximum
 /// eight hours per fresh passkey verification) and the expiry warning.

@@ -24,34 +24,34 @@ pub fn increment_file_candidate_scan_count() {
     FILE_CANDIDATE_SCAN_COUNT.with(|counter| counter.set(counter.get() + 1));
 }
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(test)]
 pub fn reset_jsonl_read_counts() {
     JSONL_PREFIX_READ_COUNT.with(|counter| counter.set(0));
     JSONL_RECENT_READ_COUNT.with(|counter| counter.set(0));
     JSONL_INCREMENTAL_READ_COUNT.with(|counter| counter.set(0));
 }
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(test)]
 pub fn reset_file_candidate_scan_count() {
     FILE_CANDIDATE_SCAN_COUNT.with(|counter| counter.set(0));
 }
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(test)]
 pub fn jsonl_prefix_read_count() -> usize {
     JSONL_PREFIX_READ_COUNT.with(Cell::get)
 }
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(test)]
 pub fn jsonl_recent_read_count() -> usize {
     JSONL_RECENT_READ_COUNT.with(Cell::get)
 }
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(test)]
 pub fn jsonl_incremental_read_count() -> usize {
     JSONL_INCREMENTAL_READ_COUNT.with(Cell::get)
 }
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(test)]
 pub fn file_candidate_scan_count() -> usize {
     FILE_CANDIDATE_SCAN_COUNT.with(Cell::get)
 }

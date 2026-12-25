@@ -173,20 +173,22 @@ impl SpeechServices {
         pool.reset()
     }
 
+    fn prewarm_eligible(&self, provider: DictationProvider) -> bool {
+        #[cfg(any(test, feature = "test-support"))]
+        if crate::is_test_harness() {
+            return self.allow_insecure_prewarm;
+        }
+        self.endpoint(provider)
+            .is_some_and(|url| url.starts_with("https://"))
+    }
+
     /// Atomically claims a pre-warm slot if the endpoint is remote HTTPS (or explicitly opted-in
     /// under tests) and has been idle longer than `PREWARM_COOLDOWN`.
     pub fn claim_prewarm(&self, provider: DictationProvider) -> bool {
         let Some(slot) = Self::provider_slot(provider) else {
             return false;
         };
-        let mut eligible = self
-            .endpoint(provider)
-            .is_some_and(|url| url.starts_with("https://"));
-        #[cfg(any(test, feature = "test-support"))]
-        if crate::is_test_harness() {
-            eligible = self.allow_insecure_prewarm;
-        }
-        if !eligible {
+        if !self.prewarm_eligible(provider) {
             return false;
         }
         let mut pool = self

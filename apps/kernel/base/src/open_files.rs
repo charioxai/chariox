@@ -86,7 +86,7 @@ pub fn configure() -> OpenFilesLimit {
 }
 
 /// Matches Darwin `<sys/syslimits.h>` `OPEN_MAX`, used when `kern.maxfilesperproc` cannot be read.
-#[cfg(any(target_os = "macos", all(any(test, feature = "test-support"), unix)))]
+#[cfg(any(target_os = "macos", all(test, unix)))]
 const MACOS_OPEN_MAX: libc::rlim_t = 10_240;
 
 #[cfg(unix)]

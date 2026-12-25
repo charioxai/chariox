@@ -29,7 +29,6 @@ use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 use self::catalog::{RuntimeSpec, VoiceCatalog, VoiceSpec};
 use self::engine::TtsEngine;
@@ -313,6 +312,10 @@ impl VoiceService {
     }
 
     /// How long the local voice stays loaded.
+    #[cfg(any(
+        any(test, feature = "test-support"),
+        all(target_os = "linux", not(chariox_device_unsupported))
+    ))]
     pub fn rest(&self) -> &crate::speech_rest::ModelRest {
         &self.rest
     }

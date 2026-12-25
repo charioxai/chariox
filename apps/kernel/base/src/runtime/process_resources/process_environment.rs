@@ -73,7 +73,7 @@ fn unreadable() -> io::Error {
 
 /// `KERN_PROCARGS2` lays out the argument count, the executable path, padding
 /// NULs, the arguments and then the environment.
-#[cfg(any(target_os = "macos", any(test, feature = "test-support")))]
+#[cfg(any(target_os = "macos", test))]
 fn environment_of(raw: &[u8]) -> io::Result<Vec<u8>> {
     let malformed = || io::Error::other("invalid native process arguments");
     let count = raw

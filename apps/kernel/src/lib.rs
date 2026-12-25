@@ -21,7 +21,6 @@ pub mod app;
 pub(crate) use chariox_kernel_base::appearance;
 pub use chariox_kernel_base::artifacts;
 pub use chariox_kernel_base::attachment;
-pub(crate) use chariox_kernel_base::blob_store;
 pub(crate) use chariox_kernel_base::blocking_io;
 #[cfg(not(test))]
 pub use chariox_kernel_device::calls;
@@ -43,7 +42,9 @@ pub use chariox_kernel_device::device;
 #[cfg(test)]
 pub mod device {
     pub use chariox_kernel_device::device::*;
+    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
     mod address_book_tests;
+    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
     mod lock_tests;
 }
 
@@ -61,7 +62,6 @@ pub mod dictation {
         mod tests;
     }
 }
-pub(crate) use chariox_kernel_base::disk_scan;
 pub(crate) use chariox_kernel_base::durable_prompt_state;
 pub(crate) use chariox_kernel_base::durable_snapshot;
 pub mod durable_state;
@@ -71,7 +71,6 @@ pub use chariox_kernel_base::error;
 pub(crate) use chariox_kernel_base::event_connection;
 pub use chariox_kernel_base::execution_lease;
 pub use chariox_kernel_base::extension;
-pub(crate) use chariox_kernel_base::extension_package_security;
 pub(crate) use chariox_kernel_base::folder_sync;
 pub(crate) use chariox_kernel_base::git_observer;
 pub(crate) use chariox_kernel_base::git_worktree_placement;
@@ -96,7 +95,6 @@ pub mod owner_managed_bootstrap;
 pub(crate) use chariox_kernel_base::person_assets;
 pub(crate) use chariox_kernel_base::person_contacts;
 pub use chariox_kernel_base::person_doc;
-pub(crate) use chariox_kernel_base::phone_cores;
 pub(crate) use chariox_kernel_base::private_directory;
 pub(crate) use chariox_kernel_base::process_spawn;
 pub use chariox_kernel_base::project_environment;
@@ -142,7 +140,6 @@ pub(crate) use chariox_kernel_base::provider_output_policy;
 pub(crate) use chariox_kernel_base::provider_updates;
 pub use chariox_kernel_base::provider_vault_login;
 pub use chariox_kernel_base::pty;
-pub(crate) use chariox_kernel_base::publication_provider_accounts;
 pub mod room_exec;
 pub use chariox_kernel_base::room_terminal;
 pub mod runtime;
@@ -175,6 +172,7 @@ pub use chariox_kernel_base::shutdown;
 pub use chariox_kernel_base::skill;
 pub use chariox_kernel_base::slice;
 pub use chariox_kernel_base::slice_provider_auth;
+#[cfg(test)]
 pub(crate) use chariox_kernel_base::speech_rest;
 pub(crate) use chariox_kernel_base::substitute_admission;
 pub use chariox_kernel_base::terminal;
@@ -201,7 +199,7 @@ pub use transport::relay_client::rtc_dial::run_cli_rtc_dial;
 /// Registers the upper kernel services (`RelayClientState`, `AppControlService`, browser host,
 /// and device/calls/voice bundles) with `chariox-kernel-base` before `DaemonApp::bootstrap`.
 pub fn register_upper_app_bootstrap() {
-    app::upper_services::register_upper_app_bootstrap();
+    app::upper_wiring::register_upper_app_bootstrap();
 }
 
 /// This kernel's version: the release a release build was stamped with, else the crate's.
@@ -218,6 +216,7 @@ pub(crate) use chariox_kernel_base::{boundary_constants, boundary_helpers, bound
 mod lib_tests;
 #[cfg(test)]
 pub(crate) mod test_support;
+#[cfg(test)]
 pub(crate) use chariox_kernel_base::test_temp_dir;
 
 #[cfg(all(feature = "native-display", target_os = "linux"))]

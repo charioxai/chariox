@@ -27,9 +27,6 @@ pub(super) fn action(notice: &StoredNotice) -> Option<PersonInboxNoticeAction> {
     }
 }
 
-/// The same link for a thread that got a new id. The text it names keeps its own.
-pub(crate) use chariox_kernel_base::boundary_helpers::text_link_for_thread;
-
 impl KernelRuntimeState {
     pub(crate) async fn notify_incoming_sms(
         &self,

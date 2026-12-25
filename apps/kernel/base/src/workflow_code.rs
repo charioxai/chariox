@@ -59,7 +59,7 @@ use common::{chariox_home, io_error};
 use compiler_runtime::*;
 use source_export::*;
 use validation::*;
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(test)]
 use workflow_registry::builtin_workflow_registry_metadata;
 
 pub const WORKFLOW_CODE_SCHEMA_VERSION: u32 = 1;

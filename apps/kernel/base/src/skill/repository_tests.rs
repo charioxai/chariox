@@ -1,7 +1,8 @@
 //! MP-08 / MP-10 / MP-11: repository import against real git repositories on disk.
+use super::v2::*;
+#[cfg(test)]
 use super::{
     catalog_tests::StorageFixture, service::SkillCatalogService, source_access::SkillSourceAccess,
-    v2::*,
 };
 use std::{fs, path::Path, process::Command};
 
@@ -365,6 +366,7 @@ fn importing_an_installed_repository_again_says_how_to_proceed() {
     }
 }
 
+#[cfg(test)]
 fn update_members(
     repo: &Repo,
     revision: &str,

@@ -880,7 +880,7 @@ fn retire_matching_artifact_after_terminal_preflight(
     Ok(true)
 }
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(test)]
 fn prepare_managed_context_package(
     config: &DaemonConfig,
     store: &ManagedContextOutboundOperationStore,

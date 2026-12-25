@@ -111,7 +111,7 @@ impl ProviderRunInFlightState {
             .is_empty()
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     pub fn output_poll_in_flight(&self, run_id: &str) -> bool {
         self.output_polls
             .lock()

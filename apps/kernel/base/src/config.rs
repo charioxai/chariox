@@ -62,15 +62,15 @@ pub use credentials::{
     UserCredentialSourceConfig, UserCredentialUse, UserCredentialVaultConfig,
 };
 pub use identity::prepare_protected_slice_identity;
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(test)]
 use identity::{generate_identity_suffix, RuntimeIdentity};
 pub use identity::{load_or_create_managed_runtime_identity, ManagedRuntimeIdentity};
 pub use kernel_access::read_standing_holders;
 pub use kernel_access::{StandingHolder, UserKernelAccessConfig};
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(test)]
 use persisted_daemon::PersistedDaemonConfig;
 pub use persisted_daemon::{load_managed_cloud_relay_profile, persist_managed_cloud_relay_profile};
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(test)]
 use persisted_daemon::{upsert_client_pairing, upsert_machine_registration};
 pub use persisted_daemon::{
     PersistedClientPairing, PersistedCloudRelayProfile, PersistedMachineRegistration,
