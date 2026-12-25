@@ -15,6 +15,7 @@ import { privateUserGroup } from "./node.mjs"
 import { linuxNodeArtifact } from "../../scripts/build-chariox-setup.mjs"
 import { launchdDefinition, launchdManager } from "./launchd.mjs"
 import { command, runMachine, requireUserManager } from "./machine/remote.mjs"
+import { availablePortPair } from "./machine/process-fixture.mjs"
 const extractorSource = await readFile(new URL("../../deploy/runtime-release/extract-release.py", import.meta.url), "utf8")
 const state = await realpath(process.env.CHARIOX_BYOM_TEST_STATE ?? tmpdir())
 async function harness(t, overrides = {}) {
@@ -29,7 +30,8 @@ async function harness(t, overrides = {}) {
   const server = createServer((req, res) => { requests.push(req.url); if (!responses.has(req.url)) { res.writeHead(404); return res.end() }; res.end(responses.get(req.url)) })
   await new Promise(r => server.listen(0, "127.0.0.1", r)); t.after(() => new Promise(r => server.close(r)))
   const root = join(home, ".local/share/chariox/machines/local")
-  const options = { home, platform: f.platform, version: f.version, publicKeyHex: f.publicKeyHex, releaseBase: `http://127.0.0.1:${server.address().port}`, apiUrl: "http://127.0.0.1:1", extractorSource, installOnly: true, hostPreparation: async () => {}, hostWithdrawal: async () => {}, serviceManager: async args => { calls.push(args); return "LoadState=not-found\nFragmentPath=\nDropInPaths=\nActiveState=inactive\nUnitFileState=disabled\n" } }
+  const port = await availablePortPair()
+  const options = { home, port, platform: f.platform, version: f.version, publicKeyHex: f.publicKeyHex, releaseBase: `http://127.0.0.1:${server.address().port}`, apiUrl: "http://127.0.0.1:1", extractorSource, installOnly: true, hostPreparation: async () => {}, hostWithdrawal: async () => {}, serviceManager: async args => { calls.push(args); return "LoadState=not-found\nFragmentPath=\nDropInPaths=\nActiveState=inactive\nUnitFileState=disabled\n" } }
   return { dir, home, f, responses, requests, calls, root, options, serve }
 }
 test("MP-07 platform and URL admission reject credential URLs and unsupported targets", () => {
@@ -102,7 +104,7 @@ for (const cached of [false, true]) {
         stages ??= names
         assert.deepEqual(names, stages)
         if (checkImage) assert.ok((await lstat(join(parent, names[0], "image"))).isDirectory(), "initial readiness must retain the staged image")
-        await assert.rejects(runMachine({ action: "remove", installId: "local", port: 55139, releaseDigest: h.f.digest }, { home: h.home, serviceManager: h.options.serviceManager }), /another install operation owns/)
+        await assert.rejects(runMachine({ action: "remove", installId: "local", port: h.options.port, releaseDigest: h.f.digest }, { home: h.home, serviceManager: h.options.serviceManager }), /another install operation owns/)
       }
       const upgrade = installLocal({ ...h.options, version: next.version, action: "upgrade",
         kernelCommand: async () => {
@@ -141,7 +143,7 @@ test("MP-11 foreign CLI and symlink state are refused without service mutation",
 test("MP-07/MP-08 macOS uses a distinct per-user launchd unit through the same core", async t => {
   const h = await harness(t, { platform: "darwin-arm64" }); await installLocal(h.options)
   const plist = await readFile(join(h.home, "Library/LaunchAgents/com.chariox.kernel.local.plist"), "utf8")
-  assert.ok(plist.includes("CHARIOX_KERNEL_PORT</key><string>55139")); assert.ok(plist.includes("-u</string><string>CHARIOX_LOG_DIR"))
+  assert.ok(plist.includes(`CHARIOX_KERNEL_PORT</key><string>${h.options.port}`)); assert.ok(plist.includes("-u</string><string>CHARIOX_LOG_DIR"))
   assert.ok(plist.includes("<key>LimitLoadToSessionType</key><string>Aqua</string>"))
   assert.ok(!plist.includes("md-staging"))
   await installLocal({ ...h.options, action: "remove" })
@@ -156,7 +158,8 @@ test("MP-11 launchd refuses a loaded foreign service; stop touches only owned la
 })
 test("MP-07/MP-08 multiple installs use distinct roots, service labels, ports and CLI aliases", async t => {
   const h = await harness(t); await installLocal(h.options)
-  const second = { ...h.options, installId: "second", port: 55149 }
+  const secondPort = await availablePortPair(new Set([h.options.port, h.options.port + 1]))
+  const second = { ...h.options, installId: "second", port: secondPort }
   await installLocal(second)
   assert.equal(await readlink(join(h.home, ".local/bin/chariox-second")), `${h.home}/.local/share/chariox/machines/second/current/bin/chariox`)
   await installLocal({ ...second, action: "remove" })
