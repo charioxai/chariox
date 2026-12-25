@@ -21,7 +21,7 @@ const REMOTE_FINAL_TIMEOUT: Duration = Duration::from_secs(25);
 /// back to the on-device model quickly on the same recorded audio.
 const REMOTE_CALLER_TIMEOUT: Duration = Duration::from_secs(3);
 const TRIM_FRAME_BYTES: usize = (DICTATION_SAMPLE_RATE_HZ as usize / 50) * 2; // 20 ms = 640 B
-const TRIM_PAD_FRAMES: usize = 13; // 260 ms lead/trail safety padding around active speech
+const TRIM_PAD_FRAMES: usize = 25; // 500 ms lead/trail safety padding around active speech
 const REMOTE_CHUNK_MAX_FRAMES: usize = 20 * 50; // 20 s max per remote final-pass chunk (< 30 s model window)
 const REMOTE_CHUNK_MIN_FRAMES: usize = 10 * 50; // 10 s min before splitting on an inter-sentence pause
 const REMOTE_CHUNK_FALLBACK_START_FRAMES: usize = 15 * 50; // 15 s fallback search window for continuous speech
@@ -30,11 +30,6 @@ const REMOTE_PAUSE_RMS_RATIO: f64 = 0.25; // ~12 dB quieter than chunk speech RM
 const REMOTE_SPEECH_MIN_ACTIVE_FRAMES: usize = 3; // >= 60 ms sustained active speech to reject clicks/room floor
 const ACTIVE_RMS_THRESHOLD: f64 = 0.0075; // -42.5 dBFS
 const ACTIVE_PEAK_THRESHOLD: u16 = 512; // -36.1 dBFS
-const REMOTE_AGC_MIN_RMS: f64 = 0.0075; // -42.5 dBFS AC RMS floor for AGC
-const REMOTE_AGC_TARGET_RMS: f64 = 0.133_352; // -17.5 dBFS target active-speech RMS
-const REMOTE_AGC_MAX_GAIN: f64 = 15.848_932; // +24.0 dB gain cap for quiet speech
-const REMOTE_AGC_SOFT_KNEE: f64 = 0.707_946; // -3.0 dBFS linear passband knee
-const REMOTE_AGC_CEILING: f64 = 0.944_061; // -0.5 dBFS soft-limiter ceiling
 
 struct PoolState {
     agent: ureq::Agent,
@@ -757,20 +752,9 @@ pub(super) fn filter_unexpected_script(text: &str, languages: &RecognitionLangua
     }
 }
 
-fn soft_limit(sample: f64) -> f64 {
-    let mag = sample.abs();
-    if mag <= REMOTE_AGC_SOFT_KNEE {
-        return sample;
-    }
-    let headroom = REMOTE_AGC_CEILING - REMOTE_AGC_SOFT_KNEE;
-    let excess = (mag - REMOTE_AGC_SOFT_KNEE) / headroom;
-    sample.signum() * (REMOTE_AGC_SOFT_KNEE + headroom * excess.tanh())
-}
-
-/// Applies DC-removed, soft-limited active-speech AGC toward `-17.5 dBFS` (capped at `+24 dB`,
-/// linear below `-3 dBFS`, smooth `tanh` soft limiter up to `-0.5 dBFS`) so quiet phone captures
-/// (e.g. `-32.1 dBFS` with a loud screen-tap click or DC offset) reach remote models clearly
-/// without distorting constant-DC test fixtures or clipping transients.
+/// Applies one fixed DC-removed linear gain per utterance up to peak `-3.0 dBFS` (capped at
+/// `+12.0 dB`, zero soft-clipping) so quiet room captures become clearer without distorting
+/// waveforms, inflating room noise into clipped tails, or modifying already-loud speech.
 pub(super) fn normalize_remote_pcm(pcm: &[u8]) -> Cow<'_, [u8]> {
     let samples = pcm.as_chunks::<2>().0;
     if samples.is_empty() {
@@ -783,56 +767,21 @@ pub(super) fn normalize_remote_pcm(pcm: &[u8]) -> Cow<'_, [u8]> {
     }
     let mean = sum / count;
     let mut ac_sum_sq = 0.0_f64;
+    let mut peak = 0.0_f64;
     for pair in samples {
         let diff = f64::from(i16::from_le_bytes(*pair)) - mean;
         ac_sum_sq += diff * diff;
+        peak = peak.max(diff.abs());
     }
     let ac_rms = (ac_sum_sq / count).sqrt() / 32768.0;
-    if ac_rms < REMOTE_AGC_MIN_RMS {
+    let peak_norm = peak / 32768.0;
+    let Some(gain) = super::audio::linear_speech_gain(ac_rms, peak_norm) else {
         return Cow::Borrowed(pcm);
-    }
-    // Estimate active-speech AC RMS per 20 ms frame and drop top transient outlier frames
-    // (e.g. a screen-tap click at Start/Stop) so they neither inflate speech RMS nor collapse gain.
-    let frame_samples = TRIM_FRAME_BYTES / 2;
-    let mut active_frame_rms: Vec<f64> = Vec::new();
-    for frame in samples.chunks(frame_samples) {
-        if frame.is_empty() {
-            continue;
-        }
-        let mut frame_sq = 0.0_f64;
-        for pair in frame {
-            let diff = f64::from(i16::from_le_bytes(*pair)) - mean;
-            frame_sq += diff * diff;
-        }
-        let rms = (frame_sq / frame.len() as f64).sqrt() / 32768.0;
-        if rms >= REMOTE_AGC_MIN_RMS {
-            active_frame_rms.push(rms);
-        }
-    }
-    let speech_rms = if !active_frame_rms.is_empty() {
-        active_frame_rms.sort_by(f64::total_cmp);
-        let trim_top = if active_frame_rms.len() >= 5 {
-            (active_frame_rms.len() / 10).clamp(1, active_frame_rms.len() / 5)
-        } else {
-            0
-        };
-        let kept = &active_frame_rms[..active_frame_rms.len() - trim_top];
-        (kept.iter().map(|r| r * r).sum::<f64>() / kept.len() as f64).sqrt()
-    } else {
-        ac_rms
     };
-    if speech_rms < REMOTE_AGC_MIN_RMS || speech_rms >= REMOTE_AGC_TARGET_RMS {
-        return Cow::Borrowed(pcm);
-    }
-    let gain = (REMOTE_AGC_TARGET_RMS / speech_rms).clamp(1.0, REMOTE_AGC_MAX_GAIN);
-    if gain <= 1.01 {
-        return Cow::Borrowed(pcm);
-    }
     let mut out = Vec::with_capacity(pcm.len());
     for pair in samples {
-        let centered = (f64::from(i16::from_le_bytes(*pair)) - mean) / 32768.0;
-        let limited = soft_limit(centered * gain);
-        let scaled = (limited * 32768.0)
+        let centered = f64::from(i16::from_le_bytes(*pair)) - mean;
+        let scaled = (centered * gain)
             .round()
             .clamp(f64::from(i16::MIN), f64::from(i16::MAX)) as i16;
         out.extend_from_slice(&scaled.to_le_bytes());
