@@ -93,7 +93,7 @@ export function useAgentTriggers(navigator: Navigator, agent: AgentRef, banners:
       return () => setAllowed(current => { const next = new Map(current); next.delete(key); return next })
     },
     send: (triggerId, name, on) => name === everybody
-      ? requestPublicAddress(navigator, agent.kernelId, agent.sessionId, triggerId, on)
+      ? requestPublicAddress(navigator, agent.kernelId, agent.sessionId, triggerId, on).then(() => {})
       : requestVisitorAccess(navigator, agent.kernelId, agent.sessionId, triggerId, name, on),
     failureMessage: (_triggerId, name, on) => name !== everybody ? "Couldn’t change what visitors’ agents may use" : on ? "Couldn’t open the address" : "Couldn’t close the address",
     failureDetails: (_triggerId, _name, on) => ({

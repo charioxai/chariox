@@ -227,3 +227,27 @@ test("an already-open public address stays visible while visitors are refused so
   await press("[data-open-to-everybody]")
   assert.deepEqual(closed, [false], "owner can close the open address while visitors are refused")
 })
+
+test("toggling Open to everybody updates the switch in place without unmounting or moving keyboard focus", async t => {
+  const { show } = await publicPane(t, async open => ({
+    AgentTriggerUpdated: { trigger: { open_to_everybody: open, public_url: "https://chariox.example/agent-triggers/d1/" } },
+  }))
+  await show({
+    ...withPublicAddress({ open: true, url: "https://chariox.example/agent-triggers/d1/" }),
+    visitorAccess: { change_files: true, apps: false, browser: false },
+  })
+  await press("[data-action=address-visitors]")
+  const beforeButton = document.querySelector<HTMLButtonElement>("[data-open-to-everybody]")!
+  beforeButton.focus()
+  assert.equal(document.activeElement, beforeButton)
+  await press("[data-open-to-everybody]")
+  const afterClose = document.querySelector<HTMLButtonElement>("[data-open-to-everybody]")!
+  assert.equal(afterClose, beforeButton, "toggling off must not unmount/remount the Open to everybody switch")
+  assert.equal(document.activeElement, beforeButton, "focus stays on Open to everybody when turned off with Change files checked")
+  assert.equal(everybody(), "false")
+  await press("[data-open-to-everybody]")
+  const afterReopen = document.querySelector<HTMLButtonElement>("[data-open-to-everybody]")!
+  assert.equal(afterReopen, beforeButton, "toggling back on keeps the same switch element")
+  assert.equal(document.activeElement, beforeButton)
+  assert.equal(everybody(), "true")
+})

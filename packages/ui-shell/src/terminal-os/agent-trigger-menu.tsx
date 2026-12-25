@@ -14,7 +14,7 @@ import { HttpTriggerFields, ScheduleTriggerFields } from "./workflows/endpoint-t
 type Ask = (request: Record<string, unknown>) => Promise<unknown>
 
 /** What the owner should know before people use the address: each has an agent of their own, or none is answered. */
-const VisitorAccess = memo(function VisitorAccess({ agent, ask, always, choices }: { readonly agent: AgentRef; readonly ask: Ask; /** Shown even while visitors are refused (e.g. closing an already-open public address). */ readonly always?: ReactNode; /** What the owner can allow; shown once the machine says that people are answered. */ readonly choices?: ReactNode }) {
+const VisitorAccess = memo(function VisitorAccess({ agent, ask, publicAddress, openToEverybody, choices }: { readonly agent: AgentRef; readonly ask: Ask; readonly publicAddress?: RoomBanner["publicAddress"]; readonly openToEverybody?: (open: boolean) => void; /** What the owner can allow; shown once the machine says that people are answered. */ readonly choices?: ReactNode }) {
   // Undefined until the machine has answered.
   const [refused, setRefused] = useState<string | null | undefined>(undefined), [failed, setFailed] = useState(false)
   const { sessionId, agentId } = agent
@@ -32,6 +32,7 @@ const VisitorAccess = memo(function VisitorAccess({ agent, ask, always, choices 
     })
     return () => { open = false }
   }, [sessionId, agentId])
+  const visitorsAllowed = refused === null && !failed
   const text = failed ? "Chariox could not check who can use this address."
     : refused === undefined ? ""
     : refused !== null ? `Only programs can use this address: ${refused}.`
@@ -39,7 +40,9 @@ const VisitorAccess = memo(function VisitorAccess({ agent, ask, always, choices 
     : `Each person who uses this address gets their own agent. ${choices
       ? "These agents can read this folder, and anything more only if you turn it on here."
       : "These agents can read this folder but not change it, and they cannot see each other's files."} Programs that call this address share one agent.`
-  return <><p className="workflow-settings-muted" data-visitor-access aria-live="polite">{text}</p>{always ?? null}{refused === null && !failed ? choices ?? null : null}</>
+  // Keep OpenToEverybody in one stable React slot so toggling open never unmounts the switch or moves keyboard focus.
+  const showOpenToEverybody = Boolean(publicAddress && openToEverybody && (publicAddress.open || visitorsAllowed))
+  return <><p className="workflow-settings-muted" data-visitor-access aria-live="polite">{text}</p>{showOpenToEverybody ? <OpenToEverybody address={publicAddress!} open={openToEverybody!} /> : null}{visitorsAllowed ? choices ?? null : null}</>
 })
 
 /** Each choice with what it means for the owner, in one sentence. */
@@ -96,11 +99,9 @@ export const AddressVisitors = memo(function AddressVisitors({ agent, ask, acces
   return <VisitorAccess
     agent={agent}
     ask={ask}
-    always={publicAddress?.open ? <OpenToEverybody address={publicAddress} open={openToEverybody} /> : null}
-    choices={<>
-      {publicAddress && !publicAddress.open ? <OpenToEverybody address={publicAddress} open={openToEverybody} /> : null}
-      <VisitorSwitches access={access} allow={allow} />
-    </>}
+    publicAddress={publicAddress}
+    openToEverybody={openToEverybody}
+    choices={<VisitorSwitches access={access} allow={allow} />}
   />
 })
 

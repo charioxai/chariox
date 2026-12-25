@@ -143,8 +143,8 @@ export async function changePublicAddress(
   open: boolean,
 ): Promise<ActionOutcome> {
   try {
-    await requestPublicAddress(navigator, kernelId, sessionId, triggerId, open)
-    return { ok: true, detail: { trigger_id: triggerId, open_to_everybody: open } }
+    const address = await requestPublicAddress(navigator, kernelId, sessionId, triggerId, open)
+    return { ok: true, detail: { trigger_id: triggerId, open_to_everybody: open, ...(address.url ? { public_url: address.url } : {}) } }
   } catch (error) {
     return { ok: false, code: "trigger_change_failed", reason: error instanceof Error ? error.message : String(error) }
   }

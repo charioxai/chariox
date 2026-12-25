@@ -1119,7 +1119,8 @@ export function runShellUiAction(context: ShellUiContext, action: string, input:
       if (actionArg === "open_to_everybody" || actionArg === "close_to_everybody") {
         return changePublicAddress(context.navigator, kernel.id, entry.room.id, triggerId, actionArg === "open_to_everybody").then(result => {
           if (!result.ok) fail(result.code, result.reason)
-          return { room: entry.room.title, trigger_id: triggerId, action: actionArg }
+          const publicUrl = typeof result.detail?.public_url === "string" ? result.detail.public_url : undefined
+          return { room: entry.room.title, trigger_id: triggerId, action: actionArg, ...(publicUrl ? { public_url: publicUrl } : {}) }
         })
       }
       if (actionArg === "allow_visitors" || actionArg === "refuse_visitors") {
