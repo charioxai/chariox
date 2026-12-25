@@ -4,7 +4,7 @@
 // Lazy-loaded only when a connected >= 1040 kernel reports `locked && enforced_for_client`.
 // PIN digits live only in component memory while mounted and are cleared immediately on submit/unlock.
 import { memo, useEffect, useLayoutEffect, useRef, useState, type FormEvent, type KeyboardEvent, type PointerEvent, type TouchEvent } from "react"
-import { useOnGlass } from "./glass-mark.js"
+import { OnGlass } from "./glass-mark.js"
 import { useHeadStyle, warmHeadStyle } from "./head-style.js"
 import {
   IconBell,
@@ -195,7 +195,6 @@ export const DeviceLockScreen = memo(function DeviceLockScreen({
 }) {
   useHeadStyle("lock-screen", lockScreenStyles)
   useHeadStyle("pin-keypad", pinPadStyles)
-  useOnGlass("lock")
   const lock = useDeviceLock(navigator, kernelId, false)
   const state = lock.state ?? initialState
   const [stage, setStage] = useState<LockStage>("cover")
@@ -747,6 +746,7 @@ export const DeviceLockScreen = memo(function DeviceLockScreen({
       onPointerDown={onCoverPointerDown}
       onPointerUp={onCoverPointerUp}
     >
+      <OnGlass surface="lock" />
       {blanked ? null : stage === "cover" ? (
         <div className="device-lock-cover" data-lock-cover>
           <header className="device-lock-hero">
