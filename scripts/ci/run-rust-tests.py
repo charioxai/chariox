@@ -7,6 +7,7 @@ import argparse
 import base64
 from collections import Counter
 import concurrent.futures
+from contextlib import contextmanager
 import hashlib
 import io
 import json
@@ -18,6 +19,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -178,149 +180,43 @@ DEFAULT_KERNEL_BATCH_SIZE = 250
 SHORT_DIR_MAX_LEN = 16
 
 
-def host_mem_available_mib():
-    """Return Linux MemAvailable in MiB, or None if unavailable."""
-    try:
-        for line in Path("/proc/meminfo").read_text().splitlines():
-            parts = line.split()
-            if len(parts) >= 2 and parts[0] == "MemAvailable:":
-                return int(parts[1]) // 1024
-    except OSError:
-        return None
-    return None
-
-
-def _cgroup_v2_cpu_quota_limit(proc_cgroup="/proc/self/cgroup", cgroup_root="/sys/fs/cgroup"):
-    """Return integer CPU core cap from Linux cgroup v2 cpu.max along the current cgroup chain, or None."""
-    try:
-        rel_path = None
-        for line in Path(proc_cgroup).read_text().splitlines():
-            parts = line.split(":", 2)
-            if len(parts) == 3 and parts[0] == "0":
-                rel_path = parts[2].lstrip("/")
-                break
-        if rel_path is None:
-            return None
-        root = Path(cgroup_root)
-        current = root / rel_path if rel_path else root
-        limit = None
-        while True:
-            cpu_max = current / "cpu.max"
-            try:
-                fields = cpu_max.read_text().strip().split()
-                if len(fields) >= 2 and fields[0] != "max":
-                    quota = int(fields[0])
-                    period = int(fields[1])
-                    if quota > 0 and period > 0:
-                        cores = max(1, quota // period)
-                        limit = cores if limit is None else min(limit, cores)
-            except (OSError, ValueError):
-                pass
-            if current == root or current.parent == current:
-                break
-            current = current.parent
-        return limit
-    except OSError:
-        return None
-
-
-def host_cpu_count():
-    """Return usable CPU count respecting Linux affinity (AllowedCPUs/taskset) and cgroup v2 cpu.max."""
-    try:
-        count = len(os.sched_getaffinity(0))
-    except (AttributeError, OSError):
-        count = os.cpu_count() or 1
-    if count < 1:
-        count = 1
-    quota_limit = _cgroup_v2_cpu_quota_limit()
-    if quota_limit is not None:
-        count = min(count, quota_limit)
-    return max(1, count)
-
-
-def compute_shard_workers(shards, cpus=None, mem_avail_mib=None, max_workers=None):
-    """Choose parallel shard concurrency from host CPU cores and available memory."""
-    if shards < 1:
-        raise ValueError("shards must be at least 1")
+def worker_count(tasks, max_workers=None):
+    """Return parallel worker count bounded by tasks, max_workers, and available CPU affinity."""
+    if tasks < 1:
+        raise ValueError("tasks must be at least 1")
     if max_workers is not None:
         if max_workers < 1:
             raise ValueError("max_workers must be at least 1")
-        return min(shards, max_workers)
-    detected_cpus = cpus if cpus is not None else host_cpu_count()
-    detected_mem_mib = mem_avail_mib if mem_avail_mib is not None else host_mem_available_mib()
-    by_cpu = max(1, detected_cpus)
-    if detected_mem_mib is None:
-        by_mem = by_cpu
-    else:
-        # Reserve 3 GiB for the host and sibling tasks; budget ~1 GiB per active shard.
-        usable_mib = max(1024, detected_mem_mib - 3072)
-        by_mem = max(1, usable_mib // 1024)
-    return max(1, min(shards, by_cpu, by_mem))
+        return min(tasks, max_workers)
+    try:
+        cpus = len(os.sched_getaffinity(0))
+    except (AttributeError, OSError):
+        cpus = os.cpu_count() or 1
+    return max(1, min(tasks, cpus))
 
 
-def _base36_tag(value):
-    digits = "0123456789abcdefghijklmnopqrstuvwxyz"
-    return digits[(value // 36) % 36] + digits[value % 36]
-
-
-class ShortShardSandbox:
-    """Short per-part TMPDIR and HOME under /tmp/pNN to stay well within SUN_LEN (108 B) and argv limits."""
-
-    def __init__(self, prefix, index, root_base="/tmp"):
-        self.prefix = prefix
-        self.index = index
-        self.root_base = Path(root_base)
-        self.root = None
-        self.tmpdir = None
-        self.home = None
-
-    def __enter__(self):
-        base = self.root_base
-        candidates = [base / f"{self.prefix}{self.index:02d}"]
-        pid_tag = _base36_tag(os.getpid())
-        for salt in range(36):
-            tag = pid_tag if salt == 0 else _base36_tag(os.getpid() + salt * 37)
-            candidates.append(base / f"{self.prefix}{tag}{self.index:02d}")
-        for candidate in candidates:
-            try:
-                candidate.mkdir(mode=0o700, parents=False, exist_ok=False)
-                self.root = candidate
-                break
-            except FileExistsError:
-                continue
-        if self.root is None:
-            raise RuntimeError(f"Could not allocate short sandbox directory for {self.prefix}{self.index:02d}")
-        self.tmpdir = self.root / "t"
-        self.home = self.root / "h"
-        self.tmpdir.mkdir(mode=0o700)
-        self.home.mkdir(mode=0o700)
-        if len(str(self.tmpdir)) > SHORT_DIR_MAX_LEN or len(str(self.home)) > SHORT_DIR_MAX_LEN:
-            raise ValueError(f"Sandbox paths exceed {SHORT_DIR_MAX_LEN} chars: {self.tmpdir}, {self.home}")
-        return self
-
-    def env(self, base_env=None):
-        result = dict(os.environ if base_env is None else base_env)
-        orig_home = result.get("HOME")
-        if orig_home:
-            result.setdefault("CARGO_HOME", str(Path(orig_home) / ".cargo"))
-            result.setdefault("RUSTUP_HOME", str(Path(orig_home) / ".rustup"))
+@contextmanager
+def short_sandbox(base_env=None):
+    """Allocate short per-part TMPDIR and HOME under /tmp/p* (<=16 chars) and remove on exit."""
+    root = Path(tempfile.mkdtemp(prefix="p", dir="/tmp"))
+    try:
+        tmpdir, home = root / "t", root / "h"
+        tmpdir.mkdir(mode=0o700)
+        home.mkdir(mode=0o700)
+        (home / ".chariox").mkdir(mode=0o700)
+        env = dict(os.environ if base_env is None else base_env)
+        if orig_home := env.get("HOME"):
+            env.setdefault("CARGO_HOME", str(Path(orig_home) / ".cargo"))
+            env.setdefault("RUSTUP_HOME", str(Path(orig_home) / ".rustup"))
         for key in ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME"):
-            result.pop(key, None)
-        if "XDG_RUNTIME_DIR" in result:
-            result["XDG_RUNTIME_DIR"] = str(self.tmpdir)
-        for key in ("TMP", "TEMP", "RUNNER_TEMP"):
-            if key in result:
-                result[key] = str(self.tmpdir)
-        result["TMPDIR"] = str(self.tmpdir)
-        result["HOME"] = str(self.home)
-        result["RUST_TEST_THREADS"] = "1"
-        result["CARGO_TERM_COLOR"] = "never"
-        return result
-
-    def __exit__(self, exc_type, exc, tb):
-        if self.root is not None:
-            shutil.rmtree(self.root, ignore_errors=True)
-        return False
+            env.pop(key, None)
+        for key in ("TMP", "TEMP", "RUNNER_TEMP", "XDG_RUNTIME_DIR"):
+            if key in env:
+                env[key] = str(tmpdir)
+        env.update(TMPDIR=str(tmpdir), HOME=str(home), RUST_TEST_THREADS="1", CARGO_TERM_COLOR="never")
+        yield env
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
 
 
 def parse_libtest_batch_output(text):
@@ -884,26 +780,14 @@ def _with_excluded_packages(workspace_command, extra_excludes):
     return cmd
 
 
-def _run_binary_batches(
-    label,
-    test_bin,
-    names,
-    batch_size,
-    seconds,
-    cwd,
-    env,
-    sandbox_prefix,
-    sandbox_index,
-    print_lock,
-):
+def _run_binary_batches(label, test_bin, names, batch_size, seconds, cwd, env, print_lock):
     """Execute one part's exact test batches inside a short isolated TMPDIR/HOME and return by-name records."""
     started = time.monotonic()
     batches = chunk_names(names, batch_size)
     records = []
     exit_code = 0
     failed_outputs = []
-    with ShortShardSandbox(sandbox_prefix, sandbox_index) as sandbox:
-        part_env = sandbox.env(env)
+    with short_sandbox(env) as part_env:
         for batch_index, batch in enumerate(batches, start=1):
             buf = io.BytesIO()
             status = with_watchdog(
@@ -922,12 +806,10 @@ def _run_binary_batches(
                     exit_code = status
                 failed_outputs.append((part_label, status, text))
     elapsed_s = round(time.monotonic() - started, 2)
-    memory = host_memory_summary()
-    mem_suffix = f", {memory}" if memory else ""
     with print_lock:
         print(
             f"PART_DONE label={label} tests={len(names)} batches={len(batches)} "
-            f"status={exit_code} elapsed_s={elapsed_s}{mem_suffix}",
+            f"status={exit_code} elapsed_s={elapsed_s}",
             flush=True,
         )
         for part_label, status, text in failed_outputs:
@@ -939,13 +821,12 @@ def _run_binary_batches(
     return exit_code, records, elapsed_s
 
 
-def _run_command_group(label, commands, seconds, env, sandbox_prefix, sandbox_index, print_lock):
-    """Run non-sharded workspace/non-lib/doc commands sequentially inside one worker slot."""
+def _run_command_group(label, commands, seconds, env, print_lock):
+    """Run doc commands sequentially inside one worker slot."""
     started = time.monotonic()
     exit_code = 0
     failed_outputs = []
-    with ShortShardSandbox(sandbox_prefix, sandbox_index) as sandbox:
-        part_env = sandbox.env(env)
+    with short_sandbox(env) as part_env:
         for cmd in commands:
             buf = io.BytesIO()
             status = with_watchdog(cmd, seconds, env=part_env, stream=buf)
@@ -1209,8 +1090,6 @@ def _workspace_targets_sharded(
                 seconds=seconds,
                 cwd=entry["manifest_dir"],
                 env=bin_env,
-                sandbox_prefix="i",
-                sandbox_index=idx,
                 print_lock=print_lock,
             )
             inventory[key]["records"].extend(recs)
@@ -1225,16 +1104,15 @@ def _workspace_targets_sharded(
             flush=True,
         )
 
-    # Phase 2: Run all binary shards, standalone binaries, and doc tests in one dynamic worker pool.
+    # Phase 2: Run all binary shards, standalone binaries, and doc tests in one worker pool.
     parallel_work.sort(key=lambda item: (item["priority"], -len(item["names"]), item["label"]))
     total_listed_all = sum(len(info["listed"]) for info in inventory.values())
     total_tasks = len(parallel_work) + 1
-    workers = compute_shard_workers(total_tasks, max_workers=max_workers)
+    workers = worker_count(total_tasks, max_workers=max_workers)
     print(
         f"WORKSPACE_PARALLEL binaries={len(discovered) - zero_test_binaries} zero_test_binaries={zero_test_binaries} "
         f"listed={total_listed_all} tasks={total_tasks} base_shards={base_shards} "
-        f"workers={workers} batch_size={batch_size} cpus={host_cpu_count()} "
-        f"mem_avail_mib={host_mem_available_mib()}",
+        f"workers={workers} batch_size={batch_size}",
         flush=True,
     )
     tests_started = time.monotonic()
@@ -1246,12 +1124,10 @@ def _workspace_targets_sharded(
             doc_commands,
             seconds,
             build_env,
-            "d",
-            0,
             print_lock,
         )
         futures[doc_future] = ("doc", None)
-        for task_idx, item in enumerate(parallel_work):
+        for item in parallel_work:
             fut = pool.submit(
                 _run_binary_batches,
                 item["label"],
@@ -1261,8 +1137,6 @@ def _workspace_targets_sharded(
                 seconds,
                 item["entry"]["manifest_dir"],
                 item["env"],
-                "p",
-                task_idx,
                 print_lock,
             )
             futures[fut] = ("bin", item["key"])

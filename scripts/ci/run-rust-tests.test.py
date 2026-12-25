@@ -356,62 +356,34 @@ class KernelLibShardRunnerTests(unittest.TestCase):
             ],
         )
 
-    def test_host_cpu_count_respects_affinity_and_cgroup_v2_quota(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp) / "cgroup"
-            unit = root / "system.slice" / "trial.service"
-            unit.mkdir(parents=True)
-            proc_cg = Path(tmp) / "proc_cgroup"
-            proc_cg.write_text("0::/system.slice/trial.service\n")
-            (root / "cpu.max").write_text("max 100000\n")
-            (unit / "cpu.max").write_text("1600000 100000\n")
-            self.assertEqual(
-                MODULE._cgroup_v2_cpu_quota_limit(str(proc_cg), str(root)),
-                16,
-            )
-            with (
-                mock.patch.object(MODULE.os, "sched_getaffinity", return_value=set(range(24))),
-                mock.patch.object(MODULE, "_cgroup_v2_cpu_quota_limit", return_value=16),
-            ):
-                self.assertEqual(MODULE.host_cpu_count(), 16)
-            with (
-                mock.patch.object(MODULE.os, "sched_getaffinity", return_value=set(range(8))),
-                mock.patch.object(MODULE, "_cgroup_v2_cpu_quota_limit", return_value=16),
-            ):
-                self.assertEqual(MODULE.host_cpu_count(), 8)
-
-    def test_compute_shard_workers_scales_with_cpus_and_memory(self):
-        self.assertEqual(MODULE.compute_shard_workers(18, cpus=16, mem_avail_mib=28000), 16)
-        self.assertEqual(MODULE.compute_shard_workers(18, cpus=16, mem_avail_mib=13312), 10)
-        self.assertEqual(MODULE.compute_shard_workers(18, cpus=4, mem_avail_mib=6144), 3)
-        self.assertEqual(MODULE.compute_shard_workers(18, cpus=4, mem_avail_mib=16384), 4)
-        self.assertEqual(MODULE.compute_shard_workers(18, cpus=48, mem_avail_mib=98304), 18)
-        self.assertEqual(MODULE.compute_shard_workers(18, cpus=48, mem_avail_mib=98304, max_workers=6), 6)
-        self.assertEqual(MODULE.compute_shard_workers(18, cpus=8, mem_avail_mib=None), 8)
+    def test_worker_count_respects_affinity_and_max_workers(self):
+        with mock.patch.object(MODULE.os, "sched_getaffinity", return_value=set(range(16))):
+            self.assertEqual(MODULE.worker_count(109), 16)
+            self.assertEqual(MODULE.worker_count(4), 4)
+            self.assertEqual(MODULE.worker_count(109, max_workers=6), 6)
         with self.assertRaises(ValueError):
-            MODULE.compute_shard_workers(0)
+            MODULE.worker_count(0)
         with self.assertRaises(ValueError):
-            MODULE.compute_shard_workers(4, max_workers=0)
+            MODULE.worker_count(4, max_workers=0)
 
-    def test_short_shard_sandbox_creates_short_dirs_preserves_cargo_and_cleans_up(self):
-        with MODULE.ShortShardSandbox("t", 7) as sandbox:
-            root = sandbox.root
-            self.assertTrue(sandbox.tmpdir.is_dir())
-            self.assertTrue(sandbox.home.is_dir())
-            self.assertLessEqual(len(str(sandbox.tmpdir)), MODULE.SHORT_DIR_MAX_LEN)
-            self.assertLessEqual(len(str(sandbox.home)), MODULE.SHORT_DIR_MAX_LEN)
-            env = sandbox.env({
-                "HOME": "/home/runner",
-                "XDG_CONFIG_HOME": "/home/runner/.config",
-                "XDG_DATA_HOME": "/home/runner/.local/share",
-                "XDG_CACHE_HOME": "/home/runner/.cache",
-                "XDG_RUNTIME_DIR": "/run/user/1000",
-                "TMP": "/very/long/runner/tmp",
-            })
-            self.assertEqual(env["TMPDIR"], str(sandbox.tmpdir))
-            self.assertEqual(env["TMP"], str(sandbox.tmpdir))
-            self.assertEqual(env["HOME"], str(sandbox.home))
-            self.assertEqual(env["XDG_RUNTIME_DIR"], str(sandbox.tmpdir))
+    def test_short_sandbox_creates_short_dirs_preserves_cargo_and_cleans_up(self):
+        with MODULE.short_sandbox({
+            "HOME": "/home/runner",
+            "XDG_CONFIG_HOME": "/home/runner/.config",
+            "XDG_DATA_HOME": "/home/runner/.local/share",
+            "XDG_CACHE_HOME": "/home/runner/.cache",
+            "XDG_RUNTIME_DIR": "/run/user/1000",
+            "TMP": "/very/long/runner/tmp",
+            "RUNNER_TEMP": "/very/long/runner/temp",
+        }) as env:
+            root = Path(env["TMPDIR"]).parent
+            self.assertTrue(Path(env["TMPDIR"]).is_dir())
+            self.assertTrue((Path(env["HOME"]) / ".chariox").is_dir())
+            self.assertLessEqual(len(env["TMPDIR"]), MODULE.SHORT_DIR_MAX_LEN)
+            self.assertLessEqual(len(env["HOME"]), MODULE.SHORT_DIR_MAX_LEN)
+            self.assertEqual(env["TMP"], env["TMPDIR"])
+            self.assertEqual(env["RUNNER_TEMP"], env["TMPDIR"])
+            self.assertEqual(env["XDG_RUNTIME_DIR"], env["TMPDIR"])
             self.assertEqual(env["CARGO_HOME"], "/home/runner/.cargo")
             self.assertEqual(env["RUSTUP_HOME"], "/home/runner/.rustup")
             self.assertEqual(env["RUST_TEST_THREADS"], "1")
