@@ -14850,12 +14850,17 @@ test("1394 Wave 163: Dock tiles/badges, AgentDot, PaneTurnInfo/TurnClock, PaneAc
 })
 
 test("1394 Wave 164: DictationWaveform animates GPU scaleY instead of layout height, and PinKeypad/AppConfirmation/Environment parts memoize", async () => {
+  const { readFileSync } = await import("node:fs")
   const { DictationWaveform, DictationInlineControls, dictationWaveformStyles } = await import("./dictation-waveform.js")
   const { PinKeypad } = await import("./pin-keypad.js")
   const { AppConfirmationSummary, AppConfirmationDetail } = await import("./app-confirmation-card.js")
   const env = await import("./environment-parts.js")
+  const waveformSource = readFileSync(new URL("./dictation-waveform.js", import.meta.url), "utf8")
 
-  assert.match(dictationWaveformStyles, /transition:\s*transform/, "Dictation waveform bars must transition transform on compositor")
+  assert.match(waveformSource, /scaleY\(/, "Dictation waveform bars must move by GPU transform: scaleY")
+  assert.match(dictationWaveformStyles, /\.dictation-waveform\s*\{[^}]*contain:\s*layout style paint/, "Dictation waveform container must isolate paint and layout into one layer")
+  assert.match(dictationWaveformStyles, /\.dictation-waveform-bar\s*\{[^}]*transform-origin:\s*center/, "Dictation waveform bars must scale via GPU transform rather than layout height")
+  assert.doesNotMatch(dictationWaveformStyles, /\.dictation-waveform-bar\s*\{[^}]*transition:/, "Dictation waveform bars must not run continuous CSS transitions (row 2440)")
   assert.doesNotMatch(dictationWaveformStyles, /transition:\s*height/, "Dictation waveform bars must not animate layout height")
 
   for (const [name, comp] of [
