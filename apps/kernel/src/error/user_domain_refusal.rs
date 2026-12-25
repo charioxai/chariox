@@ -52,6 +52,7 @@ impl UserDomainRefusalReason {
             | "MD-3: admitted local provider run required"
             | "MD-N4: one admitted local provider run required"
             | "MD-3: authenticated terminal required"
+            | "MD-3: authenticated terminal or owner agent required"
             | "MD-3: unknown user-domain tab; refresh state"
             | "MP-08: the agent is not in this live Room"
             | "MP-08: leased or remote agents use their Room Browser/Computer route; user-domain control is unavailable"

@@ -36,6 +36,13 @@ impl CommandRouter {
             // person's non-secret voice settings; every other caller stays refused, and audio,
             // transcription, speech and App bindings stay person-only.
             && !(voice_settings_open_to_agents(request) && self.is_owner_agent_reach(command))
+            // Row 2273 (WORK_RULES 12, agent parity): an admitted agent of the kernel's owner
+            // may do and see in the Browser what the owner may, on every machine of the owner.
+            // Revoked grants, raw relay peers, unauthenticated callers, and foreign users stay refused.
+            && !(matches!(
+                request,
+                LocalDaemonRequest::KernelBrowser(kb) if kb.command.open_to_owner_agent()
+            ) && self.runtime_state.is_admitted_owner_browser_agent(command))
         {
             return Err(DaemonError::UserDomainRefused {
                 reason: crate::error::UserDomainRefusalReason::NotGranted,
@@ -976,5 +983,123 @@ mod voice_settings_admission_tests {
             assert!(is_human_frontend_request(request), "{request:?}");
             assert!(!voice_settings_open_to_agents(request), "{request:?}");
         }
+    }
+
+    #[test]
+    fn row_2273_owner_agents_are_admitted_for_browser_while_terminal_only_and_foreign_stay_refused()
+    {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let app =
+                crate::app::DaemonApp::bootstrap(crate::config::DaemonConfig::for_tests()).unwrap();
+            let router = CommandRouter::with_interactive_capacity(
+                std::sync::Arc::new(tokio::sync::Mutex::new(app)),
+                4,
+            );
+            let owner = router.config_projection.local_owner_user_id();
+            let browser_open =
+                LocalDaemonRequest::KernelBrowser(crate::local::KernelBrowserRequest {
+                    command: crate::local::KernelBrowserCommand::Room {
+                        session_id: "room-1".into(),
+                        command: Box::new(crate::local::KernelBrowserCommand::Open {
+                            url: "about:blank".into(),
+                            mirror_subscribe: None,
+                        }),
+                    },
+                });
+            let display_sub =
+                LocalDaemonRequest::KernelBrowser(crate::local::KernelBrowserRequest {
+                    command: crate::local::KernelBrowserCommand::DisplaySubscribe {
+                        tab_id: "tab-1".into(),
+                        generation: 1,
+                        target: None,
+                        codecs: vec!["png".into(), "avc1.420033".into()],
+                        bitrate: 4_000_000,
+                        device_scale_factor: 1,
+                        initial_push: false,
+                        tab_display: false,
+                        viewer_density_stills: false,
+                        resize_rebind: false,
+                        focused: Some(true),
+                    },
+                });
+            let paste_secret =
+                LocalDaemonRequest::KernelBrowser(crate::local::KernelBrowserRequest {
+                    command: crate::local::KernelBrowserCommand::PasteSecret {
+                        credential_id: "cred-1".into(),
+                        tab_id: "tab-1".into(),
+                        generation: 1,
+                    },
+                });
+
+            // 1. Forwarded owner agent from another machine of the same owner is admitted for Browser ops.
+            for req in [&browser_open, &display_sub] {
+                let mut cmd = KernelCommand::from_local_request_with_source(
+                    "gw-browser",
+                    crate::runtime::command::KernelCommandSource::RelayClient,
+                    None,
+                    None,
+                    req,
+                );
+                cmd.caller.connection_class = Some(KernelConnectionClass::ExternalAgent);
+                cmd.caller.user_id = Some(owner.clone());
+                cmd.forwarded_for_agent =
+                    Some(crate::runtime::command::ForwardedAgent::OutsideChariox);
+                assert!(
+                    router.authorize_external_request(&cmd, req).is_ok(),
+                    "row 2273: owner's forwarded agent must be admitted for {req:?}"
+                );
+                assert!(
+                    router
+                        .runtime_state
+                        .kernel_browser_caller_context(&cmd)
+                        .is_ok(),
+                    "row 2273: owner's forwarded agent must resolve browser caller context"
+                );
+            }
+
+            // 2. Direct payment-unaware PasteSecret stays terminal-only for agents.
+            let mut paste_cmd = KernelCommand::from_local_request_with_source(
+                "gw-paste",
+                crate::runtime::command::KernelCommandSource::RelayClient,
+                None,
+                None,
+                &paste_secret,
+            );
+            paste_cmd.caller.connection_class = Some(KernelConnectionClass::ExternalAgent);
+            paste_cmd.caller.user_id = Some(owner.clone());
+            paste_cmd.forwarded_for_agent =
+                Some(crate::runtime::command::ForwardedAgent::OutsideChariox);
+            assert!(matches!(
+                router.authorize_external_request(&paste_cmd, &paste_secret),
+                Err(DaemonError::UserDomainRefused {
+                    reason: crate::error::UserDomainRefusalReason::NotGranted
+                })
+            ));
+
+            // 3. Foreign owner stays refused even with forwarded_for_agent set.
+            let mut foreign_cmd = KernelCommand::from_local_request_with_source(
+                "gw-foreign",
+                crate::runtime::command::KernelCommandSource::RelayClient,
+                None,
+                None,
+                &browser_open,
+            );
+            foreign_cmd.caller.connection_class = Some(KernelConnectionClass::ExternalAgent);
+            foreign_cmd.caller.user_id = Some("other-user".into());
+            foreign_cmd.forwarded_for_agent =
+                Some(crate::runtime::command::ForwardedAgent::OutsideChariox);
+            assert!(matches!(
+                router.authorize_external_request(&foreign_cmd, &browser_open),
+                Err(DaemonError::UserDomainRefused {
+                    reason: crate::error::UserDomainRefusalReason::NotGranted
+                })
+            ));
+
+            router.runtime_state.shutdown_cleanup().await.unwrap();
+        });
     }
 }

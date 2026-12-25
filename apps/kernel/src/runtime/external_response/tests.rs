@@ -835,3 +835,38 @@ fn row_623_credentials_listed_redacts_secrets_and_internal_metadata_across_all_a
         serde_json::to_value(login).unwrap()
     );
 }
+
+// Row 2273: owner agents receive KernelBrowser replies (both typed and cached wire paths)
+// while credential redaction still applies and Notes/OwnerVault stay withheld.
+#[test]
+fn row_2273_kernel_browser_replies_reach_owner_agents_while_notes_stay_withheld() {
+    let browser = LocalDaemonResponse::KernelBrowser {
+        result: serde_json::json!({
+            "generation": 1,
+            "tab_id": "tab-blank",
+            "url": "about:blank",
+        }),
+    };
+    let expected = serde_json::to_value(&browser).unwrap();
+    for class in [
+        KernelConnectionClass::ExternalAgent,
+        KernelConnectionClass::KernelAgent,
+    ] {
+        let projected = finish_response(&command(class), Ok(browser.clone())).unwrap();
+        assert_eq!(serde_json::to_value(projected).unwrap(), expected);
+        let withheld = finish_response(
+            &command(class),
+            Ok(LocalDaemonResponse::Notes {
+                result: crate::local::NoteResult::SelectionChanged { selection: None },
+            }),
+        )
+        .unwrap_err();
+        assert!(
+            withheld.to_string().contains("external response withheld"),
+            "{withheld}"
+        );
+    }
+    let mut cached = expected.clone();
+    project_response_value(&mut cached).unwrap();
+    assert_eq!(cached, expected);
+}

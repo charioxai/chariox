@@ -13,7 +13,7 @@ impl KernelRuntimeState {
         caller: &KernelCommand,
         session_id: &str,
     ) -> Result<String, DaemonError> {
-        let (user, _) = self.kernel_browser_terminal_context(caller)?;
+        let (user, _) = self.kernel_browser_caller_context(caller)?;
         let caller_user = command_caller_user_id(caller);
         let room_owner = self.owned.session_store.session_owner_user_id(session_id);
         if !room_owner.is_some_and(|owner| self.same_owner(&owner, &caller_user)) {

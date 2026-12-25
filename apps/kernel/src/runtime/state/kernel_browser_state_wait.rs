@@ -65,7 +65,7 @@ impl KernelRuntimeState {
                 "MP-08: state wait exceeds {MAX_WAIT_MS} ms"
             )));
         }
-        let (user, actor) = self.kernel_browser_terminal_context(caller)?;
+        let (user, actor) = self.kernel_browser_caller_context(caller)?;
         let known = parse(after);
         let deadline = Instant::now() + Duration::from_millis(wait_ms.into());
         let mut signal = known.as_ref().map(|known| known.signal);
@@ -121,6 +121,9 @@ impl KernelRuntimeState {
             let mut state = self
                 .kernel_browser_operation_admitted(&user, Some(admission), "host.browser", params)
                 .await?;
+            if !caller.is_terminal_caller() {
+                super::kernel_browser_password_save::strip_owner_only_dialogs(&mut state);
+            }
             signal = state
                 .as_object_mut()
                 .and_then(|object| object.remove("_state_signal"))

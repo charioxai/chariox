@@ -110,7 +110,7 @@ pub(super) async fn handle_prepared_daemon_request(
         request_memory: _request_memory,
         framed,
     } = prepared;
-    let (request_kind, command_id, bind_import_response, result) = match message {
+    let (request_kind, command_id, bind_import_response, inline_display, result) = match message {
         ParsedRelayClientMessage::Request(request) => {
             if let Err(error) = validate_cli_relay_sender_key(&request.request, &client_public_key)
             {
@@ -194,14 +194,27 @@ pub(super) async fn handle_prepared_daemon_request(
                 .await;
                 return display_ack_outcome(status, &daemon_private_key, &client_public_key);
             }
-            let poll = match &request.request {
-                LocalDaemonRequest::KernelBrowser(crate::local::KernelBrowserRequest {
-                    command:
+            let inline_display = request.on_behalf_of.is_some();
+            let poll = if !inline_display {
+                match &request.request {
+                    LocalDaemonRequest::KernelBrowser(crate::local::KernelBrowserRequest {
+                        command:
+                            crate::local::KernelBrowserCommand::DisplayNext {
+                                subscription_id, ..
+                            },
+                    }) => Some(subscription_id.clone()),
+                    LocalDaemonRequest::KernelBrowser(crate::local::KernelBrowserRequest {
+                        command: crate::local::KernelBrowserCommand::Room { command, .. },
+                    }) => match command.as_ref() {
                         crate::local::KernelBrowserCommand::DisplayNext {
                             subscription_id, ..
-                        },
-                }) => Some(subscription_id.clone()),
-                _ => None,
+                        } => Some(subscription_id.clone()),
+                        _ => None,
+                    },
+                    _ => None,
+                }
+            } else {
+                None
             };
             // Only another kernel's gateway speaks for an agent. A browser that a phone signed in
             // must not hide its own name behind one (row 1926).
@@ -332,6 +345,7 @@ pub(super) async fn handle_prepared_daemon_request(
                 request_kind,
                 request.command_id,
                 bind_import_response,
+                inline_display,
                 result,
             )
         }
@@ -420,7 +434,13 @@ pub(super) async fn handle_prepared_daemon_request(
                         false,
                     ))
                 });
-            ("browser_import_delivery", Some(command_id), true, result)
+            (
+                "browser_import_delivery",
+                Some(command_id),
+                true,
+                false,
+                result,
+            )
         }
         ParsedRelayClientMessage::LocalTerminalRenew(request) => {
             let result = require_bound_client_sender(
@@ -445,7 +465,7 @@ pub(super) async fn handle_prepared_daemon_request(
                     RelayDispatchOutcome::RelayError(error)
                 }
             };
-            ("local_terminal_renew", None, false, result)
+            ("local_terminal_renew", None, false, false, result)
         }
         ParsedRelayClientMessage::LocalTerminalConnect(LocalTerminalConnectRequest { offer }) => {
             let identity = match require_bound_client_sender(
@@ -477,7 +497,7 @@ pub(super) async fn handle_prepared_daemon_request(
                 Ok(response) => RelayDispatchOutcome::Response(response),
                 Err(error) => RelayDispatchOutcome::RelayError(error),
             };
-            ("local_terminal_connect", None, false, result)
+            ("local_terminal_connect", None, false, false, result)
         }
         ParsedRelayClientMessage::LocalBrowserRenew(request) => {
             let result = require_bound_client_sender(
@@ -500,7 +520,7 @@ pub(super) async fn handle_prepared_daemon_request(
                     RelayDispatchOutcome::RelayError(error)
                 }
             };
-            ("local_browser_renew", None, false, result)
+            ("local_browser_renew", None, false, false, result)
         }
         ParsedRelayClientMessage::LocalBrowserConnect(LocalBrowserConnectRequest { offer }) => {
             let identity = match require_bound_client_sender(
@@ -534,38 +554,45 @@ pub(super) async fn handle_prepared_daemon_request(
                 Ok(response) => RelayDispatchOutcome::Response(response),
                 Err(error) => RelayDispatchOutcome::RelayError(error),
             };
-            ("local_browser_connect", None, false, result)
+            ("local_browser_connect", None, false, false, result)
         }
     };
     match result {
         RelayDispatchOutcome::Response(mut response) => {
             let display_at = std::time::Instant::now();
-            let display_event = if let Some((id, sequence, event)) =
-                crate::transport::kernel_browser_display::take_display_event(&mut response)
-            {
-                // MP-08/MP-10: protocol 466 binary display plaintext.
-                match crate::transport::kernel_browser_display::encode_display_event(event)
-                    .ok()
-                    .and_then(|bytes| {
-                        relay_crypto::encrypt_payload_for_peer(
-                            &daemon_private_key,
-                            &client_public_key,
-                            &bytes,
-                        )
+            // Row 2273: a gateway-forwarded `on_behalf_of` request has no separate relay display
+            // event subscription; keep its `display_frame` inline in the encrypted response so the
+            // calling agent receives moving frames directly instead of `display_subscription_required`.
+            let display_event = if !inline_display {
+                if let Some((id, sequence, event)) =
+                    crate::transport::kernel_browser_display::take_display_event(&mut response)
+                {
+                    // MP-08/MP-10: protocol 466 binary display plaintext.
+                    match crate::transport::kernel_browser_display::encode_display_event(event)
                         .ok()
-                    }) {
-                    Some(payload) => Some((id, sequence, payload)),
-                    None => {
-                        return RelayRequestOutcome {
-                            display_event: None,
-                            encrypted_response: None,
-                            error: Some(relay_error(
-                                "display_encode_failed",
-                                "MD-DISPLAY: frame encryption failed",
-                                false,
-                            )),
+                        .and_then(|bytes| {
+                            relay_crypto::encrypt_payload_for_peer(
+                                &daemon_private_key,
+                                &client_public_key,
+                                &bytes,
+                            )
+                            .ok()
+                        }) {
+                        Some(payload) => Some((id, sequence, payload)),
+                        None => {
+                            return RelayRequestOutcome {
+                                display_event: None,
+                                encrypted_response: None,
+                                error: Some(relay_error(
+                                    "display_encode_failed",
+                                    "MD-DISPLAY: frame encryption failed",
+                                    false,
+                                )),
+                            }
                         }
                     }
+                } else {
+                    None
                 }
             } else {
                 None
@@ -619,6 +646,7 @@ pub(super) async fn handle_prepared_daemon_request(
                     "request_kind": request_kind,
                     "command_id": command_id,
                     "code": error.code,
+                    "reason": crate::error::runtime_tool::bounded_log_reason(&error.message),
                 }),
             );
             RelayRequestOutcome {
@@ -1087,7 +1115,7 @@ async fn dispatch_on_behalf_of(
     gateway_public_key: &str,
 ) -> RelayDispatchOutcome {
     use crate::runtime::kernel_gateway::ledger::{
-        self, is_repeatable, reads_calls, Failure, Settled,
+        self, is_repeatable, reads_browser, reads_calls, Failure, Settled,
     };
     // A decision answered through the paired gateway is the external agent's, not a person's.
     // So is any of the person's own frontend channels (their views, browser, notes, App views),
@@ -1236,7 +1264,7 @@ async fn dispatch_on_behalf_of(
     });
     // Row 1936: what an agent of another machine asks for stays an agent's request on this kernel.
     let forwarded_for_agent = (!from_the_person).then(|| ForwardedAgent::of(on_behalf_of));
-    if is_repeatable(&request) || reads_calls(&request) {
+    if is_repeatable(&request) || reads_calls(&request) || reads_browser(&request) {
         let mut outcome = dispatch_forwarded_request(
             router,
             command_sequence,
@@ -1479,16 +1507,30 @@ async fn dispatch_forwarded_request(
     command.forwarded_for_agent = forwarded_for_agent;
     // MD-3: replay must not bypass current terminal admission. Caller identity
     // comes from relay authentication, never the request or command ID.
+    // Row 2273 (WORK_RULES 12): an admitted agent of this kernel's owner may do and see in the
+    // Browser what the owner may, on every machine of the owner.
+    if matches!(&request, LocalDaemonRequest::KernelBrowser(kb) if kb.command.open_to_owner_agent())
+        && !command.is_terminal_caller()
+        && !router
+            .runtime_state()
+            .is_admitted_owner_browser_agent(&command)
+    {
+        return RelayDispatchOutcome::RelayError(relay_error(
+            "unauthorized",
+            "MD-3: authenticated terminal or owner agent required",
+            false,
+        ));
+    }
     if (matches!(
         &request,
-        LocalDaemonRequest::KernelBrowser(_)
-            | LocalDaemonRequest::Notes(_)
+        LocalDaemonRequest::Notes(_)
             | LocalDaemonRequest::Dictation(_)
             | LocalDaemonRequest::Messages(_)
             | LocalDaemonRequest::Voice(_)
             | LocalDaemonRequest::VoiceConversation(_)
             | LocalDaemonRequest::RespondToHandoff(_)
-    ) || matches!(&request, LocalDaemonRequest::Call(call) if !call.open_to_agents()))
+    ) || matches!(&request, LocalDaemonRequest::Call(call) if !call.open_to_agents())
+        || matches!(&request, LocalDaemonRequest::KernelBrowser(kb) if !kb.command.open_to_owner_agent()))
         && !command.is_terminal_caller()
     {
         return RelayDispatchOutcome::RelayError(relay_error(

@@ -3,13 +3,20 @@ use crate::error::DaemonError;
 pub(crate) fn message(error: &DaemonError) -> String {
     match error {
         DaemonError::UserDomainRefused { reason } => {
+            crate::logging::warn_with_fields(
+                "daemon.runtime_mcp",
+                "runtime MCP request refused",
+                serde_json::json!({
+                    "reason": reason.code(),
+                }),
+            );
             format!("{}: User-domain request refused", reason.code())
         }
         DaemonError::WorkflowCodeCpuLimitExceeded { cpu_limit_seconds } => {
             format!("{error} (CPU cap: RLIMIT_CPU limit {cpu_limit_seconds}s)")
         }
         DaemonError::LocalTransport { operation, message } => {
-            log_transport_failure(operation, None);
+            log_transport_failure(operation, None, message);
             message.clone()
         }
         DaemonError::RelayTransport {
@@ -18,13 +25,33 @@ pub(crate) fn message(error: &DaemonError) -> String {
             message,
             retryable,
         } => {
-            log_transport_failure(operation, Some((code.as_str(), *retryable)));
+            log_transport_failure(operation, Some((code.as_str(), *retryable)), message);
             message.clone()
         }
         _ => error.to_string(),
     }
 }
-fn log_transport_failure(operation: &str, relay: Option<(&str, bool)>) {
+
+pub(crate) fn bounded_log_reason(message: &str) -> String {
+    const LIMIT: usize = 512;
+    let redacted = crate::secret_redaction::redact_secrets(message);
+    let collapsed = redacted.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut out = String::new();
+    for ch in collapsed.chars() {
+        if out.len() + ch.len_utf8() > LIMIT {
+            out.push('…');
+            break;
+        }
+        out.push(ch);
+    }
+    if out.is_empty() {
+        "unknown error".to_string()
+    } else {
+        out
+    }
+}
+
+fn log_transport_failure(operation: &str, relay: Option<(&str, bool)>, reason: &str) {
     crate::logging::warn_with_fields(
         "daemon.runtime_mcp",
         "runtime MCP request failed",
@@ -32,6 +59,7 @@ fn log_transport_failure(operation: &str, relay: Option<(&str, bool)>) {
             "operation": operation,
             "relay_code": relay.map(|(code, _)| code),
             "retryable": relay.map(|(_, retryable)| retryable),
+            "reason": bounded_log_reason(reason),
         }),
     );
 }
@@ -101,5 +129,24 @@ mod tests {
             retryable: true,
         };
         assert_eq!(message(&wrapped), STALE_ELEMENT);
+    }
+
+    #[test]
+    fn row_2273_bounded_log_reason_preserves_failure_reason_and_bounds_length() {
+        assert_eq!(
+            bounded_log_reason("  browser   CDP method\nPage.captureScreenshot timed out  "),
+            "browser CDP method Page.captureScreenshot timed out"
+        );
+        assert_eq!(bounded_log_reason("   "), "unknown error");
+        let long = "x".repeat(600);
+        let trimmed = bounded_log_reason(&long);
+        assert!(trimmed.ends_with('…'));
+        assert!(trimmed.len() <= 515);
+        let secret = bounded_log_reason("failed auth sk-ant-api03-generated-test-only-secret");
+        assert!(secret.contains("failed auth"), "{secret}");
+        assert!(
+            !secret.contains("sk-ant-api03-generated-test-only-secret"),
+            "{secret}"
+        );
     }
 }

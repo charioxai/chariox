@@ -101,14 +101,16 @@ async function displayCreditOnce(host, stream, command, signal) {
   }
   // Recreate the closure when navigation changes the loader binding. Pixels
   // and pending repairs are then invalidated by the new document as usual.
+  const forceMask = stream.masked === true ? true : undefined;
   if (!stream.capture || stream.capture.document !== tab.document_id)
     stream.capture = new DisplayCapture((clip) => {
-      return host.displayScreenshot(tab,clip);
+      return host.displayScreenshot(tab,clip,true,forceMask);
     }, stream.device_scale_factor, () => ({ width:stream.css_width, height:stream.css_height }), host.timing);
   const { connection, sessionId } = region ? stream.regionSource : native ? host.displayDocuments.connection(tab) : await host.browser.resolvePageTarget(tab.target_id);
   const capturePolicy=host.protection;
   const epoch = host.inputEpochs.get(tab.tab_id) ?? 0;
-  const compositor=await host.compositorFor(tab,stream);
+  const maskedProtected = stream.masked === true && Boolean(capturePolicy?.unknown || capturePolicy?.targets?.length || capturePolicy?.values?.length || host.browser?.fillTargets?.size);
+  const compositor = maskedProtected ? null : await host.compositorFor(tab,stream);
   const regionRevision=compositor?.regionRevision;
   const sample=compositor?.sample(),p=stream.producer,sampleW=sample?.width??sample?.raw?.width,sampleH=sample?.height??sample?.raw?.height;
   const producerCurrent=Boolean(p&&p.source===compositor&&(!p.holdsVideo||p.frames.every(f=>f.document_id===tab.document_id)&&(!p.active||p.activeDocumentId===tab.document_id)));
@@ -160,7 +162,7 @@ async function displayCreditOnce(host, stream, command, signal) {
     // packet. A lost canvas base also reoffers any skipped patchable source.
     // Once retired, empty credits must let the pending recovery key finish.
     if(stream.previous&&(!stream.acceptsCredit(command.after_sequence)||stream.document_id!==tab.document_id&&!tabPFrameSafe))stream.invalidate(true,stream.document_id!==tab.document_id?'document':'credit_lag');
-    if(!stream.refiner||stream.refinerDocument!==tab.document_id){await stream.refiner?.close();stream.refiner=new NativeRefiner(async binding=>(binding.pixels!==undefined?await displayCreditViewerStill(host,tab,stream,binding):null)??(binding.native?binding.sample:region&&stream.regionSource.exactCapture?await stream.regionSource.exactCapture():await host.displayScreenshot(tab,null,false)),{now:()=>performance.now(),prepareTiles:true,...(stream.tabDisplay?{quietNativeMs:1200}:{}),...(compositor.preencoded?{quietMs:1500}:{}),timing:host.timing});stream.refinerDocument=tab.document_id;}
+    if(!stream.refiner||stream.refinerDocument!==tab.document_id){await stream.refiner?.close();stream.refiner=new NativeRefiner(async binding=>(binding.pixels!==undefined?await displayCreditViewerStill(host,tab,stream,binding):null)??(binding.native?binding.sample:region&&stream.regionSource.exactCapture?await stream.regionSource.exactCapture():await host.displayScreenshot(tab,null,false,forceMask)),{now:()=>performance.now(),prepareTiles:true,...(stream.tabDisplay?{quietNativeMs:1200}:{}),...(compositor.preencoded?{quietMs:1500}:{}),timing:host.timing});stream.refinerDocument=tab.document_id;}
     // Row 341 (A): while a still at the viewer's density is pending, refinement follows the page's pixels, not the source's
     // frame serial: the clip-scale capture itself repaints the page, and a new serial for the
     // same pixels must not restart it.

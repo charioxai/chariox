@@ -392,6 +392,17 @@ pub(crate) fn reads_calls(request: &crate::local::LocalDaemonRequest) -> bool {
     ))
 }
 
+/// Row 2273: read-only Browser operations (state, snapshots, screenshots, display/mirror pulls).
+/// They bypass the 256 KiB durable gateway write ledger so large pixel/DOM replies are never
+/// truncated into `GatewayWriteCompleted` and sustained display polling never fills the write
+/// ledger, while direct transport-level MD-5 Vault-policy receipt checks remain untouched.
+pub(crate) fn reads_browser(request: &crate::local::LocalDaemonRequest) -> bool {
+    matches!(
+        request,
+        crate::local::LocalDaemonRequest::KernelBrowser(browser) if browser.command.is_read()
+    )
+}
+
 /// Whether the target records a gateway request in its durable audit: every request
 /// that changes state, and content reads of the machine's files. Status, list and
 /// state polls are not recorded.

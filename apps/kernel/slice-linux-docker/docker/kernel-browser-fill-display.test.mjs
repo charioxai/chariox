@@ -88,3 +88,110 @@ test('Row 1449: NativeRegionProtection fences concurrent refresh() monotonically
   source.retire();
   assert.equal(source.beforeAt, -Infinity, 'retire() must reset fencedAt to -Infinity');
 });
+
+test('Row 2273: displayCredit forces protected masking and bypasses unmasked compositor when stream.masked is true', async () => {
+  const { displayCredit } = await import('./kernel-browser-display-credit.mjs');
+  const { DisplayStream } = await import('./kernel-browser-display.mjs');
+  const { encodePng } = await import('./kernel-browser-pixels.mjs');
+  const screenshotCalls = [];
+  let compositorLookups = 0;
+  const pixels = Buffer.alloc(64 * 64 * 4, 200);
+  const fullPng = encodePng(64, 64, pixels);
+  const thumbPng = encodePng(8, 8, Buffer.alloc(8 * 8 * 4, 200));
+  const tab = { tab_id: 'tab-1', target_id: 'target-1', document_id: 'doc-1', input_epoch: 0 };
+  const stream = new DisplayStream(
+    { subscription_id: 'sub-1', tab_id: 'tab-1', device_scale_factor: 1, bitrate: 2_000_000, codec: 'png', css_width: 64, css_height: 64 },
+    { now: () => 0, wait: async () => {}, encoder: { close: async () => {} } }
+  );
+  stream.masked = true;
+  const host = {
+    generation: 1,
+    protection: { display_masked: false, unknown: false, targets: [{ kind: 'browser' }], values: [] },
+    inputEpochs: new Map(),
+    inputChangedAt: new Map(),
+    scrolling: new Map(),
+    compositors: new Map(),
+    browser: {
+      fillTargets: new Map(),
+      resolvePageTarget: async () => ({
+        connection: {
+          send: async (method) => method === 'Page.getFrameTree'
+            ? { frameTree: { frame: { loaderId: 'doc-1' } } }
+            : { cssVisualViewport: { pageX: 0, pageY: 0 }, visualViewport: { scale: 1 } },
+        },
+        sessionId: 'sess-1',
+      }),
+    },
+    timing: () => {},
+    pageSize: () => ({ width: 64, height: 64 }),
+    displayTarget: async () => tab,
+    compositorFor: async () => { compositorLookups++; return { native: true, attested: true, sample: () => null }; },
+    displayScreenshot: async (_tab, clip, display, forceMask) => {
+      screenshotCalls.push({ clip, display, forceMask });
+      return {
+        generation: 1,
+        tab_id: 'tab-1',
+        document_id: 'doc-1',
+        data_base64: clip ? thumbPng : fullPng,
+      };
+    },
+  };
+  try {
+    const res = await displayCredit(host, stream, { generation: 1, after_sequence: 0 }, new AbortController().signal);
+    assert.equal(res.frame_sent, true);
+    assert.equal(compositorLookups, 0, 'masked agent display stream must bypass unmasked native compositor when Vault targets exist');
+    assert.ok(screenshotCalls.length >= 1, 'must capture through displayScreenshot');
+    assert.ok(screenshotCalls.every(c => c.forceMask === true), 'every capture for a masked agent display stream must pass forceMask=true');
+  } finally {
+    await stream.close();
+  }
+});
+
+test('Row 2273: maskPolicy forces display_masked=true for non-owner mirror streams even when owner browser has display_masked=false', async () => {
+  const { maskPolicy } = await import('./kernel-browser-mirror2.mjs');
+  const ownerBrowserPolicy = { unknown: false, display_masked: false, targets: [{ kind: 'browser' }], values: ['synthetic'] };
+  const agentPolicy = maskPolicy({ audience: 'masked' }, ownerBrowserPolicy);
+  assert.equal(agentPolicy.display_masked, true);
+  assert.deepEqual(agentPolicy.targets, ownerBrowserPolicy.targets);
+  let measured = 0;
+  const guard = await captureRegionMasks(null, 'S', {
+    targetId: 'T',
+    policy: agentPolicy,
+    measure: async () => { measured++; return { document_id: 'D', viewport: [1280, 800], regions: [[10, 20, 30, 40]], withheld: [] }; },
+  });
+  assert.deepEqual(await guard.afterCapture({ width: 1280, height: 800 }), [{ x: 10, y: 20, width: 30, height: 40 }]);
+  assert.equal(measured, 2, 'masked agent mirror stream must measure protected Vault targets');
+
+  const ownerView = maskPolicy({ audience: 'owner' }, ownerBrowserPolicy);
+  assert.equal(ownerView.display_masked, false, 'owner mirror view must explicitly disable display_masked');
+  assert.deepEqual(ownerView.targets, []);
+  let ownerMeasured = 0;
+  const ownerGuard = await captureRegionMasks(null, 'S', {
+    targetId: 'T',
+    policy: ownerView,
+    measure: async () => { ownerMeasured++; throw new Error('owner view must never run protection measuring'); },
+  });
+  assert.deepEqual(await ownerGuard.afterCapture({ width: 1280, height: 800 }), []);
+  assert.equal(ownerMeasured, 0, 'owner mirror view must skip captureProtectionFence measuring');
+});
+
+test('Row 2273: _masked_display refuses native region/window display targets', async () => {
+  const { KernelBrowserHost } = await import('./kernel-browser-host.mjs');
+  const host = new KernelBrowserHost('/unused-row2273-profile', { chromium: { start: async () => { throw new Error('must not launch'); } } });
+  host.start = async () => {};
+  host.browser = {};
+  host.protection = { unknown: false, targets: [], values: [] };
+  await assert.rejects(
+    host.request({
+      op: 'display_subscribe',
+      tab_id: 'tab-1',
+      generation: 1,
+      _masked_display: true,
+      target: { kind: 'browser_window', window_generation: 1 },
+      codecs: ['png', 'avc1.420033'],
+      bitrate: 2_000_000,
+      device_scale_factor: 1,
+    }),
+    /whole-page tab subscriptions only/,
+  );
+});
