@@ -123,10 +123,16 @@ export function startKernelInventoryStore(deps: InventoryStoreDeps): KernelInven
         } catch (error) {
           if (stopped || !deps.live()) return
           if (withheldByDeviceLock(error)) {
-            // The kernel withholds the Room list while this device's screen is locked; unlock announces missed events and revalidates at once.
-            locked = true
             failures = 0
             lastReadStartedAt = null
+            // Unlock / revalidate("changed") overtook this pre-unlock refusal: run the fresh read instead of staying locked.
+            if (seq !== changedSeq || again) {
+              locked = false
+              again = true
+              continue
+            }
+            // The kernel withholds the Room list while this device's screen is locked; unlock announces missed events and revalidates at once.
+            locked = true
             clearTimers()
             if (phase === "fresh" || phase === "cached") phase = "stale"
             return

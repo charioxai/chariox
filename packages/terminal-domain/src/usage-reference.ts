@@ -239,7 +239,7 @@ function observe<T>(link: KernelLink, minimumProtocol: number, request: KernelRe
       if (closed || reading !== generation) return
       if (withheldByDeviceLock(error)) {
         // The kernel's screen lock withholds usage until unlock; keep the last reading and read once on device_unlocked.
-        withheld = true
+        if (!again) withheld = true
         return
       }
       const reason = error instanceof Error ? error.message : String(error)
@@ -252,7 +252,11 @@ function observe<T>(link: KernelLink, minimumProtocol: number, request: KernelRe
   }
   // A reply that left before a disconnect describes a link that is gone; the last answer stays until a new one arrives.
   const stopStatus = link.onStatus(() => { generation++; unsupported = false; withheld = false; void refresh() })
-  const stopEvents = link.onEvent(event => { if (withheld && announcesUnlock(event)) { withheld = false; void refresh() } })
+  const stopEvents = link.onEvent(event => {
+    if (!announcesUnlock(event)) return
+    if (pending) { withheld = false; again = true; return }
+    if (withheld) { withheld = false; void refresh() }
+  })
   void refresh()
   return { state, refresh() { void refresh() }, close() { closed = true; generation++; stopStatus(); stopEvents() } }
 }

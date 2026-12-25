@@ -343,7 +343,10 @@ export function startLaunchReader(deps: LaunchReaderDeps): LaunchReader {
         scopeConfirmed.clear()
         for (const [key, scope] of scopes) { if (scopeFlights.has(key)) scopeAgain.add(key); else readScope(scope, key) }
         if (event.event === "client_catalog_changed") { invalidate("defaults"); invalidate("catalog") }
-        else confirmed.clear()
+        else {
+          confirmed.clear()
+          for (const part of flights) again.add(part)
+        }
       }
     },
     worktreesChanged: () => { invalidate("worktrees"); forgive(); invalidateWorkspaces() },

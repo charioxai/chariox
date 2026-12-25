@@ -558,3 +558,39 @@ test("row 2368: launch reads withheld by device_locked do not schedule retries w
   assert.ok(sent.length > initialCount, "unlock resumes launch reads")
   assert.ok(current.catalog !== null && current.worktrees !== null)
 })
+
+test("row 2368: unlock overtaking in-flight defaults/catalog device_locked refusals re-reads them once refusals settle", async () => {
+  let locked = true
+  const pendingRejects: Array<(error: Error) => void> = []
+  let catalogReads = 0, defaultsReads = 0
+  const link = {
+    status: () => ({ state: "ready", protocol: 1041 }),
+    send: async (request: Record<string, unknown>) => {
+      if ("GetUserConfig" in request) {
+        defaultsReads++
+        if (locked) return new Promise((_, reject) => { pendingRejects.push(reject) })
+        return { UserConfig: { config: {} } }
+      }
+      if ("GetClientCatalogSnapshot" in request) {
+        catalogReads++
+        if (locked) return new Promise((_, reject) => { pendingRejects.push(reject) })
+        return catalogSnapshotReply("u1")
+      }
+      return {}
+    },
+  } as unknown as KernelLink
+  let current: KernelLaunch = { target: null, defaults: null, catalog: null, projects: null, worktrees: null }
+  const reader = startLaunchReader({ link, now: () => 0, schedule: () => () => {}, random: () => 0, freshMs: 30_000, current: () => current, update: patch => { current = { ...current, ...patch } }, live: () => true })
+  reader.warm()
+  await settle()
+  assert.equal(defaultsReads, 1)
+  assert.equal(catalogReads, 1)
+  // Unlock arrives while both reads are still in flight.
+  locked = false
+  reader.hear({ event: "transport_resumed", session_id: "__kernel_resources__", resumed_from_event_id: null, source: "device_unlocked" } as never)
+  for (const reject of pendingRejects) reject(Object.assign(new Error("This device is locked."), { code: "device_locked", kernelRefused: true }))
+  await settle()
+  assert.equal(defaultsReads, 2, "in-flight defaults re-reads after unlock overtakes device_locked")
+  assert.equal(catalogReads, 2, "in-flight catalog re-reads after unlock overtakes device_locked")
+  assert.ok(current.catalog !== null)
+})

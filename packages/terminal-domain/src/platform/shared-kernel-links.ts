@@ -380,7 +380,10 @@ export function shareKernelLinks(open: (kernelId: KernelId) => KernelLink, liven
         const stopTelling = own(() => { entry.eventHandlers.delete(tell) })
         return () => { leaseHandlers.delete(handler); stop(); stopTelling() }
       },
-      watchRoomList: () => { live(); return entry.watchRoomList() },
+      watchRoomList: () => {
+        try { live() } catch (error) { return Promise.reject(error) }
+        return entry.watchRoomList()
+      },
       watchResources: async watches => { live(); return await entry.watchResources(watches) },
       async watchSession(roomId, attachmentId, options) {
         const link = live()
