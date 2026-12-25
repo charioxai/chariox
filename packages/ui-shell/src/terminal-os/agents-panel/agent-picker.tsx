@@ -85,11 +85,11 @@ export function AgentPicker({ navigator, kernelId, installationId, appName, phon
   const [choices, setChoices] = useState<AgentsPanelChoices>(defaultAgentsPanelChoices)
   const [search, setSearch] = useState("")
   const [collapsed, setCollapsed] = useState<readonly PersonAgentStatus[]>([])
-  // Null until the permissions already stored for this App are here.
-  const { permissions, ready: permissionsReady, allow: allowPermission } = useAppAgentPermissions(navigator, kernelId, installationId)
+  // Null until this picker's fresh ListAppAgentPermissions request settles (app.agent_permissions has no live feed).
+  const { freshPermissions, allow: allowPermission } = useAppAgentPermissions(navigator, kernelId, installationId)
   const allowed = useMemo(
-    () => (permissionsReady ? new Set(permissions.filter(entry => entry.decision === "always").map(entry => entry.agentId)) : null),
-    [permissionsReady, permissions],
+    () => (freshPermissions ? new Set(freshPermissions.filter(entry => entry.decision === "always").map(entry => entry.agentId)) : null),
+    [freshPermissions],
   )
   const [save, setSave] = useState<SaveState>({ state: "idle" })
   const pickedAgent = (row: PersonAgents["rows"][number]): AppPickedAgent => ({ id: row.agent_id, kind: "agent", name: row.name, roomId: row.room_id, roomName: row.room_name, ...machineOf(row) })

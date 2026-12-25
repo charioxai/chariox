@@ -218,3 +218,22 @@ test("row 2046: AgentPicker reads and writes app agent permissions through the D
   assert.equal(stored.state, "data", "picking an agent must publish updated permissions into DataStore for peer views")
   assert.deepEqual(stored.data.map(entry => [entry.agentId, entry.decision]), [["a1", "always"]])
 })
+
+test("row 2046: AgentPicker waits for a fresh ListAppAgentPermissions check instead of trusting stale DataStore cache", async () => {
+  // Stale "always" in DataStore after an out-of-band revocation must not auto-return or skip saving.
+  store.put(appAgentPermissionsResource, here, { installationId: "app-todo" }, [{ agentId: "a9", agentName: "Deployer", decision: "always", decidedAtMs: 1 }])
+  const revoked = open({ id: "a9", machineId: away })
+  await settle()
+  assert.deepEqual(revoked.chosen, [], "must not auto-return a revoked agent from stale cache")
+  assert.ok(document.querySelector("[data-agent-picker]"), "picker stays open for an explicit click")
+  const refreshed = store.view(appAgentPermissionsResource, here, { installationId: "app-todo" })
+  assert.equal(refreshed.state, "data")
+  assert.deepEqual(refreshed.data, [], "fresh list clears stale cache")
+  cleanup()
+
+  // Stale empty DataStore after an out-of-band grant must still auto-return once the fresh list arrives.
+  kept.set("a9", "always")
+  const granted = open({ id: "a9", machineId: away })
+  await settle()
+  assert.deepEqual(granted.chosen.map(entry => entry?.id), ["a9"], "fresh list auto-returns an agent granted out-of-band")
+})
