@@ -964,10 +964,13 @@ async fn local_dictation_normalizes_quiet_audio_and_pads_whisper_only() {
     let gain_db = 20.0 * (boosted_rms / raw_rms).log10();
     let peak = middle.iter().map(|s| s.abs()).fold(0.0_f32, f32::max);
     assert!(
-        gain_db > 12.0 && gain_db <= 18.5,
-        "expected +12..+18 dB AGC lift on quiet mic PCM, got {gain_db:.2} dB"
+        gain_db > 11.5 && gain_db <= 12.1,
+        "expected +12 dB linear gain on quiet mic PCM, got {gain_db:.2} dB"
     );
-    assert!(peak <= 0.90, "AGC must stay peak-safe, got peak {peak:.3}");
+    assert!(
+        peak <= 0.715,
+        "linear gain must stay at or below -3 dBFS, got peak {peak:.3}"
+    );
 
     // Parakeet-mode local dictation applies the same AGC without extra Whisper silence padding.
     let parakeet_dir = crate::test_temp_dir::TestTempDir::new("dictation-agc-parakeet");
@@ -1001,8 +1004,8 @@ async fn local_dictation_normalizes_quiet_audio_and_pads_whisper_only() {
     );
     let p_gain_db = 20.0 * (rms_of(ps) / raw_rms).log10();
     assert!(
-        p_gain_db > 12.0 && p_gain_db <= 18.5,
-        "expected +12..+18 dB AGC lift on Parakeet quiet mic PCM, got {p_gain_db:.2} dB"
+        p_gain_db > 11.5 && p_gain_db <= 12.1,
+        "expected +12 dB linear gain on Parakeet quiet mic PCM, got {p_gain_db:.2} dB"
     );
 }
 

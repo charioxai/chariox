@@ -164,7 +164,7 @@ export async function startBrowserLivePcmCapture(
     throw new Error("Live microphone audio capture is unavailable in this browser.")
   }
   const stream = await env.getUserMedia({
-    audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true },
+    audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: false },
   })
   if (await waitForUnmutedCaptureStream(stream)) {
     stream.getTracks().forEach(track => track.stop())
@@ -314,7 +314,7 @@ export async function beginBrowserBatchDictation(
 ): Promise<DictationRecording> {
   const { getUserMedia, MediaRecorder, AudioContext, OfflineAudioContext } = env
   let stream: MediaStream
-  try { stream = await getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true } }) }
+  try { stream = await getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: false } }) }
   catch (error) { throw new DictationRecorderError(captureFailure(error)) }
   let stopMeter = () => {}
   let released = false

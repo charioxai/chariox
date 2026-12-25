@@ -113,7 +113,32 @@ test("downsampleFloat32ToPcm16 guards non-finite rates/samples and batch abort s
   await assert.rejects(() => recording.stop(), /stopped|Dictation/)
 })
 
-test("row 1360: startBrowserLivePcmCapture omits autoGainControl and routes processor through a zero-gain sink node", async () => {
+test("row 2447: batch and live dictation explicitly disable browser autoGainControl so sound is raised once in the kernel", async () => {
+  let batchConstraints: MediaStreamConstraints | null = null
+  class FakeRecorder {
+    state: "inactive" | "recording" | "paused" = "inactive"
+    ondataavailable: ((event: { readonly data: Blob }) => void) | null = null
+    onstop: (() => void) | null = null
+    onerror: (() => void) | null = null
+    start() { this.state = "recording" }
+    stop() { this.state = "inactive" }
+  }
+  const batch = await beginBrowserBatchDictation({
+    getUserMedia: async constraints => {
+      batchConstraints = constraints
+      return { getTracks: () => [{ stop() {} }] } as unknown as MediaStream
+    },
+    MediaRecorder: FakeRecorder as unknown as Parameters<typeof beginBrowserBatchDictation>[0]["MediaRecorder"],
+    AudioContext: (class {}) as unknown as new () => AudioContext,
+    OfflineAudioContext: (class {}) as unknown as new (c: number, l: number, r: number) => OfflineAudioContext,
+  })
+  const batchAudio = (batchConstraints as MediaStreamConstraints | null)?.audio as MediaTrackConstraints
+  assert.equal(batchAudio.autoGainControl, false, "batch dictation must set autoGainControl: false (omitting it lets Chromium default it to true)")
+  batch.abort()
+  await assert.rejects(() => batch.stop(), /stopped|Dictation/)
+})
+
+test("row 1360/2447: startBrowserLivePcmCapture disables autoGainControl and routes processor through a zero-gain sink node", async () => {
   let seenConstraints: MediaStreamConstraints | null = null
   const connections: string[] = []
   let sinkDisconnected = 0
@@ -148,7 +173,7 @@ test("row 1360: startBrowserLivePcmCapture omits autoGainControl and routes proc
     AudioContext: GainAudioContext as unknown as new () => AudioContext,
   })
   const audio = (seenConstraints as MediaStreamConstraints | null)?.audio as MediaTrackConstraints
-  assert.equal(audio.autoGainControl, undefined, "must not force WebRTC autoGainControl on live PCM capture")
+  assert.equal(audio.autoGainControl, false, "must explicitly disable WebRTC autoGainControl on live PCM capture")
   assert.equal(gainNode.gain.value, 0, "sink GainNode must be muted (gain = 0)")
   assert.deepEqual(connections, ["source->processor", "processor->gain", "gain->dest"])
   await live.stop()
