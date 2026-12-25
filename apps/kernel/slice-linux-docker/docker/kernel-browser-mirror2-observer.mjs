@@ -536,9 +536,9 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
   // state }. 'pending' until the field first holds the fill (registered before the insertion: masked), 'filled'
   // while it holds it, 'retired' once it no longer does (an edit): a plain field until a refill (new revision).
   const fills = new WeakMap();
-  // F5: the @font-face rules of the faces the page made by script (browser-page-fonts.mjs), set by the kernel with the serial
-  // of that state; every instance adds them to the top document as its last adopted sheet.
-  let scriptFonts = { serial: 0, css: '' };
+  // F5: the @font-face rules of the faces the page made by script (browser-page-fonts.mjs), plus intact source text for
+  // constructed stylesheets whose CSSOM serialization drops var() shorthands, set by the kernel with the state serial.
+  let scriptFonts = { serial: 0, css: '', adopted: new Map() };
   globalThis.__charioxMirror2 = Object.freeze({
     get: id => {
       let instance = instances.get(id);
@@ -550,9 +550,11 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     drop: id => { instances.get(id)?.dispose(); instances.delete(id); return true; },
     // CDP CSS events (kernel-browser-mirror2-css.mjs): a changed sheet's owner node, 'adopted' or 'imports'.
     sheetChanged: owner => { for (const instance of instances.values()) instance.sheetChanged(owner); return true; },
-    scriptFonts: (serial, css) => {
+    scriptFonts: (serial, css, adopted = []) => {
       if (serial <= scriptFonts.serial) return true;
-      scriptFonts = { serial, css };
+      const map = new Map();
+      if (Array.isArray(adopted)) for (const pair of adopted) if (Array.isArray(pair) && typeof pair[0] === 'string' && typeof pair[1] === 'string') map.set(pair[0], pair[1]);
+      scriptFonts = { serial, css, adopted: map };
       for (const instance of instances.values()) instance.sheetChanged('adopted');
       return true;
     },
@@ -1676,17 +1678,21 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       if (table.length) payload.sheet_table = table;
       return payload;
     };
+    const adoptedRaw = (sheet, base) => {
+      const text = sheetText(sheet, base);
+      return LOSSY.test(text) ? (scriptFonts.adopted.get(text) ?? text) : text;
+    };
     const adopted = root => {
       const sheets = [];
       for (const sheet of root.adoptedStyleSheets ?? []) {
         try {
           const base = root.baseURI ?? document.baseURI, media = sheet.media.mediaText;
-          if (sheet.disabled) { adoptedTexts.set(sheet, sheetText(sheet, base)); sheets.push(''); continue; }
+          if (sheet.disabled) { adoptedTexts.set(sheet, adoptedRaw(sheet, base)); sheets.push(''); continue; }
           const doc = root.ownerDocument ?? root;
           const sheetKey = `${doc === document ? '0' : idOf(doc)}\0${base}\0${media}`;
           let cssOut = adoptedPass?.bySheet.get(sheet)?.get(sheetKey), shared = true;
           if (cssOut === undefined) {
-            const text = sheetText(sheet, base);
+            const text = adoptedRaw(sheet, base);
             adoptedTexts.set(sheet, text);
             const rawKey = `${sheetKey}\0${text}`;
             cssOut = adoptedPass?.byRaw.get(rawKey);
@@ -1712,7 +1718,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     const adoptedEdited = () => {
       const edited = new Map(), out = new Set();
       for (const [id, root] of roots) for (const sheet of root.adoptedStyleSheets ?? []) {
-        if (!edited.has(sheet)) { let text = adoptedTexts.get(sheet); try { text = sheetText(sheet, root.baseURI ?? document.baseURI); } catch {} edited.set(sheet, text !== adoptedTexts.get(sheet)); }
+        if (!edited.has(sheet)) { let text = adoptedTexts.get(sheet); try { text = adoptedRaw(sheet, root.baseURI ?? document.baseURI); } catch {} edited.set(sheet, text !== adoptedTexts.get(sheet)); }
         if (edited.get(sheet)) out.add(id);
       }
       return out;

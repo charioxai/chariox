@@ -7959,3 +7959,64 @@ test("Row 1835: after a load that comes to nothing the page that stays stands wh
   assert.ok((await to(700)).ms < 1500); assert.ok(await stands(700));
   assert.equal(host.busyInputs.parked("adapter"), 0); assert.equal((await timed(input(snapshot.sequence, { kind: "text", node_id: field, text: "a" }))).outcome, "taken"); assert.equal(await evaluate("document.querySelector('#f').value"), "a");
 }, { "/slow": { type: "text/html", body: "", status: 204, delay_ms: 3000 } }));
+
+test("MP-10: lossy constructed adoptedStyleSheets recover intact var() shorthands on snapshot, delta, and same-lossy replaceSync", () => mirrored(
+  '<div id="h"></div><script>' +
+  'window.cardSheet = new CSSStyleSheet();' +
+  'window.cardSheet.replaceSync(":host{--bgImg:url(/bg.png);--altImg:url(/alt.png)}.card{background:var(--bgImg) center/cover no-repeat;background-size:cover;color:#fff}");' +
+  'const sr = document.querySelector("#h").attachShadow({ mode: "open" });' +
+  'sr.adoptedStyleSheets = [window.cardSheet];' +
+  'sr.innerHTML = "<div class=card>weather</div>";' +
+  '</script>',
+  async ({ next, evaluate }) => {
+    const sheetDict = new Map();
+    const adoptedTexts = packet => {
+      for (const [k, v] of Object.entries(packet.sheets ?? {})) sheetDict.set(k, v);
+      const resolve = item => item && typeof item === "object" && item.ref ? sheetDict.get(item.ref) ?? "" : String(item ?? "");
+      const out = [];
+      for (const row of packet.nodes ?? []) {
+        const extra = row.length >= 5 ? row[4] : null;
+        if (Array.isArray(extra?.adopted)) out.push(...extra.adopted.map(resolve));
+      }
+      for (const op of packet.ops ?? []) {
+        if (op.op === "adopted" && Array.isArray(op.sheets)) out.push(...op.sheets.map(resolve));
+        if (op.op === "children") for (const row of op.nodes ?? []) {
+          const extra = row.length >= 5 ? row[4] : null;
+          if (Array.isArray(extra?.adopted)) out.push(...extra.adopted.map(resolve));
+        }
+      }
+      return out.join("\n");
+    };
+    const first = await next(0, true);
+    let css = adoptedTexts(first);
+    for (let i = 0; i < 15 && !css.includes("var(--bgImg)"); i++) css += "\n" + adoptedTexts(await next(200));
+    assert.ok(css.includes("var(--bgImg)"), `expected recovered var(--bgImg) in adopted sheet, got: ${css}`);
+    assert.ok(!/background-image:\s*;/.test(css), `expected no lossy empty longhand, got: ${css}`);
+
+    // Dynamic shadow root adopting a new lossy sheet with a direct URL inside the lossy shorthand
+    await evaluate(`(() => {
+      const s2 = new CSSStyleSheet();
+      s2.replaceSync(".dyn{background:var(--tint) url(/bg.png) no-repeat;background-size:contain}");
+      const el = document.createElement("div");
+      el.id = "h2";
+      const r2 = el.attachShadow({ mode: "open" });
+      r2.adoptedStyleSheets = [s2];
+      r2.innerHTML = "<div class=dyn>dyn</div>";
+      document.body.appendChild(el);
+    })()`);
+    let dynCss = "";
+    for (let i = 0; i < 20 && !dynCss.includes("var(--tint)"); i++) dynCss += "\n" + adoptedTexts(await next(250));
+    assert.ok(dynCss.includes("var(--tint)"), `expected dynamic lossy adopted sheet to recover var(--tint), got: ${dynCss}`);
+    assert.ok(/url\(["']?mr:r\d+["']?\)/.test(dynCss), `expected direct url(/bg.png) inside lossy rule to be rewritten to mr:, got: ${dynCss}`);
+
+    // Same-lossy replaceSync edit (var(--bgImg) -> var(--altImg) produces the exact same lossy CSSOM)
+    await evaluate('window.cardSheet.replaceSync(":host{--bgImg:url(/bg.png);--altImg:url(/alt.png)}.card{background:var(--altImg) center/cover no-repeat;background-size:cover;color:#fff}")');
+    let altCss = "";
+    for (let i = 0; i < 20 && !altCss.includes("var(--altImg)"); i++) altCss += "\n" + adoptedTexts(await next(250));
+    assert.ok(altCss.includes("var(--altImg)"), `expected same-lossy replaceSync to recover var(--altImg), got: ${altCss}`);
+  },
+  {
+    "/bg.png": { type: "image/png", binary: Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=", "base64") },
+    "/alt.png": { type: "image/png", binary: Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==", "base64") },
+  },
+));
