@@ -352,6 +352,7 @@ export const PhoneFieldDictation = memo(function PhoneFieldDictation({
         <DictationInlineControls
           phase={dictation.phase}
           levels={dictation.levels}
+          levelFeed={dictation.levelFeed}
           cancelAction="field-dictation-cancel"
           onCancel={cancelDictating}
           stopAction="field-dictation-stop"
