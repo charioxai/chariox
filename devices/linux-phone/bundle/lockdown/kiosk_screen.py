@@ -634,10 +634,10 @@ class ScreenController:
             self._schedule_cover_release(NEUTRAL_AFTER_SECS)
 
     def _expect_call_screen(self, now):
-        """A call rings on a lit lock screen: the page gets as long to draw it as under a cover."""
+        """A call rings on a lit lock screen: the page gets as long to draw it as under a cover, whatever ran before."""
         if not (self.ringing_in and self.call_waits and self.locked and self.page_reports) or self.cover_visible:
             return
-        if self._waits_for_page() and self._cover_release_deadline is None:
+        if self._waits_for_page():
             self._cover_release_deadline = now + NEUTRAL_AFTER_SECS
             self._schedule_cover_release(NEUTRAL_AFTER_SECS)
 
