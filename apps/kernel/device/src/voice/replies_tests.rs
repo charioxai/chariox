@@ -1,18 +1,11 @@
 use super::{ReplyListeners, ReplyText, SentenceSplitter};
 
 fn added(merge_key: &str, text: &str) -> ReplyText {
-    ReplyText {
-        merge_key: Some(merge_key.to_owned()),
-        text: text.to_owned(),
-        replaces: false,
-    }
+    ReplyText::chunk(Some(merge_key.to_owned()), text.to_owned(), false)
 }
 
 fn whole(merge_key: &str, text: &str) -> ReplyText {
-    ReplyText {
-        replaces: true,
-        ..added(merge_key, text)
-    }
+    ReplyText::chunk(Some(merge_key.to_owned()), text.to_owned(), true)
 }
 
 #[test]

@@ -109,11 +109,8 @@ impl Reply {
         }
         if !self.began {
             // It was too quick to be seen at work, or its program writes the answer in one piece at the end.
-            self.ready.extend(self.splitter.push(&ReplyText {
-                merge_key: None,
-                text: whole,
-                replaces: false,
-            }));
+            self.ready
+                .extend(self.splitter.push(&ReplyText::chunk(None, whole, false)));
         }
         self.ready.extend(self.splitter.flush());
     }
