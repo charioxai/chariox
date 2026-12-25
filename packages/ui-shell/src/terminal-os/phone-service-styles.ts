@@ -17,6 +17,9 @@ export const phoneServiceStyles = `
   .terminal-os .shell .phone-service-section .workflow-console-row { grid-template-columns: auto minmax(0,1fr); overflow-wrap: anywhere; }
   .terminal-os .shell .workflow-code-page pre { overflow-x: auto; max-width: 100%; }
   .terminal-os .shell .workflow-surface-page :is(.workflow-code-facts,.workflow-run-card dl) { grid-template-columns: repeat(2,minmax(0,1fr)); }
+  .terminal-os .shell .workflow-surface-page :is(.workflow-code-facts,.workflow-run-card dl) > div { display: grid; align-content: start; gap: calc(var(--density-pad-block) / 2); min-width: 0; }
+  .terminal-os .shell .workflow-surface-page :is(.workflow-code-facts,.workflow-run-card dl) dt { overflow-wrap: normal; }
+  .terminal-os .shell .workflow-surface-page :is(.workflow-code-facts,.workflow-run-card dl) dd { min-width: 0; overflow-wrap: anywhere; }
   .terminal-os .phone-service-section pre { white-space: pre-wrap; overflow-wrap: anywhere; }
   .terminal-os .shell [data-room-window][data-phone-service-view="true"] {
     grid-template-columns: minmax(0,1fr) !important;
