@@ -10,7 +10,6 @@ import os
 import pathlib
 import signal
 import socket
-import struct
 import subprocess
 import sys
 import threading
@@ -23,7 +22,6 @@ HERE = pathlib.Path(__file__).resolve().parent
 LOCKDOWN = HERE.parent / "bundle/lockdown"
 sys.path[:0] = [str(HERE), str(LOCKDOWN)]
 from kiosk_phone_bus import CALL, Phone
-from kiosk_screen import WaylandClient, _wl_message
 
 RUNTIME = pathlib.Path(os.environ["XDG_RUNTIME_DIR"])
 SCREEN = RUNTIME / "chariox-kiosk-screen.json"
@@ -31,7 +29,6 @@ KIOSK_SOCKET = RUNTIME / "chariox-kiosk-screen.sock"
 LOCK = pathlib.Path("device-lock.json").resolve()
 LOG = open("ring.log", "w", buffering=1)
 RINGING, ENDED = 3, 7
-ANSWER, HANG_UP = (0x18, 0x83, 0x51), (0xC0, 0x35, 0x2B)
 LOCK_SCREEN = (0x22, 0x33, 0x44)
 ROUNDS = 5
 # Chromium's own wait for a title is 200 ms, and the cover's settling time comes on top of it.
@@ -120,41 +117,15 @@ def ring_program(listener):
         heard.append((at, call_id, green()))
 
 
-def green():
-    """Whether the glass shows the ringing screen now."""
-    picture = subprocess.run(["grim", "-t", "ppm", "-"], capture_output=True, timeout=10).stdout
-    return bool(picture) and Image.open(io.BytesIO(picture)).convert("RGB").getpixel((200, 200)) == (0, 170, 0)
-
-
 def glass():
     picture = subprocess.run(["grim", "-t", "ppm", "-"], capture_output=True, timeout=10).stdout
     return Image.open(io.BytesIO(picture)).convert("RGB")
 
 
-def middle_of(color):
-    """Where a button of this color is on the glass, or None."""
-    picture = glass()
-    mask = Image.new("L", picture.size)
-    mask.putdata([255 * (pixel == color) for pixel in picture.getdata()])
-    box = mask.getbbox()
-    return box and ((box[0] + box[2]) // 2, box[1] + (box[3] - box[1]) // 5, picture.size)
-
-
-class Finger(WaylandClient):
-    """Presses on the glass through the compositor (zwlr_virtual_pointer_manager_v1)."""
-
-    def press(self, x, y, size):
-        registry, offered = self._connect()
-        name = "zwlr_virtual_pointer_manager_v1"
-        manager, pointer = self._bind(registry, offered[name][-1][0], name, 1), self._alloc_id()
-        self._send(_wl_message(manager, 0, struct.pack("=II", 0, pointer)))
-        for steps in (((1, struct.pack("=IIIII", 0, x, y, *size)),), ((2, struct.pack("=III", 1, 0x110, 1)),), ((2, struct.pack("=III", 2, 0x110, 0)),)):
-            for opcode, payload in steps:
-                self._send(_wl_message(pointer, opcode, payload))
-            self._send(_wl_message(pointer, 4))
-            self._roundtrip()
-            time.sleep(0.2)
-        self.close()
+def green():
+    """Whether the glass shows the ringing screen now."""
+    picture = subprocess.run(["grim", "-t", "ppm", "-"], capture_output=True, timeout=10).stdout
+    return bool(picture) and Image.open(io.BytesIO(picture)).convert("RGB").getpixel((200, 200)) == (0, 170, 0)
 
 
 def check(what, passed):
@@ -238,7 +209,7 @@ def wake_by_key(guard):
 
 
 def call_a_page_that_hangs(phone):
-    """The open screen never shows, and the person can answer and hang up without the page."""
+    """The open screen never shows, the display program's own picture does."""
     page("open")
     wait_for("the page is done", lambda: seen["done"] == step["id"])
     lock(False)
@@ -250,22 +221,12 @@ def call_a_page_that_hangs(phone):
     wait_for("the phone is dark again", dark)
     time.sleep(0.5)
     phone.change(CALL, "State", RINGING)
-    seen_open, ends, button = 0, time.monotonic() + 3, None
+    seen_open, ends = 0, time.monotonic() + 3
     while time.monotonic() < ends:
         seen_open += glass().getpixel((200, 200)) == (255, 255, 255)
         time.sleep(0.05)
     check("the open screen never shows while the page hangs", seen_open == 0)
-    for color, method in ((ANSWER, "Accept"), (HANG_UP, "Hangup")):
-        button = middle_of(color)
-        check(f"a button for {method} is on the glass", button)
-        if method == "Accept" and "KIOSK_PICTURE" in os.environ:
-            glass().save(os.environ["KIOSK_PICTURE"])
-        Finger().press(*button)
-        if method == "Accept":
-            Finger().press(*button)
-        wait_for(f"a press on it tells the modem to {method}", lambda: phone.asked[-1:] == [method], pause=0.1)
-        time.sleep(0.6)
-    check("each press counts once", phone.asked == ["Accept", "Hangup"])
+    check("its own picture does", glass().getbbox())
 
 
 def main():

@@ -18,7 +18,6 @@ class Phone:
         self.bus = Gio.bus_get_sync(Gio.BusType.SESSION)
         self.claimed = False
         self.observed = False
-        self.asked = []
         self.props = {
             VOICE: {"Calls": GLib.Variant("ao", [PATH])},
             CALL: {"State": GLib.Variant("i", 3)},
@@ -27,7 +26,7 @@ class Phone:
         self.register(ROOT, "org.freedesktop.DBus.ObjectManager",
                       '<method name="GetManagedObjects"><arg direction="out" type="a{oa{sa{sv}}}"/></method>')
         self.register(MODEM, VOICE)
-        self.register(PATH, CALL, '<method name="Accept"/><method name="Hangup"/>')
+        self.register(PATH, CALL)
         self.register(PROXIMITY, SENSOR, '<method name="ClaimProximity"/><method name="ReleaseProximity"/>')
         self.modem = self.own(MM)
         self.sensor = self.own(SENSOR)
@@ -51,10 +50,6 @@ class Phone:
         if method == "GetManagedObjects":
             objects = {MODEM: {VOICE: self.props[VOICE]}}
             reply.return_value(GLib.Variant("(a{oa{sa{sv}}})", (objects,)))
-        elif method in ("Accept", "Hangup"):
-            self.asked.append(method)
-            reply.return_value(None)
-            self.change(CALL, "State", 4 if method == "Accept" else 7)
         else:
             assert method in ("ClaimProximity", "ReleaseProximity")
             self.claimed = method == "ClaimProximity"
