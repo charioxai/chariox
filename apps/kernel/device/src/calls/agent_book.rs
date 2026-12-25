@@ -628,11 +628,51 @@ impl CallService {
                     false,
                 )
             })?;
+        let (open_done_tx, open_done_rx) = tokio::sync::watch::channel(false);
+        let call_id = tracked.snapshot.call_id.clone();
+        self.pending_voice_opens
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(call_id.clone(), open_done_rx);
+        let me = self.me.clone();
         let kit = Arc::clone(&self.voice_kit);
         let owner = owner_id.to_owned();
-        let parts = tokio::task::spawn_blocking(move || kit.open(&handle, &owner))
-            .await
-            .map_err(|error| refuse("calls_voice_unavailable", error.to_string(), true))??;
+        let (parts_tx, parts_rx) = tokio::sync::oneshot::channel();
+        tokio::task::spawn_blocking(move || {
+            struct ClearPendingOpen {
+                me: std::sync::Weak<CallService>,
+                call_id: String,
+                done: tokio::sync::watch::Sender<bool>,
+            }
+            impl Drop for ClearPendingOpen {
+                fn drop(&mut self) {
+                    let _ = self.done.send(true);
+                    if let Some(service) = self.me.upgrade() {
+                        service
+                            .pending_voice_opens
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .remove(&self.call_id);
+                    }
+                }
+            }
+            let _clear = ClearPendingOpen {
+                me,
+                call_id,
+                done: open_done_tx,
+            };
+            let result = kit.open(&handle, &owner);
+            // If `open_parts` was cancelled, `send` fails and drops `result` (including any opened
+            // bridge streams) before `_clear` notifies a waiting remote take-over.
+            let _ = parts_tx.send(result);
+        });
+        let parts = parts_rx.await.map_err(|_| {
+            refuse(
+                "calls_voice_unavailable",
+                "The call audio worker stopped.",
+                true,
+            )
+        })??;
         let direction = match tracked.snapshot.direction {
             CallDirection::Incoming => ModemCallDirection::Incoming,
             CallDirection::Outgoing => ModemCallDirection::Outgoing,
@@ -647,6 +687,28 @@ impl CallService {
         config.max_call_duration_secs = self.policy().max_call_duration_secs;
         config.audio_debug = CallAudioDebugConfig::from_env_for_call(&tracked.snapshot.call_id);
         Ok((parts, config))
+    }
+
+    /// Waits for any cancelled `open_parts` worker on this call to finish and drop its bridge
+    /// streams before remote audio opens streams on the same live bridge handle.
+    pub(super) async fn wait_for_pending_voice_open(&self, call_id: &str) {
+        let rx = self
+            .pending_voice_opens
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(call_id)
+            .cloned();
+        let Some(mut rx) = rx else {
+            return;
+        };
+        if *rx.borrow_and_update() {
+            return;
+        }
+        while rx.changed().await.is_ok() {
+            if *rx.borrow() {
+                break;
+            }
+        }
     }
 
     /// The live voice failed during the call and the cascade took over: the record says so, with the reason.

@@ -561,6 +561,10 @@ fn row_2487_person_answering_or_taking_over_while_agent_opens_voice_leaves_no_or
         assert_eq!(open.len(), 1);
         assert_eq!(open[0].state, CallState::Active);
         assert_eq!(open[0].handler, CallHandler::Person);
+        assert!(
+            rig.card("incoming_call").is_none(),
+            "PERSON_TOOK_OVER must never re-raise an incoming_call card"
+        );
         assert!(!state.calls().agent_on_call());
         assert_eq!(rig.spoken().len(), spoken_before, "agent must not speak");
         assert!(
@@ -573,4 +577,70 @@ fn row_2487_person_answering_or_taking_over_while_agent_opens_voice_leaves_no_or
     let next = agent_on_a_call(&rig, "+12025550198");
     the_caller_hangs_up(&rig, &next);
     end_the_agents_turn(&rig);
+}
+
+/// Row 2487 remote take-over case: when a remote client takes over while `kit.open` is still
+/// running on a blocking thread, `take_over_for_remote` waits for the cancelled `kit.open` to
+/// finish and drop its streams before opening remote audio on the same live bridge handle.
+#[test]
+fn row_2487_remote_take_over_waits_for_cancelled_voice_open_before_opening_streams() {
+    crate::test_support::isolated_env_test!();
+    let rig = Rig::new("call-agent-row-2487-remote-take-over");
+    let state = rig.harness.runtime_state();
+    let voice = state.calls().test_voice();
+    let (entered, release) = voice.pause_next_open();
+    let spoken_before = rig.spoken().len();
+
+    let ringing = rig.ring("+12025550199");
+    rig.answer_card("incoming_call", "agent_answers");
+    entered
+        .recv_timeout(Duration::from_secs(5))
+        .expect("enters open_parts");
+
+    let calls = state.calls().clone();
+    let call_id = ringing.call_id.clone();
+    let taken = rig.harness.block_on_test_task(async move {
+        let mut take_over = tokio::spawn(async move {
+            calls
+                .take_over_for_remote(
+                    &call_id,
+                    crate::local::CallActor::Person {
+                        client: "remote-test".into(),
+                    },
+                )
+                .await
+        });
+        // While `kit.open` still holds the blocking worker, remote take-over must not open streams concurrently.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(120), &mut take_over)
+                .await
+                .is_err(),
+            "take_over_for_remote must wait for cancelled kit.open to drop its streams"
+        );
+        drop(release);
+        tokio::time::timeout(Duration::from_secs(5), take_over)
+            .await
+            .expect("take_over_for_remote finishes once kit.open exits")
+            .expect("task join")
+            .expect("take_over_for_remote succeeds")
+    });
+
+    wait(&rig, Duration::from_millis(150));
+    assert_eq!(taken.state, CallState::Active);
+    assert_eq!(taken.handler, CallHandler::Person);
+    assert!(matches!(
+        taken.audio_owner,
+        Some(crate::local::CallAudioOwner::Remote { .. })
+    ));
+    assert!(
+        rig.card("incoming_call").is_none(),
+        "remote take-over must never re-raise an incoming_call card"
+    );
+    assert!(!state.calls().agent_on_call());
+    assert_eq!(rig.spoken().len(), spoken_before, "agent must not speak");
+    assert!(
+        !call_agent_has_running_turn(&rig),
+        "remote take-over during answer must leave no running call-agent turn"
+    );
+    the_caller_hangs_up(&rig, &ringing);
 }

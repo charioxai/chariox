@@ -621,6 +621,9 @@ impl super::CallService {
             conversation.end(super::agent_call::ConversationEnd::PersonTookOver);
             self.join_voice(call_id).await;
         }
+        // If take-over interrupted an in-flight `kit.open`, wait for it to finish and drop its streams before
+        // opening remote audio on the same live bridge handle.
+        self.wait_for_pending_voice_open(call_id).await;
 
         let session = match self
             .start_remote_session(call_id, handle, tracked.snapshot.audio.muted)
