@@ -61,27 +61,7 @@ impl<T> CheckedMutex<T> {
         self.check_order();
         let location = std::panic::Location::caller();
         let waiting = stall_watchdog::watch_at(self.name, "lock_wait", location);
-        #[cfg(not(any(test, feature = "test-support")))]
-        let result = self.inner.lock();
-        #[cfg(any(test, feature = "test-support"))]
-        let result = {
-            let deadline = Instant::now() + Duration::from_secs(30);
-            loop {
-                match self.inner.try_lock() {
-                    Ok(guard) => break Ok(guard),
-                    Err(std::sync::TryLockError::Poisoned(error)) => break Err(error),
-                    Err(std::sync::TryLockError::WouldBlock) => {
-                        assert!(
-                            Instant::now() < deadline,
-                            "{} lock wait exceeded 30s at {}",
-                            self.name,
-                            std::panic::Location::caller()
-                        );
-                        std::thread::sleep(Duration::from_millis(1));
-                    }
-                }
-            }
-        };
+        let result = self.lock_inner(location);
         drop(waiting);
         let guard = |guard| CheckedMutexGuard {
             guard,
@@ -97,14 +77,46 @@ impl<T> CheckedMutex<T> {
         }
     }
 
+    fn lock_inner(
+        &self,
+        location: &'static std::panic::Location<'static>,
+    ) -> LockResult<MutexGuard<'_, T>> {
+        let _ = location;
+        #[cfg(any(test, feature = "test-support"))]
+        if crate::is_test_harness() {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            loop {
+                match self.inner.try_lock() {
+                    Ok(guard) => return Ok(guard),
+                    Err(std::sync::TryLockError::Poisoned(error)) => return Err(error),
+                    Err(std::sync::TryLockError::WouldBlock) => {
+                        assert!(
+                            Instant::now() < deadline,
+                            "{} lock wait exceeded 30s at {}",
+                            self.name,
+                            location
+                        );
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                }
+            }
+        }
+        self.inner.lock()
+    }
+
     #[track_caller]
     fn check_order(&self) {
         #[cfg(any(test, feature = "test-support"))]
-        check_order_of(self.name, self as *const Self as usize);
+        if crate::is_test_harness() {
+            check_order_of(self.name, self as *const Self as usize);
+        }
     }
 
     #[cfg(any(test, feature = "test-support"))]
     fn acquired(&self) -> usize {
+        if !crate::is_test_harness() {
+            return 0;
+        }
         let identity = self as *const Self as usize;
         HELD.with(|held| held.borrow_mut().push((identity, rank_of(self.name))));
         identity
@@ -147,18 +159,18 @@ impl<T> DerefMut for CheckedMutexGuard<'_, T> {
 
 impl<T> Drop for CheckedMutexGuard<'_, T> {
     fn drop(&mut self) {
-        #[cfg(any(test, feature = "test-support"))]
-        HELD.with(|held| held.borrow_mut().retain(|(id, _)| *id != self.identity));
-        #[cfg(any(test, feature = "test-support"))]
-        if !std::thread::panicking() {
-            assert!(
-                self.acquired.elapsed() < Duration::from_secs(30),
-                "{} lock held longer than 30s",
-                self.name
-            );
-        }
-        #[cfg(not(any(test, feature = "test-support")))]
         let _ = (&self.acquired, self.name);
+        #[cfg(any(test, feature = "test-support"))]
+        if crate::is_test_harness() {
+            HELD.with(|held| held.borrow_mut().retain(|(id, _)| *id != self.identity));
+            if !std::thread::panicking() {
+                assert!(
+                    self.acquired.elapsed() < Duration::from_secs(30),
+                    "{} lock held longer than 30s",
+                    self.name
+                );
+            }
+        }
     }
 }
 
@@ -196,6 +208,9 @@ pub struct OrderedHold {
 impl OrderedHold {
     #[track_caller]
     pub fn acquire(name: &'static str, identity: usize) -> Self {
+        if !crate::is_test_harness() {
+            return Self { identity: 0 };
+        }
         check_order_of(name, identity);
         HELD.with(|held| held.borrow_mut().push((identity, rank_of(name))));
         Self { identity }
@@ -205,7 +220,9 @@ impl OrderedHold {
 #[cfg(any(test, feature = "test-support"))]
 impl Drop for OrderedHold {
     fn drop(&mut self) {
-        HELD.with(|held| held.borrow_mut().retain(|(id, _)| *id != self.identity));
+        if self.identity != 0 {
+            HELD.with(|held| held.borrow_mut().retain(|(id, _)| *id != self.identity));
+        }
     }
 }
 

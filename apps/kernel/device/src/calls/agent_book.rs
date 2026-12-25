@@ -160,12 +160,13 @@ fn bind(snapshot: &mut CallSnapshot, binding: &AgentBinding) {
 }
 
 /// How long the agent's voice may take to start when the person hands over a call (row 1802).
-pub const HAND_OVER_LIMIT: std::time::Duration =
-    std::time::Duration::from_secs(if cfg!(any(test, feature = "test-support")) {
-        2
-    } else {
-        5
-    });
+pub fn hand_over_limit() -> std::time::Duration {
+    #[cfg(any(test, feature = "test-support"))]
+    if chariox_kernel_base::is_test_harness() {
+        return std::time::Duration::from_secs(2);
+    }
+    std::time::Duration::from_secs(5)
+}
 
 /// One hand-over of a call at a time, from the press until the agent has the call or could not start.
 struct HandingOver<'a>(&'a CallService, String);
@@ -1210,7 +1211,7 @@ impl CallService {
     }
 
     /// The person lets the call agent take over an active call they are talking on (rows 1425, 1802). The agent's
-    /// voice starts first, within [`HAND_OVER_LIMIT`]; until it can talk the person keeps the microphone and may hang
+    /// voice starts first, within [`hand_over_limit`]; until it can talk the person keeps the microphone and may hang
     /// up, mute or change the speaker. Only then the microphone is cut.
     pub async fn hand_to_agent(
         &self,

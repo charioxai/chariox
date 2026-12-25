@@ -42,13 +42,14 @@ fn wait_before_the_lost_acknowledgement(
     runtime_registry: &ProviderRunRuntimeRegistry,
     run_id: &str,
 ) {
-    #[cfg(any(test, feature = "test-support"))]
-    if let Some(held) = runtime_registry.submit_probes.held_reply(run_id) {
-        held.wait_until_released();
-        return;
-    }
-    #[cfg(not(any(test, feature = "test-support")))]
     let _ = (runtime_registry, run_id);
+    #[cfg(any(test, feature = "test-support"))]
+    if crate::is_test_harness() {
+        if let Some(held) = runtime_registry.submit_probes.held_reply(run_id) {
+            held.wait_until_released();
+            return;
+        }
+    }
     thread::sleep(Duration::from_millis(100));
 }
 
@@ -86,7 +87,7 @@ pub fn execute_submit_command(
     if run.adapter_key() == "dev-stub" && run.provider() == "slow-structured" {
         // A provider that took the write but lost its acknowledgement.
         #[cfg(any(test, feature = "test-support"))]
-        if run.process_label() == "ack-lost" {
+        if crate::is_test_harness() && run.process_label() == "ack-lost" {
             return Err(DaemonError::LocalTransport {
                 operation: "acknowledge structured prompt",
                 message: "connection closed after the prompt was written".into(),
@@ -94,7 +95,7 @@ pub fn execute_submit_command(
         }
         // The receipt regression holds acceptance beyond the sender's 750 ms wait.
         #[cfg(any(test, feature = "test-support"))]
-        if run.process_label() == "receipt-held" {
+        if crate::is_test_harness() && run.process_label() == "receipt-held" {
             thread::sleep(Duration::from_millis(750));
         }
         thread::sleep(slow_structured_io_delay(&run));
@@ -731,37 +732,38 @@ pub fn execute_output_poll_command(
             return Ok(None);
         }
         #[cfg(any(test, feature = "test-support"))]
-        let delay_process = runtime_registry.claude_owned_process(run_id);
+        let delay_process = crate::is_test_harness()
+            .then(|| runtime_registry.claude_owned_process(run_id))
+            .flatten();
         let (slot, mut state) = match runtime_registry.take_claude_runtime(run_id) {
             Ok((slot, state)) => (slot, state),
             Err(_) => return Ok(None),
         };
         if !output_poll_delay.is_zero() {
-            #[cfg(not(any(test, feature = "test-support")))]
-            thread::sleep(output_poll_delay);
+            let mut waited_on_gate = false;
             #[cfg(any(test, feature = "test-support"))]
+            if let Some(gate) = delay_process
+                .as_ref()
+                .and_then(|p| p.poll_lease_gate_for_test())
             {
-                if let Some(gate) = delay_process
-                    .as_ref()
-                    .and_then(|p| p.poll_lease_gate_for_test())
-                {
-                    gate.entered
-                        .store(true, std::sync::atomic::Ordering::Release);
-                    let until = std::time::Instant::now() + output_poll_delay;
-                    while !gate.released.load(std::sync::atomic::Ordering::Acquire) {
-                        let remaining = until.saturating_duration_since(std::time::Instant::now());
-                        if remaining.is_zero() {
-                            break;
-                        }
-                        thread::sleep(remaining.min(Duration::from_millis(10)));
+                gate.entered
+                    .store(true, std::sync::atomic::Ordering::Release);
+                let until = std::time::Instant::now() + output_poll_delay;
+                while !gate.released.load(std::sync::atomic::Ordering::Acquire) {
+                    let remaining = until.saturating_duration_since(std::time::Instant::now());
+                    if remaining.is_zero() {
+                        break;
                     }
-                    eprintln!(
-                        "Claude actor lease gate returned: run={run_id}, explicit_release={}",
-                        gate.released.load(std::sync::atomic::Ordering::Acquire)
-                    );
-                } else {
-                    thread::sleep(output_poll_delay);
+                    thread::sleep(remaining.min(Duration::from_millis(10)));
                 }
+                eprintln!(
+                    "Claude actor lease gate returned: run={run_id}, explicit_release={}",
+                    gate.released.load(std::sync::atomic::Ordering::Acquire)
+                );
+                waited_on_gate = true;
+            }
+            if !waited_on_gate {
+                thread::sleep(output_poll_delay);
             }
         }
         let drain = drain_claude_events(run, &mut state);

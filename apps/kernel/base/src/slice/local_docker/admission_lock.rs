@@ -11,25 +11,19 @@ pub fn host_path(resource: &str) -> PathBuf {
 }
 
 pub fn path(resource: &str) -> PathBuf {
-    #[cfg(not(any(test, feature = "test-support")))]
-    {
-        host_path(resource)
-    }
     #[cfg(any(test, feature = "test-support"))]
-    {
-        test_directory().join(format!("{resource}.lock"))
+    if crate::is_test_harness() {
+        return test_directory().join(format!("{resource}.lock"));
     }
+    host_path(resource)
 }
 
 pub fn open(path: &Path) -> io::Result<File> {
-    #[cfg(not(any(test, feature = "test-support")))]
-    let owner = 0;
+    let mut owner = 0;
     #[cfg(any(test, feature = "test-support"))]
-    let owner = if path.parent() == Some(test_directory().as_path()) {
-        unsafe { libc::geteuid() }
-    } else {
-        0
-    };
+    if crate::is_test_harness() && path.parent() == Some(test_directory().as_path()) {
+        owner = unsafe { libc::geteuid() };
+    }
     open_for_owner(path, owner)
 }
 

@@ -413,16 +413,17 @@ fn acquire_disk_admission_lock() -> Result<DiskAdmissionLock, DaemonError> {
     use windows_sys::Win32::Foundation::{CloseHandle, WAIT_ABANDONED, WAIT_OBJECT_0};
     use windows_sys::Win32::System::Threading::{CreateMutexW, WaitForSingleObject, INFINITE};
 
-    #[cfg(not(any(test, feature = "test-support")))]
-    let name = windows_disk_admission_lock_name_wide();
+    let mut name = windows_disk_admission_lock_name_wide();
     #[cfg(any(test, feature = "test-support"))]
-    let name: Vec<u16> = format!(
-        "Local\\CharioxDockerDiskAdmissionTest-{}",
-        std::process::id()
-    )
-    .encode_utf16()
-    .chain(std::iter::once(0))
-    .collect();
+    if crate::is_test_harness() {
+        name = format!(
+            "Local\\CharioxDockerDiskAdmissionTest-{}",
+            std::process::id()
+        )
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    }
     let handle = unsafe { CreateMutexW(ptr::null(), 0, name.as_ptr()) };
     if handle.is_null() {
         return Err(disk_measurement_error(&format!(

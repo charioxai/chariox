@@ -60,7 +60,8 @@ pub fn configure(settings: crate::config::ResourceProtection) {
 /// peak asks for more.
 pub fn check_kernel_protection() {
     // Tests never ask the host's service manager for anything.
-    if cfg!(any(test, feature = "test-support")) {
+    #[cfg(any(test, feature = "test-support"))]
+    if crate::is_test_harness() {
         return;
     }
     static TRIED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);

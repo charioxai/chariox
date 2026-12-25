@@ -602,10 +602,9 @@ fn worker_account_profile_for_spawn(
 
 fn app_mcp_registry_roots(workspace_id: &str) -> Vec<PathBuf> {
     let mut roots = Vec::new();
-    #[cfg(not(any(test, feature = "test-support")))]
     let _ = workspace_id;
     #[cfg(any(test, feature = "test-support"))]
-    if !workspace_id.trim().is_empty() {
+    if crate::is_test_harness() && !workspace_id.trim().is_empty() {
         roots.push(crate::mcp::CharioxMcpRegistry::project_root(workspace_id));
     }
     if let Some(root) = crate::mcp::CharioxMcpRegistry::user_root() {
@@ -616,10 +615,9 @@ fn app_mcp_registry_roots(workspace_id: &str) -> Vec<PathBuf> {
 
 fn app_script_registry_roots(workspace_id: &str) -> Vec<PathBuf> {
     let mut roots = Vec::new();
-    #[cfg(not(any(test, feature = "test-support")))]
     let _ = workspace_id;
     #[cfg(any(test, feature = "test-support"))]
-    if !workspace_id.trim().is_empty() {
+    if crate::is_test_harness() && !workspace_id.trim().is_empty() {
         roots.push(crate::script::CharioxScriptRegistry::project_root(
             workspace_id,
         ));

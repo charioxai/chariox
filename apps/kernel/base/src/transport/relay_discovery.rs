@@ -353,8 +353,9 @@ pub async fn get_live_kernel(
 ) -> Result<RelayKernelPresence, DaemonError> {
     #[cfg(any(test, feature = "test-support"))]
     {
-        let peer_call_id = NEXT_RELAY_DISCOVERY_TEST_CALL_ID.fetch_add(1, Ordering::Relaxed);
-        return get_live_kernel_inner(config, kernel_ref, Some(peer_call_id)).await;
+        let peer_call_id = crate::is_test_harness()
+            .then(|| NEXT_RELAY_DISCOVERY_TEST_CALL_ID.fetch_add(1, Ordering::Relaxed));
+        return get_live_kernel_inner(config, kernel_ref, peer_call_id).await;
     }
     #[cfg(not(any(test, feature = "test-support")))]
     get_live_kernel_inner(config, kernel_ref).await
@@ -390,12 +391,14 @@ async fn get_live_kernel_attempts(
     #[cfg(any(test, feature = "test-support"))] peer_call_id: Option<u64>,
 ) -> Result<RelayKernelPresence, DaemonError> {
     #[cfg(any(test, feature = "test-support"))]
-    let peer_call_id = peer_call_id
-        .unwrap_or_else(|| NEXT_RELAY_DISCOVERY_TEST_CALL_ID.fetch_add(1, Ordering::Relaxed));
+    let peer_call_id = peer_call_id.or_else(|| {
+        crate::is_test_harness()
+            .then(|| NEXT_RELAY_DISCOVERY_TEST_CALL_ID.fetch_add(1, Ordering::Relaxed))
+    });
     let mut last_error = None;
     for attempt in 0..RELAY_METADATA_ATTEMPTS {
         #[cfg(any(test, feature = "test-support"))]
-        let result = {
+        let result = if let Some(peer_call_id) = peer_call_id {
             let identity = RelayDiscoveryTestTraceIdentity {
                 relay_endpoint_hash: config
                     .relay_url
@@ -415,6 +418,8 @@ async fn get_live_kernel_attempts(
                 "discovery_attempt_returned_error"
             });
             result
+        } else {
+            find_live_kernel_once(config, kernel_ref).await
         };
         #[cfg(not(any(test, feature = "test-support")))]
         let result = find_live_kernel_once(config, kernel_ref).await;

@@ -179,12 +179,13 @@ impl SpeechServices {
         let Some(slot) = Self::provider_slot(provider) else {
             return false;
         };
-        #[cfg(any(test, feature = "test-support"))]
-        let eligible = self.allow_insecure_prewarm;
-        #[cfg(not(any(test, feature = "test-support")))]
-        let eligible = self
+        let mut eligible = self
             .endpoint(provider)
             .is_some_and(|url| url.starts_with("https://"));
+        #[cfg(any(test, feature = "test-support"))]
+        if crate::is_test_harness() {
+            eligible = self.allow_insecure_prewarm;
+        }
         if !eligible {
             return false;
         }

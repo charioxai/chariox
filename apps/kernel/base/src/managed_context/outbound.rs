@@ -31,11 +31,13 @@ const MAX_IMPORT_STATUS_POLLS: usize = 7_200;
 const MAX_OUTBOUND_CHUNK_BYTES: usize = 512 * 1024;
 /// A managed machine confirms its enrollment a moment before its relay socket registers, so the
 /// first contact waits for the target kernel's presence instead of failing the whole launch.
-const TARGET_PRESENCE_POLL: Duration = if cfg!(any(test, feature = "test-support")) {
-    Duration::from_millis(1)
-} else {
+fn target_presence_poll() -> Duration {
+    #[cfg(any(test, feature = "test-support"))]
+    if crate::is_test_harness() {
+        return Duration::from_millis(1);
+    }
     Duration::from_secs(2)
-};
+}
 const MAX_TARGET_PRESENCE_POLLS: usize = 45;
 
 pub trait ManagedContextPeerTransport: Send + Sync {
@@ -354,7 +356,7 @@ async fn send_when_target_connected(
                 ..
             }) if code == "target_not_connected" && polls < MAX_TARGET_PRESENCE_POLLS => {
                 polls += 1;
-                tokio::time::sleep(TARGET_PRESENCE_POLL).await;
+                tokio::time::sleep(target_presence_poll()).await;
             }
             result => return result,
         }

@@ -2068,22 +2068,29 @@ mod prompt_allocator_tests {
         let mut config = DaemonConfig::new("daemon-restart", "machine", "tester");
         config.user_config.state.path = Some(dir.path().join("state.db").display().to_string());
 
+        let parse_prompt_number = |prompt_id: &str| -> u64 {
+            prompt_id
+                .strip_prefix("prompt-")
+                .expect("prompt prefix")
+                .parse()
+                .expect("numeric prompt id")
+        };
+
         let first = SessionService::new_with_test_harness(&config, false);
-        assert_eq!(first.next_prompt_id(), "prompt-1");
-        assert_eq!(first.next_prompt_id(), "prompt-2");
+        let first_number = parse_prompt_number(&first.next_prompt_id());
+        let second_number = parse_prompt_number(&first.next_prompt_id());
+        assert!(
+            second_number > first_number,
+            "second prompt id must advance: {first_number} -> {second_number}"
+        );
         assert!(config.kernel_prompt_counter_path().exists());
         drop(first);
 
         let restarted = SessionService::new_with_test_harness(&config, false);
-        let after_restart = restarted.next_prompt_id();
-        let after_restart_number: u64 = after_restart
-            .strip_prefix("prompt-")
-            .expect("prompt prefix")
-            .parse()
-            .expect("numeric prompt id");
+        let after_restart_number = parse_prompt_number(&restarted.next_prompt_id());
         assert!(
-            after_restart_number > 2,
-            "prompt id after restart must advance past prior block, got {after_restart}"
+            after_restart_number > second_number,
+            "prompt id after restart must advance past prior block: {second_number} -> {after_restart_number}"
         );
     }
 

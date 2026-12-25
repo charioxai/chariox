@@ -169,10 +169,13 @@ impl Pool {
             margin,
             host,
             machine_pressure: Box::new(move || host_short(margin)),
-            #[cfg(not(any(test, feature = "test-support")))]
-            gauge: Box::new(host_gauge),
-            #[cfg(any(test, feature = "test-support"))]
-            gauge: Box::new(|| None),
+            gauge: Box::new(|| {
+                #[cfg(any(test, feature = "test-support"))]
+                if crate::is_test_harness() {
+                    return None;
+                }
+                host_gauge()
+            }),
             exhaustion: Mutex::default(),
             #[cfg(target_os = "linux")]
             throttled: Mutex::new(None),
@@ -270,7 +273,7 @@ impl Pool {
             cgroup::apply_memory_limit(runs, limit);
             return;
         }
-        if self.host && !cfg!(any(test, feature = "test-support")) {
+        if self.host && !crate::is_test_harness() {
             if let Some(runs) = crate::runtime::containment::existing_runs()
                 .filter(|runs| runs.join("memory.max").exists())
             {
@@ -1367,7 +1370,7 @@ fn workload_memory() -> Option<u64> {
 /// Memory pressure and pool use of the machine the workloads run on: the
 /// tightest limited cgroup above them when there is one (a small machine is
 /// emulated that way), else the host.
-#[cfg(all(target_os = "linux", not(any(test, feature = "test-support"))))]
+#[cfg(target_os = "linux")]
 fn host_gauge() -> Option<exhaustion::Gauge> {
     let total = machine_memory()?;
     let available = host_room(0)?;
@@ -1395,7 +1398,7 @@ fn host_gauge() -> Option<exhaustion::Gauge> {
     })
 }
 
-#[cfg(all(not(target_os = "linux"), not(any(test, feature = "test-support"))))]
+#[cfg(not(target_os = "linux"))]
 fn host_gauge() -> Option<exhaustion::Gauge> {
     None
 }
@@ -1529,7 +1532,7 @@ fn sysstat_headroom_gates_the_typed_runaway_stop() {
 /// reclaims: free memory plus file cache. `MemAvailable` also counts
 /// reclaimable slab, 14 GB of it on the 11-26 incident host, which the OS
 /// cannot free at 2 GB/s. A limiting ancestor cgroup's headroom bounds it.
-#[cfg(all(target_os = "linux", not(any(test, feature = "test-support"))))]
+#[cfg(target_os = "linux")]
 fn fast_room() -> Option<u64> {
     let text = std::fs::read_to_string("/proc/meminfo").ok()?;
     let room = cgroup::bounding()

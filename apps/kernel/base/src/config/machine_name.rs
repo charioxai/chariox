@@ -6,7 +6,6 @@ use std::fs;
 use std::io;
 use std::path::PathBuf;
 
-#[cfg(not(any(test, feature = "test-support")))]
 use super::paths::machine_wide_config_dir;
 use super::private_file::write_private_file;
 use super::DaemonConfig;
@@ -20,10 +19,11 @@ pub const TEST_FILE_ENV: &str = "CHARIOX_TEST_MACHINE_NAME_FILE";
 
 fn file() -> Option<PathBuf> {
     #[cfg(any(test, feature = "test-support"))]
-    return std::env::var_os(TEST_FILE_ENV)
-        .filter(|path| !path.is_empty())
-        .map(PathBuf::from);
-    #[cfg(not(any(test, feature = "test-support")))]
+    if crate::is_test_harness() {
+        return std::env::var_os(TEST_FILE_ENV)
+            .filter(|path| !path.is_empty())
+            .map(PathBuf::from);
+    }
     Some(machine_wide_config_dir().join("machine-name"))
 }
 

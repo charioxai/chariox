@@ -13,15 +13,16 @@ pub fn check_event(event: &'static str, bytes: usize) {
     if STREAMS.contains(&event) {
         return;
     }
-    #[cfg(any(test, feature = "test-support"))]
-    assert!(
-        bytes <= max_bytes(),
-        "the {event} event is {bytes} bytes, over the kernel.event_envelope_bytes budget of {} \
-         (perf-budgets/kernel.json): send what changed, not the whole state",
-        max_bytes()
-    );
-    #[cfg(not(any(test, feature = "test-support")))]
     let _ = bytes;
+    #[cfg(any(test, feature = "test-support"))]
+    if crate::is_test_harness() {
+        assert!(
+            bytes <= max_bytes(),
+            "the {event} event is {bytes} bytes, over the kernel.event_envelope_bytes budget of {} \
+             (perf-budgets/kernel.json): send what changed, not the whole state",
+            max_bytes()
+        );
+    }
 }
 
 #[cfg(any(test, feature = "test-support"))]

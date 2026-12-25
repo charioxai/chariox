@@ -309,7 +309,11 @@ pub fn adapter_key_for_provider(provider: &str) -> &str {
         "claude-headless" | "claude-p" => "claude",
         // Deferred queue promotion may relaunch these structured fixtures.
         #[cfg(any(test, feature = "test-support"))]
-        "slow-structured" | "lost-ack-structured" | "unresponsive-structured" => "dev-stub",
+        "slow-structured" | "lost-ack-structured" | "unresponsive-structured"
+            if crate::is_test_harness() =>
+        {
+            "dev-stub"
+        }
         value => value,
     }
 }

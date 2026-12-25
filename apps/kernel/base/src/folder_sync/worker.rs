@@ -22,20 +22,29 @@ use crate::local::{FolderSyncState, FolderSyncSummary};
 use crate::machine_files::{FileSource, Machine, PeerFiles};
 use crate::transport::relay_peer::{FolderSyncManifestEntry, RelayPeerRequest, RelayPeerResponse};
 
-#[cfg(not(any(test, feature = "test-support")))]
-const WATCH_DEBOUNCE: Duration = Duration::from_millis(200);
-#[cfg(any(test, feature = "test-support"))]
-const WATCH_DEBOUNCE: Duration = Duration::from_millis(40);
+fn watch_debounce() -> Duration {
+    #[cfg(any(test, feature = "test-support"))]
+    if crate::is_test_harness() {
+        return Duration::from_millis(40);
+    }
+    Duration::from_millis(200)
+}
 
-#[cfg(not(any(test, feature = "test-support")))]
-const OFFLINE_RETRY: Duration = Duration::from_secs(2);
-#[cfg(any(test, feature = "test-support"))]
-const OFFLINE_RETRY: Duration = Duration::from_millis(120);
+fn offline_retry() -> Duration {
+    #[cfg(any(test, feature = "test-support"))]
+    if crate::is_test_harness() {
+        return Duration::from_millis(120);
+    }
+    Duration::from_secs(2)
+}
 
-#[cfg(not(any(test, feature = "test-support")))]
-const PULL_LINK_WINDOW: Duration = Duration::from_secs(15);
-#[cfg(any(test, feature = "test-support"))]
-const PULL_LINK_WINDOW: Duration = Duration::from_secs(2);
+fn pull_link_window() -> Duration {
+    #[cfg(any(test, feature = "test-support"))]
+    if crate::is_test_harness() {
+        return Duration::from_secs(2);
+    }
+    Duration::from_secs(15)
+}
 
 pub type PeerFuture = Pin<Box<dyn Future<Output = Result<RelayPeerResponse, String>> + Send>>;
 
@@ -393,9 +402,9 @@ impl FolderSyncService {
                         }
                     }
                     _ = worker_slot.notify.notified() => {
-                        tokio::time::sleep(WATCH_DEBOUNCE).await;
+                        tokio::time::sleep(watch_debounce()).await;
                     }
-                    _ = tokio::time::sleep(OFFLINE_RETRY), if needs_retry => {}
+                    _ = tokio::time::sleep(offline_retry()), if needs_retry => {}
                 }
 
                 if *stop_rx.borrow() {
@@ -1062,7 +1071,7 @@ async fn pull_remote_file_stage(
         overwrite: true,
         expect_sha256: spec.expect_sha256.map(str::to_owned),
         control: Control {
-            link_window: Some(PULL_LINK_WINDOW),
+            link_window: Some(pull_link_window()),
             resume: true,
             ..Control::default()
         },

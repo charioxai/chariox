@@ -16,15 +16,21 @@ use crate::runtime::kernel_files::StagedWrite;
 const SLICES_IN_FLIGHT: usize = 3;
 /// How long one slice may keep failing for want of a link before the copy gives up; a relay or
 /// forwarder restart reconnects well inside it.
-#[cfg(not(any(test, feature = "test-support")))]
-const RESUME_WINDOW: Duration = Duration::from_secs(180);
-#[cfg(any(test, feature = "test-support"))]
-const RESUME_WINDOW: Duration = Duration::from_secs(3);
+fn resume_window() -> Duration {
+    #[cfg(any(test, feature = "test-support"))]
+    if crate::is_test_harness() {
+        return Duration::from_secs(3);
+    }
+    Duration::from_secs(180)
+}
 /// How long the removal of an abandoned upload keeps waiting for the link.
-#[cfg(not(any(test, feature = "test-support")))]
-const DISCARD_WINDOW: Duration = Duration::from_secs(30);
-#[cfg(any(test, feature = "test-support"))]
-const DISCARD_WINDOW: Duration = Duration::from_secs(3);
+fn discard_window() -> Duration {
+    #[cfg(any(test, feature = "test-support"))]
+    if crate::is_test_harness() {
+        return Duration::from_secs(3);
+    }
+    Duration::from_secs(30)
+}
 const RETRY_DELAYS: [Duration; 4] = [
     Duration::from_millis(250),
     Duration::from_millis(500),
@@ -329,7 +335,7 @@ pub async fn push<R: RemoteWorkspace, P: Place>(
 /// the discard window the upload stays on the leased agent's kernel, and the error says so.
 async fn abandon<R: RemoteWorkspace>(remote: &R, destination: &str, reason: String) -> String {
     let never = CancelToken::default();
-    match wait_for_link(&remote.peer(), DISCARD_WINDOW, &never, || {
+    match wait_for_link(&remote.peer(), discard_window(), &never, || {
         remote.discard(destination)
     })
     .await
@@ -416,7 +422,7 @@ where
 {
     wait_for_link(
         peer,
-        control.link_window.unwrap_or(RESUME_WINDOW),
+        control.link_window.unwrap_or_else(resume_window),
         &control.cancel,
         request,
     )

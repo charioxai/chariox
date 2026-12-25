@@ -6,14 +6,11 @@
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
 use std::fs;
-#[cfg(not(any(test, feature = "test-support")))]
 use std::sync::Mutex;
-#[cfg(not(any(test, feature = "test-support")))]
 use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
 
-#[cfg(not(any(test, feature = "test-support")))]
 const NAME_CACHE_TTL: Duration = Duration::from_secs(2);
 
 /// The ID is a one-way digest of the OS machine ID: systemd documents the raw
@@ -98,7 +95,6 @@ fn parse_machine_guid(output: &str) -> Option<String> {
 }
 
 /// The OS's official name for this computer, read at most every two seconds.
-#[cfg(not(any(test, feature = "test-support")))]
 pub fn machine_name() -> Option<String> {
     static CACHE: Mutex<Option<(Instant, Option<String>)>> = Mutex::new(None);
     let mut cache = CACHE
@@ -114,12 +110,12 @@ pub fn machine_name() -> Option<String> {
     name
 }
 
-#[cfg(all(not(any(test, feature = "test-support")), target_os = "macos"))]
+#[cfg(target_os = "macos")]
 fn read_os_machine_name() -> Option<String> {
     command_output("scutil", &["--get", "ComputerName"])
 }
 
-#[cfg(all(not(any(test, feature = "test-support")), target_os = "windows"))]
+#[cfg(target_os = "windows")]
 fn read_os_machine_name() -> Option<String> {
     std::env::var("COMPUTERNAME")
         .ok()
@@ -127,10 +123,7 @@ fn read_os_machine_name() -> Option<String> {
         .filter(|name| !name.is_empty())
 }
 
-#[cfg(all(
-    not(any(test, feature = "test-support")),
-    not(any(target_os = "macos", target_os = "windows"))
-))]
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 fn read_os_machine_name() -> Option<String> {
     fs::read_to_string("/etc/machine-info")
         .ok()
@@ -156,11 +149,6 @@ fn parse_pretty_hostname(machine_info: &str) -> Option<String> {
     })
 }
 
-#[cfg(any(
-    target_os = "macos",
-    target_os = "windows",
-    not(any(test, feature = "test-support"))
-))]
 fn command_output(command: &str, args: &[&str]) -> Option<String> {
     use crate::runtime::bounded_process::BoundedCommandExt as _;
     let output = crate::process_spawn::command(command)

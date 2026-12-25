@@ -212,7 +212,8 @@ fn record(site: &'static str, wait: Duration, hold: Duration) {
 }
 
 fn performance_diagnostics_enabled() -> bool {
-    if cfg!(any(test, feature = "test-support")) {
+    #[cfg(any(test, feature = "test-support"))]
+    if crate::is_test_harness() {
         return true;
     }
     static ENABLED: OnceLock<bool> = OnceLock::new();

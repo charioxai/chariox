@@ -289,7 +289,8 @@ impl OperationalHistoryStore {
     }
 
     fn reclaim_disk_space_without_blocking_appends(&self) -> Result<(), DaemonError> {
-        if cfg!(any(test, feature = "test-support")) {
+        #[cfg(any(test, feature = "test-support"))]
+        if crate::is_test_harness() {
             return self.reclaim_disk_space();
         }
         if self

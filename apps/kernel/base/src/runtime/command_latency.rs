@@ -460,7 +460,8 @@ pub fn log_provider_turn_completed(
 }
 
 fn sampled(key: &str) -> bool {
-    if cfg!(any(test, feature = "test-support")) {
+    #[cfg(any(test, feature = "test-support"))]
+    if crate::is_test_harness() {
         return true;
     }
     static CONFIG: OnceLock<Option<u64>> = OnceLock::new();

@@ -253,8 +253,9 @@ impl DaemonConfig {
     /// offer "Use the computer's name".
     pub fn os_machine_name(&self) -> Option<String> {
         #[cfg(any(test, feature = "test-support"))]
-        return self.machine_name_for_tests.clone();
-        #[cfg(not(any(test, feature = "test-support")))]
+        if crate::is_test_harness() {
+            return self.machine_name_for_tests.clone();
+        }
         os_machine::machine_name()
     }
 

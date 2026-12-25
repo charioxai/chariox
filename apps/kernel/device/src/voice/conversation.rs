@@ -25,10 +25,13 @@ use crate::voice_capabilities::{DuplexSessionManager, StartDuplexSessionRequest,
 
 const FEED_BUFFER: usize = 512;
 /// A conversation nobody watches ends after this long, so a closed tab never leaves a paid live session open.
-#[cfg(not(any(test, feature = "test-support")))]
-pub const UNWATCHED_GRACE: Duration = Duration::from_secs(15);
-#[cfg(any(test, feature = "test-support"))]
-pub const UNWATCHED_GRACE: Duration = Duration::from_millis(400);
+pub fn unwatched_grace() -> Duration {
+    #[cfg(any(test, feature = "test-support"))]
+    if chariox_kernel_base::is_test_harness() {
+        return Duration::from_millis(400);
+    }
+    Duration::from_secs(15)
+}
 
 /// What the live model is told before the person says anything.
 pub fn conversation_instructions(agent_name: &str) -> String {
@@ -667,7 +670,7 @@ fn end_unless_watched(
         return;
     };
     runtime.spawn(async move {
-        tokio::time::sleep(UNWATCHED_GRACE).await;
+        tokio::time::sleep(unwatched_grace()).await;
         if shared.watchers.load(Ordering::SeqCst) > 0 {
             return;
         }

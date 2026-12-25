@@ -1862,30 +1862,30 @@ fn number(
 
 /// How many processes the OS's out-of-memory killer has killed so far
 /// (`oom_kill` of `/proc/vmstat`).
-#[cfg(all(target_os = "linux", not(any(test, feature = "test-support"))))]
 fn os_oom_kills() -> Option<u64> {
-    std::fs::read_to_string("/proc/vmstat")
-        .ok()?
-        .lines()
-        .find_map(|line| line.strip_prefix("oom_kill "))?
-        .trim()
-        .parse()
-        .ok()
-}
-
-#[cfg(all(not(target_os = "linux"), not(any(test, feature = "test-support"))))]
-fn os_oom_kills() -> Option<u64> {
-    None
+    #[cfg(any(test, feature = "test-support"))]
+    if crate::is_test_harness() {
+        return TEST_OS_OOM_KILLS.with(std::cell::Cell::get);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::read_to_string("/proc/vmstat")
+            .ok()?
+            .lines()
+            .find_map(|line| line.strip_prefix("oom_kill "))?
+            .trim()
+            .parse()
+            .ok()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
 }
 
 #[cfg(any(test, feature = "test-support"))]
 thread_local! {
     pub static TEST_OS_OOM_KILLS: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
-}
-
-#[cfg(any(test, feature = "test-support"))]
-fn os_oom_kills() -> Option<u64> {
-    TEST_OS_OOM_KILLS.with(std::cell::Cell::get)
 }
 
 pub fn light(ceiling: u64) -> u64 {

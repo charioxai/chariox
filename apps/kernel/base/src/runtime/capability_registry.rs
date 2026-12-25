@@ -64,10 +64,9 @@ pub fn ensure_environment_exists(
 pub fn mcp_registry_roots(workspace_id: Option<&str>) -> Result<Vec<PathBuf>, DaemonError> {
     let workspace = registry_workspace_root(workspace_id)?;
     let mut roots = Vec::new();
-    #[cfg(not(any(test, feature = "test-support")))]
     let _ = workspace;
     #[cfg(any(test, feature = "test-support"))]
-    if workspace_id.is_some_and(|value| !value.trim().is_empty()) {
+    if crate::is_test_harness() && workspace_id.is_some_and(|value| !value.trim().is_empty()) {
         roots.push(crate::mcp::CharioxMcpRegistry::project_root(&workspace));
     }
     roots.extend(user_only_root(
@@ -81,10 +80,9 @@ pub fn mcp_registry_roots(workspace_id: Option<&str>) -> Result<Vec<PathBuf>, Da
 pub fn script_registry_roots(workspace_id: Option<&str>) -> Result<Vec<PathBuf>, DaemonError> {
     let workspace = registry_workspace_root(workspace_id)?;
     let mut roots = Vec::new();
-    #[cfg(not(any(test, feature = "test-support")))]
     let _ = workspace;
     #[cfg(any(test, feature = "test-support"))]
-    if workspace_id.is_some_and(|value| !value.trim().is_empty()) {
+    if crate::is_test_harness() && workspace_id.is_some_and(|value| !value.trim().is_empty()) {
         roots.push(crate::script::CharioxScriptRegistry::project_root(
             &workspace,
         ));
@@ -100,10 +98,9 @@ pub fn script_registry_roots(workspace_id: Option<&str>) -> Result<Vec<PathBuf>,
 pub fn environment_registry_roots(workspace_id: Option<&str>) -> Result<Vec<PathBuf>, DaemonError> {
     let workspace = registry_workspace_root(workspace_id)?;
     let mut roots = Vec::new();
-    #[cfg(not(any(test, feature = "test-support")))]
     let _ = workspace;
     #[cfg(any(test, feature = "test-support"))]
-    if workspace_id.is_some_and(|value| !value.trim().is_empty()) {
+    if crate::is_test_harness() && workspace_id.is_some_and(|value| !value.trim().is_empty()) {
         roots.push(crate::script::CharioxEnvironmentRegistry::project_root(
             &workspace,
         ));

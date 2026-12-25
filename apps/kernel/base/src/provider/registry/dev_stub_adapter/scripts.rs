@@ -8,7 +8,7 @@ use crate::provider::LaunchProviderRequest;
 pub fn dev_stub_pty_args(model: &str) -> Vec<String> {
     let script = match model {
         #[cfg(any(test, feature = "test-support"))]
-        "controlled-cancel-idle" => Some(
+        "controlled-cancel-idle" if crate::is_test_harness() => Some(
             "stty -echo 2>/dev/null || true; trap '' INT; : > controlled-cancel-ready; while :; do IFS= read -r _line || sleep 1; done".to_string(),
         ),
         "workflow-drill-node-1" => Some(dev_stub_workflow_output_script(

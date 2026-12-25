@@ -130,10 +130,13 @@ pub struct AccountEndpoints {
 }
 
 const REPLY_LIMIT: Duration = Duration::from_secs(30);
-#[cfg(not(any(test, feature = "test-support")))]
-const RSS_POLL_INTERVAL: Duration = Duration::from_secs(5);
-#[cfg(any(test, feature = "test-support"))]
-const RSS_POLL_INTERVAL: Duration = Duration::from_millis(200);
+fn rss_poll_interval() -> Duration {
+    #[cfg(any(test, feature = "test-support"))]
+    if crate::is_test_harness() {
+        return Duration::from_millis(200);
+    }
+    Duration::from_secs(5)
+}
 
 impl AccountEndpoints {
     pub fn retain_login(&self, key: String) -> Result<std::sync::Arc<()>, DaemonError> {
@@ -478,7 +481,7 @@ fn retire_idle_or_oversized(
         }
     }
     if let Some(limit_bytes) = max_rss_bytes {
-        if last_rss_check.elapsed() >= RSS_POLL_INTERVAL {
+        if last_rss_check.elapsed() >= rss_poll_interval() {
             *last_rss_check = Instant::now();
             let oversized: Vec<(String, u64)> = endpoints
                 .iter_mut()

@@ -632,7 +632,7 @@ impl CallService {
             call_turn: Mutex::new(None),
             remote_audio_factory,
             handing_over: Mutex::default(),
-            hand_over_limit: agent_book::HAND_OVER_LIMIT,
+            hand_over_limit: agent_book::hand_over_limit(),
             remote_audio: Mutex::new(BTreeMap::new()),
             pending_remote_card: Mutex::new(BTreeMap::new()),
             me: std::sync::Weak::new(),

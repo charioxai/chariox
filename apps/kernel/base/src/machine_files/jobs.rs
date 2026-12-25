@@ -30,15 +30,21 @@ const FILES_IN_FLIGHT: usize = 4;
 /// Finished jobs the kernel remembers.
 const FINISHED_KEPT: usize = 64;
 /// How long a copy waits for a link that dropped before it gives up (and can be resumed).
-#[cfg(not(any(test, feature = "test-support")))]
-const LINK_WINDOW: Duration = Duration::from_secs(15 * 60);
-#[cfg(any(test, feature = "test-support"))]
-const LINK_WINDOW: Duration = Duration::from_secs(3);
+fn link_window() -> Duration {
+    #[cfg(any(test, feature = "test-support"))]
+    if crate::is_test_harness() {
+        return Duration::from_secs(3);
+    }
+    Duration::from_secs(15 * 60)
+}
 /// How often the record of a running job is written.
-#[cfg(not(any(test, feature = "test-support")))]
-const SAVE_EVERY: Duration = Duration::from_secs(1);
-#[cfg(any(test, feature = "test-support"))]
-const SAVE_EVERY: Duration = Duration::from_millis(100);
+fn save_every() -> Duration {
+    #[cfg(any(test, feature = "test-support"))]
+    if crate::is_test_harness() {
+        return Duration::from_millis(100);
+    }
+    Duration::from_secs(1)
+}
 /// The hidden names a transfer stages under, beside its destination.
 const STAGING_PREFIX: &str = ".chariox-copy-";
 
@@ -117,11 +123,13 @@ impl TransferJobs {
         for entry in entries.iter() {
             let recorded = entry.save(&recorder);
             #[cfg(any(test, feature = "test-support"))]
-            self.startup_records
-                .lock()
-                .expect("startup records")
-                .push(recorded);
-            #[cfg(not(any(test, feature = "test-support")))]
+            if crate::is_test_harness() {
+                self.startup_records
+                    .lock()
+                    .expect("startup records")
+                    .push(recorded);
+                continue;
+            }
             drop(recorded);
         }
         recorder.forget(removed);
@@ -254,7 +262,7 @@ impl TransferJobs {
             let outcome = {
                 let work = run.transfer(&request);
                 tokio::pin!(work);
-                let mut tick = tokio::time::interval(SAVE_EVERY);
+                let mut tick = tokio::time::interval(save_every());
                 let mut saved: Option<FileTransferJob> = None;
                 loop {
                     tokio::select! {
@@ -396,7 +404,7 @@ impl Run {
     {
         let control = Control {
             cancel: self.token.clone(),
-            link_window: Some(LINK_WINDOW),
+            link_window: Some(link_window()),
             ..Default::default()
         };
         patiently(&self.source.peer(), &control, request).await
@@ -598,7 +606,7 @@ impl Run {
         Control {
             cancel: self.token.clone(),
             progress: Some(progress),
-            link_window: Some(LINK_WINDOW),
+            link_window: Some(link_window()),
             resume: true,
         }
     }
