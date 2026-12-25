@@ -1163,7 +1163,9 @@ export class Mirror2 {
   hurry(stream) { stream.hurry = (stream.hurry ?? 0) + 1; return this.wake(stream); }
   wake(stream) {
     stream.frozenWake?.();
-    if (stream.world) return this.evaluate(stream.world, `${stream.world.ref}.wake()`).catch(() => {});
+    stream.pushWake?.();
+    const tab = this.host.tabs?.get(stream.tab_id);
+    if (stream.world && (!tab || !this.isLeaving(tab, stream.world))) return this.evaluate(stream.world, `${stream.world.ref}.wake()`).catch(() => {});
   }
   async waitWhileFrozen(stream, targetId, waitMs, hurry, signal) {
     if (waitMs <= 0 || stream.disposed || stream.hurry !== hurry || signal?.aborted) return;

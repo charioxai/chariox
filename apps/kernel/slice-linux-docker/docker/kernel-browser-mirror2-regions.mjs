@@ -140,6 +140,11 @@ export class Mirror2Regions {
       }
     }
     if (!affected.length) return;
+    const leavingTab = this.host.tabs.get(stream.tab_id);
+    if (leavingTab && this.mirror.isLeaving?.(leavingTab, stream.world)) {
+      for (const lease of affected) void lease.close('leaving_unverified').catch(() => {});
+      return;
+    }
     stream.pendingAttrRevalidate ??= new Set();
     for (const lease of affected) stream.pendingAttrRevalidate.add(lease);
     if (stream.attrRevalidateScheduled) return;
@@ -152,6 +157,10 @@ export class Mirror2Regions {
       if (!live.length) return;
       const tab = this.host.tabs.get(stream.tab_id);
       if (!tab) return;
+      if (this.mirror.isLeaving?.(tab, stream.world)) {
+        for (const lease of live) await lease.close('leaving_unverified');
+        return;
+      }
       let boxes;
       try { boxes = await this.mirror.regionBoxes(stream, tab); } catch { boxes = null; }
       const viewport = this.host.pageSize(tab.tab_id);
@@ -168,6 +177,16 @@ export class Mirror2Regions {
       if (lease.mirror_subscription_id === stream.id && lease.isAlive()) { hasLive = true; break; }
     }
     if (!hasLive) return false;
+    const leavingTab = this.host.tabs.get(stream.tab_id);
+    if (leavingTab && this.mirror.isLeaving?.(leavingTab, stream.world)) {
+      for (const lease of [...this.leases.values()]) {
+        if (lease.mirror_subscription_id === stream.id && lease.isAlive()) {
+          lease.endDirectLease?.();
+          void lease.close('leaving_layout').catch(() => {});
+        }
+      }
+      return true;
+    }
     if (stream.layoutRevalidateScheduled) { stream.layoutRevalidateAgain = true; return true; }
     stream.layoutRevalidateScheduled = true;
     const run = async () => {
@@ -181,6 +200,13 @@ export class Mirror2Regions {
           if (!live.length) break;
           const tab = this.host.tabs.get(stream.tab_id);
           if (!tab) break;
+          if (this.mirror.isLeaving?.(tab, stream.world)) {
+            for (const lease of live) {
+              lease.endDirectLease?.();
+              await lease.close('leaving_layout');
+            }
+            break;
+          }
           let boxes;
           try { boxes = await this.mirror.regionBoxes(stream, tab); } catch { boxes = null; }
           const viewport = this.host.pageSize(tab.tab_id);
@@ -270,9 +296,11 @@ export class Mirror2Regions {
     if (!target || Object.keys(target).some(k => !fields.has(k)) || !id(target.region_id) || typeof target.document_id !== 'string' ||
       typeof target.mirror_subscription_id !== 'string' || !Number.isSafeInteger(target.generation)) refuse('region_request');
     if(this.leases.size >= 32) refuse('region_limit');
-    const request=Object.freeze({...target}), stream=this.check(request,scope).stream;
+    const request=Object.freeze({...target}), {stream,tab:initialTab}=this.check(request,scope);
+    if (this.mirror.isLeaving?.(initialTab, stream.world)) refuse('region_retired');
     return this.locked(stream,async()=>{
       const {tab,identities}=this.check(request,scope,stream), resetAt=stream.resetAt, policy=this.host.protection;
+      if (this.mirror.isLeaving?.(tab, stream.world)) refuse('region_retired');
       // Row 1218 Fix 7: allow at most one active display subscription per (mirror stream, region_id);
       // resizeRebind supplies the existing bindingId to replace its own lease cleanly.
       if (!bindingId && this.hasActiveDisplay(stream, request.region_id)) refuse('region_duplicate');
@@ -318,6 +346,8 @@ export class Mirror2Regions {
         return max;
       };
       let verifiedAt=performance.now(),verifiedAttrSeq=attrStamp(),leaseMoved=0,verifiedMoved=0,scrollPinned=false;
+      const leavingStillValid=()=>stream.world?.connection?.isOpen?.()!==false
+        &&(!this.host.browser?.documentIdsByTarget||this.host.browser.documentIdsByTarget.get(tab.target_id)===tab.document_id);
       const measureCurrent=async()=>{
         try {
           return await this.measure(stream,tab,request,scope,undefined,{single:true});
@@ -326,7 +356,7 @@ export class Mirror2Regions {
           // suspend pageFramesByTarget while Page.frameStartedNavigating resolves to Page.navigatedWithinDocument.
           // Confirm the live loaderId with CDP before retiring; a real cross-document navigation still retires at once.
           const world=stream.world;
-          if(error?.code==='stale_document_reference'&&alive()&&world?.connection?.isOpen?.()!==false&&
+          if(error?.code==='stale_document_reference'&&alive()&&!this.mirror.isLeaving?.(tab,world)&&world?.connection?.isOpen?.()!==false&&
             (this.host.browser?.suspendedPageFrames?.get?.(tab.target_id)?.frame?.loaderId===tab.document_id||
              this.host.browser?.documentIdsByTarget?.get?.(tab.target_id)===tab.document_id)){
             await assertCurrentDocument(world.connection,world.sessionId,tab.target_id,tab.document_id);
@@ -338,6 +368,11 @@ export class Mirror2Regions {
       const validate=async()=>{
         const dead=aliveReason();
         if(dead){await retire(dead);return false;}
+        if(this.mirror.isLeaving?.(tab,stream.world)){
+          if(!leavingStillValid()){await retire('leaving_stale_doc');return false;}
+          if(attrStamp()===verifiedAttrSeq&&leaseMoved===verifiedMoved)return true;
+          await retire('leaving_unverified');return false;
+        }
         try {
           const movedSnap=leaseMoved;
           const {page_origin:nowOrigin,...now}=await measureCurrent();
@@ -390,6 +425,13 @@ export class Mirror2Regions {
       const publishCurrent=async()=>{
         const dead=aliveReason();
         if(dead){await retire(dead);return false;}
+        // Rows 1667 & 1768: while a slow cross-document navigation is in flight, Chrome blocks Page.getFrameTree and
+        // Runtime.evaluate; never queue validate() onto stream.chain (which would stall pushed DOM deltas in Mirror2.next).
+        if(this.mirror.isLeaving?.(tab,stream.world)){
+          if(!leavingStillValid()){await retire('leaving_stale_doc');return false;}
+          if(attrStamp()===verifiedAttrSeq&&leaseMoved===verifiedMoved)return true;
+          await retire('leaving_unverified');return false;
+        }
         if(attrStamp()===verifiedAttrSeq&&leaseMoved===verifiedMoved&&performance.now()-verifiedAt<250)return true;
         return this.locked(stream,validate);
       };
