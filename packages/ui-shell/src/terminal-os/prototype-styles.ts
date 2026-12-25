@@ -204,7 +204,9 @@ export const prototypeStyles = `
 .terminal-os .agent-dot.unread { background: var(--status-unread); }
 .terminal-os .agent-dot.unreachable { border: calc(var(--px) * 1.5) solid var(--muted); background: transparent; }
 .terminal-os .agent-dot.waiting { background: var(--status-waiting); }
-.terminal-os .agent-dot.error { display: grid; width: var(--size-10); height: var(--size-12); place-items: center; border-radius: 0; background: transparent; color: var(--danger); line-height: 1; }
+.terminal-os .agent-dot.error { background: var(--danger); }
+.terminal-os .agent-dot.error.agent-dot-labeled { display: inline-flex; width: auto; height: auto; align-items: center; gap: var(--density-pad-block); border-radius: 0; background: transparent; color: var(--danger); font-weight: 500; line-height: 1; white-space: nowrap; }
+.terminal-os .agent-dot.error.agent-dot-labeled::before { content: ""; width: var(--size-7); height: var(--size-7); flex: 0 0 auto; border-radius: 50%; background: var(--danger); }
 .terminal-os .agent-dot.working { display: inline-block; width: var(--size-9); height: var(--size-9); border: calc(var(--px) * 1.5) solid color-mix(in srgb, var(--ink) 22%, transparent); border-top-color: var(--ink); background: transparent; animation: room-card-spin calc(var(--ms) * 720) linear infinite; }
 .terminal-os .agent-head strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .terminal-os .agent-config { position: static; display: flex; flex: 0 0 auto; align-items: center; gap: var(--density-gap); margin-left: auto; color: var(--muted); }
@@ -237,7 +239,7 @@ export const prototypeStyles = `
 .terminal-os .model-chooser-mode-btn { min-height: var(--density-row-compact); padding: 0 var(--density-pad-inline); border: var(--rule); border-radius: var(--tooltip-radius); background: var(--panel); color: var(--muted); font: inherit; }
 .terminal-os .model-chooser-mode-btn.selected { border-color: var(--accent); background: var(--surface-selected); color: var(--ink); font-weight: 500; }
 .terminal-os .prompt-speed-bolt { color: var(--accent); }
-.terminal-os .pane-status { display: grid; width: calc(var(--px) * 15); height: calc(var(--px) * 21); flex: 0 0 calc(var(--px) * 15); place-items: center; }
+.terminal-os .pane-status { display: inline-flex; min-width: calc(var(--px) * 15); height: calc(var(--px) * 21); flex: 0 0 auto; align-items: center; justify-content: center; }
 .terminal-os .pane-status[data-idle="true"] { display: none; }
 .terminal-os .agent-terminal { flex: 1; min-height: 0; padding: var(--size-8); overflow-x: hidden; overflow-y: auto; overscroll-behavior: contain; background: var(--pane-terminal-surface); color: var(--ink); font-family: "Bitstream Vera Sans", sans-serif; font-weight: 400; line-height: 1.42; cursor: text; user-select: text; }
 .terminal-os .pane-transcript-progress { margin: 0 0 var(--size-6); color: var(--muted); }
