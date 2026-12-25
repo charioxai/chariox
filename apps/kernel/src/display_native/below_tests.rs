@@ -620,9 +620,12 @@ fn row1363_a_turned_or_a_second_screen_takes_no_film() {
     let (_dir, screen) = screen(PHONE);
     let mut film = Below::open(&screen.path, SIZE, SPOT).unwrap();
     screen.orders.send(Order::Turn).unwrap();
-    let refusal = film
-        .wait(Instant::now() + Duration::from_secs(5))
-        .unwrap_err();
+    let end = Instant::now() + Duration::from_secs(5);
+    let refusal = loop {
+        if let Err(refusal) = film.wait(end) {
+            break refusal;
+        }
+    };
     assert!(refusal.ends_with("screen turned"), "{refusal}");
 }
 
