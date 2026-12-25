@@ -99,6 +99,10 @@ pub struct Seen {
     pub exact: u64,
     pub line: String,
     pub cwd: Option<PathBuf>,
+    /// Raw identity of the running program at recognition time (on Linux `/proc/<pid>/cmdline`,
+    /// on macOS `proc_pidpath`), so an in-place `exec` on the same PID triggers re-recognition
+    /// without re-hashing or spawning `ps` on unchanged samples.
+    program: Option<Vec<u8>>,
 }
 
 /// Admission's view of one command (the top of a subtree under the root).
@@ -266,6 +270,7 @@ impl Entry {
                 exact: 0,
                 line: "child".into(),
                 cwd: Some(cwd.into()),
+                program: None,
             }),
             ..Self::default()
         }
@@ -881,19 +886,30 @@ impl Ledger {
             if entry.admitted && entry.wait.is_none() && entry.seen.is_none() {
                 entry.seen = recognise(command.effective);
             }
-            // Until it is decided, follow a shell to the command it runs.
-            if !entry.admitted
-                && entry.wait.is_none()
-                && entry
+            // Until it is decided, follow a shell to the command it runs —
+            // including when a shell replaces itself in place via `exec`
+            // (same PID, new program).
+            if !entry.admitted && entry.wait.is_none() {
+                let changed_pid = entry
                     .seen
                     .as_ref()
-                    .is_none_or(|seen| seen.pid != command.effective)
-            {
-                entry.seen = recognise(command.effective);
-                entry.expected = entry
+                    .is_none_or(|seen| seen.pid != command.effective);
+                if changed_pid {
+                    entry.seen = recognise(command.effective);
+                    entry.expected = entry
+                        .seen
+                        .as_ref()
+                        .and_then(|seen| self.peaks.get(&seen.key));
+                } else if entry
                     .seen
                     .as_ref()
-                    .and_then(|seen| self.peaks.get(&seen.key));
+                    .is_some_and(|seen| program_changed(command.effective, seen))
+                {
+                    if let Some(fresh) = recognise(command.effective) {
+                        entry.expected = self.peaks.get(&fresh.key);
+                        entry.seen = Some(fresh);
+                    }
+                }
             }
         }
     }
@@ -2075,14 +2091,35 @@ pub fn statvfs(_path: &Path) -> Option<Space> {
     None
 }
 
+struct ProcessProgram {
+    argv: Vec<String>,
+    cwd: Option<PathBuf>,
+    program: Option<Vec<u8>>,
+}
+
 /// Reads a process's argv and cwd. The key ignores numbers and hex runs
 /// (temporary names, ports, ids) so reruns of one command share it.
 fn recognise(pid: u32) -> Option<Seen> {
-    let (argv, cwd) = arguments(pid)?;
+    let ProcessProgram { argv, cwd, program } = arguments_with_program(pid)?;
     if argv.is_empty() {
         return None;
     }
-    Some(seen_argv(pid, &argv, cwd))
+    let mut seen = seen_argv(pid, &argv, cwd);
+    seen.program = program;
+    Some(seen)
+}
+
+/// Whether `pid` replaced its program in place (e.g. `exec`) since `seen` was recorded.
+/// Costs one `/proc/<pid>/cmdline` read on Linux (or one `proc_pidpath` syscall on macOS) per
+/// existing sample of an undecided command; never spawns a process or adds a timer.
+fn program_changed(pid: u32, seen: &Seen) -> bool {
+    let Some(previous) = seen.program.as_deref() else {
+        return false;
+    };
+    let Some(current) = program_fingerprint(pid) else {
+        return false;
+    };
+    current.as_slice() != previous
 }
 
 pub fn seen_argv(pid: u32, argv: &[String], cwd: Option<PathBuf>) -> Seen {
@@ -2111,6 +2148,7 @@ pub fn seen_argv(pid: u32, argv: &[String], cwd: Option<PathBuf>) -> Seen {
         exact: u64::from_le_bytes(exact[..8].try_into().expect("a digest has eight bytes")),
         line: display(argv),
         cwd,
+        program: None,
     }
 }
 
@@ -2192,22 +2230,50 @@ fn quoted_text(mut rest: &str) -> Option<String> {
 
 /// The words `pid` was started with.
 pub fn arguments_of(pid: u32) -> Option<Vec<String>> {
-    arguments(pid).map(|(argv, _)| argv)
+    arguments_with_program(pid).map(|program| program.argv)
 }
 
 #[cfg(target_os = "linux")]
-fn arguments(pid: u32) -> Option<(Vec<String>, Option<PathBuf>)> {
+fn program_fingerprint(pid: u32) -> Option<Vec<u8>> {
     let raw = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+    (!raw.is_empty()).then_some(raw)
+}
+
+#[cfg(target_os = "linux")]
+fn arguments_with_program(pid: u32) -> Option<ProcessProgram> {
+    let raw = program_fingerprint(pid)?;
     let argv = raw
         .split(|byte| *byte == 0)
         .filter(|part| !part.is_empty())
         .map(|part| String::from_utf8_lossy(part).into_owned())
         .collect();
-    Some((argv, std::fs::read_link(format!("/proc/{pid}/cwd")).ok()))
+    Some(ProcessProgram {
+        argv,
+        cwd: std::fs::read_link(format!("/proc/{pid}/cwd")).ok(),
+        program: Some(raw),
+    })
 }
 
 #[cfg(target_os = "macos")]
-fn arguments(pid: u32) -> Option<(Vec<String>, Option<PathBuf>)> {
+fn program_fingerprint(pid: u32) -> Option<Vec<u8>> {
+    let mut buffer = vec![0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+    // SAFETY: `buffer` is writable for `buffer.len()` bytes.
+    let len = unsafe {
+        libc::proc_pidpath(
+            pid as libc::c_int,
+            buffer.as_mut_ptr().cast(),
+            buffer.len() as u32,
+        )
+    };
+    if len <= 0 {
+        return None;
+    }
+    buffer.truncate(len as usize);
+    Some(buffer)
+}
+
+#[cfg(target_os = "macos")]
+fn arguments_with_program(pid: u32) -> Option<ProcessProgram> {
     let output = crate::process_spawn::command("ps")
         .args(["-o", "args=", "-p", &pid.to_string()])
         .bounded_output()
@@ -2234,11 +2300,20 @@ fn arguments(pid: u32) -> Option<(Vec<String>, Option<PathBuf>)> {
         let path = unsafe { std::ffi::CStr::from_ptr(info.pvi_cdir.vip_path.as_ptr().cast()) };
         PathBuf::from(path.to_string_lossy().into_owned())
     });
-    Some((argv, cwd))
+    Some(ProcessProgram {
+        argv,
+        cwd,
+        program: program_fingerprint(pid),
+    })
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn arguments(_pid: u32) -> Option<(Vec<String>, Option<PathBuf>)> {
+fn program_fingerprint(_pid: u32) -> Option<Vec<u8>> {
+    None
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn arguments_with_program(_pid: u32) -> Option<ProcessProgram> {
     None
 }
 
@@ -2520,5 +2595,301 @@ mod launcher_pause_tests {
             std::thread::sleep(Duration::from_millis(50));
         }
         assert!(!shell.alive("first"));
+    }
+
+    #[test]
+    fn row2376_a_shell_that_execs_a_known_heavy_command_is_held_and_light_exec_is_not() {
+        struct KillOnDrop(std::process::Child);
+        impl Drop for KillOnDrop {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+
+        let dir = crate::test_support::TestTempDir::new("row2376-exec");
+        let gate = dir.path().join("go");
+        let spawn_shell = |exec_line: &str| {
+            let script = format!("while [ ! -e \"$1\" ]; do sleep 0.02; done; exec {exec_line}");
+            KillOnDrop(
+                std::process::Command::new("sh")
+                    .args(["-c", &script, "_", &gate.to_string_lossy()])
+                    .current_dir(dir.path())
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn()
+                    .expect("spawn shell"),
+            )
+        };
+
+        let heavy_child = spawn_shell("/usr/bin/tail -f /dev/null");
+        let same_bin_child = spawn_shell("sh -c 'sleep 30 # row2376-same-binary-heavy'");
+        let light_child = spawn_shell("/bin/sleep 30");
+        let known_light_child = spawn_shell("/usr/bin/tail -n 0 -f /dev/null");
+        let steady_child = KillOnDrop(
+            std::process::Command::new("sh")
+                .args(["-c", "sleep 30"])
+                .current_dir(dir.path())
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .expect("spawn steady shell"),
+        );
+        let heavy_pid = heavy_child.0.id();
+        let same_bin_pid = same_bin_child.0.id();
+        let light_pid = light_child.0.id();
+        let known_light_pid = known_light_child.0.id();
+        let steady_pid = steady_child.0.id();
+
+        let wait_argv_starts = |pid: u32, prefix: &str| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                if let Some(argv) = arguments_of(pid) {
+                    if argv.first().is_some_and(|a| a.ends_with(prefix)) {
+                        return argv;
+                    }
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "pid {pid} did not reach argv ending with {prefix:?}; got {:?}",
+                    arguments_of(pid)
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        let _ = wait_argv_starts(heavy_pid, "sh");
+        let _ = wait_argv_starts(same_bin_pid, "sh");
+        let _ = wait_argv_starts(light_pid, "sh");
+        let _ = wait_argv_starts(known_light_pid, "sh");
+        let _ = wait_argv_starts(steady_pid, "sh");
+
+        let cwd = std::fs::canonicalize(dir.path()).ok();
+        let heavy_seen = seen_argv(
+            heavy_pid,
+            &["/usr/bin/tail".into(), "-f".into(), "/dev/null".into()],
+            cwd.clone(),
+        );
+        let same_bin_seen = seen_argv(
+            same_bin_pid,
+            &[
+                "sh".into(),
+                "-c".into(),
+                "sleep 30 # row2376-same-binary-heavy".into(),
+            ],
+            cwd.clone(),
+        );
+        let light_seen = seen_argv(light_pid, &["/bin/sleep".into(), "30".into()], cwd.clone());
+        let known_light_seen = seen_argv(
+            known_light_pid,
+            &[
+                "/usr/bin/tail".into(),
+                "-n".into(),
+                "0".into(),
+                "-f".into(),
+                "/dev/null".into(),
+            ],
+            cwd,
+        );
+        assert_ne!(heavy_seen.key, light_seen.key);
+        assert_ne!(heavy_seen.key, known_light_seen.key);
+        assert_ne!(same_bin_seen.key, light_seen.key);
+
+        let gib = 1024 * MIB;
+        let light_bar = 512 * MIB;
+        let mut ledger = Ledger::new(None);
+        assert!(ledger.peaks.remember(
+            &heavy_seen.key,
+            Peak {
+                memory: 4 * gib,
+                writes: 0,
+                volume: None,
+                volume_writes: 0,
+                exact: heavy_seen.exact,
+            },
+            light_bar,
+        ));
+        assert!(ledger.peaks.remember(
+            &same_bin_seen.key,
+            Peak {
+                memory: 4 * gib,
+                writes: 0,
+                volume: None,
+                volume_writes: 0,
+                exact: same_bin_seen.exact,
+            },
+            light_bar,
+        ));
+        // Seed a previously-remembered key whose latest peak is well below the light bar:
+        // exec'ing it must never be held back for memory.
+        assert!(ledger.peaks.remember(
+            &known_light_seen.key,
+            Peak {
+                memory: 2 * gib,
+                writes: 0,
+                volume: None,
+                volume_writes: 0,
+                exact: known_light_seen.exact,
+            },
+            light_bar,
+        ));
+        assert!(ledger.peaks.remember(
+            &known_light_seen.key,
+            Peak {
+                memory: 16 * MIB,
+                writes: 0,
+                volume: None,
+                volume_writes: 0,
+                exact: known_light_seen.exact,
+            },
+            light_bar,
+        ));
+
+        let make_cmd = |pid: u32, resident: u64| pool::CommandUse {
+            pid,
+            deleted_open: 0,
+            group: None,
+            resident,
+            growth: 0,
+            steady_growth: 0,
+            measured_growth: 0,
+            writes: 0,
+            write_growth: 0,
+            write_rate: 0,
+            effective: pid,
+            root: false,
+        };
+
+        let busy_owner = Arc::new(Mutex::new(Observation {
+            unit: "busy".into(),
+            commands: vec![make_cmd(999_001, 2 * gib)],
+            admission: [(
+                999_001,
+                Entry {
+                    arrived: 1,
+                    admitted: true,
+                    holdable: true,
+                    resident: 2 * gib,
+                    ..Entry::default()
+                },
+            )]
+            .into_iter()
+            .collect(),
+            ..Observation::default()
+        }));
+
+        let watched = Arc::new(Mutex::new(Observation {
+            unit: "agent-exec".into(),
+            submissions: super::super::submissions::Submissions::new(true),
+            commands: vec![
+                make_cmd(heavy_pid, 4 * MIB),
+                make_cmd(same_bin_pid, 4 * MIB),
+                make_cmd(light_pid, 4 * MIB),
+                make_cmd(known_light_pid, 4 * MIB),
+                make_cmd(steady_pid, 4 * MIB),
+            ],
+            ..Observation::default()
+        }));
+        let members = [busy_owner, watched.clone()];
+        let empty_launches = BTreeMap::new();
+        let vol: Box<Volume> = Box::new(move |_| {
+            Some(Space {
+                id: 1,
+                free: 100 * gib,
+                total: 100 * gib,
+            })
+        });
+        let room = Room {
+            memory: gib,
+            margin: 0,
+            growing: 0,
+            pressured: false,
+            memory_protection: true,
+            disk_protection: true,
+            host_bound: false,
+            light: light_bar,
+            growth_room: gib,
+            capacity: 64 * gib,
+            volume: &*vol,
+            launches: &empty_launches,
+            launch_memory: BTreeMap::new(),
+        };
+
+        // Sample 1: all PIDs are still shells before `exec` -> none is held nor admitted.
+        ledger.register(&watched, light_bar);
+        ledger.pass(&members, &watched, &room);
+        let steady_key_before = {
+            let obs = watched.lock().unwrap();
+            for pid in [
+                heavy_pid,
+                same_bin_pid,
+                light_pid,
+                known_light_pid,
+                steady_pid,
+            ] {
+                assert_eq!(obs.admission[&pid].wait, None);
+                assert!(!obs.admission[&pid].admitted);
+            }
+            obs.admission[&steady_pid]
+                .seen
+                .as_ref()
+                .unwrap()
+                .key
+                .clone()
+        };
+
+        // Trigger `exec`: heavy, same-binary-heavy, unknown-light, and known-light PIDs change
+        // program in place; steady_pid does not exec.
+        std::fs::write(&gate, b"go").unwrap();
+        let _ = wait_argv_starts(heavy_pid, "tail");
+        let _ = wait_argv_starts(light_pid, "sleep");
+        let _ = wait_argv_starts(known_light_pid, "tail");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(argv) = arguments_of(same_bin_pid) {
+                if argv.iter().any(|a| a.contains("row2376-same-binary-heavy"))
+                    && !argv.iter().any(|a| a.contains("while [ ! -e"))
+                {
+                    break;
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "same-binary exec pid {same_bin_pid} did not change cmdline; got {:?}",
+                arguments_of(same_bin_pid)
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // Sample 2: same PIDs, new programs -> only the known-heavy `exec`s are held.
+        ledger.register(&watched, light_bar);
+        ledger.pass(&members, &watched, &room);
+        {
+            let obs = watched.lock().unwrap();
+            assert_eq!(
+                obs.admission[&heavy_pid].wait,
+                Some(Wait::Held(WaitReason::Memory)),
+                "known-heavy command exec'd in-place by a shell must be held before growing"
+            );
+            assert_eq!(
+                obs.admission[&same_bin_pid].wait,
+                Some(Wait::Held(WaitReason::Memory)),
+                "same-binary known-heavy command exec'd in-place must also be held before growing"
+            );
+            assert_eq!(
+                obs.admission[&light_pid].wait, None,
+                "unknown light command exec'd in-place by a shell must never be held back"
+            );
+            assert_eq!(
+                obs.admission[&known_light_pid].wait, None,
+                "known-light command exec'd in-place by a shell must never be held back"
+            );
+            assert_eq!(obs.admission[&steady_pid].wait, None);
+            assert_eq!(
+                obs.admission[&steady_pid].seen.as_ref().unwrap().key,
+                steady_key_before
+            );
+        }
     }
 }
