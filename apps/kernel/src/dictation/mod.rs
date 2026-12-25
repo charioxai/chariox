@@ -116,6 +116,7 @@ pub struct DictationService {
     small: models::Model,
     better: Option<models::Better>,
     services: remote::SpeechServices,
+    vault: Option<crate::config::UserCredentialVaultConfig>,
     inner: Mutex<Inner>,
     transcribing: Arc<tokio::sync::Semaphore>,
     /// Changes whenever the model is touched, so only the newest idle timer releases it.
@@ -148,6 +149,20 @@ impl DictationService {
         )
     }
 
+    pub(crate) fn new_with_vault(
+        dir: PathBuf,
+        vault: crate::config::UserCredentialVaultConfig,
+    ) -> Arc<Self> {
+        let better = models::Better::for_this_machine(&dir);
+        Self::with_models_and_vault(
+            dir,
+            ModelSpec::pinned(),
+            Arc::new(WhisperEngine::default()),
+            better,
+            Some(vault),
+        )
+    }
+
     #[cfg(test)]
     pub(crate) fn with_parts(
         dir: PathBuf,
@@ -163,6 +178,16 @@ impl DictationService {
         engine: Arc<dyn SpeechEngine>,
         better: Option<models::Better>,
     ) -> Arc<Self> {
+        Self::with_models_and_vault(dir, spec, engine, better, None)
+    }
+
+    fn with_models_and_vault(
+        dir: PathBuf,
+        spec: ModelSpec,
+        engine: Arc<dyn SpeechEngine>,
+        better: Option<models::Better>,
+        vault: Option<crate::config::UserCredentialVaultConfig>,
+    ) -> Arc<Self> {
         let settings: Settings = std::fs::read(dir.join("settings.json"))
             .ok()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
@@ -177,6 +202,7 @@ impl DictationService {
             small: models::Model::new(spec, engine),
             better,
             services: remote::SpeechServices::default(),
+            vault,
             inner: Mutex::new(Inner {
                 download: Download::Idle,
                 settings,
@@ -514,6 +540,94 @@ impl DictationService {
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
     pub(crate) fn stop_loading(&self) {
         self.model().engine.stop_loading();
+    }
+
+    pub(crate) fn caller_uses_remote(&self, owner: &str) -> bool {
+        self.resolved_service(owner, self.vault.as_ref()).0 != DictationProvider::Local
+    }
+
+    /// Recognizes a caller or locked-phone utterance using the owner's configured speech service
+    /// within a short timeout, falling back immediately to the on-device model on a locked Vault,
+    /// missing key, network failure, refusal, quota limit, or timeout.
+    pub(crate) async fn recognize_caller_pcm(
+        self: &Arc<Self>,
+        kernel: &tokio::runtime::Handle,
+        owner: &str,
+        pcm: &[u8],
+        local_languages: languages::RecognitionLanguages,
+    ) -> Result<Transcription, DaemonError> {
+        let (provider, _) = self.resolved_service(owner, self.vault.as_ref());
+        if provider != DictationProvider::Local {
+            match read_provider_key(owner, provider, self.vault.as_ref()) {
+                Ok(key) => {
+                    let remote_languages = self.recognition_languages(owner);
+                    let pcm_owned = pcm.to_vec();
+                    let service = Arc::clone(self);
+                    let remote_result = {
+                        let permit =
+                            self.transcribing
+                                .clone()
+                                .acquire_owned()
+                                .await
+                                .map_err(|_| {
+                                    refuse(
+                                        "calls_stt_failed",
+                                        "Speech recognition is shutting down.",
+                                        true,
+                                    )
+                                })?;
+                        let languages = remote_languages.clone();
+                        kernel
+                            .spawn_blocking(move || {
+                                let _permit = permit;
+                                service
+                                    .services
+                                    .transcribe_caller(provider, &key, &pcm_owned, &languages)
+                            })
+                            .await
+                    };
+                    match remote_result {
+                        Ok(Ok(text)) => {
+                            return Ok(Transcription {
+                                text,
+                                language: remote_languages.label(),
+                            });
+                        }
+                        Ok(Err(error)) => {
+                            crate::logging::warn_with_fields(
+                                "dictation.caller",
+                                "remote caller speech failed; falling back to local model",
+                                serde_json::json!({
+                                    "provider": format!("{provider:?}").to_ascii_lowercase(),
+                                    "error_code": error_code_of(&error),
+                                }),
+                            );
+                        }
+                        Err(_) => {
+                            crate::logging::warn_with_fields(
+                                "dictation.caller",
+                                "remote caller speech task stopped; falling back to local model",
+                                serde_json::json!({
+                                    "provider": format!("{provider:?}").to_ascii_lowercase(),
+                                }),
+                            );
+                        }
+                    }
+                }
+                Err(error) => {
+                    crate::logging::info_with_fields(
+                        "dictation.caller",
+                        "remote caller speech key unavailable; falling back to local model",
+                        serde_json::json!({
+                            "provider": format!("{provider:?}").to_ascii_lowercase(),
+                            "error_code": error_code_of(&error),
+                        }),
+                    );
+                }
+            }
+        }
+        let speech = prepare_local_samples(pcm, !self.uses_parakeet());
+        self.recognize_caller(kernel, speech, local_languages).await
     }
 
     pub(crate) async fn recognize_caller(
@@ -1530,6 +1644,8 @@ fn audio_refusal(error: AudioError) -> DaemonError {
     }
 }
 
+#[cfg(test)]
+mod caller_remote_tests;
 #[cfg(test)]
 mod latency_tests;
 #[cfg(test)]

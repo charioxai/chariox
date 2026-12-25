@@ -1,0 +1,410 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+//! Row 2432 (B1): caller / locked-phone speech uses the owner's configured speech service within a
+//! short timeout, falling back to the on-device model on a locked Vault, offline/no-net, refusal,
+//! quota exhaustion, or timeout.
+
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use super::catalog::ModelSpec;
+use super::engine::SpeechEngine;
+use super::languages::RecognitionLanguages;
+use super::*;
+use crate::calls::{CallTranscriber, LocalCallTranscriber};
+use crate::config::{CredentialVaultBackend, UserCredentialVaultConfig};
+use crate::local::{DictationCommand, DictationProvider};
+use crate::test_support::TestTempDir;
+
+const TEST_OWNER: &str = "caller-remote-owner";
+const FAKE_MODEL_BYTES: &[u8] = b"row2432 fake local dictation model bytes for unit tests";
+
+struct CountingLocalEngine {
+    calls: AtomicUsize,
+    last_samples: Mutex<Vec<f32>>,
+    reply: String,
+}
+
+impl CountingLocalEngine {
+    fn new(reply: &str) -> Self {
+        Self {
+            calls: AtomicUsize::new(0),
+            last_samples: Mutex::new(Vec::new()),
+            reply: reply.to_owned(),
+        }
+    }
+
+    fn call_count(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+}
+
+impl SpeechEngine for CountingLocalEngine {
+    fn transcribe(
+        &self,
+        model: &Path,
+        samples: &[f32],
+        languages: &RecognitionLanguages,
+    ) -> Result<Transcription, String> {
+        assert!(model.exists(), "local fallback requires installed model");
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        *self.last_samples.lock().unwrap() = samples.to_vec();
+        Ok(Transcription {
+            text: self.reply.clone(),
+            language: languages.forced().unwrap_or("en").to_owned(),
+        })
+    }
+
+    fn release(&self) {}
+}
+
+/// 1 s of 16 kHz mono s16le voiced audio well above `trim_remote_pcm`'s active speech floor.
+fn voiced_pcm_16khz() -> Vec<u8> {
+    let samples = 16_000usize;
+    let mut pcm = Vec::with_capacity(samples * 2);
+    for i in 0..samples {
+        let sample: i16 = if (i / 16) % 2 == 0 { 6_000 } else { -6_000 };
+        pcm.extend_from_slice(&sample.to_le_bytes());
+    }
+    pcm
+}
+
+fn spawn_http_stt(
+    status: u16,
+    body: &'static str,
+    delay: Duration,
+) -> (String, Arc<AtomicUsize>, std::thread::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let url = format!("http://{}/transcribe", listener.local_addr().unwrap());
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_bg = Arc::clone(&hits);
+    let task = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut stream = loop {
+            match listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    if Instant::now() >= deadline {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => return,
+            }
+        };
+        let _ = stream.set_nonblocking(false);
+        hits_bg.fetch_add(1, Ordering::SeqCst);
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+        let mut head = Vec::new();
+        let mut byte = [0u8; 1];
+        while !head.ends_with(b"\r\n\r\n") {
+            if stream.read_exact(&mut byte).is_err() {
+                return;
+            }
+            head.push(byte[0]);
+        }
+        let content_length = String::from_utf8_lossy(&head)
+            .lines()
+            .find_map(|line| {
+                line.to_ascii_lowercase()
+                    .strip_prefix("content-length:")
+                    .and_then(|value| value.trim().parse::<usize>().ok())
+            })
+            .unwrap_or(0);
+        let mut payload = vec![0u8; content_length];
+        let _ = stream.read_exact(&mut payload);
+        if !delay.is_zero() {
+            std::thread::sleep(delay);
+        }
+        let _ = write!(
+            stream,
+            "HTTP/1.1 {status} Test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+    });
+    (url, hits, task)
+}
+
+fn make_service(
+    name: &str,
+    url: String,
+    caller_timeout: Duration,
+    local_reply: &str,
+) -> (
+    TestTempDir,
+    Arc<DictationService>,
+    Arc<CountingLocalEngine>,
+    UserCredentialVaultConfig,
+) {
+    let temp = TestTempDir::new(name);
+    let dict_dir = temp.path().join("dictation");
+    std::fs::create_dir_all(&dict_dir).unwrap();
+    std::fs::write(dict_dir.join("model.bin"), FAKE_MODEL_BYTES).unwrap();
+    let vault = UserCredentialVaultConfig {
+        backend: CredentialVaultBackend::CharioxEncrypted,
+        service: format!("dictation-r2432-{name}"),
+        path: temp.path().join("vault.json").display().to_string(),
+        ..Default::default()
+    };
+    crate::secret::create_chariox_encrypted_vault_for_test(
+        Path::new(&vault.path),
+        "synthetic-passphrase",
+    )
+    .unwrap();
+    crate::secret::unlock_chariox_encrypted_vault(
+        &vault.path,
+        "synthetic-passphrase",
+        crate::secret::VaultUnlockLease::KernelShutdown,
+    )
+    .unwrap();
+    crate::secret::RuntimeSecretService::with_vault_config(Vec::new(), &vault)
+        .unwrap()
+        .set_vault_secret(
+            &vault_key(TEST_OWNER, DictationProvider::Openai).unwrap(),
+            "synthetic-openai-key",
+        )
+        .unwrap();
+
+    let engine = Arc::new(CountingLocalEngine::new(local_reply));
+    let spec = ModelSpec {
+        id: "test-local".into(),
+        file_name: "model.bin".into(),
+        url: "http://127.0.0.1:1/unused".into(),
+        sha256: tests::sha256_hex(FAKE_MODEL_BYTES),
+        size_bytes: FAKE_MODEL_BYTES.len() as u64,
+    };
+    let mut service = DictationService::with_parts(dict_dir, spec, engine.clone());
+    {
+        let inner = Arc::get_mut(&mut service).unwrap();
+        inner.services = remote::SpeechServices::for_test_with_caller_timeout(url, caller_timeout);
+        inner.vault = Some(vault.clone());
+    }
+    (temp, service, engine, vault)
+}
+
+#[tokio::test]
+async fn row2432_caller_uses_chosen_remote_service_without_running_local_engine() {
+    let (url, hits, server) =
+        spawn_http_stt(200, r#"{"text":"What color is the sky?"}"#, Duration::ZERO);
+    let (_temp, service, local, vault) =
+        make_service("remote-ok", url, Duration::from_secs(3), "local fallback");
+    service
+        .handle_with_vault(
+            TEST_OWNER,
+            DictationCommand::SetService {
+                service: DictationProvider::Openai,
+            },
+            Some(vault.clone()),
+        )
+        .await
+        .unwrap();
+
+    let transcriber = LocalCallTranscriber::for_phone_call(service.clone(), TEST_OWNER);
+    assert!(transcriber.leaves_phone());
+    let text = transcriber
+        .transcribe_16khz_pcm(&voiced_pcm_16khz())
+        .await
+        .unwrap();
+
+    assert_eq!(text, "What color is the sky?");
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        1,
+        "remote service must be contacted"
+    );
+    assert_eq!(
+        local.call_count(),
+        0,
+        "local Whisper must not run when remote succeeds"
+    );
+    server.join().unwrap();
+    crate::secret::lock_chariox_encrypted_vault(&vault.path).unwrap();
+}
+
+#[tokio::test]
+async fn row2432_caller_falls_back_to_local_on_refusal_quota_timeout_and_offline() {
+    let pcm = voiced_pcm_16khz();
+
+    // 1. Refused API key (HTTP 401)
+    let (url, hits, server) = spawn_http_stt(
+        401,
+        r#"{"error":{"code":"invalid_api_key"}}"#,
+        Duration::ZERO,
+    );
+    let (_t1, s1, local1, v1) = make_service(
+        "refusal",
+        url,
+        Duration::from_secs(3),
+        "local after refusal",
+    );
+    s1.handle_with_vault(
+        TEST_OWNER,
+        DictationCommand::SetService {
+            service: DictationProvider::Openai,
+        },
+        Some(v1.clone()),
+    )
+    .await
+    .unwrap();
+    let got = LocalCallTranscriber::for_phone_call(s1, TEST_OWNER)
+        .transcribe_16khz_pcm(&pcm)
+        .await
+        .unwrap();
+    assert_eq!(got, "local after refusal");
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        1,
+        "refusal test must contact remote service"
+    );
+    assert_eq!(local1.call_count(), 1);
+    assert!(
+        !local1.last_samples.lock().unwrap().is_empty(),
+        "same recorded audio must reach local fallback"
+    );
+    server.join().unwrap();
+    crate::secret::lock_chariox_encrypted_vault(&v1.path).unwrap();
+
+    // 2. No credit / quota (HTTP 429)
+    let (url, hits, server) = spawn_http_stt(
+        429,
+        r#"{"error":{"code":"insufficient_quota"}}"#,
+        Duration::ZERO,
+    );
+    let (_t2, s2, local2, v2) =
+        make_service("quota", url, Duration::from_secs(3), "local after quota");
+    s2.handle_with_vault(
+        TEST_OWNER,
+        DictationCommand::SetService {
+            service: DictationProvider::Openai,
+        },
+        Some(v2.clone()),
+    )
+    .await
+    .unwrap();
+    let got = LocalCallTranscriber::for_phone_call(s2, TEST_OWNER)
+        .transcribe_16khz_pcm(&pcm)
+        .await
+        .unwrap();
+    assert_eq!(got, "local after quota");
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        1,
+        "quota test must contact remote service"
+    );
+    assert_eq!(local2.call_count(), 1);
+    server.join().unwrap();
+    crate::secret::lock_chariox_encrypted_vault(&v2.path).unwrap();
+
+    // 3. Timeout exceeding short caller budget (150 ms budget, 600 ms server delay)
+    let (url, hits, server) =
+        spawn_http_stt(200, r#"{"text":"too late"}"#, Duration::from_millis(600));
+    let (_t3, s3, local3, v3) = make_service(
+        "timeout",
+        url,
+        Duration::from_millis(150),
+        "local after timeout",
+    );
+    s3.handle_with_vault(
+        TEST_OWNER,
+        DictationCommand::SetService {
+            service: DictationProvider::Openai,
+        },
+        Some(v3.clone()),
+    )
+    .await
+    .unwrap();
+    let started = Instant::now();
+    let got = LocalCallTranscriber::for_phone_call(s3, TEST_OWNER)
+        .transcribe_16khz_pcm(&pcm)
+        .await
+        .unwrap();
+    let elapsed = started.elapsed();
+    assert_eq!(got, "local after timeout");
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    assert_eq!(local3.call_count(), 1);
+    assert!(
+        elapsed < Duration::from_millis(550),
+        "caller timeout must fall back before slow server finishes ({elapsed:?})"
+    );
+    server.join().unwrap();
+    crate::secret::lock_chariox_encrypted_vault(&v3.path).unwrap();
+
+    // 4. Offline / unreachable port
+    let closed_port = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let (_t4, s4, local4, v4) = make_service(
+        "offline",
+        format!("http://127.0.0.1:{closed_port}/transcribe"),
+        Duration::from_secs(3),
+        "local after offline",
+    );
+    s4.handle_with_vault(
+        TEST_OWNER,
+        DictationCommand::SetService {
+            service: DictationProvider::Openai,
+        },
+        Some(v4.clone()),
+    )
+    .await
+    .unwrap();
+    let got = LocalCallTranscriber::for_phone_call(s4, TEST_OWNER)
+        .transcribe_16khz_pcm(&pcm)
+        .await
+        .unwrap();
+    assert_eq!(got, "local after offline");
+    assert_eq!(local4.call_count(), 1);
+    crate::secret::lock_chariox_encrypted_vault(&v4.path).unwrap();
+}
+
+#[tokio::test]
+async fn row2432_locked_vault_falls_back_to_local_at_once_without_network() {
+    // Bind a listener that would record any connection if the locked-Vault path tried HTTP.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let url = format!("http://{}/transcribe", listener.local_addr().unwrap());
+
+    let (_temp, service, local, vault) = make_service(
+        "locked-vault",
+        url,
+        Duration::from_secs(3),
+        "local while vault shut",
+    );
+    service
+        .handle_with_vault(
+            TEST_OWNER,
+            DictationCommand::SetService {
+                service: DictationProvider::Openai,
+            },
+            Some(vault.clone()),
+        )
+        .await
+        .unwrap();
+    // Shut the Vault (as on a locked phone whose Vault is locked).
+    crate::secret::lock_chariox_encrypted_vault(&vault.path).unwrap();
+
+    let started = Instant::now();
+    let got = LocalCallTranscriber::for_phone_call(service, TEST_OWNER)
+        .transcribe_16khz_pcm(&voiced_pcm_16khz())
+        .await
+        .unwrap();
+    let elapsed = started.elapsed();
+
+    assert_eq!(got, "local while vault shut");
+    assert_eq!(local.call_count(), 1);
+    assert!(
+        elapsed < Duration::from_millis(250),
+        "shut Vault must fall back at once ({elapsed:?})"
+    );
+    assert!(
+        listener.accept().is_err(),
+        "no sound may be sent over the network when the Vault is shut"
+    );
+}

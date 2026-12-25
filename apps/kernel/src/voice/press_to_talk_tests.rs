@@ -952,3 +952,99 @@ async fn a_player_that_hangs_is_ended_and_nobody_waits_for_it() {
         hangs("", 400_000)
     );
 }
+
+#[tokio::test]
+async fn row2432_voice_check_completes_on_phone_before_sound_leaves_for_remote_stt() {
+    struct OrderingVoiceCheck {
+        result: VoiceMatch,
+        events: Arc<Mutex<Vec<&'static str>>>,
+    }
+
+    impl CallerVoiceCheck for OrderingVoiceCheck {
+        fn compare(&self, _pcm_16khz: Vec<u8>) -> CallFuture<'static, VoiceMatch> {
+            let result = self.result;
+            let events = Arc::clone(&self.events);
+            Box::pin(async move {
+                events.lock().unwrap().push("voice_check_start");
+                tokio::time::sleep(Duration::from_millis(80)).await;
+                events.lock().unwrap().push("voice_check_done");
+                Ok(result)
+            })
+        }
+    }
+
+    struct RemoteOrderingTranscriber {
+        events: Arc<Mutex<Vec<&'static str>>>,
+    }
+
+    impl CallTranscriber for RemoteOrderingTranscriber {
+        fn early_decode(&self) -> bool {
+            true
+        }
+
+        fn leaves_phone(&self) -> bool {
+            true
+        }
+
+        fn transcribe_16khz_pcm<'a>(&'a self, _sound: &'a [u8]) -> CallFuture<'a, String> {
+            let events = Arc::clone(&self.events);
+            Box::pin(async move {
+                events.lock().unwrap().push("remote_stt_start");
+                Ok("turn on the porch light".to_owned())
+            })
+        }
+    }
+
+    // 1. Another person's voice on a PIN-locked phone: voice check rejects on-phone, ZERO sound leaves.
+    let other_events = Arc::new(Mutex::new(Vec::new()));
+    let (mic_other, _) = microphone(&[(3_000, 1_400), (0, 2_000)]);
+    let heard_other = listen(
+        mic_other,
+        Arc::new(RemoteOrderingTranscriber {
+            events: Arc::clone(&other_events),
+        }),
+        Some(Arc::new(OrderingVoiceCheck {
+            result: VoiceMatch::AnotherVoice,
+            events: Arc::clone(&other_events),
+        })),
+        |_| {},
+    )
+    .await;
+    assert_eq!(heard_other.state, LockTalkState::AnotherVoice);
+    let seen_other = other_events.lock().unwrap().clone();
+    assert!(
+        !seen_other.contains(&"remote_stt_start"),
+        "sound must not leave the phone when voice check fails: {seen_other:?}"
+    );
+
+    // 2. Owner's voice on a PIN-locked phone: voice check finishes BEFORE remote STT starts.
+    let owner_events = Arc::new(Mutex::new(Vec::new()));
+    let (mic_owner, _) = microphone(&[(3_000, 1_400), (0, 2_000)]);
+    let heard_owner = listen(
+        mic_owner,
+        Arc::new(RemoteOrderingTranscriber {
+            events: Arc::clone(&owner_events),
+        }),
+        Some(Arc::new(OrderingVoiceCheck {
+            result: VoiceMatch::Fits,
+            events: Arc::clone(&owner_events),
+        })),
+        |_| {},
+    )
+    .await;
+    assert_eq!(heard_owner.state, LockTalkState::Heard);
+    assert_eq!(heard_owner.words, "turn on the porch light");
+    let seen_owner = owner_events.lock().unwrap().clone();
+    let check_done = seen_owner
+        .iter()
+        .rposition(|e| *e == "voice_check_done")
+        .expect("voice check must complete");
+    let first_remote = seen_owner
+        .iter()
+        .position(|e| *e == "remote_stt_start")
+        .expect("remote STT must run after owner voice fits");
+    assert!(
+        check_done < first_remote,
+        "voice check must complete before any sound leaves for remote STT: {seen_owner:?}"
+    );
+}
