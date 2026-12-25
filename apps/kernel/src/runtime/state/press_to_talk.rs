@@ -345,8 +345,10 @@ impl KernelRuntimeState {
         agent: &str,
         voice: Option<Arc<dyn crate::calls::caller_voice::CallerVoiceCheck>>,
     ) -> (LockTalk, bool) {
-        use crate::voice::press_to_talk::{listen, record};
+        use crate::voice::press_to_talk::{listen_with_retry, record};
         let device = self.device_services();
+        // Clear any earlier press notice so a new double press starts afresh and only shows Listening once audio arrives.
+        device.show_talk(None);
         let named = |talk| LockTalk {
             agent: agent.to_owned(),
             ..talk
@@ -355,10 +357,7 @@ impl KernelRuntimeState {
         if !dictation.model_ready() {
             return (named(LockTalk::new(LockTalkState::NoSpeechModel)), false);
         }
-        let Some(Ok(recorder)) = device
-            .sound_tool("pw-record")
-            .map(|(recorder, runtime_dir)| record(&recorder, &runtime_dir))
-        else {
+        let Some((recorder_tool, runtime_dir)) = device.sound_tool("pw-record") else {
             return (named(LockTalk::new(LockTalkState::NoMicrophone)), false);
         };
         let transcriber: Arc<dyn crate::calls::CallTranscriber> =
@@ -370,7 +369,15 @@ impl KernelRuntimeState {
         let locked = self.device_services_arc();
         self.load_speech(voice.clone(), move || locked.is_locked());
         let show = |talk| device.show_talk(Some(named(talk)));
-        let heard = named(listen(recorder, Arc::clone(&transcriber), voice, show).await);
+        let heard = named(
+            listen_with_retry(
+                || record(&recorder_tool, &runtime_dir),
+                Arc::clone(&transcriber),
+                voice,
+                show,
+            )
+            .await,
+        );
         (heard, transcriber.remote_network_failed())
     }
 

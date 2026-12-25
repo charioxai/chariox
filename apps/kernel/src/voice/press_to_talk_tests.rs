@@ -1166,3 +1166,290 @@ async fn row2432_offline_locked_answer_speaks_short_localized_fallback_within_bu
         Some("Ahora mismo no hay conexión.")
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn row2441_listening_waits_for_first_piece_and_recovers_on_stall_or_eof() {
+    // 1. Delayed first piece (250 ms): Listening MUST NOT appear before piece #1 arrives,
+    //    and room silence (> 1 s) MUST NOT trigger a false no-audio failure.
+    let (mut writer, reader) = tokio::io::duplex(VAD_FRAME_BYTES);
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        for (level, ms) in [(ROOM, 1500u64), (VOICE, 2000), (ROOM, 5000)] {
+            for _ in 0..ms / 20 {
+                let frame: Vec<u8> = (0..VAD_FRAME_BYTES / 2)
+                    .flat_map(|i| (if i % 2 == 0 { level } else { -level }).to_le_bytes())
+                    .collect();
+                if writer.write_all(&frame).await.is_err() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+        std::future::pending::<()>().await;
+    });
+    let shown = Mutex::new(Vec::new());
+    let started = Instant::now();
+    let last = listen(reader, Arc::new(Words), None, |talk| {
+        shown.lock().unwrap().push((talk, started.elapsed()));
+    })
+    .await;
+    let shown = shown.into_inner().unwrap();
+    let first_listening = shown
+        .iter()
+        .find(|(talk, _)| talk.state == LockTalkState::Listening)
+        .expect("Listening must appear once pieces arrive");
+    assert!(
+        first_listening.1 >= Duration::from_millis(250),
+        "Listening appeared before first audio piece arrived: {:?}",
+        first_listening.1
+    );
+    assert_eq!(last.state, LockTalkState::Heard);
+
+    // 2. No piece at all (stalled recorder, 0 bytes): must never show Listening, must time out
+    //    at 1 s (not 6 s), and report NoMicrophone.
+    let (_hold, stalled) = tokio::io::duplex(VAD_FRAME_BYTES);
+    let shown = Mutex::new(Vec::new());
+    let started = Instant::now();
+    let last = listen(stalled, Arc::new(Words), None, |talk| {
+        shown.lock().unwrap().push((talk, started.elapsed()));
+    })
+    .await;
+    let took = started.elapsed();
+    let shown = shown.into_inner().unwrap();
+    assert!(
+        !shown
+            .iter()
+            .any(|(talk, _)| talk.state == LockTalkState::Listening),
+        "Listening must never show when zero audio pieces arrive: {shown:?}"
+    );
+    assert_eq!(last.state, LockTalkState::NoMicrophone);
+    assert!(
+        took <= Duration::from_millis(1100),
+        "stalled start must time out at 1 s, took {took:?}"
+    );
+
+    // 3. Stream stops (stalls without EOF) after 2 s of speech: must not wait 30 s, must keep
+    //    and transcribe everything heard up to the stall.
+    let (reader, _) = microphone(&[(ROOM, 300), (VOICE, 2000)]);
+    let started = Instant::now();
+    let last = listen(reader, Arc::new(Words), None, |_| {}).await;
+    let took = started.elapsed();
+    assert_eq!(last.state, LockTalkState::Heard);
+    assert!(last.words.split(' ').count() >= 4, "{last:?}");
+    assert!(
+        took < Duration::from_millis(3800),
+        "mid-sentence stall must finish promptly and keep words, took {took:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn row2441_all_five_cases_with_auto_retry_and_clean_reset() {
+    use std::sync::atomic::AtomicUsize;
+
+    // Case 1: No piece at all (stalled twice) -> tries twice (~2 s), never shows Listening, ends in NoMicrophone.
+    let attempts = AtomicUsize::new(0);
+    let mut holders = Vec::new();
+    let shown = Mutex::new(Vec::new());
+    let started = Instant::now();
+    let last = listen_with_retry(
+        || {
+            attempts.fetch_add(1, Ordering::SeqCst);
+            let (writer, reader) = tokio::io::duplex(VAD_FRAME_BYTES);
+            holders.push(writer);
+            Ok(reader)
+        },
+        Arc::new(Words),
+        None,
+        |talk| shown.lock().unwrap().push((talk, started.elapsed())),
+    )
+    .await;
+    let took = started.elapsed();
+    let shown = shown.into_inner().unwrap();
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    assert!(
+        !shown
+            .iter()
+            .any(|(t, _)| t.state == LockTalkState::Listening),
+        "Listening must never appear on stalled attempts: {shown:?}"
+    );
+    assert_eq!(last.state, LockTalkState::NoMicrophone);
+    assert!(
+        took >= FIRST_PIECE_WAIT * 2 && took <= FIRST_PIECE_WAIT * 2 + Duration::from_millis(200),
+        "expected 2 x 1 s retries, took {took:?}"
+    );
+
+    // Case 2: Stream ended at once (EOF twice) -> tries twice, never shows Listening, ends in NoMicrophone.
+    let eof_attempts = AtomicUsize::new(0);
+    let shown = Mutex::new(Vec::new());
+    let last = listen_with_retry(
+        || {
+            eof_attempts.fetch_add(1, Ordering::SeqCst);
+            Ok(tokio::io::empty())
+        },
+        Arc::new(Words),
+        None,
+        |talk| shown.lock().unwrap().push(talk),
+    )
+    .await;
+    assert_eq!(eof_attempts.load(Ordering::SeqCst), 2);
+    assert!(
+        !shown
+            .into_inner()
+            .unwrap()
+            .iter()
+            .any(|t| t.state == LockTalkState::Listening),
+        "Listening must never appear on immediate EOF"
+    );
+    assert_eq!(last.state, LockTalkState::NoMicrophone);
+
+    // Case 3: Stream ends with EOF after 2 s of speech -> keeps and transcribes everything heard.
+    let (mut writer, reader) = tokio::io::duplex(VAD_FRAME_BYTES);
+    tokio::spawn(async move {
+        for (level, ms) in [(ROOM, 300u64), (VOICE, 2000)] {
+            for _ in 0..ms / 20 {
+                let frame: Vec<u8> = (0..VAD_FRAME_BYTES / 2)
+                    .flat_map(|i| (if i % 2 == 0 { level } else { -level }).to_le_bytes())
+                    .collect();
+                if writer.write_all(&frame).await.is_err() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+        // Drop writer -> mid-sentence EOF.
+    });
+    let last = listen_with_retry(
+        {
+            let mut one = Some(reader);
+            move || {
+                one.take()
+                    .ok_or_else(|| std::io::ErrorKind::BrokenPipe.into())
+            }
+        },
+        Arc::new(Words),
+        None,
+        |_| {},
+    )
+    .await;
+    assert_eq!(last.state, LockTalkState::Heard);
+    assert!(last.words.split(' ').count() >= 4, "{last:?}");
+
+    // Case 4: Comes back on the second attempt (first attempt stalls 1 s, second delivers speech).
+    let retry_attempts = AtomicUsize::new(0);
+    let mut stalled_writer = None;
+    let shown = Mutex::new(Vec::new());
+    let started = Instant::now();
+    let last = listen_with_retry(
+        || {
+            let n = retry_attempts.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                let (writer, reader) = tokio::io::duplex(VAD_FRAME_BYTES);
+                stalled_writer = Some(writer);
+                Ok(reader)
+            } else {
+                let (reader, _) = microphone(&[(ROOM, 200), (VOICE, 2000), (ROOM, 5000)]);
+                Ok(reader)
+            }
+        },
+        Arc::new(Words),
+        None,
+        |talk| shown.lock().unwrap().push((talk, started.elapsed())),
+    )
+    .await;
+    let shown = shown.into_inner().unwrap();
+    assert_eq!(retry_attempts.load(Ordering::SeqCst), 2);
+    let first_listening = shown
+        .iter()
+        .find(|(t, _)| t.state == LockTalkState::Listening)
+        .expect("Listening must appear once second attempt delivers audio");
+    assert!(
+        first_listening.1 >= FIRST_PIECE_WAIT,
+        "Listening must not appear during stalled first attempt: {:?}",
+        first_listening.1
+    );
+    assert_eq!(last.state, LockTalkState::Heard);
+    assert!(last.words.split(' ').count() >= 4, "{last:?}");
+
+    // Case 5: Two presses in a row -> press 1 fails with NoMicrophone, press 2 starts fresh and succeeds.
+    let press1 = listen_with_retry(|| Ok(tokio::io::empty()), Arc::new(Words), None, |_| {}).await;
+    assert_eq!(press1.state, LockTalkState::NoMicrophone);
+    let press2 = listen_with_retry(
+        || Ok(microphone(&[(ROOM, 200), (VOICE, 2000), (ROOM, 5000)]).0),
+        Arc::new(Words),
+        None,
+        |_| {},
+    )
+    .await;
+    assert_eq!(press2.state, LockTalkState::Heard);
+    assert!(press2.words.split(' ').count() >= 4, "{press2:?}");
+}
+
+#[tokio::test]
+async fn row2441_hung_pw_record_process_is_killed_before_second_attempt() {
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::sync::atomic::AtomicUsize;
+
+    let temp = crate::test_temp_dir::TestTempDir::new("press-to-talk-retry-kill");
+    let hung_script = temp.path().join("pw-record-hung");
+    let pid_file = temp.path().join("hung.pid");
+    std::fs::write(
+        &hung_script,
+        format!(
+            "#!/bin/sh\necho $$ > '{}'\nexec sleep 60\n",
+            pid_file.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&hung_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let attempts = AtomicUsize::new(0);
+    let shown = Mutex::new(Vec::new());
+    let last = listen_with_retry(
+        || {
+            let n = attempts.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                record(&hung_script, temp.path())
+            } else {
+                // Attempt 2: verify hung attempt-1 process was killed before proceeding.
+                if let Ok(pid_str) = std::fs::read_to_string(&pid_file) {
+                    if let Ok(pid) = pid_str.trim().parse::<u32>() {
+                        for _ in 0..50 {
+                            let alive = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                                .is_ok_and(|s| !s.contains(") Z "));
+                            if !alive {
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                    }
+                }
+                Err(std::io::ErrorKind::BrokenPipe.into())
+            }
+        },
+        Arc::new(Words),
+        None,
+        |talk| shown.lock().unwrap().push(talk),
+    )
+    .await;
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    assert_eq!(last.state, LockTalkState::NoMicrophone);
+    assert!(
+        !shown
+            .into_inner()
+            .unwrap()
+            .iter()
+            .any(|t| t.state == LockTalkState::Listening),
+        "Listening must never show when hung pw-record delivers no bytes"
+    );
+    let hung_pid: u32 = std::fs::read_to_string(&pid_file)
+        .expect("hung pw-record must have started")
+        .trim()
+        .parse()
+        .unwrap();
+    let still_alive = std::fs::read_to_string(format!("/proc/{hung_pid}/stat"))
+        .is_ok_and(|s| !s.contains(") Z "));
+    assert!(
+        !still_alive,
+        "hung attempt-1 pw-record (pid {hung_pid}) must be killed before attempt 2"
+    );
+}
