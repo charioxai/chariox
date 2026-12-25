@@ -507,6 +507,8 @@ class ScreenController:
         self.page_lit = False
         # The cover has waited for the page: only a lit page takes its place now.
         self._cover_held = False
+        # The kernel says that a ringing call waits for the person: the page has a call screen to draw.
+        self.call_waits = False
         # The neutral picture took a call over from a page that had last said this; None without such a call.
         self._neutral_call_after = None
         self._uncovered_for_call = False
@@ -631,8 +633,19 @@ class ScreenController:
             self._cover_release_deadline = now + NEUTRAL_AFTER_SECS
             self._schedule_cover_release(NEUTRAL_AFTER_SECS)
 
-    def _cover_black_page(self, now):
-        if not self.locked or self.screen_off or not self.page_reports or self.page_lit or self.page_call or self.ring_drawn:
+    def _expect_call_screen(self, now):
+        """A call rings on a lit lock screen: the page gets as long to draw it as under a cover."""
+        if not (self.ringing_in and self.call_waits and self.locked and self.page_reports) or self.cover_visible:
+            return
+        if self._waits_for_page() and self._cover_release_deadline is None:
+            self._cover_release_deadline = now + NEUTRAL_AFTER_SECS
+            self._schedule_cover_release(NEUTRAL_AFTER_SECS)
+
+    def _cover_silent_page(self, now):
+        """The page has had its time on the glass: it is still black, or a call waits that it has not drawn."""
+        if not self.locked or self.screen_off or not self.page_reports or self.page_call or self.ring_drawn:
+            return None
+        if self.page_lit and not (self.ringing_in and self.call_waits):
             return None
         self.cover_visible = True
         self.cover_committed = False
@@ -732,7 +745,7 @@ class ScreenController:
             return None
         self._cover_release_deadline = None
         if not self.cover_visible:
-            return self._cover_black_page(now)
+            return self._cover_silent_page(now)
         if self.screen_off:
             if not self._pending_power_off:
                 return None
@@ -993,6 +1006,13 @@ class ScreenController:
         self._neutral_ring = call
         self._note_ring_screen()
 
+    def on_call_waits(self, waits, now):
+        """The kernel's word that a ringing call waits for the person."""
+        if waits == self.call_waits:
+            return
+        self.call_waits = waits
+        self._expect_call_screen(now)
+
     def on_call_ringing(self, ringing_in, now):
         return self.on_call_state(ringing_in, self.call_active, now)
 
@@ -1021,6 +1041,7 @@ class ScreenController:
                 return "hold_cover"
             if self.cover_visible:
                 self._hide_cover_now()
+            self._expect_call_screen(now)
             return "hold_awake"
         if call_active:
             self._disarm_idle()
@@ -1031,6 +1052,10 @@ class ScreenController:
                 return "drawn"
             return "hold_awake"
         if self.cover_neutral:
+            if self.locked and self.page_reports and not self._waits_for_page():
+                # The lit lock screen lies under the call: no clock of our own in between.
+                self._uncover(now)
+                return "hide_cover"
             self._show_neutral(False)
         if self.cover_visible and not self.screen_off and self.page_reports and not self._waits_for_page():
             self._release_when_drawn(now)
@@ -1655,6 +1680,7 @@ class ScreenGuard:
             self._update_ring_screen()
         else:
             self._told_calls = word["calls"]
+            self.controller.on_call_waits(any(call["card"] for call in self._told_calls), time.monotonic())
             if self.controller.cover_neutral:
                 self._show_neutral(self.controller.ringing_in)
         return True
