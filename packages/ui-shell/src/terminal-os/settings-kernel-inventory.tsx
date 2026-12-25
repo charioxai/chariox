@@ -9,6 +9,7 @@ import { useKeyedAction } from "./data/use-action.js"
 import { useResource } from "./data/use-resource.js"
 import { KernelRestartButton } from "./kernel-restart-button.js"
 import { KernelStatus } from "./kernel-status.js"
+import { MachineName } from "./machine-name.js"
 import { formatLocaleDateTime } from "./locale-format.js"
 import { useMinuteNow } from "./minute-tick.js"
 import { Overlay } from "./overlay.js"
@@ -123,7 +124,7 @@ export const SettingsKernelInventory = memo(function SettingsKernelInventory({ k
     return <div key={kernel.id} className="settings-kernel settings-kernel-management-row" data-settings-kernel={kernel.id}>
       <KernelStatus name={kernel.name} connectivity={status.indicator} kernelId={kernel.id} />
       <span className="kernel-choice-name">
-        <span>{kernel.name}</span>
+        <MachineName name={kernel.name} />
         <SettingsKernelLastSeen kernel={kernel} now={now} />
         {/* A kernel older than this page cannot take the request: say what to do, in the relay's own words. */}
         {needsUpdate(kernel) ? <small data-update-hint>{updateThenRestartHint}</small> : null}
@@ -141,7 +142,7 @@ export const SettingsKernelInventory = memo(function SettingsKernelInventory({ k
     {undo && removed.state === "data" && removed.data.length ? <>
       <div className="settings-window-section">Removed machines</div>
       {removed.data.map(entry => <div key={entry.targetId} className="settings-kernel settings-kernel-management-row">
-        <span className="kernel-choice-name"><span>{entry.kernelName}</span><small>{kernelUndoUntilText(entry.undoUntil)}</small></span>
+        <span className="kernel-choice-name"><MachineName name={entry.kernelName} /><small>{kernelUndoUntilText(entry.undoUntil)}</small></span>
         <ActionControl action="settings.kernel"><ActionButton kind="secondary" aria-label={`Undo Remove ${entry.kernelName}`}
           onClick={() => { void undoRemoval.run(entry) }}>Undo Remove</ActionButton></ActionControl>
       </div>)}

@@ -23,6 +23,7 @@ import { agentListUsageView, agentUsageFromAccountSummaries, compareAgentUsageAs
 import { useAgentsSearch } from "../data/use-agents-search.js"
 import { AgentDot } from "../agent-pane.js"
 import { KernelStatus, rowConnectivity } from "../kernel-status.js"
+import { MachineName } from "../machine-name.js"
 import { DataTable, sortRows, type DataTableColumn, type SortState } from "../data-table.js"
 import { Icon } from "../icon.js"
 import { hasProviderIcon, ProviderIcon } from "../provider-icon.js"
@@ -493,7 +494,7 @@ export const AgentsPanel = memo(function AgentsPanel({ navigator, agents, assist
 
 function FilterButton({ label, value, open, onClick, plain = false }: { readonly label: string; readonly value: string; readonly open: boolean; readonly onClick: (event: React.MouseEvent<HTMLElement>) => void; readonly plain?: boolean }) {
   const props = { type: "button" as const, className: `prompt-setting agents-filter${plain ? " plain" : ""}${value !== "All" && !plain ? " set" : ""}`, "data-filter": label, "aria-haspopup": "menu" as const, "aria-expanded": open, onClick }
-  const body = <><span className="agents-filter-label">{label}</span><span className="agents-filter-value">{value}</span><Icon name="chevron" /></>
+  const body = <><span className="agents-filter-label">{label}</span><MachineName name={value} className="agents-filter-value" /><Icon name="chevron" /></>
   return plain ? <ActionControl action="panel.group"><button {...props}>{body}</button></ActionControl> : <ActionControl action="panel.filter"><button {...props}>{body}</button></ActionControl>
 }
 
@@ -520,7 +521,7 @@ function FilterPopover({ anchor, values, group, open, onRow, close }: {
   const host = anchor.closest<HTMLElement>(".shell") ?? anchor.ownerDocument.body
   const row = (kind: "machine" | "project" | "room" | "group", label: string, value: string) => {
     const props = { type: "button" as const, role: "menuitem" as const, className: `agent-option-row agents-filter-row${open === kind ? " open" : ""}`, "data-filter-row": kind, "aria-haspopup": "menu" as const, "aria-expanded": open === kind, "aria-label": `${label}: ${value}`, onClick: onRow(kind) }
-    const body = <><span>{label}</span><strong>{value}</strong><Icon name="chevron" /></>
+    const body = <><span>{label}</span><strong><MachineName name={value} /></strong><Icon name="chevron" /></>
     return kind === "group" ? <ActionControl action="panel.group"><button {...props}>{body}</button></ActionControl> : <ActionControl action="panel.filter"><button {...props}>{body}</button></ActionControl>
   }
   return createPortal(<div ref={panel} className="provider-menu agent-options-menu agent-row-options-menu agents-filter-popover" role="menu" tabIndex={-1} aria-label="Filter and group">
@@ -639,7 +640,7 @@ function ExpandedAgentsTable({
                 <span className="agents-cell-where">
                   {where.room ? <span className="agents-where-room" data-tooltip={where.room} data-tooltip-overflow>{where.room}</span> : null}
                   {where.project ? <small className="agents-where-project">{where.project}</small> : null}
-                  {where.machine ? <small className="agents-where-machine"><KernelStatus kernelId={row.kernel_id} name={where.machine} connectivity={rowConnectivity(row)} /><span>{where.machine}</span></small> : null}
+                  {where.machine ? <small className="agents-where-machine"><KernelStatus kernelId={row.kernel_id} name={where.machine} connectivity={rowConnectivity(row)} /><MachineName name={where.machine} /></small> : null}
                 </span>
               </td>
               <td data-align="right" data-numeric="true" data-agent-usage={key}>
@@ -698,7 +699,7 @@ function MultiChooser({ anchor, beside, label, choices, chosen, choose, close, a
       {choices.map(choice => {
         const on = chosen.includes(choice.value)
         const props = { type: "button" as const, role: (single ? "menuitemradio" : "menuitemcheckbox") as "menuitemradio" | "menuitemcheckbox", "aria-checked": on, "data-value": choice.value, className: `agent-option-choice${on ? " selected" : ""}`, onClick: () => choose(choice.value) }
-        const body = <span>{choice.label}</span>
+        const body = <MachineName name={choice.label} />
         return single ? <ActionControl key={choice.value} action="panel.group"><button {...props}>{body}</button></ActionControl> : <ActionControl key={choice.value} action="panel.filter"><button {...props}>{body}</button></ActionControl>
       })}
     </div>

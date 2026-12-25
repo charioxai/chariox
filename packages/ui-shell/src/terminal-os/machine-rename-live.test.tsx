@@ -457,3 +457,42 @@ test("row 2346: four same-named machines keep their short endings across machine
     "k-rev1": "ns3042610 (REV1)",
   })
 })
+
+test("row 2346: narrow machine names keep bracketed short endings intact and truncate only the base name", async () => {
+  const { splitMachineName, MachineName } = await import("./machine-name.js")
+  const { terminalOsStyles } = await import("./styles.js")
+  const { renderToStaticMarkup } = await import("react-dom/server")
+
+  assert.deepEqual(splitMachineName("box-node-7e623f612ab14d3c (53AB)"), {
+    base: "box-node-7e623f612ab14d3c",
+    suffix: " (53AB)",
+  })
+  assert.deepEqual(splitMachineName("mac-studio-2 (A93D)"), {
+    base: "mac-studio-2",
+    suffix: " (A93D)",
+  })
+  assert.deepEqual(splitMachineName("build-box"), {
+    base: "build-box",
+    suffix: null,
+  })
+  assert.deepEqual(splitMachineName("Mac (work)"), {
+    base: "Mac (work)",
+    suffix: null,
+  })
+
+  const splitHtml = renderToStaticMarkup(<MachineName name="box-node-7e623f612ab14d3c (53AB)" />)
+  assert.match(splitHtml, /class="machine-name-split"/)
+  assert.match(splitHtml, /class="machine-name-base">box-node-7e623f612ab14d3c<\/span>/)
+  assert.match(splitHtml, /class="machine-name-suffix"> \(53AB\)<\/span>/)
+
+  const plainHtml = renderToStaticMarkup(<MachineName name="build-box" />)
+  assert.doesNotMatch(plainHtml, /machine-name-split/)
+  assert.match(plainHtml, />build-box</)
+
+  // CSS rules ensure only the base shrinks with ellipsis while the bracketed suffix never shrinks or clips,
+  // and narrow Settings > Machines rows wrap actions instead of crushing the name beside Restart / Unlink.
+  assert.match(terminalOsStyles, /\.machine-name-split\s*\{[^}]*display:\s*inline-flex/)
+  assert.match(terminalOsStyles, /\.machine-name-base\s*\{[^}]*text-overflow:\s*ellipsis/)
+  assert.match(terminalOsStyles, /\.machine-name-suffix\s*\{[^}]*flex:\s*0 0 auto/)
+  assert.match(terminalOsStyles, /\[data-settings-kernel\]\.settings-kernel-management-row:not\(\.settings-app-row\)\s*\{[^}]*flex-wrap:\s*wrap/)
+})
