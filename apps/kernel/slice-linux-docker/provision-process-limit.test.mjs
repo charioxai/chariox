@@ -192,7 +192,7 @@ if (args[0] === "exec") process.exit(71);
 throw new Error("unexpected Docker call: " + args[0]);
 `, { mode: 0o700 })
     const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith("CHARIOX_SLICE_")))
-    const protocol = (await readFile(new URL("../src/transport/relay_peer.rs", import.meta.url), "utf8")).match(/RELAY_PEER_PROTOCOL_VERSION: u32 = (\d+)/)[1]
+    const protocol = (await readFile(new URL("../base/src/transport/relay_peer.rs", import.meta.url), "utf8")).match(/RELAY_PEER_PROTOCOL_VERSION: u32 = (\d+)/)[1]
     const result = spawnSync("bash", [provisioner, action], {
       encoding: "utf8", timeout: 15_000,
       env: {

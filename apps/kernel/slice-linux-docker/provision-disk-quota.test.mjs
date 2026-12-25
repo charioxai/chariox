@@ -126,7 +126,7 @@ test("fresh quota driver selection is gated by the exact XFS project-quota mount
 
 test("MP-03/MP-10/MP-11 paired disk-cap fields remain covered by the current union protocol", async () => {
   const [rust, client, snapshot] = await Promise.all([
-    read("../src/local/api/types.rs"),
+    read("../base/src/local/api/types.rs"),
     read("../../../packages/kernel-client/src/kernel-types.ts"),
     read("../src/local/api/tests/protocol_shapes/slice_disk_quota.rs"),
   ])

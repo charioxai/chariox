@@ -74,13 +74,13 @@ function fixtureFiles({ hiddenManagedFlag = false, directBwrap = false, inherite
     "}",
   ].join("\n") + "\n";
   const files = {
-    "apps/kernel/base/src/managed_bootstrap/release.rs": release,
+    "apps/kernel/src/managed_bootstrap/release.rs": release,
     "apps/kernel/src/runtime/managed_environment_control/cloud_contract.rs": shutdown ? autoStop : "struct AutoStopPolicy {\n    policy_name: String,\n}\n",
     "apps/kernel/src/selector-rust.rs": [
       "// CHARIOX_MANAGED_COMMENT_ONLY_RUST",
       "let selector = std::env::var_os(\"CHARIOX_MANAGED_RUST_SELECTOR\");",
     ].join("\n") + "\n",
-    "apps/kernel/base/src/managed_bootstrap/mod.rs": [
+    "apps/kernel/src/managed_bootstrap/mod.rs": [
       "const PATH1_KERNEL_SLICE_BROKER_ENVS: &[&str] = &[",
       "    \"CHARIOX_SLICE_ROOT\",",
       "    \"CHARIOX_SLICE_DOCKER_BROKER_SOCKET\",",
@@ -93,7 +93,7 @@ function fixtureFiles({ hiddenManagedFlag = false, directBwrap = false, inherite
       "// CHARIOX_MANAGED_LINE_COMMENT_ONLY",
       "/* CHARIOX_PUBLICATION_CONTROL_STATE_DIR_BLOCK_COMMENT_ONLY */",
     ].join("\n") + "\n",
-    "apps/kernel/base/src/provider/managed_isolation.rs": [
+    "apps/kernel/src/provider/managed_isolation.rs": [
       "fn managed_mode_fixture() {",
       hiddenManagedFlag
         ? "  let hidden = std::env::var(\"CHARIOX_MANAGED_HIDDEN_FLAG\");"
@@ -420,7 +420,7 @@ test("historical approval identities remain exact and separate from semantic rev
       id: "MP-07-release-verify-release",
       sourceCommit: "391b38b2be15c4f49d8ea70cc14b031385cf8331",
       sourceTree: "199b565b83e9582acd38a38a76520e2ba5ac02b4",
-      path: "apps/kernel/base/src/managed_bootstrap/release.rs",
+      path: "apps/kernel/src/managed_bootstrap/release.rs",
       line: 39,
       symbol: "verify_release",
       sourceLine: "pub(super) fn verify_release(",
@@ -461,7 +461,7 @@ test("historical approval identities remain exact and separate from semantic rev
 test("semantic review requires the exact source identity, candidate anchor, and independent metadata", () => {
   const source = { commit: COMMIT, tree: TREE };
   const candidate = {
-    path: "apps/kernel/base/src/provider/guard.rs",
+    path: "apps/kernel/src/provider/guard.rs",
     blob: "c".repeat(40),
     line: 12,
     column: 8,
@@ -637,7 +637,7 @@ test("current Path-1 source keeps the slice lease in the kernel launch boundary"
   const broker = source("../../../apps/kernel/base/src/slice/local_docker/broker.rs");
   const provider = source("../../../apps/kernel/base/src/provider/managed_isolation.rs");
 
-  const kernelBrokerEnvStart = bootstrap.indexOf("pub(crate) const PATH1_KERNEL_SLICE_BROKER_ENVS");
+  const kernelBrokerEnvStart = bootstrap.indexOf("pub const PATH1_KERNEL_SLICE_BROKER_ENVS");
   const kernelBrokerEnvEnd = bootstrap.indexOf("];", kernelBrokerEnvStart);
   assert.ok(kernelBrokerEnvStart >= 0 && kernelBrokerEnvEnd > kernelBrokerEnvStart);
   const kernelBrokerEnvs = bootstrap.slice(kernelBrokerEnvStart, kernelBrokerEnvEnd);
@@ -737,7 +737,7 @@ test("forged and stale caller claims cannot supply independent semantic approval
         sourceCommit: COMMIT,
         sourceTree: TREE,
         anchor: {
-          path: "apps/kernel/base/src/provider/evil.rs",
+          path: "apps/kernel/src/provider/evil.rs",
           blob: "c".repeat(40),
           line: 1,
           column: 1,
@@ -762,7 +762,7 @@ test("forged and stale caller claims cannot supply independent semantic approval
         id: "MP-07-release-verify-release",
         sourceCommit: PRIOR_REVIEWED_SOURCE_COMMIT,
         sourceTree: PRIOR_REVIEWED_SOURCE_TREE,
-        anchor: { path: "apps/kernel/base/src/managed_bootstrap/release.rs", line: 39 },
+        anchor: { path: "apps/kernel/src/managed_bootstrap/release.rs", line: 39 },
         disposition: "allowed_release_deployment",
         independentReview: {
           independent: true,
@@ -802,7 +802,7 @@ test("service path prefixes do not imply Path-1 without an explicit topology mar
 
 test("source drift keeps the exact historical release predicate pending", () => {
   withFixture({}, (fixture) => {
-    const releasePath = join(fixture.root, "apps/kernel/base/src/managed_bootstrap/release.rs");
+    const releasePath = join(fixture.root, "apps/kernel/src/managed_bootstrap/release.rs");
     const original = readFileSync(releasePath, "utf8");
     writeFileSync(releasePath, original.replace("pub(super) fn verify_release(", "pub(super) fn verify_release( // drift"));
     const report = collect(fixture);
@@ -1665,7 +1665,7 @@ const FINAL_ARCHIVE_DECLARATIONS = [
   },
   {
     "id": "home-archive-broker-response-lifetime",
-    "path": "apps/kernel/base/src/slice/local_docker/broker.rs",
+    "path": "apps/kernel/src/slice/local_docker/broker.rs",
     "blob": "2a5ec0a4e08235e74bd5ac1f0ce36b1f73772772",
     "declarations": [
       [
@@ -1682,7 +1682,7 @@ const FINAL_ARCHIVE_DECLARATIONS = [
   },
   {
     "id": "shared-home-archive-disk-reserve-admission",
-    "path": "apps/kernel/base/src/slice/local_docker/disk_admission.rs",
+    "path": "apps/kernel/src/slice/local_docker/disk_admission.rs",
     "blob": "c97438de3b8ce2dd78d049f25e28be42a151a4a1",
     "declarations": [
       [
@@ -1702,7 +1702,7 @@ const FINAL_ARCHIVE_DECLARATIONS = [
   },
   {
     "id": "shared-windows-pipe-producer-ownership",
-    "path": "apps/kernel/base/src/io/windows_pipe_process.rs",
+    "path": "apps/kernel/src/io/windows_pipe_process.rs",
     "blob": "9ee7448312dbc063dbc5fb6cf37bf8299b8b9ac4",
     "declarations": [
       [
@@ -1730,7 +1730,7 @@ const FINAL_ARCHIVE_DECLARATIONS = [
   },
   {
     "id": "ordinary-backup-verification-cancellation-scope",
-    "path": "apps/kernel/base/src/slice/local_docker/state.rs",
+    "path": "apps/kernel/src/slice/local_docker/state.rs",
     "blob": "ebd3aebffc2efd0ecc8ed26d217bd51fee07d56d",
     "declarations": [
       [
@@ -2053,12 +2053,12 @@ const MP11B_SCOPE_FIXTURES = [
   {"id": "mp11b-quota-allocator-service", "path": "apps/kernel/slice-linux-docker/chariox-slice-disk-quota-allocator.service", "blob": "8e6bee212317d8beea536916e12002ddf7df934c", "excerpt": [[27, "ProtectHome=true"]], "outsideLine": 44},
   {"id": "mp11b-data-volume-admission-service", "path": "apps/kernel/slice-linux-docker/chariox-data-volume-admission.service", "blob": "cfadfdfca462e4752ea7a69d90351227da145881", "excerpt": [[20, "ProtectSystem=strict"]], "outsideLine": 35},
   {"id": "mp11b-image-builder-cleanup-service", "path": "deploy/managed-kernel/chariox-image-builder-cleanup@.service", "blob": "cf4006dbd65c3a6b4a25c2c543f9b390ed1aa478", "excerpt": [[17, "PrivateTmp=true"]], "outsideLine": 24},
-  {"id": "mp11b-scm-home-selection", "path": "apps/kernel/base/src/managed_context/scm.rs", "blob": "ac4c45f2afb93daefd8749f9f06cdea4642e7562", "excerpt": [[113, "    pub(crate) fn source_from_process() -> Result<Self, DaemonError> {"], [139, "    pub(crate) fn managed_target(home: PathBuf) -> Result<Self, DaemonError> {"]], "outsideLine": 174},
-  {"id": "mp11b-pty-process-marker", "path": "apps/kernel/base/src/pty/manager.rs", "blob": "1560ca2dcbc15dae6c0240c477233eb67b8b2867", "excerpt": [[271, "            \"CHARIOX_MANAGED_PROVIDER_PROCESS\".to_string(),"]], "outsideLine": 291},
-  {"id": "mp11b-opencode-discovery-namespace-adapter", "path": "apps/kernel/base/src/provider/opencode/discovery.rs", "blob": "a466ebb02f58b10e08af75464248c86dd792e983", "excerpt": [[19, "    pub(crate) fn apply_to_launch_args("]], "outsideLine": 96},
-  {"id": "mp11b-preparation-namespace-adapters", "path": "apps/kernel/base/src/provider/managed_isolation.rs", "blob": "37ae2123aaea0e9eaf82374a3ef45018a69cc017", "excerpt": [[213, "pub(crate) fn apply_preparation_home_to_managed_launch("], [293, "pub(crate) fn managed_launch_has_preparation_home(args: &[String], host_home: &Path) -> bool {"]], "outsideLine": 319},
-  {"id": "mp11b-provider-reported-path-adapter", "path": "apps/kernel/base/src/provider/managed_isolation.rs", "blob": "37ae2123aaea0e9eaf82374a3ef45018a69cc017", "excerpt": [[458, "pub(crate) fn provider_reported_path_on_kernel("]], "outsideLine": 518},
-  {"id": "mp11b-runtime-environment-inputs", "path": "apps/kernel/base/src/config/env_loader.rs", "blob": "b7707033b9d9fe03f3ad911ddac38e6f119bc5ec", "excerpt": [[188, "                \"CHARIOX_MANAGED_SLICE_RELAY_OWNER_PUBLIC_KEY\","]], "outsideLine": 210},
+  {"id": "mp11b-scm-home-selection", "path": "apps/kernel/src/managed_context/scm.rs", "blob": "ac4c45f2afb93daefd8749f9f06cdea4642e7562", "excerpt": [[113, "    pub(crate) fn source_from_process() -> Result<Self, DaemonError> {"], [139, "    pub(crate) fn managed_target(home: PathBuf) -> Result<Self, DaemonError> {"]], "outsideLine": 174},
+  {"id": "mp11b-pty-process-marker", "path": "apps/kernel/src/pty/manager.rs", "blob": "1560ca2dcbc15dae6c0240c477233eb67b8b2867", "excerpt": [[271, "            \"CHARIOX_MANAGED_PROVIDER_PROCESS\".to_string(),"]], "outsideLine": 291},
+  {"id": "mp11b-opencode-discovery-namespace-adapter", "path": "apps/kernel/src/provider/opencode/discovery.rs", "blob": "a466ebb02f58b10e08af75464248c86dd792e983", "excerpt": [[19, "    pub(crate) fn apply_to_launch_args("]], "outsideLine": 96},
+  {"id": "mp11b-preparation-namespace-adapters", "path": "apps/kernel/src/provider/managed_isolation.rs", "blob": "37ae2123aaea0e9eaf82374a3ef45018a69cc017", "excerpt": [[213, "pub(crate) fn apply_preparation_home_to_managed_launch("], [293, "pub(crate) fn managed_launch_has_preparation_home(args: &[String], host_home: &Path) -> bool {"]], "outsideLine": 319},
+  {"id": "mp11b-provider-reported-path-adapter", "path": "apps/kernel/src/provider/managed_isolation.rs", "blob": "37ae2123aaea0e9eaf82374a3ef45018a69cc017", "excerpt": [[458, "pub(crate) fn provider_reported_path_on_kernel("]], "outsideLine": 518},
+  {"id": "mp11b-runtime-environment-inputs", "path": "apps/kernel/src/config/env_loader.rs", "blob": "b7707033b9d9fe03f3ad911ddac38e6f119bc5ec", "excerpt": [[188, "                \"CHARIOX_MANAGED_SLICE_RELAY_OWNER_PUBLIC_KEY\","]], "outsideLine": 210},
   {"id": "mp11b-project-validation-control-scrub", "path": "apps/kernel/src/runtime/state/project_environment_setup_validation.rs", "blob": "59708026b354c26305d248016dedd1ca47f7fd03", "excerpt": [[489, "pub(super) fn worker_validation_environment_with_home_and_definition("]], "outsideLine": 537},
   {"id": "mp11b-installer-exact-control-repair", "path": "deploy/managed-kernel/install-image.sh", "blob": "c3d9d546c6a5d771581a0094338eaf9ab0efea34", "excerpt": [[232, "repair_root_control_file() {"], [246, "repair_root_control_tree() {"], [272, "repair_root_control_state() {"]], "outsideLine": 284},
   {"id": "mp11b-fresh-rebuild-process-negative-guards", "path": "apps/kernel/src/managed_bootstrap/freshness.rs", "blob": "d9d5c11b1b9189cbd4fbd2826a2845bfe04e255c", "excerpt": [[510, "pub(super) fn validate_process_observations("], [573, "fn is_bubblewrap(observation: &ProcessObservation) -> bool {"]], "outsideLine": 588},

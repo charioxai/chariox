@@ -68,7 +68,7 @@ async function install(root, { descriptor = {}, archive = archiveBytes, withImag
   await cp(sliceDirectory, provisionerDirectory, { recursive: true, filter: source => !source.includes("/node_modules") })
   await mkdir(join(provisionerDirectory, "prebuilt"), { recursive: true })
   await writeFile(join(provisionerDirectory, "prebuilt/.managed-release"), "builder-attested\n")
-  await mkdir(join(context, "apps/kernel/src/transport"), { recursive: true })
+  await mkdir(join(context, "apps/kernel/base/src/transport"), { recursive: true })
   await writeFile(join(context, "apps/kernel/base/src/transport/relay_peer.rs"), "pub const RELAY_PEER_PROTOCOL_VERSION: u32 = 128;\n")
   if (withImage) {
     const image = join(root, "slice-image")
@@ -236,8 +236,8 @@ describe("a release bundle's image", { concurrency: 4 }, () => {
   async function installedBundle(root, context, releaseBase) {
     const protocol = "128", directory = join(context, "apps/kernel/slice-linux-docker")
     await cp(sliceDirectory, directory, { recursive: true, filter: source => !source.includes("/node_modules") })
-    await writeFile(join(directory, "runtime-source-roots.txt"), "apps/kernel/src/transport\n")
-    await mkdir(join(context, "apps/kernel/src/transport"), { recursive: true })
+    await writeFile(join(directory, "runtime-source-roots.txt"), "apps/kernel/base/src/transport\n")
+    await mkdir(join(context, "apps/kernel/base/src/transport"), { recursive: true })
     await writeFile(join(context, "apps/kernel/base/src/transport/relay_peer.rs"), `pub const RELAY_PEER_PROTOCOL_VERSION: u32 = ${protocol};\n`)
     const image = await writeSliceImageFixture(join(root, "slice-image"), context, "amd64", { archive: archiveBytes, layers, relayPeerProtocolVersion: protocol })
     const descriptor = JSON.parse(await readFile(join(image, "slice-image.json"), "utf8"))

@@ -39,7 +39,7 @@ test("the slice image stays far enough below the depth bound to be captured by a
 })
 
 test("the kernel and the brokers share one depth bound", async () => {
-  const kernel = await readFile(new URL("../src/slice/local_docker/capture_depth.rs", import.meta.url), "utf8")
+  const kernel = await readFile(new URL("../base/src/slice/local_docker/capture_depth.rs", import.meta.url), "utf8")
   assert.equal(Number(kernel.match(/const MAX_CAPTURED_IMAGE_LAYERS: usize = (\d+);/)[1]), MAX_CAPTURED_IMAGE_LAYERS)
   const broker = await readFile(new URL("./managed-docker-broker.mjs", import.meta.url), "utf8")
   assert.match(broker, /flattenCapture = captureNeedsFlatten\(commitParent\.RootFS\?\.Layers\?\.length\)/)

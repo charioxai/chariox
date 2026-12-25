@@ -402,6 +402,11 @@ if (process.env.CI_TEST_CARGO_FAIL_FILTER && args.includes(process.env.CI_TEST_C
   process.stdout.write('test result: FAILED. 0 passed; 1 failed; 0 ignored\\n');
   process.exit(101);
 }
+if (!args.includes('--no-run')) {
+  process.stdout.write('running 1 test\\n');
+  process.stdout.write('test stub_ok ... ok\\n\\n');
+  process.stdout.write('test result: ok. 1 passed; 0 failed; 0 ignored\\n');
+}
 `;
   const delegatedStub = `#!/usr/bin/env node
 const fs = require('node:fs');
