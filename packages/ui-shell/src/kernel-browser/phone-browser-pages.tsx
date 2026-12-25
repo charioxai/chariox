@@ -265,6 +265,7 @@ export function PhoneBrowserPages({
   const swallowedSwipe = useRef(false)
   const tileDrag = useRef<{ id: number; x: number; y: number; tile: HTMLElement; tabId: string; locked: boolean; width: number } | null>(null)
   const [portal, setPortal] = useState<{ target: HTMLElement | null; active: boolean }>({ target: null, active: false })
+  const computePortalRef = useRef<() => void>(() => {})
   useHeadStyle("phone-browser-pages", phoneBrowserStyles)
 
   useLayoutEffect(() => {
@@ -283,6 +284,7 @@ export function PhoneBrowserPages({
       const active = Boolean(target && !hidden && focused && tileFocused)
       setPortal(prev => prev.target === target && prev.active === active ? prev : { target, active })
     }
+    computePortalRef.current = compute
     compute()
     if (!shell) return
     const Observer = el.ownerDocument.defaultView?.MutationObserver ?? globalThis.MutationObserver
@@ -295,8 +297,14 @@ export function PhoneBrowserPages({
     for (let node: HTMLElement | null = el.parentElement; node && node !== shell; node = node.parentElement) {
       observer.observe(node, { attributes: true, attributeFilter: ["data-focused", "class", "hidden", "inert"] })
     }
-    return () => observer.disconnect()
+    return () => { computePortalRef.current = () => {}; observer.disconnect() }
   }, [])
+
+  // Re-evaluate portal mount synchronously when the Tabs sheet closes so PhoneSheetControls'
+  // coverBackground() cleanup (removing inert) re-mounts addressRef inside the same flushSync.
+  useLayoutEffect(() => {
+    if (!open) computePortalRef.current()
+  }, [open])
 
   useLayoutEffect(() => {
     const target = portal.target
@@ -561,7 +569,9 @@ export function PhoneBrowserPages({
         tabIndex={editing ? 0 : -1}
         value={editing ? url : shown}
         onFocus={event => {
-          onUrlFocus(Boolean(url))
+          const hasValue = Boolean(url)
+          onUrlFocus(hasValue)
+          if (!hasValue) return
           const field = event.currentTarget
           queueMicrotask(() => { if (field.ownerDocument.activeElement === field) field.select() })
         }}

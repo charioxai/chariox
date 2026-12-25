@@ -4,6 +4,7 @@ import { useCompact } from "../terminal-os/use-compact.js"
 import { PhoneBrowserPages } from "./phone-browser-pages.js"
 import type { BrowserAgentLine } from "./tab-text.js"
 import { useCallback, useEffect, useId, useLayoutEffect, useReducer, useRef, useState, useSyncExternalStore, type ReactNode } from "react"
+import { flushSync } from "react-dom"
 import { createRoot } from "react-dom/client"
 import { multidomainEnabled } from "../platform/multidomain-feature.js"
 import { BrowserPagePlaceholder, BrowserPageSurface } from "./BrowserPageSurface.js"
@@ -461,9 +462,19 @@ export function KernelBrowserModal({ controller, open, suspendSurfaces = false, 
   const openNewTab = () => {
     cancelPendingClaim()
     const from = { tabId: controller.current?.tab.tab_id ?? null }
-    openingFromRef.current = from; setOpeningFrom(from)
-    setEditing(false); setSubmitted(null); setUrl(""); selectNewTabAddress.current = true
-    void controller.open().then(() => address.current?.focus())
+    openingFromRef.current = from
+    selectNewTabAddress.current = true
+    // Put the cursor in an empty address field at the press, before open() answers (row 2465).
+    flushSync(() => {
+      setOpeningFrom(from)
+      setEditing(phone)
+      setSubmitted(null)
+      setUrl("")
+    })
+    address.current?.focus()
+    void controller.open().then(() => {
+      if (selectNewTabAddress.current && document.activeElement !== address.current) address.current?.focus()
+    })
   }
   const closeTab = (tabId?: string) => {
     if (!tabId || pendingClaim.current?.tabId === tabId) cancelPendingClaim()
@@ -530,7 +541,7 @@ export function KernelBrowserModal({ controller, open, suspendSurfaces = false, 
   return <><section ref={windowElement} role={embedded ? "region" : "dialog"} aria-modal={embedded ? undefined : "false"} data-embedded={embedded || undefined} data-phone={phone || undefined} data-suspended={suspendSurfaces ? "true" : undefined} aria-hidden={!open || undefined} inert={!open} className="kernel-browser-window" aria-label="Browser" onWheelCapture={event => { if (event.isTrusted && !(event.target as Element).closest?.("[role=tab], .kernel-browser-tab")) controller.noteForegroundInput() }} onPointerDownCapture={event => { if (!(event.target as Element).closest?.("[role=tab], .kernel-browser-tab")) controller.claimShown() }} onKeyDownCapture={event => { const tabShortcut = browserTabShortcut(event); if (tabShortcut) { event.preventDefault(); event.stopPropagation(); handleTabShortcut(tabShortcut); return } if (event.isTrusted && !(event.target as Element).closest?.("[role=tab], .kernel-browser-tab")) controller.claimShown(); const direction = historyShortcut(event.nativeEvent); if (direction) { event.preventDefault(); event.stopPropagation(); void controller.history(direction) } }} data-band={native ? "" : undefined}
     style={area ? { left: area.left, top: area.top, width: area.width, height: area.height } : undefined}
     onKeyDown={event => event.stopPropagation()} onKeyUp={event => event.stopPropagation()} onKeyPress={event => event.stopPropagation()}>
-    {phone && open && <PhoneBrowserPages addressRef={address} url={url} editing={editing} loading={opening || !!leaving || bandNavigation.navigating || linkNavigation.navigating || headerNavigation.navigating} headerAvailable={headerAvailable} chooseRoom={chooseRoom} controller={controller} historyAvailable={historyAvailable} session={closeTabs => renderSession(closeTabs)} label={tabLabel} agentLine={agentLine} onUrlChange={value => { selectNewTabAddress.current = false; setEditing(true); setUrl(value) }} onUrlFocus={hasValue => { if (hasValue) selectNewTabAddress.current = false; setEditing(true) }} onUrlBlur={() => setEditing(false)} onSubmit={(value, browser) => startHeaderNavigation(() => enterAddress(value, browser))} onHistory={direction => { if (!controller.current || controller.busy) return; startHeaderNavigation(() => controller.history(direction)) }} onReload={() => { if (!controller.current) return; startHeaderNavigation(() => controller.reload()) }} onNewTab={openNewTab} onSelectTab={activateTab} onCloseTab={closeTab} />}
+    {phone && open && <PhoneBrowserPages addressRef={address} url={url} editing={editing} loading={opening || !!leaving || bandNavigation.navigating || linkNavigation.navigating || headerNavigation.navigating} headerAvailable={headerAvailable} chooseRoom={chooseRoom} controller={controller} historyAvailable={historyAvailable} session={closeTabs => renderSession(closeTabs)} label={tabLabel} agentLine={agentLine} onUrlChange={value => { selectNewTabAddress.current = false; setEditing(true); setUrl(value) }} onUrlFocus={hasValue => { if (hasValue) selectNewTabAddress.current = false; setEditing(true) }} onUrlBlur={() => { selectNewTabAddress.current = false; setEditing(false) }} onSubmit={(value, browser) => startHeaderNavigation(() => enterAddress(value, browser))} onHistory={direction => { if (!controller.current || controller.busy) return; startHeaderNavigation(() => controller.history(direction)) }} onReload={() => { if (!controller.current) return; startHeaderNavigation(() => controller.reload()) }} onNewTab={openNewTab} onSelectTab={activateTab} onCloseTab={closeTab} />}
     {phone ? null : native ? (embedded ? null : <div className="kernel-browser-sessionbar">{session}</div>) : <><div className="kernel-browser-tabstrip">
       <div className="kernel-browser-tabs" role="tablist" aria-label="Browser tabs" ref={strip} onKeyDown={event => tabStripKey(event, tab => { closeTab(tab) })}
         onWheel={event => { if (!event.deltaX) event.currentTarget.scrollLeft += event.deltaY }}>
@@ -632,7 +643,7 @@ export function KernelBrowserModal({ controller, open, suspendSurfaces = false, 
               <p className="kernel-browser-empty-message">{emptyFailureText}</p>
               <button type="button" className="button-secondary" onClick={() => { setGaveUp(false); setAttempt(count => count + 1); void controller.retry() }}>Try again</button>
             </div>
-          : <button type="button" className="kernel-browser-new-tab" aria-label="Open a new tab" title="New tab" disabled={controller.busy || controller.homeOpening} onClick={() => { void controller.open() }}>+</button>}
+          : <button type="button" className="kernel-browser-new-tab" aria-label="Open a new tab" title="New tab" disabled={controller.busy || controller.homeOpening} onClick={openNewTab}>+</button>}
       </BrowserPagePlaceholder> : null}
       {pageStopped ? <p className="kernel-browser-notice" role="status">The page view stopped. <button type="button" className="kernel-browser-notice-action" onClick={() => { void controller.retry() }}>Try again</button></p> : null}
       {notice ? <p className="kernel-browser-notice" role={!embedded && !pageStopped && !restarting && failure ? "alert" : "status"}>{notice}</p> : null}
