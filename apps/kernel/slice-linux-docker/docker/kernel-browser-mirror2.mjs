@@ -773,6 +773,7 @@ export class Mirror2 {
   dispose(stream) {
     stream.disposed = true;
     stream.staleFallbackWake?.(); stream.staleFallbackWake = null;
+    stream.frozenWake?.(); stream.frozenWake = null;
     if (stream.inputTileWakeTimer) { clearTimeout(stream.inputTileWakeTimer); stream.inputTileWakeTimer = null; }
     if (stream.askedFonts) this.host.browser?.responseBodies?.forgetFonts(stream.world);
     this.regions.retireStream(stream);
@@ -957,15 +958,50 @@ export class Mirror2 {
   // Row 1905: which copies a person sees, for the choice of the one that gives its place up. A viewer sends a flush when it
   // hides a page and then keeps to one question; a page that is seen has several open, also after any other flush. So a flush
   // counts as a hide until two questions that came after it are open together.
-  noteHidden(stream) { stream.hiddenAt = this.hides = (this.hides ?? 0) + 1; stream.asked = new Set(); }
+  noteHidden(stream) {
+    stream.hiddenAt = this.hides = (this.hides ?? 0) + 1;
+    stream.asked = new Set();
+    this.host.noteMirrorHidden?.(stream.tab_id);
+  }
   noteAsked(stream, place) {
     const asked = stream.asked ??= new Set(); asked.add(place);
-    if (asked.size > 1) { stream.seen = true; stream.hiddenAt = undefined; }
+    if (asked.size > 1) {
+      const wasHidden = stream.hiddenAt !== undefined;
+      stream.seen = true; stream.hiddenAt = undefined;
+      if (wasHidden) {
+        stream.frozenWake?.();
+        void this.service.ensureRenderHold?.(stream);
+        const targetId = this.host.tabs?.get(stream.tab_id)?.target_id;
+        if (targetId && this.host.frozenTargets?.has(targetId)) void this.host.wakeTarget?.(targetId).catch(() => {});
+      }
+    }
     return () => { asked.delete(place); };
   }
   // Credits that arrived before this point stop waiting (their hurry count is older).
-  hurry(stream) { stream.hurry = (stream.hurry ?? 0) + 1; this.wake(stream); }
-  wake(stream) { if (stream.world) this.evaluate(stream.world, `${stream.world.ref}.wake()`).catch(() => {}); }
+  hurry(stream) { stream.hurry = (stream.hurry ?? 0) + 1; return this.wake(stream); }
+  wake(stream) {
+    stream.frozenWake?.();
+    if (stream.world) return this.evaluate(stream.world, `${stream.world.ref}.wake()`).catch(() => {});
+  }
+  async waitWhileFrozen(stream, targetId, waitMs, hurry, signal) {
+    if (waitMs <= 0 || stream.disposed || stream.hurry !== hurry || signal?.aborted) return;
+    await new Promise(resolve => {
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', done);
+        if (stream.frozenWake === done) stream.frozenWake = null;
+        resolve();
+      };
+      const timer = setTimeout(done, waitMs);
+      timer.unref?.();
+      signal?.addEventListener('abort', done, { once: true });
+      stream.frozenWake = done;
+      if (stream.disposed || stream.hurry !== hurry || signal?.aborted || stream.hiddenAt === undefined || !this.host.frozenTargets?.has(targetId)) done();
+    });
+  }
 
   // Overlap lightweight isolated-world setup and stylesheet prefetch with the navigation_preview round trip.
   // Do not run the heavy synchronous DOM snapshot before Chrome's first paint, or it blocks the renderer main
@@ -1061,6 +1097,25 @@ export class Mirror2 {
     const busyMs = this.busyMs ?? BUSY_RENDERER_MS, patience = () => Math.max(Math.min(1000, busyMs), busyMs - (timestamp() - started));
     const delta = () => Math.max(1000, Math.min(busyMs, CREDIT_PATIENCE_MS) - (timestamp() - started));
     this.service.require(command.subscription_id, scope, command.generation);
+    // Row 1484: a resting credit on a hidden warm stream whose Tab is frozen must wait without
+    // poking CDP (which would time out against the frozen renderer) and wake immediately on return.
+    const storedTab = this.host.tabs?.get(stream.tab_id);
+    if (command.after_sequence > 0 && command.resend !== true && !command.flush
+        && stream.hiddenAt !== undefined && storedTab && this.host.frozenTargets?.has(storedTab.target_id)) {
+      await this.waitWhileFrozen(stream, storedTab.target_id, Math.max(0, deadline - Date.now()), hurry, signal);
+      assertNotCancelled(signal);
+      if (this.host.frozenTargets?.has(storedTab.target_id) && stream.hiddenAt !== undefined) {
+        return { wire: 2, sequence: command.after_sequence };
+      }
+    }
+    if (storedTab && stream.hiddenAt === undefined && this.host.frozenTargets?.has(storedTab.target_id)) {
+      await this.host.wakeTarget?.(storedTab.target_id);
+      assertNotCancelled(signal);
+    }
+    if (stream.hiddenAt === undefined && !stream.releaseRender) {
+      await this.service.ensureRenderHold?.(stream);
+      assertNotCancelled(signal);
+    }
     // MP-08/MP-10: between packets the page session's navigation events keep the document current, so an
     // unchanged document reuses its world without renderer round trips (a busy page answers those only after
     // its task, holding the next long poll and its echo behind it). Anything else resolves afresh.

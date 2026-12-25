@@ -6703,6 +6703,96 @@ test("Row 1484: non-active unwatched background tabs freeze after backgroundFree
   assert.deepEqual(lifecycle, ["frozen", "active"]);
 }, { shownIdleMs: 60_000, unwatchedMediaPauseMs: 20, backgroundFreezeMs: 50 }));
 
+test("Row 1484: in-flight mirror_next and audio_next long-polls do not pin host.running or block background tab freeze", () => using(async ({ host, connection }) => {
+  const bg = await host.request({ op: "open", url: "https://bg.example/counter" });
+  const fg = await host.request({ op: "open", url: "https://fg.example/active" });
+  const bgTarget = host.tabs.get(bg.tab_id).target_id;
+  const fgTarget = host.tabs.get(fg.tab_id).target_id;
+  host.activeTarget = fgTarget;
+
+  const origSend = connection.send.bind(connection);
+  connection.send = async (method, params = {}, sessionId) => {
+    if (method === "Runtime.evaluate" && typeof params.expression === "string" && params.expression.includes("querySelectorAll('video")) {
+      return { result: { value: { paused: 0, pausedAudible: 0, audioPlaying: 0 } } };
+    }
+    return origSend(method, params, sessionId);
+  };
+
+  // Simulate an active foreground mirror_next long-poll and audio_next long-poll going through host.handle().
+  let releaseMirrorPoll, releaseAudioPoll;
+  host.mirror.streams.set("viewer-fg", { tab_id: fg.tab_id });
+  host.mirror.next = () => new Promise(resolve => { releaseMirrorPoll = () => resolve({ wire: 2, sequence: 1 }); });
+  host.audio.next = () => new Promise(resolve => { releaseAudioPoll = () => resolve({ frames: [], ended: false }); });
+
+  const mirrorPoll = host.handle({ id: 101, method: "host.browser", params: { op: "mirror_next", subscription_id: "viewer-fg", generation: host.generation, after_sequence: 1, drift_nodes: [], wait_ms: 10_000 } });
+  const audioPoll = host.handle({ id: 102, method: "host.browser", params: { op: "audio_next", subscription_id: "audio-fg", wait_ms: 10_000 } });
+  await new Promise(resolve => setTimeout(resolve, 10));
+
+  try {
+    assert.equal(host.running, 0, "passive viewer stream long-polls must not increment host.running");
+    await host.freezeIdleShown();
+    await new Promise(resolve => setTimeout(resolve, 75));
+    await host.freezeIdleShown();
+    assert.equal(host.frozenTargets.has(bgTarget), true, "idle background tab freezes while fg mirror_next and audio_next are in flight");
+    assert.equal(host.frozenTargets.has(fgTarget), false, "watched foreground tab stays active");
+  } finally {
+    releaseMirrorPoll?.();
+    releaseAudioPoll?.();
+    await Promise.all([mirrorPoll, audioPoll]);
+    host.mirror.streams.delete("viewer-fg");
+  }
+}, { shownIdleMs: 60_000, unwatchedMediaPauseMs: 20, backgroundFreezeMs: 50 }));
+
+test("Row 1484 / Row 1826: hidden warm Mirror2 stream releases background hold and freezes bg tab while resting activeTarget stream stays watched", () => using(async ({ host, connection }) => {
+  const bg = await host.request({ op: "open", url: "https://bg.example/tick" });
+  const fg = await host.request({ op: "open", url: "https://fg.example/read" });
+  const bgTarget = host.tabs.get(bg.tab_id).target_id;
+  const fgTarget = host.tabs.get(fg.tab_id).target_id;
+  host.activeTarget = fgTarget;
+
+  const origSend = connection.send.bind(connection);
+  connection.send = async (method, params = {}, sessionId) => {
+    if (method === "Runtime.evaluate" && typeof params.expression === "string" && params.expression.includes("querySelectorAll('video")) {
+      return { result: { value: { paused: 0, pausedAudible: 0, audioPlaying: 0 } } };
+    }
+    return origSend(method, params, sessionId);
+  };
+
+  let bgRenderReleased = 0;
+  let fgRenderReleased = 0;
+  const bgStream = { wire: 2, tab_id: bg.tab_id, hiddenAt: undefined, releaseRender: async () => { bgRenderReleased++; } };
+  const fgStream = { wire: 2, tab_id: fg.tab_id, hiddenAt: undefined, releaseRender: async () => { fgRenderReleased++; } };
+  host.mirror.streams.set("m-bg", bgStream);
+  host.mirror.streams.set("m-fg", fgStream);
+
+  // Before flush arrives, holdWatchedBackground takes a background hold on bg.
+  host.holdWatchedBackground(bgTarget);
+  assert.equal(host.backgroundHolds.has(bgTarget), true);
+
+  // Viewer hides bg (flush:true -> noteHidden).
+  bgStream.hiddenAt = 1;
+  host.noteMirrorHidden(bg.tab_id);
+  await new Promise(resolve => setTimeout(resolve, 10));
+  assert.equal(host.isTabWatched(bg.tab_id), false, "hidden warm stream on background tab is not watched");
+  assert.equal(host.backgroundHolds.has(bgTarget), false, "viewer-only background hold releases immediately on hide");
+  assert.equal(bgRenderReleased, 1, "hidden background stream releases focus emulation");
+  assert.equal(host.tabUnwatchedAt.has(bg.tab_id), true, "tabUnwatchedAt stamped immediately on hide");
+
+  // Row 1826: resting stream on activeTarget (dark screen) stays watched and keeps its render hold.
+  fgStream.hiddenAt = 2;
+  host.noteMirrorHidden(fg.tab_id);
+  assert.equal(host.isTabWatched(fg.tab_id), true, "resting stream on activeTarget stays watched");
+  assert.equal(host.watched(), true);
+  assert.equal(fgRenderReleased, 0, "resting stream on activeTarget keeps its render hold");
+
+  await new Promise(resolve => setTimeout(resolve, 75));
+  await host.freezeIdleShown();
+  assert.equal(host.frozenTargets.has(bgTarget), true, "background tab with hidden warm stream freezes past backgroundFreezeMs");
+  assert.equal(host.frozenTargets.has(fgTarget), false, "activeTarget with dark-screen resting stream stays unfrozen");
+  host.mirror.streams.delete("m-bg");
+  host.mirror.streams.delete("m-fg");
+}, { shownIdleMs: 50, unwatchedMediaPauseMs: 20, backgroundFreezeMs: 50, backgroundIdleMs: 30_000 }));
+
 test("Row 1566: after Home music (<audio> or audible audio-only tab) plays on past idle freezes while <video> pauses, freezes, and clears audible", () => using(async ({ host, sent, connection }) => {
   const musicTab = await host.request({ op: "open", url: "https://music.example/radio" });
   const videoTab = await host.request({ op: "open", url: "https://video.example/watch" });
