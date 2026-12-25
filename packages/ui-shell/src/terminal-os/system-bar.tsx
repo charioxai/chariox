@@ -6,7 +6,7 @@
 // "Open windows" menu.
 import { SteadyTitle } from "../design-system/SteadyTitle.js"
 import { cachedViewMarks } from "../platform/os-view-cache-window.js"
-import { Fragment, memo, useCallback, useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react"
+import { Fragment, memo, useEffect, useRef, useState, type ReactNode } from "react"
 import { createPortal } from "react-dom"
 import type { TopBarExtensionItem, TopBarSlotContext } from "./extensions.js"
 import { useChoiceMenu } from "./use-choice-menu.js"
@@ -14,7 +14,8 @@ import { useChoiceMenu } from "./use-choice-menu.js"
 import type { Desk, WindowFrame } from "@chariox/terminal-os-model"
 import { activeTabForFrame, observeWindowSwitcherOverflow, visibleDeskWindows } from "@chariox/terminal-os-model"
 
-import { kernelConnectivity, type ClientStorage, type KernelId, type Navigator, type OutlineKernel } from "@chariox/terminal-domain"
+import type { ClientStorage, KernelId, Navigator, OutlineKernel } from "@chariox/terminal-domain"
+import { useOpenRoomActivities } from "./data/use-open-room-activities.js"
 import { ProviderUsage } from "./provider-usage.js"
 import { MachineChip } from "./machine-chip.js"
 
@@ -22,52 +23,6 @@ import { Icon } from "./icon.js"
 import { ActionControl } from "./action-control.js"
 import { WindowIcon } from "./window-icon.js"
 import { windowTitle } from "./window-title.js"
-
-type OpenRoomActivities = Readonly<Record<string, string | null>>
-const EMPTY_ACTIVITIES: OpenRoomActivities = {}
-
-function readOpenRoomActivities(navigator: Navigator, desk: Desk | null, previous: OpenRoomActivities): OpenRoomActivities {
-  const windows = desk?.windows
-  if (!windows || windows.length === 0) return EMPTY_ACTIVITIES
-  const kernels = navigator.kernels.get().byId
-  const rooms = navigator.rooms.get()
-  let hasRoom = false
-  let same = true
-  let count = 0
-  const next: Record<string, string | null> = {}
-  for (const frame of windows) {
-    const tab = activeTabForFrame(frame)
-    if (tab.kind !== "room") continue
-    hasRoom = true
-    const kernelKey = String(tab.kernel)
-    const kernel = kernels[kernelKey]
-    const activity = kernel && kernelConnectivity(kernel).state === "connected"
-      ? rooms[kernelKey]?.rooms.find(room => room.id === tab.roomId)?.status ?? null
-      : null
-    next[frame.id] = activity
-    count += 1
-    if (same && (!Object.prototype.hasOwnProperty.call(previous, frame.id) || previous[frame.id] !== activity)) same = false
-  }
-  if (!hasRoom) return EMPTY_ACTIVITIES
-  if (same && Object.keys(previous).length === count) return previous
-  return next
-}
-
-/** Subscribes only to the live status of open Room windows on the active desk so unrelated heartbeats and rooms do not re-render SystemBar. */
-function useOpenRoomActivities(navigator: Navigator, desk: Desk | null): OpenRoomActivities {
-  const cache = useRef<OpenRoomActivities>(EMPTY_ACTIVITIES)
-  const subscribe = useCallback((listener: () => void) => {
-    const offRooms = navigator.rooms.subscribe(listener)
-    const offKernels = navigator.kernels.subscribe(listener)
-    return () => { offRooms(); offKernels() }
-  }, [navigator])
-  const getSnapshot = useCallback(() => {
-    const next = readOpenRoomActivities(navigator, desk, cache.current)
-    cache.current = next
-    return next
-  }, [navigator, desk])
-  return useSyncExternalStore(subscribe, getSnapshot)
-}
 
 export const SystemBar = memo(function SystemBar({ clock, status, isPoppedOut = () => false, navigator, storage, principal, kernels: outline, desk, onReveal, onClose, onDesks, onShortcuts, deskOverviewOpen, topBarAutoHide, onToggleTopBar, headersHidden, onToggleHeaders, fullscreen, onToggleFullscreen, dockHidden, onToggleDock, updateBadge, windowAudio, hiddenDeskAudio = false, topBarRight, topBarSlotContext }: {
   /** Row 989: the waiting Software Update count of a machine, shown on its row of the machine menu. */
