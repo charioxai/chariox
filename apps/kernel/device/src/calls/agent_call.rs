@@ -528,10 +528,9 @@ impl AgentConversation {
             } else {
                 state.question.take()
             };
-            let answered = question.is_some();
-            if let Some(question) = question {
-                let _ = question.send(text.to_string());
-            }
+            let answered = question
+                .map(|question| question.send(text.to_string()).is_ok())
+                .unwrap_or(false);
             if !text.is_empty() && state.live {
                 state.unanswered = false;
             }
