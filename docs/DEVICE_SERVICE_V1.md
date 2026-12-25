@@ -240,11 +240,11 @@ Linux-phone code. Its interfaces with the kernel and the web app are part of thi
   spends money, deletes for good or touches security or private messages waits for the unlock and then goes on by
   itself; everything else runs. The mark goes along with messages to other agents, with new agents and with the agent's
   own later turns. The person says yes to this once, on the unlocked phone; no agent can.
-- **Ring program socket**: `$XDG_RUNTIME_DIR/chariox-ring.sock`, a datagram socket of the pack's ring program, which asks
-  the modem itself and plays the ring tone. When a call's Answer button is visible (drawn, no cover over it, panel lit),
-  the kiosk's screen controller sends the ModemManager call id (`3`), once for each call and without waiting, so that
-  sound and screen come together. The ring program sets its own limit for the wait and rings without the message; without
-  the socket nothing changes.
+- **Ring program socket**: `$XDG_RUNTIME_DIR/chariox-ring.sock`, a datagram socket of the pack's ring program, which
+  asks the modem itself and plays the ring tone. When a call's Answer button is visible (panel lit, and on the page
+  without a cover over it or on the controller's own picture while the page hangs), the kiosk's screen controller sends
+  the ModemManager call id (`3`), once for each call and without waiting, so that sound and screen come together. The
+  ring program sets its own limit for the wait and rings without the message; without the socket nothing changes.
 - **Display program sockets**: two datagram sockets, one JSON word each, sent without waiting and never logged or stored.
   - `$XDG_RUNTIME_DIR/chariox-kiosk-screen.sock` belongs to the kiosk's screen controller; the kernel writes to it.
     `{"drawn": "3"}`: the page has drawn the ringing screen of this ModemManager call id, once for each call; the
