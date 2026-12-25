@@ -160,7 +160,8 @@ export function useMenuKeys(anchor: HTMLElement | null, panel: RefObject<HTMLEle
     doc.addEventListener("pointerdown", outside, { passive: true }); doc.addEventListener("keydown", key, true)
     return () => {
       doc.removeEventListener("pointerdown", outside); doc.removeEventListener("keydown", key, true)
-      if (!dismissedOutside && !panel.current?.isConnected && doc.activeElement === doc.body && !opener.closest(".shell[data-phone-window='true'] .dock")) opener.focus({ preventScroll: true })
+      const modal = [...doc.querySelectorAll(".shell-overlay > [aria-modal='true'], [data-phone-sheet]")].at(-1)
+      if (!dismissedOutside && !panel.current?.isConnected && doc.activeElement === doc.body && !opener.closest(".shell[data-phone-window='true'] .dock") && (!modal || modal.contains(opener))) opener.focus({ preventScroll: true })
     }
   }, [anchor, panel, close, navigation, returnFocus])
 }
