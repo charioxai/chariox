@@ -8,6 +8,7 @@ import io
 import json
 import os
 import pathlib
+import signal
 import socket
 import struct
 import subprocess
@@ -31,6 +32,7 @@ LOCK = pathlib.Path("device-lock.json").resolve()
 LOG = open("ring.log", "w", buffering=1)
 RINGING, ENDED = 3, 7
 ANSWER, HANG_UP = (0x18, 0x83, 0x51), (0xC0, 0x35, 0x2B)
+LOCK_SCREEN = (0x22, 0x33, 0x44)
 ROUNDS = 5
 # Chromium's own wait for a title is 200 ms, and the cover's settling time comes on top of it.
 TITLE_SECS = 0.2
@@ -42,11 +44,21 @@ for name, version in (("Gdk", "3.0"), ("Gtk", "3.0"), ("GtkLayerShell", "0.1")):
     gi.require_version(name, version)
 from gi.repository import GLib
 from kiosk_screen import ScreenGuard
+import signal, time
 guard = ScreenGuard()
+def power_key():
+    for value in (1, 0):
+        guard.controller.on_power_key(value, time.monotonic())
+    return True
+GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGUSR1, power_key)
 GLib.MainLoop().run()
 """
 PAGE = """<!doctype html><title>Chariox\u2061</title><body style="margin:0;background:#fff"><script>
 let calls = 0
+const point = "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"
+// A page that is still moving at the lock has a picture on its way that nobody takes in the dark.
+const moving = `<style>@keyframes turn { to { transform: rotate(1turn) } }</style>
+<div style="position:absolute;left:600px;top:500px;width:100px;height:100px;background:red;animation:turn 1s linear infinite"></div>`
 const shown = id => new Promise(done => new PerformanceObserver((list, all) => {
   if (list.getEntries().some(entry => entry.identifier === id)) { all.disconnect(); done() }
 }).observe({ type: "element", buffered: true }))
@@ -59,9 +71,16 @@ const run = {
     document.title = "Chariox\u2061\u2063"
     await fetch("/drawn")
   },
+  lock: async () => {
+    const id = "lock-" + ++calls
+    document.body.style.background = "#234"
+    document.body.innerHTML = `<img alt="" width="1" height="1" elementtiming="${id}" src="${point}">`
+    await shown(id)
+    document.title = "Chariox\u2061\u2062"
+  },
   // Says that its lock screen is drawn while the glass still has the open screen, and then nothing more.
   hang: async () => { document.title = "Chariox\u2061\u2062" },
-  open: async () => { document.body.style.background = "#fff"; document.body.innerHTML = ""; document.title = "Chariox\u2061" },
+  open: async () => { document.body.style.background = "#fff"; document.body.innerHTML = moving; document.title = "Chariox\u2061" },
 }
 ;(async () => { let done = 0; for (;;) {
   const { id, name } = await (await fetch("/next")).json()
@@ -180,8 +199,7 @@ def call(phone, kernel_tells):
         check("and the ringing screen is on the glass", visible)
         took = at - seen["drawn"]
     else:
-        # Pictures without a pause keep the compositor so busy that the cover goes seconds late.
-        wait_for("the title alone lifts the cover too", green, pause=0.1)
+        wait_for("the title alone lifts the cover too", green)
         took = time.monotonic() - seen["drawn"]
     time.sleep(0.4)
     check("told once" if kernel_tells else "without the kernel's word it is not told", len(heard) == kernel_tells)
@@ -192,10 +210,31 @@ def call(phone, kernel_tells):
     lock(False)
     wait_for("the phone is open", lambda: not dark())
     time.sleep(0.2)
+    lock_phone()
+    return took
+
+
+def lock_phone():
+    """The page learns of the lock from the kernel, later than the display program."""
     lock(True)
+    time.sleep(0.3)
+    page("lock")
+    wait_for("the locked phone is dark", dark)
+    check("and has its lock screen under the cover by then", seen["done"] == step["id"])
+    time.sleep(0.5)
+
+
+def wake_by_key(guard):
+    """The open screen of before the lock never shows, and the lock screen comes at once."""
+    guard.send_signal(signal.SIGUSR1)
+    ends, colors = time.monotonic() + 1, []
+    while time.monotonic() < ends:
+        colors.append(glass().getpixel((200, 200)))
+        time.sleep(0.005)
+    check(f"the Power key shows black, then the lock screen: {sorted(set(colors))}", set(colors) <= {(0, 0, 0), LOCK_SCREEN} and colors[-1] == LOCK_SCREEN)
+    guard.send_signal(signal.SIGUSR1)
     wait_for("the phone is dark again", dark)
     time.sleep(0.5)
-    return took
 
 
 def call_a_page_that_hangs(phone):
@@ -213,7 +252,7 @@ def call_a_page_that_hangs(phone):
     phone.change(CALL, "State", RINGING)
     seen_open, ends, button = 0, time.monotonic() + 3, None
     while time.monotonic() < ends:
-        seen_open += glass().getpixel((5, 5)) == (255, 255, 255)
+        seen_open += glass().getpixel((200, 200)) == (255, 255, 255)
         time.sleep(0.05)
     check("the open screen never shows while the page hangs", seen_open == 0)
     for color, method in ((ANSWER, "Accept"), (HANG_UP, "Hangup")):
@@ -243,16 +282,16 @@ def main():
         [sys.executable, "-c", GUARD, str(LOCKDOWN)], stdout=LOG, stderr=LOG,
         env={**os.environ, "CHARIOX_LOCK_STATE_PATH": str(LOCK)})
     chromium = subprocess.Popen(
-        ["chromium", "--ozone-platform=wayland", "--no-first-run", "--kiosk", "--user-data-dir=/tmp/kiosk-ring",
-         "http://127.0.0.1:8099/"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        ["chromium", "--ozone-platform=wayland", "--no-first-run", "--user-data-dir=/tmp/kiosk-ring",
+         # As on the phone. phoc lets a full-screen window draw under any cover, a maximized one only under some.
+         "--start-maximized", "--app=http://127.0.0.1:8099/"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
         page("open")
         wait_for("the page is there", lambda: seen["done"] == step["id"], 40)
         wait_for("the screen controller is there", SCREEN.exists)
         time.sleep(1)
-        lock(True)
-        wait_for("the locked phone is dark", dark)
-        time.sleep(0.5)
+        lock_phone()
+        wake_by_key(guard)
         told = sorted(call(phone, True) for _ in range(ROUNDS))
         title = sorted(call(phone, False) for _ in range(ROUNDS))
         print(f"drawn to told, ms: {[round(1000 * t) for t in told]}; by the title alone: {[round(1000 * t) for t in title]}", file=LOG)
