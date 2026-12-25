@@ -452,3 +452,43 @@ async fn the_direct_socket_refuses_ui_surfaces() {
     server.abort();
     rig.router.runtime_state().shutdown_cleanup().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rejected_register_decode_reports_outdated_open_screen() {
+    let mut rig = rig();
+    let keys = Keys::new();
+    let caller = person("alice");
+    rig.subscribe("sub-old-decode", caller.clone(), &keys)
+        .await
+        .unwrap();
+
+    // An older page sends a field removed from UiActionDeclaration (`effect`), so JSON decode fails.
+    let mut outdated_register = register("sub-old-decode");
+    outdated_register["RegisterUiSurface"]["registrations"][0]["effect"] = json!("navigate");
+    let code = rig
+        .request(caller, &keys, outdated_register)
+        .await
+        .expect_err("outdated RegisterUiSurface must fail");
+    assert_eq!(code, "invalid_request");
+
+    // Agents targeting that open client see UI_CLIENT_OUTDATED instead of UI_CLIENT_NOT_OPEN.
+    let audience = crate::runtime::ui_surface::UiAudience {
+        origin: Some(&crate::runtime::ui_surface::UiClient {
+            id: "client-alice".into(),
+            person: "alice".into(),
+        }),
+        person: &|person: &str| person == "alice",
+    };
+    let refusal = rig
+        .surfaces()
+        .resolve(&crate::runtime::ui_surface::UiTarget::default(), &audience)
+        .unwrap_err();
+    assert_eq!(refusal.code, "UI_CLIENT_OUTDATED", "{}", refusal.message);
+    assert!(
+        refusal.message.contains("older web version") && refusal.message.contains("effect"),
+        "{}",
+        refusal.message
+    );
+
+    rig.router.runtime_state().shutdown_cleanup().await.unwrap();
+}

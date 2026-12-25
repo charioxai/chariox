@@ -156,6 +156,12 @@ enum ReattachState {
     Ended,
 }
 
+pub(super) struct RefusedSurface {
+    pub(super) name: Option<String>,
+    pub(super) kind: Option<UiSurfaceKind>,
+    pub(super) reason: String,
+}
+
 struct Stream {
     generation: u64,
     /// The person client that opened the subscription, and the key it signed it with: only they may use it.
@@ -163,6 +169,8 @@ struct Stream {
     key: String,
     push: mpsc::UnboundedSender<KernelEvent>,
     surface: Option<Surface>,
+    /// Set when `RegisterUiSurface` on this open stream was refused (e.g. older web build), cleared on register.
+    registration_refusal: Option<RefusedSurface>,
 }
 
 struct Surface {
@@ -300,6 +308,18 @@ impl Registry {
             .filter_map(|stream| stream.surface.as_ref())
             .chain(self.detached.values().map(|entry| &entry.surface))
     }
+
+    pub(super) fn refused_streams(&self) -> impl Iterator<Item = (&UiClient, &RefusedSurface)> {
+        self.streams.values().filter_map(|stream| {
+            if stream.surface.is_some() {
+                return None;
+            }
+            stream
+                .registration_refusal
+                .as_ref()
+                .map(|refusal| (&stream.owner, refusal))
+        })
+    }
 }
 
 fn not_yours() -> UiSurfaceError {
@@ -415,6 +435,7 @@ impl UiSurfaces {
                 key: key.to_owned(),
                 push,
                 surface: None,
+                registration_refusal: None,
             },
         );
         if let Some(previous) = previous {
@@ -446,8 +467,22 @@ impl UiSurfaces {
             ));
         }
         let focused_at_ms = checked_state(&request.state)?;
-        checked_registrations(&request.registrations)
-            .map_err(|mismatch| refusal("ui_action_mismatch", mismatch.to_string()))?;
+        if let Err(mismatch) = checked_registrations(&request.registrations) {
+            let reason = mismatch.to_string();
+            let mut registry = self.lock();
+            if let Some(stream) = registry
+                .streams
+                .get_mut(&request.subscription_request_id)
+                .filter(|stream| stream.owner == *client && stream.surface.is_none())
+            {
+                stream.registration_refusal = Some(RefusedSurface {
+                    name: Some(name.to_owned()),
+                    kind: Some(request.kind),
+                    reason: reason.clone(),
+                });
+            }
+            return Err(refusal("ui_action_mismatch", reason));
+        }
         let id = format!("uis-{:032x}", rand::random::<u128>());
         let mut registry = self.lock();
         let Some(stream_owner) = registry
@@ -523,6 +558,7 @@ impl UiSurfaces {
                     .streams
                     .get_mut(&request.subscription_request_id)
                     .expect("validated stream");
+                stream.registration_refusal = None;
                 let previous = stream.surface.replace(surface);
                 for (call_id, code) in pending_cancels {
                     let _ = stream.push.send(KernelEvent::UiActionCancelled {
@@ -540,26 +576,57 @@ impl UiSurfaces {
                 return Ok(resumed_id);
             }
         }
-        let previous = registry
+        let stream = registry
             .streams
             .get_mut(&request.subscription_request_id)
-            .expect("validated stream")
-            .surface
-            .replace(Surface {
-                id: id.clone(),
-                client: client.clone(),
-                name: name.to_owned(),
-                kind: request.kind,
-                registrations: request.registrations,
-                state: request.state,
-                revision: 0,
-                focused_at_ms,
-                queue: Arc::default(),
-                changes: changes::ChangeLog::default(),
-                changed: watch::Sender::new(()),
-            });
+            .expect("validated stream");
+        stream.registration_refusal = None;
+        let previous = stream.surface.replace(Surface {
+            id: id.clone(),
+            client: client.clone(),
+            name: name.to_owned(),
+            kind: request.kind,
+            registrations: request.registrations,
+            state: request.state,
+            revision: 0,
+            focused_at_ms,
+            queue: Arc::default(),
+            changes: changes::ChangeLog::default(),
+            changed: watch::Sender::new(()),
+        });
         registry.end_surface(previous);
         Ok(id)
+    }
+
+    /// Records a `RegisterUiSurface` refusal (e.g. decode error from an older page) on the client's open stream.
+    pub(crate) fn note_registration_refusal(
+        &self,
+        subscription_id: Option<&str>,
+        client: &UiClient,
+        name: Option<String>,
+        kind: Option<UiSurfaceKind>,
+        reason: String,
+    ) {
+        let mut registry = self.lock();
+        if let Some(sub_id) = subscription_id {
+            if let Some(stream) = registry
+                .streams
+                .get_mut(sub_id)
+                .filter(|stream| stream.owner == *client && stream.surface.is_none())
+            {
+                stream.registration_refusal = Some(RefusedSurface { name, kind, reason });
+                return;
+            }
+        }
+        for stream in registry.streams.values_mut() {
+            if stream.owner == *client && stream.surface.is_none() {
+                stream.registration_refusal = Some(RefusedSurface {
+                    name: name.clone(),
+                    kind,
+                    reason: reason.clone(),
+                });
+            }
+        }
     }
 
     /// Keeps the newer state; answers the revision the kernel now holds.
