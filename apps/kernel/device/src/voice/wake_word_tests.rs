@@ -442,3 +442,233 @@ fn row_1409_mid_download_cut_leaves_nothing_half_installed_and_recovers_on_retry
     server.join().unwrap();
     assert_eq!(attempts.load(Ordering::SeqCst), 2);
 }
+
+#[tokio::test]
+async fn row_1409_partial_heard_frame_survives_select_cancellation_by_recorder() {
+    // Regression test for P1 review finding #2: `HRD0` + length + PCM arriving in partial chunks
+    // while `recorder.read` wins `tokio::select!` in between MUST stay intact in HeardFrameBuffer
+    // and never desynchronize into "unexpected wake-word trigger header".
+    let monitor = Arc::new(ScriptedSourceMonitor::new("virtual-mic", &["virtual-mic"]));
+    let factory = Arc::new(ScriptedWorkerFactory::new());
+    let voice = ScriptedVoice::new([VoiceMatch::Fits]);
+
+    let (mut rec_tx, rec_rx) = tokio::io::duplex(8192);
+    monitor.push_recorder(rec_rx);
+    let (w_in_tx, mut w_in_rx) = tokio::io::duplex(8192);
+    let (mut w_out_tx, w_out_rx) = tokio::io::duplex(8192);
+    let w_closed = Arc::new(AtomicBool::new(false));
+    factory.push_pipe(DuplexKwsPipe {
+        stdin: Some(w_in_tx),
+        stdout: w_out_rx,
+        stdin_closed: Arc::clone(&w_closed),
+    });
+
+    let monitor_task = Arc::clone(&monitor);
+    let factory_task = Arc::clone(&factory);
+    let voice_task: Arc<dyn CallerVoiceCheck> = voice.clone();
+
+    let wake_task = tokio::spawn(async move {
+        let mut pinned = None;
+        wait_for_wake(
+            &mut pinned,
+            monitor_task.as_ref(),
+            factory_task.as_ref(),
+            voice_task,
+            fast_timings(),
+            |_| {},
+        )
+        .await
+    });
+
+    // Drain worker stdin so audio writes never backpressure while fragmenting stdout.
+    let drain_stdin = tokio::spawn(async move {
+        let mut sink = [0u8; 2048];
+        while matches!(w_in_rx.read(&mut sink).await, Ok(n) if n > 0) {}
+    });
+
+    w_out_tx.write_all(&READY_FRAME).await.unwrap();
+
+    // Build a realistic 16 KB trigger frame and split it across many small writes interleaved
+    // with continuous recorder audio frames winning `tokio::select!`.
+    let trigger_pcm: Vec<u8> = (0..16_000u32).map(|i| (i % 251) as u8).collect();
+    let frame = make_heard_frame(&trigger_pcm);
+    let splits = [2usize, 2, 3, 1, 17, 513, 4096, 4096, frame.len()];
+    let mut offset = 0usize;
+    for chunk_size in splits {
+        if offset >= frame.len() {
+            break;
+        }
+        let end = (offset + chunk_size).min(frame.len());
+        w_out_tx.write_all(&frame[offset..end]).await.unwrap();
+        offset = end;
+        // Pump several audio frames so `recorder.read` wins `select!` mid-HRD0-frame.
+        for _ in 0..3 {
+            let _ = rec_tx.write_all(&[0x5Au8; VAD_FRAME_BYTES]).await;
+            tokio::task::yield_now().await;
+        }
+    }
+
+    let outcome = tokio::time::timeout(Duration::from_secs(3), wake_task)
+        .await
+        .expect("wake_task must complete cleanly despite fragmented HRD0 frame")
+        .unwrap();
+    drain_stdin.abort();
+
+    assert!(matches!(
+        outcome,
+        WakeOutcome::Woke {
+            used_follow_up: false,
+            ..
+        }
+    ));
+    assert_eq!(
+        voice.seen_lengths(),
+        vec![trigger_pcm.len()],
+        "voice verifier must receive the exact full trigger PCM without lost bytes"
+    );
+    assert_eq!(
+        factory.starts.load(Ordering::SeqCst),
+        1,
+        "worker must NOT restart due to framing desync"
+    );
+}
+
+#[test]
+fn row_1409_cumulative_progress_and_concurrent_download_serialization() {
+    use crate::test_support::TestTempDir;
+    use crate::voice::catalog::FileSpec;
+    use crate::voice::download::download_file;
+    use sha2::{Digest, Sha256};
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpListener;
+    use std::sync::atomic::AtomicU64;
+
+    let f1: Vec<u8> = (0..12_288u32).map(|i| (i % 199) as u8).collect();
+    let f2: Vec<u8> = (0..20_480u32).map(|i| ((i * 3) % 211) as u8).collect();
+    let shared: Vec<u8> = (0..16_384u32).map(|i| ((i * 7) % 223) as u8).collect();
+    let sha = |bytes: &[u8]| -> String {
+        Sha256::digest(bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    };
+    let (sha1, sha2, sha_shared) = (sha(&f1), sha(&f2), sha(&shared));
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let shared_hits = Arc::new(AtomicUsize::new(0));
+    let shared_hits_srv = Arc::clone(&shared_hits);
+    let (f1_srv, f2_srv, shared_srv) = (f1.clone(), f2.clone(), shared.clone());
+
+    let server = std::thread::spawn(move || {
+        // Expect 1 hit for f1, 1 hit for f2, and 1 hit for shared (4 concurrent callers serialize).
+        for _ in 0..3 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut req = [0u8; 1024];
+            let n = stream.read(&mut req).unwrap_or(0);
+            let req_str = String::from_utf8_lossy(&req[..n]);
+            let body: &[u8] = if req_str.contains("/f1.onnx") {
+                &f1_srv
+            } else if req_str.contains("/f2.onnx") {
+                &f2_srv
+            } else {
+                shared_hits_srv.fetch_add(1, Ordering::SeqCst);
+                &shared_srv
+            };
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(header.as_bytes());
+            let mid = body.len() / 2;
+            let _ = stream.write_all(&body[..mid]);
+            let _ = stream.flush();
+            std::thread::sleep(Duration::from_millis(40));
+            let _ = stream.write_all(&body[mid..]);
+            let _ = stream.flush();
+        }
+    });
+
+    let dir = TestTempDir::new("chariox-row1409-progress-and-race");
+    let spec1 = FileSpec {
+        file_name: "f1.onnx".into(),
+        url: format!("http://{addr}/f1.onnx"),
+        sha256: sha1,
+        size_bytes: f1.len() as u64,
+    };
+    let spec2 = FileSpec {
+        file_name: "f2.onnx".into(),
+        url: format!("http://{addr}/f2.onnx"),
+        sha256: sha2,
+        size_bytes: f2.len() as u64,
+    };
+    let progress = Arc::new(AtomicU64::new(0));
+    download_file(&spec1, &dir.path().join("f1.onnx"), &progress, 0).unwrap();
+    let after_f1 = progress.load(Ordering::Relaxed);
+    assert_eq!(after_f1, f1.len() as u64);
+
+    // Sample progress while f2 downloads: must never reset below after_f1.
+    let progress_watch = Arc::clone(&progress);
+    let dropped_below = Arc::new(AtomicBool::new(false));
+    let dropped_watch = Arc::clone(&dropped_below);
+    let stop_watch = Arc::new(AtomicBool::new(false));
+    let stop_flag = Arc::clone(&stop_watch);
+    let watcher = std::thread::spawn(move || {
+        while !stop_flag.load(Ordering::Relaxed) {
+            if progress_watch.load(Ordering::Relaxed) < after_f1 {
+                dropped_watch.store(true, Ordering::SeqCst);
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    });
+    download_file(&spec2, &dir.path().join("f2.onnx"), &progress, after_f1).unwrap();
+    stop_watch.store(true, Ordering::Relaxed);
+    watcher.join().unwrap();
+    assert!(
+        !dropped_below.load(Ordering::SeqCst),
+        "cumulative progress must never reset to 0 on subsequent files"
+    );
+    assert_eq!(
+        progress.load(Ordering::Relaxed),
+        (f1.len() + f2.len()) as u64,
+        "cumulative progress must reach 100% across all files"
+    );
+
+    // 4 concurrent callers downloading the exact same destination file serialize on the per-path
+    // lock: no `.part` race, all 4 succeed, and the server is hit only once.
+    let shared_spec = Arc::new(FileSpec {
+        file_name: "shared.onnx".into(),
+        url: format!("http://{addr}/shared.onnx"),
+        sha256: sha_shared,
+        size_bytes: shared.len() as u64,
+    });
+    let shared_dest = dir.path().join("shared.onnx");
+    let barrier = Arc::new(std::sync::Barrier::new(4));
+    let mut handles = Vec::new();
+    for _ in 0..4 {
+        let spec = Arc::clone(&shared_spec);
+        let dest = shared_dest.clone();
+        let b = Arc::clone(&barrier);
+        handles.push(std::thread::spawn(move || {
+            let local_progress = AtomicU64::new(0);
+            b.wait();
+            download_file(&spec, &dest, &local_progress, 0)?;
+            Ok::<u64, String>(local_progress.load(Ordering::Relaxed))
+        }));
+    }
+    for handle in handles {
+        let seen = handle
+            .join()
+            .unwrap()
+            .expect("concurrent download succeeds");
+        assert_eq!(seen, shared.len() as u64);
+    }
+    server.join().unwrap();
+    assert_eq!(std::fs::read(&shared_dest).unwrap(), shared);
+    assert!(!shared_spec.partial_path(dir.path()).exists());
+    assert_eq!(
+        shared_hits.load(Ordering::SeqCst),
+        1,
+        "concurrent callers must serialize and reuse the verified file instead of racing on .part"
+    );
+}

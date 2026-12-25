@@ -119,6 +119,7 @@ struct LockInner {
     /// Held while the state is written, so that the file always ends with the newest state.
     saving: Mutex<()>,
     policy_changes: tokio::sync::watch::Sender<u64>,
+    hey_phone_changes: tokio::sync::watch::Sender<u64>,
     lock_changes: tokio::sync::watch::Sender<bool>,
     pin_wait_cancelled: tokio::sync::watch::Sender<u64>,
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
@@ -139,6 +140,7 @@ impl LockController {
         let persisted = load_persisted(&state_path);
         let initially_locked = persisted.chariox_locked;
         let (policy_changes, _) = tokio::sync::watch::channel(0u64);
+        let (hey_phone_changes, _) = tokio::sync::watch::channel(0u64);
         let (lock_changes, _) = tokio::sync::watch::channel(initially_locked);
         let (pin_wait_cancelled, _) = tokio::sync::watch::channel(0u64);
         Self(Arc::new(LockInner {
@@ -166,6 +168,7 @@ impl LockController {
             }),
             saving: Mutex::new(()),
             policy_changes,
+            hey_phone_changes,
             lock_changes,
             pin_wait_cancelled,
             #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
@@ -210,19 +213,13 @@ impl LockController {
     }
 
     pub fn set_hey_phone_status(&self, status: Option<String>) -> bool {
-        let changed = {
-            let mut guard = self.lock_runtime();
-            if guard.hey_phone_status == status {
-                false
-            } else {
-                guard.hey_phone_status = status;
-                true
-            }
-        };
-        if changed {
-            self.notify_state_change();
+        let mut guard = self.lock_runtime();
+        if guard.hey_phone_status == status {
+            false
+        } else {
+            guard.hey_phone_status = status;
+            true
         }
-        changed
     }
 
     /// Follows the double press of the power key: its moment, or `None` once the phone is to stop listening.
@@ -295,6 +292,10 @@ impl LockController {
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
     pub fn subscribe_policy_changes(&self) -> tokio::sync::watch::Receiver<u64> {
         self.0.policy_changes.subscribe()
+    }
+
+    pub fn subscribe_hey_phone_changes(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.0.hey_phone_changes.subscribe()
     }
 
     pub fn subscribe_lock_changes(&self) -> tokio::sync::watch::Receiver<bool> {
@@ -428,6 +429,10 @@ impl LockController {
             }
         }
         drop(guard);
+        #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+        if changed && !self.is_locked() {
+            self.set_talk(None);
+        }
         if changed {
             self.notify_state_change();
         }
@@ -605,6 +610,9 @@ impl LockController {
                     }
                 }
                 self.persist().await?;
+                self.0
+                    .hey_phone_changes
+                    .send_modify(|seq| *seq = seq.wrapping_add(1));
                 self.notify_state_change();
                 Ok(self.snapshot())
             }
@@ -655,6 +663,10 @@ impl LockController {
                     (changed, guard.shell_locked, pin_configured)
                 };
                 if changed {
+                    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+                    if !shell_locked {
+                        self.set_talk(None);
+                    }
                     self.persist().await?;
                     self.notify_state_change();
                 }
@@ -734,6 +746,10 @@ impl LockController {
                     guard.note_unlocked();
                     guard.failed_attempts = 0;
                     guard.locked_until_ms = None;
+                }
+                #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+                if !self.is_locked() {
+                    self.set_talk(None);
                 }
                 self.persist().await?;
                 self.notify_state_change();

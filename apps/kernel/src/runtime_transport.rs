@@ -1857,13 +1857,7 @@ async fn handle_incoming_payload(connection: IncomingConnection<'_>, payload: &[
                 if agent_live.is_some() {
                     if let Err(error) = router
                         .runtime_state()
-                        .hold_reach_request_until_unlocked(&reach.agent_id, &request)
-                        .await
-                        .and_then(|()| {
-                            router
-                                .runtime_state()
-                                .authorize_reach_request(&reach.id, &request)
-                        })
+                        .authorize_reach_request_policy(&reach.id, &request)
                     {
                         let _ = try_send_outgoing_frame(
                             outgoing_tx,
@@ -2249,21 +2243,42 @@ async fn handle_incoming_payload(connection: IncomingConnection<'_>, payload: &[
             let outgoing_tx = outgoing_tx.clone();
             let close_tx = close_tx.clone();
             let close_requested = Arc::clone(close_requested);
+            let reach_unlock_wait = reach
+                .as_ref()
+                .map(|reach| (reach.id.clone(), reach.agent_id.clone()));
             let turn = crate::transport::relay_client::send_now_key(&request)
                 .map(|key| runtime.send_order.reserve_payload(key));
             tokio::spawn(async move {
                 let _permit = permit;
                 let session_id = command.session_id.clone();
                 let attachment_id = command.attachment_id.clone();
-                let turn = match turn {
-                    Some(turn) => turn.enter(false).await,
-                    None => None,
+                let reach_ready = if let Some((reach_id, reach_agent_id)) = reach_unlock_wait {
+                    router
+                        .runtime_state()
+                        .hold_reach_request_until_unlocked(&reach_agent_id, &request)
+                        .await
+                        .and_then(|()| {
+                            router
+                                .runtime_state()
+                                .authorize_reach_request(&reach_id, &request)
+                        })
+                } else {
+                    Ok(())
                 };
-                let response = crate::transport::relay_client::serve_holding(
-                    turn,
-                    Box::pin(router.dispatch(command, request)),
-                )
-                .await;
+                let response = match reach_ready {
+                    Ok(()) => {
+                        let turn = match turn {
+                            Some(turn) => turn.enter(false).await,
+                            None => None,
+                        };
+                        crate::transport::relay_client::serve_holding(
+                            turn,
+                            Box::pin(router.dispatch(command, request)),
+                        )
+                        .await
+                    }
+                    Err(error) => Err(error),
+                };
                 let outgoing = match response {
                     Ok(response) => {
                         let mut response = serde_json::to_value(response).unwrap_or(Value::Null);

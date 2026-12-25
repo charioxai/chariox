@@ -840,6 +840,10 @@ impl DeviceServices {
         self.lock.subscribe_policy_changes()
     }
 
+    pub fn subscribe_hey_phone_changes(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.lock.subscribe_hey_phone_changes()
+    }
+
     pub fn set_hey_phone_status(&self, status: Option<String>) {
         if self.lock.set_hey_phone_status(status) {
             self.panels.tell_at_once(Followed::Area(DeviceArea::Lock));

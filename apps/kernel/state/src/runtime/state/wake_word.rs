@@ -60,21 +60,21 @@ impl KernelRuntimeState {
     /// Background wake-word loop run alongside `listen_to_presses`.
     pub(super) async fn listen_for_hey_phone(&self) {
         let device = self.device_services_arc();
-        let mut policy = device.subscribe_lock_policy_changes();
+        let mut hey_phone = device.subscribe_hey_phone_changes();
         let mut locked = device.subscribe_lock_changes();
         let mut presses = device.subscribe_talk_press();
         let mut talk_stops = device.subscribe_talk_stop();
         let mut pinned_source: Option<String> = None;
 
         loop {
-            let _ = *policy.borrow_and_update();
+            let _ = *hey_phone.borrow_and_update();
             let _ = *locked.borrow_and_update();
             let press_active = presses.borrow_and_update().is_some();
 
             if !device.hey_phone_while_locked() {
                 pinned_source = None;
                 device.set_hey_phone_status(None);
-                if policy.changed().await.is_err() {
+                if hey_phone.changed().await.is_err() {
                     return;
                 }
                 continue;
@@ -120,7 +120,7 @@ impl KernelRuntimeState {
                     let fetched = loop {
                         tokio::select! {
                             biased;
-                            changed = policy.changed() => {
+                            changed = hey_phone.changed() => {
                                 if changed.is_err() {
                                     return;
                                 }
@@ -160,8 +160,11 @@ impl KernelRuntimeState {
                             device.set_hey_phone_status(Some(format!(
                                 "Could not download voice models: {error}"
                             )));
+                            // Consume any earlier toggle/status activity so we back off a full 60 s
+                            // unless the user clicks "Try again" or turns "Hey phone" off.
+                            let _ = *hey_phone.borrow_and_update();
                             tokio::select! {
-                                changed = policy.changed() => if changed.is_err() { return; },
+                                changed = hey_phone.changed() => if changed.is_err() { return; },
                                 () = tokio::time::sleep(Duration::from_secs(60)) => {}
                             }
                             continue;
@@ -170,8 +173,9 @@ impl KernelRuntimeState {
                             device.set_hey_phone_status(Some(
                                 "Could not download voice models: download interrupted.".to_owned(),
                             ));
+                            let _ = *hey_phone.borrow_and_update();
                             tokio::select! {
-                                changed = policy.changed() => if changed.is_err() { return; },
+                                changed = hey_phone.changed() => if changed.is_err() { return; },
                                 () = tokio::time::sleep(Duration::from_secs(60)) => {}
                             }
                             continue;
@@ -183,7 +187,7 @@ impl KernelRuntimeState {
                         WakePauseReason::ModelMissing.message().to_owned(),
                     ));
                     tokio::select! {
-                        changed = policy.changed() => if changed.is_err() { return; },
+                        changed = hey_phone.changed() => if changed.is_err() { return; },
                         changed = locked.changed() => if changed.is_err() { return; },
                         () = tokio::time::sleep(PAUSE_RECHECK) => {}
                     }
@@ -192,6 +196,9 @@ impl KernelRuntimeState {
             };
 
             if !device.is_locked() || self.owned.calls.call_open() || press_active {
+                if !device.is_locked() {
+                    device.show_talk(None);
+                }
                 let has_print = owner_voice
                     .as_ref()
                     .is_some_and(|voice| voice.has_print(&owner));
@@ -204,7 +211,7 @@ impl KernelRuntimeState {
                 };
                 device.set_hey_phone_status(Some(status));
                 tokio::select! {
-                    changed = policy.changed() => if changed.is_err() { return; },
+                    changed = hey_phone.changed() => if changed.is_err() { return; },
                     changed = locked.changed() => if changed.is_err() { return; },
                     changed = presses.changed() => if changed.is_err() { return; },
                     () = tokio::time::sleep(PAUSE_RECHECK) => {}
@@ -222,7 +229,7 @@ impl KernelRuntimeState {
                     WakePauseReason::VoiceNotRecorded.message().to_owned(),
                 ));
                 tokio::select! {
-                    changed = policy.changed() => if changed.is_err() { return; },
+                    changed = hey_phone.changed() => if changed.is_err() { return; },
                     changed = locked.changed() => if changed.is_err() { return; },
                     () = tokio::time::sleep(PAUSE_RECHECK) => {}
                 }
@@ -232,7 +239,7 @@ impl KernelRuntimeState {
             let Some(agent) = self.talk_agent(&owner) else {
                 device.set_hey_phone_status(Some(WakePauseReason::NoAgent.message().to_owned()));
                 tokio::select! {
-                    changed = policy.changed() => if changed.is_err() { return; },
+                    changed = hey_phone.changed() => if changed.is_err() { return; },
                     changed = locked.changed() => if changed.is_err() { return; },
                     () = tokio::time::sleep(PAUSE_RECHECK) => {}
                 }
@@ -245,24 +252,37 @@ impl KernelRuntimeState {
             let worker_factory = ProcessKwsWorkerFactory::new(model_paths);
             let status_device = Arc::clone(&device);
 
+            // Consume any state updates emitted during setup/download before entering wake wait.
+            let _ = *hey_phone.borrow_and_update();
+            let _ = *locked.borrow_and_update();
+            let _ = *presses.borrow_and_update();
+            let hey_phone_turned_off = async {
+                loop {
+                    if !device.hey_phone_while_locked() {
+                        return true;
+                    }
+                    if hey_phone.changed().await.is_err() {
+                        return false;
+                    }
+                }
+            };
+
             let outcome = tokio::select! {
                 biased;
-                changed = locked.changed() => {
+                changed = locked.wait_for(|is_locked| !*is_locked) => {
                     if changed.is_err() {
                         return;
                     }
                     WakeOutcome::Stopped
                 }
-                changed = policy.changed() => {
-                    if changed.is_err() {
+                turned_off = hey_phone_turned_off => {
+                    if !turned_off {
                         return;
                     }
-                    if !device.hey_phone_while_locked() {
-                        pinned_source = None;
-                    }
+                    pinned_source = None;
                     WakeOutcome::Stopped
                 }
-                changed = presses.changed() => {
+                changed = presses.wait_for(|pressed| pressed.is_some()) => {
                     if changed.is_err() {
                         return;
                     }
@@ -324,16 +344,35 @@ impl KernelRuntimeState {
 
             if let Some(heard) = talk_result {
                 if heard.state == LockTalkState::Heard {
-                    tokio::select! {
-                        biased;
-                        () = self.call_opens() => {}
-                        changed = talk_stops.changed() => {
-                            if changed.is_err() {
-                                return;
+                    let answer = self.answer_aloud(&owner, &agent, heard.words);
+                    tokio::pin!(answer);
+                    let mut clear_on_unlock = device.subscribe_lock_changes();
+                    let mut cleared = false;
+                    loop {
+                        tokio::select! {
+                            biased;
+                            () = self.call_opens() => break,
+                            changed = talk_stops.changed() => {
+                                if changed.is_err() {
+                                    return;
+                                }
+                                device.show_talk(None);
+                                break;
                             }
-                            device.show_talk(None);
+                            changed = clear_on_unlock.wait_for(|is_locked| !*is_locked), if !cleared => {
+                                if changed.is_err() {
+                                    return;
+                                }
+                                device.show_talk(None);
+                                cleared = true;
+                            }
+                            () = &mut answer => {
+                                if !device.is_locked() {
+                                    device.show_talk(None);
+                                }
+                                break;
+                            }
                         }
-                        () = self.answer_aloud(&owner, &agent, heard.words) => {}
                     }
                 } else if device.is_locked() {
                     device.show_talk(Some(heard));

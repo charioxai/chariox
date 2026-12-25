@@ -189,14 +189,28 @@ impl OwnerVoice {
         self.install_model_with_progress(&AtomicU64::new(0))
     }
 
-    /// Fetches the 28 MB model once, reporting live downloaded bytes into `downloaded`.
+    /// Fetches the 28 MB model once, advancing cumulative downloaded bytes in `downloaded`.
     pub fn install_model_with_progress(&self, downloaded: &AtomicU64) -> Result<(), DaemonError> {
+        let base = downloaded.load(Ordering::Relaxed);
         if self.model_ready() {
-            downloaded.fetch_add(self.model_file.size_bytes, Ordering::Relaxed);
+            downloaded.store(
+                base.saturating_add(self.model_file.size_bytes),
+                Ordering::Relaxed,
+            );
             return Ok(());
         }
-        crate::voice::download::download_file(&self.model_file, &self.model_path(), downloaded, 0)
-            .map_err(|message| refuse("owner_voice_download_failed", message, true))
+        crate::voice::download::download_file(
+            &self.model_file,
+            &self.model_path(),
+            downloaded,
+            base,
+        )
+        .map_err(|message| refuse("owner_voice_download_failed", message, true))?;
+        downloaded.store(
+            base.saturating_add(self.model_file.size_bytes),
+            Ordering::Relaxed,
+        );
+        Ok(())
     }
 
     pub fn has_print(&self, owner: &str) -> bool {

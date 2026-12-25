@@ -207,35 +207,86 @@ pub async fn read_ready_frame<R: AsyncRead + Unpin + ?Sized>(
     Ok(())
 }
 
+/// Cancel-safe streaming parser for `HRD0` + `<u32 le len>` + `<len bytes>` trigger frames.
+/// Preserves partial reads across `tokio::select!` cancellations without losing bytes.
+pub struct HeardFrameBuffer {
+    buf: Vec<u8>,
+}
+
+impl Default for HeardFrameBuffer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl HeardFrameBuffer {
+    pub fn new() -> Self {
+        Self {
+            buf: Vec::with_capacity(8 + 4096),
+        }
+    }
+
+    fn try_parse(&mut self) -> std::io::Result<Option<Vec<u8>>> {
+        if self.buf.len() < 4 {
+            return Ok(None);
+        }
+        if self.buf[..4] != HEARD_FRAME {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "unexpected wake-word trigger header",
+            ));
+        }
+        if self.buf.len() < 8 {
+            return Ok(None);
+        }
+        let len = u32::from_le_bytes([self.buf[4], self.buf[5], self.buf[6], self.buf[7]]) as usize;
+        if len == 0 || len > MAX_TRIGGER_PCM_BYTES || !len.is_multiple_of(2) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "wake-word trigger length out of range",
+            ));
+        }
+        let total = 8 + len;
+        if self.buf.len() < total {
+            return Ok(None);
+        }
+        let pcm = self.buf[8..total].to_vec();
+        self.buf.drain(..total);
+        Ok(Some(pcm))
+    }
+
+    /// Reads the next complete trigger frame from `stdout`.
+    /// Cancel-safe: if dropped while waiting on `stdout.read`, previously buffered bytes stay intact.
+    pub async fn read_next<R: AsyncRead + Unpin + ?Sized>(
+        &mut self,
+        stdout: &mut R,
+    ) -> std::io::Result<Option<Vec<u8>>> {
+        let mut tmp = [0u8; 4096];
+        loop {
+            if let Some(pcm) = self.try_parse()? {
+                return Ok(Some(pcm));
+            }
+            let read = stdout.read(&mut tmp).await?;
+            if read == 0 {
+                if self.buf.is_empty() {
+                    return Ok(None);
+                }
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "truncated wake-word trigger frame",
+                ));
+            }
+            self.buf.extend_from_slice(&tmp[..read]);
+        }
+    }
+}
+
 /// Reads one `HRD0` + `<u32 le len>` + `<len bytes>` trigger frame from a KWS worker's stdout.
 /// Returns `Ok(None)` on clean EOF.
 pub async fn read_heard_frame<R: AsyncRead + Unpin + ?Sized>(
     stdout: &mut R,
 ) -> std::io::Result<Option<Vec<u8>>> {
-    let mut magic = [0u8; 4];
-    match stdout.read_exact(&mut magic).await {
-        Ok(_) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
-        Err(error) => return Err(error),
-    }
-    if magic != HEARD_FRAME {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "unexpected wake-word trigger header",
-        ));
-    }
-    let mut len_bytes = [0u8; 4];
-    stdout.read_exact(&mut len_bytes).await?;
-    let len = u32::from_le_bytes(len_bytes) as usize;
-    if len == 0 || len > MAX_TRIGGER_PCM_BYTES || !len.is_multiple_of(2) {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "wake-word trigger length out of range",
-        ));
-    }
-    let mut pcm = vec![0u8; len];
-    stdout.read_exact(&mut pcm).await?;
-    Ok(Some(pcm))
+    HeardFrameBuffer::new().read_next(stdout).await
 }
 
 /// Bidirectional stream interface to a running KWS worker process.
@@ -376,16 +427,20 @@ impl KwsModelPaths {
             .unwrap_or_else(|| state_root.join("dictation/wake-word"));
         std::fs::create_dir_all(&model_dir)
             .map_err(|error| format!("create wake-word directory failed: {error}"))?;
+        let mut base = downloaded.load(std::sync::atomic::Ordering::Relaxed);
         for file in KWS_ZH_EN_3M_FILES {
             let dest = model_dir.join(file.name);
             let present = std::fs::metadata(&dest)
                 .is_ok_and(|meta| meta.is_file() && meta.len() == file.size_bytes);
             if present {
-                downloaded.fetch_add(file.size_bytes, std::sync::atomic::Ordering::Relaxed);
+                base = base.saturating_add(file.size_bytes);
+                downloaded.store(base, std::sync::atomic::Ordering::Relaxed);
                 continue;
             }
             let spec = file.file_spec_from(base_url);
-            crate::voice::download::download_file(&spec, &dest, downloaded, 0)?;
+            crate::voice::download::download_file(&spec, &dest, downloaded, base)?;
+            base = base.saturating_add(file.size_bytes);
+            downloaded.store(base, std::sync::atomic::Ordering::Relaxed);
         }
         Self::discover(state_root)
             .ok_or_else(|| "wake-word model files or speech runtime missing after download".into())
@@ -611,6 +666,7 @@ pub async fn wait_for_wake(
         source_check.tick().await;
 
         let mut pinned_lost = false;
+        let mut heard_buf = HeardFrameBuffer::new();
         loop {
             enum Step {
                 Audio(std::io::Result<usize>),
@@ -621,7 +677,7 @@ pub async fn wait_for_wake(
                 let stdout = worker.stdout_reader();
                 tokio::select! {
                     biased;
-                    heard = read_heard_frame(stdout) => Step::Heard(heard),
+                    heard = heard_buf.read_next(stdout) => Step::Heard(heard),
                     _ = source_check.tick() => Step::CheckSource,
                     audio = recorder.read(&mut chunk) => Step::Audio(audio),
                 }

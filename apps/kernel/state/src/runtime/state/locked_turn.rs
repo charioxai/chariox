@@ -102,7 +102,10 @@ impl super::KernelRuntimeState {
             () = speak => unreachable!(),
         };
         match outcome {
-            WaitOutcome::Unlocked => Ok(()),
+            WaitOutcome::Unlocked => {
+                device.show_talk(None);
+                Ok(())
+            }
             WaitOutcome::Cancelled => {
                 device.show_talk(shown);
                 Err(pin_cancelled())

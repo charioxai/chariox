@@ -374,3 +374,123 @@ async fn row_1409_double_press_and_hey_phone_voice_gate_across_pin_and_print_cas
     );
     assert!(hey_phone_has_voice());
 }
+
+#[tokio::test]
+async fn row_1409_unlock_clears_waits_for_unlock_talk_state_across_relock() {
+    // Regression test for P2 review finding #4: once the owner unlocks during a held spoken turn,
+    // device.talk() MUST be cleared so re-locking later never re-opens the stale PIN pad.
+    let f = locked_with_spoken_turn();
+    let device = f.runtime.device_services();
+    let mut held = Box::pin(f.runtime.hold_until_unlocked(&f.room, &f.parent));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(250), &mut held)
+            .await
+            .is_err(),
+        "held action must wait while locked"
+    );
+    assert_eq!(
+        device
+            .talk()
+            .expect("lock screen must show WaitsForUnlock")
+            .state,
+        LockTalkState::WaitsForUnlock
+    );
+
+    device.set_shell_lock_for_test(false);
+    tokio::time::timeout(Duration::from_secs(2), held)
+        .await
+        .expect("unlock releases held step")
+        .expect("unlock succeeds without error");
+    assert!(
+        device.talk().is_none(),
+        "unlock must clear WaitsForUnlock from device.talk()"
+    );
+
+    // Re-lock: stale WaitsForUnlock must NOT reappear.
+    device.set_shell_lock_for_test(true);
+    assert!(
+        device.talk().is_none(),
+        "re-locking after unlock must not carry stale WaitsForUnlock"
+    );
+}
+
+#[tokio::test]
+async fn row_1409_reach_policy_rejects_human_only_before_unlock_wait() {
+    // Regression test for P2 review finding #5: a HumanOnly request (e.g. LockCommand::Unlock or
+    // SetPin) from an agent on a locked spoken turn MUST be refused immediately by
+    // authorize_reach_request_policy without prompting for PIN or touching device.talk(),
+    // whereas an owner-allowed sensitive request passes policy and waits/refuses only on lock.
+    use crate::local::{
+        DeviceCommand, DevicePin, DeviceRequest, LocalDaemonRequest, LockCommand, StoreRequest,
+    };
+    use crate::provider::{
+        AgentEndpointMode, LaunchProviderRequest, ProviderLaunchResult, RuntimeProviderRun,
+    };
+
+    let f = locked_with_spoken_turn();
+    let launch = LaunchProviderRequest::new(&f.room, "dev-stub", "dev-stub", "default", "default")
+        .with_agent_id(&f.parent);
+    let mut run = RuntimeProviderRun::new(
+        "row-1409-reach-policy-run",
+        &launch,
+        ProviderLaunchResult {
+            endpoint_mode: AgentEndpointMode::External,
+            process_label: "metadata-only".into(),
+            pty_target: None,
+            pty_program: None,
+            pty_args: vec![],
+            pty_env: Default::default(),
+            pty_env_remove: vec![],
+            working_directory: None,
+            structured_endpoint: None,
+        },
+    );
+    run.mark_running();
+    f.runtime
+        .owned
+        .provider_store
+        .write()
+        .insert_run_for_test(run);
+
+    let reach = f
+        .runtime
+        .reach_caller_for_run("row-1409-reach-policy-run")
+        .expect("live reach for parent agent");
+
+    let forbidden_unlock = LocalDaemonRequest::Device(DeviceRequest {
+        command: DeviceCommand::Lock(LockCommand::Unlock {
+            pin: DevicePin::new("2468"),
+        }),
+    });
+    let err = f
+        .runtime
+        .authorize_reach_request_policy(&reach.id, &forbidden_unlock)
+        .expect_err("HumanOnly Unlock must be refused before any PIN wait");
+    assert_eq!(
+        crate::runtime::kernel_access::Refusal::of(&err).code(),
+        "kernel_access_human_only",
+        "unexpected refusal for Unlock: {err}"
+    );
+    assert!(
+        f.runtime.device_services().talk().is_none(),
+        "refused HumanOnly request must not open the lock-screen PIN prompt"
+    );
+
+    let allowed_sensitive = LocalDaemonRequest::Store(StoreRequest::Install {
+        app_id: "demo".into(),
+        version: None,
+        request_id: "row-1409-install-1".into(),
+        session_id: Some(f.room.clone()),
+    });
+    f.runtime
+        .authorize_reach_request_policy(&reach.id, &allowed_sensitive)
+        .expect("owner-allowed sensitive request passes non-lock policy");
+    let lock_err = f
+        .runtime
+        .authorize_reach_request(&reach.id, &allowed_sensitive)
+        .expect_err("locked spoken turn still refuses sensitive request synchronously");
+    assert!(
+        lock_err.to_string().contains("PIN"),
+        "expected locked-phone refusal, got: {lock_err}"
+    );
+}
