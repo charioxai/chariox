@@ -1106,6 +1106,7 @@ export const shellUiDeclarations = [
             "accounts",
             "dictation",
             "archived",
+            "addresses",
             "extensions",
             "skills",
             "slices",
