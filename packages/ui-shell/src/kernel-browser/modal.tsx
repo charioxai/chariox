@@ -289,7 +289,7 @@ export function KernelBrowserModal({ controller, open, suspendSurfaces = false, 
   // many Tabs scroll in the strip; the shown one is kept in view.
   const strip = useRef<HTMLDivElement>(null)
   const panelId = useId()
-  useEffect(() => { strip.current?.querySelector("[data-selected]")?.scrollIntoView({ block: "nearest", inline: "nearest" }) }, [current?.tab.tab_id, open])
+  useEffect(() => { strip.current?.querySelector("[data-selected]")?.scrollIntoView({ block: "nearest", inline: "nearest" }) }, [current?.tab.tab_id, awaitingNewTab, open])
   const tabs = controller.closing.size === 0 ? controller.tabs : controller.tabs.filter(tab => !controller.closing.has(tab.tab_id))
   // (BROWSER-UX-14): with a kernel band (519), Chrome's own tab strip and
   // omnibox replace the client-built ones. The band subscription is held by one Tab per
@@ -463,7 +463,20 @@ export function KernelBrowserModal({ controller, open, suspendSurfaces = false, 
     const from = { tabId: controller.current?.tab.tab_id ?? null }
     openingFromRef.current = from; setOpeningFrom(from)
     setEditing(false); setSubmitted(null); setUrl(""); selectNewTabAddress.current = true
-    void controller.open().then(() => address.current?.focus())
+    void controller.open().then(
+      () => {
+        if (openingFromRef.current === from && (controller.current?.tab.tab_id ?? null) === from.tabId) {
+          openingFromRef.current = null; setOpeningFrom(null); selectNewTabAddress.current = false
+          return
+        }
+        address.current?.focus()
+      },
+      () => {
+        if (openingFromRef.current === from) {
+          openingFromRef.current = null; setOpeningFrom(null); selectNewTabAddress.current = false
+        }
+      },
+    )
   }
   const closeTab = (tabId?: string) => {
     if (!tabId || pendingClaim.current?.tabId === tabId) cancelPendingClaim()
@@ -534,9 +547,8 @@ export function KernelBrowserModal({ controller, open, suspendSurfaces = false, 
     {phone ? null : native ? (embedded ? null : <div className="kernel-browser-sessionbar">{session}</div>) : <><div className="kernel-browser-tabstrip">
       <div className="kernel-browser-tabs" role="tablist" aria-label="Browser tabs" ref={strip} onKeyDown={event => tabStripKey(event, tab => { closeTab(tab) })}
         onWheel={event => { if (!event.deltaX) event.currentTarget.scrollLeft += event.deltaY }}>
-        {opening && !tabs.length ? <div className="kernel-browser-tab" data-selected><button type="button" role="tab" aria-selected aria-busy disabled>New Tab</button></div> : null}
         {tabs.map(tab => {
-          const selected = current?.tab.tab_id === tab.tab_id, label = tabLabel(tab)
+          const selected = !awaitingNewTab && current?.tab.tab_id === tab.tab_id, label = tabLabel(tab)
           const tabAgent = controller.agentIn(tab.tab_id)
           const tabAgentLine = tabAgent ? agentLine?.(tabAgent) : undefined
           const agentName = tabAgentLine?.name ?? tabAgent?.display_label
@@ -580,6 +592,7 @@ export function KernelBrowserModal({ controller, open, suspendSurfaces = false, 
             <button type="button" className="kernel-browser-tab-close" draggable={false} aria-label={`Close tab ${label}`} aria-hidden="true" tabIndex={-1} title="Close tab" onMouseDown={event => event.stopPropagation()} onDragStart={event => { event.preventDefault(); event.stopPropagation() }} onClick={() => { closeTab(tab.tab_id) }}>×</button>
           </div>
         })}
+        {(opening && !tabs.length) || awaitingNewTab ? <div className="kernel-browser-tab" data-selected data-opening-tab><button type="button" role="tab" aria-selected aria-busy disabled><IconWorld className="kernel-browser-tab-icon" size={16} aria-hidden="true" /><span className="kernel-browser-tab-title">New Tab</span></button></div> : null}
       </div>
       <button type="button" className="kernel-browser-new-tab" aria-label="New tab" title="New tab" disabled={controller.busy || controller.homeOpening} onClick={openNewTab}>+</button>
     </div>
