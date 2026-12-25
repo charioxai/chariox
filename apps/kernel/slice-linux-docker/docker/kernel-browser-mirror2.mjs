@@ -652,11 +652,14 @@ export class Mirror2 {
     const browser = this.host.browser;
     return Boolean(world && browser?.leavingPage?.(tab.target_id, world.connection, world.sessionId) && (!browser.arrivingTargets || browser.arrivingTargets.has(tab.target_id)));
   }
-  cachedLeavingBox(stream, nodeId) {
+  cachedLeavingBox(stream, nodeId, { allowScrollOnly = false } = {}) {
     for (let id = nodeId, depth = 0; id && depth < 16; depth++, id = stream.nodeParents?.get(id)) {
       if (stream.maskedNodes?.has(id)) return null;
       const box = stream.leavingBoxes?.get(id);
-      if (box) return { box, direct: id === nodeId };
+      if (box) {
+        if (box[4] === 1 && !allowScrollOnly) continue;
+        return { box, direct: id === nodeId };
+      }
     }
     return null;
   }
@@ -698,7 +701,7 @@ export class Mirror2 {
     }
     if (action.kind === 'scroll') {
       if (slotOf(action.node_id) || !Number.isInteger(action.delta_x) || !Number.isInteger(action.delta_y)) return null;
-      const found = this.cachedLeavingBox(stream, action.node_id);
+      const found = this.cachedLeavingBox(stream, action.node_id, { allowScrollOnly: true });
       const pt = found && this.leavingBoxPoint(stream, tab, found, action.x, action.y);
       return pt ? { kind: 'scroll', pt, delta_x: action.delta_x, delta_y: action.delta_y } : null;
     }
@@ -723,7 +726,7 @@ export class Mirror2 {
     }
     if (source.boxes && typeof source.boxes === 'object') {
       for (const [nodeId, box] of Object.entries(source.boxes)) {
-        if (!stream.maskedNodes.has(nodeId) && Array.isArray(box) && box.length === 4) stream.leavingBoxes.set(nodeId, box);
+        if (!stream.maskedNodes.has(nodeId) && Array.isArray(box) && (box.length === 4 || (box.length === 5 && box[4] === 1))) stream.leavingBoxes.set(nodeId, box);
       }
       delete source.boxes;
     }
@@ -1572,7 +1575,10 @@ export class Mirror2 {
         }
         if (this.empty(stream, source)) await this.askWheel(stream, world);
       }
-      if (!leavingSource && this.isLeaving(tab, world)) leavingSource = true;
+      if (!leavingSource && this.isLeaving(tab, world)) {
+        leavingSource = true;
+        if (source?.sheets?.length || source?.childSheets?.length) stream.leavingNeedsResync = true;
+      }
       // If a long-poll woke with a focus/selection-only change during an active click hold, finish the hold.
       if (!leavingSource && !this.empty(stream, source)) await holdPressed();
       yielded = !leavingSource && yieldable && stream.regionWaiting > 0 && !reset && !resources.length && this.empty(stream, source) && !this.sheetsDue(stream) && Date.now() < deadline && stream.hurry === hurry && !moved();

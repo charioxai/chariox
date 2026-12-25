@@ -667,13 +667,15 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     const INTERACTIVE_BOX_ROLES = /^(?:button|checkbox|radio|textbox|combobox|searchbox|link|menuitem|option|switch|tab|slider|spinbutton)$/i;
     const isInteractiveBox = node => {
       if (!node || node.nodeType !== 1 || !node.isConnected || secretElement(node) || insideMask(node)) return false;
-      if (node === document.documentElement || node === document.body) return true;
       if (INTERACTIVE_BOX_TAGS.has(node.localName) || node.isContentEditable || typeof node.onclick === 'function') return true;
       const role = node.getAttribute?.('role');
       if (role && INTERACTIVE_BOX_ROLES.test(role)) return true;
       const ti = node.getAttribute?.('tabindex');
-      if (ti !== null && ti !== '' && ti !== '-1') return true;
-      return node.scrollHeight > node.clientHeight + 1 || node.scrollWidth > node.clientWidth + 1;
+      return ti !== null && ti !== '' && ti !== '-1';
+    };
+    const isScrollBox = node => {
+      if (!node || node.nodeType !== 1 || !node.isConnected || secretElement(node) || insideMask(node)) return false;
+      return node === document.documentElement || node === document.body || node.scrollHeight > node.clientHeight + 1 || node.scrollWidth > node.clientWidth + 1;
     };
     const collectBoxes = idList => {
       const out = {};
@@ -682,10 +684,16 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       for (const nodeId of idList) {
         if (count >= 1024) break;
         const node = nodes.get(nodeId);
-        if (!node || kindOf.get(nodeId) === 'mask' || !isInteractiveBox(node)) continue;
+        if (!node || kindOf.get(nodeId) === 'mask') continue;
+        const interactive = isInteractiveBox(node);
+        const scrollOnly = !interactive && isScrollBox(node);
+        if (!interactive && !scrollOnly) continue;
         const [bx, by, w, h] = topBox(node);
         if (!(w > 0 && h > 0)) continue;
-        out[nodeId] = [Math.round((bx + sx) * 10) / 10, Math.round((by + sy) * 10) / 10, Math.round(w * 10) / 10, Math.round(h * 10) / 10];
+        // 4-tuple: interactive control box; 5-tuple (trailing 1): scroll-only container box.
+        out[nodeId] = scrollOnly
+          ? [Math.round((bx + sx) * 10) / 10, Math.round((by + sy) * 10) / 10, Math.round(w * 10) / 10, Math.round(h * 10) / 10, 1]
+          : [Math.round((bx + sx) * 10) / 10, Math.round((by + sy) * 10) / 10, Math.round(w * 10) / 10, Math.round(h * 10) / 10];
         count++;
       }
       return count ? out : undefined;

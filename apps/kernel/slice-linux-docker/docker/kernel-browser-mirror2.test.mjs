@@ -8323,11 +8323,11 @@ test('Rows 1667/1768 review F5/F6: leaving cache misses never fall through to Ru
   const stream = {
     id: 's', wire: 2, tab_id: 't', scope: 'viewer', issued: 2, resetAt: 1, document_id: 'D1', policy,
     world: { connection: conn, sessionId: 'S1', ref: 'obs', frame: { loaderId: 'D1' } },
-    leavingBoxes: new Map([['n10', [10, 20, 120, 30]]]),
-    nodeParents: new Map([['n11', 'n10']]),
+    leavingBoxes: new Map([['n10', [10, 20, 120, 30]], ['n1', [0, 0, 1280, 720, 1]]]),
+    nodeParents: new Map([['n11', 'n10'], ['n404', 'n1']]),
     maskedNodes: new Set(['n99']),
     lastFocused: 'n5', sentScroll: [0, 0],
-    copies: [], introduced: new Map([['n10', 1], ['n5', 1], ['n404', 1]]), identity: new Map(),
+    copies: [], introduced: new Map([['n10', 1], ['n5', 1], ['n404', 1], ['n1', 1]]), identity: new Map(),
     attrSequence: new Map(), clickSequence: new Map(),
     frames: new Map(), frameSlots: new Map(), frameSlot: 0,
   };
@@ -8335,10 +8335,12 @@ test('Rows 1667/1768 review F5/F6: leaving cache misses never fall through to Ru
   let evalCalls = 0;
   mirror.evaluate = async () => { evalCalls++; throw new Error('must not evaluate while leaving'); };
 
-  // F5: uncached click / scroll / right-click / cross-origin iframe / masked node report canResolveLeaving=false and never call Runtime.evaluate.
+  // F5/r2-F2: uncached click / focus / text whose ancestor is a scroll-only container (body/html, box[4]===1) must NOT match the container midpoint; scroll MAY use scroll-only containers.
   assert.equal(mirror.canResolveLeaving({ tab_id: 't', input: { kind: 'mirror', subscription_id: 's', action: { kind: 'click', node_id: 'n404', x: 5, y: 5 } } }), false);
+  assert.equal(mirror.canResolveLeaving({ tab_id: 't', input: { kind: 'mirror', subscription_id: 's', action: { kind: 'focus', node_id: 'n404' } } }), false);
   assert.equal(mirror.canResolveLeaving({ tab_id: 't', input: { kind: 'mirror', subscription_id: 's', action: { kind: 'click', node_id: 'n10', button: 'right', x: 5, y: 5 } } }), false);
-  assert.equal(mirror.canResolveLeaving({ tab_id: 't', input: { kind: 'mirror', subscription_id: 's', action: { kind: 'scroll', node_id: 'n404', x: 5, y: 5, delta_x: 0, delta_y: 40 } } }), false);
+  assert.equal(mirror.canResolveLeaving({ tab_id: 't', input: { kind: 'mirror', subscription_id: 's', action: { kind: 'scroll', node_id: 'n404', x: 5, y: 5, delta_x: 0, delta_y: 40 } } }), true);
+  assert.equal(mirror.canResolveLeaving({ tab_id: 't', input: { kind: 'mirror', subscription_id: 's', action: { kind: 'scroll', node_id: 'n999', x: 5, y: 5, delta_x: 0, delta_y: 40 } } }), false);
   assert.equal(mirror.canResolveLeaving({ tab_id: 't', input: { kind: 'mirror', subscription_id: 's', action: { kind: 'click', node_id: 'n99', x: 5, y: 5 } } }), false);
   await assert.rejects(
     mirror.resolveInput(stream, tab, { subscription_id: 's', generation: 1, sequence: 1, action: { kind: 'click', node_id: 'n404', x: 5, y: 5 } }, 'viewer'),
