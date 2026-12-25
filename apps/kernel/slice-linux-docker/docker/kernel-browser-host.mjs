@@ -98,9 +98,8 @@ const TAB_LIMIT = 128;
 const HUMAN_NAVIGATE_TIMEOUT_MS = 250;
 // Row 1835: how long one question to a leaving page may stay open before non-Input.* actions (scroll_to, set, selection) park.
 const LEAVING_PROBE_MS = 250;
-// Rows 1667 & 1768: Chrome still executes Input.* live on the shown document while a slow next page waits for headers.
-const LIVE_LEAVING_KINDS = new Set(['click', 'focus', 'blur', 'key', 'text', 'scroll', 'move', 'leave']);
-const liveWhileLeaving = command => command.input?.kind === 'mirror' && LIVE_LEAVING_KINDS.has(command.input.action?.kind);
+// Rows 1667 & 1768: Chrome still executes Input.* live on the shown document while a slow next page waits for headers,
+// when the mirror stream can resolve the target from cached geometry without Runtime.evaluate.
 // A Tab the person types or clicks in is theirs until they have been idle this long (an agent's input to it waits).
 export const PERSON_IDLE_MS = 2000;
 // B3: a viewer's hover move or leave (no button) is the person's pointer, not the person acting in the Tab.
@@ -1912,9 +1911,9 @@ export class KernelBrowserHost {
     const acting = !person && typeof command.tab_id === 'string' && ['input', 'navigate', 'snapshot', 'screenshot', 'save', 'wait', 'resize'].includes(command.op) ? command.tab_id : null;
     if (acting) this.noteAgentBusy(acting, 1);
     try {
-      // Rows 1667 & 1768: clicks, keys, typing, focus and wheel go live to the still-shown document via Input.*.
-      // Row 1835: scroll_to, set and selection need Runtime.evaluate, so they wait in busyInputs until the page answers or moves.
-      if (command.op === 'input' && person && !liveWhileLeaving(command) && await this.leaving(command)) {
+      // Rows 1667 & 1768: clicks, keys, typing, focus and wheel that resolve from cached geometry go live via Input.*.
+      // Cache misses, right-clicks, cross-origin iframes, scroll_to, set and selection park in busyInputs without blocking the host barrier.
+      if (command.op === 'input' && person && !this.mirror?.canResolveLeaving?.(command) && await this.leaving(command)) {
         this.timing('busy_input_page_leaving', timestamp());
         return this.busyInputs.hold(command.observed_by ?? "adapter", command, options);
       }

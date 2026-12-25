@@ -647,12 +647,19 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         pushTimer = setTimeout(() => {
           pushTimer = 0;
           if (waiters.length || !snapshotted || !changed(true)) return;
+          const notifyResync = () => {
+            overflow = true;
+            try { globalThis.__charioxMirror2Push(JSON.stringify({ id: String(streamId), copy: copyNumber, resync: true })); } catch {}
+          };
           try {
             const delta = drain(true);
-            if (delta.resync) return;
-            const payload = JSON.stringify({ id: String(streamId), delta });
+            if (delta.resync) { notifyResync(); return; }
+            const payload = JSON.stringify({ id: String(streamId), copy: copyNumber, delta });
             if (payload.length <= 262_144) globalThis.__charioxMirror2Push(payload);
-          } catch {}
+            else notifyResync();
+          } catch {
+            notifyResync();
+          }
         }, 25);
       }
     };
@@ -660,18 +667,20 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     const INTERACTIVE_BOX_ROLES = /^(?:button|checkbox|radio|textbox|combobox|searchbox|link|menuitem|option|switch|tab|slider|spinbutton)$/i;
     const isInteractiveBox = node => {
       if (!node || node.nodeType !== 1 || !node.isConnected || secretElement(node) || insideMask(node)) return false;
+      if (node === document.documentElement || node === document.body) return true;
       if (INTERACTIVE_BOX_TAGS.has(node.localName) || node.isContentEditable || typeof node.onclick === 'function') return true;
       const role = node.getAttribute?.('role');
       if (role && INTERACTIVE_BOX_ROLES.test(role)) return true;
       const ti = node.getAttribute?.('tabindex');
-      return ti !== null && ti !== '' && ti !== '-1';
+      if (ti !== null && ti !== '' && ti !== '-1') return true;
+      return node.scrollHeight > node.clientHeight + 1 || node.scrollWidth > node.clientWidth + 1;
     };
     const collectBoxes = idList => {
       const out = {};
       let count = 0;
       const sx = scrollX, sy = scrollY;
       for (const nodeId of idList) {
-        if (count >= 512) break;
+        if (count >= 1024) break;
         const node = nodes.get(nodeId);
         if (!node || kindOf.get(nodeId) === 'mask' || !isInteractiveBox(node)) continue;
         const [bx, by, w, h] = topBox(node);

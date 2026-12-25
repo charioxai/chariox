@@ -631,16 +631,87 @@ export class Mirror2 {
     const tab = this.host.tabs?.get(stream.tab_id);
     const liveDoc = tab && this.host.browser?.documentIdsByTarget?.get(tab.target_id);
     if (liveDoc && stream.document_id && liveDoc !== stream.document_id) return;
+    const copy = Number.isInteger(parsed.copy) ? parsed.copy : null;
+    if (copy !== null && Number.isInteger(stream.snapshotCopy) && copy < stream.snapshotCopy) return;
+    const markResync = () => {
+      stream.pushedDeltas = [];
+      if (tab && this.isLeaving(tab, stream.world)) stream.leavingNeedsResync = true;
+      else stream.resetAt = Math.max(stream.resetAt ?? 0, (stream.issued ?? 0) + 1);
+      const wake = stream.pushWake; stream.pushWake = null; wake?.();
+    };
+    if (parsed.resync === true) { markResync(); return; }
     const delta = parsed.delta && typeof parsed.delta === 'object' ? unpackObserverSheets(parsed.delta) : null;
-    if (!delta || delta.resync) return;
+    if (!delta || delta.resync) { markResync(); return; }
     this.recordLeavingGeometry(stream, false, delta);
     const list = stream.pushedDeltas ??= [];
-    if (list.length < 64) list.push(delta);
+    if (list.length >= 64) { markResync(); return; }
+    list.push({ copy, delta });
     const wake = stream.pushWake; stream.pushWake = null; wake?.();
   }
   isLeaving(tab, world) {
     const browser = this.host.browser;
     return Boolean(world && browser?.leavingPage?.(tab.target_id, world.connection, world.sessionId) && (!browser.arrivingTargets || browser.arrivingTargets.has(tab.target_id)));
+  }
+  cachedLeavingBox(stream, nodeId) {
+    for (let id = nodeId, depth = 0; id && depth < 16; depth++, id = stream.nodeParents?.get(id)) {
+      if (stream.maskedNodes?.has(id)) return null;
+      const box = stream.leavingBoxes?.get(id);
+      if (box) return { box, direct: id === nodeId };
+    }
+    return null;
+  }
+  leavingBoxPoint(stream, tab, found, reqX, reqY) {
+    const [sx, sy] = stream.sentScroll ?? [0, 0];
+    const bx = found.box[0] - sx, by = found.box[1] - sy, width = found.box[2], height = found.box[3];
+    if (!(width > 0 && height > 0)) return null;
+    const ox = found.direct && Number.isFinite(reqX) ? Math.min(Math.max(reqX, 0.5), width - 0.5) : width / 2;
+    const oy = found.direct && Number.isFinite(reqY) ? Math.min(Math.max(reqY, 0.5), height - 0.5) : height / 2;
+    const x = Math.floor(bx + ox), y = Math.floor(by + oy);
+    const { width: pageW, height: pageH } = this.host.pageSize(tab.tab_id);
+    return x >= 0 && y >= 0 && x < pageW && y < pageH ? { x, y } : null;
+  }
+  resolveLeavingAction(stream, tab, action) {
+    if (!stream || !tab || !action || typeof action !== 'object') return null;
+    if (action.kind === 'leave') return { kind: 'leave' };
+    if (action.kind === 'move') return { kind: 'move' };
+    if (action.kind === 'blur') return { kind: 'blur' };
+    if (action.kind === 'key') return { kind: 'key', key: action.key };
+    if (action.kind === 'text') {
+      if (!action.node_id || action.node_id === stream.lastFocused) return { kind: 'text', text: action.text };
+      if (slotOf(action.node_id)) return null;
+      const found = this.cachedLeavingBox(stream, action.node_id);
+      const pt = found && this.leavingBoxPoint(stream, tab, found, found.box[2] - 2, found.box[3] / 2);
+      return pt ? { kind: 'text_click', pt, nodeId: action.node_id, text: action.text } : null;
+    }
+    if (action.kind === 'click') {
+      if (action.button === 'right' || slotOf(action.node_id)) return null;
+      const found = this.cachedLeavingBox(stream, action.node_id);
+      const pt = found && this.leavingBoxPoint(stream, tab, found, action.x, action.y);
+      return pt ? { kind: 'click', pt, nodeId: action.node_id, button: action.button } : null;
+    }
+    if (action.kind === 'focus') {
+      if (slotOf(action.node_id)) return null;
+      if (action.node_id === stream.lastFocused) return { kind: 'focus_noop' };
+      const found = this.cachedLeavingBox(stream, action.node_id);
+      const pt = found && this.leavingBoxPoint(stream, tab, found, found.box[2] - 2, found.box[3] / 2);
+      return pt ? { kind: 'focus_click', pt, nodeId: action.node_id } : null;
+    }
+    if (action.kind === 'scroll') {
+      if (slotOf(action.node_id) || !Number.isInteger(action.delta_x) || !Number.isInteger(action.delta_y)) return null;
+      const found = this.cachedLeavingBox(stream, action.node_id);
+      const pt = found && this.leavingBoxPoint(stream, tab, found, action.x, action.y);
+      return pt ? { kind: 'scroll', pt, delta_x: action.delta_x, delta_y: action.delta_y } : null;
+    }
+    return null;
+  }
+  canResolveLeaving(command) {
+    const input = command?.input;
+    if (input?.kind !== 'mirror' || !input.action) return false;
+    const stream = this.service.streams.get(input.subscription_id);
+    if (!stream || stream.wire !== 2 || stream.disposed || stream.tab_id !== command.tab_id) return false;
+    const tab = this.host.tabs?.get(command.tab_id);
+    if (!tab) return false;
+    return this.resolveLeavingAction(stream, tab, input.action) !== null;
   }
   recordLeavingGeometry(stream, reset, source) {
     if (reset || !stream.leavingBoxes) { stream.leavingBoxes = new Map(); stream.nodeParents = new Map(); stream.maskedNodes = new Set(); }
@@ -660,10 +731,40 @@ export class Mirror2 {
   }
   takePushedDeltas(stream) {
     if (!stream.pushedDeltas?.length) return null;
-    const list = stream.pushedDeltas.splice(0);
-    let merged = list[0];
-    for (let i = 1; i < list.length; i++) merged = this.merge(merged, list[i]);
+    const minCopy = Number.isInteger(stream.snapshotCopy) ? stream.snapshotCopy : null;
+    const list = stream.pushedDeltas.splice(0).filter(entry => minCopy === null || !Number.isInteger(entry.copy) || entry.copy >= minCopy);
+    if (!list.length) return null;
+    let merged = list[0].delta;
+    for (let i = 1; i < list.length; i++) merged = this.merge(merged, list[i].delta);
     return merged;
+  }
+  adoptLeavingPushed(stream, pushed) {
+    if (typeof pushed.title === 'string') {
+      if (stream.title !== undefined && pushed.title !== stream.title) this.host.stateSignal?.notify();
+      stream.title = pushed.title;
+    }
+    const ops = [];
+    let needsResyncAfterLeave = Boolean(pushed.sheets?.length || pushed.childSheets?.length || pushed.closed_candidates);
+    for (const op of pushed.ops ?? []) {
+      if (op.op === 'scroll') {
+        stream.scrollEpoch = (stream.scrollEpoch ?? 0) + 1;
+        if (stream.ownScrolls.get(op.id) === JSON.stringify(op.scroll)) continue;
+        if (stream.hasOpaque) { stream.movedAt = Date.now(); stream.scrollTilesPending = true; }
+      }
+      if (op.op === 'children' && op.nodes?.some?.(r => r.foreign)) needsResyncAfterLeave = true;
+      ops.push(op);
+    }
+    const projected = this.frames.project(stream, {
+      ...pushed,
+      ops: this.viewerOps(stream, ops),
+      sheets: [],
+      childSheets: [],
+      resources: [...(pushed.resources ?? [])],
+      changed: pushed.changed ?? [],
+    });
+    this.register(stream, projected);
+    if (needsResyncAfterLeave) stream.leavingNeedsResync = true;
+    return projected;
   }
   quietLeavingSource(stream) {
     const parsed = (name, fallback) => { try { return stream.header?.[name] !== undefined ? JSON.parse(stream.header[name]) : fallback; } catch { return fallback; } };
@@ -1210,7 +1311,7 @@ export class Mirror2 {
       stream.pageWheel = false; stream.wheelNodes = new Set(); stream.sentWheelNodes = new Set(); stream.wheelEligible = new Set();
       stream.scrollEpoch = 0; stream.nearStamp = null; stream.shownStamp = null; stream.pageScroll = undefined;
       stream.hasOpaque = false; stream.scrollTilesPending = false;
-      stream.pushedDeltas = []; stream.leavingBoxes = new Map(); stream.nodeParents = new Map(); stream.maskedNodes = new Set(); stream.lastFocused = null;
+      stream.pushedDeltas = []; stream.leavingNeedsResync = false; stream.leavingBoxes = new Map(); stream.nodeParents = new Map(); stream.maskedNodes = new Set(); stream.lastFocused = null;
     }
     // Rebased ids/keys bound the frame slot; a long session re-snapshots instead.
     if (stream.frameSlot >= 900) reset = true;
@@ -1243,6 +1344,7 @@ export class Mirror2 {
         // before touching the observer, including resyncs found during drain.
         // If cancelled, resetAt > issued forces the next credit to rebuild.
         stream.resetAt = stream.issued + 1;
+        stream.pushedDeltas = []; stream.leavingNeedsResync = false;
         stream.ownScrolls.clear(); stream.ownRootTarget = null; stream.reconciledScrolls?.clear(); stream.frames.clear(); stream.frameSlots.clear(); stream.frameSlot = 0; stream.pageScroll = undefined;
         for (const [key, entry] of stream.resources) if (entry.slot) stream.resources.delete(key); else if (!entry.sent || entry.sentAt > (stream.acked ?? 0)) { entry.sent = false; entry.offset = 0; }
         if (world.snapshotPending?.policy !== policy) await this.protectTargets(world, tab, maskPolicy(stream, policy), '', patience);
@@ -1254,6 +1356,9 @@ export class Mirror2 {
         if (snap.resync) return snap;
         this.recordLeavingGeometry(stream, true, snap);
         stream.snapshotCopy = snap.copy;
+        if (stream.pushedDeltas?.length) {
+          stream.pushedDeltas = stream.pushedDeltas.filter(entry => !Number.isInteger(entry.copy) || entry.copy >= snap.copy);
+        }
         // Who takes the wheel is asked now and reaches the viewer with this copy or right after it: the copy does not wait for it.
         this.askWheelBackground(stream, world, true);
         // The sheets and the closed roots with the child frames do not depend on each other: they overlap, as they cost the page's
@@ -1282,6 +1387,7 @@ export class Mirror2 {
         this.opaque(snap.nodes, frames.opaque);
         return this.frames.project(stream, { ...snap, sheets: [], nodes: [...snap.nodes, ...frames.records], ops: this.viewerOps(stream, [...(snap.ops ?? []), ...frames.ops, ...(frames.sheetOps ?? []), ...sheetOps]), resources: [...snap.resources, ...(frames.resources ?? [])] });
       }
+      if (stream.leavingNeedsResync) { stream.leavingNeedsResync = false; stream.pushedDeltas = []; return { resync: 'leaving_resync' }; }
       const pushed = this.takePushedDeltas(stream);
       const liveDelta = await drain();
       if (liveDelta?.resync) return processDelta(liveDelta);
@@ -1368,7 +1474,7 @@ export class Mirror2 {
           const pushed = this.takePushedDeltas(stream);
           if (pushed) {
             leavingSource = true;
-            source = this.frames.project(stream, { ...pushed, ops: this.viewerOps(stream, pushed.ops ?? []), sheets: [], childSheets: [], resources: [], changed: pushed.changed ?? [] });
+            source = this.adoptLeavingPushed(stream, pushed);
             break;
           }
           if (!this.isLeaving(tab, world)) break;
@@ -1426,7 +1532,7 @@ export class Mirror2 {
           const pushed = this.takePushedDeltas(stream);
           if (pushed) {
             leavingSource = true;
-            source = this.frames.project(stream, { ...pushed, ops: this.viewerOps(stream, pushed.ops ?? []), sheets: [], childSheets: [], resources: [], changed: pushed.changed ?? [] });
+            source = this.adoptLeavingPushed(stream, pushed);
             break;
           }
           let timer;
@@ -1466,6 +1572,7 @@ export class Mirror2 {
         }
         if (this.empty(stream, source)) await this.askWheel(stream, world);
       }
+      if (!leavingSource && this.isLeaving(tab, world)) leavingSource = true;
       // If a long-poll woke with a focus/selection-only change during an active click hold, finish the hold.
       if (!leavingSource && !this.empty(stream, source)) await holdPressed();
       yielded = !leavingSource && yieldable && stream.regionWaiting > 0 && !reset && !resources.length && this.empty(stream, source) && !this.sheetsDue(stream) && Date.now() < deadline && stream.hurry === hurry && !moved();
@@ -2586,67 +2693,42 @@ export class Mirror2 {
     // Input.* actions from cached interactive geometry with strict document/epoch fences so nothing leaks to D2.
     if (this.isLeaving(tab, world)) {
       const guard = async () => { assertEpoch(); await assertDoc(); assertNotCancelled(signal); };
-      const cachedBox = nodeId => {
-        for (let id = nodeId, depth = 0; id && depth < 16; depth++, id = stream.nodeParents?.get(id)) {
-          if (stream.maskedNodes?.has(id)) return null;
-          const box = stream.leavingBoxes?.get(id);
-          if (box) return { box, direct: id === nodeId };
-        }
-        return null;
-      };
-      const boxPoint = (found, reqX, reqY) => {
-        const [sx, sy] = stream.sentScroll ?? [0, 0];
-        const bx = found.box[0] - sx, by = found.box[1] - sy, width = found.box[2], height = found.box[3];
-        if (!(width > 0 && height > 0)) return null;
-        const ox = found.direct && Number.isFinite(reqX) ? Math.min(Math.max(reqX, 0.5), width - 0.5) : width / 2;
-        const oy = found.direct && Number.isFinite(reqY) ? Math.min(Math.max(reqY, 0.5), height - 0.5) : height / 2;
-        const x = Math.floor(bx + ox), y = Math.floor(by + oy);
-        const { width: pageW, height: pageH } = this.host.pageSize(tab.tab_id);
-        return x >= 0 && y >= 0 && x < pageW && y < pageH ? { x, y } : null;
-      };
-      if (action.kind === 'leave') return { input: { kind: 'leave' }, fenced: true, visible: true, resumeFocus: false, leaving: true, guard };
-      if (action.kind === 'move') return { perform: async () => {}, fenced: true, visible: true, resumeFocus: false, leaving: true, guard };
-      if (action.kind === 'key') {
-        const chord = MIRROR_CHORDS.get(action.key);
-        return { input: chord ? { kind: 'key', ...chord } : { kind: 'key', key: action.key }, fenced: true, visible: true, resumeFocus: false, leaving: true, guard };
+      const plan = this.resolveLeavingAction(stream, tab, action);
+      // Never fall through to Runtime.evaluate while leaving (that would stall the host barrier for 5 s).
+      // Signal busy so BusyInputQueue parks cache misses cleanly without blocking other tabs or typing into the wrong element.
+      if (!plan) throw Object.assign(new Error('leaving page target unavailable'), { code: 'browser_cdp_timeout' });
+      if (plan.kind === 'leave') return { input: { kind: 'leave' }, fenced: true, visible: true, resumeFocus: false, leaving: true, guard };
+      if (plan.kind === 'move' || plan.kind === 'blur' || plan.kind === 'focus_noop') {
+        return { perform: async () => {}, fenced: true, visible: true, resumeFocus: false, leaving: true, guard };
       }
-      if (action.kind === 'text') {
-        if (!action.node_id || action.node_id === stream.lastFocused) {
-          return { input: { kind: 'text', text: action.text }, fenced: true, visible: true, resumeFocus: false, leaving: true, guard };
-        }
-        if (!slotOf(action.node_id)) {
-          const found = cachedBox(action.node_id), pt = found && boxPoint(found, found.box[2] - 2, found.box[3] / 2);
-          if (pt) return {
-            fenced: true, visible: true, resumeFocus: false, leaving: true, guard,
-            perform: async send => {
-              await send('Input.dispatchMouseEvent', { type: 'mousePressed', x: pt.x, y: pt.y, button: 'left', clickCount: 1 });
-              await send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: pt.x, y: pt.y, button: 'left', clickCount: 1 });
-              stream.lastFocused = action.node_id;
-              return send('Input.insertText', { text: action.text });
-            },
-          };
-        }
-        return { input: { kind: 'text', text: action.text }, fenced: true, visible: true, resumeFocus: false, leaving: true, guard };
+      if (plan.kind === 'key') {
+        const chord = MIRROR_CHORDS.get(plan.key);
+        return { input: chord ? { kind: 'key', ...chord } : { kind: 'key', key: plan.key }, fenced: true, visible: true, resumeFocus: false, leaving: true, guard };
       }
-      if (action.kind === 'click' && action.button !== 'right' && !slotOf(action.node_id)) {
-        const found = cachedBox(action.node_id), pt = found && boxPoint(found, action.x, action.y);
-        if (pt) {
-          stream.lastFocused = action.node_id;
-          return { input: { kind: 'click', ...pt, ...(action.button === 'middle' ? { button: 'middle' } : {}) }, fenced: true, visible: true, resumeFocus: false, leaving: true, guard };
-        }
+      if (plan.kind === 'text') {
+        return { input: { kind: 'text', text: plan.text }, fenced: true, visible: true, resumeFocus: false, leaving: true, guard };
       }
-      if (action.kind === 'focus' && !slotOf(action.node_id)) {
-        if (action.node_id === stream.lastFocused) return { perform: async () => {}, fenced: true, visible: true, resumeFocus: false, leaving: true, guard };
-        const found = cachedBox(action.node_id), pt = found && boxPoint(found, found.box[2] - 2, found.box[3] / 2);
-        if (pt) {
-          stream.lastFocused = action.node_id;
-          return { input: { kind: 'click', ...pt }, fenced: true, visible: true, resumeFocus: false, leaving: true, guard };
-        }
+      if (plan.kind === 'text_click') {
+        return {
+          input: { kind: 'click', ...plan.pt },
+          fenced: true, visible: true, resumeFocus: false, leaving: true, guard,
+          after: async () => {
+            await guard();
+            stream.lastFocused = plan.nodeId;
+            await world.connection.send('Input.insertText', { text: plan.text }, world.sessionId);
+          },
+        };
       }
-      if (action.kind === 'blur') return { perform: async () => {}, fenced: true, visible: true, resumeFocus: false, leaving: true, guard };
-      if (action.kind === 'scroll' && !slotOf(action.node_id) && Number.isInteger(action.delta_x) && Number.isInteger(action.delta_y)) {
-        const found = cachedBox(action.node_id), pt = found && boxPoint(found, action.x, action.y);
-        if (pt) return { input: { kind: 'scroll', ...pt, delta_x: action.delta_x, delta_y: action.delta_y }, fenced: true, visible: true, resumeFocus: false, leaving: true, guard };
+      if (plan.kind === 'click') {
+        stream.lastFocused = plan.nodeId;
+        return { input: { kind: 'click', ...plan.pt, ...(plan.button === 'middle' ? { button: 'middle' } : {}) }, fenced: true, visible: true, resumeFocus: false, leaving: true, guard };
+      }
+      if (plan.kind === 'focus_click') {
+        stream.lastFocused = plan.nodeId;
+        return { input: { kind: 'click', ...plan.pt }, fenced: true, visible: true, resumeFocus: false, leaving: true, guard };
+      }
+      if (plan.kind === 'scroll') {
+        return { input: { kind: 'scroll', ...plan.pt, delta_x: plan.delta_x, delta_y: plan.delta_y }, fenced: true, visible: true, resumeFocus: false, leaving: true, guard };
       }
     }
     const call = async expression => { assertNotCancelled(signal); assertEpoch(); await assertDoc(); assertEpoch(); const value = await this.evaluate(world, expression).catch(translateStale); assertEpoch(); return value; };
