@@ -282,6 +282,13 @@ async fn offload_job_return_keeps_the_home_copys_read_and_write_bits() {
     }
 }
 
+/// Snapshot of the kernel's job record and return plan read from disk just before `ExecOpenJob`
+/// is sent to the worker, outside the agent sandbox.
+pub(super) struct OpenSnapshot {
+    pub(super) record: Option<String>,
+    pub(super) plan_exists: bool,
+}
+
 /// Fails one artifact read as a relay outage would, until it is disarmed.
 pub(super) struct Outage {
     worker: Arc<Worker>,
@@ -291,6 +298,10 @@ pub(super) struct Outage {
     pub(super) down: std::sync::atomic::AtomicBool,
     /// Opening the command fails, as when the worker refuses it.
     pub(super) open_down: std::sync::atomic::AtomicBool,
+    /// Optional `(record_path, plan_path)` to read right before `ExecOpenJob` opens.
+    pub(super) observe_open: std::sync::Mutex<Option<(PathBuf, PathBuf)>>,
+    /// Snapshots recorded on each `ExecOpenJob` when `observe_open` is set.
+    pub(super) observed_open: std::sync::Mutex<Vec<OpenSnapshot>>,
 }
 impl GrantedSend for Outage {
     fn send<'a>(
@@ -298,17 +309,29 @@ impl GrantedSend for Outage {
         id: String,
         request: &'a LocalDaemonRequest,
     ) -> crate::room_exec::gateway_placement::SendFuture<'a> {
-        if self.open_down.load(std::sync::atomic::Ordering::SeqCst)
-            && matches!(request, LocalDaemonRequest::RunCommand(room) if matches!(room.operation, crate::local::RunCommandOperation::ExecOpenJob { .. }))
+        if matches!(request, LocalDaemonRequest::RunCommand(room) if matches!(room.operation, crate::local::RunCommandOperation::ExecOpenJob { .. }))
         {
-            return Box::pin(async {
-                Err(crate::runtime::kernel_gateway::GatewayError::Remote {
-                    name: "worker".into(),
-                    code: "open_refused".into(),
-                    message: "the worker refused the command".into(),
-                    retryable: false,
-                })
-            });
+            let paths = self.observe_open.lock().expect("observe_open lock").clone();
+            if let Some((record_path, plan_path)) = paths {
+                let snapshot = OpenSnapshot {
+                    record: std::fs::read_to_string(&record_path).ok(),
+                    plan_exists: plan_path.is_file(),
+                };
+                self.observed_open
+                    .lock()
+                    .expect("observed_open lock")
+                    .push(snapshot);
+            }
+            if self.open_down.load(std::sync::atomic::Ordering::SeqCst) {
+                return Box::pin(async {
+                    Err(crate::runtime::kernel_gateway::GatewayError::Remote {
+                        name: "worker".into(),
+                        code: "open_refused".into(),
+                        message: "the worker refused the command".into(),
+                        retryable: false,
+                    })
+                });
+            }
         }
         if self.down.load(std::sync::atomic::Ordering::SeqCst)
             || (self.cut.load(std::sync::atomic::Ordering::SeqCst)
@@ -376,6 +399,8 @@ pub(super) async fn prepared(script: &str, outputs: &[&str]) -> Prepared {
         cut: true.into(),
         down: false.into(),
         open_down: false.into(),
+        observe_open: std::sync::Mutex::new(None),
+        observed_open: std::sync::Mutex::new(Vec::new()),
     });
     let started = state
         .dispatch_job_tool(
@@ -562,19 +587,11 @@ pub(super) fn job_state_path(state: &KernelRuntimeState, relative: &str) -> Path
 
 #[tokio::test]
 async fn offload_job_has_its_return_plan_and_worker_hold_saved_before_the_command_runs() {
-    let probe = crate::test_support::TestWorktree::new("offload-plan-probe");
-    let marker = probe.path().join("marker");
     let mut job = prepared("true", &[]).await;
     let id = job.record.job_id.clone();
     let record = job_state_path(&job.state, &format!("{id}.json"));
     let plan = job_state_path(&job.state, &format!("{id}/return.json"));
-    job.record.request.command = JobCommand::Argv(vec![
-        "/bin/sh".into(),
-        "-c".into(),
-        format!(
-            "grep -Eq '\"remote\":(\"Planned\"|[{{]\"Running\")' {record:?} && test -f {plan:?} && printf kept > {marker:?}"
-        ),
-    ]);
+    *job.outage.observe_open.lock().expect("observe_open lock") = Some((record, plan));
     job.outage
         .cut
         .store(false, std::sync::atomic::Ordering::SeqCst);
@@ -588,10 +605,27 @@ async fn offload_job_has_its_return_plan_and_worker_hold_saved_before_the_comman
     .await;
     job.run().await.unwrap();
     release.await.unwrap();
+    let observed = job.outage.observed_open.lock().expect("observed_open lock");
     assert_eq!(
-        std::fs::read(&marker).unwrap_or_default(),
-        b"kept",
-        "the command ran before the job's file return was recoverable"
+        observed.len(),
+        1,
+        "expected ExecOpenJob to be sent once before the command runs"
+    );
+    let snapshot = &observed[0];
+    assert!(
+        snapshot.plan_exists,
+        "return.json was not saved before ExecOpenJob opened"
+    );
+    let record_text = snapshot
+        .record
+        .as_deref()
+        .expect("job record json must exist before ExecOpenJob opens");
+    let parsed: serde_json::Value =
+        serde_json::from_str(record_text).expect("job record json must be valid JSON");
+    let remote = &parsed["remote"];
+    assert!(
+        *remote == serde_json::json!("Planned") || remote.get("Running").is_some(),
+        "expected saved remote state to be Planned or Running before ExecOpenJob opened, got {remote}"
     );
 }
 
