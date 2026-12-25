@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 // MP-07 / MP-11: signed synthetic fixtures. Private test signing keys stay in memory.
 import { createHash, generateKeyPairSync, sign } from "node:crypto"
 import { chmod, lstat, mkdir, readFile, readdir, writeFile } from "node:fs/promises"
@@ -40,7 +42,11 @@ export async function createFixture(dir, chosenKernelBytes) {
     ["deploy/local-linux/chariox-docker-admission-locks.service", "../../../deploy/local-linux/chariox-docker-admission-locks.service"],
     ...["chariox-data-volume-admission.mjs", "slice-data-volume-device.mjs", "slice-data-volume-protected-io.mjs", "slice-disk-quota-xfs-readback.mjs"].map(p => [`apps/kernel/slice-linux-docker/${p}`, `../../kernel/slice-linux-docker/${p}`]),
   ]) await put(root, `${context}/${path}`, await readFile(new URL(source, import.meta.url)))
-  const attestation = Buffer.from(JSON.stringify({ schemaVersion: 1, sourceCommit, sourceTree, target: "x86_64-unknown-linux-gnu", artifacts: ["chariox-kernel", "chariox-managed-bootstrap", "chariox-relay"].map(name => ({ name, sha256: sha(name === "chariox-kernel" && kernelBytes ? kernelBytes : bytes) })) }))
+  const apps = "usr/local/share/chariox/apps"
+  await put(root, `${apps}/com.chariox.mail.chariox-app`, bytes)
+  await put(root, `${apps}/com.chariox.mail.publisher.json`, Buffer.from("{}\n"))
+  const appsDigest = await treeHash(join(root, apps))
+  const attestation = Buffer.from(JSON.stringify({ schemaVersion: 1, sourceCommit, sourceTree, target: "x86_64-unknown-linux-gnu", artifacts: ["chariox-kernel", "chariox-managed-bootstrap", "chariox-relay"].map(name => ({ name, sha256: sha(name === "chariox-kernel" && kernelBytes ? kernelBytes : bytes) })).concat({ name: "chariox-builtin-apps", sha256: appsDigest }) }))
   const specs = [
     ["chariox-kernel", "/usr/local/bin/chariox-kernel", kernelBytes ?? bytes, 0o755],
     ["chariox-managed-bootstrap", "/usr/local/bin/chariox-managed-bootstrap", bytes, 0o755],
@@ -60,6 +66,7 @@ export async function createFixture(dir, chosenKernelBytes) {
   await put(root, "usr/lib/chariox/slice-image/chariox-slice-linux.tar.gz", bytes)
   artifacts.push({ name: "chariox-slice-image", path: "/usr/lib/chariox/slice-image", sha256: await treeHash(join(root, "usr/lib/chariox/slice-image")) })
   artifacts.push({ name: "chariox-slice-build-context", path: `/${context}`, sha256: await treeHash(join(root, context)) })
+  artifacts.push({ name: "chariox-builtin-apps", path: `/${apps}`, sha256: appsDigest })
   const manifest = Buffer.from(JSON.stringify({ schemaVersion: 2, sourceCommit, sourceTree, artifacts }))
   await put(root, "/usr/lib/chariox/release-manifest.json", manifest)
   await put(root, "/usr/lib/chariox/release-manifest.sig", Buffer.from(sign(null, manifest, releaseKeys.privateKey).toString("base64")))

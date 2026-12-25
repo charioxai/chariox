@@ -94,6 +94,72 @@ jobs:
         # The installer accepts only root-owned files, so these tests are skipped for another user.
         run: sudo "$(command -v node)" --test deploy/runtime-release/*.test.mjs packages/app-wasm-worker/tests/boot/install.test.mjs
 
+  script-tests:
+    name: Script tests (${{ matrix.shard }})
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - shard: cli-scripts-1
+          - shard: cli-scripts-2
+          - shard: browser-and-ui-scripts
+          - shard: slice-docker-extra
+          - shard: setup-drills-bun
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+
+      - name: Verify source revision
+        run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+
+      - name: Fetch MP-11 frozen inventory source
+        run: git fetch --no-tags origin 9334141d420f8a32393f206102c5b8b4a1b0b609
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 9.15.0
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Install display and X11 test dependencies
+        if: matrix.shard == 'slice-docker-extra'
+        run: sudo apt-get update && sudo apt-get install -y bubblewrap openbox dbus x11-xkb-utils python3-av python3-xlib python3-pil python3-pyatspi at-spi2-core ffmpeg xvfb xdotool mousepad
+
+      - name: Allow unprivileged user namespaces for Bubblewrap
+        if: matrix.shard == 'slice-docker-extra'
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+
+      - name: Install pinned Chromium for native browser tests
+        if: matrix.shard == 'slice-docker-extra'
+        run: sudo bash deploy/local-linux/install-root.sh install-browser
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build workspace packages
+        run: pnpm build
+
+      - name: Run script-test shard
+        run: node scripts/ci/script-test-shards.mjs --run "$SHARD"
+        env:
+          SHARD: ${{ matrix.shard }}
+          TMPDIR: ${{ runner.temp }}
+
   python:
     if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
     runs-on: ubuntu-latest
@@ -423,6 +489,12 @@ jobs:
           toolchain: 1.99.1
           components: rustfmt, clippy
 
+      - name: Set up pnpm
+        if: matrix.suite == 'workspace' && matrix.part == 'tests'
+        uses: pnpm/action-setup@v4
+        with:
+          version: 9.15.0
+
       - name: Set up Node.js
         uses: actions/setup-node@v4
         with:
@@ -453,7 +525,7 @@ jobs:
           fi
 
       - name: Install the video package of the Kernel Browser controller tests
-        run: sudo apt-get update && sudo apt-get install -y python3-av
+        run: sudo apt-get update && sudo apt-get install -y python3-av python3-numpy
 
       - name: Install native display build dependencies
         # Clippy builds --all-features, which compiles the native-display C sources.
@@ -540,6 +612,21 @@ jobs:
         env:
           RUST_MIN_STACK: 16777216
 
+      - name: Test kernel-binary setup and relay renewal scripts
+        if: ${{ !cancelled() && matrix.suite == 'workspace' && matrix.part == 'tests' }}
+        # Both drills drive a real chariox-kernel binary built by the workspace test step above.
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm build:kernel-client
+          target_dir="${CARGO_TARGET_DIR:-target}"
+          case "$target_dir" in /*) ;; *) target_dir="$PWD/$target_dir" ;; esac
+          kernel_bin="$target_dir/debug/chariox-kernel"
+          if [ ! -x "$kernel_bin" ]; then
+            cargo build --locked -p chariox-kernel --bin chariox-kernel
+          fi
+          CHARIOX_BYOM_DRILL_KERNEL="$kernel_bin" node --test apps/setup/enrollment-drill.test.mjs
+          CHARIOX_RENEWAL_TEST_KERNEL_BINARY="$kernel_bin" node --test packages/kernel-client/scripts/relay-renewal-kernel.integration.test.mjs
+
       - name: Native display worker
         if: ${{ !cancelled() && matrix.suite == 'display' }}
         # MP-08/MP-10/MP-11 (#933 review 8): the Linux kernel's XShm/x264
@@ -547,6 +634,10 @@ jobs:
         run: |
           scripts/ci/delegated.sh cargo test -p chariox-kernel-display --lib --features native-display display_native
           node --test apps/browser-display/native-capture-*.test.mjs scripts/native-display-runtime.test.mjs scripts/native-codec-runtime.test.mjs
+          mkdir -p "$RUNNER_TEMP/openh264"
+          chmod 700 "$RUNNER_TEMP/openh264"
+          openh264_so="$(python3 apps/kernel/slice-linux-docker/docker/install-display-codec.py --root "$RUNNER_TEMP/openh264")"
+          CHARIOX_BROWSER_DISPLAY_OPENH264="$openh264_so" node --test apps/browser-display/native-codec-stripe-geometry.test.mjs apps/browser-display/native-openh264-refine.test.mjs
         env:
           CHARIOX_BROWSER_DISPLAY_SOFTWARE: '1'
           CHARIOX_BROWSER_DISPLAY_SOFTWARE_ENCODER: libx264

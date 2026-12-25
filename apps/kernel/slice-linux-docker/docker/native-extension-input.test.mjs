@@ -1,8 +1,11 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 // MP-08/MP-10/MP-11: physical regression fixture, not public-service acceptance.
 // Run as a nonroot user with the native desktop prerequisites and Chrome installed.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {mkdtemp,mkdir,writeFile,readFile,rm} from 'node:fs/promises';
+import {createServer} from 'node:http';
 import {spawn} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
 import os from 'node:os';
@@ -44,8 +47,11 @@ test('MP-08/MP-10/MP-11 a pinned popup-free extension cannot receive native agen
   return;
  }
  const desktop=new LinuxOwnedDesktop(root,{environment:{PATH:process.env.PATH,HOME:root,LANG:'C.UTF-8'}});
- let cdp,adapter;
+ let cdp,adapter,fixtureServer;
  try {
+  fixtureServer=createServer((_req,res)=>{res.writeHead(200,{'content-type':'text/html; charset=utf-8'});res.end('<!doctype html><meta charset="utf-8"><title>MP11 Native Extension Fixture</title><main style="height:2000px"><h1>Fixture Page</h1></main>')});
+  await new Promise(resolve=>fixtureServer.listen(0,'127.0.0.1',resolve));
+  const pageUrl=`http://127.0.0.1:${fixtureServer.address().port}/fixture`;
   const extension=path.join(root,'extension'),profile=path.join(root,'profile');await mkdir(extension);
   await writeFile(path.join(extension,'manifest.json'),JSON.stringify({manifest_version:3,name:'MP11 Popup Free Action',version:'1.0',permissions:['storage'],commands:{global_action:{suggested_key:{default:'Ctrl+Shift+5'},global:true,description:'MP11 global action'}},background:{service_worker:'background.js'},action:{default_title:'MP11 Popup Free Action'}}));
   await writeFile(path.join(extension,'background.js'),"const action=async()=>{const {count=0}=await chrome.storage.local.get('count');await chrome.storage.local.set({count:count+1});await chrome.action.setBadgeText({text:String(count+1)})};chrome.action.onClicked.addListener(action);chrome.commands.onCommand.addListener(action);");
@@ -56,19 +62,21 @@ test('MP-08/MP-10/MP-11 a pinned popup-free extension cannot receive native agen
   try {
    const child=await desktop.launch(await executable(),[
     '--user-data-dir='+profile,'--remote-debugging-port=0','--enable-unsafe-extension-debugging','--force-renderer-accessibility=basic',
-    '--no-first-run','--no-default-browser-check','--password-store=basic','--disable-dev-shm-usage','--window-size=1280,800','https://en.wikipedia.org/wiki/Ada_Lovelace',
+    '--no-first-run','--no-default-browser-check','--password-store=basic','--disable-dev-shm-usage','--window-size=1280,800',pageUrl,
    ],{...environment,TMPDIR:`/proc/${process.pid}/fd/${held.fd}`});
    desktop.children.find(item=>item.child===child).browser=true;
    let port;for(let n=0;n<150;n++){try{port=(await readFile(path.join(profile,'DevToolsActivePort'),'utf8')).split('\n')[0];break}catch{}await delay(100)}
    assert(port,'Chrome debugger ready');
    const version=await(await fetch('http://127.0.0.1:'+port+'/json/version')).json();
+   const chromiumLock=JSON.parse(await readFile(new URL('../../../../deploy/local-linux/kernel-browser-chromium.lock.json',import.meta.url),'utf8'));
+   assert(typeof version.Browser==='string'&&version.Browser.includes(chromiumLock.version),`MP-11: native-extension-input requires pinned Chromium ${chromiumLock.version}, found ${version.Browser}; install it with sudo bash deploy/local-linux/install-root.sh install-browser.`);
    const socket=new WebSocket(version.webSocketDebuggerUrl);
    await new Promise((resolve,reject)=>{socket.addEventListener('open',resolve,{once:true});socket.addEventListener('error',reject,{once:true})});cdp=new CdpConnection(socket);
    // Developer loading is fixture setup only; the effect is a real XTEST click.
    const {id}=await cdp.send('Extensions.loadUnpacked',{path:extension});assert(id);
    // The page hit test places the active Tab from CDP and X11; this fixture has no kernel host, so its Tab size is the page's own.
    const browser={ensureConnection:async()=>cdp,nativeViewport:async()=>{
-    const target=(await cdp.send('Target.getTargets')).targetInfos.find(item=>item.type==='page'&&item.url.startsWith('https://en.wikipedia.org/'));
+    const target=(await cdp.send('Target.getTargets')).targetInfos.find(item=>item.type==='page'&&item.url.startsWith(pageUrl));
     const {sessionId}=await cdp.send('Target.attachToTarget',{targetId:target.targetId,flatten:true});
     try{const {result}=await cdp.send('Runtime.evaluate',{expression:'[innerWidth,innerHeight]',returnByValue:true},sessionId);return {target_id:target.targetId,width:result.value[0],height:result.value[1]}}
     finally{await cdp.send('Target.detachFromTarget',{sessionId})}
@@ -84,7 +92,6 @@ test('MP-08/MP-10/MP-11 a pinned popup-free extension cannot receive native agen
     while(Date.now()<deadline){const found=(await controls(label)).find(match);if(found)return found;await delay(200)}
     assert.fail('Chrome accessibility control ready: '+label+'; visible fixture controls: '+JSON.stringify((await controls('')).map(node=>node.name)));
    };
-   // The pinned Chromium developer loader exposes the action on the toolbar.
    let action=await control('MP11 Popup Free Action',node=>node.name==='MP11 Popup Free Action');
    const worker=async()=> (await cdp.send('Target.getTargets')).targetInfos.find(target=>target.type==='service_worker'&&target.url===`chrome-extension://${id}/background.js`);
    const count=async()=>{
@@ -92,11 +99,11 @@ test('MP-08/MP-10/MP-11 a pinned popup-free extension cannot receive native agen
     try{return (await cdp.send('Runtime.evaluate',{expression:"chrome.storage.local.get('count').then(v=>v.count??0)",awaitPromise:true,returnByValue:true},sessionId)).result.value}
     finally{await cdp.send('Target.detachFromTarget',{sessionId})}
    };
-   const page=(await cdp.send('Target.getTargets')).targetInfos.find(target=>target.type==='page'&&target.url.startsWith('https://en.wikipedia.org/'));assert(page);
+   const page=(await cdp.send('Target.getTargets')).targetInfos.find(target=>target.type==='page'&&target.url.startsWith(pageUrl));assert(page);
    const {sessionId:pageSession}=await cdp.send('Target.attachToTarget',{targetId:page.targetId,flatten:true});
    const pageDeadline=Date.now()+15000;let pageReady=false;
    while(Date.now()<pageDeadline){
-    const observation=await cdp.send('Runtime.evaluate',{expression:"location.href.startsWith('https://en.wikipedia.org/')&&document.readyState==='complete'",returnByValue:true},pageSession).catch(()=>null);
+    const observation=await cdp.send('Runtime.evaluate',{expression:`location.href.startsWith(${JSON.stringify(pageUrl)})&&document.readyState==='complete'`,returnByValue:true},pageSession).catch(()=>null);
     if(observation?.result?.value){pageReady=true;break}await delay(100);
    }
    assert(pageReady,'public page navigation completed before installing click observation');
@@ -141,5 +148,5 @@ test('MP-08/MP-10/MP-11 a pinned popup-free extension cannot receive native agen
    await key(false);await delay(300);assert.equal(await count(),5,'owner global shortcut still wakes the worker');
    console.log('MP-08/MP-10/MP-11 pinned popup-free action: awake/sleeping agent refused; owner count 0->1->2; '+version.Browser);
   } finally {await held.close()}
- } finally {cdp?.close();await adapter?.close();await desktop.stop();await rm(root,{recursive:true,force:true})}
+ } finally {cdp?.close();await adapter?.close();await desktop.stop();if(fixtureServer?.listening)await new Promise(resolve=>fixtureServer.close(resolve));await rm(root,{recursive:true,force:true})}
 });
