@@ -189,7 +189,7 @@ export class KernelBrowserHost {
     this.personIdleMs = personIdleMs; this.backgroundIdleMs = backgroundIdleMs;
     this.shownIdleMs = shownIdleMs; this.unwatchedMediaPauseMs = unwatchedMediaPauseMs;
     this.backgroundFreezeMs = backgroundFreezeMs;
-    this.usedAt = Date.now(); this.running = 0; this.tabRunning = new Map(); this.frozen = null; this.freezing = null;
+    this.usedAt = Date.now(); this.running = 0; this.tabRunning = new Map(); this.frozen = null; this.freezing = null; this.freezingShown = null; this.freezingByTarget = new Map();
     this.agentActivity = new Map(); this.tabUnwatchedAt = new Map();
     this.frozenTargets = new Map(); this.mediaPausedTargets = new Set(); this.audioPlayingTargets = new Set();
     this.shownTimer = setInterval(() => { this.freezing ??= this.freezeIdleShown().catch(() => {}).finally(() => { this.freezing = null; }); }, SHOWN_IDLE_CHECK_MS);
@@ -1963,10 +1963,10 @@ export class KernelBrowserHost {
     return typeof active === 'string' && active.length > 0 && active !== tab.target_id;
   }
   isDisplayWatching(stream, now = Date.now()) {
-    if (!stream || stream.parked || stream.expires <= now) return false;
+    if (!stream || stream.parked || stream.suspended || stream.expires <= now) return false;
     if (stream.regionTarget?.kind === 'region') {
       const parent = this.mirror?.streams?.get(stream.regionTarget.mirror_subscription_id);
-      if (parent && parent.hiddenAt !== undefined) return false;
+      if (!parent || parent.hiddenAt !== undefined) return false;
     }
     return true;
   }
@@ -2092,9 +2092,17 @@ export class KernelBrowserHost {
     if (!tab || this.isTabActiveOrProtected(tab, now)) return;
     if (!this.tabUnwatchedAt.has(tabId)) this.tabUnwatchedAt.set(tabId, now);
   }
+  withTargetFreeze(targetId, fn) {
+    const run = Promise.resolve().then(fn).finally(() => {
+      if (this.freezingByTarget?.get(targetId) === run) this.freezingByTarget.delete(targetId);
+    });
+    this.freezingByTarget?.set(targetId, run);
+    return run;
+  }
   async wakeTarget(targetId) {
     if (!targetId) return;
-    await this.freezing;
+    if (targetId === this.activeTarget) await this.freezingShown;
+    await this.freezingByTarget?.get(targetId);
     this.mediaPausedTargets.delete(targetId);
     this.audioPlayingTargets.delete(targetId);
     for (const tab of this.tabs.values()) {
@@ -2146,30 +2154,32 @@ export class KernelBrowserHost {
       }
       if (now - unwatchedSince < this.unwatchedMediaPauseMs || this.mediaPausedTargets.has(tab.target_id) || this.frozenTargets.has(tab.target_id)) continue;
       try {
-        const { connection, sessionId } = await this.browser.resolvePageTarget(tab.target_id);
-        if (!this.browser || this.isTabBusy(tab) || this.isTabActiveOrProtected(tab)) continue;
-        const evalResult = await connection.send('Runtime.evaluate', { expression: PAUSE_VIDEO_EXPRESSION, returnByValue: true }, sessionId);
-        const { pausedCount, pausedAudibleCount, audioPlaying } = this.parsePauseVideoResult(evalResult);
-        // Keep a tab that already had confirmed background audio unfrozen even when a later <video> (e.g. ad) is paused;
-        // once Chrome reports audible=false or muted=true, protection drops and idle freeze proceeds normally.
-        const keepsAudio = !tab.muted && (audioPlaying > 0 || (Boolean(tab.audible) && (pausedAudibleCount === 0 || this.audioPlayingTargets.has(tab.target_id))));
-        if (keepsAudio) {
-          this.audioPlayingTargets.add(tab.target_id);
-        } else {
-          this.audioPlayingTargets.delete(tab.target_id);
-        }
-        if (pausedCount > 0 && !keepsAudio && this.browser && !this.isTabBusy(tab) && !this.isTabActiveOrProtected(tab)) {
-          this.dropHiddenMirrorStreams(tab.tab_id);
-          await connection.send('Page.setWebLifecycleState', { state: 'frozen' }, sessionId);
-          const entry = { connection, sessionId, targetId: tab.target_id };
-          this.mediaPausedTargets.add(tab.target_id);
-          this.frozenTargets.set(tab.target_id, entry);
-          if (tab.target_id === this.activeTarget) this.frozen = entry;
-          if (pausedAudibleCount > 0 && tab.audible) {
-            tab.audible = false;
-            this.stateSignal.notify();
+        await this.withTargetFreeze(tab.target_id, async () => {
+          const { connection, sessionId } = await this.browser.resolvePageTarget(tab.target_id);
+          if (!this.browser || this.isTabBusy(tab) || this.isTabActiveOrProtected(tab)) return;
+          const evalResult = await connection.send('Runtime.evaluate', { expression: PAUSE_VIDEO_EXPRESSION, returnByValue: true }, sessionId, { timeoutMs: 1_500 });
+          const { pausedCount, pausedAudibleCount, audioPlaying } = this.parsePauseVideoResult(evalResult);
+          // Keep a tab that already had confirmed background audio unfrozen even when a later <video> (e.g. ad) is paused;
+          // once Chrome reports audible=false or muted=true, protection drops and idle freeze proceeds normally.
+          const keepsAudio = !tab.muted && (audioPlaying > 0 || (Boolean(tab.audible) && (pausedAudibleCount === 0 || this.audioPlayingTargets.has(tab.target_id))));
+          if (keepsAudio) {
+            this.audioPlayingTargets.add(tab.target_id);
+          } else {
+            this.audioPlayingTargets.delete(tab.target_id);
           }
-        }
+          if (pausedCount > 0 && !keepsAudio && this.browser && !this.isTabBusy(tab) && !this.isTabActiveOrProtected(tab)) {
+            this.dropHiddenMirrorStreams(tab.tab_id);
+            await connection.send('Page.setWebLifecycleState', { state: 'frozen' }, sessionId);
+            const entry = { connection, sessionId, targetId: tab.target_id };
+            this.mediaPausedTargets.add(tab.target_id);
+            this.frozenTargets.set(tab.target_id, entry);
+            if (tab.target_id === this.activeTarget) this.frozen = entry;
+            if (pausedAudibleCount > 0 && tab.audible) {
+              tab.audible = false;
+              this.stateSignal.notify();
+            }
+          }
+        });
       } catch {
         // Closing or unavailable target is skipped; next idle tick retries if it stays unwatched.
       }
@@ -2195,22 +2205,24 @@ export class KernelBrowserHost {
       }
       if (now - unwatchedSince < this.backgroundFreezeMs) continue;
       try {
-        const { connection, sessionId } = await this.browser.resolvePageTarget(tab.target_id);
-        if (!this.browser || this.isTabBusy(tab) || tab.target_id === this.activeTarget || this.isTabActiveOrProtected(tab) || this.isTabPlayingBackgroundAudio(tab) || this.frozenTargets.has(tab.target_id)) continue;
-        const evalResult = await connection.send('Runtime.evaluate', { expression: PAUSE_VIDEO_EXPRESSION, returnByValue: true }, sessionId).catch(() => null);
-        const { pausedCount, pausedAudibleCount, audioPlaying } = this.parsePauseVideoResult(evalResult);
-        if (!tab.muted && (audioPlaying > 0 || (pausedAudibleCount === 0 && Boolean(tab.audible)))) {
-          this.audioPlayingTargets.add(tab.target_id);
-          continue;
-        }
-        if (!this.browser || this.isTabBusy(tab) || tab.target_id === this.activeTarget || this.isTabActiveOrProtected(tab) || this.frozenTargets.has(tab.target_id)) continue;
-        this.dropHiddenMirrorStreams(tab.tab_id);
-        await connection.send('Page.setWebLifecycleState', { state: 'frozen' }, sessionId);
-        this.frozenTargets.set(tab.target_id, { connection, sessionId, targetId: tab.target_id });
-        if (pausedAudibleCount > 0 && tab.audible) {
-          tab.audible = false;
-          this.stateSignal.notify();
-        }
+        await this.withTargetFreeze(tab.target_id, async () => {
+          const { connection, sessionId } = await this.browser.resolvePageTarget(tab.target_id);
+          if (!this.browser || this.isTabBusy(tab) || tab.target_id === this.activeTarget || this.isTabActiveOrProtected(tab) || this.isTabPlayingBackgroundAudio(tab) || this.frozenTargets.has(tab.target_id)) return;
+          const evalResult = await connection.send('Runtime.evaluate', { expression: PAUSE_VIDEO_EXPRESSION, returnByValue: true }, sessionId, { timeoutMs: 1_500 }).catch(() => null);
+          const { pausedCount, pausedAudibleCount, audioPlaying } = this.parsePauseVideoResult(evalResult);
+          if (!tab.muted && (audioPlaying > 0 || (pausedAudibleCount === 0 && Boolean(tab.audible)))) {
+            this.audioPlayingTargets.add(tab.target_id);
+            return;
+          }
+          if (!this.browser || this.isTabBusy(tab) || tab.target_id === this.activeTarget || this.isTabActiveOrProtected(tab) || this.frozenTargets.has(tab.target_id)) return;
+          this.dropHiddenMirrorStreams(tab.tab_id);
+          await connection.send('Page.setWebLifecycleState', { state: 'frozen' }, sessionId);
+          this.frozenTargets.set(tab.target_id, { connection, sessionId, targetId: tab.target_id });
+          if (pausedAudibleCount > 0 && tab.audible) {
+            tab.audible = false;
+            this.stateSignal.notify();
+          }
+        });
       } catch {
         // Closing or unavailable target is skipped; next idle tick retries if it stays unwatched.
       }
@@ -2220,18 +2232,28 @@ export class KernelBrowserHost {
     await this.audio.reapIdle();
     await this.pauseUnwatchedMedia();
     await this.freezeIdleBackground();
-    const target = this.activeTarget;
-    if (this.frozen || this.running || !this.browser || !target || this.watched() || Date.now() - this.usedAt < this.shownIdleMs) return;
-    const activeTab = [...this.tabs.values()].find(tab => tab.target_id === target);
-    if (activeTab && (this.isTabActiveOrProtected(activeTab) || this.isTabPlayingBackgroundAudio(activeTab))) return;
-    const { connection, sessionId } = await this.browser.resolvePageTarget(target);
-    await connection.send('Page.setWebLifecycleState', { state: 'frozen' }, sessionId);
-    const entry = { connection, sessionId, targetId: target };
-    this.frozen = entry;
-    this.frozenTargets.set(target, entry);
+    const freezeActive = async () => {
+      const target = this.activeTarget;
+      if (this.frozen || this.running || !this.browser || !target || this.watched() || Date.now() - this.usedAt < this.shownIdleMs) return;
+      const activeTab = [...this.tabs.values()].find(tab => tab.target_id === target);
+      if (activeTab && (this.isTabActiveOrProtected(activeTab) || this.isTabPlayingBackgroundAudio(activeTab))) return;
+      await this.withTargetFreeze(target, async () => {
+        if (this.frozen || this.running || !this.browser || target !== this.activeTarget || this.watched()) return;
+        const { connection, sessionId } = await this.browser.resolvePageTarget(target);
+        if (this.frozen || this.running || !this.browser || target !== this.activeTarget || this.watched()) return;
+        await connection.send('Page.setWebLifecycleState', { state: 'frozen' }, sessionId);
+        const entry = { connection, sessionId, targetId: target };
+        this.frozen = entry;
+        this.frozenTargets.set(target, entry);
+      });
+    };
+    const shown = freezeActive().finally(() => { if (this.freezingShown === shown) this.freezingShown = null; });
+    this.freezingShown = shown;
+    await shown;
   }
   async wakeShown() {
-    await this.freezing;
+    await this.freezingShown;
+    if (this.activeTarget) await this.freezingByTarget?.get(this.activeTarget);
     const frozen = this.frozen;
     if (!frozen) return;
     this.frozen = null;
