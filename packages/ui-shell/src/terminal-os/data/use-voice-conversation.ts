@@ -30,7 +30,7 @@ import {
   type VoiceConversationState,
   type VoiceConversationView,
 } from "@chariox/terminal-domain/voice"
-import { createBrowserLiveAudioDriver, type LiveAudioDriver } from "./browser-live-audio.js"
+import { createBrowserLiveAudioDriver, recordLiveVoiceStopPlayback, type LiveAudioDriver } from "./browser-live-audio.js"
 import { useScreenLocked } from "../screen-lock-context.js"
 
 /** The newest caption lines the pill shows. */
@@ -202,6 +202,7 @@ export function useVoiceConversation(
             return
           case "stop_playback":
             // The person talked over the voice, or turned the speaker off: drop what is still queued.
+            recordLiveVoiceStopPlayback()
             session.downlink?.stop()
             session.downlink = null
             return

@@ -77,6 +77,8 @@ export function browserVoicePlayer(env: VoicePlayerEnvironment = currentEnvironm
   let context: VoiceAudioContext | null = null
   let nextStartTime = 0
   let generation = 0
+  let desiredSuspended = false
+  let suspendPromise: Promise<void> | null = null
   const activeSources = new Set<VoiceAudioBufferSourceNode>()
   const pendingResolvers = new Set<() => void>()
 
@@ -84,6 +86,8 @@ export function browserVoicePlayer(env: VoicePlayerEnvironment = currentEnvironm
     if (!context || context.state === "closed") {
       context = new AudioContextCtor()
       nextStartTime = 0
+      desiredSuspended = false
+      suspendPromise = null
     }
     return context
   }
@@ -101,14 +105,28 @@ export function browserVoicePlayer(env: VoicePlayerEnvironment = currentEnvironm
     pendingResolvers.clear()
     // Suspend the running AudioContext immediately so OS/PipeWire sink-inputs cork right away (< 0.2 s silence).
     if (context && context.state === "running" && typeof context.suspend === "function") {
-      void context.suspend().catch(() => {})
+      desiredSuspended = true
+      const promise = Promise.resolve(context.suspend()).catch(() => {}).finally(() => {
+        if (suspendPromise === promise) suspendPromise = null
+      })
+      suspendPromise = promise
     }
   }
 
   return {
     unlock(): void {
       const audio = ensureContext()
-      if (audio.state === "suspended") void audio.resume().catch(() => {})
+      desiredSuspended = false
+      if (suspendPromise) {
+        const wait = suspendPromise
+        void wait.then(() => {
+          if (!desiredSuspended && context === audio && audio.state !== "closed") {
+            void audio.resume().catch(() => {})
+          }
+        })
+      } else if (audio.state === "suspended") {
+        void audio.resume().catch(() => {})
+      }
     },
     async play(pcm: Uint8Array, sampleRateHz: number): Promise<void> {
       if (!Number.isFinite(sampleRateHz) || sampleRateHz <= 0) return
@@ -116,6 +134,11 @@ export function browserVoicePlayer(env: VoicePlayerEnvironment = currentEnvironm
       if (samples.length === 0) return
       const runGeneration = generation
       const audio = ensureContext()
+      desiredSuspended = false
+      if (suspendPromise) {
+        await suspendPromise
+        if (runGeneration !== generation) return
+      }
       if (audio.state === "suspended") {
         await audio.resume()
         if (runGeneration !== generation) return

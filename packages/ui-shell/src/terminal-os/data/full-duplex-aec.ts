@@ -88,10 +88,24 @@ function resampleLinear(input: Float32Array, srcRate: number, dstRate: number): 
   return out
 }
 
+export interface FullDuplexAecStats {
+  preAecRmsDb: number
+  postAecRmsDb: number
+  maxPostAecDbDuringFarSpeech: number
+  erleDb: number
+  farActive: boolean
+  uplinkBlocks: number
+}
+
+function energyToDb(energy: number, count: number): number {
+  const mean = energy / Math.max(1, count)
+  return mean > 1e-12 ? Math.round(100 * Math.log10(mean)) / 10 : -120
+}
+
 export class FullDuplexEchoCanceller {
-  // Reference FIFO (16 kHz) fed continuously at render-time by startDownlink; capped at 4 blocks (64 ms)
-  // so tiny clock-rate differences between playback and capture AudioContexts never accumulate drift.
-  private readonly refQueue = new Float32Array(BLOCK * 4)
+  // Reference FIFO (16 kHz) fed continuously at render-time by startDownlink; sized to cover
+  // 2048-sample uplink chunks even at 16 kHz (128 ms) plus main-thread jitter without drift.
+  private readonly refQueue = new Float32Array(BLOCK * 12)
   private refRead = 0
   private refWrite = 0
   private refCount = 0
@@ -131,6 +145,10 @@ export class FullDuplexEchoCanceller {
   // Smoothed echo-return-loss enhancement (ERLE) & far-end activity tracker
   private farActiveBlocks = 0
   private erleSmooth = 1
+  private lastPreAecRmsDb = -120
+  private lastPostAecRmsDb = -120
+  private maxPostAecDbDuringFarSpeech = -120
+  private uplinkBlocks = 0
 
   constructor() {
     for (let i = 0; i < FFT_SIZE; i++) {
@@ -161,6 +179,48 @@ export class FullDuplexEchoCanceller {
     this.refCount = 0
   }
 
+  /** Reset transient and adaptive state between separate conversations. */
+  reset(): void {
+    this.refRead = 0
+    this.refWrite = 0
+    this.refCount = 0
+    this.xPrev.fill(0)
+    this.dPrev.fill(0)
+    this.micAccum.fill(0)
+    this.micAccumLen = 0
+    this.partHead = 0
+    for (let p = 0; p < PARTITIONS; p++) {
+      this.xRe[p]!.fill(0)
+      this.xIm[p]!.fill(0)
+      this.wRe[p]!.fill(0)
+      this.wIm[p]!.fill(0)
+    }
+    this.xPower.fill(0)
+    this.sEcho.fill(0)
+    this.sErr.fill(0)
+    this.sMic.fill(0)
+    this.sRefTail.fill(0)
+    this.prevOutTail.fill(0)
+    this.farActiveBlocks = 0
+    this.erleSmooth = 1
+    this.lastPreAecRmsDb = -120
+    this.lastPostAecRmsDb = -120
+    this.maxPostAecDbDuringFarSpeech = -120
+    this.uplinkBlocks = 0
+  }
+
+  /** Read-only numeric echo telemetry (no audio samples) for live diagnostics. */
+  stats(): FullDuplexAecStats {
+    return {
+      preAecRmsDb: this.lastPreAecRmsDb,
+      postAecRmsDb: this.lastPostAecRmsDb,
+      maxPostAecDbDuringFarSpeech: this.maxPostAecDbDuringFarSpeech,
+      erleDb: Math.round(100 * Math.log10(Math.max(1, this.erleSmooth))) / 10,
+      farActive: this.farActiveBlocks > 0,
+      uplinkBlocks: this.uplinkBlocks,
+    }
+  }
+
   /**
    * Process one microphone capture chunk, returning echo-cancelled audio at the original sample rate.
    * Full-duplex: near-end human voice passes straight through even while downlink is playing.
@@ -168,22 +228,26 @@ export class FullDuplexEchoCanceller {
   processUplink(samples: Float32Array, sampleRateHz: number): Float32Array {
     if (samples.length === 0 || sampleRateHz <= 0) return samples
     const mic16 = resampleLinear(samples, sampleRateHz, INTERNAL_RATE)
-    const out16 = new Float32Array(mic16.length)
+    const totalBlocks = Math.floor((this.micAccumLen + mic16.length) / BLOCK)
+    if (totalBlocks === 0) {
+      for (let i = 0; i < mic16.length; i++) {
+        this.micAccum[this.micAccumLen++] = mic16[i]!
+      }
+      return new Float32Array(0)
+    }
+    const out16 = new Float32Array(totalBlocks * BLOCK)
     let outPos = 0
 
     for (let i = 0; i < mic16.length; i++) {
       this.micAccum[this.micAccumLen++] = mic16[i]!
       if (this.micAccumLen === BLOCK) {
         const cleaned = this.processBlock16k(this.micAccum)
-        const copyLen = Math.min(BLOCK, out16.length - outPos)
-        out16.set(cleaned.subarray(0, copyLen), outPos)
-        outPos += copyLen
+        out16.set(cleaned, outPos)
+        outPos += BLOCK
         this.micAccumLen = 0
       }
     }
-    if (outPos === 0) return new Float32Array(0)
-    const valid = outPos === out16.length ? out16 : out16.subarray(0, outPos)
-    return resampleLinear(valid, INTERNAL_RATE, sampleRateHz)
+    return resampleLinear(out16, INTERNAL_RATE, sampleRateHz)
   }
 
   private popRefBlock(): Float32Array {
@@ -412,9 +476,19 @@ export class FullDuplexEchoCanceller {
 
     // Overlap-add synthesis (50% Hann COLA sums to 1.0 exactly)
     const out = new Float32Array(BLOCK)
+    let outEnergy = 0
     for (let i = 0; i < BLOCK; i++) {
-      out[i] = Math.max(-1, Math.min(1, this.prevOutTail[i]! + this.fftRe[i]!))
+      const sample = Math.max(-1, Math.min(1, this.prevOutTail[i]! + this.fftRe[i]!))
+      out[i] = sample
+      outEnergy += sample * sample
       this.prevOutTail[i] = this.fftRe[BLOCK + i]!
+    }
+
+    this.uplinkBlocks += 1
+    this.lastPreAecRmsDb = energyToDb(dEnergy, BLOCK)
+    this.lastPostAecRmsDb = energyToDb(outEnergy, BLOCK)
+    if (farPresent && this.lastPostAecRmsDb > this.maxPostAecDbDuringFarSpeech) {
+      this.maxPostAecDbDuringFarSpeech = this.lastPostAecRmsDb
     }
 
     this.partHead = (this.partHead + 1) % PARTITIONS

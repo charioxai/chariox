@@ -88,15 +88,18 @@ test("Row 1248: FullDuplexEchoCanceller suppresses delayed reverberant echo (20/
       for (let i = 0; i < 10; i++) {
         const far = makeSpeechLike(sr, 1.3, 185 + (i % 4) * 12, [640 + i * 15, 1720 + i * 25, 2650], -10, 100 + i)
         const mic = simulateRoom(far)
-        const cleaned = new Float32Array(far.length)
+        const cleaned = new Float32Array(far.length + 512)
+        let writePos = 0
         for (let off = 0; off < far.length; off += 512) {
           const end = Math.min(far.length, off + 512)
           aec.feedDownlink(far.subarray(off, end), sr)
           const out = aec.processUplink(mic.subarray(off, end), sr)
-          cleaned.set(out, off)
+          cleaned.set(out, writePos)
+          writePos += out.length
         }
+        const written = cleaned.subarray(0, writePos)
         // Check post-convergence body (skip first 250ms of clip 0 initial cold convergence)
-        const body = i === 0 ? cleaned.subarray(Math.floor(sr * 0.35)) : cleaned
+        const body = i === 0 ? written.subarray(Math.floor(sr * 0.35)) : written
         if (vadTriggers(body)) selfInterrupts += 1
       }
       assert.ok(
@@ -109,18 +112,74 @@ test("Row 1248: FullDuplexEchoCanceller suppresses delayed reverberant echo (20/
       const nearPadded = new Float32Array(farBarge.length)
       nearPadded.set(human, Math.floor(sr * 0.35))
       const micBarge = simulateRoom(farBarge, nearPadded)
-      const cleanedBarge = new Float32Array(farBarge.length)
+      const cleanedBarge = new Float32Array(farBarge.length + 512)
+      let bargeWritePos = 0
       for (let off = 0; off < farBarge.length; off += 512) {
         const end = Math.min(farBarge.length, off + 512)
         aec.feedDownlink(farBarge.subarray(off, end), sr)
         const out = aec.processUplink(micBarge.subarray(off, end), sr)
-        cleanedBarge.set(out, off)
+        cleanedBarge.set(out, bargeWritePos)
+        bargeWritePos += out.length
       }
       assert.equal(
-        vadTriggers(cleanedBarge.subarray(Math.floor(sr * 0.35))),
+        vadTriggers(cleanedBarge.subarray(Math.floor(sr * 0.35), bargeWritePos)),
         true,
         `human barge-in must pass through at delay=${delayMs}ms atten=${attenDb}dB (full duplex, no half-duplex gate)`,
       )
     }
+  }
+})
+
+test("Row 1248: FullDuplexEchoCanceller preserves all speech samples at 48 kHz and 44.1 kHz with 2048-sample chunks", () => {
+  for (const sr of [48_000, 44_100]) {
+    const aec = new FullDuplexEchoCanceller()
+    const chunkSize = 2048
+    const speech = makeSpeechLike(sr, 1.5, 160, [520, 1480, 2460], -14, sr)
+    let totalOut = 0
+    const outputs: Float32Array[] = []
+    for (let off = 0; off + chunkSize <= speech.length; off += chunkSize) {
+      const out = aec.processUplink(speech.subarray(off, off + chunkSize), sr)
+      totalOut += out.length
+      outputs.push(out)
+    }
+    const processedInput = Math.floor(speech.length / chunkSize) * chunkSize
+    const maxTrailingBlockSamples = Math.ceil((256 * sr) / 16_000) + 16
+    assert.ok(
+      processedInput - totalOut <= maxTrailingBlockSamples && totalOut <= processedInput + maxTrailingBlockSamples,
+      `expected near-exact sample preservation at ${sr} Hz (in=${processedInput}, out=${totalOut})`,
+    )
+
+    // Verify echo suppression at 48/44.1 kHz with 2048-sample chunks and 60 ms / -12 dB echo
+    aec.reset()
+    const delaySamples = Math.round(sr * 0.06)
+    const gain = Math.pow(10, -12 / 20)
+    const far = makeSpeechLike(sr, 2.0, 195, [660, 1760, 2680], -10, sr + 1)
+    const mic = new Float32Array(far.length)
+    for (let i = delaySamples; i < far.length; i++) {
+      mic[i] = far[i - delaySamples]! * gain
+    }
+    const outChunks: Float32Array[] = []
+    let len = 0
+    for (let off = 0; off + chunkSize <= far.length; off += chunkSize) {
+      aec.feedDownlink(far.subarray(off, off + chunkSize), sr)
+      const out = aec.processUplink(mic.subarray(off, off + chunkSize), sr)
+      outChunks.push(out)
+      len += out.length
+    }
+    const merged = new Float32Array(len)
+    let pos = 0
+    for (const c of outChunks) {
+      merged.set(c, pos)
+      pos += c.length
+    }
+    // Check steady-state echo suppression after convergence (last 1.0 s)
+    const tail = merged.subarray(Math.max(0, merged.length - sr))
+    let sq = 0
+    for (let i = 0; i < tail.length; i++) sq += tail[i]! * tail[i]!
+    const rmsDb = sq > 0 ? 20 * Math.log10(Math.sqrt(sq / tail.length)) : -120
+    assert.ok(rmsDb < -38, `expected steady-state echo < -38 dBFS at ${sr} Hz, got ${rmsDb.toFixed(1)} dBFS`)
+    const stats = aec.stats()
+    assert.ok(stats.uplinkBlocks > 50, "telemetry tracks processed uplink blocks")
+    assert.ok(stats.postAecRmsDb < -35, `expected postAecRmsDb < -35 dBFS, got ${stats.postAecRmsDb}`)
   }
 })

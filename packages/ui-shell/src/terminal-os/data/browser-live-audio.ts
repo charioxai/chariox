@@ -2,7 +2,41 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // The browser's live audio for calls and voice conversations: microphone capture with echo cancellation, noise
 // suppression and gain control, and gap-free playback of PCM frames with a small jitter lead.
-import { FullDuplexEchoCanceller } from "./full-duplex-aec.js"
+import { FullDuplexEchoCanceller, type FullDuplexAecStats } from "./full-duplex-aec.js"
+
+export interface LiveVoicePageTelemetry extends FullDuplexAecStats {
+  stopPlaybackCount: number
+  updatedAtMs: number
+}
+
+function liveVoiceTelemetryHost(): { __charioxLiveVoiceStats?: LiveVoicePageTelemetry } {
+  return globalThis as unknown as { __charioxLiveVoiceStats?: LiveVoicePageTelemetry }
+}
+
+export function publishLiveVoiceAecStats(stats: FullDuplexAecStats, resetStopCount = false): void {
+  const host = liveVoiceTelemetryHost()
+  const prevStops = resetStopCount ? 0 : (host.__charioxLiveVoiceStats?.stopPlaybackCount ?? 0)
+  host.__charioxLiveVoiceStats = {
+    ...stats,
+    stopPlaybackCount: prevStops,
+    updatedAtMs: Date.now(),
+  }
+}
+
+export function recordLiveVoiceStopPlayback(): void {
+  const host = liveVoiceTelemetryHost()
+  const prev = host.__charioxLiveVoiceStats
+  host.__charioxLiveVoiceStats = {
+    preAecRmsDb: prev?.preAecRmsDb ?? -120,
+    postAecRmsDb: prev?.postAecRmsDb ?? -120,
+    maxPostAecDbDuringFarSpeech: prev?.maxPostAecDbDuringFarSpeech ?? -120,
+    erleDb: prev?.erleDb ?? 0,
+    farActive: prev?.farActive ?? false,
+    uplinkBlocks: prev?.uplinkBlocks ?? 0,
+    stopPlaybackCount: (prev?.stopPlaybackCount ?? 0) + 1,
+    updatedAtMs: Date.now(),
+  }
+}
 
 /** Injectable browser audio adapter so Node unit tests exercise the exact framing and teardown lifecycle. */
 export interface LiveAudioDriver {
@@ -97,6 +131,8 @@ export function createBrowserLiveAudioDriver(): LiveAudioDriver {
       let processor: ScriptProcessorNode | null = null
       let silentGain: GainNode | null = null
       try {
+        aec.reset()
+        publishLiveVoiceAecStats(aec.stats(), true)
         ctx = new AudioCtx()
         if (ctx.state === "suspended") await ctx.resume().catch(() => {})
         source = ctx.createMediaStreamSource(stream)
@@ -113,6 +149,7 @@ export function createBrowserLiveAudioDriver(): LiveAudioDriver {
           const input = event.inputBuffer.getChannelData(0)
           if (input.length === 0) return
           const cleaned = aec.processUplink(input, activeCtx.sampleRate)
+          publishLiveVoiceAecStats(aec.stats())
           if (cleaned.length > 0) onChunk(cleaned, activeCtx.sampleRate)
         }
         activeSource.connect(activeProcessor)

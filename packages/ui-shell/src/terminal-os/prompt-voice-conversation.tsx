@@ -121,6 +121,7 @@ export default function PromptVoiceConversation({
     if (!target) return
     startingRef.current = true
     setStarting(true)
+    lastReportedRef.current = null
     problemRef.current?.(null)
     onBeforeStart()
     void conversation.start(target.kernelId, target).finally(() => {

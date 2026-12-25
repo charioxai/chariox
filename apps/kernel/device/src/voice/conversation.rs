@@ -21,7 +21,9 @@ use crate::local::{
     VOICE_CONVERSATION_INPUT_RATE_HZ, VOICE_CONVERSATION_MAX_FRAME_BYTES,
 };
 use crate::voice_capabilities::duplex::{AgentToolInvoker, DuplexAction};
-use crate::voice_capabilities::{DuplexSessionManager, StartDuplexSessionRequest, TurnEnd};
+use crate::voice_capabilities::{
+    DuplexMark, DuplexSessionManager, StartDuplexSessionRequest, TurnEnd,
+};
 
 const FEED_BUFFER: usize = 512;
 /// A conversation nobody watches ends after this long, so a closed tab never leaves a paid live session open.
@@ -789,6 +791,12 @@ async fn pump_actions(
                 captions.close_line();
                 let _ = shared.feed.send(VoiceConversationFeedEvent::StopPlayback);
                 shared.set_state(VoiceConversationState::Listening);
+            }
+            DuplexAction::Mark(DuplexMark::ResponseFinished) => {
+                captions.close_line();
+                if shared.view().state == VoiceConversationState::Speaking {
+                    shared.set_state(VoiceConversationState::Listening);
+                }
             }
             DuplexAction::Closed { reason } => {
                 break reason
