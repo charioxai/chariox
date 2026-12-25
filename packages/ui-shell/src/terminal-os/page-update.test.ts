@@ -278,6 +278,7 @@ test("guards against reload loops and skips reload while server is unreachable",
   const clock = fakeTimers()
   let reloads = 0
   let serverMode: "502" | "no-meta" | "ok" = "502"
+  let fetchCalls = 0
 
   const watcher = createPageUpdateWatcher({
     view,
@@ -287,6 +288,7 @@ test("guards against reload loops and skips reload while server is unreachable",
     now: clock.now,
     setTimer: clock.setTimer,
     fetchDocument: async () => {
+      fetchCalls += 1
       if (serverMode === "502") return { ok: false, text: async () => "502 Bad Gateway" }
       if (serverMode === "no-meta") return { ok: true, text: async () => "<html><body>Sign in</body></html>" }
       return { ok: true, text: async () => '<meta name="chariox-web-build" content="build-new">' }
@@ -298,6 +300,15 @@ test("guards against reload loops and skips reload while server is unreachable",
     watcher.announceBuild("build-new")
     await clock.advance(1_000)
     assert.equal(reloads, 0, "must not reload into a 502 error page")
+
+    // Unrelated DOM mutations (e.g. streaming transcript text) during an outage must not storm fetches.
+    const node = doc.createElement("div")
+    doc.body.append(node)
+    await Promise.resolve()
+    await Promise.resolve()
+    await clock.advance(5_000)
+    assert.equal(reloads, 0)
+    assert.equal(fetchCalls, 1, "DOM mutations during a 502 outage must not trigger extra fetches")
 
     serverMode = "no-meta"
     view.dispatchEvent(new (view as unknown as { Event: typeof Event }).Event("online"))
@@ -348,5 +359,115 @@ test("deferred chunk load failure triggers an on-demand build check and reloads 
     assert.equal(reloads, 1)
   } finally {
     watcher.dispose()
+  }
+})
+
+test("Enter-to-send programmatic composer and attachment clear reschedules to quietSettleMs without an input event", async () => {
+  const { view, doc } = setupDom(
+    "build-old",
+    '<div data-prompt-bar data-draft-revision="1"><div data-prompt-attachments><span data-attachment-tile>photo.png</span></div><textarea data-prompt-input></textarea></div>',
+  )
+  const bar = doc.querySelector("[data-prompt-bar]")!
+  const prompt = doc.querySelector<HTMLTextAreaElement>("[data-prompt-input]")!
+  const attachments = doc.querySelector("[data-prompt-attachments]")!
+  prompt.value = "Send this with an attachment"
+  const clock = fakeTimers()
+  let reloads = 0
+
+  const watcher = createPageUpdateWatcher({
+    view,
+    document: doc,
+    getBusy: idleBusy,
+    quietSettleMs: 3_000,
+    staleDraftIdleMs: 900_000,
+    now: clock.now,
+    setTimer: clock.setTimer,
+    fetchDocument: async () => ({
+      ok: true,
+      text: async () => '<meta name="chariox-web-build" content="build-new">',
+    }),
+    reload: () => { reloads += 1 },
+  })
+
+  try {
+    watcher.announceBuild("build-new")
+    await clock.advance(10_000)
+    assert.equal(reloads, 0, "attachment tile blocks reload before send")
+
+    // Simulate React's Enter-to-send handler running during bubble/async commit:
+    // clears textarea.value programmatically, bumps data-draft-revision, and removes attachment tile with NO DOM input event.
+    prompt.addEventListener("keydown", event => {
+      event.preventDefault()
+      queueMicrotask(() => {
+        prompt.value = ""
+        attachments.innerHTML = ""
+        bar.setAttribute("data-draft-revision", "2")
+      })
+    })
+    const KeyEventCtor = (view as unknown as { KeyboardEvent: typeof KeyboardEvent }).KeyboardEvent
+    prompt.dispatchEvent(new KeyEventCtor("keydown", { key: "Enter", bubbles: true, cancelable: true }))
+    // Flush the async commit + MutationObserver microtasks at t=now before advancing the fake clock.
+    for (let i = 0; i < 6; i += 1) await Promise.resolve()
+    await clock.advance(2_999)
+    assert.equal(reloads, 0, "waits quietSettleMs after Enter-to-send clears composer")
+    await clock.advance(1)
+    assert.equal(reloads, 1, "reloads right after quietSettleMs instead of stalling or waiting 15 min")
+  } finally {
+    watcher.dispose()
+  }
+})
+
+test("async removal of dictation, voice conversation pill, and Web Audio TTS data-speaking reschedules reload without user input", async () => {
+  const cases = [
+    {
+      name: "dictation ends asynchronously",
+      html: '<div data-prompt-bar data-dictating="true"><textarea data-prompt-input></textarea></div>',
+      clear: (doc: Document) => { doc.querySelector("[data-prompt-bar]")!.removeAttribute("data-dictating") },
+    },
+    {
+      name: "voice conversation pill unmounts asynchronously",
+      html: '<div data-prompt-bar><span data-voice-conversation-pill>Live</span><textarea data-prompt-input></textarea></div>',
+      clear: (doc: Document) => { doc.querySelector("[data-voice-conversation-pill]")!.remove() },
+    },
+    {
+      name: "PromptSound Web Audio TTS finishes speaking",
+      html: '<div data-prompt-bar><button data-action="toggle-mute" data-speaking="true"></button><textarea data-prompt-input></textarea></div>',
+      clear: (doc: Document) => { doc.querySelector('[data-action="toggle-mute"]')!.removeAttribute("data-speaking") },
+    },
+  ]
+
+  for (const scenario of cases) {
+    const { view, doc } = setupDom("build-old", scenario.html)
+    const clock = fakeTimers()
+    let reloads = 0
+    const watcher = createPageUpdateWatcher({
+      view,
+      document: doc,
+      getBusy: idleBusy,
+      quietSettleMs: 3_000,
+      staleDraftIdleMs: 60_000,
+      now: clock.now,
+      setTimer: clock.setTimer,
+      fetchDocument: async () => ({
+        ok: true,
+        text: async () => '<meta name="chariox-web-build" content="build-new">',
+      }),
+      reload: () => { reloads += 1 },
+    })
+
+    try {
+      watcher.announceBuild("build-new")
+      await clock.advance(120_000)
+      assert.equal(reloads, 0, `${scenario.name}: must stay blocked while active`)
+
+      scenario.clear(doc)
+      for (let i = 0; i < 6; i += 1) await Promise.resolve()
+      await clock.advance(2_999)
+      assert.equal(reloads, 0, `${scenario.name}: waits full quietSettleMs after clearing`)
+      await clock.advance(1)
+      assert.equal(reloads, 1, `${scenario.name}: reloads automatically after clearing with no further user input`)
+    } finally {
+      watcher.dispose()
+    }
   }
 })
