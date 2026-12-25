@@ -17,3 +17,13 @@ test("Row 1659: mid-turn 'applies after this turn' note sits on row 2 without sq
     "applies-after-this-turn note must sit on row 2 instead of taking a 4th implicit grid cell",
   )
 })
+
+test("Row 2485: long agent menu values truncate with trailing ellipsis inside column 2 instead of clipping from the left into the label", () => {
+  const strongRule = prototypeStyles.match(/^\.terminal-os \.agent-option-row strong \{([^}]*)\}/m)?.[1] ?? ""
+  const valueRule = prototypeStyles.match(/^\.terminal-os \.agent-option-row strong > \.agent-option-value \{([^}]*)\}/m)?.[1] ?? ""
+  assert.ok(strongRule, "expected .agent-option-row strong rule")
+  assert.ok(valueRule, "expected .agent-option-row strong > .agent-option-value truncation rule")
+  assert.match(strongRule, /\bjustify-content:\s*safe flex-end\b/, "flex container must use safe flex-end so overflowing text never clips from the left")
+  assert.match(valueRule, /\bmin-width:\s*0\b/, "value span must shrink inside the flex value cell")
+  assert.match(valueRule, /\btext-overflow:\s*ellipsis\b/, "value span must truncate long values with a trailing ellipsis")
+})

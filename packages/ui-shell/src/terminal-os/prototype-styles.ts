@@ -677,7 +677,8 @@ dialog.call-layer :is(small, time, .phone-pill-tab-label, .voice-pill-state, .vo
 .terminal-os .agent-option-row { display: grid; width: 100%; min-height: var(--density-row-compact); align-items: center; grid-template-columns: auto minmax(0, 1fr) auto; gap: var(--density-gap); padding: var(--density-pad-block) var(--density-pad-inline); border: 0; border-radius: calc(var(--density-radius) - var(--density-pad-block) / 2); background: transparent; color: inherit; text-align: left; list-style: none; }
 .terminal-os .agent-option-row > span { color: var(--muted); text-align: left; white-space: nowrap; }
 .terminal-os .agent-option-row > .icon { width: var(--nav-compact-icon-size); height: var(--nav-compact-icon-size); color: var(--muted); flex: 0 0 auto; }
-.terminal-os .agent-option-row strong { display: inline-flex; align-items: center; justify-content: flex-end; gap: var(--density-pad-block); min-width: 0; overflow: hidden; font-weight: 600; text-align: right; text-overflow: ellipsis; white-space: nowrap; }
+.terminal-os .agent-option-row strong { display: inline-flex; align-items: center; justify-content: safe flex-end; gap: var(--density-pad-block); max-width: 100%; min-width: 0; overflow: hidden; font-weight: 600; text-align: right; white-space: nowrap; }
+.terminal-os .agent-option-row strong > .agent-option-value { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .terminal-os .agent-option-row strong .icon { margin-right: 0; flex: 0 0 auto; }
 .terminal-os .agent-option-row:has(> .agent-option-after-turn) { row-gap: calc(var(--density-pad-block) / 2); }
 .terminal-os .agent-option-row:has(> .agent-option-after-turn) > .icon { grid-column: 3; grid-row: 1; }
