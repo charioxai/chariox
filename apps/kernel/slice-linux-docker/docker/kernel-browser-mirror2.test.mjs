@@ -7000,6 +7000,7 @@ test('MirrorFrames.opaqueBoxes preserves foreign and posterOnly flags and sheetO
         return [
           { id: 'n5', box: [0, 0, 200, 100], foreign: true },
           { id: 'n6', box: [0, 120, 320, 180], posterOnly: true },
+          { id: 'n7', box: [0, 320, 400, 240], distorted: 'canvas', noRegion: true },
         ];
       }
       return null;
@@ -7016,9 +7017,10 @@ test('MirrorFrames.opaqueBoxes preserves foreign and posterOnly flags and sheetO
   const stream = { frames: new Map([['n2', entry]]), frameSlots: new Map([[1, entry]]) };
 
   const boxes = await frames.opaqueBoxes(stream, { ref: 'obs' });
-  assert.equal(boxes.length, 2);
+  assert.equal(boxes.length, 3);
   assert.equal(boxes[0].foreign, true, 'unattached nested foreign frame must preserve foreign: true');
   assert.equal(boxes[1].posterOnly, true, 'unloaded child-frame <video poster> must preserve posterOnly: true');
+  assert.equal(boxes[2].noRegion, true, 'excluded child-frame decorative backdrop must preserve noRegion: true');
 
   const ops = await frames.sheetOps(childWorld, 1, [
     { id: 'n10', url: 'https://cdn.example.test/shared.css' },
@@ -7027,6 +7029,80 @@ test('MirrorFrames.opaqueBoxes preserves foreign and posterOnly flags and sheetO
   ]);
   assert.equal(ops.length, 3);
   assert.equal(crossOriginReads, 2, 'duplicate child-frame stylesheet URLs must share one crossOriginSheet read');
+});
+
+test('tiles() keeps noRegion decorative backdrops past regionOverBudget and never falls back to viewport shots', async () => {
+  let screenshotCalls = 0;
+  let pixelReply = { x: 0, y: 0, width: 760, height: 560, data_base64: 'ZmFrZS1wbmc=', opaque: true };
+  let boxes = [
+    { id: 'n1', box: [0, 40, 760, 560], distorted: 'canvas', noRegion: true },
+  ];
+  const connection = {
+    async send(method, params) {
+      if (method === 'Runtime.evaluate') {
+        const expr = params.expression;
+        if (expr.includes('.opaqueBoxes()')) return { result: { value: boxes } };
+        if (expr.includes('.coveredBy(')) return { result: { value: {} } };
+        if (expr.includes('.elementPixels(')) return { result: { value: pixelReply } };
+      }
+      return { result: { value: null } };
+    },
+  };
+  const host = {
+    protection: {},
+    h264: true,
+    chromium: { display: ':99' },
+    pageSize: () => ({ width: 800, height: 600 }),
+    scales: new Map([['t1', 1]]),
+    screenshot: async () => { screenshotCalls++; return { data_base64: '' }; },
+    browser: { connection, documentIdsByTarget: new Map([['T', 'D']]), sessionsByTarget: new Map([['T', 's1']]) },
+  };
+  const service = new MirrorService(host);
+  const stream = service.v2.stream({
+    id: 'm-backdrop', scope: 'owner', audience: 'owner', tab_id: 't1',
+    expires: Date.now() + 60000, policy: host.protection,
+    releaseRender: async () => {}, initialDocument: 'D', density: 1,
+  });
+  const world = { connection, sessionId: 's1', contextId: 1, ref: 'obs', frame: { id: 'T', loaderId: 'D' } };
+  const tab = { tab_id: 't1', target_id: 'T', document_id: 'D' };
+  try {
+    // 1. 760x560 covers 88.7% of 800x600 (>60% regionOverBudget), yet noRegion backdrop keeps its elementPixels still.
+    const out1 = await service.v2.tiles(world, tab, stream, true, true);
+    assert.equal(out1.length, 1, 'noRegion backdrop exceeding 60% viewport must still deliver elementPixels');
+    assert.equal(out1[0].node_id, 'n1');
+    assert.equal(out1[0].data_base64, 'ZmFrZS1wbmc=');
+    assert.equal(screenshotCalls, 0);
+
+    // 2. Clear readback on a noRegion canvas sends CLEAR_STILL (never viewport screenshot that would bake foreground text).
+    pixelReply = { clear: true, flat: true };
+    stream.tilesAt = 0;
+    const out2 = await service.v2.tiles(world, tab, stream, false, true);
+    assert.equal(out2.length, 1, 'clear noRegion backdrop sends transparent clear still');
+    assert.equal(out2[0].node_id, 'n1');
+    assert.notEqual(out2[0].data_base64, 'ZmFrZS1wbmc=');
+    assert.equal(screenshotCalls, 0, 'clear noRegion backdrop must not capture viewport screenshot');
+
+    // 3. Null readback (e.g. tainted canvas) on a noRegion backdrop must never capture viewport screenshot either.
+    pixelReply = null;
+    stream.tilesAt = 0;
+    const out3 = await service.v2.tiles(world, tab, stream, false, true);
+    assert.equal(out3.length, 0);
+    assert.equal(screenshotCalls, 0, 'null noRegion backdrop must not capture viewport screenshot');
+
+    // 4. Ordinary region-video box >60% is still skipped by regionOverBudget while coexisting noRegion backdrop keeps its still.
+    boxes = [
+      { id: 'n1', box: [0, 40, 760, 560], distorted: 'canvas', noRegion: true },
+      { id: 'n2', box: [0, 0, 800, 600], distorted: 'canvas' },
+    ];
+    pixelReply = { x: 0, y: 0, width: 760, height: 560, data_base64: 'ZmFrZS1wbmcy', opaque: true };
+    stream.tilesAt = 0;
+    const out4 = await service.v2.tiles(world, tab, stream, true, true);
+    assert.deepEqual(out4.map(t => t.node_id), ['n1'], 'regionOverBudget still drops ordinary >60% region while keeping noRegion backdrop');
+    assert.equal(screenshotCalls, 0);
+  } finally {
+    service.clear();
+    clearInterval(service.expiry);
+  }
 });
 
 test('observer opaqueBoxes, regionBoxes, and measureRegion iterate only tracked opaque ids instead of scanning all mirrored nodes', async () => {

@@ -353,7 +353,7 @@ export class MirrorFrames {
         const origin = await this.origin(stream, entry, parent);
         const boxes = await this.mirror.evaluate(entry.child, `${entry.child.ref}.opaqueBoxes()`);
         const place = box => [origin[0] + (origin[2] ?? 1) * box[0], origin[1] + (origin[3] ?? 1) * box[1], (origin[2] ?? 1) * box[2], (origin[3] ?? 1) * box[3]];
-        for (const { id, box, ink, distorted, tag, foreign, posterOnly } of boxes) if (!foreign || !stream.frames.has(rebaseId(id, entry.slot))) out.push({ id: rebaseId(id, entry.slot), box: place(box), ...(ink ? { ink: place(ink) } : {}), ...(foreign ? { foreign: true } : {}), ...(posterOnly ? { posterOnly: true } : {}), ...(distorted ? { distorted, tag } : {}) });
+        for (const { id, box, ink, distorted, tag, foreign, posterOnly, noRegion } of boxes) if (!foreign || !stream.frames.has(rebaseId(id, entry.slot))) out.push({ id: rebaseId(id, entry.slot), box: place(box), ...(ink ? { ink: place(ink) } : {}), ...(foreign ? { foreign: true } : {}), ...(posterOnly ? { posterOnly: true } : {}), ...(noRegion ? { noRegion: true } : {}), ...(distorted ? { distorted, tag } : {}) });
       } catch {}
     }
     return out;

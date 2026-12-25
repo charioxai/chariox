@@ -2319,8 +2319,8 @@ export class Mirror2 {
     // Row 448: the refresh is done even when its leases carry the pixels. Left due, it ended every long poll at once:
     // a static full-page canvas answered each credit with an empty packet (~1300 a second) and its leases churned.
     // Only regions with a positive own box can open a region video lease; a 0x0 closed_shadow host paints via its ink still alone.
-    if (this.host.h264 !== false && this.host.chromium?.display && regionOverBudget(boxes.filter(b => b.box[2] > 0 && b.box[3] > 0), viewport)) {
-      boxes = boxes.filter(b => !(b.box[2] > 0 && b.box[3] > 0));
+    if (this.host.h264 !== false && this.host.chromium?.display && regionOverBudget(boxes.filter(b => !b.noRegion && b.box[2] > 0 && b.box[3] > 0), viewport)) {
+      boxes = boxes.filter(b => b.noRegion || !(b.box[2] > 0 && b.box[3] > 0));
       if (!boxes.length) return [];
     }
     const scale = this.host.scales.get(tab.tab_id) ?? 1, out = [], shots = [];
@@ -2346,12 +2346,12 @@ export class Mirror2 {
       if (!own) stream.opaqueStills.delete(b.id); // no still of its own this time: it proves nothing
       // YM-C1: a transformed, faded or stacked canvas whose own pixels read clear shows the page through it: a transparent
       // still replaces the viewer's placeholder (its screenshot would hold its compositing, applied again by the mirror).
-      if (own?.clear) { if (b.distorted && b.distorted !== 'canvas') { if (own.flat || !stream.realStills.has(b.id)) send(b.id, { x: 0, y: 0, width: b.box[2], height: b.box[3], data_base64: CLEAR_STILL }); } else shots.push(b); }
+      if (own?.clear) { if ((b.distorted && b.distorted !== 'canvas') || b.noRegion) { if (own.flat || !stream.realStills.has(b.id)) send(b.id, { x: 0, y: 0, width: b.box[2], height: b.box[3], data_base64: CLEAR_STILL }); } else shots.push(b); }
       else if (own) send(b.id, own);
       // A distorted region's screenshot already holds its compositing: as the element's background the mirrored DOM
       // would apply the transform/opacity again, so such a region carries no still (its video lease shows it).
-      // The canvas marker only selects video placement; its untransformed PNG fallback remains valid.
-      else if (!b.distorted || b.distorted === 'canvas') shots.push(b);
+      // The canvas marker only selects video placement; its untransformed PNG fallback remains valid unless excluded as a backdrop behind text.
+      else if (!b.noRegion && (!b.distorted || b.distorted === 'canvas')) shots.push(b);
     }
     if (!shots.length) return out;
     // Do not block initial reset DOM delivery on a slow CDP viewport screenshot crop when a live display is present;
