@@ -31,11 +31,13 @@ function workflowState(selectedNodeId: string): ShellState {
 async function renderWorkflowPromptBar(
   t: TestContext,
   options: {
+    readonly nodeId?: string
     readonly nodeName: string
     readonly nodeAgentId: string | null
     readonly listedAgents: readonly { readonly id: string; readonly name: string; readonly hidden?: boolean; readonly working?: boolean }[]
   },
 ) {
+  const nodeId = options.nodeId ?? "node-1"
   const emptyArr = { get: () => [] as const, subscribe: () => () => {} }
   const emptyMap = { get: () => new Map(), subscribe: () => () => {} }
   const navigator = {
@@ -73,7 +75,7 @@ async function renderWorkflowPromptBar(
     launch: { get: () => ({ byKernel: {} }), subscribe: () => () => {} },
     stops: { turns: emptyArr, ends: emptyArr, stop: async () => {} },
     prompts: {
-      workflowNodes: async () => [{ id: "node-1", name: options.nodeName, agentId: options.nodeAgentId }],
+      workflowNodes: async () => [{ id: nodeId, name: options.nodeName, agentId: options.nodeAgentId }],
       configuration: async () => null,
       configurationSnapshot: () => null,
       withPendingSettings: (_a: unknown, c: unknown) => c,
@@ -109,7 +111,7 @@ async function renderWorkflowPromptBar(
         <SelectedMachineContext.Provider value={{ kernel: null, select: () => {} }}>
           <PromptBar
             navigator={navigator}
-            state={workflowState("node-1")}
+            state={workflowState(nodeId)}
             storage={storage}
             principal="person-1"
             shellPerson={{ current: { picks: 0, acting: false } }}
@@ -158,4 +160,22 @@ test("Row 2491: workflow node prompt bar falls back to selected node when agent 
     listedAgents: [],
   })
   assert.equal(input.placeholder, "Message selected node…")
+})
+
+test("Row 2491: workflow node prompt bar falls back to selected node when node name equals node id and agent alias is unavailable", async t => {
+  const shortIdInput = await renderWorkflowPromptBar(t, {
+    nodeId: "node-1",
+    nodeName: "node-1",
+    nodeAgentId: null,
+    listedAgents: [],
+  })
+  assert.equal(shortIdInput.placeholder, "Message selected node…")
+
+  const rawNodeIdInput = await renderWorkflowPromptBar(t, {
+    nodeId: "node-01a1cf196da00002",
+    nodeName: "node-01a1cf196da00002",
+    nodeAgentId: rawAgentId,
+    listedAgents: [],
+  })
+  assert.equal(rawNodeIdInput.placeholder, "Message selected node…")
 })

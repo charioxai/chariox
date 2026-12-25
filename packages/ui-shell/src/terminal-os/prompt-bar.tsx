@@ -103,8 +103,8 @@ const workflowSendFailureNotice = async (kernelName: string, cause: PromptFailur
 
 const INITIAL_ASSISTANT_DRAFT_ID = JSON.stringify(["assistant", "initial"])
 
-// Raw kernel-generated IDs (for example agent-4b8c9e12...) should never surface as a human prompt-bar target name.
-const rawKernelIdPattern = /^(?:agent|session|room)-[0-9a-f]{8,}(?:-[0-9a-f]+)*$/i
+// Raw kernel-generated IDs (for example agent-4b8c9e12... or node-01a1cf196da00002) should never surface as a human prompt-bar target name.
+const rawKernelIdPattern = /^(?:agent|session|room|node)-[0-9a-f]{8,}(?:-[0-9a-f]+)*$/i
 const isRawKernelId = (value: string | null | undefined): boolean => typeof value === "string" && rawKernelIdPattern.test(value.trim())
 const humanTargetName = (value: string | null | undefined): string => {
   const trimmed = value?.trim() ?? ""
@@ -118,7 +118,8 @@ const workflowNodeTargetName = (
   const explicitNodeName = node.name && node.name !== node.id && node.name !== node.agentId
     ? humanTargetName(node.name)
     : ""
-  return explicitNodeName || humanTargetName(agentName) || humanTargetName(node.name) || "selected node"
+  const fallbackNodeName = node.name && node.name !== node.id ? humanTargetName(node.name) : ""
+  return explicitNodeName || humanTargetName(agentName) || fallbackNodeName || "selected node"
 }
 const matchesAssistantAgent = (row: Pick<PersonAssistantRow, "kernel_id" | "session_id" | "agent_id">, agent: AgentRef): boolean =>
   row.kernel_id === agent.kernelId && row.session_id === agent.sessionId && row.agent_id === agent.agentId
