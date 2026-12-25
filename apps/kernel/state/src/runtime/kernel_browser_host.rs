@@ -2269,13 +2269,13 @@ pub mod tests {
             "the run must not end while a call sits between its last check and its submission"
         );
         release_tx.send(()).unwrap();
-        assert!(committing.join().unwrap().is_some());
+        assert!(committing.join().unwrap().is_ok());
         revoking.join().unwrap();
         assert!(ended.load(Ordering::SeqCst));
         assert_eq!(submitted.load(Ordering::SeqCst), 1);
         assert!(fence
             .commit(|| submitted.fetch_add(1, Ordering::SeqCst))
-            .is_none());
+            .is_err());
         assert_eq!(
             submitted.load(Ordering::SeqCst),
             1,

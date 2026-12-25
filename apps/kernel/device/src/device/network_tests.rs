@@ -3,6 +3,7 @@
 //! bus and a join runs through the device states NetworkManager reports.
 use super::test_bus::PrivateBus;
 use super::*;
+#[cfg(test)]
 use crate::local::{WifiCommand, WifiNetwork, WifiSecurity, WifiState};
 use std::collections::{HashMap, VecDeque};
 #[cfg(test)]
@@ -24,12 +25,17 @@ const SAE: u32 = 0x400;
 // NMDeviceState.
 const PREPARE: u32 = 40;
 const CONFIG: u32 = 50;
+#[cfg(test)]
 const NEED_AUTH: u32 = 60;
 const ACTIVATED: u32 = 100;
+#[cfg(test)]
 const FAILED: u32 = 120;
+#[cfg(test)]
 const DISCONNECTED: u32 = 30;
 // NMDeviceStateReason.
+#[cfg(test)]
 const NO_SECRETS: u32 = 7;
+#[cfg(test)]
 const SUPPLICANT_DISCONNECT: u32 = 8;
 #[cfg(test)]
 const DHCP_FAILED: u32 = 17;

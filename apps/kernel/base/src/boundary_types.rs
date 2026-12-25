@@ -533,6 +533,9 @@ pub struct AgentRunFence {
     pub gate: Arc<Mutex<()>>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AgentRunCancelled;
+
 impl AgentRunFence {
     /// Safe in a durable queue budget even while a commit holds the gate.
     pub fn cancelled(&self) -> bool {
@@ -541,12 +544,12 @@ impl AgentRunFence {
 
     /// Runs `call` (the submission) with the run's gate held: the run cannot end between the
     /// final check and the submission.
-    pub fn commit<T>(&self, call: impl FnOnce() -> T) -> Option<T> {
+    pub fn commit<T>(&self, call: impl FnOnce() -> T) -> Result<T, AgentRunCancelled> {
         let _gate = self.gate.lock().unwrap_or_else(|e| e.into_inner());
         if self.cancelled() {
-            return None;
+            return Err(AgentRunCancelled);
         }
-        Some(call())
+        Ok(call())
     }
 }
 

@@ -2,7 +2,9 @@
 //! interfaces and property names, listed through an object manager at `/` like BlueZ's.
 use super::test_bus::PrivateBus;
 use super::*;
+#[cfg(test)]
 use crate::device::{PairingAnswer, PairingAsk, PairingAsker, PairingQuestion};
+#[cfg(test)]
 use crate::local::{
     BluetoothCommand, BluetoothDevice, BluetoothDeviceKind as Kind, BluetoothState,
 };
@@ -74,6 +76,7 @@ enum Link {
     /// The device shows a code the person types on the phone.
     EnterCode,
     /// The phone shows a code the person types on the device, which types it after a moment.
+    #[cfg(test)]
     TypeOnDevice,
     /// The same with a PIN code shown as text (DisplayPinCode).
     #[cfg(test)]
@@ -363,27 +366,6 @@ impl Device {
                         .await
                 };
                 match shown {
-                    None => return Err(no_agent()),
-                    Some(Err(answer)) => return Err(agent_refused(&answer)),
-                    Some(Ok(_)) => {}
-                }
-                // The person types on the device; CancelPairing stops it first.
-                for _ in 0..30 {
-                    if self.cancelled.load(Ordering::SeqCst) {
-                        return Err(BluezError::AuthenticationCanceled(
-                            "Authentication Canceled".into(),
-                        ));
-                    }
-                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-                }
-                self.bonded()
-            }
-            #[cfg(not(test))]
-            Link::TypeOnDevice => {
-                match self
-                    .ask_agent(&sender, "DisplayPasskey", &(device, PASSKEY, 0u16))
-                    .await
-                {
                     None => return Err(no_agent()),
                     Some(Err(answer)) => return Err(agent_refused(&answer)),
                     Some(Ok(_)) => {}

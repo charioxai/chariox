@@ -84,7 +84,7 @@ impl AppOperationBudget {
         match &self.resource {
             Some(resource) => resource
                 .commit(commit)
-                .ok_or_else(|| E::from(AppOperationStopped::Cancelled))?,
+                .map_err(|_| E::from(AppOperationStopped::Cancelled))?,
             None => commit(),
         }
     }
