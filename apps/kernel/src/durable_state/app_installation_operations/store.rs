@@ -114,6 +114,31 @@ pub(super) fn latest_attempt(
     ))?;
     Ok(latest.and_then(|attempt| u32::try_from(attempt).ok()))
 }
+/// Returns an idle unfinished `generation = 0` release installation for
+/// `(owner, app_id)` left behind by a failed or cancelled first install so
+/// retries reuse that entry instead of creating duplicate rows.
+pub(super) fn unfinished_first_installation(
+    tx: &Transaction<'_>,
+    owner: &str,
+    app_id: &str,
+) -> Result<Option<String>> {
+    sql(tx
+        .query_row(
+            "SELECT i.installation_id FROM app_installations i
+             WHERE i.owner_id=?1 AND i.app_id=?2 AND i.channel='release'
+               AND i.generation=0 AND i.active_json IS NULL
+               AND i.retained_json IS NULL AND i.pending_generation IS NULL
+               AND NOT EXISTS(
+                 SELECT 1 FROM app_installation_operations o
+                 WHERE o.installation_id=i.installation_id
+                   AND o.phase IN ('preparing','approval','starting')
+               )
+             ORDER BY i.installation_id LIMIT 1",
+            params![owner, app_id],
+            |r| r.get(0),
+        )
+        .optional())
+}
 pub(super) fn load(
     connection: &Connection,
     owner: &str,
