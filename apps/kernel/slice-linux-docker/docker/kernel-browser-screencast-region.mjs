@@ -195,7 +195,7 @@ export async function subscribeScreencastRegion(host,command,scope,signal,{Scree
   // A screencast region has no window: its frames are current while its source is (policy, document and fences).
   // Row 1218: wire steady-state publishCurrent (4 Hz + immediate on attr/scroll) for per-frame publication checks
   // like headed regions do, keeping full live isCurrent for startup and input.
-  Object.assign(stream,{regionScreencast:true,regionLease:lease,regionSource:source,regionTarget:target,regionOffset:offset,regionPlacement:placement,regionCropRevision:()=>cropRevision,regionCurrent:lease.isCurrent,...(typeof lease.publishCurrent==='function'?{regionFrameCurrent:lease.publishCurrent}:{}),regionWindow:{isCurrent:()=>source.valid()}});
+  Object.assign(stream,{regionScreencast:true,regionLease:lease,regionSource:source,regionTarget:target,regionOffset:offset,regionPlacement:placement,regionCropRevision:()=>cropRevision,regionCurrent:lease.isCurrent,...(typeof lease.publishCurrent==='function'?{regionFrameCurrent:usedDirect&&lease.publishBeside||lease.publishCurrent}:{}),regionWindow:{isCurrent:()=>source.valid()}});
   // Row 1218 Fix 4/6: follow pure crop-origin translations and sub-pixel/DPR rounding in-place so
   // benign layout/scroll shifts never retire and reconnect the headless/Mac region stream for ~1 s.
   stream.moveRegionCrop=async now=>{

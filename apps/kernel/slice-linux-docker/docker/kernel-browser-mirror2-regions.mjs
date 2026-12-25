@@ -393,6 +393,18 @@ export class Mirror2Regions {
         if(attrStamp()===verifiedAttrSeq&&leaseMoved===verifiedMoved&&performance.now()-verifiedAt<250)return true;
         return this.locked(stream,validate);
       };
+      // For a film taken from its own element (never a crop of the screen): the check waits in the line of the page copies and
+      // then for the page's main thread, on a phone up to 0.7 s, four times a second. No picture waits for it as long as nothing
+      // moved and the last answer is under a second old: it runs beside them, and an answer that the place is wrong ends the lease.
+      let besideCheck=null;
+      const publishBeside=async()=>{
+        if(aliveReason()||attrStamp()!==verifiedAttrSeq||leaseMoved!==verifiedMoved)return publishCurrent();
+        const age=performance.now()-verifiedAt;
+        if(age>=250)besideCheck??=this.locked(stream,validate).catch(()=>false).finally(()=>{besideCheck=null;});
+        if(age<1000)return true;
+        await besideCheck;
+        return publishCurrent();
+      };
       const reconcileBoxes = (boxes, viewport) => {
         if (!alive()) return false;
         const box = boxes.find(b => b.id === request.region_id);
@@ -442,7 +454,7 @@ export class Mirror2Regions {
             return await Promise.race([flushes,timeout]);
           }finally{clearTimeout(timer);}
         },
-        publishCurrent,isSteady:()=>attrStamp()===verifiedAttrSeq&&leaseMoved===verifiedMoved,matchesAnyNode:ids=>{for(const nid of ids)if(nodeAffectsAncestors(stream,nid,ancestorIds))return true;return false;},reconcileBoxes,isScrollPinned:()=>scrollPinned,reconcileScrollBox,markMoved:()=>{leaseMoved++;},hasDisplay:()=>Boolean(display&&this.host.displays.get(display.subscription_id)===display),endDirectLease:()=>{leaseMoved++;scrollPinned=false;display?.endLease?.();},close:retire,
+        publishCurrent,publishBeside,isSteady:()=>attrStamp()===verifiedAttrSeq&&leaseMoved===verifiedMoved,matchesAnyNode:ids=>{for(const nid of ids)if(nodeAffectsAncestors(stream,nid,ancestorIds))return true;return false;},reconcileBoxes,isScrollPinned:()=>scrollPinned,reconcileScrollBox,markMoved:()=>{leaseMoved++;},hasDisplay:()=>Boolean(display&&this.host.displays.get(display.subscription_id)===display),endDirectLease:()=>{leaseMoved++;scrollPinned=false;display?.endLease?.();},close:retire,
         // Row 1218 / 1127: private isolated-world handle for direct VideoFrame capture of untransformed
         // top-level <video> regions, including viewport/ancestor-clipped intersections >= 16px on each axis.
         // Returns null when composited, cross-frame, or clipped to an unusable sliver (< 16px).
