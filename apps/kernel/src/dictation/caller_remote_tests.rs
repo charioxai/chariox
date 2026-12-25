@@ -527,3 +527,175 @@ async fn row2432_100_audio_frames_perform_zero_vault_reads() {
     server.join().unwrap();
     crate::secret::lock_chariox_encrypted_vault(&vault.path).unwrap();
 }
+
+fn voiced_pcm_seconds(seconds: usize) -> Vec<u8> {
+    let one = voiced_pcm_16khz();
+    let mut out = Vec::with_capacity(one.len() * seconds);
+    for _ in 0..seconds {
+        out.extend_from_slice(&one);
+    }
+    out
+}
+
+fn spawn_http_stt_many(
+    responses: Vec<(u16, &'static str, Duration)>,
+) -> (String, Arc<AtomicUsize>, std::thread::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let url = format!("http://{}/transcribe", listener.local_addr().unwrap());
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_bg = Arc::clone(&hits);
+    let task = std::thread::spawn(move || {
+        for (status, body, delay) in responses {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut stream = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        if Instant::now() >= deadline {
+                            return;
+                        }
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => return,
+                }
+            };
+            let _ = stream.set_nonblocking(false);
+            hits_bg.fetch_add(1, Ordering::SeqCst);
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+            let mut head = Vec::new();
+            let mut byte = [0u8; 1];
+            while !head.ends_with(b"\r\n\r\n") {
+                if stream.read_exact(&mut byte).is_err() {
+                    return;
+                }
+                head.push(byte[0]);
+            }
+            let content_length = String::from_utf8_lossy(&head)
+                .lines()
+                .find_map(|line| {
+                    line.to_ascii_lowercase()
+                        .strip_prefix("content-length:")
+                        .and_then(|value| value.trim().parse::<usize>().ok())
+                })
+                .unwrap_or(0);
+            let mut payload = vec![0u8; content_length];
+            let _ = stream.read_exact(&mut payload);
+            if !delay.is_zero() {
+                std::thread::sleep(delay);
+            }
+            let _ = write!(
+                stream,
+                "HTTP/1.1 {status} Test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    (url, hits, task)
+}
+
+#[tokio::test]
+async fn row2432_regular_multi_chunk_dictation_keeps_per_chunk_timeout() {
+    // 25 s voiced recording splits into 2 chunks (> 20 s max chunk). Each chunk takes 160 ms
+    // (< 260 ms per-chunk final_timeout), while total time ~320 ms exceeds 260 ms. Regular
+    // prompt-bar dictation must still succeed with both chunks.
+    let (url, hits, server) = spawn_http_stt_many(vec![
+        (200, r#"{"text":"first piece"}"#, Duration::from_millis(160)),
+        (
+            200,
+            r#"{"text":"second piece"}"#,
+            Duration::from_millis(160),
+        ),
+    ]);
+    let services =
+        remote::SpeechServices::for_test_with_final_timeout(url, Duration::from_millis(260));
+    let pcm_25s = voiced_pcm_seconds(25);
+    let started = Instant::now();
+    let text = services
+        .transcribe(
+            DictationProvider::Openai,
+            "synthetic-openai-key",
+            &pcm_25s,
+            &RecognitionLanguages::Auto,
+        )
+        .unwrap();
+    let elapsed = started.elapsed();
+
+    assert_eq!(text, "first piece second piece");
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+    assert!(
+        elapsed >= Duration::from_millis(300),
+        "total elapsed across two chunks should exceed single per-chunk limit ({elapsed:?})"
+    );
+    server.join().unwrap();
+}
+
+#[tokio::test]
+async fn row2432_caller_multi_chunk_utterance_falls_back_after_total_budget() {
+    // 25 s voiced caller utterance splits into 2 chunks. Total caller budget is 300 ms:
+    // chunk 1 takes 180 ms (leaving ~120 ms), chunk 2 takes 450 ms (> remaining ~120 ms).
+    // Caller STT must time out with dictation_network within the single total budget and fall
+    // back to the local model on the same recorded audio.
+    let pcm_25s = voiced_pcm_seconds(25);
+
+    // 1. Direct transcribe_caller returns dictation_network (no new error code) when total budget expires.
+    let (url_err, hits_err, server_err) = spawn_http_stt_many(vec![
+        (200, r#"{"text":"first piece"}"#, Duration::from_millis(180)),
+        (200, r#"{"text":"too slow"}"#, Duration::from_millis(450)),
+    ]);
+    let services_err =
+        remote::SpeechServices::for_test_with_caller_timeout(url_err, Duration::from_millis(300));
+    let err = services_err
+        .transcribe_caller(
+            DictationProvider::Openai,
+            "synthetic-openai-key",
+            &pcm_25s,
+            &RecognitionLanguages::Auto,
+        )
+        .unwrap_err();
+    assert_eq!(
+        error_code_of(&err),
+        "dictation_network",
+        "expired caller budget must use dictation_network"
+    );
+    assert_eq!(hits_err.load(Ordering::SeqCst), 2);
+    server_err.join().unwrap();
+
+    // 2. End-to-end LocalCallTranscriber falls back to local on the same audio within the total budget.
+    let (url, hits, server) = spawn_http_stt_many(vec![
+        (200, r#"{"text":"first piece"}"#, Duration::from_millis(180)),
+        (200, r#"{"text":"too slow"}"#, Duration::from_millis(450)),
+    ]);
+    let (_temp, service, local, vault) = make_service(
+        "caller-multi-chunk",
+        url,
+        Duration::from_millis(300),
+        "local multi-chunk fallback",
+    );
+    service
+        .handle_with_vault(
+            TEST_OWNER,
+            DictationCommand::SetService {
+                service: DictationProvider::Openai,
+            },
+            Some(vault.clone()),
+        )
+        .await
+        .unwrap();
+    let started = Instant::now();
+    let got = LocalCallTranscriber::for_phone_call(service, TEST_OWNER)
+        .transcribe_16khz_pcm(&pcm_25s)
+        .await
+        .unwrap();
+    let elapsed = started.elapsed();
+
+    assert_eq!(got, "local multi-chunk fallback");
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+    assert_eq!(local.call_count(), 1);
+    assert!(
+        elapsed < Duration::from_millis(550),
+        "two-chunk caller utterance must abort within total 300 ms budget, not wait per chunk ({elapsed:?})"
+    );
+    server.join().unwrap();
+    crate::secret::lock_chariox_encrypted_vault(&vault.path).unwrap();
+}

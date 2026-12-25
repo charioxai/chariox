@@ -58,6 +58,15 @@ impl PoolState {
     }
 }
 
+#[derive(Clone, Copy)]
+enum RemoteTimeout {
+    /// Regular prompt-bar dictation: each <= 20 s chunk gets its own ceiling so a long
+    /// recording split into several chunks is never cut off by one total budget.
+    PerChunk(Duration),
+    /// Caller / locked-phone speech: the entire utterance shares one short total ceiling.
+    TotalBudget(Duration),
+}
+
 pub(super) struct SpeechServices {
     openai: String,
     elevenlabs: String,
@@ -259,7 +268,13 @@ impl SpeechServices {
         pcm: &[u8],
         languages: &RecognitionLanguages,
     ) -> Result<String, DaemonError> {
-        self.transcribe_with_timeout(provider, key, pcm, languages, self.final_timeout)
+        self.transcribe_with_timeout(
+            provider,
+            key,
+            pcm,
+            languages,
+            RemoteTimeout::PerChunk(self.final_timeout),
+        )
     }
 
     pub(super) fn transcribe_caller(
@@ -269,7 +284,13 @@ impl SpeechServices {
         pcm: &[u8],
         languages: &RecognitionLanguages,
     ) -> Result<String, DaemonError> {
-        self.transcribe_with_timeout(provider, key, pcm, languages, self.caller_timeout)
+        self.transcribe_with_timeout(
+            provider,
+            key,
+            pcm,
+            languages,
+            RemoteTimeout::TotalBudget(self.caller_timeout),
+        )
     }
 
     fn transcribe_with_timeout(
@@ -278,43 +299,48 @@ impl SpeechServices {
         key: &str,
         pcm: &[u8],
         languages: &RecognitionLanguages,
-        timeout: Duration,
+        timeout: RemoteTimeout,
     ) -> Result<String, DaemonError> {
         let key = Self::validate_key(key)?;
         let Some(trimmed) = trim_remote_pcm(pcm) else {
             return Ok(String::new());
         };
         let chunks = split_remote_pcm_chunks(trimmed);
+        let (single_timeout, total_deadline) = match timeout {
+            RemoteTimeout::PerChunk(per_chunk) => (per_chunk, None),
+            RemoteTimeout::TotalBudget(total) => (total, Some(Instant::now() + total)),
+        };
         if chunks.len() == 1 {
             let text = self.transcribe_trimmed_with_timeout(
                 provider,
                 key,
                 trimmed,
                 languages,
-                Some(timeout),
+                Some(single_timeout),
             )?;
             return Ok(filter_unexpected_script(&text, languages));
         }
-        let deadline = Instant::now() + timeout;
         let mut parts = Vec::with_capacity(chunks.len());
         for chunk in chunks {
             let Some(trimmed_chunk) = trim_remote_pcm(chunk) else {
                 continue;
             };
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return Err(refuse(
-                    "dictation_remote_timeout",
-                    "The speech service did not answer in time.",
-                    true,
-                ));
-            }
+            let chunk_timeout = match total_deadline {
+                Some(deadline) => {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        return Err(network());
+                    }
+                    remaining
+                }
+                None => single_timeout,
+            };
             let part = self.transcribe_trimmed_with_timeout(
                 provider,
                 key,
                 trimmed_chunk,
                 languages,
-                Some(remaining),
+                Some(chunk_timeout),
             )?;
             let filtered = filter_unexpected_script(&part, languages);
             if !filtered.is_empty() {
