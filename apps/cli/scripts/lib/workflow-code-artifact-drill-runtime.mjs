@@ -177,9 +177,11 @@ export function runChecked(command, args, options = {}) {
   return result
 }
 
-export function buildKernel() {
-  runChecked('cargo', ['build', '--manifest-path', path.join(repoRoot, 'apps/kernel/Cargo.toml'), '--bin', 'chariox-kernel'])
-  const cargoTargetDir = process.env.CARGO_TARGET_DIR?.trim()
+export function buildKernel(options = {}) {
+  const run = options.runChecked ?? runChecked
+  const env = options.env ?? process.env
+  run('cargo', ['build', '--manifest-path', path.join(repoRoot, 'apps/kernel/Cargo.toml'), '--bin', 'chariox-kernel'], { env })
+  const cargoTargetDir = env.CARGO_TARGET_DIR?.trim()
   const targetDir = cargoTargetDir
     ? path.resolve(repoRoot, cargoTargetDir)
     : path.join(repoRoot, 'target')

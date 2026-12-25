@@ -5,7 +5,7 @@ import { mkdtemp, mkdir, readFile, readdir, rm, writeFile } from "node:fs/promis
 import net from "node:net"
 import os from "node:os"
 import path from "node:path"
-import { fileURLToPath } from "node:url"
+import { fileURLToPath, pathToFileURL } from "node:url"
 import { once } from "node:events"
 import { setTimeout as sleep } from "node:timers/promises"
 import test from "node:test"
@@ -16,6 +16,22 @@ const { transformAsync } = require(require.resolve("@babel/core", { paths: depen
 const tsPreset = require(require.resolve("@babel/preset-typescript", { paths: dependencyRoots }))
 
 const source = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../src")
+const kernelIpcRequestsUrl = pathToFileURL(path.resolve(source, "../../../packages/kernel-client/dist/ipc-requests.js")).href
+const ADMISSION_MODULES = ["index", "cli-options", "app-command-catalog", "agent-command-table"]
+
+async function writeAdmissionModules(code, agentVerbBody) {
+  await writeFile(path.join(code, "package.json"), '{"type":"module"}')
+  await writeFile(path.join(code, "ipc-requests.js"), `export * from ${JSON.stringify(kernelIpcRequestsUrl)}\n`)
+  for (const name of ADMISSION_MODULES) {
+    const result = await transformAsync(await readFile(path.join(source, `${name}.ts`), "utf8"), { filename: `${name}.ts`, presets: [tsPreset] })
+    await writeFile(path.join(code, `${name}.js`), result.code)
+  }
+  await writeFile(path.join(code, "agent-verbs.js"), [
+    'import { COMMANDS } from "./agent-command-table.js"',
+    'export const AGENT_VERB_NAMES = [...new Set(COMMANDS.map(({ name }) => name.split(" ", 1)[0]))]',
+    agentVerbBody,
+  ].join("\n"))
+}
 async function bind(port = 0) {
   const server = net.createServer()
   try {
@@ -32,11 +48,7 @@ for (const args of [["--help"], ["-h"], ["--unknown"], ["unexpected"], ["--works
     try {
       const code = path.join(root, "code")
       await mkdir(code)
-      await writeFile(path.join(code, "package.json"), '{"type":"module"}')
-      for (const name of ["index", "cli-options", "app-command-catalog"]) {
-        const result = await transformAsync(await readFile(path.join(source, `${name}.ts`), "utf8"), { filename: `${name}.ts`, presets: [tsPreset] })
-        await writeFile(path.join(code, `${name}.js`), result.code)
-      }
+      await writeAdmissionModules(code, `import fs from "node:fs"; export async function runAgentVerb() { fs.mkdirSync(process.env.HOME,{recursive:true}); fs.writeFileSync(process.env.HOME+"/agent-verb","runtime"); return true }`)
       // Only the runtime boundary is replaced: any import past admission writes
       // state and binds a real socket, so a help/error path cannot pass silently.
       await writeFile(path.join(code, "cli-main.js"), `import fs from "node:fs"; import net from "node:net"; fs.mkdirSync(process.env.HOME,{recursive:true}); fs.writeFileSync(process.env.HOME+"/admitted","runtime"); net.createServer().listen(Number(process.env.CHARIOX_KERNEL_PORT),"127.0.0.1");`)
@@ -77,7 +89,7 @@ for (const args of [["--help"], ["-h"], ["--unknown"], ["unexpected"], ["--works
         assert.equal(timedOut, false, "CLI started instead of exiting")
         const help = args.length === 1 && ["--help", "-h"].includes(args[0])
         assert.equal(exit === 0, help, stderr)
-        assert.match(help ? stdout : stderr, help ? /usage: chariox/ : /unknown argument|missing value/)
+        assert.match(help ? stdout : stderr, help ? /Usage: chariox/ : /unknown argument|missing value/)
         if (help) assert.equal(stderr, "")
       }
     } finally { await rm(root, { recursive: true, force: true }) }
@@ -85,17 +97,17 @@ for (const args of [["--help"], ["-h"], ["--unknown"], ["unexpected"], ["--works
 }
 
 // Kernel subcommands own their parsers; the TUI option gate must not reject them.
-for (const args of [["access", "list"], ["sudo", "request"]]) {
+// Agent verbs dispatch before loading the TUI runtime; TUI subcommands reach cli-main.
+for (const [args, expected] of [
+  [["access", "list"], "agent-verb:access list"],
+  [["sudo", "request"], "admitted:sudo request"],
+]) {
   test(`CLI entry admits ${args[0]} to its subcommand`, async () => {
     const root = await mkdtemp(path.join(os.tmpdir(), "chariox-cli-startup-"))
     try {
       const code = path.join(root, "code")
       await mkdir(code)
-      await writeFile(path.join(code, "package.json"), '{"type":"module"}')
-      for (const name of ["index", "cli-options", "app-command-catalog"]) {
-        const result = await transformAsync(await readFile(path.join(source, `${name}.ts`), "utf8"), { filename: `${name}.ts`, presets: [tsPreset] })
-        await writeFile(path.join(code, `${name}.js`), result.code)
-      }
+      await writeAdmissionModules(code, `export async function runAgentVerb(argv) { process.stdout.write("agent-verb:" + argv.join(" ")); return true }`)
       await writeFile(path.join(code, "cli-main.js"), `process.stdout.write("admitted:" + process.argv.slice(2).join(" "))`)
       await writeFile(path.join(code, "runner.mjs"), 'globalThis.Bun={plugin(){}}; await import("./index.js");')
       const child = spawn(process.execPath, [path.join(code, "runner.mjs"), ...args], { stdio: ["ignore", "pipe", "pipe"] })
@@ -104,7 +116,7 @@ for (const args of [["access", "list"], ["sudo", "request"]]) {
       child.stderr.on("data", chunk => { stderr += chunk })
       const [exit] = await once(child, "close")
       assert.equal(exit, 0, stderr)
-      assert.equal(stdout, `admitted:${args.join(" ")}`)
+      assert.equal(stdout, expected)
     } finally { await rm(root, { recursive: true, force: true }) }
   })
 }

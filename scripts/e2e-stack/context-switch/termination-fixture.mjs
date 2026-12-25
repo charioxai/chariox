@@ -1,8 +1,9 @@
 // MP-08 / MP-10 / MP-11: supplemental real-process signal regression, no provider acceptance.
 import {writeFile} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
 import {spawnOwned,signalOwnedProcessGroup} from './owned.mjs';
 import {registerTerminationCleanup} from './termination.mjs';
-const root=process.argv[2];if(!root?.startsWith(process.env.TMPDIR+'/'))throw Error('External test root required');
+const root=process.argv[2];const tempRoot=process.env.TMPDIR||tmpdir();if(!root?.startsWith(tempRoot+'/'))throw Error('External test root required');
 let child;
 registerTerminationCleanup(async()=>{if(child){signalOwnedProcessGroup(child,'SIGTERM');for(let i=0;i<50&&child.exitCode===null&&child.signalCode===null;i++)await new Promise(r=>setTimeout(r,100));}await writeFile(root+'/cleaned','yes');});
 if(process.argv[3]==='before-launch'){
