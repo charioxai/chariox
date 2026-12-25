@@ -335,6 +335,15 @@ test("row 2371: dev phone-timing reports lock swipe outcomes (including sideways
     await on.page.waitForTimeout(150)
     assert.equal(on.swipeReports().at(-1)?.outcome, "cancelled")
 
+    // Review P3: multi-touch logs multi_touch once with no trailing no_start on finger lift.
+    const beforeMulti = on.swipeReports().length
+    await on.input.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x: cx, y: cy, id: 1 }] })
+    await on.input.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x: cx, y: cy, id: 1 }, { x: cx + 40, y: cy, id: 2 }] })
+    await on.input.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [{ x: cx + 40, y: cy, id: 2 }] })
+    await on.input.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] })
+    await on.page.waitForTimeout(150)
+    assert.deepEqual(on.swipeReports().slice(beforeMulti).map(r => r.outcome), ["multi_touch"])
+
     // Touch started with no touchEnd reports "no_end".
     await on.touch("touchStart", cx, cy)
     await on.touch("touchMove", cx + 25, cy - 120)

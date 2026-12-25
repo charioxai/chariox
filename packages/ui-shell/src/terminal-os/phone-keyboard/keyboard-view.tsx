@@ -267,13 +267,14 @@ const PhoneKeyboardHost = memo(function PhoneKeyboardHost({ enabled, initialLang
   const rootSwipeRef = useRef<{ readonly pointerId: number; readonly startX: number; readonly startY: number } | null>(null)
   const kbdSwipeTelemetryRef = useRef<{
     readonly pointerId: number
+    readonly source: "root" | "grid"
     readonly startX: number
     readonly startY: number
     readonly startMs: number
     readonly startedAtBottom: boolean
     noEndTimer: number | null
   } | null>(null)
-  const lastHomePointerIdRef = useRef<number | null>(null)
+  const settledPointerIdsRef = useRef<Set<number>>(new Set())
   const dismissedOnDownRef = useRef<boolean>(false)
   const pastedOnDownRef = useRef<boolean>(false)
   const lastShiftTapRef = useRef<number>(0)
@@ -365,6 +366,7 @@ const PhoneKeyboardHost = memo(function PhoneKeyboardHost({ enabled, initialLang
 
   const closeKeyboard = useCallback((blurTarget = false) => {
     const target = activeTargetRef.current
+    rootSwipeRef.current = null
     setVisible(false)
     setAccentPopup(null)
     setUndoState(null)
@@ -1048,7 +1050,7 @@ const PhoneKeyboardHost = memo(function PhoneKeyboardHost({ enabled, initialLang
 
   useEffect(() => () => { clearKbdTelemetry() }, [clearKbdTelemetry])
 
-  const beginKbdTelemetry = (pointerId: number, startX: number, startY: number, startedAtBottom: boolean) => {
+  const beginKbdTelemetry = (pointerId: number, source: "root" | "grid", startX: number, startY: number, startedAtBottom: boolean) => {
     if (!isPhoneSwipeTelemetryEnabled()) return
     const prev = clearKbdTelemetry()
     if (prev?.startedAtBottom) {
@@ -1063,12 +1065,13 @@ const PhoneKeyboardHost = memo(function PhoneKeyboardHost({ enabled, initialLang
     const startMs = kbdSwipeNow()
     const entry: {
       readonly pointerId: number
+      readonly source: "root" | "grid"
       readonly startX: number
       readonly startY: number
       readonly startMs: number
       readonly startedAtBottom: boolean
       noEndTimer: number | null
-    } = { pointerId, startX, startY, startMs, startedAtBottom, noEndTimer: null }
+    } = { pointerId, source, startX, startY, startMs, startedAtBottom, noEndTimer: null }
     if (startedAtBottom) {
       const view = rootRef.current?.ownerDocument.defaultView ?? window
       entry.noEndTimer = view.setTimeout(() => {
@@ -1086,13 +1089,22 @@ const PhoneKeyboardHost = memo(function PhoneKeyboardHost({ enabled, initialLang
     kbdSwipeTelemetryRef.current = entry
   }
 
+  const noteSettledPointer = (pointerId: number) => {
+    if (!isPhoneSwipeTelemetryEnabled()) return
+    const set = settledPointerIdsRef.current
+    if (set.size >= 8) set.clear()
+    set.add(pointerId)
+  }
+
   const onRootPointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
     event.preventDefault()
     if (gridRef.current?.contains(event.target as Node | null)) return
+    settledPointerIdsRef.current.delete(event.pointerId)
     const kbdRect = rootRef.current?.getBoundingClientRect()
     const startedAtBottom = Boolean(kbdRect && kbdRect.bottom > 0 && kbdRect.bottom - event.clientY <= BOTTOM_HOME_EDGE_PX)
-    beginKbdTelemetry(event.pointerId, event.clientX, event.clientY, startedAtBottom)
+    beginKbdTelemetry(event.pointerId, "root", event.clientX, event.clientY, startedAtBottom)
     if (startedAtBottom) {
+      try { event.currentTarget.setPointerCapture(event.pointerId) } catch { /* jsdom */ }
       rootSwipeRef.current = { pointerId: event.pointerId, startX: event.clientX, startY: event.clientY }
     } else {
       rootSwipeRef.current = null
@@ -1107,7 +1119,7 @@ const PhoneKeyboardHost = memo(function PhoneKeyboardHost({ enabled, initialLang
     if (dx > 12 && dx > upward) {
       rootSwipeRef.current = null
       const pending = clearKbdTelemetry()
-      lastHomePointerIdRef.current = event.pointerId
+      noteSettledPointer(event.pointerId)
       reportPhoneSwipe({
         surface: "keyboard_home",
         outcome: "dx_exceeded",
@@ -1120,7 +1132,7 @@ const PhoneKeyboardHost = memo(function PhoneKeyboardHost({ enabled, initialLang
     if (upward >= HOME_SWIPE_COMMIT_PX && upward > dx * HOME_SWIPE_RATIO) {
       rootSwipeRef.current = null
       const pending = clearKbdTelemetry()
-      lastHomePointerIdRef.current = event.pointerId
+      noteSettledPointer(event.pointerId)
       reportPhoneSwipe({
         surface: "keyboard_home",
         outcome: "home_sent",
@@ -1133,19 +1145,19 @@ const PhoneKeyboardHost = memo(function PhoneKeyboardHost({ enabled, initialLang
   }
 
   const onRootPointerUp = (event: ReactPointerEvent<HTMLDivElement>) => {
-    if (gridRef.current?.contains(event.target as Node | null)) return
-    if (lastHomePointerIdRef.current === event.pointerId) {
-      lastHomePointerIdRef.current = null
-      return
-    }
     const s = rootSwipeRef.current
+    const fromGrid = Boolean(gridRef.current?.contains(event.target as Node | null))
+    const rootTelemetryActive = kbdSwipeTelemetryRef.current?.source === "root" && kbdSwipeTelemetryRef.current.pointerId === event.pointerId
+    if (fromGrid && !s && !rootTelemetryActive) return
     if (s && s.pointerId !== event.pointerId) {
+      if (settledPointerIdsRef.current.delete(event.pointerId)) return
       reportPhoneSwipe({ surface: "keyboard_home", outcome: "pointer_id_mismatch", upwardPx: 0, sidewaysPx: 0, durationMs: 0 })
       return
     }
-    const pending = clearKbdTelemetry()
-    const durationMs = pending ? kbdSwipeNow() - pending.startMs : 0
     if (!s) {
+      if (settledPointerIdsRef.current.delete(event.pointerId)) return
+      const pending = clearKbdTelemetry()
+      const durationMs = pending ? kbdSwipeNow() - pending.startMs : 0
       if (pending && !pending.startedAtBottom) {
         const upward = pending.startY - event.clientY
         const dx = Math.abs(event.clientX - pending.startX)
@@ -1158,6 +1170,8 @@ const PhoneKeyboardHost = memo(function PhoneKeyboardHost({ enabled, initialLang
       return
     }
     rootSwipeRef.current = null
+    const pending = clearKbdTelemetry()
+    const durationMs = pending ? kbdSwipeNow() - pending.startMs : 0
     const upward = s.startY - event.clientY
     const dx = Math.abs(event.clientX - s.startX)
     if (upward >= HOME_SWIPE_COMMIT_PX && upward > dx * HOME_SWIPE_RATIO) {
@@ -1170,7 +1184,11 @@ const PhoneKeyboardHost = memo(function PhoneKeyboardHost({ enabled, initialLang
   }
 
   const onRootPointerCancel = (event: ReactPointerEvent<HTMLDivElement>) => {
-    if (gridRef.current?.contains(event.target as Node | null)) return
+    const s = rootSwipeRef.current
+    const fromGrid = Boolean(gridRef.current?.contains(event.target as Node | null))
+    const rootTelemetryActive = kbdSwipeTelemetryRef.current?.source === "root" && kbdSwipeTelemetryRef.current.pointerId === event.pointerId
+    if (fromGrid && !s && !rootTelemetryActive) return
+    settledPointerIdsRef.current.delete(event.pointerId)
     rootSwipeRef.current = null
     const pending = clearKbdTelemetry()
     if (pending?.startedAtBottom) {
@@ -1186,11 +1204,14 @@ const PhoneKeyboardHost = memo(function PhoneKeyboardHost({ enabled, initialLang
 
   const onGridPointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
     event.preventDefault()
+    settledPointerIdsRef.current.delete(event.pointerId)
     // Two-thumb key rollover: if another finger is still down on a normal key, commit it immediately instead of dropping the new tap.
     if (activePointerRef.current) {
       const prev = activePointerRef.current
       cancelPointerTimers()
       activePointerRef.current = null
+      clearKbdTelemetry()
+      noteSettledPointer(prev.pointerId)
       clearPressedVisual()
       if (!prev.accentShown && !prev.didSpaceDrag && !prev.didRepeatBackspace && !prev.didSwipeUp && !prev.committedOnDown) {
         executeTappedKey(prev.key, prev.alternatives)
@@ -1211,7 +1232,7 @@ const PhoneKeyboardHost = memo(function PhoneKeyboardHost({ enabled, initialLang
     try { event.currentTarget.setPointerCapture(event.pointerId) } catch { /* jsdom */ }
     setPressedVisual(key.id)
     const startedAtBottom = kbdBottom > 0 && kbdBottom - event.clientY <= BOTTOM_HOME_EDGE_PX
-    beginKbdTelemetry(event.pointerId, event.clientX, event.clientY, startedAtBottom)
+    beginKbdTelemetry(event.pointerId, "grid", event.clientX, event.clientY, startedAtBottom)
     const state = {
       pointerId: event.pointerId,
       key,
@@ -1286,7 +1307,7 @@ const PhoneKeyboardHost = memo(function PhoneKeyboardHost({ enabled, initialLang
         if (p.startedAtBottom && upward >= HOME_SWIPE_COMMIT_PX) {
           activePointerRef.current = null
           const pending = clearKbdTelemetry()
-          lastHomePointerIdRef.current = event.pointerId
+          noteSettledPointer(event.pointerId)
           reportPhoneSwipe({
             surface: "keyboard_home",
             outcome: "home_sent",
@@ -1331,16 +1352,18 @@ const PhoneKeyboardHost = memo(function PhoneKeyboardHost({ enabled, initialLang
   }
 
   const onGridPointerUp = (event: ReactPointerEvent<HTMLDivElement>) => {
-    if (lastHomePointerIdRef.current === event.pointerId) {
-      lastHomePointerIdRef.current = null
-      return
-    }
     const p = activePointerRef.current
+    const isRootSwipe = rootSwipeRef.current?.pointerId === event.pointerId
+      || (kbdSwipeTelemetryRef.current?.source === "root" && kbdSwipeTelemetryRef.current.pointerId === event.pointerId)
     if (!p) {
+      if (isRootSwipe) return
+      if (settledPointerIdsRef.current.delete(event.pointerId)) return
       reportPhoneSwipe({ surface: "keyboard_home", outcome: "no_start", upwardPx: 0, sidewaysPx: 0, durationMs: 0 })
       return
     }
     if (p.pointerId !== event.pointerId) {
+      if (isRootSwipe) return
+      if (settledPointerIdsRef.current.delete(event.pointerId)) return
       reportPhoneSwipe({ surface: "keyboard_home", outcome: "pointer_id_mismatch", upwardPx: 0, sidewaysPx: 0, durationMs: 0 })
       return
     }
@@ -1399,6 +1422,7 @@ const PhoneKeyboardHost = memo(function PhoneKeyboardHost({ enabled, initialLang
   }
 
   const onGridPointerCancel = (event: ReactPointerEvent<HTMLDivElement>) => {
+    settledPointerIdsRef.current.delete(event.pointerId)
     const p = activePointerRef.current
     if (!p || p.pointerId !== event.pointerId) return
     cancelPointerTimers()

@@ -364,6 +364,7 @@ export const DeviceLockScreen = memo(function DeviceLockScreen({
   const dialogRef = useRef<HTMLDivElement>(null)
   const submittingRef = useRef(false)
   const swipeStartRef = useRef<{ readonly x: number; readonly y: number; readonly touchId?: number } | null>(null)
+  const multiTouchActiveRef = useRef(false)
   const wokeOnPointerRef = useRef(false)
   const wokeBlankSourceRef = useRef<PhoneBlankSource | undefined>(undefined)
   const telemetrySwipeRef = useRef<{
@@ -939,6 +940,7 @@ export const DeviceLockScreen = memo(function DeviceLockScreen({
   // the same start/end rules.
   const onCoverTouchStart = (event: TouchEvent<HTMLDivElement>) => {
     if (event.touches.length !== 1) {
+      multiTouchActiveRef.current = true
       swipeStartRef.current = null
       const prev = clearTelemetrySwipe()
       reportPhoneSwipe({
@@ -950,6 +952,7 @@ export const DeviceLockScreen = memo(function DeviceLockScreen({
       })
       return
     }
+    multiTouchActiveRef.current = false
     const touch = event.touches[0]!
     startSwipe(touch.clientX, touch.clientY, event.target, touch.identifier)
   }
@@ -958,6 +961,10 @@ export const DeviceLockScreen = memo(function DeviceLockScreen({
     const start = swipeStartRef.current
     const trackedTouchId = start?.touchId ?? telemetrySwipeRef.current?.touchId ?? null
     if (trackedTouchId === null) {
+      if (multiTouchActiveRef.current) {
+        if (event.touches.length === 0) multiTouchActiveRef.current = false
+        return
+      }
       if (isPhoneSwipeTelemetryEnabled() && event.changedTouches.length > 0) {
         reportPhoneSwipe({ surface: "lock", outcome: "no_start", upwardPx: 0, sidewaysPx: 0, durationMs: 0 })
       }
@@ -968,7 +975,8 @@ export const DeviceLockScreen = memo(function DeviceLockScreen({
     endSwipe(touch.clientX, touch.clientY)
   }
 
-  const onCoverTouchCancel = () => {
+  const onCoverTouchCancel = (event: TouchEvent<HTMLDivElement>) => {
+    if (event.touches.length === 0) multiTouchActiveRef.current = false
     swipeStartRef.current = null
     const pending = clearTelemetrySwipe()
     if (pending) {
