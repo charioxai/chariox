@@ -396,3 +396,109 @@ test("row 2449: missing service, status error, or muted input during start abort
   assert.match(toast(shell), /muted/i, "muted input must still show today's muted microphone message, not empty text")
   assert.ok(logged.text().length >= 0)
 })
+
+for (const compact of [true, false]) {
+  test(`row 2449: tapping Stop while kernel status is still pending stops the ${compact ? "batch" : "live"} recorder immediately`, async t => {
+    const logged = captureUiErrors(t)
+    const early = new Uint8Array(16_000).fill(5)
+    const frozenTail = new Uint8Array(16_000).fill(6)
+    let stopCalls = 0
+    let abortCalls = 0
+    let failStop = false
+    let onPcmCb: ((pcm: Uint8Array) => void) | null = null
+    const recorder: DictationRecorder = {
+      async begin(onPcm) {
+        onPcmCb = onPcm ?? null
+        return {
+          stop() {
+            stopCalls += 1
+            onPcmCb = null
+            if (failStop) return Promise.reject(new Error("decode failed after stop"))
+            return Promise.resolve(frozenTail)
+          },
+          abort() { abortCalls += 1; onPcmCb = null },
+        }
+      },
+      async beginLive(onPcm) {
+        onPcmCb = onPcm
+        return {
+          stop() {
+            stopCalls += 1
+            onPcmCb = null
+            if (failStop) return Promise.reject(new Error("live stop failed"))
+            return Promise.resolve()
+          },
+          abort() { abortCalls += 1; onPcmCb = null },
+        }
+      },
+    }
+    const shell = await mount(t, { compact, dictation: recorder })
+    shell.kernel.dictation.text = "Immediate stop works"
+    await act(async () => { shell.kernel.setStatus({ state: "ready", protocol: 1051 }) })
+    await shell.openRoom()
+
+    let releaseStatus!: () => void
+    let failStatus = false
+    const appended: Uint8Array[] = []
+    const origSend = shell.kernel.send.bind(shell.kernel)
+    shell.kernel.send = (async <T,>(request: Record<string, unknown>): Promise<T> => {
+      const cmd = ("Dictation" in request ? (request.Dictation as { command?: { op?: string; pcm_base64?: string } }).command : undefined)
+      if (cmd?.op === "append_audio" && typeof cmd.pcm_base64 === "string") {
+        appended.push(Uint8Array.from(Buffer.from(cmd.pcm_base64, "base64")))
+      }
+      if (cmd?.op === "status") {
+        await new Promise<void>(resolve => { releaseStatus = resolve })
+        if (failStatus) throw new Error("code=dictation_no_key")
+      }
+      return origSend(request as never) as Promise<T>
+    }) as typeof shell.kernel.send
+
+    // Case 1: Stop tapped while status is pending -> recorder.stop() runs BEFORE status resolves,
+    // and frozen audio is still transcribed once status returns.
+    await shell.click(mic)
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 30)) })
+    assert.equal(pressed(shell), "true", "listening shown while status is still pending")
+    ;(onPcmCb as unknown as (pcm: Uint8Array) => void)(early)
+    if (!compact) (onPcmCb as unknown as (pcm: Uint8Array) => void)(frozenTail)
+
+    await shell.click(mic)
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 10)) })
+    assert.equal(stopCalls, 1, "Stop must close the microphone/recorder immediately without waiting for ready/status")
+    assert.equal(abortCalls, 0)
+
+    await act(async () => {
+      releaseStatus()
+      await new Promise(resolve => setTimeout(resolve, 50))
+    })
+    assert.equal(pressed(shell), "false")
+    assert.equal(
+      appended.reduce((sum, chunk) => sum + chunk.byteLength, 0),
+      early.byteLength + frozenTail.byteLength,
+      "pre-Stop frozen audio must arrive intact once status resolves",
+    )
+    assert.match(shell.doc.querySelector<HTMLTextAreaElement>("[data-prompt-input]")!.value, /Immediate stop works/)
+
+    // Case 2: Stop tapped while status is pending, recorder.stop() rejects AND status fails ->
+    // recorder closes immediately, error surfaces cleanly, and no unhandledRejection escapes.
+    let unhandled: unknown = null
+    const onUnhandled = (reason: unknown) => { unhandled = reason }
+    process.on("unhandledRejection", onUnhandled)
+    t.after(() => { process.off("unhandledRejection", onUnhandled) })
+
+    failStop = true
+    failStatus = true
+    await shell.click(mic)
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 30)) })
+    await shell.click(mic)
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 10)) })
+    assert.equal(stopCalls, 2, "Stop closes recorder immediately even if status will later fail")
+
+    await act(async () => {
+      releaseStatus()
+      await new Promise(resolve => setTimeout(resolve, 50))
+    })
+    assert.equal(pressed(shell), "false")
+    assert.equal(unhandled, null, "failing stop() promise must not trigger unhandledRejection when ready fails")
+    assert.ok(logged.text().length >= 0)
+  })
+}

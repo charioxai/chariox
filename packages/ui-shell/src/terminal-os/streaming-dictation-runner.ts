@@ -148,7 +148,10 @@ export function createStreamingDictationCapture(params: {
   let limitTimer: ReturnType<typeof setTimeout> | null = null
   let sawDirectLevel = false
   let batchRecording: DictationRecording | null = null
+  let batchTailPromise: Promise<Uint8Array> | null = null
+  let usedBatchRecording = false
   let liveRecording: LiveDictationRecording | null = null
+  let liveStopPromise: Promise<void> | null = null
   let streamSession: StreamingDictationSession | null = null
   let bargeInController: { feedPcm(pcm: Uint8Array): unknown; reset(): void } | null = null
   let totalPcmBytes = handoff?.initialPcm?.byteLength ?? 0
@@ -187,6 +190,26 @@ export function createStreamingDictationCapture(params: {
     current?.abort()
   }
 
+  const stopActiveRecorderNow = () => {
+    if (batchRecording && !batchTailPromise) {
+      const current = batchRecording
+      batchRecording = null
+      let stopped: Promise<Uint8Array>
+      try { stopped = Promise.resolve(current.stop()) } catch (error) { stopped = Promise.reject(error) }
+      batchTailPromise = stopped
+      // Attach a noop rejection handler so failing ready/abort before stop() awaits this never leaks unhandledRejection.
+      void stopped.catch(() => undefined)
+    }
+    if (liveRecording && !liveStopPromise) {
+      const current = liveRecording
+      liveRecording = null
+      let stopped: Promise<void>
+      try { stopped = Promise.resolve(current.stop()) } catch (error) { stopped = Promise.reject(error) }
+      liveStopPromise = stopped
+      void stopped.catch(() => undefined)
+    }
+  }
+
   const handleLevel = (level: number) => {
     if (!live || stopRequested) return
     sawDirectLevel = true
@@ -205,6 +228,8 @@ export function createStreamingDictationCapture(params: {
     live = false
     clearLimitTimer()
     clearPending()
+    batchTailPromise = null
+    liveStopPromise = null
     streamSession?.abort()
     abortBatchRecording()
     abortLiveRecording()
@@ -269,6 +294,7 @@ export function createStreamingDictationCapture(params: {
                   begun.abort()
                   return
                 }
+                usedBatchRecording = true
                 batchRecording = begun
                 markListening()
               })
@@ -317,7 +343,7 @@ export function createStreamingDictationCapture(params: {
           params.onEnd()
           return
         }
-        const bridgeRef = !batchRecording ? options.speakerBridgeRef : undefined
+        const bridgeRef = !usedBatchRecording ? options.speakerBridgeRef : undefined
         if (bridgeRef) {
           bargeInController = createConversationBargeInController({
             isSpeaking: () => {
@@ -363,12 +389,16 @@ export function createStreamingDictationCapture(params: {
       stopRequestedAt = Date.now()
       clearLimitTimer()
       streamSession?.stopPartials()
+      stopActiveRecorderNow()
       void (async () => {
         await ready
         if (!live) return
         streamSession?.stopPartials()
-        if (batchRecording) {
-          let tail = await batchRecording.stop()
+        stopActiveRecorderNow()
+        if (usedBatchRecording) {
+          const tailPromise = batchTailPromise
+          batchTailPromise = null
+          let tail = tailPromise ? await tailPromise : new Uint8Array(0)
           if (!live) return
           const remaining = Math.max(0, maxAudioBytes - totalPcmBytes) & ~1
           if (tail.byteLength > remaining) {
@@ -389,7 +419,9 @@ export function createStreamingDictationCapture(params: {
             await streamSession.pushPcm(tail)
           }
         } else {
-          await liveRecording?.stop()
+          const stopPromise = liveStopPromise
+          liveStopPromise = null
+          await stopPromise
           if (!live) return
           if (!streamSession || totalPcmBytes < minimumStreamingPcmBytes) {
             if (reachedLimit || streamSession?.limitReached) {
@@ -427,6 +459,8 @@ export function createStreamingDictationCapture(params: {
       live = false
       clearLimitTimer()
       clearPending()
+      batchTailPromise = null
+      liveStopPromise = null
       streamSession?.abort()
       abortBatchRecording()
       abortLiveRecording()
