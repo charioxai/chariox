@@ -1,4 +1,8 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { createServer } from "node:http";
 import { BrowserMemory } from "./browser-memory.mjs";
 import test from "node:test";
 
@@ -2070,4 +2074,101 @@ test("Row 1097: top-level Page.frameNavigated fails in-flight Page.captureScreen
   assert.deepEqual(await layoutA, { cssVisualViewport: { pageX: 0, pageY: 0, scale: 1 } });
   assert.deepEqual(await shotB, { data: "cG5n" });
   await connection.close();
+});
+
+// Minimal RFC 6455 loopback server to exercise Node's real built-in WebSocket.close(code, reason)
+// without external package dependencies (slice docker directory ships standalone).
+async function startLoopbackWebSocketServer() {
+  const closedFrames = [];
+  const server = createServer();
+  server.on("upgrade", (req, socket) => {
+    const key = req.headers["sec-websocket-key"];
+    const accept = createHash("sha1")
+      .update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`)
+      .digest("base64");
+    socket.write(
+      "HTTP/1.1 101 Switching Protocols\r\n"
+      + "Upgrade: websocket\r\n"
+      + "Connection: Upgrade\r\n"
+      + `Sec-WebSocket-Accept: ${accept}\r\n\r\n`,
+    );
+    let buf = Buffer.alloc(0);
+    socket.on("data", (chunk) => {
+      buf = Buffer.concat([buf, chunk]);
+      if (buf.length < 2) return;
+      const opcode = buf[0] & 0x0f;
+      if (opcode !== 0x08) return;
+      const masked = (buf[1] & 0x80) !== 0;
+      let length = buf[1] & 0x7f;
+      let offset = 2;
+      if (length === 126) {
+        if (buf.length < 4) return;
+        length = buf.readUInt16BE(2);
+        offset = 4;
+      }
+      const need = offset + (masked ? 4 : 0) + length;
+      if (buf.length < need) return;
+      const payload = Buffer.alloc(length);
+      if (masked) {
+        const mask = buf.subarray(offset, offset + 4);
+        const data = buf.subarray(offset + 4, need);
+        for (let i = 0; i < length; i++) payload[i] = data[i] ^ mask[i % 4];
+      } else {
+        buf.copy(payload, 0, offset, need);
+      }
+      const code = payload.length >= 2 ? payload.readUInt16BE(0) : null;
+      const reason = payload.length > 2 ? payload.subarray(2).toString("utf8") : "";
+      closedFrames.push({ code, reason, reasonBytes: Math.max(0, payload.length - 2) });
+      // Echo normal close frame so the client WebSocket completes its close handshake cleanly.
+      const reply = Buffer.from([0x88, 0x02, 0x03, 0xe8]);
+      socket.end(reply);
+    });
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  return {
+    url: `ws://127.0.0.1:${port}/devtools/browser/test`,
+    closedFrames,
+    close: () => {
+      server.closeAllConnections();
+      return new Promise((resolve) => server.close(resolve));
+    },
+  };
+}
+
+test("Row 2381: CdpConnection.close passes numeric close code and UTF-8 bounded reason to a real WebSocket", { timeout: 10_000 }, async (t) => {
+  const server = await startLoopbackWebSocketServer();
+  t.after(() => server.close());
+
+  const cases = [
+    { label: "no reason", reason: undefined, expectedReason: "" },
+    { label: "short reason", reason: "browser_cdp_shutdown", expectedReason: "browser_cdp_shutdown" },
+    { label: "overlong ASCII reason", reason: "x".repeat(200), expectedReason: "x".repeat(123) },
+    // 4-byte UTF-8 code points must never be split mid-character at byte 123 (30 * 4 = 120 bytes).
+    { label: "overlong multi-byte UTF-8 reason", reason: "🚀".repeat(50), expectedReason: "🚀".repeat(30) },
+  ];
+
+  for (const [index, entry] of cases.entries()) {
+    const socket = new WebSocket(server.url);
+    try {
+      await new Promise((resolve, reject) => {
+        socket.addEventListener("open", resolve, { once: true });
+        socket.addEventListener("error", reject, { once: true });
+      });
+      const closed = new Promise((resolve) => socket.addEventListener("close", resolve, { once: true }));
+      const connection = new CdpConnection(socket);
+      await connection.close(entry.reason);
+      await closed;
+      assert.equal(socket.readyState, WebSocket.CLOSED, `${entry.label}: real socket must actually close`);
+      const frame = server.closedFrames[index];
+      assert.ok(frame, `${entry.label}: server must receive a close frame`);
+      assert.equal(frame.code, 1000, `${entry.label}: close code must be 1000`);
+      assert.ok(frame.reasonBytes <= 123, `${entry.label}: close reason must fit RFC 6455 123-byte limit`);
+      assert.equal(frame.reason, entry.expectedReason, `${entry.label}: close reason must match bounded UTF-8 text`);
+    } finally {
+      if (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING) {
+        socket.close(1000);
+      }
+    }
+  }
 });
