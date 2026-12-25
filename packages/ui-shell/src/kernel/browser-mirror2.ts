@@ -324,6 +324,7 @@ export class BrowserMirror2Renderer {
   private targeted = new WeakMap<Document, Element>() // per document, the element its fragment names (`:target`)
   private frameDocuments = new Set<string>() // frame document records (protocol 503: each has its own fragment)
   private clocksUnread = 0; private clocksAt = 0 // animation clocks received and not yet applied, and when they came
+  private pendingContinued = new Set<Element>() // continued build elements queued until snapshot_complete (row 2406)
   private shadowRoots = new Map<string, ShadowRoot>() // open shadow roots mirrored in this renderer
   private bound = new WeakSet<Document>() // a retired frame document is not kept alive by its binding
   /** Rows 497/489: called for the person's pointer or key in any document of this mirror. */
@@ -3745,11 +3746,13 @@ export class BrowserMirror2Renderer {
       if (packet.reset) this.rootScrollExpected = 0 // a rebuilt page starts at the kernel's position; a scroll still under way is sent again below
       const outdatedScroll = includedScroll !== undefined && includedScroll < this.rootScrollExpected
       const mayAnchor = !this.navigation.holding && (outdatedScroll || this.targetScrolling(this.doc) ? hasLayoutOps : canAnchorAtRest)
+      const keep = SCROLL_ANCHORING && (mayAnchor || !this.navigation.holding && this.targetScrolling(this.doc))
       // Reading the position lays the page out: a rebuilt page has its stylesheets only with the ops below, and would start its
-      // transitions from the browser's own colours and sizes.
-      const anchors = mayAnchor && !SCROLL_ANCHORING ? this.pickScrollAnchors(this.doc, packet.ops) : [], placeBefore = packet.reset || this.navigation.holding ? null : this.doc.defaultView?.scrollY ?? 0
+      // transitions from the browser's own colours and sizes. Only read scrollY when scroll anchoring is active.
+      const anchors = mayAnchor && !SCROLL_ANCHORING ? this.pickScrollAnchors(this.doc, packet.ops) : []
+      const placeBefore = !packet.reset && !this.navigation.holding && keep ? this.doc.defaultView?.scrollY ?? 0 : null
       const suppressed = this.anchorSuppression(anchors, packet.ops)
-      this.keepPlace(SCROLL_ANCHORING && (mayAnchor || !this.navigation.holding && this.targetScrolling(this.doc)))
+      this.keepPlace(keep)
       for (const op of packet.ops ?? []) this.op(op, scrolls)
       mark('apply_ops')
       if (!packet.reset && complete.length > 0) {
@@ -3805,7 +3808,9 @@ export class BrowserMirror2Renderer {
         const kernelRootChanged = !prevKernelRoot || prevKernelRoot[0] !== packet.scroll[0] || prevKernelRoot[1] !== packet.scroll[1]
         const freshAtOrigin = force && packet.document_id !== this.documentId && !prevRoot && !rootScroll && position[0] === 0 && position[1] === 0
         const applyScrollAnchor = (syncKernel: boolean): boolean => {
-          const dy = anchorShift(anchors, suppressed), beforeY = view.scrollY
+          const dy = anchors.length ? anchorShift(anchors, suppressed) : 0
+          if (!dy && !held) return false
+          const beforeY = view.scrollY
           if (dy) scrollInstantly(view, view.scrollX, Math.max(0, beforeY + dy))
           const actualDy = held || view.scrollY - beforeY
           if (!actualDy) return false
@@ -3891,12 +3896,17 @@ export class BrowserMirror2Renderer {
   // the animations it names then: their clocks have moved on by the time in between.
   private syncAnimations(packet: Mirror2Packet): void {
     const ops = packet.ops ?? [], built = packet.reset || ops.some(op => op.op === 'children')
-    const continued = new Set(ops.flatMap(op => op.op === 'children' && op.continued ? op.nodes.map(record => this.dom.get(record.id)) : []))
+    for (const op of ops) if (op.op === 'children' && op.continued) {
+      for (const record of op.nodes) { const node = this.dom.get(record.id); if (node?.nodeType === 1) this.pendingContinued.add(node as Element) }
+    }
     if (packet.reset || built && this.clocksUnread) this.clocksAt = performance.now()
-    if (!packet.reset && !continued.size && (!this.clocksUnread || !built && !ops.some(op => op.op === 'css'))) return
+    const flushContinued = this.pendingContinued.size > 0 && (packet.snapshot_complete !== false || this.targetScrolling(this.doc!))
+    const needClocks = this.clocksUnread > 0 && (packet.reset || built || ops.some(op => op.op === 'css'))
+    if (!packet.reset && !flushContinued && !needClocks) return
     const frames = [...this.frameDocuments].map(id => this.dom.get(id)).filter((node): node is Document => node?.nodeType === 9)
-    const listed = packet.reset ? { has: () => true } : continued
+    const listed = packet.reset ? { has: () => true } : this.pendingContinued
     this.clocksUnread -= syncMirror2Animations([this.doc!, ...frames, ...this.shadowRoots.values()], listed, performance.now() - this.clocksAt)
+    if (packet.reset || flushContinued || needClocks) this.pendingContinued.clear()
   }
   private reset(packet: Mirror2Packet, scrolls: Array<[Element, number, number]>): void {
     const doc = this.doc!
@@ -3912,7 +3922,7 @@ export class BrowserMirror2Renderer {
     this.regionSlots?.reset()
     for (const url of this.tileUrls.values()) if (url.startsWith('blob:')) URL.revokeObjectURL(url)
     this.tileTurns.clear(); this.tileUnder.clear()
-    this.tileUrls.clear(); this.tileBoxes.clear(); this.clearTiles.clear(); this.dom.clear(); this.records.clear(); this.styled.clear(); this.kept.clear(); this.frameDocuments.clear(); this.shadowRoots.clear(); this.ids = new WeakMap(); this.counts = { tile: 0, mask: 0 }; this.clocksUnread = 0; this.currentProtected = false
+    this.tileUrls.clear(); this.tileBoxes.clear(); this.clearTiles.clear(); this.dom.clear(); this.records.clear(); this.styled.clear(); this.kept.clear(); this.frameDocuments.clear(); this.shadowRoots.clear(); this.ids = new WeakMap(); this.counts = { tile: 0, mask: 0 }; this.clocksUnread = 0; this.pendingContinued.clear(); this.currentProtected = false
     this.fontRequirements.clear(); this.fontRequirementsVersion++; this.gutters.clear(); this.guttersStale = true
     const records = packet.nodes ?? [], frames: Array<{ frame: HTMLIFrameElement; id: string }> = []
     const root = records[0]!
