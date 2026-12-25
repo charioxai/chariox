@@ -100,6 +100,7 @@ export class BrowserNavigationTransition {
  private pendingHistoryKeptDocument: string | undefined
  private pendingHistoryTimer: ReturnType<typeof setTimeout> | undefined
  private commitEpoch = 0
+ private resizeSeq = 0
  private superseded = new Set<string>()
  showing = false
  constructor(private options: {
@@ -140,9 +141,33 @@ export class BrowserNavigationTransition {
  get active(): boolean {return this.documentId !== undefined}
  /** A click on the held previous page waits for the new document: the keys typed after it wait behind it. */
  get holdsClick(): boolean {return this.held.pending}
- get viewport(): BrowserViewport | null {return this.presented?.viewport ?? null}
+ get viewport(): BrowserViewport | null {return this.display?.viewport ?? this.presented?.viewport ?? null}
  get shownDocument(): string | undefined {return this.presented?.documentId}
  get historyEpoch(): number {return this.commitEpoch}
+ /** Row 2347: a non-rebind transition display (active or parked) is stale once the kernel resized the page; replace it at once. */
+ resizeApplied(): void {
+  if(this.closed)return
+  this.resizeSeq++
+  if(this.nativeRetry){
+   clearTimeout(this.nativeRetry.timer)
+   const wake=this.nativeRetry.resolve
+   this.nativeRetry=undefined
+   wake()
+  }
+  const stale=this.display
+  if(!stale||(stale.region as {resize_rebind?:unknown}|undefined)?.resize_rebind===true)return
+  this.display=undefined
+  this.pending=undefined
+  this.parkRequest=undefined
+  this.parkedSince=0
+  this.sameDocPaintedAt=0
+  void stale.close({preserveFrame:true}).catch(()=>{})
+  if(this.active&&!this.showingHistory&&!this.displayless){
+   this.attempts=0
+   if(this.running)this.restart=true
+   else this.start()
+  }
+ }
  private clearPendingHistory(): void {
   clearTimeout(this.pendingHistoryTimer); this.pendingHistoryTimer = undefined
   this.pendingHistoryUrl = undefined
@@ -255,8 +280,9 @@ export class BrowserNavigationTransition {
  /** Pre-attach and park the Tab display after initial mirror paint so the first navigation avoids a cold subscribe RTT. */
  warm(allowHistory = false): void {
   if(this.closed||(this.active&&!(allowHistory&&this.showingHistory))||this.display||this.running||this.displayless||this.warming)return
+  const resizeBeforeWarm=this.resizeSeq
   this.warming=this.options.attach().then(async display=>{
-   if(this.closed||this.display){await display.close({preserveFrame:true}).catch(()=>{});return}
+   if(this.closed||this.display||(this.resizeSeq!==resizeBeforeWarm&&(display.region as {resize_rebind?:unknown}|undefined)?.resize_rebind!==true)){await display.close({preserveFrame:true}).catch(()=>{});return}
    if(!display.tabDisplay||!display.park){await display.close({preserveFrame:true}).catch(()=>{});return}
    this.display=display
    if(!this.active||this.showingHistory){await display.park(true).catch(()=>{});if(!this.closed&&this.display===display&&(!this.active||this.showingHistory)&&!this.running&&!this.pending){this.noteParked();this.watch(display)}}
@@ -315,7 +341,14 @@ export class BrowserNavigationTransition {
     return
    }
    const kept=this.display
+   const resizeBeforeAttach=this.resizeSeq
    this.display??=await this.options.attach()
+   if(!kept&&this.resizeSeq!==resizeBeforeAttach&&(this.display.region as {resize_rebind?:unknown}|undefined)?.resize_rebind!==true){
+    const stale=this.display;this.display=undefined
+    await stale.close({preserveFrame:true}).catch(()=>{})
+    if(!this.closed&&this.active&&!this.showingHistory&&!this.displayless)this.restart=true
+    return
+   }
    this.rebound()
    // If a BFCache hit arrived while cold attach was in flight, park and watch instead of unparking video.
    if(this.closed||!this.active||this.showingHistory){
@@ -326,10 +359,11 @@ export class BrowserNavigationTransition {
    this.parkRequest=undefined
    if(kept?.tabDisplay&&!this.showing)void kept.park?.(false).catch(()=>{})
    let frame:Promise<boolean|void>|undefined
-   while(!this.closed&&this.active){
-    frame??=this.takePending()??this.display.next()
+   while(!this.closed&&this.active&&this.display){
+    const currentDisplay: NavigationDisplay = this.display
+    frame??=this.takePending()??currentDisplay.next()
     const changed=await frame
-    if(this.closed||!this.active){frame=undefined;break}
+    if(this.closed||!this.active||this.display!==currentDisplay){frame=undefined;break}
     if(changed!==false&&this.display.tabDisplay&&this.display.documentId&&!this.superseded.has(this.display.documentId)&&this.display.documentId!==this.documentId&&this.display.documentId!==this.presented?.documentId&&this.display.documentId!==this.options.mirror()?.renderer.documentId){
      const doc=this.display.documentId
      this.options.committed?.(doc);this.beginDocument(doc)
@@ -364,7 +398,7 @@ export class BrowserNavigationTransition {
     await this.consider()
    }
    // The Tab display outlives this navigation: parked, it sends nothing until the Tab's next commit.
-   if(!this.closed&&this.display.tabDisplay&&this.display.park){const parking=this.parkRequest??this.display.park(true);this.parkRequest=undefined;await parking;keep=!this.closed;if(keep){this.noteParked();this.watch(this.display,frame)}}
+   if(!this.closed&&this.display?.tabDisplay&&this.display.park){const parking=this.parkRequest??this.display.park(true);this.parkRequest=undefined;await parking;keep=!this.closed;if(keep){this.noteParked();this.watch(this.display,frame)}}
   }catch(error){
    // The failed source takes no more input: what comes during the retry backoff waits for the rebound one.
    const failed=this.display;this.display=undefined;await failed?.close({preserveFrame:true}).catch(()=>{})

@@ -181,8 +181,8 @@ export const BrowserPageSurface = memo(function BrowserPageSurface({view,anchor=
     const projectionProtocol=liveResize||fixedViewport?view.client.localDaemonProtocolVersion:Math.min(567,view.client.localDaemonProtocolVersion??0)
     const resizer=liveResize?new BrowserResize(view.client,{tab_id:view.tab.tab_id,generation:view.generation},root.ownerDocument.defaultView!,(ok,error,retrying)=>{
       if(!active)return
-      // Row 487: the page is at the new size now; a video view swaps to its new-size stream at once.
-      if(ok&&paintMode==="video")runtime.current?.resizeApplied?.()
+      // Row 487 / Row 2347: the page is at the new size now; always notify the runtime so an active or attaching video view swaps at once.
+      if(ok)runtime.current?.resizeApplied?.()
       const reason=ok?null:browserFailureReason(error)
       if(!ok)emitBrowserDiagnostic(root,{stage:"resize",reason:reason!,elapsed_ms:0,...(browserFailureDetail(error)?{detail:browserFailureDetail(error)!}:{})})
       // A failed request goes again by itself: the view says nothing until its retries are spent.
@@ -195,7 +195,9 @@ export const BrowserPageSurface = memo(function BrowserPageSurface({view,anchor=
       &&latest.current.generation===view.generation&&latest.current.attachmentRevision===view.attachmentRevision,resizeCache):undefined
     const clearResizeAck=()=>{delete root.dataset.resizeAckWidth;delete root.dataset.resizeAckHeight}
     clearResizeAck()
-    deactivateSize.current=()=>{resizer?.deactivate();resizeFailure=false;clearResizeAck()}
+    let mismatchTimer:ReturnType<typeof setTimeout>|undefined,lastMismatchKey=""
+    const clearMismatchTimer=()=>{if(mismatchTimer!==undefined){clearTimeout(mismatchTimer);mismatchTimer=undefined}}
+    deactivateSize.current=()=>{clearMismatchTimer();lastMismatchKey="";resizer?.deactivate();resizeFailure=false;clearResizeAck()}
     // Row 487: the page size of the last video frame shown; a reconnecting video (no stream yet) keeps showing that frame.
     let videoPage:{width:number;height:number}|undefined
     const geometry=<T extends { readonly width: number; readonly height: number }>(b: T)=>{
@@ -244,12 +246,15 @@ export const BrowserPageSurface = memo(function BrowserPageSurface({view,anchor=
       const wanted=browserPageWantedSize(b)
       setMirrorFrameSize(resizer?.applied(wanted)??wanted)
     }
+    const paneKey=(b:{readonly width:number;readonly height:number})=>`${Math.round(b.width)}x${Math.round(b.height)}`
+    let lastPlacedMode: BrowserPaintMode | null = null, lastPlacedViewport = "", lastPlacedPane = ""
     const resize=(measured?: { readonly width: number; readonly height: number })=>{
       if(!active||suspendedRef.current)return
       const b=measured??root.getBoundingClientRect()
       requestSize(b)
       const g=geometry(b)
-      if(!g){seedMirrorFrameSize(b);return}
+      if(!g){lastPlacedViewport="";lastPlacedPane="";clearMismatchTimer();seedMirrorFrameSize(b);return}
+      lastPlacedPane=paneKey(b)
       onViewport?.(g.reported,view)
       setPlaced(previous=>{const next={left:g.left,top:g.top,scale:g.width/g.page.width};return previous&&Math.abs(previous.left-next.left)<.5&&Math.abs(previous.top-next.top)<.5&&Math.abs(previous.scale-next.scale)<.001?previous:next})
       if(supportsBrowserLiveResize(view.client.localDaemonProtocolVersion)){
@@ -270,8 +275,41 @@ export const BrowserPageSurface = memo(function BrowserPageSurface({view,anchor=
         element.style.left=`${g.left}px`;element.style.top=`${g.top}px`
         thumbs.place({left:g.left,top:g.top,width:g.width,height:g.height})
       }
+      // Row 2347: if the kernel's reported viewport still disagrees with the pane's wanted/applied size after resizer settles,
+      // invalidate any stale cache entry and reconcile once so a lost or superseded resize never leaves the page stuck small.
+      const expected=liveResize&&!resizeFailure?resizer?.applied(g.wanted)??g.wanted:null
+      const mismatch=expected!==null&&resizer!==undefined&&!resizer.busy&&!runtime.current?.reconnecting&&currentRef.current&&settledRef.current&&displayReady?.value!==false
+        &&(Math.abs(g.reported.width-expected.width)>2||Math.abs(g.reported.height-expected.height)>2)
+      if(!mismatch){clearMismatchTimer();if(expected&&Math.abs(g.reported.width-expected.width)<=2&&Math.abs(g.reported.height-expected.height)<=2)lastMismatchKey=""}
+      else{
+        const key=`${g.wanted.width}x${g.wanted.height}:${g.reported.width}x${g.reported.height}`
+        if(key!==lastMismatchKey&&mismatchTimer===undefined){
+          mismatchTimer=setTimeout(()=>{
+            mismatchTimer=undefined
+            if(!active||suspendedRef.current||!currentRef.current||!settledRef.current||displayReady?.value===false||!resizer||resizer.busy||resizeFailure||runtime.current?.reconnecting)return
+            const nowBox=root.getBoundingClientRect()
+            if(nowBox.width<=0||nowBox.height<=0)return
+            const nowWanted=browserPageWantedSize(nowBox),nowExpected=resizer.applied(nowWanted)??nowWanted,nowLive=runtime.current?.viewport
+            if(!nowLive||(Math.abs(nowLive.width-nowExpected.width)<=2&&Math.abs(nowLive.height-nowExpected.height)<=2))return
+            lastMismatchKey=`${nowWanted.width}x${nowWanted.height}:${nowLive.width}x${nowLive.height}`
+            resizer.invalidate()
+            resizer.reconcile(nowWanted)
+          },500)
+        }
+      }
     }
-    reconcileSize.current=()=>{const b=root.getBoundingClientRect();if(active&&b.width>0&&b.height>0)resizer?.reconcile(browserPageWantedSize(b))}
+    reconcileSize.current=()=>{
+      const b=root.getBoundingClientRect()
+      if(!active||b.width<=0||b.height<=0)return
+      const wanted=browserPageWantedSize(b)
+      resizer?.reconcile(wanted)
+      // Row 2347: if another tab already resized the shared window to `wanted`, this tab's resizer skipped the RPC;
+      // still notify its runtime if its painted video viewport lags the applied size.
+      const expected=resizer?.applied(wanted)??wanted,live=runtime.current?.viewport
+      if(liveResize&&!resizer?.busy&&live&&(Math.abs(live.width-expected.width)>2||Math.abs(live.height-expected.height)>2))runtime.current?.resizeApplied?.()
+      resize(b)
+    }
+    const stopDisplayReady=displayReady?.subscribe(ready=>{if(ready&&active&&currentRef.current&&!suspendedRef.current&&settledRef.current)reconcileSize.current?.()})
     const releaseInput=bindBrowserCanvasInput(screen,value=>runtime.current?.input(value),view.client.localDaemonProtocolVersion,true)
     const releaseCanvasWheel=bindBrowserCanvasWheel(screen,value=>runtime.current?.input(value),()=>runtime.current?.viewport??null)
     const releaseGestures=bindPageGestures(screen,value=>runtime.current?.input(value),()=>runtime.current?.viewport??null,supportsBrowserChromePopups(view.client.localDaemonProtocolVersion),point=>{if(active)setContextMenu({clientX:point.clientX,clientY:point.clientY,editable:true,selectionText:"",canSelectAll:false})})
@@ -296,7 +334,6 @@ export const BrowserPageSurface = memo(function BrowserPageSurface({view,anchor=
     })
     // The shown Tab keeps streaming while its mounted view is hidden (another Desk, a minimized window): coming back is instant (BUX-4).
     const watch=watchElement(root,{retain:()=>currentRef.current,suspended:()=>suspendedRef.current});refreshWatch.current=watch.refresh
-    let lastPlacedMode: BrowserPaintMode | null = null, lastPlacedViewport = ""
     const viewportKey = () => { const vp = runtime.current?.viewport; return vp ? `${vp.width}x${vp.height}` : "" }
     const initialMirrorSubscription = view.initialMirrorSubscription
     if (initialMirrorSubscription !== undefined) delete view.initialMirrorSubscription
@@ -309,7 +346,7 @@ export const BrowserPageSurface = memo(function BrowserPageSurface({view,anchor=
       onMirror:mirror=>{if(!active)return;frame=mirror.renderer.frame;thumbs.attach(frame);releaseActivity?.();const noteActivity=()=>{if(active)activity.current?.(latest.current)};releaseActivity=watchMirrorActivity(frame,noteActivity);zoom?.attach();mirror.renderer.activity=()=>{runtime.current?.pressed();zoom?.attach();unlockRemoteBrowserAudio();noteActivity()};frame.title="Browser page";lastPlacedViewport="";resize()},
       // A navigation is page activity: the cached view (os-view-cache-page) never copies a page mid-navigation.
       onNavigation:(phase,document)=>{if(active){setContextMenu(null);if(phase==="committed")zoom?.reset();root.dispatchEvent(new Event("chariox:browser-navigated",{bubbles:true}));onNavigation?.(phase,view,document)}},
-      onMode:(value,preview)=>{if(active){const first=!painted,vpKey=viewportKey(),needsResize=first||value!==lastPlacedMode||vpKey!==lastPlacedViewport;paintMode=value;screen.hidden=value!=="video";if(value!==lastPlacedMode||first)thumbs.attach(value==="mirror"?frame:undefined);painted=value==="mirror"||value==="video";if(!suspendedRef.current&&((value==="mirror"&&!runtime.current?.isParked)||value==="video"))suspendedOriginRef.current=null;setMode(value);if(needsResize){lastPlacedMode=value;lastPlacedViewport=vpKey;resize()}onMode(value,view,preview??null);if(first&&painted)onPainted?.(view)
+      onMode:(value,preview)=>{if(active){const first=!painted,vpKey=viewportKey(),nowPane=paneKey(root.getBoundingClientRect()),needsResize=first||value!==lastPlacedMode||vpKey!==lastPlacedViewport||nowPane!==lastPlacedPane;paintMode=value;screen.hidden=value!=="video";if(value!==lastPlacedMode||first)thumbs.attach(value==="mirror"?frame:undefined);painted=value==="mirror"||value==="video";if(!suspendedRef.current&&((value==="mirror"&&!runtime.current?.isParked)||value==="video"))suspendedOriginRef.current=null;setMode(value);if(needsResize){lastPlacedMode=value;lastPlacedViewport=vpKey;resize()}onMode(value,view,preview??null);if(first&&painted)onPainted?.(view)
         const next=runtime.current?.hasSelection;if(next!==selected){selected=next;notifyNoteSelectionChanged()}
       }},onError:message=>{if(active){setFailure(message);onError(message,view)}},onTypingLost:message=>{if(active)setLostTyping(message)},
       onInputLost:message=>{if(active)onInputLost?.(message,view)},
@@ -328,7 +365,7 @@ export const BrowserPageSurface = memo(function BrowserPageSurface({view,anchor=
     syncFollowRef.current=onFollowVisibility
     if(typeof document!=="undefined")document.addEventListener("visibilitychange",onFollowVisibility)
     startFollow()
-    return ()=>{active=false;suspendedOriginRef.current=null;setContextMenu(null);unregisterHistoryPreview?.();clearResizeAck();thumbs.dispose();zoom?.dispose();reconcileSize.current=null;deactivateSize.current=null;refreshWatch.current=null;syncFollowRef.current=null;watch.close();resizer?.close();if(typeof document!=="undefined")document.removeEventListener("visibilitychange",onFollowVisibility);stopFollow();releaseInput();releaseCanvasWheel();releaseGestures();releaseCursor();releaseActivity?.();observer.disconnect();unregister();unregisterNotes();element.remove();screen.remove();void(closePage?.()??runtime.current?.close());runtime.current=null}
+    return ()=>{active=false;clearMismatchTimer();stopDisplayReady?.();suspendedOriginRef.current=null;setContextMenu(null);unregisterHistoryPreview?.();clearResizeAck();thumbs.dispose();zoom?.dispose();reconcileSize.current=null;deactivateSize.current=null;refreshWatch.current=null;syncFollowRef.current=null;watch.close();resizer?.close();if(typeof document!=="undefined")document.removeEventListener("visibilitychange",onFollowVisibility);stopFollow();releaseInput();releaseCanvasWheel();releaseGestures();releaseCursor();releaseActivity?.();observer.disconnect();unregister();unregisterNotes();element.remove();screen.remove();void(closePage?.()??runtime.current?.close());runtime.current=null}
   },[view.client,view.tab.tab_id,view.generation,view.attachmentRevision,view.deviceScaleFactor,fixedViewport?.width,fixedViewport?.height,displayReady,retention,resizeCache,followEpoch,registerHistoryPreview,onMode,onError,onInputLost,onPainted,onViewport,onNavigation])
   useLayoutEffect(()=>{
     if(suspended&&!suspendedOriginRef.current){

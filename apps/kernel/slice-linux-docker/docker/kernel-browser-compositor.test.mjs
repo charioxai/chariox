@@ -221,3 +221,46 @@ test('Row 1449: CompositorSource.processLatest() skips hasher.hash() when closed
  assert.equal(hashCallsAfterStart,0,'fenced source must skip hasher.hash() after protect()');
  await f.source.close();
 });
+
+test('row 2347: unprotectedRaw CompositorSource nudges a quiet post-resize page when no post-fence screencast frame arrives',async()=>{
+ const handlers=new Set(),calls=[];
+ const jpeg8x8=(tag)=>Buffer.from([255,216,255,192,0,11,8,0,8,0,8,3,1,17,0,2,17,1,3,17,1,255,218,tag,255,217]).toString('base64');
+ const jpeg4x4=(tag)=>Buffer.from([255,216,255,192,0,11,8,0,4,0,4,3,1,17,0,2,17,1,3,17,1,255,218,tag,255,217]).toString('base64');
+ const fresh=jpeg8x8(7);
+ const tab={target_id:'target',tab_id:'tab',document_id:'doc'},policy={values:[],targets:[],unknown:false};
+ let allowed=true,captureCount=0;
+ const emit=(method,params={},sessionId='session')=>{for(const h of handlers)h({method,params,sessionId});};
+ const connection={
+  subscribe:h=>{handlers.add(h);return()=>handlers.delete(h);},
+  send:async(method,params)=>{
+   calls.push({method,params});
+   if(method==='Page.getFrameTree')return {frameTree:{frame:{id:'frame',loaderId:'doc'}}};
+   if(method==='Page.captureScreenshot')return {data:++captureCount===1?jpeg4x4(6):fresh};
+   return {};
+  },
+ };
+ const source=new CompositorSource({
+  connection,sessionId:'session',tab,scale:2,policy,width:8,height:8,format:'jpeg',
+  unprotectedRaw:true,hasher:null,nowWall:()=>10_000,initialKickMs:20,
+  screenshot:async()=>{throw Error('must not call protected screenshot');},
+  allowed:p=>allowed&&p===policy&&!p.unknown&&!p.values.length&&!p.targets.length,
+ });
+ let notified=0;
+ source.subscribe(()=>{notified++;});
+ try{
+  await source.start();
+  // Static page replays only a pre-fence frame (timestamp < fenceAt) and never repaints on its own.
+  emit('Page.screencastFrame',{data:jpeg8x8(1),sessionId:1,metadata:{timestamp:9.9}});
+  assert.equal(source.sample(),null,'pre-fence frame stays rejected');
+  for(let i=0;i<25&&!source.sample();i++)await new Promise(r=>setTimeout(r,15));
+  const sample=source.sample();
+  assert.ok(sample,'quiet post-resize page must emit an initial frame instead of stalling forever');
+  assert.equal(sample.data_base64,fresh);
+  assert.equal(sample.width,8);
+  assert.equal(sample.height,8);
+  assert.equal(notified,1);
+  assert.ok(calls.some(c=>c.method==='Page.captureScreenshot'),'initial kick must request a JPEG capture');
+ }finally{
+  await source.close();
+ }
+});

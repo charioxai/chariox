@@ -45,6 +45,9 @@ export class BrowserResize {
     if(key===this.refused||this.retry!==undefined)return
     this.refused=undefined;this.pending=size;this.schedule()
   }
+  get busy():boolean{return Boolean(this.flight||this.pending||this.frame!==undefined||this.retry!==undefined)}
+  /** Clears cached applied size when the live viewport proves the kernel is at another size. */
+  invalidate(){this.last=undefined;this.done=undefined;const shared=this.sharedMatch();if(shared){shared.last=undefined;shared.done=undefined}}
   /** A surface that becomes current applies its wanted size again, also after an earlier refusal. */
   reconcile(size:Size){this.refused=undefined;this.desired=undefined;this.request(size)}
   private isCurrent(){return !this.closed&&this.current()}
@@ -77,9 +80,11 @@ export class BrowserResize {
   }
   private cancelRetry(){if(this.retry!==undefined)this.clock.clearTimeout(this.retry);this.retry=undefined}
   deactivate(){
+    const hadFlight=this.flight!==undefined
     this.activation++
     this.flight=undefined
     this.pending=undefined;this.last=undefined;this.done=undefined;this.desired=undefined;this.refused=undefined;this.retries=0
+    if(hadFlight){const shared=this.sharedMatch();if(shared){shared.last=undefined;shared.done=undefined}}
     this.cancelRetry()
     if(this.frame!==undefined)this.clock.cancelAnimationFrame(this.frame)
     this.frame=undefined

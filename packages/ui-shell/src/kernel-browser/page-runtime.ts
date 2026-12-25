@@ -274,7 +274,7 @@ export function startBrowserPage(options: {
     if(grace<=0)restartMirror?.(UNWATCHED)
     else hideTimer=setTimeout(()=>{hideTimer=undefined;restartMirror?.(UNWATCHED)},grace)
   }
-  let resizedAt=-Infinity,resizeRetries=0,resizeApplied=false,areaRefused=false
+  let resizedAt=-Infinity,resizeRetries=0,resizeApplied=false,resizeAppliedSeq=0,areaRefused=false
   const unwatch=watched.subscribe(value=>{
     clearTimeout(hideTimer);hideTimer=undefined
     if(value){restoreChromeFocus(true);mirror2?.wake?.()}
@@ -613,7 +613,7 @@ export function startBrowserPage(options: {
       typing.poke()
     }
     const ensureTransition=()=>transition??=new BrowserNavigationTransition({container:options.container,canvas:options.canvas,
-      attach:()=>adapters.display(options.client,options.binding,options.canvas,undefined,{tabDisplay:true,watched,keptInDark:()=>!current&&!!display&&keptInDark,presentedSize:size=>{if(!current&&display)presentedSize(size)}}),mirror:()=>mirror2,
+      attach:()=>adapters.display(options.client,options.binding,options.canvas,undefined,{tabDisplay:true,watched,keptInDark:()=>!current&&!!display&&keptInDark,presentedSize:size=>{if((!current&&display)||transition?.showing)presentedSize(size)}}),mirror:()=>mirror2,
       video:document=>{if(active&&current){videoPainted=true;options.onMode('video',document);flushHeldTyping();restoreChromeFocus()
         previewTakesKeys(()=>{if(current&&transition?.showing)videoTakesKeys()})}},
       pageKeys:pageKeys.held,mirrorPaint:packet=>{endPreviewKeys();pageKeys.done();present(packet)},
@@ -894,7 +894,7 @@ export function startBrowserPage(options: {
       // Kept in the dark (row 1826) the video goes on without a viewer; a suspended page (grace 0) never does.
       if(!watched.value&&(!keptInDark||hideGraceMs()<=0)){await untilWatched();if(!active)return false;delay=250}
       if(displayReady&&!displayReady.value){await waitForReadiness(displayReady,retryAbort.signal);if(!active)return false;delay=250}
-      let interrupted=false, bindingRetired=false, reconnect=false, displayUnavailable=false, displayRetired=false, videoUnwatched=false
+      let interrupted=false, bindingRetired=false, reconnect=false, displayUnavailable=false, displayRetired=false, videoUnwatched=false, geometryMismatch=false
       let probeLoopActive=true, probePromoted=false, probeRunning=false
       let probeTimer:ReturnType<typeof setTimeout>|undefined
       let probePromise:Promise<Mirror2Outcome>|undefined
@@ -944,7 +944,13 @@ export function startBrowserPage(options: {
       let framelessReads=0
       let stopVideoWatch: (() => void) | undefined
       try {
+        const resizeBeforeAttach=resizeAppliedSeq
         display??=await adapters.display(options.client,options.binding,options.canvas,undefined,{resume,watched,keptInDark:()=>keptInDark,presentedSize})
+        if(resizeAppliedSeq!==resizeBeforeAttach&&(display.region as {resize_rebind?:unknown}|undefined)?.resize_rebind!==true){
+          resizedAt=performance.now();resizeRetries=0;resizeApplied=false;endedDisplay=display;resume.hint=null
+          void display.close({preserveFrame:true}).catch(()=>{})
+          throw RESIZE_APPLIED
+        }
         if (display.generation!==undefined&&display.generation!==options.binding.generation) options.onGeneration?.(display.generation)
         const releaseVideoNow=()=>{
           if(videoUnwatched)return
@@ -1010,7 +1016,7 @@ export function startBrowserPage(options: {
         if (!active) return false
         if (videoUnwatched) {
           // Row 2253: suspended surface released the video display on purpose while keeping its last frame.
-        } else if(error===RESIZE_APPLIED||resizeApplied){resizeApplied=false;reconnect=true;interrupted=true;bindingRetired=true}
+        } else if(error===RESIZE_APPLIED||resizeApplied){resizeApplied=false;reconnect=true;bindingRetired=true;resume.hint=null}
         else if(error===AREA_REFUSED||areaRefused){areaRefused=false;reconnect=true}
         else {
         diagnostic("display_error",error)
@@ -1020,6 +1026,10 @@ export function startBrowserPage(options: {
         warned=interrupted=true
         displayUnavailable=(displayReady!==undefined&&!displayReady.value)||isDisplayUnavailableError(error)
         displayRetired=isRetiredDisplayReference(error)
+        // Row 2347: a geometry/binding mismatch (e.g. resized whole-page frame arriving on an old binding) must retire and
+        // subscribe afresh rather than suspending and resuming the stale binding.
+        geometryMismatch=error instanceof Error&&/^MD-DISPLAY: (?:invalid geometry\/binding|decoded geometry|repair canvas changed)$/.test(error.message)
+        if(geometryMismatch)resume.hint=null
         // the kernel retired this document-bound crop.
         // Its old page's fallback deadline must not delay observing a new page.
         // Transport/decode failures keep the existing bounded video recovery.
@@ -1044,7 +1054,7 @@ export function startBrowserPage(options: {
         clearTimeout(probeTimer);probeTimer=undefined
         if(!probePromoted&&probePromise){stopBgProbe();await bounded(probePromise,teardownMs)}
         const skipRemote=displayUnavailable||displayRetired
-        await bounded(display?.close({preserveFrame:active,suspend:active&&interrupted&&!skipRemote&&!videoUnwatched,...(skipRemote?{skipRemote:true}:{})}),teardownMs);display=undefined
+        await bounded(display?.close({preserveFrame:active,suspend:active&&interrupted&&!skipRemote&&!videoUnwatched&&!geometryMismatch,...(skipRemote?{skipRemote:true}:{})}),teardownMs);display=undefined
       }
       if(videoUnwatched){delay=250;continue}
       if(displayUnavailable){
@@ -1231,7 +1241,7 @@ export function startBrowserPage(options: {
      *  its retired crop at once instead of waiting for its pump to notice. */
     // Row 487: a subscription the kernel keeps across the resize (resize_rebind) needs no swap: its next
     // frame is at the new size and names the new window epoch.
-    resizeApplied() {if(!display||(display.region as {resize_rebind?:unknown}|undefined)?.resize_rebind===true)return;resizedAt=performance.now();resizeRetries=0;resizeApplied=true;endedDisplay=display;void display.close({preserveFrame:true}).catch(()=>{});cadence.wake()},
+    resizeApplied() {resizeAppliedSeq++;transition?.resizeApplied();if(!display||(display.region as {resize_rebind?:unknown}|undefined)?.resize_rebind===true)return;resizedAt=performance.now();resizeRetries=0;resizeApplied=true;endedDisplay=display;void display.close({preserveFrame:true}).catch(()=>{});cadence.wake()},
     /** Row 2253: re-evaluate hideGraceMs() when suspended flips true after visibilitychange already marked watched=false. */
     syncHideGrace() {
       if (!active || watched.value) return
@@ -1262,6 +1272,8 @@ export function startBrowserPage(options: {
       return discarded
     },
     get isParked(): boolean { return parked || Boolean(heldMirror) },
+    /** True while video mode has no attached display yet (attaching or reconnecting after resize). */
+    get reconnecting(): boolean { return videoView && !display },
     /** The native document this view shows right now, when it shows one. */
     get documentId():string|undefined {return transition?.showing?transition.shownDocument:mirror2?.renderer.documentId||display?.documentId},
     get hasSelection():boolean|undefined {return mirrorSelection},
