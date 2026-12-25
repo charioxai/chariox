@@ -45,15 +45,15 @@ test('Chromium never learns of the compositor: it would leave the X11 screen', (
 });
 
 // The desktop with every program replaced: what it starts, in which order, and what it says.
-async function started({ offered, dri3 = true, fails } = {}) {
+async function started({ offered, dri3 = true, fails, session, twice = false } = {}) {
   const root = await mkdtemp(path.join(os.tmpdir(), 'owned-screen-')), launched = [], said = [];
   const desktop = new LinuxOwnedDesktop(root, { size: { width: 2560, height: 2647 }, screen: { offer: () => offered, offersDri3: async () => dri3, log: line => said.push(line) },
     readsScreen: false, commands: Object.fromEntries(['bwrap', 'Xvfb', 'Xwayland', 'phoc', 'dbus-daemon', 'openbox', 'setxkbmap'].map(name => [name, process.execPath])) });
   desktop.uid = 1000;
   desktop.startServer = async (kind, env) => { launched.push({ kind, env }); if (fails === kind) throw new Error('MP-08: desktop child exited before readiness'); return '7'; };
   desktop.stopServer = async kind => { launched.push({ stopped: kind }); };
-  desktop.startSession = async () => {};
-  try { const binding = await desktop.start(); return { launched, said, screen: binding.screen, env: binding.environment }; }
+  desktop.startSession = async () => session?.(launched.findLast(item => item.kind)?.kind);
+  try { let binding = await desktop.start(); if (twice) { await desktop.stop(); binding = await desktop.start(); } return { launched, said, screen: binding.screen, env: binding.environment }; }
   finally { await desktop.stop(); await rm(root, { recursive: true, force: true }); }
 }
 const chip = { kind: 'chip', node: '/dev/dri/renderD128' };
@@ -77,6 +77,18 @@ test('a machine without a chip starts only the software screen, as before', asyn
   const run = await started({ offered: { kind: 'software', reason: 'no_render_node' } });
   assert.deepEqual(run.launched.map(item => item.kind), ['software']);
   assert.deepEqual(run.said, ['CHARIOX-LOG browser_screen software reason=no_render_node']);
+});
+
+test('a desktop that does not get ready on the chip screen starts once more on the software screen; one line, after it is ready', async () => {
+  const run = await started({ offered: chip, session: kind => { if (kind === 'chip') throw new Error('MP-08: desktop failed to become ready (phoc, exit signal)'); } });
+  assert.deepEqual(run.launched.map(item => item.kind), ['chip', 'software']);
+  assert.equal(run.screen, 'software'); assert.deepEqual(run.said, ['CHARIOX-LOG browser_screen software reason=start_failed']);
+  await assert.rejects(started({ offered: chip, session: () => { throw new Error('no window manager'); } }), /no window manager/);
+});
+test('a chip without DRI3 is not tried again at every start of the Browser; one that only failed to start is', async () => {
+  const kinds = run => run.launched.map(item => item.kind).filter(Boolean);
+  assert.deepEqual(kinds(await started({ offered: chip, dri3: false, twice: true })), ['chip', 'software', 'software']);
+  assert.deepEqual(kinds(await started({ offered: chip, fails: 'chip', twice: true })), ['chip', 'software', 'chip', 'software']);
 });
 
 test('a chip screen that ends in use is not live any more; the next start says so and gives the pages the software screen', async () => {

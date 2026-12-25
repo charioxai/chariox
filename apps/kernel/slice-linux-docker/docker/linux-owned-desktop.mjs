@@ -1,7 +1,7 @@
 // MP-08 / MP-11: one lazy owned desktop per kernel user, never the login session.
 import { spawn } from 'node:child_process';
 import { lstatSync } from 'node:fs';
-import { access, mkdtemp, mkdir, rm, open } from 'node:fs/promises';
+import { access, mkdtemp, mkdir, rm, open, writeFile } from 'node:fs/promises';
 import { randomBytes, randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -10,6 +10,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { rootBrowserUser } from './linux-browser-user.mjs';
 import { desktopApplication } from './desktop-applications.mjs';
 import { namespaceLauncher } from './kernel-browser-linux.mjs';
+import { screenOffer, screenLogLine, offersDri3, compositorSettings, compositorEnvironment } from './linux-owned-screen.mjs';
 import { processIdentity, settleOwned, descendants, observedDescendants } from './linux-owned-process.mjs';
 const readyDesktops = new WeakSet();
 export const ownsDesktopDisplay = desktop => readyDesktops.has(desktop) && Boolean(desktop.binding()) &&
@@ -110,25 +111,27 @@ async function firstLine(stream, child) {
   });
 }
 export class LinuxOwnedDesktop {
-  constructor(root, { environment = process.env, commands = {}, size = {width:1280,height:800} } = {}) {
+  constructor(root, { environment = process.env, commands = {}, size = {width:1280,height:800}, screen = {}, readsScreen = Boolean(environment.CHARIOX_BROWSER_DISPLAY_NATIVE_WORKER) } = {}) {
     if(!size||![size.width,size.height].every(n=>Number.isSafeInteger(n)&&n>0&&n<=4096))throw new Error('MP-08: invalid owned desktop dimensions');
     this.size=Object.freeze({width:size.width,height:size.height});
     this.root = root; this.source = environment; this.uid = process.getuid?.(); this.commands = commands;
     this.children = []; this.known = new Map(); this.browserKnown = new Map(); this.current = null; this.starting = null;
     this.lifecycle = Promise.resolve();
+    this.readsScreen = readsScreen; this.refused = null;
+    this.screen = { offer: screenOffer, offersDri3, log: line => process.stderr.write(`${line}\n`), ...screen };
   }
   binding() { return this.current; }
   isLive() { return readyDesktops.has(this) && Boolean(this.current) && !this.children.some(({child,core})=>core&&(child.exitCode!==null||child.signalCode!==null)); }
   get child() { return this.children.find(item => item.name === 'bwrap')?.child ?? null; }
   get environment() { return this.current?.environment; }
-  async launch(name, args, env, stdio = ['ignore', 'ignore', 'ignore'], { supervisor = false } = {}) {
+  async launch(name, args, env, stdio = ['ignore', 'ignore', 'ignore'], { supervisor = false, role = name } = {}) {
     const core = ['Xvfb', 'bwrap', 'openbox', 'dbus-daemon'].includes(name);
     const target = this.browserUser && !supervisor ? this.browserUser.command(this.commands[name] ?? name, args) : {binary:this.commands[name] ?? name,args};
     const command = core ? desktopCommand(target.binary, target.args) : target;
     const child = spawn(command.binary, command.args, { env, stdio });
     // Attach before the first asynchronous boundary to prevent unhandled spawn errors.
     child.on('error', () => {});
-    const record = { child, identity: null, core, name }; this.children.push(record);
+    const record = { child, identity: null, core, name: role }; this.children.push(record);
     if (!child.pid) throw new Error('MP-08: desktop executable unavailable');
     record.identity = await processIdentity(child.pid);
     if (!record.identity) throw new Error('MP-11: desktop child ownership unavailable');
@@ -219,7 +222,7 @@ export class LinuxOwnedDesktop {
     }
     return this.create();
   }
-  async create() {
+  async create(refused) {
     if(this.uid===0 && !this.browserUser){
       this.browserUser=await rootBrowserUser(this.root);
       this.root=this.browserUser.root; this.uid=this.browserUser.uid;
@@ -239,6 +242,7 @@ export class LinuxOwnedDesktop {
     }
     await mkdir(this.root, { recursive: true, mode: 0o700 });
     this.runtime = await mkdtemp(path.join(this.root, 'desktop-'));
+    let screen;
     try {
       if(this.browserUser){
         const directory=await open(this.runtime,'r');
@@ -251,15 +255,62 @@ export class LinuxOwnedDesktop {
         { allowHostAudio: !this.browserUser },
       );
       if(this.browserUser)env.CHARIOX_OWNED_DESKTOP_UID=String(this.browserUser.uid);
-      env.DISPLAY = `:${await this.startServer(env)}`;
+      screen = await this.startScreen(env, refused);
       await this.startSession(env);
-      this.current = Object.freeze({ surface_id: `desktop-${randomUUID()}`, generation: randomUUID(), screen: 'software', ownedProcesses: () => this.ownedProcesses(), browserProcesses: () => this.browserProcesses(), renderProcesses: () => this.renderProcesses(), browser: () => this.browser?.() ?? null, ...this.size, environment: Object.freeze(env) });
+      this.screen.log(screenLogLine(screen));
+      this.current = Object.freeze({ surface_id: `desktop-${randomUUID()}`, generation: randomUUID(), screen: screen.kind, ownedProcesses: () => this.ownedProcesses(), browserProcesses: () => this.browserProcesses(), renderProcesses: () => this.renderProcesses(), browser: () => this.browser?.() ?? null, ...this.size, environment: Object.freeze(env) });
       readyDesktops.add(this);
       return this.current;
-    } catch (error) { await this.stopNow(); throw error; }
+    } catch (error) {
+      await this.stopNow();
+      // A desktop that does not get ready on the chip's screen is not lost: this start goes to the software screen and says why.
+      if (screen?.kind === 'chip') return this.create('start_failed');
+      throw error;
+    }
+  }
+  // Takes the screen the machine offers, says which one and why, and returns its kind. The chip's screen counts only when its
+  // running X server offers DRI3; one without it, or that ended in use, is not tried again by this kernel, so the pages stay on a screen that holds.
+  async startScreen(env, refused) {
+    refused ??= this.refused;
+    let offer = refused ? { kind: 'software', reason: refused }
+      : this.screen.offer(this.source, { otherUser: Boolean(this.browserUser), readsScreen: this.readsScreen, commands: this.commands });
+    if (offer.kind === 'chip') {
+      let reason = null;
+      try {
+        env.DISPLAY = `:${await this.startServer('chip', env, offer.node)}`;
+        if (!await this.screen.offersDri3(env)) this.refused = reason = 'no_dri3';
+      } catch { reason = 'start_failed'; }
+      if (reason) { await this.stopServer('chip', env); delete env.DISPLAY; offer = { kind: 'software', reason }; }
+    }
+    if (offer.kind === 'software') env.DISPLAY = `:${await this.startServer('software', env)}`;
+    return offer;
+  }
+  // MP-11: the compositor's folder is private to this desktop and only the X server is told of it. No program of the desktop is.
+  async startCompositor(env, node) {
+    const folder = path.join(this.runtime, 'compositor');
+    await mkdir(folder, { mode: 0o700 });
+    await writeFile(path.join(folder, 'phoc.ini'), compositorSettings(this.size), { mode: 0o600, flag: 'wx' });
+    const child = await this.launch('bwrap', ['--dev-bind', '/', '/', '--bind', this.runtime, '/tmp', '--die-with-parent', '--',
+      this.commands.phoc ?? 'phoc', '-C', '/tmp/compositor/phoc.ini'],
+    { ...compositorEnvironment(env, node, '/tmp/compositor'), TMPDIR: '/tmp' }, undefined, { role: 'phoc' });
+    for (const end = Date.now() + 5000; ;) {
+      if (child.exitCode !== null || child.signalCode !== null) throw new Error('MP-08: desktop child exited before readiness');
+      try { if (lstatSync(path.join(folder, 'wayland-0')).isSocket()) return; } catch (error) { if (error.code !== 'ENOENT') throw error; }
+      if (Date.now() >= end) throw new Error('MP-08: desktop readiness timeout');
+      await delay(20);
+    }
+  }
+  // Ends the X server (and the compositor below it) and removes what it left, so that another one can start in the same desktop.
+  async stopServer(kind, env) {
+    const server = this.children.filter(({ name }) => name === 'bwrap' || name === 'phoc');
+    this.children = this.children.filter(item => !server.includes(item));
+    await settleOwned(server.filter(({ child }) => child.pid));
+    await rm(env.XAUTHORITY, { force: true });
+    await rm(path.join(this.runtime, 'compositor'), { recursive: true, force: true });
   }
   // Starts the X server of this desktop; the display number it took.
-  async startServer(env) {
+  async startServer(kind, env, node) {
+      if (kind === 'chip') await this.startCompositor(env, node);
       const cookie = randomBytes(16);
       let display;
       const authority=await open(env.XAUTHORITY,'wx',0o600);
@@ -273,9 +324,10 @@ export class LinuxOwnedDesktop {
       // Its exclusive bind also keeps displayfd allocation safe across kernels.
       const x = await this.launch('bwrap', [
         '--dev-bind', '/', '/', '--bind', this.runtime, '/tmp', '--die-with-parent', '--',
-        this.commands.Xvfb ?? 'Xvfb', '-displayfd', '3', '-screen', '0', `${this.size.width}x${this.size.height}x24`,
+        ...(kind === 'chip' ? [this.commands.Xwayland ?? 'Xwayland', '-displayfd', '3', '-geometry', `${this.size.width}x${this.size.height}`]
+          : [this.commands.Xvfb ?? 'Xvfb', '-displayfd', '3', '-screen', '0', `${this.size.width}x${this.size.height}x24`]),
         '-auth', '/tmp/Xauthority', '-nolisten', 'tcp', '-noreset',
-      ], { ...env, TMPDIR: '/tmp', XAUTHORITY: '/tmp/Xauthority' }, ['ignore', 'ignore', 'ignore', 'pipe']);
+      ], { ...env, TMPDIR: '/tmp', XAUTHORITY: '/tmp/Xauthority', ...(kind === 'chip' ? { XDG_RUNTIME_DIR: '/tmp/compositor', WAYLAND_DISPLAY: 'wayland-0' } : {}) }, ['ignore', 'ignore', 'ignore', 'pipe']);
       display = await firstLine(x.stdio[3], x);
       x.stdio[3].destroy();
       if (!/^\d{1,5}$/.test(display)) throw new Error('MP-11: invalid owned display');
@@ -335,11 +387,15 @@ export class LinuxOwnedDesktop {
   stop() { return this.serial(() => this.stopNow()); }
   async stopNow() {
     readyDesktops.delete(this);
+    const chip = this.current?.screen === 'chip' ? this.current.environment : null;
     this.current = null;
     // This stop owns what exists now: the fields are emptied before the first await.
     const children = this.children, known = [...this.known.values()], runtime = this.runtime;
     this.children = []; this.known = new Map(); this.browserKnown = new Map(); this.runtime = null;
     try {
+      // The Browser's end can be seen before the end of the screen under it, so the screen itself is asked as well.
+      if (chip && (children.some(({ name, child }) => (name === 'bwrap' || name === 'phoc') && (child.exitCode !== null || child.signalCode !== null))
+        || !await this.screen.offersDri3(chip))) this.refused = 'chip_screen_ended';
       await settleOwned(children.filter(({child}) => child.pid), known);
     } finally {
       if (runtime) await rm(runtime, { recursive: true, force: true });
