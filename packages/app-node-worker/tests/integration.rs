@@ -543,6 +543,14 @@ impl Broker for MockBroker {
                 Ok(json!({ "ok": true, "promptId": "prompt-of-todo-1" }))
             }
             "agents.prompt" => Ok(json!({ "ok": true, "promptId": "prompt-7" })),
+            "device.camera" | "device.sound" if params.get("waitChangeSince").is_some() => {
+                Ok(json!({
+                    "changed": false,
+                    "revision": params["waitChangeSince"].as_u64().unwrap_or(0),
+                    "receivedSince": params["waitChangeSince"],
+                    "receivedTimeoutMs": params["timeoutMs"],
+                }))
+            }
             other => Err(RemoteError {
                 code: "METHOD_NOT_FOUND".into(),
                 message: format!("unknown mock broker method {other}"),
@@ -2276,4 +2284,121 @@ export default handlers;
         elapsed >= Duration::from_millis(4_500),
         "expected exponential backoff across rapid restarts (elapsed={elapsed:?})"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn row2083_device_wait_change_forwards_zero_missing_one_and_clamped_max_timeout() {
+    let guest = r#"
+import deviceCamera from 'chariox:app/device-camera@1.2.0';
+import deviceSound from 'chariox:app/device-sound@1.2.0';
+
+export default {
+  tools: {
+    exercise_wait_change: async () => {
+      const camZero = await deviceCamera.waitChange(7, 0);
+      const camMissing = await deviceCamera.waitChange(7);
+      const camNull = await deviceCamera.waitChange(7, null);
+      const camOne = await deviceCamera.waitChange(7, 1);
+      const camOverMax = await deviceCamera.waitChange(7, 999_999);
+      const camNegative = await deviceCamera.waitChange(7, -5);
+      const camNan = await deviceCamera.waitChange(7, Number.NaN);
+      const camFloat = await deviceCamera.waitChange(7, 1.9);
+
+      const sndZero = await deviceSound.waitChange(3, 0);
+      const sndMissing = await deviceSound.waitChange(3);
+      const sndOne = await deviceSound.waitChange(3, 1);
+      const sndOverMax = await deviceSound.waitChange(3, 999_999);
+
+      return {
+        camZero: camZero.receivedTimeoutMs,
+        camMissing: camMissing.receivedTimeoutMs,
+        camNull: camNull.receivedTimeoutMs,
+        camOne: camOne.receivedTimeoutMs,
+        camOverMax: camOverMax.receivedTimeoutMs,
+        camNegative: camNegative.receivedTimeoutMs,
+        camNan: camNan.receivedTimeoutMs,
+        camFloat: camFloat.receivedTimeoutMs,
+        camSince: camZero.receivedSince,
+        sndZero: sndZero.receivedTimeoutMs,
+        sndMissing: sndMissing.receivedTimeoutMs,
+        sndOne: sndOne.receivedTimeoutMs,
+        sndOverMax: sndOverMax.receivedTimeoutMs,
+        sndSince: sndZero.receivedSince,
+      };
+    },
+  },
+};
+"#;
+    let tools_json = json!({
+        "tools": [
+            { "name": "exercise_wait_change", "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false } }
+        ]
+    });
+    let app = InstalledNodeApp::new(
+        "com.example.waitchange",
+        BROKER_CONTRACT_1_2,
+        guest,
+        tools_json,
+        vec![],
+        false,
+    );
+    let prepared = app.prepare(256 * 1024 * 1024);
+    let mut process = tokio::task::spawn_blocking(move || {
+        WorkerProcess::spawn_blocking(prepared, WorkerLimits::default())
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    let channel = process.take_sdk_channel().unwrap();
+    let broker = MockBroker::new();
+    let (peer, _events, peer_task) =
+        WorkerPeer::start(channel, broker.clone(), PeerLimits::default()).unwrap();
+    if tokio::time::timeout(Duration::from_secs(5), broker.wait_ready())
+        .await
+        .is_err()
+    {
+        peer.close();
+        let _ = peer_task.join().await;
+        let exit = tokio::task::spawn_blocking(move || process.shutdown_blocking())
+            .await
+            .unwrap()
+            .unwrap();
+        panic!(
+            "worker.ready timed out; exit={:?}, stdout={}, stderr={}",
+            exit.code,
+            String::from_utf8_lossy(&exit.stdout_tail),
+            String::from_utf8_lossy(&exit.stderr_tail),
+        );
+    }
+
+    let res = invoke_tool(
+        &peer,
+        "exercise_wait_change",
+        json!({}),
+        Duration::from_secs(5),
+    )
+    .await;
+    assert!(
+        matches!(res, Outcome::Success(ref s) if s.result == json!({
+            "camZero": 0,
+            "camMissing": 25_000,
+            "camNull": 25_000,
+            "camOne": 1,
+            "camOverMax": 30_000,
+            "camNegative": 0,
+            "camNan": 25_000,
+            "camFloat": 1,
+            "camSince": 7,
+            "sndZero": 0,
+            "sndMissing": 25_000,
+            "sndOne": 1,
+            "sndOverMax": 25_000,
+            "sndSince": 3,
+        })),
+        "row 2083: waitChange must preserve 0, default missing/NaN to 25000, keep 1, and clamp over-max: {res:?}"
+    );
+
+    peer.close();
+    let _ = peer_task.join().await;
+    let _ = tokio::task::spawn_blocking(move || process.shutdown_blocking()).await;
 }

@@ -1883,6 +1883,22 @@ const notifications = Object.freeze({
   },
 });
 
+const WAIT_CHANGE_DEFAULT_MS = 25_000;
+const CAMERA_WAIT_CHANGE_MAX_MS = 30_000;
+const SOUND_WAIT_CHANGE_MAX_MS = 25_000;
+
+function normalizeWaitSince(sinceRevision) {
+  const n = Number(sinceRevision);
+  return Number.isFinite(n) && n > 0 ? Math.trunc(n) : 0;
+}
+
+function normalizeWaitTimeoutMs(timeoutMs, maxMs, defaultMs = WAIT_CHANGE_DEFAULT_MS) {
+  if (timeoutMs == null) return defaultMs;
+  const n = Number(timeoutMs);
+  if (!Number.isFinite(n)) return defaultMs;
+  return Math.max(0, Math.min(Math.trunc(n), maxMs));
+}
+
 const deviceCamera = Object.freeze({
   async call(command) {
     return brokerCall('device.camera', { command });
@@ -1897,10 +1913,10 @@ const deviceCamera = Object.freeze({
     }
     return brokerCall('device.camera', { readMediaPreview: req });
   },
-  async waitChange(sinceRevision, timeoutMs = 25000) {
+  async waitChange(sinceRevision, timeoutMs) {
     return brokerCall('device.camera', {
-      waitChangeSince: Number(sinceRevision) || 0,
-      timeoutMs: Number(timeoutMs) || 25000,
+      waitChangeSince: normalizeWaitSince(sinceRevision),
+      timeoutMs: normalizeWaitTimeoutMs(timeoutMs, CAMERA_WAIT_CHANGE_MAX_MS),
     });
   },
 });
@@ -1909,10 +1925,10 @@ const deviceSound = Object.freeze({
   async call(command) {
     return brokerCall('device.sound', { command });
   },
-  async waitChange(sinceRevision, timeoutMs = 25000) {
+  async waitChange(sinceRevision, timeoutMs) {
     return brokerCall('device.sound', {
-      waitChangeSince: Number(sinceRevision) || 0,
-      timeoutMs: Number(timeoutMs) || 25000,
+      waitChangeSince: normalizeWaitSince(sinceRevision),
+      timeoutMs: normalizeWaitTimeoutMs(timeoutMs, SOUND_WAIT_CHANGE_MAX_MS),
     });
   },
 });
