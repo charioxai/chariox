@@ -10,6 +10,7 @@ import { assemble, PLATFORMS, SLICE_PROVISIONER } from '../../../../scripts/rele
 import { createMinimalLinuxElfFixture } from '../../../../scripts/lib/linux-elf-fixture.mjs';
 import { SLICE_DOCKERFILE } from '../../../../scripts/slice-build-context.mjs';
 import { installLocal } from '../../../../apps/setup/installer.mjs';
+import { availablePortPair } from '../../../../apps/setup/machine/process-fixture.mjs';
 
 const [root, worker] = process.argv.slice(2);
 const sourceRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../../../..');
@@ -119,7 +120,8 @@ const server = createServer((req, res) => {
 await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
 try {
   const home = join(root, 'home'); await mkdir(home);
-  await installLocal({ home, version, platform, installOnly: true,
+  const port = await availablePortPair();
+  await installLocal({ home, version, platform, port, installOnly: true,
     publicKeyHex: Buffer.from(keys.publicKey.export({ format: 'jwk' }).x, 'base64url').toString('hex'),
     releaseBase: `http://127.0.0.1:${server.address().port}`, apiUrl: 'http://127.0.0.1:1',
     extractorSource: await readFile(join(sourceRoot, 'deploy/runtime-release/extract-release.py'), 'utf8'),
