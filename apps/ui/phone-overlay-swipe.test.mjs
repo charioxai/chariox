@@ -166,6 +166,8 @@ async function openShell(t, { desktop = false } = {}) {
         vaultOpen: Boolean(document.querySelector(".shell-overlay:not([hidden]):not([data-leaving]) > .phone-browser-logins")),
         switcherOpen: Boolean(document.querySelector(".shell-overlay:not([hidden]):not([data-leaving]):not([data-phone-prewarm='true']) > .phone-switcher")),
         roomMenuOpen: Boolean(document.querySelector(".shell-overlay:not([hidden]):not([data-leaving]) > .phone-room-menu")),
+        roomMenuAgentsOpen: Boolean(document.querySelector(".shell-overlay:not([hidden]):not([data-leaving]) > .phone-room-menu [aria-label='Room agents']")),
+        barMenuOpen: Boolean(document.querySelector(".phone-bar-menu")),
         startOpen: Boolean(document.querySelector(".agents-panel[data-phone-start-panel]:not([data-leaving])")),
         quickOpen: Boolean(document.querySelector("dialog.phone-quick[open]:not([data-leaving])")),
         openOverlays: document.querySelectorAll(".shell-overlay:not([hidden]):not([data-leaving]):not([data-phone-prewarm='true'])").length,
@@ -287,7 +289,7 @@ test("row 2405: top pull opens Quick Settings and back movement closes Browser p
   assert.equal(st.phoneOverlay, false, "data-phone-overlay clears once page list closes")
 })
 
-test("row 2405: Fill from Vault, Start panel on Desk, Window Switcher, and Room menu all mark overlay and dismiss on home swipe", async t => {
+test("row 2405: Fill from Vault, Start panel on Desk, Window Switcher, PhoneBar dropdowns, and PhoneRoomMenu (including Agents subview) all mark overlay and dismiss on home swipe", async t => {
   const h = await openShell(t)
   if (!h) return
   const { page, swipePoints, state } = h
@@ -312,7 +314,62 @@ test("row 2405: Fill from Vault, Start panel on Desk, Window Switcher, and Room 
   assert.equal(st.tabsOpen, false, "parent Browser page list also closes on home swipe")
   assert.equal(st.phoneOverlay, false, "data-phone-overlay clears")
 
-  // 2. Start / Agents panel opened on Desk (no window open -> relies on data-phone-overlay to show home bar!)
+  // 2. PhoneBar non-PhoneSheet "window" dropdown in Browser (both straight and 30px sideways-then-up home swipes)
+  for (const [label, pts] of [
+    ["straight", straight(206, 862, 520)],
+    ["30px sideways then up", sidewaysThenUp(206, 862, 30, 520)],
+  ]) {
+    await page.locator('[data-dock-item="browser"]').click()
+    await page.locator(".phone-fold-trigger").waitFor({ timeout: 5000 })
+    await page.locator(".phone-fold-trigger").click()
+    await page.locator(".phone-bar-menu").waitFor({ timeout: 5000 })
+    await page.waitForTimeout(200)
+    st = await state()
+    assert.equal(st.barMenuOpen, true, `${label}: PhoneBar window dropdown opens`)
+    assert.equal(st.phoneOverlay, true, `${label}: PhoneBar window dropdown sets data-phone-overlay`)
+    assert.equal(st.edgeVisible, true, `${label}: home edge is visible over PhoneBar window dropdown`)
+    assert.equal(st.edgeOnTop, true, `${label}: home edge is topmost over PhoneBar window dropdown`)
+    await swipePoints(pts, 160)
+    st = await state()
+    assert.equal(st.inWindow, false, `${label}: home swipe from PhoneBar window dropdown returns to Desk`)
+    assert.equal(st.barMenuOpen, false, `${label}: PhoneBar window dropdown closes on home swipe`)
+    assert.equal(st.phoneOverlay, false, `${label}: data-phone-overlay clears after PhoneBar window dropdown closes`)
+  }
+
+  // 3. PhoneBar non-PhoneSheet "more" dropdown opened on Desk (no window open)
+  await page.locator('[data-phone-local="desk-more"]').click()
+  await page.locator(".phone-bar-menu").waitFor({ timeout: 5000 })
+  await page.waitForTimeout(200)
+  st = await state()
+  assert.equal(st.barMenuOpen, true, "PhoneBar Desk More dropdown opens")
+  assert.equal(st.phoneOverlay, true, "PhoneBar Desk More dropdown sets data-phone-overlay")
+  assert.equal(st.edgeVisible, true, "home edge is visible over PhoneBar Desk More dropdown")
+  await swipePoints(sidewaysThenUp(206, 862, -30, 520), 160)
+  st = await state()
+  assert.equal(st.barMenuOpen, false, "home swipe closes PhoneBar Desk More dropdown")
+  assert.equal(st.phoneOverlay, false, "data-phone-overlay clears after PhoneBar Desk More dropdown closes")
+
+  // 4. PhoneRoomMenu opened in a Room and navigated into its nested Agents subview (exercises onHome)
+  await page.locator('[data-desktop-tile-key="room:phone-1:room-1"] .desktop-tile-open').click()
+  await page.locator('[data-phone-local="window-menu"]').waitFor({ timeout: 5000 })
+  await page.waitForTimeout(250)
+  await page.locator('[data-phone-local="window-menu"]').click()
+  await page.locator(".phone-room-menu").waitFor({ timeout: 5000 })
+  await page.locator("[data-phone-room-agents]").click()
+  await page.locator(".phone-room-menu [aria-label='Room agents']").waitFor({ timeout: 5000 })
+  await page.waitForTimeout(250)
+  st = await state()
+  assert.equal(st.roomMenuOpen, true, "PhoneRoomMenu opens")
+  assert.equal(st.roomMenuAgentsOpen, true, "PhoneRoomMenu enters nested Agents subview")
+  assert.equal(st.phoneOverlay, true, "PhoneRoomMenu sets data-phone-overlay")
+  assert.equal(st.edgeOnTop, true, "home edge is topmost over PhoneRoomMenu")
+  await swipePoints(sidewaysThenUp(206, 862, 30, 520), 160)
+  st = await state()
+  assert.equal(st.inWindow, false, "home swipe from PhoneRoomMenu Agents subview returns to Desk")
+  assert.equal(st.roomMenuOpen, false, "PhoneRoomMenu closes completely on home swipe (not stuck at root level)")
+  assert.equal(st.phoneOverlay, false, "data-phone-overlay clears after PhoneRoomMenu closes")
+
+  // 5. Start / Agents panel opened on Desk (no window open -> relies on data-phone-overlay to show home bar!)
   await page.locator("[data-dock-start]").click()
   await page.locator(".agents-panel[data-phone-start-panel]").waitFor({ timeout: 5000 })
   await page.waitForTimeout(250)
@@ -326,7 +383,7 @@ test("row 2405: Fill from Vault, Start panel on Desk, Window Switcher, and Room 
   assert.equal(st.startOpen, false, "home swipe closes Start panel")
   assert.equal(st.phoneOverlay, false, "data-phone-overlay clears after closing Start panel")
 
-  // 3. PhoneWindowSwitcher opened from Desk top bar
+  // 6. PhoneWindowSwitcher opened from Desk top bar
   await page.locator('.phone-bar [data-action="window-switcher"]').click()
   await page.locator(".phone-switcher").waitFor({ timeout: 5000 })
   await page.waitForTimeout(250)

@@ -82,7 +82,7 @@ export const AgentsPanelSlot = memo(function AgentsPanelSlot({ panel, start, com
 }) {
   const slot = useRef<HTMLElement>(null), shade = useRef<HTMLDivElement>(null)
   const { open, controls } = panel
-  usePhoneOverlay(() => hostRef.current, Boolean(compact && open), controls.close)
+  usePhoneOverlay(() => slot.current, Boolean(compact && open), controls.close)
   const leave = useRef<() => void>(undefined)
   useLayoutEffect(() => {
     const element = slot.current, behind = shade.current, host = element?.parentElement
