@@ -741,10 +741,10 @@ async fn row1360_quality_first_falls_back_to_local_and_surfaces_typed_errors() {
         let _ = std::fs::remove_dir_all(dir3);
     }
 
-    // 4. Explicitly selected OpenAI hitting quota surfaces dictation_quota even when local is Ready.
+    // 4. Explicitly selected OpenAI hitting quota with NO local model still surfaces dictation_quota.
     let (url4, req4) = fake_service_bounded(429, r#"{"error":{"code":"insufficient_quota"}}"#);
     let (dir4, svc4, eng4, vault4) =
-        service_with_local("r1360-explicit-quota", url4, "must not fallback", true);
+        service_with_local("r1360-explicit-quota-nolocal", url4, "unused", false);
     choose(&svc4, DictationProvider::Openai).await;
     store_voice_key(
         &vault4,
@@ -756,7 +756,7 @@ async fn row1360_quality_first_falls_back_to_local_and_surfaces_typed_errors() {
     let err4 = transcribe(&svc4, OWNER, &vault4).await.unwrap_err();
     assert!(
         matches!(&err4, DaemonError::RelayTransport { code, .. } if code == "dictation_quota"),
-        "expected dictation_quota, got {err4:?}"
+        "expected dictation_quota when no local model is ready, got {err4:?}"
     );
     assert!(eng4.heard.lock().unwrap().is_empty());
     assert!(req4.join().unwrap().is_some());
@@ -1001,11 +1001,15 @@ async fn row1430_explicit_remote_falls_back_to_ready_local_on_network_failure_an
     crate::secret::lock_chariox_encrypted_vault(&vault2.path).unwrap();
     let _ = std::fs::remove_dir_all(dir2);
 
-    // 3. Explicitly selected OpenAI hitting 401 (bad key) STILL surfaces dictation_bad_key even
-    // when local is ready.
+    // 3. Explicitly selected OpenAI hitting 401 (bad key) falls back via the shared error list when
+    // local is ready, and still surfaces dictation_bad_key when no local model is ready.
     let (url3, req3) = fake_service_bounded(401, r#"{"error":{"code":"invalid_api_key"}}"#);
-    let (dir3, svc3, eng3, vault3) =
-        service_with_local("r1430-explicit-badkey", url3, "must not fallback", true);
+    let (dir3, svc3, eng3, vault3) = service_with_local(
+        "r1430-explicit-badkey-ready",
+        url3,
+        "bad key recovered locally",
+        true,
+    );
     choose(&svc3, DictationProvider::Openai).await;
     store(
         &vault3,
@@ -1014,15 +1018,35 @@ async fn row1430_explicit_remote_falls_back_to_ready_local_on_network_failure_an
         "synthetic-openai-key",
     );
     speech(&svc3, OWNER).await;
-    let err3 = transcribe(&svc3, OWNER, &vault3).await.unwrap_err();
-    assert!(
-        matches!(&err3, DaemonError::RelayTransport { code, .. } if code == "dictation_bad_key"),
-        "expected dictation_bad_key, got {err3:?}"
-    );
-    assert!(eng3.heard.lock().unwrap().is_empty());
+    assert!(matches!(
+        transcribe(&svc3, OWNER, &vault3).await.unwrap(),
+        DictationResult::Transcript { text, .. } if text == "bad key recovered locally"
+    ));
+    assert_eq!(eng3.heard.lock().unwrap().len(), 1);
     assert!(req3.join().unwrap().is_some());
     crate::secret::lock_chariox_encrypted_vault(&vault3.path).unwrap();
     let _ = std::fs::remove_dir_all(dir3);
+
+    let (url4, req4) = fake_service_bounded(401, r#"{"error":{"code":"invalid_api_key"}}"#);
+    let (dir4, svc4, eng4, vault4) =
+        service_with_local("r1430-explicit-badkey-nolocal", url4, "unused", false);
+    choose(&svc4, DictationProvider::Openai).await;
+    store(
+        &vault4,
+        OWNER,
+        DictationProvider::Openai,
+        "synthetic-openai-key",
+    );
+    speech(&svc4, OWNER).await;
+    let err4 = transcribe(&svc4, OWNER, &vault4).await.unwrap_err();
+    assert!(
+        matches!(&err4, DaemonError::RelayTransport { code, .. } if code == "dictation_bad_key"),
+        "expected dictation_bad_key when no local model is ready, got {err4:?}"
+    );
+    assert!(eng4.heard.lock().unwrap().is_empty());
+    assert!(req4.join().unwrap().is_some());
+    crate::secret::lock_chariox_encrypted_vault(&vault4.path).unwrap();
+    let _ = std::fs::remove_dir_all(dir4);
 }
 
 #[tokio::test]
@@ -1081,4 +1105,251 @@ async fn row1430_explicit_remote_partial_falls_back_to_fast_local_on_network_fai
     assert_eq!(eng.heard.lock().unwrap().len(), 1);
     crate::secret::lock_chariox_encrypted_vault(&vault.path).unwrap();
     let _ = std::fs::remove_dir_all(dir);
+}
+
+fn spawn_repeated_service(
+    status: u16,
+    body: &'static str,
+    max_requests: usize,
+) -> (
+    String,
+    Arc<AtomicUsize>,
+    Arc<std::sync::atomic::AtomicBool>,
+    std::thread::JoinHandle<()>,
+) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_bg = Arc::clone(&hits);
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop);
+    let handle = std::thread::spawn(move || {
+        use std::io::Write as _;
+        listener.set_nonblocking(true).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !stop_bg.load(Ordering::SeqCst)
+            && hits_bg.load(Ordering::SeqCst) < max_requests
+            && std::time::Instant::now() < deadline
+        {
+            let Ok((mut stream, _)) = listener.accept() else {
+                std::thread::sleep(Duration::from_millis(5));
+                continue;
+            };
+            hits_bg.fetch_add(1, Ordering::SeqCst);
+            let _ = stream.set_nonblocking(false);
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let mut head = Vec::new();
+            let mut byte = [0u8; 1];
+            while !head.ends_with(b"\r\n\r\n") {
+                if stream.read_exact(&mut byte).is_err() {
+                    break;
+                }
+                head.push(byte[0]);
+            }
+            let content_length = String::from_utf8_lossy(&head)
+                .lines()
+                .find_map(|line| {
+                    line.to_ascii_lowercase()
+                        .strip_prefix("content-length:")
+                        .and_then(|v| v.trim().parse::<usize>().ok())
+                })
+                .unwrap_or(0);
+            let mut payload = vec![0u8; content_length];
+            let _ = stream.read_exact(&mut payload);
+            let reply = format!(
+                "HTTP/1.1 {status} ERR\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(reply.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+    (
+        format!("http://{addr}/v1/audio/transcriptions"),
+        hits,
+        stop,
+        handle,
+    )
+}
+
+#[tokio::test]
+async fn row2433_explicit_remote_no_credit_falls_back_to_ready_local_for_dictation_and_partials() {
+    let logs = crate::logging::capture::start();
+
+    let cases = [
+        (
+            "openai-429",
+            DictationProvider::Openai,
+            429u16,
+            r#"{"error":{"code":"insufficient_quota","type":"insufficient_quota","message":"quota"}}"#,
+        ),
+        (
+            "openai-billing-hard-limit",
+            DictationProvider::Openai,
+            400u16,
+            r#"{"error":{"code":"billing_hard_limit_reached","message":"hard limit"}}"#,
+        ),
+        (
+            "elevenlabs-402",
+            DictationProvider::Elevenlabs,
+            402u16,
+            r#"{"detail":{"status":"payment_required","message":"no credit"}}"#,
+        ),
+        (
+            "elevenlabs-401-quota",
+            DictationProvider::Elevenlabs,
+            401u16,
+            r#"{"detail":{"status":"quota_exceeded","message":"no credit"}}"#,
+        ),
+    ];
+
+    for (tag, provider, status, body) in cases {
+        // 1. With a ready local model: both live partial and final Transcribe fall back on the same
+        // recording without raising a billing error.
+        let (url, hits, stop, server) = spawn_repeated_service(status, body, 2);
+        let (dir, svc, eng, vault) = service_with_local(
+            &format!("r2433-ready-{tag}"),
+            url,
+            "[BLANK_AUDIO] words from local model",
+            true,
+        );
+        choose(&svc, provider).await;
+        store(&vault, OWNER, provider, "synthetic-provider-key");
+
+        let samples = DICTATION_SAMPLE_RATE_HZ as usize * 11 / 10;
+        let mut pcm = Vec::with_capacity(samples * 2);
+        for idx in 0..samples {
+            let s = if (idx / 20) % 2 == 0 {
+                6000i16
+            } else {
+                -6000i16
+            };
+            pcm.extend_from_slice(&s.to_le_bytes());
+        }
+        let upload_id = format!("r2433-{tag}");
+        svc.handle_with_vault(
+            OWNER,
+            DictationCommand::AppendAudio {
+                upload_id: upload_id.clone(),
+                offset: 0,
+                pcm_base64: base64::engine::general_purpose::STANDARD.encode(&pcm),
+            },
+            Some(vault.clone()),
+        )
+        .await
+        .unwrap();
+
+        let partial = svc
+            .handle_with_vault(
+                OWNER,
+                DictationCommand::TranscribePartial {
+                    upload_id: upload_id.clone(),
+                    context: None,
+                },
+                Some(vault.clone()),
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(partial, DictationResult::PartialTranscript { ref text, .. } if text == "words from local model"),
+            "{tag}: expected local partial fallback on no credit, got {partial:?}"
+        );
+
+        let final_reply = svc
+            .handle_with_vault(
+                OWNER,
+                DictationCommand::Transcribe {
+                    upload_id,
+                    context: None,
+                },
+                Some(vault.clone()),
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(final_reply, DictationResult::Transcript { ref text, .. } if text == "words from local model"),
+            "{tag}: expected local final fallback on the same recording, got {final_reply:?}"
+        );
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            2,
+            "{tag}: remote must be tried first"
+        );
+        assert_eq!(
+            eng.heard.lock().unwrap().len(),
+            2,
+            "{tag}: ready local model handles both partial and final after remote no-credit"
+        );
+        stop.store(true, Ordering::SeqCst);
+        server.join().unwrap();
+        crate::secret::lock_chariox_encrypted_vault(&vault.path).unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+
+        // 2. Without a ready local model: today's billing/quota message still surfaces.
+        let (url_nl, req_nl) = fake_service_bounded(status, body);
+        let (dir_nl, svc_nl, eng_nl, vault_nl) =
+            service_with_local(&format!("r2433-nolocal-{tag}"), url_nl, "unused", false);
+        choose(&svc_nl, provider).await;
+        store(&vault_nl, OWNER, provider, "synthetic-provider-key");
+        speech(&svc_nl, OWNER).await;
+        let err = transcribe(&svc_nl, OWNER, &vault_nl).await.unwrap_err();
+        assert!(
+            matches!(
+                &err,
+                DaemonError::RelayTransport { code, message, .. }
+                    if code == "dictation_quota" && message.contains("billing")
+            ),
+            "{tag}: expected billing dictation_quota when no local model is ready, got {err:?}"
+        );
+        assert!(eng_nl.heard.lock().unwrap().is_empty());
+        assert!(req_nl.join().unwrap().is_some());
+        crate::secret::lock_chariox_encrypted_vault(&vault_nl.path).unwrap();
+        let _ = std::fs::remove_dir_all(dir_nl);
+    }
+
+    let matching: Vec<String> = logs
+        .records()
+        .into_iter()
+        .filter(|line| {
+            line.starts_with("dictation ")
+                && line.contains("\"provider\":\"local\"")
+                && line.contains("\"auto_selected\":false")
+                && line.contains("\"fallback_reason\":\"dictation_quota\"")
+                && line.contains("\"empty\":false")
+        })
+        .collect();
+    assert!(
+        matching.len() >= cases.len(),
+        "expected quiet fallback_reason=dictation_quota log for every case: {:?}",
+        matching
+    );
+}
+
+#[test]
+fn row2433_shared_fallback_error_code_covers_all_remote_fallback_failures() {
+    // Verify the single shared error list covers every remote fallback failure and excludes
+    // non-fallback errors.
+    for code in [
+        "dictation_quota",
+        "dictation_network",
+        "dictation_bad_key",
+        "dictation_transcription_failed",
+    ] {
+        let err = DaemonError::RelayTransport {
+            operation: "dictation",
+            code: code.to_string(),
+            message: "synthetic".to_string(),
+            retryable: true,
+        };
+        assert_eq!(fallback_error_code(&err), Some(code));
+    }
+    for code in ["dictation_model_missing", "dictation_audio_too_long"] {
+        let err = DaemonError::RelayTransport {
+            operation: "dictation",
+            code: code.to_string(),
+            message: "synthetic".to_string(),
+            retryable: false,
+        };
+        assert_eq!(fallback_error_code(&err), None);
+    }
 }

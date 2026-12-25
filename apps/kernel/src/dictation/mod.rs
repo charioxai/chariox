@@ -1029,15 +1029,7 @@ impl DictationService {
                     language: remote_languages.label(),
                 }),
                 Err(remote_err)
-                    if service.model_ready()
-                        && (if auto_selected {
-                            fallback_error_code(&remote_err).is_some()
-                        } else {
-                            // Even an explicitly selected cloud provider falls back to a ready
-                            // on-device model when the network is unreachable or times out
-                            // (while still surfacing quota/key errors like dictation_quota).
-                            error_code_of(&remote_err) == Some("dictation_network")
-                        }) =>
+                    if service.model_ready() && fallback_error_code(&remote_err).is_some() =>
                 {
                     *fallback_reason_inner
                         .lock()
@@ -1297,7 +1289,7 @@ impl DictationService {
                         });
                     }
                     Err(remote_err)
-                        if error_code_of(&remote_err) == Some("dictation_network")
+                        if fallback_error_code(&remote_err).is_some()
                             && service.model_ready()
                             && service.model().engine.supports_fast_partials() =>
                     {
@@ -1564,14 +1556,14 @@ fn error_code_of(error: &DaemonError) -> Option<&str> {
     }
 }
 
-fn fallback_error_code(error: &DaemonError) -> Option<&str> {
+/// Shared list of remote speech-service failures that automatically fall back to a ready
+/// on-device model across dictation, live partials, and caller / double-press speech.
+pub fn fallback_error_code(error: &DaemonError) -> Option<&'static str> {
     match error_code_of(error) {
-        Some(
-            code @ ("dictation_quota"
-            | "dictation_network"
-            | "dictation_bad_key"
-            | "dictation_transcription_failed"),
-        ) => Some(code),
+        Some("dictation_quota") => Some("dictation_quota"),
+        Some("dictation_network") => Some("dictation_network"),
+        Some("dictation_bad_key") => Some("dictation_bad_key"),
+        Some("dictation_transcription_failed") => Some("dictation_transcription_failed"),
         _ => None,
     }
 }
