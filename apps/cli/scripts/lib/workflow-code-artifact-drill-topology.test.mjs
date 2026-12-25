@@ -37,10 +37,11 @@ test('workflow-code artifact drill launches the kernel binary Cargo built', asyn
   try {
     const calls = []
     const builtBinary = path.join(tempTarget, 'debug', 'chariox-kernel')
+    const customEnv = { CARGO_TARGET_DIR: tempTarget }
     const kernelPath = buildKernel({
-      env: { CARGO_TARGET_DIR: tempTarget },
-      runChecked: (command, args) => {
-        calls.push([command, args])
+      env: customEnv,
+      runChecked: (command, args, runOptions) => {
+        calls.push([command, args, runOptions])
       },
     })
     assert.equal(calls.length, 1)
@@ -48,6 +49,7 @@ test('workflow-code artifact drill launches the kernel binary Cargo built', asyn
     assert.deepEqual(calls[0][1].slice(0, 2), ['build', '--manifest-path'])
     assert.match(calls[0][1][2], /\/apps\/kernel\/Cargo\.toml$/)
     assert.deepEqual(calls[0][1].slice(3), ['--bin', 'chariox-kernel'])
+    assert.equal(calls[0][2]?.env, customEnv)
     assert.equal(kernelPath, builtBinary)
     await mkdir(path.dirname(builtBinary), { recursive: true })
     await writeFile(builtBinary, '#!/bin/sh\n')

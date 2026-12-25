@@ -6,7 +6,7 @@ import { spawn } from "node:child_process"
 import { createHash, randomBytes } from "node:crypto"
 import { existsSync } from "node:fs"
 import { mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from "node:fs/promises"
-import { join } from "node:path"
+import { join, resolve } from "node:path"
 import { createRequire } from "node:module"
 import { tmpdir } from "node:os"
 import { fileURLToPath } from "node:url"
@@ -15,13 +15,21 @@ import { installLocal } from "./installer.mjs"
 import { availablePort, stopOwned } from "./machine/process-fixture.mjs"
 const { WebSocketServer, WebSocket } = createRequire(new URL("../../packages/kernel-client/package.json", import.meta.url))("ws")
 const repoRoot = fileURLToPath(new URL("../..", import.meta.url))
-const kernel = [
-  process.env.CHARIOX_BYOM_DRILL_KERNEL,
-  ...(process.env.CARGO_TARGET_DIR ? [join(process.env.CARGO_TARGET_DIR, "release/chariox-kernel"), join(process.env.CARGO_TARGET_DIR, "debug/chariox-kernel")] : []),
-  join(repoRoot, "target/release/chariox-kernel"),
-  join(repoRoot, "target/debug/chariox-kernel"),
-].find(candidate => candidate?.startsWith("/") && existsSync(candidate))
-if (!kernel) throw new Error("MP-07/MP-08/MP-11: choose exact built CHARIOX_BYOM_DRILL_KERNEL (or build target/debug/chariox-kernel)")
+function resolveDrillKernel() {
+  const explicit = process.env.CHARIOX_BYOM_DRILL_KERNEL
+  if (explicit !== undefined && explicit !== "") {
+    if (!explicit.startsWith("/") || !existsSync(explicit)) {
+      throw new Error(`MP-07/MP-08/MP-11: CHARIOX_BYOM_DRILL_KERNEL must be an existing absolute path: ${explicit}`)
+    }
+    return explicit
+  }
+  const cargoTargetDir = process.env.CARGO_TARGET_DIR?.trim()
+  const targetDir = cargoTargetDir ? resolve(repoRoot, cargoTargetDir) : join(repoRoot, "target")
+  const found = [join(targetDir, "release/chariox-kernel"), join(targetDir, "debug/chariox-kernel")].find(existsSync)
+  if (!found) throw new Error("MP-07/MP-08/MP-11: choose exact built CHARIOX_BYOM_DRILL_KERNEL (or build target/debug/chariox-kernel)")
+  return found
+}
+const kernel = resolveDrillKernel()
 const pause = () => new Promise(r => setTimeout(r, 100))
 test("MP-07/MP-08/MP-11 real self-setup device approval, stdin ticket, idempotence, readiness and state-retaining uninstall", { timeout: 300_000 }, async t => {
   const dir = await mkdtemp(join(await realpath(process.env.CHARIOX_BYOM_TEST_STATE ?? tmpdir()), "setup-live-"))

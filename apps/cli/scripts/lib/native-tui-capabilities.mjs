@@ -10,10 +10,13 @@ import {
   skillsV2Response,
 } from "@chariox/kernel-client"
 
-async function installDrillSkillV2(client, workspace, skillSource, fallbackName) {
-  const catalog = skillsV2Response(await client.send(skillCatalogRequest(workspace)))
+async function installDrillSkillV2(client, skillSource, fallbackName) {
+  const catalog = skillsV2Response(await client.send(skillCatalogRequest(null)))
+  if (catalog?.kind !== "catalog") {
+    throw new Error(`expected SkillsV2 catalog response, got ${JSON.stringify(catalog)}`)
+  }
   const mutation = {
-    scope: { kind: "project", project_id: workspace },
+    scope: { kind: "chariox" },
     expected_revision: catalog.revision,
     actions: [{
       action: "install",
@@ -23,8 +26,39 @@ async function installDrillSkillV2(client, workspace, skillSource, fallbackName)
     }],
   }
   const preview = skillsV2Response(await client.send(previewSkillCatalogRequest(mutation)))
-  await client.send(mutateSkillCatalogRequest(mutation, preview.review_receipt.id))
-  return preview.affected?.[0]?.name ?? fallbackName
+  if (preview?.kind !== "preview") {
+    throw new Error(`expected SkillsV2 preview response, got ${JSON.stringify(preview)}`)
+  }
+  const receiptId = preview.review_receipt?.id
+  if (typeof receiptId !== "string" || !receiptId.trim()) {
+    throw new Error(`SkillsV2 preview returned no review_receipt.id: ${JSON.stringify(preview)}`)
+  }
+  const published = skillsV2Response(await client.send(mutateSkillCatalogRequest(mutation, receiptId)))
+  if (published?.kind !== "published") {
+    throw new Error(`expected SkillsV2 published response, got ${JSON.stringify(published)}`)
+  }
+  return {
+    skillId: published.changed_skill_ids?.[0] ?? preview.affected?.[0]?.id ?? null,
+    skillName: preview.affected?.[0]?.name ?? fallbackName,
+  }
+}
+
+async function removeDrillSkillV2(client, skillId) {
+  if (!client || !skillId) return
+  const catalog = skillsV2Response(await client.send(skillCatalogRequest(null)))
+  if (catalog?.kind !== "catalog") return
+  const mutation = {
+    scope: { kind: "chariox" },
+    expected_revision: catalog.revision,
+    actions: [{ action: "remove", skill_id: skillId }],
+  }
+  const preview = skillsV2Response(await client.send(previewSkillCatalogRequest(mutation)))
+  const receiptId = preview?.review_receipt?.id
+  if (typeof receiptId !== "string" || !receiptId.trim()) return
+  const published = skillsV2Response(await client.send(mutateSkillCatalogRequest(mutation, receiptId)))
+  if (published?.kind !== "published") {
+    throw new Error(`expected SkillsV2 published response on remove, got ${JSON.stringify(published)}`)
+  }
 }
 
 export async function installNativeDrillCapabilities({
@@ -58,7 +92,8 @@ export async function installNativeDrillCapabilities({
     await syncWorkerCapabilityFiles({ mcpServerPath, skillSource })
   }
   await homeClient.send(installMcpServerRequest(workspace, mcpConfig))
-  const installedSkillName = await installDrillSkillV2(homeClient, workspace, skillSource, skillName)
+  const installedSkill = await installDrillSkillV2(homeClient, skillSource, skillName)
+  let workerSkillId = null
 
   if (options.standardHomeWorker && (workerClient || workerKernelUrl)) {
     const targetWorkerClient = workerClient ?? new LocalIpcClient(workerKernelUrl, {
@@ -68,9 +103,10 @@ export async function installNativeDrillCapabilities({
     })
     try {
       await targetWorkerClient.send(installMcpServerRequest(workspace, mcpConfig))
-      const workerSkillName = await installDrillSkillV2(targetWorkerClient, workspace, skillSource, skillName)
-      if (workerSkillName !== installedSkillName) {
-        throw new Error(`worker skill install returned ${workerSkillName ?? "no name"}; expected ${installedSkillName ?? skillName}`)
+      const workerSkill = await installDrillSkillV2(targetWorkerClient, skillSource, skillName)
+      workerSkillId = workerSkill.skillId
+      if (workerSkill.skillName !== installedSkill.skillName) {
+        throw new Error(`worker skill install returned ${workerSkill.skillName ?? "no name"}; expected ${installedSkill.skillName ?? skillName}`)
       }
     } finally {
       if (!workerClient) await targetWorkerClient.close().catch(() => {})
@@ -80,12 +116,16 @@ export async function installNativeDrillCapabilities({
   return {
     mcpName,
     mcpServerPath,
-    skillName: installedSkillName ?? skillName,
+    skillId: installedSkill.skillId,
+    workerSkillId,
+    skillName: installedSkill.skillName ?? skillName,
   }
 }
 
-export async function cleanupNativeDrillCapabilities(workspace, nativeCapabilities) {
+export async function cleanupNativeDrillCapabilities(workspace, nativeCapabilities, clients = {}) {
   if (!nativeCapabilities) return
+  await removeDrillSkillV2(clients.homeClient, nativeCapabilities.skillId).catch(() => {})
+  await removeDrillSkillV2(clients.workerClient, nativeCapabilities.workerSkillId ?? nativeCapabilities.skillId).catch(() => {})
   await rm(path.join(workspace, ".chariox", "skills", nativeCapabilities.skillName), {
     recursive: true,
     force: true,
