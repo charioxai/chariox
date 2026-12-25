@@ -130,7 +130,7 @@ import { LocalDeviceKernelContext } from "./use-dictation.js"
 import { startTalkEvent, unfoldPromptEvent } from "./use-phone-prompt.js"
 import { dockApp } from "./dock-apps.js"
 import { useTalkWhileLocked } from "./talk-while-locked.js"
-import { useDeviceAutoLock, useEnforcedDeviceLock, useEnforcedScreenBlanked } from "./data/use-lock-enforcement.js"
+import { useDeviceAutoLock, useEnforcedDeviceLock, useEnforcedScreenBlanked, useUnlockedTalk } from "./data/use-lock-enforcement.js"
 import { deviceKind, deviceKindKey, usePersonLayout } from "./person-layout.js"
 import { useFullscreen } from "./use-fullscreen.js"
 import { useShellState, type ShellSession } from "./use-shell-state.js"
@@ -928,6 +928,7 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringing
   useDeviceAutoLock(navigator, kernelChoicesOutline, kiosk !== null)
   const screenLocked = Boolean(enforcedLock && !popouts.child)
   const screenBlanked = useEnforcedScreenBlanked(kernelChoicesOutline) && !popouts.child
+  const unlockedTalk = useUnlockedTalk(kernelChoicesOutline)
   useEffect(() => {
     setPageScreenBlanked(screenBlanked)
     return () => setPageScreenBlanked(false)
@@ -1525,6 +1526,15 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringing
           targets={bannerTargets}
         />
       ) : null}
+      {!screenLocked && !popouts.child && unlockedTalk && !incomingCallSurface ? (
+        <Suspense fallback={null}>
+          <LazyUnlockedTalkPanel
+            navigator={navigator}
+            kernelId={unlockedTalk.kernelId}
+            talk={unlockedTalk.talk}
+          />
+        </Suspense>
+      ) : null}
       <ShellToasts
         host={host}
         navigator={navigator}
@@ -1591,6 +1601,7 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringing
 const PhoneStatusBar = lazy(() => withWindowDecoders(import("./phone-status-bar.js")))
 const LazyBrowserAudioPill = lazy(() => import("./browser-audio-indicator.js").then(m => ({ default: m.BrowserAudioPill })))
 const LazyDeviceLockScreen = lazy(() => import("./lock-screen.js"))
+const LazyUnlockedTalkPanel = lazy(() => import("./unlocked-talk-panel.js"))
 const phoneAssistantHost = deferredChunk("phone-assistant-host", () => import("./phone-assistant-host.js"))
 export const loadPhoneAssistantHost = phoneAssistantHost.load
 const PhoneAssistantHostSlot = memo(function PhoneAssistantHostSlot(props: Omit<ComponentProps<typeof import("./phone-assistant-host.js")["default"]>, "waitingSessions">) {

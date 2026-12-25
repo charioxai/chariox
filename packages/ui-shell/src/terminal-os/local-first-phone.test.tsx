@@ -130,7 +130,7 @@ test("row 1124: Mode A kiosk phone mounts status bar, lock screen, and SIM PIN p
 })
 
 for (const kiosk of [true, false]) test(kiosk
-  ? "row 1524: the kiosk phone's page leaves the auto-lock time to the kernel, and Power locks at once"
+  ? "row 1524 / row 2429: the kiosk phone's page leaves auto-lock and Power key to the kernel and kiosk"
   : "row 1524: without a kiosk the page itself locks the chosen time after the last touch", async t => {
   const phone = new FakeKernel(id("phone-1"))
   const lockState = (locked: boolean) => ({
@@ -194,6 +194,7 @@ for (const kiosk of [true, false]) test(kiosk
     assert.equal(armed.size, 0, "a page cannot see the use of other pages, so it keeps no time")
     assert.equal(locks, 0)
     await act(async () => { doc.body.dispatchEvent(new (doc.defaultView!.KeyboardEvent)("keydown", { key: "Power", bubbles: true })) })
+    assert.equal(locks, 0, "row 2429: kiosk page leaves Power to kiosk_screen.py + kernel evdev so double-press can talk without locking")
   } else {
     assert.equal(armed.size, 1, "the time runs while the screen is on")
     const first = [...armed.keys()][0]
@@ -202,9 +203,9 @@ for (const kiosk of [true, false]) test(kiosk
     assert.notEqual([...armed.keys()][0], first, "a touch starts the time again")
     assert.equal(locks, 0)
     await act(async () => { [...armed.values()][0]!() })
+    assert.equal(locks, 1, "the kernel is asked to lock once")
+    await appears(() => doc.querySelector("[data-device-lock-screen]"), "the lock screen shows without a PIN")
   }
-  assert.equal(locks, 1, "the kernel is asked to lock once")
-  await appears(() => doc.querySelector("[data-device-lock-screen]"), "the lock screen shows without a PIN")
 })
 
 test("row 1124: Settings -> Machines hides Remove on local phone and omits Last seen unknown on Mode A", async t => {

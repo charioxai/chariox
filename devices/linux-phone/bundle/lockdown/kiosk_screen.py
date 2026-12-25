@@ -460,6 +460,8 @@ class ScreenController:
         show_neutral=lambda ringing: None,
         talk=lambda on: None,
         ring_screen_shown=lambda call: None,
+        schedule_unlocked_blank=lambda secs: None,
+        cancel_unlocked_blank=lambda: None,
         idle_secs=LOCK_IDLE_OFF_SECS,
         short_press_max_secs=SHORT_PRESS_MAX_SECS,
         wake_absorb_secs=WAKE_ABSORB_SECS,
@@ -477,6 +479,8 @@ class ScreenController:
         self._show_neutral = show_neutral
         self._talk = talk
         self._ring_screen_shown = ring_screen_shown
+        self._schedule_unlocked_blank = schedule_unlocked_blank
+        self._cancel_unlocked_blank = cancel_unlocked_blank
         self.idle_secs = float(idle_secs)
         self.short_press_max_secs = float(short_press_max_secs)
         self.wake_absorb_secs = float(wake_absorb_secs)
@@ -497,6 +501,9 @@ class ScreenController:
         self.page_call = False
         self.page_listens = False
         self.talking = False
+        self._talk_started_unlocked = False
+        self._talk_started_at = None
+        self._saw_page_listens = False
         # The ringing call whose screen the page has drawn, and the one a person can see.
         self.ring_drawn = None
         # The call that rings on the neutral picture, with its buttons.
@@ -527,6 +534,7 @@ class ScreenController:
         self._blanked_by_lock_at = None
         self._idle_deadline = None
         self._cover_release_deadline = None
+        self._unlocked_blank_deadline = None
         self._absorb_until = 0.0
         self._last_touch_reset = -1e9
 
@@ -683,12 +691,21 @@ class ScreenController:
             self._hide_cover()
             self._note_ring_screen()
 
+    def _cancel_unlocked_blank_timer(self):
+        if self._unlocked_blank_deadline is not None:
+            self._unlocked_blank_deadline = None
+            self._cancel_unlocked_blank()
+
     def _end_talk(self):
+        self._talk_started_unlocked = False
+        self._talk_started_at = None
+        self._saw_page_listens = False
         if self.talking:
             self.talking = False
             self._talk(False)
 
     def _request_blank(self, now):
+        self._cancel_unlocked_blank_timer()
         self._end_talk()
         self._disarm_idle()
         self._cancel_release()
@@ -847,10 +864,14 @@ class ScreenController:
             self._release_when_drawn(now)
 
     def on_page_listens(self, listens, now):
-        """The page's word that its lock screen shows "Listening"."""
+        """The page's word that it shows the listening/talk panel."""
         if listens == self.page_listens:
             return
         self.page_listens = listens
+        if listens and self.talking and self._talk_started_unlocked:
+            self._saw_page_listens = True
+        elif not listens and self.talking and self._talk_started_unlocked and self._saw_page_listens:
+            self._end_talk()
         if self.locked and not self.screen_off:
             self._arm_idle(now)
 
@@ -885,6 +906,9 @@ class ScreenController:
         self.locked = bool(locked)
         self.pin_configured = bool(pin_configured)
         if self.locked and not prev_locked:
+            self._cancel_unlocked_blank_timer()
+            if self._talk_started_unlocked:
+                self._end_talk()
             self._lock_pending = False
             if self._locked_at is None:
                 self._locked_at = now
@@ -956,6 +980,18 @@ class ScreenController:
             return None
         if (at - down_at) >= self.short_press_max_secs:
             return "long_press_ignored"
+        if self.talking and self._talk_started_unlocked and not self.locked:
+            if self.page_listens or (
+                not self._saw_page_listens
+                and self._talk_started_at is not None
+                and (now - self._talk_started_at) < 2.0
+            ):
+                self._cancel_unlocked_blank_timer()
+                self._end_talk()
+                return "stop_talk"
+            # The kernel ignored the double press (e.g. a Room Talk was already running) so the
+            # talk panel never appeared; clear stale talking state and let this press lock normally.
+            self._end_talk()
         self._short_press_ended_at = at
         if not started_off:
             # Press began while awake: even if the kernel persisted device-lock.json and
@@ -964,6 +1000,14 @@ class ScreenController:
             self._blanked_by_lock_at = None
             if self.screen_off:
                 return "blank"
+            if not self.locked and self._may_talk():
+                # Row 2429: on an unlocked phone, hold blanking for the double-press window so a
+                # second press talks without locking or flashing black; a single press still locks
+                # and blanks at the latest TALK_SECOND_PRESS_SECS (0.35 s) after release.
+                self._unlocked_blank_deadline = at + TALK_SECOND_PRESS_SECS
+                delay = TALK_SECOND_PRESS_SECS - max(0.0, now - at)
+                self._schedule_unlocked_blank(max(0.001, delay))
+                return "pending_blank"
             if self.pin_configured and not self.locked:
                 self._lock_pending = True
                 self._dark_by = None
@@ -983,22 +1027,39 @@ class ScreenController:
             return "wake"
         return "already_awake"
 
-    def _may_talk(self):
-        """During a call the power key keeps its one meaning."""
-        return not self.ringing_in and not self.page_call
-
-    def _start_talk(self, now):
-        """The second press: the phone listens, with the screen lit, whatever the first press did to it."""
-        self.talking = True
-        self._talk(True)
-        locks_now = not self.locked and not self._lock_pending
-        if locks_now:
-            # The machine locks the phone on one of the two presses, with or without a PIN. Its word must not darken the
-            # screen again, and the unlocked screen goes under the cover until the lock screen is drawn.
+    def on_unlocked_blank_timeout(self, now):
+        if self._unlocked_blank_deadline is None:
+            return None
+        if now + 1e-6 < self._unlocked_blank_deadline:
+            return None
+        self._unlocked_blank_deadline = None
+        if self.locked or self.screen_off or self.talking or not self._may_talk():
+            return None
+        if self.pin_configured:
             self._lock_pending = True
+            self._dark_by = None
             self._locked_at = now
             self._lock_paint_confirmed = False
-        if self.screen_off or locks_now:
+        self._request_blank(now)
+        return "blank"
+
+    def _may_talk(self):
+        """During a call the power key keeps its one meaning."""
+        return not self.ringing_in and not self.page_call and not self.call_active
+
+    def _start_talk(self, now):
+        """The second press: the phone listens, with the screen lit. Unlocked phones stay unlocked."""
+        self._cancel_unlocked_blank_timer()
+        self.talking = True
+        self._talk_started_unlocked = not self.locked
+        self._talk_started_at = now
+        self._saw_page_listens = False
+        self._talk(True)
+        if self._talk_started_unlocked:
+            if self.screen_off:
+                self._wake(now, absorb_touch=True)
+            return
+        if self.screen_off:
             self._wake(now, absorb_touch=True)
         else:
             self._arm_idle(now)
@@ -1052,6 +1113,7 @@ class ScreenController:
             self._neutral_call_after = None
         self._note_ring_screen()
         if ringing_in:
+            self._cancel_unlocked_blank_timer()
             self._end_talk()
             self._disarm_idle()
             if self.screen_off:
@@ -1069,6 +1131,7 @@ class ScreenController:
             self._expect_call_screen(now)
             return "hold_awake"
         if call_active:
+            self._cancel_unlocked_blank_timer()
             self._disarm_idle()
             if self.cover_neutral:
                 self._show_neutral(False)
@@ -1183,6 +1246,7 @@ class ScreenGuard:
     _blanked = False
     _page = None
     _page_source = None
+    _unlocked_blank_source = None
     _kiosk_socket = None
     _kiosk_source = None
     _own_picture = None
@@ -1212,6 +1276,7 @@ class ScreenGuard:
         self.output_power = OutputPowerClient()
         self._idle_source = None
         self._release_source = None
+        self._unlocked_blank_source = None
         self._commit_fallback_source = None
         self._commit_idle_source = None
         self._commit_frame_clock = None
@@ -1235,6 +1300,8 @@ class ScreenGuard:
             show_neutral=self._show_neutral,
             talk=self._talk,
             ring_screen_shown=self._ring_screen_shown,
+            schedule_unlocked_blank=self._schedule_unlocked_blank,
+            cancel_unlocked_blank=self._cancel_unlocked_blank,
         )
         self.use = ScreenUse(self._write_state)
         self._write_state()
@@ -1359,6 +1426,22 @@ class ScreenGuard:
         if self._idle_source is not None:
             self._GLib.source_remove(self._idle_source)
             self._idle_source = None
+
+    def _schedule_unlocked_blank(self, secs):
+        self._cancel_unlocked_blank()
+        ms = max(1, int(round(secs * 1000)))
+
+        def fire():
+            self._unlocked_blank_source = None
+            self.controller.on_unlocked_blank_timeout(time.monotonic())
+            return False
+
+        self._unlocked_blank_source = self._GLib.timeout_add(ms, fire)
+
+    def _cancel_unlocked_blank(self):
+        if self._unlocked_blank_source is not None:
+            self._GLib.source_remove(self._unlocked_blank_source)
+            self._unlocked_blank_source = None
 
     def _show_neutral(self, ringing):
         """The page does not answer: the call, or the clock, instead of black."""
@@ -1719,6 +1802,7 @@ class ScreenGuard:
     def dispose(self):
         self._cancel_idle()
         self._cancel_cover_release()
+        self._cancel_unlocked_blank()
         self._cancel_cover_commit_wait()
         if self._retry_source is not None:
             self._GLib.source_remove(self._retry_source)
