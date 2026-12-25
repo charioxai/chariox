@@ -961,14 +961,15 @@ impl CallService {
                     person_muted: false,
                 },
             );
+        if snapshot.state == CallState::RingingOut {
+            self.pre_connect_outgoing_agent_voice(&snapshot.call_id);
+        }
         self.finish_outgoing_tracked(&snapshot.call_id);
         if snapshot.state == CallState::Active {
             self.start_answered_agent_voice(&snapshot.call_id).await;
             if let Some(updated) = self.open_call(&snapshot.call_id) {
                 snapshot = updated;
             }
-        } else if snapshot.state == CallState::RingingOut {
-            self.pre_connect_outgoing_agent_voice(&snapshot.call_id);
         }
         Ok(PlaceOutcome::Placed(Box::new(snapshot)))
     }
@@ -980,6 +981,9 @@ impl CallService {
         let Some(service) = self.me.upgrade() else {
             return;
         };
+        if self.open_call(call_id).map(|call| call.state) != Some(CallState::RingingOut) {
+            return;
+        }
         let mut calls = self
             .agent_calls
             .lock()
@@ -1394,20 +1398,15 @@ impl CallService {
 
     /// The call ended: the agent's voice stops at its next frame (the agent still leaves its summary).
     pub(super) fn stop_agent_voice(&self, call_id: &str) {
-        let (conversation, cancel) = {
-            let calls = self
-                .agent_calls
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let Some(call) = calls.get(call_id) else {
-                return;
-            };
-            (
-                call.conversation.clone(),
-                call.preconnect.as_ref().map(|pre| pre.cancel.clone()),
-            )
-        };
-        conversation.end(ConversationEnd::CallEnded);
+        if let Some(conversation) = self.conversation(call_id) {
+            conversation.end(ConversationEnd::CallEnded);
+        }
+        let cancel = self
+            .agent_calls
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(call_id)
+            .and_then(|call| call.preconnect.as_ref().map(|pre| pre.cancel.clone()));
         if let Some(cancel) = cancel {
             let _ = cancel.send(true);
         }

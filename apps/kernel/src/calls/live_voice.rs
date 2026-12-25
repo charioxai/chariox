@@ -56,8 +56,14 @@ const EARLY_WORDS_CHUNK: usize = 5;
 const OPENING_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 /// How long an answered outgoing call listens for the other side's first words before opening.
 const OUTGOING_ANSWER_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
-/// Safety net after the callee finishes their opening word if the service does not start replying on its own.
+/// Safety net after the service ends the callee's opening turn if it does not reply on its own.
 const OUTGOING_CALLEE_REPLY_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
+/// Safety net after local speech ends when the service emits no turn-end markers (e.g. Gemini Live):
+/// covers provider VAD silence, network/synth latency, and natural inter-clause pauses.
+const OUTGOING_LOCAL_ONLY_SILENCE: std::time::Duration = std::time::Duration::from_millis(1_500);
+/// Upper cap on local-audio-only waiting when the service never opens a caller turn, so steady
+/// cellular line noise cannot silence an outgoing call indefinitely (row 1297).
+const OUTGOING_LOCAL_SPEECH_MAX_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Default retry backoffs when Live Voice fails transiently on call start.
 pub(crate) fn default_start_retry_backoffs() -> Vec<std::time::Duration> {
@@ -844,6 +850,7 @@ pub async fn run_live_voice(
     let mut line_quiet_since = Instant::now();
     let mut reply_released_at: Option<Instant> = None;
     let mut speech_stopped_at: Option<Instant> = None;
+    let mut opening_sent_at: Option<Instant> = None;
     let mut early_frames = early;
     let mut uncommitted_caller_audio;
     let mut turn_tracker = TurnReplyTracker::default();
@@ -857,6 +864,7 @@ pub async fn run_live_voice(
         let session_started_at = Instant::now();
         let mut session_healthy = false;
         let mut local_pause: Option<LocalPause> = None;
+        let mut opening_stalled = false;
         local_barge_in.reset_all();
         let mut uplink_resampler =
             Pcm16Resampler::new(DEFAULT_CALL_SAMPLE_RATE_HZ, live.input_rate_hz);
@@ -975,7 +983,7 @@ pub async fn run_live_voice(
                             conversation.is_muted(),
                         );
                         conversation.caller_sound(&frame, voiced);
-                        if voiced || caller_voice.voiced_frame() {
+                        if caller_voice.voiced_frame() {
                             if let Some(wait) = answer_wait {
                                 let since = match wait {
                                     OutgoingAnswerWait::Waiting { since }
@@ -1075,12 +1083,23 @@ pub async fn run_live_voice(
                                         since.elapsed() >= OUTGOING_ANSWER_WAIT
                                     }
                                     OutgoingAnswerWait::CalleeSpeaking { since, last_voiced } => {
-                                        since.elapsed() >= OUTGOING_ANSWER_WAIT
-                                            && last_voiced.elapsed() >= CALLER_HANGOVER
-                                            && reply_released_at
-                                                .is_none_or(|at| at.elapsed() >= OUTGOING_CALLEE_REPLY_WAIT)
-                                            && speech_stopped_at
-                                                .is_none_or(|at| at.elapsed() >= OUTGOING_CALLEE_REPLY_WAIT)
+                                        let service_marked_turn =
+                                            reply_released_at.is_some() || speech_stopped_at.is_some();
+                                        if service_marked_turn {
+                                            since.elapsed() >= OUTGOING_ANSWER_WAIT
+                                                && last_voiced.elapsed() >= CALLER_HANGOVER
+                                                && reply_released_at.is_none_or(|at| {
+                                                    at.elapsed() >= OUTGOING_CALLEE_REPLY_WAIT
+                                                })
+                                                && speech_stopped_at.is_none_or(|at| {
+                                                    at.elapsed() >= OUTGOING_CALLEE_REPLY_WAIT
+                                                })
+                                        } else {
+                                            since.elapsed() >= OUTGOING_LOCAL_SPEECH_MAX_WAIT
+                                                || (since.elapsed() >= OUTGOING_ANSWER_WAIT
+                                                    && last_voiced.elapsed()
+                                                        >= OUTGOING_LOCAL_ONLY_SILENCE)
+                                        }
                                     }
                                 };
                             if open_now {
@@ -1094,8 +1113,20 @@ pub async fn run_live_voice(
                                     break Some(error);
                                 }
                                 answer_wait = None;
+                                if !spoke {
+                                    opening_sent_at = Some(Instant::now());
+                                }
                                 response_active = true;
                             }
+                        }
+                        if !spoke
+                            && opening_sent_at.is_some_and(|at| at.elapsed() >= OPENING_WAIT)
+                        {
+                            opening_stalled = true;
+                            break Some(closed(format!(
+                                "The live voice did not start talking within {} seconds.",
+                                OPENING_WAIT.as_secs()
+                            )));
                         }
                         // Not every service says at once that the caller starts. While a goodbye waits and the line is quiet,
                         // the phone's own ear does.
@@ -1175,6 +1206,7 @@ pub async fn run_live_voice(
                             answer_wait = None;
                             reply_released_at = None;
                             speech_stopped_at = None;
+                            opening_sent_at = None;
                             only_first_words = false;
                             turn_tracker.on_audio_played(reply.waits(conversation.is_muted()));
                             session_healthy = true;
@@ -1446,6 +1478,11 @@ pub async fn run_live_voice(
             outbound.clear();
             break 'session None;
         };
+        if opening_stalled {
+            let _ = sink.stop_playback();
+            outbound.clear();
+            break 'session Some(drop_reason);
+        }
         if conversation.ended().is_some()
             || conversation.cancelled()
             || tokio::time::Instant::now() >= deadline
@@ -1556,6 +1593,7 @@ pub async fn run_live_voice(
                 caller_turn_open = false;
                 reply_released_at = None;
                 speech_stopped_at = None;
+                opening_sent_at = None;
                 if early_frames.voiced {
                     if let Some(wait) = answer_wait.as_mut() {
                         let since = match *wait {
@@ -1679,7 +1717,7 @@ impl ReconnectPump for CallReconnectPump<'_> {
                         self.conversation.time(|timer| timer.caller_frame(voiced, Instant::now()));
                         self.caller_voice.feed_pcm(&frame);
                         self.conversation.caller_sound(&frame, voiced);
-                        if voiced || self.caller_voice.voiced_frame() {
+                        if self.caller_voice.voiced_frame() {
                             if let Some(wait) = *self.answer_wait {
                                 let since = match wait {
                                     OutgoingAnswerWait::Waiting { since }
