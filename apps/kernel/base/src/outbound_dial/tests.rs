@@ -448,3 +448,28 @@ async fn a_stalled_peer_leaves_only_a_few_frames_unsent_in_the_socket() {
         "the bound changes nothing: {bounded} vs {unbounded}"
     );
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn row2432_duplex_tcp_user_timeout_is_applied_on_linux() {
+    const TCP_USER_TIMEOUT: libc::c_int = 18;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let client = tokio::net::TcpStream::connect(address).await.unwrap();
+    let (_peer, _) = listener.accept().unwrap();
+    set_tcp_user_timeout(&client, Duration::from_secs(5)).unwrap();
+    let mut configured: libc::c_uint = 0;
+    let mut len = std::mem::size_of::<libc::c_uint>() as libc::socklen_t;
+    // SAFETY: live TCP socket descriptor with matching out-parameter and length.
+    let rc = unsafe {
+        libc::getsockopt(
+            client.as_raw_fd(),
+            libc::IPPROTO_TCP,
+            TCP_USER_TIMEOUT,
+            std::ptr::addr_of_mut!(configured).cast(),
+            &mut len,
+        )
+    };
+    assert_eq!(rc, 0);
+    assert_eq!(configured, 5_000);
+}
