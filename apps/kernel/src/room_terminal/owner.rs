@@ -25,6 +25,9 @@ pub(super) struct TerminalOwner {
     /// not invent work. Advancing `epoch` on every busy transition prevents a
     /// stale unlocked `session_sweep.has_jobs()` from clobbering `mark_busy()`.
     work_state: AtomicU64,
+    /// Set whenever `BUSY_BIT` changes (including outside `pump_terminal`, e.g.
+    /// via `has_running_work()`) so `pump_terminal` never skips `report_work()`.
+    report_needed: AtomicBool,
     state: Mutex<TerminalState>,
     pub pty_output_signal: PtyOutputSignal,
     pub output_changed: Notify,
@@ -59,6 +62,7 @@ impl TerminalOwner {
             title: terminal.record.title.clone(),
             exited: AtomicBool::new(exited),
             work_state: AtomicU64::new(u64::from(!exited)),
+            report_needed: AtomicBool::new(false),
             state: Mutex::new(TerminalState {
                 terminal,
                 pty,
@@ -123,7 +127,10 @@ impl TerminalOwner {
             Ordering::AcqRel,
             Ordering::Acquire,
         ) {
-            Ok(_) => false,
+            Ok(_) => {
+                self.report_needed.store(true, Ordering::Release);
+                false
+            }
             Err(actual) => (actual & BUSY_BIT) != 0,
         }
     }
@@ -138,10 +145,19 @@ impl TerminalOwner {
                 Ordering::AcqRel,
                 Ordering::Acquire,
             ) {
-                Ok(_) => return,
+                Ok(_) => {
+                    if ((current & BUSY_BIT) != 0) != busy {
+                        self.report_needed.store(true, Ordering::Release);
+                    }
+                    return;
+                }
                 Err(actual) => current = actual,
             }
         }
+    }
+
+    pub(super) fn take_report_needed(&self) -> bool {
+        self.report_needed.swap(false, Ordering::AcqRel)
     }
 
     pub(super) fn is_cached_busy(&self) -> bool {

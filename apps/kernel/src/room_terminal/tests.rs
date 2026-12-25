@@ -4367,3 +4367,156 @@ async fn row_2374_handover_release_and_restart_recovery_do_not_poll() {
     );
     second.close("room-1", &id2, &TerminalActor::User).unwrap();
 }
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn row_2374_pty_eof_before_exit_still_reaps_child_without_hanging() {
+    let root = TempDir::new();
+    let service = service(root.path());
+    // Close stdio descriptors (triggering PTY EOF) 200ms before the process
+    // actually exits, so output_closed arrives before poll_process_state sees Exited.
+    let terminal = service
+        .open(OpenRoomTerminal {
+            stdin: None,
+            project_environment: Default::default(),
+            scope: TerminalScope::room("room-1"),
+            working_directory: root.path().into(),
+            cols: 80,
+            rows: 24,
+            title: None,
+            opened_by: TerminalActor::User,
+            command: Some(vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                "exec 0>&- 1>&- 2>&-; sleep 0.25; exit 0".into(),
+            ]),
+        })
+        .expect("open eof-before-exit terminal");
+    let id = terminal.terminal_id;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let snap = service.snapshot("room-1", &id).unwrap();
+        if matches!(
+            snap.terminal.status,
+            RoomTerminalStatus::Ended {
+                outcome: RoomTerminalOutcome::ProgramExited {
+                    exit_code: Some(0),
+                    ..
+                }
+            }
+        ) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "terminal stayed running after PTY EOF preceded process exit: {:?}",
+            snap.terminal.status
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    service.close("room-1", &id, &TerminalActor::User).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn row_2374_managed_idle_transition_is_reported_after_external_has_running_work_probe() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let root = TempDir::new();
+    let store = crate::durable_state::DurableKernelStateStore::open(
+        root.path().join("managed-activity.sqlite"),
+    )
+    .unwrap();
+    let gate = crate::runtime::state::ManagedKernelQuiescenceGate::restore(
+        store,
+        "row-2374-kernel".into(),
+        Arc::new(std::sync::Mutex::new(())),
+    )
+    .unwrap();
+    let transitions = Arc::new(AtomicUsize::new(0));
+    let transitions_cb = Arc::clone(&transitions);
+    let callback: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        transitions_cb.fetch_add(1, Ordering::AcqRel);
+    });
+
+    let service = service(root.path());
+    service.use_shell_for_test("/bin/bash");
+    service.link_managed_kernel(gate, Arc::downgrade(&callback));
+
+    let terminal = open(&service, root.path());
+    let id = terminal.terminal_id;
+    // Wait until the shell has reached its prompt, then simulate an external
+    // managed-kernel probe clearing BUSY_BIT via has_running_work() while
+    // ManagedWork still believes work is active.
+    let owner = service.terminal_for_test(&id);
+    service.wait_for_settled_shell_for_test(&id).await;
+
+    // Mark busy and record working=true in ManagedWork (holding the owner lock
+    // during report_work() models a live busy terminal whose lock is contended),
+    // then clear BUSY_BIT externally via owner.has_running_work() without calling report_work().
+    owner.mark_busy();
+    {
+        let _held = owner.lock();
+        service.report_work();
+    }
+    let before = transitions.load(Ordering::Acquire);
+    assert!(!owner.has_running_work());
+    // The next pump_terminal tick must still deliver the idle transition to ManagedWork.
+    service.pump_once();
+    assert!(
+        transitions.load(Ordering::Acquire) > before,
+        "pump_terminal must report idle transition even when BUSY_BIT was cleared externally by has_running_work()"
+    );
+    service.close("room-1", &id, &TerminalActor::User).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn row_2374_overdue_persist_during_pending_save_does_not_spin_at_1ms() {
+    let root = TempDir::new();
+    let service = service(root.path());
+    service.use_shell_for_test("/bin/bash");
+    let terminal = open(&service, root.path());
+    let id = terminal.terminal_id;
+    service.wait_for_settled_shell_for_test(&id).await;
+
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let _pause = service.pause_writer_for_test(entered_tx, release_rx);
+    entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+    let owner = service.terminal_for_test(&id);
+    // Simulate an in-flight pending_save plus new output whose unsaved_since is
+    // already past PERSIST_INTERVAL (2s old).
+    let overdue = Instant::now() - Duration::from_secs(2);
+    {
+        let mut state = owner.lock();
+        state.terminal.unsaved_since = Some(overdue);
+    }
+    let wait1 = service
+        .pump_terminal(&owner, true)
+        .expect("terminal still running");
+    let sleep1 = wait1
+        .sleep_for_test()
+        .expect("pending save schedules retry");
+    assert!(
+        sleep1 >= Duration::from_millis(50),
+        "pending_save must not spin tighter than PUMP_INTERVAL (got {sleep1:?})"
+    );
+    // New output arrives while pending_save is still blocked, making unsaved_since overdue again.
+    {
+        let mut state = owner.lock();
+        assert!(state.terminal.pending_save.is_some());
+        state.terminal.unsaved_since = Some(overdue);
+    }
+    let wait2 = service
+        .pump_terminal(&owner, true)
+        .expect("terminal still running");
+    let sleep2 = wait2
+        .sleep_for_test()
+        .expect("pending save with overdue unsaved_since schedules retry");
+    assert!(
+        sleep2 >= Duration::from_millis(50),
+        "overdue unsaved_since while pending_save is in flight must not spin at 1ms (got {sleep2:?})"
+    );
+
+    release_tx.send(()).unwrap();
+    service.close("room-1", &id, &TerminalActor::User).unwrap();
+}

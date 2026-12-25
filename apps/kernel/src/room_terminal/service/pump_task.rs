@@ -2,12 +2,19 @@
 
 use super::*;
 
-pub(super) struct PumpWait {
+pub(in crate::room_terminal) struct PumpWait {
     /// `None` when the terminal is completely settled and idle: sleep until
     /// `PtyOutputSignal` (new output or EOF) or `pump_wake` fires.
     sleep: Option<Duration>,
     pty_seq: Option<u64>,
     full_on_timer: bool,
+}
+
+#[cfg(test)]
+impl PumpWait {
+    pub(in crate::room_terminal) fn sleep_for_test(&self) -> Option<Duration> {
+        self.sleep
+    }
 }
 
 impl RoomTerminalService {
@@ -70,7 +77,11 @@ impl RoomTerminalService {
         }
     }
 
-    pub(super) fn pump_terminal(&self, owner: &TerminalOwner, full: bool) -> Option<PumpWait> {
+    pub(in crate::room_terminal) fn pump_terminal(
+        &self,
+        owner: &TerminalOwner,
+        full: bool,
+    ) -> Option<PumpWait> {
         #[cfg(test)]
         owner.record_pump_tick_for_test();
         let mut notifications = Vec::new();
@@ -137,11 +148,18 @@ impl RoomTerminalService {
             let has_pending_io = terminal.pending_save.is_some()
                 || terminal.pending_outside.is_some()
                 || !terminal.outside_ends.is_empty();
-            let next_persist = terminal.unsaved_since.map(|since| {
-                PERSIST_INTERVAL
-                    .saturating_sub(now.duration_since(since))
-                    .max(Duration::from_millis(1))
-            });
+            // Do not compute a sub-interval retry while a save is already in
+            // flight, and never spin tighter than PUMP_INTERVAL when overdue.
+            let next_persist = if terminal.pending_save.is_some() {
+                None
+            } else {
+                terminal.unsaved_since.map(|since| {
+                    PERSIST_INTERVAL
+                        .checked_sub(now.duration_since(since))
+                        .filter(|remaining| !remaining.is_zero())
+                        .unwrap_or(PUMP_INTERVAL)
+                })
+            };
             let next_first_prompt = terminal
                 .first_prompt_deadline
                 .and_then(|deadline| deadline.checked_duration_since(now));
@@ -173,7 +191,11 @@ impl RoomTerminalService {
                         None => d,
                     });
                 };
-                if has_pending_io || needs_unrun_settle || terminal.exit_swept {
+                if has_pending_io
+                    || needs_unrun_settle
+                    || terminal.exit_swept
+                    || pumped.output_closed
+                {
                     min_wait(PUMP_INTERVAL);
                 }
                 if let Some(d) = next_persist {
@@ -199,7 +221,7 @@ impl RoomTerminalService {
                 });
             }
         }
-        if was_busy != is_busy_now {
+        if owner.take_report_needed() || was_busy != is_busy_now {
             self.report_work();
         }
         if output_changed {

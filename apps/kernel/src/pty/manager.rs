@@ -2249,6 +2249,8 @@ impl PtyOutputSignal {
             return;
         }
         let notified = self.inner.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
         if self.sequence() != sequence {
             return;
         }
@@ -3264,6 +3266,24 @@ mod tests {
         manager
             .remove_process(provider_run_id)
             .expect("provider process cleanup should succeed");
+    }
+
+    #[tokio::test]
+    async fn row_2374_pty_output_signal_registers_waiter_before_recheck() {
+        use std::future::Future as _;
+        let signal = PtyOutputSignal::default();
+        let seq = signal.sequence();
+        let fut = signal.wait_for_change_after(seq);
+        tokio::pin!(fut);
+        // First poll registers the waiter via enable() and returns Pending.
+        let noop_waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(noop_waker);
+        assert!(fut.as_mut().poll(&mut cx).is_pending());
+        // A concurrent record_output using notify_waiters() must wake the registered future.
+        signal.record_output("row-2374-key");
+        tokio::time::timeout(Duration::from_secs(1), fut)
+            .await
+            .expect("wait_for_change_after must wake without lost notification");
     }
 
     #[test]
