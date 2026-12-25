@@ -9,10 +9,11 @@ import { PhoneSheet } from "./phone-sheet.js"
 import type { PreparedProject, MachineSetupActions } from "./machine-contributions.js"
 import { useStillLoading } from "./loading-patience.js"
 import { reportUiError } from "./ui-error.js"
-import { KernelStatus, useKernelRoster } from "./kernel-status.js"
+import { KernelStatusOf, useKernelRoster } from "./kernel-status.js"
+import { newRoomKernelConnected, newRoomMachineChoices } from "./data/new-room-machines.js"
 import { createPortal } from "react-dom"
 import { memo, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react"
-import { createWorktreeValue, defaultAgentName, defaultKernel, existingWorktreeValue, formatServiceTierLabel, kernelEntrySupportsServiceTier, providerCatalogBackendOptions, kernelConnectivity, connectivityLabel, listedKernelIds, shownKernelIds, readNewRoomPicks, type LaunchWorktrees, launchOf, resolveNewRoom, type Collaborator, type CollaborationLevel, type ClientStorage, type KernelId, type Navigator, type NewRoomOptions, type NewRoomPicks, type NewRoomSlice, type NewRoomRow, type NewRoomRowKey } from "@chariox/terminal-domain"
+import { createWorktreeValue, defaultAgentName, defaultKernel, existingWorktreeValue, formatServiceTierLabel, kernelEntrySupportsServiceTier, providerCatalogBackendOptions, listedKernelIds, readNewRoomPicks, type LaunchWorktrees, launchOf, resolveNewRoom, type Collaborator, type CollaborationLevel, type ClientStorage, type KernelId, type Navigator, type NewRoomOptions, type NewRoomPicks, type NewRoomSlice, type NewRoomRow, type NewRoomRowKey } from "@chariox/terminal-domain"
 
 import { ActionControl } from "./action-control.js"
 import { Icon } from "./icon.js"
@@ -104,18 +105,14 @@ export const NewRoom = memo(function NewRoom({ navigator, storage, principal, pr
   const selectedMachine = choices.find(item => item.id === kernel)
   const machine = selectedMachine ? machineOf(selectedMachine) : ""
   // A kernel that needs an update is shown beside the others, in the directory's order, but cannot be chosen.
-  const shown = shownKernelIds(kernels)
-  const machines = [...shown, ...offered.filter(id => !shown.includes(id))].flatMap(id => kernels.byId[id] ? [kernels.byId[id]!] : []).map(item => {
-    const unavailable = !offered.includes(item.id)
-    return { value: item.id as string, label: item.name, icon: "desktop", ...unavailable ? { disabled: true, detail: connectivityLabel(kernelConnectivity(item)) } : {} }
-  })
+  const machines = newRoomMachineChoices(kernels, offered)
   const pendingMachine = setupActions?.pendingMachine ?? null
   const machineChoices: readonly ChoiceOption[] = [...machines, ...(setupActions ? [{ value: newManagedMachine, label: "New managed machine…", icon: "plus", ...(setupActions.openSheet !== undefined ? { detail: pendingMachine ? "Change the new machine settings" : setupDescription } : { disabled: true, detail: "No managed machines or saved images are available right now" }) }] : [])]
   const focusMachine = machines.length > 1 || machines.some(item => item.disabled) || setupActions !== undefined
   // Until the directory answers, the choices are only remembered names; the chooser offers kernels the directory lists.
   const kernelName = pendingMachine ? `New machine: ${pendingMachine.label}` : choices.find(choice => choice.id === kernel)?.name ?? ""
   const present = kernels.byId[kernel]
-  const connectivity = present ? kernelConnectivity(present) : null
+  const kernelConnected = newRoomKernelConnected(kernels, kernel)
   const [retrySeq, setRetrySeq] = useState(0)
   useEffect(() => { if (kernel) navigator.warmLaunch(kernel as KernelId, undefined, undefined, { force: true }) }, [navigator, kernel, retrySeq])
   const listedLaunch = useSyncExternalStore(
@@ -177,7 +174,7 @@ export const NewRoom = memo(function NewRoom({ navigator, storage, principal, pr
   // Provider setup uses Accounts on this kernel; Create still waits for a usable catalog unless a new managed machine is configured (and no other managed machine launch is already in flight).
   const waiting = pendingMachine
     ? setupActions?.busy === true
-    : kernel === "" || connectivity?.state !== "connected" || (differentWorkspace && trees === null) || !form.create.ready
+    : kernel === "" || !kernelConnected || (differentWorkspace && trees === null) || !form.create.ready
       || (workspaceNeedsCheck && (directoryStatus?.kernel !== kernel || directoryStatus.path !== workspacePath))
   const create = () => {
     if (waiting) return
@@ -271,7 +268,7 @@ export const NewRoom = memo(function NewRoom({ navigator, storage, principal, pr
             const providerSetup = row.key === "provider" && needsProvider
             const editing = editor?.key === row.key
             const hasChoices = (row.key === "machine" && (machineChoices.length > 1 || machineChoices.some(item => item.value === newManagedMachine || item.disabled))) || row.options.length > 0 || (row.key === "workspace" || ["account", "collaborations"].includes(row.key))
-            const icon = row.key === "machine" ? (pendingMachine ? <Icon name="cloud" /> : connectivity ? <KernelStatus connectivity={connectivity} kernelId={kernel} /> : <Icon name={rowIcons[row.key]} />) : <Icon name={rowIcons[row.key]} />
+            const icon = row.key === "machine" ? (pendingMachine ? <Icon name="cloud" /> : present ? <KernelStatusOf kernels={kernels} id={kernel} /> : <Icon name={rowIcons[row.key]} />) : <Icon name={rowIcons[row.key]} />
             const label = <span className="room-setup-label">{row.label}</span>
             if (editing) return <div key={row.key} tabIndex={-1} className="room-setup-row" data-row={row.key}>{icon}{label}<input autoFocus aria-label={row.key === "workspace" ? "Workspace path" : row.label} value={editor.value} maxLength={row.key === "workspace" ? undefined : 80} placeholder={row.key === "alias" ? "Auto" : row.key === "agentName" ? defaultAgentName : undefined}
               onChange={event => { setEditor({ ...editor, value: event.target.value }) }}
