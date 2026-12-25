@@ -1299,6 +1299,7 @@ mod direct_contact_action_tests {
         assert!(
             assistant.contains("chariox.call.request")
                 && assistant.contains("chariox.messages.send")
+                && assistant.contains("mail_people")
                 && assistant.contains("mail_draft"),
             "assistant_runtime_instructions.md must align calls, texts, and emails"
         );
