@@ -113,7 +113,6 @@ pub(crate) struct RecoveredCallLoss {
     pub(crate) count: u32,
     pub(crate) from_at: u64,
     pub(crate) until_at: u64,
-    pub(crate) repaired_at: u64,
 }
 
 /// What the watcher of a machine's device services reports.

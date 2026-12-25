@@ -198,14 +198,18 @@ comes from the pack's data. The kernel's tests use fakes for every part: `device
 itself reports the outcome in one JSON object of at most 4 KiB, replaced by a rename:
 
 ```json
-{"version": 1, "notify": true, "state": "failed", "reason": "incoming_calls_lost", "updated_at": 1797931000}
+{
+  "version": 2,
+  "notify": false,
+  "state": "ok",
+  "reason": null,
+  "lost_times": [1798165055, 1798165290],
+  "recovered_notice": {"id": "boot-1:1798165310:2", "count": 2, "from_at": 1798165055, "until_at": 1798165290, "repaired_at": 1798165310},
+  "updated_at": 1798165310
+}
 ```
 
-`notify` is true once the pack gave up and the person has to act, and false otherwise. The kernel raises one Inbox
-notice when it turns true and removes it when it turns false; a repair that worked says nothing. The kernel reads
-only `version` and `notify`; the other fields are for people who look into a fault, and must hold no phone or card
-numbers. The kernel follows the file without polling and never writes it. A missing file, or one it cannot use,
-changes nothing.
+The kernel reads `version` (`2`, strictly; older versions are ignored), `state` (`"ok"`, `"suspect"`, `"recovering"`, or `"failed"`), `notify`, `lost_times` (non-empty while `"suspect"`), and `recovered_notice` (`null` or an object describing the latest completed repair). `notify` is true once the pack gave up and the person has to act, and false otherwise: the kernel raises one persistent Inbox notice when it turns true and removes it when it turns false. When `recovered_notice` is present, the kernel posts one plain Notifications entry once per `recovered_notice.id` (deduplicated against durable event history so it never resurrects after retention or dismissal) and lets it close under normal notice retention. None of these fields may hold phone or card numbers. The kernel follows the file without polling and never writes it. A missing file, or one it cannot use, changes nothing.
 
 ## 7. The kiosk contract
 

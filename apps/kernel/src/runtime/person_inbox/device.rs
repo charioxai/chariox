@@ -119,11 +119,7 @@ impl KernelRuntimeState {
         let now = unix_epoch_ms();
         let store = self.durable_state_store();
         let card_id = format!("device-recovered:calls:{}", recovered.id);
-        let already = store
-            .person_inbox_all_notices(&owner, now)?
-            .iter()
-            .any(|notice| notice.card_id == card_id);
-        if already {
+        if store.person_notice_ever_recorded(&card_id)? {
             return Ok(());
         }
         store.record_person_notice(StoredNotice {

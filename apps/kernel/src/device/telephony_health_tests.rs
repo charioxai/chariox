@@ -186,6 +186,14 @@ async fn a_file_that_says_nothing_usable_changes_nothing() {
     );
     write(
         &file,
+        "{\"version\": 2, \"state\": \"ok\", \"notify\": false, \"lost_times\": []}",
+    );
+    write(
+        &file,
+        "{\"version\": 2, \"state\": \"ok\", \"notify\": false, \"lost_times\": [100], \"recovered_notice\": {\"id\": \"x\", \"count\": 1, \"from_at\": 100, \"until_at\": 120, \"repaired_at\": 110}}",
+    );
+    write(
+        &file,
         "{\"version\": 2, \"state\": \"bogus\", \"notify\": false, \"lost_times\": [], \"recovered_notice\": null}",
     );
     write(
@@ -256,7 +264,6 @@ async fn a_recovered_call_loss_is_reported_once_per_id() {
             count: 2,
             from_at: 1_798_165_055,
             until_at: 1_798_165_290,
-            repaired_at: 1_798_165_310,
         })
         .await;
     // Rewriting with the same id emits nothing new.
@@ -281,7 +288,6 @@ async fn a_recovered_call_loss_is_reported_once_per_id() {
             count: 1,
             from_at: 1_798_168_950,
             until_at: 1_798_168_950,
-            repaired_at: 1_798_169_000,
         })
         .await;
 }

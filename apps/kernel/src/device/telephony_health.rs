@@ -31,8 +31,8 @@ struct Health {
     notify: bool,
     /// Wall-clock timestamps of lost calls recorded by the pack (strictly required).
     lost_times: Vec<u64>,
-    /// Present once a lost-call repair has completed; read strictly, no legacy fallback.
-    recovered_notice: Option<RawRecoveredNotice>,
+    /// Present once a lost-call repair has completed; key is strictly required (null or object).
+    recovered_notice: serde_json::Value,
 }
 
 struct HealthSnapshot {
@@ -77,9 +77,14 @@ fn read(file: &Path) -> Result<Option<HealthSnapshot>, String> {
         return Err("suspect state requires non-empty lost_times".into());
     }
     let recovered = match health.recovered_notice {
-        None => None,
-        Some(notice) => {
-            if notice.id.trim().is_empty() || notice.count == 0 || notice.from_at > notice.until_at
+        serde_json::Value::Null => None,
+        value => {
+            let notice: RawRecoveredNotice =
+                serde_json::from_value(value).map_err(|error| error.to_string())?;
+            if notice.id.trim().is_empty()
+                || notice.count == 0
+                || notice.from_at > notice.until_at
+                || notice.repaired_at < notice.until_at
             {
                 return Err("recovered_notice is invalid".into());
             }
@@ -88,7 +93,6 @@ fn read(file: &Path) -> Result<Option<HealthSnapshot>, String> {
                 count: notice.count,
                 from_at: notice.from_at,
                 until_at: notice.until_at,
-                repaired_at: notice.repaired_at,
             })
         }
     };

@@ -341,7 +341,6 @@ async fn recovered_lost_calls_post_one_plain_notification_once_and_format_wordin
         count: 2,
         from_at: 1_798_165_055,
         until_at: 1_798_165_290,
-        repaired_at: 1_798_165_310,
     };
     rig.runtime
         .take_device_signal(DeviceSignal::IncomingCallsRecovered(recovered.clone()))
@@ -363,7 +362,8 @@ async fn recovered_lost_calls_post_one_plain_notification_once_and_format_wordin
         .ends_with(" did not come through. It works again."));
     assert!(!notices[0].title.contains("restart"));
 
-    // Once dismissed by the person, re-reading the same id never brings it back.
+    // Once seen and aged past Inbox retention (pruned from person_inbox_notices), re-reading the
+    // same id after a kernel restart must never resurrect the notice.
     let owner = rig
         .runtime
         .provider_account_authority_owner_user_id(&rig.runtime.kernel_owner_user_id());
@@ -376,14 +376,30 @@ async fn recovered_lost_calls_post_one_plain_notification_once_and_format_wordin
         .find(|card| card.is_device())
         .expect("recovered call loss notice is stored");
     assert_eq!(stored.card_id, "device-recovered:calls:boot-a:1798165310:2");
+    let seen_at = notices[0].created_at_ms + 1;
     store
         .set_person_inbox_card_state(
             &owner,
-            vec![stored.card_id],
-            crate::local::InboxCardChange::Dismiss {},
-            notices[0].created_at_ms + 1,
+            vec![stored.card_id.clone()],
+            crate::local::InboxCardChange::Seen {},
+            seen_at,
         )
         .unwrap();
+    let after_retention = seen_at + crate::durable_state::RETENTION_MS + 1;
+    // Trigger prune via a state change after retention expires so the row is deleted from the table.
+    store
+        .set_person_inbox_card_state(
+            &owner,
+            vec![stored.card_id.clone()],
+            crate::local::InboxCardChange::Read { read: true },
+            after_retention,
+        )
+        .unwrap();
+    assert!(store
+        .person_inbox_all_notices(&owner, after_retention)
+        .unwrap()
+        .iter()
+        .all(|card| card.card_id != stored.card_id));
     rig.runtime
         .take_device_signal(DeviceSignal::IncomingCallsRecovered(recovered))
         .unwrap();
