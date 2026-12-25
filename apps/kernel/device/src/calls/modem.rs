@@ -1670,6 +1670,31 @@ impl MockModemBackend {
         Ok(record.clone())
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn remote_terminate_with_reason(
+        &self,
+        modem_id: &str,
+        call_id: &str,
+        reason: Option<&str>,
+    ) -> Result<ModemCall, DaemonError> {
+        validate_modem_id(modem_id)?;
+        validate_call_id(call_id)?;
+        let mut state = self.lock();
+        let record = state
+            .calls
+            .get_mut(&(modem_id.to_string(), call_id.to_string()))
+            .ok_or_else(|| {
+                super::refuse(
+                    "calls_not_found",
+                    format!("Call `{call_id}` on modem `{modem_id}` was not found."),
+                    false,
+                )
+            })?;
+        record.state = ModemCallState::Terminated;
+        record.state_reason = reason.map(str::to_owned);
+        Ok(record.clone())
+    }
+
     /// Configures `count` upcoming `hangup_call` calls on `(modem_id, call_id)` to return `Ok(())`
     /// without terminating the call on the modem (simulating a modem that acknowledges hangup while
     /// keeping the incoming line ringing).
