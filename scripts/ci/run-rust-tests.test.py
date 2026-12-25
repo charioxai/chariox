@@ -639,6 +639,59 @@ class KernelLibShardRunnerTests(unittest.TestCase):
         rc_drop, _, _ = run_case(drop_test="base::t_05")
         self.assertEqual(rc_drop, 1)
 
+    def test_time_balanced_kernel_shards_cover_all_tests_once_and_balance_by_duration(self):
+        # 1) Synthetic skewed timings: 1 heavy test (200s) + 40 fast tests (5s each) = 400s total across 2 shards.
+        # Balancing by count would put 200s + 100s = 300s vs 100s; balancing by time puts 200s (1 test) vs 200s (40 tests).
+        timings = {
+            "default_seconds": 5.0,
+            "tests": {"runtime::slow::giant": 200.0},
+            "prefixes": {"runtime::fast::": 5.0},
+        }
+        names = ["runtime::slow::giant", *(f"runtime::fast::t_{i:02d}" for i in range(40))]
+        listing = "\n".join(f"{n}: test" for n in names) + "\n"
+        all_t0, s0 = MODULE.select_kernel_lib_shard(listing, 0, 2, timings=timings)
+        all_t1, s1 = MODULE.select_kernel_lib_shard(listing, 1, 2, timings=timings)
+        self.assertEqual(all_t0, all_t1)
+        self.assertEqual(sorted(s0 + s1), sorted(names))
+        self.assertEqual(len(set(s0) & set(s1)), 0)
+        # Heavy test lands alone (or nearly alone) opposite the 40 fast tests, proving time balance != count balance.
+        w0 = sum(MODULE.test_duration_weight(n, timings) for n in s0)
+        w1 = sum(MODULE.test_duration_weight(n, timings) for n in s1)
+        self.assertEqual(w0, 200.0)
+        self.assertEqual(w1, 200.0)
+        self.assertNotEqual(len(s0), len(s1))
+
+        # 2) Real checked-in group-runtime timings file: exact 3,035-test union before vs after, balanced across 3 shards.
+        real_timings = MODULE.load_kernel_test_timings("group-runtime")
+        self.assertIsNotNone(real_timings)
+        slow_names = sorted(real_timings["tests"].keys())
+        prefixes = sorted(real_timings["prefixes"].keys())
+        synthetic_3035 = list(slow_names)
+        idx = 0
+        while len(synthetic_3035) < 3035:
+            p = prefixes[idx % len(prefixes)] if idx < 2900 else "runtime::brand_new_module::"
+            candidate = f"{p}case_{idx:04d}"
+            if candidate not in synthetic_3035:
+                synthetic_3035.append(candidate)
+            idx += 1
+        listing_3035 = "\n".join(f"{n}: test" for n in synthetic_3035) + "\n"
+        _, before_single = MODULE.select_kernel_lib_shard(listing_3035, 0, 1, timings=real_timings)
+        shards_3 = [
+            MODULE.select_kernel_lib_shard(listing_3035, s, 3, timings=real_timings)[1]
+            for s in range(3)
+        ]
+        combined = [n for part in shards_3 for n in part]
+        self.assertEqual(len(before_single), 3035)
+        self.assertEqual(len(combined), 3035)
+        self.assertEqual(sorted(combined), before_single)
+        self.assertEqual(len(set(combined)), 3035)
+        weights = [sum(MODULE.test_duration_weight(n, real_timings) for n in part) for part in shards_3]
+        self.assertLess(max(weights) - min(weights), 5.0)
+        # Dropping any of the 3 shards must leave tests uncovered.
+        for dropped in range(3):
+            kept = [n for i, part in enumerate(shards_3) if i != dropped for n in part]
+            self.assertTrue(set(before_single) - set(kept))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -258,12 +258,28 @@ jobs:
         include:
           - label: kernel state crate
             target: state
+            shard: 0
+            shards: 1
           - label: kernel library (state group)
             target: group-state
-          - label: kernel library (runtime group)
+            shard: 0
+            shards: 1
+          - label: kernel library (runtime group 1/3)
             target: group-runtime
+            shard: 0
+            shards: 3
+          - label: kernel library (runtime group 2/3)
+            target: group-runtime
+            shard: 1
+            shards: 3
+          - label: kernel library (runtime group 3/3)
+            target: group-runtime
+            shard: 2
+            shards: 3
           - label: kernel library (surface group)
             target: group-surface
+            shard: 0
+            shards: 1
 
     steps:
       - name: Check out repository
@@ -325,9 +341,11 @@ jobs:
         # Reuse the prebuilt binary from rust-kernel-build instead of recompiling per leg.
         run: >-
           scripts/ci/delegated.sh python3 scripts/ci/run-rust-tests.py kernel
-          --target "$TEST_TARGET" --shard 0 --shards 1 --prebuilt-dir "$RUNNER_TEMP/kernel-lib-bins"
+          --target "$TEST_TARGET" --shard "$TEST_SHARD" --shards "$TEST_SHARDS" --prebuilt-dir "$RUNNER_TEMP/kernel-lib-bins"
         env:
           TEST_TARGET: ${{ matrix.target }}
+          TEST_SHARD: ${{ matrix.shard }}
+          TEST_SHARDS: ${{ matrix.shards }}
           RUST_MIN_STACK: 16777216
 
       # Each Node release reserves memory in its own way, and people run the newest one (row 2177).
