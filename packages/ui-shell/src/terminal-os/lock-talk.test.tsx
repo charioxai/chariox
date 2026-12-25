@@ -235,3 +235,62 @@ test("an unlocked phone asks once whether it may be talked to while locked, and 
   assert.deepEqual(asked.at(-1), { op: "lock", action: "set_talk_while_locked", on: true })
   assert.equal(question(), null, "it is answered")
 })
+
+test("row 2369: Settings Lock screen shows Talk while locked as On when unset, and Off after turning it off", async t => {
+  const shell = await mount(t, { compact: true, localKernelId: id("k1"), url: "http://127.0.0.1:44123/terminal?local_ui=1&kiosk=1&top_inset=32" })
+  const asked: Record<string, unknown>[] = []
+  let lock: Record<string, unknown> = { ...locked, locked: false, chariox_locked: false }
+  const send = shell.kernel.send.bind(shell.kernel)
+  shell.kernel.send = async function<T>(request: Parameters<typeof send>[0]): Promise<T> {
+    const command = (request as { Device?: { command?: Record<string, unknown> } }).Device?.command
+    if (command?.op === "areas") {
+      return { Device: { result: { op: "areas", areas: ["lock"] } } } as T
+    }
+    if (command?.op === "lock") {
+      if (command.action === "set_talk_while_locked") {
+        asked.push(command)
+        lock = { ...lock, talk_while_locked: command.on }
+      }
+      if (["status", "set_talk_while_locked", "talk_to"].includes(String(command.action))) {
+        return { Device: { result: { op: "lock", lock } } } as T
+      }
+    }
+    return send<T>(request)
+  }
+  await act(async () => shell.kernel.setStatus({ state: "ready", protocol: 1065 }))
+  await act(async () => {
+    shell.kernel.emit({
+      event: "kernel_resource_changed", resource: "device_areas", params: {}, revision: "lock-only",
+      body: { snapshot: { data: { result: { op: "areas", areas: ["lock"] } } } },
+    } as never)
+  })
+  await shell.click("[data-dock-item='settings']")
+  for (let i = 0; i < 30 && !shell.doc.querySelector("[data-settings-section='lock']"); i++) {
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 40)) })
+  }
+  await shell.click("[data-settings-section='lock']")
+  const emitLock = async () => {
+    await act(async () => {
+      shell.kernel.emit({
+        event: "kernel_resource_changed", resource: "device_area", params: { area: "lock" }, revision: JSON.stringify(lock),
+        body: { snapshot: { data: { result: { op: "lock", lock } } } },
+      } as never)
+    })
+  }
+  const talkButton = () => shell.doc.querySelector<HTMLButtonElement>("[data-lock-talk-while-locked]")
+  for (let i = 0; i < 30 && !talkButton(); i++) {
+    await emitLock()
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 40)) })
+  }
+  assert.ok(talkButton(), "Lock settings renders Talk while locked switch")
+  assert.equal(talkButton()?.dataset.value, "on", "unset talk_while_locked defaults to On")
+
+  await shell.click("[data-lock-talk-while-locked]")
+  await shell.click("[data-choice='off']")
+  for (let i = 0; i < 30 && asked.length === 0; i++) {
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 40)) })
+  }
+  await emitLock()
+  assert.deepEqual(asked.at(-1), { op: "lock", action: "set_talk_while_locked", on: false })
+  assert.equal(talkButton()?.dataset.value, "off", "switch shows Off after turning it off")
+})

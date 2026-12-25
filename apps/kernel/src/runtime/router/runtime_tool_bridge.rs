@@ -256,7 +256,11 @@ impl CommandRouter {
         let reach = self.runtime_state.reach_caller_for_run(run_id)?;
         let request = parse_kernel_request(&arguments)?;
         let target = parse_kernel_target(&arguments)?;
-        self.hold_owner_agent_request(&reach, &request).await?;
+        if target.is_some() {
+            self.hold_owner_agent_until_unlocked(&reach).await?;
+        } else {
+            self.hold_owner_agent_request(&reach, &request).await?;
+        }
         let response = match target {
             Some(target) => {
                 self.runtime_state
@@ -349,6 +353,22 @@ impl CommandRouter {
         }
         .run(target, Some(here))
         .await
+    }
+
+    /// Holds an owner's agent until unlock unconditionally (used when a request targets another
+    /// machine or deletes permanently).
+    pub(super) async fn hold_owner_agent_until_unlocked(
+        &self,
+        reach: &crate::runtime::state::reach::ReachCaller,
+    ) -> Result<(), DaemonError> {
+        match self.runtime_state.reach_agent_session_id(&reach.agent_id) {
+            Some(session_id) => {
+                self.runtime_state
+                    .hold_until_unlocked(&session_id, &reach.agent_id)
+                    .await
+            }
+            None => Ok(()),
+        }
     }
 
     /// One request on this kernel as the owner's agent `reach`, with the owner's authority.

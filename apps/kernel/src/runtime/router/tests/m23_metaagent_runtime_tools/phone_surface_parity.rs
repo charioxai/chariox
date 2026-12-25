@@ -663,6 +663,123 @@ fn settings_power_turns_battery_saving_on_and_off() {
     }
 }
 
+/// Row 2369: agents can toggle `talk_while_locked`, while PIN and live screen talk commands
+/// remain human-only.
+#[test]
+fn row_2369_settings_lock_set_talk_while_locked_is_open_to_agents_and_pin_stays_human_only() {
+    for on in [false, true] {
+        let request = crate::transport::runtime_tools::phone_surfaces::command_request(&[
+            "settings".into(),
+            "lock".into(),
+            "set_talk_while_locked".into(),
+            format!("{{\"on\":{on}}}"),
+        ])
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            request["request"]["Device"]["command"],
+            serde_json::json!({"op": "lock", "action": "set_talk_while_locked", "on": on})
+        );
+    }
+    for (action, payload) in [
+        ("unlock", "{\"pin\":\"1234\"}"),
+        ("set_pin", "{\"new_pin\":\"1234\"}"),
+        ("clear_pin", "{\"current_pin\":\"1234\"}"),
+        ("talk", "{\"on\":true}"),
+        ("talk_to", "{}"),
+    ] {
+        let err = crate::transport::runtime_tools::phone_surfaces::command_request(&[
+            "settings".into(),
+            "lock".into(),
+            action.into(),
+            payload.into(),
+        ])
+        .unwrap()
+        .expect_err(&format!("{action} must stay human-only"));
+        assert!(
+            err.to_string().contains("human-only"),
+            "{action}: unexpected error {err}"
+        );
+    }
+}
+
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+#[tokio::test]
+async fn row_2369_agent_toggles_talk_while_locked_when_unlocked_and_waits_when_locked() {
+    let room = setup_room("r2369-talk-while-locked-parity");
+    // Unset defaults to on.
+    assert!(room
+        .router
+        .runtime_state()
+        .device_services()
+        .talks_while_locked());
+
+    // Unlocked: owner's agent turns it off and back on with no confirmation card.
+    let off = room
+        .run_cmd("settings lock set_talk_while_locked '{\"on\":false}'")
+        .await;
+    assert!(
+        off.ok,
+        "set_talk_while_locked false failed: {:?}",
+        off.payload
+    );
+    assert!(!room
+        .router
+        .runtime_state()
+        .device_services()
+        .talks_while_locked());
+
+    let on = room
+        .run_cmd("settings lock set_talk_while_locked '{\"on\":true}'")
+        .await;
+    assert!(on.ok, "set_talk_while_locked true failed: {:?}", on.payload);
+    assert!(room
+        .router
+        .runtime_state()
+        .device_services()
+        .talks_while_locked());
+
+    // Locked spoken turn: changing talk_while_locked waits for unlock, while light call status works.
+    let prompt_id = {
+        let app = room.app.lock().await;
+        app.sessions()
+            .get_session(&room.session_id)
+            .unwrap()
+            .active_prompt_for_agent(&room.agent_id)
+            .expect("test provider already has an active prompt")
+            .id()
+            .to_owned()
+    };
+    let runtime_state = room.router.runtime_state();
+    let device = runtime_state.device_services();
+    device.set_shell_lock_for_test(true);
+    device.spoken_turns().add(&prompt_id);
+
+    let light = room.run_cmd("calls status").await;
+    assert!(
+        light.ok,
+        "light call status must run while locked: {:?}",
+        light.payload
+    );
+
+    let held = room.run_cmd("settings lock set_talk_while_locked '{\"on\":false}'");
+    tokio::pin!(held);
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(250), &mut held)
+            .await
+            .is_err(),
+        "settings lock set_talk_while_locked must wait while locked"
+    );
+    assert!(device.talks_while_locked(), "must not change before unlock");
+
+    device.set_shell_lock_for_test(false);
+    let after = tokio::time::timeout(std::time::Duration::from_secs(5), held)
+        .await
+        .expect("held command must finish once unlocked");
+    assert!(after.ok, "expected Ok after unlock: {:?}", after.payload);
+    assert!(!device.talks_while_locked());
+}
+
 /// Row 1936: a call with words in every place that can hold them, and the Room's agent in a turn the person did not
 /// begin.
 async fn keep_a_call_with_words(room: &PhoneSurfaceRoom) {

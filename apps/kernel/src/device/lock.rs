@@ -201,7 +201,7 @@ impl LockController {
 
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
     pub(crate) fn talks_while_locked(&self) -> bool {
-        self.lock_runtime().persisted.talk_while_locked == Some(true)
+        self.lock_runtime().persisted.talk_while_locked != Some(false)
     }
 
     /// Returns whether the lock screen has something new to show.

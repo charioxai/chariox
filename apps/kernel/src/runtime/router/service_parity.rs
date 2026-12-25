@@ -99,7 +99,7 @@ impl CommandRouter {
         let machine = machine.map(str::trim).filter(|m| !m.is_empty());
         match machine {
             Some(kernel) => {
-                self.hold_owner_agent_request(reach, &request).await?;
+                self.hold_owner_agent_until_unlocked(reach).await?;
                 self.runtime_state
                     .authorize_gateway_request(&reach.id, &request)?;
                 let origin = reach.origin();
@@ -242,6 +242,7 @@ impl CommandRouter {
                     .await
             }
             FilesCommand::EmptyTrash(TrashSelection { trash_paths, all }) => {
+                self.hold_owner_agent_until_unlocked(reach).await?;
                 let selection = match (trash_paths, all) {
                     (Some(paths), false) => Some(require_non_empty_list(
                         FILES,

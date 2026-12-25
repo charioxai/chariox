@@ -1,16 +1,19 @@
-//! Row 1409: the owner spoke to an agent on the locked phone. Which of the agent's steps wait for
-//! the unlock. What an action does comes from [`action_facts`]; here is only what is not a fact
-//! about one action: work set up for later, another screen, and the same acts asked for as a
-//! request (a general tool, a room command, the `chariox` command line).
-use super::kernel_access::{is_agent_messages_write, restricted_request};
+//! Row 1409 / row 2369: the owner spoke to an agent on the locked phone.
+//!
+//! One default-hold allowlist governs every path (MCP tools, Room commands, typed kernel
+//! requests, gateway forwarding, and the `chariox` CLI): while the phone is locked, a spoken
+//! turn may run ONLY what is explicitly named as light here (music playback/selection, Todo,
+//! time/weather/timer, volume, flashlight, and active call status/hangup). Everything else —
+//! including contacts, files, gallery, history, messages, mail, placing calls, paying, deleting,
+//! Vault, security settings, processes, other machines, external MCP servers, and any new tool,
+//! command, request, or App — waits until the phone is unlocked.
 use crate::error::DaemonError;
+use crate::extension::ExtensionKind;
 use crate::local::{
-    CallCommand, CameraCommand, DeviceCommand, DeviceRequest, LocalDaemonRequest, LocationCommand,
-    MobileCommand, PersonContactsCommand, StoreRequest, VoiceCommand, VoiceRequest, WatcherRequest,
+    CallCommand, CameraCommand, CameraFlashMode, DeviceCommand, DeviceRequest, LocalDaemonRequest,
+    LockCommand,
 };
-use crate::runtime::action_facts::{
-    names_tool, own_tool_facts, plain_tool_name, waits_while_locked,
-};
+use crate::runtime::action_facts::plain_tool_name;
 
 /// An agent's program gives up on a call that waits much longer.
 const HOLD: std::time::Duration = std::time::Duration::from_secs(8 * 60);
@@ -82,13 +85,44 @@ impl super::KernelRuntimeState {
         Err(still_locked())
     }
 
-    /// The door for every tool but an App's own.
+    /// Whether `tool` is a direct tool of one of this run's granted Apps (and not shadowed by a
+    /// non-App tool in the base catalog). Direct App tools enforce their own default-hold check
+    /// in `invoke_bound_app_tool` -> `hold_app_call_until_unlocked`.
+    fn is_bound_app_tool_for_auth_token(&self, auth_token: &str, tool: &str) -> bool {
+        let (base, _) = self.runtime_tool_catalog_without_apps_for_auth_token(auth_token);
+        if base.iter().any(|spec| spec.name == tool) {
+            return false;
+        }
+        self.owned
+            .provider_store
+            .get_runs_by_runtime_mcp_auth_token(auth_token)
+            .into_iter()
+            .filter_map(|run| run.agent_instance_id().map(str::to_owned))
+            .filter_map(|agent_id| self.owned.agent_store.get_agent(&agent_id).ok())
+            .any(|agent| {
+                agent
+                    .granted_extension_names(ExtensionKind::App)
+                    .into_iter()
+                    .any(|installation| {
+                        chariox_app_runtime::app_catalog::is_installation_tool_name(
+                            tool,
+                            &installation,
+                        )
+                    })
+            })
+    }
+
+    /// The door for every MCP tool call. Bound App direct tools proceed straight to
+    /// `invoke_bound_app_tool`, which applies `app_action_waits_while_locked`.
     pub(crate) async fn hold_tool_until_unlocked(
         &self,
         auth_token: &str,
         tool: &str,
     ) -> Result<(), DaemonError> {
         if !self.device_services().is_locked() || !tool_waits(tool) {
+            return Ok(());
+        }
+        if self.is_bound_app_tool_for_auth_token(auth_token, tool) {
             return Ok(());
         }
         for run in self
@@ -103,7 +137,7 @@ impl super::KernelRuntimeState {
         Ok(())
     }
 
-    /// The door for what a general tool or a room command asks of the machine.
+    /// The door for what a general tool or a room command asks of this machine.
     pub(crate) async fn hold_request_until_unlocked(
         &self,
         session_id: &str,
@@ -116,13 +150,10 @@ impl super::KernelRuntimeState {
         self.hold_until_unlocked(session_id, agent_id).await
     }
 
-    /// The same door where nothing can wait (the `chariox` command line): it refuses.
-    pub(crate) fn refuse_request_while_locked(
-        &self,
-        agent_id: &str,
-        request: &LocalDaemonRequest,
-    ) -> Result<(), DaemonError> {
-        if !self.device_services().is_locked() || !request_waits(request) {
+    /// Refuses unconditionally while locked in a spoken turn (used for remote/other-machine
+    /// gateway requests where nothing is light).
+    pub(crate) fn refuse_while_locked(&self, agent_id: &str) -> Result<(), DaemonError> {
+        if !self.device_services().is_locked() {
             return Ok(());
         }
         let session = self
@@ -135,6 +166,18 @@ impl super::KernelRuntimeState {
             Some(_) => Err(still_locked()),
             None => Ok(()),
         }
+    }
+
+    /// The same door where nothing can wait (the `chariox` command line): it refuses.
+    pub(crate) fn refuse_request_while_locked(
+        &self,
+        agent_id: &str,
+        request: &LocalDaemonRequest,
+    ) -> Result<(), DaemonError> {
+        if !self.device_services().is_locked() || !request_waits(request) {
+            return Ok(());
+        }
+        self.refuse_while_locked(agent_id)
     }
 
     /// An input that names an agent or an Assistant, at any depth.
@@ -154,242 +197,96 @@ impl super::KernelRuntimeState {
     }
 }
 
-/// Sets up work that later runs without the owner. A timer or a reminder is not among them: it
-/// wakes the same agent, and its turn keeps the mark.
-const SETS_UP_WORK: &[&str] = &[
-    "notification_subscribe",
-    "watcher_activate",
-    "watcher_create",
-    "watcher_remove",
-    "workflow_code_apply",
-    "workflow_code_create",
-    "workflow_code_delete",
-    "workflow_code_import",
-    "workflow_code_package_import",
-    "workflow_code_update",
-    "workflow_registry_add*",
-    "workflow_registry_delete",
-    "workflow_registry_load",
+/// Chariox runtime tools that run directly while the phone is locked:
+/// - running-call status and hangup;
+/// - timers and wake/inbox bookkeeping (never spawning processes or terminals);
+/// - read-only tool and command documentation (`tools.find(call: ...)` re-enters this gate).
+pub(crate) const LIGHT_TOOLS: &[&str] = &[
+    "call_status",
+    "call_hang_up",
+    "events_timer",
+    "events_yield",
+    "events_subscriptions",
+    "events_wakes",
+    "events_cancel_wake",
+    "events_cancel_wait",
+    "events_inbox",
+    "events_ack",
+    "tools_find",
+    "commands_docs",
+    "commands_search",
+    "meta_command_docs",
+    "meta_search_commands",
 ];
-/// Presses anything a person could press on another screen.
-const PRESSES: &[&str] = &["ui_batch", "ui_invoke"];
 
-/// Whether a tool waits, an App's own actions aside. One of Chariox's own tools that nobody
-/// described waits too. The tools of connectors, other servers and own scripts run, as a browser
-/// and commands do: the agent is told not to send, call, pay or delete for good through them.
+/// Chariox dispatchers that immediately enforce the same default-hold allowlist on the specific
+/// App action, typed kernel request, or Room command they carry.
+pub(crate) const DELEGATED_TOOLS: &[&str] = &[
+    "app_view_catalog",
+    "app_view_state",
+    "app_view_changes",
+    "app_view_invoke",
+    "app_view_batch",
+    "kernel_request",
+    "room_run_command",
+    "meta_run_command",
+];
+
+/// Whether an MCP tool waits while the phone is locked. Default-hold: only Chariox tools named
+/// in `LIGHT_TOOLS` or `DELEGATED_TOOLS` pass here; every other tool (including external MCP
+/// servers, connectors, scripts, and any new Chariox tool) waits.
 pub(crate) fn tool_waits(tool: &str) -> bool {
     let own = ["chariox.", "chariox_", "mcp__chariox__"];
     if !own.iter().any(|prefix| tool.starts_with(prefix)) {
-        return false;
-    }
-    let name = plain_tool_name(tool);
-    names_tool(SETS_UP_WORK, &name).is_some()
-        || names_tool(PRESSES, &name).is_some()
-        || own_tool_facts(tool).is_none_or(|facts| waits_while_locked(&facts))
-}
-
-pub(crate) fn request_waits(request: &LocalDaemonRequest) -> bool {
-    use LocalDaemonRequest as R;
-    if restricted_request(request) || is_agent_messages_write(request) {
         return true;
     }
+    let name = plain_tool_name(tool);
+    !(LIGHT_TOOLS.contains(&name.as_str()) || DELEGATED_TOOLS.contains(&name.as_str()))
+}
+
+/// Room command prefixes whose handlers translate straight into `dispatch_owner_kernel_request`
+/// (which holds any remote `kernel` target and any non-light `LocalDaemonRequest`). Every other
+/// Room command is held at the top of `dispatch_meta_run_command` / `dispatch_forwarded_meta_run_command`.
+pub(crate) const DELEGATED_ROOM_COMMANDS: &[&str] = &["calls", "device", "settings", "camera"];
+
+pub(crate) fn room_command_delegates_to_kernel_request(tokens: &[String]) -> bool {
+    tokens
+        .first()
+        .is_some_and(|first| DELEGATED_ROOM_COMMANDS.contains(&first.to_ascii_lowercase().as_str()))
+}
+
+/// The single allowlist of typed `LocalDaemonRequest`s that may run locally while the phone is
+/// locked: active call status/decline/hangup, sound/volume, lock-screen media pause/resume, and
+/// toggling the flashlight torch on or off. Every other request waits.
+pub(crate) fn request_is_light(request: &LocalDaemonRequest) -> bool {
+    use LocalDaemonRequest as R;
     match request {
-        R::Call(call) => !matches!(
+        R::Call(call) => matches!(
             call.command,
             CallCommand::Status | CallCommand::Decline { .. } | CallCommand::Hangup { .. }
         ),
-        R::Messages(_) => true,
-        R::Device(DeviceRequest { command }) => device_waits(command),
-        R::PersonContacts(contacts) => contacts_wait(&contacts.command),
-        R::Voice(VoiceRequest { command }) => matches!(
-            command,
-            VoiceCommand::SetService { .. }
-                | VoiceCommand::ClearService
-                | VoiceCommand::BindAppProvider { .. }
-        ),
-        // Answers a question that was put to the person.
-        R::RespondToInteraction(_) | R::RespondToHandoff(_) | R::AcceptAppHostAction(_) => true,
-        // Gives other agents work past the tools that hand the mark on.
-        R::SubmitPrompt(_) | R::SubmitPrompts(_) | R::SpawnAgent(_) | R::SpawnAgents(_) => true,
-        // An App's own window: its buttons are the person's.
-        R::CallUserAppView(_) => true,
-        R::Watcher(watcher) => matches!(
-            watcher,
-            WatcherRequest::Create { .. }
-                | WatcherRequest::Update { .. }
-                | WatcherRequest::Activate { .. }
-                | WatcherRequest::Remove { .. }
-        ),
-        R::Store(store) => matches!(store, StoreRequest::Install { .. }),
-        // Accounts, access, deleting for good, and work that later runs without the owner.
-        R::ApproveBrowserImport(_)
-        | R::RegisterCredential(_)
-        | R::UpsertCredential(_)
-        | R::RemoveCredential(_)
-        | R::ListProviderAccountCopyOffers(_)
-        | R::CopyProviderAccountToKernel(_)
-        | R::CopyProviderAccountFromKernel(_)
-        | R::CopyVaultEntryToKernel(_)
-        | R::SetProviderAccountCredential(_)
-        | R::CreateProviderAccountProfile(_)
-        | R::LinkProviderAccountProfile(_)
-        | R::ImportNativeProviderAccountProfile(_)
-        | R::RemoveProviderAccountProfile(_)
-        | R::DeleteProviderAccountProfileData(_)
-        | R::ImportSliceProviderAuth(_)
-        | R::RemoveSliceProviderAuth(_)
-        | R::StartSliceProviderLogin(_)
-        | R::StartProviderLogin(_)
-        | R::SendProviderLoginInput(_)
-        | R::SendProviderLoginVaultEntry(_)
-        | R::LogoutProvider(_)
-        | R::SetCredentialSecret(_)
-        | R::DeleteCredentialSecret(_)
-        | R::RequestVaultSecret(_)
-        | R::RequestKernelSudo(_)
-        | R::ExtendKernelSudo(_)
-        | R::RevokeKernelAccessGrant(_)
-        | R::ForgetGatewayKernel(_)
-        | R::ApproveRemoteMachine(_)
-        | R::ForgetRemoteMachine(_)
-        | R::RevokePairedClient(_)
-        | R::CloudAccountKernels(_)
-        | R::AccountJoin(_)
-        | R::IssueOwnMachineEnrollment(_)
-        | R::CreateSessionInvite(_)
-        | R::RevokeSessionInvite(_)
-        | R::ArmDeploymentCredentialEnrollment(_)
-        | R::RequestCredentialEnrollmentInteraction(_)
-        | R::GrantAppConnection(_)
-        | R::RevokeAppConnection(_)
-        | R::GrantAppAccount(_)
-        | R::RevokeAppAccount(_)
-        | R::StartAppOAuth(_)
-        | R::SetAppAgentRule(_)
-        | R::RevokeAppAgentPermission(_)
-        | R::GrantAppFile(_)
-        | R::RevokeAppFileGrants(_)
-        | R::GrantAppFolder(_)
-        | R::RevokeAppFolderGrant(_)
-        | R::BeginAppInstall(_)
-        | R::BeginAppUpdate(_)
-        | R::BeginAppDevPush(_)
-        | R::BeginAppPublisherEnrollment(_)
-        | R::UninstallApp(_)
-        | R::RestoreAppDataSnapshot(_)
-        | R::GrantAgentExtension(_)
-        | R::RevokeAgentExtension(_)
-        | R::InstallMcpServer(_)
-        | R::UpdateMcpServer(_)
-        | R::UninstallMcpServer(_)
-        | R::RegisterConnector(_)
-        | R::UpsertConnector(_)
-        | R::RegisterConnectorAdapter(_)
-        | R::RegisterScript(_)
-        | R::RemoveConnector(_)
-        | R::RemoveConnectorAdapter(_)
-        | R::RemoveScript(_)
-        | R::RemoveEnvironment(_)
-        | R::SetRemoteJobPolicy(_)
-        | R::UpdateAgentConfig(_)
-        | R::SetDefaultProviderAccountProfile(_)
-        | R::RenameProviderAccountProfile(_)
-        | R::ControlWorkflowPublicationRuntime(_)
-        | R::ResendTriggerDelivery(_)
-        | R::MachineAcquisition(_)
-        | R::RestartKernel(_)
-        | R::ApplyComponentUpdate(_)
-        | R::DeleteProject(_)
-        | R::DeleteSession(_)
-        | R::DeleteKernel(_)
-        | R::DeleteFinishedAgents(_)
-        | R::DestroyAgent(_)
-        | R::DeleteSlice(_)
-        | R::ResetSliceState(_)
-        | R::RestoreSliceBackup(_)
-        | R::DeleteWorkspaceWorktree(_)
-        | R::CreateAgentTrigger(_)
-        | R::UpdateAgentTrigger(_)
-        | R::DeleteAgentTrigger(_)
-        | R::ConfigureAppAutomation(_)
-        | R::CreateAppInboxRoute(_)
-        | R::RemoveAppInboxRoute(_)
-        | R::RegisterWorkflowNotificationSource(_)
-        | R::AttachWorkflowNotification(_)
-        | R::DetachWorkflowNotification(_)
-        | R::RemoveNotificationSubscription(_)
-        | R::UpdateNotificationSubscription(_)
-        | R::StartEventGeneratorAuthorization(_)
-        | R::InstallEventConnection(_)
-        | R::ReconnectEventConnection(_)
-        | R::RemoveEventConnection(_)
-        | R::CreateWorkflow(_)
-        | R::CreateAgentWorkflow(_)
-        | R::ApplyWorkflowCode(_)
-        | R::ApplyWorkflowCodeArtifact(_)
-        | R::AddWorkflowRegistryEntry(_)
-        | R::AddWorkflowRegistryEntryFromWorkflow(_)
-        | R::DeleteWorkflowRegistryEntry(_)
-        | R::LoadWorkflowRegistryEntry(_)
-        | R::CreateWorkflowCodeArtifact(_)
-        | R::UpdateWorkflowCodeArtifact(_)
-        | R::BindWorkflowCodeSource(_)
-        | R::UpdateWorkflowCodeSourceFromWorkflow(_)
-        | R::DeleteWorkflowCodeArtifact(_)
-        | R::ImportWorkflowCodeArtifact(_)
-        | R::ImportWorkflowCodePackage(_)
-        | R::ApplyWorkflowDesignOp(_)
-        | R::CreateWorkflowPublication(_)
-        | R::DisableWorkflowPublication(_)
-        | R::BindWorkflowPublicationDeployment(_)
-        | R::RegisterWorkflowPublicationEndpoint(_)
-        | R::MaterializeWorkflowPublication(_)
-        | R::ActivateWorkflowPublicationRuntime(_)
-        | R::CreateWorkflowEndpoint(_)
-        | R::BindWorkflowEndpoint(_)
-        | R::AddWorkflowNode(_)
-        | R::RemoveWorkflowNode(_)
-        | R::UpdateWorkflowNodeInstructions(_)
-        | R::AddWorkflowEdge(_)
-        | R::RemoveWorkflowEdge(_)
-        | R::CreateWorkflowWatchdog(_)
-        | R::SetWorkflowWatchdogEnabled(_)
-        | R::RemoveWorkflowWatchdog(_)
-        | R::CreateWorkflowSchedule(_)
-        | R::SetWorkflowScheduleEnabled(_)
-        | R::RemoveWorkflowSchedule(_)
-        | R::CreateWorkflowPromptQueue(_)
-        | R::UpdateWorkflowPromptQueue(_)
-        | R::RemoveWorkflowPromptQueue(_)
-        | R::ClearWorkflowPromptQueue(_)
-        | R::RemoveQueuedWorkflowPrompt(_)
-        | R::UpdateQueuedWorkflowPrompt(_) => true,
+        R::Device(DeviceRequest { command }) => device_is_light(command),
         _ => false,
     }
 }
 
-/// What takes contacts away or hands them all out, and the answers to questions put to the person.
-fn contacts_wait(command: &PersonContactsCommand) -> bool {
-    matches!(
-        command,
-        PersonContactsCommand::Delete { .. }
-            | PersonContactsCommand::ExportVcard { .. }
-            | PersonContactsCommand::UndoImport { .. }
-            | PersonContactsCommand::PutBookBack
-            | PersonContactsCommand::AnswerMaybeOne { .. }
-            | PersonContactsCommand::AnswerBookGone { .. }
-    )
+pub(crate) fn request_waits(request: &LocalDaemonRequest) -> bool {
+    !request_is_light(request)
 }
 
-fn device_waits(command: &DeviceCommand) -> bool {
+fn device_is_light(command: &DeviceCommand) -> bool {
     match command {
-        DeviceCommand::Lock(_) => true,
-        DeviceCommand::Mobile(command) => !matches!(command, MobileCommand::Status),
-        DeviceCommand::Camera(command) => matches!(command, CameraCommand::DeleteMedia { .. }),
-        DeviceCommand::Location(command) => matches!(
-            command,
-            LocationCommand::SetAgents { .. } | LocationCommand::SetEnabled { .. }
-        ),
+        DeviceCommand::Sound(_) => true,
+        DeviceCommand::Lock(LockCommand::PauseSound | LockCommand::ResumeSound) => true,
+        DeviceCommand::Camera(CameraCommand::SetSettings {
+            camera_id: None,
+            lens: None,
+            resolution: None,
+            flash: Some(CameraFlashMode::Torch | CameraFlashMode::Off),
+            timer_seconds: None,
+            zoom_tenths: None,
+            mode: None,
+        }) => true,
         _ => false,
     }
 }
@@ -398,110 +295,287 @@ fn device_waits(command: &DeviceCommand) -> bool {
 mod tests {
     use super::*;
     use crate::local::*;
+    use crate::transport::runtime_tools::*;
 
+    /// Walk EVERY runtime tool registered in the kernel: every single one is either explicitly
+    /// named light/delegated or held while locked. External/unknown tools also wait.
     #[test]
-    fn row_1409_a_timer_runs_and_a_workflow_or_watcher_waits() {
-        for tool in [
-            "chariox.watcher.create",
-            "chariox.meta.workflow_code.apply",
-            "chariox.workflow_registry.add",
-            "chariox.ui_invoke",
-            "chariox.call.place",
-            "chariox.something_new",
-        ] {
-            assert!(tool_waits(tool), "{tool}");
+    fn row_2369_every_runtime_tool_is_named_light_or_held() {
+        let mut specs = Vec::new();
+        specs.extend(workflow_runtime_tool_specs());
+        specs.extend(extension_runtime_tool_specs());
+        specs.extend(recall_runtime_tool_specs());
+        specs.extend(credential_runtime_tool_specs());
+        specs.extend(agent_messaging_runtime_tool_specs());
+        specs.extend(agent_peek_runtime_tool_specs());
+        specs.extend(agent_run_tool_specs());
+        specs.extend(agent_event_tool_specs());
+        specs.extend(on_demand_agent_event_tool_specs());
+        specs.extend(skill_runtime_tool_specs());
+        specs.extend(slice_runtime_tool_specs());
+        specs.extend(terminal_runtime_tool_specs());
+        specs.extend(meta_runtime_tool_specs());
+        specs.extend(workspace_live_sync_runtime_tool_specs());
+        specs.extend(room_runtime_tool_specs());
+        specs.extend(notification_tool_specs());
+        specs.extend(messages_tool_specs());
+        specs.push(permission_prompt_runtime_tool_spec());
+        specs.push(crate::transport::mcp_server::lean_tools_find_spec_for_test());
+        specs.extend(crate::runtime::state::extra_runtime_tool_specs_for_test());
+        assert!(
+            specs.len() >= 60,
+            "expected full catalog, got {}",
+            specs.len()
+        );
+
+        for spec in &specs {
+            let plain = plain_tool_name(&spec.name);
+            let named =
+                LIGHT_TOOLS.contains(&plain.as_str()) || DELEGATED_TOOLS.contains(&plain.as_str());
+            assert_eq!(
+                !tool_waits(&spec.name),
+                named,
+                "runtime tool `{}` (plain `{plain}`) must be named light/delegated or wait",
+                spec.name
+            );
         }
-        for tool in [
+
+        // Key light tools pass; key restricted and external/unknown tools wait.
+        for light in [
+            "chariox.call.status",
+            "chariox.call.hang_up",
+            "chariox.events.timer",
+            "chariox.events.yield",
+            "chariox.tools.find",
+            "chariox.commands.docs",
+            "chariox.app_view_invoke",
+            "chariox_kernel_request",
+            "chariox.room.run_command",
+        ] {
+            assert!(!tool_waits(light), "{light} should be light/delegated");
+        }
+        for waits in [
+            "chariox.call.place",
+            "chariox.messages.send",
+            "chariox.messages.list_threads",
+            "chariox.messages.read_thread",
+            "chariox.files.list",
+            "chariox.files.read",
+            "chariox.files.trash",
+            "chariox.history.read",
+            "chariox.history.search",
+            "chariox.list_credential_handles",
+            "chariox.vault.uses",
+            "chariox.vault.use_env",
+            "chariox.vault.generate",
+            "chariox.events.process",
+            "chariox.events.terminal",
+            "chariox.jobs.run",
+            "chariox.terminal_send",
+            "chariox.kernel_browser",
+            "chariox.kernel_computer",
+            "chariox.machines.acquire",
+            "chariox.delete_artifact",
+            "chariox.watcher.create",
+            "chariox.ui_state",
+            "chariox.ui_invoke",
+            "chariox.send_agent_message",
+            "chariox.agents.run",
+            "chariox.device.wifi",
+            "chariox.something_new",
             "weather_today",
             "mcp__github__list_issues",
-            "chariox.events.timer",
-            "chariox.workflow_code.run",
-            "chariox.ui_state",
+            "call_status",
         ] {
-            assert!(!tool_waits(tool), "{tool}");
+            assert!(tool_waits(waits), "{waits} must wait while locked");
         }
     }
 
-    /// The way around the tools: the same act asked for as a command or on the command line.
+    /// Walk EVERY Room command in the command registry: every command is either held immediately
+    /// or one of the 4 delegated prefixes whose handler checks `request_waits` and remote target.
     #[test]
-    fn row_1409_the_same_acts_wait_as_commands() {
+    fn row_2369_every_room_command_is_delegated_or_held() {
+        let names = crate::runtime::metaagent_command_registry::all_command_names();
+        assert!(
+            names.len() >= 20,
+            "expected full room command registry, got {}",
+            names.len()
+        );
+        for command in names {
+            let tokens: Vec<String> = command.split_whitespace().map(str::to_string).collect();
+            let first = tokens[0].to_ascii_lowercase();
+            let delegated = DELEGATED_ROOM_COMMANDS.contains(&first.as_str());
+            assert_eq!(
+                room_command_delegates_to_kernel_request(&tokens),
+                delegated,
+                "room command `{command}` must be delegated or held"
+            );
+            // Contacts, files, vault, messages, notifications, location, agent, slice, machine,
+            // workflow, etc. must NEVER bypass the top-level hold.
+            if matches!(
+                first.as_str(),
+                "contacts"
+                    | "files"
+                    | "vault"
+                    | "messages"
+                    | "notifications"
+                    | "inbox"
+                    | "recents"
+                    | "location"
+                    | "agent"
+                    | "machine"
+                    | "machines"
+                    | "slice"
+                    | "slices"
+                    | "workflow"
+                    | "trigger"
+                    | "ui"
+                    | "voice"
+                    | "provider"
+                    | "goal"
+                    | "prompt"
+                    | "room"
+            ) {
+                assert!(
+                    !delegated,
+                    "room command `{command}` must be held before dispatch"
+                );
+            }
+        }
+    }
+
+    /// Typed kernel requests: only light call status/decline/hangup, volume/sound, lock-screen
+    /// media pause/resume, and flashlight on/off are allowed; everything else waits.
+    #[test]
+    fn row_2369_only_light_kernel_requests_pass() {
         let device = |command| LocalDaemonRequest::Device(DeviceRequest { command });
         let call = |command| LocalDaemonRequest::Call(CallRequest { command });
+        let contacts =
+            |command| LocalDaemonRequest::PersonContacts(PersonContactsRequest { command });
+
+        // Light requests pass.
+        assert!(!request_waits(&call(CallCommand::Status)));
+        assert!(!request_waits(&call(CallCommand::Hangup {
+            call_id: "c1".into()
+        })));
+        assert!(!request_waits(&call(CallCommand::Decline {
+            call_id: "c1".into()
+        })));
+        assert!(!request_waits(&device(DeviceCommand::Sound(
+            SoundCommand::Status
+        ))));
+        assert!(!request_waits(&device(DeviceCommand::Sound(
+            SoundCommand::SetVolume {
+                target: SoundTarget::Output,
+                percent: 50,
+            }
+        ))));
+        assert!(!request_waits(&device(DeviceCommand::Lock(
+            LockCommand::PauseSound
+        ))));
+        assert!(!request_waits(&device(DeviceCommand::Lock(
+            LockCommand::ResumeSound
+        ))));
+        assert!(!request_waits(&device(DeviceCommand::Camera(
+            CameraCommand::SetSettings {
+                camera_id: None,
+                lens: None,
+                resolution: None,
+                flash: Some(CameraFlashMode::Torch),
+                timer_seconds: None,
+                zoom_tenths: None,
+                mode: None,
+            }
+        ))));
+        assert!(!request_waits(&device(DeviceCommand::Camera(
+            CameraCommand::SetSettings {
+                camera_id: None,
+                lens: None,
+                resolution: None,
+                flash: Some(CameraFlashMode::Off),
+                timer_seconds: None,
+                zoom_tenths: None,
+                mode: None,
+            }
+        ))));
+
+        // Everything else waits — including contacts, gallery, Vault listing, lock settings,
+        // camera capture/settings beyond flashlight, mobile, store, and messages.
         assert!(request_waits(&device(DeviceCommand::Lock(
             LockCommand::Status
         ))));
-        assert!(!request_waits(&device(DeviceCommand::Mobile(
+        assert!(request_waits(&device(DeviceCommand::Lock(
+            LockCommand::SetTalkWhileLocked { on: false }
+        ))));
+        assert!(request_waits(&device(DeviceCommand::Mobile(
             MobileCommand::Status
         ))));
-        assert!(!request_waits(&call(CallCommand::Status)));
-        let store = StoreRequest::List {
+        assert!(request_waits(&device(DeviceCommand::Camera(
+            CameraCommand::Gallery { limit: None }
+        ))));
+        assert!(request_waits(&device(DeviceCommand::Camera(
+            CameraCommand::CapturePhoto {
+                camera_id: None,
+                lens: None,
+                resolution: None,
+                flash: None,
+                timer_seconds: None,
+                zoom_tenths: None,
+            }
+        ))));
+        assert!(request_waits(&device(DeviceCommand::Camera(
+            CameraCommand::SetSettings {
+                camera_id: None,
+                lens: None,
+                resolution: None,
+                flash: Some(CameraFlashMode::Torch),
+                timer_seconds: None,
+                zoom_tenths: Some(20),
+                mode: None,
+            }
+        ))));
+        assert!(request_waits(&LocalDaemonRequest::Store(
+            StoreRequest::List {
+                query: None,
+                category: None,
+            }
+        )));
+        assert!(request_waits(&contacts(PersonContactsCommand::List {
             query: None,
-            category: None,
-        };
-        assert!(!request_waits(&LocalDaemonRequest::Store(store)));
-        let contacts =
-            |command| LocalDaemonRequest::PersonContacts(PersonContactsRequest { command });
-        let id = || "contact-1".to_string();
+            limit: None,
+            offset: None,
+        })));
+        assert!(request_waits(&contacts(PersonContactsCommand::Get {
+            id: "contact-1".into()
+        })));
         assert!(request_waits(&contacts(PersonContactsCommand::Delete {
-            id: id()
+            id: "contact-1".into()
         })));
-        assert!(!request_waits(&contacts(PersonContactsCommand::Get {
-            id: id()
-        })));
+        assert!(request_waits(&LocalDaemonRequest::ListCredentials(
+            ListCredentialsRequest {}
+        )));
     }
 
-    /// A new request whose name sounds like one that waits has to be put on one side here.
+    /// Walk EVERY `LocalDaemonRequest` variant in `request.rs`: default-hold guarantees that ONLY
+    /// `Call` and `Device` can ever be light; every other variant (including any newly added one)
+    /// falls into `_ => false` and waits automatically.
     #[test]
-    fn row_1409_every_request_that_sounds_risky_was_looked_at() {
-        const RUN: &str = "GetVaultSecretStatus RenewKernelSudoRequester ListKernelAccessGrants \
-            RemoveFolderSync GetAppPublisherEnrollment CancelAppPublisherEnrollment \
-            GetAppInstallOperation CancelAppInstallOperation ListAppInstallations GetAppInstallation \
-            GetAppInstallationJournal ListAppAccounts GetAppOAuthStatus CancelAppOAuth \
-            ListAppFolderGrants GetRoomEnvironmentTabAccessibility ListProviderAccountProfiles \
-            GetProviderAccountProfile RefreshProviderAccountProfile ListCredentials \
-            GetCredentialVaultStatus LockCredentialVault PreflightProviderAccountPortability \
-            ListPairedClients GetProviderLoginStatus CancelProviderLogin ResetPromptSetting \
-            ResetAllPromptSettings InvokeAgentTrigger ReadAgentTriggerTranscript ReadAgentTriggerReply \
-            ReadAgentTriggerHttpOptions ListWorkflowPublications GetWorkflowPublication \
-            ExportWorkflowPublicationPackage ListWorkflowWatchdogs ListWorkflowSchedules \
-            PreviewWorkflowSchedule ListCloudRelayLoginApprovals ReadAgentVisitorAccess \
-            OpenAgentTriggerVisitor ReadAgentTriggerPicture";
-        const RISKY: &[&str] = &[
-            "Delete",
-            "Remove",
-            "Destroy",
-            "Vault",
-            "Credential",
-            "Secret",
-            "Login",
-            "Account",
-            "Grant",
-            "Revoke",
-            "Approve",
-            "Pair",
-            "Invite",
-            "Publi",
-            "Install",
-            "OAuth",
-            "Forget",
-            "Reset",
-            "Sudo",
-            "Access",
-            "Watchdog",
-            "Schedule",
-            "Trigger",
-        ];
+    fn row_2369_every_local_daemon_request_variant_defaults_to_waiting() {
         let requests = include_str!("../../local/api/types/request.rs");
         let requests = requests
             .split("pub enum LocalDaemonRequest ")
             .nth(1)
             .unwrap();
         let requests = requests.split("\n}\n").next().unwrap();
-        let rules = concat!(
-            include_str!("locked_turn.rs"),
-            include_str!("kernel_access/policy.rs")
-        );
+        let light_fn = include_str!("locked_turn.rs")
+            .split("pub(crate) fn request_is_light")
+            .nth(1)
+            .unwrap()
+            .split("pub(crate) fn request_waits")
+            .next()
+            .unwrap();
         let mut seen = 0;
+        let mut allowed_variants = Vec::new();
         for line in requests.lines() {
             let Some(name) = line.strip_prefix("    ") else {
                 continue;
@@ -514,19 +588,23 @@ mod tests {
                 .unwrap_or(name.len());
             let name = &name[..end];
             seen += 1;
-            let sorted = ["R::", "LocalDaemonRequest::"].iter().any(|path| {
-                rules
-                    .split(&format!("{path}{name}"))
-                    .skip(1)
-                    .any(|rest| !rest.starts_with(|c: char| c.is_ascii_alphanumeric()))
-            });
-            assert!(
-                sorted
-                    || !RISKY.iter().any(|word| name.contains(word))
-                    || RUN.split_whitespace().any(|run| run == name),
-                "{name}: does it wait on the locked phone?"
-            );
+            let matched_in_light = light_fn
+                .split(&format!("R::{name}"))
+                .skip(1)
+                .any(|rest| !rest.starts_with(|c: char| c.is_ascii_alphanumeric()));
+            if matched_in_light {
+                allowed_variants.push(name.to_string());
+            }
         }
-        assert!(seen > 500, "{seen}");
+        assert!(
+            seen > 500,
+            "expected full LocalDaemonRequest enum, got {seen}"
+        );
+        allowed_variants.sort();
+        assert_eq!(
+            allowed_variants,
+            vec!["Call".to_string(), "Device".to_string()],
+            "only Call and Device may have light arms in request_is_light"
+        );
     }
 }

@@ -308,8 +308,7 @@ impl KernelRuntimeState {
         name: &str,
         input: &Value,
     ) -> Result<(), ViewError> {
-        let waits =
-            crate::runtime::action_facts::waits_while_locked(&context.facts.action_facts(name));
+        let waits = context.facts.waits_while_locked(name);
         if !self.device_services().is_locked() || !(waits || self.input_names_an_agent(input)) {
             return Ok(());
         }

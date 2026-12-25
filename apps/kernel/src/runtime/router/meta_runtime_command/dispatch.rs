@@ -133,14 +133,29 @@ impl CommandRouter {
             .await;
             return Ok(result);
         }
+        if !crate::runtime::state::locked_turn::room_command_delegates_to_kernel_request(&tokens) {
+            if let Err(error) = self
+                .runtime_state
+                .hold_until_unlocked(session.id(), metaagent.id())
+                .await
+            {
+                let result = meta_command_failure_result(&args.command, error);
+                self.audit_meta_run_command(
+                    Some(provider_run.id()),
+                    &session,
+                    &metaagent,
+                    &args.command,
+                    "failed",
+                    result.payload.clone(),
+                )
+                .await;
+                return Ok(result);
+            }
+        }
         if let Some(vault_uses) =
             crate::runtime::state::vault_command::vault_uses_command(&args.command)
         {
-            let held = self
-                .runtime_state
-                .hold_until_unlocked(session.id(), metaagent.id())
-                .await;
-            let result = match held.and(vault_uses) {
+            let result = match vault_uses {
                 Ok(arguments) => self
                     .runtime_state
                     .vault_uses_for_provider_run(&provider_run, arguments)
@@ -568,6 +583,25 @@ impl CommandRouter {
             )
             .await;
             return Ok(result);
+        }
+        if !crate::runtime::state::locked_turn::room_command_delegates_to_kernel_request(&tokens) {
+            if let Err(error) = self
+                .runtime_state
+                .hold_until_unlocked(session.id(), metaagent.id())
+                .await
+            {
+                let result = meta_command_failure_result(&args.command, error);
+                self.audit_meta_run_command(
+                    None,
+                    &session,
+                    &metaagent,
+                    &args.command,
+                    "failed",
+                    result.payload.clone(),
+                )
+                .await;
+                return Ok(result);
+            }
         }
         if let Some(vault_uses) =
             crate::runtime::state::vault_command::vault_uses_command(&args.command)

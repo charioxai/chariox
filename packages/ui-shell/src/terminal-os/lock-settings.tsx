@@ -262,7 +262,7 @@ export const LockSettingsPage = memo(function LockSettingsPage({
       {kernelTalksWhileLocked(host.kernel) && (state?.talk_while_locked !== undefined || onPhoneScreen) ? <>
         <ChoiceRow
           label="Talk while locked"
-          value={state?.talk_while_locked ? "on" : "off"}
+          value={state?.talk_while_locked === false ? "off" : "on"}
           options={talkOptions}
           disabled={lock.busy || lock.loading}
           change={value => { void handleTalkChange(value) }}

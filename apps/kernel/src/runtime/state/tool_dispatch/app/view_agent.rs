@@ -309,10 +309,10 @@ impl KernelRuntimeState {
     ) -> Result<Value, ViewError> {
         let context = self.view_context(agent, installation).await?;
         let rules = self.agent_rules(&context).await?;
-        // Listing the views never waits: the other Apps work on the locked phone.
-        let waits = crate::runtime::action_facts::waits_while_locked(
-            &context.facts.action_facts(backend::STATE_TOOL),
-        ) && self.turn_waits_for_unlock(agent.session_id(), agent.id());
+        // Listing the views never waits: light Apps work on the locked phone while every other
+        // App withholds its state until unlock.
+        let waits = context.facts.waits_while_locked(backend::STATE_TOOL)
+            && self.turn_waits_for_unlock(agent.session_id(), agent.id());
         let state = match context
             .facts
             .decide(&rules, agent.id(), backend::STATE_TOOL, &json!({}))

@@ -218,6 +218,11 @@ impl AppCatalog {
         &self.ui_actions
     }
 
+    /// The stable package id of the App (for example `com.chariox.music`).
+    pub fn app_id(&self) -> &str {
+        &self.release.app_id
+    }
+
     /// The name a person knows the App by.
     pub fn app_name(&self) -> &str {
         self.release

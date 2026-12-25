@@ -446,6 +446,7 @@ fn facts(declared: Vec<UiActionDeclaration>) -> AppFacts {
         .iter()
         .map(|action| (action.name.as_str(), &action.input_schema));
     AppFacts {
+        app_id: "com.example.state".into(),
         app_name: "com.example.state".into(),
         without_field: without_field(&groups, functions),
         leaves_the_machine: false,
