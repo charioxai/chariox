@@ -77,39 +77,108 @@ for (const theme of ["light", "dark"]) for (const [name, html] of Object.entries
   const control = page.locator("button, input, textarea, select")
   const box = await control.boundingBox()
   const at = { x: box.x + 30, y: box.y + box.height / 2 }
-  // Every change of the shade, in ms after the finger landed.
+  // Drive frames and timers on a virtual 60 Hz clock anchored to each touch's own PointerEvent.timeStamp,
+  // so host CPU load never shifts the measured ms while real product delays (> 100 ms) still fail.
   await page.evaluate(() => {
-    globalThis.presses.bindPressFeedback(document)
     const control = document.querySelector("button, input, textarea, select")
     const shade = () => { const { backgroundImage, boxShadow } = getComputedStyle(control); return `${backgroundImage} ${boxShadow}` }
     const rest = shade()
-    let landed = 0, last = rest
+    const frameStep = 16
+    let now = 0, landed = 0, nextFrameAt = frameStep, last = rest, nextId = 1, touching = false
+    const frames = new Map()
+    const timers = new Map()
     globalThis.seen = []
-    addEventListener("pointerdown", event => { landed = event.timeStamp; globalThis.seen = [] }, true)
-    const look = () => { const now = shade(); if (now !== last) globalThis.seen.push({ shaded: now !== rest, ms: performance.now() - landed }); last = now; requestAnimationFrame(look) }
-    look()
+    const observe = () => {
+      const current = shade()
+      if (current !== last) {
+        globalThis.seen.push({ shaded: current !== rest, ms: now - landed })
+        last = current
+      }
+    }
+    const realSetTimeout = window.setTimeout.bind(window)
+    window.requestAnimationFrame = cb => { const id = nextId++; frames.set(id, cb); return id }
+    window.cancelAnimationFrame = id => { frames.delete(id) }
+    window.setTimeout = (cb, ms = 0) => {
+      const delay = Math.max(0, Number(ms) || 0)
+      // Mobile browsers defer timers for ~100 ms after a touch, which is why press-feedback.ts counts in frames.
+      const effective = touching ? Math.max(delay, 100) : delay
+      const id = nextId++
+      timers.set(id, { at: now + effective, cb })
+      return id
+    }
+    window.clearTimeout = id => { timers.delete(id) }
+    globalThis.waitUntilInactive = () => new Promise(done => {
+      const deadline = performance.now() + 2000
+      const poll = () => {
+        if (shade() !== rest && performance.now() < deadline) realSetTimeout(poll, 10)
+        else done()
+      }
+      poll()
+    })
+    addEventListener("pointerdown", event => {
+      landed = event.timeStamp
+      now = landed
+      nextFrameAt = landed + frameStep
+      touching = true
+      globalThis.seen = []
+    }, true)
+    addEventListener("pointerup", () => { touching = false }, true)
+    addEventListener("pointercancel", () => { touching = false }, true)
+    globalThis.advance = ms => {
+      const end = now + ms
+      for (;;) {
+        let nextTimer = null
+        for (const [id, entry] of timers) {
+          if (entry.at <= end && (!nextTimer || entry.at < nextTimer.entry.at)) nextTimer = { id, entry }
+        }
+        const timerAt = nextTimer ? nextTimer.entry.at : Infinity
+        const frameAt = nextFrameAt <= end ? nextFrameAt : Infinity
+        const stepAt = Math.min(timerAt, frameAt)
+        if (!Number.isFinite(stepAt)) { now = end; break }
+        now = stepAt
+        if (timerAt <= frameAt) {
+          timers.delete(nextTimer.id)
+          nextTimer.entry.cb()
+        } else {
+          nextFrameAt += frameStep
+          const batch = [...frames.values()]
+          frames.clear()
+          for (const cb of batch) cb(now)
+          observe()
+        }
+      }
+    }
+    globalThis.presses.bindPressFeedback(document)
   })
+  const advance = ms => page.evaluate(step => globalThis.advance(step), ms)
+  const waitUntilInactive = () => page.evaluate(() => globalThis.waitUntilInactive())
   // Its surface away from the text, the caret, the arrow and the edge, where only the shade changes the picture.
   const surface = () => page.screenshot({ clip: { x: box.x + box.width * .55, y: box.y + box.height * .3, width: box.width * .2, height: box.height * .4 } })
   const input = await page.context().newCDPSession(page)
   const touch = (type, ...touchPoints) => input.send("Input.dispatchTouchEvent", { type, touchPoints })
   await touch("touchStart", at)
   await touch("touchMove", { x: at.x, y: at.y + 30 })
-  await page.waitForTimeout(60)
+  await advance(60)
   assert.equal(await page.evaluate(() => document.querySelectorAll("[data-pressed]").length), 0)
   await touch("touchEnd")
-  await page.waitForTimeout(200)
+  await advance(200)
+  await waitUntilInactive()
   const resting = await surface()
   await touch("touchStart", at)
-  await page.waitForTimeout(80)
+  await advance(80)
   assert.equal(resting.equals(await surface()), false, "the shade is painted")
   await touch("touchCancel")
+  await advance(200)
+  await waitUntilInactive()
+  await advance(16)
   for (const held of [10, 60, 300]) {
-    await page.waitForTimeout(200)
     await touch("touchStart", at)
-    await page.waitForTimeout(held)
+    await advance(held)
     await touch("touchEnd")
-    await page.waitForTimeout(400)
+    await advance(400)
+    assert.equal(await page.evaluate(() => document.querySelectorAll("[data-pressed]").length), 0, "the press mark clears after lift")
+    await waitUntilInactive()
+    await advance(16)
     const changes = await page.evaluate(() => globalThis.seen)
     assert.ok(changes[0]?.shaded && changes[0].ms < 100, `held for ${held} ms: ${JSON.stringify(changes)}`)
     assert.equal(changes.at(-1).shaded, false, "the shade goes with the finger")
