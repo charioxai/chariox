@@ -11,8 +11,24 @@ import {
   type KernelId, type KernelsState, type MachinesState, type Navigator, type OutlineKernel, type PendingKernelRemoval,
 } from "@chariox/terminal-domain"
 import { DataProvider } from "../data/data-context.js"
+import { kernelUndoUntilText } from "../../ui/kernel-removal-copy.js"
 import { MachinesWindow } from "./machines-window.js"
 import { RemovedKernels } from "./removed-kernels.js"
+
+test("Row 2325: kernelUndoUntilText uses Chariox relative date + HH:MM without seconds", () => {
+  const now = new Date(2026, 11, 25, 21, 59, 50).getTime()
+  const sameDay = new Date(2026, 11, 25, 23, 15, 42).toISOString()
+  const tomorrow = new Date(2026, 11, 26, 21, 59, 50).toISOString()
+  const laterSameYear = new Date(2026, 11, 28, 8, 5, 33).toISOString()
+  const nextYear = new Date(2027, 0, 2, 14, 30, 12).toISOString()
+
+  assert.equal(kernelUndoUntilText(sameDay, now), "Undo until today, 23:15")
+  assert.equal(kernelUndoUntilText(tomorrow, now), "Undo until tomorrow, 21:59")
+  assert.match(kernelUndoUntilText(laterSameYear, now), /^Undo until .*08:05$/)
+  assert.doesNotMatch(kernelUndoUntilText(laterSameYear, now), /08:05:33/)
+  assert.match(kernelUndoUntilText(nextYear, now), /^Undo until .*2027.*14:30$/)
+  assert.doesNotMatch(kernelUndoUntilText(nextYear, now), /14:30:12/)
+})
 
 const until = () => new Date(Date.now() + 24 * 3600_000).toISOString()
 
