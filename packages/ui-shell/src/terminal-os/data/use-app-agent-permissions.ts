@@ -78,11 +78,18 @@ export function useAppAgentPermissions(navigator: Pick<Navigator, "requestKernel
     const current = fence.current(kernelId, params)
     // A kernel older than local protocol 1042 refuses the request as unknown: the App then shows no section, and nothing is said.
     navigator.requestKernel(kernelId, listAppAgentPermissionsRequest(installationId)).then(reply => {
+      if (!live) return
+      if (readWriteGen(store, resourceKey) !== gen) {
+        setSettled({ key: resourceKey, fresh: true })
+        return
+      }
       const permissions = appAgentPermissionsFromReply(reply)
-      if (!live || readWriteGen(store, resourceKey) !== gen) return
       if (permissions && current()) store.put(appAgentPermissionsResource, kernelId, params, permissions)
-      setSettled({ key: resourceKey, fresh: permissions !== null })
-    }, () => { if (live && readWriteGen(store, resourceKey) === gen) setSettled({ key: resourceKey, fresh: false }) })
+      setSettled({ key: resourceKey, fresh: permissions !== undefined })
+    }, () => {
+      if (!live) return
+      setSettled({ key: resourceKey, fresh: readWriteGen(store, resourceKey) !== gen })
+    })
     return () => { live = false }
   }, [navigator, kernelId, installationId, store, params, resourceKey])
   const permissions = view.state === "data" ? view.data : noPermissions

@@ -236,4 +236,14 @@ test("row 2046: AgentPicker waits for a fresh ListAppAgentPermissions check inst
   const granted = open({ id: "a9", machineId: away })
   await settle()
   assert.deepEqual(granted.chosen.map(entry => entry?.id), ["a9"], "fresh list auto-returns an agent granted out-of-band")
+  cleanup()
+
+  // Non-permissions reply (e.g. refusal) must NOT trust stale cached "always" in DataStore.
+  store.put(appAgentPermissionsResource, here, { installationId: "app-todo" }, [{ agentId: "a9", agentName: "Deployer", decision: "always", decidedAtMs: 1 }])
+  const nonPermNav = { ...navigator, requestKernel: async () => ({ AppRequestFailed: { code: "unknown_request" } }) } as unknown as Navigator
+  const chosenOnRefusal: (AppPickedAgent | null)[] = []
+  render(<DataProvider store={store}><AgentPicker navigator={nonPermNav} kernelId={here} installationId="app-todo" appName="Todo" phone={false} known={{ id: "a9", machineId: away }} done={entry => chosenOnRefusal.push(entry)} /></DataProvider>)
+  await settle()
+  assert.deepEqual(chosenOnRefusal, [], "non-permissions reply must not auto-return stale cached always permission")
+  assert.ok(document.querySelector("[data-agent-picker]"), "picker opens instead of trusting stale cache on refusal reply")
 })
